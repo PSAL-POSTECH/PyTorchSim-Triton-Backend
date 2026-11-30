@@ -1,4 +1,4 @@
-/* The runtime attribute records a kernel writes, streamed through pk's file calls to one file: a header
+/* The runtime attribute records a kernel writes, streamed through the libc's file calls to one file: a header
    (magic, version, the lowered module's table hash), then per record its program key, id, byte count and
    bytes, padded to 8. What the bytes mean is the manifest's; any failure is named and exits 1. */
 #include <stdint.h>

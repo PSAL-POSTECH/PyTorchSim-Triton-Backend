@@ -1,7 +1,7 @@
 """One spill decision per kernel: the widths stamp read back, two builds at other widths refused by name,
 a kernel whose runtime attribute records once moved the decision built at the widths it has without them,
 and a run from binary that keeps the widths the build it starts from was promoted at. One scratchpad per
-kernel: every dispatch of its TOG states the Spike ELF's .spad.
+kernel: every dispatch of its TOG states the functional ELF's .spad.
     python3 tests/runtime/widths_cases.py        exit 0 iff every case gets what it names"""
 import json
 import os
@@ -41,11 +41,11 @@ def a_stamp_reads_back_as_the_decision(d):
 
 def builds_at_other_widths_are_refused(d):
     """Breaks if two builds whose loop or stream LMULs differ, or one that states none, pass as one
-    decision: the Spike ELF and the cycle binary would run different tiles."""
+    decision: the functional ELF and the cycle binary would run different tiles."""
     said = []
     for other in (widths.decision(8, {7: 8}, {1: 2}), widths.decision(8, {7: 4}, {}), None):
         try:
-            widths.refuse_unless_same({"the Spike ELF": D, "the cycle binary": other})
+            widths.refuse_unless_same({"the functional ELF": D, "the cycle binary": other})
             said.append("no refusal")
         except widths.WidthsDiffer as e:
             said.append(str(e))

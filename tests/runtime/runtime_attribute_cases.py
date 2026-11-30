@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 import numpy as np  # noqa: E402
 
 from pytorchsim_triton_compiler.contract import kernel_object as ko  # noqa: E402
-from pytorchsim_triton_compiler.runtime import spike  # noqa: E402
+from pytorchsim_triton_compiler.runtime import qemu  # noqa: E402
 
 HASH = 0x0123456789ABCDEF
 PROGRAM = ko.RUNTIME_ATTRIBUTE_PROGRAM_ID
@@ -43,7 +43,7 @@ def _convert(out, *files, manifest=MANIFEST):
     for w, data in enumerate(files):
         if data is not None:
             open(os.path.join(out, ko.record_file(w)), "wb").write(data)
-    return spike.write_runtime_attributes(manifest, out, list(range(len(files))))[0]
+    return qemu.write_runtime_attributes(manifest, out, list(range(len(files))))[0]
 
 
 def _refused(out, *files, manifest=MANIFEST):
@@ -175,7 +175,7 @@ int main(int argc, char **argv) {
 
 
 def _host_runtime(work, main):
-    """`main` linked with the C runtime for this host, as the wrapper links it for Spike."""
+    """`main` linked with the C runtime for this host, as the wrapper links it for QEMU."""
     import subprocess
     from pytorchsim_triton_compiler.codegen import wrapper
     src, exe = os.path.join(work, "main.c"), os.path.join(work, "rec")
@@ -193,7 +193,7 @@ def the_c_runtime_writes_what_the_conversion_reads(out):
     path = os.path.join(out, ko.record_file(0))
     subprocess.run([exe, path], check=True)
     assert open(path, "rb").read() == _file(_program(7, S7, A7, *G7))
-    assert spike.write_runtime_attributes(MANIFEST, out, [0])[0] == [7]
+    assert qemu.write_runtime_attributes(MANIFEST, out, [0])[0] == [7]
     assert _attr(out, "attr_7_2.bin")[1] == [7, 2, 3, 1, 2, 3, 4, 5, 6]
 
 
@@ -216,7 +216,7 @@ def a_manifest_of_format_7_is_refused(out):
     try:
         ko.read(out)
     except ko.ObjectError as e:
-        assert "format 7" in str(e) and f"format {ko.FORMAT}" in str(e) and ko.FORMAT == 11
+        assert "format 7" in str(e) and f"format {ko.FORMAT}" in str(e)
         return
     raise AssertionError("no refusal")
 

@@ -1,8 +1,8 @@
-"""Stage verify — compare Spike's output against the torch reference.
+"""Stage verify — compare QEMU's output against the torch reference.
 
 Each kernel file declares `reference(inputs) -> dict[name, tensor]` using the
 ordinary torch op it is supposed to implement (torch.matmul, torch.bmm, x + y,
-...). This stage runs that on the CPU, reads back the .raw files Spike wrote,
+...). This stage runs that on the CPU, reads back the .raw files QEMU wrote,
 and reports a per-tensor comparison.
 
 Failure output is a report, not just False: max abs/rel error, the index where

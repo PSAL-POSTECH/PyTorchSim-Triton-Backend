@@ -1,6 +1,6 @@
 /* DRAM mapped from PYTORCHSIM_DRAM_BASE to the last tensor, each tensor at its address, the placement
    file's or back to back; a read argument alone in its pages is its .raw mapped there, others copied in.
-   Pages are taken before a Spike launch (paths given), never under gem5. Failures exit 3, named. */
+   Pages are taken before a QEMU launch (paths given), never under gem5. Failures exit 3, named. */
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -13,7 +13,7 @@
 
 static uint64_t pytorchsim_up(uint64_t x, uint64_t a) { return (x + a - 1) / a * a; }
 
-long pytorchsim_sys(long n, long a, long b, long c, long d, long e, long f) {
+static long pytorchsim_sys(long n, long a, long b, long c, long d, long e, long f) {
   register long a0 asm("a0") = a, a1 asm("a1") = b, a2 asm("a2") = c, a3 asm("a3") = d;
   register long a4 asm("a4") = e, a5 asm("a5") = f, a7 asm("a7") = n;
   asm volatile("ecall" : "+r"(a0) : "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a7) : "memory");
@@ -37,7 +37,7 @@ static void pytorchsim_map(const char *name, uint64_t at, uint64_t n, int fd) {
   if (r != (long)at) pytorchsim_cannot_place(name, at, n, r < 0 ? r : -1);
 }
 
-/* The .raw at `path` opened, refused unless n bytes long: pk asserts on a page wholly past a file's end. */
+/* The .raw at `path` opened, refused unless n bytes long: a page wholly past a file's end is no page of it. */
 static int pytorchsim_open_raw(const char *path, uint64_t n) {
   int fd = open(path, O_RDONLY);
   if (fd == -1) pytorchsim_refuse("cannot open", path);
@@ -46,7 +46,7 @@ static int pytorchsim_open_raw(const char *path, uint64_t n) {
 }
 
 /* Whether a and b are the same string, read through volatile so gcc neither inlines strcmp nor vectorizes the
-   loop: either brings in vfirst.m, which Spike here asserts on. */
+   loop: either brings in vfirst.m, which the functional model does not take. */
 static int pytorchsim_same(const char *a, const char *b) {
   const volatile char *x = a, *y = b;
   for (; *x && *x == *y; ++x, ++y) {
@@ -150,7 +150,7 @@ void pytorchsim_place_tensors(int n, const char *const *names, const uint64_t *n
     if (paths)
       for (uint64_t p = base + lo; p < base + hi; p += PYTORCHSIM_PAGE) {
         volatile char *v = (volatile char *)(uintptr_t)p;
-        *v = *v;
+        (void)*v;
       }
   }
   for (int i = 0; i < n; ++i)

@@ -1,10 +1,6 @@
-"""Stage `binary` -- the C driver that Spike actually executes.
-
-argv is the tensors' .raw paths in argument order, then the record file's path when the kernel
-records runtime attributes, then the scalar parameters' values (all of
-them or none: none means the spec's defaults, which is what a gem5 cycle run gets), then an
-optional [lo, hi) slice of the flattened grid. A lone "@path" argument names a file holding those words one
-a line instead, for a launch whose argv pk's 2048-byte buffer cannot hold."""
+"""Stage `binary` -- the C driver the kernel ELF runs as: a static riscv64 Linux program (musl).
+argv: the tensors' .raw paths, the record file's path (if any), the scalars (all or none), then an optional
+[lo, hi) slice of the flattened grid."""
 import os
 
 from ..contract.kernel_object import (
@@ -12,7 +8,8 @@ from ..contract.kernel_object import (
     RUNTIME_ATTRIBUTE_TABLE_HASH, RUNTIME_ATTRIBUTE_WRITE, TENSOR_ADDRS_FILE, TOGSIM_VERSION_NUMBER,
     TRAILING_GRID_PARAMS, parameters, runtime_scalars)
 from ..contract.kernel_spec import is_read, is_written
-from ..passes.conversion.pytorchsim_to_llvm import SPAD_POISON_BYTES_SYMBOL, SPAD_POISON_WORD_SYMBOL
+from ..passes.conversion.pytorchsim_to_llvm import (
+    KERNEL_SECTION, SPAD_POISON_BYTES_SYMBOL, SPAD_POISON_WORD_SYMBOL)
 
 C_TYPE = {
     "float64": "double",
@@ -83,6 +80,13 @@ def _program_key():
     return " | ".join(f"(uint64_t)pid_{a} << {s}" for a, s in PROGRAM_KEY_SHIFT.items())
 
 
+def libc_flags(musl_specs):
+    """What the link takes for the driver's libc: musl through its gcc specs at `musl_specs`, static and not
+    position-independent, so the program's segments sit at the linker's fixed text base, below the scratchpad
+    window and the DRAM the driver maps."""
+    return ["-specs", musl_specs, "-static", "-no-pie"]
+
+
 PLACEMENT_SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tensor_placement.c")
 """The C every generated wrapper places its tensor buffers with, pytorchsim_place_tensors."""
 
@@ -98,7 +102,6 @@ def placement_flags(subtarget):
 def _placement_decl(spec):
     return ["void pytorchsim_place_tensors(int n, const char *const *names, const uint64_t *nbytes,",
             "                              const unsigned char *is_read, char *const *paths, void **at);",
-            "long pytorchsim_sys(long n, long a, long b, long c, long d, long e, long f);",
             "static const char *const pytorchsim_names[] = {"
             + ", ".join(f'"{a.name}"' for a in spec.args) + "};",
             "static const uint64_t pytorchsim_nbytes[] = {"
@@ -125,7 +128,7 @@ def _record_decl(table):
 
 
 def generate(spec, subtarget, single_program=False, poisoned=False, runtime_attributes=None):
-    """The C source for the Spike-side driver: `poisoned` (convert-pytorchsim-to-llvm.poisoned) refills every
+    """The C source for the driver QEMU runs: `poisoned` (convert-pytorchsim-to-llvm.poisoned) refills every
     lane's slots before each program; `runtime_attributes` (the attribute table) opens the record file whose
     path follows the tensors', marks each program in it and closes it at the end."""
     lines = [
@@ -149,6 +152,12 @@ def generate(spec, subtarget, single_program=False, poisoned=False, runtime_attr
     lines += [
         "",
         f"void {spec.name}({_decl_args(spec)});",
+        "",
+        "/* GNU ld defines these two only for an object that names them: the kernel's code, which the device reads",
+        "   from the ELF's symbol table as the PC range of lane mode. */",
+        f"extern char __start_{KERNEL_SECTION}[], __stop_{KERNEL_SECTION}[];",
+        f"char *const pytorchsim_compute_kernel_range[2] __attribute__((used)) = "
+        f"{{ __start_{KERNEL_SECTION}, __stop_{KERNEL_SECTION} }};",
         *(_poison_decl(subtarget) if poisoned else []),
         *([f"int64_t {CYCLE_CALL_GLOBAL};   /* the call each start marker hands gem5 */"]
           if single_program else []),
@@ -166,41 +175,12 @@ def generate(spec, subtarget, single_program=False, poisoned=False, runtime_attr
             "    if (w <= 0) { close(fd); return -1; }",
             "    done += (size_t)w;",
             "  }",
-            "  /* ftruncate (46): pk and Linux have the call, newlib has no wrapper for it. */",
-            "  if (pytorchsim_sys(46, fd, (long)n, 0, 0, 0, 0) < 0) { close(fd); return -1; }",
+            "  if (ftruncate(fd, (off_t)n) != 0) { close(fd); return -1; }",
             "  return close(fd);",
             "}",
         ] if spec.args else []),
         "",
-        "/* argv read from the file \"@path\" names, one word a line, after argv[0]; NULL when it cannot be read. */",
-        "static char **argv_from_file(const char *path, char *argv0, int *argc) {",
-        "  int fd = open(path, O_RDONLY);",
-        "  if (fd == -1) return 0;",
-        "  off_t n = lseek(fd, 0, SEEK_END);",
-        "  char *buf = malloc(n + 1);",
-        "  lseek(fd, 0, SEEK_SET);",
-        "  for (off_t got = 0, r; got < n; got += r)",
-        "    if ((r = read(fd, buf + got, n - got)) <= 0) { close(fd); return 0; }",
-        "  close(fd);",
-        "  buf[n] = 0;",
-        "  int words = 1;",
-        "  for (off_t i = 0; i < n; ++i) words += buf[i] == '\\n';",
-        "  char **v = malloc((words + 1) * sizeof(char *));",
-        "  int k = 0;",
-        "  v[k++] = argv0;",
-        "  for (char *s = buf, *e; *s; s = e + 1) {",
-        "    e = strchr(s, '\\n');",
-        "    if (!e) { v[k++] = s; break; }",
-        "    *e = 0;",
-        "    v[k++] = s;",
-        "  }",
-        "  v[k] = 0;",
-        "  *argc = k;",
-        "  return v;",
-        "}",
-        "",
         "int main(int argc, char *argv[]) {",
-        "  if (argc == 2 && argv[1][0] == '@' && !(argv = argv_from_file(argv[1] + 1, argv[0], &argc))) return 2;",
     ]
 
     n = len(spec.args)
