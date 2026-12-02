@@ -242,7 +242,7 @@ def why_failed(out, rc):
         # first indented line under the FAIL banner, and that IS our diagnosis.
         # BELOW THE BANNER and not from the top, because the stage ABOVE the one
         # that failed prints indented lines of its own -- verify's transcript
-        # opens with spike's `o  FAIL  shape=(2048,)`, which names the tensor
+        # opens with qemu's `o  FAIL  shape=(2048,)`, which names the tensor
         # and says nothing about why it is wrong.
         #
         # `banner >= 0` because a run KILLED mid-stage never printed a banner,
@@ -345,7 +345,7 @@ def claim_workroot(workroot):
 
     That is not a crash, which is the problem. Measured: three concurrent sweeps
     on this default, and the one that survived reported 275/308 where a lone
-    sweep reports 281/308 -- 5 `binary: ld returned 1` and 1 `spike: No such
+    sweep reports 281/308 -- 5 `binary: ld returned 1` and 1 `qemu: No such
     file`, six failures belonging to no compiler. `tests/run.py` exists to say
     WHICH line moved; six invented lines is the one output worse than none.
 

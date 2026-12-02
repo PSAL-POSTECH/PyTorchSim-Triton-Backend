@@ -45,14 +45,15 @@ if want triton; then
   "$HERE/triton.sh" -j "$JOBS" triton
 fi
 
-# spike, gem5, the RISC-V toolchain and pk: the submodule's own setup.sh, unless the tree is there already.
+# QEMU, gem5, musl and the RISC-V toolchain: the submodule's own setup.sh, unless the tree is there already.
 if want vcixenv; then
   log "Coprocessor environment @ $COPROCESSOR_ENV_ROOT"
-  if [ -x "$SPIKE_BIN" ] && [ -x "$GEM5_BIN" ] && [ -f "$PK_BIN" ] && [ -x "$TOOLCHAIN_ROOT/bin/riscv64-unknown-elf-gcc" ]; then
+  if [ -x "$QEMU_BIN" ] && [ -x "$GEM5_BIN" ] && [ -x "$TOOLCHAIN_ROOT/bin/riscv64-unknown-elf-gcc" ] \
+     && [ -f "$COPROCESSOR_ENV_ROOT/riscv-musl/lib/elf-gcc.specs" ]; then
     echo "  already laid"
   else
     submodule setup/setup.sh
-    COPROCESSOR_ENV_ROOT=$COPROCESSOR_ENV_ROOT "$REPO/third_party/Coprocessor/setup/setup.sh" -j "$JOBS" toolchain pk spike gem5
+    COPROCESSOR_ENV_ROOT=$COPROCESSOR_ENV_ROOT "$REPO/third_party/Coprocessor/setup/setup.sh" -j "$JOBS" toolchain musl qemu gem5
   fi
 fi
 

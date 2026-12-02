@@ -21,9 +21,8 @@ COPROCESSOR_ENV = _env("COPROCESSOR_ENV_ROOT", "/opt/coprocessor-env")
 # The models the kernel object names (contract.vcix_model), and the gem5 that times one of its tiles.
 COPROCESSOR_BUILD = _env("PYTORCHSIM_COPROCESSOR_BUILD", os.path.join(PREFIX, "coprocessor-build"))
 GEM5 = os.path.join(COPROCESSOR_ENV, "gem5", "build", "RISCV", "gem5.opt")
-# The fork of Spike that loads the model, and pk.
-SPIKE = os.path.join(COPROCESSOR_ENV, "spike", "bin", "spike")
-PK = os.path.join(COPROCESSOR_ENV, "pk", "riscv64-unknown-elf", "bin", "pk")
+# The fork of QEMU linux-user that loads the model.
+QEMU = os.path.join(COPROCESSOR_ENV, "qemu", "bin", "qemu-riscv64")
 
 LLVM_BIN = os.path.join(PREFIX, "llvm-project", "build", "install", "bin")
 MLIR_TRANSLATE = os.path.join(LLVM_BIN, "mlir-translate")
@@ -73,6 +72,8 @@ HOST_CXX = _env("CXX", "g++")
 RISCV_GCC = os.path.join(COPROCESSOR_ENV, "riscv", "bin", "riscv64-unknown-elf-gcc")
 RISCV_READELF = os.path.join(COPROCESSOR_ENV, "riscv", "bin", "riscv64-unknown-elf-readelf")
 RISCV_NM = os.path.join(COPROCESSOR_ENV, "riscv", "bin", "riscv64-unknown-elf-nm")
+RISCV_MUSL = _env("PYTORCHSIM_RISCV_MUSL", os.path.join(COPROCESSOR_ENV, "riscv-musl"))
+RISCV_MUSL_SPECS = os.path.join(RISCV_MUSL, "lib", "elf-gcc.specs")
 
 
 def activate_bindings(sys_path):
@@ -254,6 +255,9 @@ def doctor():
         there = os.path.exists(path)
         ok = ok and there
         print(f"{name:<20} {'ok' if there else 'MISSING':<8} {path}")
+    there = os.path.isfile(RISCV_MUSL_SPECS)
+    ok = ok and there
+    print(f"{'RISCV_MUSL_SPECS':<20} {'ok' if there else 'MISSING':<8} {RISCV_MUSL_SPECS}")
 
     print("-" * 100)
     try:

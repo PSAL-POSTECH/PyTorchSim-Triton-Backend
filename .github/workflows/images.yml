@@ -549,7 +549,7 @@ jobs:
           done
 
   # tests/run.py on a node of its own from the image the compiler job pushed: every kernel of tests/cases compiled,
-  # run on Spike and its outputs compared with its reference (the spike and verify stages), then tests/passes and
+  # run on QEMU and its outputs compared with its reference (the qemu and verify stages), then tests/passes and
   # tests/runtime. The judgement is run.py's exit code, against the committed tests/baselines/<target>.txt. The
   # report is uploaded whatever the verdict. Not a need of manifest: a red sweep does not hold back the image.
   kernels:

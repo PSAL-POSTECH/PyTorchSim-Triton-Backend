@@ -7,8 +7,8 @@ from . import vcix_model
 
 MANIFEST = "kernel.json"
 
-FORMAT = 11
-"""11: `on_chip`; 10: `spad_bytes_per_lane`, and each copy node's; 9: `copy_nodes`; 8: runtime attributes streamed as record files, their `table_hash`, the build's `widths`;
+FORMAT = 13
+"""12: the driver is a static Linux program (musl), no longer newlib for pk; 11: `on_chip`; 10: `spad_bytes_per_lane`, and each copy node's; 9: `copy_nodes`; 8: runtime attributes streamed as record files, their `table_hash`, the build's `widths`;
 7: `runtime_attributes`; 6: no `run`; 5 made `subtarget` the machine file's keys and `file`, 4 named the
 accelerator in `run`, 3 added `run`."""
 
@@ -172,7 +172,7 @@ PROGRAMS_MAGIC, ATTRIBUTE_FILE_MAGIC = 0x50415354, 0x41525354
 
 
 def record_file(worker):
-    """The record file of spike worker `worker`, relative to the launch's runtime dir."""
+    """The record file of QEMU worker `worker`, relative to the launch's runtime dir."""
     return os.path.join(RUNTIME_ATTRIBUTE_DIR, f"{worker}.rec")
 
 
@@ -286,16 +286,14 @@ def refuse_if_it_disagrees(manifest, spec):
             f"compile; see disagreements().")
 
 
-SPIKE_OPTIONS = ("spike_isa", "memory", "model", "machine_config")
+QEMU_OPTIONS = ("model", "machine_config")
 
 
 def run_options(subtarget, workdir, vcix_build, manifest=None, keys=None, **instead):
-    """How a device runs the object in `workdir` compiled for `subtarget`: Spike's --isa and -m, the model
-    library in `vcix_build`, its --machine-config, the model's gem5 script; only `keys` of them when
-    given, so a Spike run needs no gem5 machine. A truthy `instead` is taken unasked."""
+    """How a device runs the object in `workdir` compiled for `subtarget`: the model library in
+    `vcix_build`, its machine config, the model's gem5 script; only `keys` of them when given, so a QEMU run
+    needs no gem5 machine. A truthy `instead` is taken unasked."""
     answers = {
-        "spike_isa": subtarget.spike_isa,
-        "memory": lambda: ",".join(f"0x{base:x}:0x{size:x}" for base, size in subtarget.memory()),
         "model": lambda: _model(subtarget, vcix_build),
         "machine_config": lambda: artifact(workdir, "machine_config", manifest=manifest),
         "gem5_script": lambda: vcix_model.gem5_script(subtarget.accel),

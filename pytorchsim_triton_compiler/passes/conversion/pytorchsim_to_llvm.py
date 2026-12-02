@@ -8,6 +8,7 @@ import os
 
 SPAD_SECTION = ".spad"
 SPAD_TOP_SECTION = ".spadtop"
+KERNEL_SECTION = "pytorchsim_compute_kernel"
 SPAD_TOP_SYMBOL = "spad_bank_top"
 
 SPAD_POISON_ENV = "PYTORCHSIM_COMPILE_SPAD_POISON"
@@ -145,6 +146,15 @@ def reserve_spad_storage(module, vectorlane, vlen_bits, poison=0):
         if poison:
             _mint_the_poisoned_extent(top, reserved, vlen_bits // 8, anchor, poison)
     return reserved
+
+
+def place_kernel_code(module):
+    """Every function with a body in KERNEL_SECTION."""
+    from mlir.ir import StringAttr
+    for op in module.operation.regions[0].blocks[0].operations:
+        op = op.operation
+        if op.name == "llvm.func" and len(op.regions[0].blocks):
+            op.attributes["section"] = StringAttr.get(KERNEL_SECTION)
 
 
 def _mint_the_poisoned_extent(top, reserved, align, anchor, byte=0xFF):
@@ -739,6 +749,7 @@ def run(module, *, vectorlane, subtarget, dump=None, timing=False, promote=True,
             dump(step.split("{")[0].split("(")[-1].rstrip(")"), module)
     reserved = reserve_spad_storage(module, vectorlane, subtarget.vlen_bits,
                                     0 if timing else spad_poison())
+    place_kernel_code(module)
     if dump is not None:
         dump("pytorchsim-reserve-spad-storage", module)
     return reserved

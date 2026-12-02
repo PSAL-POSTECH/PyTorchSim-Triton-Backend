@@ -1,4 +1,4 @@
-"""The ELF Spike runs: LLVM IR to object, the C driver beside it, the link, and the budgets the
+"""The ELF QEMU runs: LLVM IR to object, the C driver beside it, the link, and the budgets the
 result is held to."""
 import collections
 import os
@@ -42,6 +42,34 @@ def _measure_spad(elf, readelf):
     return 0
 
 
+_LOAD = re.compile(r"^\s*LOAD\s+0x[0-9a-f]+\s+0x(?P<vaddr>[0-9a-f]+)\s+0x[0-9a-f]+\s+0x[0-9a-f]+\s+"
+                   r"0x(?P<memsz>[0-9a-f]+)", re.MULTILINE)
+
+
+def _refuse_overlap(elf, t, stage):
+    """Refuse an ELF the driver cannot lay its memory under: a position-independent one, which the loader may
+    place anywhere, or one with a segment besides .spad and .spadtop in the scratchpad window or the DRAM the
+    driver maps fixed (address_map) -- whichever libc's start-up was linked in."""
+    r = subprocess.run([toolchain.RISCV_READELF, "-hlW", elf], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise StageError(stage, f"readelf failed on {elf}: {r.stderr.strip()}", artifact=elf)
+    if not re.search(r"^\s*Type:\s+EXEC\b", r.stdout, re.MULTILINE):
+        raise StageError(stage, "the driver is linked position-independent; it is laid at fixed addresses",
+                         artifact=elf)
+    spad = (t.spad_vaddr, t.spad_vaddr + t.banked_bytes())
+    windows = (("the scratchpad window", t.spad_vaddr, t.spad_vaddr + t.banked_bytes()),
+               ("the DRAM", t.dram_base, t.dram_base + t.dram_size))
+    for m in _LOAD.finditer(r.stdout):
+        lo = int(m.group("vaddr"), 16)
+        hi = lo + int(m.group("memsz"), 16)
+        if lo in spad or lo == hi:
+            continue
+        for name, a, b in windows:
+            if lo < b and a < hi:
+                raise StageError(stage, f"a segment at 0x{lo:x}..0x{hi:x} lies in {name}, 0x{a:x}..0x{b:x}, "
+                                        f"which the driver maps for itself", artifact=elf)
+
+
 def _check_spad_budget(ctx, elf, stage, tag):
     """The ELF's .spad bytes per lane, held to its budget (contract/copy_node.budget): the whole bank for a
     kernel a copy node holds an operand of, else the double-buffer budget. What every dispatch of its TOG states."""
@@ -58,7 +86,7 @@ def _check_spad_budget(ctx, elf, stage, tag):
     said = None
     if usage > spad_size:
         budget, said = spad_size, (
-            f"scratchpad overflow: kernel claims {usage} bytes/lane but Spike maps "
+            f"scratchpad overflow: kernel claims {usage} bytes/lane but the device maps "
             f"only {spad_size} (--scratchpad-size). Raise PYTORCHSIM_COMPILE_SPAD_SIZE or shrink "
             f"the tile.")
     elif usage > spad_budget:
@@ -247,10 +275,9 @@ def _check_stack_is_allowed(ctx, asm, obj, usage):
         raise StageError(
             "binary",
             f"the kernel's stack, {depth} bytes, does not fit above its tiles, "
-            f"{usage} bytes/lane, in a {machine.SPAD_SIZE}-byte bank: spike "
-            f"lays the stack on the top of each lane's bank and stops with "
-            f"VI_ST_WHOLE ERROR: Accessing invalid spad address or Accessing "
-            f"stack address.", artifact=asm)
+            f"{usage} bytes/lane, in a {machine.SPAD_SIZE}-byte bank: the "
+            f"device lays the stack on the top of each lane's bank and stops with "
+            f"INVALID_SPAD_ACCESS (exit code 200).", artifact=asm)
 
 
 KERNEL_ALIGNMENT_LOG2 = 12
@@ -325,13 +352,18 @@ def build_elf(ctx, stage, tag, lowered, ll, obj, asm, wrap_c, elf,
 
     from ..passes.conversion import pytorchsim_to_llvm
     runtime = [*wrapper.runtime_flags(), wrapper.RUNTIME_SOURCE] if records else []
-    link = [toolchain.RISCV_GCC, "-O3", f"-march={t.gcc_march()}", f"-mabi={t.gcc_mabi()}",
+    if not os.path.isfile(toolchain.RISCV_MUSL_SPECS):
+        raise StageError(stage, f"the driver links against musl, and there is none at {toolchain.RISCV_MUSL}: "
+                                f"run third_party/Coprocessor/setup/setup.sh musl")
+    link = [toolchain.RISCV_GCC, *wrapper.libc_flags(toolchain.RISCV_MUSL_SPECS), "-O3",
+            f"-march={t.gcc_march()}", f"-mabi={t.gcc_mabi()}",
             wrap_c, *wrapper.placement_flags(t), wrapper.PLACEMENT_SOURCE, *runtime, obj, "-o", elf,
             f"-Wl,--section-start={pytorchsim_to_llvm.SPAD_SECTION}"
             f"=0x{t.spad_vaddr:x}",
             f"-Wl,--section-start={pytorchsim_to_llvm.SPAD_TOP_SECTION}"
             f"=0x{t.spad_vaddr + t.banked_bytes():x}"]
     run_tool(ctx, stage, link)
+    _refuse_overlap(elf, t, stage)
 
     usage = _check_spad_budget(ctx, elf, stage, tag)
     return elf, usage
@@ -399,19 +431,19 @@ def _relative_if_present(ctx, name):
 
 
 def _kernel_addr_range(ctx, elf):
-    out = run_tool(ctx, "binary", [toolchain.RISCV_NM, "-S", elf]).stdout
-    for line in out.splitlines():
-        parts = line.split()
-        if len(parts) == 4 and parts[3] == ctx.spec.name:
-            start, size = int(parts[0], 16), int(parts[1], 16)
-            ctx.log(f"[binary] kernel {ctx.spec.name} at "
-                    f"0x{start:x}..0x{start + size:x}")
-            return [start, start + size]
-    raise StageError(
-        "binary",
-        f"no sized symbol '{ctx.spec.name}' in the ELF -- cannot tell a device "
-        f"the kernel PC range, and without it the vector unit runs single-lane",
-        artifact=elf)
+    """[start, stop) of the kernel's section, from the two symbols the linker defines for it."""
+    from ..passes.conversion import pytorchsim_to_llvm
+    out = run_tool(ctx, "binary", [toolchain.RISCV_NM, elf]).stdout
+    at = {parts[2]: int(parts[0], 16) for parts in map(str.split, out.splitlines()) if len(parts) == 3}
+    start, stop = (at.get(f"__{edge}_{pytorchsim_to_llvm.KERNEL_SECTION}") for edge in ("start", "stop"))
+    if start is None or stop is None or stop <= start:
+        raise StageError(
+            "binary",
+            f"no __start_/__stop_{pytorchsim_to_llvm.KERNEL_SECTION} in the ELF -- cannot tell a device "
+            f"the kernel PC range, and without it the vector unit runs single-lane",
+            artifact=elf)
+    ctx.log(f"[binary] kernel {ctx.spec.name} at 0x{start:x}..0x{stop:x}")
+    return [start, stop]
 
 
 def _decide_without_records(ctx, lowered):
@@ -432,7 +464,7 @@ def _decide_without_records(ctx, lowered):
 
 def _check_record_spills(ctx, asm, usage, decided):
     """The ELF with the record calls under the decision the build without them made: the vector
-    groups llc keeps across a call are spilled to the stack Spike lays on the bank top, allowed where
+    groups llc keeps across a call are spilled to the stack the device lays on the bank top, allowed where
     that stack fits above the tiles -- the timed binary has no calls -- and refused by name where not."""
     got = read_places(asm + ".regalloc.yaml")
     with open(asm) as f:
@@ -451,10 +483,10 @@ def _check_record_spills(ctx, asm, usage, decided):
 
 
 def _one_decision(ctx, no_records):
-    """The widths the Spike ELF, the build its spills were judged on and the cycle binary's source
+    """The widths the functional ELF, the build its spills were judged on and the cycle binary's source
     (09-custom.mlir) were all lowered at; refused by name where any two differ."""
     from ..passes import widths
-    stated = {"10-lowered.mlir (the Spike ELF's)": widths.read(ctx.path("10-lowered.mlir"))}
+    stated = {"10-lowered.mlir (the functional ELF's)": widths.read(ctx.path("10-lowered.mlir"))}
     if os.path.exists(ctx.path(no_records)):
         stated[f"{no_records} (the spill decision's)"] = widths.read(ctx.path(no_records))
     stated["09-custom.mlir (the cycle binary's)"] = widths.read(ctx.path("09-custom.mlir"))
