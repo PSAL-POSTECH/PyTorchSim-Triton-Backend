@@ -27,11 +27,23 @@ XLU_PIPELINE = "pytorchsim.xlu_pipeline"
 
 def run(module, *, subtarget, lmul=None, **_):
     """Every xlu_move lowered where it stands, a push or a pop a group of `lmul` registers at most:
-    the kernel's LMUL, which a spill's retry narrows."""
+    the kernel's LMUL, which a spill's retry narrows. A move runs its pushes ahead of its pops as far as the
+    machine's queue holds; under the generic unit scheduler (compiler.unit_scheduler) it is told of no queue, and
+    each pop follows its push."""
     from ...driver.machine import ISA_MAX_LMUL
-    queue = int(subtarget.vcix[QUEUE_KEY]) if QUEUE_KEY in subtarget.vcix else None
+    from . import generic_sched
+    generic = generic_sched.enabled(subtarget)
+    queue = int(subtarget.vcix[QUEUE_KEY]) if QUEUE_KEY in subtarget.vcix and not generic else None
     _lower_every_xlu_move(module, subtarget.vector_lanes, subtarget.vlen_bits, queue,
                           ISA_MAX_LMUL if lmul is None else lmul)
+    if generic and QUEUE_KEY in subtarget.vcix:
+        # the queue is there and was not used: say why, in place of "states no" the lowering wrote
+        for op in walk_ops(module.body):
+            f = op.operation
+            if f.name == "func.func" and XLU_PIPELINE in f.attributes:
+                f.attributes[XLU_PIPELINE] = ir.StringAttr.get(
+                    f"the generic unit scheduler places the unit's pushes and pops (compiler.unit_scheduler: "
+                    f"{generic_sched.UNIT_SCHEDULER}): each pop follows its push here")
     return module
 
 

@@ -68,7 +68,7 @@ def _to_custom(ctx, src, custom, passes, dump, subtarget, dims):
                           subtarget=subtarget, descriptor_dims=dims, grid=ctx.grid_bound,
                           lmul=ctx.lmul, dot_lmul=dict(ctx.dot_lmul), dot_widths=ctx.dot_widths,
                           arg_tensors=[(tuple(a.shape), ITEMSIZE[a.dtype]) for a in ctx.spec.args],
-                          graph_prefetch=ctx.spec.graph_prefetch)
+                          graph_prefetch=ctx.spec.graph_prefetch, unit_schedule=ctx.unit_schedule)
     except (SpadOverflow, NotAPrefetchCandidate) as e:
         e.artifact = e.artifact or src
         raise
@@ -88,9 +88,10 @@ def recipe():
 
 
 def run(ctx):
-    """TO_CUSTOM then TO_LLVM, whose passes are dumped once the widths are settled. A lower from an input and
-    widths an earlier lower of this run had writes the 09-custom.mlir, dumps and matmul streams TO_CUSTOM made
-    then (ctx.custom_kept, one per input and widths) instead of running it again."""
+    """TO_CUSTOM then TO_LLVM, whose passes are dumped once the widths are settled. A lower from an input,
+    widths and unit-scheduler register cap an earlier lower of this run had writes the 09-custom.mlir, dumps,
+    matmul streams and unit-scheduler models TO_CUSTOM made then (ctx.custom_kept, one per input, widths and cap)
+    instead of running it again."""
     src = ctx.path("08-transformed.mlir")
     custom = ctx.path("09-custom.mlir")
     out = ctx.path("10-lowered.mlir")
@@ -121,12 +122,12 @@ def run(ctx):
     ctx.log(f"[lower] TO_CUSTOM for {subtarget.name} ({', '.join(subtarget.isa)}): "
             + " -> ".join(names(passes)))
     with open(src) as f:
-        key = (f.read(), ctx.lmul, tuple(sorted(ctx.dot_lmul.items())))
+        key = (f.read(), ctx.lmul, tuple(sorted(ctx.dot_lmul.items())), ctx.unit_schedule["cap"])
     if not hasattr(ctx, "custom_kept"):
         ctx.custom_kept = {}
     kept = ctx.custom_kept.get(key)
     if kept is not None:
-        text, dumped, streams = kept
+        text, dumped, streams, models = kept
         for name, body in dumped:
             step[0] += 1
             with open(os.path.join(pass_dir, f"{step[0]:02d}-{name}.mlir"), "w") as f:
@@ -135,12 +136,15 @@ def run(ctx):
             f.write(text)
         ctx.dot_widths.clear()
         ctx.dot_widths.update(streams)
+        ctx.unit_schedule["models"].extend(models)
         mark[0] = time.perf_counter()
     else:
+        before = len(ctx.unit_schedule["models"])
         _to_custom(ctx, src, custom, passes, dump, subtarget, dims)
         dumped = ([(n[3:-5], open(os.path.join(pass_dir, n)).read()) for n in sorted(os.listdir(pass_dir))]
                   if dumps_passes(ctx) else [])
-        ctx.custom_kept[key] = (open(custom).read(), dumped, dict(ctx.dot_widths))
+        ctx.custom_kept[key] = (open(custom).read(), dumped, dict(ctx.dot_widths),
+                                list(ctx.unit_schedule["models"][before:]))
     ctx.log(f"[lower] TO_CUSTOM done ({', '.join(names(passes))})")
     if ctx.dot_widths:
         ctx.log("[lower] matmul streams: " + ", ".join(f"LMUL {w} in dot {n}"

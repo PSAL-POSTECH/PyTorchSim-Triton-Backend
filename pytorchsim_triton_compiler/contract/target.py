@@ -40,6 +40,11 @@ _CANONICAL = "imafdgqlcbkjtpvh"
 # The machine file's mapping of the keys the compiler reads and TOGSim does not.
 COMPILER_KEY = "compiler"
 
+# compiler.unit_scheduler: unsaid (None), the target's own schedules of its units; "generic", every unit lowered
+# mechanically (each pop right behind its push) and placed by one scheduler from the units' declarations
+# (targets/tpu/generic_sched), a yardstick for the target's own schedules.
+UNIT_SCHEDULERS = (None, "generic")
+
 # The vcix key of the registers a matrix-unit operand spans (lower_matmul builds its stream for it).
 MXU_REGISTERS_KEY = "tpu_mxu_registers"
 
@@ -154,6 +159,9 @@ class Subtarget:
                        f"under the lane's scratchpad")
         if self.resident_operands < 0:
             bad.append(f"compiler.resident_operands={self.resident_operands} is negative")
+        if self.unit_scheduler not in UNIT_SCHEDULERS:
+            bad.append(f"compiler.unit_scheduler={self.unit_scheduler!r} is none of "
+                       f"{', '.join(repr(k) for k in UNIT_SCHEDULERS if k)} (unsaid: the target's own passes)")
         if self.max_lmul not in (1, 2, 4, 8):
             bad.append(f"vpu_max_lmul={self.max_lmul} is none of RVV's register groupings 1, 2, 4, 8")
         if self.vector_registers <= 0:
@@ -296,6 +304,7 @@ KEYS = (
     Key(("vpu_spad_buffers",), "spad_buffers", 2),
     Key((COMPILER_KEY, "spad_scoped_kb_per_lane"), "spad_scoped", 0, scale=1024),
     Key((COMPILER_KEY, "resident_operands"), "resident_operands", 1),
+    Key((COMPILER_KEY, "unit_scheduler"), "unit_scheduler", None, number=False),
     Key(("vpu_max_lmul",), "max_lmul", 8),
     Key(("vpu_vector_registers",), "vector_registers", 32),
     Key(("isa",), "isa", REQUIRED, number=False),
