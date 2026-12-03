@@ -41,8 +41,12 @@ def eup_registers(subtarget):
 _BOUNDS = ("lowerBoundMap", "upperBoundMap", "step", "operandSegmentSizes")
 
 def run(module, **_):
-    """Every innermost loop that pushes into the EUP, pipelined DEPTH groups deep, or marked with why not."""
+    """Every innermost loop that pushes into the EUP, pipelined DEPTH groups deep, or marked with why not. Under
+    the generic unit scheduler (compiler.unit_scheduler) none is: each trip pops what it pushes, as written."""
     from ...driver import machine
+    from . import generic_sched
+    if generic_sched.enabled(machine.subtarget()):
+        return module
     return schedule(module, eup_registers(machine.subtarget()), machine.VLEN_BITS)
 
 

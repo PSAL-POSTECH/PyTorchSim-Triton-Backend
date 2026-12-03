@@ -23,15 +23,23 @@ class MachineError(ModelError):
     """The model has no gem5 machine in the Coprocessor checkout."""
 
 
-def gem5_script(accel):
+def gem5_script(accel, watched=False):
     """The gem5 machine `accel` (pytorchsim_<name>) is timed on: the checkout's
     examples/<name>/gem5/script_systolic.py, each model its own. A model without one is refused, naming
-    the path; no other model's machine stands in for it."""
+    the path; no other model's machine stands in for it. `watched`: the no-progress watchdog (gem5_watch.py)
+    in its place, which runs it, named in the environment for the gem5 this process starts."""
     name = accel[len(ACCEL_PREFIX):]
     path = os.path.join(COPROCESSOR_DIR, "examples", name, "gem5", "script_systolic.py")
     if not os.path.isfile(path):
         raise MachineError(f"no gem5 machine for the vcix model {name}: {path} does not exist")
+    if watched:
+        os.environ[WATCHED_SCRIPT_ENV] = path
+        return WATCH_SCRIPT
     return path
+
+
+WATCH_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gem5_watch.py")
+WATCHED_SCRIPT_ENV = "PYTORCHSIM_GEM5_WATCHED_SCRIPT"   # gem5_watch.INNER_ENV
 
 
 class _Head(ctypes.Structure):

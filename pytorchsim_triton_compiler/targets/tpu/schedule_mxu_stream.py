@@ -24,24 +24,42 @@ MXU_OPS = frozenset((MxuPrepOp.OPERATION_NAME, MxuPushOp.OPERATION_NAME, MxuMatm
                      MxuPopOp.OPERATION_NAME))
 
 
-def run(module, **_):
+def run(module, subtarget=None, unit_schedule=None, **kw):
     """In a module that drives the matrix unit: every block that holds a vcix op with its repeats merged and
     its accesses rebased, every loop that drives the unit with what it does not vary moved out, and every such
-    block's ops placed."""
-    if not any(o.name in MXU_OPS for o in walk(module.operation)):
-        return module
-    for block in _driving_blocks(module):
-        _merge_repeats(block)
-        _rebase(block)
-    loops = [o for o in walk(module.operation) if o.name == "affine.for" and _drives(o)]
-    for loop in reversed(loops):
-        _hoist_invariants(loop)
-    for block in _driving_blocks(module):
-        _merge_repeats(block)
-        _schedule(block)
+    block's ops placed. Under the generic unit scheduler (the machine's compiler.unit_scheduler) the blocks are
+    left unplaced here and that scheduler places every unit op of the module, MXU or not (generic_sched.run;
+    `unit_schedule` is the compile's record it reads its register cap from and reports into)."""
+    from . import generic_sched
+    generic = generic_sched.enabled(subtarget or _machine_or_none())
+    if any(o.name in MXU_OPS for o in walk(module.operation)):
+        for block in _driving_blocks(module):
+            _merge_repeats(block)
+            _rebase(block)
+        loops = [o for o in walk(module.operation) if o.name == "affine.for" and _drives(o)]
+        for loop in reversed(loops):
+            _hoist_invariants(loop)
+        for block in _driving_blocks(module):
+            _merge_repeats(block)
+            if not generic:
+                _schedule(block)
+    if generic:
+        generic_sched.run(module, subtarget or _machine_or_none(),
+                          unit_schedule if unit_schedule is not None else {"cap": None, "models": []}, **kw)
     return module
 
 
+def _machine_or_none():
+    """The compile's machine, or None where none is named (a pass run on its own)."""
+    from ...driver import machine
+    from ...contract.target import TargetError
+    try:
+        return machine.subtarget()
+    except TargetError:
+        return None
+
+
+# _is_vcix, _is_value, _root, _access, _linear and _uses_in are read by targets/tpu/generic_sched/scheduler.py too
 def _is_vcix(op):
     """Whether `op` is a unit instruction: a vcix op, or a unit op convert-to-vcix writes as one."""
     return op.name.split(".", 1)[0] == "vcix" or op.name in _unit_ops()

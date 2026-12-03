@@ -253,6 +253,12 @@ def _check_stack_is_allowed(ctx, asm, obj, usage):
             f"stack address.", artifact=asm)
 
 
+FIXED_ORDER = "pytorchsim.fixed_order"
+"""A module attribute: the order of the module's ops is a scheduler's (targets/tpu/generic_sched), so llc builds
+it with its own instruction schedulers off (FIXED_ORDER_LLC) rather than reordering what was placed."""
+
+FIXED_ORDER_LLC = ("-enable-misched=false", "-enable-post-misched=false")
+
 KERNEL_ALIGNMENT_LOG2 = 12
 """Every function of the kernel module starts on a page: gem5's tile cycles then do not move with the code the
 wrapper and its runtime put before it in the link, whatever the instruction cache's line."""
@@ -278,6 +284,11 @@ def build_elf(ctx, stage, tag, lowered, ll, obj, asm, wrap_c, elf,
     common = ["-relocation-model=pic", f"-march={t.llc_march()}", "-O3", "--stack-size-section",
               f"-align-all-functions={KERNEL_ALIGNMENT_LOG2}",
               f"-mattr={t.llc_mattr()}", f"--riscv-v-vector-bits-max={t.vlen_bits}", ll]
+    from ..targets.tpu import generic_sched
+    if generic_sched.enabled(t):    # only that scheduler sets FIXED_ORDER: the default build reads nothing more
+        from ..passes.lower import module_states
+        if module_states(lowered, FIXED_ORDER):
+            common += FIXED_ORDER_LLC
     remarks = asm + ".regalloc.yaml"
     regalloc = [f"-pass-remarks-output={remarks}", "-pass-remarks-filter=regalloc"]
     if rotated is False:

@@ -14,7 +14,7 @@ import mlir.ir as ir  # noqa: E402
 from ...dialect.pytorchsim import is_bank_view, is_retyped_view, is_target_op  # noqa: E402
 from ...passes.utils import matmul as mm  # noqa: E402
 from . import pack as lib_pack  # noqa: E402
-from . import mxu  # noqa: E402
+from . import generic_sched, mxu  # noqa: E402
 from .to_vcix import E5M2_RD  # noqa: E402
 from .pytorchsim_tpu import MiscPackOp, MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp  # noqa: E402
 from ...passes.utils.bank_layout import bank_view  # noqa: E402
@@ -131,6 +131,8 @@ def run(module, *, subtarget, grid=(), lmul=None, dot_lmul=None, dot_widths=None
             units.append(_prepare(o, vectorlane, w, queue_entries, f, shape.registers, arrays, h))
     held = None
     groups, why = _groups(dots, facts, units, dead)
+    # the generic unit scheduler takes the stream lowered mechanically: each input popped one input behind its push
+    mechanical = generic_sched.enabled(subtarget)
     for group in groups:
         u = units[group[0]]
         at = dots[group[-1]].operation
@@ -140,6 +142,7 @@ def run(module, *, subtarget, grid=(), lmul=None, dot_lmul=None, dot_widths=None
         with places[group[-1]]:
             held = _build_dot([units[i] for i in group], ir.InsertionPoint(at),
                               u.n_parts, u.k_parts, u.inputs,
+                              1 if mechanical else
                               _lag(vectorlane, u.rows, queue_entries, delay, shape, u.inputs,
                                    _rows_a_cycle(subtarget, shape, u.fmt, u.pack)),
                               held if facts[group[0]].follows else None)

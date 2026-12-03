@@ -10,6 +10,15 @@ GEM5_DIR = "m5out-retry"
 def tile_cycles(ctx):
     """The summed tile cycles of the build in ctx.workdir; raises StageError when gem5 fails or leaves
     m5out in a form gem5_samples does not read (a tool fault: no kernel property is a Refusal here)."""
+    rows = tile_rows(ctx)
+    total = sum(rows)
+    ctx.log(f"[retry] gem5 tile cycles {rows}, {total} in all")
+    return total
+
+
+def tile_rows(ctx):
+    """The cycles of every gem5 sample of the build in ctx.workdir (call c of tile t at row t + tiles * c), as
+    tile_cycles times them."""
     from .. import toolchain
     from ..contract import gem5_samples, kernel_object
     from ..driver import machine
@@ -39,6 +48,4 @@ def tile_cycles(ctx):
         raise StageError("binary", f"gem5's m5out for the retry's build is not what the sample reader "
                          f"takes: {e} ({out})", cmd=" ".join(p.args), stderr=p.stderr[-2000:] or None,
                          artifact=out) from e
-    total = sum(w["cycles"] for w in rows)
-    ctx.log(f"[retry] gem5 tile cycles {[w['cycles'] for w in rows]}, {total} in all")
-    return total
+    return [w["cycles"] for w in rows]

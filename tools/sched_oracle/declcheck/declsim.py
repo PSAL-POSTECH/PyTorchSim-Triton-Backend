@@ -1,0 +1,184 @@
+"""declsim: runs ONE unit declaration (a generic_sched/units/<name>.py module: declare(g) registers it) on an abstract
+op sequence in the given order, as the generic scheduler's body accounts it: every Step's
+fault, the held amount per resource against the budget (queues + line), shorts, and what is left at exit. No
+scheduler code and no unit name: the declaration is loaded through a fake `g` that only records declare_unit, and a
+fake Ctx answers its questions from the abstract op (no MLIR).
+
+An abstract op is a dict: {"name": op name as declared, "attrs": {...}, "vl": int|None, "regs": registers of the
+value it reads/writes, "bits": element bits}. The test spec encodes the same dict to a VCIX word for the C++ side."""
+
+import importlib
+import importlib.util
+import os
+import sys
+
+EPS = 1e-9
+
+
+class V:
+    def __init__(self, regs=1, bits=32, const=None):
+        self.regs, self.bits, self.c = regs, bits, const
+
+
+class Op:
+    def __init__(self, a):
+        self.name = a["name"]
+        self.attributes = dict(a.get("attrs", {}))
+        v = V(a.get("regs", 1), a.get("bits", 32))
+        vl = V(const=a.get("vl"))
+        self.operands = [v, vl]
+        self.results = [v]
+
+
+class Ctx:
+    def __init__(self, keys):
+        self._keys = {k: int(v) for k, v in keys.items()}
+
+    @property
+    def lanes(self):
+        return self.key("vpu_num_lanes")
+
+    def has_attr(self, op, n):
+        return n in op.attributes
+
+    def key(self, name, default=None):
+        v = self._keys.get(name)
+        if v is None:
+            if default is None:
+                raise KeyError(name)
+            return default
+        return int(v)
+
+    def registers(self, v):
+        return v.regs
+
+    def register_group(self, v):
+        g = 1
+        while g < v.regs:
+            g *= 2
+        return g
+
+    def elem_bits(self, v):
+        if v.bits is None:
+            raise TypeError("not a vector")
+        return v.bits
+
+    def const(self, v):
+        return v.c
+
+    def need_const(self, v, what):
+        if v.c is None:
+            raise ValueError(what)
+        return v.c
+
+    def int_attr(self, op, n):
+        return int(op.attributes[n])
+
+    def bool_attr(self, op, n):
+        return bool(op.attributes[n])
+
+    def str_attr(self, op, n):
+        return str(op.attributes[n])
+
+
+class G:
+    def __init__(self):
+        self.units = {}
+        self.ORDERED = {}
+
+    def declare_unit(self, u):
+        self.units[u["name"]] = u
+
+
+UNITS = "pytorchsim_triton_compiler.targets.tpu.generic_sched.units"
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+
+def load(decl):
+    """The declaration registered by `decl`: <name> of the compiler's generic_sched/units/<name>.py, or a path to a
+    declaration file (loaded as a module of that package, so it imports unitkit as the package's do). Returns the
+    one unit it declares."""
+    if ROOT not in sys.path:
+        sys.path.insert(0, ROOT)
+    if decl.endswith(".py"):
+        importlib.import_module(UNITS)
+        name = UNITS + "._declcheck_" + os.path.basename(decl)[:-3]
+        spec = importlib.util.spec_from_file_location(name, decl)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
+    else:
+        mod = importlib.import_module(UNITS + "." + decl)
+    g = G()
+    mod.declare(g)
+    if len(g.units) != 1:
+        raise ValueError("%s declares %d units (one expected)" % (decl, len(g.units)))
+    return next(iter(g.units.values()))
+
+
+def run(decl, keys, seq, stages=True):
+    """Program-order account of `seq` (abstract ops). Returns a dict:
+    verdict: "ok" | "fault" | "over" | "short" | "left"; at: index; why; held_max {res: max}; budget {res: (q, line)};
+    pops: [(index, [(tok, part, share)])]; delay: {push index: delay}."""
+    c = Ctx(keys)
+    ops = [Op(a) for a in seq]
+    roles = decl["ops"]
+    st = decl["start"](c)
+    sizes = {}
+    s_ = st
+    steps = []
+    for i, op in enumerate(ops):
+        r = roles[op.name]
+        stp = decl["step"](op, r, s_, i if r == "push" else None, c)
+        steps.append(stp)
+        if stp.get("fault"):
+            break
+        for res, d in stp.get("delta", {}).items():
+            if d:
+                sizes.setdefault(res, set()).add(abs(d))
+        s_ = stp["state"]
+    sizes = {k: sorted(v) for k, v in sizes.items()}
+    res_ = decl["resources"](c, sizes)
+    budget = {}
+    for k, v in res_.items():
+        if isinstance(v, tuple):
+            budget[k] = (v[0], v[1])
+        else:
+            budget[k] = (v, 0)
+    held, hmax = {}, {}
+    out = {"budget": budget, "pops": [], "delay": {}, "made": {}}
+    verdict = None
+    for i, stp in enumerate(steps):
+        if stp.get("fault"):
+            verdict = ("fault", i, stp["fault"])
+            break
+        for res, d in stp.get("delta", {}).items():
+            held[res] = held.get(res, 0) + d
+            hmax[res] = max(hmax.get(res, 0), held[res])
+            q, line = budget.get(res, (float("inf"), 0))
+            cap = q + (line if stages else 0)
+            if held[res] > cap + EPS and verdict is None:
+                verdict = ("over", i, "%s holds %g > budget %g" % (res, held[res], cap))
+        if stp.get("short", 0) > EPS and verdict is None:
+            verdict = ("short", i, "asks %g not held" % stp["short"])
+        if roles[ops[i].name] == "pop":
+            out["pops"].append((i, list(stp.get("src", ()))))
+        elif stp.get("made"):
+            out["delay"][i] = stp.get("delay", 0)
+            out["made"][i] = stp.get("made")
+    out["forgotten"] = {}
+    if verdict is None and len(steps) == len(ops):
+        # the declaration's optional "forgotten": what of the exit state's holdings no later op can read; the exit
+        # check (scheduler.left_at_exit) asks each resource to be back to that, not to nothing
+        fg = decl.get("forgotten")
+        dead = {k: v for k, v in ((fg(s_, c) or {}) if fg else {}).items() if abs(v) > EPS}
+        out["forgotten"] = dead
+        left = {k: held.get(k, 0) - dead.get(k, 0) for k in set(held) | set(dead)}
+        left = {k: v for k, v in left.items() if abs(v) > EPS}
+        if left and not decl.get("results_may_stay"):
+            verdict = ("left", len(ops) - 1, "left %r" % left)
+    if verdict is None:
+        verdict = ("ok", -1, "")
+    out["verdict"], out["at"], out["why"] = verdict
+    out["held_max"] = hmax
+    return out
