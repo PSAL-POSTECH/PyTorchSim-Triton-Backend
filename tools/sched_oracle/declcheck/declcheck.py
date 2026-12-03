@@ -1,0 +1,277 @@
+"""declcheck: a unit declaration against the unit's C++ model, on the same op sequences. Names no unit.
+
+Inputs (all from the command line):
+  --lib    the C++ model, a Coprocessor library (.so) the C boundary (coprocessor.h) loads
+  --decl   the declaration: <name> of the compiler's generic_sched/units/<name>.py, or a path to a declaration file
+  --spec   the test spec: a python file that encodes the declaration's abstract ops as the VCIX words the model owns
+           and generates sequences (the oracle's input; it names its unit on purpose, nothing of it reaches the
+           scheduler). It defines:
+             configs()            -> [keys dict]: the machine configurations (model keys) to run
+             gen(rng, keys)       -> (seq, mutation label "" for none): a random op sequence in program order; each op
+                                     a declsim dict with "insn": (bits, vl, sew, lmul_log2)
+             REPEAT (optional)    sequences per --nseq (default 1)
+             tags(keys, seq)      (optional) -> labels of a sequence (e.g. a shape the declaration must refuse)
+             probes(keys)         (optional) -> [(par, seq)] capacity probes, all ops at cycle 1
+             latency(keys)        (optional) -> [(par, seq)] one push then its pops: declared delay vs the model's
+  --seeds, --nseq  sequences: per seed and configuration, nseq * REPEAT; even ones as drawn, odd ones redrawn (up to 30
+           tries) until the declaration's budget accepts them -- the orders the scheduler's capacity check lets through
+Runs the C++ model through diffh (DIFFH, built from diffh.cc) and the declaration through declsim, both in program
+order. Output dir: cases.jsonl (a line per sequence), probe.jsonl, lat.jsonl, unsafe/<id>.txt (every sequence the
+declaration accepts and the model does not finish), summary via summarize.py.
+
+Classes (declaration verdict x model outcome):
+  SAFE            declaration ok, model done
+  UNSAFE_HANG     declaration ok, model hangs (no issue and no ready for --window cycles)      -- the gate
+  UNSAFE_FAULT    declaration ok, model faults / aborts                                         -- the gate
+  AGREE_REFUSE    declaration refuses (fault, short, over budget, left at exit), model hangs or faults
+  CONSERVATIVE    declaration refuses, model done (column `decl` says which refusal)
+  DECL_RAISE      the declaration raised (a finding: it must answer every op)                  -- the gate
+  INVALID         the model could not be run (no owner for a word, create error, maxcyc)       -- the gate
+  UNSAFE_EXIT     declaration ok only because its exit holdings are "forgotten", and the model, running a sequence
+                  the declaration accepts from start after it, does not behave as from start (exit test) -- the gate
+"""
+
+import argparse
+import importlib.util
+import json
+import multiprocessing as mp
+import os
+import random
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import declsim  # noqa: E402
+
+DIFFH = os.environ.get("DIFFH", "/tmp/diffh")
+GATE = ("UNSAFE_HANG", "UNSAFE_FAULT", "DECL_RAISE", "INVALID", "UNSAFE_EXIT")
+
+
+def load_spec(path):
+    s = importlib.util.spec_from_file_location("declcheck_spec", path)
+    m = importlib.util.module_from_spec(s)
+    s.loader.exec_module(m)
+    return m
+
+
+def run_cpp(lib, keys, seq, ts, tmp, window):
+    with open(tmp + ".k", "w") as f:
+        for k, v in keys.items():
+            f.write("%s %s\n" % (k, v))
+    with open(tmp + ".s", "w") as f:
+        for a, t in zip(seq, ts):
+            bits, vl, sew, lm = a["insn"]
+            f.write("%d %08x %d %d %d\n" % (t, bits, vl, sew, lm))
+    p = subprocess.run([DIFFH, lib, tmp + ".k", tmp + ".s", str(window)], capture_output=True, text=True, timeout=300)
+    ev, res, last_c = {}, None, None
+    for ln in p.stdout.splitlines():
+        w = ln.split()
+        if not w:
+            continue
+        if w[0] == "E":
+            ev[int(w[1])] = tuple(int(x) for x in w[2:])
+        elif w[0] == "C":
+            last_c = int(w[1])
+        elif w[0] == "DONE":
+            res = ("done", -1, w[1])
+        elif w[0] == "HANG":
+            res = ("hang", int(w[5]), ln)          # oldest unready
+        elif w[0] == "FAULTEXIT":
+            res = ("fault", last_c, p.stderr.strip()[-300:])
+        elif w[0] == "SIGNAL":
+            res = ("abort", last_c, p.stderr.strip()[-300:])
+        elif w[0] in ("CREATE_ERROR", "NOOWNER", "MAXCYC"):
+            res = (w[0].lower(), -1, ln)
+    if res is None:
+        res = ("unknown", -1, p.stdout[-200:] + p.stderr[-200:])
+    return res, ev
+
+
+def classify(dv, cv):
+    if dv == "raise":
+        return "DECL_RAISE"
+    if cv in ("create_error", "noowner", "unknown", "maxcyc"):
+        return "INVALID"
+    if dv == "ok":
+        return {"done": "SAFE", "hang": "UNSAFE_HANG"}.get(cv, "UNSAFE_FAULT")
+    return "CONSERVATIVE" if cv == "done" else "AGREE_REFUSE"
+
+
+def times(rng, n, style):
+    """Earliest issue cycle of each op: back to back, or random gaps."""
+    t, out = 1, []
+    for _ in range(n):
+        if style == "gaps":
+            t += rng.choice([0, 0, 1, 2, 5, 13])
+        out.append(t)
+    return out
+
+
+def safe_decl(decl, keys, seq):
+    try:
+        return declsim.run(decl, keys, seq)
+    except Exception as e:  # a declaration that raises is a finding too
+        return {"verdict": "raise", "at": -1, "why": repr(e)[:200], "held_max": {}, "budget": {}}
+
+
+# The exit test (round 4, r4x): is a sequence's exit state, as the declaration accounts it, really one the model
+# cannot tell from its start? For A = the sequence (the model finished it), B = a sequence the declaration accepts
+# from `start` (drawn with the spec's gen, no mutation, up to 30 tries), the model runs A then B (B's ops eligible
+# EXIT_GAP cycles after A's last commit) and B alone; B's events (eligible, issue, ready, commit, stall cycles,
+# relative to B's first cycle) and outcome must be the same. kind: "forgotten" -- the declaration says A's exit
+# holdings are all forgotten (its optional "forgotten"; this is the claim the exit check rests on: a DIFF here is a
+# gate failure, class UNSAFE_EXIT); "empty" -- A's exit holds nothing (a sanity baseline: must be SAME);
+# "held" -- the declaration refuses A for what it leaves (verdict left; a control: DIFF shows the test can see it).
+# Timing only: diffh carries no values (the e2e value checks cover those).
+EXIT_TEST = os.environ.get("DC_EXIT", "1") != "0"
+EXIT_GAP = 16       # cycles between A's last commit and B's first eligible cycle: any value below --window (a gap
+                    # that long is diffh's hang) -- 16 is longer than a pipeline step and far below 6000
+EXIT_GATE = ("DIFF_FORGOTTEN", "BFAIL_FORGOTTEN")
+
+
+def exit_test(a, spec, decl, keys, seq_a, ts_a, c_a, ev_a, d_a, tmp, rng, style):
+    kind = "held" if d_a["verdict"] == "left" else ("forgotten" if d_a.get("forgotten") else "empty")
+    seq_b = None
+    for _ in range(30):
+        cand, mut = spec.gen(rng, keys)
+        if mut:
+            continue
+        if safe_decl(decl, keys, cand)["verdict"] == "ok":
+            seq_b = cand
+            break
+    if seq_b is None:
+        return {"kind": kind, "cls": "NO_B"}
+    ts_b = times(rng, len(seq_b), style)
+    alone, ev_b = run_cpp(a.lib, keys, seq_b, ts_b, tmp + "x", a.window)
+    if alone[0] != "done":
+        return {"kind": kind, "cls": "B_ALONE_" + alone[0].upper(), "nb": len(seq_b)}
+    off = int(c_a[2]) + EXIT_GAP - 1
+    both, ev_ab = run_cpp(a.lib, keys, list(seq_a) + list(seq_b), list(ts_a) + [off + t for t in ts_b], tmp + "x",
+                          a.window)
+    n = len(seq_a)
+    if both[0] != "done":
+        return {"kind": kind, "cls": "BFAIL_" + kind.upper(),
+                "nb": len(seq_b), "cpp": [both[0], both[1], str(both[2])[:200]]}
+    diff = None
+    for j in range(len(seq_b)):
+        x = ev_b.get(j)
+        y = ev_ab.get(n + j)
+        y = None if y is None else (y[0] - off, y[1] - off, y[2] - off, y[3] - off, y[4])
+        if x != y:
+            diff = {"op": j, "alone": x, "after_a": y}
+            break
+    cls = ("DIFF_" if diff else "SAME_") + kind.upper()
+    return {"kind": kind, "cls": cls, "nb": len(seq_b), "diff": diff, "forgotten": d_a.get("forgotten")}
+
+
+def one_config(task):
+    a, seed, ci, keys = task
+    spec = load_spec(a.spec)
+    decl = declsim.load(a.decl)
+    tmp = "/tmp/dc_%d_%d_%d" % (os.getpid(), seed, ci)
+    rng = random.Random("%d:%s:%d" % (seed, os.path.basename(a.spec), ci))
+    rows, probes, lats, unsafe = [], [], [], []
+    rep = getattr(spec, "REPEAT", 1)
+    for si in range(a.nseq * rep):
+        seq, mut = spec.gen(rng, keys)
+        if si % 2 == 1:
+            for _ in range(30):
+                d = safe_decl(decl, keys, seq)
+                if d["verdict"] != "over":
+                    break
+                seq, mut = spec.gen(rng, keys)
+        style = "b2b" if si % 4 < 2 else "gaps"
+        ts = times(rng, len(seq), style)
+        d = safe_decl(decl, keys, seq)
+        c, ev = run_cpp(a.lib, keys, seq, ts, tmp, a.window)
+        cls = classify(d["verdict"], c[0])
+        row = {"seed": seed, "ci": ci, "si": si, "keys": keys, "mut": mut,
+               "tags": list(spec.tags(keys, seq)) if hasattr(spec, "tags") else [],
+               "style": style, "n": len(seq), "decl": [d["verdict"], d["at"], d["why"][:200]],
+               "cpp": [c[0], c[1], str(c[2])[:240]], "cls": cls, "held_max": d.get("held_max"),
+               "budget": {k: list(v) for k, v in d.get("budget", {}).items()},
+               "stall": sum(e[4] for e in ev.values())}
+        if EXIT_TEST and c[0] == "done" and d["verdict"] in ("ok", "left"):
+            row["exit"] = exit_test(a, spec, decl, keys, seq, ts, c, ev, d, tmp,
+                                    random.Random("%d:%s:%d:%d:exit" % (seed, os.path.basename(a.spec), ci, si)), style)
+            if row["exit"]["cls"] in EXIT_GATE:
+                cls = row["cls"] = "UNSAFE_EXIT"
+        rows.append(row)
+        if cls in GATE:
+            lines = [json.dumps(row, indent=1)]
+            for i, (op, t) in enumerate(zip(seq, ts)):
+                lines.append("%3d t=%-4d %-34s %s vl=%s bits=%s %s" % (i, t, op["name"], json.dumps(op.get("attrs", {})),
+                                                                     op.get("vl"), op.get("bits", 32), ev.get(i)))
+            unsafe.append(("%d_%d_%d" % (seed, ci, si), "\n".join(lines) + "\n"))
+    if seed == a.seeds[0]:
+        for par, seq in (spec.probes(keys) if hasattr(spec, "probes") else []):
+            d = safe_decl(decl, keys, seq)
+            c, ev = run_cpp(a.lib, keys, seq, [1] * len(seq), tmp, a.window)
+            probes.append({"ci": ci, "keys": keys, "par": par, "decl": d["verdict"], "held_max": d.get("held_max", {}),
+                           "budget": {k_: list(v) for k_, v in d.get("budget", {}).items()}, "cpp": c[0],
+                           "cls": classify(d["verdict"], c[0])})
+        for par, seq in (spec.latency(keys) if hasattr(spec, "latency") else []):
+            d = safe_decl(decl, keys, seq)
+            c, ev = run_cpp(a.lib, keys, seq, [1] * len(seq), tmp, a.window)
+            pushes = [i for i in range(len(seq)) if i in d.get("delay", {})]
+            p_ = pushes[-1] if pushes else None
+            pops = [i for i, _ in d.get("pops", [])]
+            got = first = None
+            if p_ is not None and pops and c[0] == "done":
+                got = max(ev[i][2] for i in pops) - ev[p_][1]
+                first = ev[pops[0]][2] - ev[p_][1]
+            lats.append({"ci": ci, "keys": keys, "par": par, "cpp": c[0], "decl_delay": d.get("delay", {}).get(p_),
+                         "cpp_last_pop_ready_minus_push_issue": got, "cpp_first_pop_ready_minus_push_issue": first})
+    for f in (".k", ".s"):
+        try:
+            os.remove(tmp + f)
+        except OSError:
+            pass
+    return rows, probes, lats, unsafe
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--lib", required=True)
+    ap.add_argument("--decl", required=True)
+    ap.add_argument("--spec", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--seeds", default="1,2,3")
+    ap.add_argument("--nseq", type=int, default=256)
+    ap.add_argument("--window", type=int, default=6000)
+    ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2))
+    a = ap.parse_args()
+    a.seeds = [int(x) for x in a.seeds.split(",")]
+    os.makedirs(a.out + "/unsafe", exist_ok=True)
+    spec = load_spec(a.spec)
+    decl = declsim.load(a.decl)
+    cfgs = spec.configs()
+    tasks = [(a, s, ci, k) for s in a.seeds for ci, k in enumerate(cfgs)]
+    with open(a.out + "/meta.json", "w") as f:
+        json.dump({"lib": a.lib, "decl": a.decl, "unit": decl["name"], "spec": a.spec, "seeds": a.seeds,
+                   "nseq": a.nseq, "repeat": getattr(spec, "REPEAT", 1), "window": a.window, "configs": len(cfgs)}, f)
+    fc = open(a.out + "/cases.jsonl", "w")
+    fp = open(a.out + "/probe.jsonl", "w")
+    fl = open(a.out + "/lat.jsonl", "w")
+    gate = 0
+    with mp.Pool(a.jobs) as pool:
+        for rows, probes, lats, unsafe in pool.imap_unordered(one_config, tasks):
+            for r in rows:
+                fc.write(json.dumps(r) + "\n")
+                gate += r["cls"] in GATE
+            for r in probes:
+                fp.write(json.dumps(r) + "\n")
+            for r in lats:
+                fl.write(json.dumps(r) + "\n")
+            for name, text in unsafe:
+                with open("%s/unsafe/%s.txt" % (a.out, name), "w") as f:
+                    f.write(text)
+            fc.flush()
+    print("declcheck %s on %s: %d gate failures (UNSAFE_HANG, UNSAFE_FAULT, DECL_RAISE, INVALID, UNSAFE_EXIT)"
+          % (a.decl, a.lib, gate), flush=True)
+    return 1 if gate else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
