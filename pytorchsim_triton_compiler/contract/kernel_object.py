@@ -298,7 +298,9 @@ def run_options(subtarget, workdir, vcix_build, manifest=None, keys=None, **inst
         "memory": lambda: ",".join(f"0x{base:x}:0x{size:x}" for base, size in subtarget.memory()),
         "model": lambda: _model(subtarget, vcix_build),
         "machine_config": lambda: artifact(workdir, "machine_config", manifest=manifest),
-        "gem5_script": lambda: vcix_model.gem5_script(subtarget.accel),
+        # a build a unit scheduler of the compiler placed (compiler.unit_scheduler) runs under the watchdog
+        "gem5_script": lambda: vcix_model.gem5_script(subtarget.accel,
+                                                     watched=getattr(subtarget, "unit_scheduler", None) is not None),
     }
     wanted = list(answers) if keys is None else list(keys)
     unknown = sorted((set(instead) | set(wanted)) - set(answers))
