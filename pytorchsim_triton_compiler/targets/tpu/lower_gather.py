@@ -138,7 +138,7 @@ def _lower_gather(group, lanes, vlen, queue=None, lmul=1):
         alt.operand(index, "index")
         alt.operand(op.operands[0], "src0")
         alt.operand(op.operands[2], "dst0")
-        done = lower_gather_in_bank(op, lanes, vlen, lmul)
+        done = lower_gather_in_bank(op, lanes, vlen, lmul, alt)
         alt.finish(kind="gather", in_bank=True)
         return done
     for g in group:
@@ -228,20 +228,20 @@ def _pop_in_consumer(group, consumer, alt):
     loop, loads, stored, n, ivs = consumer
     i32, i64 = ir.IntegerType.get_signless(32), ir.IntegerType.get_signless(64)
     body = loop.regions[0].blocks[0]
-    popped, before = [], {o.operation for o in body.operations}
+    popped, made, before = [], [], {o.operation for o in body.operations}
     with ir.InsertionPoint(list(body.operations)[0]), loop.location:
         rvl = arith.ConstantOp(i64, a64(n)).result
+        at = [alt.value(iv) for iv in ivs]
         for g in group:
             elt = ir.MemRefType(g.operands[0].type).element_type
             bits, wide = elem_bits(elt), ir.VectorType.get([n], elt)
             wide_w = word_vector(wide)
             got = None
             for h in range(crossings_of(bits)[0]):
-                pop = XluPopOp(ir.VectorType.get([n], i32), rvl, "permute")
-                alt.result(pop, len(popped), half=h, rows=n, in_consumer=True)
-                word = pop.result
-                got = element_from_words(word, h, bits, wide_w, got)
+                got = element_from_words(XluPopOp(ir.VectorType.get([n], i32), rvl, "permute").result, h, bits, wide_w, got)
             popped.append(bitcast(got, wide) if got.type != wide else got)
+            made.append(popped[-1].owner)
+            alt.result(made[-1], len(popped) - 1, rows=n, ivs=at, result=popped[-1].result_number)
         for k, (g, got) in enumerate(zip(group, popped)):
             if k not in stored:
                 affine.AffineVectorStoreOp(got, g.operands[2], ivs, ir.AffineMap.get_identity(len(ivs)))
@@ -249,4 +249,4 @@ def _pop_in_consumer(group, consumer, alt):
         for o in loads[k]:
             o.results[0].replace_all_uses_with(got)
             o.erase()
-    return [o.operation for o in body.operations if o.operation not in before and alternative_effectful(o)]
+    return [o.operation for o in body.operations if o.operation not in before and alternative_effectful(o)] + made

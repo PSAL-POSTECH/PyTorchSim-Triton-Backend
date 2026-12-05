@@ -60,6 +60,7 @@ class Group:
         self.number = 1 + max([int(ir.IntegerAttr(o.attributes[GROUP]).value) for o in walk(_root(op))
                                if GROUP in o.attributes] or [0])
         self.roles = []
+        self.fenced = 0
         self.spec = {"op": op.name,
                      "attrs": {op.attributes[i].name: op.attributes[i].attr for i in range(len(op.attributes))},
                      "results": [str(r.type) for r in op.results]}
@@ -67,6 +68,29 @@ class Group:
     def operand(self, value, role):
         """The semantic operand `value` (a buffer) named `role`."""
         self.roles.append((value, role))
+
+    def value(self, v):
+        """The index `v` as an integer when constant, else the role it is fenced under (a stamped pure op)."""
+        from ...passes.utils.ir_utils import const_int
+        got = v if isinstance(v, int) else const_int(v)
+        if got is not None:
+            return got
+        role = f"v{self.fenced}"
+        self.fenced += 1
+        fence = ir.Operation.create("pytorchsim.fusion_fence", results=[v.type], operands=[v])
+        stamp(fence, self.number)
+        append(fence, OPERAND, [self.number, role])
+        return role
+
+    def carry(self, vec, v, role):
+        """The index `v` stated as `role` of the op that gave `vec`: an i32 of it put into `vec` by stamped pure ops,
+        so a copy of that op (a rebuilt loop's) is paired with its own index by what reads its result."""
+        cast = ir.Operation.create("arith.index_cast", results=[ir.IntegerType.get_signless(32)], operands=[v])
+        carrier = ir.Operation.create("vector.insert", results=[vec.type], operands=[cast.results[0], vec],
+                                      attributes={"static_position": ir.DenseI64ArrayAttr.get([0])})
+        for o in (cast, carrier):
+            stamp(o, self.number)
+        append(carrier, OPERAND, [self.number, role, 0])
 
     def consumes(self, op, role, index):
         """The operand `index` of the group's op `op` is the semantic operand `role` (a vector)."""

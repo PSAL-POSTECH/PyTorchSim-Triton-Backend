@@ -88,7 +88,9 @@ def _xlu_lane_reduce(move, lanes, vlen):
             XluPushReduceOp(bitcast(v, words), rvl, XLU_FOLDS[by])
         for at, w in chunks:
             ty, words = ir.VectorType.get([w], elt), ir.VectorType.get([w], i32)
-            got = XluPopOp(words, const(i64, a64(w)), "reduce").result
+            pop = XluPopOp(words, const(i64, a64(w)), "reduce")
+            g.result(pop, 0)
+            got = pop.result
             there = transfer_read(ty, dst_bank, [const_index(0), const_index(at)], zero_of(elt), True)
             transfer_write(combine(bitcast(got, ty), there).result, dst_bank,
                            [const_index(0), const_index(at)], True)

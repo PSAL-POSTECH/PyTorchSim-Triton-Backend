@@ -14,7 +14,7 @@ def _refuse(op, why):
         f"materialize_layouts must not mint one this cannot take: {op}")
 
 
-def lower_gather_in_bank(op, lanes, vlen, lmul):
+def lower_gather_in_bank(op, lanes, vlen, lmul, alt):
     """A pytorchsim.gather along the one axis inside each lane's bank: each lane's row of the source
     gathered in its registers by the index row (vrgather.vv, at the wider of the element and the index,
     every index on the row it came from), into its row -- no lane crosses; past a group, `_gather_by_groups`."""
@@ -50,7 +50,7 @@ def lower_gather_in_bank(op, lanes, vlen, lmul):
             return _refuse(op, f"a lane's row of {depth} reaches past what the i{wide} its index "
                                     f"windows are compared at can name")
         with ir.InsertionPoint(op):
-            _gather_by_groups(src, index, dst, depth, cap, span, lanes, lmul, wide)
+            _gather_by_groups(src, index, dst, depth, cap, span, lanes, lmul, wide, alt)
         op.erase()
         return True
     whole, m = register_group(depth, wide, vlen)
@@ -73,6 +73,7 @@ def lower_gather_in_bank(op, lanes, vlen, lmul):
                                          attributes={"pos": ir.IntegerAttr.get(i64, 0)}).results[0]
         got = llvm.call_intrinsic(sc, "llvm.riscv.vrgather.vv",
                                   [poison, put(v), put(k), arith.ConstantOp(i64, depth).result], [], [])
+        alt.result(got.owner, 0)
         got = Operation.create("llvm.intr.vector.extract", results=[iv], operands=[got],
                                attributes={"pos": ir.IntegerAttr.get(i64, 0)}).results[0]
         if back:
@@ -82,7 +83,7 @@ def lower_gather_in_bank(op, lanes, vlen, lmul):
     return True
 
 
-def _gather_by_groups(src, index, dst, depth, cap, span, lanes, lmul, wide):
+def _gather_by_groups(src, index, dst, depth, cap, span, lanes, lmul, wide, alt):
     """A lane's row of `depth` gathered `cap` elements (one LMUL-`lmul` group) at a time: each piece of the
     destination takes, from every piece of the source, the elements its index falls in (vrgather.vv). The
     index is moved onto its row and windowed at i`wide`; only its offset in a window narrows to the element."""
@@ -121,6 +122,7 @@ def _gather_by_groups(src, index, dst, depth, cap, span, lanes, lmul, wide):
             got = llvm.call_intrinsic(sc, "llvm.riscv.vrgather.vv",
                                       [llvm.PoisonOp(sc).result, put(v), put(off),
                                        arith.ConstantOp(i64, cap).result], [], [])
+            alt.result(got.owner, 0)
             got = Operation.create("llvm.intr.vector.extract", results=[iv], operands=[got],
                                    attributes={"pos": ir.IntegerAttr.get(i64, 0)}).results[0]
             acc = arith.SelectOp(mine, got, acc).result

@@ -13,6 +13,7 @@ import mlir.ir as ir  # noqa: E402
 
 from ...dialect.pytorchsim import LaneIdOp  # noqa: E402
 from ...passes.utils.ir_utils import const_index, const_int, producer, trip_count, walk
+from ...passes.utils.unit_groups import GROUP  # noqa: E402
 from .pack import PACK_OP  # noqa: E402
 from . import mxu  # noqa: E402
 from .pytorchsim_tpu import MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp  # noqa: E402
@@ -40,6 +41,10 @@ def run(module, **_):
         _merge_repeats(block)
         _schedule(block)
     return module
+
+
+CARRIERS = ("arith.index_cast", "vector.insert")
+"""The pure ops a unit group's marks put beside its unit ops (alternative.py): not placed, left last in their block."""
 
 
 def _is_vcix(op):
@@ -223,9 +228,9 @@ def _rebase(block):
 
 
 def _drop_unread(block):
-    """Every value op of `block` nothing reads, erased."""
+    """Every value op of `block` nothing reads, erased; a unit group's own (its fences) stay."""
     for o in reversed([x.operation for x in block.operations]):
-        if _is_value(o) and not any(len(list(r.uses)) for r in o.results):
+        if _is_value(o) and GROUP not in o.attributes and not any(len(list(r.uses)) for r in o.results):
             o.erase()
 
 
@@ -324,6 +329,8 @@ def _schedule(block):
     breadth-first."""
     ops = [o.operation for o in block.operations]
     term = ops.pop() if ops and ops[-1].has_trait(ir.IsTerminatorTrait) else None
+    carried = [o for o in ops if GROUP in o.attributes and o.name in CARRIERS]
+    ops = [o for o in ops if o not in carried]
     kind, preds, reads = _depends(ops)
     n = len(ops)
     succs, users = [[] for _ in range(n)], [[] for _ in range(n)]
@@ -375,8 +382,8 @@ def _schedule(block):
     if [i for i in order if kind[i] == "vcix"] != unit:
         raise RuntimeError(f"{NAME} moved a vcix op past another")
     if term is not None:
-        for i in order:
-            ops[i].move_before(term)
+        for o in [ops[i] for i in order] + carried:
+            o.move_before(term)
     return order
 
 

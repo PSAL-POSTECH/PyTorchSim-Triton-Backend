@@ -15,6 +15,11 @@ class HostCodegen(Codegen):
         return [restore_alternatives, lower_runtime_attributes, materialize_spad_buffers, transfers_to_copies, semantic_ops, lane_loops,
                 spad_to_host_memory, pytorchsim_to_llvm]
 
+    @property
+    def REFUSALS(self):
+        from . import restore_alternatives
+        return (restore_alternatives.Refused,)
+
     def build(self, ctx):
         from .build import build_kernel_object
         return build_kernel_object(ctx)

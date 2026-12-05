@@ -5,7 +5,7 @@ from; the host has no unit, so each marked result is replaced by what the semant
 ops, the attributes and the glue left without users go."""
 from mlir.dialects import arith, memref
 from mlir.ir import (
-    ArrayAttr, BoolAttr, Attribute, DenseI32ArrayAttr, DenseI64ArrayAttr, DictAttr, F32Type, Type, FloatType, InsertionPoint, IntegerAttr, IntegerType, Operation, StringAttr,
+    AffineMap, AffineMapAttr, ArrayAttr, BoolAttr, Attribute, DenseI32ArrayAttr, DenseI64ArrayAttr, DictAttr, F32Type, Type, FloatType, InsertionPoint, IntegerAttr, IntegerType, Operation, StringAttr,
     VectorType)
 
 from ...passes import pass_name
@@ -17,6 +17,23 @@ NAME = pass_name(__name__)
 
 class NotRestorable(Exception):
     """A group whose semantic op this host cannot put back."""
+
+
+class Refused(NotRestorable):
+    """A kernel this host does not run by design: it states what only a Spike run holds."""
+
+
+def _refuse_unrunnable(module):
+    """A user-written pytorchsim_extern.vcix (an instruction no alternative states) or a pointer tile (indices that are
+    one Spike run's absolute addresses) is refused by name."""
+    from ...dialect.pytorchsim import DRAM_ARG_POINTER_TILE
+    from ...dialect.pytorchsim_extern import VcixOp
+    for o in walk(module.operation):
+        if o.name == VcixOp.OPERATION_NAME:
+            raise Refused(f"{o.name}: a kernel's own vcix has no host alternative, the host runs no custom instruction")
+        if o.name == "pytorchsim.transfer" and "dram_arg" in o.attributes \
+                and _int(o.attributes["dram_arg"]) == DRAM_ARG_POINTER_TILE:
+            raise Refused("a pointer tile's indices are the absolute addresses of one Spike run; the host has none")
 
 
 def _int(a):
@@ -123,6 +140,7 @@ def _handler(op_name):
 def run(module, **_):
     """Every marked result of every group replaced by its semantic value, the groups' unit ops erased, the
     attributes dropped; a group this host cannot restore is refused by name."""
+    _refuse_unrunnable(module)
     misc_ops(module)
     groups = _Groups(module)
     if not groups.members:
@@ -377,10 +395,8 @@ def _rebuild(loop, extra):
 
 
 # A dot: the product of each of its tiles is computed whole at the group's anchor into a buffer P of the shape of the
-# tile C, and each pop of the group is the vector of P at the place the C access beside the pop names.
-
-WRITES = ("vector.transfer_write",)
-READS = ("vector.transfer_read",)
+# tile C, and each pop that ends a C tile's K sum is the vector of P at the place its mark states (the N tile, the
+# input block and the row); the pops before it and a second array's are zeros.
 
 
 def _order(module):
@@ -458,67 +474,9 @@ def _reroot(v, root, new, at, order):
     return c.results[0]
 
 
-_SEEN = []
-
-
-def _expr(v, depth=12):
-    """What `v` computes, spelled so that two values that compute the same of the same inputs spell alike."""
-    from mlir.ir import BlockArgument
-    from ...passes.utils.ir_utils import const_int
-    if isinstance(v, BlockArgument):
-        return ("arg", v.arg_number, str(v.type), str(v.owner)[:60])
-    c = const_int(v)
-    if c is not None:
-        return ("c", c)
-    d = getattr(v.owner, "operation", v.owner)
-    if depth == 0:
-        return ("deep", hash(d))
-    return (d.name, tuple(_expr(x, depth - 1) for x in d.operands))
-
-
-def _place(acc, mem):
-    """Where the access `acc` of `mem` puts its vector: the buffer and what its indices compute."""
-    from mlir.ir import MemRefType
-    rank = MemRefType(mem.type).rank
-    idx = list(acc.operands)[2:2 + rank] if acc.name in WRITES else list(acc.operands)[1:1 + rank]
-    return (_rk(mem), tuple(_expr(x) for x in idx))
-
-
-def _position(pop, croots, rtype=None):
-    """(the access op, its memref) of C beside `pop`: the write its value reaches, else the read of C some op
-    that takes it also takes."""
-    seen, todo, read, elsewhere = set(), [pop.results[0]], None, None
-    for _ in range(8):
-        nxt = []
-        for v in todo:
-            for u in list(v.uses):
-                o = getattr(u.owner, "operation", u.owner)
-                if o in seen:
-                    continue
-                seen.add(o)
-                if o.name in WRITES and _rk(o.operands[1]) in croots:
-                    return o, o.operands[1]
-                if o.name in WRITES and rtype is not None and elsewhere is None \
-                        and _root(o.operands[1]).type == rtype:
-                    elsewhere = (o, o.operands[1])
-                for x in o.operands:
-                    p = getattr(getattr(x, "owner", None), "operation", getattr(x, "owner", None))
-                    if p is not None and getattr(p, "name", None) in READS and _rk(p.operands[0]) in croots:
-                        read = read or (p, p.operands[0])
-                nxt += list(o.results)
-        todo = nxt
-    _SEEN[:] = [o.name for o in seen]
-    return read or elsewhere
-
-
 def _dots(module, groups, order):
-    from mlir.ir import ArrayAttr as A, MemRefType
-    from ...passes.utils.ir_utils import transfer_read, zero_of
-    roles = {}
-    for o in walk(module.operation):
-        for e in _entries(o, OPERAND):
-            if len(e) == 2:
-                roles.setdefault((e[0], e[1]), []).append(o)
+    from mlir.ir import ArrayAttr as A
+    roles = _roles(module)
     bigs = {}
     for n in [n for n in groups.alt if _kind_of(groups, n) == "dot"]:
         alt = groups.alt[n]
@@ -527,11 +485,7 @@ def _dots(module, groups, order):
         pops = [(o, e) for o in groups.members[n] for e in _entries(o, RESULT) if e[0] == n]
 
         def role(anchor, name):
-            c = [o for o in roles.get((n, name), []) if order[o] < order[anchor]]
-            if not c:
-                raise NotRestorable(f"group {n}: no {name} before its anchor")
-            o = max(c, key=lambda x: order[x])
-            return o.operands[0] if o.name == "pytorchsim.fusion_fence" else o.results[0]
+            return _role(roles, order, n, name, anchor)
         for anchor in anchors:
             for j, d in enumerate(dots):
                 a, b, c = role(anchor, f"A{j}"), role(anchor, f"B{j}"), role(anchor, f"C{j}")
@@ -549,47 +503,74 @@ def _dots(module, groups, order):
                     maps = DictAttr(d)["attrs"]
                     Operation.create("pytorchsim_host.dot", results=[], operands=[a, b, pv],
                                      attributes={"indexing_maps": DictAttr(maps)["indexing_maps"]})
-        taken = set()
         for pop, e in pops:
             res = pop.results[0]
             if not any(True for _ in res.uses):
                 continue
-            j = e[1]
-            big, root = bigs[(n, j)]
-            croots = {_rk(root)}
-            pos = _position(pop, croots, root.type)
-            if pos is None:
-                raise NotRestorable(f"group {n}: a pop with no access of C beside it: {pop}; C root {root}; users "
-                                 f"{[getattr(u.owner, 'name', u.owner) for u in res.uses]}; visited {_SEEN}")
-            acc, mem = pos
+            ex = DictAttr(e[2])
+            big, root = bigs[(n, e[1])]
             vt = VectorType(res.type)
             with InsertionPoint(pop), pop.location:
-                place = _place(acc, mem)
-                if place in taken:
+                if not BoolAttr(ex["last"]).value or BoolAttr(ex["second"]).value:
                     got = arith.ConstantOp(res.type, Attribute.parse(f"dense<0> : {vt}")).result
                 else:
-                    taken.add(place)
-                    pview = _reroot(mem, _root(mem), big, pop, order)
-                    n_idx = MemRefType(mem.type).rank
-                    idx = [_bring(x, pop, order) for x in list(acc.operands)[2:2 + n_idx]] if acc.name in WRITES \
-                        else [_bring(x, pop, order) for x in list(acc.operands)[1:1 + n_idx]]
-                    pe = MemRefType(big.type).element_type
-                    live = _int(DictAttr(e[2])["live"]) if len(e) > 2 else vt.shape[0]
-                    live = min(live, vt.shape[0])
-                    from ...passes.utils.ir_utils import zero_of as _z
-                    got = transfer_read(VectorType.get([live], pe), pview, idx, _z(pe), True)
-                    if live < vt.shape[0]:
-                        fv = VectorType.get(vt.shape, pe)
-                        zeros = arith.ConstantOp(fv, Attribute.parse(
-                            f"dense<0.0> : {fv}" if isinstance(pe, FloatType) else f"dense<0> : {fv}")).result
-                        got = Operation.create("vector.insert_strided_slice", results=[fv], operands=[got, zeros],
-                                               attributes={"offsets": ArrayAttr.get([IntegerAttr.get(IntegerType.get_signless(64), 0)]),
-                                                           "strides": ArrayAttr.get([IntegerAttr.get(IntegerType.get_signless(64), 1)])}).results[0]
-                    got = _cast(got, res.type)
+                    got = _product(roles, order, n, e[1], ex, pop, big)
             res.replace_all_uses_with(got)
 
 
+def _carried(n, role, pop):
+    """The index group `n` states as `role` for `pop`: what the stamped op that reads the pop's result puts into it."""
+    from ...passes.utils.ir_utils import producer
+    for u in pop.results[0].uses:
+        c = getattr(u.owner, "operation", u.owner)
+        if c.name == "vector.insert" and GROUP in c.attributes and any(e[0] == n and e[1] == role for e in _entries(c, OPERAND)):
+            return producer(c.operands[0]).operands[0]
+    raise NotRestorable(f"group {n}: no {role} stated for {pop}")
+
+
+def _product(roles, order, n, j, ex, pop, big):
+    """The rows of P `pop` stands for: at its place in C's view (the stated N tile, input block and row)."""
+    from mlir.ir import MemRefType
+    from ...passes.utils.ir_utils import const_index, transfer_read, zero_of
+    view = _role(roles, order, n, f"V{j}", pop)
+    pview = _reroot(view, _root(view), big, pop, order)
+    if MemRefType(pview.type).rank != 2:
+        raise NotRestorable(f"group {n}: a pop's view of C is not [lane, depth]: {pview.type}")
+
+    def at(role):
+        return const_index(_int(ex[role])) if role in ex else _bring(_carried(n, role, pop), pop, order)
+    tile, m = at("tile"), at("m")
+    if BoolAttr(ex["upper"]).value:
+        tile = arith.AddIOp(tile, const_index(1)).result
+    flat = arith.AddIOp(arith.AddIOp(arith.MulIOp(tile, const_index(_int(ex["extent"]))).result,
+                                     arith.MulIOp(m, const_index(_int(ex["span"]))).result).result,
+                        const_index(_int(ex["row"]))).result
+    res = VectorType(pop.results[0].type)
+    pe = MemRefType(big.type).element_type
+    live = min(_int(ex["live"]), res.shape[0])
+    got = transfer_read(VectorType.get([live], pe), pview, [const_index(0), flat], zero_of(pe), True)
+    if live < res.shape[0]:
+        fv = VectorType.get(res.shape, pe)
+        zeros = arith.ConstantOp(fv, Attribute.parse(
+            f"dense<0.0> : {fv}" if isinstance(pe, FloatType) else f"dense<0> : {fv}")).result
+        got = Operation.create("vector.insert_strided_slice", results=[fv], operands=[got, zeros],
+                               attributes={"offsets": ArrayAttr.get([IntegerAttr.get(IntegerType.get_signless(64), 0)]),
+                                           "strides": ArrayAttr.get([IntegerAttr.get(IntegerType.get_signless(64), 1)])}).results[0]
+    return _cast(got, pop.results[0].type)
+
+
+def _stated(roles, order, n, role, at):
+    """The index group `n` states as `role` for the op `at`: the operand of the fence of that role nearest to `at` in a
+    block that holds it (after it for a pop's, before it where a scheduler hoisted the fence out of a loop)."""
+    blocks = _ancestor_blocks(at)
+    found = [o for o in roles.get((n, role), []) if o.block in blocks]
+    if not found:
+        raise NotRestorable(f"group {n}: no {role} stated for {at}")
+    return min(found, key=lambda o: abs(order[o] - order[at])).operands[0]
+
+
 _READS_ONLY = ("vector.transfer_read", "affine.vector_load", "vector.load", "memref.load", "affine.load")
+LLVM_GLUE = ("llvm.intr.vector.insert", "llvm.intr.vector.extract", "llvm.mlir.poison")
 
 
 def dce(module, keep=()):
@@ -599,7 +580,7 @@ def dce(module, keep=()):
         dead = [o for o in reversed(walk(module.operation))
                 if o.results and not any(any(True for _ in r.uses) for r in o.results)
                 and o not in keep
-                and not (o.regions and len(o.regions[0].blocks)) and (_pure(o) or o.name in _READS_ONLY)]
+                and not (o.regions and len(o.regions[0].blocks)) and (_pure(o) or o.name in _READS_ONLY or o.name in LLVM_GLUE)]
         if not dead:
             return
         for o in dead:
@@ -639,8 +620,6 @@ def _whole(module, groups, order):
         alt = groups.alt[n]
         attrs = DictAttr(alt["attrs"])
         anchors = sorted([o for o in groups.members[n] if ALTERNATIVE in o.attributes], key=lambda o: order[o])
-        if op == "pytorchsim.gather" and ("pops_in_consumer" in alt and BoolAttr(alt["pops_in_consumer"]).value):
-            raise NotRestorable(f"group {n}: a gather whose pops sit in its consumer loop")
         for anchor in anchors:
             with InsertionPoint(anchor), anchor.location:
                 if op == "pytorchsim.distributed_reduction":
@@ -660,7 +639,13 @@ def _whole(module, groups, order):
                         ops += [_role(roles, order, n, f"src{i}", anchor), _role(roles, order, n, f"dst{i}", anchor)]
                     Operation.create("pytorchsim_host.gather", results=[], operands=ops,
                                      attributes={"axis": attrs["axis"]})
-        left = sorted(groups.members[n], key=lambda x: -order[x])
+        marks = [(o, e) for o in groups.members[n] for e in _entries(o, RESULT) if e[0] == n]
+        if "pops_in_consumer" in alt and BoolAttr(alt["pops_in_consumer"]).value:
+            _put_loads_back(roles, order, n, marks)
+            gone = set()
+        else:
+            gone = _drop_readers(n, marks, groups.members[n])
+        left = sorted([o for o in groups.members[n] if id(o) not in gone], key=lambda x: -order[x])
         for _ in range(12):
             keep_left = []
             for o in left:
@@ -674,3 +659,51 @@ def _whole(module, groups, order):
             dce(module, set(left))
         if left:
             raise NotRestorable(f"group {n}: an op of the group is read outside it: {left[0]}")
+
+
+def _put_loads_back(roles, order, n, marks):
+    """Each marked value, which a loop's load of the destination was replaced by, read from the destination again at
+    the loop's induction variables."""
+    for o, e in marks:
+        ex = DictAttr(e[2])
+        v = o.results[_int(ex["result"])]
+        dst = _role(roles, order, n, f"dst{e[1]}", o)
+        ivs = [_stated(roles, order, n, StringAttr(x).value, o) for x in ArrayAttr(ex["ivs"])]
+        with InsertionPoint(o), o.location:
+            load = Operation.create("affine.vector_load", results=[v.type], operands=[dst] + ivs,
+                                    attributes={"map": AffineMapAttr.get(AffineMap.get_identity(len(ivs)))})
+        v.replace_all_uses_with(load.results[0])
+
+
+def _drop_readers(n, marks, members):
+    """The ops that carry the marked results of group `n` to the group's own writes, erased with what only they
+    read (a group's results go to no one else); the ids of the `members` among them."""
+    seen, todo = [], [o.results[0] for o, _ in marks]
+    while todo:
+        for u in list(todo.pop().uses):
+            c = getattr(u.owner, "operation", u.owner)
+            if c in seen:
+                continue
+            if c.regions and len(c.regions[0].blocks):
+                raise NotRestorable(f"group {n}: a result is read by {c.name}, which holds a region")
+            if not (_glue(c) or (GROUP in c.attributes and _int(c.attributes[GROUP]) == n)):
+                raise NotRestorable(f"group {n}: a result is read outside the group, by {c}")
+            seen.append(c)
+            todo += list(c.results)
+    gone, ours = set(), set()
+    while len(gone) < len(seen):
+        step = [c for c in seen if id(c) not in gone and not any(any(True for _ in r.uses) for r in c.results)]
+        if not step:
+            raise NotRestorable(f"group {n}: a result is read in a cycle")
+        for c in step:
+            ours.update(id(m) for m in members if id(m) not in ours and m == c)
+            c.erase()
+            gone.add(id(c))
+    return ours
+
+
+def _glue(op):
+    """Whether `op` only computes a value: pure, a unit op or a fence."""
+    from .lane_loops import _pure
+    return _pure(op) or op.name in LLVM_GLUE or op.name.startswith("pytorchsim_tpu.") \
+        or op.name == "pytorchsim.fusion_fence"

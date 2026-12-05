@@ -142,6 +142,7 @@ def run(module, *, subtarget, grid=(), lmul=None, dot_lmul=None, dot_widths=None
             units[i].alt, units[i].dot_index = alt, j
             for v, name in zip(dots[i].operands[:3], "ABC"):
                 alt.operand(v, f"{name}{j}")
+            alt.operand(units[i].c, f"V{j}")
         # At the last dot, where everything the run reads is defined, and at its place (DOT_FILE).
         with places[group[-1]]:
             held = _build_dot([units[i] for i in group], ir.InsertionPoint(at),
@@ -1427,6 +1428,20 @@ def _build_input(u, k_tile, m_idx, k_upper, k_rows, latch, m_rows, arrays=(0,)):
         _on(MxuMatmulOp(lower, u.rvl, u.fmt, bool(latch)), array)
 
 
+def _static(v):
+    """`v` as an int when it is one or a constant defines it, else None."""
+    from ...passes.utils.ir_utils import const_int
+    return v if isinstance(v, int) else const_int(v)
+
+
+def _carry(alt, vec, where, n_tile, m_idx):
+    """The N tile and the input block of the pop that gave `vec`, where they are no constant, stated on `alt`; only the
+    pop that ends a C tile's sum reads them."""
+    for role, v in (("tile", n_tile), ("m", m_idx)):
+        if role not in where:
+            alt.carry(vec, v, role)
+
+
 def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False, array=0):
     """One vmatmul's rows of `array`, a register of f32 (of an int8 dot, int32) at a time (the lower N tile, then
     the upper at R 2), added into C, the epilogue at the last; an odd N tile's upper half and rows past `m_rows`
@@ -1436,18 +1451,22 @@ def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False
     pack = last and getattr(u, "dpack", None) is not None and m_rows == u.rows
     int32 = u.fmt == FORMAT_INT8
     held = {}
+    where = {k: x for k, x in (("tile", _static(n_tile)), ("m", _static(m_idx))) if x is not None}
+    where.update(extent=u.M, span=u.rows)
     for row in range(0, u.rows, u.words):
         live = max(0, min(u.words, m_rows - row))
         for upper in (False, True)[:u.regs]:
             fmt = FORMAT_INT8 if int32 else FORMAT_F32
             pop = _on(MxuPopOp(u.word, u.rvl, upper, fmt), array, dual and int32)
             u.alt.result(pop, u.dot_index, row=row, live=live, upper=upper, array=array, first=bool(first),
-                         last=bool(last))
+                         last=bool(last), second=False, **where)
+            if last:
+                _carry(u.alt, pop.result, where, n_tile, m_idx)
             got = bitcast(pop.result, u.acc)
             if dual and not int32:
                 pop1 = _on(MxuPopOp(u.word, u.rvl, upper, fmt), 1)
                 u.alt.result(pop1, u.dot_index, row=row, live=live, upper=upper, array=1, first=bool(first),
-                             last=bool(last))
+                             last=bool(last), second=True, **where)
                 more = bitcast(pop1.result, u.acc)
                 got = arith.AddFOp(got, more).result
             if (upper and not n_upper) or not live:
