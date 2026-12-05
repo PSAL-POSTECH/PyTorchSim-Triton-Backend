@@ -88,7 +88,7 @@ def a_run_from_binary_keeps_the_widths_it_finds(d):
     transform and lower again and went on to tog without a binary, two widths in one kernel
     (CI's vector_softmax_8x3072 on #335). The kept build states convert-pytorchsim-to-llvm.LOOPS_PROMOTED."""
     from pytorchsim_triton_compiler.passes.lower import module_states
-    from pytorchsim_triton_compiler.passes.conversion.pytorchsim_to_llvm import LOOPS_PROMOTED
+    from pytorchsim_triton_compiler.codegen.riscv.pytorchsim_to_llvm import LOOPS_PROMOTED
     work, kernel = os.path.join(d, "resume"), os.path.join(ROOT, RESUMED)
     run = lambda *a: subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
                                      "--workdir", work, *a], cwd=ROOT, capture_output=True, text=True)
@@ -108,7 +108,7 @@ def every_dispatch_states_the_elfs_spad(d):
     """Breaks if a TOG states a scratchpad other than its ELF's .spad: mask_3d_expand_i1's ELF holds 31744
     bytes/lane, and the buffer sizes the TOG once derived from tensor types summed to 79872 bytes per core."""
     from pytorchsim_triton_compiler.contract import kernel_object as ko
-    from pytorchsim_triton_compiler.codegen.build import _measure_spad
+    from pytorchsim_triton_compiler.codegen.riscv.build import _measure_spad
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from runtime import tog_record
     work = os.path.join(d, "spad")

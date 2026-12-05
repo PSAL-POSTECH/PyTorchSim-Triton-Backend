@@ -6,7 +6,7 @@ from ..driver import machine
 from ..contract import kernel_object
 from ..driver import timer
 from ..driver.stage import Ctx
-from ..codegen.build import build_elf
+from ..codegen.riscv.build import build_elf
 
 SAMPLE_MLIR = "09-sample.mlir"
 CYCLE_BIN = "cycle_bin"

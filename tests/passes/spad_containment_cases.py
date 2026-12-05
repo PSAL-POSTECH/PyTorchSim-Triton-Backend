@@ -6,6 +6,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+from pytorchsim_triton_compiler.codegen import codegen  # noqa: E402
 from pytorchsim_triton_compiler.driver import machine  # noqa: E402
 from pytorchsim_triton_compiler import toolchain  # noqa: E402
 
@@ -171,7 +172,7 @@ def the_footprint_walks_the_descriptor_the_encoder_packs():
     lower_dma._direct: a change there reaches the packed slots and the footprint alike. Before, the
     footprint re-spelled _four_dims' arguments and the address beside the encoder's."""
     from pytorchsim_triton_compiler.targets.tpu import lower_dma as L
-    from pytorchsim_triton_compiler.passes.conversion import transfers_to_dma
+    from pytorchsim_triton_compiler.codegen.riscv import transfers_to_dma
     from pytorchsim_triton_compiler.passes.analysis import verify_spad_containment as chk
     deep = "memref<256x16xf32, 1>"
     text = _func("%d: memref<4096xf32>",
@@ -224,9 +225,9 @@ def the_check_runs_in_to_llvm_after_the_last_access_is_made_and_before_buffers_a
     from pytorchsim_triton_compiler.passes.transforms import (
         lower_runtime_attributes, materialize_spad_buffers)
     from pytorchsim_triton_compiler.passes.analysis import verify_spad_containment
-    assert verify_spad_containment not in lower.TO_LLVM, lower.TO_LLVM
-    assert (lower.TO_LLVM.index(lower_runtime_attributes)
-            < lower.TO_LLVM.index(materialize_spad_buffers))
+    assert verify_spad_containment not in codegen().TO_LLVM, codegen().TO_LLVM
+    assert (codegen().TO_LLVM.index(lower_runtime_attributes)
+            < codegen().TO_LLVM.index(materialize_spad_buffers))
 
 
 CASES = [a_vector_past_its_lanes_share_is_refused_whatever_follows_it,

@@ -10,6 +10,7 @@ import tempfile
 import types
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+from pytorchsim_triton_compiler.codegen import codegen  # noqa: E402
 from pytorchsim_triton_compiler.driver import machine  # noqa: E402
 from pytorchsim_triton_compiler import toolchain  # noqa: E402
 
@@ -17,7 +18,7 @@ toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.passes import lower  # noqa: E402
 from pytorchsim_triton_compiler.passes.analysis import verify_lane_values_stay_vector
-from pytorchsim_triton_compiler.codegen import build  # noqa: E402
+from pytorchsim_triton_compiler.codegen.riscv import build  # noqa: E402
 from pytorchsim_triton_compiler.passes.analysis import lane_moves  # noqa: E402
 
 T = machine.subtarget()
@@ -76,7 +77,7 @@ def a_hoisted_broadcast_leaves_to_llvm_with_no_lane_value_made_scalar():
 
 
 def without_the_lane_patterns_the_guard_refuses_the_extract():
-    from pytorchsim_triton_compiler.passes.conversion import pytorchsim_to_llvm as conv
+    from pytorchsim_triton_compiler.codegen.riscv import pytorchsim_to_llvm as conv
     lower_lane_values = conv.lower_lane_values
     conv.lower_lane_values = lambda module, subtarget: None
     try:
@@ -105,7 +106,7 @@ def the_guard_reads_types_so_a_wide_extract_and_an_unknown_op_are_refused_too():
 def the_guard_ends_to_llvm():
     """It is TO_LLVM's invariant check, run once the list is done, and no pass of it."""
     assert lower.LLVM_CHECKS == [verify_lane_values_stay_vector], lower.LLVM_CHECKS
-    assert verify_lane_values_stay_vector not in lower.TO_LLVM, lower.TO_LLVM
+    assert verify_lane_values_stay_vector not in codegen().TO_LLVM, codegen().TO_LLVM
 
 
 ROW_SUM = """func.func @f(%x: memref<4x64xf32, 1>, %o: memref<4x64xf32, 1>) {

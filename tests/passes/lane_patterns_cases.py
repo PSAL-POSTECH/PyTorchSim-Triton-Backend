@@ -10,6 +10,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+from pytorchsim_triton_compiler.codegen import codegen  # noqa: E402
 from pytorchsim_triton_compiler.driver import machine  # noqa: E402
 from pytorchsim_triton_compiler import toolchain  # noqa: E402
 
@@ -18,7 +19,7 @@ from mlir import ir  # noqa: E402
 from mlir.dialects import affine, arith, vector  # noqa: E402
 from pytorchsim_triton_compiler.passes.analysis import lane_moves  # noqa: E402
 from pytorchsim_triton_compiler.passes.transforms import legalize_vectors
-from pytorchsim_triton_compiler.passes.conversion import pytorchsim_to_llvm
+from pytorchsim_triton_compiler.codegen.riscv import pytorchsim_to_llvm
 from pytorchsim_triton_compiler.passes import lower
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.register_groups import LaneBroadcastRefused, LaneReductionRefused
@@ -289,7 +290,7 @@ def legalize_vectors_reads_the_patterns_table():
 
 def the_patterns_outrank_upstream_and_no_pass_of_to_llvm_is_theirs():
     assert pytorchsim_to_llvm.LANE_BENEFIT > 1, pytorchsim_to_llvm.LANE_BENEFIT
-    names = [p.__name__.rsplit(".", 1)[-1] for p in lower.TO_LLVM]
+    names = [p.__name__.rsplit(".", 1)[-1] for p in codegen().TO_LLVM]
     assert not [n for n in names if "lane" in n], names
 
 

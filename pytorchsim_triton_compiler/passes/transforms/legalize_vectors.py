@@ -355,7 +355,7 @@ def _build_lane_reduction(red, src, width, elem, loc):
     convert-pytorchsim-to-llvm has an RVV instruction for (lane_reduction_instruction)."""
     from mlir.ir import DenseI64ArrayAttr, Operation, VectorType
     from mlir.dialects import arith
-    from ..conversion.pytorchsim_to_llvm import lane_reduction_instruction
+    from ...codegen.riscv.pytorchsim_to_llvm import lane_reduction_instruction
     if red.name != "vector.reduction" or width < 2:
         return None
     kind = enum_of(red.attributes["kind"], "#vector.kind<%s>", sorted(_IDENTITY))

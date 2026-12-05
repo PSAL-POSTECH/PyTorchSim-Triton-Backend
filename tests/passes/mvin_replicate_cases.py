@@ -11,7 +11,7 @@ toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu import lower_dma  # noqa: E402
-from pytorchsim_triton_compiler.passes.conversion import transfers_to_dma  # noqa: E402
+from pytorchsim_triton_compiler.codegen.riscv import transfers_to_dma  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 
 pytorchsim.register()

@@ -453,7 +453,7 @@ def _narrow_for(ctx, e):
     width: each width is timed, so none between is skipped. With none, a kernel the stack refuses (no
     window, no room) narrows its widest streams, then the kernel's LMUL. A loop's width is legalize's
     (transform), a stream's the matmul lowering's (lower)."""
-    from ..codegen.build import narrowable
+    from ..codegen.riscv.build import narrowable
     said, stages = [], set()
     places = {("loop", n): k for n, k in e.loop_spills.items()}
     places.update({("dot", n): k for n, k in e.dot_spills.items()})
@@ -494,7 +494,7 @@ def _resume_settled(ctx, todo):
     loops promoted (convert-pytorchsim-to-llvm's LOOPS_PROMOTED), so it does not judge again a build the retry
     kept."""
     from ..passes.lower import module_states
-    from ..passes.conversion.pytorchsim_to_llvm import LOOPS_PROMOTED
+    from ..codegen.riscv.pytorchsim_to_llvm import LOOPS_PROMOTED
     lowered = ctx.path("10-lowered.mlir")
     if "lower" not in todo and os.path.exists(lowered):
         ctx.loops_settled = module_states(lowered, LOOPS_PROMOTED)

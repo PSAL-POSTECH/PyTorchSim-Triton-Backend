@@ -18,3 +18,4 @@ include = ["pytorchsim_triton_compiler*"]
 
 [tool.setuptools.package-data]
 "pytorchsim_triton_compiler.codegen" = ["*.c"]
+"pytorchsim_triton_compiler.codegen.riscv" = ["*.c"]

@@ -12,7 +12,7 @@ from pytorchsim_triton_compiler.driver import compiler  # noqa: E402
 from pytorchsim_triton_compiler import toolchain  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils import indexing_maps, ir_utils, linear_layout
 from pytorchsim_triton_compiler.passes import lower, transform
-from pytorchsim_triton_compiler.passes.conversion import pytorchsim_to_llvm
+from pytorchsim_triton_compiler.codegen.riscv import pytorchsim_to_llvm
 from pytorchsim_triton_compiler.driver.stage import StageError  # noqa: E402
 
 toolchain.ensure_bindings()
@@ -270,7 +270,7 @@ func.func @f() -> f32 {
 def a_read_global_is_kept_whatever_its_name_spells():
     """Breaks if convert-transfers-to-dma tells a global's name from its printed text, which `@"spad@"`
     loses."""
-    from pytorchsim_triton_compiler.passes.conversion import transfers_to_dma
+    from pytorchsim_triton_compiler.codegen.riscv import transfers_to_dma
     with _ctx(), ir.Location.unknown():
         m = _module(_SYMBOLS)
         transfers_to_dma._erase_globals_nothing_reads(m.operation.regions[0].blocks[0])

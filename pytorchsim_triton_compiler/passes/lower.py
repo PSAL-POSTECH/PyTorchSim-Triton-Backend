@@ -16,9 +16,7 @@ from ..driver.stage import NotAPrefetchCandidate, SpadOverflow, StageError, dump
 from . import TargetPasses, expand, forbidden, forbidden_ops, names, pass_name
 from .utils import matmul
 from .transforms import (
-    place_transfer_waits, legalize_transfers, plan_copy_node, mark_runtime_attributes,
-    lower_runtime_attributes, materialize_spad_buffers)
-from .conversion import transfers_to_dma, pytorchsim_to_llvm
+    place_transfer_waits, legalize_transfers, plan_copy_node, mark_runtime_attributes, materialize_spad_buffers)
 from .analysis import verify_supported_math, verify_spad_containment, verify_lane_values_stay_vector
 from .conversion import to_vcix, pytorchsim_extern_to_vcix
 from .utils.ir_utils import module_facts, walk
@@ -27,6 +25,7 @@ from ..dialect.pytorchsim import GatherOp, LaneIdOp
 from .utils.bank_layout import DISTRIBUTED_REDUCTION_OP
 from ..targets.compiler import PassGateError
 from ..targets import target
+from ..codegen import codegen
 
 # Where the target's LOWER_PASSES run: every pytorchsim op its units compute is its own op after them.
 TARGET_LOWER = TargetPasses("LOWER_PASSES", matmul.MATMUL_OPS + (
@@ -46,14 +45,6 @@ TO_CUSTOM = [
 # invariant checks, not passes); the scratchpad's containment is no check here: materialize-spad-buffers
 # runs verify_spad_containment first, as its precondition.
 CUSTOM_CHECKS = [verify_supported_math]
-
-TO_LLVM = [
-    lower_runtime_attributes,
-    materialize_spad_buffers,
-    transfers_to_dma,
-    pytorchsim_to_llvm,
-]
-
 
 LLVM_CHECKS = [verify_lane_values_stay_vector]
 
@@ -78,13 +69,15 @@ def _to_custom(ctx, src, custom, passes, dump, subtarget, dims):
 
 
 def recipe():
+    """The stage's passes; without a machine, TO_CUSTOM alone, as TO_LLVM is the machine's codegen's."""
     try:
         t = machine.subtarget()
     except TargetError:
         t = None
-    return [" -> ".join(names(TO_CUSTOM)) + " -> 09-custom.mlir"
-            + (f"   (subtarget {t.name})" if t else ""),
-            " -> ".join(map(pass_name, TO_LLVM)) + " -> 10-lowered.mlir"]
+    custom = " -> ".join(names(TO_CUSTOM)) + " -> 09-custom.mlir" + (f"   (subtarget {t.name})" if t else "")
+    if t is None:
+        return [custom, "<the codegen's TO_LLVM> -> 10-lowered.mlir   (no machine named)"]
+    return [custom, " -> ".join(map(pass_name, codegen(t).TO_LLVM)) + " -> 10-lowered.mlir"]
 
 
 def run(ctx):
@@ -154,9 +147,9 @@ def run(ctx):
     except (LaneBroadcastRefused, LaneReductionRefused,
             verify_spad_containment.SpadOverrun,
             materialize_spad_buffers.SpadAllocRefused,
-            pytorchsim_to_llvm.SpadReservationRefused,
             verify_lane_values_stay_vector.LaneValueMadeScalar,
-            verify_lane_values_stay_vector.ScratchpadAccessRefused) as e:
+            verify_lane_values_stay_vector.ScratchpadAccessRefused,
+            *codegen(subtarget).REFUSALS) as e:
         raise StageError("lower", str(e), artifact=custom) from e
     ctx.log(f"[lower] scratchpad reserved for {len(reserved)} global(s): "
             + " ".join(f"{n}={c}x{e}" for n, c, e in reserved))
@@ -234,11 +227,12 @@ def to_llvm(in_path, out_path, timing=False, dump=None, *, subtarget, log=None, 
         with open(in_path) as f:
             module = Module.parse(f.read())
         reserved = None
-        for p in TO_LLVM:
+        passes = codegen(subtarget).TO_LLVM
+        for p in passes:
             got = p.run(module, timing=timing, vectorlane=subtarget.vector_lanes, subtarget=subtarget,
                         dump=dump, log=log, records_kept=records_kept, promote=promote, checked=checked,
                         lap=lap)
-            if p is pytorchsim_to_llvm:
+            if p is passes[-1]:
                 reserved = got
             elif dump is not None:
                 dump(pass_name(p), module)

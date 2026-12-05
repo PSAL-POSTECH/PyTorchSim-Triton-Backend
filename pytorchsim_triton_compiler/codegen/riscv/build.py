@@ -8,12 +8,12 @@ import subprocess
 
 import yaml
 
-from ..driver import machine
-from .. import toolchain
-from ..contract import kernel_object
-from ..driver import stats
-from ..driver.stage import SpadOverflow, SpillNotAllowed, StageError, finish_tool, run_tool, start_tool
-from ..passes.analysis import lane_moves
+from ...driver import machine
+from ... import toolchain
+from ...contract import kernel_object
+from ...driver import stats
+from ...driver.stage import SpadOverflow, SpillNotAllowed, StageError, finish_tool, run_tool, start_tool
+from ...passes.analysis import lane_moves
 from . import wrapper
 
 
@@ -31,7 +31,7 @@ _ELF_SECTION = re.compile(
 
 
 def _measure_spad(elf, readelf):
-    from ..passes.conversion import pytorchsim_to_llvm
+    from . import pytorchsim_to_llvm
     r = subprocess.run([readelf, "-SW", elf], stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, text=True)
     if r.returncode != 0:
@@ -73,8 +73,8 @@ def _refuse_overlap(elf, t, stage):
 def _check_spad_budget(ctx, elf, stage, tag):
     """The ELF's .spad bytes per lane, held to its budget (contract/copy_node.budget): the whole bank for a
     kernel a copy node holds an operand of, else the double-buffer budget. What every dispatch of its TOG states."""
-    from ..contract import copy_node
-    from ..passes.transforms import plan_copy_node
+    from ...contract import copy_node
+    from ...passes.transforms import plan_copy_node
     custom = ctx.path("09-custom.mlir")
     holds = os.path.isfile(custom) and bool(plan_copy_node.held_args(custom))
     t = machine.subtarget()
@@ -199,8 +199,8 @@ def read_places(remarks):
     matmul streams carrying pytorchsim-legalize-vectors's LOOP_FILE and matmul.DOT_FILE ({loop number: its
     spills and reloads}, {matmul number: ...}); and how many neither names. Each allocation run reports its
     whole function and ends in that function's SpillReloadCopies, so a function's last run is the one read."""
-    from ..passes.utils.matmul import DOT_FILE
-    from ..passes.transforms.legalize_vectors import LOOP_FILE
+    from ...passes.utils.matmul import DOT_FILE
+    from ...passes.transforms.legalize_vectors import LOOP_FILE
     lines, last = {}, {}
     for r in _regalloc_remarks(remarks):
         fn = r.get("Function")
@@ -350,7 +350,7 @@ def build_elf(ctx, stage, tag, lowered, ll, obj, asm, wrap_c, elf,
 
     records = _write_wrapper(ctx, stage, tag, lowered, wrap_c, single_program)
 
-    from ..passes.conversion import pytorchsim_to_llvm
+    from . import pytorchsim_to_llvm
     runtime = [*wrapper.runtime_flags(), wrapper.RUNTIME_SOURCE] if records else []
     if not os.path.isfile(toolchain.RISCV_MUSL_SPECS):
         raise StageError(stage, f"the driver links against musl, and there is none at {toolchain.RISCV_MUSL}: "
@@ -374,7 +374,7 @@ def _write_wrapper(ctx, stage, tag, lowered, wrap_c, single_program):
     poison when convert_pytorchsim_to_llvm.poisoned(`lowered`) says the module carries it -- refused for a
     hand-written one; whether the kernel writes runtime attribute records, which the runtime linked beside it
     takes."""
-    from ..passes.conversion import pytorchsim_to_llvm
+    from . import pytorchsim_to_llvm
     toolchain.ensure_bindings()
     poisoned = pytorchsim_to_llvm.poisoned(lowered)
     table = None if single_program else runtime_attribute_table(lowered)
@@ -419,8 +419,8 @@ def runtime_attribute_table(lowered):
     """The attribute table the lowered module at `lowered` states (pytorchsim-lower-runtime-attributes's
     TABLE), or None."""
     import json
-    from ..passes.transforms.lower_runtime_attributes import TABLE
-    from ..passes.utils.ir_utils import module_facts
+    from ...passes.transforms.lower_runtime_attributes import TABLE
+    from ...passes.utils.ir_utils import module_facts
     toolchain.ensure_bindings()
     attrs = module_facts(lowered)[0]
     return json.loads(attrs[TABLE]) if TABLE in attrs else None
@@ -485,7 +485,7 @@ def _check_record_spills(ctx, asm, usage, decided):
 def _one_decision(ctx, no_records):
     """The widths the functional ELF, the build its spills were judged on and the cycle binary's source
     (09-custom.mlir) were all lowered at; refused by name where any two differ."""
-    from ..passes import widths
+    from ...passes import widths
     stated = {"10-lowered.mlir (the functional ELF's)": widths.read(ctx.path("10-lowered.mlir"))}
     if os.path.exists(ctx.path(no_records)):
         stated[f"{no_records} (the spill decision's)"] = widths.read(ctx.path(no_records))
@@ -499,7 +499,7 @@ def _one_decision(ctx, no_records):
 def build_kernel_object(ctx):
     """The ELF a device runs, linked and checked, and the manifest naming it. A kernel with runtime
     attribute records is judged on the build without them, whose decision its ELF takes."""
-    from ..passes.lower import NO_RECORDS
+    from ...passes.lower import NO_RECORDS
     ll = ctx.path("11-kernel.ll")
     asm = ctx.path("11-kernel.s")
     wrap_c = ctx.path("11-wrapper.c")

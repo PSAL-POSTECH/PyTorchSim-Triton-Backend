@@ -32,7 +32,7 @@ def _build_argv(t, links=None):
     starts beside another (start_tool) among them; the gcc argv whole into `links`."""
     from pytorchsim_triton_compiler.driver import machine
     from pytorchsim_triton_compiler import toolchain
-    from pytorchsim_triton_compiler.codegen import build
+    from pytorchsim_triton_compiler.codegen.riscv import build
     ran = []
 
     def record(ctx, stage, cmd, **kw):

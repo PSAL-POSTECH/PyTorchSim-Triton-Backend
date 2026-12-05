@@ -211,7 +211,7 @@ def _check_llc_counts_vector_spills(subtarget, space):
     """What build.read_places decides on: the remark's NumVectorSpills/NumVectorReloads, in total and by
     location. An llc that never writes them would read as no spill, so a spill it must make in loop 1
     has to show in both."""
-    from .codegen.build import read_places
+    from .codegen.riscv.build import read_places
     from .passes.transforms.legalize_vectors import LOOP_FILE
     with tempfile.TemporaryDirectory() as d:
         remarks = os.path.join(d, "witness.regalloc.yaml")

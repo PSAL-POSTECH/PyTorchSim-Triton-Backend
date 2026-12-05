@@ -304,6 +304,7 @@ KEYS = (
     Key(("vcix",), "vcix", {}, number=False),
     Key(("systolic_array_unit",), "togsim_unit", None, number=False),
     Key(("target",), "target_said", None, number=False),
+    Key(("codegen",), "codegen", "riscv", number=False),
     Key(("dma_load_latency_cycles",), "dma_load_latency_cycles", None),
 ) + tuple(Key(("address_map", k), k, REQUIRED) for k in ADDRESS_MAP)
 
