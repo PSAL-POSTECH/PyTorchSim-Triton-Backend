@@ -4,7 +4,7 @@ its .raw and the runtime attributes under runtime/runtime_attribute/."""
 import os
 import subprocess
 
-from ..contract import kernel_object as ko
+from ..contract import host_cpu, kernel_object as ko
 from . import launch_common
 from .launch_common import LaunchError, programs, start_records  # noqa: F401
 
@@ -23,6 +23,17 @@ def run_process(cmd, cwd, log):
     return proc
 
 
+def refuse_other_cpu(manifest, error=HostError):
+    """Raise `error` when this CPU lacks a feature the binary was built for (it would die on an illegal instruction)."""
+    built = manifest.get(ko.HOST_CPU)
+    if built is None:
+        return
+    lacks = host_cpu.missing(built["features"], host_cpu.read()["features"])
+    if lacks:
+        raise error(f"this host binary was built for a {built['model']} and needs {', '.join(lacks)}, which this CPU "
+                    f"({host_cpu.read()['model']}) lacks; compile the kernel again on this machine")
+
+
 def command(binary, manifest, raw_paths, scalar_values=None, grid=None):
     """The executable's argv for the whole `grid` (the manifest's default): the .raw paths, the record file when
     the kernel records runtime attributes, the scalars, the grid's three extents."""
@@ -37,6 +48,7 @@ def launch(binary, manifest, runtime, raw_paths, options=None, *, log, run=None,
     it records under runtime/runtime_attribute/; `run(cmd, cwd)` spawns it (run_process by default) and
     `error(message)` is the exception a failed record raises. `options`, `want_jobs` and the QEMU paths a
     caller passes are not read. `grid` is the launch's (the manifest's default)."""
+    refuse_other_cpu(manifest, error)
     spawn = run or (lambda cmd, cwd: run_process(cmd, cwd, log))
     os.makedirs(os.path.join(runtime, "dma_access"), exist_ok=True)
     start_records(runtime)

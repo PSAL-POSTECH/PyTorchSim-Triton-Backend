@@ -3,7 +3,7 @@ the link."""
 import os
 
 from ... import toolchain
-from ...contract import kernel_object
+from ...contract import host_cpu, kernel_object
 from ...driver import machine, stats
 from ...driver.stage import run_tool
 from .. import wrapper as shared
@@ -56,6 +56,7 @@ def build_kernel_object(ctx):
                    "post_vcix_ir": "09-custom.mlir" if os.path.exists(ctx.path("09-custom.mlir")) else None,
                    "llvm_ir": os.path.basename(ll), "wrapper_c": os.path.basename(wrap_c),
                    "quality": stats.FILENAME if os.path.exists(ctx.path(stats.FILENAME)) else None})
+    kernel_object.set_host_cpu(ctx.workdir, host_cpu.read())
     ctx.log(f"[binary] host binary: {out}")
     ctx.log(f"[binary] kernel object: {manifest}")
     return out

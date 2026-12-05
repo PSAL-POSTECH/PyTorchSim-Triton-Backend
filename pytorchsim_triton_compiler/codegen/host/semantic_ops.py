@@ -3,7 +3,7 @@ tiles' banks: a scratchpad tile is lane-banked (row i0 of a tile in lane i0 % la
 cross-lane op reads and writes it element by element, outside the loops over the lanes."""
 from mlir.dialects import arith, memref, scf, vector
 from mlir.ir import (
-    AffineDimExpr, AffineMapAttr, ArrayAttr, DenseElementsAttr, FloatAttr, FloatType, IndexType, InsertionPoint, IntegerAttr,
+    AffineDimExpr, AffineMapAttr, ArrayAttr, Attribute, DenseElementsAttr, FloatAttr, FloatType, IndexType, InsertionPoint, IntegerAttr,
     IntegerType, MemRefType, Operation, UnitAttr, VectorType)
 
 from ...passes import pass_name
@@ -142,7 +142,8 @@ def _vector_dim(tiles, maps, out_dims, extent, lanes):
 
 def _dot(module, lanes, op):
     """P = A x B over the tiles' indexing maps, f32 (i32 for an integer tile) accumulation, written to the whole of P.
-    Inputs are widened once; along a unit-stride output dim a row of `width` products accumulates per k as one vector."""
+    Inputs are widened once; a unit-stride output dim accumulates `width` products per k as one vector. Only these
+    float multiply-adds carry `contract` (fma)."""
     a, b, p = op.operands
     maps = [AffineMapAttr(m).value for m in ArrayAttr(op.attributes["indexing_maps"])]
     n_dims = maps[0].n_dims
@@ -163,6 +164,8 @@ def _dot(module, lanes, op):
         vdim, width = got if got else (None, None)
         ty = VectorType.get([width], acc_ty) if got else acc_ty
         steps = [extent[d] // width if d == vdim else extent[d] for d in out_dims]
+
+        contract = Attribute.parse("#arith.fastmath<contract>")
 
         def tag(x):
             if got:
@@ -185,8 +188,9 @@ def _dot(module, lanes, op):
                     else:
                         x = memref.LoadOp(flat, [at]).result
                         row.append(tag(vector.BroadcastOp(ty, x).result) if got else x)
-                prod = tag((arith.MulFOp if isf else arith.MulIOp)(row[0], row[1]).result)
-                return [tag((arith.AddFOp if isf else arith.AddIOp)(carried[0], prod).result)]
+                kw = {"fastmath": contract} if isf else {}
+                prod = tag((arith.MulFOp if isf else arith.MulIOp)(row[0], row[1], **kw).result)
+                return [tag((arith.AddFOp if isf else arith.AddIOp)(carried[0], prod, **kw).result)]
 
             zero = FloatAttr.get(acc_ty, 0.0) if isf else IntegerAttr.get(acc_ty, 0)
             if got:

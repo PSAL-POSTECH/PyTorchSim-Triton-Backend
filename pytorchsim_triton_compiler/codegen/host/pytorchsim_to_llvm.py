@@ -2,9 +2,10 @@
 lane value's broadcast as its element 0 broadcast, vector.step as a constant, and no register-group or
 scratchpad-reservation step: x86-64 and arm64 take the vectors as LLVM types."""
 from mlir.dialects import arith, vector
-from mlir.ir import Attribute, DenseI64ArrayAttr, InsertionPoint, Operation, VectorType
+from mlir.ir import ArrayAttr, Attribute, DenseI64ArrayAttr, InsertionPoint, Operation, StringAttr, VectorType
 from mlir.passmanager import PassManager
 
+from ...contract import host_cpu
 from ...passes import pass_name
 from ...passes.conversion.pytorchsim_to_llvm import STANDARD_STEPS, lower_strided_accesses
 from ...passes.utils.ir_utils import walk
@@ -48,6 +49,19 @@ def steps(module):
         op.erase()
 
 
+def prefer_vector_width(module):
+    """Ask LLVM for the widest vectors of this CPU where it keeps narrower ones (AVX-512 hosts): each function
+    carries prefer-vector-width and min-legal-vector-width."""
+    bits = host_cpu.vector_bits(host_cpu.read()["features"])
+    if bits is None:
+        return
+    pairs = [ArrayAttr.get([StringAttr.get(k), StringAttr.get(str(bits))])
+             for k in ("prefer-vector-width", "min-legal-vector-width")]
+    for op in [o for o in walk(module.operation) if o.name == "llvm.func"]:
+        have = list(ArrayAttr(op.attributes["passthrough"])) if "passthrough" in op.attributes else []
+        op.attributes["passthrough"] = ArrayAttr.get(have + pairs)
+
+
 def run(module, *, dump=None, lap=None, **_):
     """Lower `module` to the LLVM dialect in place; nothing is reserved, so no reservations are returned."""
     ctx = module.context
@@ -63,4 +77,5 @@ def run(module, *, dump=None, lap=None, **_):
         for step in STEPS:
             PassManager.parse(f"builtin.module({step})", ctx).run(module.operation)
             dump(step.split("{")[0].split("(")[-1].rstrip(")"), module)
+    prefer_vector_width(module)
     return []

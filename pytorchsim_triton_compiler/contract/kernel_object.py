@@ -21,6 +21,9 @@ ON_CHIP = "on_chip"
 """What the TOG takes the graph to keep in the scratchpad, {args, buffers}: KernelSpec.on_chip's arguments, which
 the TOG moves none of, and the buffers their loads fill, which its computes read with no writer."""
 
+HOST_CPU = "host_cpu"
+"""The CPU a host binary was built for, {model, features}: it is native code and runs only where the features are."""
+
 SPAD = "spad_bytes_per_lane"
 """The ELF's .spad section, the bytes per lane its work-items hold in the scratchpad at once: what every
 dispatch of the kernel's TOG states as its `.spad`."""
@@ -378,6 +381,11 @@ def copy_nodes(manifest):
 def set_copy_nodes(workdir, nodes):
     """State `nodes` as the existing manifest's COPY_NODES, replacing what a previous TOG stage stated."""
     _restate(workdir, COPY_NODES, list(nodes))
+
+
+def set_host_cpu(workdir, cpu):
+    """State `cpu` ({model, features}, contract/host_cpu.py) as the CPU a host binary was built for."""
+    _restate(workdir, HOST_CPU, cpu)
 
 
 def on_chip(manifest):
