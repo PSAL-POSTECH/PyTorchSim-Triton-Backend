@@ -105,7 +105,7 @@ def the_guard_reads_types_so_a_wide_extract_and_an_unknown_op_are_refused_too():
 
 def the_guard_ends_to_llvm():
     """It is TO_LLVM's invariant check, run once the list is done, and no pass of it."""
-    assert lower.LLVM_CHECKS == [verify_lane_values_stay_vector], lower.LLVM_CHECKS
+    assert codegen().LLVM_CHECKS == [verify_lane_values_stay_vector], codegen().LLVM_CHECKS
     assert verify_lane_values_stay_vector not in codegen().TO_LLVM, codegen().TO_LLVM
 
 

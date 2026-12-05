@@ -13,6 +13,11 @@ class Codegen(abc.ABC):
         last lowers to the LLVM dialect and returns the scratchpad reservations."""
 
     @property
+    def LLVM_CHECKS(self):
+        """The checks lower runs on the module TO_LLVM leaves, each a module with run(module, **opts); none here."""
+        return ()
+
+    @property
     def REFUSALS(self):
         """The exceptions of TO_LLVM's passes that end the lower stage as a compile error."""
         return ()

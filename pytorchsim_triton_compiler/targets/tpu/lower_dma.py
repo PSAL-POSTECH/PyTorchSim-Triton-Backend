@@ -502,3 +502,29 @@ def insn(func7, rs1, rs2):
     """The one spelling of a DMA instruction: custom-1, funct3 3, `func7`, its two sources as the
     caller's asm names them -- this pass's MLIR inline asm and the ELF wrapper's C alike."""
     return f".insn r CUSTOM_1, 0x3, {func7}, x0, {rs1}, {rs2}"
+
+
+def descriptor(op, vectorlane):
+    """What the descriptor `_emit_direct` packs for transfer `op` states, as the targets.compiler Descriptor a
+    codegen that moves the data itself reads: the same dims, strides, box, skips, clamps, fill and index."""
+    from mlir.ir import IntegerAttr
+    from ..compiler import Descriptor, Indirect
+    tx = _Tx(op, None, vectorlane)
+    d4, _ = _direct(tx)
+    back = sum(lo * tx.dram_stride[d] for d, (lo, _hi) in (tx.box or {}).items())
+    ind = None
+    if tx.indirect:
+        if tx.gather_axis is not None and tx.subtile is not None:
+            raise NotImplementedError(f"the index buffer holds one entry per position on axis {tx.gather_axis}, "
+                                      f"and the axis is sub-tiled: {op}")
+        dim = 0 if tx.gather_axis is None else d4.expand + tx.gather_axis + 1
+        ind = Indirect(tx.offset_buf, IntegerAttr(op.attributes["offset_stride"]).value, tx.dyn_ostride, dim,
+                       _index_lanes(tx) if dim else 0)
+    return Descriptor(
+        load=tx.dma_type == MVIN, expand=d4.expand, shape=list(d4.shape), dram=list(d4.dram), spad=list(d4.spad),
+        split=d4.vsa, lo=list(d4.lo or [0] * DMA_DIMS), hi=list(d4.hi or d4.shape), skip=d4.skip,
+        element_bytes=tx.bytes, dram_ref=tx.dram, dram_idx=tx.dram_idx, back=back, sram=tx.sram,
+        sram_idx=tx.sram_idx, masked=[(d4.expand + d, lo, hi) for d, lo, hi in tx.masked_pairs],
+        dyn_strides=[(d4.expand + d, v) for d, v in tx.dyn_strides],
+        fill=tx.masked_fill if tx.masked_pairs or tx.fill_only else 0, dyn_fill=tx.dyn_fill, indirect=ind,
+        dram_bound=bool(tx.dram_bound), pointer_tile=tx.pointer_tile)

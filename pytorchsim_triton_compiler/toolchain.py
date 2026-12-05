@@ -68,6 +68,7 @@ def _togsim_dir():
 TOGSIM_DIR = _togsim_dir()
 TOGSIM_INCLUDE = os.path.join(TOGSIM_DIR, "include")
 HOST_CXX = _env("CXX", "g++")
+HOST_CC = _env("CC", "gcc")
 
 RISCV_GCC = os.path.join(COPROCESSOR_ENV, "riscv", "bin", "riscv64-unknown-elf-gcc")
 RISCV_READELF = os.path.join(COPROCESSOR_ENV, "riscv", "bin", "riscv64-unknown-elf-readelf")
@@ -369,6 +370,8 @@ def _check_togsim_header():
         print(f"{'TOGSIM_HEADER':<20} {'ok':<8} {path}")
         print(f"{'':<29} TOGSim v{ver[0]}")
     print(f"{'HOST_CXX':<20} {'ok' if cxx else 'MISSING':<8} {cxx or HOST_CXX}")
+    cc = _which(HOST_CC)
+    print(f"{'HOST_CC':<20} {'ok' if cc else 'MISSING':<8} {cc or HOST_CC} (the host codegen's link)")
 
 
 

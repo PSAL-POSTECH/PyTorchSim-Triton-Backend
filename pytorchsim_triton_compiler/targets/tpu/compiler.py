@@ -32,6 +32,9 @@ class TpuTarget(Target):
     def sram_footprints(self, op, vectorlane, interval_of):
         return lower_dma.sram_footprints(op, vectorlane, interval_of)
 
+    def descriptor(self, op, vectorlane):
+        return lower_dma.descriptor(op, vectorlane)
+
     def max_lmul(self, loop):
         return lower_vector_functions.max_lmul(loop)
 

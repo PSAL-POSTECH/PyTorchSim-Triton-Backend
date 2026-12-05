@@ -5,11 +5,12 @@ what lets a new one be written without opening a pass.
 """
 from .base import Device, DeviceError, Launch          # noqa: F401
 from .gem5 import Gem5Device                            # noqa: F401
-from .qemu import QemuDevice                          # noqa: F401
+from .host import HostDevice                            # noqa: F401
+from .qemu import QemuDevice                            # noqa: F401
 from .togsim import TOGSimDevice                        # noqa: F401
 
 #: Every device this build can reach, by the name a caller asks for.
-REGISTRY = {d.name: d for d in (QemuDevice(), Gem5Device(), TOGSimDevice())}
+REGISTRY = {d.name: d for d in (QemuDevice(), HostDevice(), Gem5Device(), TOGSimDevice())}
 
 
 def get(name):

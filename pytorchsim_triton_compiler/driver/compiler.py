@@ -94,10 +94,10 @@ STAGE_FN = {name: _run_of(name) for name in STAGE_MODULE}
 
 STAGE_DESC = {
     "triton-compile": "triton kernel -> TTGIR -> linalg/memref/scf.for",
-    "pytorchsim-compile": "tts/linalg -> RISC-V ELF: transform, lower, binary",
+    "pytorchsim-compile": "tts/linalg -> the codegen's kernel object: transform, lower, binary",
     "transform": "the tts-level backend: the common passes, then the target's TRANSFORM_PASSES",
     "lower": "matmul, vcix, xlu, descriptors -> DMA -> LLVM",
-    "binary": "mlir-translate -> llc -> link RISC-V ELF",
+    "binary": "mlir-translate -> llc -> link the codegen's kernel object",
     "tog": "the tile-operation-graph (TOG), the tile types and the cycle ELF (--tog)",
 }
 

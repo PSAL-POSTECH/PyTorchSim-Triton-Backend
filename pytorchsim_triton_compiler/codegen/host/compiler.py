@@ -1,0 +1,19 @@
+"""HostCodegen: TO_LLVM lowers to plain LLVM over the host's memory (every lane run in turn, the scratchpad a
+plain array, each DMA a copy loop), build links a native executable of the machine it runs on."""
+from ..base import Codegen
+
+
+class HostCodegen(Codegen):
+    LAUNCHER = "runtime.host"
+    RECIPE = ["10-lowered.mlir -> mlir-translate -> opt -O3 -> llc -O3 -mcpu=native (the machine it runs on), with the C driver and the tensors' loader -> gcc -> 11-<kernel>.host, kernel.json"]
+
+    @property
+    def TO_LLVM(self):
+        from ...passes.transforms import lower_runtime_attributes, materialize_spad_buffers
+        from . import lane_loops, pytorchsim_to_llvm, spad_to_host_memory, transfers_to_copies
+        return [lower_runtime_attributes, materialize_spad_buffers, transfers_to_copies, lane_loops,
+                spad_to_host_memory, pytorchsim_to_llvm]
+
+    def build(self, ctx):
+        from .build import build_kernel_object
+        return build_kernel_object(ctx)

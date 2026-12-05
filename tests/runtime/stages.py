@@ -63,10 +63,16 @@ def stage_qemu(ctx):
         step=timer.PROF.step,
         error=lambda message, **kw: StageError("qemu", message, **kw))
 
-    device.get(ctx.spec.extra.get("device", "qemu")).launch(req)
+    device.get(ctx.spec.extra.get("device", _default_device())).launch(req)
     ctx.log("[qemu] qemu finished")
     return runtime
 
+
+
+def _default_device():
+    """The device that runs what the machine's codegen builds: the host, or QEMU."""
+    from pytorchsim_triton_compiler.driver import machine
+    return "host" if machine.subtarget().codegen == "host" else "qemu"
 
 
 def _materialise_inputs(ctx, run):

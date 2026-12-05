@@ -3,7 +3,7 @@ from ..base import Codegen
 
 
 class RiscvCodegen(Codegen):
-    LAUNCHER = "runtime.spike"
+    LAUNCHER = "runtime.qemu"
     RECIPE = ["10-lowered.mlir + the C driver -> 11-<kernel>.elf, kernel.json"]
 
     @property
@@ -12,6 +12,11 @@ class RiscvCodegen(Codegen):
         from . import pytorchsim_extern_to_vcix, pytorchsim_to_llvm, to_vcix, transfers_to_dma
         return [drop_host_alternatives, to_vcix, pytorchsim_extern_to_vcix, lower_runtime_attributes, materialize_spad_buffers,
                 transfers_to_dma, pytorchsim_to_llvm]
+
+    @property
+    def LLVM_CHECKS(self):
+        from ...passes.analysis import verify_lane_values_stay_vector
+        return [verify_lane_values_stay_vector]
 
     @property
     def REFUSALS(self):

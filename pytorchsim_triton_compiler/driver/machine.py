@@ -11,6 +11,9 @@ def _get(name):
         _LAZY[name] = globals()["_lazy_" + name]()
     return _LAZY[name]
 
+CODEGEN_ENV = "PYTORCHSIM_CODEGEN"
+"""The codegen to build with, which wins over the machine file's `codegen`: a build choice, not a property of the machine."""
+
 
 def subtarget():
     """The machine, read once per process."""
@@ -29,7 +32,11 @@ def _read_the_subtarget():
                 "supplied from here -- whoever owns the machine hands over the "
                 "whole of it. Name a machine file under $TOGSIM_DIR/configs (tpuv6e) "
                 "or give a path.")
-    return _target.load(said)
+    t = _target.load(said)
+    asked = os.environ.get(CODEGEN_ENV)
+    if asked:
+        t.codegen = asked
+    return t
 
 
 def _lazy_ISA_MAX_LMUL():

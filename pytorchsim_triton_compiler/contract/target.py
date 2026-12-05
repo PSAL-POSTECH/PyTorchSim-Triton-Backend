@@ -224,10 +224,13 @@ class Subtarget:
         return self.spad_size * self.vector_lanes
 
     def as_dict(self):
-        """The keys of the machine file the compiler reads (KEYS), as parse() took them: a key
+        """The keys of the machine file the compiler reads (KEYS) but `codegen`, a build choice that two builds of
+        one kernel object differ in, as parse() took them: a key
         unsaid is its default, one whose default is None is left out."""
         said = {}
         for key in KEYS:
+            if key.field == "codegen":
+                continue
             value = getattr(self, key.field)
             if value is None:
                 continue

@@ -38,12 +38,10 @@ TO_CUSTOM = [
     mark_runtime_attributes,
 ]
 
-# What TO_CUSTOM's and TO_LLVM's outputs must hold, checked once each list is done (the pipeline's
+# What TO_CUSTOM's output must hold, checked once each list is done (the pipeline's
 # invariant checks, not passes); the scratchpad's containment is no check here: materialize-spad-buffers
 # runs verify_spad_containment first, as its precondition.
 CUSTOM_CHECKS = [verify_supported_math, verify_host_alternatives]
-
-LLVM_CHECKS = [verify_lane_values_stay_vector]
 
 
 def _to_custom(ctx, src, custom, passes, dump, subtarget, dims):
@@ -233,7 +231,7 @@ def to_llvm(in_path, out_path, timing=False, dump=None, *, subtarget, log=None, 
                 reserved = got
             elif dump is not None:
                 dump(pass_name(p), module)
-        for check in LLVM_CHECKS if checked else ():
+        for check in codegen(subtarget).LLVM_CHECKS if checked else ():
             check.run(module, subtarget=subtarget)
             if lap is not None:
                 lap(pass_name(check))

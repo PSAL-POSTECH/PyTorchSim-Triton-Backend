@@ -415,15 +415,7 @@ def _write_wrapper(ctx, stage, tag, lowered, wrap_c, single_program):
     return bool(table)
 
 
-def runtime_attribute_table(lowered):
-    """The attribute table the lowered module at `lowered` states (pytorchsim-lower-runtime-attributes's
-    TABLE), or None."""
-    import json
-    from ...passes.transforms.lower_runtime_attributes import TABLE
-    from ...passes.utils.ir_utils import module_facts
-    toolchain.ensure_bindings()
-    attrs = module_facts(lowered)[0]
-    return json.loads(attrs[TABLE]) if TABLE in attrs else None
+from ..wrapper import runtime_attribute_table  # noqa: E402,F401
 
 
 def _relative_if_present(ctx, name):

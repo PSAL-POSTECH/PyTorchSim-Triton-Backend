@@ -1,8 +1,18 @@
 """What a target answers (Target), the base of the one class each target's backend/compiler.py defines, as a
 Triton backend's compiler.py defines its BaseBackend subclass; the passes ask it through targets.target()."""
 import abc
+import collections
 
 from ..contract.target import TargetError
+
+Descriptor = collections.namedtuple("Descriptor", (
+    "load expand shape dram spad split lo hi skip element_bytes dram_ref dram_idx back sram sram_idx masked "
+    "dyn_strides fill dyn_fill indirect dram_bound pointer_tile"))
+Indirect = collections.namedtuple("Indirect", "buffer stride dyn_stride dim lanes")
+"""What a DMA descriptor states of a transfer, for a codegen that moves the data itself (Target.descriptor): the
+four-dim `shape`, DRAM `dram` and scratchpad `spad` strides (pad dims first, `expand` of them), the dim `split` the
+lanes ride, the box `lo`/`hi` and `skip` mask, `masked` clamps and `dyn_strides` as (dim, value), the `fill`, the
+index buffer (Indirect) and the DRAM and scratchpad ends; `back` is what dram_idx is moved back by for a box."""
 
 
 class PassGateError(TargetError):
@@ -42,6 +52,11 @@ class Target(abc.ABC):
     @abc.abstractmethod
     def sram_footprints(self, op, vectorlane, interval_of):
         """What a transfer touches in each lane's bank, as its descriptor states it."""
+
+    def descriptor(self, op, vectorlane):
+        """The Descriptor of transfer `op`, for a codegen that moves the data itself; a target that states none
+        is refused where one is asked for."""
+        raise PassGateError(f"{type(self).__name__} states no DMA descriptor a codegen could walk")
 
     def lower_wait(self, op):
         """The target's wait for pytorchsim.wait `op`, written before it (the pass drops it); none here."""

@@ -45,6 +45,9 @@ def parser():
                     help="write each pass's IR to 08-passes/ and 09-passes/ (also "
                          "$PYTORCHSIM_COMPILE_DUMP_PASSES=1); off, only a spec whose expect_ir reads "
                          "one writes them")
+    ap.add_argument("--codegen", default=None,
+                    help="the codegen to build with (riscv, host), over the machine file's `codegen` "
+                         "(also $PYTORCHSIM_CODEGEN)")
     ap.add_argument("--tog", action="store_true",
                     help="also emit the tile-operation-graph (TOG) TOGSim simulates, C++ and .so")
     ap.add_argument("--list-stages", action="store_true",
@@ -79,6 +82,9 @@ def run(ap, args):
     if not os.path.exists(args.kernel):
         print(f"no such kernel file: {args.kernel}", file=sys.stderr)
         return 2
+
+    if getattr(args, "codegen", None):
+        os.environ["PYTORCHSIM_CODEGEN"] = args.codegen
 
     if getattr(args, "dump_passes", False):
         from .driver.stage import DUMP_PASSES_ENV
