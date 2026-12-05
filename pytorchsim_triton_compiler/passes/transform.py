@@ -6,6 +6,7 @@ import time
 
 from ..driver import machine
 from .. import toolchain
+from ..targets import target
 from ..contract.stop import Reason, Refusal
 from ..contract.target import TargetError
 from ..driver import stats, timer
@@ -85,6 +86,7 @@ def run(ctx):
     opts = dict(arg_numels={i: a.numel for i, a in enumerate(ctx.spec.args)},
                 grid=tuple(ctx.spec.grid))
     known = dict(opts, lanes=machine.VECTORLANE_SIZE, vlen=machine.VLEN_BITS, lmul=ctx.lmul,
+                 vector_facts=target().vector_facts(machine.subtarget()),
                  loop_lmul=dict(getattr(ctx, "loop_lmul", {})))
     first_known = [title for title, _ in ran_phases].index(MACHINE_KNOWN)
     mlir_ctx = Context()

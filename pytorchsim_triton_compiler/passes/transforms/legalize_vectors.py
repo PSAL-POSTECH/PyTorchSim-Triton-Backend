@@ -7,8 +7,7 @@ from collections import namedtuple
 from ..utils.ir_utils import (
     attrs_of, build_vector_body, elem_bits, enum_of, funcs, is_shaped, name_of, op_of, producer, walk,
     walk_ops)
-from ..utils.math_ops import RVV_MATH
-from ..utils.register_groups import GROUPS, registers_live
+from ..utils.register_pressure import registers_live
 from ..utils.bank_layout import build_a_scratchpad_alloc
 from .vectorize import LANE_SPLAT, REDUCE_LOOP, VLANE_LOOP
 from ..utils.vector_loops import REDUCE_KIND, VECTOR_LOOP
@@ -29,7 +28,7 @@ class _Fatal(Exception):
     pass
 
 
-def run(module, *, vlen, lmul, loop_lmul=None, **_opts):
+def run(module, *, vlen, lmul, vector_facts, loop_lmul=None, **_opts):
     """Per function: each loop numbered, each marked loop's width chosen and applied, the
     reductions rewritten at it, scalar transcendentals reissued, then the lane loops and the marks
     taken off."""
@@ -39,11 +38,11 @@ def run(module, *, vlen, lmul, loop_lmul=None, **_opts):
     with loc:
         for func in funcs(module):
             _number_loops(func)
-            for w in _choose_widths(func, vlen, lmul, loop_lmul or {}):
+            for w in _choose_widths(func, vlen, lmul, vector_facts, loop_lmul or {}):
                 _apply_width(w)
-                _split_accumulators(w, vlen)
-            _rewrite_reductions(func, loc)
-            _rewrite_scalar_transcendentals(func, loc)
+                _split_accumulators(w, vlen, vector_facts)
+            _rewrite_reductions(func, loc, vector_facts)
+            _rewrite_scalar_transcendentals(func, loc, vector_facts)
             _remove_vlane_loops(func)
             _remove_consumed_marks(func)
     return module
@@ -90,19 +89,20 @@ def _loop_lmul(lp, lmul, loop_lmul):
     return got
 
 
-def _register_bound(lp, vlen, widest, step):
-    """The widest LMUL of GROUPS at which what `lp`'s body keeps live at once (registers_live, each
+def _register_bound(lp, vlen, widest, step, facts):
+    """None where the codegen has no register groups; else the widest LMUL of facts.groups at which what `lp`'s body keeps live at once (registers_live, each
     value as many elements as that LMUL gives the loop's widest, at most its step) fits the register
-    file (machine.VECTOR_REGISTERS): the width a build starts at, so that it spills seldom. A value a
+    file (facts.registers): the width a build starts at, so that it spills seldom. A value a
     pure op makes from no vector (a constant, a step, a scalar's broadcast) holds none: llc makes it
     again where it is read, or takes it as a scalar operand."""
-    from ...driver.machine import VECTOR_REGISTERS
+    if not facts.groups:
+        return None
     block = lp.regions[0].blocks[0]
     ops, carried = [o.operation for o in block.operations], list(block.arguments)[1:]
-    fits = (m for m in reversed(GROUPS)
+    fits = (m for m in reversed(facts.groups)
             if registers_live(ops, carried, min(step, vlen * m // widest), vlen, free=_from_scalars)
-            <= VECTOR_REGISTERS)
-    return next(fits, GROUPS[0])
+            <= facts.registers)
+    return next(fits, facts.groups[0])
 
 
 def _from_scalars(v):
@@ -114,10 +114,10 @@ def _from_scalars(v):
             and not any(isinstance(x.type, VectorType) for x in p.operands))
 
 
-def _choose_widths(func, vlen, lmul, loop_lmul=None):
-    """Each marked loop's width: the fewest trips at most its cap (its LMUL, _loop_lmul, and its
-    register bound, _register_bound), a width dividing its step when one gives them, else the cap and
-    the remainder one tail trip (_apply_width)."""
+def _choose_widths(func, vlen, lmul, facts, loop_lmul=None):
+    """Each marked loop's width: the fewest trips at most its cap (its LMUL, _loop_lmul, and its register
+    bound, _register_bound, where the codegen has register groups), a width dividing its step when one gives
+    them, else the cap and the remainder one tail trip (_apply_width)."""
     from mlir.ir import IntegerAttr
     widths = []
     for lp in [o for o in walk(func.operation)
@@ -127,7 +127,10 @@ def _choose_widths(func, vlen, lmul, loop_lmul=None):
         widest = _get_widest_bits(body, step)
         if not widest:
             continue
-        bound = min(_loop_lmul(lp, lmul, loop_lmul or {}), _register_bound(lp, vlen, widest, step))
+        bound = _loop_lmul(lp, lmul, loop_lmul or {})
+        held = _register_bound(lp, vlen, widest, step, facts)
+        if held is not None:
+            bound = min(bound, held)
         cap = max(1, (vlen * bound) // widest)
         v = max(d for d in range(1, min(step, cap) + 1) if step % d == 0)
         if -(-step // v) > -(-step // cap):
@@ -163,17 +166,16 @@ def _apply_width(w):
     _chain_tail(w.lp, tail, w.v, w.tail)
 
 
-def _split_accumulators(w, vlen):
+def _split_accumulators(w, vlen, facts):
     """`w`'s reduce loop carries as many sets of its partial sums as the register file holds, its trips divide
-    and span together at most the widest register group (GROUPS), set j folding every j-th chunk, their ops
+    and span together at most the widest register group (facts.groups), set j folding every j-th chunk, their ops
     interleaved, combined after the loop by the loop's own combiners: the in-order core then overlaps one
     chunk's load -> combine chain with the next's, as it does within one group's registers."""
     from mlir.dialects import affine, arith
     from mlir.ir import (AffineConstantExpr, AffineExpr, AffineMap, AffineMapAttr, IndexType, InsertionPoint,
                          Operation, VectorType)
-    from ...driver.machine import VECTOR_REGISTERS
     lp = w.lp
-    if REDUCE_LOOP not in lp.attributes or w.tail or w.v == w.step:
+    if not facts.groups or REDUCE_LOOP not in lp.attributes or w.tail or w.v == w.step:
         return
     block = lp.regions[0].blocks[0]
     iv, accs = block.arguments[0], list(block.arguments)[1:]
@@ -191,7 +193,7 @@ def _split_accumulators(w, vlen):
     per = registers_live(ops[:-1], accs, w.v, vlen, free=_from_scalars)
     group = max(-(-VectorType(a.type).shape[0] * elem_bits(VectorType(a.type).element_type) // vlen) for a in accs)
     u = max(d for d in range(1, trips + 1)
-            if trips % d == 0 and d * per <= VECTOR_REGISTERS and d * group <= GROUPS[-1])
+            if trips % d == 0 and d * per <= facts.registers and d * group <= facts.groups[-1])
     if u < 2:
         return
     inits = list(lp.operands)[-len(accs):]
@@ -310,7 +312,7 @@ def _rewrite_crossers(lp, under, step, v):
     _retire([val for val, _ in made])
 
 
-def _rewrite_reductions(func, loc):
+def _rewrite_reductions(func, loc, facts):
     """Each reduction folded to a vector<1> answer -- one lane reduction, or a halving tree down
     to width 1 -- combined with its accumulator there, read in place of its vector<1> broadcast."""
     from mlir.ir import InsertionPoint
@@ -322,7 +324,7 @@ def _rewrite_reductions(func, loc):
         bcasts = [_get_reduction_broadcast(r, red) for r in red.results]
         combine = _get_combine(red, elems, loc)
         with InsertionPoint(bcasts[0]):
-            folded = _build_lane_reduction(red, srcs[0], width, elems[0], loc)
+            folded = _build_lane_reduction(red, srcs[0], width, elems[0], loc, facts)
             if width < 2:
                 answers = list(srcs)
             elif folded is not None:
@@ -350,16 +352,15 @@ def _build_one(val, elem, loc):
     return _build_element0(val, elem, loc)
 
 
-def _build_lane_reduction(red, src, width, elem, loc):
+def _build_lane_reduction(red, src, width, elem, loc, facts):
     """`src` folded by one lane reduction to vector<1>; None when `red` is not a vector.reduction
-    convert-pytorchsim-to-llvm has an RVV instruction for (lane_reduction_instruction)."""
+    the codegen folds in one instruction (facts.lane_reduces)."""
     from mlir.ir import DenseI64ArrayAttr, Operation, VectorType
     from mlir.dialects import arith
-    from ...codegen.riscv.pytorchsim_to_llvm import lane_reduction_instruction
     if red.name != "vector.reduction" or width < 2:
         return None
     kind = enum_of(red.attributes["kind"], "#vector.kind<%s>", sorted(_IDENTITY))
-    if kind is None or lane_reduction_instruction(kind, elem) is None:
+    if kind is None or facts.lane_reduces is None or not facts.lane_reduces(kind, elem):
         return None
     one_t = VectorType.get([1], elem)
     acc = arith.ConstantOp(one_t, _identity(kind, one_t)).result
@@ -441,9 +442,9 @@ def _build_reduce_tree(vs, width, elems, combine, loc):
     return vs
 
 
-def _rewrite_scalar_transcendentals(func, loc):
+def _rewrite_scalar_transcendentals(func, loc, facts):
     from mlir.ir import InsertionPoint, Operation, VectorType
-    seeds = [o for o in walk(func.operation) if _is_scalar_transcendental(o)]
+    seeds = [o for o in walk(func.operation) if _is_scalar_transcendental(o, facts)]
     if not seeds:
         return
     must, sinks, back = _find_chain_to_move(seeds)
@@ -468,15 +469,16 @@ def _rewrite_scalar_transcendentals(func, loc):
             dropped.extend(o for o in op.operands if op_of(o.owner) not in twinned)
             op.erase()
     _retire(dropped)
-    left = [o for o in walk(func.operation) if _is_scalar_transcendental(o)]
+    left = [o for o in walk(func.operation) if _is_scalar_transcendental(o, facts)]
     if left:
         raise _Fatal(f"a scalar transcendental survived reissue: {left[0]}")
 
 
-def _is_scalar_transcendental(op):
-    """A scalar float math op the base ISA has no instruction for: only a vector unit, or an
-    expansion over vectors, can compute it."""
-    return (op.name.startswith("math.") and op.name not in RVV_MATH and len(op.results) == 1
+def _is_scalar_transcendental(op, facts):
+    """A scalar float math op the vector unit has no instruction for (facts.native_math): only a vector unit,
+    or an expansion over vectors, can compute it."""
+    return (op.name.startswith("math.") and op.name not in facts.native_math
+            and len(op.results) == 1
             and not is_shaped(op.results[0]) and _is_float(op.results[0]))
 
 

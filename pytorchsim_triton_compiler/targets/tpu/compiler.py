@@ -5,7 +5,7 @@ from . import pytorchsim_tpu
 from ..compiler import Target
 from . import (
     convert_pytorchsim_to_pytorchsim_tpu, xlu, lower_convert, lower_dma, lower_vector_functions,
-    schedule_mxu_stream, schedule_vpu_stream, to_vcix)
+    schedule_mxu_stream, schedule_vpu_stream, to_vcix, vector_facts)
 
 
 class TpuTarget(Target):
@@ -34,6 +34,9 @@ class TpuTarget(Target):
 
     def descriptor(self, op, vectorlane):
         return lower_dma.descriptor(op, vectorlane)
+
+    def vector_facts(self, subtarget):
+        return vector_facts.vector_facts(subtarget)
 
     def max_lmul(self, loop):
         return lower_vector_functions.max_lmul(loop)

@@ -321,8 +321,8 @@ def widest_element_bits(loop):
 def registers_at_pops(loop, words, vlen):
     """The vector registers the epilogue `loop` holds at once where it runs at pops of `words`
     elements: what its ops (the rows' and the innermost body's, in order) and the values its loops
-    carry keep live at once (register_groups.registers_live)."""
-    from ...passes.utils.register_groups import registers_live
+    carry keep live at once (register_pressure.registers_live)."""
+    from ...passes.utils.register_pressure import registers_live
     nest, prelude, inner, post = _levels(loop)
     carried = [a for lp in nest for a in list(lp.regions[0].blocks[0].arguments)[1:]]
     return registers_live(prelude + inner + post, carried, words, vlen,

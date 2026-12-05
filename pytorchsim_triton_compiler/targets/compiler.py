@@ -2,6 +2,7 @@
 Triton backend's compiler.py defines its BaseBackend subclass; the passes ask it through targets.target()."""
 import abc
 import collections
+from dataclasses import dataclass
 
 from ..contract.target import TargetError
 
@@ -13,6 +14,17 @@ Indirect = collections.namedtuple("Indirect", "buffer stride dyn_stride dim lane
 four-dim `shape`, DRAM `dram` and scratchpad `spad` strides (pad dims first, `expand` of them), the dim `split` the
 lanes ride, the box `lo`/`hi` and `skip` mask, `masked` clamps and `dyn_strides` as (dim, value), the `fill`, the
 index buffer (Indirect) and the DRAM and scratchpad ends; `back` is what dram_idx is moved back by for a box."""
+
+
+@dataclass(frozen=True)
+class VectorFacts:
+    """What the vector passes need of the modelled vector unit: the math ops it does in one instruction, the
+    vector registers, the register-group widths and lane_reduces(kind, elem), whether one instruction folds a
+    row of `elem` by `kind`. The same for every codegen that runs the kernel."""
+    native_math: frozenset = frozenset()
+    registers: int = 0
+    groups: tuple = ()
+    lane_reduces: object = None
 
 
 class PassGateError(TargetError):
@@ -83,6 +95,11 @@ class Target(abc.ABC):
         the C++ asks of the target (its lane reduces)."""
 
     # Speed.
+
+    def vector_facts(self, subtarget):
+        """The VectorFacts of the vector unit `subtarget` models: here none (no math native, no register
+        groups, no lane reduction)."""
+        return VectorFacts()
 
     def max_lmul(self, loop):
         """The widest LMUL `loop` may take for what it computes; None: the kernel's."""

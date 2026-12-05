@@ -1,4 +1,4 @@
-"""math_ops: the math the base ISA does in one instruction (RVV_MATH) or in none (RVV_NO_INSTRUCTION,
+"""math_ops: the math the base ISA does in none (RVV_NO_INSTRUCTION,
 which llc makes a libm call nothing links), functions built from math ops (UPSTREAM_EXPANDS, DERIVE
 here). Which functions a vector unit has is its lowering's to say, under targets/."""
 
@@ -6,10 +6,6 @@ import math
 
 from ...contract.stop import Reason, Refusal
 
-
-RVV_MATH = ("math.absf", "math.sqrt", "math.rsqrt", "math.ceil", "math.floor",
-            "math.trunc", "math.roundeven", "math.round", "math.copysign",
-            "math.fma")
 
 RVV_NO_INSTRUCTION = ("arith.remf",)
 
@@ -22,7 +18,7 @@ class MathUnlowered(ValueError, Refusal):
 
 
 class Native:
-    """Scalar float ops at the current IP, built only from arith, RVV_MATH and the seven functions
+    """Scalar float ops at the current IP, built only from arith, the codegen's native math and the seven functions
     exp, log, sin, cos, tanh, erf and atan, which reach the machine as they are."""
 
     def __init__(self, elem):

@@ -326,10 +326,7 @@ def _lower_broadcast(op, rewriter, vlen):
 
 # A lane's row reduction: one vfred*/vred* over the group holding the row, the answer read at element 0.
 
-_FLOAT_REDUCE = {"add": "vfredusum", "maxnumf": "vfredmax", "minnumf": "vfredmin"}
-
-_INT_REDUCE = {"add": "vredsum", "maxsi": "vredmax", "minsi": "vredmin", "maxui": "vredmaxu",
-              "minui": "vredminu", "and": "vredand", "or": "vredor", "xor": "vredxor"}
+from ...targets.tpu.vector_facts import _FLOAT_REDUCE, _INT_REDUCE, lane_reduction_instruction  # noqa: E402
 
 _FRM_DYNAMIC = 7
 
@@ -338,16 +335,6 @@ def _kind(op):
     from ...passes.utils.ir_utils import enum_of
     return enum_of(op.attributes["kind"], "#vector.kind<%s>",
                    sorted(set(_FLOAT_REDUCE) | set(_INT_REDUCE) | {"mul", "maximumf", "minimumf"}))
-
-
-def lane_reduction_instruction(kind, elem):
-    """The RVV reduction that folds `kind` over `elem`, or None when the V extension has none."""
-    from mlir.ir import F32Type, F64Type, IntegerType
-    if isinstance(elem, (F32Type, F64Type)):
-        return _FLOAT_REDUCE.get(kind)
-    if isinstance(elem, IntegerType) and elem.width in (8, 16, 32, 64):
-        return _INT_REDUCE.get(kind)
-    return None
 
 
 def is_lane_reduction(op):

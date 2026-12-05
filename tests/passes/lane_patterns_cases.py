@@ -11,6 +11,7 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from pytorchsim_triton_compiler.codegen import codegen  # noqa: E402
+from pytorchsim_triton_compiler.targets import target  # noqa: E402
 from pytorchsim_triton_compiler.driver import machine  # noqa: E402
 from pytorchsim_triton_compiler import toolchain  # noqa: E402
 
@@ -25,6 +26,7 @@ from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.register_groups import LaneBroadcastRefused, LaneReductionRefused
 
 T = machine.subtarget()
+FACTS = target(T).vector_facts(T)
 OPIVI, OPFVV, OPMVV, OPIVX = 3, 1, 2, 4
 VRGATHER_VI = (OPIVI, 0b001100)
 VSLIDEDOWN = {(OPIVI, 0b001111), (OPIVX, 0b001111)}
@@ -207,7 +209,7 @@ def _legalized(text):
     ctx.allow_unregistered_dialects = True
     with ctx, ir.Location.unknown():
         m = ir.Module.parse(text)
-        legalize_vectors.run(m, lanes=T.vector_lanes, vlen=T.vlen_bits, lmul=8)
+        legalize_vectors.run(m, lanes=T.vector_lanes, vlen=T.vlen_bits, lmul=8, vector_facts=FACTS)
         assert m.operation.verify()
         return str(m), _count(m, vector.MultiDimReductionOp)
 
@@ -254,7 +256,7 @@ def a_kind_with_no_rvv_reduction_keeps_the_halving_tree():
         comb = COMBINER[COMBINE[kind][0 if elem[0] in "fb" else 1]]
         m = _parsed(_row(kind, elem))
         with m.context, ir.Location.unknown():
-            legalize_vectors.run(m, lanes=T.vector_lanes, vlen=T.vlen_bits, lmul=8)
+            legalize_vectors.run(m, lanes=T.vector_lanes, vlen=T.vlen_bits, lmul=8, vector_facts=FACTS)
             assert m.operation.verify()
             assert _count(m, vector.MultiDimReductionOp) == 0, (kind, elem, m)
             assert _count(m, vector.ShuffleOp) == 0, (kind, elem, m)
@@ -274,17 +276,14 @@ def a_lane_reduction_with_no_rvv_instruction_is_refused():
 # Where they live.
 
 def legalize_vectors_reads_the_patterns_table():
-    """Breaks if pytorchsim-legalize-vectors's choice of a lane reduction over a halving tree and the pattern
-    that lowers it read two tables: pytorchsim-legalize-vectors asks
-    convert_pytorchsim_to_llvm.lane_reduction_instruction,
-    the table the pattern lowers by."""
+    """Breaks if the riscv codegen's answer to pytorchsim-legalize-vectors (VectorFacts.lane_reduces) and the
+    table the pattern lowers by (convert_pytorchsim_to_llvm.lane_reduction_instruction) differ."""
     m = _parsed("func.func @f() { return }")
     with m.context:
-        names = legalize_vectors._build_lane_reduction.__code__.co_varnames
-        assert "lane_reduction_instruction" in names, \
-            "pytorchsim-legalize-vectors no longer reads convert-pytorchsim-to-llvm's table"
-        for e in (ir.F32Type.get(), ir.F16Type.get(), ir.IntegerType.get_signless(1)):
-            assert pytorchsim_to_llvm.lane_reduction_instruction("mul", e) is None, e
+        for e in (ir.F32Type.get(), ir.F16Type.get(), ir.IntegerType.get_signless(1), ir.IntegerType.get_signless(32)):
+            for k in ("add", "mul", "maxnumf", "maxsi"):
+                assert FACTS.lane_reduces(k, e) == (pytorchsim_to_llvm.lane_reduction_instruction(k, e) is not None), (k, e)
+        assert not FACTS.lane_reduces("mul", ir.F32Type.get())
         assert pytorchsim_to_llvm.lane_reduction_instruction("add", ir.F32Type.get()) == "vfredusum"
 
 

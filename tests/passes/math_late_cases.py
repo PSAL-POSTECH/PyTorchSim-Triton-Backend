@@ -11,6 +11,7 @@ sys.path.insert(0, ROOT)
 from pytorchsim_triton_compiler import toolchain  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu import lower_vector_functions as v6_vf  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils import math_ops
+from pytorchsim_triton_compiler.targets.tpu.vector_facts import RVV_MATH
 from pytorchsim_triton_compiler.passes import lower
 from pytorchsim_triton_compiler.passes.transforms import expand_unsupported_ops
 from pytorchsim_triton_compiler.passes.analysis import verify_supported_math
@@ -63,7 +64,7 @@ def shared_code_names_no_function_of_a_vector_unit():
     assert not set(v6_vf.SFU_FUNCTIONS) & set(expand_unsupported_ops.FORBIDS), expand_unsupported_ops.FORBIDS
     assert set(v6_vf.SFU_FUNCTIONS) <= set(v6_vf.FORBIDS) <= set(v6_vf.MARKERS)
     markers = set(verify_supported_math.MARKERS)
-    assert set(v6_vf.SFU_FUNCTIONS) <= markers and not set(math_ops.RVV_MATH) & markers
+    assert set(v6_vf.SFU_FUNCTIONS) <= markers and not set(RVV_MATH) & markers
 
 
 def convert_unsupported_ops_derives_what_derive_builds_and_leaves_the_rest():

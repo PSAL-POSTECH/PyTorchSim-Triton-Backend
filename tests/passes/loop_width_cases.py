@@ -13,6 +13,8 @@ from types import SimpleNamespace
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from pytorchsim_triton_compiler.codegen.riscv import retry  # noqa: E402
 from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.targets import target  # noqa: E402
+from pytorchsim_triton_compiler.driver import machine  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
@@ -21,6 +23,7 @@ from pytorchsim_triton_compiler.passes.transforms import legalize_vectors  # noq
 from pytorchsim_triton_compiler.passes.utils.ir_utils import funcs, loop_bounds, walk  # noqa: E402
 
 VLEN, LMUL = 256, 8
+FACTS = target().vector_facts(machine.subtarget())
 
 # loop 1 holds loop 2, a vector loop; loop 3 is a vector loop of its own
 TWO = """func.func @f(%m: memref<4x512xf32, 1>) {
@@ -47,7 +50,7 @@ def _widths(loop_lmul):
         legalize_vectors._number_loops(f)
         lines = sorted(ir.FileLineColLoc(lp.location).start_line for lp in walk(f.operation)
                        if isinstance(lp.opview, affine.AffineForOp))
-        widths = [w.v for w in legalize_vectors._choose_widths(f, VLEN, LMUL, loop_lmul)]
+        widths = [w.v for w in legalize_vectors._choose_widths(f, VLEN, LMUL, FACTS, loop_lmul)]
         return lines, widths
 
 
@@ -85,7 +88,7 @@ def a_runtime_loop_is_numbered_and_bounds_the_vector_loop_in_it():
         named = {type(o.opview): ir.FileLineColLoc(o.location).start_line for o in walk(f.operation)
                  if isinstance(o.opview, (scf.ForOp, affine.AffineForOp))}
         assert named == {scf.ForOp: 1, affine.AffineForOp: 2}, named
-        widths = [w.v for w in legalize_vectors._choose_widths(f, VLEN, LMUL, {1: 2})]
+        widths = [w.v for w in legalize_vectors._choose_widths(f, VLEN, LMUL, FACTS, {1: 2})]
         assert widths == [16], widths
 
 
@@ -112,7 +115,7 @@ def _legalized(step):
     with ctx, ir.Location.unknown():
         m = ir.Module.parse(_one_loop(step))
         f = next(iter(funcs(m)))
-        for w in legalize_vectors._choose_widths(f, VLEN, LMUL):
+        for w in legalize_vectors._choose_widths(f, VLEN, LMUL, FACTS):
             legalize_vectors._apply_width(w)
         loops = [loop_bounds(lp) for lp in walk(f.operation) if isinstance(lp.opview, affine.AffineForOp)]
         use = list(f.regions[0].blocks[0].operations)[-2]
@@ -199,7 +202,7 @@ def a_loop_whose_live_values_overfill_the_registers_starts_narrower():
         m = ir.Module.parse(FIVE)
         f = next(iter(funcs(m)))
         legalize_vectors._number_loops(f)
-        widths = [w.v for w in legalize_vectors._choose_widths(f, VLEN, LMUL, {})]
+        widths = [w.v for w in legalize_vectors._choose_widths(f, VLEN, LMUL, FACTS, {})]
     assert widths == [32], widths               # LMUL 4: 32 f32, not LMUL 8's 64
 
 

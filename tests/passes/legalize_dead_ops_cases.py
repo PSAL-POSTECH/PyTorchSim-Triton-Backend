@@ -6,6 +6,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from pytorchsim_triton_compiler.driver import machine  # noqa: E402
+from pytorchsim_triton_compiler.targets import target  # noqa: E402
 from pytorchsim_triton_compiler import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
@@ -16,6 +17,7 @@ from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "runtime"))
 
 T = machine.subtarget()
+FACTS = target(T).vector_facts(T)
 
 CUT = """module {
   memref.global @row_spad_128lane : memref<128xf32, 1>
@@ -87,7 +89,7 @@ def _unread_after_legalize(text):
     ctx.allow_unregistered_dialects = True
     with ctx, ir.Location.unknown():
         m = ir.Module.parse(text)
-        legalize_vectors.run(m, lanes=T.vector_lanes, vlen=T.vlen_bits, lmul=8)
+        legalize_vectors.run(m, lanes=T.vector_lanes, vlen=T.vlen_bits, lmul=8, vector_facts=FACTS)
         assert m.operation.verify()
         return [f"{o.name} -> {o.results[0].type}" for o in walk(m.operation)
                 if o.name in ("arith.constant", "vector.broadcast")
@@ -119,7 +121,7 @@ def a_reissued_scalar_chain_retires_only_values_of_ops_still_there():
         ctx.allow_unregistered_dialects = True
         with ctx, ir.Location.unknown():
             box["m"] = ir.Module.parse(CHAIN)
-            legalize_vectors.run(box["m"], lanes=T.vector_lanes, vlen=T.vlen_bits, lmul=8)
+            legalize_vectors.run(box["m"], lanes=T.vector_lanes, vlen=T.vlen_bits, lmul=8, vector_facts=FACTS)
             assert box["m"].operation.verify()
     finally:
         legalize_vectors._retire = kept
@@ -136,7 +138,7 @@ def _legalized_ops(text, as_allocs):
         m = ir.Module.parse(text)
         if as_allocs:
             to_allocs(m)
-        legalize_vectors.run(m, lanes=T.vector_lanes, vlen=T.vlen_bits, lmul=8)
+        legalize_vectors.run(m, lanes=T.vector_lanes, vlen=T.vlen_bits, lmul=8, vector_facts=FACTS)
         assert m.operation.verify()
         life = ("memref.get_global", "memref.alloc", "memref.dealloc", "memref.global")
         return [o.name for o in walk(m.operation) if o.name not in life]
@@ -157,7 +159,7 @@ def a_reissued_scalar_chain_is_one_element_wide_and_stored_as_is():
     ctx.allow_unregistered_dialects = True
     with ctx, ir.Location.unknown():
         m = ir.Module.parse(CHAIN)
-        legalize_vectors.run(m, lanes=T.vector_lanes, vlen=T.vlen_bits, lmul=8)
+        legalize_vectors.run(m, lanes=T.vector_lanes, vlen=T.vlen_bits, lmul=8, vector_facts=FACTS)
         assert m.operation.verify()
         ops = list(walk(m.operation))
         exp = [o for o in ops if o.name == "math.exp"]

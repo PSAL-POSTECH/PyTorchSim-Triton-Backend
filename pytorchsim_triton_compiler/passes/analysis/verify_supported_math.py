@@ -6,7 +6,8 @@ import sys
 from ... import toolchain
 from ...contract.stop import Reason, Refusal
 from ..utils.ir_utils import walk
-from ..utils.math_ops import RVV_MATH, RVV_NO_INSTRUCTION
+from ...targets.tpu.vector_facts import RVV_MATH
+from ..utils.math_ops import RVV_NO_INSTRUCTION
 
 toolchain.activate_bindings(sys.path)
 
