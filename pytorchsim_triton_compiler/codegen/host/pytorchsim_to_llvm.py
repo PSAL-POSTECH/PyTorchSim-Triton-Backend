@@ -12,7 +12,10 @@ from ...passes.utils.liveness import lower_program_ids
 
 NAME = pass_name(__name__)
 
-STEPS = [*STANDARD_STEPS[:-1], "convert-ub-to-llvm", STANDARD_STEPS[-1]]
+STEPS = list(STANDARD_STEPS)
+STEPS.insert(STEPS.index("convert-math-to-llvm") + 1, "convert-math-to-libm")
+STEPS.insert(STEPS.index("convert-math-to-libm") + 1, "convert-vector-to-llvm")
+STEPS.insert(len(STEPS) - 1, "convert-ub-to-llvm")
 """The standard steps, and the poison the vector lowerings leave as the ub dialect made LLVM before the casts go."""
 PIPELINE = "builtin.module(" + ",".join(STEPS) + ")"
 

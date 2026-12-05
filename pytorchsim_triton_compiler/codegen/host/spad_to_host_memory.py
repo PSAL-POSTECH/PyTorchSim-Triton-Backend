@@ -8,7 +8,7 @@ from mlir.ir import (
 
 from ...passes import pass_name
 from ...passes.utils.bank_layout import in_scratchpad
-from ...passes.utils.ir_utils import walk
+from ...passes.utils.ir_utils import elem_bits, walk
 from . import lane_loops, spad
 
 NAME = pass_name(__name__)
@@ -17,7 +17,7 @@ _VECTOR_ACCESS = ("affine.vector_load", "affine.vector_store", "vector.transfer_
                   "vector.load", "vector.store")
 _SCALAR_ACCESS = ("memref.load", "memref.store", "affine.load", "affine.store")
 _STRIDED = ("pytorchsim.strided_load", "pytorchsim.strided_store")
-_VIEWS = ("memref.reinterpret_cast", "memref.subview", "memref.collapse_shape", "memref.expand_shape",
+_VIEWS = ("pytorchsim_tpu.vpu.packed_view", "memref.reinterpret_cast", "memref.subview", "memref.collapse_shape", "memref.expand_shape",
           "memref.cast", "memref.reshape", "pytorchsim.bank_view", "memref.get_global", "builtin.unrealized_conversion_cast")
 
 
@@ -43,10 +43,18 @@ def _indices(op, first, memref_value):
 
 
 def _where(module, vectorlane, op, mem, indices):
-    """(flat global of `mem`'s buffer, the index in it of element `indices` of `mem`, in the lane `op` runs in)."""
-    flat, bank, _ = spad.flat_ref(module, spad.root_global(mem), vectorlane)
+    """(flat global of `mem`'s buffer, the index in it of element `indices` of `mem`, in the lane `op` runs in, the
+    buffer's elements one element of `mem` takes): a view of other elements (vpu.packed_view: words over bf16) is
+    addressed in the buffer's own."""
+    flat, bank, root = spad.flat_ref(module, spad.root_global(mem), vectorlane)
+    view = MemRefType(mem.type).element_type
+    ratio = elem_bits(view) // elem_bits(root)
+    if ratio < 1 or elem_bits(view) % elem_bits(root):
+        raise NotImplementedError(f"{NAME}: a view of {view} over a buffer of {root}")
     at = spad.bank_offset(mem, indices)
-    return flat, spad.lane_offset(at, _lane(op), bank)
+    if ratio != 1:
+        at = arith.MulIOp(at, spad.cst(ratio)).result
+    return flat, spad.lane_offset(at, _lane(op), bank), ratio, root
 
 
 def _flat_vector(vt):
@@ -65,17 +73,22 @@ def _rewrite_vector(module, lanes, op):
                                             or "mask" in op.attributes):
         raise NotImplementedError(f"{NAME}: a masked or windowed transfer: {op}")
     with InsertionPoint(op):
-        flat, at = _where(module, lanes, op, mem, _indices(op, mem_at + 1, mem))
+        flat, at, ratio, root = _where(module, lanes, op, mem, _indices(op, mem_at + 1, mem))
         if store:
             value = op.operands[0]
             flat_ty = _flat_vector(VectorType(value.type))
             if flat_ty != value.type:
                 value = vector.ShapeCastOp(flat_ty, value).result
+            if ratio != 1:
+                value = vector.BitCastOp(VectorType.get([flat_ty.shape[0] * ratio], root), value).result
             vector.StoreOp(value, flat, [at])
         else:
             vt = VectorType(op.results[0].type)
-            got = vector.LoadOp(_flat_vector(vt), flat, [at]).result
-            if _flat_vector(vt) != vt:
+            flat_ty = _flat_vector(vt)
+            got = vector.LoadOp(VectorType.get([flat_ty.shape[0] * ratio], root), flat, [at]).result
+            if ratio != 1:
+                got = vector.BitCastOp(flat_ty, got).result
+            if flat_ty != vt:
                 got = vector.ShapeCastOp(vt, got).result
             op.results[0].replace_all_uses_with(got)
     op.erase()
@@ -89,7 +102,9 @@ def _rewrite_scalar(module, lanes, op):
     if not in_scratchpad(mem.type):
         return False
     with InsertionPoint(op):
-        flat, at = _where(module, lanes, op, mem, _indices(op, 2 if store else 1, mem))
+        flat, at, ratio, _ = _where(module, lanes, op, mem, _indices(op, 2 if store else 1, mem))
+        if ratio != 1:
+            raise NotImplementedError(f"{NAME}: a scalar access through a view of other elements: {op}")
         if store:
             memref.StoreOp(op.operands[0], flat, [at])
         else:
@@ -105,7 +120,9 @@ def _rewrite_strided(module, lanes, op):
     if not in_scratchpad(mem.type):
         return False
     with InsertionPoint(op):
-        flat, at = _where(module, lanes, op, mem, list(op.operands)[at_mem + 1:])
+        flat, at, ratio, _ = _where(module, lanes, op, mem, list(op.operands)[at_mem + 1:])
+        if ratio != 1:
+            raise NotImplementedError(f"{NAME}: a strided access through a view of other elements: {op}")
         new = Operation.create(op.name, results=[r.type for r in op.results],
                                operands=([op.operands[0]] if store else []) + [flat, at],
                                attributes={a.name: a.attr for a in (op.attributes[i] for i in range(len(op.attributes)))})
@@ -120,6 +137,8 @@ def run(module, vectorlane=None, **_):
     refused where something else still names the scratchpad."""
     if vectorlane is None:
         raise ValueError(f"{NAME} needs the lane count: pass vectorlane=machine.VECTORLANE_SIZE.")
+    for op in [o for o in walk(module.operation) if o.name == "pytorchsim.lane_id"]:
+        _lane_id(op)
     for op in walk(module.operation):
         if op.name in _VECTOR_ACCESS:
             _rewrite_vector(module, vectorlane, op)
@@ -144,6 +163,18 @@ def _record_bytes(module, vectorlane):
             _, _, bank, elem = spad.flat_global(module, StringAttr(o.attributes["sym_name"]).value, vectorlane)
             total += bank * elem_bytes(elem)
     module.operation.attributes[SPAD_BYTES] = StringAttr.get(str(total))
+
+
+def _lane_id(op):
+    """The lane a loop over the lanes runs in, in every element."""
+    from mlir.ir import IntegerType
+    vt = VectorType(op.results[0].type)
+    with InsertionPoint(op), op.location:
+        lane = _lane(op)
+        one = arith.IndexCastOp(vt.element_type, lane).result
+        wide = vector.BroadcastOp(vt, one).result
+    op.results[0].replace_all_uses_with(wide)
+    op.erase()
 
 
 def _drop_views(module):

@@ -22,7 +22,8 @@ _PURE_PREFIXES = ("arith.", "math.", "index.")
 _PURE = {
     "affine.apply", "memref.get_global", "memref.reinterpret_cast", "memref.subview", "memref.collapse_shape",
     "memref.expand_shape", "memref.cast", "memref.extract_aligned_pointer_as_index", "memref.view", "memref.dim",
-    "pytorchsim.bank_view", "pytorchsim.program_id", "builtin.unrealized_conversion_cast"}
+    "pytorchsim.bank_view", "pytorchsim.program_id", "builtin.unrealized_conversion_cast",
+    "pytorchsim_tpu.vpu.packed_view"}
 _NOT_PURE_VECTOR = {"vector.load", "vector.store", "vector.transfer_read", "vector.transfer_write",
                     "vector.maskedload", "vector.maskedstore", "vector.gather", "vector.scatter",
                     "vector.expandload", "vector.compressstore", "vector.print"}
