@@ -13,6 +13,7 @@ from ..driver import timer
 TOG_CPP = "tog.cpp"
 TOG_SO = "tog.so"
 TILE_TYPES = "tile_types.json"
+STAMPED_IR = "09-stamped.mlir"
 
 FILENAME = "timing-tog.json"
 
@@ -44,7 +45,7 @@ def work_item(spec):
 
 def emit_tog(spec, workdir, pending=None):
     """Write tog.cpp, tog.so and tile_types.json into the kernel object, and the tile ids into its
-    post-vcix IR; with `pending` (a list), tog.so's compile is appended to it running, for finish_so."""
+    IR, in STAMPED_IR; with `pending` (a list), tog.so's compile is appended to it running, for finish_so."""
     from . import lower_to_emitc as l2e
     ctx, module, types, held, why = _skeleton(workdir, spec.on_chip + spec.prefetch)
     with ctx:
@@ -78,7 +79,7 @@ def emit_tog(spec, workdir, pending=None):
 
 
 def emit_tile_types(spec, workdir):
-    """The tile ids into the post-vcix IR and tile_types.json, without the TOG: what the cycle binary and
+    """The tile ids into STAMPED_IR and tile_types.json, without the TOG: what the cycle binary and
     the rows of its gem5 run need (the spill retry's timing)."""
     ctx, module, types, _, _ = _skeleton(workdir, spec.on_chip + spec.prefetch)
     with ctx:
@@ -88,9 +89,9 @@ def emit_tile_types(spec, workdir):
 
 
 def _skeleton(workdir, on_chip=()):
-    """The kernel object's post-vcix IR with its program ids lowered and its skeleton built, moving no argument
-    `on_chip` names, the tile ids stamped into the file: (context, module, compute types, held loads, what the
-    copy-node plan said)."""
+    """The kernel object's custom IR encoded as VCIX, its program ids lowered and its skeleton built, moving no
+    argument `on_chip` names; the encoded module with its tile ids goes to STAMPED_IR, 09-custom.mlir stays as it
+    is: (context, module, compute types, held loads, what the copy-node plan said)."""
     import pytorchsim_triton_compiler  # noqa: F401
 
     from . import build_skeleton as bs
@@ -99,16 +100,18 @@ def _skeleton(workdir, on_chip=()):
     from ..codegen.riscv import encode_vcix
     from ..passes.utils.liveness import lower_program_ids
 
-    postvcix = kernel_object.artifact(workdir, "custom_ir")
+    custom = kernel_object.artifact(workdir, "custom_ir")
+    stamped = os.path.join(workdir, STAMPED_IR)
     ctx = ir.Context()
     ctx.allow_unregistered_dialects = True
     with ctx:
-        module = ir.Module.parse(open(postvcix).read(), ctx)
+        module = ir.Module.parse(open(custom).read(), ctx)
         encode_vcix(module)
         lower_program_ids(module)
         why = copy_node_why(module)
         held = bs.held_loads(module)
-        bs.build_skeleton(module, stamped=postvcix, on_chip=on_chip)
+        bs.build_skeleton(module, stamped=stamped, on_chip=on_chip)
+        kernel_object.add_artifact(workdir, "stamped_ir", STAMPED_IR)
         types = ct._compute_types(module)
     return ctx, module, types, held, why
 

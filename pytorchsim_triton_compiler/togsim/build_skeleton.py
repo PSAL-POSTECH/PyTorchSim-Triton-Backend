@@ -738,7 +738,7 @@ def _guard_barriers(block, guards):
 
 def build_skeleton(module, stamped=None, on_chip=()):
     """Reduce `func.func @kernel` in `module` to the skeleton+API form, in place, moving no argument `on_chip`
-    names; first, every segment's tile id is stamped on its ops, and the post-vcix IR so stamped written to
+    names; first, every segment's tile id is stamped on its ops, and the encoded IR so stamped written to
     `stamped`."""
     from ..passes.transforms.mark_runtime_attributes import refuse_unrecorded
     refuse_unrecorded(module)

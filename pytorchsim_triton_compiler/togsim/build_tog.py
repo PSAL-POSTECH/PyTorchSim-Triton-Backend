@@ -620,7 +620,7 @@ def build_tog_and_mutate(module):
 
 
 def run_tog(in_path, out_path):
-    """Read the post-vcix IR at `in_path` and write its sample-tile cut to `out_path`."""
+    """Read the stamped IR at `in_path` and write its sample-tile cut to `out_path`."""
     ctx = ir.Context()
     ctx.allow_unregistered_dialects = True
     with ctx:

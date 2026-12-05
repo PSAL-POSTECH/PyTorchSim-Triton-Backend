@@ -15,7 +15,7 @@ FILENAME = "timing-cycle.json"
 
 
 def build_cycle_binary(ctx, sample=SAMPLE_MLIR, out=CYCLE_BIN):
-    """Lower the marker-annotated sample IR to a gem5-runnable binary: the post-vcix IR cut to one
+    """Lower the marker-annotated sample IR to a gem5-runnable binary: the stamped IR cut to one
     sample tile, then lower's TO_LLVM with the DMA erased, then binary's build_elf."""
     from ..passes.lower import to_llvm
 
@@ -24,7 +24,7 @@ def build_cycle_binary(ctx, sample=SAMPLE_MLIR, out=CYCLE_BIN):
     src = ctx.path(sample)
 
     with timer.PROF.step("sample-ir"):
-        run_tog(kernel_object.artifact(ctx.workdir, "custom_ir"), src)
+        run_tog(kernel_object.artifact(ctx.workdir, "stamped_ir"), src)
 
     lowered = ctx.path("10-sample-lowered.mlir")
     with timer.PROF.step("sample-lower"):
