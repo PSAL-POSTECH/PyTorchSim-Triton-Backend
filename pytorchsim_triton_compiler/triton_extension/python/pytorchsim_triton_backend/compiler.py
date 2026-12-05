@@ -51,7 +51,7 @@ def _collect(work, spec, ttir, stopped, done, metadata):
     return ttir.encode()
 
 
-def build(ttir, spec_text, tog, target, keep, metadata):
+def build(ttir, spec_text, tog, target, keep, metadata, codegen=""):
     """The ELF of `ttir` under `spec_text` from PTB's pipeline in a process of its own; its kernel object and
     artifacts go to `metadata`. Only capacity drops a config: a scratchpad or register overflow is OutOfResources.
     A named refusal is a compiler gap and, like any other stop, a RuntimeError: autotune must not hide it."""
@@ -67,7 +67,7 @@ def build(ttir, spec_text, tog, target, keep, metadata):
         env["PYTORCHSIM_COMPILE_TARGET"] = target
     done = subprocess.run([sys.executable, "-m", "pytorchsim_triton_compiler.cli",
                            os.path.join(work, "spec.json"), "--workdir", work]
-                          + (["--tog"] if tog else []),
+                          + (["--tog"] if tog else []) + (["--codegen", codegen] if codegen else []),
                           capture_output=True, text=True, env=env)
     stopped = failure.read(work) if done.returncode else None
     if stopped and stopped["kind"] == failure.SPAD_OVERFLOW:
@@ -134,13 +134,15 @@ class CPUOptions:
     pytorchsim_target: str = ""
     """The machine, a name under $TOGSIM_DIR/configs or a path; empty: PYTORCHSIM_COMPILE_TARGET."""
 
+    pytorchsim_codegen: str = ""
+    """The codegen to build with (riscv, host), passed as --codegen; empty: the machine file's own."""
+
     def __post_init__(self):
         pass
 
     def hash(self):
         fields = dict(self.__dict__, pytorchsim_target=self.pytorchsim_target
-                      or os.environ.get("PYTORCHSIM_COMPILE_TARGET", ""),
-                      pytorchsim_codegen=os.environ.get("PYTORCHSIM_CODEGEN", ""))
+                      or os.environ.get("PYTORCHSIM_COMPILE_TARGET", ""))
         key = '_'.join([f'{name}-{val}' for name, val in fields.items()])
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
@@ -192,9 +194,11 @@ class CPUBackend(BaseBackend):
         ttir = re.sub(r" \{tt\.divisibility = \d+ : i32\}", "", str(mod))
         target = options.pytorchsim_target or os.environ.get("PYTORCHSIM_COMPILE_TARGET", "")
         keep = options.pytorchsim_keep_workdir or os.environ.get("PYTORCHSIM_KEEP_WORKDIR") == "1"
-        elf = build(ttir, options.pytorchsim_spec, options.pytorchsim_tog, target, keep, metadata)
+        elf = build(ttir, options.pytorchsim_spec, options.pytorchsim_tog, target, keep, metadata,
+                    options.pytorchsim_codegen)
         metadata["rebuild"] = json.dumps({"ttir": ttir, "spec": options.pytorchsim_spec,
-                                          "tog": options.pytorchsim_tog, "target": target})
+                                          "tog": options.pytorchsim_tog, "target": target,
+                                          "codegen": options.pytorchsim_codegen})
         return elf
 
     @staticmethod
@@ -206,7 +210,8 @@ class CPUBackend(BaseBackend):
             arg["shape"] = [span]
         spec["extra"]["scalar_values"] = {**spec["extra"].get("scalar_values", {}), **scalars}
         got = {}
-        elf = build(rebuild["ttir"], json.dumps(spec), rebuild["tog"], rebuild["target"], False, got)
+        elf = build(rebuild["ttir"], json.dumps(spec), rebuild["tog"], rebuild["target"], False, got,
+                    rebuild.get("codegen", ""))
         return elf, got["kernel_object"], got["artifacts"]
 
     @staticmethod
