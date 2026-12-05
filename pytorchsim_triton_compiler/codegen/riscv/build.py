@@ -424,7 +424,7 @@ def _relative_if_present(ctx, name):
 
 def _kernel_addr_range(ctx, elf):
     """[start, stop) of the kernel's section, from the two symbols the linker defines for it."""
-    from ..passes.conversion import pytorchsim_to_llvm
+    from . import pytorchsim_to_llvm
     out = run_tool(ctx, "binary", [toolchain.RISCV_NM, elf]).stdout
     at = {parts[2]: int(parts[0], 16) for parts in map(str.split, out.splitlines()) if len(parts) == 3}
     start, stop = (at.get(f"__{edge}_{pytorchsim_to_llvm.KERNEL_SECTION}") for edge in ("start", "stop"))
