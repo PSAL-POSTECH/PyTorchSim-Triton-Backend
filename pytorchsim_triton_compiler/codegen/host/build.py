@@ -10,9 +10,6 @@ from .. import wrapper as shared
 from . import wrapper
 
 
-BF16_SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bf16.ll")
-
-
 def _host_triple():
     """The triple llc builds for by default: the machine's own."""
     import subprocess
@@ -39,15 +36,12 @@ def build_kernel_object(ctx):
     run_tool(ctx, "binary", [toolchain.OPT, "-S", "-O3", f"-mtriple={triple}", "-mcpu=native", ll, "-o", opt_ll])
     run_tool(ctx, "binary", [toolchain.LLC, "-O3", f"-mtriple={triple}", "-mcpu=native", "-relocation-model=pic",
                              "-filetype=obj", opt_ll, "-o", obj])
-    bf16_obj = ctx.path("11-bf16.o")
-    run_tool(ctx, "binary", [toolchain.LLC, "-O2", f"-mtriple={triple}", "-mcpu=native", "-relocation-model=pic",
-                             "-filetype=obj", BF16_SOURCE, "-o", bf16_obj])
     table = shared.runtime_attribute_table(lowered)
     with open(wrap_c, "w") as f:
         f.write(wrapper.generate(ctx.spec, table))
     ctx.log(f"[binary] generated wrapper {os.path.basename(wrap_c)}")
     runtime = [*shared.runtime_flags(), shared.RUNTIME_SOURCE] if table else []
-    run_tool(ctx, "binary", [toolchain.HOST_CC, "-O2", wrap_c, wrapper.PLACEMENT_SOURCE, *runtime, obj, bf16_obj, "-o", out, "-lm"])
+    run_tool(ctx, "binary", [toolchain.HOST_CC, "-O2", wrap_c, wrapper.PLACEMENT_SOURCE, *runtime, obj, "-o", out, "-lm"])
     ctx.loops_settled = True
     manifest = kernel_object.write(
         ctx.workdir, ctx.spec, machine.subtarget(), kernel_addr=[0, 0], spad_bytes_per_lane=_spad_bytes(lowered),

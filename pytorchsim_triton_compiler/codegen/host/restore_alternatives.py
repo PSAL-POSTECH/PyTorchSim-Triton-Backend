@@ -11,6 +11,7 @@ from mlir.ir import (
 from ...passes import pass_name
 from ...passes.utils.ir_utils import funcs, walk
 from ...passes.utils.unit_groups import ALTERNATIVE, ATTRS, GROUP, OPERAND, RESULT
+from .widen_lowp import bf16_bits
 
 NAME = pass_name(__name__)
 
@@ -20,12 +21,12 @@ class NotRestorable(Exception):
 
 
 class Refused(NotRestorable):
-    """A kernel this host does not run by design: it states what only a Spike run holds."""
+    """A kernel this host does not run by design: it states what only a QEMU run holds."""
 
 
 def _refuse_unrunnable(module):
     """A user-written pytorchsim_extern.vcix (an instruction no alternative states) or a pointer tile (indices that are
-    one Spike run's absolute addresses) is refused by name."""
+    one QEMU run's absolute addresses) is refused by name."""
     from ...dialect.pytorchsim import DRAM_ARG_POINTER_TILE
     from ...dialect.pytorchsim_extern import VcixOp
     for o in walk(module.operation):
@@ -33,7 +34,7 @@ def _refuse_unrunnable(module):
             raise Refused(f"{o.name}: a kernel's own vcix has no host alternative, the host runs no custom instruction")
         if o.name == "pytorchsim.transfer" and "dram_arg" in o.attributes \
                 and _int(o.attributes["dram_arg"]) == DRAM_ARG_POINTER_TILE:
-            raise Refused("a pointer tile's indices are the absolute addresses of one Spike run; the host has none")
+            raise Refused("a pointer tile's indices are the absolute addresses of one QEMU run; the host has none")
 
 
 def _int(a):
@@ -241,18 +242,7 @@ def _pack(op):
     both = Operation.create("vector.shuffle", results=[_word_vec(2 * h)], operands=[_shuffle(op.operands[0], range(h)),
                             _shuffle(op.operands[1], range(h))],
                             attributes={"mask": DenseI64ArrayAttr.get(list(range(2 * h)))}).results[0]
-    bits = []
-    for part in (0, 1):
-        u = _shuffle(both, range(part, 2 * h, 2))
-        t = _word_vec(h)
-        high = arith.ShRUIOp(u, _const(t, [16] * h)).result
-        lsb = arith.AndIOp(high, _const(t, [1] * h)).result
-        rne = arith.ShRUIOp(arith.AddIOp(arith.AddIOp(u, _const(t, [0x7FFF] * h)).result, lsb).result,
-                            _const(t, [16] * h)).result
-        nan = arith.CmpFOp(14, arith.BitcastOp(VectorType.get([h], F32Type.get()), u).result,
-                           arith.BitcastOp(VectorType.get([h], F32Type.get()), u).result).result
-        got = arith.SelectOp(nan, arith.OrIOp(high, _const(t, [0x40] * h)).result, rne).result
-        bits.append(got)
+    bits = [bf16_bits(_shuffle(both, range(part, 2 * h, 2))) for part in (0, 1)]
     t = _word_vec(h)
     word = arith.OrIOp(bits[0], arith.ShLIOp(bits[1], _const(t, [16] * h)).result).result
     return word if w == h else _shuffle(word, list(range(h)) + [0] * (w - h))

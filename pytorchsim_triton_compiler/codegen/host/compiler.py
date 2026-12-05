@@ -11,9 +11,9 @@ class HostCodegen(Codegen):
     def TO_LLVM(self):
         from ...passes.transforms import lower_runtime_attributes, materialize_spad_buffers
         from . import (
-            lane_loops, pytorchsim_to_llvm, restore_alternatives, semantic_ops, spad_to_host_memory, transfers_to_copies)
+            lane_loops, pytorchsim_to_llvm, restore_alternatives, semantic_ops, spad_to_host_memory, transfers_to_copies, widen_lowp)
         return [restore_alternatives, lower_runtime_attributes, materialize_spad_buffers, transfers_to_copies, semantic_ops, lane_loops,
-                spad_to_host_memory, pytorchsim_to_llvm]
+                spad_to_host_memory, widen_lowp, pytorchsim_to_llvm]
 
     @property
     def REFUSALS(self):
