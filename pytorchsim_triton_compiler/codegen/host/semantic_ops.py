@@ -1,13 +1,15 @@
 """convert-semantic-ops: the whole-tile ops restore_alternatives puts back (pytorchsim_host.*), as loops over the
 tiles' banks: a scratchpad tile is lane-banked (row i0 of a tile in lane i0 % lanes, trip i0 // lanes), so a
 cross-lane op reads and writes it element by element, outside the loops over the lanes."""
-from mlir.dialects import arith, memref, scf
+from mlir.dialects import arith, memref, scf, vector
 from mlir.ir import (
-    AffineDimExpr, AffineMapAttr, ArrayAttr, FloatAttr, FloatType, IndexType, InsertionPoint, IntegerAttr, IntegerType, MemRefType)
+    AffineDimExpr, AffineMapAttr, ArrayAttr, DenseElementsAttr, FloatAttr, FloatType, IndexType, InsertionPoint, IntegerAttr,
+    IntegerType, MemRefType, Operation, UnitAttr, VectorType)
 
 from ...passes import pass_name
 from ...passes.utils.ir_utils import strides_and_offset, walk
 from . import spad
+from .lane_loops import HOST
 
 NAME = pass_name(__name__)
 DOT = "pytorchsim_host.dot"
@@ -78,8 +80,69 @@ def _loops(extents, body, inits=()):
     return rec(0, [], list(inits))
 
 
+class _Tile:
+    """A dot operand: where element `idx` of it sits (a global and an offset), and whether a step along its axis
+    `pos` moves by one element. A scratchpad tile is lane-banked (axis 0 splits over the lanes); a widened copy is plain."""
+
+    def __init__(self, module, lanes, value, flat=None):
+        self.module, self.lanes, self.value, self.flat = module, lanes, value, flat
+        self.shape = list(MemRefType(value.type).shape)
+
+    def addr(self, idx):
+        if self.flat is None:
+            flat, at, _ = _at(self.module, self.lanes, self.value, idx)
+            return flat, at
+        at = idx[0]
+        for i, n in zip(idx[1:], self.shape[1:]):
+            at = arith.AddIOp(arith.MulIOp(at, spad.cst(n)).result, i).result
+        return self.flat, at
+
+    def unit(self, pos):
+        if self.flat is not None:
+            return pos == len(self.shape) - 1
+        so = strides_and_offset(self.value.type)
+        return pos >= 1 and so is not None and so[0][pos] == 1
+
+
+def _widen(module, lanes, tile, acc_ty):
+    """`tile` as a plain row-major buffer of `acc_ty`, filled once for the whole dot; (that tile, the buffer to free)."""
+    elem = MemRefType(tile.value.type).element_type
+    if str(elem) == str(acc_ty):
+        return tile, None
+    numel = 1
+    for n in tile.shape:
+        numel *= n
+    buf = memref.AllocOp(MemRefType.get([numel], acc_ty), [], []).result
+    out = _Tile(module, lanes, tile.value, buf)
+
+    def copy(ivs, _):
+        flat, at = tile.addr(ivs)
+        x = memref.LoadOp(flat, [at]).result
+        if isinstance(acc_ty, FloatType) and isinstance(elem, IntegerType):
+            x = arith.SIToFPOp(acc_ty, x).result
+        else:
+            x = (arith.ExtFOp if isinstance(acc_ty, FloatType) else arith.ExtSIOp)(acc_ty, x).result
+        f2, a2 = out.addr(ivs)
+        memref.StoreOp(x, f2, [a2])
+        return []
+    _loops(tile.shape, copy)
+    return out, buf
+
+
+def _vector_dim(tiles, maps, out_dims, extent, lanes):
+    """(the output dim the dot runs `width` elements at a time along, width), or None: the innermost output dim that is
+    unit-stride in every tile having it and whose extent is a multiple of the width (the lanes, or the extent if less)."""
+    for d in reversed(out_dims):
+        width = min(lanes, extent[d])
+        poss = [[e.position for e in m.results] for m in maps]
+        if extent[d] % width == 0 and all(d not in r or t.unit(r.index(d)) for t, r in zip(tiles, poss)):
+            return d, width
+    return None
+
+
 def _dot(module, lanes, op):
-    """P = A x B over the tiles' indexing maps, f32 (i32 for an integer tile) accumulation, written to the whole of P."""
+    """P = A x B over the tiles' indexing maps, f32 (i32 for an integer tile) accumulation, written to the whole of P.
+    Inputs are widened once; along a unit-stride output dim a row of `width` products accumulates per k as one vector."""
     a, b, p = op.operands
     maps = [AffineMapAttr(m).value for m in ArrayAttr(op.attributes["indexing_maps"])]
     n_dims = maps[0].n_dims
@@ -91,36 +154,54 @@ def _dot(module, lanes, op):
             extent[d] = size if extent[d] is None else min(extent[d], size)
     out_dims = [e.position for e in maps[2].results]
     red = [d for d in range(n_dims) if d not in out_dims]
-    pe = MemRefType(p.type).element_type
-    acc_ty = pe
+    acc_ty = MemRefType(p.type).element_type
+    isf = isinstance(acc_ty, FloatType)
     with InsertionPoint(op), op.location:
+        widened = [_widen(module, lanes, _Tile(module, lanes, v), acc_ty) for v in (a, b)]
+        tiles = [w[0] for w in widened] + [_Tile(module, lanes, p)]
+        got = _vector_dim(tiles, maps, out_dims, extent, lanes)
+        vdim, width = got if got else (None, None)
+        ty = VectorType.get([width], acc_ty) if got else acc_ty
+        steps = [extent[d] // width if d == vdim else extent[d] for d in out_dims]
+
+        def tag(x):
+            if got:
+                (x.owner if hasattr(x, "owner") else x).operation.attributes[HOST] = UnitAttr.get()
+            return x
+
         def outer(ivs, _):
             idx = [None] * n_dims
             for d, v in zip(out_dims, ivs):
-                idx[d] = v
+                idx[d] = arith.MulIOp(v, spad.cst(width)).result if d == vdim else v
 
             def inner(rivs, carried):
                 for d, v in zip(red, rivs):
                     idx[d] = v
-                got = []
-                for v, m in ((a, maps[0]), (b, maps[1])):
-                    flat, at, elem = _at(module, lanes, v, _map_dims(m, idx))
-                    x = memref.LoadOp(flat, [at]).result
-                    if isinstance(acc_ty, FloatType) and isinstance(elem, IntegerType):
-                        x = arith.SIToFPOp(acc_ty, x).result
-                    elif str(elem) != str(acc_ty):
-                        x = (arith.ExtFOp if isinstance(acc_ty, FloatType) else arith.ExtSIOp)(acc_ty, x).result
-                    got.append(x)
-                prod = (arith.MulFOp if isinstance(acc_ty, FloatType) else arith.MulIOp)(got[0], got[1]).result
-                return [(arith.AddFOp if isinstance(acc_ty, FloatType) else arith.AddIOp)(carried[0], prod).result]
+                row = []
+                for t, m in zip(tiles[:2], maps[:2]):
+                    flat, at = t.addr(_map_dims(m, idx))
+                    if vdim in [e.position for e in m.results]:
+                        row.append(tag(Operation.create("vector.load", results=[ty], operands=[flat, at]).results[0]))
+                    else:
+                        x = memref.LoadOp(flat, [at]).result
+                        row.append(tag(vector.BroadcastOp(ty, x).result) if got else x)
+                prod = tag((arith.MulFOp if isf else arith.MulIOp)(row[0], row[1]).result)
+                return [tag((arith.AddFOp if isf else arith.AddIOp)(carried[0], prod).result)]
 
-            zero = arith.ConstantOp(acc_ty, FloatAttr.get(acc_ty, 0.0) if isinstance(acc_ty, FloatType)
-                                    else IntegerAttr.get(acc_ty, 0)).result
-            (total,) = _loops([extent[d] for d in red], inner, [zero])
-            flat, at, _ = _at(module, lanes, p, _map_dims(maps[2], idx))
-            memref.StoreOp(total, flat, [at])
+            zero = FloatAttr.get(acc_ty, 0.0) if isf else IntegerAttr.get(acc_ty, 0)
+            if got:
+                zero = DenseElementsAttr.get_splat(ty, zero)
+            (total,) = _loops([extent[d] for d in red], inner, [tag(arith.ConstantOp(ty, zero).result)])
+            flat, at = tiles[2].addr(_map_dims(maps[2], idx))
+            if got:
+                tag(Operation.create("vector.store", results=[], operands=[total, flat, at]))
+            else:
+                memref.StoreOp(total, flat, [at])
             return []
-        _loops([extent[d] for d in out_dims], outer)
+        _loops(steps, outer)
+        for _t, buf in widened:
+            if buf is not None:
+                memref.DeallocOp(buf)
     op.erase()
 
 

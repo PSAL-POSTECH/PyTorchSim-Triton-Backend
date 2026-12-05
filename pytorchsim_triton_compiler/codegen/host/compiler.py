@@ -17,8 +17,9 @@ class HostCodegen(Codegen):
 
     @property
     def REFUSALS(self):
-        from . import restore_alternatives
-        return (restore_alternatives.Refused,)
+        from .restore_alternatives import NotRestorable
+        from .spad import SpadNotHostable
+        return (NotRestorable, SpadNotHostable)
 
     def build(self, ctx):
         from .build import build_kernel_object

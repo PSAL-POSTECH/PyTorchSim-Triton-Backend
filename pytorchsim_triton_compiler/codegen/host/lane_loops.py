@@ -7,7 +7,7 @@ lane value is shared by every lane. The lanes are independent between two interr
 cross-lane units (kept out of this codegen) would otherwise break."""
 from mlir.dialects import arith, memref, scf
 from mlir.ir import (
-    DenseElementsAttr, FloatAttr, FloatType, InsertionPoint, IntegerAttr, IntegerType, MemRefType, Operation,
+    DenseElementsAttr, FloatAttr, FloatType, IndexType, InsertionPoint, IntegerAttr, IntegerType, MemRefType, Operation,
     RankedTensorType, StringAttr, TypeAttr, UnitAttr, VectorType)
 
 from ...passes import pass_name
@@ -17,6 +17,8 @@ from . import spad
 NAME = pass_name(__name__)
 LANE = "pytorchsim.lane"
 """The attribute of the loop over the lanes: its induction variable is the lane the ops inside run in."""
+HOST = "pytorchsim.host_vector"
+"""The attribute of a vector op that works on the host's memory whole (semantic_ops' dot): no lane runs it."""
 
 _PURE_PREFIXES = ("arith.", "math.", "index.")
 _PURE = {
@@ -82,7 +84,9 @@ class _Kinds:
             self.kind[o] = "TERMINATOR"
             return
         vin, vout = _vectors(o, "in"), _vectors(o, "out")
-        if _pure(o):
+        if HOST in o.attributes:
+            self.kind[o] = "BARRIER"
+        elif _pure(o):
             if not vin and not vout:
                 self.kind[o] = "TRANSPARENT"
             elif all(v in self.inv for v in vin):
@@ -231,6 +235,8 @@ class _Pass:
             self.loop(o)
         elif o.name in ("scf.if", "affine.if"):
             self.branch(o)
+        elif o.name == "scf.while":
+            self.loop_while(o)
         else:
             raise NotImplementedError(f"{NAME}: {o.name} holds both vector ops and scalar side effects")
 
@@ -254,6 +260,13 @@ class _Pass:
         for k, slot, yielded in homes:
             self.copy(slot, yielded, InsertionPoint(term))
             term.operands[k] = body.arguments[1 + k]
+
+    def loop_while(self, o):
+        """A while that carries scalars only: each of its two regions' ops by the same runs."""
+        if any(not isinstance(v.type, (IntegerType, FloatType, IndexType)) for v in list(o.operands) + list(o.results)):
+            raise NotImplementedError(f"{NAME}: scf.while carries a vector or a buffer")
+        for reg in o.regions:
+            self.block(reg.blocks[0])
 
     def branch(self, o):
         homes = []

@@ -325,9 +325,12 @@ def _follow(groups, eups, block, queues):
                     back = _cast(got, res_ty)
                 res.replace_all_uses_with(back)
         elif o.regions and len(o.regions[0].blocks) and _holds(o, eups):
-            if o.name not in ("affine.for", "scf.for"):
+            if o.name == "scf.if":
+                _follow_if(groups, eups, o, queues)
+            elif o.name in ("affine.for", "scf.for"):
+                _follow_loop(groups, eups, o, queues)
+            else:
                 raise NotRestorable(f"an EUP group inside {o.name}")
-            _follow_loop(groups, eups, o, queues)
 
 
 def _follow_loop(groups, eups, loop, queues):
@@ -358,6 +361,50 @@ def _follow_loop(groups, eups, loop, queues):
     for n, q in inner.items():
         if n not in outs:
             pass
+
+
+def _follow_if(groups, eups, op, queues):
+    """Each arm followed from the queue the if is entered with; what an arm leaves in a queue and the other arm
+    leaves otherwise (or not at all) is carried as results of the if, a queue left alike costs nothing."""
+    held = [n for n in sorted(eups) if _holds_group(op, n)]
+    arms = []
+    for reg in op.regions:
+        left = {n: list(queues.get(n, [])) for n in held}
+        if len(reg.blocks):
+            _follow(groups, eups, reg.blocks[0], left)
+        arms.append(left)
+    if len(arms) == 1:
+        arms.append({n: list(queues.get(n, [])) for n in held})
+    for n in held:
+        if len(arms[0][n]) != len(arms[1][n]):
+            raise NotRestorable(f"group {n}: the arms of an if leave its queue {len(arms[0][n])} and {len(arms[1][n])} deep")
+    carried = [(n, k) for n in held for k in range(len(arms[0][n])) if arms[0][n][k] != arms[1][n][k]]
+    new = _rebuild_if(op, [[arm[n][k] for n, k in carried] for arm in arms]) if carried else None
+    for n in held:
+        queues[n] = [new.results[len(op.results) + carried.index((n, k))] if (n, k) in carried else arms[0][n][k]
+                     for k in range(len(arms[0][n]))]
+    if new is not None:
+        for a, b in zip(op.results, new.results):
+            a.replace_all_uses_with(b)
+        op.erase()
+
+
+def _rebuild_if(op, extra):
+    """`op` (scf.if) again with results for the values `extra[arm]` each arm yields after its own; the new op."""
+    from ...passes.utils.ir_utils import clone_ops
+    with InsertionPoint(op), op.location:
+        new = Operation.create("scf.if", results=[r.type for r in op.results] + [v.type for v in extra[0]],
+                               operands=list(op.operands), regions=2)
+    for reg, tail, out in zip(list(op.regions) + [None] * 2, extra, new.regions):
+        blk = out.blocks.append()
+        ops, mapping = [], {}
+        if reg is not None and len(reg.blocks):
+            ops = [x.operation for x in reg.blocks[0].operations]
+            clone_ops(ops[:-1] if ops[-1].name == "scf.yield" else ops, mapping, InsertionPoint(blk))
+        yielded = [mapping.get(v, v) for v in ops[-1].operands] if ops and ops[-1].name == "scf.yield" else []
+        with InsertionPoint(blk), op.location:
+            Operation.create("scf.yield", results=[], operands=yielded + [mapping.get(v, v) for v in tail])
+    return new
 
 
 def _holds_group(op, n):
