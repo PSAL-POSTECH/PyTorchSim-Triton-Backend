@@ -26,3 +26,15 @@ class RiscvCodegen(Codegen):
     def build(self, ctx):
         from .build import build_kernel_object
         return build_kernel_object(ctx)
+
+    def judge(self, ctx):
+        from . import retry
+        return retry.judge(ctx)
+
+    def retry_failed(self, ctx, error):
+        from . import retry
+        return retry.retry_failed(ctx, error)
+
+    def settled(self, ctx):
+        from . import retry
+        return retry.settled(ctx)

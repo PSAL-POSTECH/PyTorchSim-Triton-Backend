@@ -85,12 +85,8 @@ class Ctx:
         self.loop_lmul = {}     # loop number (legalize-vectors') -> the LMUL a retry narrowed it to
         self.dot_lmul = {}      # matmul number (matmul.DOT_FILE) -> the LMUL a retry narrowed it to
         self.dot_widths = {}    # matmul number -> the LMUL its stream was built at (the lower stage's)
-        self.spill_kept = set()  # ("loop" | "dot", number) whose narrowing relieved none of its spills
-        self.spill_last = None   # [(place, its width before, its spills before)] the last retry narrowed
         self.loops_settled = False  # the retry's widths stand: lower promotes one-trip loops, a spill stays
-        self.spills = None       # the build's spills a narrower width may relieve (SpillNotAllowed)
-        self.retry_best = None   # ((lmul, loop_lmul, dot_lmul), the tile cycles gem5 timed them at)
-        self.retries = 0         # the builds the retry added (compiler.max_retries bounds them)
+        self.retry = None
         self.dump_passes = dump_passes_asked()  # each pass's IR to 08-passes/, 09-passes/
         self.grid_bound = tuple(getattr(spec, "grid", ()))  # the extent per axis the compile assumes
         self.tool_reuse = {}     # _reuse_key -> what that call left (outputs, stdout, stderr): start_tool

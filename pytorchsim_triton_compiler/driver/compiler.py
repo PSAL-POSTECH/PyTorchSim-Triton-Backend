@@ -27,6 +27,7 @@ from . import stats, timer
 from ..contract.stop import Reason, Refusal
 from .stage import Ctx, ExpectIrMismatch, NotAPrefetchCandidate, SpadOverflow, SpillNotAllowed, StageError
 from ..targets import target
+from ..codegen import codegen
 
 
 # --------------------------------------------------------------------------
@@ -319,11 +320,8 @@ def _run_stages(spec, kernel_path, workdir, from_stage="triton-compile", to_stag
                     held = (name, label, e, time.time() - t0)
         except StageError as e:
             dt = time.time() - t0
-            narrowed = None
-            if isinstance(e, SpillNotAllowed) and ctx.retries < max_retries():
-                narrowed = _narrow_for(ctx, e)
+            narrowed = codegen().retry_failed(ctx, e)
             if narrowed:
-                ctx.retries += 1
                 again, narrowed = narrowed
                 print(f"{label} RETRY ({dt:.1f}s)  {e}, which we do not allow; "
                       f"again from {again} with {narrowed}")
@@ -358,18 +356,20 @@ def _run_stages(spec, kernel_path, workdir, from_stage="triton-compile", to_stag
             return _report_held(ctx, spec, kernel_path, held)
         if name == "binary" and not ctx.loops_settled:
             try:
-                with timer.PROF.stage("retry-judge"):   # gem5 timing the build, when it spills
-                    again, said = _judge_spills(ctx)
+                with timer.PROF.stage("retry-judge"):
+                    judged = codegen().judge(ctx)
             except StageError as e:
                 _write_failure(ctx, name, e)
                 _report_failure(ctx, spec, kernel_path, label, name, time.time() - t0, e)
                 return False
-            print(f"{label} AGAIN  {said}; again from {again}")
-            ctx.log(f"[retry] {said}; again from {again}")
-            todo, i = _rewind_to(todo, i, again)
-            _clear_expect_ir(ctx, todo[i:])
-            checked_ir.clear()
-            held = None
+            if judged is not None:
+                again, said = judged
+                print(f"{label} AGAIN  {said}; again from {again}")
+                ctx.log(f"[retry] {said}; again from {again}")
+                todo, i = _rewind_to(todo, i, again)
+                _clear_expect_ir(ctx, todo[i:])
+                checked_ir.clear()
+                held = None
 
     return _report_finished(ctx, spec, todo, whole, checked_ir)
 
@@ -387,121 +387,11 @@ def _report_held(ctx, spec, kernel_path, held, later=None):
     return False
 
 
-def _judge_spills(ctx):
-    """The retry's step after a build: (the stage to build again from, why). A first build that spills
-    nothing a narrower width relieves settles its widths. Any other is timed by gem5 (its tile cycles,
-    the one-trip loops promoted as they will run): a narrowing, spilling or not, that is not fewer than
-    the widths before took brings those back, settled -- spills cost less than the narrower stream can;
-    one that spills nothing and is fewer settles; one that spills has the places llc names narrowed
-    (_narrow_for) and built again, at most max_retries() times. Settled, lower promotes the one-trip
-    loops and builds once more. A kernel no TOG replays (a stop the tog stage declares) is narrowed on
-    its spills alone."""
-    from ..togsim.measure import tile_cycles
-    e, ctx.spills = ctx.spills, None
-    best = ctx.retry_best
-    narrowed_from = best is not None and best[1] is not None
-    if e is None and not narrowed_from:
-        ctx.loops_settled = True
-        return "lower", "the widths stand: lower promotes the one-trip loops"
-    try:
-        cycles = tile_cycles(ctx)
-    except Refusal as why:
-        cycles = None
-        ctx.log(f"[retry] the build cannot be timed ({type(why).__name__}: {why}); "
-                + ("narrowed on its spills alone" if e is not None else "its widths stand"))
-    if cycles is not None and narrowed_from and cycles >= best[1]:
-        (ctx.lmul, loops, dots), ctx.loops_settled = best[0], True
-        ctx.loop_lmul, ctx.dot_lmul = dict(loops), dict(dots)
-        return "transform", (f"narrower took {cycles} cycles, not fewer than {best[1]}: the widths "
-                             f"before stand")
-    if e is None:
-        ctx.loops_settled = True
-        took = "" if cycles is None else f"narrower took {cycles} cycles, fewer than {best[1]}, spilling nothing: "
-        return "lower", f"{took}the widths stand: lower promotes the one-trip loops"
-    ctx.retry_best = ((ctx.lmul, dict(ctx.loop_lmul), dict(ctx.dot_lmul)), cycles)
-    timed = cycles if cycles is not None else "untimed"
-    if ctx.retries >= max_retries():
-        ctx.loops_settled = True
-        return "lower", f"{ctx.retries} retries spent: the widths at {timed} cycles stand"
-    ctx.retries += 1
-    ctx.spill_last = None
-    narrowed = _narrow_for(ctx, e)
-    if narrowed is None:
-        ctx.loops_settled = True
-        return "lower", f"{timed} cycles and nothing narrower to try: the widths stand"
-    return narrowed[0], f"{timed} cycles with spills: {narrowed[1]}"
-
-
-def max_retries():
-    """The builds a retry may add: one per halving from the ISA's widest LMUL to 1, as each retry
-    halves at least the places it narrows (machine.ISA_MAX_LMUL)."""
-    from .machine import ISA_MAX_LMUL
-    return ISA_MAX_LMUL.bit_length() - 1
-
-
-def _width_of(ctx, place):
-    kind, n = place
-    return ctx.loop_lmul.get(n, ctx.lmul) if kind == "loop" else ctx.dot_widths.get(n, 1)
-
-
-def _set_width(ctx, place, width):
-    kind, n = place
-    (ctx.loop_lmul if kind == "loop" else ctx.dot_lmul)[n] = width
-
-
-def _narrow_for(ctx, e):
-    """One step of the retry, on the places llc named for a spill: (the stage to build again from,
-    what was done), or None when nothing can be. The places the last step narrowed are judged
-    first, each on its own: one whose own spills did not drop gets its width back and is kept
-    (spill_kept). Then every place a narrower width may relieve is narrowed, together, to half its
-    width: each width is timed, so none between is skipped. With none, a kernel the stack refuses (no
-    window, no room) narrows its widest streams, then the kernel's LMUL. A loop's width is legalize's
-    (transform), a stream's the matmul lowering's (lower)."""
-    from ..codegen.riscv.build import narrowable
-    said, stages = [], set()
-    places = {("loop", n): k for n, k in e.loop_spills.items()}
-    places.update({("dot", n): k for n, k in e.dot_spills.items()})
-    for place, width, before in ctx.spill_last or ():
-        if places.get(place, 0) >= before:
-            _set_width(ctx, place, width)
-            ctx.spill_kept.add(place)
-            stages.add("transform" if place[0] == "loop" else "lower")
-            said.append(f"LMUL {width} again in {place[0]} {place[1]} (narrower relieved none of its "
-                        f"{before})")
-    ctx.spill_last = None
-    relieve = narrowable(ctx, e.loop_spills, e.dot_spills)
-    if relieve:
-        ctx.spill_last = []
-        for place in sorted(relieve):
-            width = _width_of(ctx, place)
-            new = max(1, width // 2)
-            _set_width(ctx, place, new)
-            ctx.spill_last.append((place, width, relieve[place]))
-            stages.add("transform" if place[0] == "loop" else "lower")
-            said.append(f"LMUL {new} in {place[0]} {place[1]} ({relieve[place]})")
-    if said:
-        return ("transform" if "transform" in stages else "lower"), ", ".join(said)
-    widest = max(ctx.dot_widths.values(), default=1)
-    if widest > 1:
-        dots = [n for n, w in ctx.dot_widths.items() if w == widest]
-        for n in dots:
-            ctx.dot_lmul[n] = widest // 2
-        return "lower", f"the stack refuses them: LMUL {widest // 2} in the widest streams {dots}"
-    if ctx.lmul > 1:
-        ctx.lmul //= 2
-        return "transform", f"LMUL {ctx.lmul}"
-    return None
-
-
 def _resume_settled(ctx, todo):
-    """A run that starts past lower is settled when its 10-lowered.mlir was built with the one-trip
-    loops promoted (convert-pytorchsim-to-llvm's LOOPS_PROMOTED), so it does not judge again a build the retry
-    kept."""
-    from ..passes.lower import module_states
-    from ..codegen.riscv.pytorchsim_to_llvm import LOOPS_PROMOTED
-    lowered = ctx.path("10-lowered.mlir")
-    if "lower" not in todo and os.path.exists(lowered):
-        ctx.loops_settled = module_states(lowered, LOOPS_PROMOTED)
+    """A run that starts past lower is settled when the codegen finds its 10-lowered.mlir built with the
+    retry's widths kept, so it does not judge again a build the retry kept."""
+    if "lower" not in todo:
+        ctx.loops_settled = codegen().settled(ctx)
 
 
 def _rewind_to(todo, at, stage):

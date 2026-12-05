@@ -14,7 +14,7 @@ from ...contract import kernel_object
 from ...driver import stats
 from ...driver.stage import SpadOverflow, SpillNotAllowed, StageError, finish_tool, run_tool, start_tool
 from ...passes.analysis import lane_moves
-from . import wrapper
+from . import retry, wrapper
 
 
 _LL_ELEM_BITS = {"i8": 8, "i16": 16, "i32": 32, "i64": 64, "i128": 128,
@@ -228,15 +228,15 @@ def read_places(remarks):
 
 def narrowable(ctx, loops, dots):
     """The places llc names for a spill that a narrower width may relieve: a loop or a matmul stream
-    wider than one register the retry has not found its width does nothing for (ctx.spill_kept)."""
+    wider than one register the retry has not found its width does nothing for (retry.state(ctx).spill_kept)."""
     out = {("loop", n): k for n, k in loops.items() if ctx.loop_lmul.get(n, ctx.lmul) > 1}
     out.update({("dot", n): k for n, k in dots.items() if ctx.dot_widths.get(n, 1) > 1})
-    return {p: k for p, k in out.items() if p not in ctx.spill_kept}
+    return {p: k for p, k in out.items() if p not in retry.state(ctx).spill_kept}
 
 
 def _check_stack_is_allowed(ctx, asm, obj, usage):
     """A spill a narrower loop or matmul stream may relieve is handed to the retry, which times the
-    build and narrows those places while that takes fewer cycles (driver.compiler._judge_spills). What no
+    build and narrows those places while that takes fewer cycles (codegen.riscv.retry.judge). What no
     narrowing relieves is allowed where the stack fits, as any spill is."""
     with open(asm) as f:
         text = f.read()
@@ -270,7 +270,7 @@ def _check_stack_is_allowed(ctx, asm, obj, usage):
                 ctx.log("[binary] spill not allowed: the stack does not fit above the tiles")
                 raise err
             ctx.log("[binary] a narrower loop or matmul stream may relieve them: the retry judges")
-            ctx.spills = err
+            retry.state(ctx).spills = err
     if not fits:
         raise StageError(
             "binary",

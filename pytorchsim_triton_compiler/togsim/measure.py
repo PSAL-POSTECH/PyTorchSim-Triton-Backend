@@ -1,6 +1,6 @@
 """The cycles gem5 times a build at: its tile types and one-tile binary made (stage tog's, without the
 TOG), the cycle binary run on the model's gem5 machine, every call of every tile summed. The spill retry
-compares two widths by it (driver.compiler._judge_spills)."""
+compares two widths by it (codegen.riscv.retry.judge)."""
 import json
 import subprocess
 

@@ -35,3 +35,18 @@ class Codegen(abc.ABC):
     @abc.abstractmethod
     def RECIPE(self):
         """What stage binary does, as a line of --list-stages."""
+
+    def judge(self, ctx):
+        """After a build whose widths are not settled (ctx.loops_settled): (the step to build again from, why)
+        to build again, or None when this build stands; none here (one build, nothing to judge)."""
+        return None
+
+    def retry_failed(self, ctx, error):
+        """After a build that failed with `error`: (the step to build again from, what was changed) to
+        build again, or None when the failure stands; none here."""
+        return None
+
+    def settled(self, ctx):
+        """Whether the kernel's 10-lowered.mlir was built with its widths settled, for a run resumed past
+        lower; no widths to settle here."""
+        return False
