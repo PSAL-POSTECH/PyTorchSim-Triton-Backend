@@ -8,14 +8,13 @@ from ...contract.kernel_object import (
 from .. import wrapper as shared
 from ..wrapper import (  # noqa: F401
     C_TYPE, RUNTIME_SOURCE, _program_key, find_override, runtime_flags)
+from . import transfers_to_dma as dma
 from .pytorchsim_to_llvm import KERNEL_SECTION, SPAD_POISON_BYTES_SYMBOL, SPAD_POISON_WORD_SYMBOL
 
 
 def _name_program(subtarget):
-    """The dma_index_key that names this program to the model, spelled by the subtarget's target; nothing
-    reads it since the model's index dumps are gone."""
-    from ...targets import target
-    dma = target(subtarget)
+    """The dma_index_key that names this program to the model; nothing reads it since the model's index dumps
+    are gone."""
     key = _program_key()
     return (f'    __asm__ volatile("{dma.insn(dma.INDEX_KEY, "%0", "x0")}" '
             f': : "r"({key}) : "memory");')

@@ -55,11 +55,11 @@ def _descriptor(m):
             and ir.StringAttr(o.attributes["sym_name"]).value.startswith("dma_desc_")]
     dense = ir.DenseIntElementsAttr(g.attributes["initial_value"])
     words = [dense[i] for i in range(len(dense))]
-    if len(words) == 2 * lower_dma.DESC_SLOTS:
+    if len(words) == 2 * transfers_to_dma.DESC_SLOTS:
         words = [(lo & 0xFFFFFFFF) | ((hi & 0xFFFFFFFF) << 32) for lo, hi in zip(words[::2], words[1::2])]
     words = [w & 0xFFFFFFFFFFFFFFFF for w in words]
     shape4 = [words[0] & 0xFFFFFFFF, words[0] >> 32, words[1] & 0xFFFFFFFF, words[1] >> 32]
-    return shape4, words[6:10], words[10:14], (words[lower_dma.S_FLAGS] >> 32) & 0xFF
+    return shape4, words[6:10], words[10:14], (words[transfers_to_dma.S_FLAGS] >> 32) & 0xFF
 
 
 def _refusal(text):

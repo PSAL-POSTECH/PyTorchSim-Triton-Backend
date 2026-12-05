@@ -158,13 +158,13 @@ def ir_transfers(workdir):
 
 def descriptor_counts(workdir):
     """The element counts the DMA descriptors of 10-lowered.mlir walk (_descriptor_count),
-    decoded through the bindings in the tpu target's own word layout (lower_dma); None without the file."""
+    decoded through the bindings in the tpu target's own word layout (codegen/riscv/transfers_to_dma); None without the file."""
     path = os.path.join(workdir, "10-lowered.mlir")
     if not os.path.isfile(path):
         return None
     import mlir.ir as ir
     from pytorchsim_triton_compiler.passes.utils.ir_utils import walk
-    from pytorchsim_triton_compiler.targets.tpu import lower_dma as dma
+    from pytorchsim_triton_compiler.codegen.riscv import transfers_to_dma as dma
     ctx = ir.Context()
     ctx.allow_unregistered_dialects = True
     out = set()
@@ -186,8 +186,8 @@ def _descriptor_count(word, dma):
     """prod(high - low) over the descriptor's dims; a fill piece, a box of skipped dims with a
     dim no skip names empty, fills its whole box, so that dim counts at its extent."""
     skip = (word[2 * dma.S_FLAGS + 1] >> (16 + dma.F_SKIP_SHIFT)) & 0xF
-    lo = [word[dma.W_DIM_LOW + d] for d in range(dma.DMA_DIMS)]
-    hi = [word[dma.W_DIM_HIGH + d] for d in range(dma.DMA_DIMS)]
+    lo = [word[dma.W_DIM_LOW + d] for d in range(4)]
+    hi = [word[dma.W_DIM_HIGH + d] for d in range(4)]
     fill = skip and any(h == l and not skip >> d & 1 for d, (l, h) in enumerate(zip(lo, hi)))
     return math.prod(word[d] if fill and h == l and not skip >> d & 1 else h - l
                      for d, (l, h) in enumerate(zip(lo, hi)))

@@ -168,7 +168,7 @@ def a_masked_access_moves_what_its_mask_says_so_it_is_unknown_not_refused():
 
 
 def the_footprint_walks_the_descriptor_the_encoder_packs():
-    """sram_footprints and _emit_direct take a transfer's descriptor and sram indices from one helper,
+    """sram_footprints and the encoder (through Target.descriptor) take a transfer's descriptor from one helper,
     lower_dma._direct: a change there reaches the packed slots and the footprint alike. Before, the
     footprint re-spelled _four_dims' arguments and the address beside the encoder's."""
     from pytorchsim_triton_compiler.targets.tpu import lower_dma as L
@@ -180,7 +180,7 @@ def the_footprint_walks_the_descriptor_the_encoder_packs():
                  '%c0) <{direction = #pytorchsim<direction load>, dram_arg = 0 : '
                  'i64, dram_stride = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, '
                  f'0, 0>}}> : (memref<4096xf32>, index, {deep}, index, index) -> ()', [("a", deep)])
-    direct, pack = L._direct, L._pack_desc
+    direct, pack = L._direct, transfers_to_dma._pack_desc
     packed, seen = [], []
 
     def wide(tx):
@@ -191,7 +191,7 @@ def the_footprint_walks_the_descriptor_the_encoder_packs():
         packed.append(list(spad4))
         return pack(shape4, dram4, spad4, *a, **k)
     try:
-        L._pack_desc = record
+        transfers_to_dma._pack_desc = record
         for use in (direct, wide):
             L._direct = use
             with _ctx(), ir.Location.unknown():
@@ -199,7 +199,7 @@ def the_footprint_walks_the_descriptor_the_encoder_packs():
                 seen.append([w[1:] for w in chk.audit(m, T.vector_lanes, T).outside])
                 transfers_to_dma.run(m, vectorlane=T.vector_lanes, subtarget=T)
     finally:
-        L._direct, L._pack_desc = direct, pack
+        L._direct, transfers_to_dma._pack_desc = direct, pack
     assert packed[1] == [2 * x for x in packed[0]] and packed[0] != packed[1], packed
     assert seen[0] == [] and seen[1] and seen[1][0][3] == 128 < seen[1][0][2], seen
 

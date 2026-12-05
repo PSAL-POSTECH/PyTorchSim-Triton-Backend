@@ -15,3 +15,6 @@ DIALECT = _Dialect.DIALECT_NAMESPACE
 
 #: A lane's bank read packed, as 32-bit words.
 PACKED_VIEW = VpuPackedViewOp.OPERATION_NAME
+
+#: Set in an mxu op's `format` for the E5M2 of format 2 (E4M3); the instruction takes it as its own bit.
+FORMAT_E5M2_FLAG = 0x10

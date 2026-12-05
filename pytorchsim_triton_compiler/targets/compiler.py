@@ -8,12 +8,13 @@ from ..contract.target import TargetError
 
 Descriptor = collections.namedtuple("Descriptor", (
     "load expand shape dram spad split lo hi skip element_bytes dram_ref dram_idx back sram sram_idx masked "
-    "dyn_strides fill dyn_fill indirect dram_bound pointer_tile"))
+    "dyn_strides fill dyn_fill indirect dram_bound pointer_tile lane_stride"))
 Indirect = collections.namedtuple("Indirect", "buffer stride dyn_stride dim lanes")
-"""What a DMA descriptor states of a transfer, for a codegen that moves the data itself (Target.descriptor): the
+"""What a DMA descriptor states of a transfer, for a codegen that writes or moves it (Target.descriptor): the
 four-dim `shape`, DRAM `dram` and scratchpad `spad` strides (pad dims first, `expand` of them), the dim `split` the
 lanes ride, the box `lo`/`hi` and `skip` mask, `masked` clamps and `dyn_strides` as (dim, value), the `fill`, the
-index buffer (Indirect) and the DRAM and scratchpad ends; `back` is what dram_idx is moved back by for a box."""
+index buffer (Indirect), the `lane_stride` and the DRAM and scratchpad ends; `back` is what dram_idx is moved
+back by for a box."""
 
 
 @dataclass(frozen=True)
@@ -37,25 +38,11 @@ class Target(abc.ABC):
     without one; every other member has its default here, and an op a default leaves is refused where the
     target's passes end (passes.TargetPasses)."""
 
-    # Data movement: the DMA and the descriptor it encodes.
+    # Data movement: the DMA and the descriptor it states.
     @property
     @abc.abstractmethod
     def DMA_DIMS(self):
         """The axes one descriptor walks; legalize-transfers cuts a transfer to this many."""
-
-    @property
-    @abc.abstractmethod
-    def INDEX_KEY(self):
-        """The func7 of the instruction that names the program to the model."""
-
-    @abc.abstractmethod
-    def lower_transfers(self, module, transfers, vectorlane):
-        """The target's DMA for each pytorchsim.transfer of `transfers`, written before it (the pass
-        drops it)."""
-
-    @abc.abstractmethod
-    def insn(self, func7, rs1, rs2):
-        """The DMA instruction as inline asm spells it."""
 
     @abc.abstractmethod
     def walk(self, op, vectorlane):
@@ -65,17 +52,12 @@ class Target(abc.ABC):
     def sram_footprints(self, op, vectorlane, interval_of):
         """What a transfer touches in each lane's bank, as its descriptor states it."""
 
+    @abc.abstractmethod
     def descriptor(self, op, vectorlane):
-        """The Descriptor of transfer `op`, for a codegen that moves the data itself; a target that states none
-        is refused where one is asked for."""
-        raise PassGateError(f"{type(self).__name__} states no DMA descriptor a codegen could walk")
+        """The Descriptor of transfer `op`, which a codegen writes as its ISA's DMA or moves the data by."""
 
     def lower_wait(self, op):
         """The target's wait for pytorchsim.wait `op`, written before it (the pass drops it); none here."""
-
-    # A unit's ops. TO_VCIX maps each unit op the target's lowerings make to its encoder, fn(op), which
-    # replaces it by its VCIX instruction.
-    TO_VCIX = {}
 
     # Layer B: the target's own passes, each a module with run(module, **opts), in the order they run.
     @property

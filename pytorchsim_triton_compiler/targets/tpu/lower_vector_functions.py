@@ -1,4 +1,4 @@
-"""lower_vector_functions: the lane number and the math ops of SFU_FUNCTIONS onto the model's units (to_vcix
+"""lower_vector_functions: the lane number and the math ops of SFU_FUNCTIONS onto the model's units (codegen/riscv
 writes them as VCIX). An f32 function goes to the EUP, pushed (eup.push, its EUP_FUNCTION) and popped (eup.pop),
 exp as the v6e computes it, the 2^x of x * log2(e); an f64 one, or any without an EUP, to its sfu.<function>."""
 
@@ -29,8 +29,8 @@ SFU_FUNCTIONS = {
 # What reaches the SFU as it is.
 NATIVE_FUNCTIONS = frozenset(SFU_FUNCTIONS)
 
-# The function each math op's eup.push names on its EUP_FUNCTION (to_vcix.EUP_ENCODINGS encodes it): exp pushes
-# x * log2(e) to 2^x. An eup.push without the attribute computes 2^x, as the op's summary says.
+# The function each math op's eup.push names on its EUP_FUNCTION (codegen/riscv/vcix_tpu encodes it): exp
+# pushes x * log2(e) to 2^x. An eup.push without the attribute computes 2^x, as the op's summary says.
 EUP_FUNCTION = "pytorchsim_tpu.eup_function"
 EUP_FUNCTIONS = {"math.exp": "exp2", "math.erf": "erf", "math.tanh": "tanh", "math.sin": "sin", "math.cos": "cos",
                  "math.log": "log", "math.atan": "atan"}

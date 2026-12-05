@@ -133,6 +133,16 @@ def _cast_beside(owner, value, ty):
     return None
 
 
+def elem_offset(mtype, indices):
+    """(the offset `mtype` states, [(index, its row-major stride)] of each index that moves it) of
+    the element `indices` name: where a DMA end's address is taken. None when no offset is stated."""
+    from mlir.ir import ShapedType
+    so = strides_and_offset(mtype)
+    if so is None or so[1] == ShapedType.get_dynamic_stride_or_offset():
+        return None
+    return so[1], [(i, st) for i, st in zip(indices, row_major(list(mtype.shape))) if st != 0]
+
+
 def row_major(shape):
     """Row-major strides for `shape`: the minor axis gets 1."""
     out, acc = [], 1

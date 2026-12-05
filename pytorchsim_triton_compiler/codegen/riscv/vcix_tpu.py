@@ -1,12 +1,14 @@
-"""to_vcix: the TPU's unit ops (pytorchsim_tpu) as the VCIX instructions they are, an encoder an op in
+"""vcix_tpu: the TPU's unit ops (pytorchsim_tpu) as the VCIX instructions they are, an encoder an op in
 TO_VCIX, which convert-to-vcix applies; opcodes and immediates are the Coprocessor model's."""
+
+from ...targets.tpu.pytorchsim_tpu import FORMAT_E5M2_FLAG as E5M2_RD
 
 # The MXU's immediate bits beside the operand format (examples/tpu/mxu.hpp).
 SECOND = 4      # a vmatprep of an input, not of weights; a vpop of the upper columns
 ADD = 8         # a vpop that adds the next array's rows (vpop.add of mxu0 and mxu1)
 LATCH = 4       # a vmatmul that first makes the staged weights the active
 FIRST_HALF, SECOND_HALF = 0x08, 0x10    # which half of the depth a vmatpush stages, at [4:3]
-# An mxu op's `format` is the immediate's [1:0], with E5M2_RD set for the E5M2 of format 2: that bit is the
+# An mxu op's `format` is the immediate's [1:0], with E5M2_RD (its flag) set for the E5M2 of format 2: that bit is the
 # instruction's rd[4] (rd[3:0] the array), the immediate having no bit left for it.
 FORMAT_BITS, E5M2_RD = 0x3, 0x10
 
@@ -146,7 +148,7 @@ def _sfu(opcode, imm):
 def _eup_push(op):
     """EUP (the v6e's, examples/tpuv6e): sfu_push is sf.vc.vv opcode 3 reading vs2, its 11:7 immediate the
     function (EUP_FUNCTION, 2^x unsaid), vl the vector's length."""
-    from .lower_vector_functions import EUP_FUNCTION
+    from ...targets.tpu.lower_vector_functions import EUP_FUNCTION
     x = op.operands[0]
     fn = _str(op.attributes[EUP_FUNCTION]) if EUP_FUNCTION in op.attributes else "exp2"
     if fn not in EUP_ENCODINGS:

@@ -1,11 +1,11 @@
 """The tpu target's Target, TpuTarget (targets.target() makes it): the TPU's units each in a module of this
-package; to_vcix encodes their ops as VCIX instructions."""
+package; codegen/riscv encodes their ops and the descriptor."""
 from ...contract import copy_node
 from . import pytorchsim_tpu
 from ..compiler import Target
 from . import (
     convert_pytorchsim_to_pytorchsim_tpu, xlu, lower_convert, lower_dma, lower_vector_functions,
-    schedule_mxu_stream, schedule_vpu_stream, to_vcix, vector_facts)
+    schedule_mxu_stream, schedule_vpu_stream, vector_facts)
 
 
 class TpuTarget(Target):
@@ -16,15 +16,7 @@ class TpuTarget(Target):
     LOWER_PASSES = (convert_pytorchsim_to_pytorchsim_tpu, schedule_mxu_stream, schedule_vpu_stream)
 
     DMA_DIMS = lower_dma.DMA_DIMS
-    INDEX_KEY = lower_dma.INDEX_KEY
-    TO_VCIX = to_vcix.TO_VCIX
     DIALECT = pytorchsim_tpu.DIALECT
-
-    def lower_transfers(self, module, transfers, vectorlane):
-        lower_dma.lower_transfers(module, transfers, vectorlane)
-
-    def insn(self, func7, rs1, rs2):
-        return lower_dma.insn(func7, rs1, rs2)
 
     def walk(self, op, vectorlane):
         return lower_dma.walk(op, vectorlane)

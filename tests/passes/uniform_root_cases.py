@@ -43,7 +43,7 @@ def _descriptor(text):
     dense = ir.DenseIntElementsAttr(g.attributes["initial_value"])
     words = [dense[i] & 0xFFFFFFFFFFFFFFFF for i in range(len(dense))]
     shape4 = [words[0] & 0xFFFFFFFF, words[0] >> 32, words[1] & 0xFFFFFFFF, words[1] >> 32]
-    return shape4, (words[lower_dma.S_FLAGS] >> 32) & 0xFF
+    return shape4, (words[transfers_to_dma.S_FLAGS] >> 32) & 0xFF
 
 
 def a_one_lane_view_of_a_spread_buffer_is_not_copied_into_every_lane():

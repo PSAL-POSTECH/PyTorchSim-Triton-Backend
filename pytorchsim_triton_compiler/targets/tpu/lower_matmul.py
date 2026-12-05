@@ -16,8 +16,7 @@ from ...dialect.pytorchsim import is_bank_view, is_retyped_view, is_target_op  #
 from ...passes.utils import matmul as mm  # noqa: E402
 from . import pack as lib_pack  # noqa: E402
 from . import mxu  # noqa: E402
-from .to_vcix import E5M2_RD  # noqa: E402
-from .pytorchsim_tpu import MiscPackOp, MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp  # noqa: E402
+from .pytorchsim_tpu import FORMAT_E5M2_FLAG, MiscPackOp, MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp  # noqa: E402
 from ...passes.utils.bank_layout import bank_view  # noqa: E402
 from ...passes.utils.ir_utils import (
     build_trip_loop, const_index, elem_bits, transfer_read, transfer_write, zero_of)
@@ -32,7 +31,7 @@ MARKERS = FORBIDS
 
 # The operand formats the unit takes (the mxu ops' `format`); a pop's is FORMAT_F32 (singles) or FORMAT_INT8 (int32).
 FORMAT_F32, FORMAT_INT8, FORMAT_E4M3, FORMAT_BF16 = 0, 1, 2, 3
-FORMAT_E5M2 = FORMAT_E4M3 | E5M2_RD
+FORMAT_E5M2 = FORMAT_E4M3 | FORMAT_E5M2_FLAG
 
 
 # The model's keys the lowering reads from the subtarget's vcix block: each array's queue size, which

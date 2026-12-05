@@ -55,18 +55,15 @@ def an_isa_naming_no_accelerator_or_an_unknown_one_has_no_target():
 def a_target_missing_an_abstract_member_is_refused_when_it_is_made_naming_what_it_lacks():
     class Bare(Target):
         DMA_DIMS = 4
-
-        def lower_transfers(self, module, transfers, vectorlane):
-            pass
     try:
         Bare()
     except TypeError as e:
         said = str(e)
     else:
         raise AssertionError("made")
-    lacks = ("INDEX_KEY", "insn", "walk", "sram_footprints", "TRANSFORM_PASSES", "DIALECT")
+    lacks = ("walk", "sram_footprints", "descriptor", "TRANSFORM_PASSES", "DIALECT")
     assert all(m in said for m in lacks), said
-    assert "DMA_DIMS" not in said and "lower_transfers" not in said, said
+    assert "DMA_DIMS" not in said, said
 
 
 def the_transform_asks_the_target_once_the_machine_is_known():
@@ -86,16 +83,13 @@ from pytorchsim_triton_compiler.targets.tpu.compiler import TpuTarget
 TPU = TpuTarget()
 
 class Minimal(Target):
-    DMA_DIMS, INDEX_KEY = TPU.DMA_DIMS, TPU.INDEX_KEY
+    DMA_DIMS = TPU.DMA_DIMS
     DIALECT = TPU.DIALECT
 
     TRANSFORM_PASSES = TPU.TRANSFORM_PASSES
 
-    def lower_transfers(self, *a):
-        TPU.lower_transfers(*a)
-
-    def insn(self, *a):
-        return TPU.insn(*a)
+    def descriptor(self, *a):
+        return TPU.descriptor(*a)
 
     def walk(self, *a):
         return TPU.walk(*a)

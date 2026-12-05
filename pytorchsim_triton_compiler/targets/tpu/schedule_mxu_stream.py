@@ -1,7 +1,6 @@
 """schedule_mxu_stream: where each op of a block that drives the matrix unit is issued, its unit ops
 (mxu.*) in lower_matmul's order so their lag bound holds. They take and give registers only: a bank
 access moves past them, and past another it cannot alias."""
-import functools
 import heapq
 import sys
 
@@ -16,7 +15,8 @@ from ...passes.utils.ir_utils import const_index, const_int, producer, trip_coun
 from ...passes.utils.unit_groups import GROUP  # noqa: E402
 from .pack import PACK_OP  # noqa: E402
 from . import mxu  # noqa: E402
-from .pytorchsim_tpu import MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp  # noqa: E402
+from .pytorchsim_tpu import DIALECT, PACKED_VIEW, MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp  # noqa: E402
+from .xlu_move import XLU_MOVE_OP  # noqa: E402
 from ...passes import pass_name  # noqa: E402
 
 NAME = pass_name(__name__)
@@ -49,13 +49,12 @@ CARRIERS = ("arith.index_cast", "vector.insert")
 
 def _is_vcix(op):
     """Whether `op` is a unit instruction: a vcix op, or a unit op convert-to-vcix writes as one."""
-    return op.name.split(".", 1)[0] == "vcix" or op.name in _unit_ops()
+    return op.name.split(".", 1)[0] == "vcix" or _is_unit_op(op)
 
 
-@functools.lru_cache(maxsize=None)
-def _unit_ops():
-    from .to_vcix import TO_VCIX
-    return frozenset(TO_VCIX)
+def _is_unit_op(op):
+    """A unit op of the dialect: every one but the XLU's move (lowered to unit ops) and the packed view."""
+    return op.name.startswith(f"{DIALECT}.") and op.name not in (XLU_MOVE_OP, PACKED_VIEW)
 
 
 def _drives(op):
