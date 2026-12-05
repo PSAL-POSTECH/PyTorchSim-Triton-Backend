@@ -7,8 +7,8 @@ from . import vcix_model
 
 MANIFEST = "kernel.json"
 
-FORMAT = 13
-"""12: the driver is a static Linux program (musl), no longer newlib for pk; 11: `on_chip`; 10: `spad_bytes_per_lane`, and each copy node's; 9: `copy_nodes`; 8: runtime attributes streamed as record files, their `table_hash`, the build's `widths`;
+FORMAT = 14
+"""14: `custom_ir` (09-custom.mlir, the TOG's input) in place of the post-VCIX IR, `host_cpu` of a host build; 12: the driver is a static Linux program (musl), no longer newlib for pk; 11: `on_chip`; 10: `spad_bytes_per_lane`, and each copy node's; 9: `copy_nodes`; 8: runtime attributes streamed as record files, their `table_hash`, the build's `widths`;
 7: `runtime_attributes`; 6: no `run`; 5 made `subtarget` the machine file's keys and `file`, 4 named the
 accelerator in `run`, 3 added `run`."""
 

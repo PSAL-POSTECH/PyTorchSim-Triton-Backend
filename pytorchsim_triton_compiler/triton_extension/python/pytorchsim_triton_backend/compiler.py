@@ -97,7 +97,7 @@ def build(ttir, spec_text, tog, target, keep, metadata):
         with open(os.path.join(work, node["tog_so"]), "rb") as f:
             files[node["tog_so"]] = {"name": node["tog_so"], "data": base64.b64encode(f.read()).decode()}
     metadata["artifacts"] = json.dumps(files)
-    with open(os.path.join(work, kinds["elf"]), "rb") as f:
+    with open(os.path.join(work, kinds["elf"] if "elf" in kinds else kinds["host_binary"]), "rb") as f:
         elf = f.read()
     if keep:
         metadata["workdir"] = work
@@ -139,7 +139,8 @@ class CPUOptions:
 
     def hash(self):
         fields = dict(self.__dict__, pytorchsim_target=self.pytorchsim_target
-                      or os.environ.get("PYTORCHSIM_COMPILE_TARGET", ""))
+                      or os.environ.get("PYTORCHSIM_COMPILE_TARGET", ""),
+                      pytorchsim_codegen=os.environ.get("PYTORCHSIM_CODEGEN", ""))
         key = '_'.join([f'{name}-{val}' for name, val in fields.items()])
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 

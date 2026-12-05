@@ -95,10 +95,14 @@ def run(ap, args):
     spec = load_spec(args.kernel)
     workdir = args.workdir or os.path.join(os.getcwd(), "work", spec.name)
 
-    ok = compiler.run(spec, args.kernel, workdir,
-                      from_stage=args.from_stage, to_stage=args.to_stage,
-                      verbose=args.verbose, breakdown=args.breakdown,
-                      tog=args.tog)
+    try:
+        ok = compiler.run(spec, args.kernel, workdir,
+                          from_stage=args.from_stage, to_stage=args.to_stage,
+                          verbose=args.verbose, breakdown=args.breakdown,
+                          tog=args.tog)
+    except _target.TargetError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     return 0 if ok else 1
 
 

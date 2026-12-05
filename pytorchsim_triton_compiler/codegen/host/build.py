@@ -47,7 +47,7 @@ def build_kernel_object(ctx):
         ctx.workdir, ctx.spec, machine.subtarget(), kernel_addr=[0, 0], spad_bytes_per_lane=_spad_bytes(lowered),
         runtime_attributes=table, widths=widths.read(ctx.path("09-custom.mlir")), grid_bound=ctx.grid_bound,
         artifacts={"host_binary": os.path.basename(out),
-                   "post_vcix_ir": "09-custom.mlir" if os.path.exists(ctx.path("09-custom.mlir")) else None,
+                   "custom_ir": "09-custom.mlir" if os.path.exists(ctx.path("09-custom.mlir")) else None,
                    "llvm_ir": os.path.basename(ll), "wrapper_c": os.path.basename(wrap_c),
                    "quality": stats.FILENAME if os.path.exists(ctx.path(stats.FILENAME)) else None})
     kernel_object.set_host_cpu(ctx.workdir, host_cpu.read())

@@ -273,6 +273,10 @@ def _run_stages(spec, kernel_path, workdir, from_stage="triton-compile", to_stag
     abstract members) refuses the run here, naming what it lacks, not in the kernel that first needs it."""
     _check_expect_stop(spec)
     target(machine.subtarget())
+    if tog and machine.subtarget().codegen == "host":
+        from ..targets.compiler import PassGateError
+        raise PassGateError("--tog is refused with the host codegen: it is functional only (it writes the "
+                            "records and the tensors, never a TOG); build with the machine's riscv codegen")
     ctx = Ctx(spec, kernel_path, workdir, verbose=verbose)
     if any(re.match(r"\d+-passes/", f) for f in _expect_ir(spec)):
         ctx.dump_passes = True
