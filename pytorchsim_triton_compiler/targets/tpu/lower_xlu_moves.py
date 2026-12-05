@@ -6,6 +6,7 @@ from ...passes.utils.bank_layout import bank_depth, bank_view, is_uniform, lane_
 from ...passes.utils.ir_utils import build_trip_loop, const_index, elem_bits, transfer_read, transfer_write
 from ...passes.utils.ir_utils import walk_ops, zero_of
 from ...passes.utils.vcix import bitcast, i64 as a64, word_vector
+from . import alternative
 from .units import lane_number
 from .xlu import (
     XLU_GATHER, XLU_PERMUTE, build_pop_rows, build_push_rows, build_row_loop, crossing_bits, crossing_words,
@@ -36,8 +37,11 @@ def run(module, *, subtarget, lmul=None, **_):
 
 
 def _lower_every_xlu_move(module, lanes, vlen, queue=None, lmul=1):
-    return sum(_lower_one_xlu_move(move, mode, lanes, vlen, queue, lmul)
-               for move, mode in _xlu_moves_in(module))
+    done = 0
+    for move, mode in _xlu_moves_in(module):
+        with alternative.inherit(move):
+            done += _lower_one_xlu_move(move, mode, lanes, vlen, queue, lmul)
+    return done
 
 
 def _xlu_move_ends(move):

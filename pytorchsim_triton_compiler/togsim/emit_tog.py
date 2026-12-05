@@ -98,6 +98,7 @@ def _skeleton(workdir, on_chip=()):
     from . import cycle_table as ct
     from .build_tog import ir
     from ..codegen.riscv import encode_vcix
+    from ..passes.transforms import drop_host_alternatives
     from ..passes.utils.liveness import lower_program_ids
 
     custom = kernel_object.artifact(workdir, "custom_ir")
@@ -106,6 +107,7 @@ def _skeleton(workdir, on_chip=()):
     ctx.allow_unregistered_dialects = True
     with ctx:
         module = ir.Module.parse(open(custom).read(), ctx)
+        drop_host_alternatives.run(module)
         encode_vcix(module)
         lower_program_ids(module)
         why = copy_node_why(module)

@@ -9,6 +9,7 @@ from ...dialect import pytorchsim
 from ...passes.utils.bank_layout import EVERY_LANE, is_uniform, view_lanes
 from ...passes.utils.layout_convert import kind_of, pairs_of, physical_groups
 from ...passes.utils.ir_utils import funcs, name_of, op_of, walk
+from . import alternative
 from .lower_in_bank import lower_in_bank
 
 
@@ -42,7 +43,11 @@ def _rewrite(op, lanes, per_cycle):
     if not src_uniform and _absorbed_into_its_load(
             op, _move_cost(chosen, src, dst, lanes, len(pairs), per_cycle)):
         return
+    g = alternative.Group(op)
+    g.operand(src, "src")
+    g.operand(dst, "dst")
     _build_move(op, chosen, src, dst, reaches_every_lane(pairs, lanes))
+    g.finish(kind=kind, xlu_mode=chosen[0])
     op.operation.erase()
 
 

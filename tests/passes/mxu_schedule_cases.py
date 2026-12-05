@@ -73,7 +73,7 @@ def _value(attr):
 
 def _unit(o):
     """Unit op `o` as (name, (attribute, value) of each of its attributes by name)."""
-    named = [o.attributes[i] for i in range(len(o.attributes))]
+    named = [a for a in (o.attributes[i] for i in range(len(o.attributes))) if not a.name.startswith("pytorchsim.")]
     return (o.name,) + tuple(sorted((a.name, _value(a.attr)) for a in named))
 
 

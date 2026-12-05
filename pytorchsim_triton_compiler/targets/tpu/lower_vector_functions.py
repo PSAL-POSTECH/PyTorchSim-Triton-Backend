@@ -2,6 +2,7 @@
 writes them as VCIX). An f32 function goes to the EUP, pushed (eup.push, its EUP_FUNCTION) and popped (eup.pop),
 exp as the v6e computes it, the 2^x of x * log2(e); an f64 one, or any without an EUP, to its sfu.<function>."""
 
+from .alternative import Group
 from ...passes.utils.ir_utils import walk
 
 from ...dialect.pytorchsim import LaneIdOp
@@ -224,6 +225,7 @@ def _rewrite_lane_id(op):
     i64_ty = IntegerType.get_signless(64)
     w = vt.shape[0]
     wide = w if not w & (w - 1) else 1 << (w - 1).bit_length()   # the unit takes a power of two
+    g = Group(op)
     with InsertionPoint(op):
         rvl = arith.ConstantOp(i64_ty, IntegerAttr.get(i64_ty, wide)).result
         lane = lane_number(rvl, wide)
@@ -239,6 +241,8 @@ def _rewrite_lane_id(op):
             idx = lane
         else:
             idx = arith.IndexCastOp(vt, lane).result
+    for unit in g.finish(unit_only=True, kind="lane_id", lanes=wide):
+        g.result(unit, 0)
     op.results[0].replace_all_uses_with(idx)
     op.erase()
 
@@ -258,8 +262,12 @@ def _rewrite_transcendental(op, vlen, unit_op):
     if vt.shape[0] * sew > vlen * ISA_MAX_LMUL:
         raise NotImplementedError(f"{vt} is wider than one register group at LMUL "
                                   f"{ISA_MAX_LMUL}; legalize caps it: {op}")
+    g = Group(op)
     with InsertionPoint(op):
         new = _build_viv_padded(op.operands[0], vt, unit_op)
+    for unit in g.finish(unit_only=True, kind=op.name, function=op.name.split(".")[1]):
+        g.consumes(unit, "x", 0)
+        g.result(unit, 0)
     op.results[0].replace_all_uses_with(new)
     op.erase()
 
@@ -339,6 +347,7 @@ def _rewrite_eup(op, vlen):
         raise NotImplementedError(f"{vt} is wider than one register group at LMUL {ISA_MAX_LMUL}; "
                                   f"legalize caps it: {op}")
     exp = op.name == "math.exp"
+    g = Group(op)
     with InsertionPoint(op):
         x = op.operands[0]
         if exp:
@@ -353,6 +362,10 @@ def _rewrite_eup(op, vlen):
         got = EupPopOp(wide_ty).result
         if wide_ty != vt:
             got = _shuffle(got, vt, list(range(w)))
+    push, pop = g.finish(unit_only=True, kind=op.name, function=EUP_FUNCTIONS[op.name],
+                         **({"scaled": "log2e"} if exp else {}))
+    g.consumes(push, "x", 0)
+    g.result(pop, 0)
     arg = op.operands[0]
     op.results[0].replace_all_uses_with(got)
     op.erase()

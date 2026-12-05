@@ -2,6 +2,7 @@
 (tpu::Xlu): each lane pushes its run of the source with xlu_push_reduce, and the pops hand every lane
 each column's lane reduce."""
 
+from .alternative import Group
 from .pytorchsim_tpu import XluPopOp, XluPushReduceOp
 from ...passes.utils.bank_layout import (
     DISTRIBUTED_REDUCTION_OP, REDUCTION_BY, bank_depth, bank_view, view_lanes)
@@ -65,6 +66,9 @@ def _xlu_lane_reduce(move, lanes, vlen):
     def const(t, v):
         return arith.ConstantOp(t, v).result
 
+    g = Group(move)
+    g.operand(src, "src")
+    g.operand(dst, "dst")
     with ir.InsertionPoint(move):
         src_bank, dst_bank = bank_view(src, lanes), bank_view(dst, lanes)
         for at, w in chunks:
@@ -88,5 +92,6 @@ def _xlu_lane_reduce(move, lanes, vlen):
             there = transfer_read(ty, dst_bank, [const_index(0), const_index(at)], zero_of(elt), True)
             transfer_write(combine(bitcast(got, ty), there).result, dst_bank,
                            [const_index(0), const_index(at)], True)
+    g.finish(kind=by)
     move.erase()
     return True

@@ -17,7 +17,7 @@ from . import TargetPasses, expand, forbidden, forbidden_ops, names, pass_name
 from .utils import matmul
 from .transforms import (
     place_transfer_waits, legalize_transfers, plan_copy_node, mark_runtime_attributes, materialize_spad_buffers)
-from .analysis import verify_supported_math, verify_spad_containment, verify_lane_values_stay_vector
+from .analysis import verify_host_alternatives, verify_supported_math, verify_spad_containment, verify_lane_values_stay_vector
 from .utils.ir_utils import module_facts, walk
 from .utils.register_groups import LaneBroadcastRefused, LaneReductionRefused
 from ..dialect.pytorchsim import GatherOp, LaneIdOp
@@ -41,7 +41,7 @@ TO_CUSTOM = [
 # What TO_CUSTOM's and TO_LLVM's outputs must hold, checked once each list is done (the pipeline's
 # invariant checks, not passes); the scratchpad's containment is no check here: materialize-spad-buffers
 # runs verify_spad_containment first, as its precondition.
-CUSTOM_CHECKS = [verify_supported_math]
+CUSTOM_CHECKS = [verify_supported_math, verify_host_alternatives]
 
 LLVM_CHECKS = [verify_lane_values_stay_vector]
 

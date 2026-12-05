@@ -8,9 +8,9 @@ class RiscvCodegen(Codegen):
 
     @property
     def TO_LLVM(self):
-        from ...passes.transforms import lower_runtime_attributes, materialize_spad_buffers
+        from ...passes.transforms import drop_host_alternatives, lower_runtime_attributes, materialize_spad_buffers
         from . import pytorchsim_extern_to_vcix, pytorchsim_to_llvm, to_vcix, transfers_to_dma
-        return [to_vcix, pytorchsim_extern_to_vcix, lower_runtime_attributes, materialize_spad_buffers,
+        return [drop_host_alternatives, to_vcix, pytorchsim_extern_to_vcix, lower_runtime_attributes, materialize_spad_buffers,
                 transfers_to_dma, pytorchsim_to_llvm]
 
     @property

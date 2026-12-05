@@ -1,6 +1,7 @@
 """lower_matmul: every pytorchsim.dot onto the matrix unit (tpu/mxu.hpp), an array R lane tiles wide and deep
 (R from the machine file) fed by vmatprep/vmatpush/vmatmul and drained by vpop."""
 import sys
+from .alternative import Group
 from collections import namedtuple
 
 from ... import toolchain
@@ -136,6 +137,11 @@ def run(module, *, subtarget, grid=(), lmul=None, dot_lmul=None, dot_widths=None
         at = dots[group[-1]].operation
         block = [o.operation for o in at.block.operations]
         before = block[block.index(at) - 1] if block.index(at) else None
+        alt = Group(at)
+        for j, i in enumerate(group):
+            units[i].alt, units[i].dot_index = alt, j
+            for v, name in zip(dots[i].operands[:3], "ABC"):
+                alt.operand(v, f"{name}{j}")
         # At the last dot, where everything the run reads is defined, and at its place (DOT_FILE).
         with places[group[-1]]:
             held = _build_dot([units[i] for i in group], ir.InsertionPoint(at),
@@ -145,6 +151,10 @@ def run(module, *, subtarget, grid=(), lmul=None, dot_lmul=None, dot_widths=None
                               held if facts[group[0]].follows else None)
         if group[0] in why:
             _stamp_apart(before, at, why[group[0]])
+        alt.finish(unit_only=True, kind="dot", dots=[
+            {"attrs": {dots[i].attributes[k].name: dots[i].attributes[k].attr for k in range(len(dots[i].attributes))},
+             "init_zero": units[i].zero_c, "c_written": units[i].c_read_after or units[i].epi is None,
+             "epilogue": units[i].epi is not None} for i in group])
         for i in group:
             _finish(dots[i], units[i])
     for nest in dead:
@@ -1430,9 +1440,15 @@ def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False
         live = max(0, min(u.words, m_rows - row))
         for upper in (False, True)[:u.regs]:
             fmt = FORMAT_INT8 if int32 else FORMAT_F32
-            got = bitcast(_on(MxuPopOp(u.word, u.rvl, upper, fmt), array, dual and int32).result, u.acc)
+            pop = _on(MxuPopOp(u.word, u.rvl, upper, fmt), array, dual and int32)
+            u.alt.result(pop, u.dot_index, row=row, live=live, upper=upper, array=array, first=bool(first),
+                         last=bool(last))
+            got = bitcast(pop.result, u.acc)
             if dual and not int32:
-                more = bitcast(_on(MxuPopOp(u.word, u.rvl, upper, fmt), 1).result, u.acc)
+                pop1 = _on(MxuPopOp(u.word, u.rvl, upper, fmt), 1)
+                u.alt.result(pop1, u.dot_index, row=row, live=live, upper=upper, array=1, first=bool(first),
+                             last=bool(last))
+                more = bitcast(pop1.result, u.acc)
                 got = arith.AddFOp(got, more).result
             if (upper and not n_upper) or not live:
                 continue

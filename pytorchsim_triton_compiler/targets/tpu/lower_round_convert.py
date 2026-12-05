@@ -4,6 +4,7 @@ then clamp then cast -- as the clamp of the unrounded value and one conversion t
 around a vfcvt and back each trip. The two agree: rounding is monotone and the bounds are integers. A clamp to
 the narrower integer's own range is done after the conversion, on integers, where it takes no f32 constant."""
 
+from .alternative import Group
 from ...passes.utils.ir_utils import walk
 from ...passes import pass_name  # noqa: E402
 
@@ -61,6 +62,11 @@ def _whole_range(first, lo, second, hi, width):
     return None
 
 
+def _emitted(g):
+    from .alternative import _new_ops
+    return _new_ops(g.block, g.before)
+
+
 def _rewrite(rnd):
     from mlir.dialects import arith
     from mlir.ir import DenseElementsAttr, InsertionPoint, IntegerAttr, IntegerType, Operation, VectorType
@@ -83,6 +89,7 @@ def _rewrite(rnd):
     width = IntegerType(out.element_type).width
     i32 = VectorType.get(vt.shape, IntegerType.get_signless(32))
     whole = _whole_range(first, lo, second, hi, width)
+    g = Group(cast)
     with InsertionPoint(cast):
         if whole:
             got = Operation.create("llvm.intr.lrint", results=[i32], operands=[rnd.operands[0]]).results[0]
@@ -95,6 +102,10 @@ def _rewrite(rnd):
             got = Operation.create("llvm.intr.lrint", results=[i32], operands=[b]).results[0]
         if width < 32:
             got = arith.TruncIOp(out, got).result
+    lrint = next(o for o in reversed(_emitted(g)) if o.name == "llvm.intr.lrint")
+    g.consumes(lrint, "x", 0)
+    g.finish(ops=[lrint], kind="round_clamp_cast", chain=[rnd.name, first.name, second.name, cast.name])
+    g.result(lrint, 0)
     cast.results[0].replace_all_uses_with(got)
     for op in (cast, second, first, rnd):
         op.erase()

@@ -3,6 +3,7 @@ index rows set as its pattern, each source row pushed through ARBITRARY and popp
 destination; a gather inside each lane's bank is the shared vrgather lowering (gather_in_bank)."""
 
 from ...dialect.pytorchsim import GatherOp
+from .alternative import Group, effectful as alternative_effectful
 from .pytorchsim_tpu import XluPopOp, XluPushOp, XluSetPatternOp
 from ...passes.utils.bank_layout import bank_depth, bank_view
 from .gather_in_bank import lower_gather_in_bank
@@ -133,7 +134,13 @@ def _lower_gather(group, lanes, vlen, queue=None, lmul=1):
     index = op.operands[1]
     axis = ir.IntegerAttr(op.attributes["axis"]).value
     if axis != 0:
-        return lower_gather_in_bank(op, lanes, vlen, lmul)
+        alt = Group(op)
+        alt.operand(index, "index")
+        alt.operand(op.operands[0], "src0")
+        alt.operand(op.operands[2], "dst0")
+        done = lower_gather_in_bank(op, lanes, vlen, lmul)
+        alt.finish(kind="gather", in_bank=True)
+        return done
     for g in group:
         bits = elem_bits(ir.MemRefType(g.operands[0].type).element_type)
         if not crossings_of(bits)[0]:
@@ -152,6 +159,11 @@ def _lower_gather(group, lanes, vlen, queue=None, lmul=1):
     if consumer is not None:
         w = consumer[3]
     groups = [(at, min(w, depth - at)) for at in range(0, depth, w)]
+    alt = Group(op)
+    alt.operand(index, "index")
+    for k, g in enumerate(group):
+        alt.operand(g.operands[0], f"src{k}")
+        alt.operand(g.operands[2], f"dst{k}")
     with ir.InsertionPoint(op):
         idx_bank = bank_view(index, lanes)
         members = [(bank_view(g.operands[0], lanes), bank_view(g.operands[2], lanes),
@@ -175,11 +187,13 @@ def _lower_gather(group, lanes, vlen, queue=None, lmul=1):
 
         def pop(at, n):
             rvl = const(i64, a64(n))
-            for _src_bank, dst_bank, elt in members:
+            for k, (_src_bank, dst_bank, elt) in enumerate(members):
                 bits, wide = elem_bits(elt), ir.VectorType.get([n], elt)
                 wide_w = word_vector(wide)
                 for h in range(crossings_of(bits)[0]):
-                    got = XluPopOp(ir.VectorType.get([n], i32), rvl, "permute").result
+                    popped = XluPopOp(ir.VectorType.get([n], i32), rvl, "permute")
+                    alt.result(popped, k, half=h, row=at, rows=n)
+                    got = popped.result
                     there = None
                     if h:
                         there = transfer_read(wide, dst_bank, [const_index(0), const_index(at)], zero_of(elt), True)
@@ -197,14 +211,16 @@ def _lower_gather(group, lanes, vlen, queue=None, lmul=1):
             if consumer is None:
                 for at, n in groups:
                     pop(at, n)
-    if consumer is not None:
-        _pop_in_consumer(group, consumer)
+    more = _pop_in_consumer(group, consumer, alt) if consumer is not None else []
+    alt.finish(more=more, kind="gather", members=[
+        {"attrs": {g.attributes[i].name: g.attributes[i].attr for i in range(len(g.attributes))}} for g in group],
+        pops_in_consumer=consumer is not None)
     for g in group:
         g.erase()
     return True
 
 
-def _pop_in_consumer(group, consumer):
+def _pop_in_consumer(group, consumer, alt):
     """Each trip of the consumer loop pops its rows of every destination, in the order they were
     pushed, and reads them from the pop; they reach the destination too unless the loop stores
     its own over them."""
@@ -212,7 +228,7 @@ def _pop_in_consumer(group, consumer):
     loop, loads, stored, n, ivs = consumer
     i32, i64 = ir.IntegerType.get_signless(32), ir.IntegerType.get_signless(64)
     body = loop.regions[0].blocks[0]
-    popped = []
+    popped, before = [], {o.operation for o in body.operations}
     with ir.InsertionPoint(list(body.operations)[0]), loop.location:
         rvl = arith.ConstantOp(i64, a64(n)).result
         for g in group:
@@ -221,7 +237,9 @@ def _pop_in_consumer(group, consumer):
             wide_w = word_vector(wide)
             got = None
             for h in range(crossings_of(bits)[0]):
-                word = XluPopOp(ir.VectorType.get([n], i32), rvl, "permute").result
+                pop = XluPopOp(ir.VectorType.get([n], i32), rvl, "permute")
+                alt.result(pop, len(popped), half=h, rows=n, in_consumer=True)
+                word = pop.result
                 got = element_from_words(word, h, bits, wide_w, got)
             popped.append(bitcast(got, wide) if got.type != wide else got)
         for k, (g, got) in enumerate(zip(group, popped)):
@@ -231,3 +249,4 @@ def _pop_in_consumer(group, consumer):
         for o in loads[k]:
             o.results[0].replace_all_uses_with(got)
             o.erase()
+    return [o.operation for o in body.operations if o.operation not in before and alternative_effectful(o)]

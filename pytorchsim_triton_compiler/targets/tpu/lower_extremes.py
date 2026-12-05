@@ -5,6 +5,7 @@ stays as it is."""
 
 from ...passes.utils.ir_utils import walk
 from ...passes.utils.vcix import bitcast, from_unit, to_unit, unit_vector
+from .alternative import Group
 from .pytorchsim_tpu import MiscMaximumOp, MiscMinimumOp
 from ...passes import pass_name  # noqa: E402
 
@@ -37,9 +38,15 @@ def _rewrite(op, bits):
     n = vt.shape[0]
     i32, i64 = IntegerType.get_signless(32), IntegerType.get_signless(64)
     words, unit = VectorType.get([n], i32), VectorType.get([unit_vector(n)], i32)
+    g = Group(op)
     with InsertionPoint(op):
         vl = arith.ConstantOp(i64, IntegerAttr.get(i64, n)).result
         lhs, rhs = (to_unit(bitcast(v, words), n) for v in op.operands)
-        got = bitcast(from_unit(EXTREMES[op.name](unit, lhs, rhs, vl).result, n), vt)
+        unit_op = EXTREMES[op.name](unit, lhs, rhs, vl)
+        got = bitcast(from_unit(unit_op.result, n), vt)
+    g.consumes(unit_op, "lhs", 0)
+    g.consumes(unit_op, "rhs", 1)
+    g.finish(kind=op.name)
+    g.result(unit_op.operation, 0)
     op.results[0].replace_all_uses_with(got)
     op.erase()
