@@ -42,6 +42,7 @@ SPEC = KernelSpec(
     expect_ir={"01-ttir.mlir": {"pytorchsim_extern.vcix": 2},
                "08-transformed.mlir": {"pytorchsim_tpu.xlu_move": 0, "pytorchsim.distributed_reduction": 0,
                                        "pytorchsim_extern.vcix": 2},
-               "09-custom.mlir": {"vcix.iv": 1, "vcix.v.i": 1, "pytorchsim_tpu.xlu_move": 0,
-                                  "pytorchsim.distributed_reduction": 0}},
+               "09-custom.mlir": {"pytorchsim_tpu.xlu_move": 0,
+                                  "pytorchsim.distributed_reduction": 0},
+               "10-lowered.mlir": {"vcix.iv": 1, "vcix.v.i": 1}},
 )

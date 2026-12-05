@@ -1,8 +1,8 @@
 """convert-to-vcix: every unit op of the target written as the VCIX instruction it is, by the encoder the
 target states for it in Target.TO_VCIX, where it stands."""
 from ...targets import target
-from ..utils.ir_utils import walk
-from .. import pass_name
+from ...passes.utils.ir_utils import walk
+from ...passes import pass_name
 
 NAME = pass_name(__name__)
 

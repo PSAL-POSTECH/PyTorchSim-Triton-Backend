@@ -159,7 +159,8 @@ def the_stage_list_and_the_log_name_the_passes_that_ask_the_target():
     out = subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"),
                           "--list-stages"], env=env, capture_output=True, text=True).stdout
     assert ("convert-pytorchsim-to-pytorchsim-tpu -> pytorchsim-schedule-mxu-stream -> "
-            "pytorchsim-schedule-vpu-stream -> convert-to-vcix") in out, out
+            "pytorchsim-schedule-vpu-stream -> pytorchsim-place-transfer-waits") in out, out
+    assert "-> 09-custom.mlir" in out and "convert-to-vcix -> convert-pytorchsim-extern-to-vcix -> " in out, out
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"),
                         os.path.join(ROOT, "tests", "cases", "smoke", "gemm.py"), "--workdir", d,
@@ -258,7 +259,7 @@ def a_pass_s_mlir_name_is_one_rule_of_its_file_name():
     assert pass_name("vectorize") == "pytorchsim-vectorize"
     assert pass_name("arith_cleanup") == "pytorchsim-arith-cleanup"
     assert forbids("pytorchsim-legalize-vectors")[0] and forbids("pytorchsim-legalize-vectors")[2]
-    assert forbids("convert-to-vcix")[2].endswith(os.path.join("conversion", "to_vcix.py"))
+    assert forbids("convert-to-vcix")[2].endswith(os.path.join("riscv", "to_vcix.py"))
 
 
 CASES = [the_tpu_target_is_the_v6e_s_and_the_passes_that_ask_it_open_to_custom,

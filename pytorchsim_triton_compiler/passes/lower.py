@@ -1,7 +1,7 @@
-"""Step lower: 08-transformed.mlir -> TO_CUSTOM -> 09-custom.mlir, the post-vcix IR the TOG reads,
--> TO_LLVM -> 10-lowered.mlir, nothing but LLVM, func and vcix. A pass with MARKERS runs only when one of
-them is in the module; with ctx.dump_passes, every pass's IR goes to 09-passes/, numbered in the order
-they ran."""
+"""Step lower: 08-transformed.mlir -> TO_CUSTOM -> 09-custom.mlir, the IR the TOG reads (unit ops not yet
+instructions), -> the codegen's TO_LLVM -> 10-lowered.mlir, nothing but LLVM, func and vcix. A pass with MARKERS
+runs only when one of them is in the module; with ctx.dump_passes, every pass's IR goes to 09-passes/,
+numbered in the order they ran."""
 import os
 import shutil
 import tempfile
@@ -18,7 +18,6 @@ from .utils import matmul
 from .transforms import (
     place_transfer_waits, legalize_transfers, plan_copy_node, mark_runtime_attributes, materialize_spad_buffers)
 from .analysis import verify_supported_math, verify_spad_containment, verify_lane_values_stay_vector
-from .conversion import to_vcix, pytorchsim_extern_to_vcix
 from .utils.ir_utils import module_facts, walk
 from .utils.register_groups import LaneBroadcastRefused, LaneReductionRefused
 from ..dialect.pytorchsim import GatherOp, LaneIdOp
@@ -33,8 +32,6 @@ TARGET_LOWER = TargetPasses("LOWER_PASSES", matmul.MATMUL_OPS + (
 
 TO_CUSTOM = [
     TARGET_LOWER,
-    to_vcix,
-    pytorchsim_extern_to_vcix,
     place_transfer_waits,
     legalize_transfers,
     plan_copy_node,

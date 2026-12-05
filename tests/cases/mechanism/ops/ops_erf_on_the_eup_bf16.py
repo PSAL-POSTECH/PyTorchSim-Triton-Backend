@@ -37,5 +37,6 @@ SPEC = KernelSpec(
     constexprs={"N": N},
     args=[Arg("x", IN, "bfloat16", (N,)), Arg("y", OUT, "bfloat16", (N,))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=2e-2, atol=2e-2,
-    expect_ir={"09-custom.mlir": EUP_COUNTS},
+    expect_ir={"09-custom.mlir": {k: v for k, v in EUP_COUNTS.items() if "llvm.riscv" not in k},
+               "10-lowered.mlir": {k: v for k, v in EUP_COUNTS.items() if "llvm.riscv" in k}},
 )

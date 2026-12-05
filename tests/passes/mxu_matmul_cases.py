@@ -18,7 +18,7 @@ from pytorchsim_triton_compiler.targets.tpu.pytorchsim_tpu import (
     MiscPackOp, MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp)
 from pytorchsim_triton_compiler.passes.utils import matmul  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu import lower_matmul as mxu_pass  # noqa: E402
-from pytorchsim_triton_compiler.passes.conversion import to_vcix  # noqa: E402
+from pytorchsim_triton_compiler.codegen.riscv import to_vcix  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 
 CASES_DIR = os.path.join(ROOT, "tests", "cases", "mechanism")
@@ -75,9 +75,10 @@ def _stages(o):
 
 
 def _units_dump(d):
-    """The 09-passes dump convert-to-vcix reads: the last that holds the unit ops, not yet VCIX."""
+    """The 09-passes dump convert-to-vcix reads: the last of TO_CUSTOM, holding the unit ops not yet VCIX."""
     dumps = sorted(os.listdir(os.path.join(d, "09-passes")))
-    at = [n.split("-", 1)[1] for n in dumps].index(f"{to_vcix.NAME}.mlir")
+    names = [n.split("-", 1)[1] for n in dumps]
+    at = names.index(f"{to_vcix.NAME}.mlir") if f"{to_vcix.NAME}.mlir" in names else len(names)
     assert at, dumps
     return os.path.join(d, "09-passes", dumps[at - 1])
 

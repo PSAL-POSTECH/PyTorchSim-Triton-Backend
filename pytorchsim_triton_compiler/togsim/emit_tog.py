@@ -96,13 +96,15 @@ def _skeleton(workdir, on_chip=()):
     from . import build_skeleton as bs
     from . import cycle_table as ct
     from .build_tog import ir
+    from ..codegen.riscv import encode_vcix
     from ..passes.utils.liveness import lower_program_ids
 
-    postvcix = kernel_object.artifact(workdir, "post_vcix_ir")
+    postvcix = kernel_object.artifact(workdir, "custom_ir")
     ctx = ir.Context()
     ctx.allow_unregistered_dialects = True
     with ctx:
         module = ir.Module.parse(open(postvcix).read(), ctx)
+        encode_vcix(module)
         lower_program_ids(module)
         why = copy_node_why(module)
         held = bs.held_loads(module)

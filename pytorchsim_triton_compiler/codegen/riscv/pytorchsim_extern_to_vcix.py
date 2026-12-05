@@ -6,7 +6,7 @@ unit it names. One whose form and arity the VCIX dialect has no op for, or whose
 rows do not cover, is refused."""
 from ...contract.vcix_form import FORMS
 from ...dialect.pytorchsim_extern import VcixOp
-from .. import pass_name
+from ...passes import pass_name
 
 NAME = pass_name(__name__)
 
@@ -20,7 +20,7 @@ _OPS = {"iv": ("rd", True), "v.i": ("rs2", True), "v.iv": (None, False)}
 def run(module, *, subtarget, **_):
     """Every kernel's vcix on tiles written where it stands."""
     from mlir.ir import MemRefType
-    from ..utils.ir_utils import walk
+    from ...passes.utils.ir_utils import walk
     for op in [o for o in walk(module.operation) if isinstance(o.opview, VcixOp)]:
         if any(isinstance(v.type, MemRefType) for v in op.operands):
             _convert(op, subtarget.vector_lanes, subtarget.vlen_bits)
@@ -30,8 +30,8 @@ def run(module, *, subtarget, **_):
 def _convert(op, lanes, vlen):
     """`vcix.<form>` over each lane's rows of `op`'s tiles, `vlen` bits at a time, in place of `op`."""
     import mlir.ir as ir
-    from ..utils.bank_layout import bank_view, view_lanes
-    from ..utils.ir_utils import build_trip_loop, elem_bits, operand_segments
+    from ...passes.utils.bank_layout import bank_view, view_lanes
+    from ...passes.utils.ir_utils import build_trip_loop, elem_bits, operand_segments
     form = ir.StringAttr(op.attributes["form"]).value
     opcode, imm = (ir.IntegerAttr(op.attributes[k]).value for k in ("opcode", "imm"))
     n_in, n_dst = operand_segments(op)
@@ -66,8 +66,8 @@ def _one(iv, banks, n_in, vec, form, opcode, imm):
     """One register of rows at trip `iv` (None: the only one): read, the VCIX op, written."""
     import mlir.ir as ir
     from mlir.dialects import arith
-    from ..utils.ir_utils import const_index, transfer_read, transfer_write, zero_of
-    from ..utils.vcix import i64, vcix
+    from ...passes.utils.ir_utils import const_index, transfer_read, transfer_write, zero_of
+    from ...passes.utils.vcix import i64, vcix
     nr = ir.VectorType(vec).shape[0]
     at = const_index(0) if iv is None else arith.MulIOp(iv, const_index(nr)).result
     elt = ir.VectorType(vec).element_type

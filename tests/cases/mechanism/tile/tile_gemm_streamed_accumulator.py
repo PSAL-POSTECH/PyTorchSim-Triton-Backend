@@ -45,6 +45,7 @@ SPEC = KernelSpec(
     args=[Arg("a", IN, "float32", (M, K)), Arg("b", IN, "float32", (K, N)),
           Arg("c", IN, "float32", (M, N)), Arg("y", OUT, "float32", (M, N))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=1e-3, atol=1e-3,
-    expect_ir={"09-custom.mlir": {"vcix.v.i": 12, "arith.addf": 12, "pytorchsim.wait": 5}},
-    expect_ir_on={"tpuv3": {"09-custom.mlir": {"vcix.v.i": 45, "arith.addf": 45}}},
+    expect_ir={"09-custom.mlir": {"arith.addf": 12, "pytorchsim.wait": 5},
+               "10-lowered.mlir": {"vcix.v.i": 12}},
+    expect_ir_on={"tpuv3": {"09-custom.mlir": {"arith.addf": 45}, "10-lowered.mlir": {"vcix.v.i": 45}}},
 )

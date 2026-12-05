@@ -8,7 +8,7 @@ import types
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.passes.conversion import pytorchsim_extern_to_vcix  # noqa: E402
+from pytorchsim_triton_compiler.codegen.riscv import pytorchsim_extern_to_vcix  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils import ir_utils  # noqa: E402
 
 _MOD = """
