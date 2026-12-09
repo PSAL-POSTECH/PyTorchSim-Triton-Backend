@@ -34,7 +34,7 @@ def _one_array(name):
     import yaml
     src = _target.resolve(name)
     m = yaml.safe_load(open(src))
-    m.get("vcix", {}).pop("tpu_mxu_units", None)
+    m.get("cp", {}).pop("tpu_mxu_units", None)
     out = os.path.join(tempfile.mkdtemp(prefix="one_array_"), os.path.basename(src))
     yaml.safe_dump(m, open(out, "w"))
     return out
@@ -412,14 +412,14 @@ def the_pops_trail_a_whole_panel_of_inputs_when_the_queues_hold_it():
 
 
 def a_stated_delay_is_the_target_s_and_an_unstated_queue_is_refused():
-    """The lowering reads tpu_mxu_delay_cycles where the vcix block states it, and refuses, by the
+    """The lowering reads tpu_mxu_delay_cycles where the cp block states it, and refuses, by the
     key's name, a subtarget whose block does not state tpu_mxu_queue_entries; breaks if either is
     the lowering's own number again."""
     v6e = _target.load(MXU)
-    said = dict(v6e.as_dict(), vcix={"tpu_mxu_queue_entries": 512, "tpu_mxu_delay_cycles": 63})
+    said = dict(v6e.as_dict(), cp={"tpu_mxu_queue_entries": 512, "tpu_mxu_delay_cycles": 63})
     assert mxu_pass._stated(_target.parse(said, "<delay 63>")) == (512, 63)
     assert mxu_pass._lag(128, 8, 512, 63, V6E_SHAPE, 1, 1) == 10
-    bare = _target.parse(dict(v6e.as_dict(), vcix={}), "<no queue>")
+    bare = _target.parse(dict(v6e.as_dict(), cp={}), "<no queue>")
     with ir.Context(), ir.Location.unknown():
         try:
             mxu_pass.run(ir.Module.create(), subtarget=bare)
@@ -439,7 +439,7 @@ def an_int8_input_enters_at_the_machine_file_s_int8_rate():
                                                     (mxu_pass.FORMAT_E4M3, 4), (mxu_pass.FORMAT_F32, 1))] == [4, 2, 4, 1]
     assert rate(v3, V3_SHAPE, mxu_pass.FORMAT_INT8, 4) == 1
     assert mxu_pass._lag(128, 32, 512, 187, V6E_SHAPE, 1, 4) == mxu_pass._lag(128, 16, 512, 187, V6E_SHAPE, 1, 2)
-    unstated = _target.parse(dict(v6e.as_dict(), vcix={k: v for k, v in v6e.vcix.items()
+    unstated = _target.parse(dict(v6e.as_dict(), cp={k: v for k, v in v6e.cp.items()
                                                        if k != mxu_pass.INT8_KEY}), "<no int8>")
     said = []
     for sub, shape in ((unstated, mxu_pass._shape(unstated)), (None, None)):
@@ -447,7 +447,7 @@ def an_int8_input_enters_at_the_machine_file_s_int8_rate():
             if sub is not None:
                 rate(sub, shape, mxu_pass.FORMAT_INT8, 4)
             else:
-                mxu_pass._shape(_target.parse(dict(v6e.as_dict(), vcix=dict(v6e.vcix, **{mxu_pass.INT8_KEY: 3})),
+                mxu_pass._shape(_target.parse(dict(v6e.as_dict(), cp=dict(v6e.cp, **{mxu_pass.INT8_KEY: 3})),
                                               "<int8 3>"))
             said.append(None)
         except _target.TargetError as e:
@@ -462,10 +462,10 @@ def the_shape_is_the_machine_file_s_and_an_unstated_one_is_refused():
     assert mxu_pass._shape(_target.load(MXU)) == V6E_SHAPE and mxu_pass._shape(_target.load(V3)) == V3_SHAPE
     v6e = _target.load(MXU)
     said = {}
-    for name, vcix in (("none", {"tpu_mxu_queue_entries": 512}),
-                       ("R 3", dict(v6e.vcix, tpu_mxu_registers=3))):
+    for name, cp in (("none", {"tpu_mxu_queue_entries": 512}),
+                       ("R 3", dict(v6e.cp, tpu_mxu_registers=3))):
         try:
-            mxu_pass._shape(_target.parse(dict(v6e.as_dict(), vcix=vcix), f"<{name}>"))
+            mxu_pass._shape(_target.parse(dict(v6e.as_dict(), cp=cp), f"<{name}>"))
             said[name] = None
         except _target.TargetError as e:
             said[name] = str(e)

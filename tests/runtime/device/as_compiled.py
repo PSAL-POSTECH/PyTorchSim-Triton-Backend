@@ -2,7 +2,7 @@
 compiled for. An override is logged as not as compiled."""
 from pytorchsim_triton_compiler.contract import kernel_object as ko
 from pytorchsim_triton_compiler.contract import target as _target
-from pytorchsim_triton_compiler.contract import vcix_model
+from pytorchsim_triton_compiler.contract import cp_model
 from . import config
 
 _OVERRIDES = (("model", "the model", "PYTORCHSIM_COMPILE_COPROCESSOR_MODEL", lambda: config.COPROCESSOR_MODEL),
@@ -21,7 +21,7 @@ def subtarget(req):
 
 def run_options(req, keys=None):
     """the model library, its machine config and the gem5 script (or only
-    `keys` of them), as the compiler answers them for the object's subtarget; refuses when the vcix
+    `keys` of them), as the compiler answers them for the object's subtarget; refuses when the cp
     build has no such model."""
     t = subtarget(req)
     instead = {}
@@ -31,7 +31,7 @@ def run_options(req, keys=None):
             instead[key] = value()
     try:
         return ko.run_options(t, req.obj_dir, config.COPROCESSOR_BUILD, req.manifest, keys, **instead)
-    except vcix_model.ModelError as e:
+    except cp_model.ModelError as e:
         raise req.error(f"{e}: the object was compiled for {t.name}, whose accelerator is "
                         f"{t.accel}")
     except ko.ObjectError as e:

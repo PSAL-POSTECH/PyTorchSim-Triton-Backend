@@ -27,7 +27,7 @@ def _one_array(name):
     import yaml
     src = _target.resolve(name)
     m = yaml.safe_load(open(src))
-    m.get("vcix", {}).pop("tpu_mxu_units", None)
+    m.get("cp", {}).pop("tpu_mxu_units", None)
     out = os.path.join(tempfile.mkdtemp(prefix="one_array_"), os.path.basename(src))
     yaml.safe_dump(m, open(out, "w"))
     return out

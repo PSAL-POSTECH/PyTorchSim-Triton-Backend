@@ -1,12 +1,12 @@
 """What gem5 measured for a cycle binary, keyed by the (tile id, call) each dump names: the one reader
 of m5out. A dump is the tile id and call the opening marker passed (system.sample.*), its cycles and
 its units; the end-of-run dump names -1 and is dropped. The model's units, and what each counts, are
-its counters with a capacity (vcix_model.counters), read by the names gem5 prints them under."""
+its counters with a capacity (cp_model.counters), read by the names gem5 prints them under."""
 import json
 import os
 import re
 
-from . import vcix_model
+from . import cp_model
 from .kernel_object import CYCLE_CALLS
 
 STATS = "stats.txt"
@@ -58,7 +58,7 @@ def issue_width(config):
 
 
 def model_counters(config):
-    """The counters (vcix_model.counters) of the model the one FU of gem5's config.json that names one
+    """The counters (cp_model.counters) of the model the one FU of gem5's config.json that names one
     ran, created with the settings that FU handed it; () when no FU names a model."""
     fus = config["system"]["cpu"].get("executeFuncUnits", {}).get("funcUnits", [])
     named = [fu for fu in fus if fu.get("coprocessorModel")]
@@ -67,12 +67,12 @@ def model_counters(config):
     if not named:
         return ()
     fu = named[0]
-    return vcix_model.counters(fu["coprocessorModel"],
+    return cp_model.counters(fu["coprocessorModel"],
                                dict(zip(fu["coprocessorConfigKeys"], fu["coprocessorConfigValues"])))
 
 
 def dumps(stats, width, counters=()):
-    """Each dump of stats.txt, in order, as {tile, call, cycles, units, committed}: the one FU's vcix
+    """Each dump of stats.txt, in order, as {tile, call, cycles, units, committed}: the one FU's cp
     units (`counters` with a capacity, '<group>.<name>'), the CPU's FU-tagged units, and Issue
     (committed micro-ops, capacity `width`); a unit maps to {admitted, capacity, unit_of_work[, cycles]}."""
     by_name = {f"{_stat_name(g)}.{_stat_name(n)}": (g, n, c) for g, n, c in counters}
@@ -100,19 +100,19 @@ def dumps(stats, width, counters=()):
                     raise SampleError(f"{name}: not a unit statistic this reader reads")
                 unit, group, field = part[0], "units", part[1]
                 u = w["units"].setdefault(unit, {"unit_of_work": _CPU_UNIT_OF_WORK})
-            elif ".vcix." in name:
-                fu, path = name.split(".vcix.", 1)
+            elif ".cp." in name:
+                fu, path = name.split(".cp.", 1)
                 if owner is not None and fu != owner:
-                    raise SampleError(f"both {owner} and {fu} print vcix statistics; this reader reads one FU's")
+                    raise SampleError(f"both {owner} and {fu} print cp statistics; this reader reads one FU's")
                 if path not in by_name:
                     raise SampleError(f"{name}: no counter of the model the FU ran")
                 owner, (g, n, capacity) = fu, by_name[path]
                 seen.add(path)
-                if g == vcix_model.COMMITTED:
+                if g == cp_model.COMMITTED:
                     w["committed"][n] = _number(value)
-                if g == vcix_model.COMMITTED or capacity == 0:
+                if g == cp_model.COMMITTED or capacity == 0:
                     continue
-                unit, group, field = f"{g}.{n}", "vcix", "admitted"
+                unit, group, field = f"{g}.{n}", "cp", "admitted"
                 u = w["units"].setdefault(unit, {"capacity": capacity, "unit_of_work": n})
             else:
                 continue
@@ -121,7 +121,7 @@ def dumps(stats, width, counters=()):
             u[field] = _number(value)
         missing = sorted(set(by_name) - seen)
         if missing:
-            raise SampleError(f"a dump has no vcix.{missing[0]}, a counter of the model the FU ran")
+            raise SampleError(f"a dump has no cp.{missing[0]}, a counter of the model the FU ran")
         if w["tile"] is None or w["call"] is None:
             raise SampleError(f"a dump has no {TILE_ID} / {CALL}: this gem5 does not name its samples")
         if ISSUE not in w["units"]:

@@ -29,9 +29,9 @@ def _machine(d, queue):
     import yaml
     src = _target.resolve(os.environ["PYTORCHSIM_COMPILE_TARGET"])
     m = yaml.safe_load(open(src))
-    m.setdefault("vcix", {}).pop(QUEUE_KEY, None)
+    m.setdefault("cp", {}).pop(QUEUE_KEY, None)
     if queue:
-        m["vcix"][QUEUE_KEY] = queue
+        m["cp"][QUEUE_KEY] = queue
     out = os.path.join(d, os.path.basename(src))
     yaml.safe_dump(m, open(out, "w"))
     return out

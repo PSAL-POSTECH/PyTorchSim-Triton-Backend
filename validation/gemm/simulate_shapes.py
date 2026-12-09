@@ -28,7 +28,7 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, REPO)
 sys.path.insert(0, os.path.join(REPO, "tests"))
 from pytorchsim_triton_compiler.contract import target as _target  # noqa: E402
-from pytorchsim_triton_compiler.contract import vcix_model  # noqa: E402
+from pytorchsim_triton_compiler.contract import cp_model  # noqa: E402
 from runtime.device import config  # noqa: E402
 import suite_target  # noqa: E402
 
@@ -72,11 +72,11 @@ def plan_machine(said):
     """The machine every shape must run on: the machine file `said` names, its accelerator, the
     model library that accelerator is found as, and what the file says TOGSim times on."""
     t = _target.load(said)
-    model = config.COPROCESSOR_MODEL or vcix_model.find(config.COPROCESSOR_BUILD, t.accel)
+    model = config.COPROCESSOR_MODEL or cp_model.find(config.COPROCESSOR_BUILD, t.accel)
     machine = {"target_file": t.file, "target": t.name, "accel": t.accel, "model": model}
     machine.update(read_machine(t.file))
     machine["timing_tools"] = digest(HARNESS + (config.GEM5, config.TOGSIM, model, t.file,
-                                                vcix_model.gem5_script(t.accel)))
+                                                cp_model.gem5_script(t.accel)))
     return machine
 
 

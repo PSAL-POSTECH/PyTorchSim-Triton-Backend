@@ -3,7 +3,7 @@ import json
 import math
 import os
 
-from . import vcix_model
+from . import cp_model
 
 MANIFEST = "kernel.json"
 
@@ -289,14 +289,14 @@ def refuse_if_it_disagrees(manifest, spec):
 QEMU_OPTIONS = ("model", "machine_config")
 
 
-def run_options(subtarget, workdir, vcix_build, manifest=None, keys=None, **instead):
+def run_options(subtarget, workdir, cp_build, manifest=None, keys=None, **instead):
     """How a device runs the object in `workdir` compiled for `subtarget`: the model library in
-    `vcix_build`, its machine config, the model's gem5 script; only `keys` of them when given, so a QEMU run
+    `cp_build`, its machine config, the model's gem5 script; only `keys` of them when given, so a QEMU run
     needs no gem5 machine. A truthy `instead` is taken unasked."""
     answers = {
-        "model": lambda: _model(subtarget, vcix_build),
+        "model": lambda: _model(subtarget, cp_build),
         "machine_config": lambda: artifact(workdir, "machine_config", manifest=manifest),
-        "gem5_script": lambda: vcix_model.gem5_script(subtarget.accel),
+        "gem5_script": lambda: cp_model.gem5_script(subtarget.accel),
     }
     wanted = list(answers) if keys is None else list(keys)
     unknown = sorted((set(instead) | set(wanted)) - set(answers))
@@ -305,14 +305,14 @@ def run_options(subtarget, workdir, vcix_build, manifest=None, keys=None, **inst
     return {k: instead.get(k) or answers[k]() for k in wanted}
 
 
-def _model(subtarget, vcix_build):
-    """`subtarget`'s model in `vcix_build`, refused unless its units include systolic_array_unit's rows where the
+def _model(subtarget, cp_build):
+    """`subtarget`'s model in `cp_build`, refused unless its units include systolic_array_unit's rows where the
     machine file names one (TOGSim's stopgap for its array split, TOGSim/#68; a machine whose gem5 times every
     array, systolic_array_split: none, names none)."""
-    path = vcix_model.find(vcix_build, subtarget.accel)
-    have = vcix_model.units(path)
+    path = cp_model.find(cp_build, subtarget.accel)
+    have = cp_model.units(path)
     if subtarget.togsim_unit is not None and f"{subtarget.togsim_unit}.rows" not in have:
-        raise vcix_model.ModelError(f"{subtarget.file or subtarget.name}: systolic_array_unit is "
+        raise cp_model.ModelError(f"{subtarget.file or subtarget.name}: systolic_array_unit is "
                                     f"{subtarget.togsim_unit or '(unsaid)'}, and the model "
                                     f"{os.path.basename(path)} holds {', '.join(have)}")
     return path

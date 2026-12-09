@@ -18,7 +18,7 @@ def _env(name, default):
 
 PREFIX = _env("PYTORCHSIM_PREFIX", "/opt/pytorchsim")
 COPROCESSOR_ENV = _env("COPROCESSOR_ENV_ROOT", "/opt/coprocessor-env")
-# The models the kernel object names (contract.vcix_model), and the gem5 that times one of its tiles.
+# The models the kernel object names (contract.cp_model), and the gem5 that times one of its tiles.
 COPROCESSOR_BUILD = _env("PYTORCHSIM_COPROCESSOR_BUILD", os.path.join(PREFIX, "coprocessor-build"))
 GEM5 = os.path.join(COPROCESSOR_ENV, "gem5", "build", "RISCV", "gem5.opt")
 # The fork of QEMU linux-user that loads the model.

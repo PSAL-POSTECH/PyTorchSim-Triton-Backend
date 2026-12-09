@@ -13,7 +13,7 @@ QEMU = toolchain.QEMU
 COPROCESSOR_MODEL = os.environ.get("PYTORCHSIM_COMPILE_COPROCESSOR_MODEL") or None
 MACHINE_CONFIG = os.environ.get("PYTORCHSIM_COMPILE_QEMU_MACHINE_CONFIG") or None
 
-# Where the models live (the kernel object's accelerator names which; contract.vcix_model also names
+# Where the models live (the kernel object's accelerator names which; contract.cp_model also names
 # the gem5 machine each is timed on).
 COPROCESSOR_BUILD = toolchain.COPROCESSOR_BUILD
 

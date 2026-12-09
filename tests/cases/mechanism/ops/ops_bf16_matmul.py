@@ -1,5 +1,5 @@
 """bf16 operands, f32 accumulator, one 128x128 tile with K over two BK tiles: every push carries rs1 3,
-which the vcix model reads as bfloat16. Breaks if a push says 0 (the bits decode as IEEE halves:
+which the coprocessor model reads as bfloat16. Breaks if a push says 0 (the bits decode as IEEE halves:
 16342 of 16384 elements out, max_abs_err 182.775) or the model ignores rs1 at 16 bits."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
