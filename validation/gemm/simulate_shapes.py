@@ -64,8 +64,7 @@ def read_machine(path):
     with open(path) as fh:
         cfg = yaml.safe_load(fh)
     return {"togsim_config": path, "core_freq_mhz": cfg["core_freq_mhz"],
-            "num_systolic_array_per_core": cfg.get("num_systolic_array_per_core"),
-            "systolic_array_split": cfg.get("systolic_array_split")}
+            "num_systolic_array_per_core": cfg.get("num_systolic_array_per_core")}
 
 
 def plan_machine(said):
