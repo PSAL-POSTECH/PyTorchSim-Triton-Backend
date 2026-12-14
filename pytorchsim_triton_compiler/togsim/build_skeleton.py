@@ -595,40 +595,6 @@ def _signalled_only_by(sem, loads):
     return bool(users) and all(u.operation in loads for u in users)
 
 
-class _Release:
-    """An edge per buffer a load fills: what reads the buffer writes it, the next load into it reads it."""
-
-    def __init__(self, buffer):
-        self.buffer = buffer
-
-    def __eq__(self, other):
-        return isinstance(other, _Release) and other.buffer == self.buffer
-
-    def __hash__(self):
-        return hash(("release", self.buffer))
-
-
-def _one_version_per_buffer(block, bufs):
-    """Each buffer of a kernel that holds an operand is the ELF's one buffer (its core is its own, nothing
-    double buffers it): a load waits for the last compute that read what it fills (a token only where one
-    does), and a compute updates what it writes in place."""
-    ops = [op.operation for op in walk_ops(block) if op.operation.name in (ts.DMA, ts.COMPUTE)]
-    loads = [o for o in ops if o.name == ts.DMA and attr_int(o, ts.ATTR_DIR) == ts.DIR_LOAD]
-    loaded = {bufs.names()[w] for o in loads for w in attr_i64_array(o, ts.ATTR_WRITE_BUFS, [])}
-    released = {b for o in ops if o.name == ts.COMPUTE for b in attr_i64_array(o, ts.ATTR_READ_BUFS, [])
-                if b not in attr_i64_array(o, ts.ATTR_WRITE_BUFS, [])}
-    for o in ops:
-        reads, writes = attr_i64_array(o, ts.ATTR_READ_BUFS, []), attr_i64_array(o, ts.ATTR_WRITE_BUFS, [])
-        if o in loads:
-            tokens = {bufs.of(_Release(bufs.names()[w])) for w in writes if w in released}
-            o.attributes[ts.ATTR_READ_BUFS] = i64_array(sorted(set(reads) | tokens))
-        elif o.name == ts.COMPUTE:
-            tokens = {bufs.of(_Release(bufs.names()[b])) for b in reads
-                      if b not in writes and bufs.names()[b] in loaded}
-            o.attributes[ts.ATTR_READ_BUFS] = i64_array(sorted(set(reads) | set(writes)))
-            o.attributes[ts.ATTR_WRITE_BUFS] = i64_array(sorted(set(writes) | tokens))
-
-
 _CARRIERS = ("scf.while", "scf.for", "scf.if", "affine.for", "affine.if")
 
 
@@ -764,7 +730,6 @@ def build_skeleton(module, stamped=None, on_chip=()):
     originals, n_dma, n_wait = _emit_dmas_and_waits(ctx, block, builder, dma_by_op, bufs, gathers, held, on_chip)
     if held:
         ids = [bufs.of(h.buffer) for h in held]
-        _one_version_per_buffer(block, bufs)
         _find_kernel(module).operation.attributes[ts.ATTR_HELD_BUFFERS] = ir.DenseI64ArrayAttr.get(ids)
     if chip:
         from . import dep_analysis as dep

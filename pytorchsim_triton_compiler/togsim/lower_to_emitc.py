@@ -1,5 +1,10 @@
 """lower_to_emitc pass (C4): skeleton+API MLIR -> EmitC -> the TOG's C++, written against TOGSim's
-togsim.hpp (TOGSim API v1) with the same types and calls a hand-written TOG uses."""
+togsim.hpp (TOGSim 2.0.0) with the same types and calls a hand-written TOG uses.
+
+A work-item's calls issue in the order the body makes them, which is the order of the skeleton's ops: every
+load signals a semaphore, every barrier is the full wait on it (togsim::Wait(sem): it waits for and consumes
+every byte, togsim_bytes(elements, elem_bits), loaded on the semaphore since its last wait), and a compute
+holds the work-item until it finishes, so a load overlaps a compute only where it is called before it."""
 
 import os
 import subprocess
@@ -686,13 +691,13 @@ def _sem_slot(op):
     sem = op.operation.operands[0 if op.operation.name == ts.MEMORY_BAR else 1]
     c = _const_op(sem)
     if c is None:
-        raise ValueError(f"an async load or a barrier on a semaphore that is not a constant: "
+        raise ValueError(f"a load or a barrier on a semaphore that is not a constant: "
                          f"{str(op).splitlines()[0][:80]}")
     return ir.IntegerAttr(c.attributes["value"]).value
 
 
 def _assign_semaphores(ops, tile):
-    """Op index -> the togsim::Semaphore each async load and barrier uses, and how many are made.
+    """Op index -> the togsim::Semaphore each load and barrier uses, and how many are made.
     In a straight-line block a barrier frees its semaphore for a later slot (togsim.hpp caps a
     work-item at 64); a barrier or load under a region keeps one per slot."""
     sync = [op for op in ops if op.operation.name == ts.MEMORY_BAR
@@ -701,8 +706,10 @@ def _assign_semaphores(ops, tile):
     phys, free, live, made = {}, [], {}, 0
     for i, op in enumerate(ops):
         o = op.operation
-        is_load = (o.name == ts.DMA and attr_int(op, ts.ATTR_DIR) == ts.DIR_LOAD
-                   and _attr_bool(op, ts.ATTR_IS_ASYNC))
+        is_load = o.name == ts.DMA and attr_int(op, ts.ATTR_DIR) == ts.DIR_LOAD
+        if is_load and not _attr_bool(op, ts.ATTR_IS_ASYNC):
+            raise ValueError("a load that signals no semaphore: every togsim.hpp load signals one, and a wait "
+                             "on it is what lets its buffer be read")
         if not is_load and o.name != ts.MEMORY_BAR:
             continue
         slot = _sem_slot(op)
@@ -710,7 +717,7 @@ def _assign_semaphores(ops, tile):
             live[slot] = free.pop() if free else made
             made += 0 if live[slot] < made else 1
         elif slot not in live:
-            raise ValueError(f"a barrier on semaphore {slot}, which no async load signals")
+            raise ValueError(f"a barrier on semaphore {slot}, which no load signals")
         phys[i] = live[slot]
         if straight and o.name == ts.MEMORY_BAR:
             free.append(live.pop(slot))
@@ -719,8 +726,8 @@ def _assign_semaphores(ops, tile):
 
 def _rewrite_togsim_ops(ctx, tile, item):
     """Every skeleton op of the work-item as the togsim.hpp call it is: a load, a store, a wait or
-    a compute. A togsim::Semaphore is made at entry for each slot in flight at once; an async load
-    signals it and a barrier waits it."""
+    a compute. A togsim::Semaphore is made at entry for each slot in flight at once; a load signals it
+    and a barrier waits it."""
     block = tile.regions[0].blocks[0]
     loc = ir.Location.unknown(ctx)
     ops = list(walk_ops(block))
@@ -739,27 +746,19 @@ def _rewrite_togsim_ops(ctx, tile, item):
                 if len(writes) != 1:
                     raise ValueError(f"a load writes buffers {writes}, not one")
                 desc = _desc(ctx, op)
-                args = [_idx(0), _opaque(ctx, _buf(writes[0]))]
-                operands = [desc]
-                if _attr_bool(op, ts.ATTR_IS_ASYNC):
-                    args.append(_idx(1))
-                    operands.append(sems[phys[i]])
-                elif reads:
-                    args.append(_opaque(ctx, "{}"))
-                if reads:
-                    args.append(_opaque(ctx, _bufs(reads)))
-                load = _call(ctx, "togsim::Load", operands, "togsim::Load", args)
+                args = [_idx(0), _opaque(ctx, _buf(writes[0])), _idx(1)]
+                load = _call(ctx, "togsim::Load", [desc, sems[phys[i]]], "togsim::Load", args)
                 _call(ctx, "togsim::load", [item, load])
             elif name == ts.DMA:
                 if not reads or writes:
                     raise ValueError(f"a store reads buffers {reads} and writes {writes}")
                 desc = _desc(ctx, op)
                 args = [_opaque(ctx, _buf(reads[0])), _idx(0)]
-                if reads[1:]:
-                    args.append(_opaque(ctx, _bufs(reads[1:])))
                 store = _call(ctx, "togsim::Store", [desc], "togsim::Store", args)
                 _call(ctx, "togsim::store", [item, store])
             elif name == ts.MEMORY_BAR:
+                # The full wait: togsim.hpp passes every byte loaded on the semaphore since its last wait as
+                # both .bytes and .consume, each load's counted as TOGSim counts it (togsim_bytes).
                 wait = _call(ctx, "togsim::Wait", [sems[phys[i]]], "togsim::Wait")
                 _call(ctx, "togsim::wait", [item, wait])
             else:

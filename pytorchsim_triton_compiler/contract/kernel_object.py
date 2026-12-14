@@ -163,7 +163,7 @@ RUNTIME_ATTRIBUTE_PROGRAM_ID = 0xFFFFFFFF
 RECORD_FILE_MAGIC = b"TSRA"
 
 PROGRAMS_FILE = "programs.bin"
-TOGSIM_VERSION = (1, 0, 0)
+TOGSIM_VERSION = (2, 0, 0)
 """The TOGSim version this compiler writes TOGs and runtime attribute records for. TOGSim takes a TOG or
 a record file of its own major version and no newer than itself."""
 TOGSIM_VERSION_NUMBER = TOGSIM_VERSION[0] << 16 | TOGSIM_VERSION[1] << 8 | TOGSIM_VERSION[2]
@@ -309,8 +309,8 @@ def run_options(subtarget, workdir, vcix_build, manifest=None, keys=None, **inst
 
 def _model(subtarget, vcix_build):
     """`subtarget`'s model in `vcix_build`, refused unless its units include systolic_array_unit's rows where the
-    machine file names one (TOGSim's stopgap for its array split, TOGSim/#68; a machine whose gem5 times every
-    array, systolic_array_split: none, names none)."""
+    machine file names one (the unit the power model counts the array's rows from; TOGSim 2.0.0 reads neither
+    systolic_array_unit nor num_systolic_array_per_core, and a machine that names no array unit needs none)."""
     path = vcix_model.find(vcix_build, subtarget.accel)
     have = vcix_model.units(path)
     if subtarget.togsim_unit is not None and f"{subtarget.togsim_unit}.rows" not in have:

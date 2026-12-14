@@ -73,11 +73,11 @@ def records_are_one_file_per_key_and_id(out):
     assert sorted(os.listdir(d)) == ["attr_7_0.bin", "attr_7_1.bin", "attr_7_2.bin", "attr_9_1.bin",
                                      "programs.bin"], os.listdir(d)
     b = open(os.path.join(d, "programs.bin"), "rb").read()
-    assert list(np.frombuffer(b[:8], np.uint32)) == [0x50415354, 0x10000]
+    assert list(np.frombuffer(b[:8], np.uint32)) == [0x50415354, 0x20000]
     assert list(np.frombuffer(b[8:], np.uint64)) == [2, 7, 9]
-    assert _attr(out, "attr_7_0.bin") == ([0x41525354, 0x10000, 0, 0], [7, 42])
-    assert _attr(out, "attr_7_1.bin") == ([0x41525354, 0x10000, 1, 1], [7, 3, 5, 6, 7])
-    assert _attr(out, "attr_7_2.bin") == ([0x41525354, 0x10000, 2, 2], [7, 2, 3, 1, 2, 3, 4, 5, 6])
+    assert _attr(out, "attr_7_0.bin") == ([0x41525354, 0x20000, 0, 0], [7, 42])
+    assert _attr(out, "attr_7_1.bin") == ([0x41525354, 0x20000, 1, 1], [7, 3, 5, 6, 7])
+    assert _attr(out, "attr_7_2.bin") == ([0x41525354, 0x20000, 2, 2], [7, 2, 3, 1, 2, 3, 4, 5, 6])
 
 
 def an_array_of_no_trips_is_present_and_empty(out):
@@ -88,7 +88,7 @@ def an_array_of_no_trips_is_present_and_empty(out):
 
 def a_header_of_another_magic_version_or_table_is_refused(out):
     assert "magic b'XXXX'" in _refused(out, _file(_program(0), magic=b"XXXX"))
-    assert "version 0x20000" in _refused(out, _file(_program(0), version=0x20000))
+    assert "version 0x10000" in _refused(out, _file(_program(0), version=0x10000))
     assert "another compile's ELF wrote it" in _refused(out, _file(_program(0), digest=HASH + 1))
 
 
@@ -234,7 +234,10 @@ struct TwoKeys : Tog<TwoKeys> {
     for (int64_t i = 0; i < 2; i++) dispatch<&TwoKeys::tile>(k, {.key = i, .spad = 1, .args = At{.i = i}});
   }
   void tile(Item& w, const At&) const {
-    load(w, {.src = {.ptr = 0, .type = f32, .offset = scalar(w, OFF), .dims = {16}, .strides = {1}}, .dst = IN});
+    Semaphore ready = semaphore(w);
+    load(w, {.src = {.ptr = 0, .type = f32, .offset = scalar(w, OFF), .dims = {16}, .strides = {1}}, .dst = IN,
+             .sem = ready});
+    wait(w, {.sem = ready});
   }
 };
 """
