@@ -534,14 +534,72 @@ def check(workdir):
                   for b in d[4]}
         written = set()
         for e in item:
-            written |= set(e.get("write", []))
+            written |= set(writes(e))
         for e in item:
-            for b in e.get("read", []):
+            for b in reads(e):
                 if b not in written and b not in held_buffers | chip_buffers and b not in filled:
                     bad.append(f"tile {e.get('tile', e.get('arg'))} reads buffer "
                                f"{b}, which nothing in the work item writes")
 
+    # 7. what TOGSim refuses as it builds a work item: a DMA with a dim of 0 or less, and the semaphores'
+    # rules (every wait the compiler emits is the full wait)
+    bad += list(dict.fromkeys(f"a dma of dir={e['dir']} arg={e['arg']} has dims {e['dims']}: TOGSim refuses a DMA "
+                              f"with a dim of 0 or less" for e in events
+                              if e["op"] == "dma" and any(d <= 0 for d in e["dims"])))
+    bad += list(dict.fromkeys(f"work item {item[0].get('iv')}: {p}" for item in items
+                              for p in semaphore_problems(item)))
+
     return bad, sorted(set(notes))
+
+
+def reads(e):
+    """The buffers a recorded call reads: a compute's reads, the buffer a store drains (none for a dma without
+    one, as a test's hand-made event may be)."""
+    if e["op"] == "compute":
+        return e["read"]
+    return [e["buf"]] if e["op"] == "dma" and e["dir"] == 1 and "buf" in e else []
+
+
+def writes(e):
+    """The buffers a recorded call writes: a compute's writes, the buffer a load fills."""
+    if e["op"] == "compute":
+        return e["write"]
+    return [e["buf"]] if e["op"] == "dma" and e["dir"] == 0 and "buf" in e else []
+
+
+def semaphore_problems(item):
+    """What TOGSim 2.0.0 refuses in the calls of one work item, in its words, and a wait that is not the full
+    wait (the compiler emits only full waits): a load adds its "bytes" (togsim_bytes of its elements) to its
+    semaphore, a wait holds until it counts `bytes` and takes `consume`; a buffer a load fills is read only after
+    a full wait on that load's semaphore; a semaphore waited at least once holds nothing at the end."""
+    held, waited, pending, bad = {}, set(), {}, []
+    for e in item:
+        if e["op"] == "dma" and e["dir"] == 0:
+            held[e["sem"]] = held.get(e["sem"], 0) + e["bytes"]
+            for b in writes(e):
+                pending.setdefault(b, set()).add(e["sem"])
+        elif e["op"] == "barrier":
+            s, n, c = e["sem"], e["bytes"], e["consume"]
+            have = held.get(s, 0)
+            if n < 1 or not 0 <= c <= n:
+                bad.append(f"wait out of range: sem {s} waits for {n} bytes and consumes {c}")
+            elif n > have:
+                bad.append(f"wait never reached: sem {s} waits for {n} bytes, and the loads before it add {have} "
+                           f"that no wait consumed")
+            elif n != have or c != n:
+                bad.append(f"sem {s} waits for {n} bytes and consumes {c}, not the full wait on the {have} its "
+                           f"loads add")
+            else:
+                pending = {b: t - {s} for b, t in pending.items() if t - {s}}
+            held[s] = have - c
+            waited.add(s)
+        for b in reads(e):
+            for s in sorted(pending.get(b, ())):
+                bad.append(f"read before its wait: a {e['op']} reads buffer {b}, which a load on sem {s} fills, "
+                           f"before a full wait on sem {s}")
+    bad += [f"semaphore not 0 at the end: sem {s} holds {held[s]} bytes its waits did not consume"
+            for s in sorted(waited) if held.get(s)]
+    return bad
 
 
 def _get_approximate(transfers, items, manifest, matches, notes):
@@ -664,7 +722,7 @@ def _is_skipped(t, env):
 
 def copy_node_problems(workdir, node, args):
     """What is wrong with one copy node of the kernel object in `workdir`: it must be one work item whose one
-    dma loads its argument whole, contiguously from element 0, and nothing else."""
+    dma loads its argument whole, contiguously from element 0, and whose one wait is the full wait on it."""
     arg = node["arg"]
     if not 0 <= arg < len(args):
         return [f"a copy node holds arg {arg}; the manifest has {len(args)}"]
@@ -672,7 +730,11 @@ def copy_node_problems(workdir, node, args):
     numel, want = math.prod(args[arg]["shape"]), ELEM_BITS.get(args[arg]["dtype"])
     dmas = [e for e in events if e["op"] == "dma"]
     bad = [f"the copy node of arg {arg} has {e['op']} {e.get('tile', '')}" for e in events
-           if e["op"] not in ("dispatch", "dma", "attributes")]
+           if e["op"] not in ("dispatch", "dma", "barrier", "attributes")]
+    waits = [e for e in events if e["op"] == "barrier"]
+    if len(waits) != 1 or [e["op"] for e in events][-1] != "barrier":
+        bad.append(f"the copy node of arg {arg} has {len(waits)} wait(s), not one after its load")
+    bad += [f"the copy node of arg {arg}: {p}" for p in semaphore_problems(events)]
     if sum(e["op"] == "dispatch" for e in events) != 1:
         bad.append(f"the copy node of arg {arg} dispatches {sum(e['op'] == 'dispatch' for e in events)} work items")
     whole = {"dir": 0, "arg": arg, "offset": 0, "dims": [numel], "strides": [1], "elem_bits": want}

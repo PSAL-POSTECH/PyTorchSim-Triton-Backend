@@ -15,9 +15,17 @@ from runtime import tog_record  # noqa: E402
 NEVER_MOVED = "arg 0 (y) is never moved by any dma, so the simulator sees no traffic for it"
 
 
+def _count(dims):
+    n = 1
+    for d in dims:
+        n *= d
+    return n
+
+
 def _dma(offset, dims, strides, dir=1):
+    """A dma naming no buffer: only its footprint speaks."""
     return {"op": "dma", "dir": dir, "arg": 0, "offset": offset, "dims": dims, "strides": strides,
-            "elem_bits": 32, "async": 0, "sem": 0, "indirect": False}
+            "elem_bits": 32, "sem": 0, "bytes": 4 * _count(dims), "indirect": False}
 
 
 def _check(dmas, numel, role="out"):
@@ -55,7 +63,9 @@ def _bounded():
 
 
 CASES = {
-    "zero extent moves nothing": (lambda: _check([_dma(0, [0, 4], [4, 1])], 16), ([], [NEVER_MOVED])),
+    "zero extent moves nothing, and TOGSim refuses it": (
+        lambda: _check([_dma(0, [0, 4], [4, 1])], 16),
+        (["a dma of dir=1 arg=0 has dims [0, 4]: TOGSim refuses a DMA with a dim of 0 or less"], [NEVER_MOVED])),
     "no dims is one element": (lambda: _check([_dma(3, [], [])], 4),
                                ([], ["arg 0 (y) is `out` and 3 of its 4 elements are never stored"])),
     "past the end": (lambda: _check([_dma(12, [8], [1])], 16),
@@ -78,7 +88,8 @@ CASES = {
     "extent past the strides adds none": (lambda: _check([_dma(0, [4, 3], [1])], 16),
                                           ([], ["arg 0 (y) is `out` and 12 of its 16 elements are never stored"])),
     "past the cap is unjudged": (lambda: _check([_dma(0, [4097, 1024], [1024, 1]), _dma(0, [0], [1])], 16),
-                                 ([], [])),
+                                 (["a dma of dir=1 arg=0 has dims [0]: TOGSim refuses a DMA with a dim of 0 or less"],
+                                  [])),
     "2^24 elements, bounded": (_bounded, True),
 }
 

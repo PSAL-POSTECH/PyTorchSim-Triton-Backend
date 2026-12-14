@@ -1,5 +1,6 @@
 // The recorder that stands in for TOGSim: dlopen a TOG and print every callback it makes as one JSON line,
-// so the suite can READ what it says; the runtime attributes it reads come from the functional run's files,
+// so the suite can READ what it says (a load's "bytes" are what it adds to its semaphore, togsim_bytes of its
+// elements as TOGSim counts them); the runtime attributes it reads come from the functional run's files,
 // checked as TOGSim checks them (its message texts, prefixed "tog_record: "), every gap an exit 1.
 #include <cstdint>
 #include <cstdio>
@@ -173,16 +174,17 @@ extern "C" const int64_t* togsim_runtime_attribute(EmitCtx*, int32_t id, int32_t
 }
 
 extern "C" void togsim_dma(EmitCtx*, int32_t dir, int32_t arg_id, uint64_t offset, int32_t ndim, const int64_t* dims,
-                           const int64_t* strides, int32_t elem_bits, int32_t is_async, uint64_t sem,
-                           const int64_t* read_bufs, int32_t n_read, const int64_t* write_bufs, int32_t n_write,
+                           const int64_t* strides, int32_t elem_bits, uint64_t sem, int64_t buf,
                            const int64_t* element_offsets, int64_t n_offsets) {
-  printf("{\"op\": \"dma\", \"dir\": %d, \"arg\": %d, \"offset\": %llu, \"elem_bits\": %d, \"async\": %d, "
-         "\"sem\": %llu",
-         dir, arg_id, (unsigned long long)offset, elem_bits, is_async, (unsigned long long)sem);
+  int64_t elements = 1;
+  for (int32_t k = 0; k < ndim; k++) elements *= dims[k];
+  if (element_offsets) elements = n_offsets;
+  printf("{\"op\": \"dma\", \"dir\": %d, \"arg\": %d, \"offset\": %llu, \"elem_bits\": %d, \"sem\": %llu, "
+         "\"buf\": %lld, \"bytes\": %lld",
+         dir, arg_id, (unsigned long long)offset, elem_bits, (unsigned long long)sem, (long long)buf,
+         (long long)togsim_bytes(elements, elem_bits));
   arr("dims", dims, ndim);
   arr("strides", strides, strides ? ndim : 0);
-  arr("read", read_bufs, n_read);
-  arr("write", write_bufs, n_write);
   if (element_offsets) arr("offsets", element_offsets, n_offsets);
   iv_out();
   printf("}\n");
@@ -198,8 +200,9 @@ extern "C" void togsim_compute(EmitCtx*, uint64_t tile_id, int32_t compute_type,
   printf("}\n");
 }
 
-extern "C" void togsim_memory_barrier(EmitCtx*, uint64_t sem, int64_t expected) {
-  printf("{\"op\": \"barrier\", \"sem\": %llu, \"expected\": %lld", (unsigned long long)sem, (long long)expected);
+extern "C" void togsim_memory_barrier(EmitCtx*, uint64_t sem, int64_t bytes, int64_t consume) {
+  printf("{\"op\": \"barrier\", \"sem\": %llu, \"bytes\": %lld, \"consume\": %lld", (unsigned long long)sem,
+         (long long)bytes, (long long)consume);
   iv_out();
   printf("}\n");
 }
