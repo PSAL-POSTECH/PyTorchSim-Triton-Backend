@@ -51,6 +51,7 @@ def emit_tog(spec, workdir, pending=None):
         ids = _take_ids(module, "held")
         chip = _take_ids(module, "on_chip")
         skippable = _take_skippable(module)
+        positions = _take_positions(module)
         item = work_item(spec)
         spad = kernel_object.read(workdir)[kernel_object.SPAD]
         cpp = l2e.emitc_to_cpp(l2e.lower_to_emitc(module, spad, work_item=item))
@@ -73,6 +74,7 @@ def emit_tog(spec, workdir, pending=None):
     kernel_object.add_artifact(workdir, "tog_so", TOG_SO)
     kernel_object.add_artifact(workdir, "tile_types", TILE_TYPES)
     kernel_object.set_copy_nodes(workdir, nodes)
+    kernel_object.set_gather_positions(workdir, positions)
     kernel_object.set_on_chip(workdir, spec.on_chip + spec.prefetch, chip)
     return so_path, types_path, why
 
@@ -83,6 +85,7 @@ def emit_tile_types(spec, workdir):
     ctx, module, types, _, _ = _skeleton(workdir, spec.on_chip + spec.prefetch)
     with ctx:
         skippable = _take_skippable(module)
+        _take_positions(module)
     _write_tile_types(spec, workdir, types, work_item(spec), skippable)
     kernel_object.add_artifact(workdir, "tile_types", TILE_TYPES)
 
@@ -191,6 +194,19 @@ def _take_skippable(module):
         return []
     got = json.loads(ir.StringAttr(attrs[ts.ATTR_SKIPPABLE]).value)
     del attrs[ts.ATTR_SKIPPABLE]
+    return got
+
+
+def _take_positions(module):
+    """Each gather's positions entry build_skeleton stamped on the kernel (kernel_object.GATHER_POSITIONS),
+    removed from it; [] when it stamped none."""
+    from . import togsim_ops as ts
+    from .build_tog import _find_kernel, ir
+    attrs = _find_kernel(module).operation.attributes
+    if ts.ATTR_GATHER_POSITIONS not in attrs:
+        return []
+    got = json.loads(ir.StringAttr(attrs[ts.ATTR_GATHER_POSITIONS]).value)
+    del attrs[ts.ATTR_GATHER_POSITIONS]
     return got
 
 
