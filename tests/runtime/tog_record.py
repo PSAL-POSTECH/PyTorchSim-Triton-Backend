@@ -291,8 +291,9 @@ def _key(t):
     TUPLES ON BOTH SIDES: the IR side builds them, the TOG side comes back
     from JSON as lists, and a list cannot go in the set that compares them.
     """
-    return (t["dir"], t["arg"], tuple(t["dims"]), tuple(t["strides"]),
-            t["elem_bits"], bool(t["indirect"] if "indirect" in t else "offsets" in t))
+    indirect = bool(t["indirect"] if "indirect" in t else "offsets" in t)
+    return (t["dir"], t["arg"], tuple(t["dims"]), () if indirect else tuple(t["strides"]),
+            t["elem_bits"], indirect)
 
 
 def _handed_extents(workdir, manifest, types, axes, grid, events):
@@ -554,10 +555,12 @@ def check(workdir):
 
 def reads(e):
     """The buffers a recorded call reads: a compute's reads, the buffer a store drains (none for a dma without
-    one, as a test's hand-made event may be)."""
+    one, as a test's hand-made event may be), and the index buffer a gather or scatter reads its positions by."""
     if e["op"] == "compute":
         return e["read"]
-    return [e["buf"]] if e["op"] == "dma" and e["dir"] == 1 and "buf" in e else []
+    if e["op"] != "dma":
+        return []
+    return ([e["buf"]] if e["dir"] == 1 and "buf" in e else []) + ([e["index"]] if e.get("index", -1) >= 0 else [])
 
 
 def writes(e):

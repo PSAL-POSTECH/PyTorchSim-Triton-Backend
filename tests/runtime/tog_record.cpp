@@ -175,7 +175,7 @@ extern "C" const int64_t* togsim_runtime_attribute(EmitCtx*, int32_t id, int32_t
 
 extern "C" void togsim_dma(EmitCtx*, int32_t dir, int32_t arg_id, uint64_t offset, int32_t ndim, const int64_t* dims,
                            const int64_t* strides, int32_t elem_bits, uint64_t sem, int64_t buf,
-                           const int64_t* element_offsets, int64_t n_offsets) {
+                           const int64_t* element_offsets, int64_t n_offsets, int64_t index_buf) {
   int64_t elements = 1;
   for (int32_t k = 0; k < ndim; k++) elements *= dims[k];
   if (element_offsets) elements = n_offsets;
@@ -186,6 +186,7 @@ extern "C" void togsim_dma(EmitCtx*, int32_t dir, int32_t arg_id, uint64_t offse
   arr("dims", dims, ndim);
   arr("strides", strides, strides ? ndim : 0);
   if (element_offsets) arr("offsets", element_offsets, n_offsets);
+  if (index_buf >= 0) printf(", \"index\": %lld", (long long)index_buf);
   iv_out();
   printf("}\n");
 }
