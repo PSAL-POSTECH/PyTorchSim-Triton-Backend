@@ -22,7 +22,8 @@ GATHER_POSITIONS = "gather_positions"
 one {id, trips, dims, strides, axis, scale} per G runtime attribute the TOG stage stated: element i of the tile
 (row-major over `dims`) sits at sum_k strides_k * i_k + scale * row[i_axis] past the DMA's offset (`axis` -1:
 row[i], the snapshot one entry per element). `scale` is an int, or {attribute, casts}: the rank-0 runtime
-attribute the run reads it from, through apply_casts. Not in the hashed runtime_attributes table: the records
+attribute the run reads it from, or {scalar, casts}: the kernel's scalar argument of that name, its value the
+launch's (scalar_value), each through apply_casts. Not in the hashed runtime_attributes table: the records
 ELF writes the raw snapshot, and the launch writes the positions (gather_positions)."""
 
 ON_CHIP = "on_chip"

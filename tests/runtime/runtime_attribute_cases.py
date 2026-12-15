@@ -160,6 +160,21 @@ def a_run_time_scale_is_read_from_its_attribute_through_its_casts(out):
     assert "did not record as one value" in got, got
 
 
+def a_scalar_argument_scale_is_the_launchs_value_through_its_casts(out):
+    """Breaks if a scale the kernel takes as a scalar argument is not the launch's value (else the manifest's
+    default), cast as the TOG casts it, or a scale naming a scalar the kernel does not take is not refused."""
+    scale = {"scalar": "st", "casts": [["trunc", 32]]}
+    manifest = dict(_positions(dims=[3], strides=[0], scale=scale),
+                    scalars=[{"name": "st", "ctype": "int32_t", "default": 4}])
+    _convert(out, _file(_program(7, *G7)), manifest=manifest)
+    assert _attr(out, "attr_7_2.bin")[1] == [7, 2, 3, 4, 8, 12, 16, 20, 24]
+    open(os.path.join(out, ko.record_file(0)), "wb").write(_file(_program(7, *G7)))
+    spike.write_runtime_attributes(manifest, out, [0], {"st": (1 << 32) + 3})
+    assert _attr(out, "attr_7_2.bin")[1] == [7, 2, 3, 3, 6, 9, 12, 15, 18]
+    got = _refused(out, _file(_program(7, *G7)), manifest=dict(manifest, scalars=[]))
+    assert "reads scalar 'st', which the kernel does not take" in got, got
+
+
 def a_snapshot_row_that_is_not_its_tiles_is_refused(out):
     got = _refused(out, _file(_program(7, *G7)), manifest=_positions(dims=[4, 2]))
     assert "a snapshot row of [3] for a [4, 2] tile on axis 0" in got, got
@@ -307,6 +322,7 @@ CASES = [records_are_one_file_per_key_and_id, an_array_of_no_trips_is_present_an
          an_unfilled_snapshot_is_refused, a_gather_snapshot_becomes_the_positions_of_its_tile,
          a_whole_tile_snapshot_takes_one_entry_per_element,
          a_run_time_scale_is_read_from_its_attribute_through_its_casts,
+         a_scalar_argument_scale_is_the_launchs_value_through_its_casts,
          a_snapshot_row_that_is_not_its_tiles_is_refused, a_record_with_no_program_marker_is_refused,
          a_second_program_marker_is_refused, a_missing_or_unopened_worker_file_is_refused,
          a_cut_record_is_refused, no_program_ran_is_refused, the_c_runtime_writes_what_the_conversion_reads,

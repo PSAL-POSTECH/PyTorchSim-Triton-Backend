@@ -115,7 +115,7 @@ def launch(elf, manifest, runtime, raw_paths, options, *, spike, pk, log, run=No
     else:
         start_records(manifest, runtime, workers)
         run(cmd, runtime)
-    record_attributes(manifest, runtime, workers, log, error)
+    record_attributes(manifest, runtime, workers, log, error, scalar_values)
     return runtime
 
 
@@ -130,13 +130,13 @@ def start_records(manifest, runtime, workers):
             open(os.path.join(runtime, ko.record_file(w)), "wb").close()
 
 
-def record_attributes(manifest, runtime, workers, log, error=SpikeError):
+def record_attributes(manifest, runtime, workers, log, error=SpikeError, scalar_values=None):
     """The run's record files as the files a TOG reads, under runtime/runtime_attribute/, or nothing
-    for a kernel that declares no runtime attributes."""
+    for a kernel that declares no runtime attributes; `scalar_values` are the launch's (kernel_object.scalar_value)."""
     if not manifest.get("runtime_attributes"):
         return
     try:
-        keys, nbytes = write_runtime_attributes(manifest, runtime, workers)
+        keys, nbytes = write_runtime_attributes(manifest, runtime, workers, scalar_values)
     except ko.ObjectError as e:
         raise error(str(e)) from None
     log(f"[spike] runtime attributes of {len(keys)} program(s), {nbytes} record bytes, in "
@@ -192,11 +192,12 @@ def _values(a, key, body):
     return extents, np.frombuffer(body[8 * rank:], dtype=dtype).astype(np.int64)
 
 
-def write_runtime_attributes(manifest, runtime, workers):
+def write_runtime_attributes(manifest, runtime, workers, scalar_values=None):
     """The record files of `workers` under runtime/runtime_attribute/ replaced by what a TOG reads:
     PROGRAMS_FILE (the keys the program markers name) and one attr_<key>_<id>.bin per attribute a
     program recorded, a G attribute's records stacked on its trip dims -- or, for one the TOG stage states
-    (kernel_object.GATHER_POSITIONS), the positions they make; ObjectError on any mismatch.
+    (kernel_object.GATHER_POSITIONS), the positions they make, a scale of a scalar argument its value in
+    `scalar_values` (else the manifest's default); ObjectError on any mismatch.
     The keys and the record files' bytes."""
     import numpy as np
     got = manifest["runtime_attributes"]
@@ -246,7 +247,8 @@ def write_runtime_attributes(manifest, runtime, workers):
     for (key, i), (extents, values) in sorted(files.items()):
         if i in positions:
             p = positions[i]
-            extents, values = ko.gather_positions(p, extents, values, _scale(p["scale"], files, key))
+            scale = _scale(p["scale"], files, key, manifest, scalar_values)
+            extents, values = ko.gather_positions(p, extents, values, scale)
         with open(os.path.join(out, f"attr_{key}_{i}.bin"), "wb") as fh:
             np.array([ko.ATTRIBUTE_FILE_MAGIC, ko.TOGSIM_VERSION_NUMBER, i, len(extents)],
                      dtype=np.uint32).tofile(fh)
@@ -259,11 +261,16 @@ def write_runtime_attributes(manifest, runtime, workers):
     return sorted(keys), nbytes
 
 
-def _scale(scale, files, key):
-    """A gather's scale for `key` (kernel_object.GATHER_POSITIONS): the int, or the value its rank-0 attribute
-    recorded for `key` through its casts."""
+def _scale(scale, files, key, manifest, scalar_values=None):
+    """A gather's scale for `key` (kernel_object.GATHER_POSITIONS): the int, or through its casts the value of
+    the scalar argument it names for this launch, or the value its rank-0 attribute recorded for `key`."""
     if isinstance(scale, int):
         return scale
+    if "scalar" in scale:
+        s = next((s for s in manifest.get("scalars", []) if s["name"] == scale["scalar"]), None)
+        if s is None:
+            raise ko.ObjectError(f"a gather's scale reads scalar {scale['scalar']!r}, which the kernel does not take")
+        return ko.apply_casts(int(ko.scalar_value(manifest, s, scalar_values)), scale["casts"])
     got = files.get((key, scale["attribute"]))
     if got is None or got[0] != [] or len(got[1]) != 1:
         raise ko.ObjectError(f"key {key}: a gather's scale reads attribute {scale['attribute']}, which the run did "

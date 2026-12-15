@@ -51,7 +51,7 @@ def emit_tog(spec, workdir, pending=None):
         ids = _take_ids(module, "held")
         chip = _take_ids(module, "on_chip")
         skippable = _take_skippable(module)
-        positions = _take_positions(module)
+        positions = _name_scalar_scales(spec, _take_positions(module))
         item = work_item(spec)
         spad = kernel_object.read(workdir)[kernel_object.SPAD]
         cpp = l2e.emitc_to_cpp(l2e.lower_to_emitc(module, spad, work_item=item))
@@ -208,6 +208,27 @@ def _take_positions(module):
     got = json.loads(ir.StringAttr(attrs[ts.ATTR_GATHER_POSITIONS]).value)
     del attrs[ts.ATTR_GATHER_POSITIONS]
     return got
+
+
+def _name_scalar_scales(spec, positions):
+    """`positions` with each scale build_skeleton read from a kernel argument ({arg}) stated by the scalar's name
+    ({scalar}), which the launch has the value of; a scale read from any other argument (a program id, a number of
+    programs, a float) is refused: the host knows no value of it per program."""
+    from ..contract.stop import Reason, Refused
+    params = kernel_object.parameters(spec)
+    entries = kernel_object.scalar_entries(spec)
+    for p in positions:
+        scale = p["scale"]
+        if not isinstance(scale, dict) or "arg" not in scale:
+            continue
+        n = scale["arg"]
+        kind, k = params[n] if n < len(params) else (None, None)
+        if kind != "scalar" or entries[k]["ctype"] in kernel_object.FLOAT_CTYPES:
+            raise Refused(Reason.RUNTIME_ATTRIBUTE,
+                          f"a gather's scale is the kernel's argument {n}, which is not an integer scalar of "
+                          f"{spec.name}'s signature: the host has no value of it to state the positions with")
+        p["scale"] = {"scalar": entries[k]["name"], "casts": scale["casts"]}
+    return positions
 
 
 if __name__ == "__main__":

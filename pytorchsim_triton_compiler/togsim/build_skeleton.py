@@ -472,13 +472,19 @@ def _width(t):
 
 def _scale_of(tx):
     """A gather's scale as the host states its positions with (kernel_object.GATHER_POSITIONS): the literal, or
-    for a scale the run makes, the rank-0 runtime attribute it is read from and the casts it goes through on the
-    way, innermost first -- ["trunc", n] keeps the low n bits signed, ["zext", n] reads the low n bits unsigned.
-    Any other run-time scale is refused: the host knows no other value of the run."""
+    for a scale the run makes, where the host reads it -- the rank-0 runtime attribute ({attribute}) or the
+    kernel's own argument ({arg}, its index among the kernel function's arguments; emit_tog names the scalar) --
+    and the casts it goes through on the way, innermost first: ["trunc", n] keeps the low n bits signed,
+    ["zext", n] reads the low n bits unsigned. Any other run-time scale is refused: the host knows no other
+    value of the run."""
     if tx.dyn_offset_stride is None:
         return ir.IntegerAttr(tx.offset_stride).value
     v, casts = tx.dyn_offset_stride, []
     while True:
+        if _is_block_arg(v) and _is_kernel_arg(v):
+            w = _width(v.type)
+            casts.append(["trunc", w] if w < 64 else None)
+            return {"arg": ir.BlockArgument(v).arg_number, "casts": [c for c in reversed(casts) if c]}
         o = None if _is_block_arg(v) else v.owner
         if o is not None and o.name == "arith.constant":
             from ..contract.kernel_object import apply_casts
@@ -497,6 +503,12 @@ def _scale_of(tx):
         elif dst > src and o.name in ("arith.extui", "arith.index_castui"):
             casts.append(["zext", src])
         v = o.operands[0]
+
+
+def _is_kernel_arg(v):
+    """Whether block argument `v` is an argument of the kernel function itself (not of a loop or region in it)."""
+    owner = ir.BlockArgument(v).owner.owner
+    return owner is not None and owner.operation.name == "func.func"
 
 
 def _emit_one_dma(ctx, op, node, builder, bufs, live, gathers=None, positions=None):
