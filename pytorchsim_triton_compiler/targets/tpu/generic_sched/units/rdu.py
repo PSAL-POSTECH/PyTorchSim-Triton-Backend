@@ -17,8 +17,9 @@ What it holds: "results", the closed groups plus the open group's share (registe
 rdu_result_entries -- what is guaranteed whatever the timing: a closed group waits in the result queue; the open
 group's registers never wait (a non-last row leaves the tree whatever the queue holds, 54-55).
 
-Identity: the unit is driven through the generic vcix call, so its ops are named by form and opcode --
-sf.vc.iv 3 and sf.vc.v.i 1, the very encodings the cross-lane unit has on a pytorchsim_tpuv6e machine. Which of
+Identity: the unit is driven through the generic vcix call, so its ops are named by their instructions (Encodings:
+form and opcode) -- sf.vc.iv 3 and sf.vc.v.i 1, the very encodings the cross-lane unit has on a pytorchsim_tpuv6e
+machine. Which of
 the two an instruction drives is the machine's word: this entry is for pytorchsim_tpurdu (libtpurdu.so has the
 reduce unit in the XLU's place), the scheduler refuses its ops on any other machine, and it cannot be loaded
 together with a unit that occupies the same encodings.
@@ -88,12 +89,14 @@ def _merge(part):
 
 
 def declare(g):
+    from ..encoding import encoding
+    push, pop = encoding("vcix.iv", 3), encoding("vcix.v.i", 1)
     g.declare_unit({
         "name": "rdu",
         "doc": __doc__,
         "machines": ("pytorchsim_tpurdu",),
-        "encodings": ("vcix.iv#3", "vcix.v.i#1"),
-        "ops": {"vcix.iv#3": "push", "vcix.v.i#1": "pop"},
+        "encodings": (push, pop),
+        "ops": {push: "push", pop: "pop"},
         "resources": lambda c, sizes: {"results": c.key(RESULTS)},
         "start": _start,
         "step": _step,

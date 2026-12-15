@@ -10,8 +10,9 @@ Model (times in clock steps x S, S the least integer making every duration integ
   - unit resources: per (unit, resource) a reservoir over op start times with the declared amounts, level within
     [0, guaranteed budget] (starting at the block's entry level)
   - vector registers: cumulative over live intervals [issue, last use) with the value's registers, capacity CAP
-  - NOT modelled: vtype-change cost (a setup; dropping it keeps the lower bound valid). The CP order is replayed
-    on the exact clock replica (clock.py), which charges it.
+  - NOT modelled: vtype-change cost (a setup; dropping it keeps the lower bound valid), and the interval a sync op
+    holds its unit (Step "interval"; dropping it keeps the bound valid too). The CP order is replayed on the exact
+    clock replica (clock.py), which charges both.
 Objective: makespan. Hint: the heuristic's order (its replayed start times)."""
 import json
 import math
@@ -48,7 +49,11 @@ def starts_of(d, order):
         role = o["role"]
         if role:
             un = o["unit"] or {}
-            if role[1] == "push":
+            if role[1] == "sync":
+                # the replica of clock.replay without the unit interval (the CP model has none either)
+                st[i] = t - t0
+                t += d["core"]["sync"]
+            elif role[1] == "push":
                 st[i] = t - t0
                 t += d["core"]["push"]
                 k, delay = un.get("push", (0, 0))
@@ -90,7 +95,7 @@ def dur_of(d, i):
     if o.get("region"):
         return o["region"]["inner"]
     if o["role"]:
-        return d["core"]["push"] if o["role"][1] == "push" else d["core"]["pop"]
+        return d["core"][o["role"][1]]
     if o.get("region"):
         return o["region"]["inner"]
     return o["cost"]

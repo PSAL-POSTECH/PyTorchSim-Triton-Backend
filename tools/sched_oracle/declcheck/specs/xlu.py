@@ -1,5 +1,7 @@
-"""declcheck spec: the v6e cross-lane unit (tpu::Xlu) as generic_sched/units/xlu.py names its ops. Encodings: examples/tpu/xlu.hpp
-and to_vcix.XLU_FIELDS. Test code: names its unit on purpose."""
+"""declcheck spec: the v6e cross-lane unit (tpu::Xlu) as generic_sched/units/xlu.py names its ops: the dialect's, and
+(GENERIC of them) the instructions of the generic call, xlu_push sf.vc.iv 3 with its field as the signed imm the op
+carries and xlu_pop sf.vc.v.i 1. Encodings: examples/tpu/xlu.hpp and to_vcix.XLU_FIELDS. Test code: names its unit
+on purpose."""
 import os
 import sys
 
@@ -11,11 +13,18 @@ XPUSH, XSET, XRED, XPOP = 0x2E00305B, 0xAE00305B, 0xAA00305B, 0x0400305B
 FIELD = {"permute": (2 << 3) | 0, "gather": (0 << 3) | 4 | 1, "transpose": (0 << 3) | 4 | 0}
 RED = {"max": 0, "sum": 1, "min": 2}
 REPEAT = 8          # few configurations: more sequences each
+GENERIC = 0.3       # the share of pushes and pops named as the generic call's instructions
 
 
-def push(mode, vl):
-    return {"name": "pytorchsim_tpu.xlu.push", "attrs": {"mode": mode}, "vl": vl,
-            "insn": (word(XPUSH, rs1=FIELD[mode], rd=0, rs2=8), vl, 32, 0)}
+def _simm5(field):
+    return field - 32 if field & 0x10 else field
+
+
+def push(mode, vl, generic=False):
+    insn = (word(XPUSH, rs1=FIELD[mode], rd=0, rs2=8), vl, 32, 0)
+    if generic:
+        return {"name": "vcix.iv", "attrs": {"opcode": 3, "imm": _simm5(FIELD[mode]), "rd": 0}, "vl": vl, "insn": insn}
+    return {"name": "pytorchsim_tpu.xlu.push", "attrs": {"mode": mode}, "vl": vl, "insn": insn}
 
 
 def set_pattern(vl):
@@ -28,9 +37,11 @@ def reduce(kind, vl, bits=32):
             "insn": (word(XRED, rs1=RED[kind], rd=0, rs2=8), vl, bits, 0)}
 
 
-def pop(vl, field=0):
-    return {"name": "pytorchsim_tpu.xlu.pop", "attrs": {}, "vl": vl,
-            "insn": (word(XPOP, rs1=field, rd=16, rs2=0), vl, 32, 0)}
+def pop(vl, field=0, generic=False):
+    insn = (word(XPOP, rs1=field, rd=16, rs2=0), vl, 32, 0)
+    if generic:
+        return {"name": "vcix.v.i", "attrs": {"opcode": 1, "imm": _simm5(field), "rs2": 0}, "vl": vl, "insn": insn}
+    return {"name": "pytorchsim_tpu.xlu.pop", "attrs": {}, "vl": vl, "insn": insn}
 
 
 def configs():
@@ -56,12 +67,12 @@ def gen(rng, keys):
         else:
             if kind == "permute" or rng.random() < 0.2:
                 seq.append(set_pattern(rng.choice([n, n, 8])))
-            seq += [push(kind, v) for v in vls]
+            seq += [push(kind, v, rng.random() < GENERIC) for v in vls]
             out = lanes if kind != "permute" else n
         take = out if rng.random() < 0.8 else rng.randint(1, out)
         while take:
             v = rng.choice([x for x in (1, 2, 4, 8, 16, 32, 64, 128) if x <= take])
-            seq.append(pop(v))
+            seq.append(pop(v, generic=rng.random() < GENERIC))
             take -= v
     u = rng.random()
     if u < 0.05:
@@ -69,7 +80,7 @@ def gen(rng, keys):
         mut = "pop_extra"
     elif u < 0.10:
         # a push of another kind on an open tile
-        i = [j for j, a in enumerate(seq) if "push" in a["name"]]
+        i = [j for j, a in enumerate(seq) if "push" in a["name"] or a["name"] == "vcix.iv"]
         if i:
             j = i[rng.randrange(len(i))]
             seq.insert(j + 1, reduce("sum", 4) if "reduce" not in seq[j]["name"] else push("gather", 4))
@@ -80,7 +91,7 @@ def gen(rng, keys):
     elif u < 0.16:
         # a set_pattern moved behind the first push it was for
         i = [j for j in range(len(seq) - 1) if seq[j]["name"].endswith("set_pattern")
-             and seq[j + 1]["name"] == "pytorchsim_tpu.xlu.push"]
+             and seq[j + 1]["name"] in ("pytorchsim_tpu.xlu.push", "vcix.iv")]
         if i:
             j = i[rng.randrange(len(i))]
             seq[j], seq[j + 1] = seq[j + 1], seq[j]

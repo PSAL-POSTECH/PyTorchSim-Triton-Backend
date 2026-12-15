@@ -12,12 +12,24 @@ Inputs (all from the command line):
              REPEAT (optional)    sequences per --nseq (default 1)
              tags(keys, seq)      (optional) -> labels of a sequence (e.g. a shape the declaration must refuse)
              probes(keys)         (optional) -> [(par, seq)] capacity probes, all ops at cycle 1
-             latency(keys)        (optional) -> [(par, seq)] one push then its pops: declared delay vs the model's
+             latency(keys)        (optional) -> [(par, seq)] one push then its pops: declared delay vs the model's;
+                                     a sequence of sync / pure ops alone: each one's declared delay and interval vs
+                                     the model's (timed.jsonl)
   --seeds, --nseq  sequences: per seed and configuration, nseq * REPEAT; even ones as drawn, odd ones redrawn (up to 30
            tries) until the declaration's budget accepts them -- the orders the scheduler's capacity check lets through
 Runs the C++ model through diffh (DIFFH, built from diffh.cc) and the declaration through declsim, both in program
-order. Output dir: cases.jsonl (a line per sequence), probe.jsonl, lat.jsonl, unsafe/<id>.txt (every sequence the
-declaration accepts and the model does not finish), summary via summarize.py.
+order. Output dir: cases.jsonl (a line per sequence), probe.jsonl, lat.jsonl, timed.jsonl, unsafe/<id>.txt (every
+sequence the declaration accepts and the model does not finish), summary via summarize.py.
+
+Sync and pure ops (scheduler.ROLE_DOC) are checked as every op is: their faults by the classes below (a sync op the
+declaration takes and the model hangs or faults on is a gate failure; one it refuses -- e.g. a special function
+behind more pushed registers than the EUP's output queue holds -- and the model finishes is CONSERVATIVE), what they
+leave in the unit by the exit test (A holding sync / pure ops, then B: the model must run B as from start where the
+declaration says A's exit is start's), and their timing -- judged by summarize.py (timing_gate.tsv): in every sequence
+both finish,
+each sync / pure op's declared delay against the model's ready - issue (the model's is longer where the op waits on
+the unit's earlier work, so the declared delay is compared with the least), and the declared interval against the
+ready spacing of two such ops next to each other in a back-to-back sequence (timed.jsonl, timing.tsv).
 
 Classes (declaration verdict x model outcome):
   SAFE            declaration ok, model done
@@ -171,7 +183,7 @@ def one_config(task):
     decl = declsim.load(a.decl)
     tmp = "/tmp/dc_%d_%d_%d" % (os.getpid(), seed, ci)
     rng = random.Random("%d:%s:%d" % (seed, os.path.basename(a.spec), ci))
-    rows, probes, lats, unsafe = [], [], [], []
+    rows, probes, lats, unsafe, timed = [], [], [], [], []
     rep = getattr(spec, "REPEAT", 1)
     for si in range(a.nseq * rep):
         seq, mut = spec.gen(rng, keys)
@@ -192,9 +204,12 @@ def one_config(task):
                "cpp": [c[0], c[1], str(c[2])[:240]], "cls": cls, "held_max": d.get("held_max"),
                "budget": {k: list(v) for k, v in d.get("budget", {}).items()},
                "stall": sum(e[4] for e in ev.values())}
+        if c[0] == "done" and d["verdict"] == "ok":
+            timed.extend(timed_rows(ci, keys, "seq", seq, d, ev, style))
         if EXIT_TEST and c[0] == "done" and d["verdict"] in ("ok", "left"):
             row["exit"] = exit_test(a, spec, decl, keys, seq, ts, c, ev, d, tmp,
                                     random.Random("%d:%s:%d:%d:exit" % (seed, os.path.basename(a.spec), ci, si)), style)
+            row["exit"]["a_timed"] = len(d.get("timed", {}))
             if row["exit"]["cls"] in EXIT_GATE:
                 cls = row["cls"] = "UNSAFE_EXIT"
         rows.append(row)
@@ -221,14 +236,35 @@ def one_config(task):
             if p_ is not None and pops and c[0] == "done":
                 got = max(ev[i][2] for i in pops) - ev[p_][1]
                 first = ev[pops[0]][2] - ev[p_][1]
-            lats.append({"ci": ci, "keys": keys, "par": par, "cpp": c[0], "decl_delay": d.get("delay", {}).get(p_),
-                         "cpp_last_pop_ready_minus_push_issue": got, "cpp_first_pop_ready_minus_push_issue": first})
+            if p_ is not None or not d.get("timed"):
+                lats.append({"ci": ci, "keys": keys, "par": par, "cpp": c[0], "decl_delay": d.get("delay", {}).get(p_),
+                             "cpp_last_pop_ready_minus_push_issue": got, "cpp_first_pop_ready_minus_push_issue": first})
+            if c[0] == "done" and d["verdict"] == "ok":
+                timed.extend(timed_rows(ci, keys, "probe:" + json.dumps(par), seq, d, ev, "b2b"))
     for f in (".k", ".s"):
         try:
             os.remove(tmp + f)
         except OSError:
             pass
-    return rows, probes, lats, unsafe
+    return rows, probes, lats, unsafe, timed
+
+
+def timed_rows(ci, keys, where, seq, d, ev, style):
+    """Each sync / pure op of a sequence both finished: its declared delay and interval, the model's ready - issue,
+    and -- when the op right before it is one too and the sequence is back to back -- the model's ready spacing."""
+    out = []
+    timed = d.get("timed", {})
+    for i in sorted(timed):
+        delay, interval = timed[i]
+        e = ev.get(i)
+        if e is None:
+            continue
+        prev = ev.get(i - 1) if (i - 1) in timed and style == "b2b" else None
+        out.append({"ci": ci, "keys": keys, "where": where, "op": seq[i]["name"], "attrs": seq[i].get("attrs", {}),
+                    "regs": seq[i].get("regs"), "bits": seq[i].get("bits", 32), "role": d["roles"][i],
+                    "decl_delay": delay, "decl_interval": interval, "cpp_ready_minus_issue": e[2] - e[1],
+                    "cpp_ready_gap": (e[2] - prev[2]) if prev else None})
+    return out
 
 
 def main():
@@ -254,9 +290,12 @@ def main():
     fc = open(a.out + "/cases.jsonl", "w")
     fp = open(a.out + "/probe.jsonl", "w")
     fl = open(a.out + "/lat.jsonl", "w")
+    ft = open(a.out + "/timed.jsonl", "w")
     gate = 0
     with mp.Pool(a.jobs) as pool:
-        for rows, probes, lats, unsafe in pool.imap_unordered(one_config, tasks):
+        for rows, probes, lats, unsafe, timed in pool.imap_unordered(one_config, tasks):
+            for r in timed:
+                ft.write(json.dumps(r) + "\n")
             for r in rows:
                 fc.write(json.dumps(r) + "\n")
                 gate += r["cls"] in GATE

@@ -7,7 +7,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
-from pytorchsim_triton_compiler.targets.tpu.generic_sched import scheduler, unitkit  # noqa: E402
+from pytorchsim_triton_compiler.targets.tpu.generic_sched import encoding, scheduler, unitkit  # noqa: E402
 
 V6E, RDU = "pytorchsim_tpuv6e", "pytorchsim_tpurdu"
 KEYS = {"vpu_num_lanes": 128, "tpu_mxu_queue_entries": 512, "tpu_mxu_delay_cycles": 187, "tpu_mxu_registers": 2,
@@ -80,9 +80,18 @@ class Ctx:
     def str_attr(self, op, n):
         return str(op.attributes[n])
 
+    def field(self, op, n):
+        return encoding.decoded(n, op.attributes[n])
+
 
 def _declaration(name):
     return scheduler._declaration(name)
+
+
+def _role(d, op):
+    """An abstract op's role in declaration `d`: by its name, or by its instruction (encoding.find)."""
+    values = encoding.values_of(op.attributes) if op.name.startswith("vcix.") else None
+    return encoding.find(d["ops"], op.name, values)
 
 
 def walk(name, ops, c=None):
@@ -93,7 +102,7 @@ def walk(name, ops, c=None):
     state = d["start"](c)
     held, most = {}, {}
     for k, op in enumerate(ops):
-        role = d["ops"][op.name]
+        role = _role(d, op)
         stp = d["step"](op, role, state, k if role == "push" else None, c)
         if stp.get("fault"):
             return stp["fault"], most, held, {}
@@ -140,9 +149,9 @@ def test_beside_adds_the_guard_fault():
 
 def test_machine_units():
     """A unit is the machine's because its declaration names the machine's accelerator."""
-    assert scheduler.machine_units(V6E) == ["eup", "mxu", "xlu"]
-    assert scheduler.machine_units(RDU) == ["eup", "mxu", "rdu"]
-    assert scheduler.machine_units("pytorchsim_tpuv3") == []
+    assert scheduler.machine_units(V6E) == ["eup", "misc", "mxu", "xlu"]
+    assert scheduler.machine_units(RDU) == ["eup", "misc", "mxu", "rdu"]
+    assert scheduler.machine_units("pytorchsim_tpuv3") == ["misc"]
 
 
 def test_one_unit_an_encoding():
@@ -159,6 +168,63 @@ def test_one_unit_an_encoding():
     assert "pytorchsim_tpu.xlu.pop" in scheduler.ROLES
     assert scheduler.load_units(["eup", "mxu", "rdu"]) == ["eup", "mxu", "rdu"]
     assert "pytorchsim_tpu.xlu.pop" in scheduler.ORDERED and "pytorchsim_tpu.xlu.pop" not in scheduler.ROLES
+
+
+def _instruction(table, op, **attrs):
+    return encoding.find(table, op, encoding.values_of(attrs))
+
+
+def test_one_form_and_opcode_two_units_by_the_field():
+    """sf.vc.v.iv 2 is the special-function unit's vsin .. vatan (field 0..3) and the misc unit's unpack_lo / hi
+    (field 8 / 9): the field tells them apart; a field neither model owns is no unit's."""
+    scheduler.load_units(["eup", "misc", "mxu", "xlu"])
+    try:
+        assert _instruction(scheduler.ROLES, "vcix.v.iv", opcode=2, imm=3) == ("eup", "sync", None)
+        assert _instruction(scheduler.PURE, "vcix.v.iv", opcode=2, imm=9) == "misc"
+        assert _instruction(scheduler.ROLES, "vcix.v.iv", opcode=2, imm=9) is None
+        assert _instruction(scheduler.PURE, "vcix.v.iv", opcode=2, imm=5) is None
+        assert _instruction(scheduler.ROLES, "vcix.v.iv", opcode=2, imm=5) is None
+        # vexp: no field in its mask, any imm; xlu_push by the generic call
+        assert _instruction(scheduler.ROLES, "vcix.v.iv", opcode=3, imm=-1) == ("eup", "sync", None)
+        assert _instruction(scheduler.ROLES, "vcix.iv", opcode=3, imm=1, rd=0) == ("xlu", "push", None)
+    finally:
+        scheduler._LOADED[:] = []
+
+
+def test_declarations_are_the_lowering_table():
+    """Every special function and misc op the lowering encodes (to_vcix.SFU_ENCODINGS, MISC_ENCODINGS) is declared
+    by its dialect name and by its instruction, with the role and the function the lowering gives it."""
+    from pytorchsim_triton_compiler.targets.tpu import to_vcix
+    from pytorchsim_triton_compiler.targets.tpu.generic_sched.units import eup
+    scheduler.load_units(["eup", "misc", "mxu", "xlu"])
+    try:
+        for fn, (opcode, imm) in to_vcix.SFU_ENCODINGS.items():
+            assert scheduler.ROLES.get(to_vcix.SFU_OP + fn) == ("eup", "sync", None), fn
+            assert _instruction(scheduler.ROLES, "vcix.v.iv", opcode=opcode, imm=imm) == ("eup", "sync", None), fn
+            assert eup._function(Op("vcix.v.iv", opcode=opcode, imm=imm), Ctx()) == fn
+        for name, (form, opcode, imm) in to_vcix.MISC_ENCODINGS.items():
+            assert scheduler.PURE.get(to_vcix.MISC_OP + name) == "misc", name
+            attrs = {"opcode": opcode} if imm is None else {"opcode": opcode, "imm": imm}
+            assert _instruction(scheduler.PURE, form, **attrs) == "misc", name
+    finally:
+        scheduler._LOADED[:] = []
+
+
+def test_encodings_that_overlap_are_refused():
+    """A unit that takes an instruction another loaded unit takes is refused, by field as by opcode."""
+    from pytorchsim_triton_compiler.targets.tpu.generic_sched.encoding import encoding as enc
+    scheduler.load_units(["eup"])
+    try:
+        unit = dict(_declaration("misc"), name="misc2", encodings=(enc("vcix.v.iv", 2, imm=(3, 8)),), ops={})
+        try:
+            scheduler.declare_unit(unit)
+        except ValueError as e:
+            assert "both occupy" in str(e), e
+        else:
+            raise AssertionError("an overlapping encoding was taken")
+        scheduler.declare_unit(dict(unit, encodings=(enc("vcix.v.iv", 2, imm=(8, 9)),)))
+    finally:
+        scheduler._LOADED[:] = []
 
 
 def test_declare_unit_refuses_an_unknown_field():
@@ -241,6 +307,48 @@ def test_eup_takes_32_bits_only():
     assert why and "16 bits" in why, why
 
 
+EUP_PUSH, EUP_POP = "pytorchsim_tpu.eup.push", "pytorchsim_tpu.eup.pop"
+
+
+def test_eup_special_waits_on_more_than_a_queue_pushed():
+    """A special function shares the EUP's line: with more registers pushed and not popped than the output queue
+    holds (16) the line may stop ahead of it, so it is a fault there, and none with 16."""
+    vexp = lambda: Op("pytorchsim_tpu.sfu.exp", regs=8)  # noqa: E731
+    ok = [Op(EUP_PUSH, 64, regs=8), Op(EUP_PUSH, 64, regs=8), vexp(), Op(EUP_POP, 64, regs=8), Op(EUP_POP, 64, regs=8)]
+    assert walk("eup", ok)[0] is None
+    over = ok[:2] + [Op(EUP_PUSH, 8, regs=1), vexp()]
+    why = walk("eup", over)[0]
+    assert why and "17 registers pushed and not popped" in why, why
+
+
+def test_eup_special_widths_and_timing():
+    """16 and 32 bits; 64 for vlog / vatan only (through the generic call, sf.vc.v.iv 2 field 2). Its result is
+    ready the line's latency plus its group after issue, and it holds the unit's head for its group."""
+    d, c = _declaration("eup"), Ctx()
+    start = d["start"](c)
+    log64 = Op("vcix.v.iv", regs=2, bits=64, opcode=2, imm=2)
+    exp64 = Op("vcix.v.iv", regs=2, bits=64, opcode=3, imm=0)
+    assert d["step"](log64, "sync", start, None, c).get("fault") is None
+    assert "64 bits" in d["step"](exp64, "sync", start, None, c)["fault"]
+    got = d["step"](Op("pytorchsim_tpu.sfu.tanh", regs=4, bits=16), "sync", start, None, c)
+    assert got["delay"] == 10 + 4 and got["interval"] == 4 and got["state"] == start and not got.get("fault"), got
+
+
+def test_misc_is_pure():
+    d, c = _declaration("misc"), Ctx()
+    got = d["step"](Op("pytorchsim_tpu.misc.pack", 8), "pure", d["start"](c), None, c)
+    assert got == {"state": (), "delay": 1, "interval": 0.5}, got
+
+
+def test_xlu_generic_push_reads_its_field():
+    """The generic call's xlu_push (sf.vc.iv 3) carries its operation in the field: imm 1 is a move (replicate
+    after), a tile of 64 elements that two pops take whole."""
+    push = Op("vcix.iv", 8, opcode=3, imm=1, rd=0)
+    pop = Op("vcix.v.i", 32, opcode=1, imm=1, rs2=0)
+    why, most, left, _ = walk("xlu", [push] * 8 + [pop, pop])
+    assert why is None and not left and most == {"elements": 64}, (why, most, left)
+
+
 def test_eup_budget_counts_register_groups():
     d = _declaration("eup")
     got = d["resources"](Ctx(), {"registers": [4]})
@@ -252,7 +360,7 @@ def _binds(name, ops, c=None):
     d, c = _declaration(name), c or Ctx()
     state, out = d["start"](c), []
     for k, op in enumerate(ops):
-        role = d["ops"][op.name]
+        role = _role(d, op)
         stp = d["step"](op, role, state, k if role == "push" else None, c)
         assert not stp.get("fault"), stp["fault"]
         out.append(stp.get("bind"))

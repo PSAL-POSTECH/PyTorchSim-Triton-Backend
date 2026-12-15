@@ -22,6 +22,12 @@ The model (xlu.hpp), in ELEMENTS:
       tile took a pattern (patterned(), exit INVALID_XLU_PATTERN): the state keeps whether a pattern was set and
       whether every push of the open tile came after one.
 
+Ops: the dialect's (xlu.push / push_reduce / pop / set_pattern, which convert-to-vcix encodes), and the
+instructions a kernel states through the generic call: xlu_push sf.vc.iv 3 and xlu_pop sf.vc.v.i 1 (Encodings), whose
+push carries its operation in the field at 19:15 as the model reads it (xlu.hpp field()), where the dialect's push
+carries its mode (to_vcix.XLU_FIELDS gives the same field). The generic call has no ivv form: set_pattern and
+push_reduce come only from the dialect.
+
 State machine: (open tile: its pushes, element count, kind; slots left of the last result; whether they survive a
 push). Each op's step is the model's -- its faults included: fields() (a fold's kind and width), fits() in both
 directions (a fold push on a move/exchange tile, a move/exchange push on a fold tile, a fold of another kind or
@@ -77,10 +83,14 @@ def _kind(op, c):
         # is a move's alone, 253): a later push of a merged tile would forget the earlier tile's slots. Not
         # elementwise for the order, then: its pushes keep their tile
         return ("fold", c.str_attr(op, "kind"), c.elem_bits(op.operands[0])), False
-    from ...to_vcix import XLU_FIELDS
-    mode = c.str_attr(op, "mode")
-    pre, xu, post = XLU_FIELDS[mode]
-    field = (pre << 3) | (xu << 2) | post
+    if op.name == PUSH:
+        from ...to_vcix import XLU_FIELDS
+        pre, xu, post = XLU_FIELDS[c.str_attr(op, "mode")]
+        field = (pre << 3) | (xu << 2) | post
+    else:
+        # the instruction (the generic call's xlu_push): its field at 19:15, as xlu.hpp reads it
+        field = c.field(op, "imm")
+        pre, xu = field >> 3, (field >> 2) & 1
     if pre == LOAD:
         # a LOAD push (field [4:3] = 3) puts no element in: it stacks the after-pattern and forgets no slot
         # (xlu.hpp:154, 193-203); this state machine has no such step
@@ -200,13 +210,15 @@ def _forgotten(state, c):
 
 
 def declare(g):
+    from ..encoding import encoding
+    push, pop = encoding("vcix.iv", 3), encoding("vcix.v.i", 1)
     g.declare_unit({
         "name": "xlu",
         "doc": __doc__,
         "machines": ("pytorchsim_tpuv6e",),
         # xlu_push: sf.vc.iv 3; xlu_pop: sf.vc.v.i 1; xlu_set_pattern / xlu_push_reduce: sf.vc.ivv 3 / 2 (to_vcix)
-        "encodings": ("vcix.iv#3", "vcix.v.i#1", "vcix.ivv#3", "vcix.ivv#2"),
-        "ops": {SET: "push", PUSH: "push", REDUCE: "push", POP: "pop"},
+        "encodings": (push, pop, encoding("vcix.ivv", 3), encoding("vcix.ivv", 2)),
+        "ops": {SET: "push", PUSH: "push", REDUCE: "push", POP: "pop", push: "push", pop: "pop"},
         "resources": lambda c, sizes: {"elements": MAX_SLOTS},
         "start": _start,
         "step": _step,

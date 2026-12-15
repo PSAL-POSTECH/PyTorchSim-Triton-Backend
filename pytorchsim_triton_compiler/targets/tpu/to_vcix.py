@@ -21,6 +21,13 @@ XLU_REDUCE_FIELD = {"max": 0, "sum": 1, "min": 2}
 # PUSHED).
 SFU_ENCODINGS = {"exp": (3, 0), "erf": (0, 0), "tanh": (1, 0), "sin": (2, 0), "cos": (2, 1), "log": (2, 2),
                  "atan": (2, 3)}
+SFU_OP = "pytorchsim_tpu.sfu."      # the SFU function fn's dialect op is SFU_OP + fn
+# Each MISC compute op's instruction (examples/tpu/misc.hpp:24-42): its VCIX dialect op, opcode, and the field at
+# 19:15 the model tells it apart by (None: none). The op MISC_OP + name.
+MISC_ENCODINGS = {"lane_idx": ("vcix.v.i", 0, None), "pack": ("vcix.v.sv", 2, None),
+                  "unpack_lo": ("vcix.v.iv", 2, 8), "unpack_hi": ("vcix.v.iv", 2, 9),
+                  "minimum": ("vcix.v.sv", 0, None), "maximum": ("vcix.v.sv", 1, None)}
+MISC_OP = "pytorchsim_tpu.misc."
 EUP_ENCODINGS = {"exp2": 0, "erf": 1, "tanh": 2, "sin": 3, "cos": 4, "log": 5, "atan": 6}
 
 
@@ -122,21 +129,17 @@ def _intrinsic(op, intrin, operands, results=()):
 
 
 def _lane_idx(op):
-    _replace(op, "vcix.v.i", {"opcode": _int_attr(64, 0), "rs2": _int_attr(64, 0), "imm": _int_attr(64, 0)})
+    form, opcode, _ = MISC_ENCODINGS["lane_idx"]
+    _replace(op, form, {"opcode": _int_attr(64, opcode), "rs2": _int_attr(64, 0), "imm": _int_attr(64, 0)})
 
 
-def _pack(op):
-    """MISC: the bf16 pack and its unpack (examples/tpu/misc.hpp), sf.vc.v.vv / sf.vc.v.iv opcode 2."""
-    _replace(op, "vcix.v.sv", {"opcode": _int_attr(64, 2)})
-
-
-def _extreme(opcode):
-    """MISC: the f32 minimum (opcode 0) and maximum (1) that carry a NaN (examples/tpu/misc.hpp), sf.vc.v.vv."""
-    return lambda op: _replace(op, "vcix.v.sv", {"opcode": _int_attr(64, opcode)})
-
-
-def _unpack(imm):
-    return lambda op: _replace(op, "vcix.v.iv", {"opcode": _int_attr(64, 2), "imm": _int_attr(32, imm)})
+def _misc(name):
+    """MISC: the bf16 pack (sf.vc.v.vv) and its unpacks (sf.vc.v.iv, the field the half), the f32 minimum and
+    maximum that carry a NaN (sf.vc.v.vv): MISC_ENCODINGS (examples/tpu/misc.hpp)."""
+    form, opcode, imm = MISC_ENCODINGS[name]
+    if imm is None:
+        return lambda op: _replace(op, form, {"opcode": _int_attr(64, opcode)})
+    return lambda op: _replace(op, form, {"opcode": _int_attr(64, opcode), "imm": _int_attr(32, imm)})
 
 
 def _sfu(opcode, imm):
@@ -229,13 +232,9 @@ def _matmul_imm(op):
 
 #: unit op name -> its encoder, which replaces the op where it stands.
 TO_VCIX = {
-    "pytorchsim_tpu.misc.lane_idx": _lane_idx,
-    "pytorchsim_tpu.misc.pack": _pack,
-    "pytorchsim_tpu.misc.unpack_lo": _unpack(8),
-    "pytorchsim_tpu.misc.unpack_hi": _unpack(9),
-    "pytorchsim_tpu.misc.minimum": _extreme(0),
-    "pytorchsim_tpu.misc.maximum": _extreme(1),
-    **{f"pytorchsim_tpu.sfu.{fn}": _sfu(*code) for fn, code in SFU_ENCODINGS.items()},
+    MISC_OP + "lane_idx": _lane_idx,
+    **{MISC_OP + name: _misc(name) for name in MISC_ENCODINGS if name != "lane_idx"},
+    **{SFU_OP + fn: _sfu(*code) for fn, code in SFU_ENCODINGS.items()},
     "pytorchsim_tpu.eup.push": _eup_push,
     "pytorchsim_tpu.eup.pop": _eup_pop,
     "pytorchsim_tpu.mxu.prep": _mxu(2, _prep_imm),

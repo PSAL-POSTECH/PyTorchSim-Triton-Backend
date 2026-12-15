@@ -4,15 +4,17 @@ the scope and the limits; this module is the interpreter of the declarations and
 
 What it knows about the hardware:
   UNITS   one entry per unit, written by a file units/<name>.py (declare_unit states the form): its ops and their
-          roles (push / pop), and the unit as a STATE MACHINE -- its starting state, the Step of an op in a state
-          (the next state, what it holds more or less, the results the op makes and when, whose data a pop takes,
-          what the op does with the data that an order could change, a fault), and what it is guaranteed to hold.
+          roles (push / pop / sync / pure: ROLE_DOC), and the unit as a STATE MACHINE -- its starting state, the
+          Step of an op in a state (the next state, what it holds more or less, the results the op makes and when,
+          whose data a pop takes, what the op does with the data that an order could change, a fault, its result's
+          delay and the interval it holds the unit), and what it is guaranteed to hold.
           The body interprets these entries (start_state / step / resources: capacity, pairing, clock, verify)
           and names no unit. Which units a run has: the machine's (machine_units: every declaration whose
           "machines" names the machine description's accelerator extension, its isa entry pytorchsim_<model>).
   CORE    the core's clock (the cost of an op, of a push / pop, of a vtype change, the load-to-use distance, VLEN,
           the vector registers): one table, read from the machine description where it has the key.
-  PURE, ORDERED, VIEWS, READS, WRITES, EFFECTS, ALSO, LOADS   what ops do to units' order and to memory.
+  ORDERED, VIEWS, READS, WRITES, EFFECTS, ALSO, LOADS   what ops do to units' order and to memory. Which unit ops
+          have no state (PURE) is the declarations' (role "pure"): the body names none.
 
 The placement loop (schedule) works on the dependency graph (the compiler's own `_depends` of
 schedule_mxu_stream, read with three more facts the unrolled code makes available), a clock, each unit's FIFO of
@@ -36,6 +38,7 @@ function's exit -- and a problem is a compile error.
 import os
 
 from ....contract.stop import Reason, Refusal
+from .encoding import FIELDS, Encoding, decoded, find, name_of, values_of
 
 DUMP_ENV = "PYTORCHSIM_UNIT_SCHED_DUMP"
 """A directory: every block the scheduler places is written there as JSON (its dependency graph, op costs, unit
@@ -52,6 +55,9 @@ CORE = {
     "constant":         {"value": 0.0,  "doc": "clock steps of a constant"},
     "push":             {"value": 1.0,  "doc": "clock steps of issuing a push"},
     "pop":              {"value": 1.0,  "doc": "clock steps of issuing a pop (beside its wait)"},
+    "sync":             {"value": 1.0,  "doc": "clock steps of issuing a sync op: one instruction, as a push or a "
+                                               "pop (its result's readiness is its Step's delay, which the "
+                                               "placement reads as a load's: load_to_use)"},
     "vtype_change":     {"value": 1.0,  "doc": "clock steps a change of vector configuration costs"},
     "vtype_change_loop": {"value": 1.0, "doc": "clock steps a change of vector configuration costs inside a loop "
                                                "that runs more than one trip"},
@@ -79,11 +85,37 @@ def core_model(machine):
 # ---- the units -----------------------------------------------------------------------------------------------
 # unit name -> its declaration (declare_unit). Filled by load_units from the files units/<name>.py.
 UNITS = {}
-# op name -> (unit, role, producing): the index declare_unit builds from the units' "ops". A unit op with no entry
-# here, in PURE or in ORDERED is a compile error (Sched.check_declared). A unit driven through the generic vcix
-# call is named "vcix.<form>#<opcode>" (op_key).
+# op -> (unit, role, producing) for the roles that have state (push, pop, sync): the index declare_unit builds from
+# the units' "ops". A key is an op name, or an Encoding (encoding.py) for the instructions a kernel states through the
+# generic call (matched by form, opcode and the fields the unit tells them apart by: role_of). A unit op with no
+# entry here, in PURE or in ORDERED is a compile error (Sched.check_declared).
 ROLES = {}
+# op -> unit, for the ops a unit declares "pure" (no state: a function of its operands). Filled by declare_unit.
+PURE = {}
 _LOADED = []
+
+ROLE_DOC = {
+    "push": "gives the unit something (data, or state the next ops read) and returns nothing: its result is taken "
+            "by a pop",
+    "pop":  "takes something out of the unit (a push's result) into a register",
+    "sync": "one instruction that hands the unit its operands and gets its result back in a register (no pop), and "
+            "whose Step reads or changes the unit's state: whether the unit can take it there (fault), what it "
+            "does that another order could change (bind), what it leaves (state). Its result is ready the Step's "
+            "`delay` after its issue: the placement keeps its users from right behind it while other work can go, "
+            "as a load's (the clock ranks orders; it does not stall a user); the unit takes no other op for the "
+            "Step's `interval` (the clock waits for that). "
+            "Sync ops of a unit keep their order among themselves, and the unit's pushes that follow one stay "
+            "behind it (a push moved ahead could fill the unit past what the sync op can take, with no pop of the "
+            "block to free it); otherwise they keep nothing against the unit's pushes and pops but their Step: one "
+            "whose Step faults, or binds otherwise than in program order, in the state the placement reaches waits "
+            "for the unit's next pop (one of program order's before it, which the placement put later)",
+    "pure": "one instruction whose result is a function of its operands alone: the unit holds nothing between its "
+            "instructions, so it has no order of its own (it moves wherever its operands are defined, may be "
+            "cloned or run twice) and no state. Its Step is asked in the unit's starting state, for its faults "
+            "(refused in every state: a compile error) and its timing (delay, interval) only; it must leave the "
+            "state as it found it",
+}
+ROLE_NAMES = tuple(ROLE_DOC)
 
 UNIT_FIELDS = {
     "name":      "the unit's name",
@@ -91,11 +123,12 @@ UNIT_FIELDS = {
     "machines":  "the accelerator extensions (the machine's isa entry pytorchsim_<model>) that have this unit: an op "
                  "of the unit on any other machine is a compile error (the machine says which unit an encoding is, "
                  "not the encoding)",
-    "encodings": "the 'vcix.<form>#<opcode>' its instructions occupy: two units of one run may not share one",
-    "ops":       "op name -> 'push' | 'pop', the op named as it stands at the scheduling point (install): its op "
-                 "name, or 'vcix.<form>#<opcode>' -- op name and opcode attribute -- for an instruction the kernel "
-                 "states through the generic call. A push gives the unit something (data, or state the next ops "
-                 "read); a pop takes something out",
+    "encodings": "the instructions it occupies, each an Encoding (encoding.encoding: the VCIX dialect op of its "
+                 "form, its opcode, and the values of the fields the unit's model tells its instructions apart by, "
+                 "as the model's encoding mask reads them): two units of one run may not share an instruction",
+    "ops":       "op -> its role (ROLE_DOC: 'push' | 'pop' | 'sync' | 'pure'), the op as it stands at the scheduling "
+                 "point (install): its op name, or an Encoding for an instruction the kernel states through the "
+                 "generic call (within one of the unit's encodings)",
     # the unit as a state machine: every fact the body uses about a unit comes from these three
     "start":     "f(c) -> the unit's state when the kernel starts: any hashable value; two equal states behave alike",
     "step":      "f(op, role, state, tok, c) -> a Step (dict, keys in STEP_KEYS): what issuing the op in `state` "
@@ -142,7 +175,11 @@ STEP_KEYS = {
              "its budget (an op whose increase would pass it waits; one that would in program order is an error)",
     "made":  "results the op completes: for a clock that has not paired pushes and pops, each is one entry of the "
              "unit's ready FIFO, ready `delay` after the op issues",
-    "delay": "cycles from issuing the op to the readiness of what it gives the unit",
+    "delay": "cycles from issuing the op to the readiness of what it gives the unit (a push: its pops wait for it), "
+             "or of its result register (a sync or pure op: read by the placement as a load's load-to-use)",
+    "interval": "cycles from issuing the op before the unit takes its next op, of any role (the unit's initiation "
+                "interval: what the op holds of the unit's issue); 0 when the op holds nothing the next one waits "
+                "for",
     "parts": "a push: the parts of its data a pop's src names (the share of each is counted apart)",
     "src":   "a pop: [(tok, part, share)] -- the pushes whose data it takes and the share of each; [] when what it "
              "takes is out of the unit already (it waits for no push). Its producer is the latest such push",
@@ -153,8 +190,8 @@ STEP_KEYS = {
     "fault": "None, or why the unit cannot take the op in this state: a fault, an abort, or a wait that never ends. "
              "In program order it is a compile error; an order the body chooses avoids it",
 }
-_STEP_DEFAULT = {"delta": {}, "made": 0, "delay": 0, "parts": (), "src": (), "takes": 0, "short": 0, "bind": None,
-                 "fault": None}
+_STEP_DEFAULT = {"delta": {}, "made": 0, "delay": 0, "interval": 0, "parts": (), "src": (), "takes": 0, "short": 0,
+                 "bind": None, "fault": None}
 
 
 def declare_unit(unit):
@@ -168,23 +205,37 @@ def declare_unit(unit):
     name = unit["name"]
     if name in UNITS:
         raise ValueError("generic_sched: unit %r is declared twice" % name)
+    bad = [e for e in unit["encodings"] if not isinstance(e, Encoding)]
+    if bad:
+        raise ValueError("generic_sched: unit %r: an encoding is an Encoding (encoding.encoding), not %r"
+                         % (name, bad[0]))
     for other in UNITS.values():
-        both = sorted(set(unit["encodings"]) & set(other["encodings"]))
+        both = sorted(str(a) for a in unit["encodings"] for b in other["encodings"] if a.overlaps(b))
         if both:
             raise ValueError("generic_sched: units %r and %r both occupy %s: one machine has one of them, and a run "
                              "declares the units of one machine" % (other["name"], name, ", ".join(both)))
-    for op_name, role in unit["ops"].items():
-        if role not in ("push", "pop"):
-            raise ValueError("generic_sched: unit %r: op %s has role %r (push or pop)" % (name, op_name, role))
-        if op_name in ROLES:
-            raise ValueError("generic_sched: op %s is declared by unit %r and by unit %r" % (op_name, ROLES[op_name][0], name))
-        if op_name.startswith("vcix.") and op_name not in unit["encodings"]:
-            raise ValueError("generic_sched: unit %r declares the op %s, which is not among its encodings" % (name, op_name))
+    for key, role in unit["ops"].items():
+        if role not in ROLE_NAMES:
+            raise ValueError("generic_sched: unit %r: op %s has role %r (%s)"
+                             % (name, key, role, ", ".join(ROLE_NAMES)))
+        if key in ROLES or key in PURE:
+            raise ValueError("generic_sched: op %s is declared by unit %r and by unit %r"
+                             % (key, (ROLES.get(key) or (PURE.get(key),))[0], name))
+        if isinstance(key, Encoding):
+            if not any(key.within(e) for e in unit["encodings"]):
+                raise ValueError("generic_sched: unit %r declares the op %s, which is not within its encodings"
+                                 % (name, key))
+        elif not isinstance(key, str) or key.startswith("vcix."):
+            raise ValueError("generic_sched: unit %r: op %r: an op is its dialect name, or an Encoding for an "
+                             "instruction (not a 'vcix.' name)" % (name, key))
     unit = dict(_OPTIONAL_DEFAULT, **unit)
     UNITS[name] = unit
-    for op_name, role in unit["ops"].items():
-        # (unit, role, producing): producing is not declared -- a push produces what its Step says it makes
-        ROLES[op_name] = (name, role, None)
+    for key, role in unit["ops"].items():
+        if role == "pure":
+            PURE[key] = name
+        else:
+            # (unit, role, producing): producing is not declared -- a push produces what its Step says it makes
+            ROLES[key] = (name, role, None)
 
 
 UNITS_PACKAGE = __name__.rsplit(".", 1)[0] + ".units"
@@ -245,6 +296,7 @@ def load_units(names):
         return list(names)
     UNITS.clear()
     ROLES.clear()
+    PURE.clear()
     ORDERED.clear()
     del _LOADED[:]
     known = unit_files()
@@ -347,49 +399,69 @@ class Ctx:
     def str_attr(self, op, name):
         return self._ir.StringAttr(op.attributes[name]).value
 
+    def field(self, op, name):
+        """The bits of the VCIX field `name` (encoding.FIELDS) the instruction `op` holds: its attribute as the
+        instruction word has it (an imm of -16..15 is its low 5 bits), what the unit's model decodes."""
+        return decoded(name, self.int_attr(op, name))
+
+
+def _values(op):
+    """encoding.values_of of an instruction of the VCIX dialect (an op 'vcix.<form>' with an opcode), else None."""
+    if not op.name.startswith("vcix.") or "opcode" not in op.attributes:
+        return None
+    import mlir.ir as ir
+    return values_of({k: ir.IntegerAttr(op.attributes[k]).value
+                      for k in ("opcode",) + tuple(FIELDS) if k in op.attributes})
+
 
 def op_key(op):
-    """The name a unit op is declared under: its op name, or "<form>#<opcode>" for a generic vcix op."""
-    if op.name.startswith("vcix.") and "opcode" in op.attributes:
-        import mlir.ir as ir
-        return "%s#%d" % (op.name, ir.IntegerAttr(op.attributes["opcode"]).value)
-    return op.name
+    """An op's name in reports: its op name, and for an instruction its opcode and fields (encoding.name_of)."""
+    return name_of(op.name, _values(op))
+
+
+def _find(table, op):
+    return find(table, op.name, _values(op))
 
 
 def role_of(op):
-    """(unit, 'push' | 'pop', None) of a declared unit op, else None."""
-    r = ROLES.get(op.name)
-    if r is None and op.name.startswith("vcix.") and "opcode" in op.attributes:
-        r = ROLES.get(op_key(op))
-    return r
+    """(unit, 'push' | 'pop' | 'sync', None) of a declared unit op with state, else None."""
+    return _find(ROLES, op)
+
+
+def pure_of(op):
+    """The unit whose "pure" op `op` is, else None."""
+    return _find(PURE, op)
+
+
+def pure_role(op):
+    """(unit, 'pure', None) of a pure op -- the form Sched.step takes -- else None."""
+    u_ = pure_of(op)
+    return (u_, "pure", None) if u_ else None
 
 
 def ordered_of(op):
     """The reason `op` is ORDERED, else None."""
-    r = ORDERED.get(op.name)
-    if r is None and op.name.startswith("vcix.") and "opcode" in op.attributes:
-        r = ORDERED.get(op_key(op))
-    return r
+    return _find(ORDERED, op)
 
 
 def check_tables():
-    """A unit op is declared once: a push / pop, or stateless, or ordered."""
-    twice = sorted(k for k in set(ROLES) | PURE | set(ORDERED) if (k in ROLES) + (k in PURE) + (k in ORDERED) > 1)
+    """A unit op is declared once: with state (a push / pop / sync), pure, or ordered -- by name, and by Encoding
+    (no two of the tables' Encodings may take one instruction)."""
+    keys = [(k, t) for t, tab in (("ROLES", ROLES), ("PURE", PURE), ("ORDERED", ORDERED)) for k in tab]
+    twice = sorted("%s (%s, %s)" % (a, ta, tb) for i, (a, ta) in enumerate(keys) for b, tb in keys[i + 1:]
+                   if a == b or (isinstance(a, Encoding) and isinstance(b, Encoding) and a.overlaps(b)))
     if twice:
-        raise ValueError("generic_sched: declared in more than one of ROLES / PURE / ORDERED: %s" % ", ".join(twice))
+        raise ValueError("generic_sched: declared in more than one place: %s" % ", ".join(twice))
 
 
-# Unit instructions that are plain functions of their operands: no state, so no order of their own.
-PURE = {"pytorchsim_tpu.misc.pack", "pytorchsim_tpu.misc.lane_idx", "pytorchsim_tpu.misc.unpack_lo",
-        "pytorchsim_tpu.misc.unpack_hi", "pytorchsim_tpu.misc.minimum", "pytorchsim_tpu.misc.maximum"}
 # Unit ops whose unit is NOT modelled in this run: each keeps its program order against every unit op that is not
-# PURE (pushes, pops and other ORDERED ops), is never retimed, cloned or counted against a capacity, and makes a
-# loop that holds it ineligible for pipelining / carrying. op name -> the reason it is legitimately un-modelled.
-# Filled by the unit files: units/<name>.py absent(g) when the unit is not loaded, declare(g) for the
-# ops no declaration models; a name in two of ROLES / PURE / ORDERED is an error (check_tables).
-# NOT declared, on purpose: the "vcix.<form>#<opcode>" ops convert-to-vcix makes of the TPU unit ops. The scheduler
-# runs once, before that pass (install), so it never meets them; a vcix.<form> op it does meet is a unit the kernel
-# drives through the generic call, whose unit must be loaded (lower_generic_calls checks it).
+# pure (pushes, pops, sync ops and other ORDERED ops), is never retimed, cloned or counted against a capacity, and
+# makes a loop that holds it ineligible for pipelining / carrying. op (a name, or an Encoding) -> the reason it is
+# legitimately un-modelled. Filled by the unit files: units/<name>.py absent(g) when the unit is not loaded; an op in
+# two of ROLES / PURE / ORDERED is an error (check_tables).
+# NOT declared, on purpose: the instructions convert-to-vcix makes of the TPU unit ops. The scheduler runs once,
+# before that pass (install), so it never meets them; a vcix.<form> op it does meet is a unit the kernel drives
+# through the generic call, whose unit must be loaded (lower_generic_calls checks it).
 ORDERED = {}
 # Ops that only name a part of a buffer: values, ordered by nothing but their operands.
 VIEWS = {"pytorchsim_tpu.vpu.packed_view"}
@@ -451,6 +523,7 @@ class State:
         self.nvset = 0
         self.fifo = {}
         self.part = {}      # unit -> the fraction of a result its pushes have made so far (Sched.advance)
+        self.busy = {}      # unit -> the clock before which it takes no op (its last op's Step interval)
         self.peak = 0
 
 
@@ -777,7 +850,9 @@ class Sched:
         pushes and pops this pass has not paired (a kept loop, a later trip, an order it only times) -- its Step's
         `made` results enter the unit's ready FIFO; else the `pops` schedule() paired with it. A pop waits for
         the head of that FIFO: unpaired, for its Step's `takes` entries; paired (schedule), for one when its Step
-        takes any."""
+        takes any. A sync op (and, below, a pure op) issues once its unit's interval since the unit's last op is
+        over, and states when its result register is ready (result_ready: issue + its Step's delay).
+        A unit op whose Step states an interval keeps the unit from its next op that long (State.busy)."""
         role = role_of(op)
         if role:
             unit, kind, _ = role
@@ -786,7 +861,9 @@ class Sched:
             # what the units hold is one running state over the whole function, in the order it will run
             for u_, h_, d_ in self.deltas(role, stp):
                 self.unit_now[(u_, h_)] = self.unit_now.get((u_, h_), 0) + d_
+            self.unit_free(unit, st)
             if kind == "push":
+                at = st.t
                 st.t += self.core["push"]
                 base = st.t
                 n = stp["made"] if pops is None else pops
@@ -794,6 +871,12 @@ class Sched:
                     st.fifo.setdefault(unit, []).extend([base + stp["delay"]] * n)
                 if self._dumping is not None:
                     self._dumping["push"] = (n, stp["delay"])
+            elif kind == "sync":
+                at = st.t
+                st.t += self.core["sync"]
+                self.result_ready = at + stp["delay"]
+                if self._dumping is not None:
+                    self._dumping["sync"] = (stp["delay"], stp["interval"])
             else:
                 k = (1 if stp["takes"] else 0) if paired else stp["takes"]
                 if self._dumping is not None:
@@ -806,7 +889,10 @@ class Sched:
                 if ready > st.t:
                     st.wait += ready - st.t
                     st.t = ready
+                at = st.t
                 st.t += self.core["pop"]
+            if stp["interval"]:
+                st.busy[unit] = at + stp["interval"]
             return
         if len(op.regions):
             trips = (self.u.trip_count(op) or 1) if op.name == "affine.for" else 1
@@ -829,8 +915,24 @@ class Sched:
                 st.t += self.vset_loop if st.loop else self.vset
                 st.nvset += 1
             st.vt = vt
+        pr = pure_role(op)
+        stp = self.alone(op, pr) if pr else None
+        if pr:
+            self.unit_free(pr[0], st)
         st.last = st.t
         st.t += self.cost(op)
+        if pr:
+            # a pure op: an ordinary op of the core's clock, its result ready its Step's delay after its issue
+            self.result_ready = st.last + stp["delay"]
+            if stp["interval"]:
+                st.busy[pr[0]] = st.last + stp["interval"]
+
+    def unit_free(self, unit, st):
+        """Wait until `unit` takes an op again (State.busy: the interval its last op's Step stated)."""
+        free = st.busy.get(unit)
+        if free is not None and free > st.t:
+            st.wait += free - st.t
+            st.t = free
 
     def block(self, block, st):
         ops = [o.operation for o in block.operations]
@@ -908,10 +1010,11 @@ class Sched:
         """What `op` does besides computing its results, read from the declared tables:
           ("value", [], [])       nothing: it may move anywhere its operands are defined, and run twice
           ("mem", reads, writes)  the buffers (by root) it reads and writes, and nothing else
-          ("unit", [], [])        a declared push / pop: unit state only
+          ("unit", [], [])        a declared push / pop / sync op: unit state only
         None: not known. The polarity is the block scheduler's (`_depends`): an op in no table that is not a
         value op is a barrier. That includes a unit op that is ORDERED (its unit is not modelled). An EFFECTS op is
-        an access to the one buffer it declares (and its ALSO operands)."""
+        an access to the one buffer it declares (and its ALSO operands). A unit's pure op and a VIEWS op are
+        values."""
         name, root = op.name, self.sms._root
         if len(op.regions):
             return None
@@ -925,7 +1028,7 @@ class Sched:
         if role_of(op):
             return ("unit", [], [])
         if self.sms._is_vcix(op):
-            return ("value", [], []) if name in PURE else None
+            return ("value", [], []) if pure_of(op) else None
         if name in VIEWS or self.sms._is_value(op):
             return ("value", [], [])
         return None
@@ -1102,6 +1205,8 @@ class Sched:
         if len(units) != 1:
             return "skip: not exactly one unit"
         unit = units.pop()
+        if any(r[1] == "sync" for _, r in roles):
+            return "skip: a sync op in the body (retiming moves pops past it; not done)"
         pushes = [i for i, r in roles if r[1] == "push"]
         pops = [i for i, r in roles if r[1] == "pop"]
         if not pushes or not pops:
@@ -1279,6 +1384,8 @@ class Sched:
         if len(units) != 1:
             return "carry skip: not exactly one unit"
         unit = units.pop()
+        if any(r[1] == "sync" for r in roles.values()):
+            return "carry skip: a sync op in the body (carrying moves pops past it; not done)"
         steps = self.trip_steps(ops, unit)
         prod = [i for i, r in sorted(roles.items()) if r[1] == "push" and steps[i]["made"]]
         pops = [i for i, r in roles.items() if r[1] == "pop"]
@@ -1300,10 +1407,10 @@ class Sched:
         kind, preds, reads = self.depends(ops)
         n = len(ops)
         # as the scheduler reads it: unit ops are ordered by the push/pop rule, not by their place in the text
-        # (every unit op here has a role or is PURE: body_effects refused anything else)
+        # (every unit op here has a role or is pure: body_effects refused anything else)
         uo = [i for i in range(n) if kind[i] == "vcix"]
         for a_, b_ in zip(uo, uo[1:]):
-            if a_ not in reads[b_] and (roles.get(a_) or ops[a_].name in PURE) and (roles.get(b_) or ops[b_].name in PURE):
+            if a_ not in reads[b_] and (roles.get(a_) or pure_of(ops[a_])) and (roles.get(b_) or pure_of(ops[b_])):
                 preds[b_].discard(a_)
         succs = [[] for _ in range(n)]
         for i in range(n):
@@ -1586,15 +1693,16 @@ class Sched:
         return None
 
     def check_declared(self, module):
-        """Every unit op must be declared: a push / pop (ROLES), stateless (PURE), or ORDERED with its reason.
-        An undeclared one is a compile error, never an order fence that no capacity counts."""
+        """Every unit op must be declared: with state (ROLES: a push / pop / sync), pure (PURE), or ORDERED with its
+        reason. An undeclared one is a compile error, never an order fence that no capacity counts. A pure op's Step
+        (in the unit's starting state) must not fault, nor change the state."""
         accel = self.subtarget.accel
         missing = {}
         for o in self.u.walk(module.operation):
             if not self.sms._is_vcix(o):
                 continue
-            r = role_of(o)
-            if not r and o.name not in PURE and ordered_of(o) is None:
+            r = role_of(o) or pure_role(o)
+            if not r and ordered_of(o) is None:
                 missing[op_key(o)] = missing.get(op_key(o), 0) + 1
             if r:
                 # which unit an op drives is the machine's word, not the encoding's
@@ -1603,14 +1711,21 @@ class Sched:
                         "generic_sched: %s is declared an op of unit %r, which the machine's %s does not have (the "
                         "unit is declared for %s): the unit's declaration names the wrong machines"
                         % (op_key(o), r[0], accel, ", ".join(UNITS[r[0]]["machines"])))
-                # a push the unit cannot take even as it starts (nothing held) it can never take, in any order
-                why = self.alone(o, r)["fault"] if r[1] == "push" and not UNITS[r[0]]["state_faults"] else None
+                # a push or sync op the unit cannot take even as it starts (nothing held) it can never take, in any
+                # order; a pure op has no state to wait for
+                why = None
+                if r[1] == "pure" or (r[1] in ("push", "sync") and not UNITS[r[0]]["state_faults"]):
+                    stp = self.alone(o, r)
+                    why = stp["fault"]
+                    if r[1] == "pure" and not why and stp["state"] != self.start_state(r[0]):
+                        raise RuntimeError("generic_sched: unit %r declares %s pure, and its Step changes the unit's "
+                                           "state: the declaration is wrong" % (r[0], op_key(o)))
                 if why:
                     raise Refused("generic_sched: unit %r can never take %s: %s" % (r[0], op_key(o), why))
         if missing:
             raise Refused(
-                "generic_sched: undeclared unit op(s): %s. Declare each in ROLES (a push / pop of a unit), in PURE "
-                "(no state) or in ORDERED (keeps program order against every unit op; give the reason). A unit's "
+                "generic_sched: undeclared unit op(s): %s. Declare each as a unit's op (ROLES: a push / pop / sync, "
+                "PURE: no state) or in ORDERED (keeps program order against every unit op; give the reason). A unit's "
                 "ops are declared by its file units/<name>.py, loaded when its \"machines\" names the machine (loaded: %s)."
                 % (", ".join("%s (x%d)" % kv for kv in sorted(missing.items())), ", ".join(_LOADED)))
 
@@ -1920,9 +2035,12 @@ class Sched:
             taken, parts = {}, {}
             for i in sorted(steps):
                 stp = steps[i]
-                if (role.get(i) or role_of(ops[i]))[1] == "push":
+                kind_ = (role.get(i) or role_of(ops[i]))[1]
+                if kind_ == "push":
                     parts[i] = list(stp["parts"])
                     continue
+                if kind_ != "pop":
+                    continue        # a sync op takes no push's data
                 if stp["short"] > eps and exact:
                     raise RuntimeError("generic_sched: pairing: %s (op %d of its block) asks %s more of its unit than "
                                        "the pushes ahead of it gave" % (op_key(ops[i]), i, stp["short"]))
@@ -2011,7 +2129,7 @@ class Sched:
                         pops_by.setdefault((u_, h_), []).append(i)
                 pops_by.setdefault((role[i][0], None), []).append(i)
         # The unit ops' order is the push/pop rule alone.
-        pure = {i for i in unit_ops if ops[i].name in PURE}
+        pure = {i for i in unit_ops if pure_of(ops[i])}
         for a, b in zip(unit_ops, unit_ops[1:]):
             if a not in reads[b] and (role[a] or a in pure) and (role[b] or b in pure):
                 preds[b].discard(a)
@@ -2046,6 +2164,10 @@ class Sched:
             if key in chains:
                 preds[i].add(chains[key])
             chains[key] = i
+            if r[1] == "push" and (r[0], "sync") in chains:
+                # a push stays behind the unit's sync ops before it (ROLE_DOC): one moved ahead of a sync op could
+                # make the unit refuse it with no pop of this block to free it
+                preds[i].add(chains[(r[0], "sync")])
             if i in producer_of:
                 preds[i].add(producer_of[i])
         dropped = 0
@@ -2180,8 +2302,7 @@ class Sched:
         ready_at = {}
 
         def stall(i):
-            if not self.lul:
-                return 0.0
+            # ready_at: a load's value (load_to_use) and a sync or pure op's result (its Step's delay)
             return max([ready_at.get(p, 0.0) - st.t for p in reads[i]] + [0.0])
 
         def misbound(i):
@@ -2193,11 +2314,25 @@ class Sched:
             now_ = self.ustate[u_] if u_ in self.ustate else self.start_state(u_)
             return self.step(ops[i], role[i], now_)["bind"] != bind[i]
 
+        def refused_now(i):
+            """Whether the sync op i faults in the live state of its unit. Program order's state is fault free
+            (entry_states); the placement's differs from it only by pushes of program order before i that it puts
+            later, pops after i that it puts earlier (both hold less), and pops before i that it puts later: the
+            last is what may make i fault, and yield_to issues such a pop (frees_room). The unit's pushes after i
+            stay behind it (the sync chain's edge), so none of them can. Pushes and pops keep their order among
+            themselves (their chains): their faults are program order's, verify() checks them."""
+            r = role.get(i)
+            if not r or r[1] != "sync":
+                return False
+            u_ = r[0]
+            now_ = self.ustate[u_] if u_ in self.ustate else self.start_state(u_)
+            return bool(self.step(ops[i], r, now_)["fault"])
+
         def blocked(i):
             r = role.get(i)
             if not r:
                 return False
-            if misbound(i):
+            if misbound(i) or refused_now(i):
                 return True
             return any(d_ > 0 and holds((u_, h_)) + d_ > self.budget(u_, h_) + 1e-9 for u_, h_, d_ in amt.get(i, []))
 
@@ -2323,6 +2458,7 @@ class Sched:
             r = role.get(i)
             if r and i not in amt:
                 raise RuntimeError("generic_sched: unit op %d (%s) has no Step in program order" % (i, op_key(ops[i])))
+            self.result_ready = None
             if r:
                 # a push states its pops (none when it produces nothing): it is paired here, not by the declaration
                 self.advance(ops[i], st, pops=results_made(i) if r[1] == "push" else None, paired=True)
@@ -2333,6 +2469,9 @@ class Sched:
                 self.advance(ops[i], st, pops=None, paired=True)
             if self.lul and regs[i] and ops[i].name in LOADS:
                 ready_at[i] = st.last + self.lul
+            elif regs[i] and self.result_ready is not None:
+                # a sync or pure op: its result register is ready its Step's delay after its issue (advance)
+                ready_at[i] = self.result_ready
 
         def rank(i):
             vt = self.vtype(ops[i])
@@ -2352,8 +2491,9 @@ class Sched:
             """The next pop that frees what the blocked push `i` lacks: the oldest pop still to come of each
             resource the push would overfill."""
             keys = [(u_, h_) for u_, h_, d_ in amt.get(i, []) if d_ > 0 and holds((u_, h_)) + d_ > self.budget(u_, h_) + 1e-9]
-            if misbound(i):
-                # what the op would do with the unit's data differs from program order until the unit's next pop
+            if misbound(i) or refused_now(i):
+                # what the op would do with the unit's data (or whether the unit can take it) differs from program
+                # order until the unit's next pop
                 keys.append((role[i][0], None))
             out = []
             for k_ in keys:
@@ -2471,7 +2611,7 @@ class Sched:
                             best = (rk, i)
                     if best is not None:
                         bad = best[0][:1]
-                        if not any(bad) or not self.lul:
+                        if not any(bad):
                             break
                         # Only work that would change vtype, stall or crowd the registers here: remember the
                         # least bad (the earliest among equals), look further for something that can run now.
@@ -2516,8 +2656,7 @@ class Sched:
                             "est": round(st.t - t0, 1), "wait": round(st.wait - w0, 1),
                             "vset": st.nvset - v0, "max_outstanding": max_out, "alias_edges_dropped": dropped, "peak": peak_here,
                             "prog_peak": prog_peak, "cap": self.limit,
-                            "ordered_unit_ops": sorted({op_key(ops[i]) for i in unit_ops if not role[i] and i not in
-                                                        {x for x in unit_ops if ops[x].name in PURE}}),
+                            "ordered_unit_ops": sorted({op_key(ops[i]) for i in unit_ops if not role[i] and i not in pure}),
                             "yielded_to_pops": yields[0], "lift": {self.label(*k_): v_ for k_, v_ in lift.items()},
                             "start": dict(start_held)})
 
@@ -2644,14 +2783,16 @@ def run(module, subtarget, report, **kw):
 
 def lower_generic_calls(ext, module, calls, kw):
     """The kernel's generic unit calls written as instructions, by the compiler's own pass, at the scheduling
-    point. A call names its unit by form and opcode alone: the unit must be one this run declares, or the
-    scheduler would leave (or misread) its ops without a word."""
+    point. A call names its instruction by form, opcode and imm (the fields it leaves free are 0): it must be an
+    instruction of a unit this run declares (an Encoding of ROLES, PURE or ORDERED), or the scheduler would leave
+    (or misread) its ops without a word."""
     import mlir.ir as ir
     for o in calls:
-        key = "vcix.%s#%d" % (ir.StringAttr(o.attributes["form"]).value, ir.IntegerAttr(o.attributes["opcode"]).value)
-        if key not in ROLES and key not in ORDERED:
+        op = "vcix." + ir.StringAttr(o.attributes["form"]).value
+        values = values_of({k: ir.IntegerAttr(o.attributes[k]).value for k in ("opcode", "imm")})
+        if all(find(t, op, values) is None for t in (ROLES, PURE, ORDERED)):
             raise Refused("generic_sched: the kernel drives a unit through the generic call (%s) that no unit "
-                               "of this machine declares (loaded: %s)" % (key, ", ".join(_LOADED)))
+                          "of this machine declares (loaded: %s)" % (name_of(op, values), ", ".join(_LOADED)))
     ext.run(module, **kw)
     left = [o for o in ir_walk(module) if o.name == ext.VcixOp.OPERATION_NAME]
     if left:

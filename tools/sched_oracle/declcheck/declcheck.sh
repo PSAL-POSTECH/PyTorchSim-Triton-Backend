@@ -21,6 +21,6 @@ for r in "$@"; do
   echo "rc=$? $(date +%T)" >> "$O/run.log"
   dirs="$dirs $O/$name"
 done
-python3 "$D/summarize.py" "$O/tables" $dirs >> "$O/run.log" 2>&1
+python3 "$D/summarize.py" "$O/tables" $dirs >> "$O/run.log" 2>&1 || rc=1
 tail -30 "$O/run.log"
 exit $rc

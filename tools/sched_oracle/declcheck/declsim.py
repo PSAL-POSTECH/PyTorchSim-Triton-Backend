@@ -5,7 +5,12 @@ scheduler code and no unit name: the declaration is loaded through a fake `g` th
 fake Ctx answers its questions from the abstract op (no MLIR).
 
 An abstract op is a dict: {"name": op name as declared, "attrs": {...}, "vl": int|None, "regs": registers of the
-value it reads/writes, "bits": element bits}. The test spec encodes the same dict to a VCIX word for the C++ side."""
+value it reads/writes, "bits": element bits}; an instruction of the generic call is named by its VCIX dialect op
+('vcix.<form>') with its opcode and fields in "attrs", and found among the declared ops as the scheduler finds it
+(encoding.find). The test spec encodes the same dict to a VCIX word for the C++ side.
+
+Roles (scheduler.ROLE_DOC): a push / pop / sync op is stepped in the state program order gives it; a pure op in the
+unit's starting state (the scheduler asks no other), and it must leave that state as it was."""
 
 import importlib
 import importlib.util
@@ -80,6 +85,9 @@ class Ctx:
     def str_attr(self, op, n):
         return str(op.attributes[n])
 
+    def field(self, op, n):
+        return _encoding().decoded(n, op.attributes[n])
+
 
 class G:
     def __init__(self):
@@ -92,6 +100,23 @@ class G:
 
 UNITS = "pytorchsim_triton_compiler.targets.tpu.generic_sched.units"
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+
+def _encoding():
+    """The declarations' encoding module (data only: encoding.py), the one the scheduler reads them with."""
+    if ROOT not in sys.path:
+        sys.path.insert(0, ROOT)
+    return importlib.import_module(UNITS.rsplit(".", 1)[0] + ".encoding")
+
+
+def role_of(decl, op):
+    """The role `decl` gives the abstract op `op` (Op): by name, or by its instruction (encoding.find)."""
+    e = _encoding()
+    values = e.values_of(op.attributes) if op.name.startswith("vcix.") else None
+    r = e.find(decl["ops"], op.name, values)
+    if r is None:
+        raise KeyError("%s is none of the declaration's ops" % e.name_of(op.name, values))
+    return r
 
 
 def load(decl):
@@ -119,16 +144,25 @@ def load(decl):
 def run(decl, keys, seq, stages=True):
     """Program-order account of `seq` (abstract ops). Returns a dict:
     verdict: "ok" | "fault" | "over" | "short" | "left"; at: index; why; held_max {res: max}; budget {res: (q, line)};
-    pops: [(index, [(tok, part, share)])]; delay: {push index: delay}."""
+    pops: [(index, [(tok, part, share)])]; delay: {push index: delay}; timed: {index of a sync / pure op: (delay,
+    interval)}; roles: [role of each op]."""
     c = Ctx(keys)
     ops = [Op(a) for a in seq]
-    roles = decl["ops"]
     st = decl["start"](c)
     sizes = {}
     s_ = st
     steps = []
+    roles = [role_of(decl, op) for op in ops]
     for i, op in enumerate(ops):
-        r = roles[op.name]
+        r = roles[i]
+        if r == "pure":
+            stp = decl["step"](op, r, st, None, c)
+            if stp["state"] != st and not stp.get("fault"):
+                raise ValueError("the pure op %s changes the unit's state" % op.name)
+            steps.append(stp)
+            if stp.get("fault"):
+                break
+            continue
         stp = decl["step"](op, r, s_, i if r == "push" else None, c)
         steps.append(stp)
         if stp.get("fault"):
@@ -146,7 +180,7 @@ def run(decl, keys, seq, stages=True):
         else:
             budget[k] = (v, 0)
     held, hmax = {}, {}
-    out = {"budget": budget, "pops": [], "delay": {}, "made": {}}
+    out = {"budget": budget, "pops": [], "delay": {}, "made": {}, "timed": {}, "roles": roles}
     verdict = None
     for i, stp in enumerate(steps):
         if stp.get("fault"):
@@ -161,8 +195,10 @@ def run(decl, keys, seq, stages=True):
                 verdict = ("over", i, "%s holds %g > budget %g" % (res, held[res], cap))
         if stp.get("short", 0) > EPS and verdict is None:
             verdict = ("short", i, "asks %g not held" % stp["short"])
-        if roles[ops[i].name] == "pop":
+        if roles[i] == "pop":
             out["pops"].append((i, list(stp.get("src", ()))))
+        elif roles[i] in ("sync", "pure"):
+            out["timed"][i] = (stp.get("delay", 0), stp.get("interval", 0))
         elif stp.get("made"):
             out["delay"][i] = stp.get("delay", 0)
             out["made"][i] = stp.get("made")

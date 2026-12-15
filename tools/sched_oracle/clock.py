@@ -1,6 +1,10 @@
 """Offline replica of the generic scheduler's block clock (scheduler.Sched.advance, paired), driven by a
-dumped block (cpdump) and an order: each op's cost in turn, a pop waiting for the pushes it takes. Also the
-register count and unit levels. Returns the start (issue) time of every op too."""
+dumped block (cpdump) and an order: each op's cost in turn, a pop waiting for the pushes it takes, a unit op
+waiting for the interval a sync op of its unit holds the unit (the dump's "sync": (delay, interval)). Also the
+register count and unit levels. Returns the start (issue) time of every op too. Not replayed: the interval of a
+unit's pure ops (the dump does not record them; an ordinary op's cost, which the scheduler waits on only when
+the interval is longer), and a sync or pure op's delay, which the scheduler's clock does not wait for either (its
+placement reads it as a load's load-to-use, to rank)."""
 import json
 
 
@@ -17,6 +21,7 @@ def replay(d, order, check=True, novset=False):
     wait = 0.0
     vt = tuple(init["vt0"]) if init["vt0"] else None
     fifo = {u: list(v) for u, v in init["fifo0"].items()}
+    busy = {}
     vset = d["vset_loop"] if init["loop"] else d["vset"]
     if novset:
         vset = 0.0      # the CP model's clock: vtype changes at the block's own level cost nothing
@@ -55,7 +60,16 @@ def replay(d, order, check=True, novset=False):
                 if held[(u, r)] > budget[(u, r)] + 1e-9:
                     over.append((i, u, r, held[(u, r)]))
             un = o["unit"] or {}
-            if role[1] == "push":
+            if busy.get(role[0], t) > t:
+                wait += busy[role[0]] - t
+                t = busy[role[0]]
+            if role[1] == "sync":
+                start[i] = t - t0
+                _, interval = un.get("sync", (0, 0))
+                if interval:
+                    busy[role[0]] = t + interval
+                t += d["core"]["sync"]
+            elif role[1] == "push":
                 start[i] = t - t0
                 t += d["core"]["push"]
                 base = t

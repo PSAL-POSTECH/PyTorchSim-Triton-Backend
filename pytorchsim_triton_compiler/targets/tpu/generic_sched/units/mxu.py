@@ -175,6 +175,7 @@ def _guard(op, role, gs, c):
 
 def declare(g):
     from .. import unitkit
+    from ..encoding import encoding
     start, step = unitkit.fifo(_amount, _results, _delay)
 
     def fifo_step(op, role, state, tok, c):
@@ -190,7 +191,7 @@ def declare(g):
         "doc": __doc__,
         "machines": ("pytorchsim_tpuv6e", "pytorchsim_tpurdu"),
         # vmatmul, vmatpush, vmatprep: sf.vc.iv 0, 1, 2; vpop: sf.vc.v.i 2 (to_vcix._mxu / _mxu_pop)
-        "encodings": ("vcix.iv#0", "vcix.iv#1", "vcix.iv#2", "vcix.v.i#2"),
+        "encodings": (encoding("vcix.iv", 0), encoding("vcix.iv", 1), encoding("vcix.iv", 2), encoding("vcix.v.i", 2)),
         "ops": {
             _PREP: "push",
             _PUSH: "push",
