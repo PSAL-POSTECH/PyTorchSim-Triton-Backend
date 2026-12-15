@@ -618,7 +618,8 @@ def test_a_kept_loop_is_its_accesses_and_noalias_arguments_are_apart():
     the access of what its body touches (Sched.region_access): it stays behind the load that fills what it reads and
     ahead of the store of what it writes, and no edge of its own holds the second load or the EUP push behind it. The store to %arg1 and the second load of %arg0 are kept in program order while the kernel declares nothing
     (two arguments may be one memory: Sched.may_alias), and not when it declares the tensors noalias (noalias_args,
-    the tensor numbering: %n is no tensor). The same loop with an op of undeclared effects in it stays a barrier."""
+    the tensor numbering: %n is no tensor). A gather that reads its offsets from a buffer the loop writes stays behind
+    it. The same loop with an op of undeclared effects in it stays a barrier."""
     def graph(text, tag, **kw):
         _, blocks = _placed(text, os.path.join(_DIR, tag), **kw)
         d = next(b for b in blocks if any(o["name"] == "affine.for" for o in b["ops"]))
@@ -637,6 +638,23 @@ def test_a_kept_loop_is_its_accesses_and_noalias_arguments_are_apart():
         assert ordered(store_b, load_c) == (not noalias), (noalias, ops[load_c]["preds"])
         if noalias:   # undeclared, the store holds the second load (and so the push) behind the loop through it
             assert not ordered(loop, load_c) and not ordered(loop, push), "the kept loop holds what it does not touch"
+    # the second load a gather whose offsets the loop writes (the transfer's sixth operand, a buffer the tables do
+    # not name: read as the op states it, Sched.also): it stays behind the loop
+    text = KEPT.replace("    %e = memref.alloc()", "    %ix = memref.alloc() {alignment = 64 : i64} : memref<128x64xi32, 1>\n    %e = memref.alloc()").replace(
+        "      affine.vector_store %1, %b[%i, %c0] : memref<128x64xf32, 1>, vector<64xf32>\n",
+        "      affine.vector_store %1, %b[%i, %c0] : memref<128x64xf32, 1>, vector<64xf32>\n"
+        "      %x = arith.fptosi %1 : vector<64xf32> to vector<64xi32>\n"
+        "      affine.vector_store %x, %ix[%i, %c0] : memref<128x64xi32, 1>, vector<64xi32>\n").replace(
+        '"pytorchsim.transfer"(%r0, %c0, %c, %c0, %c0) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : i64, '
+        'dram_stride = [1, 128], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}> : (memref<8192xf32>, index, '
+        'memref<128x64xf32, 1>, index, index) -> ()',
+        '"pytorchsim.transfer"(%r0, %c0, %c, %c0, %c0, %ix) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : '
+        'i64, dram_stride = [0, 0], offset_stride = 1 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 1, 0, 0, 0, 0>}> : '
+        '(memref<8192xf32>, index, memref<128x64xf32, 1>, index, index, memref<128x64xi32, 1>) -> ()')
+    assert text.count("%ix") == 3, text
+    ops, at, ordered = graph(text, "dump_kept_gather", noalias_args=(0, 1))
+    loop, load_c = at["affine.for"][0], at["pytorchsim.transfer"][2]
+    assert ops[loop]["kind"] == "access" and loop in ops[load_c]["preds"], ops[load_c]
     # an op of undeclared effects in the body (an alloc): the loop is a barrier, as before
     text = KEPT.replace("      %s = vector.broadcast",
                         "      %t = memref.alloc() : memref<8xf32, 1>\n      %s = vector.broadcast")

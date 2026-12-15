@@ -529,7 +529,8 @@ VIEWS = {"pytorchsim_tpu.vpu.packed_view"}
 # a barrier in a block (the compiler's `_depends`) and a reason not to transform a loop (Sched.effects).
 READS = {"vector.transfer_read": 0, "affine.vector_load": 0, "affine.load": 0, "memref.load": 0}
 WRITES = {"vector.transfer_write": 1, "affine.vector_store": 1, "affine.store": 1, "memref.store": 1}
-# Ops whose whole effect is on one buffer operand (its position): they order only that buffer's accesses.
+# Ops whose effect is on one buffer operand (its position), its ALSO accesses and its other buffer operands (each
+# whole, as the op states it touches them: Sched.also): they order only those buffers' accesses.
 EFFECTS = {"pytorchsim.transfer": 2}
 # Every other buffer such an op touches. An op orders against any op that touches a buffer that may be the same
 # memory (Sched.may_alias) when one of the two writes it, unless both are of one buffer, state a range, and the
@@ -2068,10 +2069,18 @@ class Sched:
         return kind, preds, reads
 
     def also(self, op):
-        """The accesses ALSO declares for `op`: (buffer root, low, high or None when unknown, writes)."""
+        """The accesses ALSO declares for `op`: (buffer root, low, high or None when unknown, writes); and, for an
+        EFFECTS op, every other buffer operand it has (a gather's offset buffer, say), the whole buffer, read or
+        written as the op states it of that operand (Sched.writes; an operand it states nothing of: written)."""
         if op in self._region_acc:
             return list(self._region_acc[op])
         out = []
+        if op.name in EFFECTS:
+            from ....passes.utils.tts_access import is_buffer
+            named = {EFFECTS[op.name]} | {a["buffer"] for a in ALSO.get(op.name, ())}
+            for k, v in enumerate(op.operands):
+                if k not in named and is_buffer(v.type):
+                    out.append((self.sms._root(v), None, None, self.writes(op, k)))
         for a in ALSO.get(op.name, ()):
             root = self.sms._root(op.operands[a["buffer"]])
             writes = self.writes(op, a["buffer"])
@@ -2111,7 +2120,7 @@ class Sched:
                 declared[root], plain_of[root] = [], []
 
         for i, op in enumerate(ops):
-            mine = self.also(op) if (op.name in ALSO or op in self._region_acc) else []
+            mine = self.also(op) if (op.name in ALSO or op.name in EFFECTS or op in self._region_acc) else []
             k = kind[i]
             for root, lo, hi, w in mine:
                 meet(root)
