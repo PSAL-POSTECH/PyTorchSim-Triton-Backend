@@ -1,13 +1,18 @@
 """Simple lower bounds of a dumped block's makespan on the model clock (vtype changes not counted):
   work      sum of the kept ops' clock costs (single issue)
   cpath     longest path through the DG with op costs and unit result delays (infinite issue width)
-  cp+work   max over pops p of: head(p) + work of ops that must follow p (incl. p)  [head = longest path to p's start]"""
+  cp+work   max over pops p of: head(p) + work of ops that must follow p (incl. p)  [head = longest path to p's start]
+A block that holds an opaque op (clock.no_bound) has none: every bound is None and "no_bound" says why."""
 import json, sys
 sys.path.insert(0, __import__("os").path.dirname(__file__))
+import clock
 import cpsolve
 
 
 def bounds(d):
+    why = clock.no_bound(d)
+    if why:
+        return {"work": None, "cpath": None, "head_plus_tail_work": None, "no_bound": why}
     ops = d["ops"]; n = d["n"]
     dur = [cpsolve.dur_of(d, i) for i in range(n)]
     # FIFO entry of each pop (same as cpsolve)

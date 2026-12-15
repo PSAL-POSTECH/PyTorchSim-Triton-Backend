@@ -167,7 +167,9 @@ def test_one_unit_an_encoding():
     assert scheduler.load_units(["eup", "mxu", "xlu"]) == ["eup", "mxu", "xlu"]
     assert "pytorchsim_tpu.xlu.pop" in scheduler.ROLES
     assert scheduler.load_units(["eup", "mxu", "rdu"]) == ["eup", "mxu", "rdu"]
-    assert "pytorchsim_tpu.xlu.pop" in scheduler.ORDERED and "pytorchsim_tpu.xlu.pop" not in scheduler.ROLES
+    # the XLU is not declared with the reduce unit: its ops are in no table (opaque, or a clash: scheduler.clash)
+    assert "pytorchsim_tpu.xlu.pop" not in scheduler.ROLES and "pytorchsim_tpu.xlu.pop" not in scheduler.PURE
+    assert not hasattr(scheduler, "ORDERED")
 
 
 def _instruction(table, op, **attrs):
@@ -206,6 +208,48 @@ def test_declarations_are_the_lowering_table():
             assert scheduler.PURE.get(to_vcix.MISC_OP + name) == "misc", name
             attrs = {"opcode": opcode} if imm is None else {"opcode": opcode, "imm": imm}
             assert _instruction(scheduler.PURE, form, **attrs) == "misc", name
+    finally:
+        scheduler._LOADED[:] = []
+
+
+def test_a_clash_is_the_ops_own_instruction():
+    """Which undeclared unit op is a clash (scheduler.clash) is read from the instruction it is: a dialect op's is the
+    one convert-to-vcix writes (to_vcix.INSTRUCTIONS). On the reduce unit's machine the XLU is not loaded: its push
+    (sf.vc.iv 3) and pop (sf.vc.v.i 1) are the reduce unit's instructions -- clashes -- and its set_pattern and
+    push_reduce (sf.vc.ivv 3 / 2), which no loaded unit occupies, are not. A dialect op of a LOADED unit that the
+    unit's declaration leaves out is a clash too: its instruction is the unit's."""
+    from pytorchsim_triton_compiler.targets.tpu import to_vcix
+    scheduler.load_units(scheduler.machine_units(RDU))
+    try:
+        for name in (to_vcix.XLU_PUSH, to_vcix.XLU_POP):
+            why = scheduler.clash(Op(name))
+            assert why and "'rdu'" in why and name in why and "no role" in why, (name, why)
+        for name in (to_vcix.XLU_SET_PATTERN, to_vcix.XLU_PUSH_REDUCE):
+            assert scheduler.clash(Op(name)) is None, name
+    finally:
+        scheduler._LOADED[:] = []
+    scheduler.load_units(["mxu"])
+    try:
+        del scheduler.ROLES[to_vcix.MXU_PREP]
+        why = scheduler.clash(Op(to_vcix.MXU_PREP))
+        assert why and "'mxu'" in why and "vcix.iv#2" in why, why
+    finally:
+        scheduler._LOADED[:] = []
+
+
+def test_a_declared_dialect_op_is_its_units_instruction():
+    """Every unit op convert-to-vcix encodes states its instruction (to_vcix.INSTRUCTIONS), and a declaration that
+    names a dialect op whose instruction is not within its encodings is refused."""
+    from pytorchsim_triton_compiler.targets.tpu import to_vcix
+    assert set(to_vcix.TO_VCIX) == set(to_vcix.INSTRUCTIONS)
+    scheduler.load_units([])
+    try:
+        try:
+            scheduler.declare_unit(dict(_declaration("xlu"), ops={to_vcix.MXU_PREP: "push"}))
+        except ValueError as e:
+            assert "not within its encodings" in str(e), e
+        else:
+            raise AssertionError("a dialect op of another unit's instruction was declared")
     finally:
         scheduler._LOADED[:] = []
 

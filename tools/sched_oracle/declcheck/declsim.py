@@ -92,7 +92,6 @@ class Ctx:
 class G:
     def __init__(self):
         self.units = {}
-        self.ORDERED = {}
 
     def declare_unit(self, u):
         self.units[u["name"]] = u

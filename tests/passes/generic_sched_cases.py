@@ -3,8 +3,11 @@
 out of the kernel object); on, a kernel compiles with its order fixed for llc; a stream broken on purpose -- a pop
 removed, a vmatprep issued twice -- is refused at compile time (the scheduler's Refused, Reason.UNIT_SCHEDULE),
 while its unbroken twin compiles; a reduce unit whose program order pushes past its budget compiles with an order
-that keeps within it; sync and pure unit ops through the generic call compile, timed as their Steps say; and a push
-stays behind the sync ops of its unit before it.
+that keeps within it; sync and pure unit ops through the generic call compile, timed as their Steps say; a push
+stays behind the sync ops of its unit before it; a unit op no declaration names is opaque -- kept in program order
+against unit ops with state, memory and other opaque ops, its block unbounded, its loop not retimed, listed in the
+log -- and a kernel the scheduler refused for one compiles; and an op that clashes with a declaration is still
+refused.
 python3 tests/passes/generic_sched_cases.py"""
 import json
 import os
@@ -35,11 +38,11 @@ RDU_KEYS = {"rdu_latency_cycles": 96, "rdu_queue_registers": 16, "rdu_result_ent
 _DIR = tempfile.mkdtemp(prefix="generic_sched_")
 
 
-def _machine(name, compiler=None, accel=None, vcix=None, target=None):
-    """The tpuv6e machine file, copied with `compiler` keys (None: no `compiler:` change), another accelerator in
-    its isa, more vcix keys, a `target`."""
+def _machine(name, compiler=None, accel=None, vcix=None, target=None, base="tpuv6e"):
+    """The `base` machine file (tpuv6e), copied with `compiler` keys (None: no `compiler:` change), another
+    accelerator in its isa, more vcix keys, a `target`."""
     import yaml
-    m = yaml.safe_load(open(_target.resolve("tpuv6e")))
+    m = yaml.safe_load(open(_target.resolve(base)))
     if compiler is not None:
         m["compiler"] = dict(m.get("compiler") or {}, **compiler)
     if accel is not None:
@@ -56,6 +59,8 @@ def _machine(name, compiler=None, accel=None, vcix=None, target=None):
 OFF = _machine("off", compiler={})
 ON = _machine("on", compiler={"unit_scheduler": "generic"})
 RDU = _machine("rdu", compiler={"unit_scheduler": "generic"}, accel="pytorchsim_tpurdu", vcix=RDU_KEYS, target="tpu")
+# the tpuv3 machine (its own file): only the misc unit's declaration names pytorchsim_tpuv3
+V3 = _machine("v3", compiler={"unit_scheduler": "generic"}, base="tpuv3")
 
 
 def _compile(kernel, machine, to, tag, **env):
@@ -118,13 +123,16 @@ def _before_the_schedule(tag):
     return ctx, ir.Module.parse(_read(os.path.join(wd, "09-passes"), LOWER_DUMP), ctx)
 
 
-def _refused(ctx, module):
-    """The scheduler's refusal of `module` (its message), or None when it schedules it."""
+def _refused(ctx, module, report=None):
+    """The scheduler's refusal of `module` on ON (its message), or None when it schedules it; `report` (a dict) gets
+    the run's record (its "models")."""
     os.environ["PYTORCHSIM_COMPILE_TARGET"] = ON
     from pytorchsim_triton_compiler.driver import machine
+    report = report if report is not None else {}
+    report.update({"cap": None, "models": []})
     with ctx, ir.Location.unknown():
         try:
-            sms.run(module, subtarget=machine.subtarget(), unit_schedule={"cap": None, "models": []})
+            sms.run(module, subtarget=machine.subtarget(), unit_schedule=report)
         except Refused as e:
             return str(e)
     return None
@@ -320,10 +328,262 @@ def test_a_push_stays_behind_the_sync_ops_before_it():
     assert push[2] > max(sync), names
 
 
+# An undeclared instruction (the generic call's sf.vc.v.iv 2, field 5: no unit of tpuv6e takes that field) between
+# two EUP pushes, a pure misc op (vlane_idx, sf.vc.v.i 0) before and after it, a value op (mulf) beside it, loads and
+# stores around it; after the second push another undeclared one (field 6), and a loop (two trips, no unit op the
+# run declares: not unrolled) that holds the field-5 one, before the pops. Tiles of one register a lane (128x8 f32),
+# so each generic call is one instruction in the block.
+OPAQUE_MIX = """
+module attributes {pytorchsim.widths = "{\\22lmul\\22: 8, \\22loop_lmul\\22: {}}", "ttg.global-access-any-layout", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "pytorchsim:0", "ttg.threads-per-warp" = 128 : i32} {
+  func.func @opaque_mix(%arg0: memref<*xf32>, %arg1: memref<*xf32>) {
+    %c0 = arith.constant 0 : index
+    %alloc = memref.alloc() {alignment = 64 : i64} : memref<128x64xf32, 1>
+    %alloc_1 = memref.alloc() {alignment = 64 : i64} : memref<128x64xf32, 1>
+    %t_in = memref.alloc() {alignment = 64 : i64} : memref<128x8xf32, 1>
+    %t_out = memref.alloc() {alignment = 64 : i64} : memref<128x8xf32, 1>
+    %t_idx = memref.alloc() {alignment = 64 : i64} : memref<128x8xi32, 1>
+    %t_out2 = memref.alloc() {alignment = 64 : i64} : memref<128x8xf32, 1>
+    %t_out3 = memref.alloc() {alignment = 64 : i64} : memref<128x8xf32, 1>
+    %rc = memref.reinterpret_cast %arg0 to offset: [0], sizes: [8192], strides: [1] : memref<*xf32> to memref<8192xf32>
+    %rc1 = memref.reinterpret_cast %arg1 to offset: [0], sizes: [1024], strides: [1] : memref<*xf32> to memref<1024xf32>
+    "pytorchsim.transfer"(%rc, %c0, %alloc_1, %c0, %c0) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_stride = [1, 128], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}> : (memref<8192xf32>, index, memref<128x64xf32, 1>, index, index) -> ()
+    "pytorchsim.transfer"(%rc1, %c0, %t_in, %c0, %c0) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 1 : i64, dram_stride = [1, 128], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}> : (memref<1024xf32>, index, memref<128x8xf32, 1>, index, index) -> ()
+    %0 = affine.vector_load %alloc_1[%c0, %c0] : memref<128x64xf32, 1>, vector<64xf32>
+    "pytorchsim_tpu.eup.push"(%0) {pytorchsim_tpu.eup_function = "exp2"} : (vector<64xf32>) -> ()
+    "pytorchsim_extern.vcix"(%t_idx) <{form = "v.i", imm = 0 : i64, layouts = [], opcode = 0 : i64, operandSegmentSizes = array<i32: 0, 1>, out_layout = BLOCKED}> : (memref<128x8xi32, 1>) -> ()
+    %a = arith.mulf %0, %0 : vector<64xf32>
+    "pytorchsim_extern.vcix"(%t_in, %t_out) <{form = "v.iv", imm = 5 : i64, layouts = [BLOCKED], opcode = 2 : i64, operandSegmentSizes = array<i32: 1, 1>, out_layout = BLOCKED}> : (memref<128x8xf32, 1>, memref<128x8xf32, 1>) -> ()
+    "pytorchsim_tpu.eup.push"(%0) {pytorchsim_tpu.eup_function = "exp2"} : (vector<64xf32>) -> ()
+    "pytorchsim_extern.vcix"(%t_in, %t_out2) <{form = "v.iv", imm = 6 : i64, layouts = [BLOCKED], opcode = 2 : i64, operandSegmentSizes = array<i32: 1, 1>, out_layout = BLOCKED}> : (memref<128x8xf32, 1>, memref<128x8xf32, 1>) -> ()
+    "pytorchsim_extern.vcix"(%t_idx) <{form = "v.i", imm = 0 : i64, layouts = [], opcode = 0 : i64, operandSegmentSizes = array<i32: 0, 1>, out_layout = BLOCKED}> : (memref<128x8xi32, 1>) -> ()
+    affine.for %i = 0 to 2 {
+      "pytorchsim_extern.vcix"(%t_in, %t_out3) <{form = "v.iv", imm = 5 : i64, layouts = [BLOCKED], opcode = 2 : i64, operandSegmentSizes = array<i32: 1, 1>, out_layout = BLOCKED}> : (memref<128x8xf32, 1>, memref<128x8xf32, 1>) -> ()
+    }
+    %1 = "pytorchsim_tpu.eup.pop"() : () -> vector<64xf32>
+    %2 = "pytorchsim_tpu.eup.pop"() : () -> vector<64xf32>
+    %3 = arith.addf %1, %2 : vector<64xf32>
+    %4 = arith.addf %3, %a : vector<64xf32>
+    affine.vector_store %4, %alloc[%c0, %c0] : memref<128x64xf32, 1>, vector<64xf32>
+    "pytorchsim.transfer"(%rc, %c0, %alloc, %c0, %c0) <{async = true, direction = #pytorchsim<direction store>, dram_arg = 0 : i64, dram_stride = [1, 128], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}> : (memref<8192xf32>, index, memref<128x64xf32, 1>, index, index) -> ()
+    "pytorchsim.transfer"(%rc1, %c0, %t_out, %c0, %c0) <{async = true, direction = #pytorchsim<direction store>, dram_arg = 1 : i64, dram_stride = [1, 128], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}> : (memref<1024xf32>, index, memref<128x8xf32, 1>, index, index) -> ()
+    memref.dealloc %alloc : memref<128x64xf32, 1>
+    memref.dealloc %alloc_1 : memref<128x64xf32, 1>
+    memref.dealloc %t_in : memref<128x8xf32, 1>
+    memref.dealloc %t_out : memref<128x8xf32, 1>
+    memref.dealloc %t_idx : memref<128x8xi32, 1>
+    memref.dealloc %t_out2 : memref<128x8xf32, 1>
+    memref.dealloc %t_out3 : memref<128x8xf32, 1>
+    return
+  }
+}
+""".replace("BLOCKED", "#ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 128], warpsPerCTA = [1, 1], order = [1, 0]}>")
+OPAQUE_KEY, OPAQUE_KEY2 = "vcix.v.iv#2{imm=5}", "vcix.v.iv#2{imm=6}"
+
+
+def _placed(text, dump):
+    """`text` scheduled on ON with every block dumped to `dump`: (report, the dumped blocks)."""
+    sys.path.insert(0, os.path.join(ROOT, "tools", "sched_oracle"))
+    import clock
+    from pytorchsim_triton_compiler.targets.tpu.generic_sched.scheduler import DUMP_ENV
+    ctx = ir.Context()
+    ctx.allow_unregistered_dialects = True
+    module = ir.Module.parse(text, ctx)
+    report = {}
+    os.environ[DUMP_ENV] = dump
+    try:
+        why = _refused(ctx, module, report)
+    finally:
+        del os.environ[DUMP_ENV]
+    assert why is None, why
+    return report, [clock.load(os.path.join(dump, f)) for f in sorted(os.listdir(dump))]
+
+
+def _ordered(ops):
+    """ordered(i, j): whether the dump's dependency graph (each op's preds) keeps ops i and j in program order -- a
+    path from the earlier to the later -- which any placement then keeps, whatever it ranks."""
+    anc = {}
+
+    def ancestors(i):
+        if i not in anc:
+            got, todo = set(), list(ops[i]["preds"])
+            while todo:
+                k = todo.pop()
+                if k not in got:
+                    got.add(k)
+                    todo.extend(ops[k]["preds"])
+            anc[i] = got
+        return anc[i]
+    return lambda i, j: (i in ancestors(j)) if i < j else (j in ancestors(i))
+
+
+def test_an_undeclared_instruction_is_opaque():
+    """OPAQUE_MIX schedules (it was refused: no unit declares sf.vc.v.iv 2 fields 5 and 6). In the placed block's
+    dependency graph (not only in the order one placement happened to take) each opaque op, and the loop that holds
+    one, is kept in program order against every EUP push and pop, every op that touches memory (loads, stores,
+    transfers) and each other; the value op beside the first (mulf) is bound to it by no edge either way. The run's
+    model lists them (instruction, count, before unrolling), the block report counts the ops that hold one, the dump
+    marks them, the clock replica replays the block as placed (an opaque op at an ordinary op's cost, as the
+    scheduler ranks), and the bounds and the CP oracle give no bound for that block (and one for a block without
+    an opaque op)."""
+    sys.path.insert(0, os.path.join(ROOT, "tools", "sched_oracle"))
+    import bounds
+    import clock
+    import cpsolve
+    report, blocks = _placed(OPAQUE_MIX, os.path.join(_DIR, "dump_opaque_mix"))
+    model = report["models"][-1]
+    assert model["opaque"] == [{"op": OPAQUE_KEY, "encoding": OPAQUE_KEY, "count": 2},
+                               {"op": OPAQUE_KEY2, "encoding": OPAQUE_KEY2, "count": 1}], model["opaque"]
+    # the function's block (the loop's body, the field-5 call alone, is a block of its own)
+    d = next(b for b in blocks if any(o["opaque"] and o["name"] == "affine.for" for o in b["ops"]))
+    ops, pos = d["ops"], {i: k for k, i in enumerate(d["order"])}
+    opaque = [i for i, o in enumerate(ops) if o["opaque"]]
+    names = sorted(ops[i]["name"] for i in opaque)
+    assert names == ["affine.for", "vcix.v.iv", "vcix.v.iv"], names
+    assert sorted(b_["opaque_ops"] for b_ in model["blocks"] if b_["opaque_ops"]) == [1, 3], model["blocks"]
+    units = [i for i, o in enumerate(ops) if o["role"]]
+    memory = [i for i, o in enumerate(ops) if o["kind"] in ("access", "barrier", "opaque") or o["load"]
+              or o["name"] in ("pytorchsim.transfer", "affine.vector_load", "affine.vector_store")]
+    assert len(units) == 4 and len(memory) >= 8, (units, memory)
+    ordered = _ordered(ops)
+    for i in opaque:
+        for j in set(units + memory + opaque) - {i}:
+            assert ordered(i, j), ("no edge keeps program order", ops[i]["name"], i, ops[j]["name"], j)
+            assert (j < i) == (pos[j] < pos[i]), ("program order broken", ops[i]["name"], i, ops[j]["name"], j)
+    mul = [i for i, o in enumerate(ops) if o["name"] == "arith.mulf"]
+    first = min(i for i in opaque if ops[i]["name"] == "vcix.v.iv")
+    assert len(mul) == 1 and mul[0] not in ops[first]["preds"] and first not in ops[mul[0]]["preds"], mul
+    got = clock.replay(d, d["order"])
+    assert abs(got["est"] - d["est"]) < 1e-6, (got["est"], d["est"])
+    b = bounds.bounds(d)
+    assert b["cpath"] is None and "opaque" in b["no_bound"], b
+    assert cpsolve.build_and_solve(d, d["vector_registers"], 1)["status"] == "NO_BOUND"
+    plain = [x for x in blocks if not any(o["opaque"] for o in x["ops"])]
+    assert all(bounds.bounds(x)["cpath"] is not None for x in plain)
+
+
+# A loop of four trips that pushes a loaded vector to the EUP, pops it and stores it -- with the generic call's
+# undeclared sf.vc.v.iv 2 field 5 between push and pop (OPAQUE), or without it.
+LOOP = """
+module attributes {pytorchsim.widths = "{\\22lmul\\22: 8, \\22loop_lmul\\22: {}}", "ttg.global-access-any-layout", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "pytorchsim:0", "ttg.threads-per-warp" = 128 : i32} {
+  func.func @opaque_loop(%arg0: memref<*xf32>) {
+    %c0 = arith.constant 0 : index
+    %alloc = memref.alloc() {alignment = 64 : i64} : memref<128x64xf32, 1>
+    %alloc_1 = memref.alloc() {alignment = 64 : i64} : memref<128x64xf32, 1>
+    %t_in = memref.alloc() {alignment = 64 : i64} : memref<128x8xf32, 1>
+    %t_out = memref.alloc() {alignment = 64 : i64} : memref<128x8xf32, 1>
+    %rc = memref.reinterpret_cast %arg0 to offset: [0], sizes: [8192], strides: [1] : memref<*xf32> to memref<8192xf32>
+    "pytorchsim.transfer"(%rc, %c0, %alloc_1, %c0, %c0) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_stride = [1, 128], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}> : (memref<8192xf32>, index, memref<128x64xf32, 1>, index, index) -> ()
+    affine.for %i = 0 to 4 {
+      %0 = affine.vector_load %alloc_1[%i, %c0] : memref<128x64xf32, 1>, vector<64xf32>
+      "pytorchsim_tpu.eup.push"(%0) {pytorchsim_tpu.eup_function = "exp2"} : (vector<64xf32>) -> ()
+OPAQUE
+      %1 = "pytorchsim_tpu.eup.pop"() : () -> vector<64xf32>
+      affine.vector_store %1, %alloc[%i, %c0] : memref<128x64xf32, 1>, vector<64xf32>
+    }
+    "pytorchsim.transfer"(%rc, %c0, %alloc, %c0, %c0) <{async = true, direction = #pytorchsim<direction store>, dram_arg = 0 : i64, dram_stride = [1, 128], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}> : (memref<8192xf32>, index, memref<128x64xf32, 1>, index, index) -> ()
+    memref.dealloc %alloc : memref<128x64xf32, 1>
+    memref.dealloc %alloc_1 : memref<128x64xf32, 1>
+    memref.dealloc %t_in : memref<128x8xf32, 1>
+    memref.dealloc %t_out : memref<128x8xf32, 1>
+    return
+  }
+}
+"""
+LOOP_OPAQUE = ('      "pytorchsim_extern.vcix"(%t_in, %t_out) <{form = "v.iv", imm = 5 : i64, layouts = [BLOCKED], opcode = 2 : '
+               'i64, operandSegmentSizes = array<i32: 1, 1>, out_layout = BLOCKED}> : (memref<128x8xf32, 1>, '
+               'memref<128x8xf32, 1>) -> ()').replace(
+    "BLOCKED", "#ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 128], warpsPerCTA = [1, 1], order = [1, 0]}>")
+
+
+def _loop_outcomes(opaque):
+    """LOOP (with the opaque call or without) through the scheduler's pipelining and carrying, as Sched.run calls
+    them: what each did to the loop (Sched.piped)."""
+    from pytorchsim_triton_compiler.targets.tpu.generic_sched import scheduler
+    from pytorchsim_triton_compiler.passes.conversion import pytorchsim_extern_to_vcix as ext
+    os.environ["PYTORCHSIM_COMPILE_TARGET"] = ON
+    from pytorchsim_triton_compiler.driver import machine
+    ctx = ir.Context()
+    ctx.allow_unregistered_dialects = True
+    module = ir.Module.parse(LOOP.replace("OPAQUE", LOOP_OPAQUE if opaque else ""), ctx)
+    with ctx, ir.Location.unknown():
+        sub = machine.subtarget()
+        scheduler.load_units(scheduler.machine_units(sub.accel))
+        s = scheduler.Sched(sub, {"cap": None, "models": []})
+        scheduler.lower_generic_calls(ext, module, {"subtarget": sub})
+        s.pipeline_all(module)
+        s.carry_all(module)
+    return list(s.piped)
+
+
+def test_a_loop_with_an_opaque_op_is_not_retimed():
+    """LOOP, an affine.for that drives the EUP, with an opaque op in its body: pipelining and carrying both leave it
+    as it was, and each says the opaque op is why (Sched.transform, before any plan of either looks at the loop).
+    Its twin without the opaque op is not left alone for that reason."""
+    got = _loop_outcomes(True)
+    assert len(got) == 2 and not any(o.applied for o in got), got
+    assert got[0].startswith("skip: ") and got[1].startswith("carry skip: "), got
+    assert all("opaque" in o and OPAQUE_KEY in o for o in got), got
+    assert not any("opaque" in o for o in _loop_outcomes(False))
+
+
+def _generic_call(form, opcode, imm):
+    """OPAQUE_MIX with its first opaque call made `form` / `opcode` / `imm`."""
+    return OPAQUE_MIX.replace('form = "v.iv", imm = 5 : i64', 'form = "%s", imm = %d : i64' % (form, imm), 1).replace(
+        'opcode = 2 : i64, operandSegmentSizes = array<i32: 1, 1>',
+        'opcode = %d : i64, operandSegmentSizes = array<i32: 1, %d>' % (opcode, 1 if form == "v.iv" else 0), 1)
+
+
+def test_an_instruction_a_unit_occupies_with_no_role_is_refused():
+    """sf.vc.iv 0 is within the encodings the MXU occupies on tpuv6e, and the MXU's declaration gives the generic
+    call's instruction no role (it declares its dialect ops): the machine runs it as the MXU's vmatmul, which the
+    MXU's state machine would not see. A clash, refused -- not opaque."""
+    text = _generic_call("iv", 0, 0).replace(
+        '"pytorchsim_extern.vcix"(%t_in, %t_out) <{form = "iv"', '"pytorchsim_extern.vcix"(%t_in) <{form = "iv"').replace(
+        '(memref<128x8xf32, 1>, memref<128x8xf32, 1>) -> ()\n    "pytorchsim_tpu.eup.push"',
+        '(memref<128x8xf32, 1>) -> ()\n    "pytorchsim_tpu.eup.push"')
+    assert 'form = "iv"' in text and '"pytorchsim_extern.vcix"(%t_in) <{form = "iv"' in text
+    ctx = ir.Context()
+    ctx.allow_unregistered_dialects = True
+    why = _refused(ctx, ir.Module.parse(text, ctx))
+    assert why and "clash" in why and "'mxu'" in why and "no role" in why, why
+
+
+def test_the_xlu_on_a_machine_without_it_is_a_clash():
+    """xlu_row_sum (tl.sum across the lanes: the XLU's ops) compiles on tpuv6e, whose XLU is declared. On a
+    machine whose model has the reduce unit in the XLU's place (pytorchsim_tpurdu) the XLU's ops would be written
+    as instructions the reduce unit occupies: refused at compile time as a clash (failure.json: refused,
+    Reason.UNIT_SCHEDULE), not taken as opaque."""
+    kernel = os.path.join(KERNELS, "xlu_row_sum.py")
+    rc, wd, said = _compile(kernel, ON, "lower", "xlu_row_sum_on")
+    assert rc == 0, said[-2000:]
+    assert "pytorchsim_tpu.xlu." in _read(os.path.join(wd, "09-passes"), LOWER_DUMP)
+    rc, wd, said = _compile(kernel, RDU, "lower", "xlu_row_sum_rdu")
+    got = (_failure.read(wd) or {}) if rc else {}
+    assert got.get("kind") == _failure.REFUSED and got.get("reason") == Reason.UNIT_SCHEDULE.value, \
+        (rc, got, said[-2000:])
+    assert "clash" in said and "pytorchsim_tpu.xlu." in said and "'rdu'" in said, said[-2000:]
+
+
+def test_kernels_with_opaque_ops_compile():
+    """Kernels the scheduler refused for an undeclared unit op compile to a binary, their order fixed, and the
+    compile log names the opaque ops: opaque_call (sf.vc.v.iv 2 field 5 on tpuv6e, beside the EUP), and the SFU's
+    vsin by the generic call (sf.vc.v.iv 2 field 0) on tpuv3, whose machine has no declaration of the EUP."""
+    for kernel, machine_file, key in ((os.path.join(KERNELS, "opaque_call.py"), ON, OPAQUE_KEY),
+                                      (SYNC_KERNELS[0], V3, "vcix.v.iv#2{imm=0}")):
+        name = os.path.basename(kernel)[:-3]
+        rc, wd, said = _compile(kernel, machine_file, "binary", "opaque_" + name)
+        assert rc == 0, (name, said[-2000:])
+        assert module_states(os.path.join(wd, "10-lowered.mlir"), FIXED_ORDER), name
+        log = [line for line in _read(wd, "stage.log").splitlines() if "unit scheduler: opaque" in line]
+        assert log and key in log[-1], (name, log)
+
+
 CASES = [test_off_is_the_target_passes, test_on_fixes_the_order, test_unbroken_stream_is_scheduled,
          test_pop_missing_is_refused, test_prep_twice_is_refused, test_reduce_unit_kernels,
          test_sync_and_pure_ops_through_the_generic_call, test_a_sync_op_holds_its_unit_for_its_interval,
-         test_a_push_stays_behind_the_sync_ops_before_it]
+         test_a_push_stays_behind_the_sync_ops_before_it, test_an_undeclared_instruction_is_opaque,
+         test_a_loop_with_an_opaque_op_is_not_retimed, test_an_instruction_a_unit_occupies_with_no_role_is_refused,
+         test_the_xlu_on_a_machine_without_it_is_a_clash, test_kernels_with_opaque_ops_compile]
 
 if __name__ == "__main__":
     failed = 0

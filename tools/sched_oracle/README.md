@@ -17,6 +17,11 @@ order placed). On one such file:
   constraints (precedence, each pop after its push's delay, each unit resource within its declared budget, live
   vector registers within the cap) and replays its order; it needs ortools (`pip install .[sched-oracle]`).
 
+A block that holds an opaque op (a unit op no declaration of the run names: `scheduler.OPAQUE_DOC`, marked
+`"opaque"` in the dump) has no lower bound: its cost is not known, so `bounds.py` gives None for every bound and
+`cpsolve.py` does not solve it; both say `no_bound` and why. `clock.py` still replays it, at the ordinary op's cost
+the scheduler ranks with.
+
 What they measure is the scheduler's model clock (an uncalibrated table: `scheduler.CORE`), not gem5 or TOGSim
 cycles; vtype changes are left out of the CP model and charged in its replay.
 

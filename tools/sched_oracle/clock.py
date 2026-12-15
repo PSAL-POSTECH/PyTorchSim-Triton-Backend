@@ -12,6 +12,18 @@ def load(path):
     return json.load(open(path))
 
 
+def no_bound(d):
+    """None when the block can be bounded; else why not: it holds opaque ops (the scheduler's OPAQUE_DOC: a unit op
+    no declaration names, or a region op holding one), whose cost is not known -- the dump's "cost" for them is
+    the ordinary op's convention the scheduler ranks with, not a cost of the op -- so no bound is one of the
+    block. The replay (replay) still replays the scheduler's clock, convention included."""
+    idx = [i for i, o in enumerate(d["ops"]) if o.get("opaque")]
+    if not idx:
+        return None
+    return "no lower bound: the block holds %d opaque op(s) of unknown cost (%s)" % (
+        len(idx), ", ".join(sorted({d["ops"][i]["name"] for i in idx})))
+
+
 def replay(d, order, check=True, novset=False):
     ops = d["ops"]
     n = d["n"]

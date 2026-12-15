@@ -126,6 +126,7 @@ def run(ctx):
     if not hasattr(ctx, "custom_kept"):
         ctx.custom_kept = {}
     kept = ctx.custom_kept.get(key)
+    before = len(ctx.unit_schedule["models"])
     if kept is not None:
         text, dumped, streams, models = kept
         for name, body in dumped:
@@ -139,13 +140,20 @@ def run(ctx):
         ctx.unit_schedule["models"].extend(models)
         mark[0] = time.perf_counter()
     else:
-        before = len(ctx.unit_schedule["models"])
         _to_custom(ctx, src, custom, passes, dump, subtarget, dims)
         dumped = ([(n[3:-5], open(os.path.join(pass_dir, n)).read()) for n in sorted(os.listdir(pass_dir))]
                   if dumps_passes(ctx) else [])
         ctx.custom_kept[key] = (open(custom).read(), dumped, dict(ctx.dot_widths),
                                 list(ctx.unit_schedule["models"][before:]))
     ctx.log(f"[lower] TO_CUSTOM done ({', '.join(names(passes))})")
+    for model in ctx.unit_schedule["models"][before:]:
+        # the unit scheduler's opaque ops (generic_sched.scheduler.OPAQUE_DOC): no unit declares them
+        if model.get("opaque"):
+            ctx.log("[lower] unit scheduler: opaque (no unit of this machine declares them; kept in program order "
+                    "against unit ops with state and memory, as written: an order that waits for ever hangs; cost "
+                    "unknown): "
+                    + ", ".join(f"{o['op']} x{o['count']} (instruction {o['encoding']})"
+                                for o in model["opaque"]))
     if ctx.dot_widths:
         ctx.log("[lower] matmul streams: " + ", ".join(f"LMUL {w} in dot {n}"
                                                       for n, w in sorted(ctx.dot_widths.items())))

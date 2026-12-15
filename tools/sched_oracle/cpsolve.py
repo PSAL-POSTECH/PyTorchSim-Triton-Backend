@@ -13,7 +13,9 @@ Model (times in clock steps x S, S the least integer making every duration integ
   - NOT modelled: vtype-change cost (a setup; dropping it keeps the lower bound valid), and the interval a sync op
     holds its unit (Step "interval"; dropping it keeps the bound valid too). The CP order is replayed on the exact
     clock replica (clock.py), which charges both.
-Objective: makespan. Hint: the heuristic's order (its replayed start times)."""
+Objective: makespan. Hint: the heuristic's order (its replayed start times).
+A block that holds an opaque op (clock.no_bound: a unit op no declaration names, of unknown cost) is not solved:
+the result says "no_bound" and gives no bound and no order."""
 import json
 import math
 import sys
@@ -102,6 +104,9 @@ def dur_of(d, i):
 
 
 def build_and_solve(d, cap, limit_s, workers=8, hint=True, log=False, fix_hint=False, skip=(), lul=False):
+    why = clock.no_bound(d)
+    if why:
+        return {"status": "NO_BOUND", "no_bound": why, "cp_lower_bound": None}
     try:
         from ortools.sat.python import cp_model
     except ModuleNotFoundError:

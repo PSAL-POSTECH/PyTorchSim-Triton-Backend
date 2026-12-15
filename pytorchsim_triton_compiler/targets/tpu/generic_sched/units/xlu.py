@@ -1,6 +1,7 @@
 """Declaration of the cross-lane unit (tpu::Xlu, cop/examples/tpu/xlu.hpp) for the generic scheduler: data and
 small pure functions, no scheduler code. The form is scheduler.UNIT_FIELDS (a state machine). Loaded only when
-the run asks (on a machine whose accelerator it names); not loaded, its ops keep their program order (absent).
+the run asks (on a machine whose accelerator it names); not loaded, its ops are opaque, or refused where a loaded
+unit occupies the instruction convert-to-vcix writes one as (scheduler.clash).
 
 The model (xlu.hpp), in ELEMENTS:
   push (xlu_push, xlu_push_reduce; push() 190-231): vl elements into the input queue once it has room for all vl
@@ -34,7 +35,7 @@ directions (a fold push on a move/exchange tile, a move/exchange push on a fold 
 width), the 65535 bound, a push larger than the queue. One form is NOT modelled and is a fault of its step (a compile
 error, not a guess): the LOAD push (field [4:3] = 3, xlu.hpp:154, 193-203), which puts no element in and forgets no
 slot; the compiler's XLU_FIELDS has none today. So the former special fields are gone:
-  "unmodelled" (exchange / reduce ops were ORDERED): an exchange's first pop takes the whole tile and makes
+  "unmodelled" (exchange / reduce ops were kept in program order): an exchange's first pop takes the whole tile and makes
       vpu_num_lanes slots; a fold's makes one per element: both are this state machine.
   "admits" (a push of more than the input queue): a fault of that step, in every state.
 What an order of the unit ops may change (bind; the scheduler keeps program order's):
@@ -67,12 +68,6 @@ LOAD = 3                    # xlu.hpp:154 field [4:3] 3: the push loads the afte
 
 PUSH, POP, SET = "pytorchsim_tpu.xlu.push", "pytorchsim_tpu.xlu.pop", "pytorchsim_tpu.xlu.set_pattern"
 REDUCE = "pytorchsim_tpu.xlu.push_reduce"
-_ABSENT = {
-    PUSH: "cross-lane unit move: modelled only when the run declares the unit (on a machine whose accelerator it names)",
-    POP: "cross-lane unit result (of a move or of a reduce): modelled only when the run declares the unit (on a machine whose accelerator it names)",
-    SET: "cross-lane unit state the next pushes read: modelled only when the run declares the unit (on a machine whose accelerator it names)",
-    REDUCE: "cross-lane unit reduce: modelled only when the run declares the unit (on a machine whose accelerator it names)",
-}
 
 
 def _kind(op, c):
@@ -225,7 +220,3 @@ def declare(g):
         "forgotten": _forgotten,
     })
 
-
-def absent(g):
-    """The unit is not declared for this run: its ops are in the IR all the same, each ORDERED."""
-    g.ORDERED.update(_ABSENT)
