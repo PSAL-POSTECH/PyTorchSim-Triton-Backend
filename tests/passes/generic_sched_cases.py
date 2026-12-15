@@ -123,16 +123,16 @@ def _before_the_schedule(tag):
     return ctx, ir.Module.parse(_read(os.path.join(wd, "09-passes"), LOWER_DUMP), ctx)
 
 
-def _refused(ctx, module, report=None):
+def _refused(ctx, module, report=None, **kw):
     """The scheduler's refusal of `module` on ON (its message), or None when it schedules it; `report` (a dict) gets
-    the run's record (its "models")."""
+    the run's record (its "models"); `kw` what the compile hands the pass (noalias_args)."""
     os.environ["PYTORCHSIM_COMPILE_TARGET"] = ON
     from pytorchsim_triton_compiler.driver import machine
     report = report if report is not None else {}
     report.update({"cap": None, "models": []})
     with ctx, ir.Location.unknown():
         try:
-            sms.run(module, subtarget=machine.subtarget(), unit_schedule=report)
+            sms.run(module, subtarget=machine.subtarget(), unit_schedule=report, **kw)
         except Refused as e:
             return str(e)
     return None
@@ -380,7 +380,7 @@ module attributes {pytorchsim.widths = "{\\22lmul\\22: 8, \\22loop_lmul\\22: {}}
 OPAQUE_KEY, OPAQUE_KEY2 = "vcix.v.iv#2{imm=5}", "vcix.v.iv#2{imm=6}"
 
 
-def _placed(text, dump):
+def _placed(text, dump, **kw):
     """`text` scheduled on ON with every block dumped to `dump`: (report, the dumped blocks)."""
     sys.path.insert(0, os.path.join(ROOT, "tools", "sched_oracle"))
     import clock
@@ -391,7 +391,7 @@ def _placed(text, dump):
     report = {}
     os.environ[DUMP_ENV] = dump
     try:
-        why = _refused(ctx, module, report)
+        why = _refused(ctx, module, report, **kw)
     finally:
         del os.environ[DUMP_ENV]
     assert why is None, why
@@ -577,12 +577,106 @@ def test_kernels_with_opaque_ops_compile():
         assert log and key in log[-1], (name, log)
 
 
+# A kept loop of one trip (it drives no unit: q * scale) between a load of %arg0 and a store to %arg1, then a second
+# load of %arg0 and an EUP push and pop of what it brought.
+KEPT = """
+module attributes {pytorchsim.widths = "{\\22lmul\\22: 8, \\22loop_lmul\\22: {}}", "ttg.global-access-any-layout", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "pytorchsim:0", "ttg.threads-per-warp" = 128 : i32} {
+  func.func @kept_loop(%arg0: memref<*xf32>, %n: i32, %arg1: memref<*xf32>) {
+    %c0 = arith.constant 0 : index
+    %cst = arith.constant 2.0 : f32
+    %a = memref.alloc() {alignment = 64 : i64} : memref<128x64xf32, 1>
+    %b = memref.alloc() {alignment = 64 : i64} : memref<128x64xf32, 1>
+    %c = memref.alloc() {alignment = 64 : i64} : memref<128x64xf32, 1>
+    %e = memref.alloc() {alignment = 64 : i64} : memref<128x64xf32, 1>
+    %r0 = memref.reinterpret_cast %arg0 to offset: [0], sizes: [8192], strides: [1] : memref<*xf32> to memref<8192xf32>
+    %r1 = memref.reinterpret_cast %arg1 to offset: [0], sizes: [8192], strides: [1] : memref<*xf32> to memref<8192xf32>
+    "pytorchsim.transfer"(%r0, %c0, %a, %c0, %c0) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_stride = [1, 128], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}> : (memref<8192xf32>, index, memref<128x64xf32, 1>, index, index) -> ()
+    affine.for %i = 0 to 1 {
+      %0 = affine.vector_load %a[%i, %c0] : memref<128x64xf32, 1>, vector<64xf32>
+      %s = vector.broadcast %cst : f32 to vector<64xf32>
+      %1 = arith.mulf %0, %s : vector<64xf32>
+      affine.vector_store %1, %b[%i, %c0] : memref<128x64xf32, 1>, vector<64xf32>
+    }
+    "pytorchsim.transfer"(%r1, %c0, %b, %c0, %c0) <{async = true, direction = #pytorchsim<direction store>, dram_arg = 1 : i64, dram_stride = [1, 128], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}> : (memref<8192xf32>, index, memref<128x64xf32, 1>, index, index) -> ()
+    "pytorchsim.transfer"(%r0, %c0, %c, %c0, %c0) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_stride = [1, 128], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}> : (memref<8192xf32>, index, memref<128x64xf32, 1>, index, index) -> ()
+    %2 = affine.vector_load %c[%c0, %c0] : memref<128x64xf32, 1>, vector<64xf32>
+    "pytorchsim_tpu.eup.push"(%2) {pytorchsim_tpu.eup_function = "exp2"} : (vector<64xf32>) -> ()
+    %3 = "pytorchsim_tpu.eup.pop"() : () -> vector<64xf32>
+    affine.vector_store %3, %e[%c0, %c0] : memref<128x64xf32, 1>, vector<64xf32>
+    memref.dealloc %a : memref<128x64xf32, 1>
+    memref.dealloc %b : memref<128x64xf32, 1>
+    memref.dealloc %c : memref<128x64xf32, 1>
+    memref.dealloc %e : memref<128x64xf32, 1>
+    return
+  }
+}
+"""
+
+
+def test_a_kept_loop_is_its_accesses_and_noalias_arguments_are_apart():
+    """KEPT: the loop the unrolling keeps (it drives no unit) is no barrier in the placed block's dependency graph but
+    the access of what its body touches (Sched.region_access): it stays behind the load that fills what it reads and
+    ahead of the store of what it writes, and no edge of its own holds the second load or the EUP push behind it. The store to %arg1 and the second load of %arg0 are kept in program order while the kernel declares nothing
+    (two arguments may be one memory: Sched.may_alias), and not when it declares the tensors noalias (noalias_args,
+    the tensor numbering: %n is no tensor). The same loop with an op of undeclared effects in it stays a barrier."""
+    def graph(text, tag, **kw):
+        _, blocks = _placed(text, os.path.join(_DIR, tag), **kw)
+        d = next(b for b in blocks if any(o["name"] == "affine.for" for o in b["ops"]))
+        ops = d["ops"]
+        at = {}
+        for i, o in enumerate(ops):
+            at.setdefault(o["name"], []).append(i)
+        return ops, at, _ordered(ops)
+    for noalias in ((), (0, 1)):
+        ops, at, ordered = graph(KEPT, "dump_kept_%d" % len(noalias), noalias_args=noalias)
+        (loop,), (load_a, store_b, load_c) = at["affine.for"], at["pytorchsim.transfer"]
+        push = at["pytorchsim_tpu.eup.push"][0]
+        assert ops[loop]["kind"] == "access", ops[loop]["kind"]
+        assert load_a in ops[loop]["preds"] and loop in ops[store_b]["preds"], (ops[loop], ops[store_b])
+        assert loop not in ops[load_c]["preds"] and loop not in ops[push]["preds"], (ops[load_c], ops[push])
+        assert ordered(store_b, load_c) == (not noalias), (noalias, ops[load_c]["preds"])
+        if noalias:   # undeclared, the store holds the second load (and so the push) behind the loop through it
+            assert not ordered(loop, load_c) and not ordered(loop, push), "the kept loop holds what it does not touch"
+    # an op of undeclared effects in the body (an alloc): the loop is a barrier, as before
+    text = KEPT.replace("      %s = vector.broadcast",
+                        "      %t = memref.alloc() : memref<8xf32, 1>\n      %s = vector.broadcast")
+    ops, at, ordered = graph(text, "dump_kept_barrier", noalias_args=(0, 1))
+    loop, load_c = at["affine.for"][0], at["pytorchsim.transfer"][2]
+    assert ops[loop]["kind"] == "barrier" and ordered(loop, load_c), ops[loop]["kind"]
+
+
+def test_noalias_is_checked_at_launch():
+    """KernelSpec.noalias: distinct indices into args; the values wrapper of a kernel that declares it refuses (exit 3)
+    a placement that lays a declared tensor over another, one check per pair; the cycle wrapper (gem5's) and the
+    wrapper of a kernel that declares none get no check (they are as they were)."""
+    from pytorchsim_triton_compiler.contract.kernel_spec import load_spec, KernelSpec
+    from pytorchsim_triton_compiler.codegen import wrapper
+    spec = load_spec(os.path.join(KERNELS, "sau_attn.py"))
+    assert spec.noalias == (0, 1, 2, 3), spec.noalias
+    got = wrapper._noalias_check(spec)
+    assert len(got) == 6 and all("exit(3)" in line for line in got), got
+    os.environ["PYTORCHSIM_COMPILE_TARGET"] = ON
+    from pytorchsim_triton_compiler.driver import machine
+    sub = machine.subtarget()
+    assert "declared noalias" in wrapper.generate(spec, sub)
+    assert "declared noalias" not in wrapper.generate(spec, sub, single_program=True)
+    spec.noalias = ()
+    assert wrapper._noalias_check(spec) == []
+    try:
+        KernelSpec(**dict(spec.__dict__, noalias=(0, 0)))
+    except ValueError as e:
+        assert "noalias" in str(e), e
+    else:
+        raise AssertionError("noalias (0, 0) was taken")
+
+
 CASES = [test_off_is_the_target_passes, test_on_fixes_the_order, test_unbroken_stream_is_scheduled,
          test_pop_missing_is_refused, test_prep_twice_is_refused, test_reduce_unit_kernels,
          test_sync_and_pure_ops_through_the_generic_call, test_a_sync_op_holds_its_unit_for_its_interval,
          test_a_push_stays_behind_the_sync_ops_before_it, test_an_undeclared_instruction_is_opaque,
          test_a_loop_with_an_opaque_op_is_not_retimed, test_the_mxu_through_the_generic_call_is_declared,
-         test_the_xlu_on_a_machine_without_it_is_a_clash, test_kernels_with_opaque_ops_compile]
+         test_the_xlu_on_a_machine_without_it_is_a_clash, test_kernels_with_opaque_ops_compile,
+         test_a_kept_loop_is_its_accesses_and_noalias_arguments_are_apart, test_noalias_is_checked_at_launch]
 
 if __name__ == "__main__":
     failed = 0

@@ -22,7 +22,8 @@ What it knows about the hardware:
           to_vcix.INSTRUCTIONS) within what a loaded unit occupies, with no role there (scheduler.clash).
 
 The placement loop (schedule) works on the dependency graph (the compiler's own `_depends` of
-schedule_mxu_stream, read with three more facts the unrolled code makes available), a clock, each unit's FIFO of
+schedule_mxu_stream, read with three more facts the unrolled code makes available and a kept loop read through its
+body: Sched.depends), a clock, each unit's FIFO of
 result-ready times, the live vector registers and the current vtype.
 
 The code it takes is lowered mechanically (each push popped right behind it: lower_matmul's lag 1,
@@ -652,6 +653,8 @@ class Sched:
         self.dump_dir = os.environ.get(DUMP_ENV) or None  # each placed block's model as JSON (decides nothing)
         self._dumping = None
         self.opaque_met = {}                            # the opaque ops check_declared met (reported)
+        self.noalias = frozenset()                      # tensor arguments the kernel declares apart (run's noalias_args)
+        self._region_acc = {}                           # region op -> its leaves' accesses [(root, None, None, writes)]
 
     def clock(self, phase, since):
         """Add the wall time since `since` to `phase` of the report's "seconds"; returns now."""
@@ -1136,8 +1139,11 @@ class Sched:
             (`_depends`: "accesses of two roots are apart when both roots are fresh");
           one allocation made by this function (`is_allocation`, never a global) and one argument of the
             function: the argument's memory existed before the allocation was made, and a root is never a view
-            of another root.
-        Anything else may alias -- two arguments (two pointers the caller passed) above all, and a
+            of another root;
+          two arguments of the function, one of which the kernel declares noalias (KernelSpec.noalias, handed to
+            this run as noalias_args): its memory is touched through no other argument (LLVM's noalias argument,
+            C's restrict). The declaration is the kernel's; the launch checks it (codegen/wrapper.py).
+        Anything else may alias -- two undeclared arguments (two pointers the caller passed) above all, and a
         global against an argument (nothing here proves the caller did not pass a pointer into the global)."""
         if a == b:
             return True
@@ -1146,7 +1152,17 @@ class Sched:
             return False
         if (self.is_allocation(a) and self.is_argument(b)) or (self.is_allocation(b) and self.is_argument(a)):
             return False
+        if self.is_argument(a) and self.is_argument(b) and (
+                self.tensor_index(a) in self.noalias or self.tensor_index(b) in self.noalias):
+            return False
         return True
+
+    def tensor_index(self, root):
+        """An argument root's number among the function's tensor arguments (its memref arguments, in order): the
+        numbering of KernelSpec.args, `dram_arg` and TOGSim's layout (a scalar parameter is no tensor)."""
+        from ....passes.utils.tts_access import is_buffer
+        args = list(root.owner.arguments)
+        return [a for a in args if is_buffer(a.type)].index(root)
 
     def writes(self, op, at):
         """Whether `op` writes the buffer that is its operand `at`: what the op states through the compiler's
@@ -1872,11 +1888,14 @@ class Sched:
     def depends(self, ops):
         """The compiler's dependency graph, read with three more facts the unrolled code
         makes available: an affine vector access at constant indices is an access (not a barrier), a
-        constant index is itself, and a view of a buffer is a value."""
+        constant index is itself, and a view of a buffer is a value; and a region op whose leaves' effects are all
+        declared is the access of what they touch (region_access), not a barrier."""
         sms = self.sms
         access, linear, is_value = sms._access, sms._linear, sms._is_value
 
         def access_(op):
+            if len(op.regions):
+                return self.region_access(op)
             if op.name in EFFECTS:
                 # A declared effect: the op touches one buffer (all of it) and nothing else.
                 at = EFFECTS[op.name]
@@ -1891,6 +1910,50 @@ class Sched:
         kind, preds, reads = self.fast_depends(ops, access_, linear_, is_value_)
         self.also_edges(ops, kind, preds)
         return kind, preds, reads
+
+    def region_access(self, op):
+        """A region op kept in a block (a loop the unrolling left: one that drives no unit) read through its body, as
+        MLIR's recursive memory effects read it: when every leaf op of its regions has declared effects (Sched.effects:
+        a value op, or an access of the buffers it names) and none is a unit instruction, the op is one access --
+        (a buffer it touches, [], None, whether it writes that buffer), the whole buffer -- and every buffer its leaves
+        touch is recorded as a declared access of it (also), the whole buffer, written when a leaf writes it.
+        None otherwise (a leaf of unknown effects, a unit op, a pure unit op or an opaque one): the op stays a barrier,
+        as `_depends` makes every region op. What the op reads of values defined before it is `_uses_in`'s (its
+        regions' operands); a loop that runs no trip touches less than this says, never more."""
+        ir, sms = self.ir, self.sms
+        acc, first = {}, None
+        for x in self.u.walk(op):
+            if len(x.regions) or x.has_trait(ir.IsTerminatorTrait):
+                continue
+            if sms._is_vcix(x) or role_of(x):
+                return None
+            e = self.effects(x)
+            if e is None or e[0] != "value" and e[0] != "mem":
+                return None
+            if e[0] == "value":
+                continue
+            vals = []
+            if x.name in EFFECTS:
+                vals = [x.operands[EFFECTS[x.name]]]
+            elif x.name in READS:
+                vals = [x.operands[READS[x.name]]]
+            elif x.name in WRITES:
+                vals = [x.operands[WRITES[x.name]]]
+            for r in e[1]:
+                acc.setdefault(r, [None, False])
+            for r in e[2]:
+                acc.setdefault(r, [None, False])[1] = True
+            for v in vals:
+                r = sms._root(v)
+                if acc[r][0] is None:
+                    acc[r][0] = v
+                if first is None:
+                    first = r
+        if first is None:
+            return None
+        self._region_acc[op] = [(r, None, None, w) for r, (_, w) in acc.items()]
+        v, w = acc[first]
+        return (v, [], None, w)
 
     def fast_depends(self, ops, access, linear, is_value):
         """The compiler's block scheduler's `_depends` (self.sms), edge for edge, without its comparison of every pair of
@@ -2006,6 +2069,8 @@ class Sched:
 
     def also(self, op):
         """The accesses ALSO declares for `op`: (buffer root, low, high or None when unknown, writes)."""
+        if op in self._region_acc:
+            return list(self._region_acc[op])
         out = []
         for a in ALSO.get(op.name, ()):
             root = self.sms._root(op.operands[a["buffer"]])
@@ -2046,7 +2111,7 @@ class Sched:
                 declared[root], plain_of[root] = [], []
 
         for i, op in enumerate(ops):
-            mine = self.also(op) if op.name in ALSO else []
+            mine = self.also(op) if (op.name in ALSO or op in self._region_acc) else []
             k = kind[i]
             for root, lo, hi, w in mine:
                 meet(root)
@@ -2214,7 +2279,7 @@ class Sched:
                 preds[b].discard(a)
         for i in pure:
             kind[i] = "value"
-        # An op of unknown effects (a "barrier": a loop, an op in no table) and an opaque op (OPAQUE_DOC) keep their
+        # An op of unknown effects (a "barrier": a loop region_access cannot read, an op in no table) and an opaque op (OPAQUE_DOC) keep their
         # program order against every unit op that has state -- they may drive a unit themselves. `_depends` puts
         # every later op behind them, and them behind the unit op right before them; with the unit ops' text order
         # gone that one edge no longer stands for all of them, so each is put behind the last push, pop and sync of
@@ -2842,6 +2907,7 @@ def run(module, subtarget, report, **kw):
     compile's dict (the cap the spill feedback set, and each run's model appended under "models")."""
     load_units(machine_units(subtarget.accel))
     s = Sched(subtarget, report)
+    s.noalias = frozenset(kw.get("noalias_args") or ())
     from ....passes.conversion import pytorchsim_extern_to_vcix as ext
     calls = [o for o in s.u.walk(module.operation) if o.name == ext.VcixOp.OPERATION_NAME]
     if calls:

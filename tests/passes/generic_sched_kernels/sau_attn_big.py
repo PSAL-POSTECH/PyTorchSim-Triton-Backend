@@ -71,5 +71,6 @@ SPEC = KernelSpec(
     args=[Arg("q", IN, "float32", (T * BR, D)), Arg("k", IN, "float32", (NB * BC, D)),
           Arg("v", IN, "float32", (NB * BC, D)), Arg("o", OUT, "float32", (T * BR, D))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
+    noalias=tuple(range(4)),   # every tensor is its own memory (the harness gives each its own)
     rtol=1e-3, atol=1e-3,
 )

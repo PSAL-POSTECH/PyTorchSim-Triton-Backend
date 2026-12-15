@@ -106,6 +106,26 @@ def _placement_decl(spec):
             + ", ".join("1" if is_read(a) else "0" for a in spec.args) + "};"]
 
 
+def _noalias_check(spec):
+    """The launch's check of KernelSpec.noalias: an argument declared apart whose bytes meet another argument's
+    (as placed: the placement file's addresses, or back to back) is refused, exit 3, before the kernel runs -- the
+    compiler ordered its accesses on the promise. In the values binary only (Spike, the run whose results are
+    checked): the cycle binary is timed by gem5, and a line more in its wrapper moves its code. No lines for a
+    kernel that declares none."""
+    out = []
+    for i in spec.noalias:
+        if not spec.args[i].nbytes:
+            continue
+        for j, b in enumerate(spec.args):
+            if j == i or not b.nbytes or (j in spec.noalias and j < i):
+                continue
+            msg = f"torchsim wrapper: {spec.args[i].name} is declared noalias and meets {b.name}\\n"
+            out.append(f"  if ((char *)at[{i}] < (char *)at[{j}] + {b.nbytes}ULL && "
+                       f"(char *)at[{j}] < (char *)at[{i}] + {spec.args[i].nbytes}ULL) "
+                       f"{{ write(2, \"{msg}\", {len(msg) - 1}); exit(3); }}")
+    return out
+
+
 RUNTIME_SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "runtime_attribute.c")
 """The C runtime a kernel's records are written by, linked with the wrapper when it records any."""
 
@@ -197,6 +217,8 @@ def generate(spec, subtarget, single_program=False, poisoned=False, runtime_attr
         lines.append(f"  void *at[{n}];")
         lines.append(f"  pytorchsim_place_tensors({n}, pytorchsim_names, pytorchsim_nbytes, "
                      f"pytorchsim_is_read, argc > {n} ? argv + 1 : 0, at);")
+        if not single_program:   # the values binary (Spike); the cycle binary gem5 times is left as it was
+            lines += _noalias_check(spec)
     for i, a in enumerate(spec.args):
         c = C_TYPE[a.dtype]
         lines.append(f"  {c}* c_{a.name} = ({c}*)at[{i}];")
