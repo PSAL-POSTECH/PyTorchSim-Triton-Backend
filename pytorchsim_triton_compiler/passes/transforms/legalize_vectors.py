@@ -143,7 +143,18 @@ def _get_widest_bits(body, step):
             got = _get_vector(val)
             if got and got[0] == step:
                 widest = max(widest, elem_bits(got[1]))
+        if _widens_fp8_to_bf16(inner, step):
+            widest = max(widest, 32)
     return widest
+
+
+def _widens_fp8_to_bf16(op, step):
+    """An extf of `step` fp8 elements to bf16: fp8_to_zvfp8 lowers it through float32, its widest value."""
+    if name_of(op) != "arith.extf":
+        return False
+    src, res = _get_vector(op.operation.operands[0]), _get_vector(op.operation.results[0])
+    return (src is not None and res is not None and src[0] == step and elem_bits(src[1]) == 8
+            and str(res[1]) == "bf16")
 
 
 def _apply_width(w):

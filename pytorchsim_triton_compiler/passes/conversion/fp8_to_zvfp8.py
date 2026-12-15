@@ -58,10 +58,20 @@ def _rewrite_converts(module, vlen):
                 n, sew = _get_fp8_vector(src)
                 half = _build_convert(_build_as_i8(src), n, vlen, sew, "vfwcvt.f.f.v", 2,
                                       to=ir.F16Type.get())
-                new = half if half.type == res.type else arith.ExtFOp(res.type, half).result
+                new = half if half.type == res.type else _widen_half(half, res.type)
         res.replace_all_uses_with(new)
         op.erase()
 
+
+
+def _widen_half(half, to):
+    """f16 `half` as type `to`: extf, or for bf16 extf to f32 then truncf, exact for any fp8 value."""
+    import mlir.ir as ir
+    from mlir.dialects import arith
+    if not _is_a(ir.VectorType(to).element_type, ir.BF16Type):
+        return arith.ExtFOp(to, half).result
+    wide = arith.ExtFOp(ir.VectorType.get(ir.VectorType(to).shape, ir.F32Type.get()), half).result
+    return arith.TruncFOp(to, wide).result
 
 def _rewrite_constants(module):
     """Every fp8 zero constant, scalar or vector -> the i8 zero, bitcast back. Any other value would be
@@ -141,20 +151,35 @@ def _build_asm(operands, n, vlen, sew, op, max_eighths, to=None):
         raise Fp8Refused(f"an {n}-element fp8 {op} needs LMUL {eighths}/8 on the e8 side, and its "
                          f"widest operand would pass m8")
     i64 = ir.IntegerType.get_signless(64)
+    padded = 1 << (n - 1).bit_length()
     big = []
     for v in operands:
         sc = ir.VectorType.get([eighths], ir.VectorType(v.type).element_type, scalable=[True])
         big.append(ir.Operation.create(
-            "llvm.intr.vector.insert", results=[sc], operands=[llvm.PoisonOp(sc).result, v],
+            "llvm.intr.vector.insert", results=[sc], operands=[llvm.PoisonOp(sc).result, _shuffle(v, padded)],
             attributes={"pos": ir.IntegerAttr.get(i64, 0)}).results[0])
     out_elt = to if to is not None else ir.IntegerType.get_signless(8)
     out_sc = ir.VectorType.get([eighths], out_elt, scalable=[True])
     asm = _UNARY_ASM.format(n=n, sew=sew, lmul=_LMUL[eighths], op=op)
     got = llvm.InlineAsmOp(out_sc, big, asm, _UNARY_CONSTRAINTS,
                            has_side_effects=False, asm_dialect=0).res
-    return ir.Operation.create(
-        "llvm.intr.vector.extract", results=[ir.VectorType.get([n], out_elt)], operands=[got],
+    out = ir.Operation.create(
+        "llvm.intr.vector.extract", results=[ir.VectorType.get([padded], out_elt)], operands=[got],
         attributes={"pos": ir.IntegerAttr.get(i64, 0)}).results[0]
+    return _shuffle(out, n)
+
+
+def _shuffle(v, n):
+    """The first n elements of fixed vector `v`, repeating its element 0 past its end (llvm.shufflevector); `v`
+    itself when it has n: a power-of-two count is what llc can insert into or extract from a scalable register."""
+    import mlir.ir as ir
+    vt = ir.VectorType(v.type)
+    if vt.shape[0] == n:
+        return v
+    mask = [i if i < vt.shape[0] else 0 for i in range(n)]
+    return ir.Operation.create(
+        "llvm.shufflevector", results=[ir.VectorType.get([n], vt.element_type)], operands=[v, v],
+        attributes={"mask": ir.DenseI32ArrayAttr.get(mask)}).results[0]
 
 
 def _get_eighths(n, vlen):
