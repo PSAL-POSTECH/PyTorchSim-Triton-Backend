@@ -42,8 +42,8 @@ Scope. Units whose model is a set of FIFOs and a state that decides faults: the 
 vpop.add), the SFU (its EUP's pushes and pops, and its special functions as sync ops), the XLU and the misc unit's
 compute instructions (pure) (units/mxu.py, eup.py, xlu.py, misc.py: machines pytorchsim_tpuv6e), and a unit a kernel
 drives through the generic call (units/rdu.py, an example reduce unit of a machine pytorchsim_tpurdu whose model is
-kept under tools/sched_oracle/rdu_model/; the XLU, the special functions and the misc unit's vlane_idx / unpacks
-can be driven through it too). A unit op no declaration of the run names is opaque, not refused and not
+kept under tools/sched_oracle/rdu_model/; the MXU, the XLU, the special functions and the misc unit's vlane_idx /
+unpacks can be driven through it too). A unit op no declaration of the run names is opaque, not refused and not
 guessed (scheduler.OPAQUE_DOC): it keeps program order against every unit op with state, every op that touches memory
 and every other opaque op, its cost is unknown (the clock charges it an ordinary op's, a block that holds one has no
 lower bound in tools/sched_oracle), a loop that holds one is not pipelined or carried, and the compile log lists

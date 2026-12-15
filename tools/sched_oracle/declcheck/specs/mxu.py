@@ -1,5 +1,7 @@
-"""declcheck spec: the v6e matrix unit (tpu::Mxu, array 0) as generic_sched/units/mxu.py names its ops. Encodings:
-examples/tpu/mxu.hpp (to_vcix writes the same fields). Test code: names its unit on purpose."""
+"""declcheck spec: the v6e matrix unit (tpu::Mxu, array 0) as generic_sched/units/mxu.py names its ops: the dialect's,
+and (GENERIC of them) the same instructions through the generic call -- sf.vc.iv 0 / 1 / 2 with the field as the
+signed imm and rd, sf.vc.v.i 2 with the field and rs2. Encodings: examples/tpu/mxu.hpp (to_vcix writes the same
+fields). Test code: names its unit on purpose."""
 import itertools
 import os
 import sys
@@ -9,6 +11,23 @@ from base_keys import BASE_V6E  # noqa: E402
 from speckit import interleave, word  # noqa: E402
 
 MATMUL, MPUSH, PREP, VPOP = 0x2200305B, 0x2600305B, 0x2A00305B, 0x0800305B
+FORM = 0xFE00707F   # mxu.hpp FORM: funct6, vm, funct3 and the opcode
+GENERIC = 0.3       # the share of ops named as the generic call's instructions
+
+
+def _fields(a):
+    """(funct6/vm/funct3 match, field 19:15, rd, rs2) of an op's instruction word."""
+    w = a["insn"][0]
+    return w & FORM, (w >> 15) & 31, (w >> 7) & 31, (w >> 20) & 31
+
+
+def generic(a):
+    """The op `a` as the generic call states its instruction: the same word, named by form, opcode and fields."""
+    match, field, rd, rs2 = _fields(a)
+    imm = field - 32 if field & 0x10 else field
+    if match == VPOP:
+        return dict(a, name="vcix.v.i", attrs={"opcode": 2, "imm": imm, "rs2": rs2})
+    return dict(a, name="vcix.iv", attrs={"opcode": {MATMUL: 0, MPUSH: 1, PREP: 2}[match], "imm": imm, "rd": rd})
 
 
 def prep(vl, fmt, inputs):
@@ -39,13 +58,15 @@ def configs():
 
 
 def _rows(a):
-    return a["vl"] * (2 if a["attrs"]["format"] & 3 else 1)
+    return a["vl"] * (2 if _fields(a)[1] & 3 else 1)
 
 
 def tags(keys, seq):
-    """rows_gt_queue: some vmatmul puts more rows than the input queue holds."""
+    """rows_gt_queue: some vmatmul puts more rows than the input queue holds; generic: some op is named as the
+    generic call's instruction."""
     q = keys["tpu_mxu_queue_entries"]
-    return ["rows_gt_queue"] if any(a["name"].endswith("matmul") and _rows(a) > q for a in seq) else []
+    out = ["rows_gt_queue"] if any(_fields(a)[0] == MATMUL and _rows(a) > q for a in seq) else []
+    return out + (["generic"] if any(a["name"].startswith("vcix.") for a in seq) else [])
 
 
 def gen(rng, keys):
@@ -93,7 +114,7 @@ def gen(rng, keys):
         # the weights' vmatpush dropped: nothing to latch
         del seq[1]
         mut = "push_missing"
-    return seq, mut
+    return [generic(a) if rng.random() < GENERIC else a for a in seq], mut
 
 
 def probes(keys):

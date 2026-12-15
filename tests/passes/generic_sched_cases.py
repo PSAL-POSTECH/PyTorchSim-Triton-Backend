@@ -6,8 +6,8 @@ while its unbroken twin compiles; a reduce unit whose program order pushes past 
 that keeps within it; sync and pure unit ops through the generic call compile, timed as their Steps say; a push
 stays behind the sync ops of its unit before it; a unit op no declaration names is opaque -- kept in program order
 against unit ops with state, memory and other opaque ops, its block unbounded, its loop not retimed, listed in the
-log -- and a kernel the scheduler refused for one compiles; and an op that clashes with a declaration is still
-refused.
+log -- and a kernel the scheduler refused for one compiles; the MXU driven by the generic call alone is the MXU's;
+and an op that clashes with a declaration is still refused.
 python3 tests/passes/generic_sched_cases.py"""
 import json
 import os
@@ -526,26 +526,25 @@ def test_a_loop_with_an_opaque_op_is_not_retimed():
     assert not any("opaque" in o for o in _loop_outcomes(False))
 
 
-def _generic_call(form, opcode, imm):
-    """OPAQUE_MIX with its first opaque call made `form` / `opcode` / `imm`."""
-    return OPAQUE_MIX.replace('form = "v.iv", imm = 5 : i64', 'form = "%s", imm = %d : i64' % (form, imm), 1).replace(
-        'opcode = 2 : i64, operandSegmentSizes = array<i32: 1, 1>',
-        'opcode = %d : i64, operandSegmentSizes = array<i32: 1, %d>' % (opcode, 1 if form == "v.iv" else 0), 1)
-
-
-def test_an_instruction_a_unit_occupies_with_no_role_is_refused():
-    """sf.vc.iv 0 is within the encodings the MXU occupies on tpuv6e, and the MXU's declaration gives the generic
-    call's instruction no role (it declares its dialect ops): the machine runs it as the MXU's vmatmul, which the
-    MXU's state machine would not see. A clash, refused -- not opaque."""
-    text = _generic_call("iv", 0, 0).replace(
-        '"pytorchsim_extern.vcix"(%t_in, %t_out) <{form = "iv"', '"pytorchsim_extern.vcix"(%t_in) <{form = "iv"').replace(
-        '(memref<128x8xf32, 1>, memref<128x8xf32, 1>) -> ()\n    "pytorchsim_tpu.eup.push"',
-        '(memref<128x8xf32, 1>) -> ()\n    "pytorchsim_tpu.eup.push"')
-    assert 'form = "iv"' in text and '"pytorchsim_extern.vcix"(%t_in) <{form = "iv"' in text
-    ctx = ir.Context()
-    ctx.allow_unregistered_dialects = True
-    why = _refused(ctx, ir.Module.parse(text, ctx))
-    assert why and "clash" in why and "'mxu'" in why and "no role" in why, why
+def test_the_mxu_through_the_generic_call_is_declared():
+    """mxu_generic_gemm drives the MXU by its instructions through the generic call alone (sf.vc.iv 0 / 1 / 2, sf.vc.v.i
+    2): it compiles on with its order fixed, no op of it opaque, every one of them the MXU's push or pop in the placed
+    blocks (the MXU's declaration names them: units/mxu.py). It was refused as a clash while the declaration named
+    the dialect's ops only."""
+    dump = os.path.join(_DIR, "dump_mxu_generic_gemm")
+    rc, wd, said = _compile(os.path.join(KERNELS, "mxu_generic_gemm.py"), ON, "lower", "mxu_generic_gemm",
+                            PYTORCHSIM_UNIT_SCHED_DUMP=dump)
+    assert rc == 0, said[-2000:]
+    assert module_states(os.path.join(wd, "10-lowered.mlir"), FIXED_ORDER)
+    assert "unit scheduler: opaque" not in _read(wd, "stage.log")
+    sys.path.insert(0, os.path.join(ROOT, "tools", "sched_oracle"))
+    import clock
+    roles = {}
+    for f in sorted(os.listdir(dump)):
+        for o in clock.load(os.path.join(dump, f))["ops"]:
+            if o["name"] in ("vcix.iv", "vcix.v.i"):
+                roles[tuple(o["role"] or ())] = roles.get(tuple(o["role"] or ()), 0) + 1
+    assert set(roles) == {("mxu", "push"), ("mxu", "pop")}, roles
 
 
 def test_the_xlu_on_a_machine_without_it_is_a_clash():
@@ -582,7 +581,7 @@ CASES = [test_off_is_the_target_passes, test_on_fixes_the_order, test_unbroken_s
          test_pop_missing_is_refused, test_prep_twice_is_refused, test_reduce_unit_kernels,
          test_sync_and_pure_ops_through_the_generic_call, test_a_sync_op_holds_its_unit_for_its_interval,
          test_a_push_stays_behind_the_sync_ops_before_it, test_an_undeclared_instruction_is_opaque,
-         test_a_loop_with_an_opaque_op_is_not_retimed, test_an_instruction_a_unit_occupies_with_no_role_is_refused,
+         test_a_loop_with_an_opaque_op_is_not_retimed, test_the_mxu_through_the_generic_call_is_declared,
          test_the_xlu_on_a_machine_without_it_is_a_clash, test_kernels_with_opaque_ops_compile]
 
 if __name__ == "__main__":

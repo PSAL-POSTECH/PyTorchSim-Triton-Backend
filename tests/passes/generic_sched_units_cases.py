@@ -344,6 +344,50 @@ def test_mxu_kind_and_int8():
     assert why and "int8 inputs with float weights" in why, why
 
 
+def _as_instructions(ops):
+    """The MXU stream `ops` (dialect ops) as the generic call states the same instructions (mxu.hpp: sf.vc.iv 0 / 1 /
+    2 for vmatmul / vmatpush / vmatprep, the field at 19:15 the format with [2] the inputs' vmatprep or the latch and
+    [4:3] the half of the depth, rd the array; sf.vc.v.i 2 for vpop, [2] the upper half, [3] add, rs2 the array)."""
+    out = []
+    for o in ops:
+        a, vl = o.attributes, o.operands[-1].const
+        arr = a.get("array", 0)
+        if o.name == PREP:
+            out.append(Op("vcix.iv", vl, opcode=2, imm=a["format"] | (4 if a["input"] else 0), rd=arr))
+        elif o.name == PUSH:
+            out.append(Op("vcix.iv", vl, opcode=1, imm=a["format"] | (0x10 if a["second_half"] else 0x08), rd=arr))
+        elif o.name == MATMUL:
+            out.append(Op("vcix.iv", vl, opcode=0, imm=a["format"] | (4 if a["latch"] else 0), rd=arr))
+        else:
+            out.append(Op("vcix.v.i", vl, opcode=2, imm=a["format"] | (4 if a["upper"] else 0) | (8 if a.get("add") else 0),
+                          rs2=arr))
+    return out
+
+
+def test_mxu_generic_call_is_the_dialects_stream():
+    """The MXU's instructions through the generic call are declared (push / pop by Encoding) and walk as the dialect
+    ops they are: the clean stream, a vmatprep twice, a pop missing, two arrays with add. A vmatpush whose [4:3]
+    names no half of the depth (0, or 3: the v6e's vmatpush3) has no dialect op and is a fault, as in mxu.hpp."""
+    d = _declaration("mxu")
+    gen = _as_instructions(_mxu_stream())
+    assert [_role(d, o) for o in gen] == ["push", "push", "push", "push", "pop", "pop"], [_role(d, o) for o in gen]
+    assert walk("mxu", gen) == walk("mxu", _mxu_stream())
+    twice = _mxu_stream()
+    twice.insert(3, Op(PREP, 8, format=3, input=True))
+    why = walk("mxu", _as_instructions(twice))[0]
+    assert why and "still held" in why, why
+    assert walk("mxu", _as_instructions(_mxu_stream()[:-1]))[:3] == walk("mxu", _mxu_stream()[:-1])[:3]
+    c = Ctx(tpu_mxu_units=2)
+    two = _mxu_stream(array=0, pops=False) + _mxu_stream(array=1, pops=False)
+    two += [Op(POP, 16, upper=h, format=0, array=0, add=True) for h in (False, True)]
+    assert walk("mxu", _as_instructions(two), c) == walk("mxu", two, c)
+    for half in (0, 0x18):
+        bad = _as_instructions(_mxu_stream())
+        bad[1] = Op("vcix.iv", 1, opcode=1, imm=encoding.decoded("imm", 3 | half) - (32 if half & 0x10 else 0), rd=0)
+        why = walk("mxu", bad)[0]
+        assert why and "names no half of the depth" in why, (half, why)
+
+
 # ---- the EUP and the XLU -----------------------------------------------------------------------------------------
 
 def test_eup_takes_32_bits_only():
