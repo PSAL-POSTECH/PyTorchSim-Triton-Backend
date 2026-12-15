@@ -195,7 +195,8 @@ def _values(a, key, body):
 def write_runtime_attributes(manifest, runtime, workers):
     """The record files of `workers` under runtime/runtime_attribute/ replaced by what a TOG reads:
     PROGRAMS_FILE (the keys the program markers name) and one attr_<key>_<id>.bin per attribute a
-    program recorded, a G attribute's records stacked on its trip dims; ObjectError on any mismatch.
+    program recorded, a G attribute's records stacked on its trip dims -- or, for one the TOG stage states
+    (kernel_object.GATHER_POSITIONS), the positions they make; ObjectError on any mismatch.
     The keys and the record files' bytes."""
     import numpy as np
     got = manifest["runtime_attributes"]
@@ -225,6 +226,7 @@ def write_runtime_attributes(manifest, runtime, workers):
         raise ko.ObjectError("no program ran")
     for w in workers:
         os.remove(os.path.join(runtime, ko.record_file(w)))
+    files = {}
     for (key, i), bodies in sorted(grouped.items()):
         a = by_id[i]
         parsed = [_values(a, key, b) for b in bodies]
@@ -239,15 +241,34 @@ def write_runtime_attributes(manifest, runtime, workers):
             if len(parsed) != math.prod(extents[:a["fill"]]):
                 raise ko.ObjectError(f"key {key} attribute {i} filled {len(parsed)} of "
                                      f"{math.prod(extents[:a['fill']])} trip rows")
+        files[key, i] = (extents, np.concatenate([v for _, v in parsed]).astype(np.int64))
+    positions = {p["id"]: p for p in manifest.get(ko.GATHER_POSITIONS) or ()}
+    for (key, i), (extents, values) in sorted(files.items()):
+        if i in positions:
+            p = positions[i]
+            extents, values = ko.gather_positions(p, extents, values, _scale(p["scale"], files, key))
         with open(os.path.join(out, f"attr_{key}_{i}.bin"), "wb") as fh:
-            np.array([ko.ATTRIBUTE_FILE_MAGIC, ko.TOGSIM_VERSION_NUMBER, i, a["rank"]], dtype=np.uint32).tofile(fh)
+            np.array([ko.ATTRIBUTE_FILE_MAGIC, ko.TOGSIM_VERSION_NUMBER, i, len(extents)],
+                     dtype=np.uint32).tofile(fh)
             np.array([key], dtype=np.uint64).tofile(fh)
             np.array(extents, dtype=np.int64).tofile(fh)
-            np.concatenate([v for _, v in parsed]).astype(np.int64).tofile(fh)
+            np.asarray(values, dtype=np.int64).tofile(fh)
     with open(os.path.join(out, ko.PROGRAMS_FILE), "wb") as fh:
         np.array([ko.PROGRAMS_MAGIC, ko.TOGSIM_VERSION_NUMBER], dtype=np.uint32).tofile(fh)
         np.array([len(keys)] + sorted(keys), dtype=np.uint64).tofile(fh)
     return sorted(keys), nbytes
+
+
+def _scale(scale, files, key):
+    """A gather's scale for `key` (kernel_object.GATHER_POSITIONS): the int, or the value its rank-0 attribute
+    recorded for `key` through its casts."""
+    if isinstance(scale, int):
+        return scale
+    got = files.get((key, scale["attribute"]))
+    if got is None or got[0] != [] or len(got[1]) != 1:
+        raise ko.ObjectError(f"key {key}: a gather's scale reads attribute {scale['attribute']}, which the run did "
+                             f"not record as one value")
+    return ko.apply_casts(int(got[1][0]), scale["casts"])
 
 
 def _split(manifest, raw_paths, cmd, runtime, total, jobs, log, run, error):
