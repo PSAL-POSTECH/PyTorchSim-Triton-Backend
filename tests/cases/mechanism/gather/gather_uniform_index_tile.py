@@ -1,6 +1,7 @@
 """A [1, R] gather through a [1, R] index tile, both UNIFORM (one bank, copied to every lane), weighing
 128 rows: pins the timing stage. Breaks it: a TOG node stating the logical R elements of the gather
-while its descriptor walks lanes x R, so TOGSim drops Spike's index dump (old tree: "found no index dump")."""
+while its descriptor walks lanes x R, so TOGSim dropped Spike's index dump (old tree: "found no index dump";
+that dump is gone since Coprocessor 3a99217, and the offsets now come from the run's runtime attributes)."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))))

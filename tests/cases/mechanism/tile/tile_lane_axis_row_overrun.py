@@ -33,7 +33,9 @@ third tap's 64-wide store of `t - 3 + 2` landed on it:
     (48 = the part of the c*L tile the overrun reached; 3072 of 4096 elements)
 
 read out of the simulator's own `runtime/indirect_access/indirect_index2.raw`,
-which is the index buffer as the DMA saw it. Taps 0 and 1 were exact in the same
+which is the index buffer as the DMA saw it (that dump is gone since Coprocessor
+3a99217; the same tile is now the run's "G" record under
+runtime/runtime_attribute/). Taps 0 and 1 were exact in the same
 dump -- the overrun only corrupts when a live buffer happens to be downstream of
 it, which is why this is silent rather than reliably fatal.
 

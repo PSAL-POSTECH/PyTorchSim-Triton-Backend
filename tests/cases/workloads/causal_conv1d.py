@@ -91,7 +91,9 @@ AND IT STILL FAILS, ON A SECOND BUG THIS ONE WAS HIDING. Nothing traps now; the
 numbers are wrong instead:
 
     indirect_index2 = c*64 + t + 1     instead of    c*64 + t - 1
-    (the simulator's own runtime/indirect_access/indirect_index2.raw)
+    (the simulator's own runtime/indirect_access/indirect_index2.raw, a dump gone
+    since Coprocessor 3a99217; the same tile is now the run's "G" record under
+    runtime/runtime_attribute/)
 
 diff exactly +2 on 48 of the 64 columns of every row. The three shifted taps each
 build `t - 3 + k` as a [1, 64] row buffer banked on axis 1 -- one element per

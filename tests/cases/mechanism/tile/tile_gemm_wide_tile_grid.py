@@ -11,8 +11,9 @@ lanes.
 
 WHAT IS MEASURED, and it was two defects stacked -- both now fixed, and both on
 the same blind spot: a lane axis carrying more than one element per lane.
-Counting DISTINCT values in runtime/indirect_access, which is
-layout-independent:
+Counting DISTINCT values in runtime/indirect_access (the index dump, gone since
+Coprocessor 3a99217; the same tiles are now the run's "G" records under
+runtime/runtime_attribute/), which is layout-independent:
 
                     before      after
     A's index        256         256    gathered on dim 0, never the lane axis
