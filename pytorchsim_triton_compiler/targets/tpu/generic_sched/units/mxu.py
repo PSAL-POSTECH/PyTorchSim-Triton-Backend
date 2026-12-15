@@ -253,7 +253,7 @@ def declare(g):
     g.declare_unit({
         "name": "mxu",
         "doc": __doc__,
-        "machines": ("pytorchsim_tpuv6e", "pytorchsim_tpurdu"),
+        "machines": ("pytorchsim_tpuv6e", "pytorchsim_tpurdu", "pytorchsim_tpusau"),
         "encodings": tuple(encodings.values()),
         # the dialect's ops, and the same instructions through the generic call (_view reads them alike)
         "ops": {**roles, **{encodings[n]: role for n, role in roles.items()}},

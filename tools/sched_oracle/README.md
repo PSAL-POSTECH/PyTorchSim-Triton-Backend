@@ -38,3 +38,9 @@ that the model still shows. Run it where the compiler's tree and a Coprocessor b
 `rdu.hpp`, `tpurdu.cc`: the model behind `generic_sched/units/rdu.py`, a unit a kernel drives through the generic
 call. It is not in the Coprocessor checkout; build it against `third_party/Coprocessor/include` into a
 `libtpurdu.so` to run a machine whose isa names `pytorchsim_tpurdu`.
+
+## The example attention unit (`sau_model/`)
+
+`sau.hpp`, `tpusau.cc`: the model behind `generic_sched/units/sau.py`, a systolic attention unit (after
+SystolicAttention / FSA) a kernel drives through the generic call. Like the reduce unit it is not in the Coprocessor
+checkout; build it the same way into a `libtpusau.so` to run a machine whose isa names `pytorchsim_tpusau`.

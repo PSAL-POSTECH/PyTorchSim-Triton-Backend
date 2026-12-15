@@ -153,7 +153,7 @@ def declare(g):
     g.declare_unit({
         "name": "eup",
         "doc": __doc__,
-        "machines": ("pytorchsim_tpuv6e", "pytorchsim_tpurdu"),
+        "machines": ("pytorchsim_tpuv6e", "pytorchsim_tpurdu", "pytorchsim_tpusau"),
         # sfu_push: sf.vc.vv 3; sfu_pop: sf.vc.v.x 3 (to_vcix._eup_push / _eup_pop); the special functions sf.vc.v.iv
         # 0..3 (to_vcix._sfu; sfu.hpp VERF .. VEXP)
         "encodings": (encoding("vcix.vv", 3), encoding("vcix.v.x", 3)) + _encodings(),
