@@ -6,7 +6,8 @@ launches. results.json holds the machine and per workload what it ran on, --merg
 if any failed, but not for a workload that only ran past --timeout (the report shows it). OUT/generated/shapes.csv
 lists the workloads and the bundle.json they came from (`picked` 0 for one --where leaves out). --ci leaves out the rows of CAPPED, the Qwen3-30B-A3B table, of
 M over CI_M (the layer suite's token cap); every other workload of this suite is timed. --reuse takes a kernel's cycles
-from an earlier run's results.json when its timing key (timing_key) is that run's, instead of timing it again."""
+from an earlier run's results.json when its timing key (timing_key) is that run's, instead of timing it again. A kernel
+several workloads launch is simulated once per run, the others taking its outcome (Once)."""
 import argparse
 import concurrent.futures
 import csv
@@ -19,6 +20,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 import yaml
@@ -252,6 +254,40 @@ def read_reused(got, wd, earlier, machine):
         got.update(rc="ran on another machine: " + "; ".join(off), failed_step="machine")
 
 
+class Once:
+    """The kernels one run has taken up, so a kernel two workloads launch is simulated once: by its source -- the
+    digest of the bundle directory holding its spec, its Triton source and its recorded inputs, which make_inputs
+    reads with a fixed seed, so the same digest is the same ELF, Spike run and TOG -- the outcome the first workload
+    to reach it left (kernel_outcome), which any other waits for. A workload holds no kernel while it waits for
+    another, so no two wait on each other."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._outcomes = {}
+
+    def take(self, source, owner):
+        """(the future of `source`'s outcome, its owner, whether the caller `owner` is it and must set it)."""
+        with self._lock:
+            if source in self._outcomes:
+                return (*self._outcomes[source], False)
+            self._outcomes[source] = (concurrent.futures.Future(), owner)
+            return (*self._outcomes[source], True)
+
+
+def kernel_outcome(launch, wd, fh, timeout, env, machine, reuse):
+    """One kernel simulated in `wd` (simulate_kernel) and its cycles read: a dict of the step that failed (or
+    None), its exit code, whether Spike ran, its timing key, the `reuse` entry taken, what read_togsim or
+    read_reused found, and `wd`."""
+    step, rc, spike, key, earlier = simulate_kernel(launch["spec"], wd, fh, timeout, env, machine, reuse)
+    one = {}
+    if rc == 0:
+        if earlier:
+            read_reused(one, wd, earlier, machine)
+        else:
+            read_togsim(one, wd, machine)
+    return {"step": step, "rc": rc, "spike": spike, "key": key, "earlier": earlier, "one": one, "wd": wd}
+
+
 def keep_ir(wd, dest):
     """Copy the IR_KEPT files a kernel's workdir holds to `dest`."""
     for name in IR_KEPT:
@@ -261,10 +297,11 @@ def keep_ir(wd, dest):
             shutil.copyfile(src, os.path.join(dest, name))
 
 
-def simulate_shape(shape, work, logs, timeout, machine, keys=KEYS, reuse=None):
+def simulate_shape(shape, work, logs, timeout, machine, keys=KEYS, reuse=None, once=None):
     """Every kernel a workload launches through both steps on `machine`'s target, its cycles counted once per
-    launch (or taken from `reuse`, see reusable); the first kernel to fail ends it, and anything raised on the way is
-    that workload's failure, never lost."""
+    launch (or taken from `reuse`, see reusable, or from the workload of this run that simulated the same kernel,
+    see Once); the first kernel to fail ends it, and anything raised on the way is that workload's failure, never
+    lost."""
     kernel = shape["kernel"]
     log = os.path.join(logs, kernel + ".log")
     env = dict(os.environ, PYTORCHSIM_COMPILE_TARGET=machine["target_file"], PYTHONDONTWRITEBYTECODE="1")
@@ -277,24 +314,38 @@ def simulate_shape(shape, work, logs, timeout, machine, keys=KEYS, reuse=None):
         with open(log, "w") as fh:
             for launch in shape["dirs"]:
                 wd = os.path.join(work, kernel, launch["dir"])
-                step, rc, spike, key, earlier = simulate_kernel(launch["spec"], wd, fh, timeout, env, machine, reuse)
-                keep_ir(wd, os.path.join(os.path.dirname(logs), "ir", kernel, launch["dir"]))
+                me = f"{kernel}/{launch['dir']}"
+                if once is None:
+                    out, owner, mine = kernel_outcome(launch, wd, fh, timeout, env, machine, reuse), me, True
+                else:
+                    pending, owner, mine = once.take(digest([os.path.dirname(launch["spec"])]), me)
+                    if mine:
+                        try:
+                            pending.set_result(kernel_outcome(launch, wd, fh, timeout, env, machine, reuse))
+                        except BaseException as e:
+                            pending.set_exception(e)
+                    else:
+                        fh.write(f"[simulate_shapes] {launch['dir']} is the kernel {owner} launches (the same spec, "
+                                 f"Triton source and inputs): its outcome, not simulated again\n")
+                        fh.flush()
+                    out = pending.result()
+                step, rc = out["step"], out["rc"]
+                keep_ir(out["wd"], os.path.join(os.path.dirname(logs), "ir", kernel, launch["dir"]))
                 if rc != 0:
+                    if not mine:
+                        fh.write(f"[simulate_shapes] {owner} failed at {step} (rc {rc}); see its log\n")
                     got.update(rc=rc, failed_step=step)
                     break
                 step = "machine"
-                one = {}
-                if earlier:
-                    read_reused(one, wd, earlier, machine)
-                else:
-                    read_togsim(one, wd, machine)
+                one = out["one"]
                 if one.get("failed_step"):
                     got.update(rc=one["rc"], failed_step=one["failed_step"])
                     break
                 got["kernels"].append({"dir": launch["dir"], "launches": launch["launches"],
                                        "total_cycles": one["total_cycles"], "kernel_cycles": one["kernel_cycles"],
-                                       "copy_cycles": one["copy_cycles"], "spike": spike,
-                                       "timing_key": key, "reused": bool(earlier)})
+                                       "copy_cycles": one["copy_cycles"], "spike": out["spike"],
+                                       "timing_key": out["key"], "reused": bool(out["earlier"]),
+                                       "same_as": None if mine else owner})
                 got.update({k: one[k] for k in RAN_ON})
         if got["rc"] == 0:
             got["total_cycles"] = sum(k["total_cycles"] * k["launches"] for k in got["kernels"])
@@ -486,9 +537,11 @@ def main(here=HERE, keys=KEYS, doc=__doc__, rank=None, in_ci=None):
     if args.reuse:
         print(f"--reuse {args.reuse}: {len(reuse or {})} kernels' timing to take where the key matches", flush=True)
     done = []
+    once = Once()
     write_results(results, args, machine, done, len(shapes), keys, part)
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        futures = [pool.submit(simulate_shape, s, work, logs, args.timeout, machine, keys, reuse) for s in shapes]
+        futures = [pool.submit(simulate_shape, s, work, logs, args.timeout, machine, keys, reuse, once)
+                   for s in shapes]
         for fut in concurrent.futures.as_completed(futures):
             r = fut.result()
             done.append(r)
@@ -496,6 +549,9 @@ def main(here=HERE, keys=KEYS, doc=__doc__, rank=None, in_ci=None):
             state = f"{r['us']:.3f} us" if r["rc"] == 0 else f"FAILED at {r['failed_step']} (rc {r['rc']})"
             if any(k.get("reused") for k in r["kernels"]):
                 state += f" ({sum(bool(k.get('reused')) for k in r['kernels'])} of {len(r['kernels'])} kernels reused)"
+            if any(k.get("same_as") for k in r["kernels"]):
+                state += (f" ({sum(bool(k.get('same_as')) for k in r['kernels'])} of {len(r['kernels'])} kernels "
+                          f"another workload's)")
             print(f"[{len(done)}/{len(shapes)}] {label(r, keys)} {r['kernel']}: {state} "
                   f"in {r['wall_s']} s", flush=True)
     return outcome(done, results)

@@ -26,7 +26,11 @@ STUB = '''import json, os, sys, yaml
 a = sys.argv; wd = a[a.index("--workdir") + 1]; os.makedirs(wd, exist_ok=True)
 with open(os.path.join(wd, "steps.jsonl"), "a") as fh:
     fh.write(json.dumps(a[a.index("--from") + 1] if "--from" in a else None) + "\\n")
+import time
+time.sleep(float(os.environ.get("STUB_SLEEP", 0)))
 if a[a.index("--to") + 1] == "binary":
+    if os.environ.get("STUB_FAIL"):
+        sys.exit(3)
     path = os.environ["PYTORCHSIM_COMPILE_TARGET"]
     with open(path) as fh:
         raw = yaml.safe_load(fh)
@@ -78,9 +82,9 @@ GEN = os.path.join(_HOLD, "generated")
 SHAPES = {s["kernel"]: s for s in sim.load_bundle(BUNDLE, "gemm", sim.KEYS, GEN)}
 
 
-def _run(machine, model=None, shape="gemm_32x768x768_bf16", reuse=None):
-    """One workload through the stub on `machine`; the stub reports `model` (default the planned one); `reuse` is
-    simulate_shape's."""
+def _run(machine, model=None, shape="gemm_32x768x768_bf16", reuse=None, once=None):
+    """One workload through the stub on `machine`; the stub reports `model` (default the planned one); `reuse` and
+    `once` are simulate_shape's."""
     tmp = tempfile.mkdtemp(prefix="simcases-")
     stub = os.path.join(tmp, "stub.py")
     with open(stub, "w") as fh:
@@ -90,6 +94,8 @@ def _run(machine, model=None, shape="gemm_32x768x768_bf16", reuse=None):
     driver, sim.DRIVER = sim.DRIVER, stub
     try:
         kw = {"reuse": reuse} if reuse is not None else {}
+        if once is not None:
+            kw["once"] = once
         return sim.simulate_shape(SHAPES[shape], os.path.join(tmp, "work"), os.path.join(tmp, "logs"), 60, machine, **kw)
     finally:
         sim.DRIVER = driver
@@ -423,6 +429,63 @@ def _a_kernel_timed_after_spike_is_not_reused():
     return got["rc"] == 0 and reused == {"01_red": False, "00_add": True}, reused
 
 
+def _simulated(got):
+    """The kernels of `got` this workload ran the stub for itself."""
+    return sorted(k["dir"] for k in got["kernels"]
+                  if os.path.isfile(os.path.join(got["workdir"], k["dir"], "steps.jsonl")))
+
+
+def _a_kernel_two_workloads_launch_is_simulated_once():
+    """Two workloads launching the same kernels, one Once between them: the second takes the first's cycles and
+    names it, and runs nothing; kernels of other sources stay apart."""
+    machine = sim.plan_machine(sim.TARGET)
+    once = sim.Once()
+    first = _run(machine, shape="gemm_1x2048x2048_bf16", once=once)
+    os.environ["STUB_CYCLES"] = "7"
+    try:
+        second = _run(machine, shape="gemm_1x2048x2048_bf16", once=once)
+    finally:
+        os.environ.pop("STUB_CYCLES")
+    named = {k["dir"]: k["same_as"] for k in second["kernels"]}
+    ok = (first["rc"] == second["rc"] == 0 and second["total_cycles"] == first["total_cycles"] == 3 * CYCLES
+          and _simulated(first) == ["00_add", "01_red"] and _simulated(second) == []
+          and named == {"01_red": "gemm_1x2048x2048_bf16/01_red", "00_add": "gemm_1x2048x2048_bf16/00_add"}
+          and not any(k["same_as"] for k in first["kernels"]))
+    return ok, (first.get("total_cycles"), second.get("total_cycles"), _simulated(second), named)
+
+
+def _a_waiting_workload_takes_the_running_ones_outcome():
+    """Two workloads at once on one kernel: one runs it, the other waits and takes its cycles."""
+    import concurrent.futures
+    machine = sim.plan_machine(sim.TARGET)
+    once = sim.Once()
+    os.environ["STUB_SLEEP"] = "0.5"
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            got = list(pool.map(lambda _: _run(machine, once=once), range(2)))
+    finally:
+        os.environ.pop("STUB_SLEEP")
+    ran = [bool(_simulated(g)) for g in got]
+    ok = all(g["rc"] == 0 and g["total_cycles"] == CYCLES for g in got) and sorted(ran) == [False, True]
+    return ok, ([g.get("total_cycles") for g in got], ran)
+
+
+def _a_failed_kernel_fails_every_workload_waiting_on_it():
+    """The workload that simulated a kernel failed at its binary: one that launches the same kernel fails there
+    too, with its exit code, and does not run it again."""
+    machine = sim.plan_machine(sim.TARGET)
+    once = sim.Once()
+    os.environ["STUB_FAIL"] = "1"
+    try:
+        first = _run(machine, once=once)
+        second = _run(machine, once=once)
+    finally:
+        os.environ.pop("STUB_FAIL")
+    got = [(g["rc"], g["failed_step"]) for g in (first, second)]
+    ran = os.path.isfile(os.path.join(second["workdir"], "00_mm_a", "steps.jsonl"))
+    return got == [(3, "binary"), (3, "binary")] and not ran, (got, ran)
+
+
 CASES = {
     "the suite's workloads and their launches": _the_suites_workloads_and_their_launches,
     "a bundle of another torch is refused": _another_torch_is_refused,
@@ -445,6 +508,9 @@ CASES = {
     "--reuse takes an unchanged kernel's cycles": _reuse_takes_an_unchanged_kernels_cycles,
     "a changed timing input is timed again": _a_changed_timing_input_is_timed_again,
     "a kernel timed after Spike is not reused": _a_kernel_timed_after_spike_is_not_reused,
+    "a kernel two workloads launch is simulated once": _a_kernel_two_workloads_launch_is_simulated_once,
+    "a waiting workload takes the running one's outcome": _a_waiting_workload_takes_the_running_ones_outcome,
+    "a failed kernel fails every workload waiting on it": _a_failed_kernel_fails_every_workload_waiting_on_it,
 }
 
 
