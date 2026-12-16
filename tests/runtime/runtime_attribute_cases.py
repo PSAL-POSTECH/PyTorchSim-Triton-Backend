@@ -73,11 +73,11 @@ def records_are_one_file_per_key_and_id(out):
     assert sorted(os.listdir(d)) == ["attr_7_0.bin", "attr_7_1.bin", "attr_7_2.bin", "attr_9_1.bin",
                                      "programs.bin"], os.listdir(d)
     b = open(os.path.join(d, "programs.bin"), "rb").read()
-    assert list(np.frombuffer(b[:8], np.uint32)) == [0x50415354, 0x10000]
+    assert list(np.frombuffer(b[:8], np.uint32)) == [0x50415354, 0x20000]
     assert list(np.frombuffer(b[8:], np.uint64)) == [2, 7, 9]
-    assert _attr(out, "attr_7_0.bin") == ([0x41525354, 0x10000, 0, 0], [7, 42])
-    assert _attr(out, "attr_7_1.bin") == ([0x41525354, 0x10000, 1, 1], [7, 3, 5, 6, 7])
-    assert _attr(out, "attr_7_2.bin") == ([0x41525354, 0x10000, 2, 2], [7, 2, 3, 1, 2, 3, 4, 5, 6])
+    assert _attr(out, "attr_7_0.bin") == ([0x41525354, 0x20000, 0, 0], [7, 42])
+    assert _attr(out, "attr_7_1.bin") == ([0x41525354, 0x20000, 1, 1], [7, 3, 5, 6, 7])
+    assert _attr(out, "attr_7_2.bin") == ([0x41525354, 0x20000, 2, 2], [7, 2, 3, 1, 2, 3, 4, 5, 6])
 
 
 def an_array_of_no_trips_is_present_and_empty(out):
@@ -88,7 +88,7 @@ def an_array_of_no_trips_is_present_and_empty(out):
 
 def a_header_of_another_magic_version_or_table_is_refused(out):
     assert "magic b'XXXX'" in _refused(out, _file(_program(0), magic=b"XXXX"))
-    assert "version 0x20000" in _refused(out, _file(_program(0), version=0x20000))
+    assert "version 0x10000" in _refused(out, _file(_program(0), version=0x10000))
     assert "another compile's ELF wrote it" in _refused(out, _file(_program(0), digest=HASH + 1))
 
 
@@ -123,6 +123,61 @@ def snapshot_records_of_other_extents_are_refused(out):
 
 def an_unfilled_snapshot_is_refused(out):
     assert "filled 1 of 2 trip rows" in _refused(out, _file(_program(0, G7[0])))
+
+
+def _positions(**entry):
+    return dict(MANIFEST, **{ko.GATHER_POSITIONS: [dict({"id": 2, "trips": 1, "strides": [0, 1], "axis": 0,
+                                                         "scale": 1}, **entry)]})
+
+
+def a_gather_snapshot_becomes_the_positions_of_its_tile(out):
+    """Breaks if an attribute the TOG stage states (GATHER_POSITIONS) is written as its raw index rows and not
+    as a position per tile element -- its strides' sum plus the scale times its row's entry on the gather axis --
+    stacked per trip, its rank the trips' then the tile's dims."""
+    _convert(out, _file(_program(7, *G7)), manifest=_positions(dims=[3, 2], scale=10))
+    assert _attr(out, "attr_7_2.bin") == ([0x41525354, 0x20000, 2, 3], [7, 2, 3, 2] + [
+        10, 11, 20, 21, 30, 31, 40, 41, 50, 51, 60, 61])
+
+
+def a_whole_tile_snapshot_takes_one_entry_per_element(out):
+    """Axis -1: element e takes entry e of its row; and the lane copies before a gather axis repeat the row."""
+    _convert(out, _file(_program(7, *G7)), manifest=_positions(dims=[3], strides=[5], axis=-1, scale=2))
+    assert _attr(out, "attr_7_2.bin")[1] == [7, 2, 3, 2, 9, 16, 8, 15, 22]
+    _convert(out, _file(_program(7, *G7)), manifest=_positions(dims=[2, 3], strides=[7, 0], axis=1))
+    assert _attr(out, "attr_7_2.bin")[1] == [7, 2, 2, 3, 1, 2, 3, 8, 9, 10, 4, 5, 6, 11, 12, 13]
+
+
+def a_run_time_scale_is_read_from_its_attribute_through_its_casts(out):
+    """Breaks if a scale the run makes is not its rank-0 attribute's value for the key, cast as the TOG casts it,
+    or a cast stops wrapping: trunc 32 of 2^32 + 3 is 3, zext 32 of -1 is 2^32 - 1."""
+    scale = {"attribute": 0, "casts": [["trunc", 32]]}
+    _convert(out, _file(_program(7, (0, _body([], [(1 << 32) + 3])), *G7)),
+             manifest=_positions(dims=[3], strides=[0], scale=scale))
+    assert _attr(out, "attr_7_2.bin")[1] == [7, 2, 3, 3, 6, 9, 12, 15, 18]
+    assert ko.apply_casts(-1, [["zext", 32]]) == (1 << 32) - 1
+    assert ko.apply_casts(0xFFFF_FFFF, [["trunc", 32]]) == -1
+    got = _refused(out, _file(_program(7, *G7)), manifest=_positions(dims=[3], strides=[0], scale=scale))
+    assert "did not record as one value" in got, got
+
+
+def a_scalar_argument_scale_is_the_launchs_value_through_its_casts(out):
+    """Breaks if a scale the kernel takes as a scalar argument is not the launch's value (else the manifest's
+    default), cast as the TOG casts it, or a scale naming a scalar the kernel does not take is not refused."""
+    scale = {"scalar": "st", "casts": [["trunc", 32]]}
+    manifest = dict(_positions(dims=[3], strides=[0], scale=scale),
+                    scalars=[{"name": "st", "ctype": "int32_t", "default": 4}])
+    _convert(out, _file(_program(7, *G7)), manifest=manifest)
+    assert _attr(out, "attr_7_2.bin")[1] == [7, 2, 3, 4, 8, 12, 16, 20, 24]
+    open(os.path.join(out, ko.record_file(0)), "wb").write(_file(_program(7, *G7)))
+    spike.write_runtime_attributes(manifest, out, [0], {"st": (1 << 32) + 3})
+    assert _attr(out, "attr_7_2.bin")[1] == [7, 2, 3, 3, 6, 9, 12, 15, 18]
+    got = _refused(out, _file(_program(7, *G7)), manifest=dict(manifest, scalars=[]))
+    assert "reads scalar 'st', which the kernel does not take" in got, got
+
+
+def a_snapshot_row_that_is_not_its_tiles_is_refused(out):
+    got = _refused(out, _file(_program(7, *G7)), manifest=_positions(dims=[4, 2]))
+    assert "a snapshot row of [3] for a [4, 2] tile on axis 0" in got, got
 
 
 def a_record_with_no_program_marker_is_refused(out):
@@ -234,7 +289,10 @@ struct TwoKeys : Tog<TwoKeys> {
     for (int64_t i = 0; i < 2; i++) dispatch<&TwoKeys::tile>(k, {.key = i, .spad = 1, .args = At{.i = i}});
   }
   void tile(Item& w, const At&) const {
-    load(w, {.src = {.ptr = 0, .type = f32, .offset = scalar(w, OFF), .dims = {16}, .strides = {1}}, .dst = IN});
+    Semaphore ready = semaphore(w);
+    load(w, {.src = {.ptr = 0, .type = f32, .offset = scalar(w, OFF), .dims = {16}, .strides = {1}}, .dst = IN,
+             .sem = ready});
+    wait(w, {.sem = ready});
   }
 };
 """
@@ -261,7 +319,11 @@ CASES = [records_are_one_file_per_key_and_id, an_array_of_no_trips_is_present_an
          a_header_of_another_magic_version_or_table_is_refused, an_unknown_id_is_refused,
          bytes_that_do_not_follow_the_extents_are_refused, two_records_of_one_s_or_a_id_are_refused,
          extents_past_capacity_are_refused, snapshot_records_of_other_extents_are_refused,
-         an_unfilled_snapshot_is_refused, a_record_with_no_program_marker_is_refused,
+         an_unfilled_snapshot_is_refused, a_gather_snapshot_becomes_the_positions_of_its_tile,
+         a_whole_tile_snapshot_takes_one_entry_per_element,
+         a_run_time_scale_is_read_from_its_attribute_through_its_casts,
+         a_scalar_argument_scale_is_the_launchs_value_through_its_casts,
+         a_snapshot_row_that_is_not_its_tiles_is_refused, a_record_with_no_program_marker_is_refused,
          a_second_program_marker_is_refused, a_missing_or_unopened_worker_file_is_refused,
          a_cut_record_is_refused, no_program_ran_is_refused, the_c_runtime_writes_what_the_conversion_reads,
          the_c_runtime_names_a_write_before_open, a_manifest_of_format_7_is_refused,

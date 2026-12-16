@@ -17,6 +17,15 @@ COPY_NODES = "copy_nodes"
 tog_so}: a copy node loads argument `arg` whole, and the kernel's TOG reads it as its buffer `held_buffer` (None:
 a prefetched input, KernelSpec.prefetch, which the TOG reads where its loads would have filled)."""
 
+GATHER_POSITIONS = "gather_positions"
+"""What turns each gather's (or scatter's) index snapshot into the positions its TOG Desc reads (togsim::Offsets),
+one {id, trips, dims, strides, axis, scale} per G runtime attribute the TOG stage stated: element i of the tile
+(row-major over `dims`) sits at sum_k strides_k * i_k + scale * row[i_axis] past the DMA's offset (`axis` -1:
+row[i], the snapshot one entry per element). `scale` is an int, or {attribute, casts}: the rank-0 runtime
+attribute the run reads it from, or {scalar, casts}: the kernel's scalar argument of that name, its value the
+launch's (scalar_value), each through apply_casts. Not in the hashed runtime_attributes table: the records
+ELF writes the raw snapshot, and the launch writes the positions (gather_positions)."""
+
 ON_CHIP = "on_chip"
 """What the TOG takes the graph to keep in the scratchpad, {args, buffers}: KernelSpec.on_chip's arguments, which
 the TOG moves none of, and the buffers their loads fill, which its computes read with no writer."""
@@ -163,7 +172,7 @@ RUNTIME_ATTRIBUTE_PROGRAM_ID = 0xFFFFFFFF
 RECORD_FILE_MAGIC = b"TSRA"
 
 PROGRAMS_FILE = "programs.bin"
-TOGSIM_VERSION = (1, 0, 0)
+TOGSIM_VERSION = (2, 0, 0)
 """The TOGSim version this compiler writes TOGs and runtime attribute records for. TOGSim takes a TOG or
 a record file of its own major version and no newer than itself."""
 TOGSIM_VERSION_NUMBER = TOGSIM_VERSION[0] << 16 | TOGSIM_VERSION[1] << 8 | TOGSIM_VERSION[2]
@@ -309,8 +318,8 @@ def run_options(subtarget, workdir, vcix_build, manifest=None, keys=None, **inst
 
 def _model(subtarget, vcix_build):
     """`subtarget`'s model in `vcix_build`, refused unless its units include systolic_array_unit's rows where the
-    machine file names one (TOGSim's stopgap for its array split, TOGSim/#68; a machine whose gem5 times every
-    array, systolic_array_split: none, names none)."""
+    machine file names one (the unit the power model counts the array's rows from; TOGSim 2.0.0 reads neither
+    systolic_array_unit nor num_systolic_array_per_core, and a machine that names no array unit needs none)."""
     path = vcix_model.find(vcix_build, subtarget.accel)
     have = vcix_model.units(path)
     if subtarget.togsim_unit is not None and f"{subtarget.togsim_unit}.rows" not in have:
@@ -380,6 +389,45 @@ def copy_nodes(manifest):
 def set_copy_nodes(workdir, nodes):
     """State `nodes` as the existing manifest's COPY_NODES, replacing what a previous TOG stage stated."""
     _restate(workdir, COPY_NODES, list(nodes))
+
+
+def set_gather_positions(workdir, positions):
+    """State `positions` as the existing manifest's GATHER_POSITIONS, replacing what a previous TOG stage
+    stated."""
+    _restate(workdir, GATHER_POSITIONS, list(positions))
+
+
+def apply_casts(value, casts):
+    """`value` through `casts`, in order: ["trunc", n] keeps its low n bits as a signed number, ["zext", n] its
+    low n bits as an unsigned one -- what a C cast chain of integers makes of it."""
+    for kind, n in casts:
+        low = int(value) & ((1 << n) - 1)
+        if kind == "trunc":
+            value = low - (1 << n) if low >> (n - 1) else low
+        elif kind == "zext":
+            value = low
+        else:
+            raise ObjectError(f"a cast {kind!r}, neither trunc nor zext")
+    return value
+
+
+def gather_positions(entry, extents, rows, scale):
+    """(extents, values) of the positions attribute for one key: the snapshot's trip `extents` (its leading
+    `trips`) then the tile's dims, and per trip row of `rows` (the raw snapshot, one row a trip, stacked) the
+    position of each tile element, row-major (GATHER_POSITIONS); ObjectError where the snapshot's row is not
+    the one `entry` states."""
+    import numpy as np
+    dims, strides, axis, trips = entry["dims"], entry["strides"], entry["axis"], entry["trips"]
+    n = math.prod(dims)
+    row_shape = list(extents[trips:])
+    want = [dims[axis]] if axis >= 0 else None
+    if (axis >= 0 and row_shape != want) or (axis < 0 and math.prod(row_shape) != n):
+        raise ObjectError(f"attribute {entry['id']}: a snapshot row of {row_shape} for a {dims} tile on axis {axis}")
+    coords = np.indices(dims, dtype=np.int64).reshape(len(dims), n)
+    base = (np.array(strides, dtype=np.int64)[:, None] * coords).sum(axis=0)
+    rows = np.asarray(rows, dtype=np.int64).reshape(math.prod(extents[:trips]), math.prod(row_shape))
+    taken = rows[:, coords[axis]] if axis >= 0 else rows
+    return list(extents[:trips]) + list(dims), (base[None, :] + scale * taken).ravel()
 
 
 def on_chip(manifest):
