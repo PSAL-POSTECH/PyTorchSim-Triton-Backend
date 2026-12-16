@@ -35,8 +35,9 @@ Measured on this file against the tree before the repair:
 
 The IR shows nothing (rule 12); the DMA's own index log is where it is visible.
 Spike's `indirect_access/indirect_index1.raw` is B's gather index as the DMA
-actually read it, and the two trees differ in exactly the way the mismatch
-predicts:
+actually read it (that dump is gone since Coprocessor 3a99217; the same index
+tile is now the run's "G" record, runtime/runtime_attribute/attr_<key>_<id>.bin),
+and the two trees differ in exactly the way the mismatch predicts:
 
     before   94  94  94  94  94  94  94  94      constant along the lane
     after    94 101  79 119  43 118 120  90      bidx[n], one per lane
