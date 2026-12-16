@@ -178,6 +178,11 @@ def _dma_load_latency_is_togsims_key():
     return got == (27, None, 27), got
 
 
+# The paths parse() reads a value at (target.KEYS): a mapping at one of them (the coprocessor and gem5
+# blocks) is one value, read whole; any other mapping is a scope of keys.
+_WHOLE = {k.path for k in _target.KEYS}
+
+
 class _Seen(dict):
     """A machine file that records the path of every value parse() reads out of it."""
 
@@ -187,15 +192,15 @@ class _Seen(dict):
 
     def __getitem__(self, k):
         value = super().__getitem__(k)
-        if not isinstance(value, _Seen) or k == "cp":
+        if not isinstance(value, _Seen) or self.at + (k,) in _WHOLE:
             self.read.add(self.at + (k,))
         return value
 
 
 def _paths(said, at=()):
-    """The leaf paths of a mapping, cp as one."""
+    """The leaf paths of a mapping, a mapping read whole (_WHOLE) as one."""
     return {p for k, v in said.items()
-            for p in (_paths(v, at + (k,)) if isinstance(v, dict) and k != "cp" else {at + (k,)})}
+            for p in (_paths(v, at + (k,)) if isinstance(v, dict) and at + (k,) not in _WHOLE else {at + (k,)})}
 
 
 def _as_dict_records_every_key_parse_reads():
@@ -231,7 +236,7 @@ def _max_lmul_change_refuses_old_object():
 
 def _cp_block_reaches_the_model_as_it_is():
     v6e = _target.load(V6E)
-    t = _target.parse(dict(v6e.as_dict(), cp={"tpu_x_y": 7, "tpu_trace": 1}), "<case>")
+    t = _target.parse(dict(v6e.as_dict(), coprocessor={"tpu_x_y": 7, "tpu_trace": 1}), "<case>")
     with tempfile.TemporaryDirectory() as d:
         yml = open(t.write_model_yaml(os.path.join(d, "m.yml"))).read()
     ok = yml.endswith("tpu_x_y: 7\ntpu_trace: 1\n") and "vpu_vector_length_bits: 256" in yml
@@ -273,11 +278,11 @@ def _gem5_machine_is_the_models():
         refused = None
     except cp_model.MachineError as e:
         refused = str(e).replace(cp_model.COPROCESSOR_DIR, "<coprocessor>")
-    ok = (got == {"tpuv6e": "examples/tpuv6e/gem5/script_systolic.py",
-                  "tpu": "examples/tpu/gem5/script_systolic.py",
-                  "tpuv3": "examples/tpuv3/gem5/script_systolic.py"}
+    ok = (got == {"tpuv6e": "examples/tpuv6e/gem5/machine.py",
+                  "tpu": "examples/tpu/gem5/machine.py",
+                  "tpuv3": "examples/tpuv3/gem5/machine.py"}
           and refused == "no gem5 machine for the coprocessor model print_args: "
-                         "<coprocessor>/examples/print_args/gem5/script_systolic.py does not exist")
+                         "<coprocessor>/examples/print_args/gem5/machine.py does not exist")
     return ok, {"machines": got, "refused": refused}
 
 
@@ -359,13 +364,13 @@ def _manifest_file_must_state_its_snapshot():
     said = _target.load(V6E).as_dict()
     took, gem5_same, _, _ = _timed_on("same.yml", said)
     got = {}
-    for what, stated in (("queue 256", dict(said, cp={"tpu_mxu_queue_entries": 256})),
+    for what, stated in (("queue 256", dict(said, coprocessor={"tpu_mxu_queue_entries": 256})),
                          ("lanes 64", dict(said, vpu_num_lanes=64)), ("no file", None)):
         machine, gem5, refused, _ = _timed_on("m.yml", stated)
         got[what] = (machine, gem5, refused)
     ok = (took == "<d>/same.yml" and gem5_same == 1
           and all(m is None and not g and r for m, g, r in got.values())
-          and "states cp otherwise" in got["queue 256"][2]
+          and "states coprocessor otherwise" in got["queue 256"][2]
           and "states vpu_num_lanes otherwise" in got["lanes 64"][2]
           and "No such file" in got["no file"][2])
     return ok, {"same": took, **{k: v[2] for k, v in got.items()}}

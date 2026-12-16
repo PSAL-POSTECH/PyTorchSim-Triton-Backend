@@ -26,8 +26,7 @@ def tile_cycles(ctx):
     with timer.PROF.step("gem5"):
         p = subprocess.run([toolchain.GEM5, "-r", "--stdout-file=sto.log", "-d", out, run["gem5_script"],
                             "-c", kernel_object.artifact(ctx.workdir, "cycle_elf", manifest=manifest),
-                            "--model", run["model"], "--machine-config", run["machine_config"],
-                            "--vlane", str(t.vector_lanes), "--vlen", str(t.vlen_bits)],
+                            "--model", run["model"], "--machine-config", run["machine_config"]],
                            capture_output=True, text=True, errors="replace")
     if p.returncode != 0:
         raise StageError("binary", f"gem5 exit {p.returncode} timing the retry's build ({out}/sto.log)",

@@ -115,9 +115,9 @@ class Subtarget:
     @property
     def matmul_width(self):
         """The columns one push of the matrix unit covers, MXU_REGISTERS_KEY registers of vector_lanes: a dot
-        tile narrower than that costs it as much. Refused when the cp block does not state the key."""
+        tile narrower than that costs it as much. Refused when the coprocessor block does not state the key."""
         if MXU_REGISTERS_KEY not in self.cp:
-            raise TargetError(f"{self.name}: the cp block does not state {MXU_REGISTERS_KEY}")
+            raise TargetError(f"{self.name}: the coprocessor block does not state {MXU_REGISTERS_KEY}")
         return int(self.cp[MXU_REGISTERS_KEY]) * self.vector_lanes
 
     @property
@@ -161,8 +161,12 @@ class Subtarget:
         if not isinstance(self.cp, dict) or not all(
                 isinstance(k, str) and isinstance(v, (int, float, str)) and not isinstance(v, bool)
                 for k, v in self.cp.items()):
-            bad.append(f"cp={self.cp!r} is not a mapping of the model's keys to numbers or "
+            bad.append(f"coprocessor={self.cp!r} is not a mapping of the model's keys to numbers or "
                        f"strings")
+        if not isinstance(self.gem5, dict) or not all(
+                isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)
+                for k, v in self.gem5.items()):
+            bad.append(f"gem5={self.gem5!r} is not a mapping of the gem5 machine's keys to numbers")
         if not isinstance(self.isa, list) or not all(isinstance(e, str) for e in self.isa):
             return bad + [f"isa={self.isa!r} is not a list of extension names"]
         isa_bad = _isa_problems(self.isa)
@@ -240,18 +244,41 @@ class Subtarget:
                 dict(value) if isinstance(value, dict) else value
         return said
 
+    def model_settings(self):
+        """This same machine as the accelerator model reads it: the flat {key: text} a machine description
+        is to QEMU and gem5 (each scalar's text; gem5's machine hands the model these): the isa and the
+        core's keys, the core clock and the gem5 block's keys (gem5's machine reads them), then the
+        coprocessor block as it is. write_model_yaml writes it; cp_model.units creates the model with it."""
+        said = {"isa": self.isa_string(),
+                "vpu_num_lanes": str(self.vector_lanes),
+                "vpu_spad_size_kb_per_lane": str(self.spad_size // 1024),
+                "vpu_spad_base_vaddr": f"0x{self.spad_vaddr:x}",
+                "vpu_vector_length_bits": str(self.vlen_bits)}
+        if self.core_freq_mhz is not None:
+            said["core_freq_mhz"] = str(self.core_freq_mhz)
+        for key, value in list(self.gem5.items()) + list(self.cp.items()):
+            if key in said:
+                raise TargetError(f"{self.name}: {key} is stated twice in the model's machine description")
+            said[key] = value if isinstance(value, str) else json.dumps(value)
+        return said
+
     def write_model_yaml(self, path):
-        """This same machine in the spelling the accelerator model reads, for QEMU's and gem5's
-        --machine-config: the isa and the core's keys, then the cp block as it is."""
+        """model_settings() as a YAML file, for QEMU's and gem5's --machine-config: each text plain where
+        YAML reads it back as itself, else quoted."""
         with open(path, "w") as f:
-            f.write(f"isa: {self.isa_string()}\n"
-                    f"vpu_num_lanes: {self.vector_lanes}\n"
-                    f"vpu_spad_size_kb_per_lane: {self.spad_size // 1024}\n"
-                    f"vpu_spad_base_vaddr: 0x{self.spad_vaddr:x}\n"
-                    f"vpu_vector_length_bits: {self.vlen_bits}\n")
-            for key, value in self.cp.items():
-                f.write(f"{key}: {json.dumps(value)}\n")
+            for key, text in self.model_settings().items():
+                f.write(f"{key}: {text if _plain(text) else json.dumps(text)}\n")
         return path
+
+
+def _plain(text):
+    """Whether `text` written unquoted as a YAML value is read back as the scalar `text`."""
+    try:
+        node = yaml.compose(f"k: {text}")
+    except yaml.YAMLError:
+        return False
+    value = node.value[0][1]
+    return isinstance(value, yaml.ScalarNode) and value.value == text and value.tag != "tag:yaml.org,2002:null"
 
 
 def _isa_problems(isa):
@@ -301,7 +328,9 @@ KEYS = (
     Key(("vpu_max_lmul",), "max_lmul", 8),
     Key(("vpu_vector_registers",), "vector_registers", 32),
     Key(("isa",), "isa", REQUIRED, number=False),
-    Key(("cp",), "cp", {}, number=False),
+    Key(("coprocessor",), "cp", {}, number=False),
+    Key(("gem5",), "gem5", {}, number=False),
+    Key(("core_freq_mhz",), "core_freq_mhz", None),
     Key(("systolic_array_unit",), "togsim_unit", None, number=False),
     Key(("target",), "target_said", None, number=False),
     Key(("dma_load_latency_cycles",), "dma_load_latency_cycles", None),

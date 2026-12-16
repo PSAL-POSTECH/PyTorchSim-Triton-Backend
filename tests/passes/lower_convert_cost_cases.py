@@ -63,8 +63,42 @@ def a_copy_the_unit_moves_in_fewer_cycles_stays_a_move():
     assert moves == 1 and shapes == [[32, 4, 64]] and cut == [None], (moves, cut, shapes)
 
 
+RATE_KEY = "tpu_xlu_bytes_per_cycle"
+KERNEL = os.path.join(ROOT, "tests", "cases", "mechanism", "ops", "ops_xlu_all_gather_i64.py")
+
+
+def _moves_on(rate_times):
+    """(moves, cut transfers) in KERNEL's 08-transformed.mlir, compiled for the suite's machine with its
+    RATE_KEY `rate_times` as high."""
+    import subprocess
+    import tempfile
+    import yaml
+    from pytorchsim_triton_compiler.contract import target
+    with tempfile.TemporaryDirectory() as d:
+        src = target.resolve(os.environ["PYTORCHSIM_COMPILE_TARGET"])
+        m = yaml.safe_load(open(src))
+        m["coprocessor"][RATE_KEY] = int(m["coprocessor"][RATE_KEY]) * rate_times
+        machine = os.path.join(d, os.path.basename(src))
+        yaml.safe_dump(m, open(machine, "w"))
+        w = os.path.join(d, "w")
+        subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), KERNEL,
+                        "--workdir", w, "--to", "transform"], check=False, capture_output=True,
+                       env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=machine))
+        ir = open(os.path.join(w, "08-transformed.mlir")).read()
+    return ir.count("pytorchsim_tpu.xlu_move"), ir.count("cut = ")
+
+
+def a_faster_unit_keeps_the_moves_its_machine_folds_into_the_load():
+    """ops_xlu_all_gather_i64's three copies are each a load's pieces at the machine's own XLU rate, and
+    moves once the unit is 16 times as fast. Breaks if the move's cost stops reading the rate, or if no
+    rate makes a move cheaper than the pieces."""
+    got = {times: _moves_on(times) for times in (1, 16)}
+    assert got == {1: (0, 3), 16: (3, 0)}, got
+
+
 CASES = [a_copy_its_load_does_in_fewer_cycles_becomes_that_load,
-         a_copy_the_unit_moves_in_fewer_cycles_stays_a_move]
+         a_copy_the_unit_moves_in_fewer_cycles_stays_a_move,
+         a_faster_unit_keeps_the_moves_its_machine_folds_into_the_load]
 
 
 def main():

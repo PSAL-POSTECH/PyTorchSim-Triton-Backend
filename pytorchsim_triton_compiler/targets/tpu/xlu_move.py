@@ -6,7 +6,7 @@ XLU_MOVE_OP = "pytorchsim_tpu.xlu_move"
 #: the move it is (xlu.XLU_MODES) and the rounds that carry it
 MODE_ATTR, ROUNDS_ATTR = "mode", "rounds"
 
-QUEUE_KEY = "tpu_xlu_queue_entries"
+QUEUE_KEY = "tpu_xlu_input_entries"
 
 
 def refuse(name, op, why):

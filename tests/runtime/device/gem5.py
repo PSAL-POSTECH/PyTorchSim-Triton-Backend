@@ -25,14 +25,12 @@ class Gem5Device(Device):
         with ports, also those rows' dumps as gem5_samples reads them."""
         elf = req.artifact("cycle_elf")
         out = os.path.join(req.obj_dir, GEM5_DIR)
-        t, run = as_compiled.subtarget(req), as_compiled.run_options(req)
+        run = as_compiled.run_options(req)
         with req.step("gem5"):
             p = subprocess.run([config.GEM5, "-r", "--stdout-file=sto.log", "-d", out,
                                 run["gem5_script"], "-c", elf,
                                 "--model", run["model"],
-                                "--machine-config", run["machine_config"],
-                                "--vlane", str(t.vector_lanes),
-                                "--vlen", str(t.vlen_bits)],
+                                "--machine-config", run["machine_config"]],
                                capture_output=True, text=True, errors="replace")
         if p.returncode != 0:
             log = os.path.join(out, "sto.log")

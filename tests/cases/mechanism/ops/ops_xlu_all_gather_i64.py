@@ -31,8 +31,9 @@ torch equivalent: see reference -- a rotate-half with the two arms masked.
 A 32-wide i64 index row every lane needs: pins the all-gather carrying a wide element as halves across MORE THAN ONE register -- chosen above bufferize as the unit's all-gather, not a trip.
 """
 
-#: tpuv6e: three moves, no pieces -- at the measured move latency 123 the move costs 188 against the pieces' 189
-#: (TOGSim 2,735 against 2,542, #291); tpuv3 states no move latency, so the reduce's 137 keeps the pieces.
+#: Three copies of the loaded rows, each folded into its load's pieces on tpuv6e and tpuv3: at either
+#: machine's tpu_xlu_bytes_per_cycle a move costs more than the pieces (lower_convert._move_cost). On a
+#: faster unit they stay moves: tests/passes/lower_convert_cost_cases.py compiles this file on one.
 #: The row is an iota (pytorchsim-materialize-layouts remakes it); ..._loaded_row pins the two-half gather.
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
@@ -93,10 +94,8 @@ SPEC = KernelSpec(
     grid=(1,), reference=reference, make_inputs=make_inputs,
     # ONE GATHER, AND THE ROW IS WIDE. Drop either masked arm and the index row
     # folds into the predicate, the move disappears and nothing is pinned.
-    expect_ir={"08-transformed.mlir": {"pytorchsim_tpu.xlu_move": 3},
-               "09-custom.mlir": {"cut": 0, "piece_box": 0}},
-    expect_ir_on={"tpuv3": {"08-transformed.mlir": {"pytorchsim_tpu.xlu_move": 0,
-                                                    "pytorchsim.distributed_reduction": 0},
-                            "09-custom.mlir": {"cut": 0, "piece_box": 24}}},
+    expect_ir={"08-transformed.mlir": {"pytorchsim_tpu.xlu_move": 0,
+                                       "pytorchsim.distributed_reduction": 0},
+               "09-custom.mlir": {"cut": 0, "piece_box": 24}},
     expect_stage="togcheck",
 )

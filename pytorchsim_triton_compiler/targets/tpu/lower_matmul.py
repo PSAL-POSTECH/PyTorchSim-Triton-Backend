@@ -34,7 +34,7 @@ FORMAT_F32, FORMAT_INT8, FORMAT_E4M3, FORMAT_BF16 = 0, 1, 2, 3
 FORMAT_E5M2 = FORMAT_E4M3 | E5M2_RD
 
 
-# The model's keys the lowering reads from the subtarget's cp block: each array's queue size, which
+# The model's keys the lowering reads from the subtarget's coprocessor block: each array's queue size, which
 # the subtarget must state, and its delay in cycles, which it may.
 QUEUE_KEY, DELAY_KEY = "tpu_mxu_queue_entries", "tpu_mxu_delay_cycles"
 # The matrix unit's shape the subtarget must state (the model reads the same keys); the int8 rate only for an
@@ -49,11 +49,11 @@ Shape = namedtuple("Shape", "registers word_a_cycle int8_macs")
 
 
 def _stated(subtarget):
-    """(queue entries, delay cycles or None) from the subtarget's cp block; refused, by the key's
+    """(queue entries, delay cycles or None) from the subtarget's coprocessor block; refused, by the key's
     name, when it does not state the queue size."""
     from ...contract.target import TargetError
     if QUEUE_KEY not in subtarget.cp:
-        raise TargetError(f"{subtarget.name}: the cp block does not state {QUEUE_KEY}, which "
+        raise TargetError(f"{subtarget.name}: the coprocessor block does not state {QUEUE_KEY}, which "
                           f"{NAME} schedules the matrix unit's stream by")
     return int(subtarget.cp[QUEUE_KEY]), (int(subtarget.cp[DELAY_KEY]) if DELAY_KEY in subtarget.cp
                                          else None)
@@ -65,7 +65,7 @@ def _shape(subtarget):
     from ...contract.target import TargetError
     missing = [k for k in (REGISTERS_KEY, WORD_KEY) if k not in subtarget.cp]
     if missing:
-        raise TargetError(f"{subtarget.name}: the cp block does not state {', '.join(missing)}, the "
+        raise TargetError(f"{subtarget.name}: the coprocessor block does not state {', '.join(missing)}, the "
                           f"matrix unit's shape {NAME} builds the stream for")
     int8 = int(subtarget.cp[INT8_KEY]) if INT8_KEY in subtarget.cp else None
     shape = Shape(int(subtarget.cp[REGISTERS_KEY]), bool(int(subtarget.cp[WORD_KEY])), int8)
@@ -85,7 +85,7 @@ def _rows_a_cycle(subtarget, shape, fmt, pack):
     if fmt != FORMAT_INT8:
         return pack if shape.word_a_cycle else 1
     if shape.int8_macs is None:
-        raise TargetError(f"{subtarget.name}: the cp block does not state {INT8_KEY}, the int8 rows a "
+        raise TargetError(f"{subtarget.name}: the coprocessor block does not state {INT8_KEY}, the int8 rows a "
                           f"cycle {NAME} builds an int8 dot's stream for")
     return (2 if shape.word_a_cycle else 1) * shape.int8_macs
 
