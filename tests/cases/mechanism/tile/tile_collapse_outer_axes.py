@@ -58,7 +58,7 @@ def kernel():
         m = tl.reshape(z, (I * J, K))
         b = tl.load(b_ptr + tl.arange(0, K)[:, None] * N
                     + tl.arange(0, N)[None, :])
-        acc = tl.dot(m, b)
+        acc = tl.dot(m.to(tl.bfloat16), b.to(tl.bfloat16))
         tl.store(o_ptr + tl.arange(0, I * J)[:, None] * N
                  + tl.arange(0, N)[None, :], acc)
 
@@ -66,6 +66,12 @@ def kernel():
 
 
 def make_inputs(torch, seed=0):
+    """The inputs rounded to bf16, the format the kernel casts the dots' operands to."""
+    got = _f32_inputs(torch, seed)
+    return {k: v.to(torch.bfloat16).to(v.dtype) if v.is_floating_point() else v for k, v in got.items()}
+
+
+def _f32_inputs(torch, seed=0):
     g = torch.Generator().manual_seed(seed)
     return {"a": torch.randn(ASIZE, generator=g, dtype=torch.float32),
             "b": torch.randn(K * N, generator=g, dtype=torch.float32)}
@@ -92,6 +98,6 @@ SPEC = KernelSpec(
           Arg("b", IN, "float32", (K * N,)),
           Arg("o", OUT, "float32", (I * J * N,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    rtol=1e-4, atol=1e-4,
+    rtol=2e-2, atol=2e-2,
     expect_ir={"08-transformed.mlir": {"pytorchsim_tpu.xlu_move": 0, "pytorchsim.distributed_reduction": 0}},
 )

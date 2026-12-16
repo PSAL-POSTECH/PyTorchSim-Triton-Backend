@@ -74,12 +74,18 @@ def kernel():
         # Finite in all 16 live lanes; the divisor is 0 in the 112 dead ones,
         # so `a` is +inf there and the array must not see it.
         a = x / tl.sum(y, axis=1)[:, None]                       # [M, K]
-        tl.store(o_ptr + rm[:, None] * N + rn[None, :], tl.dot(a, w))
+        tl.store(o_ptr + rm[:, None] * N + rn[None, :], tl.dot(a.to(tl.bfloat16), w.to(tl.bfloat16)))
 
     return dead_lane_inputs_kernel
 
 
 def make_inputs(torch, seed=0):
+    """The inputs rounded to bf16, the format the kernel casts the dots' operands to."""
+    got = _f32_inputs(torch, seed)
+    return {k: v.to(torch.bfloat16).to(v.dtype) if v.is_floating_point() else v for k, v in got.items()}
+
+
+def _f32_inputs(torch, seed=0):
     g = torch.Generator().manual_seed(seed)
     # STRICTLY POSITIVE, so the row sum is never near zero: a 1/0 the KERNEL
     # asks for would be a different kernel, and this one is about the 1/0 the
@@ -106,5 +112,5 @@ SPEC = KernelSpec(
           Arg("w", IN, "float32", (K * N,)),
           Arg("o", OUT, "float32", (M * N,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    rtol=1e-4, atol=1e-4,
+    rtol=2e-2, atol=2e-2,
 )

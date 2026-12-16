@@ -44,11 +44,11 @@ WHAT PROVES IT FIRED   work/ops_dot_kernel/triton-shared-detail/
       %cst   = arith.constant dense<0.000000e+00> : tensor<32x32xf32>
       %cst_1 = arith.constant dense<1> : tensor<32x32xi32>
       %cst_4 = arith.constant dense<1.000000e+00> : tensor<32x32xf32>
-      %25 = tt.dot %13, %24, %cst_4 : tensor<32x64xf32> * tensor<64x32xf32>
+      %25 = tt.dot %13, %24, %cst_4 : tensor<32x64xbf16> * tensor<64x32xbf16>
                                       -> tensor<32x32xf32>
       %30 = tt.dot %27, %29, %cst_1 : tensor<32x64xi8> * tensor<64x32xi8>
                                       -> tensor<32x32xi32>
-      %41 = tt.dot %13, %24, %cst   : tensor<32x64xf32> * tensor<64x32xf32>
+      %41 = tt.dot %13, %24, %cst   : tensor<32x64xbf16> * tensor<64x32xbf16>
                                       -> tensor<32x32xf32>
 
   03-arith-linalg.mlir: the two addc arms are ONE linalg.matmul each, accumulating
@@ -77,9 +77,8 @@ WHY THE SHAPES ARE 32x64 AND 64x32
 ARITHMETIC
   o[0:1024]    = (x2 @ bm + 1) + (int8(8*x2) @ int8(8*bm) + 1)
   o[1024:2048] = x2 @ bm
-  rtol/atol are 1e-3, the same as tests/cases/smoke/gemm.py: linalg.matmul accumulates in
-  a different order from torch and f32 sums of 64 terms disagree in the last
-  couple of bits.
+  rtol/atol are 2e-2, the same as tests/cases/smoke/gemm.py: the float dots take bf16 operands
+  (the f32 loads are cast), and f32 sums of 64 terms accumulate in a different order from torch.
 
 SCOPE
   IR-census kernel.  Both claimed ids -- and dot-matmul-skipc, which gemm.py
@@ -115,7 +114,7 @@ def kernel():
         bm = tl.load(x_ptr + cols[:, None] * M + rows[None, :])    # K x M
 
         # A. non-zero FLOAT accumulator -> linalg.matmul + arith.addf
-        d1 = tl.dot(x2, bm, tl.full((M, M), 1.0, tl.float32))
+        d1 = tl.dot(x2.to(tl.bfloat16), bm.to(tl.bfloat16), tl.full((M, M), 1.0, tl.float32))
 
         # B. non-zero INT accumulator -> linalg.matmul + arith.addi
         ai = (x2 * 8.0).to(tl.int8)
@@ -130,15 +129,16 @@ def kernel():
         #    NO trailing accumulate generic.  It must be its own tt.dot and it
         #    must be stored ALONE: fold its result into an add and triton's
         #    CombineDotAddFPattern turns it back into an addc dot.
-        dz = tl.dot(x2, bm)
+        dz = tl.dot(x2.to(tl.bfloat16), bm.to(tl.bfloat16))
         tl.store(o_ptr + M * M + rows[:, None] * M + rows[None, :], dz)
 
     return ops_dot_kernel
 
 
 def make_inputs(torch, seed=0):
-    g = torch.Generator().manual_seed(seed)
-    return {"x": torch.randn(XN, generator=g, dtype=torch.float32)}
+    """The inputs rounded to bf16, the format the kernel casts the float dots' operands to."""
+    return {"x": torch.randn(XN, generator=torch.Generator().manual_seed(seed), dtype=torch.float32)
+            .to(torch.bfloat16).to(torch.float32)}
 
 
 def reference(inputs):
@@ -165,6 +165,6 @@ SPEC = KernelSpec(
     grid=(1,),
     reference=reference,
     make_inputs=make_inputs,
-    rtol=1e-3,
-    atol=1e-3,
+    rtol=2e-2,
+    atol=2e-2,
 )

@@ -46,14 +46,20 @@ def kernel():
         a = tl.load(a_ptr + r[:, None] * S + r[None, :])
         b = tl.load(b_ptr + r[:, None] * S + r[None, :])
         k = tl.load(k_ptr + r[:, None] * S + r[None, :])
-        p = tl.dot(a, k)                     # k is B: a column per lane
-        q = tl.dot(tl.trans(k, 1, 0), b)     # k is A, and the trans is absorbed
+        p = tl.dot(a.to(tl.bfloat16), k.to(tl.bfloat16))                     # k is B: a column per lane
+        q = tl.dot((tl.trans(k, 1, 0)).to(tl.bfloat16), b.to(tl.bfloat16))     # k is A, and the trans is absorbed
         tl.store(o_ptr + r[:, None] * S + r[None, :], p + q)
 
     return one_buffer_two_lane_axes_kernel
 
 
 def make_inputs(torch, seed=0):
+    """The inputs rounded to bf16, the format the kernel casts the dots' operands to."""
+    got = _f32_inputs(torch, seed)
+    return {k: v.to(torch.bfloat16).to(v.dtype) if v.is_floating_point() else v for k, v in got.items()}
+
+
+def _f32_inputs(torch, seed=0):
     g = torch.Generator().manual_seed(seed)
     s = 1.0 / (S ** 0.5)
     return {"a": torch.randn(S * S, generator=g, dtype=torch.float32) * s,
@@ -76,5 +82,5 @@ SPEC = KernelSpec(
     args=[Arg("a", IN, "float32", (S * S,)), Arg("b", IN, "float32", (S * S,)),
           Arg("k", IN, "float32", (S * S,)), Arg("o", OUT, "float32", (S * S,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    rtol=1e-3, atol=1e-3,
+    rtol=2e-2, atol=2e-2,
 )

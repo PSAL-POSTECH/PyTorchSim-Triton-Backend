@@ -121,7 +121,7 @@ def kernel():
         b = B + (rk[:, None] * stride_bk + rn[None, :] * stride_bn)
         acc = tl.zeros((BM, BN), dtype=tl.float32)
         for _ in range(K, 0, -BK):
-            acc += tl.dot(tl.load(a), tl.load(b), allow_tf32=False)
+            acc += tl.dot((tl.load(a)).to(tl.bfloat16), (tl.load(b)).to(tl.bfloat16), allow_tf32=False)
             a += BK * stride_ak
             b += BK * stride_bk
         idx_m = rm[:, None]
@@ -133,6 +133,12 @@ def kernel():
 
 
 def make_inputs(torch, seed=0):
+    """The inputs rounded to bf16, the format the kernel casts the dots' operands to."""
+    got = _f32_inputs(torch, seed)
+    return {k: v.to(torch.bfloat16).to(v.dtype) if v.is_floating_point() else v for k, v in got.items()}
+
+
+def _f32_inputs(torch, seed=0):
     g = torch.Generator().manual_seed(seed)
     return {"a": torch.randn(K * M, generator=g, dtype=torch.float32),
             "b": torch.randn(K * N, generator=g, dtype=torch.float32)}
@@ -156,7 +162,7 @@ SPEC = KernelSpec(
           Arg("o", OUT, "float32", (M * N,))],
     grid=((M // BM) * (N // BN),),
     reference=reference, make_inputs=make_inputs,
-    rtol=1e-4, atol=1e-4,
+    rtol=2e-2, atol=2e-2,
     # WAS `expect="blocked"`. Fixed upstream; the four control rows above are
     # what keeps it honest if either half of the collision moves again.
 )

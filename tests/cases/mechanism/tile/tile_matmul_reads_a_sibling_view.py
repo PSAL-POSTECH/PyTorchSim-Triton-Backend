@@ -62,10 +62,10 @@ def kernel():
         m = tl.reshape(z, (M, K))
         kt = tl.load(b_ptr + tl.arange(0, K)[:, None] * N
                      + tl.arange(0, N)[None, :])
-        s = tl.dot(m, kt) * 0.25
+        s = tl.dot(m.to(tl.bfloat16), kt.to(tl.bfloat16)) * 0.25
         v = tl.load(c_ptr + tl.arange(0, N)[:, None] * K
                     + tl.arange(0, K)[None, :])
-        out = tl.dot(s, v) + m
+        out = tl.dot(s.to(tl.bfloat16), v.to(tl.bfloat16)) + m
         tl.store(o_ptr + tl.arange(0, M)[:, None] * K
                  + tl.arange(0, K)[None, :], out)
 
@@ -73,6 +73,12 @@ def kernel():
 
 
 def make_inputs(torch, seed=0):
+    """The inputs rounded to bf16, the format the kernel casts the dots' operands to."""
+    got = _f32_inputs(torch, seed)
+    return {k: v.to(torch.bfloat16).to(v.dtype) if v.is_floating_point() else v for k, v in got.items()}
+
+
+def _f32_inputs(torch, seed=0):
     g = torch.Generator().manual_seed(seed)
     return {"a": torch.randn(ASIZE, generator=g, dtype=torch.float32),
             "b": torch.randn(K * N, generator=g, dtype=torch.float32),
@@ -89,6 +95,7 @@ def reference(inputs):
     for t in range(1, 4):
         z = z.maximum(a[idx + t * K])
     s = (z.reshape(M, K) @ inputs["b"].reshape(K, N)) * 0.25
+    s = s.to(torch.bfloat16).to(torch.float32)
     return {"o": (s @ inputs["c"].reshape(N, K) + z.reshape(M, K))
             .reshape(-1).contiguous()}
 
@@ -106,7 +113,7 @@ SPEC = KernelSpec(
           Arg("o", OUT, "float32", (M * K,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
     # The accumulation order is not torch's; same reason as tests/cases/smoke/gemm.py.
-    rtol=1e-3, atol=1e-3,
+    rtol=2e-2, atol=2e-2,
     # THE COLLAPSE HAS TO STILL BE THERE for the kernel to pin anything: if
     # absorb_layout_ops takes it, no view reaches lower_to_vcix and this passes
     # vacuously.

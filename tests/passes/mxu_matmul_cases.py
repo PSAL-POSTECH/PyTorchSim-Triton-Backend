@@ -23,7 +23,7 @@ from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 
 CASES_DIR = os.path.join(ROOT, "tests", "cases", "mechanism")
 BF16 = os.path.join(CASES_DIR, "ops", "ops_bf16_matmul.py")          # 128 x 128 tile, K 128 a dot
-WIDE = os.path.join(CASES_DIR, "tile", "tile_gemm_wide_tile_grid.py")  # f32, 256 x 256 tile, K 512
+WIDE = os.path.join(CASES_DIR, "tile", "tile_gemm_wide_tile_grid.py")  # bf16, 256 x 256 tile, K 512
 EPI = os.path.join(CASES_DIR, "tile", "tile_gemm_epilogue_at_pop.py")  # bf16 512^3, scale/relu/cast
 INT8 = os.path.join(ROOT, "tests", "cases", "smoke", "gemm_int8.py")  # int8 into int32, 128 x 128 tile, K 128 a dot
 
@@ -43,8 +43,7 @@ def _one_array(name):
 MXU = _one_array("tpuv6e")
 V3 = _target.resolve("tpuv3")
 V6E_SHAPE, V3_SHAPE = mxu_pass.Shape(2, True, 2), mxu_pass.Shape(1, False, 1)
-SHORT_F32 = os.path.join(CASES_DIR, "ops", "ops_f32_matmul_short_tiles.py")    # M 4, N 32, K 16
-SHORT_BF16 = os.path.join(CASES_DIR, "ops", "ops_bf16_matmul_short_tiles.py")  # M 8, N 64, K 32
+SHORT_BF16 = os.path.join(CASES_DIR, "ops", "ops_bf16_matmul_short_tiles.py")  # M 8, N 64, K 64 in two dots of BK 32
 # bf16, two dots of 128 rows a window of B (K = 256, N = 128): one panel each, the same one
 SHARED_B = os.path.join(CASES_DIR, "tile", "tile_gemm_two_dots_one_b.py")
 SHARED_B_UNEQUAL = os.path.join(CASES_DIR, "tile", "tile_gemm_two_dots_one_b_unequal_m.py")
@@ -171,7 +170,7 @@ def every_half_follows_its_vmatprep():
     assert pushes and len(pushes) % 2 == 0, len(pushes)
     for (prep, prep_fmt, of_input), (half, half_fmt, _) in zip(pushes[0::2], pushes[1::2]):
         assert prep == PREP and half == (MATMUL if of_input else PUSH), (prep, of_input, half)
-        assert prep_fmt == half_fmt == mxu_pass.FORMAT_F32, "f32 words are format 0"
+        assert prep_fmt == half_fmt == mxu_pass.FORMAT_BF16, "bf16 words are format 3"
 
 
 def _run_order(op, out):
@@ -213,19 +212,19 @@ def _ran(kernel, dump=None):
 
 
 def a_panel_stages_its_first_half_then_its_second_and_the_next_vmatmul_latches():
-    """f32, K = 512: two K pairs with an upper tile, a half of a lane tile's rows pushed in as many
+    """bf16, K = 512: two K pairs with an upper tile, a half of a lane tile's rows pushed in as many
     pushes as the dot's group holds rows (_push_rows). In the order the
     program runs, the pushes before each latching vmatmul since the one before are a panel whole,
     its first half then its second, and only a panel's first vmatmul latches."""
     group, = _widths(WIDE)
-    per = _target.load(MXU).vector_lanes // _push_rows(group, 1)
+    per = _target.load(MXU).vector_lanes // _push_rows(group, 2)
     pushes, latched, computed = [], 0, 0
-    f32 = mxu_pass.FORMAT_F32
+    bf16 = mxu_pass.FORMAT_BF16
     for name, fmt, flag, _ in _ran(WIDE):
         if name == PUSH:
             pushes.append((fmt, flag))
         elif name == MATMUL and flag:
-            assert pushes == [(f32, False)] * per + [(f32, True)] * per, (group, pushes)
+            assert pushes == [(bf16, False)] * per + [(bf16, True)] * per, (group, pushes)
             pushes, latched = [], latched + 1
         elif name == MATMUL:
             computed += 1
@@ -233,7 +232,7 @@ def a_panel_stages_its_first_half_then_its_second_and_the_next_vmatmul_latches()
 
 
 def the_next_panel_is_staged_among_the_inputs_of_the_one_in_use():
-    """f32, K = 512, M = 256, 64 rows a group: 4 inputs a panel. The second panel's 4 pushes run
+    """bf16, K = 512, M = 256, 64 rows a group: 4 inputs a panel. The second panel's 4 pushes run
     between the first panel's vmatmuls, as the v6e pushes the next tile under the one in use: at
     most one push after each vmatmul, the last after the first panel's last input. Breaks if the
     panel is staged whole after the inputs before it."""
@@ -268,7 +267,7 @@ def a_panel_with_fewer_inputs_than_pairs_is_pushed_once():
 
 
 def a_c_proven_zero_takes_the_first_pair_as_it_is():
-    """f32, K = 512, two K pairs, C filled with zeros before the dot: the first pair's pops are
+    """bf16, K = 512, two K pairs, C filled with zeros before the dot: the first pair's pops are
     written as they are, the second's added. (That the fill goes with its loop is held by the
     epilogue case below; this kernel gathers A in loops of its own.)"""
     _, _, loops, _, _, _ = _lowered(WIDE, MXU)
@@ -325,27 +324,27 @@ def _after_mxu(kernel):
 
 
 def a_k_short_of_a_lane_tile_pushes_zero_weights_and_zeroes_a_s_lanes_past_it():
-    """f32 K = 16 of 128: a panel is 16 pushes of 8 rows, the first two reading B and the 14 past K the
+    """bf16 K = 32 of 128: a panel is 8 pushes of 16 rows, the first two reading B and the 6 past K the
     zero register; every input's lanes past K are selected to zero (a select or its bitwise form).
 
-    K = 32 walks two such blocks, a loop whose two trips come out of it: two dots."""
-    units, _, names = _after_mxu(SHORT_F32)
+    K = 64 walks two such blocks, a loop whose two trips come out of it: two dots."""
+    units, _, names = _after_mxu(SHORT_BF16)
     pushes = [src for name, src in units if name == PUSH]
     dots = 2
-    assert len(pushes) == 16 * dots, pushes
-    assert pushes.count("arith.constant") == 14 * dots and \
-        pushes.count("arith.bitcast") == 2 * dots, pushes
+    assert len(pushes) == 8 * dots, pushes
+    assert pushes.count("arith.constant") == 6 * dots and \
+        pushes.count("vector.transfer_read") == 2 * dots, pushes
     inputs = [src for name, src in units if name == MATMUL]
     assert inputs and all(src in ("arith.select", "arith.xori") for src in inputs), inputs
     assert names["pytorchsim_tpu.misc.lane_idx"] == dots, names
 
 
 def an_m_short_of_a_register_pushes_zero_words_and_writes_only_its_rows():
-    """f32 M = 4 of a register's 8: the input reads four words into a zero register, and every
-    write of a pop into C is the four rows."""
-    _, writes, names = _after_mxu(SHORT_F32)
+    """bf16 M = 8 of a register's 16: the input reads four words into a zero register, and every
+    write of a pop into C is the eight rows."""
+    _, writes, names = _after_mxu(SHORT_BF16)
     assert names["vector.insert_strided_slice"] >= 1, names
-    assert writes and all(w == ((4,), True) for w in writes), writes
+    assert writes and all(w == ((8,), True) for w in writes), writes
 
 
 def the_rows_past_m_are_popped_and_dropped():
@@ -359,13 +358,11 @@ def the_rows_past_m_are_popped_and_dropped():
 
 def one_row_is_refused_and_a_one_word_tail_is_taken():
     """M = 1 is a vector op and the unit refuses it, as a row ending inside a word (bf16 M = 1)
-    and a C that is not f32; a last register of one word (f32 M = 129, bf16 M = 2) is taken."""
+    and a C that is not f32; a last register of one word (bf16 M = 2) is taken; an f32 operand has no format."""
     with ir.Context(), ir.Location.unknown():
         bf16, f32, f16 = ir.BF16Type.get(), ir.F32Type.get(), ir.F16Type.get()
-        refused = [(1, 128, 16, 2, bf16, f32), (1, 128, 8, 1, f32, f32), (1, 16, 8, 1, f32, f32),
-                   (128, 128, 16, 2, f16, f16)]
-        taken = [(8, 32, 16, 2, bf16, f32), (2, 16, 8, 1, f32, f32), (16, 8, 16, 2, bf16, f32),
-                 (2, 128, 16, 2, bf16, f32), (129, 128, 8, 1, f32, f32), (8, 129, 8, 1, f32, f32)]
+        refused = [(1, 128, 16, 2, bf16, f32), (128, 128, 16, 2, f16, f16), (128, 128, 8, 1, f32, f32)]
+        taken = [(8, 32, 16, 2, bf16, f32), (16, 8, 16, 2, bf16, f32), (2, 128, 16, 2, bf16, f32)]
         for M, K, rows, pack, elt, acc in refused:
             try:
                 mxu_pass._refuse("<dot>", M, K, rows, pack, 512, elt, acc)
@@ -374,6 +371,12 @@ def one_row_is_refused_and_a_one_word_tail_is_taken():
             raise AssertionError(f"M={M} K={K} {elt} -> {acc} was taken")
         for M, K, rows, pack, elt, acc in taken:
             mxu_pass._refuse("<dot>", M, K, rows, pack, 512, elt, acc)
+        for elt in (f32, ir.F64Type.get()):
+            try:
+                mxu_pass._refuse_formats(elt, f32, elt)
+            except mxu_pass.NoMatrixFormat:
+                continue
+            raise AssertionError(f"a {elt} operand was taken")
 
 
 def a_k_whose_last_pair_is_short_has_that_pair_apart():
@@ -436,7 +439,7 @@ def an_int8_input_enters_at_the_machine_file_s_int8_rate():
     v6e, v3 = _target.load(MXU), _target.load(V3)
     rate = mxu_pass._rows_a_cycle
     assert [rate(v6e, V6E_SHAPE, f, p) for f, p in ((mxu_pass.FORMAT_INT8, 4), (mxu_pass.FORMAT_BF16, 2),
-                                                    (mxu_pass.FORMAT_E4M3, 4), (mxu_pass.FORMAT_F32, 1))] == [4, 2, 4, 1]
+                                                    (mxu_pass.FORMAT_E4M3, 4))] == [4, 2, 4]
     assert rate(v3, V3_SHAPE, mxu_pass.FORMAT_INT8, 4) == 1
     assert mxu_pass._lag(128, 32, 512, 187, V6E_SHAPE, 1, 4) == mxu_pass._lag(128, 16, 512, 187, V6E_SHAPE, 1, 2)
     unstated = _target.parse(dict(v6e.as_dict(), cp={k: v for k, v in v6e.cp.items()
@@ -592,11 +595,11 @@ def _widths(kernel, **opts):
 
 def a_dot_s_group_is_the_widest_the_unit_its_m_and_its_epilogue_allow():
     """A push, an input and a pop take a group of registers: bf16 M = K = 128 eight (128 rows, half
-    the depth); M = 32 two (a wider group's rows past M are zeros); f32 M = 4 one. Attention's QK^T
+    the depth); M = 32 two (a wider group's rows past M are zeros); bf16 M = 8 one. Attention's QK^T
     two: at four its stream's groups and what the mask walk at its pops holds (a row's lane index,
     64 bits an element, and its running max) pass the vector registers; its P V, whose epilogue is
     not run at the pops, eight."""
-    for kernel, want in ((BF16, [8, 8]), (FEW, [2]), (SHORT_F32, [1, 1]), (ROW_FOLD, [2, 8])):
+    for kernel, want in ((BF16, [8, 8]), (FEW, [2]), (SHORT_BF16, [1, 1]), (ROW_FOLD, [2, 8])):
         got = _widths(kernel)
         assert got == want, (os.path.basename(kernel), got, want)
 

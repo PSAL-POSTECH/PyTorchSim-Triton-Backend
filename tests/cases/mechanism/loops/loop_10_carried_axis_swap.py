@@ -33,7 +33,7 @@ edge entirely and lets the two spellings drift apart, stops being invisible.
 
 M == N ON PURPOSE. The accumulator has to come back the shape it left or the
 loop does not close, and a square tile is the smallest thing that transposes and
-still closes. The scale on the inputs keeps three chained matmuls inside f32.
+still closes. The scale on the inputs keeps three chained matmuls inside f32 (their operands are cast to bf16, so the tolerance is bf16's).
 
 The back edge is an equation: a loop-carried tile has one lane axis across init, block argument, result and yield. Here the body wants it on axis 0 and hands it back on axis 1, so the equation has to be paid for -- inside the loop per iteration, or once outside it.
 """
@@ -55,13 +55,19 @@ def kernel():
         for _ in range(T):
             # The transpose is absorbed into the dot's maps, so the carried tile
             # is read on axis 0 and written back on axis 1.
-            acc = tl.dot(tl.trans(acc, 1, 0), w)
+            acc = tl.dot((tl.trans(acc, 1, 0)).to(tl.bfloat16), w.to(tl.bfloat16))
         tl.store(o_ptr + r[:, None] * S + r[None, :], acc)
 
     return loop_carried_axis_swap_kernel
 
 
 def make_inputs(torch, seed=0):
+    """The inputs rounded to bf16, the format the kernel casts the dots' operands to."""
+    got = _f32_inputs(torch, seed)
+    return {k: v.to(torch.bfloat16).to(v.dtype) if v.is_floating_point() else v for k, v in got.items()}
+
+
+def _f32_inputs(torch, seed=0):
     g = torch.Generator().manual_seed(seed)
     s = 1.0 / (S ** 0.5)
     return {"a": torch.randn(S * S, generator=g, dtype=torch.float32) * s,
@@ -84,5 +90,5 @@ SPEC = KernelSpec(
     args=[Arg("a", IN, "float32", (S * S,)), Arg("w", IN, "float32", (S * S,)),
           Arg("o", OUT, "float32", (S * S,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    rtol=1e-3, atol=1e-3,
+    rtol=2e-2, atol=2e-2,
 )

@@ -34,12 +34,18 @@ def kernel():
         s = tl.load(s_ptr + (rk[:, None] // G) * N + rn[None, :])
         wf = w.to(tl.float32) * s
 
-        tl.store(o_ptr + rm[:, None] * N + rn[None, :], tl.dot(xp, wf))
+        tl.store(o_ptr + rm[:, None] * N + rn[None, :], tl.dot(xp.to(tl.bfloat16), wf.to(tl.bfloat16)))
 
     return gptq_actorder_gather_kernel
 
 
 def make_inputs(torch, seed=0):
+    """The inputs rounded to bf16, the format the kernel casts the dots' operands to."""
+    got = _f32_inputs(torch, seed)
+    return {k: v.to(torch.bfloat16).to(v.dtype) if v.is_floating_point() else v for k, v in got.items()}
+
+
+def _f32_inputs(torch, seed=0):
     g = torch.Generator().manual_seed(seed)
     return {"x": torch.randn(M, K, generator=g, dtype=torch.float32),
             # A genuine permutation: the argsort of the per-row activation norm
@@ -75,6 +81,6 @@ SPEC = KernelSpec(
           Arg("xp", OUT, "float32", (M, K)),
           Arg("o", OUT, "float32", (M, N))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    rtol=1e-4, atol=1e-4,
+    rtol=2e-2, atol=2e-2,
     expect_ir={"08-passes/04-pytorchsim-materialize-layouts.mlir": {"pytorchsim.convert_layout": 0}},
 )

@@ -111,13 +111,19 @@ def kernel():
             # so the tile is banked on dim 1 and the dim-0 mask beside it is
             # then the row that must reach every lane.
             wt = tl.load(w_ptr + on[:, None] * BN + on[None, :])
-            acc += tl.dot(xt, wt, allow_tf32=True)
+            acc += tl.dot(xt.to(tl.bfloat16), wt.to(tl.bfloat16), allow_tf32=True)
         tl.store(o_ptr + om[:, None] * BN + on[None, :], acc)
 
     return mask_conv_bounds_row_over_lanes_kernel
 
 
 def make_inputs(torch, seed=0):
+    """The inputs rounded to bf16, the format the kernel casts the dots' operands to."""
+    got = _f32_inputs(torch, seed)
+    return {k: v.to(torch.bfloat16).to(v.dtype) if v.is_floating_point() else v for k, v in got.items()}
+
+
+def _f32_inputs(torch, seed=0):
     g = torch.Generator().manual_seed(seed)
     return {"x": torch.randn(NX, generator=g, dtype=torch.float32),
             "w": torch.randn(BN * BN, generator=g, dtype=torch.float32)}
