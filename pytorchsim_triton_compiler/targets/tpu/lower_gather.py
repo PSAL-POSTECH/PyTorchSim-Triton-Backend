@@ -9,7 +9,7 @@ from .gather_in_bank import lower_gather_in_bank
 from ...passes.utils.ir_utils import const_index, elem_bits, transfer_read, transfer_write, walk_ops, zero_of
 from ...passes.utils.vcix import bitcast, i64 as a64, word_vector
 from .xlu import crossing_bits, crossing_words, crossings_of, element_from_words
-from .xlu_move import QUEUE_KEY, refuse
+from .xlu_move import OUTPUT_KEY, QUEUE_KEY, batches, output_entries, refuse
 
 import mlir.ir as ir  # noqa: E402
 from ...passes import pass_name  # noqa: E402
@@ -26,8 +26,10 @@ def run(module, *, subtarget, lmul=None, **_):
     from ...driver.machine import ISA_MAX_LMUL
     queue = int(subtarget.cp[QUEUE_KEY]) if QUEUE_KEY in subtarget.cp else None
     lmul = ISA_MAX_LMUL if lmul is None else lmul
-    for group in _gather_groups(module):
-        _lower_gather(group, subtarget.vector_lanes, subtarget.vlen_bits, queue, lmul)
+    groups = _gather_groups(module)
+    cap = output_entries(subtarget) if groups else None
+    for group in groups:
+        _lower_gather(group, subtarget.vector_lanes, subtarget.vlen_bits, cap, queue, lmul)
     return module
 
 
@@ -119,15 +121,18 @@ def _consumer_rows(group, depth):
     return loop, loads, stored, step, ivs
 
 
-def _lower_gather(group, lanes, vlen, queue=None, lmul=1):
+def _lower_gather(group, lanes, vlen, cap, queue=None, lmul=1):
     """Gathers on buffers that share one index (_gather_groups). Along the lane axis (axis 0 of the
     banks): each register group of rows, the index rows set once as the pattern (xlu_set_pattern),
     every gather's source rows pushed with the shuffle before ARBITRARY, every push before the first
     pop, each pop into its destination's rows -- lane l of row r takes lane index[l, r] of source row
     r, as the v6e's vset.pattern + a vperm per register. When the next loop reads the destinations a
     register group of rows a trip (_consumer_rows), the pushes go a trip's rows at a time before it
-    and each trip pops its own rows, as the v6e pops a vperm where its value is used. An axis longer
-    than the lanes is refused: an index along it may name an element of another row."""
+    and each trip pops its own rows, as the v6e pops a vperm where its value is used. The pushes before
+    a pop are one tile, its result a slot an element pushed: when every push does not fit `cap` (the
+    output queue's slots, OUTPUT_KEY), they go in batches of at most `cap` elements, each popped
+    before the next is pushed, and no consumer pops them. An axis longer than the lanes is refused: an
+    index along it may name an element of another row."""
     from mlir.dialects import arith
     op = group[0]
     index = op.operands[1]
@@ -148,9 +153,15 @@ def _lower_gather(group, lanes, vlen, queue=None, lmul=1):
     ielt = ir.MemRefType(index.type).element_type
     w = min([depth, lmul * vlen // 64] + [lmul * vlen // crossing_bits(ir.MemRefType(g.operands[0].type).element_type)
                                           for g in group])
-    consumer = _consumer_rows(group, depth) if queue is not None else None
+    # The elements a row of every member pushes: a push of each word of the element.
+    per_row = sum(crossings_of(elem_bits(ir.MemRefType(g.operands[0].type).element_type))[0] for g in group)
+    consumer = _consumer_rows(group, depth) if queue is not None and depth * per_row <= cap else None
     if consumer is not None:
         w = consumer[3]
+    w = min(w, cap // per_row)
+    if w < 1:
+        return refuse("gather", op, f"a row of its {len(group)} gathers pushes {per_row} elements, more "
+                                    f"than the {cap} slots of the output queue ({OUTPUT_KEY})")
     groups = [(at, min(w, depth - at)) for at in range(0, depth, w)]
     with ir.InsertionPoint(op):
         idx_bank = bank_view(index, lanes)
@@ -191,12 +202,15 @@ def _lower_gather(group, lanes, vlen, queue=None, lmul=1):
             for at, n in groups:
                 push(at, n)
                 pop(at, n)
-        else:
+        elif consumer is not None:
             for at, n in groups:
                 push(at, n)
-            if consumer is None:
-                for at, n in groups:
-                    pop(at, n)
+        else:
+            for batch in batches([n * per_row for _, n in groups], cap):
+                for k in batch:
+                    push(*groups[k])
+                for k in batch:
+                    pop(*groups[k])
     if consumer is not None:
         _pop_in_consumer(group, consumer)
     for g in group:

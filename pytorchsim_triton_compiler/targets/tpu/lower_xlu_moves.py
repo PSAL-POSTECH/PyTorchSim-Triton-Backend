@@ -10,7 +10,9 @@ from .units import lane_number
 from .xlu import (
     XLU_GATHER, XLU_PERMUTE, build_pop_rows, build_push_rows, build_row_loop, crossing_bits, crossing_words,
     element_from_words, MAPPED, crossings_of, lane_runs, permute_runs, round_rows, row_at)
-from .xlu_move import MODE_ATTR, QUEUE_KEY, ROUNDS_ATTR, XLU_MOVE_OP, refuse
+from .xlu_move import MODE_ATTR, OUTPUT_KEY, QUEUE_KEY, ROUNDS_ATTR, XLU_MOVE_OP, output_entries, refuse
+
+import math  # noqa: E402
 
 import mlir.ir as ir  # noqa: E402
 from ...passes import pass_name  # noqa: E402
@@ -30,25 +32,26 @@ def run(module, *, subtarget, lmul=None, **_):
     the kernel's LMUL, which a spill's retry narrows."""
     from ...driver.machine import ISA_MAX_LMUL
     queue = int(subtarget.cp[QUEUE_KEY]) if QUEUE_KEY in subtarget.cp else None
-    _lower_every_xlu_move(module, subtarget.vector_lanes, subtarget.vlen_bits, queue,
-                          ISA_MAX_LMUL if lmul is None else lmul)
+    moves = _xlu_moves_in(module)
+    cap = output_entries(subtarget) if moves else None
+    for move, mode in moves:
+        _lower_one_xlu_move(move, mode, subtarget.vector_lanes, subtarget.vlen_bits, cap, queue,
+                            ISA_MAX_LMUL if lmul is None else lmul)
     return module
-
-
-def _lower_every_xlu_move(module, lanes, vlen, queue=None, lmul=1):
-    return sum(_lower_one_xlu_move(move, mode, lanes, vlen, queue, lmul)
-               for move, mode in _xlu_moves_in(module))
 
 
 def _xlu_move_ends(move):
     return move.operands[0], move.operands[1]
 
 
-def _lower_one_xlu_move(move, mode, lanes, vlen, queue=None, lmul=1):
+def _lower_one_xlu_move(move, mode, lanes, vlen, cap, queue=None, lmul=1):
+    """`move` onto the unit. A permute is a move, its tile's result a slot an element pushed, so its tiles
+    are bounded by `cap` (the output queue's slots, OUTPUT_KEY); a gather's or a transpose's is an exchange,
+    whose result is a slot a lane, which the unit's output queue always holds."""
     if mode == XLU_GATHER:
         return _xlu_all_gather(move, lanes, vlen, lmul)
     if mode == XLU_PERMUTE:
-        return _xlu_permute(move, lanes, vlen, queue, lmul)
+        return _xlu_permute(move, lanes, vlen, cap, queue, lmul)
     src, dst = _xlu_move_ends(move)
     if not _xlu_end_is_contiguous(src, lanes) or not _xlu_end_is_contiguous(
             dst, lanes):
@@ -200,9 +203,13 @@ def _get_written_rounds(op):
             for r in ir.ArrayAttr(op.attributes[ROUNDS_ATTR])]
 
 
-def _xlu_permute(move, lanes, vlen, queue=None, lmul=1):
+def _xlu_permute(move, lanes, vlen, cap, queue=None, lmul=1):
     """The move's rounds, each a push of rows and the pop that answers it, every push before the
     first pop: the unit's input queue drains into its stages with no pop, and it answers in order.
+    The pushes before a pop are one tile, its result a slot an element pushed, so when they are more
+    than `cap` (the output queue's slots) elements they go in tiles of at most `cap`: whole entries
+    together, else an entry's trips of a sweep, its words, its rows, each tile's pops before the next
+    tile's pushes.
     Each run of rounds that shares a pattern sets it once (xlu_set_pattern) before its pushes, which
     take it as they issue. A push takes a register group of the element; lane numbers (the pattern,
     the lanes a round writes) are i64, so a group of them is as wide as `lane_reg`. With no queue
@@ -444,20 +451,108 @@ def _xlu_permute(move, lanes, vlen, queue=None, lmul=1):
 
         sweeps = _get_sweeps(plan)
         why = f"the subtarget states no {QUEUE_KEY}" if queue is None else None
-        stages = ("both",) if why else ("push", "pop")
+        stage = [None]
         if why:
             func = move.operation.parent
             while func is not None and func.name != "func.func":
                 func = func.parent
             if func is not None:
                 func.attributes[XLU_PIPELINE] = ir.StringAttr.get(why)
-        stage = [None]
-        for st in stages:
-            stage[0] = st
+            stage[0] = "both"
             for shape, start, dims in sweeps:
                 nest(shape, list(start), dims or ((1, (0,) * len(start)),), range(crossings))
             for src_of, runs in mapped:
                 emit_mapped(src_of, runs, range(crossings))
+            move.erase()
+            return True
+
+        def tile(emit):
+            """`emit`'s pushes, then its pops: one tile."""
+            for st in ("push", "pop"):
+                stage[0] = st
+                emit()
+
+        def at(base, i):
+            """Trip `base + i` of a loop as an index, `i` an induction variable or None (trip 0)."""
+            if i is None:
+                return const_index(base) if isinstance(base, int) else base
+            if isinstance(base, int):
+                return i if not base else arith.AddIOp(i, const_index(base)).result
+            return arith.AddIOp(base, i).result
+
+        def moved(now, g, steps):
+            return ([i64_at(g, x, k) for x, k in zip(now[:3], steps[:3])]
+                    + [sweep_at(g, x, k) for x, k in zip(now[3:], steps[3:])])
+
+        def trips(m, k, body):
+            """`m` trips of `body(g)`, `g` the trip as an index, `k` trips a tile."""
+            def chunk(base, n):
+                tile(lambda: build_row_loop(n, lambda i: body(at(base, i))))
+            build_row_loop(m // k, lambda j: chunk(row_at(0, j, k), k))
+            if m % k:
+                chunk(m - m % k, m % k)
+
+        def rows(n, w, ss, ds, s0, d0, emit):
+            """`n` rows from `s0` and `d0`, `ss` and `ds` apart, `w` a push, in tiles of at most `cap`
+            elements: `emit(n, s0, d0)` a tile."""
+            c = cap // w * w
+            if not c:
+                return refuse(mode, move, f"a push of {w} elements is more than the {cap} slots of the "
+                                          f"output queue ({OUTPUT_KEY})")
+            build_row_loop(n // c, lambda j: tile(lambda: emit(c, row_at(s0, j, c * ss), row_at(d0, j, c * ds))))
+            if n % c:
+                k = n - n % c
+                tile(lambda: emit(n % c, past(s0, k * ss), past(d0, k * ds)))
+
+        def split(shape, now, dims, hs):
+            """One entry's sweep in tiles of at most `cap` elements."""
+            *_, ss, ds, n, w, _part = shape
+            size = n * len(hs) * math.prod(m for m, _ in dims)
+            if size <= cap:
+                return tile(lambda: nest(shape, now, dims, hs))
+            if dims:
+                (m, steps), inner = dims[0], dims[1:]
+                if size // m <= cap:
+                    return trips(m, cap // (size // m), lambda g: nest(shape, moved(now, g, steps), inner, hs))
+                return build_row_loop(m, lambda g: split(shape, moved(now, g, steps), inner, hs))
+            if len(hs) > 1:
+                for h in hs:
+                    split(shape, now, dims, [h])
+                return
+            add, lo, hi, si, di = now
+            rows(n, w, ss, ds, si, di, lambda k, s, d: emit_rows(shape[:5] + (k,) + shape[6:],
+                                                                (add, lo, hi, s, d), hs))
+
+        def split_mapped(src_of, runs, hs):
+            if sum(n for *_, n, _w in runs) * len(hs) <= cap:
+                return tile(lambda: emit_mapped(src_of, runs, hs))
+            for h in hs:
+                for s0, ss, d0, ds, n, w in runs:
+                    if n <= cap:
+                        tile(lambda: emit_mapped(src_of, [(s0, ss, d0, ds, n, w)], [h]))
+                    else:
+                        rows(n, w, ss, ds, s0, d0, lambda k, s, d: emit_mapped(src_of, [(s, ss, d, ds, k, w)], [h]))
+
+        units = [(n * crossings * math.prod(m for m, _ in dims or ()),
+                  lambda shape=shape, start=start, dims=dims: nest(
+                      shape, list(start), dims or ((1, (0,) * len(start)),), range(crossings)),
+                  lambda shape=shape, start=start, dims=dims: split(shape, list(start), dims, range(crossings)))
+                 for shape, start, dims in sweeps for n in [shape[5]]]
+        units += [(sum(n for *_, n, _w in runs) * crossings,
+                   lambda src_of=src_of, runs=runs: emit_mapped(src_of, runs, range(crossings)),
+                   lambda src_of=src_of, runs=runs: split_mapped(src_of, runs, range(crossings)))
+                  for src_of, runs in mapped]
+        held = []
+        for size, whole, cut in units + [(None, None, None)]:
+            if held and (size is None or size > cap or sum(s for s, _ in held) + size > cap):
+                tile(lambda held=held: [emit() for _, emit in held])
+                held = []
+            if size is None:
+                break
+            if size > cap:
+                cut()
+            else:
+                held.append((size, whole))
 
     move.erase()
     return True
