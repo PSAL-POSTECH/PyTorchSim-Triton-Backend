@@ -2,14 +2,14 @@
 their ops (pytorchsim_tpu) by one rule module an op family, in order: the MXU's dots (lower_matmul), the SFU's
 and lane-index unit's functions (lower_vector_functions), the XLU's reductions (lower_distributed_reduction),
 gathers (lower_gather) and moves (lower_xlu_moves), then a round, clamp and cast as one rounding convert
-(lower_round_convert) and the Misc unit's minimum and maximum (lower_extremes), last so that it takes those the
-rules before made too."""
+(lower_round_convert), an E4M3FN to and from f32 as the v6e converts (lower_fp8_convert), and the Misc unit's
+minimum and maximum (lower_extremes), last so that it takes those the rules before made too."""
 from ...passes.lower import ops_held
-from . import (lower_distributed_reduction, lower_extremes, lower_gather, lower_matmul, lower_round_convert,
-               lower_vector_functions, lower_xlu_moves)
+from . import (lower_distributed_reduction, lower_extremes, lower_fp8_convert, lower_gather, lower_matmul,
+               lower_round_convert, lower_vector_functions, lower_xlu_moves)
 
 RULES = (lower_matmul, lower_vector_functions, lower_distributed_reduction, lower_gather, lower_xlu_moves,
-         lower_round_convert, lower_extremes)
+         lower_round_convert, lower_fp8_convert, lower_extremes)
 
 
 def run(module, **opts):

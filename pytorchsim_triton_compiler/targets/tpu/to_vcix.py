@@ -233,6 +233,7 @@ TO_VCIX = {
     "pytorchsim_tpu.misc.pack": _pack,
     "pytorchsim_tpu.misc.unpack_lo": _unpack(8),
     "pytorchsim_tpu.misc.unpack_hi": _unpack(9),
+    "pytorchsim_tpu.misc.unpack_b11": _unpack(10),
     "pytorchsim_tpu.misc.minimum": _extreme(0),
     "pytorchsim_tpu.misc.maximum": _extreme(1),
     **{f"pytorchsim_tpu.sfu.{fn}": _sfu(*code) for fn, code in SFU_ENCODINGS.items()},

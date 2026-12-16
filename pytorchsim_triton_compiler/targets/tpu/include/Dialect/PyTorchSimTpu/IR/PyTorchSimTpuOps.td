@@ -61,6 +61,12 @@ def PyTorchSimTpu_MiscUnpackHiOp : PyTorchSimTpu_Op<"misc.unpack_hi"> {
   let results = (outs AnyVectorOfAnyRank:$wide);
 }
 
+def PyTorchSimTpu_MiscUnpackB11Op : PyTorchSimTpu_Op<"misc.unpack_b11"> {
+  let summary = "The first `vl` bytes of `words`, each an E4M3B11FNUZ, widened to f32 (vunpack.c.0.f8e4m3b11).";
+  let arguments = (ins AnyVectorOfAnyRank:$words, AnyTypeOf<[I32, I64]>:$vl);
+  let results = (outs AnyVectorOfAnyRank:$wide);
+}
+
 def PyTorchSimTpu_MiscMinimumOp : PyTorchSimTpu_Op<"misc.minimum"> {
   let summary = "The least of `lhs`' and `rhs`' f32 words, element by element over `vl`: a NaN if either is, -0 below +0 (vmin.f32).";
   let arguments = (ins AnyVectorOfAnyRank:$lhs, AnyVectorOfAnyRank:$rhs, AnyTypeOf<[I32, I64]>:$vl);
