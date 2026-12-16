@@ -19,11 +19,16 @@ TENSOR_SHAPES_TXT = "tog_tensor_shapes.txt"
 UNITS_TSV = "tog_unit_table.tsv"
 LOG = "togsim.log"
 
+#: Read from the end-of-run block (after "Simulation finished"): every core_stats_print_period_cycles TOGSim
+#: also prints the Vector unit and DMA lines for that period alone, and the first of those is not the run's.
 _STATS = {
     "total_cycles": r"Total execution cycles: (\d+)",
     "vector_active": r"Vector unit utilization\(%\): [\d.]+, active cycle: (\d+)",
     "dma_active": r"DMA active_cycles: (\d+)",
+    "dma_idle": r"DMA idle_cycles: (\d+)",
+    "dma_responses": r"DRAM BW: [\d.]+ GB/s \((\d+) responses\)",
 }
+_DRAM_BW = re.compile(r"DRAM BW: ([\d.]+) GB/s")
 
 _UNIT = re.compile(r"(Core \[(\d+)\]|Total) : (\S+) utilization\(%\): ([\d.]+), "
                    r"active_cycles: (\d+), idle_cycles: (-?\d+)$", re.M)
@@ -156,7 +161,10 @@ class TOGSimDevice(Device):
                 fh.write("".join("\t".join(str(f) for f in r) + "\n" for r in rows))
             cmd += ["--unit_table", units_tsv]
         text = _togsim(req, cmd, d)
-        result = {k: int(m.group(1)) for k, rx in _STATS.items() if (m := re.search(rx, text))}
+        final = text.rsplit("Simulation finished", 1)[-1]
+        result = {k: int(m.group(1)) for k, rx in _STATS.items() if (m := re.search(rx, final))}
+        if m := _DRAM_BW.search(final):
+            result["dram_bw_gbps"] = float(m.group(1))
         result["config"] = machine
         result["tile_cycles"] = [c for c, _ in table]
         if runs is not None:
