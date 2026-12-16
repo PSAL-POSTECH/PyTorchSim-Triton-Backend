@@ -305,7 +305,9 @@ def run_options(subtarget, workdir, cp_build, manifest=None, keys=None, **instea
     answers = {
         "model": lambda: _model(subtarget, cp_build),
         "machine_config": lambda: artifact(workdir, "machine_config", manifest=manifest),
-        "gem5_script": lambda: cp_model.gem5_script(subtarget.accel),
+        # a build a unit scheduler of the compiler placed (compiler.unit_scheduler) runs under the watchdog
+        "gem5_script": lambda: cp_model.gem5_script(subtarget.accel,
+                                                   watched=getattr(subtarget, "unit_scheduler", None) is not None),
     }
     wanted = list(answers) if keys is None else list(keys)
     unknown = sorted((set(instead) | set(wanted)) - set(answers))
