@@ -39,6 +39,16 @@ def batches(sizes, cap):
     return out
 
 
+#: how many XLUs a move's rounds take turns on (unsaid: one, whose pushes and pops name no unit)
+UNITS_KEY = "tpu_xlu_units"
+
+#: slots of finished results an XLU holds
+RESULT_KEY = OUTPUT_KEY
+
+#: a push or pop's unit (rd[3:0] of xlu_push, rs2 of xlu_pop), and the push that closes its tile (rd[4])
+UNIT_ATTR, LAST_ATTR = "unit", "last"
+
+
 def refuse(name, op, why):
     raise NotImplementedError(
         f"{name} cannot be lowered on the cross-lane unit ({why}); "

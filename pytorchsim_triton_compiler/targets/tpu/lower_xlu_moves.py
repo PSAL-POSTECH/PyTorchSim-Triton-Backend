@@ -10,7 +10,9 @@ from .units import lane_number
 from .xlu import (
     XLU_GATHER, XLU_PERMUTE, build_pop_rows, build_push_rows, build_row_loop, crossing_bits, crossing_words,
     element_from_words, MAPPED, crossings_of, lane_runs, permute_runs, round_rows, row_at)
-from .xlu_move import MODE_ATTR, OUTPUT_KEY, QUEUE_KEY, ROUNDS_ATTR, XLU_MOVE_OP, output_entries, refuse
+from .xlu_move import (
+    LAST_ATTR, MODE_ATTR, OUTPUT_KEY, QUEUE_KEY, RESULT_KEY, ROUNDS_ATTR, UNIT_ATTR, UNITS_KEY, XLU_MOVE_OP,
+    output_entries, refuse)
 
 import math  # noqa: E402
 
@@ -29,14 +31,28 @@ XLU_PIPELINE = "pytorchsim.xlu_pipeline"
 
 def run(module, *, subtarget, lmul=None, **_):
     """Every xlu_move lowered where it stands, a push or a pop a group of `lmul` registers at most:
-    the kernel's LMUL, which a spill's retry narrows."""
+    the kernel's LMUL, which a spill's retry narrows. A move runs its pushes ahead of its pops as far as the
+    machine's queue holds; under the generic unit scheduler (compiler.unit_scheduler) it is told of no queue, and
+    each pop follows its push."""
     from ...driver.machine import ISA_MAX_LMUL
-    queue = int(subtarget.cp[QUEUE_KEY]) if QUEUE_KEY in subtarget.cp else None
+    from . import generic_sched
+    generic = generic_sched.enabled(subtarget)
+    queue = int(subtarget.cp[QUEUE_KEY]) if QUEUE_KEY in subtarget.cp and not generic else None
+    units = (int(subtarget.cp.get(UNITS_KEY, 1)),
+             int(subtarget.cp[RESULT_KEY]) if RESULT_KEY in subtarget.cp else None)
     moves = _xlu_moves_in(module)
     cap = output_entries(subtarget) if moves else None
     for move, mode in moves:
         _lower_one_xlu_move(move, mode, subtarget.vector_lanes, subtarget.vlen_bits, cap, queue,
-                            ISA_MAX_LMUL if lmul is None else lmul)
+                            ISA_MAX_LMUL if lmul is None else lmul, units)
+    if generic and QUEUE_KEY in subtarget.cp:
+        # the queue is there and was not used: say why, in place of "states no" the lowering wrote
+        for op in walk_ops(module.body):
+            f = op.operation
+            if f.name == "func.func" and XLU_PIPELINE in f.attributes:
+                f.attributes[XLU_PIPELINE] = ir.StringAttr.get(
+                    f"the generic unit scheduler places the unit's pushes and pops (compiler.unit_scheduler: "
+                    f"{generic_sched.UNIT_SCHEDULER}): each pop follows its push here")
     return module
 
 
@@ -44,7 +60,7 @@ def _xlu_move_ends(move):
     return move.operands[0], move.operands[1]
 
 
-def _lower_one_xlu_move(move, mode, lanes, vlen, cap, queue=None, lmul=1):
+def _lower_one_xlu_move(move, mode, lanes, vlen, cap, queue=None, lmul=1, units=(1, None)):
     """`move` onto the unit. A permute is a move, its tile's result a slot an element pushed, so its tiles
     are bounded by `cap` (the output queue's slots, OUTPUT_KEY); a gather's or a transpose's is an exchange,
     whose result is a slot a lane, which the unit's output queue always holds."""
@@ -61,7 +77,7 @@ def _lower_one_xlu_move(move, mode, lanes, vlen, cap, queue=None, lmul=1):
     written = _get_written_rounds(move)
     if written is None:
         return refuse(mode, move, "no passes are written on it")
-    return _xlu_row_passes(move, lanes, vlen, mode, written, lmul)
+    return _xlu_row_passes(move, lanes, vlen, mode, written, lmul, units, queue)
 
 
 def _xlu_all_gather(move, lanes, vlen, lmul=1):
@@ -580,7 +596,11 @@ def _get_sweeps(plan):
         entries = folded
 
 
-def _xlu_row_passes(move, lanes, vlen, mode, passes, lmul=1):
+def _xlu_row_passes(move, lanes, vlen, mode, passes, lmul=1, units=(1, None), queue=None):
+    """Each pass's rounds (one per crossing word), a tile each: pushed, then popped. With `units` = (XLUs, result
+    slots each) of more than one XLU, round r goes to unit r % XLUs, its last push closes its tile, and the rounds are
+    software-pipelined: the pushes run `ahead` rounds before the pops, as many tiles a unit as its input queue
+    (`queue` elements) and its results (result slots) both hold, so its stages work while another result is taken."""
     from mlir.dialects import arith
     src, dst = _xlu_move_ends(move)
     elt = ir.MemRefType(src.type).element_type
@@ -589,13 +609,17 @@ def _xlu_row_passes(move, lanes, vlen, mode, passes, lmul=1):
     if not crossings:
         return refuse(mode, move, why)
     i64 = ir.IntegerType.get_signless(64)
-    per_reg = lmul * vlen // max(crossing_bits(elt), elem_bits(elt))
+    units, results = units
+    # With units, a 16-bit element crosses packed (the unit's exchange of 16-bit elements), not widened.
+    packed = units > 1 and bits == 16
+    per_reg = lmul * vlen // (bits if packed else max(crossing_bits(elt), elem_bits(elt)))
 
     with ir.InsertionPoint(move):
         src_bank = bank_view(src, lanes)
         dst_bank = bank_view(dst, lanes)
         pad = None
         import math
+        rounds = []
         for s_at, s_step, d_at, d_step, rows, wide in passes:
             nr_in = math.gcd(rows, per_reg) if s_step == 1 else 1
             nr_out = math.gcd(wide, per_reg) if d_step == 1 else 1
@@ -610,12 +634,51 @@ def _xlu_row_passes(move, lanes, vlen, mode, passes, lmul=1):
                    else arith.ConstantOp(i64, a64(nr_out)).result)
             pad = zero_of(elt) if pad is None else pad
             for h in range(crossings):
+                rounds.append((s_at, s_step, d_at, d_step, rows, wide, in_ty, out_ty, rvl_in, rvl, h))
+
+        def push(k):
+            s_at, s_step, _, _, rows, _, in_ty, _, rvl_in, _, h = rounds[k]
+            if units == 1:
                 build_push_rows(src_bank, s_at, s_step, rows, in_ty, rvl_in, h, bits,
                                 lambda w, r: XluPushOp(w, r, mode), pad)
-                build_pop_rows(dst_bank, d_at, d_step, wide, out_ty, rvl, h, bits, crossings,
-                               lambda t, r: XluPopOp(t, r, mode).result, pad)
+                return
+            build_push_rows(src_bank, s_at, s_step, rows, in_ty, rvl_in, h, bits,
+                            lambda w, r: _on_unit(XluPushOp(w, r, mode), k % units), pad,
+                            lambda w, r: _on_unit(XluPushOp(w, r, mode), k % units, last=True), packed)
+
+        def pop(k):
+            _, _, d_at, d_step, _, wide, _, out_ty, _, rvl, h = rounds[k]
+            build_pop_rows(dst_bank, d_at, d_step, wide, out_ty, rvl, h, bits, crossings,
+                           lambda t, r: (XluPopOp(t, r, mode) if units == 1
+                                         else _on_unit(XluPopOp(t, r, mode), k % units)).result, pad,
+                           packed)
+
+        # with no queue told (the generic unit scheduler places the pushes and pops), each pop follows its push
+        ahead = 0 if units == 1 or queue is None else units * _tiles_a_unit(rounds, queue, results, lanes) - 1
+        for k in range(len(rounds) + ahead):
+            if k < len(rounds):
+                push(k)
+            if k >= ahead:
+                pop(k - ahead)
     move.erase()
     return True
+
+
+def _tiles_a_unit(rounds, queue, results, lanes):
+    """Tiles one XLU can hold at once: as many as its input queue takes of the largest round's pushed rows and its
+    results take of an exchange's `lanes` slots; 1 when the results are unsaid."""
+    if results is None:
+        return 1
+    rows = max(r[4] for r in rounds)
+    return max(1, min(queue // max(rows, 1), results // lanes))
+
+
+def _on_unit(op, unit, last=False):
+    """`op`, an xlu.push or xlu.pop, on XLU `unit`; a push the `last` of its tile."""
+    op.operation.attributes[UNIT_ATTR] = ir.IntegerAttr.get(ir.IntegerType.get_signless(64), unit)
+    if last:
+        op.operation.attributes[LAST_ATTR] = ir.UnitAttr.get()
+    return op
 
 
 def _xlu_moves_in(module):

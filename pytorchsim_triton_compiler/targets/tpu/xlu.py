@@ -424,29 +424,37 @@ def rows_fit(bank, at, step, rows, nr):
     return 0 <= at and at + (rows // nr - 1) * nr * step + nr <= depth
 
 
-def build_push_rows(bank, at, step, rows, in_ty, rvl, h, bits, emit, pad):
+def build_push_rows(bank, at, step, rows, in_ty, rvl, h, bits, emit, pad, emit_last=None, packed=False):
     """`rows` rows of `bank` from row `at`, `step` apart, pushed `in_ty` at a time: word `h`, each by
-    `emit(word, rvl)`."""
+    `emit(word, rvl)`; the last by `emit_last(word, rvl)` when given (out of the loop, the tile's closing push).
+    `packed`: an element narrower than a word crosses at its own width, not widened to 32 bits."""
     nr = ir.VectorType(in_ty).shape[0]
     fits = rows_fit(bank, at, step, rows, nr)
 
-    def push(i):
+    def push(i, how=emit):
         v = transfer_read(in_ty, bank, [const_index(0), row_at(at, i, nr * step)], pad, fits)
-        emit(crossing_words(as_type(v, word_vector(in_ty)), bits)[h], rvl)
-    build_row_loop(rows // nr, push)
+        w = as_type(v, word_vector(in_ty))
+        how(w if packed else crossing_words(w, bits)[h], rvl)
+    n = rows // nr
+    if emit_last is None:
+        build_row_loop(n, push)
+        return
+    if n > 1:
+        build_row_loop(n - 1, push)
+    push(const_index(n - 1) if n > 1 else None, emit_last)
 
 
-def build_pop_rows(bank, at, step, rows, out_ty, rvl, h, bits, crossings, emit, pad):
+def build_pop_rows(bank, at, step, rows, out_ty, rvl, h, bits, crossings, emit, pad, packed=False):
     """`rows` rows popped into `bank` from row `at`, `step` apart, `out_ty` at a time: word `h`,
-    joined to the words before it, each by `emit(type, rvl)`."""
+    joined to the words before it, each by `emit(type, rvl)`; `packed` as build_push_rows."""
     nr = ir.VectorType(out_ty).shape[0]
-    cross_ty = ir.VectorType.get([nr], ir.IntegerType.get_signless(32))
+    cross_ty = ir.VectorType.get([nr], ir.IntegerType.get_signless(bits if packed else 32))
     fits = rows_fit(bank, at, step, rows, nr)
 
     def pop(i):
         got = emit(cross_ty, rvl)
         row = row_at(at, i, nr * step)
-        v = element_from_words(
+        v = got if packed else element_from_words(
             got, h, bits, word_vector(out_ty),
             None if crossings == 1 or not h else as_type(
                 transfer_read(out_ty, bank, [const_index(0), row], pad, fits), word_vector(out_ty)))
