@@ -39,14 +39,15 @@ FORMAT_E5M2 = FORMAT_E4M3 | E5M2_RD
 # the subtarget must state, and its delay in cycles, which it may.
 QUEUE_KEY, DELAY_KEY = "tpu_mxu_queue_entries", "tpu_mxu_delay_cycles"
 # The matrix unit's shape the subtarget must state (the model reads the same keys); the int8 rate only for an
-# int8 dot.
+# int8 dot; the 8-bit floats' rate under word_a_cycle, a word's (4) unless stated.
 REGISTERS_KEY, WORD_KEY, INT8_KEY = MXU_REGISTERS_KEY, "tpu_mxu_word_a_cycle", "tpu_mxu_int8_macs_per_pe"
+FP8_KEY = "tpu_mxu_fp8_rows_a_cycle"
 # Arrays of the unit: with two, a dot's K pairs go to them by twos and one pop takes both sums, or its N pairs by
 # twos where that leaves each array less of the dot (_spread), as the v6e gives each array half the panels.
 UNITS_KEY = "tpu_mxu_units"
 # The array a unit op is for (rd[3:0], a vpop's rs2) and a vpop that adds the next array's rows ([3]).
 ARRAY_ATTR, ADD_ATTR = "array", "add"
-Shape = namedtuple("Shape", "registers word_a_cycle int8_macs")
+Shape = namedtuple("Shape", "registers word_a_cycle int8_macs fp8_rows", defaults=(4,))
 
 
 def _stated(subtarget):
@@ -61,28 +62,35 @@ def _stated(subtarget):
 
 
 def _shape(subtarget):
-    """The subtarget's Shape, int8_macs None when unstated; refused, by key, when the registers or the word
-    are unstated, when R is not 1 or 2, or when a stated int8 rate is not 1 or 2."""
+    """The subtarget's Shape, int8_macs None and fp8_rows 4 when unstated; refused, by key, when the registers or
+    the word are unstated, R is not 1 or 2, an int8 rate not 1 or 2, an 8-bit float's not 2 or 4."""
     from ...contract.target import TargetError
     missing = [k for k in (REGISTERS_KEY, WORD_KEY) if k not in subtarget.cp]
     if missing:
         raise TargetError(f"{subtarget.name}: the coprocessor block does not state {', '.join(missing)}, the "
                           f"matrix unit's shape {NAME} builds the stream for")
     int8 = int(subtarget.cp[INT8_KEY]) if INT8_KEY in subtarget.cp else None
-    shape = Shape(int(subtarget.cp[REGISTERS_KEY]), bool(int(subtarget.cp[WORD_KEY])), int8)
+    fp8 = int(subtarget.cp.get(FP8_KEY, 4))
+    shape = Shape(int(subtarget.cp[REGISTERS_KEY]), bool(int(subtarget.cp[WORD_KEY])), int8, fp8)
     if shape.registers not in (1, 2):
         raise TargetError(f"{subtarget.name}: {REGISTERS_KEY} is {shape.registers}; an operand is one "
                           f"register or two")
     if int8 not in (None, 1, 2):
         raise TargetError(f"{subtarget.name}: {INT8_KEY} is {int8}; an int8 row a cycle is the work of one "
                           f"or two 16-bit rows")
+    if fp8 not in (2, 4):
+        raise TargetError(f"{subtarget.name}: {FP8_KEY} is {fp8}; 8-bit floats enter at a 16-bit word's rate or a "
+                          f"word of four a cycle")
     return shape
 
 
 def _rows_a_cycle(subtarget, shape, fmt, pack):
     """Rows of `fmt`, `pack` a word, that enter the array a cycle, as the model's rows_a_cycle: a word under
-    word_a_cycle, else a row; int8's tpu_mxu_int8_macs_per_pe times a 16-bit format's, refused unstated."""
+    word_a_cycle, else a row; int8's tpu_mxu_int8_macs_per_pe times a 16-bit format's, refused unstated; 8-bit
+    floats' tpu_mxu_fp8_rows_a_cycle under word_a_cycle."""
     from ...contract.target import TargetError
+    if fmt in (FORMAT_E4M3, FORMAT_E5M2):
+        return shape.fp8_rows if shape.word_a_cycle else 1
     if fmt != FORMAT_INT8:
         return pack if shape.word_a_cycle else 1
     if shape.int8_macs is None:
