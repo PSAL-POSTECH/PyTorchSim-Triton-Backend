@@ -40,6 +40,18 @@ _CANONICAL = "imafdgqlcbkjtpvh"
 # The machine file's mapping of the keys the compiler reads and TOGSim does not.
 COMPILER_KEY = "compiler"
 
+# compiler.unit_scheduler: unsaid (None), the target's own schedules of its units; "generic", every unit lowered
+# mechanically (each pop right behind its push) and placed by one scheduler from the units' declarations
+# (targets/tpu/generic_sched), a yardstick for the target's own schedules.
+UNIT_SCHEDULERS = (None, "generic")
+
+# The gem5 block's keys of the core's issue, which the generic unit scheduler's in-order issue clock reads too
+# (Subtarget.issue_width, Subtarget.lsq_request_entries; the block is the only source): instructions issued a cycle
+# (gem5's executeIssueLimit) and the LSQ's request queue (executeLSQRequestsQueueSize; a third vector load or store
+# of a cycle waits at 2). Unsaid: gem5's CPU class's own, and the scheduler's clock counts each op a fixed cost.
+GEM5_ISSUE_WIDTH_KEY = "vpu_issue_width"
+GEM5_LSQ_REQUESTS_KEY = "vpu_lsq_request_entries"
+
 # The cp key of the registers a matrix-unit operand spans (lower_matmul builds its stream for it).
 MXU_REGISTERS_KEY = "tpu_mxu_registers"
 
@@ -121,6 +133,17 @@ class Subtarget:
         return int(self.cp[MXU_REGISTERS_KEY]) * self.vector_lanes
 
     @property
+    def issue_width(self):
+        """gem5.vpu_issue_width: instructions the core issues a cycle, or None unsaid."""
+        return self.gem5.get(GEM5_ISSUE_WIDTH_KEY) if isinstance(self.gem5, dict) else None
+
+    @property
+    def lsq_request_entries(self):
+        """gem5.vpu_lsq_request_entries: the LSQ's request queue (load/store requests of one cycle it holds), or
+        None unsaid."""
+        return self.gem5.get(GEM5_LSQ_REQUESTS_KEY) if isinstance(self.gem5, dict) else None
+
+    @property
     def accel(self):
         """The accelerator extension, pytorchsim_<name>."""
         return next(e for e in self.isa if is_accel(e))
@@ -154,6 +177,9 @@ class Subtarget:
                        f"under the lane's scratchpad")
         if self.resident_operands < 0:
             bad.append(f"compiler.resident_operands={self.resident_operands} is negative")
+        if self.unit_scheduler not in UNIT_SCHEDULERS:
+            bad.append(f"compiler.unit_scheduler={self.unit_scheduler!r} is none of "
+                       f"{', '.join(repr(k) for k in UNIT_SCHEDULERS if k)} (unsaid: the target's own passes)")
         if self.max_lmul not in (1, 2, 4, 8):
             bad.append(f"vpu_max_lmul={self.max_lmul} is none of RVV's register groupings 1, 2, 4, 8")
         if self.vector_registers <= 0:
@@ -167,6 +193,11 @@ class Subtarget:
                 isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)
                 for k, v in self.gem5.items()):
             bad.append(f"gem5={self.gem5!r} is not a mapping of the gem5 machine's keys to numbers")
+        else:
+            for key in (GEM5_ISSUE_WIDTH_KEY, GEM5_LSQ_REQUESTS_KEY):
+                v = self.gem5.get(key)
+                if v is not None and (not isinstance(v, int) or v <= 0):
+                    bad.append(f"gem5.{key}={v!r} is not a positive count")
         if not isinstance(self.isa, list) or not all(isinstance(e, str) for e in self.isa):
             return bad + [f"isa={self.isa!r} is not a list of extension names"]
         isa_bad = _isa_problems(self.isa)
@@ -325,6 +356,7 @@ KEYS = (
     Key(("vpu_spad_buffers",), "spad_buffers", 2),
     Key((COMPILER_KEY, "spad_scoped_kb_per_lane"), "spad_scoped", 0, scale=1024),
     Key((COMPILER_KEY, "resident_operands"), "resident_operands", 1),
+    Key((COMPILER_KEY, "unit_scheduler"), "unit_scheduler", None, number=False),
     Key(("vpu_max_lmul",), "max_lmul", 8),
     Key(("vpu_vector_registers",), "vector_registers", 32),
     Key(("isa",), "isa", REQUIRED, number=False),

@@ -73,6 +73,12 @@ class KernelSpec:
     prefetch: tuple = ()
     """The inputs (spec.args indices) the graph copies into the scratchpad ahead of this kernel, beside the
     kernels before it: each a copy node, which the TOG reads instead of moving it. The binary still moves it."""
+    noalias: tuple = ()
+    """The arguments (spec.args indices) whose memory no other argument's meets, as LLVM's noalias argument or C's
+    restrict say it: what goes through one is touched through no other. The compiler may order the accesses of two
+    arguments one of which is listed as apart (the generic unit scheduler's may_alias); the launch refuses a
+    placement that lays such an argument over another (codegen/wrapper.py). () -- the default -- promises
+    nothing: any two arguments may be the same memory."""
 
     def __post_init__(self):
         if not self.parallel_axes:
@@ -99,6 +105,10 @@ class KernelSpec:
             raise ValueError(f"KernelSpec.prefetch is distinct indices of inputs, none on_chip, not "
                              f"{self.prefetch!r}: {self.name}")
         self.prefetch = got
+        got = tuple(self.noalias)
+        if not all(isinstance(a, int) and 0 <= a < len(self.args) for a in got) or len(set(got)) != len(got):
+            raise ValueError(f"KernelSpec.noalias is distinct indices into args, not {self.noalias!r}: {self.name}")
+        self.noalias = got
         if self.expect not in ("pass", "refuse", "blocked", "open"):
             raise ValueError(
                 "KernelSpec.expect is 'pass', 'refuse', 'blocked' or 'open', "
@@ -139,10 +149,10 @@ class KernelSpec:
 
 
 JSON_FIELDS = ("name", "signature", "args", "grid", "grid_rule", "graph_prefetch", "on_chip", "prefetch",
-               "parallel_axes", "extra")
+               "parallel_axes", "extra", "noalias")
 """What a JSON spec carries: what the pipeline reads of a kernel that the Triton IR does not hold --
 the signature's names and types, each tensor's role, dtype and shape, the grid, the rule, the
-prefetch, and the arguments the graph keeps on chip or copies ahead. No kernel, reference or inputs:
+prefetch, the arguments the graph keeps on chip or copies ahead, and those declared apart (noalias). No kernel, reference or inputs:
 a JSON spec is compiled, not checked."""
 
 
