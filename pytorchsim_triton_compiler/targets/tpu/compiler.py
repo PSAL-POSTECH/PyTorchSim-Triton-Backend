@@ -5,16 +5,17 @@ from . import pytorchsim_tpu
 from ..compiler import Target
 from . import (
     convert_pytorchsim_to_pytorchsim_tpu, xlu, lower_convert, lower_dma, lower_vector_functions,
-    round_dot_operands, schedule_mxu_stream, schedule_vpu_stream, to_vcix)
+    round_dot_operands, schedule_mxu_stream, schedule_vpu_loads, schedule_vpu_stream, to_vcix)
 
 
 class TpuTarget(Target):
     """The TPU: the 20-slot descriptor DMA, the XLU's moves, the MXU, SFU, lane-index unit and XLU rules, the
-    MXU's and EUP's schedules, and the resident operands' order (contract/copy_node)."""
+    MXU's, EUP's and loads' schedules, and the resident operands' order (contract/copy_node)."""
 
     TENSOR_PASSES = (round_dot_operands,)
     TRANSFORM_PASSES = (lower_convert,)
-    LOWER_PASSES = (convert_pytorchsim_to_pytorchsim_tpu, schedule_mxu_stream, schedule_vpu_stream)
+    LOWER_PASSES = (convert_pytorchsim_to_pytorchsim_tpu, schedule_mxu_stream, schedule_vpu_stream,
+                    schedule_vpu_loads)
 
     DMA_DIMS = lower_dma.DMA_DIMS
     INDEX_KEY = lower_dma.INDEX_KEY
