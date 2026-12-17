@@ -45,7 +45,7 @@ def build_cycle_binary(ctx, sample=SAMPLE_MLIR, out=CYCLE_BIN):
 
 def _same_widths_as_the_elf(ctx, lowered):
     """The cycle binary's widths against those the kernel object's ELF was built at; refused by name
-    where they differ: gem5 would time a tile Spike never ran."""
+    where they differ: gem5 would time a tile QEMU never ran."""
     from ..passes import widths
     from ..driver.stage import StageError
     try:

@@ -1,6 +1,6 @@
-"""A tl.device_assert stops the program on Spike with its message, a scalar one and a tensor one (each tile's
+"""A tl.device_assert stops the program on QEMU with its message, a scalar one and a tensor one (each tile's
 lanes reduced to one i1 first). Each case compiles tests/cases/mechanism/ops/ops_assert.py with one condition
-made false and reads the message in what Spike printed; the unchanged kernel runs to its end, and the binary
+made false and reads the message in what QEMU printed; the unchanged kernel runs to its end, and the binary
 gem5 times, which runs over data no one reads, holds none.
     python3 tests/runtime/assert_cases.py        exit 0 iff every case holds"""
 import os
@@ -16,7 +16,7 @@ KERNEL = os.path.join(ROOT, "tests/cases/mechanism/ops/ops_assert.py")
 
 
 def _run(replace=None, workdir=None, flags=()):
-    """(exit code, output) of the compile and Spike run of ops_assert.py, `replace` = (old, new) applied to it."""
+    """(exit code, output and stage log) of the compile and QEMU run of ops_assert.py, `replace` = (old, new) applied to it."""
     with open(KERNEL) as f:
         text = f.read()
     if replace:
@@ -29,7 +29,9 @@ def _run(replace=None, workdir=None, flags=()):
                                  repr(ROOT)))
         done = subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), path,
                                "--workdir", workdir or os.path.join(d, "w"), *flags], capture_output=True, text=True, cwd=ROOT)
-    return done.returncode, done.stdout + done.stderr
+        log = os.path.join(workdir or os.path.join(d, "w"), "stage.log")
+        said = open(log).read() if os.path.isfile(log) else ""
+    return done.returncode, done.stdout + done.stderr + said
 
 
 def _holding_asserts_run_to_the_end():
@@ -39,12 +41,12 @@ def _holding_asserts_run_to_the_end():
 
 def _a_false_scalar_assert_stops_with_its_message():
     code, out = _run(('tl.device_assert(n > 0, "n must be positive")', 'tl.device_assert(n < 0, "n must be positive")'))
-    return code != 0 and "Assertion `n must be positive` failed" in out and "[3/4] spike                   FAIL" in out, out[-400:]
+    return code != 0 and "Assertion `n must be positive` failed" in out and "[3/4] qemu                    FAIL" in out, out[-400:]
 
 
 def _a_false_tensor_assert_stops_with_its_message():
     code, out = _run(('tl.device_assert(x == x, "no nans")', 'tl.device_assert(x > 1000.0, "no nans")'))
-    return code != 0 and "Assertion `no nans` failed" in out and "[3/4] spike                   FAIL" in out, out[-400:]
+    return code != 0 and "Assertion `no nans` failed" in out and "[3/4] qemu                    FAIL" in out, out[-400:]
 
 
 def _several_tensor_asserts_of_two_axes_run_to_the_end():

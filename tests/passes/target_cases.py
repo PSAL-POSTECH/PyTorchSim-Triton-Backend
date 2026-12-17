@@ -75,7 +75,7 @@ def the_transform_asks_the_target_once_the_machine_is_known():
 
 
 # A target that writes only Target's abstract members (data movement, bank view, layout conversions),
-# borrowed from the tpu target; the case kernel run through the suite's driver (Spike and the torch compare).
+# borrowed from the tpu target; the case kernel run through the suite's driver (QEMU and the torch compare).
 _MINIMAL = r"""
 import os, runpy, sys
 root, case, work = sys.argv[1:4]

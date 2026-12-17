@@ -141,7 +141,7 @@ def render(rec, width=64):
     if any(tools.values()):
         out.append("")
         out.append("  external tools, summed over calls -- stage 7 runs "
-                   "several spikes at once")
+                   "several qemus at once")
         for stage, entries in tools.items():
             for tool, e in sorted(entries.items(), key=lambda kv: -kv[1]["seconds"]):
                 out.append(f"    {f'{stage}/{tool}':<{width - 4}} "

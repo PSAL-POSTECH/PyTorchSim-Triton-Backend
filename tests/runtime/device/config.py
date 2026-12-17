@@ -6,14 +6,12 @@ from pytorchsim_triton_compiler import toolchain
 from pytorchsim_triton_compiler.toolchain import TOGSIM_DIR
 
 
-# Spike and pk, the compiler's (the Coprocessor environment, COPROCESSOR_ENV_ROOT).
-SPIKE = toolchain.SPIKE
-PK = toolchain.PK
+# QEMU, the compiler's (the Coprocessor environment, COPROCESSOR_ENV_ROOT).
+QEMU = toolchain.QEMU
 
-# Overrides, unset by default: Spike's ISA, the model library (a full path), the machine yaml.
-SPIKE_ISA = os.environ.get("PYTORCHSIM_COMPILE_SPIKE_ISA") or None
+# Overrides, unset by default: the model library (a full path), the machine yaml.
 COPROCESSOR_MODEL = os.environ.get("PYTORCHSIM_COMPILE_COPROCESSOR_MODEL") or None
-MACHINE_CONFIG = os.environ.get("PYTORCHSIM_COMPILE_SPIKE_MACHINE_CONFIG") or None
+MACHINE_CONFIG = os.environ.get("PYTORCHSIM_COMPILE_QEMU_MACHINE_CONFIG") or None
 
 # Where the models live (the kernel object's accelerator names which; contract.vcix_model also names
 # the gem5 machine each is timed on).

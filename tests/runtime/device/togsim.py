@@ -116,7 +116,7 @@ def _togsim(req, cmd, d):
 
 class TOGSimDevice(Device):
     """Writes the cycle table (a row per call of each tile), the grid and each argument's bytes and
-    2-D shape beside tog.so, then runs TOGSim on the runtime attributes spike recorded."""
+    2-D shape beside tog.so, then runs TOGSim on the runtime attributes qemu recorded."""
 
     name = "togsim"
 

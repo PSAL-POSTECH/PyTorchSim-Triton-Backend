@@ -10,7 +10,7 @@ import yaml
 ADDRESS_MAP = ("spad_vaddr", "dram_base", "dram_size")
 
 
-# Each `isa` extension as (llc -mattr, gcc -march, Spike --isa) spell it; None: that tool takes none.
+# Each `isa` extension as (llc -mattr, gcc -march, the machine file's isa names) spell it; None: that tool takes none.
 # spad-vector-memory is the LLVM fork's: llc refuses a vector memory access outside the scratchpad's
 # address space, so one through a plain pointer fails to compile instead of reading another lane's bank.
 EXTENSIONS = {
@@ -20,18 +20,18 @@ EXTENSIONS = {
     "d": ("+d", "d", "d"),
     "c": ("+c", "c", "c"),
     "v": ("+v", "v", "v"),
-    "zvfh": ("+zvfh", "zfh", "zfh"),
+    "zvfh": ("+zvfh", "zfh", "zfh,zvfh"),
     "zvfbfmin": ("+zvfbfmin", None, "zvfbfmin"),
-    # Spike's fp8 at SEW=8 (format from vtype.altfmt); llc only assembles it, through Zvfofp8min's
+    # QEMU's fp8 at SEW=8 (format from vtype.altfmt); llc only assembles it, through Zvfofp8min's
     # vfncvt.f.f.q and e8alt, so the C wrapper's gcc takes none.
     "zvfp8": ("+experimental-zvfofp8min", None, "zvfp8"),
     "spad-vector-memory": ("+spad-vector-memory", None, None),
 }
 
-# pytorchsim_<name>: the accelerator, Coprocessor's model <name>; every one is LLVM's xsfvcp and
-# Spike's xcoprocessor adapter.
+# pytorchsim_<name>: the accelerator, Coprocessor's model <name>; every one is LLVM's xsfvcp, and QEMU's
+# custom instructions need no isa name.
 ACCEL_PREFIX = "pytorchsim_"
-ACCEL_SPELLING = ("+xsfvcp", None, "xcoprocessor")
+ACCEL_SPELLING = ("+xsfvcp", None, None)
 
 XLEN = 64
 
@@ -57,7 +57,7 @@ def is_accel(ext):
 
 
 def spelling(ext):
-    """(llc, gcc, Spike) spellings of one isa extension, or None when it is no known one."""
+    """(llc, gcc, machine file isa) spellings of one isa extension, or None when it is no known one."""
     if ext in EXTENSIONS:
         return EXTENSIONS[ext]
     if zvl_bits(ext) is not None:
@@ -177,7 +177,7 @@ class Subtarget:
         return bad
 
     def _spelled(self, tool):
-        """The extension names `tool` (0 llc, 1 gcc, 2 Spike) takes for `isa`, in its order, once."""
+        """The extension names `tool` (0 llc, 1 gcc, 2 the machine file's isa) takes for `isa`, in its order, once."""
         got = []
         for e in self.isa:
             name = spelling(e)[tool]
@@ -209,14 +209,15 @@ class Subtarget:
         """gcc's -mabi: doubles in registers when the machine has d, floats with f alone."""
         return f"lp{XLEN}" + ("d" if "d" in self.isa else "f" if "f" in self.isa else "")
 
-    def spike_isa(self):
-        """Spike's --isa: the extensions the ELF was compiled with, as Spike names them."""
-        return self._march(2)
-
-    def memory(self):
-        """Spike's -m regions: DRAM alone. The scratchpad is Spike's own buffer at its virtual
-        window, with no physical address."""
-        return [[self.dram_base, self.dram_size]]
+    def isa_string(self):
+        """The machine file's `isa`: Spike's spelling of the extensions without the vector length and the
+        accelerator, the single letters in canonical order (mafd as g), then the `_`-joined long names."""
+        names = [n for names in self._spelled(2) for n in names.split(",")]
+        names = list(dict.fromkeys(names))
+        letters = sorted((n for n in names if len(n) == 1), key=_CANONICAL.index)
+        if {"m", "a", "f", "d"} <= set(letters):
+            letters = ["g"] + [n for n in letters if n not in "mafd"]
+        return "_".join([f"rv{XLEN}" + "".join(letters)] + [n for n in names if len(n) > 1])
 
     def banked_bytes(self):
         """The whole scratchpad window, not one lane's share -- sim.h:74."""
@@ -240,10 +241,11 @@ class Subtarget:
         return said
 
     def write_model_yaml(self, path):
-        """This same machine in the spelling the accelerator model reads, for Spike's and gem5's
-        --machine-config: the core's keys, then the vcix block as it is."""
+        """This same machine in the spelling the accelerator model reads, for QEMU's and gem5's
+        --machine-config: the isa and the core's keys, then the vcix block as it is."""
         with open(path, "w") as f:
-            f.write(f"vpu_num_lanes: {self.vector_lanes}\n"
+            f.write(f"isa: {self.isa_string()}\n"
+                    f"vpu_num_lanes: {self.vector_lanes}\n"
                     f"vpu_spad_size_kb_per_lane: {self.spad_size // 1024}\n"
                     f"vpu_spad_base_vaddr: 0x{self.spad_vaddr:x}\n"
                     f"vpu_vector_length_bits: {self.vlen_bits}\n")

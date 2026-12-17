@@ -1,4 +1,4 @@
-"""Step binary: 10-lowered.mlir -> 11-<kernel>.elf, the ELF Spike runs, and kernel.json naming it.
+"""Step binary: 10-lowered.mlir -> 11-<kernel>.elf, the ELF QEMU runs, and kernel.json naming it.
 build.py lowers to LLVM IR, compiles, links and holds the result to its budgets; wrapper.py writes
 the C driver beside the kernel."""
 

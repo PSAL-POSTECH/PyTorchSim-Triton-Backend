@@ -1,4 +1,4 @@
-"""pytorchsim-triton-compiler -- compile a Triton kernel for the PyTorchSim NPU: the RISC-V ELF Spike
+"""pytorchsim-triton-compiler -- compile a Triton kernel for the PyTorchSim NPU: the RISC-V ELF QEMU
 runs and, with --tog, the tile-operation-graph (TOG) TOGSim simulates. Running them is the caller's --
 PyTorchSim, or tests/pytorchsim-compile."""
 import argparse

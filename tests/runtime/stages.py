@@ -1,4 +1,4 @@
-"""The stages that run what the compiler built: spike runs the kernel object and verify checks
+"""The stages that run what the compiler built: qemu runs the kernel object and verify checks
 what it computed; togcheck records the TOG and checks it (--tog); timing runs gem5 and TOGSim
 (--timing).
 
@@ -18,7 +18,7 @@ from .device import as_compiled
 
 
 class _Run:
-    """What spike hands verify: the reference inputs and where each tensor's .raw is. The
+    """What qemu hands verify: the reference inputs and where each tensor's .raw is. The
     compiler's Ctx knows nothing of either -- it builds the program, and this suite runs it."""
 
     def __init__(self, workdir):
@@ -34,9 +34,9 @@ def _run(ctx):
 
 
 # --------------------------------------------------------------------------
-# spike -- run the kernel object on Spike
+# qemu -- run the kernel object on QEMU
 # --------------------------------------------------------------------------
-def stage_spike(ctx):
+def stage_qemu(ctx):
     """Hand the compiled object to a device, having written its tensors first.
 
     BUILDING THE TENSORS IS NOT RUNNING THE KERNEL, and on a small kernel it is
@@ -61,10 +61,10 @@ def stage_spike(ctx):
         log=ctx.log,
         run=lambda stage, cmd, **kw: run_tool(ctx, stage, cmd, **kw),
         step=timer.PROF.step,
-        error=lambda message, **kw: StageError("spike", message, **kw))
+        error=lambda message, **kw: StageError("qemu", message, **kw))
 
-    device.get(ctx.spec.extra.get("device", "spike")).launch(req)
-    ctx.log("[spike] spike finished")
+    device.get(ctx.spec.extra.get("device", "qemu")).launch(req)
+    ctx.log("[qemu] qemu finished")
     return runtime
 
 
@@ -89,7 +89,7 @@ def _materialise_inputs(ctx, run):
         else:
             np.zeros(arg.numel, dtype=_np_dtype(arg.dtype)).tofile(p)
     _write_placement(ctx, run)
-    ctx.log(f"[spike] inputs written to {run.runtime_dir}")
+    ctx.log(f"[qemu] inputs written to {run.runtime_dir}")
 
 
 def _write_placement(ctx, run):
@@ -162,7 +162,7 @@ def stage_togcheck(ctx):
     """Record tog.so's callbacks and hold them against kernel.json and the post-vcix IR.
 
     THE COMPILER EMITS, THE SUITE RUNS: this dlopens what stage `tog` built,
-    which the compiler will not do, for the same reason `spike` lives here.
+    which the compiler will not do, for the same reason `qemu` lives here.
     """
     from . import tog_record
 

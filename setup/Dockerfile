@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 # Five stages, each FROM the one before, each a step list of setup/toolchain.sh:
-#   system     FROM the Coprocessor environment image (spike, gem5, RISC-V toolchain, pk):
+#   system     FROM the Coprocessor environment image (QEMU, gem5, RISC-V toolchain):
 #              the distribution layer (setup/system.sh)
 #   triton     LLVM 23 downloaded, triton v3.8.0 built -- tagged by setup/triton_tag.sh, built once per pin
 #   toolchain  TOGSim, the third_party/TOGSim submodule (setup/togsim.sh) -- tagged by setup/toolchain_tag.sh

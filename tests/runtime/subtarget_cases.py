@@ -27,9 +27,9 @@ class _Linked(Exception):
     pass
 
 
-def _build_argv(t):
+def _build_argv(t, links=None):
     """The llc and gcc argv build.build_elf spells for `t`, the tools recorded instead of run, the ones it
-    starts beside another (start_tool) among them."""
+    starts beside another (start_tool) among them; the gcc argv whole into `links`."""
     from pytorchsim_triton_compiler.driver import machine
     from pytorchsim_triton_compiler import toolchain
     from pytorchsim_triton_compiler.codegen import build
@@ -71,6 +71,8 @@ def _build_argv(t):
         machine._LAZY.update(saved[3])
     llc = [c for c in ran if c[0] == toolchain.LLC]
     gcc = [c for c in ran if c[0] == toolchain.RISCV_GCC]
+    if links is not None:
+        links.extend(gcc)
     return ([a for c in llc for a in c if a.startswith("-mattr=")],
             [a for c in gcc for a in c if a.startswith("-march=")])
 
@@ -86,6 +88,23 @@ def _build_takes_isa():
     return ok, {"tpuv6e": [mattr[:1], march], "lean": [lean_mattr[:1], lean_march]}
 
 
+def _linux_driver_links_musl_static():
+    """The driver links through musl's specs, static and not position-independent: a Linux program, which QEMU
+    linux-user and gem5 SE both run."""
+    from pytorchsim_triton_compiler import toolchain
+    v6e, saved = _target.load(V6E), toolchain.RISCV_MUSL_SPECS
+    with tempfile.NamedTemporaryFile() as specs:
+        toolchain.RISCV_MUSL_SPECS = specs.name
+        try:
+            links = []
+            _build_argv(v6e, links)
+        finally:
+            toolchain.RISCV_MUSL_SPECS = saved
+        got = links[0][1:5]
+        ok = got == ["-specs", specs.name, "-static", "-no-pie"]
+    return ok, got
+
+
 def _manifest_states_the_machine_once():
     """kernel.json carries the subtarget and no `run`; what a device runs under is run_options() of the
     subtarget as compiled, the machine.yml beside it included."""
@@ -98,9 +117,10 @@ def _manifest_states_the_machine_once():
         run = ko.run_options(back, d, config.COPROCESSOR_BUILD, got)
         yml = open(run["machine_config"]).read()
         machine_config = run["machine_config"].replace(d, "<d>")
-    ok = (got["format"] == 11 and "run" not in got and back.file == t.file
-          and run["spike_isa"] == "rv64gcv_zfh_zvfbfmin_zvfp8_xcoprocessor"
-          and run["memory"] == "0x80000000:0x1900000000"
+    ok = (got["format"] == ko.FORMAT == 13 and "run" not in got and back.file == t.file
+          and "qemu_cpu" not in run
+          and yml.splitlines()[0] == "isa: rv64gcv_zfh_zvfh_zvfbfmin_zvfp8"
+          and f"vpu_vector_length_bits: {t.vlen_bits}" in yml.splitlines()
           and os.path.basename(run["model"]) == "libtpuv6e.so"
           and machine_config == "<d>/machine.yml" and "tpu_mxu_queue_entries: 512" in yml
           and got["target"]["isa"] == t.isa and got["target"]["vpu_num_lanes"] == 128)
@@ -119,16 +139,15 @@ def _override_is_not_as_compiled():
                     "target": dict(t.as_dict(), name=t.name, file=t.file), "args": [],
                     "scalars": [], "artifacts": {"machine_config": "machine.yml"}}
         req = base.Launch(d, manifest, d, {}, log=said.append, run=None)
-        saved = config.COPROCESSOR_BUILD, config.SPIKE_ISA, config.COPROCESSOR_MODEL
-        config.COPROCESSOR_BUILD, config.SPIKE_ISA, config.COPROCESSOR_MODEL = d, "rv64gcv", "/other/lib.so"
+        saved = config.COPROCESSOR_BUILD, config.COPROCESSOR_MODEL
+        config.COPROCESSOR_BUILD, config.COPROCESSOR_MODEL = d, "/other/lib.so"
         try:
             run = as_compiled.run_options(req)
         finally:
-            config.COPROCESSOR_BUILD, config.SPIKE_ISA, config.COPROCESSOR_MODEL = saved
-    ok = (run["spike_isa"] == "rv64gcv" and run["model"] == "/other/lib.so"
-          and run["memory"] == "0x80000000:0x1900000000"
-          and len(said) == 2 and all(line.endswith(": not as compiled") for line in said))
-    return ok, {"isa": run["spike_isa"], "model": run["model"], "said": said}
+            config.COPROCESSOR_BUILD, config.COPROCESSOR_MODEL = saved
+    ok = (run["model"] == "/other/lib.so"
+          and len(said) == 1 and all(line.endswith(": not as compiled") for line in said))
+    return ok, {"model": run["model"], "said": said}
 
 
 def _isa_states_one_vector_length_and_one_accelerator():
@@ -262,9 +281,9 @@ def _gem5_machine_is_the_models():
     return ok, {"machines": got, "refused": refused}
 
 
-def _no_model_is_refused_before_spike():
+def _no_model_is_refused_before_qemu():
     from runtime.device import base, config
-    from runtime.device.spike import SpikeDevice
+    from runtime.device.qemu import QemuDevice
     t = _target.load(V6E)
     ran = []
     with tempfile.TemporaryDirectory() as d:
@@ -277,7 +296,7 @@ def _no_model_is_refused_before_spike():
                           run=lambda stage, cmd, **kw: ran.append(cmd))
         saved, config.COPROCESSOR_BUILD, config.COPROCESSOR_MODEL = (config.COPROCESSOR_BUILD, config.COPROCESSOR_MODEL), d, None
         try:
-            SpikeDevice().launch(req)
+            QemuDevice().launch(req)
             refused = None
         except base.DeviceError as e:
             refused = str(e).replace(d, "<d>")
@@ -427,7 +446,7 @@ CASES = {"build_takes_isa_from_target": _build_takes_isa,
          "vcix_block_verbatim": _vcix_block_reaches_the_model_as_it_is,
          "model_found_by_descriptor": _model_found_by_its_descriptor,
          "gem5_machine_is_the_models": _gem5_machine_is_the_models,
-         "no_model_refused_before_spike": _no_model_is_refused_before_spike,
+         "no_model_refused_before_qemu": _no_model_is_refused_before_qemu,
          "togsim_given_compiled_file": _togsim_given_the_compiled_file,
          "manifest_file_states_its_snapshot": _manifest_file_must_state_its_snapshot,
          "bare_name_is_a_togsim_config": _bare_name,
@@ -436,7 +455,8 @@ CASES = {"build_takes_isa_from_target": _build_takes_isa,
          "default_target_is_one_statement": _default_target_is_one_statement,
          "dma_load_latency_is_togsims_key": _dma_load_latency_is_togsims_key,
          "as_dict_records_every_key_parse_reads": _as_dict_records_every_key_parse_reads,
-         "max_lmul_change_refuses_old_object": _max_lmul_change_refuses_old_object}
+         "max_lmul_change_refuses_old_object": _max_lmul_change_refuses_old_object,
+         "linux_driver_links_musl_static": _linux_driver_links_musl_static}
 
 
 def main():

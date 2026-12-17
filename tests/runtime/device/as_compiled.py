@@ -5,9 +5,8 @@ from pytorchsim_triton_compiler.contract import target as _target
 from pytorchsim_triton_compiler.contract import vcix_model
 from . import config
 
-_OVERRIDES = (("spike_isa", "the ISA", "PYTORCHSIM_COMPILE_SPIKE_ISA", lambda: config.SPIKE_ISA),
-              ("model", "the model", "PYTORCHSIM_COMPILE_COPROCESSOR_MODEL", lambda: config.COPROCESSOR_MODEL),
-              ("machine_config", "the machine yaml", "PYTORCHSIM_COMPILE_SPIKE_MACHINE_CONFIG",
+_OVERRIDES = (("model", "the model", "PYTORCHSIM_COMPILE_COPROCESSOR_MODEL", lambda: config.COPROCESSOR_MODEL),
+              ("machine_config", "the machine yaml", "PYTORCHSIM_COMPILE_QEMU_MACHINE_CONFIG",
                lambda: config.MACHINE_CONFIG))
 
 
@@ -21,7 +20,7 @@ def subtarget(req):
 
 
 def run_options(req, keys=None):
-    """Spike's --isa and -m, the model library, its --machine-config and the gem5 script (or only
+    """the model library, its machine config and the gem5 script (or only
     `keys` of them), as the compiler answers them for the object's subtarget; refuses when the vcix
     build has no such model."""
     t = subtarget(req)
