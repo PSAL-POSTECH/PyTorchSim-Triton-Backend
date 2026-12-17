@@ -29,7 +29,8 @@ FORBIDS = mm.MATMUL_OPS
 
 MARKERS = FORBIDS
 
-# The operand formats the unit takes (the mxu ops' `format`); a pop's is FORMAT_F32 (singles) or FORMAT_INT8 (int32).
+# The operand formats the unit takes (the mxu ops' `format`): int8, 8-bit floats and bf16; 0 is no operand format
+# (an f32 operand is rounded to bf16 first, round_dot_operands). A pop's is FORMAT_F32 (singles) or FORMAT_INT8 (int32).
 FORMAT_F32, FORMAT_INT8, FORMAT_E4M3, FORMAT_BF16 = 0, 1, 2, 3
 FORMAT_E5M2 = FORMAT_E4M3 | E5M2_RD
 
@@ -423,17 +424,17 @@ def _format(elt):
         return FORMAT_BF16
     if _get_fp8_format(elt) is not None:
         return _get_fp8_format(elt)
-    return FORMAT_INT8 if _is_int8(elt) else FORMAT_F32
+    return FORMAT_INT8
 
 
 def _pack(elt):
-    """Rows of `elt` in one of the unit's words: 1 f32, 2 bf16, 4 int8, E4M3 or E5M2; 0 for a type it has no
-    format for, f16 among them."""
+    """Rows of `elt` in one of the unit's words: 2 bf16, 4 int8, E4M3 or E5M2; 0 for a type it has no
+    format for, f32 and f16 among them."""
     if isinstance(elt, ir.BF16Type):
         return 2
     if _get_fp8_format(elt) is not None or _is_int8(elt):
         return 4
-    return 1 if isinstance(elt, ir.F32Type) else 0
+    return 0
 
 
 def _is_int8(elt):
@@ -466,7 +467,7 @@ def _refuse(op, M, K, rows, pack, queue, elt, acc_elt):
     ends inside a word, or queues of `queue` rows that hold less than one input."""
     if not _pack(elt):
         raise mm.ArrayRefusal(
-            f"the matrix unit takes words of one f32, two bf16, or four int8 or 8-bit floats, "
+            f"the matrix unit takes words of two bf16, or four int8 or 8-bit floats, "
             f"not {elt}: {op}")
     if elem_bits(acc_elt) != 32:
         raise mm.ArrayRefusal(f"the matrix unit pops f32 or int32, and C is {acc_elt}: {op}")
@@ -489,8 +490,8 @@ def _tail(d, tile):
 
 
 def _refuse_formats(elt, acc_elt, b_elt):
-    """Element types the unit has no format for: its words are f32, four int8, four fp8 or two bf16
-    (formats 0 to 3), one per push, and its pops, int32 of an int8 dot and f32 of the rest, are added into C."""
+    """Element types the unit has no format for: its words are four int8, four fp8 or two bf16
+    (formats 1 to 3), one per push, and its pops, int32 of an int8 dot and f32 of the rest, are added into C."""
     if b_elt != elt:
         raise NotImplementedError(
             f"matmul operands A ({elt}) and B ({b_elt}) have "
@@ -500,10 +501,11 @@ def _refuse_formats(elt, acc_elt, b_elt):
         raise NotImplementedError(
             f"a bf16 accumulator ({acc_elt}): the pop is added into C, and bf16 arithmetic "
             f"has no instruction on this machine; accumulate in f32")
-    if isinstance(elt, ir.F16Type):
+    if isinstance(elt, (ir.F16Type, ir.F32Type, ir.F64Type)):
         raise NoMatrixFormat(
-            f"an f16 matmul has no format on the matrix unit: its words are f32, four int8, four fp8 or "
-            f"two bf16 (Coprocessor examples/tpu/mxu.hpp, formats 0 to 3)")
+            f"an {elt} matmul has no format on the matrix unit: its words are four int8, four fp8 or "
+            f"two bf16 (Coprocessor examples/tpu/mxu.hpp, formats 1 to 3); an f32 dot's operands are "
+            f"rounded to bf16 before it (round_dot_operands)")
     if _is_int8(elt):
         if not (isinstance(acc_elt, ir.IntegerType) and elem_bits(acc_elt) == 32):
             raise NoMatrixFormat(f"an int8 matmul sums into the int32 the matrix unit pops, not {acc_elt}")

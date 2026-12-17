@@ -51,6 +51,9 @@ class Target(abc.ABC):
     TO_VCIX = {}
 
     # Layer B: the target's own passes, each a module with run(module, **opts), in the order they run.
+    TENSOR_PASSES = ()
+    """The passes transform runs before the common ones, on the tiles 07-regularized holds; none here."""
+
     @property
     @abc.abstractmethod
     def TRANSFORM_PASSES(self):

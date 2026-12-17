@@ -1,15 +1,16 @@
 """pytorchsim-bufferize: tensor -> memref, and the repair of what that leaves behind. First an all-parallel
 linalg op whose body never reads its init takes as init an input of the same type read through the same map,
 so bufferize may write where it reads (one-shot-bufferize's conflict analysis decides whether it does). Last,
-while dots and reductions still stand, the buffers only they read are stamped PREFETCH_OPERAND for
-pytorchsim-plan-copy-node (mark_prefetch_operands); that changes no op."""
+while dots and reductions still stand, the buffers only they read (a dot's operand through the bf16 rounding
+in front of it included) are stamped PREFETCH_OPERAND for pytorchsim-plan-copy-node (mark_prefetch_operands);
+that changes no op."""
 
 from ...dialect.pytorchsim import effects_on
 from ..utils.bank_layout import SPAD_SPACE, in_scratchpad
 from ..utils.ir_utils import (
-    CONDITION_VALUES, DOT_OP, FOR_ARGS, FOR_INITS, funcs, get_condition_forwarded, indexing_maps, is_memref,
-    is_view, iterator_types, view_source, name_of, op_of, operand_segments, parallel_iterator, reassoc_groups,
-    unread_destinations, walk, reads_through_this_operand, writes_through_this_operand)
+    CONDITION_VALUES, DOT_OP, FOR_ARGS, FOR_INITS, elem_type, funcs, get_condition_forwarded, indexing_maps,
+    is_memref, is_view, iterator_types, view_source, name_of, op_of, operand_segments, parallel_iterator,
+    reassoc_groups, unread_destinations, walk, reads_through_this_operand, writes_through_this_operand)
 
 FORBIDS = ("tensor.*", "bufferization.*")
 
@@ -940,15 +941,22 @@ class OperandUnallocated(Exception):
 
 def mark_prefetch_operands(module):
     """Stamp PREFETCH_OPERAND with its uses' output elements, or PREFETCH_OPERAND_NOT with the other reader,
-    on the allocating op of every dot's A and B and every reduction's inputs; refuse one that has none."""
+    on the allocating op of every dot's A and B and every reduction's inputs; refuse one that has none. A dot
+    operand that only a rounding cast writes (_rounding_casts: an f32 tile rounded to bf16 in front of the dot,
+    the kernel's .to(tl.bfloat16) or round_dot_operands') stands for the buffer the cast reads, and the cast's
+    read of it counts as the dot's: that buffer is what a copy node holds."""
     from mlir.ir import BlockArgument, IntegerAttr, IntegerType, StringAttr
     from ...dialect.pytorchsim import view_root
     for func in funcs(module):
         ops = list(walk(func.operation))
-        roots, uses = {}, {}
+        casts = _rounding_casts(ops)
+        roots, uses, through = {}, {}, set()
         for op in ops:
             for k in _read_operands(op):
                 root = view_root(op.operands[k])
+                if root in casts and name_of(op) == DOT_OP:
+                    through.add(root)
+                    root = casts[root]
                 if isinstance(root, BlockArgument):
                     raise OperandUnallocated(f"operand {k} of the {op.name} at {op.location} views a block "
                                              f"argument, no allocated buffer")
@@ -958,6 +966,8 @@ def mark_prefetch_operands(module):
             if is_view(op):
                 continue
             mine = set(_read_operands(op))
+            if _rounding_cast(op) is not None and view_root(op.operands[1]) in through:
+                mine.add(0)
             for k, v in enumerate(op.operands):
                 if k in mine or not in_scratchpad(v.type) or roots.get(view_root(v), "") is not None:
                     continue
@@ -970,6 +980,52 @@ def mark_prefetch_operands(module):
             else:
                 root.owner.attributes[PREFETCH_OPERAND_NOT] = StringAttr.get(other)
     return module
+
+
+def _rounding_cast(op):
+    """(the f32 buffer read, the bf16 buffer written) when `op` is an elementwise linalg.generic of one input
+    and one init, every map one map and every iterator parallel, whose body only rounds its input to bf16
+    (arith.truncf f32 -> bf16); else None."""
+    from mlir.dialects import linalg
+    from mlir.ir import BF16Type, F32Type
+    if not isinstance(op.opview, linalg.GenericOp) or len(op.operands) != 2 or not is_memref(op.operands[0]):
+        return None
+    maps, its = indexing_maps(op), iterator_types(op)
+    if maps is None or its is None or maps[0] != maps[1] or any(i != parallel_iterator() for i in its):
+        return None
+    body = list(op.regions[0].blocks[0].operations)
+    if [name_of(o) for o in body] != ["arith.truncf", "linalg.yield"]:
+        return None
+    arg = op.regions[0].blocks[0].arguments[0]
+    if body[0].operands[0] != arg or body[1].operands[0] != body[0].results[0]:
+        return None
+    src, dst = op.operands[0], op.operands[1]
+    if not (isinstance(elem_type(src), F32Type) and isinstance(elem_type(dst), BF16Type)):
+        return None
+    return src, dst
+
+
+def _rounding_casts(ops):
+    """The buffer each rounding cast of `ops` writes -> the buffer it reads, for a written buffer no other op of
+    `ops` writes: the f32 tile a dot's bf16 operand is rounded from."""
+    from mlir.ir import BlockArgument
+    from ...dialect.pytorchsim import effects_on, view_root
+    found = {}
+    for op in ops:
+        got = _rounding_cast(op)
+        if got is not None:
+            src = view_root(got[0])
+            if not isinstance(src, BlockArgument):
+                found.setdefault(view_root(got[1]), []).append(src)
+    sole = {dst: srcs[0] for dst, srcs in found.items() if len(srcs) == 1}
+    writers = {}
+    for op in ops:
+        if is_view(op):
+            continue
+        for dst in {view_root(v) for v in op.operands if is_memref(v) and view_root(v) in sole
+                    and effects_on(op, v) & {"write", "unknown"}}:
+            writers[dst] = writers.get(dst, 0) + 1
+    return {dst: src for dst, src in sole.items() if writers.get(dst) == 1}
 
 
 def _output_elements(op):
