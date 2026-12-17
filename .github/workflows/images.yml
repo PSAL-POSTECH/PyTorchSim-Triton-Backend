@@ -410,8 +410,6 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           SHA: ${{ env.HEAD_SHA }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          ON_MAIN: ${{ github.ref == 'refs/heads/main' }}
-          REF: ${{ github.ref_name }}
         run: |
           prev=(); [ -f baseline/error-targets.json ] && prev=(--previous baseline/error-targets.json)
           declare -A dir=([qwen3_8b_ops]=qwen3_8b [layer_moe_ops]=layer)
@@ -424,10 +422,8 @@ jobs:
           } > error-targets.md
           export PREV_SHA=$(cat baseline/commit 2>/dev/null)
           cat error-targets.md >> "$GITHUB_STEP_SUMMARY"
-          if [ "$EVENT" = push ] && [ "$ON_MAIN" != true ]; then exit 0; fi
-          if [ "$EVENT" = workflow_dispatch ]; then
-            case "$REF" in claude/*) EVENT=probe ;; *) exit 0 ;; esac
-          fi
+          # The tracker issue is off (the error loop is paused): only a pull request gets its table.
+          [ "$EVENT" = pull_request ] || exit 0
           TABLE=error-targets.md JSON=error-targets.json bash .github/error_tracker.sh
       - if: ${{ !cancelled() && hashFiles('error-targets.json') != '' }}
         uses: actions/upload-artifact@v4
