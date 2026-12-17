@@ -21,7 +21,7 @@ def kernel():
     @triton.jit
     def vcix_half_lanes_kernel(x_ptr, o_ptr, M: tl.constexpr, N: tl.constexpr):
         offs = tl.arange(0, M)[:, None] * N + tl.arange(0, N)[None, :]
-        y = pytorchsim.vcix("v.iv", opcode=3, imm=0, args=[tl.load(x_ptr + offs)], layout=HALF)
+        y = pytorchsim.vcix("v.iv", opcode=2, imm=8, args=[tl.load(x_ptr + offs)], layout=HALF)
         tl.store(o_ptr + offs, y)
 
     return vcix_half_lanes_kernel
@@ -29,19 +29,19 @@ def kernel():
 
 def make_inputs(torch, seed=0):
     g = torch.Generator().manual_seed(seed)
-    return {"x": torch.randn(M, N, generator=g, dtype=torch.float32)}
+    return {"x": torch.randint(0, 1 << 30, (M, N), generator=g, dtype=torch.int32)}
 
 
 def reference(inputs):
     import torch
-    return {"o": torch.exp(inputs["x"])}
+    return {"o": inputs["x"]}
 
 
 SPEC = KernelSpec(
     name="vcix_half_lanes_kernel", kernel=kernel,
-    signature={"x_ptr": "*fp32", "o_ptr": "*fp32", "M": "constexpr", "N": "constexpr"},
+    signature={"x_ptr": "*i32", "o_ptr": "*i32", "M": "constexpr", "N": "constexpr"},
     constexprs={"M": M, "N": N},
-    args=[Arg("x", IN, "float32", (M, N)), Arg("o", OUT, "float32", (M, N))],
+    args=[Arg("x", IN, "int32", (M, N)), Arg("o", OUT, "int32", (M, N))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
     expect="refuse",
     expect_stop=Stop("triton-compile", Reason.TRITON_PASS_FAILED),

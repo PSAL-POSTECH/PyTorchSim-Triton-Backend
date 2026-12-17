@@ -430,8 +430,8 @@ PASS  tests/cases/mechanism/unstructured/unstructured_fail_addptr_in_if.py refus
 PASS  tests/cases/mechanism/unstructured/unstructured_fail_cat.py    refused by design -- OUR convert_unsupported_pointers stops it first: `a tile of pointers passes thro
 PASS  tests/cases/mechanism/unstructured/unstructured_fail_other_from_load.py refused by design -- OUR refusal is what stops it: `a tensor tt.load whose other= varies per element 
 PASS  tests/cases/mechanism/unstructured/unstructured_fail_ptrtoint_tensor.py 0
+PASS  tests/cases/mechanism/vcix/vcix_lane_layout.py            0
 PASS  tests/cases/mechanism/vcix/vcix_layout_the_machine_cannot_take.py refused by design -- pytorchsim-anchor-layouts: the kernel's vcix layout puts 64 threads in a warp and 
-PASS  tests/cases/mechanism/vcix/vcix_vexp_lane_layout.py            4.76837e-07
 PASS  tests/cases/mechanism/vcix/vcix_xlu_broadcast_big_tile.py      0
 PASS  tests/cases/mechanism/vcix/vcix_xlu_broadcast_lane0.py         0
 PASS  tests/cases/smoke/add.py                                       0
