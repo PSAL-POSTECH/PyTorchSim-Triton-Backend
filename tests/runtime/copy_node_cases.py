@@ -1,4 +1,4 @@
-"""ops_resident_matmul built and timed: the object lists B's copy node (one whole load), the kernel's TOG
+"""ops_resident_matmul built and timed: the object lists B's copy node (one whole load and its wait), the kernel's TOG
 reads B held, togcheck takes that only as declared, and the timing stage and simulate_shapes count the copy
 node beside the kernel; stated graph_prefetch () holds nothing, (0,) (A, streamed) stops.
 python3 tests/runtime/copy_node_cases.py        exit 0 iff every case holds"""
@@ -47,11 +47,13 @@ def the_copy_node_states_b_over_the_lanes_and_the_kernel_its_elf(wd, manifest):
     assert kernel == {elf} and elf >= -(-B_BYTES // lanes), (kernel, elf)
 
 
-def the_copy_node_is_one_load_of_b_whole(wd, manifest):
+def the_copy_node_is_one_load_of_b_whole_and_its_wait(wd, manifest):
     events = tog_record.record_copy_node(wd, ko.copy_nodes(manifest)[0])
-    got = [(e["op"], e.get("dir"), e.get("arg"), e.get("offset"), e.get("dims"), e.get("strides")) for e in events
-           if e["op"] != "attributes"]
-    assert got == [("dispatch",) + (None,) * 5, ("dma", 0, B, 0, [B_BYTES // 2], [1])], got
+    got = [(e["op"], e.get("dir"), e.get("arg"), e.get("offset"), e.get("dims"), e.get("strides"), e.get("bytes"))
+           for e in events if e["op"] != "attributes"]
+    assert got == [("dispatch",) + (None,) * 6, ("dma", 0, B, 0, [B_BYTES // 2], [1], B_BYTES),
+                   ("barrier",) + (None,) * 5 + (B_BYTES,)], got
+    assert [e["consume"] for e in events if e["op"] == "barrier"] == [B_BYTES], events
 
 
 def the_kernel_loads_no_b_and_reads_its_held_buffer(wd, manifest):
@@ -60,28 +62,24 @@ def the_kernel_loads_no_b_and_reads_its_held_buffer(wd, manifest):
     loads = [e for e in events if e["op"] == "dma" and e["dir"] == 0]
     assert loads and all(e["arg"] != B for e in loads), loads
     assert any(held in e["read"] for e in events if e["op"] == "compute"), held
-    assert not any(held in e.get("write", []) for e in events), held
+    assert not any(held in tog_record.writes(e) for e in events), held
 
 
-def each_reload_waits_for_the_compute_that_read_its_buffer(wd, manifest):
-    """Breaks if the streamed loads of a kernel that holds an operand run ahead of their readers: in a
-    16384x4096x4096 resident mm they overtake the one buffer each the ELF has for them.
-    """
-    events = tog_record.record(wd, ko.shape_args(manifest))
-    loads = [e for e in events if e["op"] == "dma" and e["dir"] == 0]
-    for e in loads:
-        token = [b for b in e["read"] if b not in e["write"]]
-        assert len(token) == 1, e
-        assert any(token[0] in c["write"] and set(e["write"]) & set(c["read"]) for c in events if c["op"] == "compute"), e
-
-
-def each_compute_updates_what_it_writes_in_place(wd, manifest):
-    """Breaks if a compute of a kernel that holds an operand writes a new version of its output tile: in a
-    16384x4096x4096 resident mm the 16 pops of one tile pile 16 versions of it, where the ELF has one."""
-    events = tog_record.record(wd, ko.shape_args(manifest))
-    tokens = {b for e in events if e["op"] == "dma" and e["dir"] == 0 for b in e["read"] if b not in e["write"]}
-    computes = [e for e in events if e["op"] == "compute"]
-    assert computes and all(set(c["write"]) - tokens <= set(c["read"]) for c in computes), computes[:2]
+def each_reload_follows_the_compute_that_read_its_buffer(wd, manifest):
+    """Breaks if a streamed load of a kernel that holds an operand is called before the compute that reads what
+    the load before it filled: 2.0.0 issues in call order and orders nothing by buffer, so in a 16384x4096x4096
+    resident mm such a load would overwrite the one buffer the ELF has for it under its reader."""
+    for item in tog_record._work_items(tog_record.record(wd, ko.shape_args(manifest))):
+        last = {}
+        for e in item:
+            if e["op"] == "dma" and e["dir"] == 0:
+                b = e["buf"]
+                assert last.get(b, "read") == "read", (b, item[:12])
+                last[b] = "filled"
+            elif e["op"] == "compute":
+                for b in e["read"]:
+                    if b in last:
+                        last[b] = "read"
 
 
 def togcheck_takes_the_held_read_as_declared(wd, manifest):
@@ -141,9 +139,9 @@ def the_timing_key_reads_the_copy_node(wd, manifest):
 
 
 CASES = [the_object_lists_one_copy_node_of_b, the_copy_node_states_b_over_the_lanes_and_the_kernel_its_elf,
-         the_copy_node_is_one_load_of_b_whole,
-         the_kernel_loads_no_b_and_reads_its_held_buffer, each_reload_waits_for_the_compute_that_read_its_buffer,
-         each_compute_updates_what_it_writes_in_place, togcheck_takes_the_held_read_as_declared,
+         the_copy_node_is_one_load_of_b_whole_and_its_wait,
+         the_kernel_loads_no_b_and_reads_its_held_buffer, each_reload_follows_the_compute_that_read_its_buffer,
+         togcheck_takes_the_held_read_as_declared,
          togcheck_refuses_the_held_read_undeclared, the_elf_keeps_the_one_load_the_copy_node_times, the_timing_stage_counts_the_copy_node,
          simulate_shapes_reads_the_launch_and_its_parts, the_timing_key_reads_the_copy_node]
 

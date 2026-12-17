@@ -1,6 +1,7 @@
-"""Async loads on two semaphores -- one waited after its loop, one inside it -- lowered to a TOG, built
-against togsim.hpp and run: one togsim::semaphore per slot, each wait the elements its loads
-signalled, and a barrier on a slot no async load signals refused.
+"""Loads on two semaphores -- one waited after its loop, one inside it -- lowered to a TOG, built
+against togsim.hpp and run: one togsim::semaphore per slot, each wait the full wait on the bytes its
+loads add (togsim_bytes: 64 f32 are 256 B); a barrier on a slot no load signals, and a load that signals
+none, refused.
     python3 tests/runtime/semaphore_cases.py        exit 0 iff every case gets what it names"""
 import json
 import os
@@ -62,7 +63,7 @@ def _semaphores():
 
 
 def _barriers():
-    """Each work-item's barriers as (sem, expected), run on a grid of 2."""
+    """Each work-item's barriers as (sem, bytes, consume), run on a grid of 2."""
     with tempfile.TemporaryDirectory() as d:
         open(os.path.join(d, "tog.cpp"), "w").write(_cpp())
         so = l2e.compile_so(os.path.join(d, "tog.cpp"), os.path.join(d, "tog.so"))
@@ -74,15 +75,17 @@ def _barriers():
         if e["op"] == "dispatch":
             items.append([])
         elif e["op"] == "barrier":
-            items[-1].append((e["sem"], e["expected"]))
+            items[-1].append((e["sem"], e["bytes"], e["consume"]))
     return items
 
 
 CASES = {
     "one semaphore per slot": (_semaphores, ["togsim::Semaphore v = togsim::semaphore(v);"] * 2),
-    "waits counted": (_barriers, [[(2, 64)] * 4 + [(1, 512)]] * 2),
+    "full waits on bytes": (_barriers, [[(2, 256, 256)] * 4 + [(1, 2048, 2048)]] * 2),
     "unsignalled barrier refused": (lambda: _cpp(SKELETON.replace('barrier"(%s1)', 'barrier"(%c4)')),
-                                    "a barrier on semaphore 4, which no async load signals"),
+                                    "a barrier on semaphore 4, which no load signals"),
+    "a load that signals nothing refused": (lambda: _cpp(SKELETON.replace("is_async = true", "is_async = false", 1)),
+                                            "a load that signals no semaphore"),
 }
 
 
