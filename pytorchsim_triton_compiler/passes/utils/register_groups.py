@@ -17,7 +17,7 @@ class LaneReductionRefused(Exception):
 def integer_view(elem):
     """(the integer element a lane value of `elem` is gathered as, the cast there, the cast back)."""
     from mlir.dialects import arith
-    from mlir.ir import BF16Type, F16Type, F32Type, F64Type, IndexType, IntegerType
+    from mlir.ir import BF16Type, F16Type, F32Type, F64Type, Float8E4M3FNType, Float8E5M2Type, IndexType, IntegerType
     if isinstance(elem, IndexType):
         return IntegerType.get_signless(64), arith.IndexCastOp, arith.IndexCastOp
     if isinstance(elem, IntegerType) and elem.width == 1:
@@ -26,6 +26,8 @@ def integer_view(elem):
         return elem, None, None
     if isinstance(elem, (BF16Type, F16Type, F32Type, F64Type)):
         return IntegerType.get_signless(elem.width), arith.BitcastOp, arith.BitcastOp
+    if isinstance(elem, (Float8E4M3FNType, Float8E5M2Type)):
+        return IntegerType.get_signless(8), arith.BitcastOp, arith.BitcastOp
     raise LaneBroadcastRefused(f"a lane value of element type {elem} has no integer view to gather")
 
 
