@@ -128,7 +128,8 @@ def ran_on(machine):
     if "target" not in machine:
         tog = machine.get("togsim_config")
         return f"target unrecorded · TOGSim {os.path.basename(tog) if tog else 'not run'}"
-    arrays = machine.get("num_systolic_array_per_core")
+    # The matrix unit's arrays (cp.tpu_mxu_units); a results.json from before reads the old key.
+    arrays = machine.get("mxu_units", machine.get("num_systolic_array_per_core"))
     return (f"target {machine['target']} ({machine['accel']}) · model "
             f"{os.path.basename(machine['model'])} · TOGSim {os.path.basename(machine['togsim_config'])}"
             + (f", {arrays} arrays" if arrays else ""))

@@ -1,6 +1,6 @@
 """The Coprocessor model an accelerator pytorchsim_<name> runs on: among a build's *.so, the one whose
 cp_get_descriptor() descriptor states this ABI and <name> (include/coprocessor.h), and its gem5 machine,
-examples/<name>/gem5/script_systolic.py of the Coprocessor checkout."""
+examples/<name>/gem5/machine.py of the Coprocessor checkout."""
 import ctypes
 import glob
 import os
@@ -25,10 +25,10 @@ class MachineError(ModelError):
 
 def gem5_script(accel):
     """The gem5 machine `accel` (pytorchsim_<name>) is timed on: the checkout's
-    examples/<name>/gem5/script_systolic.py, each model its own. A model without one is refused, naming
+    examples/<name>/gem5/machine.py, each model its own. A model without one is refused, naming
     the path; no other model's machine stands in for it."""
     name = accel[len(ACCEL_PREFIX):]
-    path = os.path.join(COPROCESSOR_DIR, "examples", name, "gem5", "script_systolic.py")
+    path = os.path.join(COPROCESSOR_DIR, "examples", name, "gem5", "machine.py")
     if not os.path.isfile(path):
         raise MachineError(f"no gem5 machine for the coprocessor model {name}: {path} does not exist")
     return path
@@ -83,16 +83,17 @@ class _Descriptor(ctypes.Structure):
 COMMITTED = "committed"
 
 
-def counters(path, config=None):
+def counters(path, config):
     """Every statistics entry of the model .so at `path`, created with `config` ({key: value} strings, the
-    settings gem5 hands it): (group, name, capacity) in the model's order, capacity > 0 for a unit."""
+    settings gem5 hands it: the machine's Subtarget.model_settings()); a model refuses to be created without
+    the keys it requires. (group, name, capacity) in the model's order, capacity > 0 for a unit."""
     lib = ctypes.CDLL(os.path.abspath(path), mode=os.RTLD_LOCAL)
     entry = lib.cp_get_descriptor
     entry.restype, entry.argtypes = ctypes.POINTER(_Descriptor), []
     m = entry().contents
     if m.abi_version != ABI_VERSION:
         raise ModelError(f"{path}: ABI {m.abi_version}, and this compiler reads {ABI_VERSION}")
-    said = {k.encode(): ctypes.create_string_buffer(str(v).encode()) for k, v in (config or {}).items()}
+    said = {k.encode(): ctypes.create_string_buffer(str(v).encode()) for k, v in config.items()}
     get = _GET(lambda ctx, key: ctypes.addressof(said[key]) if key in said else None)
     error = ctypes.create_string_buffer(256)
     self = m.create(ctypes.byref(_Params(None, get)), error, len(error))
@@ -105,8 +106,9 @@ def counters(path, config=None):
         m.destroy(self)
 
 
-def units(path, config=None):
-    """The units of the model .so at `path`, each '<group>.<name>' of a counter with a capacity."""
+def units(path, config):
+    """The units of the model .so at `path` created with `config` (as counters()), each '<group>.<name>' of
+    a counter with a capacity."""
     return tuple(f"{g}.{n}" for g, n, capacity in counters(path, config) if capacity > 0)
 
 

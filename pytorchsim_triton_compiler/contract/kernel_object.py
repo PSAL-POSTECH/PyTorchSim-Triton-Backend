@@ -319,7 +319,7 @@ def _model(subtarget, cp_build):
     machine file names one (the unit the power model counts the array's rows from; TOGSim 2.0.0 reads neither
     systolic_array_unit nor num_systolic_array_per_core, and a machine that names no array unit needs none)."""
     path = cp_model.find(cp_build, subtarget.accel)
-    have = cp_model.units(path)
+    have = cp_model.units(path, subtarget.model_settings())
     if subtarget.togsim_unit is not None and f"{subtarget.togsim_unit}.rows" not in have:
         raise cp_model.ModelError(f"{subtarget.file or subtarget.name}: systolic_array_unit is "
                                     f"{subtarget.togsim_unit or '(unsaid)'}, and the model "

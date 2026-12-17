@@ -49,8 +49,8 @@ def _rewrite(op, lanes, per_cycle):
 def _move_cost(chosen, src, dst, lanes, moved, per_cycle):
     """The unit's ideal cycles for the move, from the subtarget's cp keys and the runs the permute
     emits (xlu.permute_runs), a permute's tile through the move stages (tpu_xlu_move_latency_cycles,
-    else tpu_xlu_latency_cycles, as the unit reads them); another XLU op's elements over the lanes a
-    cycle. The core's own instructions around the pushes and pops are not counted (#291). None when a
+    else tpu_xlu_fold_latency_cycles, as the unit reads them), its elements tpu_xlu_bytes_per_cycle
+    a cycle (one a cycle unsaid); another XLU op's elements over the lanes a cycle. The core's own instructions around the pushes and pops are not counted (#291). None when a
     fact is unsaid."""
     from mlir.ir import MemRefType
     from ...driver import machine
@@ -60,11 +60,14 @@ def _move_cost(chosen, src, dst, lanes, moved, per_cycle):
     if mode != XLU_PERMUTE:
         return None if per_cycle is None else -(-moved // per_cycle)
     t = machine.subtarget()
-    if "tpu_xlu_elements_per_cycle" not in t.cp or "tpu_xlu_latency_cycles" not in t.cp:
+    if "tpu_xlu_fold_latency_cycles" not in t.cp:
         return None
-    width = int(t.cp["tpu_xlu_elements_per_cycle"])
-    latency = int(t.cp.get("tpu_xlu_move_latency_cycles", t.cp["tpu_xlu_latency_cycles"]))
+    latency = int(t.cp.get("tpu_xlu_move_latency_cycles", t.cp["tpu_xlu_fold_latency_cycles"]))
     elt = MemRefType(src.type).element_type
+    # Elements a cycle, as the unit's rate(): bytes a cycle over an element of every lane, the element
+    # the word a push carries (crossing_bits: a wider one crosses as its words, a narrower one widened).
+    per_bytes = int(t.cp.get("tpu_xlu_bytes_per_cycle", 0))
+    width = max(1, per_bytes // (t.vector_lanes * crossing_bits(elt) // 8)) if per_bytes else 1
     crossings, _ = crossings_of(elem_bits(elt))
     if not crossings:
         return None

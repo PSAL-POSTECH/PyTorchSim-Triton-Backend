@@ -189,7 +189,7 @@ def an_eup_that_holds_every_lmul_or_says_nothing_leaves_the_loop_alone():
 
 
 class _Machine:
-    """What lower_vector_functions reads of a subtarget: its VLEN and its cp block."""
+    """What lower_vector_functions reads of a subtarget: its VLEN and its coprocessor block."""
     def __init__(self, cp):
         self.vlen_bits, self.cp, self.vector_lanes = VLEN, cp, 128
 

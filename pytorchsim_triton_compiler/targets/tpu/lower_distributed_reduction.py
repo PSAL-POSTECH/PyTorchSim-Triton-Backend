@@ -9,7 +9,7 @@ from ...passes.utils.ir_utils import const_index, transfer_read, transfer_write,
 from ...passes.utils.vcix import bitcast, i64 as a64
 from .units import lane_number
 from .xlu import XLU_FOLDS, XLU_FOLDS_DROPPING_NAN, xlu_fold_type
-from .xlu_move import refuse
+from .xlu_move import OUTPUT_KEY, batches, output_entries, refuse
 
 import mlir.ir as ir  # noqa: E402
 from ...passes import pass_name  # noqa: E402
@@ -23,8 +23,10 @@ MARKERS = FORBIDS
 
 def run(module, *, subtarget, **_):
     """Every lane reduce lowered where it stands."""
-    for reduction in _lane_reduces_in(module):
-        _xlu_lane_reduce(reduction, subtarget.vector_lanes, subtarget.vlen_bits)
+    reductions = _lane_reduces_in(module)
+    cap = output_entries(subtarget) if reductions else None
+    for reduction in reductions:
+        _xlu_lane_reduce(reduction, subtarget.vector_lanes, subtarget.vlen_bits, cap)
     return module
 
 
@@ -33,12 +35,13 @@ def _lane_reduces_in(module):
             for o in walk_ops(b) if o.operation.name == DISTRIBUTED_REDUCTION_OP]
 
 
-def _xlu_lane_reduce(move, lanes, vlen):
-    """A lane reduce in one tile: each lane pushes its whole run of the source with xlu_push_reduce, a
+def _xlu_lane_reduce(move, lanes, vlen, cap):
+    """A lane reduce: each lane pushes its whole run of the source with xlu_push_reduce, a
     register group a push, the pops give every lane each column's lane reduce, and the destination, in one
     bank, takes its combine with what it held. A lane the source does not ride pushes the combiner's
     identity, so it adds nothing. A push takes one register group of f32, or of i64 when the lane's
-    number masks it; the pushes before the first pop are one tile, whatever their number."""
+    number masks it. The pushes before a pop are one tile, its result a slot an element: they go in batches of
+    at most `cap` (the output queue's slots, OUTPUT_KEY) elements, each popped before the next is pushed."""
     from mlir.dialects import arith
     by = ir.StringAttr(move.attributes[REDUCTION_BY]).value
     src, dst = move.operands[0], move.operands[1]
@@ -59,7 +62,9 @@ def _xlu_lane_reduce(move, lanes, vlen):
     combine = {"arith.maximumf": arith.MaximumFOp, "arith.maxnumf": arith.MaxNumFOp,
                "arith.addf": arith.AddFOp, "arith.minimumf": arith.MinimumFOp,
                "arith.minnumf": arith.MinNumFOp}[by]
-    step = min(depth, 8 * vlen // (32 if used == lanes else 64))
+    step = min(depth, 8 * vlen // (32 if used == lanes else 64), cap)
+    if step < 1:
+        return refuse(DISTRIBUTED_REDUCTION_OP, move, f"{OUTPUT_KEY} is {cap}: no element fits a result")
     chunks = [(at, min(step, depth - at)) for at in range(0, depth, step)]
 
     def const(t, v):
@@ -67,26 +72,27 @@ def _xlu_lane_reduce(move, lanes, vlen):
 
     with ir.InsertionPoint(move):
         src_bank, dst_bank = bank_view(src, lanes), bank_view(dst, lanes)
-        for at, w in chunks:
-            ty, words = ir.VectorType.get([w], elt), ir.VectorType.get([w], i32)
-            rvl = const(i64, a64(w))
-            v = transfer_read(ty, src_bank, [const_index(0), const_index(at)], zero_of(elt), True)
-            if used < lanes:
-                wide = ir.VectorType.get([w], i64)
-                mine = arith.CmpIOp(arith.CmpIPredicate.slt, lane_number(rvl, w),
-                                    const(wide, ir.DenseElementsAttr.get_splat(wide, a64(used)))).result
-                v = arith.SelectOp(mine, v, const(ty, ir.DenseElementsAttr.get_splat(
-                    ty, ir.FloatAttr.get(elt, ident)))).result
-            if by in XLU_FOLDS_DROPPING_NAN:
-                nan = arith.CmpFOp(arith.CmpFPredicate.UNO, v, v).result
-                v = arith.SelectOp(nan, const(ty, ir.DenseElementsAttr.get_splat(
-                    ty, ir.FloatAttr.get(elt, ident))), v).result
-            XluPushReduceOp(bitcast(v, words), rvl, XLU_FOLDS[by])
-        for at, w in chunks:
-            ty, words = ir.VectorType.get([w], elt), ir.VectorType.get([w], i32)
-            got = XluPopOp(words, const(i64, a64(w)), "reduce").result
-            there = transfer_read(ty, dst_bank, [const_index(0), const_index(at)], zero_of(elt), True)
-            transfer_write(combine(bitcast(got, ty), there).result, dst_bank,
-                           [const_index(0), const_index(at)], True)
+        for batch in batches([w for _, w in chunks], cap):
+            for at, w in (chunks[i] for i in batch):
+                ty, words = ir.VectorType.get([w], elt), ir.VectorType.get([w], i32)
+                rvl = const(i64, a64(w))
+                v = transfer_read(ty, src_bank, [const_index(0), const_index(at)], zero_of(elt), True)
+                if used < lanes:
+                    wide = ir.VectorType.get([w], i64)
+                    mine = arith.CmpIOp(arith.CmpIPredicate.slt, lane_number(rvl, w),
+                                        const(wide, ir.DenseElementsAttr.get_splat(wide, a64(used)))).result
+                    v = arith.SelectOp(mine, v, const(ty, ir.DenseElementsAttr.get_splat(
+                        ty, ir.FloatAttr.get(elt, ident)))).result
+                if by in XLU_FOLDS_DROPPING_NAN:
+                    nan = arith.CmpFOp(arith.CmpFPredicate.UNO, v, v).result
+                    v = arith.SelectOp(nan, const(ty, ir.DenseElementsAttr.get_splat(
+                        ty, ir.FloatAttr.get(elt, ident))), v).result
+                XluPushReduceOp(bitcast(v, words), rvl, XLU_FOLDS[by])
+            for at, w in (chunks[i] for i in batch):
+                ty, words = ir.VectorType.get([w], elt), ir.VectorType.get([w], i32)
+                got = XluPopOp(words, const(i64, a64(w)), "reduce").result
+                there = transfer_read(ty, dst_bank, [const_index(0), const_index(at)], zero_of(elt), True)
+                transfer_write(combine(bitcast(got, ty), there).result, dst_bank,
+                               [const_index(0), const_index(at)], True)
     move.erase()
     return True
