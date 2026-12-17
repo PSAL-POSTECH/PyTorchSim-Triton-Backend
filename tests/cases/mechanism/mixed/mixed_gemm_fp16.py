@@ -78,5 +78,5 @@ SPEC = KernelSpec(
     rtol=1e-3, atol=1e-3,
     expect="refuse",
     expect_stop=Stop("lower", Reason.MATRIX_UNIT_NO_FORMAT),
-    expect_why="an f16 matmul has no format on the matrix unit: its words are f32, four int8, four fp8 or two bf16",
+    expect_why="an f16 matmul has no format on the matrix unit: its words are four int8, four fp8 or two bf16",
 )

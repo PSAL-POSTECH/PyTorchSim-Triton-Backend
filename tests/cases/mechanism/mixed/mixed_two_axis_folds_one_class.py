@@ -64,7 +64,7 @@ def kernel():
         k = tl.arange(0, K)
         a = tl.load(a_ptr + m[:, None] * K + k[None, :])
         b = tl.load(b_ptr + k[:, None] * N + n[None, :])
-        c = tl.dot(a, b)
+        c = tl.dot(a.to(tl.bfloat16), b.to(tl.bfloat16))
         tl.store(r1_ptr + m, tl.sum(c, axis=1))
         tl.store(r1_ptr + M + m, tl.max(c, axis=1))
         tl.store(r1_ptr + 2 * M + m, tl.min(c, axis=1))
@@ -74,6 +74,12 @@ def kernel():
 
 
 def make_inputs(torch, seed=0):
+    """The inputs rounded to bf16, the format the kernel casts the dots' operands to."""
+    got = _f32_inputs(torch, seed)
+    return {k: v.to(torch.bfloat16).to(v.dtype) if v.is_floating_point() else v for k, v in got.items()}
+
+
+def _f32_inputs(torch, seed=0):
     g = torch.Generator().manual_seed(seed)
     return {"a": torch.randn(M * K, generator=g, dtype=torch.float32),
             "b": torch.randn(K * N, generator=g, dtype=torch.float32)}

@@ -29,7 +29,7 @@ def run(module, *, subtarget, lmul=None, **_):
     """Every xlu_move lowered where it stands, a push or a pop a group of `lmul` registers at most:
     the kernel's LMUL, which a spill's retry narrows."""
     from ...driver.machine import ISA_MAX_LMUL
-    queue = int(subtarget.vcix[QUEUE_KEY]) if QUEUE_KEY in subtarget.vcix else None
+    queue = int(subtarget.cp[QUEUE_KEY]) if QUEUE_KEY in subtarget.cp else None
     _lower_every_xlu_move(module, subtarget.vector_lanes, subtarget.vlen_bits, queue,
                           ISA_MAX_LMUL if lmul is None else lmul)
     return module

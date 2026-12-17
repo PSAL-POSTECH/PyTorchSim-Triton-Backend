@@ -25,7 +25,7 @@ EUP_PIPELINE = "pytorchsim.eup_pipeline"
 # stores of a group then trail it.
 UNROLL, DEPTH = 1, 2
 
-# What the EUP holds, from the machine's vcix block: a register a cycle goes into a pipeline of LATENCY_KEY
+# What the EUP holds, from the machine's cp block: a register a cycle goes into a pipeline of LATENCY_KEY
 # stages, and out into a result queue of QUEUE_KEY registers; when the queue is full the pipeline stops, and a
 # push waits. A trip pushes before it pops, so a pop finds its own group and the DEPTH ahead of it inside.
 QUEUE_KEY, LATENCY_KEY = "tpu_sfu_queue_registers", "tpu_sfu_latency_cycles"
@@ -33,9 +33,9 @@ QUEUE_KEY, LATENCY_KEY = "tpu_sfu_queue_registers", "tpu_sfu_latency_cycles"
 
 def eup_registers(subtarget):
     """The registers the EUP holds between a push and its pop, or None when the machine does not say."""
-    if QUEUE_KEY not in subtarget.vcix or LATENCY_KEY not in subtarget.vcix:
+    if QUEUE_KEY not in subtarget.cp or LATENCY_KEY not in subtarget.cp:
         return None
-    return int(subtarget.vcix[QUEUE_KEY]) + int(subtarget.vcix[LATENCY_KEY])
+    return int(subtarget.cp[QUEUE_KEY]) + int(subtarget.cp[LATENCY_KEY])
 
 # What a loop keeps of its own when it is rebuilt: everything but its bounds and step.
 _BOUNDS = ("lowerBoundMap", "upperBoundMap", "step", "operandSegmentSizes")

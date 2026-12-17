@@ -47,7 +47,7 @@ def _rewrite(op, lanes, per_cycle):
 
 
 def _move_cost(chosen, src, dst, lanes, moved, per_cycle):
-    """The unit's ideal cycles for the move, from the subtarget's vcix keys and the runs the permute
+    """The unit's ideal cycles for the move, from the subtarget's cp keys and the runs the permute
     emits (xlu.permute_runs), a permute's tile through the move stages (tpu_xlu_move_latency_cycles,
     else tpu_xlu_latency_cycles, as the unit reads them); another XLU op's elements over the lanes a
     cycle. The core's own instructions around the pushes and pops are not counted (#291). None when a
@@ -60,10 +60,10 @@ def _move_cost(chosen, src, dst, lanes, moved, per_cycle):
     if mode != XLU_PERMUTE:
         return None if per_cycle is None else -(-moved // per_cycle)
     t = machine.subtarget()
-    if "tpu_xlu_elements_per_cycle" not in t.vcix or "tpu_xlu_latency_cycles" not in t.vcix:
+    if "tpu_xlu_elements_per_cycle" not in t.cp or "tpu_xlu_latency_cycles" not in t.cp:
         return None
-    width = int(t.vcix["tpu_xlu_elements_per_cycle"])
-    latency = int(t.vcix.get("tpu_xlu_move_latency_cycles", t.vcix["tpu_xlu_latency_cycles"]))
+    width = int(t.cp["tpu_xlu_elements_per_cycle"])
+    latency = int(t.cp.get("tpu_xlu_move_latency_cycles", t.cp["tpu_xlu_latency_cycles"]))
     elt = MemRefType(src.type).element_type
     crossings, _ = crossings_of(elem_bits(elt))
     if not crossings:

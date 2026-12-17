@@ -70,12 +70,18 @@ def kernel():
         x = tl.load(x_ptr + rm[:, None] * K + rk[None, :])       # [M, K]
         w = tl.load(w_ptr + rk[:, None] * N + rn[None, :])       # [K, N]
         # The scale is the entire kernel. Delete it and this goes green.
-        tl.store(o_ptr + rm[:, None] * N + rn[None, :], tl.dot(x * 2.0, w))
+        tl.store(o_ptr + rm[:, None] * N + rn[None, :], tl.dot((x * 2.0).to(tl.bfloat16), w.to(tl.bfloat16)))
 
     return a_written_in_sram_kernel
 
 
 def make_inputs(torch, seed=0):
+    """The inputs rounded to bf16, the format the kernel casts the dots' operands to."""
+    got = _f32_inputs(torch, seed)
+    return {k: v.to(torch.bfloat16).to(v.dtype) if v.is_floating_point() else v for k, v in got.items()}
+
+
+def _f32_inputs(torch, seed=0):
     g = torch.Generator().manual_seed(seed)
     return {"x": torch.randn(M * K, generator=g, dtype=torch.float32),
             "w": torch.randn(K * N, generator=g, dtype=torch.float32)}
@@ -95,5 +101,5 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "float32", (M * K,)), Arg("w", IN, "float32", (K * N,)),
           Arg("o", OUT, "float32", (M * N,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    rtol=1e-4, atol=1e-4,
+    rtol=2e-2, atol=2e-2,
 )

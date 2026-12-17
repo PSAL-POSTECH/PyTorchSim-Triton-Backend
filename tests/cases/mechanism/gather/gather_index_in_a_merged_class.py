@@ -95,7 +95,7 @@ end -- no coverage kernel has its conv/batchnorm shape. Any change to this
 repair has to run tests/models/test_resnet.py BEFORE the push (rule 13a), not
 after.
 
-ARITHMETIC. Exact: the matmul is over f32 rows that are small integers scaled by
+ARITHMETIC. Exact: the matmul is over f32 rows (cast to bf16, exact for these) that are small integers scaled by
 2^-4, so every partial sum is representable and the tolerance is 0.
 
 a gathered matmul operand whose tile and index land in one merged axis class, so the class names no axis and they are banked apart. POSITIVE -- without the repair it compiles and returns wrong numbers.
@@ -143,7 +143,7 @@ def kernel():
         bi = tl.load(bidx_ptr + r)
         b = tl.load(b_ptr + (kk + bi * R))
 
-        acc = tl.dot(a, b)
+        acc = tl.dot(a.to(tl.bfloat16), b.to(tl.bfloat16))
 
         # ROLE TWO: the SAME p, read elementwise against the matmul's result,
         # so p's axis 1 is now the matmul's N. This is the edge that closes the
@@ -155,6 +155,12 @@ def kernel():
 
 
 def make_inputs(torch, seed=0):
+    """The inputs rounded to bf16, the format the kernel casts the dots' operands to."""
+    got = _f32_inputs(torch, seed)
+    return {k: v.to(torch.bfloat16).to(v.dtype) if v.is_floating_point() else v for k, v in got.items()}
+
+
+def _f32_inputs(torch, seed=0):
     g = torch.Generator().manual_seed(seed)
     a = torch.randint(-8, 8, (ROWS * R,), generator=g).to(torch.float32) / 16.0
     b = torch.randint(-8, 8, (R * R,), generator=g).to(torch.float32) / 16.0

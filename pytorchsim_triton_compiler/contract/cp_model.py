@@ -1,5 +1,5 @@
 """The Coprocessor model an accelerator pytorchsim_<name> runs on: among a build's *.so, the one whose
-coprocessor_model() descriptor states this ABI and <name> (include/coprocessor.h), and its gem5 machine,
+cp_get_descriptor() descriptor states this ABI and <name> (include/coprocessor.h), and its gem5 machine,
 examples/<name>/gem5/script_systolic.py of the Coprocessor checkout."""
 import ctypes
 import glob
@@ -7,8 +7,8 @@ import os
 
 from .target import ACCEL_PREFIX
 
-# COPROCESSOR_ABI_VERSION of the Coprocessor third_party/ pins.
-ABI_VERSION = 13
+# CP_ABI_VERSION of the Coprocessor third_party/ pins.
+ABI_VERSION = 14
 
 # The Coprocessor checkout the compiler carries.
 COPROCESSOR_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
@@ -30,7 +30,7 @@ def gem5_script(accel):
     name = accel[len(ACCEL_PREFIX):]
     path = os.path.join(COPROCESSOR_DIR, "examples", name, "gem5", "script_systolic.py")
     if not os.path.isfile(path):
-        raise MachineError(f"no gem5 machine for the vcix model {name}: {path} does not exist")
+        raise MachineError(f"no gem5 machine for the coprocessor model {name}: {path} does not exist")
     return path
 
 
@@ -43,7 +43,7 @@ def describe(path):
     no model."""
     try:
         lib = ctypes.CDLL(os.path.abspath(path), mode=os.RTLD_LOCAL)
-        entry = lib.coprocessor_model
+        entry = lib.cp_get_descriptor
     except (OSError, AttributeError):
         return None
     entry.restype, entry.argtypes = ctypes.POINTER(_Head), []
@@ -63,14 +63,14 @@ class _Stat(ctypes.Structure):
 _GET = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)
 
 
-class _Config(ctypes.Structure):
+class _Params(ctypes.Structure):
     _fields_ = [("ctx", ctypes.c_void_p), ("get", _GET)]
 
 
-class _Model(ctypes.Structure):
+class _Descriptor(ctypes.Structure):
     _fields_ = [("abi_version", ctypes.c_uint32), ("name", ctypes.c_char_p), ("encodings", ctypes.c_void_p),
                 ("num_encodings", ctypes.c_size_t),
-                ("create", ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.POINTER(_Config), ctypes.c_char_p,
+                ("create", ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.POINTER(_Params), ctypes.c_char_p,
                                             ctypes.c_size_t)),
                 ("destroy", ctypes.CFUNCTYPE(None, ctypes.c_void_p))]
     _fields_ += [(n, ctypes.c_void_p) for n in ("execute", "can_accept", "issue", "squash", "commit", "tick",
@@ -87,15 +87,15 @@ def counters(path, config=None):
     """Every statistics entry of the model .so at `path`, created with `config` ({key: value} strings, the
     settings gem5 hands it): (group, name, capacity) in the model's order, capacity > 0 for a unit."""
     lib = ctypes.CDLL(os.path.abspath(path), mode=os.RTLD_LOCAL)
-    entry = lib.coprocessor_model
-    entry.restype, entry.argtypes = ctypes.POINTER(_Model), []
+    entry = lib.cp_get_descriptor
+    entry.restype, entry.argtypes = ctypes.POINTER(_Descriptor), []
     m = entry().contents
     if m.abi_version != ABI_VERSION:
         raise ModelError(f"{path}: ABI {m.abi_version}, and this compiler reads {ABI_VERSION}")
     said = {k.encode(): ctypes.create_string_buffer(str(v).encode()) for k, v in (config or {}).items()}
     get = _GET(lambda ctx, key: ctypes.addressof(said[key]) if key in said else None)
     error = ctypes.create_string_buffer(256)
-    self = m.create(ctypes.byref(_Config(None, get)), error, len(error))
+    self = m.create(ctypes.byref(_Params(None, get)), error, len(error))
     if not self:
         raise ModelError(f"{path}: create refused: {error.value.decode()}")
     try:
@@ -129,9 +129,9 @@ def find(build_dir, accel):
     if len(found) == 1:
         return found[0]
     if found:
-        raise ModelError(f"several vcix models named {want} under {build_dir}: "
+        raise ModelError(f"several coprocessor models named {want} under {build_dir}: "
                          f"{', '.join(os.path.basename(p) for p in found)}")
-    raise ModelError(f"no vcix model named {want} under {build_dir}; have: "
+    raise ModelError(f"no coprocessor model named {want} under {build_dir}; have: "
                      f"{', '.join(sorted(have)) or 'none'}"
                      + (f"; at another ABI than {ABI_VERSION}: {', '.join(other_abi)}"
                         if other_abi else ""))

@@ -139,7 +139,7 @@ def kernel():
             )
             mask_w = (idx_x_c[:, None] < GROUP_IN_C) & (idx_y_c[None, :] < GROUP_OUT_C)
             matrix_w = tl.load(w_ptrs, mask=mask_w, other=0.0)
-            acc += tl.dot(matrix_x, matrix_w, allow_tf32=ALLOW_TF32)
+            acc += tl.dot(matrix_x.to(tl.bfloat16), matrix_w.to(tl.bfloat16), allow_tf32=ALLOW_TF32)
 
 
 
@@ -163,6 +163,12 @@ def kernel():
 
 
 def make_inputs(torch, seed=0):
+    """The inputs rounded to bf16, the format the kernel casts the dots' operands to."""
+    got = _f32_inputs(torch, seed)
+    return {k: v.to(torch.bfloat16).to(v.dtype) if v.is_floating_point() else v for k, v in got.items()}
+
+
+def _f32_inputs(torch, seed=0):
     g = torch.Generator().manual_seed(seed)
     return {"arg_X": torch.randn(HW * HW * C_IN, generator=g).to(torch.float32),
             "arg_W": torch.randn(C_OUT * K * K * C_IN, generator=g).to(torch.float32)}

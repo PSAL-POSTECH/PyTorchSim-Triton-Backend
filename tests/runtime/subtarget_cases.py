@@ -130,7 +130,7 @@ def _manifest_states_the_machine_once():
 
 def _override_is_not_as_compiled():
     """An override replaces its answer unasked and is logged: a model named by the environment is
-    taken without the vcix build being searched."""
+    taken without the coprocessor build being searched."""
     from runtime.device import as_compiled, base, config
     t = _target.load(V6E)
     said = []
@@ -187,15 +187,15 @@ class _Seen(dict):
 
     def __getitem__(self, k):
         value = super().__getitem__(k)
-        if not isinstance(value, _Seen) or k == "vcix":
+        if not isinstance(value, _Seen) or k == "cp":
             self.read.add(self.at + (k,))
         return value
 
 
 def _paths(said, at=()):
-    """The leaf paths of a mapping, vcix as one."""
+    """The leaf paths of a mapping, cp as one."""
     return {p for k, v in said.items()
-            for p in (_paths(v, at + (k,)) if isinstance(v, dict) and k != "vcix" else {at + (k,)})}
+            for p in (_paths(v, at + (k,)) if isinstance(v, dict) and k != "cp" else {at + (k,)})}
 
 
 def _as_dict_records_every_key_parse_reads():
@@ -229,9 +229,9 @@ def _max_lmul_change_refuses_old_object():
     return ok, {"refused": refused}
 
 
-def _vcix_block_reaches_the_model_as_it_is():
+def _cp_block_reaches_the_model_as_it_is():
     v6e = _target.load(V6E)
-    t = _target.parse(dict(v6e.as_dict(), vcix={"tpu_x_y": 7, "tpu_trace": 1}), "<case>")
+    t = _target.parse(dict(v6e.as_dict(), cp={"tpu_x_y": 7, "tpu_trace": 1}), "<case>")
     with tempfile.TemporaryDirectory() as d:
         yml = open(t.write_model_yaml(os.path.join(d, "m.yml"))).read()
     ok = yml.endswith("tpu_x_y: 7\ntpu_trace: 1\n") and "vpu_vector_length_bits: 256" in yml
@@ -241,18 +241,18 @@ def _vcix_block_reaches_the_model_as_it_is():
 def _model_found_by_its_descriptor():
     import shutil
     from runtime.device import config
-    from pytorchsim_triton_compiler.contract import vcix_model
+    from pytorchsim_triton_compiler.contract import cp_model
     built = os.path.join(config.COPROCESSOR_BUILD, "libtpuv6e.so")
     if not os.path.isfile(built):
         return False, f"no libtpuv6e.so in {config.COPROCESSOR_BUILD}"
     with tempfile.TemporaryDirectory() as d:
         shutil.copy(built, os.path.join(d, "libaccel.so"))
         open(os.path.join(d, "libtpuv6e.so"), "w").close()
-        got = os.path.basename(vcix_model.find(d, "pytorchsim_tpuv6e"))
+        got = os.path.basename(cp_model.find(d, "pytorchsim_tpuv6e"))
         try:
-            vcix_model.find(d, "pytorchsim_tpuv9")
+            cp_model.find(d, "pytorchsim_tpuv9")
             refused = None
-        except vcix_model.ModelError as e:
+        except cp_model.ModelError as e:
             refused = str(e).replace(d, "<d>")
     ok = got == "libaccel.so" and refused is not None and refused.endswith("have: tpuv6e")
     return ok, {"tpuv6e": got, "refused": refused}
@@ -263,21 +263,21 @@ def _gem5_machine_is_the_models():
     checkout: run_options gives tpuv6e's for the tpuv6e subtarget, the tpu model gets tpu's, tpuv3 its own,
     and a model without one (print_args) is refused, naming the path, though another model's machine is
     there."""
-    from pytorchsim_triton_compiler.contract import vcix_model
+    from pytorchsim_triton_compiler.contract import cp_model
     run = ko.run_options(_target.load(V6E), None, None, model="-", machine_config="-")
-    got = {"tpuv6e": os.path.relpath(run["gem5_script"], vcix_model.COPROCESSOR_DIR),
-           "tpu": os.path.relpath(vcix_model.gem5_script("pytorchsim_tpu"), vcix_model.COPROCESSOR_DIR),
-           "tpuv3": os.path.relpath(vcix_model.gem5_script("pytorchsim_tpuv3"), vcix_model.COPROCESSOR_DIR)}
+    got = {"tpuv6e": os.path.relpath(run["gem5_script"], cp_model.COPROCESSOR_DIR),
+           "tpu": os.path.relpath(cp_model.gem5_script("pytorchsim_tpu"), cp_model.COPROCESSOR_DIR),
+           "tpuv3": os.path.relpath(cp_model.gem5_script("pytorchsim_tpuv3"), cp_model.COPROCESSOR_DIR)}
     try:
-        vcix_model.gem5_script("pytorchsim_print_args")
+        cp_model.gem5_script("pytorchsim_print_args")
         refused = None
-    except vcix_model.MachineError as e:
-        refused = str(e).replace(vcix_model.COPROCESSOR_DIR, "<vcix>")
+    except cp_model.MachineError as e:
+        refused = str(e).replace(cp_model.COPROCESSOR_DIR, "<coprocessor>")
     ok = (got == {"tpuv6e": "examples/tpuv6e/gem5/script_systolic.py",
                   "tpu": "examples/tpu/gem5/script_systolic.py",
                   "tpuv3": "examples/tpuv3/gem5/script_systolic.py"}
-          and refused == "no gem5 machine for the vcix model print_args: "
-                         "<vcix>/examples/print_args/gem5/script_systolic.py does not exist")
+          and refused == "no gem5 machine for the coprocessor model print_args: "
+                         "<coprocessor>/examples/print_args/gem5/script_systolic.py does not exist")
     return ok, {"machines": got, "refused": refused}
 
 
@@ -302,7 +302,7 @@ def _no_model_is_refused_before_qemu():
             refused = str(e).replace(d, "<d>")
         finally:
             config.COPROCESSOR_BUILD, config.COPROCESSOR_MODEL = saved
-    ok = (not ran and refused is not None and "no vcix model named tpuv6e" in refused
+    ok = (not ran and refused is not None and "no coprocessor model named tpuv6e" in refused
           and "whose accelerator is pytorchsim_tpuv6e" in refused)
     return ok, {"refused": refused, "ran": [c[:4] for c in ran]}
 
@@ -359,13 +359,13 @@ def _manifest_file_must_state_its_snapshot():
     said = _target.load(V6E).as_dict()
     took, gem5_same, _, _ = _timed_on("same.yml", said)
     got = {}
-    for what, stated in (("queue 256", dict(said, vcix={"tpu_mxu_queue_entries": 256})),
+    for what, stated in (("queue 256", dict(said, cp={"tpu_mxu_queue_entries": 256})),
                          ("lanes 64", dict(said, vpu_num_lanes=64)), ("no file", None)):
         machine, gem5, refused, _ = _timed_on("m.yml", stated)
         got[what] = (machine, gem5, refused)
     ok = (took == "<d>/same.yml" and gem5_same == 1
           and all(m is None and not g and r for m, g, r in got.values())
-          and "states vcix otherwise" in got["queue 256"][2]
+          and "states cp otherwise" in got["queue 256"][2]
           and "states vpu_num_lanes otherwise" in got["lanes 64"][2]
           and "No such file" in got["no file"][2])
     return ok, {"same": took, **{k: v[2] for k, v in got.items()}}
@@ -443,7 +443,7 @@ CASES = {"build_takes_isa_from_target": _build_takes_isa,
          "manifest_states_machine_once": _manifest_states_the_machine_once,
          "override_not_as_compiled": _override_is_not_as_compiled,
          "isa_one_vlen_one_accel": _isa_states_one_vector_length_and_one_accelerator,
-         "vcix_block_verbatim": _vcix_block_reaches_the_model_as_it_is,
+         "cp_block_verbatim": _cp_block_reaches_the_model_as_it_is,
          "model_found_by_descriptor": _model_found_by_its_descriptor,
          "gem5_machine_is_the_models": _gem5_machine_is_the_models,
          "no_model_refused_before_qemu": _no_model_is_refused_before_qemu,

@@ -1,4 +1,4 @@
-"""One float tl.dot whose K is constexpr, so there is NO enclosing K loop.
+"""One float tl.dot (f32 loads cast to bf16, the unit's float operand) whose K is constexpr, so there is NO enclosing K loop.
 
 THE WITNESS FOR "a matmul does not need a loop to be a reduction".
 
@@ -19,9 +19,9 @@ ops_dot.py cannot witness this: it bundles an int8 dot, and the matrix
 unit is float throughout, so that file is refused for a different reason.
 
 WHAT `expect_ir` PINS, AND WHY IT IS HERE. The array's whole vocabulary, spelt as
-the `vcix.*` DIALECT ops of the matrix unit, each a group of four registers (32 rows of
-f32): 10 `vcix.iv` (four vmatpush of B, one vmatmul of A, each after its vmatprep),
-three `vcix.v.i` read a vector back -- two pops and the lane index, which is the same
+the `vcix.*` DIALECT ops of the matrix unit, each a group of four registers (bf16 rows, two to
+a word): 10 `vcix.iv` (four vmatpush of B, one vmatmul of A, each after its vmatprep),
+five `vcix.v.i` read a vector back -- the pops and the lane index, which is the same
 instruction. Spelt instead as an `llvm.call_intrinsic` naming
 `llvm.riscv.sf.vc.*.se` -- which is what this backend emitted while the fork's ops
 were unavailable -- both counts are 0. The ASSEMBLY IS IDENTICAL either way,
@@ -53,13 +53,19 @@ def kernel():
         rk = tl.arange(0, K)
         a = tl.load(a_ptr + rm[:, None] * K + rk[None, :])     # M x K
         b = tl.load(b_ptr + rk[:, None] * M + rm[None, :])     # K x M
-        c = tl.dot(a, b)
+        c = tl.dot(a.to(tl.bfloat16), b.to(tl.bfloat16))
         tl.store(o_ptr + rm[:, None] * M + rm[None, :], c)
 
     return ops_dot_constexpr_k_kernel
 
 
 def make_inputs(torch, seed=0):
+    """The inputs rounded to bf16, the format the kernel casts the dots' operands to."""
+    got = _f32_inputs(torch, seed)
+    return {k: v.to(torch.bfloat16).to(v.dtype) if v.is_floating_point() else v for k, v in got.items()}
+
+
+def _f32_inputs(torch, seed=0):
     g = torch.Generator().manual_seed(seed)
     return {"a": torch.randn(M * K, generator=g, dtype=torch.float32),
             "b": torch.randn(K * M, generator=g, dtype=torch.float32)}
@@ -80,6 +86,6 @@ SPEC = KernelSpec(
           Arg("o", OUT, "float32", (M * M,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
     expect_ir={"05-layouts.mlir": {"ttg.dot_op": 0},
-               "09-custom.mlir": {"vcix.iv": 10, "vcix.v.i": 3}},
-    expect_ir_on={"tpuv3": {"09-custom.mlir": {"vcix.iv": 5, "vcix.v.i": 2}}},
+               "09-custom.mlir": {"vcix.iv": 10, "vcix.v.i": 5}},
+    expect_ir_on={"tpuv3": {"09-custom.mlir": {"vcix.iv": 5, "vcix.v.i": 3}}},
 )

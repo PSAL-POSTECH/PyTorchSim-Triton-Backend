@@ -60,12 +60,18 @@ def kernel():
         s = tl.load(s_ptr + (rk[:, None] // G) * N + rn[None, :])
         wf = w.to(tl.float32) * s
 
-        tl.store(o_ptr + rm[:, None] * N + rn[None, :], tl.dot(x, wf))
+        tl.store(o_ptr + rm[:, None] * N + rn[None, :], tl.dot(x.to(tl.bfloat16), wf.to(tl.bfloat16)))
 
     return quant_int4_matmul_kernel
 
 
 def make_inputs(torch, seed=0):
+    """The inputs rounded to bf16, the format the kernel casts the dots' operands to."""
+    got = _f32_inputs(torch, seed)
+    return {k: v.to(torch.bfloat16).to(v.dtype) if v.is_floating_point() else v for k, v in got.items()}
+
+
+def _f32_inputs(torch, seed=0):
     g = torch.Generator().manual_seed(seed)
     return {"x": torch.randn(M, K, generator=g, dtype=torch.float32),
             # Packed nibbles: byte b holds elements 2b (low) and 2b+1 (high).
@@ -80,7 +86,7 @@ def reference(inputs):
     lo = (byte & 0xF) - 8
     hi = ((byte >> 4) & 0xF) - 8
     w = torch.stack([lo, hi], dim=1).reshape(K, N).to(torch.float32)
-    w = w * inputs["s"].repeat_interleave(G, dim=0)
+    w = (w * inputs["s"].repeat_interleave(G, dim=0)).to(torch.bfloat16).to(torch.float32)
     return {"o": inputs["x"] @ w}
 
 
@@ -95,4 +101,5 @@ SPEC = KernelSpec(
           Arg("s", IN, "float32", (K // G, N)),
           Arg("o", OUT, "float32", (M, N))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
+    rtol=2e-2, atol=2e-2,
 )

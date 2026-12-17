@@ -55,7 +55,7 @@ def kernel():
         on = tl.arange(0, BN)
         a = tl.load(a_ptr + om[:, None] * BK + tl.arange(0, BK)[None, :])
         b = tl.load(b_ptr + tl.arange(0, BK)[:, None] * BN + on[None, :])
-        acc = tl.dot(a, b, allow_tf32=True)
+        acc = tl.dot(a.to(tl.bfloat16), b.to(tl.bfloat16), allow_tf32=True)
 
         # The residual's own address: a modulo of the output's flat index, times
         # the channel stride. This is the line the file is about.
@@ -72,6 +72,12 @@ def kernel():
 
 
 def make_inputs(torch, seed=0):
+    """The inputs rounded to bf16, the format the kernel casts the dots' operands to."""
+    got = _f32_inputs(torch, seed)
+    return {k: v.to(torch.bfloat16).to(v.dtype) if v.is_floating_point() else v for k, v in got.items()}
+
+
+def _f32_inputs(torch, seed=0):
     g = torch.Generator().manual_seed(seed)
     return {"a": torch.randn(BM * BK, generator=g, dtype=torch.float32),
             "b": torch.randn(BK * BN, generator=g, dtype=torch.float32),

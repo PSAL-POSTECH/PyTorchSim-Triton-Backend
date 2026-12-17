@@ -189,12 +189,12 @@ def an_eup_that_holds_every_lmul_or_says_nothing_leaves_the_loop_alone():
 
 
 class _Machine:
-    """What lower_vector_functions reads of a subtarget: its VLEN and its vcix block."""
-    def __init__(self, vcix):
-        self.vlen_bits, self.vcix, self.vector_lanes = VLEN, vcix, 128
+    """What lower_vector_functions reads of a subtarget: its VLEN and its cp block."""
+    def __init__(self, cp):
+        self.vlen_bits, self.cp, self.vector_lanes = VLEN, cp, 128
 
 
-def _lowered_exp(vcix):
+def _lowered_exp(cp):
     """(pushes, SFU exps, why the function says the EUP is not used, or None) for one f32 exp."""
     with ir.Context() as ctx, ir.Location.unknown():
         ctx.allow_unregistered_dialects = True
@@ -202,7 +202,7 @@ def _lowered_exp(vcix):
   %y = math.exp %x : vector<32xf32>
   return %y : vector<32xf32>
 } }''')
-        lvf.run(m, subtarget=_Machine(vcix))
+        lvf.run(m, subtarget=_Machine(cp))
         ops = list(walk(m.operation))
         why = [ir.StringAttr(o.attributes[svs.EUP_PIPELINE]).value for o in ops
                if o.name == "func.func" and svs.EUP_PIPELINE in o.attributes]

@@ -1,5 +1,5 @@
 """The machine this backend compiles for: one TOGSim machine file, $TOGSIM_DIR/configs/<name>.yml,
-read for the keys the compiler needs (TOGSim's own names, and isa, vcix, address_map)."""
+read for the keys the compiler needs (TOGSim's own names, and isa, cp, address_map)."""
 import copy
 import json
 import os
@@ -40,7 +40,7 @@ _CANONICAL = "imafdgqlcbkjtpvh"
 # The machine file's mapping of the keys the compiler reads and TOGSim does not.
 COMPILER_KEY = "compiler"
 
-# The vcix key of the registers a matrix-unit operand spans (lower_matmul builds its stream for it).
+# The cp key of the registers a matrix-unit operand spans (lower_matmul builds its stream for it).
 MXU_REGISTERS_KEY = "tpu_mxu_registers"
 
 
@@ -115,10 +115,10 @@ class Subtarget:
     @property
     def matmul_width(self):
         """The columns one push of the matrix unit covers, MXU_REGISTERS_KEY registers of vector_lanes: a dot
-        tile narrower than that costs it as much. Refused when the vcix block does not state the key."""
-        if MXU_REGISTERS_KEY not in self.vcix:
-            raise TargetError(f"{self.name}: the vcix block does not state {MXU_REGISTERS_KEY}")
-        return int(self.vcix[MXU_REGISTERS_KEY]) * self.vector_lanes
+        tile narrower than that costs it as much. Refused when the cp block does not state the key."""
+        if MXU_REGISTERS_KEY not in self.cp:
+            raise TargetError(f"{self.name}: the cp block does not state {MXU_REGISTERS_KEY}")
+        return int(self.cp[MXU_REGISTERS_KEY]) * self.vector_lanes
 
     @property
     def accel(self):
@@ -158,10 +158,10 @@ class Subtarget:
             bad.append(f"vpu_max_lmul={self.max_lmul} is none of RVV's register groupings 1, 2, 4, 8")
         if self.vector_registers <= 0:
             bad.append(f"vpu_vector_registers={self.vector_registers} is not positive")
-        if not isinstance(self.vcix, dict) or not all(
+        if not isinstance(self.cp, dict) or not all(
                 isinstance(k, str) and isinstance(v, (int, float, str)) and not isinstance(v, bool)
-                for k, v in self.vcix.items()):
-            bad.append(f"vcix={self.vcix!r} is not a mapping of the model's keys to numbers or "
+                for k, v in self.cp.items()):
+            bad.append(f"cp={self.cp!r} is not a mapping of the model's keys to numbers or "
                        f"strings")
         if not isinstance(self.isa, list) or not all(isinstance(e, str) for e in self.isa):
             return bad + [f"isa={self.isa!r} is not a list of extension names"]
@@ -242,14 +242,14 @@ class Subtarget:
 
     def write_model_yaml(self, path):
         """This same machine in the spelling the accelerator model reads, for QEMU's and gem5's
-        --machine-config: the isa and the core's keys, then the vcix block as it is."""
+        --machine-config: the isa and the core's keys, then the cp block as it is."""
         with open(path, "w") as f:
             f.write(f"isa: {self.isa_string()}\n"
                     f"vpu_num_lanes: {self.vector_lanes}\n"
                     f"vpu_spad_size_kb_per_lane: {self.spad_size // 1024}\n"
                     f"vpu_spad_base_vaddr: 0x{self.spad_vaddr:x}\n"
                     f"vpu_vector_length_bits: {self.vlen_bits}\n")
-            for key, value in self.vcix.items():
+            for key, value in self.cp.items():
                 f.write(f"{key}: {json.dumps(value)}\n")
         return path
 
@@ -301,7 +301,7 @@ KEYS = (
     Key(("vpu_max_lmul",), "max_lmul", 8),
     Key(("vpu_vector_registers",), "vector_registers", 32),
     Key(("isa",), "isa", REQUIRED, number=False),
-    Key(("vcix",), "vcix", {}, number=False),
+    Key(("cp",), "cp", {}, number=False),
     Key(("systolic_array_unit",), "togsim_unit", None, number=False),
     Key(("target",), "target_said", None, number=False),
     Key(("dma_load_latency_cycles",), "dma_load_latency_cycles", None),

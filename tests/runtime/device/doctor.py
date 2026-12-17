@@ -8,7 +8,7 @@ import re
 import shutil
 
 from pytorchsim_triton_compiler.driver import machine
-from pytorchsim_triton_compiler.contract import kernel_object, vcix_model
+from pytorchsim_triton_compiler.contract import kernel_object, cp_model
 from . import config
 
 
@@ -31,8 +31,8 @@ def doctor():
         try:
             run = kernel_object.run_options(t, None, config.COPROCESSOR_BUILD, **said)
             break
-        except vcix_model.ModelError as e:
-            key = "gem5_script" if isinstance(e, vcix_model.MachineError) else "model"
+        except cp_model.ModelError as e:
+            key = "gem5_script" if isinstance(e, cp_model.MachineError) else "model"
             refused[key], said[key] = e, "-"
     for name, key in (("COPROCESSOR_MODEL", "model"), ("GEM5_SCRIPT", "gem5_script")):
         if key in refused:

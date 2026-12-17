@@ -1,4 +1,4 @@
-"""f32 M=1 N=32 K=32 in BK=16 dots: one row of A times B is a vector op, which the matrix unit
+"""f32 loads cast to bf16, M=1 N=32 K=32 in BK=16 dots: one row of A times B is a vector op, which the matrix unit
 refuses by name. Breaks if lower_matmul takes M=1 onto the array; on the tree before the M=1 rule
 it was refused too, for a one-word register tail, so this pins the refusal, not its reason."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
@@ -22,13 +22,19 @@ def kernel():
         for k in range(0, K, BK):
             a = tl.load(a_ptr + offs_m[:, None] * K + (k + offs_k)[None, :])
             b = tl.load(b_ptr + (k + offs_k)[:, None] * N + offs_n[None, :])
-            acc += tl.dot(a, b)
+            acc += tl.dot(a.to(tl.bfloat16), b.to(tl.bfloat16))
         tl.store(c_ptr + offs_m[:, None] * N + offs_n[None, :], acc)
 
     return vcix_mm_f32_m1_kernel
 
 
 def make_inputs(torch, seed=0):
+    """The inputs rounded to bf16, the format the kernel casts the dots' operands to."""
+    got = _f32_inputs(torch, seed)
+    return {k: v.to(torch.bfloat16).to(v.dtype) if v.is_floating_point() else v for k, v in got.items()}
+
+
+def _f32_inputs(torch, seed=0):
     g = torch.Generator().manual_seed(seed)
     return {
         "a": torch.randn(M, K, generator=g, dtype=torch.float32).to(torch.float32),
@@ -55,7 +61,7 @@ SPEC = KernelSpec(
     grid=(1, 1),
     reference=reference,
     make_inputs=make_inputs,
-    rtol=1e-2, atol=1e-2,
+    rtol=2e-2, atol=2e-2,
     expect="refuse", expect_stop=Stop("lower", Reason.MATRIX_UNIT_ONE_ROW),
     expect_why="pytorchsim-lower-matmul: M=1 is one row of A times B, a vector op and not "
                "one for the matrix unit; the harness does not match the message, read it in stage.log",

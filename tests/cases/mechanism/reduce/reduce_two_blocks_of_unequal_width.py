@@ -56,8 +56,8 @@ def kernel():
         q = tl.load(q_ptr + rr[:, None] * D + rd[None, :])        # (R, D)
         ka = tl.load(a_ptr + rd[:, None] * WA + ra[None, :])      # (D, WA)
         kb = tl.load(b_ptr + rd[:, None] * WB + rb[None, :])      # (D, WB)
-        a = tl.dot(q, ka)                                          # (R, WA)
-        b = tl.dot(q, kb)                                          # (R, WB)
+        a = tl.dot(q.to(tl.bfloat16), ka.to(tl.bfloat16))                                          # (R, WA)
+        b = tl.dot(q.to(tl.bfloat16), kb.to(tl.bfloat16))                                          # (R, WB)
         m = tl.maximum(tl.max(a, axis=1), tl.max(b, axis=1))      # (R,)
         la = tl.sum(tl.exp(a - m[:, None]), axis=1)
         lb = tl.sum(tl.exp(b - m[:, None]), axis=1)
@@ -67,6 +67,12 @@ def kernel():
 
 
 def make_inputs(torch, seed=0):
+    """The inputs rounded to bf16, the format the kernel casts the dots' operands to."""
+    got = _f32_inputs(torch, seed)
+    return {k: v.to(torch.bfloat16).to(v.dtype) if v.is_floating_point() else v for k, v in got.items()}
+
+
+def _f32_inputs(torch, seed=0):
     g = torch.Generator().manual_seed(seed)
     return {"q": torch.randn(R, D, generator=g, dtype=torch.float32),
             "a": torch.randn(D, WA, generator=g, dtype=torch.float32),

@@ -113,8 +113,8 @@ def kernel():
         # t is the first matmul's C -- (m, n) -- and the second matmul's B --
         # (k, n). x is A in both. That cycle is the whole kernel: it makes m
         # and k one axis class, and x's two axes indistinguishable inside it.
-        t = tl.dot(x, y)
-        u = tl.dot(x, t)
+        t = tl.dot(x.to(tl.bfloat16), y.to(tl.bfloat16))
+        u = tl.dot(x.to(tl.bfloat16), t.to(tl.bfloat16))
         # Axis 0 is m, which is the class the cycle collapsed and a MUST pins.
         tl.store(o_ptr + r, tl.sum(u, axis=0))
 
@@ -122,6 +122,12 @@ def kernel():
 
 
 def make_inputs(torch, seed=0):
+    """The inputs rounded to bf16, the format the kernel casts the dots' operands to."""
+    got = _f32_inputs(torch, seed)
+    return {k: v.to(torch.bfloat16).to(v.dtype) if v.is_floating_point() else v for k, v in got.items()}
+
+
+def _f32_inputs(torch, seed=0):
     g = torch.Generator().manual_seed(seed)
     return {"x": torch.randn(N * N, generator=g, dtype=torch.float32),
             "y": torch.randn(N * N, generator=g, dtype=torch.float32)}
@@ -147,5 +153,5 @@ SPEC = KernelSpec(
     grid=(1,),
     reference=reference,
     make_inputs=make_inputs,
-    rtol=1e-3, atol=1e-3,
+    rtol=2e-2, atol=2e-2,
 )

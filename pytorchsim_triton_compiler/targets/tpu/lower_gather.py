@@ -24,7 +24,7 @@ MARKERS = FORBIDS
 def run(module, *, subtarget, lmul=None, **_):
     """Every gather lowered where it stands, a push or a pop a group of `lmul` registers at most."""
     from ...driver.machine import ISA_MAX_LMUL
-    queue = int(subtarget.vcix[QUEUE_KEY]) if QUEUE_KEY in subtarget.vcix else None
+    queue = int(subtarget.cp[QUEUE_KEY]) if QUEUE_KEY in subtarget.cp else None
     lmul = ISA_MAX_LMUL if lmul is None else lmul
     for group in _gather_groups(module):
         _lower_gather(group, subtarget.vector_lanes, subtarget.vlen_bits, queue, lmul)

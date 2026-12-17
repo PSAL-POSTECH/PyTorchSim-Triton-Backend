@@ -104,7 +104,7 @@ def kernel():
                  + q * stride_bq)
         acc = tl.zeros((BM, BN), dtype=tl.float32)
         for _ in range(K, 0, -BK):
-            acc += tl.dot(tl.load(a), tl.load(b), allow_tf32=False)
+            acc += tl.dot((tl.load(a)).to(tl.bfloat16), (tl.load(b)).to(tl.bfloat16), allow_tf32=False)
             a += BK * stride_ak
             b += BK * stride_bk
         idx_m = rm[:, None]
@@ -116,6 +116,12 @@ def kernel():
 
 
 def make_inputs(torch, seed=0):
+    """The inputs rounded to bf16, the format the kernel casts the dots' operands to."""
+    got = _f32_inputs(torch, seed)
+    return {k: v.to(torch.bfloat16).to(v.dtype) if v.is_floating_point() else v for k, v in got.items()}
+
+
+def _f32_inputs(torch, seed=0):
     g = torch.Generator().manual_seed(seed)
     return {"a": torch.randn(K * LDA, generator=g, dtype=torch.float32),
             "b": torch.randn(Q * K * N, generator=g, dtype=torch.float32)}
@@ -141,7 +147,7 @@ SPEC = KernelSpec(
           Arg("o", OUT, "float32", (Q * M * N,))],
     grid=((M // BM) * (N // BN), Q),
     reference=reference, make_inputs=make_inputs,
-    rtol=1e-4, atol=1e-4,
+    rtol=2e-2, atol=2e-2,
     # WAS `expect="blocked"`. Fixed upstream; the controls above are what keeps
     # the swap and the move one decision if either side is touched again.
 )
