@@ -6,6 +6,8 @@ against TPU v6e measurements (`validation/*/tpu_v6e_*.csv`) and against main's l
 
 ## Validation error loop
 
+**Paused:** main's runs and probes post nothing on the tracker issue, and `agent.yml` is disabled on GitHub.
+
 **Objective:** for every target group, the geomean of TOGSim time ÷ measured time within 0.85..1.15. The groups,
 the band and the exclusions are `validation/error_targets.json` (read by `validation/error_targets.py`); an excluded
 group is shown and not judged, and a workload no group takes is listed as ungrouped. Changing that file is the
