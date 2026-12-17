@@ -22,11 +22,13 @@ from .utils.linear_layout import get_bases
 from .lower import pass_dir_for
 from ..targets.compiler import PassGateError
 
+# Where the target's TENSOR_PASSES run, on the tiles before any common pass.
+TARGET_TENSOR = TargetPasses("TENSOR_PASSES", ())
 # Where the target's TRANSFORM_PASSES run: none of them may leave a pytorchsim.convert_layout.
 TARGET_TRANSFORM = TargetPasses("TRANSFORM_PASSES", (ConvertLayoutOp.OPERATION_NAME,))
 
 PHASES = [
-    ("tts -> transfers", [resolve_masks, expand_unsupported_ops, tts_to_pytorchsim]),
+    ("tts -> transfers", [TARGET_TENSOR, resolve_masks, expand_unsupported_ops, tts_to_pytorchsim]),
     ("layout made into shapes", [materialize_layouts]),
     ("fusion after layout", [fuse_elementwise_ops]),
     ("tiles fit to their numel", [drop_unread_padding]),

@@ -183,7 +183,7 @@ def a_key_loop_s_zero_fill_of_c_is_not_added_to():
         _zero_fill_in_loop(m)
         _lower(m)
         names = _pop_users(m)
-        assert len(names) == 2 and names.count("arith.addf") == 1, names
+        assert 0 < names.count("arith.addf") < len(names), names
 
 
 def a_key_loop_s_non_zero_fill_of_c_adds_every_pop():

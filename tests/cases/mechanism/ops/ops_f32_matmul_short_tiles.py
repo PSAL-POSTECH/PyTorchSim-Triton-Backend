@@ -1,11 +1,10 @@
-"""f32 M=4 N=32 K=32 in BK=16 dots: the matrix unit has no f32 operand format, so the lowering refuses
-the dot by name. Breaks if an f32 dot reaches the unit's words instead of being refused; the short
-tiles this case once pinned are ops_bf16_matmul_short_tiles."""
+"""f32 M=4 N=32 K=32 in BK=16 dots: the matrix unit has no f32 operand format, so the operands are rounded
+to bf16 and summed in f32, the v6e's default precision (round_dot_operands). Breaks if an f32 dot is
+refused or reaches the unit in a format it lacks; ops_bf16_matmul_short_tiles pins the short tiles."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))))
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
-from pytorchsim_triton_compiler.contract.stop import Reason, Stop
 
 M, N, K = 4, 32, 32
 BK = 16
@@ -41,7 +40,8 @@ def make_inputs(torch, seed=0):
 
 def reference(inputs):
     import torch
-    return {"c": torch.matmul(inputs["a"].to(torch.float32), inputs["b"].to(torch.float32))}
+    a, b = (inputs[k].to(torch.bfloat16).to(torch.float32) for k in ("a", "b"))
+    return {"c": torch.matmul(a, b)}
 
 
 SPEC = KernelSpec(
@@ -59,7 +59,4 @@ SPEC = KernelSpec(
     reference=reference,
     make_inputs=make_inputs,
     rtol=1e-2, atol=1e-2,
-    expect="refuse",
-    expect_stop=Stop("lower", Reason.MATRIX_UNIT_NO_FORMAT),
-    expect_why="an f32 matmul has no format on the matrix unit: its operand formats are int8, fp8 and bf16",
 )
