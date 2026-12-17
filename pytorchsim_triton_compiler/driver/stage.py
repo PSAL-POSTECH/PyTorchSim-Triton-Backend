@@ -91,6 +91,9 @@ class Ctx:
         self.spills = None       # the build's spills a narrower width may relieve (SpillNotAllowed)
         self.retry_best = None   # ((lmul, loop_lmul, dot_lmul), the tile cycles gem5 timed them at)
         self.retries = 0         # the builds the retry added (compiler.max_retries bounds them)
+        # what a target's unit scheduler reads and reports across the builds of one compile: the register cap the
+        # spill feedback set (None: the machine's registers) and each run's model (targets/tpu/generic_sched)
+        self.unit_schedule = {"cap": None, "models": []}
         self.dump_passes = dump_passes_asked()  # each pass's IR to 08-passes/, 09-passes/
         self.grid_bound = tuple(getattr(spec, "grid", ()))  # the extent per axis the compile assumes
         self.tool_reuse = {}     # _reuse_key -> what that call left (outputs, stdout, stderr): start_tool

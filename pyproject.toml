@@ -10,6 +10,10 @@ version = "0.1.0"
 description = "Compile Triton kernels for the PyTorchSim NPU: TTGIR to linalg, axis-based passes, RISC-V + vcix"
 requires-python = ">=3.10"
 
+[project.optional-dependencies]
+# tools/sched_oracle/cpsolve.py: the CP-SAT oracle of the generic unit scheduler's blocks (offline, never the compiler)
+sched-oracle = ["ortools>=9.15"]
+
 [project.scripts]
 pytorchsim-triton-compiler = "pytorchsim_triton_compiler.cli:main"
 

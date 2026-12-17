@@ -17,11 +17,46 @@ XLU_FIELDS = {"permute": (RPU_ARBITRARY, 0, RPU_BYPASS), "gather": (RPU_BYPASS, 
               "transpose": (RPU_BYPASS, 1, RPU_BYPASS)}
 XLU_REDUCE_FIELD = {"max": 0, "sum": 1, "min": 2}
 
+# An xlu_push's rd: its unit at [3:0], LAST_RD set on the push that closes its tile (examples/tpu/xlu.hpp).
+XLU_LAST_RD = 0x10
+
 # Each SFU function's sf.vc.v.iv (opcode, imm), and each EUP function's sfu_push field at 11:7 (examples/tpu/sfu.hpp
 # PUSHED).
 SFU_ENCODINGS = {"exp": (3, 0), "erf": (0, 0), "tanh": (1, 0), "sin": (2, 0), "cos": (2, 1), "log": (2, 2),
                  "atan": (2, 3)}
+SFU_OP = "pytorchsim_tpu.sfu."      # the SFU function fn's dialect op is SFU_OP + fn
+# Each MISC compute op's instruction (examples/tpu/misc.hpp:24-42): its VCIX dialect op, opcode, and the field at
+# 19:15 the model tells it apart by (None: none). The op MISC_OP + name.
+MISC_ENCODINGS = {"lane_idx": ("vcix.v.i", 0, None), "pack": ("vcix.v.sv", 2, None),
+                  "unpack_lo": ("vcix.v.iv", 2, 8), "unpack_hi": ("vcix.v.iv", 2, 9),
+                  "minimum": ("vcix.v.sv", 0, None), "maximum": ("vcix.v.sv", 1, None)}
+MISC_OP = "pytorchsim_tpu.misc."
 EUP_ENCODINGS = {"exp2": 0, "erf": 1, "tanh": 2, "sin": 3, "cos": 4, "log": 5, "atan": 6}
+EUP_PUSH, EUP_POP = "pytorchsim_tpu.eup.push", "pytorchsim_tpu.eup.pop"
+MXU_PREP, MXU_PUSH = "pytorchsim_tpu.mxu.prep", "pytorchsim_tpu.mxu.push"
+MXU_MATMUL, MXU_POP = "pytorchsim_tpu.mxu.matmul", "pytorchsim_tpu.mxu.pop"
+XLU_PUSH, XLU_POP = "pytorchsim_tpu.xlu.push", "pytorchsim_tpu.xlu.pop"
+XLU_SET_PATTERN, XLU_PUSH_REDUCE = "pytorchsim_tpu.xlu.set_pattern", "pytorchsim_tpu.xlu.push_reduce"
+
+# Each unit op's instruction, as its encoder (TO_VCIX) writes it: the VCIX dialect op of its form ('vcix.<form>',
+# sf.vc.<form>), its opcode, and the fields the op's name alone fixes ({}: its attributes set them). Every encoder
+# takes its form and opcode from here; the generic unit scheduler, which runs before convert-to-vcix, reads here which
+# instruction a unit op becomes (generic_sched.scheduler.Sched.clash).
+INSTRUCTIONS = {
+    **{MISC_OP + name: (form, opcode, {} if imm is None else {"imm": imm})
+       for name, (form, opcode, imm) in MISC_ENCODINGS.items()},
+    **{SFU_OP + fn: ("vcix.v.iv", opcode, {"imm": imm}) for fn, (opcode, imm) in SFU_ENCODINGS.items()},
+    EUP_PUSH: ("vcix.vv", 3, {}),
+    EUP_POP: ("vcix.v.x", 3, {}),
+    MXU_MATMUL: ("vcix.iv", 0, {}),
+    MXU_PUSH: ("vcix.iv", 1, {}),
+    MXU_PREP: ("vcix.iv", 2, {}),
+    MXU_POP: ("vcix.v.i", 2, {}),
+    XLU_PUSH: ("vcix.iv", 3, {}),
+    XLU_POP: ("vcix.v.i", 1, {}),
+    XLU_SET_PATTERN: ("vcix.ivv", 3, {}),
+    XLU_PUSH_REDUCE: ("vcix.ivv", 2, {}),
+}
 
 
 def _int_attr(bits, value):
@@ -54,6 +89,20 @@ def _xlu_mode_imm(mode):
         return 0
     pre, xu, post = XLU_FIELDS[mode]
     return _simm5((pre << 3) | (xu << 2) | post)
+
+
+def _form(op):
+    """The VCIX dialect op `op` is written as (INSTRUCTIONS)."""
+    return INSTRUCTIONS[op.name][0]
+
+
+def _opcode(op):
+    return INSTRUCTIONS[op.name][1]
+
+
+def _intrinsic_of(op):
+    """The LLVM intrinsic of `op`'s form, for the forms the vcix dialect does not name (sf.vc.<form>.se)."""
+    return "llvm.riscv.sf.vc.%s.se" % _form(op)[len("vcix."):]
 
 
 def _vl_of(ty):
@@ -122,25 +171,22 @@ def _intrinsic(op, intrin, operands, results=()):
 
 
 def _lane_idx(op):
-    _replace(op, "vcix.v.i", {"opcode": _int_attr(64, 0), "rs2": _int_attr(64, 0), "imm": _int_attr(64, 0)})
+    form, opcode, _ = MISC_ENCODINGS["lane_idx"]
+    _replace(op, form, {"opcode": _int_attr(64, opcode), "rs2": _int_attr(64, 0), "imm": _int_attr(64, 0)})
 
 
-def _pack(op):
-    """MISC: the bf16 pack and its unpack (examples/tpu/misc.hpp), sf.vc.v.vv / sf.vc.v.iv opcode 2."""
-    _replace(op, "vcix.v.sv", {"opcode": _int_attr(64, 2)})
+def _misc(name):
+    """MISC: the bf16 pack (sf.vc.v.vv) and its unpacks (sf.vc.v.iv, the field the half), the f32 minimum and
+    maximum that carry a NaN (sf.vc.v.vv): MISC_ENCODINGS (examples/tpu/misc.hpp)."""
+    form, opcode, imm = MISC_ENCODINGS[name]
+    if imm is None:
+        return lambda op: _replace(op, form, {"opcode": _int_attr(64, opcode)})
+    return lambda op: _replace(op, form, {"opcode": _int_attr(64, opcode), "imm": _int_attr(32, imm)})
 
 
-def _extreme(opcode):
-    """MISC: the f32 minimum (opcode 0) and maximum (1) that carry a NaN (examples/tpu/misc.hpp), sf.vc.v.vv."""
-    return lambda op: _replace(op, "vcix.v.sv", {"opcode": _int_attr(64, opcode)})
-
-
-def _unpack(imm):
-    return lambda op: _replace(op, "vcix.v.iv", {"opcode": _int_attr(64, 2), "imm": _int_attr(32, imm)})
-
-
-def _sfu(opcode, imm):
-    return lambda op: _replace(op, "vcix.v.iv", {"opcode": _int_attr(64, opcode), "imm": _int_attr(32, imm)})
+def _sfu(op):
+    """SFU: the special function's sf.vc.v.iv, its opcode and field SFU_ENCODINGS's (INSTRUCTIONS)."""
+    _replace(op, _form(op), {"opcode": _int_attr(64, _opcode(op)), "imm": _int_attr(32, INSTRUCTIONS[op.name][2]["imm"])})
 
 
 def _eup_push(op):
@@ -151,21 +197,21 @@ def _eup_push(op):
     fn = _str(op.attributes[EUP_FUNCTION]) if EUP_FUNCTION in op.attributes else "exp2"
     if fn not in EUP_ENCODINGS:
         raise NotImplementedError(f"{EUP_FUNCTION} {fn!r}: the EUP computes {sorted(EUP_ENCODINGS)}: {op}")
-    opcode, field, vl = _const(_int_attr(64, 3)), _const(_int_attr(64, EUP_ENCODINGS[fn])), _const(_vl_of(x.type))
-    _intrinsic(op, "llvm.riscv.sf.vc.vv.se", [opcode, field, x, x, vl])
+    opcode, field, vl = _const(_int_attr(64, _opcode(op))), _const(_int_attr(64, EUP_ENCODINGS[fn])), _const(_vl_of(x.type))
+    _intrinsic(op, _intrinsic_of(op), [opcode, field, x, x, vl])
 
 
 def _eup_pop(op):
     """sfu_pop is sf.vc.v.x opcode 3 writing vd."""
     ty = op.results[0].type
-    opcode, none, vl = _const(_int_attr(64, 3)), _const(_int_attr(64, 0)), _const(_vl_of(ty))
-    _intrinsic(op, "llvm.riscv.sf.vc.v.x.se", [opcode, none, none, vl], [ty])
+    opcode, none, vl = _const(_int_attr(64, _opcode(op))), _const(_int_attr(64, 0)), _const(_vl_of(ty))
+    _intrinsic(op, _intrinsic_of(op), [opcode, none, none, vl], [ty])
 
 
-def _mxu(opcode, imm):
-    """MXU (examples/tpu/mxu.hpp): vmatmul, vmatpush, vmatprep are sf.vc.iv opcodes 0, 1, 2; each immediate is
-    the operand format with the instruction's own bits beside it, rd array 0 and E5M2_RD for an E5M2."""
-    return lambda op: _replace(op, "vcix.iv", {"opcode": _int_attr(64, opcode), "imm": _int_attr(64, imm(op)),
+def _mxu(imm):
+    """MXU (examples/tpu/mxu.hpp): vmatmul, vmatpush, vmatprep are sf.vc.iv opcodes 0, 1, 2 (INSTRUCTIONS); each
+    immediate is the operand format with the instruction's own bits beside it, rd array 0 and E5M2_RD for an E5M2."""
+    return lambda op: _replace(op, _form(op), {"opcode": _int_attr(64, _opcode(op)), "imm": _int_attr(64, imm(op)),
                                                "rd": _int_attr(64, (_int(op.attributes["format"]) & E5M2_RD)
                                                                | _array(op))})
 
@@ -176,7 +222,7 @@ def _mxu_pop(op):
     imm = (_int(op.attributes["format"]) & FORMAT_BITS) | (SECOND if _bool(op.attributes["upper"]) else 0)
     if "add" in op.attributes:
         imm |= ADD
-    _replace(op, "vcix.v.i", {"opcode": _int_attr(64, 2), "imm": _int_attr(64, imm), "rs2": _int_attr(64, _array(op))})
+    _replace(op, _form(op), {"opcode": _int_attr(64, _opcode(op)), "imm": _int_attr(64, imm), "rs2": _int_attr(64, _array(op))})
 
 
 def _array(op):
@@ -185,22 +231,29 @@ def _array(op):
 
 
 def _xlu_push(op):
-    """XLU (examples/tpu/xlu.hpp): xlu_push is sf.vc.iv opcode 3, carrying the pass's (pre, XU, post) bits."""
+    """XLU (examples/tpu/xlu.hpp): xlu_push is sf.vc.iv opcode 3, carrying the pass's (pre, XU, post) bits; rd its
+    `unit` (else 0), with XLU_LAST_RD when it is the `last` push of its tile."""
     imm = _xlu_mode_imm(_str(op.attributes["mode"]))
-    _replace(op, "vcix.iv", {"opcode": _int_attr(64, 3), "imm": _int_attr(64, imm), "rd": _int_attr(64, 0)})
+    rd = _xlu_unit(op) | (XLU_LAST_RD if "last" in op.attributes else 0)
+    _replace(op, _form(op), {"opcode": _int_attr(64, _opcode(op)), "imm": _int_attr(64, imm), "rd": _int_attr(64, rd)})
 
 
 def _xlu_pop(op):
-    """xlu_pop is sf.vc.v.i opcode 1, with the push's bits."""
+    """xlu_pop is sf.vc.v.i opcode 1, with the push's bits; rs2 its `unit` (else 0)."""
     imm = _xlu_mode_imm(_str(op.attributes["mode"]))
-    _replace(op, "vcix.v.i", {"opcode": _int_attr(64, 1), "imm": _int_attr(64, imm), "rs2": _int_attr(64, 0)})
+    _replace(op, _form(op), {"opcode": _int_attr(64, _opcode(op)), "imm": _int_attr(64, imm),
+                             "rs2": _int_attr(64, _xlu_unit(op))})
+
+
+def _xlu_unit(op):
+    return _int(op.attributes["unit"]) if "unit" in op.attributes else 0
 
 
 def _xlu_set_pattern(op):
     """xlu_set_pattern is sf.vc.ivv opcode 3."""
     lanes, vl = op.operands
-    opcode, none = _const(_int_attr(64, 3)), _const(_int_attr(64, 0))
-    _intrinsic(op, "llvm.riscv.sf.vc.ivv.se", [opcode, lanes, lanes, none, vl])
+    opcode, none = _const(_int_attr(64, _opcode(op))), _const(_int_attr(64, 0))
+    _intrinsic(op, _intrinsic_of(op), [opcode, lanes, lanes, none, vl])
 
 
 def _xlu_push_reduce(op):
@@ -208,10 +261,10 @@ def _xlu_push_reduce(op):
     import mlir.ir as ir
     w, vl = op.operands
     vt = ir.VectorType(w.type)
-    opcode = _const(_int_attr(64, 2))
+    opcode = _const(_int_attr(64, _opcode(op)))
     zero = _const(ir.DenseElementsAttr.get_splat(vt, ir.IntegerAttr.get(vt.element_type, 0)), w.type)
     kind = _const(_int_attr(64, XLU_REDUCE_FIELD[_str(op.attributes["kind"])]))
-    _intrinsic(op, "llvm.riscv.sf.vc.ivv.se", [opcode, zero, w, kind, vl])
+    _intrinsic(op, _intrinsic_of(op), [opcode, zero, w, kind, vl])
 
 
 def _prep_imm(op):
@@ -229,21 +282,20 @@ def _matmul_imm(op):
 
 #: unit op name -> its encoder, which replaces the op where it stands.
 TO_VCIX = {
-    "pytorchsim_tpu.misc.lane_idx": _lane_idx,
-    "pytorchsim_tpu.misc.pack": _pack,
-    "pytorchsim_tpu.misc.unpack_lo": _unpack(8),
-    "pytorchsim_tpu.misc.unpack_hi": _unpack(9),
-    "pytorchsim_tpu.misc.minimum": _extreme(0),
-    "pytorchsim_tpu.misc.maximum": _extreme(1),
-    **{f"pytorchsim_tpu.sfu.{fn}": _sfu(*code) for fn, code in SFU_ENCODINGS.items()},
-    "pytorchsim_tpu.eup.push": _eup_push,
-    "pytorchsim_tpu.eup.pop": _eup_pop,
-    "pytorchsim_tpu.mxu.prep": _mxu(2, _prep_imm),
-    "pytorchsim_tpu.mxu.push": _mxu(1, _push_imm),
-    "pytorchsim_tpu.mxu.matmul": _mxu(0, _matmul_imm),
-    "pytorchsim_tpu.mxu.pop": _mxu_pop,
-    "pytorchsim_tpu.xlu.push": _xlu_push,
-    "pytorchsim_tpu.xlu.pop": _xlu_pop,
-    "pytorchsim_tpu.xlu.set_pattern": _xlu_set_pattern,
-    "pytorchsim_tpu.xlu.push_reduce": _xlu_push_reduce,
+    MISC_OP + "lane_idx": _lane_idx,
+    **{MISC_OP + name: _misc(name) for name in MISC_ENCODINGS if name != "lane_idx"},
+    **{SFU_OP + fn: _sfu for fn in SFU_ENCODINGS},
+    EUP_PUSH: _eup_push,
+    EUP_POP: _eup_pop,
+    MXU_PREP: _mxu(_prep_imm),
+    MXU_PUSH: _mxu(_push_imm),
+    MXU_MATMUL: _mxu(_matmul_imm),
+    MXU_POP: _mxu_pop,
+    XLU_PUSH: _xlu_push,
+    XLU_POP: _xlu_pop,
+    XLU_SET_PATTERN: _xlu_set_pattern,
+    XLU_PUSH_REDUCE: _xlu_push_reduce,
 }
+if set(TO_VCIX) != set(INSTRUCTIONS):
+    raise ValueError("to_vcix: an encoder with no instruction, or an instruction with no encoder: %s"
+                     % sorted(set(TO_VCIX) ^ set(INSTRUCTIONS)))
