@@ -186,9 +186,10 @@ def _emit_dma(ctx, dma_node, dram_index, sem, read_bufs, write_bufs, extents=(),
         attrs[ts.ATTR_DYN_DIMS] = i64_array([a for a, _ in extents])
     tail = []
     if gather is not None:
-        gid, at, axis, scale = gather
-        attrs[ts.ATTR_GATHER] = i64_array([gid, len(at), axis, -1 if not isinstance(scale, int) else scale])
-        tail = list(at) + ([] if isinstance(scale, int) else [scale])
+        gid, at, index_buf = gather
+        attrs[ts.ATTR_GATHER] = i64_array([gid, len(at)])
+        attrs[ts.ATTR_INDEX_BUF] = i64(index_buf)
+        tail = list(at)
     elif dma_node.indirect_mode:
         raise RuntimeError(f"an indirect transfer reaches the TOG with no index snapshot: {op}")
     ir.Operation.create(
@@ -457,30 +458,78 @@ def _gather_axis(op, node, row_rank):
     if node.lead:
         raise Refused(Reason.RUNTIME_ATTRIBUTE,
                       f"a gather of one index per element walked over {node.tile_size[:node.lead]} lane "
-                      f"copies: a TOG Gather states one row for the whole walk ({op.operation})")
+                      f"copies: its snapshot states one row for the whole walk ({op.operation})")
     return -1
 
 
-def _emit_one_dma(ctx, op, node, builder, bufs, live, gathers=None):
+_SCALE_CASTS = ("arith.index_cast", "arith.index_castui", "arith.extsi", "arith.extui", "arith.trunci")
+
+
+def _width(t):
+    """The bits of integer or index type `t`: 64 for an index."""
+    return 64 if isinstance(t, ir.IndexType) else ir.IntegerType(t).width
+
+
+def _scale_of(tx):
+    """A gather's scale as the host states its positions with (kernel_object.GATHER_POSITIONS): the literal, or
+    for a scale the run makes, where the host reads it -- the rank-0 runtime attribute ({attribute}) or the
+    kernel's own argument ({arg}, its index among the kernel function's arguments; emit_tog names the scalar) --
+    and the casts it goes through on the way, innermost first: ["trunc", n] keeps the low n bits signed,
+    ["zext", n] reads the low n bits unsigned. Any other run-time scale is refused: the host knows no other
+    value of the run."""
+    if tx.dyn_offset_stride is None:
+        return ir.IntegerAttr(tx.offset_stride).value
+    v, casts = tx.dyn_offset_stride, []
+    while True:
+        if _is_block_arg(v) and _is_kernel_arg(v):
+            w = _width(v.type)
+            casts.append(["trunc", w] if w < 64 else None)
+            return {"arg": ir.BlockArgument(v).arg_number, "casts": [c for c in reversed(casts) if c]}
+        o = None if _is_block_arg(v) else v.owner
+        if o is not None and o.name == "arith.constant":
+            from ..contract.kernel_object import apply_casts
+            return apply_casts(ir.IntegerAttr(o.attributes["value"]).value, casts[::-1])
+        if o is not None and o.name == ts.ATTRIBUTE and not list(o.operands):
+            w = _width(o.results[0].type)
+            casts.append(["trunc", w] if w < 64 else None)
+            return {"attribute": attr_int(o, "id"), "casts": [c for c in reversed(casts) if c]}
+        if o is None or o.name not in _SCALE_CASTS:
+            raise Refused(Reason.RUNTIME_ATTRIBUTE,
+                          f"a gather's scale is a run-time value no scalar runtime attribute states through casts "
+                          f"alone: {str(tx.operation).splitlines()[0][:160]}")
+        src, dst = _width(o.operands[0].type), _width(o.results[0].type)
+        if dst < src:
+            casts.append(["trunc", dst])
+        elif dst > src and o.name in ("arith.extui", "arith.index_castui"):
+            casts.append(["zext", src])
+        v = o.operands[0]
+
+
+def _is_kernel_arg(v):
+    """Whether block argument `v` is an argument of the kernel function itself (not of a loop or region in it)."""
+    owner = ir.BlockArgument(v).owner.owner
+    return owner is not None and owner.operation.name == "func.func"
+
+
+def _emit_one_dma(ctx, op, node, builder, bufs, live, gathers=None, positions=None):
     from . import dep_analysis as dep
     f = _transfer_fields(op)
     spad_id = bufs.of(dep.buffer_of(f["sram"]))
     read_bufs = [spad_id] if node.is_write else []
     write_bufs = [] if node.is_write else [spad_id]
+    gather = None
     if f["offset"] is not None:
         off_id = bufs.of(dep.buffer_of(f["offset"]))
         if off_id not in read_bufs:
             read_bufs = read_bufs + [off_id]
-    gather = None
-    if f["offset"] is not None:
-        tx = op.operation.opview
         gid, at, rank = next(g for o, g in (gathers or []) if o == op.operation)
-        scale = (tx.dyn_offset_stride if tx.dyn_offset_stride is not None
-                 else ir.IntegerAttr(tx.offset_stride).value)
-        gather = (gid, at, _gather_axis(op, node, rank - len(at)), scale)
+        axis = _gather_axis(op, node, rank - len(at))
+        gather = (gid, at, off_id)
+        _check_snapshot_agrees(op, axis >= 0, live.get(op.operation))
+        if positions is not None:
+            positions.append({"id": gid, "trips": len(at), "dims": list(node.tile_size),
+                              "strides": list(node.tile_stride), "axis": axis, "scale": _scale_of(op.operation.opview)})
     box = live.get(op.operation)
-    if gather is not None:
-        _check_snapshot_agrees(op, gather[2] >= 0, box)
     _emit_dma(ctx, node, f["dram_idx"] if box is None else box.start, f["sem"], read_bufs, write_bufs,
               () if box is None else box.extents, gather)
 
@@ -525,10 +574,11 @@ def _get_const_index(v):
     return ir.IntegerAttr(v.owner.attributes["value"]).value
 
 
-def _emit_dmas_and_waits(ctx, block, builder, dma_by_op, bufs, gathers=None, held=(), on_chip=()):
+def _emit_dmas_and_waits(ctx, block, builder, dma_by_op, bufs, gathers=None, held=(), on_chip=(), positions=None):
     """Each transfer and wait as its DMA and barrier, but the loads `held` names (a copy node loads those),
     every transfer of an argument `on_chip` names (the graph keeps it in the scratchpad) and the waits only
-    they or fill pieces signal: a fill piece's DMA never runs (_build_empty)."""
+    they or fill pieces signal: a fill piece's DMA never runs (_build_empty). Each gather's positions entry
+    (_emit_one_dma) is appended to `positions`."""
     originals = []
     n_dma = n_wait = 0
     live = _build_live_boxes(block, dma_by_op)
@@ -542,7 +592,7 @@ def _emit_dmas_and_waits(ctx, block, builder, dma_by_op, bufs, gathers=None, hel
             if node is None:
                 continue
             if op.operation not in left_out:
-                _emit_one_dma(ctx, op, node, builder, bufs, live, gathers)
+                _emit_one_dma(ctx, op, node, builder, bufs, live, gathers, positions)
                 n_dma += 1
             originals.append(op)
         elif name == WAIT:
@@ -595,40 +645,6 @@ def _signalled_only_by(sem, loads):
     return bool(users) and all(u.operation in loads for u in users)
 
 
-class _Release:
-    """An edge per buffer a load fills: what reads the buffer writes it, the next load into it reads it."""
-
-    def __init__(self, buffer):
-        self.buffer = buffer
-
-    def __eq__(self, other):
-        return isinstance(other, _Release) and other.buffer == self.buffer
-
-    def __hash__(self):
-        return hash(("release", self.buffer))
-
-
-def _one_version_per_buffer(block, bufs):
-    """Each buffer of a kernel that holds an operand is the ELF's one buffer (its core is its own, nothing
-    double buffers it): a load waits for the last compute that read what it fills (a token only where one
-    does), and a compute updates what it writes in place."""
-    ops = [op.operation for op in walk_ops(block) if op.operation.name in (ts.DMA, ts.COMPUTE)]
-    loads = [o for o in ops if o.name == ts.DMA and attr_int(o, ts.ATTR_DIR) == ts.DIR_LOAD]
-    loaded = {bufs.names()[w] for o in loads for w in attr_i64_array(o, ts.ATTR_WRITE_BUFS, [])}
-    released = {b for o in ops if o.name == ts.COMPUTE for b in attr_i64_array(o, ts.ATTR_READ_BUFS, [])
-                if b not in attr_i64_array(o, ts.ATTR_WRITE_BUFS, [])}
-    for o in ops:
-        reads, writes = attr_i64_array(o, ts.ATTR_READ_BUFS, []), attr_i64_array(o, ts.ATTR_WRITE_BUFS, [])
-        if o in loads:
-            tokens = {bufs.of(_Release(bufs.names()[w])) for w in writes if w in released}
-            o.attributes[ts.ATTR_READ_BUFS] = i64_array(sorted(set(reads) | tokens))
-        elif o.name == ts.COMPUTE:
-            tokens = {bufs.of(_Release(bufs.names()[b])) for b in reads
-                      if b not in writes and bufs.names()[b] in loaded}
-            o.attributes[ts.ATTR_READ_BUFS] = i64_array(sorted(set(reads) | set(writes)))
-            o.attributes[ts.ATTR_WRITE_BUFS] = i64_array(sorted(set(writes) | tokens))
-
-
 _CARRIERS = ("scf.while", "scf.for", "scf.if", "affine.for", "affine.if")
 
 
@@ -674,6 +690,21 @@ def _take_records(module):
     _find_kernel(module).operation.attributes[ts.ATTR_RUNTIME_ATTRIBUTES] = ir.DenseI32ArrayAttr.get(
         [ranks[i] for i in sorted(ranks)])
     return gathers
+
+
+def _stamp_positions(module, positions):
+    """Each gather's positions entry onto the kernel as JSON (kernel_object.GATHER_POSITIONS), and its attribute's
+    rank the TOG declares now that of the positions the host writes: its trip dims, then the tile's dims."""
+    if not positions:
+        return
+    attrs = _find_kernel(module).operation.attributes
+    ranks = list(ir.DenseI32ArrayAttr(attrs[ts.ATTR_RUNTIME_ATTRIBUTES]))
+    for p in positions:
+        if p["id"] in [q["id"] for q in positions if q is not p]:
+            raise RuntimeError(f"runtime attribute {p['id']} snapshots the index of more than one gather")
+        ranks[p["id"]] = p["trips"] + len(p["dims"])
+    attrs[ts.ATTR_GATHER_POSITIONS] = str_attr(json.dumps(positions))
+    attrs[ts.ATTR_RUNTIME_ATTRIBUTES] = ir.DenseI32ArrayAttr.get(ranks)
 
 
 def _guard_live_extents(block):
@@ -761,10 +792,12 @@ def build_skeleton(module, stamped=None, on_chip=()):
     chip = [o for o in _on_chip_transfers(block, on_chip) if is_load(o)]
 
     n_compute = _emit_computes(ctx, builder, bufs, tile_ids(builder, _find_kernel(module)))
-    originals, n_dma, n_wait = _emit_dmas_and_waits(ctx, block, builder, dma_by_op, bufs, gathers, held, on_chip)
+    positions = []
+    originals, n_dma, n_wait = _emit_dmas_and_waits(ctx, block, builder, dma_by_op, bufs, gathers, held, on_chip,
+                                                    positions)
+    _stamp_positions(module, positions)
     if held:
         ids = [bufs.of(h.buffer) for h in held]
-        _one_version_per_buffer(block, bufs)
         _find_kernel(module).operation.attributes[ts.ATTR_HELD_BUFFERS] = ir.DenseI64ArrayAttr.get(ids)
     if chip:
         from . import dep_analysis as dep

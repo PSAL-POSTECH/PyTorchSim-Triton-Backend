@@ -36,8 +36,8 @@ def emit(workdir, arg, element_type, numel, nbytes, held_buffer):
 
 
 def skeleton(arg, element_type, numel):
-    """The skeleton+API module of the copy node: one synchronous load of `numel` elements of `arg` into buffer
-    0."""
+    """The skeleton+API module of the copy node: one load of `numel` elements of `arg` into buffer 0, signaling
+    semaphore 0, and the wait on it."""
     from mlir.dialects import arith, func
     from . import togsim_ops as ts
     from ._mlir_util import i32, i64, i64_array, str_attr
@@ -52,9 +52,10 @@ def skeleton(arg, element_type, numel):
         zero = arith.ConstantOp(idx, ir.IntegerAttr.get(idx, 0)).result
         ir.Operation.create(ts.DMA, results=[], operands=[zero, zero], attributes={
             ts.ATTR_DIR: i32(ts.DIR_LOAD), ts.ATTR_DIMS: i64_array([numel]), ts.ATTR_STRIDES: i64_array([1]),
-            ts.ATTR_ELEM: str_attr(_elem(element_type)), ts.ATTR_IS_ASYNC: ir.BoolAttr.get(False),
+            ts.ATTR_ELEM: str_attr(_elem(element_type)), ts.ATTR_IS_ASYNC: ir.BoolAttr.get(True),
             ts.ATTR_ARG_ID: i32(arg), ts.ATTR_INDIRECT: i32(0), "base": str_attr(f"arg{arg}"),
             ts.ATTR_READ_BUFS: i64_array([]), ts.ATTR_WRITE_BUFS: i64_array([0])})
+        ir.Operation.create(ts.MEMORY_BAR, results=[], operands=[zero])
         func.ReturnOp([])
     return module
 
