@@ -8,8 +8,8 @@ from ...passes.utils.ir_utils import walk_ops, zero_of
 from ...passes.utils.vcix import bitcast, i64 as a64, word_vector
 from .units import lane_number
 from .xlu import (
-    XLU_GATHER, XLU_PERMUTE, build_pop_rows, build_push_rows, build_row_loop, crossing_bits, crossing_words,
-    element_from_words, MAPPED, crossings_of, lane_runs, permute_runs, round_rows, row_at)
+    XLU_GATHER, XLU_PERMUTE, build_pop_rows, build_push_rows, build_row_loop, crossing_vector, crossing_words,
+    element_from_words, MAPPED, crossings_of, lane_runs, permute_runs, register_bits, round_rows, row_at)
 from .xlu_move import MODE_ATTR, OUTPUT_KEY, QUEUE_KEY, ROUNDS_ATTR, XLU_MOVE_OP, output_entries, refuse
 
 import math  # noqa: E402
@@ -74,7 +74,7 @@ def _xlu_all_gather(move, lanes, vlen, lmul=1):
     crossings, why = crossings_of(bits)
     if not crossings:
         return refuse(mode, move, why)
-    got = _xlu_all_gather_shape(src, dst, lanes, vlen * lmul // max(1, bits // 32))
+    got = _xlu_all_gather_shape(src, dst, lanes, vlen * lmul // register_bits(ir.MemRefType(src.type).element_type))
     if got is None:
         return refuse(mode, move, "the shapes are not the unit's")
     n, per, chunk, elt = got
@@ -119,8 +119,7 @@ def _xlu_all_gather(move, lanes, vlen, lmul=1):
     with ir.InsertionPoint(move):
         rvl1 = arith.ConstantOp(i64, a64(1)).result
         rvlc = arith.ConstantOp(i64, a64(chunk)).result
-        cross_chunk = ir.VectorType.get([chunk],
-                                        ir.IntegerType.get_signless(32))
+        cross_chunk = crossing_vector(chunk, bits)
 
         def landed(got, h, at):
             """One crossing's answer into the destination."""
@@ -173,7 +172,7 @@ def _copy_first_lap(bank, lap, laps, elt, vlen):
     divides `lap`, so no access leaves the bank."""
     import math
     from ...driver.machine import ISA_MAX_LMUL
-    w = math.gcd(lap, ISA_MAX_LMUL * vlen // crossing_bits(elt))
+    w = math.gcd(lap, ISA_MAX_LMUL * vlen // register_bits(elt))
     ty = ir.VectorType.get([w], elt)
 
     def rows(i):
@@ -183,7 +182,7 @@ def _copy_first_lap(bank, lap, laps, elt, vlen):
     build_row_loop(lap // w, rows)
 
 
-def _xlu_all_gather_shape(src, dst, lanes, vlen):
+def _xlu_all_gather_shape(src, dst, lanes, per_reg):
     elt = ir.MemRefType(src.type).element_type
     n = None if is_uniform(src) else view_lanes(src)
     if n is None or (n > lanes and n % lanes):
@@ -192,7 +191,7 @@ def _xlu_all_gather_shape(src, dst, lanes, vlen):
         return None
     import math
     per = min(n, lanes)
-    chunk = math.gcd(per, vlen // 32)
+    chunk = math.gcd(per, per_reg)
     return n, per, chunk, elt
 
 
@@ -369,7 +368,7 @@ def _xlu_permute(move, lanes, vlen, cap, queue=None, lmul=1):
         def pop_round(mask, di, w, h):
             wide = ir.VectorType.get([w], elt)
             wide_w = word_vector(wide)
-            wide_x = ir.VectorType.get([w], i32_ty)
+            wide_x = crossing_vector(w, bits)
             rvl = rvl1 if w == 1 else rvl_of(w)
             got = XluPopOp(wide_x, rvl, mode).result
             there = (cast(transfer_read(wide, dst_bank, [const_index(0), di],
@@ -377,7 +376,7 @@ def _xlu_permute(move, lanes, vlen, cap, queue=None, lmul=1):
             got = element_from_words(got, h, bits, wide_w, there)
             transfer_write(cast(got, wide), dst_bank, [const_index(0), di], True, mask)
 
-        per_reg = lmul * vlen // max(crossing_bits(elt), elem_bits(elt))
+        per_reg = lmul * vlen // register_bits(elt)
         lane_reg = lmul * vlen // 64
         plan, by_map = [], {}
         for pattern, (s0, ss, d0, ds, n), w, part in permute_runs(rounds, row, per_reg, lane_reg):
@@ -589,7 +588,7 @@ def _xlu_row_passes(move, lanes, vlen, mode, passes, lmul=1):
     if not crossings:
         return refuse(mode, move, why)
     i64 = ir.IntegerType.get_signless(64)
-    per_reg = lmul * vlen // max(crossing_bits(elt), elem_bits(elt))
+    per_reg = lmul * vlen // register_bits(elt)
 
     with ir.InsertionPoint(move):
         src_bank = bank_view(src, lanes)

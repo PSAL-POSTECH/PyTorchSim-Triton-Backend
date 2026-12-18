@@ -55,7 +55,7 @@ def _move_cost(chosen, src, dst, lanes, moved, per_cycle):
     from mlir.ir import MemRefType
     from ...driver import machine
     from ...passes.utils.ir_utils import elem_bits
-    from .xlu import XLU_PERMUTE, crossing_bits, crossings_of, permute_runs
+    from .xlu import XLU_PERMUTE, crossing_bits, crossings_of, permute_runs, register_bits
     mode, plan = chosen
     if mode != XLU_PERMUTE:
         return None if per_cycle is None else -(-moved // per_cycle)
@@ -65,13 +65,14 @@ def _move_cost(chosen, src, dst, lanes, moved, per_cycle):
     latency = int(t.cp.get("tpu_xlu_move_latency_cycles", t.cp["tpu_xlu_fold_latency_cycles"]))
     elt = MemRefType(src.type).element_type
     # Elements a cycle, as the unit's rate(): bytes a cycle over an element of every lane, the element
-    # the word a push carries (crossing_bits: a wider one crosses as its words, a narrower one widened).
+    # the crossing a push carries (crossing_bits: the element at its own width where the unit takes it,
+    # a wider one as its words).
     per_bytes = int(t.cp.get("tpu_xlu_bytes_per_cycle", 0))
     width = max(1, per_bytes // (t.vector_lanes * crossing_bits(elt) // 8)) if per_bytes else 1
     crossings, _ = crossings_of(elem_bits(elt))
     if not crossings:
         return None
-    runs = permute_runs(plan, min(view_lanes(dst) or lanes, lanes), t.vlen_bits // crossing_bits(elt))
+    runs = permute_runs(plan, min(view_lanes(dst) or lanes, lanes), t.vlen_bits // register_bits(elt))
     return latency + 1 + crossings * sum(-(-n // math.gcd(w, width)) + -(-n // w)
                                          for _, (*_, n), w, _ in runs)
 
