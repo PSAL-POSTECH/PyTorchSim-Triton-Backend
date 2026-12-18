@@ -15,7 +15,7 @@ from ...dialect.pytorchsim import is_bank_view, is_retyped_view, is_target_op  #
 from ...passes.utils import matmul as mm  # noqa: E402
 from . import pack as lib_pack  # noqa: E402
 from . import mxu  # noqa: E402
-from .to_vcix import E5M2_RD  # noqa: E402
+from .to_vcix import E5M2_RD, TRANSPOSED_ATTR  # noqa: E402
 from .pytorchsim_tpu import MiscPackOp, MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp  # noqa: E402
 from ...passes.utils.bank_layout import bank_view  # noqa: E402
 from ...passes.utils.ir_utils import (
@@ -470,9 +470,10 @@ class NoMatrixFormat(NotImplementedError, Refusal):
     reason = Reason.MATRIX_UNIT_NO_FORMAT
 
 
-def _refuse(op, M, K, rows, pack, queue, elt, acc_elt):
+def _refuse(op, M, K, rows, pack, queue, elt, acc_elt, k_name="K"):
     """A dot the unit cannot take: one row of A (M = 1, a vector op, not a matrix one), a row that
-    ends inside a word, or queues of `queue` rows that hold less than one input."""
+    ends inside a word (of A's M, of B's `K` as `k_name`: K, or N for transposed weights), or queues
+    of `queue` rows that hold less than one input."""
     if not _pack(elt):
         raise mm.ArrayRefusal(
             f"the matrix unit takes words of two bf16, or four int8 or 8-bit floats, "
@@ -482,7 +483,7 @@ def _refuse(op, M, K, rows, pack, queue, elt, acc_elt):
     if M == 1:
         raise OneRowRefused(
             f"matmul M=1 K={K}: one row of A times B is a vector op, not one for the matrix unit: {op}")
-    for d, name in ((M, "M"), (K, "K")):
+    for d, name in ((M, "M"), (K, k_name)):
         if d % pack:
             raise mm.ArrayRefusal(
                 f"matmul {name}={d} rows of {elt} end inside a word of {pack}, so its tiles "
@@ -541,7 +542,11 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
     words = vlen // 32
     pack = _pack(elt)
     rows = words * pack
-    _refuse(op, M, K, rows, pack, queue, elt, acc_elt)
+    bt = _transposed_weights(op)
+    _refuse(op, M, N if bt else K, rows, pack, queue, elt, acc_elt, "N" if bt else "K")
+    if bt and N % lanes and N > lanes:
+        raise mm.ArrayRefusal(f"transposed weights of N={N}, past one tile and no multiple of {lanes} lanes: a "
+                              f"register's columns would run past the last tile's: {op}")
 
     i32 = ir.IntegerType.get_signless(32)
     word_ty = ir.VectorType.get([words], i32)
@@ -550,7 +555,8 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
     n_live, k_live = facts.live
     # The last K tile computed is short only when it is K's own last tile.
     k_rows = _tail(K, lanes) if k_live == k_tiles else lanes
-    u = _Unit(lanes=lanes, regs=regs, words=words, rows=rows, pack=pack, fmt=_format(elt), M=M, K=K,
+    u = _Unit(lanes=lanes, regs=regs, words=words, rows=rows, pack=pack, fmt=_format(elt), M=M, K=K, N=N, bt=bt,
+              k_step=(N if bt else lanes) // pack,
               vec=ir.VectorType.get([rows], elt), word=word_ty,
               acc=ir.VectorType.get([words], acc_elt), inputs=inputs,
               last_rows=_tail(M, rows), k_rows=k_rows, live=None)
@@ -576,7 +582,7 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
     # is settled here, pair by pair, and the loops are cut where it changes: no input tests it at
     # run time.
     n_parts, k_parts = _spread(_pairs(n_live, lanes, lanes, regs), _pairs(k_live, u.k_rows, lanes, regs), regs,
-                               arrays)
+                               arrays, k_dual=not bt)
     pairs_total = sum(part[1] for part in k_parts)
     u.zero_c = facts.init is not None
     # The epilogue is matched against all of C: past the live N tiles it reads what only stores
@@ -1107,16 +1113,20 @@ class _Staging:
         self.u = u
         self.n_tile, self.n_upper, self.n_dual, self.k_tile, self.k_upper, self.k_rows, self.dual = ahead
         self.half = u.lanes // u.rows
-        self.depths = [(upper, rows) for _, _, _, upper, rows in
+        self.depths = [self._sched((upper, rows)) for _, _, _, upper, rows in
                        _panels(u, 0, 0, self.n_dual, self.dual, self.k_upper, self.k_rows)]
         self.P = max((2 if upper else 1) * self.half for upper, _ in self.depths)
         self.end = min(inputs, self.P)
 
+    def _sched(self, depth):
+        """What a panel's pairs walk: its depth (upper, rows), or with transposed weights its columns."""
+        return (self.n_upper, self.u.lanes) if self.u.bt else depth
+
     def _pair(self, j, depth):
         """(whether it stages the depth's second half, the row, of its rows how many are B's) of pair j of an
-        array whose panel is `depth` (upper, rows) deep, or None past its pairs."""
+        array whose panel is `depth` (upper, rows) deep, or None past its pairs; transposed, of its columns."""
         u = self.u
-        upper, rows = depth
+        upper, rows = self._sched(depth)
         if j >= (2 if upper else 1) * self.half:
             return None
         h, k = divmod(j, self.half)
@@ -1132,7 +1142,7 @@ class _Staging:
         from mlir.dialects import arith
         k_tile = const_index(self.k_tile) if isinstance(self.k_tile, int) else self.k_tile
         n_tile = const_index(self.n_tile) if isinstance(self.n_tile, int) else self.n_tile
-        return [(array, n, arith.MulIOp(k, const_index(self.u.lanes // self.u.pack)).result, (upper, rows))
+        return [(array, n, arith.MulIOp(k, const_index(self.u.k_step)).result, (upper, rows))
                 for array, n, k, upper, rows in
                 _panels(self.u, n_tile, k_tile, self.n_dual, self.dual, self.k_upper, self.k_rows)]
 
@@ -1141,15 +1151,15 @@ class _Staging:
         a loop over inputs that stage as m does."""
         from mlir.dialects import arith
         u = self.u
-        k_ats = [(array, n_tile, k_at, p) for array, n_tile, k_at, depth in self._k_at()
+        k_ats = [(array, n_tile, k_at, p, depth) for array, n_tile, k_at, depth in self._k_at()
                  for p in [self._pair(m, depth)] if p is not None]
         off = k_ats[0][3][1] // u.pack
         if at is not None:
             step = u.rows // u.pack
             off = arith.SubIOp(const_index(off + step * at[1]),
                                arith.MulIOp(at[0], const_index(step)).result).result
-        for array, n_tile, k_at, (half, _, live) in k_ats:
-            _push_pair(u, n_tile, k_at, self.n_upper, half, off, live, array)
+        for array, n_tile, k_at, (half, _, live), depth in k_ats:
+            _push_pair(u, n_tile, k_at, self.n_upper, half, off, live, array, depth)
 
     def build_rest(self):
         """The pairs no input staged."""
@@ -1158,7 +1168,7 @@ class _Staging:
             for array, n_tile, k_at, depth in k_ats:
                 p = self._pair(j, depth)
                 if p is not None:
-                    _push_pair(self.u, n_tile, k_at, self.n_upper, p[0], p[1] // self.u.pack, p[2], array)
+                    _push_pair(self.u, n_tile, k_at, self.n_upper, p[0], p[1] // self.u.pack, p[2], array, depth)
 
 
 class _Unit:
@@ -1212,9 +1222,9 @@ def _split(parts, regs, lone=False):
     return out
 
 
-def _spread(n_pairs, k_pairs, regs, arrays):
-    """(N parts, K parts) as _split's: with two arrays the K pairs by twos, or the N pairs where array 0 is then
-    left fewer (N pair, K pair) panels; with one, none dual."""
+def _spread(n_pairs, k_pairs, regs, arrays, k_dual=True):
+    """(N parts, K parts) as _split's: with two arrays the K pairs by twos (unless not `k_dual`), or the N pairs
+    where array 0 is then left fewer (N pair, K pair) panels; with one, none dual."""
     def plain(parts):
         return [p + (False,) for p in parts]
 
@@ -1223,7 +1233,7 @@ def _spread(n_pairs, k_pairs, regs, arrays):
     if arrays < 2:
         return plain(n_pairs), plain(k_pairs)
     by_n, by_k = _split(n_pairs, regs), _split(k_pairs, regs, lone=True)
-    if trips(by_n) * trips(k_pairs) < trips(n_pairs) * trips(by_k):
+    if not k_dual or trips(by_n) * trips(k_pairs) < trips(n_pairs) * trips(by_k):
         return by_n, plain(k_pairs)
     return plain(n_pairs), by_k
 
@@ -1383,19 +1393,22 @@ def _build_weights(u, n_tile, k_tile, n_upper, k_upper, k_rows, array=0):
     the upper N tile's columns. Rows past the last tile's `k_rows`, or of no tile, are zeros."""
     from mlir.dialects import arith
     # Offsets are in the bank's elements, words where a word is `pack` of B's.
-    k_at = arith.MulIOp(k_tile, const_index(u.lanes // u.pack)).result
-    held = (u.lanes if k_upper else 0) + k_rows
+    k_at = arith.MulIOp(k_tile, const_index(u.k_step)).result
+    upper, held = (n_upper, (u.lanes if n_upper else 0) + u.lanes) if u.bt else (k_upper, (u.lanes if k_upper else 0) + k_rows)
     for half, base in ((False, 0), (True, u.lanes)):
-        if base and not k_upper:
+        if base and not upper:
             continue
         for row in range(base + u.lanes - u.rows, base - 1, -u.rows):
             _push_pair(u, n_tile, k_at, n_upper, half, row // u.pack,
-                       max(0, min(u.rows, held - row)), array)
+                       max(0, min(u.rows, held - row)), array, (k_upper, k_rows))
 
 
-def _push_pair(u, n_tile, k_at, n_upper, half, at, live, array=0):
+def _push_pair(u, n_tile, k_at, n_upper, half, at, live, array=0, depth=None):
     """One register of a panel's rows at offset `at` into the depth's first or (`half`) second half: a
-    vmatprep of the upper N tile (R 2 only), then the vmatpush; `live` rows are B's, the rest zeros."""
+    vmatprep of the upper N tile (R 2 only), then the vmatpush; `live` rows are B's, the rest zeros.
+    Transposed weights (u.bt) go by _push_pair_transposed."""
+    if u.bt:
+        return _push_pair_transposed(u, n_tile, k_at, half, at, live, array, depth)
     extent = u.K // u.pack
     if u.regs > 1:
         upper = (_words(u, u.b, _at(n_tile, True, extent, k_at, 1, at), live) if n_upper
@@ -1403,6 +1416,39 @@ def _push_pair(u, n_tile, k_at, n_upper, half, at, live, array=0):
         _on(MxuPrepOp(upper, u.rvl, u.fmt, False), array)
     lower = _words(u, u.b, _at(n_tile, False, extent, k_at, 1, at), live)
     _on(MxuPushOp(lower, u.rvl, u.fmt, half), array)
+
+
+def _push_pair_transposed(u, n_tile, k_at, half, at, live, array, depth):
+    """_push_pair of transposed weights, B a [K, N] buffer with K on the lanes: `live` columns of the N pair from
+    `at` (words) at every depth, the K tile from the lanes and the next (`depth`'s upper) under the vmatprep;
+    lanes past the last K tile's rows read zeros."""
+    from mlir.dialects import arith
+    k_upper, k_rows = depth
+    if u.N < u.lanes:
+        live = max(0, min(live, u.N - (at if isinstance(at, int) else 0) * u.pack))
+    n_at = arith.MulIOp(const_index(n_tile) if isinstance(n_tile, int) else n_tile,
+                        const_index(u.lanes // u.pack)).result
+    base = arith.AddIOp(k_at, n_at).result
+    base = arith.AddIOp(base, const_index(at) if isinstance(at, int) else at).result
+
+    def lanes_of(words, last):
+        if last and k_rows < u.lanes:
+            return arith.SelectOp(u.live, words, u.zero).result
+        return words
+    if u.regs > 1:
+        upper = (lanes_of(_words(u, u.b, [const_index(0), arith.AddIOp(base, const_index(u.k_step)).result], live),
+                          True) if k_upper else u.zero)
+        _on(MxuPrepOp(upper, u.rvl, u.fmt, False), array)
+    lower = lanes_of(_words(u, u.b, [const_index(0), base], live), not k_upper)
+    push = _on(MxuPushOp(lower, u.rvl, u.fmt, half), array)
+    (push.operation if hasattr(push, "operation") else push).attributes[TRANSPOSED_ATTR] = ir.UnitAttr.get()
+
+
+def _transposed_weights(op):
+    """Whether the dot's B is laid with K on the lanes ([K, N], the anchor's choice for a B that is a transposed
+    tile): the unit takes it pushed transposed (vmatpush.xpose)."""
+    from ...passes.utils.indexing_maps import MATMUL_K, matmul_axis
+    return matmul_axis(op, 1, MATMUL_K) == 0
 
 
 def _build_input(u, k_tile, m_idx, k_upper, k_rows, latch, m_rows, arrays=(0,)):

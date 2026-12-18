@@ -64,6 +64,10 @@ class Target(abc.ABC):
     """The passes lower runs before the common ones: every pytorchsim op the target's units compute -> its
     own ops, and where they are issued; none here."""
 
+    TRANSPOSED_WEIGHTS = False
+    """Whether the matrix unit pushes weights transposed: the anchor then keeps a transposed B's K on the lanes
+    (its transposed-weights option) and the matmul lowering pushes it so."""
+
     @property
     @abc.abstractmethod
     def DIALECT(self):

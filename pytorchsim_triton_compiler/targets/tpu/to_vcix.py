@@ -5,7 +5,10 @@ TO_VCIX, which convert-to-vcix applies; opcodes and immediates are the Coprocess
 SECOND = 4      # a vmatprep of an input, not of weights; a vpop of the upper columns
 ADD = 8         # a vpop that adds the next array's rows (vpop.add of mxu0 and mxu1)
 LATCH = 4       # a vmatmul that first makes the staged weights the active
-FIRST_HALF, SECOND_HALF = 0x08, 0x10    # which half of the depth a vmatpush stages, at [4:3]
+XPOSE = 4       # a vmatpush whose weights are transposed (vmatpush.xpose): a lane a depth, a register's rows columns
+FIRST_HALF, SECOND_HALF = 0x08, 0x10    # which half of the depth (of the columns, transposed) a vmatpush stages
+# The discardable unit attribute lower_matmul sets on a transposed mxu.push.
+TRANSPOSED_ATTR = "pytorchsim_tpu.transposed"
 # An mxu op's `format` is the immediate's [1:0], with E5M2_RD set for the E5M2 of format 2: that bit is the
 # instruction's rd[4] (rd[3:0] the array), the immediate having no bit left for it.
 FORMAT_BITS, E5M2_RD = 0x3, 0x10
@@ -220,7 +223,8 @@ def _prep_imm(op):
 
 def _push_imm(op):
     half = SECOND_HALF if _bool(op.attributes["second_half"]) else FIRST_HALF
-    return _simm5((_int(op.attributes["format"]) & FORMAT_BITS) | half)
+    xpose = XPOSE if TRANSPOSED_ATTR in op.attributes else 0
+    return _simm5((_int(op.attributes["format"]) & FORMAT_BITS) | half | xpose)
 
 
 def _matmul_imm(op):
