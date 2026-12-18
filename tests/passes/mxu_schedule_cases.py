@@ -1,6 +1,7 @@
-"""schedule_mxu_stream issues the matrix unit's stream as the lowering gave it and
-places the rest around it: a steady loop reads C ahead of an input's pops and adds each pop's result
-after the next pop; a block's accesses of one bank step from one base.   python3 tests/passes/mxu_schedule_cases.py"""
+"""schedule_mxu_stream issues the matrix unit's stream as the lowering gave it, a matmul's pushes ahead of the one
+before's pops where the lowering's order is kept for each, and places the rest around it: a steady loop reads C
+ahead of an input's pops and adds each pop's result after the next pop; a block's accesses of one bank step from one
+base; two heads' matrix and cross-lane work interleave.   python3 tests/passes/mxu_schedule_cases.py"""
 import os
 import subprocess
 import sys
@@ -105,6 +106,52 @@ def _all(op):
                 out.append(o)
                 out.extend(_all(o))
     return out
+
+
+TWO_HEADS = os.path.join(ROOT, "tests", "cases", "mechanism", "ops", "ops_two_heads_decode_overlap.py")
+
+
+def _units_in_order(text):
+    """(stream, name, attributes) of every pytorchsim_tpu unit op of a dump, in program order: the stream its
+    unit's, the matrix unit's pushes and pops apart."""
+    ctx, m = _parse(text)
+    with ctx:
+        out = []
+        for o in _all(m.operation):
+            parts = o.name.split(".")
+            if parts[0] == "pytorchsim_tpu" and len(parts) > 2 and parts[1] in sched.UNITS:
+                named = [o.attributes[i] for i in range(len(o.attributes))]
+                stream = parts[1] + (".pop" if parts[1] == "mxu" and parts[2] == "pop" else "")
+                out.append((stream, o.name) + tuple(sorted((a.name, str(a.attr)) for a in named)))
+        return out
+
+
+def a_head_is_pushed_before_the_other_heads_scores_are_popped():
+    """Two decode heads that share no tile: after the pass the second q @ k.T is pushed before the first one's
+    scores are popped, and the first head's row max before the second one's are, where the lowering emitted each
+    dot whole and the softmax after both; the matrix unit's pushes, its pops and each other unit's stream are
+    the lowering's."""
+    before, after, _ = _lowered(TWO_HEADS)
+    assert after is not None, f"no {SCHED_DUMP}: the compile did not run the pass"
+    was, now = _units_in_order(before), _units_in_order(after)
+    for key in {s[0] for s in was} | {s[0] for s in now}:
+        assert [s for s in was if s[0] == key] == [s for s in now if s[0] == key], key
+
+    def at(seq, stream):
+        return [i for i, s in enumerate(seq) if s[0] == stream]
+
+    pops, issues = at(was, "mxu.pop"), at(was, "mxu")
+    first_run = next(k for k in range(1, len(pops) + 1) if k == len(pops) or pops[k] != pops[k - 1] + 1)
+    second_run = next(k for k in range(first_run + 1, len(pops) + 1)
+                      if k == len(pops) or pops[k] != pops[k - 1] + 1)
+    push_b = sum(1 for i in issues if i < pops[0])
+    xlu_push = next(i for i, s in enumerate(was) if s[0] == "xlu" and not s[1].endswith(".pop"))
+    assert issues[push_b] > pops[0] and xlu_push > pops[second_run - 1], \
+        "the lowering already interleaves the heads: the case pins nothing"
+    pops, issues = at(now, "mxu.pop"), at(now, "mxu")
+    xlu_push = next(i for i, s in enumerate(now) if s[0] == "xlu" and not s[1].endswith(".pop"))
+    assert issues[push_b] < pops[0], (issues[push_b], pops[0])
+    assert xlu_push < pops[second_run - 1], (xlu_push, pops[second_run - 1])
 
 
 def _steady_bodies(module):
@@ -353,7 +400,8 @@ CASES = [the_unit_runs_the_same_stream_the_lowering_emitted,
          a_panel_reads_its_weights_from_one_base_a_bank,
          a_read_of_c_moves_ahead_of_a_write_it_cannot_alias,
          a_read_of_c_stays_behind_a_write_that_overlaps_it,
-         each_pops_lane_number_stays_its_own]
+         each_pops_lane_number_stays_its_own,
+         a_head_is_pushed_before_the_other_heads_scores_are_popped]
 
 if __name__ == "__main__":
     failed = 0
