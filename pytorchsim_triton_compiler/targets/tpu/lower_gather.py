@@ -8,7 +8,7 @@ from ...passes.utils.bank_layout import bank_depth, bank_view
 from .gather_in_bank import lower_gather_in_bank
 from ...passes.utils.ir_utils import const_index, elem_bits, transfer_read, transfer_write, walk_ops, zero_of
 from ...passes.utils.vcix import bitcast, i64 as a64, word_vector
-from .xlu import crossing_bits, crossing_words, crossings_of, element_from_words
+from .xlu import crossing_vector, crossing_words, crossings_of, element_from_words, register_bits
 from .xlu_move import OUTPUT_KEY, QUEUE_KEY, batches, output_entries, refuse
 
 import mlir.ir as ir  # noqa: E402
@@ -151,7 +151,7 @@ def _lower_gather(group, lanes, vlen, cap, queue=None, lmul=1):
         return refuse("gather", op, "its sources, index and destinations are not one bank shape")
     i64, i32 = ir.IntegerType.get_signless(64), ir.IntegerType.get_signless(32)
     ielt = ir.MemRefType(index.type).element_type
-    w = min([depth, lmul * vlen // 64] + [lmul * vlen // crossing_bits(ir.MemRefType(g.operands[0].type).element_type)
+    w = min([depth, lmul * vlen // 64] + [lmul * vlen // register_bits(ir.MemRefType(g.operands[0].type).element_type)
                                           for g in group])
     # The elements a row of every member pushes: a push of each word of the element.
     per_row = sum(crossings_of(elem_bits(ir.MemRefType(g.operands[0].type).element_type))[0] for g in group)
@@ -190,7 +190,7 @@ def _lower_gather(group, lanes, vlen, cap, queue=None, lmul=1):
                 bits, wide = elem_bits(elt), ir.VectorType.get([n], elt)
                 wide_w = word_vector(wide)
                 for h in range(crossings_of(bits)[0]):
-                    got = XluPopOp(ir.VectorType.get([n], i32), rvl, "permute").result
+                    got = XluPopOp(crossing_vector(n, bits), rvl, "permute").result
                     there = None
                     if h:
                         there = transfer_read(wide, dst_bank, [const_index(0), const_index(at)], zero_of(elt), True)
@@ -224,7 +224,7 @@ def _pop_in_consumer(group, consumer):
     its own over them."""
     from mlir.dialects import affine, arith
     loop, loads, stored, n, ivs = consumer
-    i32, i64 = ir.IntegerType.get_signless(32), ir.IntegerType.get_signless(64)
+    i64 = ir.IntegerType.get_signless(64)
     body = loop.regions[0].blocks[0]
     popped = []
     with ir.InsertionPoint(list(body.operations)[0]), loop.location:
@@ -235,7 +235,7 @@ def _pop_in_consumer(group, consumer):
             wide_w = word_vector(wide)
             got = None
             for h in range(crossings_of(bits)[0]):
-                word = XluPopOp(ir.VectorType.get([n], i32), rvl, "permute").result
+                word = XluPopOp(crossing_vector(n, bits), rvl, "permute").result
                 got = element_from_words(word, h, bits, wide_w, got)
             popped.append(bitcast(got, wide) if got.type != wide else got)
         for k, (g, got) in enumerate(zip(group, popped)):

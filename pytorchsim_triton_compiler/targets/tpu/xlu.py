@@ -1,5 +1,6 @@
 """xlu: the cross-lane unit (tpu::Xlu) -- the moves it makes (XLU_MODES), the rounds each runs to carry
-a correspondence, and the push/pop rows its 32-bit queue moves; no SLOT, so not a pass."""
+a correspondence, and the push/pop rows it moves at the widths it takes (XLU_WIDTHS); no SLOT, so not a
+pass."""
 
 from ...passes.utils.bank_layout import need_per_lane
 from ...passes.utils.layout_convert import fold_onto_lanes
@@ -278,13 +279,30 @@ def permute_runs(rounds, row, per_reg, lane_reg=None):
     return out
 
 
+# The element widths a push and a pop take (examples/tpu/xlu.hpp check_fields): an element crosses the
+# unit at the narrowest of them that holds it, one crossing; one wider than all crosses as words of the
+# widest. xlu_set_pattern's lane numbers are always words of the widest.
+XLU_WIDTHS = (8, 16, 32)
+
+
+def crossing_width(bits):
+    """The bits one crossing of an element of `bits` carries."""
+    return next((w for w in XLU_WIDTHS if bits <= w), XLU_WIDTHS[-1])
+
+
 def crossings_of(bits):
-    """(the 32-bit words an element of `bits` crosses the unit in, why not when it cannot)."""
-    if bits <= 32:
+    """(the crossings an element of `bits` takes, each crossing_width(bits) wide, why not when it
+    cannot)."""
+    if bits <= XLU_WIDTHS[-1]:
         return 1, None
-    if bits != 64:
-        return 0, f"its element is {bits} bits and the unit carries 32 at a time"
+    if bits != 2 * XLU_WIDTHS[-1]:
+        return 0, f"its element is {bits} bits and the unit carries {XLU_WIDTHS[-1]} at a time"
     return 2, None
+
+
+def crossing_vector(n, bits):
+    """The vector of `n` rows one crossing of an element of `bits` pops."""
+    return ir.VectorType.get([n], ir.IntegerType.get_signless(crossing_width(bits)))
 
 
 def plan_of(mode, pairs, s_shape, d_shape, lanes, src_uniform, src_lanes, folded=None):
@@ -357,10 +375,13 @@ def choose_mode(pairs, s_shape, d_shape, lanes, src_uniform, src_lanes, modes=XL
 
 
 def element_from_words(word, h, bits, elem_ty, parked=None):
+    """The element `elem_ty` (its integer form) from crossing `h` of it, `word`: narrowed where the
+    crossing is wider than the element, the high word joined to `parked`, the low one, past 32 bits."""
     from mlir.dialects import arith
-    if bits < 32:
+    width = crossing_width(bits)
+    if bits < width:
         return arith.TruncIOp(elem_ty, word).result
-    if bits == 32:
+    if bits == width:
         return word
     wide = arith.ExtUIOp(elem_ty, word).result
     if h == 0:
@@ -368,21 +389,24 @@ def element_from_words(word, h, bits, elem_ty, parked=None):
     shift = arith.ConstantOp(
         elem_ty, ir.DenseElementsAttr.get_splat(
             elem_ty, ir.IntegerAttr.get(
-                ir.VectorType(elem_ty).element_type, 32))).result
+                ir.VectorType(elem_ty).element_type, width))).result
     return arith.OrIOp(parked, arith.ShLIOp(wide, shift).result).result
 
 
 def crossing_words(v, bits):
+    """The crossings of `v` (an integer vector of `bits`-bit elements), each crossing_width(bits) wide:
+    `v` itself where that is its width, widened where the unit takes no width as narrow, else its words."""
     from mlir.dialects import arith
-    if bits == 32:
+    width = crossing_width(bits)
+    if bits == width:
         return [v]
     vt = ir.VectorType(v.type)
-    word = ir.VectorType.get(list(vt.shape), ir.IntegerType.get_signless(32))
-    if bits < 32:
+    word = ir.VectorType.get(list(vt.shape), ir.IntegerType.get_signless(width))
+    if bits < width:
         return [arith.ExtUIOp(word, v).result]
     shift = arith.ConstantOp(
         vt, ir.DenseElementsAttr.get_splat(
-            vt, ir.IntegerAttr.get(vt.element_type, 32))).result
+            vt, ir.IntegerAttr.get(vt.element_type, width))).result
     return [arith.TruncIOp(word, v).result,
             arith.TruncIOp(word, arith.ShRUIOp(v, shift).result).result]
 
@@ -407,7 +431,14 @@ def build_row_loop(n, body):
 
 
 def crossing_bits(elt):
-    return max(elem_bits(elt), 32)
+    """The bits one crossing of an element of type `elt` carries."""
+    return crossing_width(elem_bits(elt))
+
+
+def register_bits(elt):
+    """The bits a row of `elt` takes in a register on its way to or from the unit: the element read
+    from the bank, or the crossing it is widened to, whichever is wider."""
+    return max(elem_bits(elt), crossing_bits(elt))
 
 
 def rows_per_vector(step, n, per_reg):
@@ -440,7 +471,7 @@ def build_pop_rows(bank, at, step, rows, out_ty, rvl, h, bits, crossings, emit, 
     """`rows` rows popped into `bank` from row `at`, `step` apart, `out_ty` at a time: word `h`,
     joined to the words before it, each by `emit(type, rvl)`."""
     nr = ir.VectorType(out_ty).shape[0]
-    cross_ty = ir.VectorType.get([nr], ir.IntegerType.get_signless(32))
+    cross_ty = crossing_vector(nr, bits)
     fits = rows_fit(bank, at, step, rows, nr)
 
     def pop(i):
