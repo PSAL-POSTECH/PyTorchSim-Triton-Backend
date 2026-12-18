@@ -21,6 +21,7 @@ class TpuTarget(Target):
     TO_VCIX = to_vcix.TO_VCIX
     DIALECT = pytorchsim_tpu.DIALECT
     TRANSPOSED_WEIGHTS = True
+    FP8_WEIGHTS = True
 
     def lower_transfers(self, module, transfers, vectorlane):
         lower_dma.lower_transfers(module, transfers, vectorlane)

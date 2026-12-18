@@ -470,10 +470,9 @@ class NoMatrixFormat(NotImplementedError, Refusal):
     reason = Reason.MATRIX_UNIT_NO_FORMAT
 
 
-def _refuse(op, M, K, rows, pack, queue, elt, acc_elt, k_name="K"):
-    """A dot the unit cannot take: one row of A (M = 1, a vector op, not a matrix one), a row that
-    ends inside a word (of A's M, of B's `K` as `k_name`: K, or N for transposed weights), or queues
-    of `queue` rows that hold less than one input."""
+def _refuse(op, M, K, rows, pack, queue, elt, acc_elt):
+    """A dot the unit cannot take: one row of A (M = 1, a vector op, not a matrix one), a row of A that
+    ends inside a word, or queues of `queue` rows that hold less than one input."""
     if not _pack(elt):
         raise mm.ArrayRefusal(
             f"the matrix unit takes words of two bf16, or four int8 or 8-bit floats, "
@@ -483,7 +482,7 @@ def _refuse(op, M, K, rows, pack, queue, elt, acc_elt, k_name="K"):
     if M == 1:
         raise OneRowRefused(
             f"matmul M=1 K={K}: one row of A times B is a vector op, not one for the matrix unit: {op}")
-    for d, name in ((M, "M"), (K, k_name)):
+    for d, name in ((M, "M"), (K, "K")):
         if d % pack:
             raise mm.ArrayRefusal(
                 f"matmul {name}={d} rows of {elt} end inside a word of {pack}, so its tiles "
@@ -501,7 +500,7 @@ def _tail(d, tile):
 def _refuse_formats(elt, acc_elt, b_elt):
     """Element types the unit has no format for: its words are four int8, four fp8 or two bf16
     (formats 1 to 3), one per push, and its pops, int32 of an int8 dot and f32 of the rest, are added into C."""
-    if b_elt != elt:
+    if b_elt != elt and not (_get_fp8_format(b_elt) is not None and isinstance(elt, ir.BF16Type)):
         raise NotImplementedError(
             f"matmul operands A ({elt}) and B ({b_elt}) have "
             f"different element types; every push is typed from A's element type at one sew, "
@@ -543,7 +542,13 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
     pack = _pack(elt)
     rows = words * pack
     bt = _transposed_weights(op)
-    _refuse(op, M, N if bt else K, rows, pack, queue, elt, acc_elt, "N" if bt else "K")
+    mixed = _get_fp8_format(mtB.element_type) is not None and isinstance(mtA.element_type, ir.BF16Type)
+    b_elt = mtB.element_type if mixed else elt
+    pack_b = _pack(b_elt)
+    _refuse(op, M, K, rows, pack, queue, elt, acc_elt)
+    if (N if bt else K) % pack_b:
+        raise mm.ArrayRefusal(f"matmul {'N' if bt else 'K'}={N if bt else K} rows of {b_elt} end inside a word of "
+                              f"{pack_b}, so its tiles start inside one: {op}")
     if bt and N % lanes and N > lanes:
         raise mm.ArrayRefusal(f"transposed weights of N={N}, past one tile and no multiple of {lanes} lanes: a "
                               f"register's columns would run past the last tile's: {op}")
@@ -556,7 +561,7 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
     # The last K tile computed is short only when it is K's own last tile.
     k_rows = _tail(K, lanes) if k_live == k_tiles else lanes
     u = _Unit(lanes=lanes, regs=regs, words=words, rows=rows, pack=pack, fmt=_format(elt), M=M, K=K, N=N, bt=bt,
-              k_step=(N if bt else lanes) // pack,
+              k_step=(N if bt else lanes) // pack_b,
               vec=ir.VectorType.get([rows], elt), word=word_ty,
               acc=ir.VectorType.get([words], acc_elt), inputs=inputs,
               last_rows=_tail(M, rows), k_rows=k_rows, live=None)
@@ -572,6 +577,7 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
         u.pad, u.acc_pad = zero_of(elt), zero_of(acc_elt)
         if u.k_rows < lanes:
             u.live = _live_lanes(word_ty, u.k_rows)
+        u.wt = _weights_unit(u, b_elt, pack_b, lanes)
 
     # Lane tiles go to the array in pairs; an odd last N tile goes with zeros for its upper columns,
     # an odd last K tile stages the first half of the depth alone. The dot's inputs are one stream
@@ -613,6 +619,26 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
     # last pops, closed after its last.
     u.open = {}
     return u
+
+
+def _weights_unit(u, b_elt, pack_b, lanes):
+    """`u` as the weights' pushes see it: `u` itself, or for 8-bit float weights under bf16 inputs the same rows a
+    push in B's own words (four a word, format E4M3 or E5M2) and lanes."""
+    from mlir.dialects import arith
+    if pack_b == u.pack:
+        return u
+    i32 = ir.IntegerType.get_signless(32)
+    words = u.rows // pack_b
+    word = ir.VectorType.get([words], i32)
+    w = _Unit(**dict(u.__dict__))
+    w.pack, w.words, w.word, w.fmt, w.stored = pack_b, words, word, _format(b_elt), b_elt
+    w.vec = ir.VectorType.get([u.rows], b_elt)
+    w.rvl = arith.ConstantOp(ir.IntegerType.get_signless(64), a64(words)).result
+    w.zero = arith.ConstantOp(word, ir.DenseElementsAttr.get_splat(word, ir.IntegerAttr.get(i32, 0))).result
+    w.pad = u.pad
+    if u.k_rows < lanes:
+        w.live = _live_lanes(word, u.k_rows)
+    return w
 
 
 def _finish(op, u):
@@ -1153,9 +1179,9 @@ class _Staging:
         u = self.u
         k_ats = [(array, n_tile, k_at, p, depth) for array, n_tile, k_at, depth in self._k_at()
                  for p in [self._pair(m, depth)] if p is not None]
-        off = k_ats[0][3][1] // u.pack
+        off = k_ats[0][3][1] // u.wt.pack
         if at is not None:
-            step = u.rows // u.pack
+            step = u.rows // u.wt.pack
             off = arith.SubIOp(const_index(off + step * at[1]),
                                arith.MulIOp(at[0], const_index(step)).result).result
         for array, n_tile, k_at, (half, _, live), depth in k_ats:
@@ -1168,7 +1194,7 @@ class _Staging:
             for array, n_tile, k_at, depth in k_ats:
                 p = self._pair(j, depth)
                 if p is not None:
-                    _push_pair(self.u, n_tile, k_at, self.n_upper, p[0], p[1] // self.u.pack, p[2], array, depth)
+                    _push_pair(self.u, n_tile, k_at, self.n_upper, p[0], p[1] // self.u.wt.pack, p[2], array, depth)
 
 
 class _Unit:
@@ -1399,7 +1425,7 @@ def _build_weights(u, n_tile, k_tile, n_upper, k_upper, k_rows, array=0):
         if base and not upper:
             continue
         for row in range(base + u.lanes - u.rows, base - 1, -u.rows):
-            _push_pair(u, n_tile, k_at, n_upper, half, row // u.pack,
+            _push_pair(u, n_tile, k_at, n_upper, half, row // u.wt.pack,
                        max(0, min(u.rows, held - row)), array, (k_upper, k_rows))
 
 
@@ -1408,14 +1434,15 @@ def _push_pair(u, n_tile, k_at, n_upper, half, at, live, array=0, depth=None):
     vmatprep of the upper N tile (R 2 only), then the vmatpush; `live` rows are B's, the rest zeros.
     Transposed weights (u.bt) go by _push_pair_transposed."""
     if u.bt:
-        return _push_pair_transposed(u, n_tile, k_at, half, at, live, array, depth)
-    extent = u.K // u.pack
-    if u.regs > 1:
-        upper = (_words(u, u.b, _at(n_tile, True, extent, k_at, 1, at), live) if n_upper
-                 else u.zero)
-        _on(MxuPrepOp(upper, u.rvl, u.fmt, False), array)
-    lower = _words(u, u.b, _at(n_tile, False, extent, k_at, 1, at), live)
-    _on(MxuPushOp(lower, u.rvl, u.fmt, half), array)
+        return _push_pair_transposed(u.wt, n_tile, k_at, half, at, live, array, depth)
+    w = u.wt
+    extent = w.K // w.pack
+    if w.regs > 1:
+        upper = (_words(w, w.b, _at(n_tile, True, extent, k_at, 1, at), live) if n_upper
+                 else w.zero)
+        _on(MxuPrepOp(upper, w.rvl, w.fmt, False), array)
+    lower = _words(w, w.b, _at(n_tile, False, extent, k_at, 1, at), live)
+    _on(MxuPushOp(lower, w.rvl, w.fmt, half), array)
 
 
 def _push_pair_transposed(u, n_tile, k_at, half, at, live, array, depth):

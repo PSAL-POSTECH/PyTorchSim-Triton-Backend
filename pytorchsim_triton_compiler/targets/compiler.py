@@ -68,6 +68,10 @@ class Target(abc.ABC):
     """Whether the matrix unit pushes weights transposed: the anchor then keeps a transposed B's K on the lanes
     (its transposed-weights option) and the matmul lowering pushes it so."""
 
+    FP8_WEIGHTS = False
+    """Whether the matrix unit takes 8-bit float weights under wider inputs: fold_widen_into_dot then hands a dot
+    the 8-bit B its extf widened, and the matmul lowering pushes it in its own format."""
+
     @property
     @abc.abstractmethod
     def DIALECT(self):
