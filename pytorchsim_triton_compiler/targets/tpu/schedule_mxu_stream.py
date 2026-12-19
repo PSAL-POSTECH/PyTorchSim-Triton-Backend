@@ -344,7 +344,7 @@ def _depends(ops):
             for u in UNITS + (ANY,):
                 last[u] = i
         if ahead and mine == {"mxu"}:
-            d, pop = _dot_of(ops[i]), ops[i].name == MxuPopOp.OPERATION_NAME
+            d, pop = _mxu_dot(ops[i]), ops[i].name == MxuPopOp.OPERATION_NAME
             preds[i].update(p for p in (dot_last.get(d), last_pop if pop else last_issue) if p is not None)
             if not pop:
                 bound = popped_by.get(ahead.get(d), last_pop) if ahead.get(d) in dot_last else last_pop
@@ -424,6 +424,20 @@ def _dot_of(op):
     return loc.start_line if isinstance(loc, ir.FileLineColLoc) and loc.filename == DOT_FILE else None
 
 
+def _mxu_dot(op):
+    """_dot_of a unit op; of a loop, the one matmul its unit ops all issue for (MXU ops of one matmul, no pop), or
+    None."""
+    if not op.regions:
+        return _dot_of(op)
+    dots = set()
+    for o in walk(op):
+        if _is_vcix(o):
+            if _unit_of(o) != "mxu" or o.name == MxuPopOp.OPERATION_NAME:
+                return None
+            dots.add(_dot_of(o))
+    return dots.pop() if len(dots) == 1 and None not in dots else None
+
+
 def _fold_tiles(ops, kind, units):
     """The block's cross-lane tiles in order -- each its ops ("nodes"), "pushes", "pops" and whether it is "linked":
     pushed ahead of the tile before's pop, one result as the unit folds them -- and {op: its tile}. Linked: it and the
@@ -477,14 +491,15 @@ def _fold_key(op):
 
 def _ahead(ops, kind, units):
     """{matmul: the matmul before it} for each whose pushes may go ahead of the one before's pops: the block's MXU
-    ops all at its top, each matmul's in one run that pushes all it pushes before its first pop, the later one
-    pushing weights, and the rows both leave in each output queue within the queue."""
+    ops at its top or in loops that issue for one matmul (_mxu_dot), each matmul's in one run that pushes all it
+    pushes before its first pop, the later one pushing weights, and the rows both leave in each output queue
+    within the queue."""
     entries = int(_coprocessor().get("tpu_mxu_queue_entries", 0))
     seq, rows, popped, weights = [], {}, set(), set()
     for i, o in enumerate(ops):
         if "mxu" not in units[i] and ANY not in units[i]:
             continue
-        d = _dot_of(o) if kind[i] == "vcix" and not o.regions and ANY not in units[i] else None
+        d = _mxu_dot(o) if kind[i] == "vcix" and units[i] == {"mxu"} else None
         if d is None or (seq and seq[-1] != d and d in rows):
             return {}
         if not seq or seq[-1] != d:
@@ -501,7 +516,7 @@ def _ahead(ops, kind, units):
             popped.add(d)
         elif d in popped:
             return {}
-        elif o.name == MxuPushOp.OPERATION_NAME:
+        elif o.name == MxuPushOp.OPERATION_NAME or any(x.name == MxuPushOp.OPERATION_NAME for x in walk(o)):
             weights.add(d)
     out = {}
     for a, b in zip(seq, seq[1:]):
