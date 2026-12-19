@@ -257,7 +257,7 @@ void anchorDot(DotOp dot, unsigned lanes, bool turned, bool transposed) {
                                     AffineMap::get(3, 0, {n, m}, b.getContext())});
     std::swap(a, bv);
   }
-  auto product = ::pytorchsim::DotOp::create(b, loc, c.getType(), a, bv, c, maps);
+  auto product = ::pytorchsim::DotOp::create(b, loc, c.getType(), a, bv, c, Value(), maps);
   auto back = ConvertLayoutOp::create(b, loc, dot.getType(), product.getResult());
   dot.replaceAllUsesWith(back.getResult());
   dot.erase();

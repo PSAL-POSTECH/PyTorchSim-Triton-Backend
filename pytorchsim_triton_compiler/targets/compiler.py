@@ -72,6 +72,10 @@ class Target(abc.ABC):
     """Whether the matrix unit takes 8-bit float weights under wider inputs: fold_widen_into_dot then hands a dot
     the 8-bit B its extf widened, and the matmul lowering pushes it in its own format."""
 
+    K_BOUND_WEIGHTS = False
+    """Whether the matrix unit's weights may be masked past a run-time row as they are pushed: fold_row_mask_into_dot
+    then hands a dot the tile a select by k < bound made zero past the bound, and its bound (the dot's k_bound)."""
+
     @property
     @abc.abstractmethod
     def DIALECT(self):

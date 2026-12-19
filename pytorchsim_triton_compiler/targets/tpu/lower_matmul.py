@@ -358,7 +358,7 @@ def _follows(before, op):
     if before.operation.block != op.operation.block:
         return False
     a, b = before.operands[1], op.operands[1]
-    if mxu.buffer_root(a) != mxu.buffer_root(b) or a.type != b.type:
+    if mxu.buffer_root(a) != mxu.buffer_root(b) or a.type != b.type or _k_bound(before) != _k_bound(op):
         return False
     return mxu.used_between(b, before.operation, op.operation, writes=True) is None
 
@@ -580,7 +580,14 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
         u.pad, u.acc_pad = zero_of(elt), zero_of(acc_elt)
         if u.k_rows < lanes:
             u.live = _live_lanes(word_ty, u.k_rows)
+        u.k_bound = None
+        if _k_bound(op) is not None:
+            if bt:
+                raise mm.ArrayRefusal(f"a k_bound on transposed weights, whose K rides the lanes: {op}")
+            u.k_bound = arith.IndexCastOp(ir.IndexType.get(), _k_bound(op)).result
         u.wt = _weights_unit(u, b_elt, pack_b, lanes, vlen, N if bt else K)
+        if u.k_bound is not None:
+            _bound_rows(u.wt)
 
     # Lane tiles go to the array in pairs; an odd last N tile goes with zeros for its upper columns,
     # an odd last K tile stages the first half of the depth alone. The dot's inputs are one stream
@@ -1446,11 +1453,49 @@ def _push_pair(u, n_tile, k_at, n_upper, half, at, live, array=0, depth=None):
     w = u.wt
     extent = w.K // w.pack
     if w.regs > 1:
-        upper = (_words(w, w.b, _at(n_tile, True, extent, k_at, 1, at), live) if n_upper
-                 else w.zero)
+        upper = (_bounded(w, _words(w, w.b, _at(n_tile, True, extent, k_at, 1, at), live), k_at, at, live)
+                 if n_upper else w.zero)
         _on(MxuPrepOp(upper, w.rvl, w.fmt, False), array)
-    lower = _words(w, w.b, _at(n_tile, False, extent, k_at, 1, at), live)
+    lower = _bounded(w, _words(w, w.b, _at(n_tile, False, extent, k_at, 1, at), live), k_at, at, live)
     _on(MxuPushOp(lower, w.rvl, w.fmt, half), array)
+
+
+def _k_bound(op):
+    """The dot's k_bound (its rows of B at and past it are zeros), or None."""
+    return op.operands[3] if len(op.operands) > 3 else None
+
+
+def _bound_rows(w):
+    """The weights unit `w` of a dot with a k_bound given, once a dot: the row numbers of a register as elements of
+    B's own width (`k_rows`) and their zeros (`k_zero`), which _bounded compares and selects by."""
+    import numpy as np
+    from mlir.dialects import arith
+    n = w.words * w.pack
+    elems = ir.VectorType.get([n], ir.IntegerType.get_signless(32 // w.pack))
+    w.k_elems = elems
+    w.k_rows = arith.ConstantOp(elems, ir.DenseElementsAttr.get(
+        np.arange(n, dtype=f"int{32 // w.pack}"), type=elems)).result
+    w.k_zero = arith.ConstantOp(elems, ir.DenseElementsAttr.get_splat(
+        elems, ir.IntegerAttr.get(elems.element_type, 0))).result
+
+
+def _bounded(w, words, k_at, at, live):
+    """`words`, the register of weights `_words` read at K word `k_at` + `at`, with its rows at and past the dot's
+    k_bound zeros -- the select by k < bound the dot was folded from, made as the v6e's masked vmatprep makes it:
+    one compare of the register's row numbers with the rows left before the bound, and one select, both at B's
+    own width; `words` itself on a dot with none."""
+    from mlir.dialects import arith, vector
+    if w.k_bound is None or not live:
+        return words
+    n = w.words * w.pack
+    first = arith.AddIOp(k_at, const_index(at) if isinstance(at, int) else at).result
+    first = arith.MulIOp(first, const_index(w.pack)).result
+    left = arith.MaxSIOp(arith.MinSIOp(arith.SubIOp(w.k_bound, first).result, const_index(n)).result,
+                         const_index(0)).result
+    left = vector.BroadcastOp(w.k_elems, arith.IndexCastOp(w.k_elems.element_type, left).result).result
+    mask = arith.CmpIOp(arith.CmpIPredicate.slt, w.k_rows, left).result
+    kept = arith.SelectOp(mask, vector.BitCastOp(w.k_elems, words).result, w.k_zero).result
+    return vector.BitCastOp(w.word, kept).result
 
 
 def _push_pair_transposed(u, n_tile, k_at, half, at, live, array, depth):

@@ -80,8 +80,11 @@ def PyTorchSim_DotOp : PyTorchSim_Op<"dot", [DestinationStyleOpInterface, PyTorc
     init is the destination; on buffers the product is added into it. `indexing_maps`, as
     linalg.matmul's, names which axis of each operand is m, n and k once a layout has
     permuted its axes; absent, the matmul definition ([..,M,K] x [..,K,N] -> [..,M,N]).
+    `k_bound`, when given, is a run-time count of b's K rows: the rows at and past it are
+    taken as zeros (b's own data there is never read into the product), as a select of b by
+    k < bound would make them.
   }];
-  let arguments = (ins AnyShaped:$a, AnyShaped:$b, AnyShaped:$init,
+  let arguments = (ins AnyShaped:$a, AnyShaped:$b, AnyShaped:$init, Optional<AnySignlessInteger>:$k_bound,
                        OptionalAttr<AffineMapArrayAttr>:$indexing_maps);
   let results = (outs Optional<AnyRankedTensor>:$result);
   let hasVerifier = 1;
