@@ -1,7 +1,7 @@
 """schedule_mxu_stream: where each op of a block that drives the units is issued. Each unit's ops keep their order
-(a matmul's mxu.* lower_matmul's, so its lag bound holds; the next matmul's pushes may go ahead of its pops), and the
-units' streams interleave as an in-order core waits least on a pop. A bank access, or a loop by the accesses under
-it, moves past another it cannot alias."""
+(a matmul's mxu.* lower_matmul's, so its lag bound holds; the next matmul's pushes, or the next fold's, may go ahead
+of the pops before), and the units' streams interleave as an in-order core waits least on a pop. A bank access, or a
+loop by the accesses under it, moves past another it cannot alias."""
 import functools
 import heapq
 import sys
@@ -312,6 +312,7 @@ def _depends(ops):
     root_of, fresh_of = {}, {}
     ahead = _ahead(ops, kind, units)
     dot_last, popped_by, last_pop, last_issue = {}, {}, None, None
+    tiles, tile_of = _fold_tiles(ops, kind, units)
 
     def root(v):
         if v not in root_of:
@@ -357,6 +358,22 @@ def _depends(ops):
             else:
                 last_issue = i
             mine = set()
+        if i in tile_of:
+            t = tile_of[i]
+            this, before = tiles[t], tiles[t - 1] if t else None
+            mine_at = this["nodes"].index(i)
+            if mine_at:
+                preds[i].add(this["nodes"][mine_at - 1])
+            elif before is not None:
+                preds[i].add(before["pushes"][-1] if this["linked"] else before["nodes"][-1])
+            if mine_at:
+                chain[i] = this["nodes"][mine_at - 1]
+            elif before is not None and not this["linked"]:
+                chain[i] = before["nodes"][-1]
+            if this["linked"] and this["pops"] and this["pops"][0] == i:
+                preds[i].add(before["pops"][-1])
+            last["xlu"] = i
+            mine = mine - {"xlu"}
         for u in mine - {ANY}:
             for p in (last.get(u), last.get(ANY)):
                 if p is not None:
@@ -405,6 +422,57 @@ def _dot_of(op):
     """The matmul number lower_matmul gave a unit op's location (matmul.DOT_FILE), or None."""
     loc = op.location
     return loc.start_line if isinstance(loc, ir.FileLineColLoc) and loc.filename == DOT_FILE else None
+
+
+def _fold_tiles(ops, kind, units):
+    """The block's cross-lane tiles in order -- each its ops ("nodes"), "pushes", "pops" and whether it is "linked":
+    pushed ahead of the tile before's pop, one result as the unit folds them -- and {op: its tile}. Linked: it and the
+    tile before (itself unlinked) each one fold of one kind and width popped once, no MXU or EUP op between their pushes."""
+    tiles, tile_of, cur, other = [], {}, None, False
+    for i, o in enumerate(ops):
+        u = units[i]
+        if not u or u == {"misc"}:
+            continue
+        if u != {"xlu"} or o.regions:
+            if "xlu" in u or ANY in u:
+                cur = {"nodes": [i], "pushes": [], "pops": [], "key": None, "linked": False}
+                tiles.append(cur)
+                tile_of[i] = len(tiles) - 1
+                cur = None
+            other = True
+            continue
+        pop = o.name.split(".")[-1] == "pop"
+        if not pop and (cur is None or cur["pops"]):
+            cur = {"nodes": [], "pushes": [], "pops": [], "linked": False, "other": other,
+                   "key": _fold_key(o)}
+            tiles.append(cur)
+        elif cur is None:
+            cur = {"nodes": [], "pushes": [], "pops": [], "key": None, "linked": False, "other": other}
+            tiles.append(cur)
+        if not pop:
+            if _fold_key(o) != cur["key"]:
+                cur["key"] = None
+            cur["pushes"].append(i)
+            other = False
+        else:
+            named = {a.name: a.attr for a in (o.attributes[k] for k in range(len(o.attributes)))}
+            if "mode" not in named or ir.StringAttr(named["mode"]).value != "reduce":
+                cur["key"] = None
+            cur["pops"].append(i)
+        cur["nodes"].append(i)
+        tile_of[i] = len(tiles) - 1
+    for a, b in zip(tiles, tiles[1:]):
+        b["linked"] = (b["key"] is not None and b["key"] == a["key"] and not a["linked"] and not b.get("other")
+                       and len(a["pops"]) == 1 and len(b["pops"]) == 1)
+    return tiles, tile_of
+
+
+def _fold_key(op):
+    """(fold kind, pushed element type) of an xlu.push_reduce; None for any other cross-lane push."""
+    if op.name.split(".")[-1] != "push_reduce":
+        return None
+    named = {a.name: a.attr for a in (op.attributes[k] for k in range(len(op.attributes)))}
+    return ir.StringAttr(named["kind"]).value, str(ir.VectorType(op.operands[0].type).element_type)
 
 
 def _ahead(ops, kind, units):
