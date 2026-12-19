@@ -1,7 +1,7 @@
 """schedule_mxu_stream issues the matrix unit's stream as the lowering gave it, a matmul's pushes ahead of the one
 before's pops where the lowering's order is kept for each, and places the rest around it: a steady loop reads C
 ahead of an input's pops and adds each pop's result after the next pop; a block's accesses of one bank step from one
-base; two heads' matrix and cross-lane work interleave.   python3 tests/passes/mxu_schedule_cases.py"""
+base; two heads' matrix and cross-lane work interleave; two folds take one tile.   python3 tests/passes/mxu_schedule_cases.py"""
 import os
 import subprocess
 import sys
@@ -152,6 +152,22 @@ def a_head_is_pushed_before_the_other_heads_scores_are_popped():
     xlu_push = next(i for i, s in enumerate(now) if s[0] == "xlu" and not s[1].endswith(".pop"))
     assert issues[push_b] < pops[0], (issues[push_b], pops[0])
     assert xlu_push < pops[second_run - 1], (xlu_push, pops[second_run - 1])
+
+
+TWO_FOLDS = os.path.join(ROOT, "tests", "cases", "mechanism", "reduce", "reduce_two_folds_one_tile.py")
+
+
+def two_folds_are_pushed_ahead_of_their_pops():
+    """Two row sums that share nothing: the lowering pushes and pops each in turn, after the pass both pushes go
+    before both pops (one tile, one wait), the pops in the lowering's order."""
+    before, after, _ = _lowered(TWO_FOLDS)
+    assert after is not None, f"no {SCHED_DUMP}: the compile did not run the pass"
+
+    def xlu(text):
+        return [s[1].split(".")[-1] for s in _units_in_order(text) if s[0] == "xlu"]
+
+    assert xlu(before) == ["push_reduce", "pop", "push_reduce", "pop"], xlu(before)
+    assert xlu(after) == ["push_reduce", "push_reduce", "pop", "pop"], xlu(after)
 
 
 def _steady_bodies(module):
@@ -401,7 +417,8 @@ CASES = [the_unit_runs_the_same_stream_the_lowering_emitted,
          a_read_of_c_moves_ahead_of_a_write_it_cannot_alias,
          a_read_of_c_stays_behind_a_write_that_overlaps_it,
          each_pops_lane_number_stays_its_own,
-         a_head_is_pushed_before_the_other_heads_scores_are_popped]
+         a_head_is_pushed_before_the_other_heads_scores_are_popped,
+         two_folds_are_pushed_ahead_of_their_pops]
 
 if __name__ == "__main__":
     failed = 0
