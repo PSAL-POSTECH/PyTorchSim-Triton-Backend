@@ -153,6 +153,14 @@ def _sem(op):
     return sem if got is None else got
 
 
+def may_hold(func, op, transfers):
+    """Whether a copy node may hold the load `op` of `transfers` (`func`'s): its whole argument, once, at the top
+    (whole_load), into a buffer bufferize stamped PREFETCH_OPERAND; held_alone and the budget are plan's."""
+    from mlir.ir import IntegerAttr
+    return (is_load(op) and IntegerAttr(op.attributes["dram_arg"]).value >= 0
+            and _stamp(view_root(op.opview.sram)) == "" and whole_load(func, op, transfers) is None)
+
+
 def whole_load(func, op, transfers):
     """None when the load `op` moves its whole argument, once, in `func`'s entry block, and no other of
     `transfers` moves that argument; else why not."""

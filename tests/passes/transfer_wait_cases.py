@@ -202,13 +202,20 @@ module {
 
 def whole_loads_started_together_are_waited_before_the_first_of_them_is_read():
     """Breaks if the compute reading one whole-tile load overlaps another started with it: the v6e waits a
-    step's operands before its body (attention decode's V under QK made the simulator faster than the v6e)."""
+    step's operands before its body (attention decode's V under QK made the simulator faster than the v6e). They
+    share one semaphore and one wait for both, landing in both: TOGSim orders a compute after the waits of the
+    buffers it reads only, so a wait each would let the first read run under the second load."""
     from mlir.ir import Module
     module = Module.parse(_STEP)
     _KEPT.append(module)
     place_transfer_waits.run(module)
     ops = [o for o in ir_utils.walk(module.operation) if o.name in (WaitOp.OPERATION_NAME, "affine.load")]
-    assert [o.name for o in ops] == [WaitOp.OPERATION_NAME] * 2 + ["affine.load"] * 2, [o.name for o in ops]
+    assert [o.name for o in ops] == [WaitOp.OPERATION_NAME] + ["affine.load"] * 2, [o.name for o in ops]
+    txs = [o for o in ir_utils.walk(module.operation) if isinstance(o.opview, TransferOp)]
+    sems = [tx.operands[pytorchsim.operand_number(tx, "sem")] for tx in txs]
+    assert all(s == sems[0] for s in sems) and ops[0].opview.sem == sems[0], (sems, ops[0])
+    assert list(ops[0].opview.landing) == [tx.opview.sram for tx in txs], list(ops[0].opview.landing)
+    assert _amount(ops[0]) == 2 * 8 * 16, _amount(ops[0])
 
 
 _GATHER = """

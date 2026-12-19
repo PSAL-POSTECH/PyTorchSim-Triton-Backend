@@ -19,8 +19,8 @@ _BRANCH_OPS = ("scf.if", "scf.index_switch")
 
 
 def run(module, **_):
-    """Each transfer's semaphore, and its wait where the tile is first needed (or, for a store, before its
-    buffer's free), landing in the buffer the transfer's tile is a view of."""
+    """Each transfer's semaphore (a step's loads one, _join_whole_loads), and its wait where the tile is first
+    needed (or, for a store, before its buffer's free), landing in the buffers its transfers' tiles are views of."""
     from mlir.dialects import arith
     from mlir.ir import IndexType, InsertionPoint, IntegerAttr
     order, transfers = {}, []
@@ -40,19 +40,24 @@ def run(module, **_):
 
     users = {}
     anchors = [_first_need(op.operation.opview, at, order, users) for at, op in transfers]
-    anchors = _join_whole_loads(transfers, anchors, order)
-    for (at, op), slot, anchor in zip(transfers, slots, anchors):
+    anchors, lead = _join_whole_loads(transfers, anchors, order, _holdable(transfers))
+    sem_values = {}
+    for i, ((at, op), anchor) in enumerate(zip(transfers, anchors)):
         tx = op.operation.opview
         entry = _get_func(op).regions[0].blocks[0]
-        slot_v = index(slot)
+        key = (str(_get_func(op).attributes["sym_name"]), slots[lead[i]])
+        if key not in sem_values:
+            sem_values[key] = index(slots[lead[i]])
+        slot_v = sem_values[key]
         op.operands[pytorchsim.operand_number(op, "sem")] = slot_v
         moved = math.prod(pytorchsim.moved_shape(tx))
         if anchor is None and not pytorchsim.is_load(tx):
             _wait_before_the_free(op, tx, at, order, slot_v, moved, index)
             continue
-        if anchor is None:
+        if anchor is None or lead[i] != i:
             continue
-        _wait_at(op, anchor, slot_v, moved, index, tx)
+        step = [transfers[j][1].operation.opview for j in range(len(transfers)) if lead[j] == i]
+        _wait_at(op, anchor, slot_v, sum(math.prod(pytorchsim.moved_shape(t)) for t in step), index, *step)
 
 
 def _first_need(tx, at, order, users):
@@ -66,18 +71,34 @@ def _first_need(tx, at, order, users):
                  and (reads_through_this_operand if mvin else writes_through_this_operand)(user, use)), None)
 
 
-def _join_whole_loads(transfers, anchors, order):
-    """Loads of whole tiles (no subtile_size) started in one block before any of them is read are one step's
-    operands: each is waited where the first of them is needed, so compute never overlaps a step's own loads;
-    only a subtiled load overlaps the compute, as a pipeline does. A load that is itself that first read (a
-    gather reading another's indices) starts after it, so it is no operand of that step."""
-    out, group = list(anchors), []
+def _holdable(transfers):
+    """The indices of the loads of `transfers` a copy node may hold (plan_copy_node.may_hold): plan-copy-node holds
+    no load that shares its semaphore, so each keeps one of its own."""
+    from .plan_copy_node import may_hold
+    key = [str(_get_func(op).attributes["sym_name"]) for _at, op in transfers]
+    by_func = {}
+    for k, (_at, op) in zip(key, transfers):
+        by_func.setdefault(k, []).append(op.operation)
+    return {i for i, (k, (_at, op)) in enumerate(zip(key, transfers))
+            if may_hold(_get_func(op), op.operation, by_func[k])}
+
+
+def _join_whole_loads(transfers, anchors, order, holdable):
+    """(anchors, lead): loads of whole tiles (no subtile_size) started in one block before any of them is read are
+    one step's operands, waited together where the first of them is needed, on the semaphore of the first not in
+    `holdable` (lead[i]; i itself for a holdable load or any other transfer), so compute never overlaps a step's own
+    loads; a subtiled load overlaps it, as a pipeline does. A load that is that first read (a gather reading
+    another's indices) belongs to no such step."""
+    out, group, lead = list(anchors), [], list(range(len(transfers)))
 
     def close():
         if group:
             first = min((anchors[i] for i in group), key=lambda a: order[a])
+            shared = [i for i in group if i not in holdable]
             for i in group:
                 out[i] = first
+            for i in shared:
+                lead[i] = shared[0]
         group.clear()
 
     for i, (at, op) in enumerate(transfers):
@@ -89,16 +110,21 @@ def _join_whole_loads(transfers, anchors, order):
             close()
         group.append(i)
     close()
-    return out
+    return out, lead
 
 
-def _wait_at(op, anchor, slot_v, moved, index, tx):
+def _wait_at(op, anchor, slot_v, moved, index, *txs):
     from mlir.ir import InsertionPoint
     where, trips = _place_wait(op, anchor)
     if trips:
         num = index(moved * trips)
+        roots = []
+        for tx in txs:
+            r = pytorchsim.view_root(tx.sram)
+            if r not in roots:
+                roots.append(r)
         with InsertionPoint(where):
-            pytorchsim.WaitOp(slot_v, num, [pytorchsim.view_root(tx.sram)])
+            pytorchsim.WaitOp(slot_v, num, roots)
 
 
 def _wait_before_the_free(op, tx, at, order, slot_v, moved, index):
