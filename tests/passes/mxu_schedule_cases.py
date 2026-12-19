@@ -1,7 +1,8 @@
 """schedule_mxu_stream issues the matrix unit's stream as the lowering gave it, a matmul's pushes ahead of the one
 before's pops where the lowering's order is kept for each, and places the rest around it: a steady loop reads C
 ahead of an input's pops and adds each pop's result after the next pop; a block's accesses of one bank step from one
-base; two heads' matrix and cross-lane work interleave; two folds take one tile.   python3 tests/passes/mxu_schedule_cases.py"""
+base; two heads' matrix and cross-lane work interleave, a loop of one matmul's pushes moved as that matmul; two folds
+take one tile.   python3 tests/passes/mxu_schedule_cases.py"""
 import os
 import subprocess
 import sys
@@ -152,6 +153,32 @@ def a_head_is_pushed_before_the_other_heads_scores_are_popped():
     xlu_push = next(i for i, s in enumerate(now) if s[0] == "xlu" and not s[1].endswith(".pop"))
     assert issues[push_b] < pops[0], (issues[push_b], pops[0])
     assert xlu_push < pops[second_run - 1], (xlu_push, pops[second_run - 1])
+
+
+LOOP_HEADS = os.path.join(ROOT, "tests", "cases", "mechanism", "ops", "ops_two_heads_decode_pushes_in_a_loop.py")
+
+
+def a_head_pushed_in_a_loop_goes_before_the_other_heads_pops():
+    """Two decode heads whose q @ k.T push their weights in a loop: after the pass head B's q @ k.T, loop and all,
+    is issued before head A's scores are popped, where the lowering held it behind them; each stream is the
+    lowering's."""
+    before, after, _ = _lowered(LOOP_HEADS)
+    assert after is not None, f"no {SCHED_DUMP}: the compile did not run the pass"
+    ctx, m = _parse(before)
+    with ctx:
+        loops = [o for o in _all(m.operation) if o.name in ("affine.for", "scf.for")
+                 and any(x.name == MxuPushOp.OPERATION_NAME for x in _all(o))
+                 and not any(x.name == MxuPopOp.OPERATION_NAME for x in _all(o))]
+    assert loops, "no loop of pushes: the case pins nothing"
+    was, now = _units_in_order(before), _units_in_order(after)
+    for key in {s[0] for s in was} | {s[0] for s in now}:
+        assert [s for s in was if s[0] == key] == [s for s in now if s[0] == key], key
+
+    def ahead(seq):
+        first_pop = next(i for i, s in enumerate(seq) if s[0] == "mxu.pop")
+        return sum(1 for s in seq[:first_pop] if s[0] == "mxu")
+
+    assert ahead(now) == 2 * ahead(was), (ahead(was), ahead(now))
 
 
 TWO_FOLDS = os.path.join(ROOT, "tests", "cases", "mechanism", "reduce", "reduce_two_folds_one_tile.py")
@@ -418,6 +445,7 @@ CASES = [the_unit_runs_the_same_stream_the_lowering_emitted,
          a_read_of_c_stays_behind_a_write_that_overlaps_it,
          each_pops_lane_number_stays_its_own,
          a_head_is_pushed_before_the_other_heads_scores_are_popped,
+         a_head_pushed_in_a_loop_goes_before_the_other_heads_pops,
          two_folds_are_pushed_ahead_of_their_pops]
 
 if __name__ == "__main__":
