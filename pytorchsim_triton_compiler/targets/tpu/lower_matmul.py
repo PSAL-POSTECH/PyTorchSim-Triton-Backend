@@ -24,6 +24,7 @@ from ...passes.utils.vcix import bitcast, i64 as a64  # noqa: E402
 from ...passes import pass_name  # noqa: E402
 
 NAME = pass_name(__name__)
+TRANSFER_OP = "pytorchsim.transfer"
 
 FORBIDS = mm.MATMUL_OPS
 
@@ -588,6 +589,8 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
         u.wt = _weights_unit(u, b_elt, pack_b, lanes, vlen, N if bt else K)
         if u.k_bound is not None:
             _bound_rows(u.wt)
+            if _tail_free(op, B) and _zero_tail(u.wt, n_tiles):
+                u.wt.k_bound = None
 
     # Lane tiles go to the array in pairs; an odd last N tile goes with zeros for its upper columns,
     # an odd last K tile stages the first half of the depth alone. The dot's inputs are one stream
@@ -1481,21 +1484,90 @@ def _bound_rows(w):
 
 def _bounded(w, words, k_at, at, live):
     """`words`, the register of weights `_words` read at K word `k_at` + `at`, with its rows at and past the dot's
-    k_bound zeros -- the select by k < bound the dot was folded from, made as the v6e's masked vmatprep makes it:
-    one compare of the register's row numbers with the rows left before the bound, and one select, both at B's
-    own width; `words` itself on a dot with none."""
-    from mlir.dialects import arith, vector
+    k_bound zeros -- the select by k < bound the dot was folded from, made as the v6e's masked vmatprep makes it;
+    `words` itself on a dot with none, or whose rows past the bound _zero_tail made zeros in B."""
+    from mlir.dialects import arith
     if w.k_bound is None or not live:
         return words
-    n = w.words * w.pack
     first = arith.AddIOp(k_at, const_index(at) if isinstance(at, int) else at).result
-    first = arith.MulIOp(first, const_index(w.pack)).result
+    return _rows_below(w, words, arith.MulIOp(first, const_index(w.pack)).result)
+
+
+def _rows_below(w, words, first):
+    """`words`, a register of the weights whose first row is B's K row `first`, with its rows at and past the dot's
+    k_bound zeros: one compare of its row numbers with the rows left before the bound, and one select, both at B's
+    own width."""
+    from mlir.dialects import arith, vector
+    n = w.words * w.pack
     left = arith.MaxSIOp(arith.MinSIOp(arith.SubIOp(w.k_bound, first).result, const_index(n)).result,
                          const_index(0)).result
     left = vector.BroadcastOp(w.k_elems, arith.IndexCastOp(w.k_elems.element_type, left).result).result
     mask = arith.CmpIOp(arith.CmpIPredicate.slt, w.k_rows, left).result
     kept = arith.SelectOp(mask, vector.BitCastOp(w.k_elems, words).result, w.k_zero).result
     return vector.BitCastOp(w.word, kept).result
+
+
+def _zero_tail(w, n_tiles):
+    """B's rows at and past the dot's k_bound made zeros in its buffer, once, before the dot: from the register the
+    bound falls inside to the end of each N tile's depth, a register at a time (_rows_below), so its pushes read B as
+    it is. False, writing nothing, where B is not words of packed rows, its depth no whole number of registers or a
+    register's rows no power of two (the TOG's C states the first register by a shift)."""
+    from mlir.dialects import arith, scf
+    from ...passes.utils.ir_utils import transfer_write
+    extent = w.K // w.pack
+    per = w.words * w.pack
+    if w.pack == 1 or w.K % w.pack or extent % w.words or per & (per - 1):
+        return False
+    i64 = ir.IntegerType.get_signless(64)
+    start = arith.MaxSIOp(arith.MinSIOp(w.k_bound, const_index(w.K)).result, const_index(0)).result
+    first = arith.ShRUIOp(arith.IndexCastOp(i64, start).result,
+                          arith.ConstantOp(i64, ir.IntegerAttr.get(i64, per.bit_length() - 1)).result).result
+    first = arith.IndexCastOp(ir.IndexType.get(), first).result
+    for n_tile in range(n_tiles):
+        loop = scf.ForOp(first, const_index(extent // w.words), const_index(1))
+        with ir.InsertionPoint(loop.body):
+            c = loop.induction_variable
+            at = [const_index(0), arith.AddIOp(const_index(n_tile * extent),
+                                               arith.MulIOp(c, const_index(w.words)).result).result]
+            words = transfer_read(w.word, w.b, at, w.word_pad, True)
+            transfer_write(_rows_below(w, words, arith.MulIOp(c, const_index(per)).result), w.b, at, True)
+            scf.YieldOp([])
+    return True
+
+
+def _tail_free(op, buf):
+    """Whether, after the dot `op`, `buf`'s buffer is written again (a DMA into it, a store) before anything reads
+    it -- on to the end of the function and, in each loop around `op`, into its next trip -- so B's rows past the
+    bound may be made zeros in place. Any op that touches it otherwise counts as a reader."""
+    from ...passes.utils.ir_utils import touches_data, walk, writes_through_this_operand
+    root = mxu.buffer_root(buf)
+    writers = (TRANSFER_OP, "affine.vector_store", "memref.store", "vector.transfer_write")
+
+    def first(ops):
+        for o in ops:
+            for x in [o] + walk(o):
+                for k, v in enumerate(list(x.operands)):
+                    if not isinstance(v.type, ir.MemRefType) or mxu.buffer_root(v) != root:
+                        continue
+                    if not touches_data(x, mxu._Use(k)):
+                        continue
+                    if x.name in writers and writes_through_this_operand(x, mxu._Use(k)):
+                        return "write"
+                    return "read"
+        return None
+    o = op.operation
+    while o is not None and o.name != "func.func":
+        ops = [x.operation for x in o.block.operations]
+        got = first(ops[ops.index(o) + 1:])
+        if got is not None:
+            return got == "write"
+        parent = mxu._parent(o)
+        parent = parent.operation if parent is not None and hasattr(parent, "operation") else parent
+        if parent is not None and parent.name in ("scf.for", "affine.for", "scf.while"):
+            if first([x.operation for x in o.block.operations]) != "write":
+                return False
+        o = parent
+    return True
 
 
 def _push_pair_transposed(u, n_tile, k_at, half, at, live, array, depth):
