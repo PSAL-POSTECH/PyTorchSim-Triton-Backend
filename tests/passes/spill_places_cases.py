@@ -7,7 +7,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler.codegen.riscv import build  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.codegen.riscv import build  # noqa: E402
 
 
 def _remark(function, spills, reloads, vspills=0, vreloads=0):

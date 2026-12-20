@@ -8,12 +8,12 @@ a compiled program -- the compiler produces one.
 """
 import os
 
-from pytorchsim_triton_compiler.codegen import codegen
+from pytorchsim_triton_compiler.pipeline.codegen import codegen
 from pytorchsim_triton_compiler.contract import kernel_object
 from pytorchsim_triton_compiler.contract.kernel_spec import is_read
-from pytorchsim_triton_compiler.driver import timer
+from pytorchsim_triton_compiler.pipeline import timer
 from pytorchsim_triton_compiler.contract.stage_error import StageError
-from pytorchsim_triton_compiler.driver.stage import run_tool
+from pytorchsim_triton_compiler.pipeline.stage import run_tool
 
 from . import device, verify
 from .device import as_compiled

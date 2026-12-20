@@ -13,11 +13,11 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import suite_target  # noqa: E402
 os.environ.setdefault("PYTORCHSIM_COMPILE_TARGET", suite_target.NAME)
-from pytorchsim_triton_compiler.driver import compiler  # noqa: E402
+from pytorchsim_triton_compiler import pipeline as compiler  # noqa: E402
 from pytorchsim_triton_compiler.contract import failure  # noqa: E402
 from pytorchsim_triton_compiler.contract.stage_error import SpadOverflow, StageError, TritonPassFailed  # noqa: E402
-from pytorchsim_triton_compiler.driver.stage import Ctx  # noqa: E402
-from pytorchsim_triton_compiler.passes.transforms.materialize_layouts import DelinearizeRefused  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.stage import Ctx  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_independent.materialize_layouts import DelinearizeRefused  # noqa: E402
 
 def _compile(kernel, workdir):
     """The compiler in its own process, as a caller runs it: the failure.json it left, or None."""
@@ -131,7 +131,7 @@ def _in_an_earlier_step():
 
 def _judged(stop, step, e):
     from types import SimpleNamespace
-    from pytorchsim_triton_compiler.driver import compiler
+    from pytorchsim_triton_compiler import pipeline as compiler
     return compiler._stops_as_declared(SimpleNamespace(expect_stop=stop), step, e)
 
 

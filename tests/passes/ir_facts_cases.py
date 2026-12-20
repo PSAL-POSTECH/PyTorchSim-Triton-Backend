@@ -8,12 +8,11 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler.driver import compiler  # noqa: E402
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils import indexing_maps, ir_utils, linear_layout
-from pytorchsim_triton_compiler.passes import transform
-from pytorchsim_triton_compiler.passes.utils.ir_utils import ops_in_file
-from pytorchsim_triton_compiler.codegen.riscv import reserve_scratchpad
+from pytorchsim_triton_compiler import pipeline as compiler  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.support import indexing_maps, ir_utils, linear_layout
+from pytorchsim_triton_compiler.pipeline import target_independent as transform
+from pytorchsim_triton_compiler.pipeline.codegen.riscv import reserve_scratchpad
 from pytorchsim_triton_compiler.contract.stage_error import StageError  # noqa: E402
 
 toolchain.ensure_bindings()
@@ -28,6 +27,11 @@ def _ctx():
 
 def _module(body):
     return ir.Module.parse("module {\n" + body + "\n}\n")
+
+
+def _held(path):
+    with _ctx(), open(path) as f:
+        return ir_utils.ops_held(ir.Module.parse(f.read()))
 
 
 def _file(d, name, text):
@@ -132,7 +136,7 @@ def a_dialect_named_in_a_string_is_not_residue():
   }
 }
 ''')
-        held = ops_in_file(path)
+        held = _held(path)
     assert {n.split(".")[0] for n in held} == {"llvm"}, held
 
 
@@ -145,7 +149,7 @@ def an_op_of_another_dialect_is_residue():
   }
 }
 ''')
-        held = ops_in_file(path)
+        held = _held(path)
     assert "arith.constant" in held
 
 
@@ -272,7 +276,7 @@ func.func @f() -> f32 {
 def a_read_global_is_kept_whatever_its_name_spells():
     """Breaks if convert-eliminate-togsim-records tells a global's name from its printed text, which `@"spad@"`
     loses."""
-    from pytorchsim_triton_compiler.codegen.riscv import eliminate_togsim_records
+    from pytorchsim_triton_compiler.pipeline.codegen.riscv import eliminate_togsim_records
     with _ctx(), ir.Location.unknown():
         m = _module(_SYMBOLS)
         eliminate_togsim_records._erase_globals_nothing_reads(m.operation.regions[0].blocks[0])
@@ -284,7 +288,7 @@ def a_read_global_is_kept_whatever_its_name_spells():
 
 def the_tog_names_a_buffer_by_its_symbol():
     """Breaks if the TOG's dep_analysis names a buffer by the printed text of its symbol."""
-    from pytorchsim_triton_compiler.togsim import dep_analysis
+    from pytorchsim_triton_compiler.pipeline.tog import dependence_analysis as dep_analysis
     with _ctx(), ir.Location.unknown():
         m = _module(_SYMBOLS)
         g = [o for o in ir_utils.walk(m.operation) if o.name == "memref.get_global"][0]
@@ -303,7 +307,7 @@ def a_noop_named_elsewhere_is_not_erased_and_the_op_is():
 '''
     probe = '''
 import sys
-from pytorchsim_triton_compiler import frontend as triton_compile
+from pytorchsim_triton_compiler.pipeline.frontend import frontend as triton_compile
 from triton._C.libtriton import ir
 from triton.backends.compiler import GPUTarget
 from triton.compiler.compiler import make_backend

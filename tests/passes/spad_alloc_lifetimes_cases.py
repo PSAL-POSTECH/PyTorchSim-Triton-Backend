@@ -7,14 +7,14 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from pytorchsim_triton_compiler.contract import machine  # noqa: E402
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.codegen import lower_file  # noqa: E402
-from pytorchsim_triton_compiler.passes.transforms import bufferize  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.codegen import lower_file  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_independent import bufferize  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
 pytorchsim.register()
 T = machine.subtarget()
@@ -66,7 +66,7 @@ def materialize_keeps_the_order_p04_once_gave_the_globals():
     """pytorchsim-bufferize moves each alloc ahead of the last, so the entry holds the last made first, and
     its globals were inserted at the module's top: the module order is the entry order, the first made
     spad0."""
-    from pytorchsim_triton_compiler.passes.transforms import materialize_scratchpad_buffers as mat
+    from pytorchsim_triton_compiler.pipeline.common import materialize_scratchpad_buffers as mat
     with _ctx(), ir.Location.unknown():
         m = ir.Module.parse(_TWO)
         mat.run(m, vectorlane=128)

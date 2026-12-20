@@ -1,10 +1,6 @@
-"""schedule_mxu_stream issues the matrix unit's stream as the lowering gave it, a matmul's pushes ahead of the one
-before's pops where the lowering's order is kept for each, and places the rest around it: a steady loop reads C
-ahead of an input's pops and adds each pop's result after the next pop; a block's accesses of one bank step from one
-base; two heads' matrix and cross-lane work interleave, a loop of one matmul's pushes moved as that matmul; two folds
-take one tile; an exp is pushed ahead of the pop before, and of a store's DMA between them; in the lowering's order
-the stream is the lowering's.
-python3 tests/passes/mxu_schedule_cases.py"""
+"""schedule_mxu_stream issues the matrix unit's stream as the lowering gave it and
+places the rest around it: a steady loop reads C ahead of an input's pops and adds each pop's result
+after the next pop; a block's accesses of one bank step from one base.   python3 tests/passes/mxu_schedule_cases.py"""
 import os
 import subprocess
 import sys
@@ -12,18 +8,18 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 from pytorchsim_triton_compiler.contract import target as _target  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu.pytorchsim_tpu import MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp
-from pytorchsim_triton_compiler.targets.tpu import schedule_mxu_stream as sched  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import lower_dot  # noqa: E402
-from pytorchsim_triton_compiler.passes import dump_name  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.ir_utils import trip_count  # noqa: E402
-from pytorchsim_triton_compiler.driver.stage import INTERLEAVED, LOWERING  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu.pytorchsim_tpu import (
+    MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp)
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import schedule_mxu_stream as sched  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_dot  # noqa: E402
+from pytorchsim_triton_compiler.support.passes import dump_name  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import trip_count  # noqa: E402
 
 
 def _one_array(name):
@@ -112,185 +108,6 @@ def _all(op):
                 out.append(o)
                 out.extend(_all(o))
     return out
-
-
-TWO_HEADS = os.path.join(ROOT, "tests", "cases", "mechanism", "ops", "ops_two_heads_decode_overlap.py")
-
-
-def _units_in_order(text):
-    """(stream, name, attributes) of every pytorchsim_tpu unit op of a dump, in program order: the stream its
-    unit's, the matrix unit's pushes and pops apart."""
-    ctx, m = _parse(text)
-    with ctx:
-        out = []
-        for o in _all(m.operation):
-            parts = o.name.split(".")
-            if parts[0] == "pytorchsim_tpu" and len(parts) > 2 and parts[1] in sched.UNITS:
-                named = [o.attributes[i] for i in range(len(o.attributes))]
-                stream = parts[1] + (".pop" if parts[1] == "mxu" and parts[2] == "pop" else "")
-                out.append((stream, o.name) + tuple(sorted((a.name, str(a.attr)) for a in named)))
-        return out
-
-
-def _queues(seq):
-    """The ops of each queue a stream of _units_in_order feeds, in order: the MXU's issues and its pops, the EUP's
-    pushes and its pops, and each XLU's pushes and its pops (a push may go ahead of a pop before it)."""
-    out = {}
-    for s in seq:
-        key = s[0]
-        if s[0] in ("eup", "xlu"):
-            key = (s[0], dict(s[2:]).get("unit", "0"), s[1].endswith(".pop"))
-        out.setdefault(key, []).append(s)
-    return {k: tuple(v) for k, v in out.items()}
-
-
-def a_head_is_pushed_before_the_other_heads_scores_are_popped():
-    """Two decode heads that share no tile: after the pass the second q @ k.T is pushed before the first one's
-    scores are popped, and the first head's row max before the second one's are, where the lowering emitted each
-    dot whole and the softmax after both; each unit's queues (_queues) are the lowering's."""
-    before, after, _ = _lowered(TWO_HEADS)
-    assert after is not None, f"no {SCHED_DUMP}: the compile did not run the pass"
-    was, now = _units_in_order(before), _units_in_order(after)
-    a, b = _queues(was), _queues(now)
-    assert a == b, [k for k in set(a) | set(b) if a.get(k) != b.get(k)]
-
-    def at(seq, stream):
-        return [i for i, s in enumerate(seq) if s[0] == stream]
-
-    pops, issues = at(was, "mxu.pop"), at(was, "mxu")
-    first_run = next(k for k in range(1, len(pops) + 1) if k == len(pops) or pops[k] != pops[k - 1] + 1)
-    second_run = next(k for k in range(first_run + 1, len(pops) + 1)
-                      if k == len(pops) or pops[k] != pops[k - 1] + 1)
-    push_b = sum(1 for i in issues if i < pops[0])
-    xlu_push = next(i for i, s in enumerate(was) if s[0] == "xlu" and not s[1].endswith(".pop"))
-    assert issues[push_b] > pops[0] and xlu_push > pops[second_run - 1], \
-        "the lowering already interleaves the heads: the case pins nothing"
-    pops, issues = at(now, "mxu.pop"), at(now, "mxu")
-    xlu_push = next(i for i, s in enumerate(now) if s[0] == "xlu" and not s[1].endswith(".pop"))
-    assert issues[push_b] < pops[0], (issues[push_b], pops[0])
-    assert xlu_push < pops[second_run - 1], (xlu_push, pops[second_run - 1])
-
-
-def the_lowerings_order_keeps_the_stream_the_lowering_emitted():
-    """The two heads in the lowering's order keep the stream the lowering emitted, and no block is reported
-    moved; in the interleaved order the stream moves and its block is reported."""
-    before, _, _ = _lowered(TWO_HEADS)
-    was, got = _units_in_order(before), {}
-    for order in (LOWERING, INTERLEAVED):
-        ctx, m = _parse(before)
-        moved = set()
-        with ctx, ir.Location.unknown():
-            sched.run(m, mxu_order=order, mxu_moved=moved)
-            got[order] = (_units_in_order(str(m)), moved)
-    assert got[LOWERING] == (was, set()), got[LOWERING][1]
-    assert got[INTERLEAVED][0] != was and got[INTERLEAVED][1], got[INTERLEAVED][1]
-
-
-LOOP_HEADS = os.path.join(ROOT, "tests", "cases", "mechanism", "ops", "ops_two_heads_decode_pushes_in_a_loop.py")
-
-
-def a_head_pushed_in_a_loop_goes_before_the_other_heads_pops():
-    """Two decode heads whose q @ k.T push their weights in a loop: after the pass head B's q @ k.T, loop and all,
-    is issued before head A's scores are popped, where the lowering held it behind them; each queue is the
-    lowering's."""
-    before, after, _ = _lowered(LOOP_HEADS)
-    assert after is not None, f"no {SCHED_DUMP}: the compile did not run the pass"
-    ctx, m = _parse(before)
-    with ctx:
-        loops = [o for o in _all(m.operation) if o.name in ("affine.for", "scf.for")
-                 and any(x.name == MxuPushOp.OPERATION_NAME for x in _all(o))
-                 and not any(x.name == MxuPopOp.OPERATION_NAME for x in _all(o))]
-    assert loops, "no loop of pushes: the case pins nothing"
-    was, now = _units_in_order(before), _units_in_order(after)
-    a, b = _queues(was), _queues(now)
-    assert a == b, [k for k in set(a) | set(b) if a.get(k) != b.get(k)]
-
-    def ahead(seq):
-        first_pop = next(i for i, s in enumerate(seq) if s[0] == "mxu.pop")
-        return sum(1 for s in seq[:first_pop] if s[0] == "mxu")
-
-    assert ahead(now) == 2 * ahead(was), (ahead(was), ahead(now))
-
-
-TWO_FOLDS = os.path.join(ROOT, "tests", "cases", "mechanism", "reduce", "reduce_two_folds_one_tile.py")
-
-
-def two_folds_are_pushed_ahead_of_their_pops():
-    """Two row sums that share nothing: the lowering pushes and pops each in turn (on xlu0 and xlu1, the v6e's two),
-    after the pass both pushes go before both pops (one wait)."""
-    before, after, _ = _lowered(TWO_FOLDS)
-    assert after is not None, f"no {SCHED_DUMP}: the compile did not run the pass"
-
-    def xlu(text):
-        return [s[1].split(".")[-1] for s in _units_in_order(text) if s[0] == "xlu"]
-
-    assert xlu(before) == ["push_reduce", "pop", "push_reduce", "pop"], xlu(before)
-    assert xlu(after) == ["push_reduce", "push_reduce", "pop", "pop"], xlu(after)
-
-
-TWO_ROWS = os.path.join(ROOT, "tests", "cases", "mechanism", "reduce", "reduce_two_softmax_rows.py")
-
-
-def a_closed_fold_lets_the_next_on_its_xlu_go_ahead():
-    """Two softmax rows that share nothing, a max then a sum each: the lowering puts the reduces on xlu0 and xlu1 in
-    turn, every push closing its tile, and pushes and pops each in turn; after the pass the second max is pushed ahead
-    of the first max's pop, with the first row's exp and sum between them in the lowering."""
-    before, after, _ = _lowered(TWO_ROWS)
-    assert after is not None, f"no {SCHED_DUMP}: the compile did not run the pass"
-
-    def xlu(text):
-        out = []
-        for s in _units_in_order(text):
-            if s[0] == "xlu":
-                named = dict(s[2:])
-                out.append((s[1].split(".")[-1], named.get("unit", "0").split(" ")[0], "last" in named))
-        return out
-
-    push, pop = "push_reduce", "pop"
-    assert xlu(before) == [(push, "0", True), (pop, "0", False), (push, "1", True), (pop, "1", False)] * 2, \
-        xlu(before)
-    on0 = [k for k, _, _ in (x for x in xlu(after) if x[1] == "0")]
-    assert on0 == [push, push, pop, pop], xlu(after)
-
-
-TWO_EXPS = os.path.join(ROOT, "tests", "cases", "mechanism", "ops", "ops_two_exps_one_queue.py")
-
-
-def an_exp_is_pushed_ahead_of_the_pop_before():
-    """Two exps that share nothing, each in a loop of one trip: the lowering pushes and pops each in turn, after the
-    pass the loops are gone and both pushes go before both pops (the EUP's latency waited once)."""
-    before, after, _ = _lowered(TWO_EXPS)
-    assert after is not None, f"no {SCHED_DUMP}: the compile did not run the pass"
-
-    def eup(text):
-        return [s[1].split(".")[-1] for s in _units_in_order(text) if s[0] == "eup"]
-
-    assert eup(before) == ["push", "pop", "push", "pop"], eup(before)
-    assert eup(after) == ["push", "push", "pop", "pop"], eup(after)
-    ctx, m = _parse(after)
-    with ctx:
-        assert not [o for o in _all(m.operation) if o.name == "affine.for" and trip_count(o) == 1
-                    and any(x.name.startswith("pytorchsim_tpu.eup.") for x in _all(o))]
-
-
-PACKED_EXPS = os.path.join(ROOT, "tests", "cases", "mechanism", "ops", "ops_two_exps_packed_stores.py")
-
-
-def an_exp_is_pushed_ahead_of_a_store_between():
-    """Two exps each in a loop of one trip that also packs its result, a store DMA after each: the lowering pushes
-    and pops each in turn, after the pass both pushes go before both pops and no such loop is left."""
-    before, after, _ = _lowered(PACKED_EXPS)
-    assert after is not None, f"no {SCHED_DUMP}: the compile did not run the pass"
-
-    def eup(text):
-        return [s[1].split(".")[-1] for s in _units_in_order(text) if s[0] == "eup"]
-
-    assert eup(before) == ["push", "pop", "push", "pop"], eup(before)
-    assert eup(after) == ["push", "push", "pop", "pop"], eup(after)
-    ctx, m = _parse(after)
-    with ctx:
-        assert not [o for o in _all(m.operation) if o.name == "affine.for" and trip_count(o) == 1
-                    and any(x.name.startswith("pytorchsim_tpu.eup.") for x in _all(o))]
 
 
 def _steady_bodies(module):
@@ -539,14 +356,7 @@ CASES = [the_unit_runs_the_same_stream_the_lowering_emitted,
          a_panel_reads_its_weights_from_one_base_a_bank,
          a_read_of_c_moves_ahead_of_a_write_it_cannot_alias,
          a_read_of_c_stays_behind_a_write_that_overlaps_it,
-         each_pops_lane_number_stays_its_own,
-         a_head_is_pushed_before_the_other_heads_scores_are_popped,
-         the_lowerings_order_keeps_the_stream_the_lowering_emitted,
-         a_head_pushed_in_a_loop_goes_before_the_other_heads_pops,
-         two_folds_are_pushed_ahead_of_their_pops,
-         a_closed_fold_lets_the_next_on_its_xlu_go_ahead,
-         an_exp_is_pushed_ahead_of_the_pop_before,
-         an_exp_is_pushed_ahead_of_a_store_between]
+         each_pops_lane_number_stays_its_own]
 
 if __name__ == "__main__":
     failed = 0

@@ -245,7 +245,7 @@ CASES = {name[len("_worker_"):]: fn for name, fn in globals().items() if name.st
 
 
 def _run(name):
-    from pytorchsim_triton_compiler import toolchain
+    from pytorchsim_triton_compiler.pipeline import toolchain
     with tempfile.TemporaryDirectory() as cache:
         env = dict(toolchain.triton_env(), TRITON_CACHE_DIR=cache)
         r = subprocess.run([sys.executable, os.path.abspath(__file__), "--worker", name], env=env,

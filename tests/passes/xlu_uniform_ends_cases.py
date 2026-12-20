@@ -9,17 +9,17 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import suite_target  # noqa: E402
 os.environ.setdefault("PYTORCHSIM_COMPILE_TARGET", suite_target.NAME)
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from mlir.dialects import linalg, tensor, vector  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import lower_convert_layout  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu.xlu import XLU_TRANSPOSE, plan_of
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_convert_layout  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu.xlu import XLU_TRANSPOSE, plan_of
 from pytorchsim_triton_compiler.contract import machine  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.ir_utils import indexing_maps, walk  # noqa: E402
-from pytorchsim_triton_compiler.passes.transforms import materialize_layouts  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import indexing_maps, walk  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_independent import materialize_layouts  # noqa: E402
 
 pytorchsim.register()
 

@@ -8,8 +8,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 import pytorchsim_triton_compiler  # noqa: E402,F401
 from pytorchsim_triton_compiler.contract.gem5_samples import SAMPLE_OPEN  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim, togsim  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.ir_utils import trip_count  # noqa: E402
-from pytorchsim_triton_compiler.togsim import build_tog as bt  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import trip_count  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.tog import tog_builder as bt  # noqa: E402
 from mlir.dialects import affine, arith, llvm, scf  # noqa: E402
 
 

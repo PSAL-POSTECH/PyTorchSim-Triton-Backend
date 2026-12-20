@@ -6,12 +6,12 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from pytorchsim_triton_compiler.contract import machine  # noqa: E402
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import legalize_vectors  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import legalize_vectors  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
 sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "runtime"))
 
@@ -105,7 +105,7 @@ def a_reissued_scalar_transcendental_leaves_no_constant_of_its_chain():
 
 
 def a_reissued_scalar_chain_retires_only_values_of_ops_still_there():
-    from pytorchsim_triton_compiler.passes.utils.ir_utils import op_of
+    from pytorchsim_triton_compiler.support.ir_utils import op_of
     kept, gone, subview = legalize_vectors._retire, [], {}
 
     def spy(vals):

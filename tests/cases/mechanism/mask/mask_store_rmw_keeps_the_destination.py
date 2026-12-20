@@ -21,8 +21,7 @@ The only masked store in the suite whose destination arrives with data in it, so
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))))
-from pytorchsim_triton_compiler.contract.kernel_spec import (KernelSpec, Arg, IN,
-                                                        INOUT)
+from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, INOUT
 
 BM, BN = 8, 16          # rows written, columns per row
 KEEP = 5                # rows 0..4 carry the flag; 5..7 must survive untouched

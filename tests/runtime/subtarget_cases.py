@@ -31,8 +31,8 @@ def _build_argv(t, links=None):
     """The llc and gcc argv build.build_elf spells for `t`, the tools recorded instead of run, the ones it
     starts beside another (start_tool) among them; the gcc argv whole into `links`."""
     from pytorchsim_triton_compiler.contract import machine
-    from pytorchsim_triton_compiler import toolchain
-    from pytorchsim_triton_compiler.codegen.riscv import build
+    from pytorchsim_triton_compiler.pipeline import toolchain
+    from pytorchsim_triton_compiler.pipeline.codegen.riscv import build
     ran = []
 
     def record(ctx, stage, cmd, **kw):
@@ -91,7 +91,7 @@ def _build_takes_isa():
 def _linux_driver_links_musl_static():
     """The driver links through musl's specs, static and not position-independent: a Linux program, which QEMU
     linux-user and gem5 SE both run."""
-    from pytorchsim_triton_compiler import toolchain
+    from pytorchsim_triton_compiler.pipeline import toolchain
     v6e, saved = _target.load(V6E), toolchain.RISCV_MUSL_SPECS
     with tempfile.NamedTemporaryFile() as specs:
         toolchain.RISCV_MUSL_SPECS = specs.name

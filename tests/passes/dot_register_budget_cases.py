@@ -7,12 +7,12 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import mxu  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import mxu  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
 # A row max over C, its mask from an index vector made outside: the walk attention runs at QK's pops.
 WALK = """func.func @f(%C: memref<8x64xf32, 1>, %M: memref<8xf32, 1>) {

@@ -6,9 +6,9 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler.passes.utils.descriptor import DMA_DIMS  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import legalize_transfers
-from pytorchsim_triton_compiler.passes.utils import ir_utils
+from pytorchsim_triton_compiler.support.descriptor import DMA_DIMS  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import legalize_transfers
+from pytorchsim_triton_compiler.support import ir_utils
 from pytorchsim_triton_compiler.dialect.pytorchsim import TransferOp, operand_number  # noqa: E402
 
 _MOD = """

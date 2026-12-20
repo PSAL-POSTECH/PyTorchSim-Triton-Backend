@@ -6,13 +6,13 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from mlir.passmanager import PassManager  # noqa: E402
-from pytorchsim_triton_compiler.passes.transforms import bufferize
-from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_independent import bufferize
+from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
 ID = "affine_map<(d0, d1) -> (d0, d1)>"
 TURNED = "affine_map<(d0, d1) -> (d1, d0)>"

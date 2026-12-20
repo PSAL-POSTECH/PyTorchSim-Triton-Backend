@@ -11,10 +11,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 import pytorchsim_triton_compiler  # noqa: E402,F401
-from pytorchsim_triton_compiler.togsim import emit_tog  # noqa: E402
-from pytorchsim_triton_compiler.togsim import lower_to_emitc as l2e  # noqa: E402
-from pytorchsim_triton_compiler.togsim._mlir_util import walk_ops  # noqa: E402
-from pytorchsim_triton_compiler.togsim.build_tog import ir  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.tog import emit_tog  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.tog import emit_cpp as l2e  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import walk_ops  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.tog.tog_builder import ir  # noqa: E402
 from runtime import tog_record  # noqa: E402
 
 GX, GY, PY = 1, 2, 5

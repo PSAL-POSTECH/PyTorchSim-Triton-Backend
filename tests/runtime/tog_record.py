@@ -13,10 +13,10 @@ import tempfile
 
 import numpy as np
 
-from pytorchsim_triton_compiler import toolchain
+from pytorchsim_triton_compiler.pipeline import toolchain
 from pytorchsim_triton_compiler.contract import kernel_object
-from pytorchsim_triton_compiler.contract.kernel_object import (CYCLE_CALLS, ITEMSIZE, PROGRAM_KEY_SHIFT,
-                                                               RUNTIME_ATTRIBUTE_DIR)
+from pytorchsim_triton_compiler.contract.kernel_object import (
+    CYCLE_CALLS, ITEMSIZE, PROGRAM_KEY_SHIFT, RUNTIME_ATTRIBUTE_DIR)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOURCE = os.path.join(HERE, "tog_record.cpp")
@@ -101,8 +101,8 @@ def ir_transfers(workdir):
         return None
     import mlir.ir as ir
     from pytorchsim_triton_compiler.dialect import pytorchsim
-    from pytorchsim_triton_compiler.passes.utils.descriptor import read_subview
-    from pytorchsim_triton_compiler.passes.utils.ir_utils import elem_bits, walk
+    from pytorchsim_triton_compiler.support.descriptor import read_subview
+    from pytorchsim_triton_compiler.support.ir_utils import elem_bits, walk
     ctx = ir.Context()
     # The post-vcix IR may carry ops of a dialect this LLVM does not register
     # -- the same flag pipeline.py parses it with.
@@ -154,8 +154,8 @@ def descriptor_counts(workdir):
     if not os.path.isfile(path):
         return None
     import mlir.ir as ir
-    from pytorchsim_triton_compiler.passes.utils.ir_utils import walk
-    from pytorchsim_triton_compiler.targets.tpu import lower_dma as dma
+    from pytorchsim_triton_compiler.support.ir_utils import walk
+    from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_dma as dma
     ctx = ir.Context()
     ctx.allow_unregistered_dialects = True
     out = set()
@@ -176,7 +176,7 @@ def descriptor_counts(workdir):
 def _descriptor_count(word, dma):
     """prod(high - low) over the descriptor's dims; a fill chunk, a subview of skipped dims with a
     dim no skip names empty, fills its whole subview, so that dim counts at its size."""
-    from pytorchsim_triton_compiler.passes.utils.descriptor import DMA_DIMS
+    from pytorchsim_triton_compiler.support.descriptor import DMA_DIMS
     skip = (word[2 * dma.S_FLAGS + 1] >> (16 + dma.F_SKIP_SHIFT)) & 0xF
     lo = [word[dma.W_DIM_LOW + d] for d in range(DMA_DIMS)]
     hi = [word[dma.W_DIM_HIGH + d] for d in range(DMA_DIMS)]
@@ -193,8 +193,8 @@ def ir_branch_tiles(workdir):
         return set()
     import mlir.ir as ir
     from pytorchsim_triton_compiler.dialect import pytorchsim
-    from pytorchsim_triton_compiler.passes.utils.ir_utils import walk
-    from pytorchsim_triton_compiler.togsim.build_tog import TILE_ID
+    from pytorchsim_triton_compiler.support.ir_utils import walk
+    from pytorchsim_triton_compiler.pipeline.tog.tog_builder import TILE_ID
     ctx = ir.Context()
     ctx.allow_unregistered_dialects = True
     out = set()
@@ -220,7 +220,7 @@ def ir_scalar_dram(workdir):
     if not os.path.isfile(path):
         return {}
     import mlir.ir as ir
-    from pytorchsim_triton_compiler.passes.utils.ir_utils import walk
+    from pytorchsim_triton_compiler.support.ir_utils import walk
 
     def dram(v):
         try:
@@ -636,7 +636,7 @@ def _get_expr(v, depth=0):
     import mlir.ir as ir
     if depth > 64:
         return None
-    from pytorchsim_triton_compiler.passes.utils.ir_utils import producer
+    from pytorchsim_triton_compiler.support.ir_utils import producer
     if isinstance(v, ir.BlockArgument):
         return ("arg", v.arg_number) if v.owner.owner.operation.name == "func.func" else None
     o = producer(v)

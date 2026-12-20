@@ -5,15 +5,15 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from mlir.dialects import linalg, memref  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.passes.transforms import eliminate_unread_padding as fit  # noqa: E402
-from pytorchsim_triton_compiler.passes.transforms import bufferize  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_independent import eliminate_unread_padding as fit  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_independent import bufferize  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
 # reduce_bf16_tile_cast_in_its_readers at eliminate-unread-padding's input: a 384-row tile on 512-row tiles
 _REDUCE = """#map = affine_map<(d0, d1) -> (d1, d0)>

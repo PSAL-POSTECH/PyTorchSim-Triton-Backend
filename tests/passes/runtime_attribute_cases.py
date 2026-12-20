@@ -5,16 +5,16 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.contract.stop import Reason, Refused  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.passes.transforms import mark_runtime_attributes as mark
-from pytorchsim_triton_compiler.passes.utils import runtime_attribute_lowering as lowering
-from pytorchsim_triton_compiler.targets.tpu import lower_runtime_attributes as lower
-from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_independent import mark_runtime_attributes as mark
+from pytorchsim_triton_compiler.pipeline.common import runtime_attribute_lowering as lowering
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_runtime_attributes as lower
+from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
 pytorchsim.register()
 
@@ -178,7 +178,7 @@ def a_float_offset_is_refused():
 
 
 def _cut(m):
-    from pytorchsim_triton_compiler.togsim import build_tog as bt
+    from pytorchsim_triton_compiler.pipeline.tog import tog_builder as bt
     builder = bt.TogBuilder()
     bt._build(m, builder)
     return builder
@@ -305,10 +305,10 @@ def the_timed_binary_erases_every_record():
 def the_skeleton_keeps_an_iter_arg_a_dma_address_runs_by():
     """Breaks if the T layer reads an accumulated DMA offset as its init: a prefix sum the TOG must
     recompute would place every trip at the first trip's address."""
-    from pytorchsim_triton_compiler.driver.stage import run_passes
-    from pytorchsim_triton_compiler.togsim import Tog
-    from pytorchsim_triton_compiler.togsim.tog_state import TogState
-    from pytorchsim_triton_compiler.togsim import togsim_ops as ts
+    from pytorchsim_triton_compiler.pipeline.stage import run_passes
+    from pytorchsim_triton_compiler.pipeline.tog import Tog
+    from pytorchsim_triton_compiler.pipeline.tog.tog_state import TogState
+    from pytorchsim_triton_compiler.dialect import togsim as ts
     m = _module(
         "  %r = scf.for %j = %c0 to %c4 step %c1 iter_args(%off = %c0) -> (index) {\n"
         f"    {_mvin('%x', 'memref<4096xf32>', '%off', '%t', 'memref<16xf32, 1>', 1)}\n"

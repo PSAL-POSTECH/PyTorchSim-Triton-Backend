@@ -6,15 +6,15 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler.codegen import codegen  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.codegen import codegen  # noqa: E402
 from pytorchsim_triton_compiler.contract import machine  # noqa: E402
 from pytorchsim_triton_compiler.contract.stage_error import StageError  # noqa: E402
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.codegen import lower_file  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.codegen import lower_file  # noqa: E402
 
 pytorchsim.register()
 T = machine.subtarget()
@@ -35,7 +35,7 @@ def _func(args, body, allocs, extra=""):
 
 def _lowered(text, **kw):
     """`text` through TO_LLVM; the refusal's message, or None when it lowered."""
-    from pytorchsim_triton_compiler.passes.analysis import verify_scratchpad_containment as chk
+    from pytorchsim_triton_compiler.pipeline.common import verify_scratchpad_containment as chk
     with tempfile.TemporaryDirectory() as d:
         src, out = os.path.join(d, "in.mlir"), os.path.join(d, "out.mlir")
         with open(src, "w") as f:
@@ -49,7 +49,7 @@ def _lowered(text, **kw):
 
 
 def _audit(text):
-    from pytorchsim_triton_compiler.passes.analysis import verify_scratchpad_containment as chk
+    from pytorchsim_triton_compiler.pipeline.common import verify_scratchpad_containment as chk
     with _ctx(), ir.Location.unknown():
         m = ir.Module.parse(text)
         assert m.operation.verify()
@@ -72,9 +72,9 @@ def a_vector_past_its_lanes_share_is_refused_whatever_follows_it():
 def a_strided_access_past_its_slot_is_refused_before_the_tpu_layer_lowers_it():
     """The tpu layer runs the check just before its strided passes; lowered, the access is no range the check reads,
     and the togsim.access record they leave is none to bound."""
-    from pytorchsim_triton_compiler.passes.analysis import verify_scratchpad_containment as chk
-    from pytorchsim_triton_compiler.targets.tpu import lower_strided_load, lower_strided_store
-    from pytorchsim_triton_compiler.targets.tpu.compiler import TpuTarget
+    from pytorchsim_triton_compiler.pipeline.common import verify_scratchpad_containment as chk
+    from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_strided_load, lower_strided_store
+    from pytorchsim_triton_compiler.pipeline.target_specific.tpu.compiler import TpuTarget
     order = TpuTarget.PASSES
     assert order.index(chk) + 1 == order.index(lower_strided_load) == order.index(lower_strided_store) - 1, order
     load = (f'    %v = "pytorchsim.strided_load"(%a, %c0, %c0) <{{count = 32 : i64, stride = 16 : i64}}> : '
@@ -192,10 +192,10 @@ def the_footprint_walks_the_descriptor_the_encoder_packs():
     """sram_footprints and _build_direct take a transfer's descriptor and sram indices from one helper,
     descriptor.direct: a change there reaches the packed slots and the footprint alike. Before, the
     footprint re-spelled _four_dims' arguments and the address beside the encoder's."""
-    from pytorchsim_triton_compiler.passes.utils import descriptor as D
-    from pytorchsim_triton_compiler.targets.tpu import lower_dma as L
-    from pytorchsim_triton_compiler.targets.tpu import lower_transfer
-    from pytorchsim_triton_compiler.passes.analysis import verify_scratchpad_containment as chk
+    from pytorchsim_triton_compiler.support import descriptor as D
+    from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_dma as L
+    from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_transfer
+    from pytorchsim_triton_compiler.pipeline.common import verify_scratchpad_containment as chk
     deep = "memref<256x16xf32, 1>"
     text = _func("%d: memref<4096xf32>",
                  '    "pytorchsim.transfer"(%d, %c0, %a, %c0, '
@@ -245,9 +245,9 @@ def the_counts_reach_the_stage_log():
 
 def the_check_runs_in_to_llvm_after_the_last_access_is_made_and_before_buffers_are_placed():
     """It is materialize-scratchpad-buffers' precondition; that pass follows the last one that makes an access."""
-    from pytorchsim_triton_compiler.passes.transforms import materialize_scratchpad_buffers
-    from pytorchsim_triton_compiler.targets.tpu import lower_runtime_attributes
-    from pytorchsim_triton_compiler.passes.analysis import verify_scratchpad_containment
+    from pytorchsim_triton_compiler.pipeline.common import materialize_scratchpad_buffers
+    from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_runtime_attributes
+    from pytorchsim_triton_compiler.pipeline.common import verify_scratchpad_containment
     assert verify_scratchpad_containment not in codegen().PASSES, codegen().PASSES
     assert (codegen().PASSES.index(lower_runtime_attributes)
             < codegen().PASSES.index(materialize_scratchpad_buffers))

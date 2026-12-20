@@ -31,7 +31,7 @@ def the_load_skipped_in_program_0_alone_passes(wd):
 def a_load_skipped_where_its_bounds_move_elements_fails(wd):
     """Breaks if togcheck trusts the guard: program 1's bounds move 128 elements, and a TOG that runs no load
     there (the guard made false) must be a problem, not a note and an excused read."""
-    from pytorchsim_triton_compiler.togsim import lower_to_emitc as l2e
+    from pytorchsim_triton_compiler.pipeline.tog import emit_cpp as l2e
     cpp = os.path.join(wd, "tog.cpp")
     text = open(cpp).read()
     at = text.rfind("if (", 0, text.index("togsim::Load"))

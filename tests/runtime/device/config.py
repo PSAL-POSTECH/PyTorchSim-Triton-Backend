@@ -2,8 +2,8 @@
 says to run under (as_compiled.py)."""
 import os
 
-from pytorchsim_triton_compiler import toolchain
-from pytorchsim_triton_compiler.toolchain import TOGSIM_DIR
+from pytorchsim_triton_compiler.pipeline import toolchain
+from pytorchsim_triton_compiler.pipeline.toolchain import TOGSIM_DIR
 
 
 # QEMU, the compiler's (the Coprocessor environment, COPROCESSOR_ENV_ROOT).

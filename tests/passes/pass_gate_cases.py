@@ -6,8 +6,8 @@ import sys
 import types
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
-from pytorchsim_triton_compiler.driver.stage import run_passes  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.stage import run_passes  # noqa: E402
 
 
 def _ran(marker, body):

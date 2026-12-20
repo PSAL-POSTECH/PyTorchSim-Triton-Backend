@@ -56,7 +56,7 @@ RUN /workspace/pytorchsim-triton-compiler/setup/togsim.sh -j ${JOBS}
 # What the compiler builds and does not change per push: the accelerator model, the pytorchsim dialect and the
 # extension, from only what toolchain.sh's vcix, dialect and ext steps read (setup/prebuilt_tag.sh hashes the same
 # list). Their builds are outside the checkout; ext links two names in triton-src into it, which the compiler
-# stage's copy fills. The vcix step imports the package for target.models(), hence its five files. The torch
+# stage's copy fills. The vcix step imports the package for target.models(), hence its files. The torch
 # step installs the torch PyTorchSim's bundle names (validation/pytorchsim/bundle.json), here and not in the
 # system layer, so a torch PyTorchSim moves rebuilds this image alone.
 FROM ${TOOLCHAIN_IMAGE} AS prebuilt-build
@@ -66,11 +66,23 @@ WORKDIR /workspace
 
 COPY setup/versions.env setup/toolchain.sh /workspace/pytorchsim-triton-compiler/setup/
 COPY third_party/Coprocessor /workspace/pytorchsim-triton-compiler/third_party/Coprocessor
-COPY pytorchsim_triton_compiler/__init__.py pytorchsim_triton_compiler/toolchain.py \
-     /workspace/pytorchsim-triton-compiler/pytorchsim_triton_compiler/
+COPY pytorchsim_triton_compiler/__init__.py /workspace/pytorchsim-triton-compiler/pytorchsim_triton_compiler/
 COPY pytorchsim_triton_compiler/contract/__init__.py pytorchsim_triton_compiler/contract/machine.py \
-     pytorchsim_triton_compiler/contract/target.py \
+     pytorchsim_triton_compiler/contract/target.py pytorchsim_triton_compiler/contract/failure.py \
+     pytorchsim_triton_compiler/contract/stage_error.py pytorchsim_triton_compiler/contract/stop.py \
      /workspace/pytorchsim-triton-compiler/pytorchsim_triton_compiler/contract/
+COPY pytorchsim_triton_compiler/pipeline/__init__.py pytorchsim_triton_compiler/pipeline/toolchain.py \
+     pytorchsim_triton_compiler/pipeline/stage.py pytorchsim_triton_compiler/pipeline/stats.py \
+     pytorchsim_triton_compiler/pipeline/timer.py \
+     /workspace/pytorchsim-triton-compiler/pytorchsim_triton_compiler/pipeline/
+COPY pytorchsim_triton_compiler/pipeline/target_specific/__init__.py \
+     /workspace/pytorchsim-triton-compiler/pytorchsim_triton_compiler/pipeline/target_specific/
+COPY pytorchsim_triton_compiler/pipeline/target_specific/tpu/__init__.py \
+     pytorchsim_triton_compiler/pipeline/target_specific/tpu/compiler.py \
+     /workspace/pytorchsim-triton-compiler/pytorchsim_triton_compiler/pipeline/target_specific/tpu/
+COPY pytorchsim_triton_compiler/pipeline/target_specific/host/__init__.py \
+     pytorchsim_triton_compiler/pipeline/target_specific/host/compiler.py \
+     /workspace/pytorchsim-triton-compiler/pytorchsim_triton_compiler/pipeline/target_specific/host/
 COPY pytorchsim_triton_compiler/dialect/src /workspace/pytorchsim-triton-compiler/pytorchsim_triton_compiler/dialect/src
 COPY pytorchsim_triton_compiler/targets /workspace/pytorchsim-triton-compiler/pytorchsim_triton_compiler/targets
 COPY pytorchsim_triton_compiler/triton_extension/CMakeLists.txt \

@@ -127,12 +127,12 @@ class Subtarget:
         its accelerator (targets.subtargets()); none for an isa without an accelerator."""
         if self.target_said is not None:
             return self.target_said
-        from .. import targets
+        from ..pipeline import target_specific as targets
         return targets.subtargets().get(next((e for e in self.isa if is_accel(e)), None))
 
     def check(self):
         """Problems with this description, as a list."""
-        from .. import targets
+        from ..pipeline import target_specific as targets
         bad = []
         n = self.vector_lanes
         if n <= 0 or n & (n - 1):
@@ -369,7 +369,7 @@ def parse(raw, origin):
 
 def configs_dir():
     """Where a bare name is looked up: the TOGSim checkout's configs/."""
-    from .. import toolchain
+    from ..pipeline import toolchain
     return os.path.join(toolchain.TOGSIM_DIR, "configs")
 
 

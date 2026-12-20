@@ -10,22 +10,22 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler.codegen import codegen  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.codegen import codegen  # noqa: E402
 from pytorchsim_triton_compiler.contract import machine  # noqa: E402
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from mlir.dialects import affine, arith, vector  # noqa: E402
-from pytorchsim_triton_compiler.passes.analysis import lane_moves  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import legalize_vectors
-from pytorchsim_triton_compiler.targets import target
-from pytorchsim_triton_compiler.targets.tpu import lower_lane_broadcast
-from pytorchsim_triton_compiler.codegen import lower_file
-from pytorchsim_triton_compiler.targets.tpu import lower_reduction
-from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.math_ops import EXTREMES  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.register_groups import LaneBroadcastRefused, LaneReductionRefused
+from pytorchsim_triton_compiler.pipeline.codegen.riscv import lane_moves  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import legalize_vectors
+from pytorchsim_triton_compiler.pipeline.target_specific import target
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_lane_broadcast
+from pytorchsim_triton_compiler.pipeline.codegen import lower_file
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_reduction
+from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.support.math_ops import EXTREMES  # noqa: E402
+from pytorchsim_triton_compiler.support.register_groups import LaneBroadcastRefused, LaneReductionRefused
 
 T = machine.subtarget()
 OPIVI, OPFVV, OPMVV, OPIVX = 3, 1, 2, 4

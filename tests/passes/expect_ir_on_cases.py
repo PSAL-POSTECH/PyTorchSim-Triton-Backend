@@ -6,7 +6,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from pytorchsim_triton_compiler.contract import machine
-from pytorchsim_triton_compiler.driver import compiler  # noqa: E402
+from pytorchsim_triton_compiler import pipeline as compiler  # noqa: E402
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec  # noqa: E402
 
 COUNTS = {"3-target-specific.mlir": {"vcix.iv": 10, "vcix.v.i": 3}, "passes/1-frontend/05-layouts.mlir": {"ttg.dot_op": 0}}

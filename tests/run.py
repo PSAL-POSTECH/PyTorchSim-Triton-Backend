@@ -82,7 +82,7 @@ def baseline_path():
     the bar for both.
     """
     from pytorchsim_triton_compiler.contract import machine
-    from pytorchsim_triton_compiler import toolchain
+    from pytorchsim_triton_compiler.pipeline import toolchain
     return os.path.join(HERE, "baselines", machine.subtarget().name + ".txt")
 #: RECURSIVE, and it has to be: the suite is two layers deep now
 #: (mechanism/ptr/, mechanism/unstructured/) and a fixed depth silently reached
@@ -96,7 +96,7 @@ def _dma(workdir):
     READ, NOT RECOMPUTED. This used to parse 2-target-independent.mlir here, and the torchsim-compile
     rename broke that regex while the sweep still reported "no change".
     """
-    from pytorchsim_triton_compiler.driver import stats
+    from pytorchsim_triton_compiler.pipeline import stats
     return stats.read(workdir)
 
 
@@ -104,7 +104,7 @@ def _uniform(workdir):
     """(UNIFORM buffers, those with an axis that could spread) this compile recorded:
     tiles in one bank, the same in every lane -- information, not a cost; a rank-0
     buffer has no axis to spread."""
-    from pytorchsim_triton_compiler.driver import stats
+    from pytorchsim_triton_compiler.pipeline import stats
     return stats.read_uniform(workdir)
 
 # pytorchsim-triton-compiler's failure report has exactly two shapes and these read them, rather
@@ -416,7 +416,7 @@ def workdir_for(workroot, path):
 def _moves_between_lanes(workroot, files):
     """One line: the sweep's moves on the target's units and its lane reduces, by op, summed off
     each compile's record."""
-    from pytorchsim_triton_compiler.driver import stats
+    from pytorchsim_triton_compiler.pipeline import stats
     moves = {}
     for path in files:
         got = stats.read_all(_recorded_in(workroot, path))
@@ -535,7 +535,7 @@ def sweep_breakdown(workroot, files):
     prof's, where the format is -- a kernel that died in `adapt` still
     contributes the time it spent there, because the record is written either way.
     """
-    from pytorchsim_triton_compiler.driver import timer
+    from pytorchsim_triton_compiler.pipeline import timer
 
     entries = []
     for path in files:

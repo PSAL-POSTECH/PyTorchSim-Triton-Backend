@@ -9,10 +9,10 @@ import types
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
 from pytorchsim_triton_compiler.contract import target as _target  # noqa: E402
-from pytorchsim_triton_compiler import targets  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import compiler as tpu  # noqa: E402
-from pytorchsim_triton_compiler.passes import transform  # noqa: E402
-from pytorchsim_triton_compiler.targets import target  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import target_specific as targets  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import compiler as tpu  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import target_independent as transform  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific import target  # noqa: E402
 from pytorchsim_triton_compiler.contract.target import PassGateError  # noqa: E402
 
 
@@ -66,9 +66,9 @@ _MINIMAL = r"""
 import os, runpy, sys
 root, case, work = sys.argv[1:4]
 sys.path.insert(0, root)
-from pytorchsim_triton_compiler import targets
-from pytorchsim_triton_compiler.driver.stage import Stage
-from pytorchsim_triton_compiler.targets.tpu.compiler import TpuTarget
+from pytorchsim_triton_compiler.pipeline import target_specific as targets
+from pytorchsim_triton_compiler.pipeline.stage import Stage
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu.compiler import TpuTarget
 TPU = TpuTarget()
 
 class Minimal(Stage):
@@ -161,11 +161,11 @@ def a_target_s_dialect_is_registered_from_its_own_directory():
     """Breaks if the tpu target's dialect is not the one the build registers from targets/tpu/CMakeLists.txt
     (an op of it unregistered, or not told a target's op), if a common op counts as a target's, if discovery
     misses targets/tpu, or if the operand table and the .td stamp leave the target's ops out."""
-    from pytorchsim_triton_compiler import toolchain
+    from pytorchsim_triton_compiler.pipeline import toolchain
     toolchain.ensure_bindings()
     from mlir import ir
     from pytorchsim_triton_compiler.dialect import pytorchsim
-    from pytorchsim_triton_compiler.targets.tpu import pytorchsim_tpu
+    from pytorchsim_triton_compiler.pipeline.target_specific.tpu import pytorchsim_tpu
     pytorchsim.register()
     tpu = os.path.join(ROOT, "pytorchsim_triton_compiler", "targets", "tpu")
     assert os.path.exists(os.path.join(tpu, "CMakeLists.txt")), tpu
@@ -189,7 +189,7 @@ def a_target_s_dialect_is_registered_from_its_own_directory():
 
 _ANCHOR = r"""
 import os, sys, tempfile
-from pytorchsim_triton_compiler import frontend as triton_compile
+from pytorchsim_triton_compiler.pipeline.frontend import frontend as triton_compile
 from triton._C.libtriton import ir, passes
 from triton.backends.compiler import GPUTarget
 from triton.compiler.compiler import make_backend
@@ -206,7 +206,7 @@ print("ANCHORED")
 
 
 def _anchored(option):
-    from pytorchsim_triton_compiler import toolchain
+    from pytorchsim_triton_compiler.pipeline import toolchain
     env = toolchain.triton_env()
     env["PYTHONPATH"] = ROOT + os.pathsep + env["PYTHONPATH"]
     got = subprocess.run([sys.executable, "-c", _ANCHOR, option], env=env, capture_output=True, text=True)
@@ -218,11 +218,11 @@ def a_target_s_lane_reduces_are_stated_once_and_the_anchor_reads_them_by_its_dia
     places (the anchor handed op names and a type spelling again), or if the anchor takes a dialect no target
     has."""
     from pytorchsim_triton_compiler.dialect import pytorchsim
-    from pytorchsim_triton_compiler.targets.tpu import pytorchsim_tpu
-    from pytorchsim_triton_compiler import frontend
-    from pytorchsim_triton_compiler.targets.tpu import xlu
+    from pytorchsim_triton_compiler.pipeline.target_specific.tpu import pytorchsim_tpu
+    from pytorchsim_triton_compiler.pipeline.frontend import frontend
+    from pytorchsim_triton_compiler.pipeline.target_specific.tpu import xlu
     folds = pytorchsim.cross_lane_folds(pytorchsim_tpu.DIALECT)
-    from pytorchsim_triton_compiler.passes.utils.math_ops import EXTREMES
+    from pytorchsim_triton_compiler.support.math_ops import EXTREMES
     assert xlu.XLU_FOLDS == {EXTREMES.get(name, name): f.fold for name, f in folds.items()}, xlu.XLU_FOLDS
     assert xlu.XLU_FOLDS_DROPPING_NAN == {"arith.maxnumf", "arith.minnumf"}, xlu
     assert frontend.anchor_options() == f"target={pytorchsim_tpu.DIALECT}"
@@ -238,19 +238,27 @@ def a_target_s_lane_reduces_are_stated_once_and_the_anchor_reads_them_by_its_dia
 
 
 def a_pass_s_mlir_name_is_one_rule_of_its_file_name():
-    """Breaks if a pass's name is decided by probing for an upstream dialect: a module of conversion/ or of a codegen
-    is convert-<name>, one named convert_* keeps it, any other takes the pytorchsim- prefix, an upstream
-    dialect's name at its head included; or if a pass is not found by its name (what it FORBIDS)."""
-    from pytorchsim_triton_compiler.passes import dump_name, forbids, pass_name
-    to_llvm = "pytorchsim_triton_compiler.passes.conversion.to_llvm"
-    reserve = "pytorchsim_triton_compiler.codegen.riscv.reserve_scratchpad"
+    """Breaks if a pass's name is decided by probing for an upstream dialect: a module of a codegen (or
+    converting <a>_to_<b>, outside a target) is convert-<name>, any other takes the
+    pytorchsim- prefix, an upstream dialect's name at its head included; or if a pass's FORBIDS is not read from
+    its module."""
+    from pytorchsim_triton_compiler.support.passes import dump_name, forbids, pass_name
+    from pytorchsim_triton_compiler.pipeline.common import pytorchsim_extern_to_vcix
+    from pytorchsim_triton_compiler.pipeline.target_specific.tpu import legalize_vectors
+    base = "pytorchsim_triton_compiler.pipeline"
+    to_llvm = f"{base}.codegen.to_llvm"
+    reserve = f"{base}.codegen.riscv.reserve_scratchpad"
     assert pass_name(to_llvm) == "convert-to-llvm" and dump_name(to_llvm) == "to-llvm"
     assert pass_name(reserve) == "convert-reserve-scratchpad" and dump_name(reserve) == "riscv-reserve-scratchpad"
-    assert pass_name("convert_a_to_b") == "convert-a-to-b"
+    assert pass_name(f"{base}.target_independent.tts_to_pytorchsim") == "convert-tts-to-pytorchsim"
+    assert pass_name(f"{base}.target_specific.host.spad_to_host_memory") == "pytorchsim-scratchpad-to-host-memory"
+    assert dump_name(f"{base}.target_specific.host.spad_to_host_memory") == "host-scratchpad-to-host-memory"
+    assert pass_name(f"{base}.tog.lower_waits") == "togsim-lower-waits"
     assert pass_name("vectorize") == "pytorchsim-vectorize"
     assert pass_name("arith_cleanup") == "pytorchsim-arith-cleanup"
-    assert forbids("tpu-legalize-vectors")[0] and forbids("tpu-legalize-vectors")[2]
-    assert forbids("convert-pytorchsim-extern-to-vcix")[2].endswith(os.path.join("conversion", "pytorchsim_extern_to_vcix.py"))
+    assert forbids(legalize_vectors)[0] and forbids(legalize_vectors)[1]
+    assert pass_name(pytorchsim_extern_to_vcix) == "convert-pytorchsim-extern-to-vcix"
+    assert forbids(pytorchsim_extern_to_vcix)[1].endswith(os.path.join("common", "pytorchsim_extern_to_vcix.py"))
 
 
 CASES = [the_tpu_target_is_the_v6e_s_and_its_passes_are_the_stage_s,

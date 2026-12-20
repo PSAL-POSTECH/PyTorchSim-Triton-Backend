@@ -5,7 +5,7 @@ Importing this registers `qemu` and `verify` on the compiler's pipeline, and `to
 `timing`, for tests/pytorchsim-compile --timing. The runner underneath is a Device reading
 kernel.json; the QEMU one is the package's launcher (runtime/qemu.py), which PyTorchSim calls too.
 """
-from pytorchsim_triton_compiler.driver import compiler
+from pytorchsim_triton_compiler import pipeline as compiler
 
 from . import stages
 

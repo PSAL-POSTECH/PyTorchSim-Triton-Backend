@@ -5,12 +5,12 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
-from pytorchsim_triton_compiler.passes.transforms import materialize_scratchpad_buffers as share
-from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.common import materialize_scratchpad_buffers as share
+from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
 _HEAD = """module {
   memref.global "private" @a : memref<8x16xf32, 1>

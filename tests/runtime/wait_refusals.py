@@ -8,7 +8,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import pytorchsim_triton_compiler  # noqa: E402,F401
 from pytorchsim_triton_compiler.dialect import pytorchsim, togsim  # noqa: E402
-from pytorchsim_triton_compiler.togsim import lower_waits  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.tog import lower_waits  # noqa: E402
 
 
 def _kernel(body, check):

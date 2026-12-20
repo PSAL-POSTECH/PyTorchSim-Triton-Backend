@@ -177,7 +177,7 @@ int main(int argc, char **argv) {
 def _host_runtime(work, main):
     """`main` linked with the C runtime for this host, as the wrapper links it for QEMU."""
     import subprocess
-    from pytorchsim_triton_compiler.codegen.riscv import wrapper
+    from pytorchsim_triton_compiler.pipeline.codegen.riscv import wrapper
     src, exe = os.path.join(work, "main.c"), os.path.join(work, "rec")
     open(src, "w").write(main)
     subprocess.run(["gcc", "-O2", *wrapper.runtime_flags(), src, wrapper.RUNTIME_SOURCE, "-o", exe], check=True)
@@ -244,7 +244,7 @@ def a_missing_record_names_the_program_as_togsim_does(out):
     """Breaks if tog_record's E11 stops naming the program by its dispatch index, TOGSim's
     `work-item <n> (key <k>)`: the two readers of one directory would say different things."""
     import subprocess
-    from pytorchsim_triton_compiler import toolchain
+    from pytorchsim_triton_compiler.pipeline import toolchain
     from tests.runtime import tog_record
     _convert(out, _file(_program(0, (0, _body([], [5]))) + _program(1)))
     d = os.path.join(out, ko.RUNTIME_ATTRIBUTE_DIR)

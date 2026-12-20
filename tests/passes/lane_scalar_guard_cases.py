@@ -8,14 +8,14 @@ import types
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from pytorchsim_triton_compiler.contract import machine  # noqa: E402
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
-from pytorchsim_triton_compiler.codegen import lower_file  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import lower_lane_broadcast, lower_reduction  # noqa: E402
-from pytorchsim_triton_compiler.codegen.riscv import build  # noqa: E402
-from pytorchsim_triton_compiler.passes.analysis import lane_moves  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.codegen import lower_file  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_lane_broadcast, lower_reduction  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.codegen.riscv import build  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.codegen.riscv import lane_moves  # noqa: E402
 
 T = machine.subtarget()
 

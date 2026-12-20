@@ -11,9 +11,9 @@ sys.stdout.reconfigure(line_buffering=True)
 faulthandler.enable()
 os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
 
-from . import targets, toolchain
+from .pipeline import target_specific as targets, toolchain
 from .contract import machine
-from .driver import compiler
+from . import pipeline as compiler
 from .contract import failure
 from .contract import target as _target
 from .contract.kernel_spec import load_spec
@@ -93,7 +93,7 @@ def run(ap, args):
         machine.choose(args.target)
 
     if getattr(args, "dump_passes", False):
-        from .driver.stage import DUMP_PASSES_ENV
+        from .pipeline.stage import DUMP_PASSES_ENV
         os.environ[DUMP_PASSES_ENV] = "1"
 
     if args.workdir:
@@ -117,7 +117,7 @@ def _list_stages():
             if stage is None:
                 print(f"{pad}<the passes of the machine's stage>   (no machine named)")
                 return
-            from .passes import names
+            from .support.passes import names
             if stage.PASSES:
                 print(f"{pad}{' -> '.join(names(stage.PASSES))}")
             if stage.run.__doc__:
@@ -127,7 +127,7 @@ def _list_stages():
         show(s, f"  {i}. ")
         for step in compiler.STEPS_OF.get(s, []):
             show(step, "       ")
-    from . import togsim
+    from .pipeline import tog as togsim
     shown = [s for s in compiler.TOG_STAGES if s != "tog" or togsim.has_stage()]
     if shown:
         print("  with --tog, after binary:")

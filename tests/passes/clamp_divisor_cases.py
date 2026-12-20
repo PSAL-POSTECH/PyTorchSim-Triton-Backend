@@ -6,10 +6,10 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
-from pytorchsim_triton_compiler.passes.transforms import materialize_layouts  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_independent import materialize_layouts  # noqa: E402
 
 _BOUND = """
 module {{

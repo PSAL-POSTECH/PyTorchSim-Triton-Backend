@@ -8,13 +8,13 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import lower_math as v6_vf  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils import math_ops
-from pytorchsim_triton_compiler.passes.utils.math_ops import unlowered_math
-from pytorchsim_triton_compiler.passes.analysis import verify_lowered_ops
-from pytorchsim_triton_compiler.passes.utils.ir_utils import ops_held
-from pytorchsim_triton_compiler.passes.transforms import expand_unsupported_ops
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_math as v6_vf  # noqa: E402
+from pytorchsim_triton_compiler.support import math_ops
+from pytorchsim_triton_compiler.support.math_ops import unlowered_math
+from pytorchsim_triton_compiler.pipeline.common import verify_lowered_ops
+from pytorchsim_triton_compiler.support.ir_utils import ops_held
+from pytorchsim_triton_compiler.pipeline.target_independent import expand_unsupported_ops
 
 _EXP = "mechanism/ops/ops_exp_on_the_eup.py"
 
@@ -24,14 +24,18 @@ sys.path.insert(0, sys.argv[1])
 from pytorchsim_triton_compiler import cli
 from pytorchsim_triton_compiler.contract import machine
 from pytorchsim_triton_compiler.contract import failure
-from pytorchsim_triton_compiler.targets.tpu import lower_math
-from pytorchsim_triton_compiler.passes.utils.ir_utils import ops_in_file
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_math
+from pytorchsim_triton_compiler.support.ir_utils import ops_held
+from mlir.ir import Context, Module
 t = copy.copy(machine.subtarget())
 lower_math.SFU_FUNCTIONS.pop(sys.argv[3])
 machine._LAZY["SUBTARGET"] = t
 d = tempfile.mkdtemp()
 got = {"target-independent": cli.main([sys.argv[2], "--workdir", d, "--to", "target-independent"])}
-got["math"] = sorted(n for n in ops_in_file(os.path.join(d, "2-target-independent.mlir")) if "math." in n)
+ctx = Context()
+ctx.allow_unregistered_dialects = True
+with ctx, open(os.path.join(d, "2-target-independent.mlir")) as f:
+    got["math"] = sorted(n for n in ops_held(Module.parse(f.read())) if "math." in n)
 cli.main([sys.argv[2], "--workdir", d, "--from", "target-specific", "--to", "target-specific"])
 failed = failure.read(d)
 if failed:

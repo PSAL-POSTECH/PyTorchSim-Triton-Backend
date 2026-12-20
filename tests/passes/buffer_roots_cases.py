@@ -6,12 +6,12 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 import pytorchsim_triton_compiler.dialect.pytorchsim  # noqa: E402,F401
-from pytorchsim_triton_compiler.driver import stats  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import stats  # noqa: E402
 
 sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "runtime"))
 from alloc_twin import to_allocs  # noqa: E402
@@ -54,8 +54,8 @@ def an_allocated_one_lane_buffer_is_counted_as_its_global_is():
 
 
 def _fresh_roots(m, fn):
-    from pytorchsim_triton_compiler.targets.tpu import mxu
-    from pytorchsim_triton_compiler.passes.utils.bank_layout import is_a_scratchpad_buffer
+    from pytorchsim_triton_compiler.pipeline.target_specific.tpu import mxu
+    from pytorchsim_triton_compiler.support.bank_layout import is_a_scratchpad_buffer
     entry = fn.regions[0].blocks[0]
     made = [o.results[0] for o in entry.operations
             if o.operation.name in ("memref.alloc", "memref.get_global")]

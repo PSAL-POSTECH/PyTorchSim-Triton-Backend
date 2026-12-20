@@ -26,8 +26,7 @@ Every mask carrier on a gather pointer that also wraps, on both a read and a wri
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))))
-from pytorchsim_triton_compiler.contract.kernel_spec import (KernelSpec, Arg, IN,
-                                                        INOUT, OUT)
+from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, INOUT, OUT
 
 R, C, M, KEEP = 8, 8, 3, 5
 OSIZE = M * C

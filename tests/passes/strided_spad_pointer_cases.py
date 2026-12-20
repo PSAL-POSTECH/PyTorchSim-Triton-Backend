@@ -6,14 +6,15 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from mlir.dialects import llvm  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import lower_strided_load, lower_strided_store  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.bank_layout import SPAD_SPACE  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import (
+    lower_strided_load, lower_strided_store)  # noqa: E402
+from pytorchsim_triton_compiler.support.bank_layout import SPAD_SPACE  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
 
 def _spaces(space):

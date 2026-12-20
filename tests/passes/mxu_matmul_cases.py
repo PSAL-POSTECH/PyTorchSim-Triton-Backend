@@ -9,21 +9,21 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 from pytorchsim_triton_compiler.contract.machine import ISA_MAX_LMUL  # noqa: E402
 from pytorchsim_triton_compiler.contract import target as _target  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu.pytorchsim_tpu import (
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu.pytorchsim_tpu import (
     MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp)
-from pytorchsim_triton_compiler.passes import dump_name  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import legalize_vectors  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils import matmul  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import lower_dot as mxu_pass  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import to_vcix  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import lower_lane_id  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.support.passes import dump_name  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import legalize_vectors  # noqa: E402
+from pytorchsim_triton_compiler.support import matmul  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_dot as mxu_pass  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import to_vcix  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_lane_id  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
 CASES_DIR = os.path.join(ROOT, "tests", "cases", "mechanism")
 BF16 = os.path.join(CASES_DIR, "ops", "ops_bf16_matmul.py")          # 128 x 128 tile, K 128 a dot
@@ -190,7 +190,7 @@ def every_half_follows_its_vmatprep():
 def _run_order(op, out):
     """The ops under `op` in the order they run: a loop of constant trips its body that many
     times; any other op with regions its regions once."""
-    from pytorchsim_triton_compiler.passes.utils.ir_utils import trip_count
+    from pytorchsim_triton_compiler.support.ir_utils import trip_count
     for region in op.regions:
         for block in region.blocks:
             for o in [x.operation for x in block.operations]:
@@ -541,7 +541,7 @@ def the_second_dot_of_a_window_follows_the_first_and_a_lone_dot_none():
 def _facts_of(kernel):
     """The pass's step 2 on `kernel`'s 2-target-independent.mlir, after step 1: each dot's _Facts, and
     every scf.for left, as (lower bound, upper bound) of constants."""
-    from pytorchsim_triton_compiler.passes.utils.ir_utils import loop_bounds
+    from pytorchsim_triton_compiler.support.ir_utils import loop_bounds
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
                         "--workdir", d, "--to", "target-specific"], check=True, capture_output=True,

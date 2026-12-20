@@ -46,8 +46,7 @@ Fills four cells of convert_accesses_to_transfer's pointer x mask x wrap grid th
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))))
-from pytorchsim_triton_compiler.contract.kernel_spec import (KernelSpec, Arg, IN,
-                                                        INOUT, OUT)
+from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, INOUT, OUT
 
 BR, BS, BT, M, KEEP = 8, 8, 4, 3, 3
 ASIZE = BR * BS * BT

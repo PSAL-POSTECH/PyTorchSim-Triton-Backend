@@ -9,13 +9,13 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import suite_target  # noqa: E402
 os.environ.setdefault("PYTORCHSIM_COMPILE_TARGET", suite_target.NAME)
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from pytorchsim_triton_compiler.contract import machine  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import lower_convert_layout, lower_dma  # noqa: E402,F401
-from pytorchsim_triton_compiler.passes.utils.descriptor import read_delinearization  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_convert_layout, lower_dma  # noqa: E402,F401
+from pytorchsim_triton_compiler.support.descriptor import read_delinearization  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
 _MOD = """
 module attributes {{"ttg.threads-per-warp" = 128 : i32}} {{

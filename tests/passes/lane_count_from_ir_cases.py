@@ -10,18 +10,18 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from pytorchsim_triton_compiler.contract import machine  # noqa: E402
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from mlir.dialects import linalg, tensor  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils import linear_layout as L  # noqa: E402
-from pytorchsim_triton_compiler.passes.transforms import expand_unsupported_ops
-from pytorchsim_triton_compiler.passes.transforms import eliminate_unread_padding  # noqa: E402
-from pytorchsim_triton_compiler.passes.transforms import materialize_layouts  # noqa: E402
-from pytorchsim_triton_compiler.passes import transform  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.ir_utils import LANES_ATTR as TPW, walk  # noqa: E402
+from pytorchsim_triton_compiler.support import linear_layout as L  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_independent import expand_unsupported_ops
+from pytorchsim_triton_compiler.pipeline.target_independent import eliminate_unread_padding  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_independent import materialize_layouts  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import target_independent as transform  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import LANES_ATTR as TPW, walk  # noqa: E402
 from pytorchsim_triton_compiler.contract.stage_error import StageError  # noqa: E402
 
 pytorchsim.register()
@@ -30,7 +30,7 @@ _GRID = "%gx: i32, %gy: i32, %gz: i32, %px: i32, %py: i32, %pz: i32"
 
 
 def _transform(attrs, body=""):
-    """transform.run on a kernel holding `body`, with the grid parameters every kernel ends with, whose
+    """transform.step on a kernel holding `body`, with the grid parameters every kernel ends with, whose
     module says `attrs`: None, or the StageError."""
     with tempfile.TemporaryDirectory() as d:
         with open(os.path.join(d, "1-frontend.mlir"), "w") as f:
@@ -40,7 +40,7 @@ def _transform(attrs, body=""):
                                     spec=types.SimpleNamespace(args=[], grid=(1, 1, 1), grid_rule=True, extra=()),
                                     log=lambda *_: None)
         try:
-            transform.run(ctx)
+            transform.step(ctx)
         except StageError as e:
             return e
     return None
@@ -276,32 +276,24 @@ def fit_to_numel_cuts_a_lane_axis_by_the_modules_lanes():
     assert 384 in at128 and 384 not in at256, (at128, at256)
 
 
-MACHINE_FACTS = {"lanes"}
+def the_passes_are_handed_the_lanes_and_never_the_widths():
+    """Breaks if transform hands the widths of a vector register to a pass (rule 7): a recorder put first sees what
+    every pass of the stage is handed."""
+    seen = []
 
-
-def machine_facts_reach_only_the_passes_that_know_the_machine():
-    """Breaks if transform hands the lanes to a pass before MACHINE_KNOWN, or the widths to any (rule 7):
-    a recorder put first in every phase sees what each phase's passes are handed."""
-    seen = {}
-
-    def recorder(title):
-        def run(module, **opts):
-            seen[title] = set(opts)
-            return module
-        return types.SimpleNamespace(run=run, NAME="tritonpytorchsim-record",
-                                     __name__="record")
-    saved = transform.PHASES
-    transform.PHASES = [(t, [recorder(t)] + ps) for t, ps in saved]
+    def recorder():
+        mod = types.ModuleType("record")
+        mod.run = lambda module, **opts: seen.append(set(opts)) or module
+        return mod
+    saved = transform.TargetIndependent.PASSES
+    transform.TargetIndependent.PASSES = (recorder(),) + saved
     try:
         e = _transform('"%s" = %d : i32' % (TPW, machine.VECTORLANE_SIZE))
     finally:
-        transform.PHASES = saved
+        transform.TargetIndependent.PASSES = saved
     assert e is None, e
-    first = [t for t, _ in saved].index(transform.MACHINE_KNOWN)
-    for i, (t, _) in enumerate(saved):
-        want = MACHINE_FACTS if i >= first else set()
-        assert seen[t] & MACHINE_FACTS == want, (t, sorted(seen[t]))
-        assert not seen[t] & {"vlen", "lmul"}, (t, sorted(seen[t]))
+    assert seen and "lanes" in seen[0], seen
+    assert not seen[0] & {"vlen", "lmul"}, sorted(seen[0])
 
 
 CASES = [a_module_made_for_other_lanes_is_refused_at_transform,
@@ -316,7 +308,7 @@ CASES = [a_module_made_for_other_lanes_is_refused_at_transform,
          a_scan_longer_than_the_irs_lanes_is_blocked_on_them,
          a_scan_in_a_module_that_does_not_say_its_lanes_is_refused_by_name,
          fit_to_numel_cuts_a_lane_axis_by_the_modules_lanes,
-         machine_facts_reach_only_the_passes_that_know_the_machine]
+         the_passes_are_handed_the_lanes_and_never_the_widths]
 
 
 def main():

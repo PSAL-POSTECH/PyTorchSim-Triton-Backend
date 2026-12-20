@@ -4,6 +4,6 @@ report a missing or stale dialect build instead of dying on it."""
 import sys as _sys
 
 from .contract import machine
-from . import toolchain as _config
+from .pipeline import toolchain as _config
 
 _config.activate_bindings(_sys.path)

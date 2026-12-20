@@ -9,11 +9,11 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import pytorchsim_triton_compiler  # noqa: E402,F401
-from pytorchsim_triton_compiler.driver.stage import run_passes  # noqa: E402
-from pytorchsim_triton_compiler.togsim import Tog  # noqa: E402
-from pytorchsim_triton_compiler.togsim.tog_state import TogState  # noqa: E402
-from pytorchsim_triton_compiler.togsim import togsim_ops as ts  # noqa: E402
-from pytorchsim_triton_compiler.togsim.build_tog import _find_kernel, ir  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.stage import run_passes  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.tog import Tog  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.tog.tog_state import TogState  # noqa: E402
+from pytorchsim_triton_compiler.dialect import togsim as ts  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.tog.tog_builder import _find_kernel, ir  # noqa: E402
 from alloc_twin import to_allocs  # noqa: E402
 
 _T = "memref<8x8xf32, 1>"
