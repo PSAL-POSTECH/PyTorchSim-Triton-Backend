@@ -11,6 +11,7 @@ from ..utils.liveness import interval
 from .. import pass_name
 
 NAME = pass_name(__name__)
+MARKERS = (StridedLoadOp.OPERATION_NAME, StridedStoreOp.OPERATION_NAME)
 
 Audit = namedtuple("Audit", "checked unknown outside")
 
@@ -92,8 +93,11 @@ def _slot_bytes(root, vectorlane):
 def _accesses(op, known, footprints, vectorlane):
     """(what, memref, [lo, hi) in its elements from its buffer's start, or None) of each access `op`
     makes of a scratchpad buffer: what its effects say it reads or writes, where its indices put it;
-    an op that is no view and states nothing it does to the buffer lets its address go, unknown."""
-    from ...dialect.pytorchsim import TRANSFER_OPS
+    an op that is no view and states nothing it does to the buffer lets its address go, unknown; a togsim.access
+    record names its buffer and has no code of its own, so it is none."""
+    from ...dialect.pytorchsim import RECORD_ACCESS, TRANSFER_OPS
+    if op.name == RECORD_ACCESS:
+        return []
     scratchpad = [(k, v) for k, v in enumerate(op.operands) if in_scratchpad(v.type)]
     if not scratchpad:
         return []

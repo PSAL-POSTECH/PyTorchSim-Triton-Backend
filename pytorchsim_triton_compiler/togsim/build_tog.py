@@ -5,10 +5,11 @@ import mlir.ir as ir
 from ..dialect.pytorchsim import (
     RECORD_TRANSFER, RECORD_WAIT, branch_controls, is_load, is_loop, loop_like, terminator_controls)
 from ..passes.transforms.mark_runtime_attributes import PLUMBING, RECORDS, erase_records, rests_on_data
-from ..passes.utils.dma_code import dma_code
 from ..passes.utils.ir_utils import bounds_lives_only, is_view, loop_bounds
 from ..contract.gem5_samples import SAMPLE_CLOSE, SAMPLE_OPEN
 from ..contract.kernel_object import CYCLE_CALL_GLOBAL
+from . import togsim_ops as ts
+from ._mlir_util import attr_i64_array, attr_int
 TRANSFER, WAIT = RECORD_TRANSFER, RECORD_WAIT
 
 
@@ -90,14 +91,6 @@ def _memref_space(memref_type):
     return ir.IntegerAttr(sp).value
 
 
-def _descriptor_walk(op):
-    """(dims, DRAM strides, lead) a transfer's descriptor walks, as the subtarget's target states it: what
-    TOGSim times and the model moves, a uniform load's lane copies too."""
-    from ..driver import machine
-    from ..targets import target
-    return target().walk(op, machine.VECTORLANE_SIZE)
-
-
 _LOOP_OPS = ("affine.for", "scf.for")
 
 SKIP_OPS = {
@@ -140,15 +133,13 @@ class TogBuilder:
         self.branch_nodes = []
         self.dma_nodes = []
         self.func = None
-        self.dma_code = set()
         self.segments = Segments(self)
 
     def visit_operation(self, op, node):
         """Walk `op` and attach the nodes it produces under `node`."""
         name = _op_name(op)
         if (name in SKIP_OPS or is_view(op) or bounds_lives_only(op.operation)
-                or name in RECORDS or PLUMBING in op.operation.attributes
-                or op.operation in self.dma_code):
+                or name in RECORDS or PLUMBING in op.operation.attributes):
             return
 
         if name in _LOOP_OPS:
@@ -251,7 +242,8 @@ class TogBuilder:
             raise RuntimeError("Unexpected memory space")
 
         tile_mt = ir.MemRefType(tile_type)
-        tile_size, tile_stride, lead = _descriptor_walk(oper)
+        tile_size, tile_stride, lead = (attr_i64_array(oper, ts.ATTR_DIMS), attr_i64_array(oper, ts.ATTR_STRIDES),
+                                        attr_int(oper, ts.ATTR_LEAD))
 
         address = "arg"
         if "dram_arg" in oper.attributes:
@@ -617,8 +609,6 @@ def _build(module, builder):
     if func_op is None:
         return
     builder.func = func_op.operation
-    from ..targets import target
-    builder.dma_code = set(dma_code(module, target()))
 
     _erase_empty_affine_for(func_op)
 

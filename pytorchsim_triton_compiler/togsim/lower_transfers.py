@@ -1,6 +1,6 @@
 """togsim-lower-transfers: each togsim.transfer as a togsim.dma, with its buffers, live subview and gather
-position; a transfer of an on-chip argument is left out. The transfers stay for togsim-eliminate-dead-code
-to erase."""
+position; a transfer of an on-chip argument is left out. The transfers stay, each with the code it holds, for
+togsim-eliminate-dead-code to erase."""
 import json
 
 from ..contract.stop import Reason, Refused

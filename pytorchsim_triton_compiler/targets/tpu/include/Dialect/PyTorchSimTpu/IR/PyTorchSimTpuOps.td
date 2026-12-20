@@ -16,7 +16,7 @@ def PyTorchSimTpu_Dialect : Dialect {
 class PyTorchSimTpu_Op<string mnemonic, list<Trait> traits = []>
     : Op<PyTorchSimTpu_Dialect, mnemonic, traits>;
 
-def PyTorchSimTpu_VpuPackedViewOp : PyTorchSimTpu_Op<"vpu.packed_view",
+def PyTorchSimTpu_PackedViewOp : PyTorchSimTpu_Op<"packed_view",
     [Pure, PyTorchSim_RetypedView, DeclareOpInterfaceMethods<ViewLikeOpInterface>]> {
   let summary = "A lane's bank read packed, as words of 32 bits, as many of its elements to a word as fit.";
   let arguments = (ins AnyMemRef:$bank);

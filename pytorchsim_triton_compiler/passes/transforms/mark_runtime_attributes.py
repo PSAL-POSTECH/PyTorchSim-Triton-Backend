@@ -8,8 +8,10 @@ from collections import namedtuple
 
 from ...contract.stop import Reason, Refused
 from ...dialect.pytorchsim import (
-    RuntimeAttributeArrayOp, RuntimeAttributeElementOp, RuntimeAttributeIndexOp, RuntimeAttributeScalarOp, TransferOp, branch_controls, effects_on, is_load, is_loop, loop_like, moved_shape,
-    region_inputs, terminator_controls, view_root)
+    TransferOp, branch_controls, effects_on, is_load, is_loop, loop_like, moved_shape, region_inputs,
+    terminator_controls, view_root)
+from ...dialect.togsim import (
+    RuntimeAttributeArrayOp, RuntimeAttributeElementOp, RuntimeAttributeIndexOp, RuntimeAttributeScalarOp)
 from ..utils.ir_utils import const_int, funcs, is_memref, walk
 from .. import pass_name
 
@@ -19,7 +21,7 @@ MARKERS = ("func.func",)
 SCALAR, ARRAY, ELEMENT, INDEX = (op.OPERATION_NAME for op in (
     RuntimeAttributeScalarOp, RuntimeAttributeArrayOp, RuntimeAttributeElementOp, RuntimeAttributeIndexOp))
 RECORDS = (SCALAR, ARRAY, ELEMENT, INDEX)
-PLUMBING = "pytorchsim.runtime_attribute_plumbing"
+PLUMBING = "togsim.runtime_attribute_plumbing"
 """Stamped on every op this pass makes besides the records: what feeds a record alone, which the TOG
 does not compute node and the ELF and the sample erase with the records."""
 
@@ -27,15 +29,15 @@ MAX_ATTRIBUTES, MAX_RANK = 128, 8
 
 _CASTS = ("arith.index_cast", "arith.index_castui", "arith.extsi", "arith.extui", "arith.trunci")
 
-SOURCES = "pytorchsim.runtime_attribute_sources"
+SOURCES = "togsim.runtime_attribute_sources"
 """Stamped on every record: the function arguments its value is read from, by argument number -- what a
 run must hold as the launch did for its records to be the launch's."""
 
-UNRECORDED = "pytorchsim.runtime_attribute_unrecorded"
+UNRECORDED = "togsim.runtime_attribute_unrecorded"
 """Stamped on a gather or a read whose record has no static capacity, with the refusal: the ELF runs
 without it, and the TOG, which would read it, is refused there."""
 
-TABLE_STAMP = "pytorchsim.runtime_attribute_table"
+TABLE_STAMP = "togsim.runtime_attribute_table"
 """On the module, once marked: the attribute table of its records, as JSON ({"table_hash", "attributes"}), which
 the lowering of the records and the TOG build find again in the records they read."""
 

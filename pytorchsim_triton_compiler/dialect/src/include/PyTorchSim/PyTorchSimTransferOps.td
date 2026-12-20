@@ -17,11 +17,15 @@ def PyTorchSim_Direction : I32EnumAttr<"Direction", "which way a transfer moves"
 }
 def PyTorchSim_DirectionAttr : EnumAttr<PyTorchSim_Dialect, PyTorchSim_Direction, "direction">;
 
-class PyTorchSim_TransferBase<Dialect dialect, string mnemonic>
-    : Op<dialect, mnemonic, [DestinationStyleOpInterface, AttrSizedOperandSegments,
-                             DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+// `extraArguments`, `extraRegions`, `extraTraits` and `extraDescription` are what one dialect's transfer adds to
+// the shared ones.
+class PyTorchSim_TransferBase<Dialect dialect, string mnemonic, dag extraArguments = (ins),
+                              dag extraRegions = (region), list<Trait> extraTraits = [],
+                              string extraDescription = "">
+    : Op<dialect, mnemonic, !listconcat([DestinationStyleOpInterface, AttrSizedOperandSegments,
+                                         DeclareOpInterfaceMethods<MemoryEffectsOpInterface>], extraTraits)> {
   let summary = "One DMA between DRAM and a scratchpad tile.";
-  let description = [{
+  let description = !strconcat([{
     `direction` is load (DRAM into the scratchpad) or store. The scratchpad side `sram` is
     the operand every axis reader relates; the DRAM side carries no layout, only `dram_strides`. A tensor tile and one result is the
     form above bufferization, a memref tile and no result the form below.
@@ -36,8 +40,8 @@ class PyTorchSim_TransferBase<Dialect dialect, string mnemonic>
     legalize-transfers turns into such chunks, so the two never meet.
     A chunk bounded on an axis its subview covers is a pad chunk: the bounds are
     static and miss the subview, so every element of the subview takes the pad.
-  }];
-  let arguments = (ins AnyMemRef:$dram, Index:$dram_offset,
+  }], extraDescription);
+  let arguments = !con((ins AnyMemRef:$dram, Index:$dram_offset,
                        AnyType:$sram, Index:$sram_offset,
                        Index:$semaphore,
                        Optional<AnyShaped>:$gather_indices,
@@ -59,7 +63,8 @@ class PyTorchSim_TransferBase<Dialect dialect, string mnemonic>
                        OptionalAttr<TypedArrayAttrBase<DenseI64ArrayAttr,
                            "one [lo, hi] per tile axis, empty where the whole axis moves">>:$subview,
                        UnitAttr:$dram_bound,
-                       OptionalAttr<BoolAttr>:$async);
+                       OptionalAttr<BoolAttr>:$async), extraArguments);
+  let regions = extraRegions;
   let results = (outs Optional<AnyType>:$tile);
   let hasVerifier = 1;
   let extraClassDeclaration = [{

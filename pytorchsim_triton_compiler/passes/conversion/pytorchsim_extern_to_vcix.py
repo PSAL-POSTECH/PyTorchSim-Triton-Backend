@@ -4,21 +4,17 @@ the register's width, with the opcode and imm the kernel stated and the fields i
 v.i takes the register's length as vl, a v.iv none. Nothing here knows what the instruction does or which
 unit it names. One whose form and arity the VCIX dialect has no op for, or whose tiles a lane's register
 rows do not cover, is refused. The first pass of the riscv codegen and of the TOG stage: also refused when the target
-left a pytorchsim op the passes after it do not lower, or a unit op of its own but the packed views."""
+left a pytorchsim or unit op the passes after it do not lower: past the target only the views remain,
+besides the togsim records and the vcix this converts."""
 from ...contract.vcix_form import FORMS
-from ...dialect.pytorchsim import BankViewOp
+from ...dialect.pytorchsim import is_view_like
 from ...dialect.pytorchsim_extern import VcixOp
 from ...passes import forbidden_ops, pass_name
-from ...passes.transforms.mark_runtime_attributes import RECORDS
-from ...targets.tpu.pack import PACK_OP
 
 NAME = pass_name(__name__)
 
 FORBIDS = (VcixOp.OPERATION_NAME,)
 MARKERS = FORBIDS
-
-LOWERED_LATER = (BankViewOp.OPERATION_NAME, *RECORDS,
-                 "pytorchsim.strided_load", "pytorchsim.strided_store", PACK_OP)
 
 # Each form the VCIX dialect has an op for: (the field it leaves free, whether it takes vl).
 _OPS = {"iv": ("rd", True), "v.i": ("rs2", True), "v.iv": (None, False)}
@@ -29,7 +25,9 @@ def run(module, *, subtarget, **_):
     from mlir.ir import MemRefType
     from ...passes.utils.bank_layout import lower_bank_views
     from ...passes.utils.ir_utils import walk
-    left = [f for f in forbidden_ops(("pytorchsim.*", "pytorchsim_tpu.*"), module) if f[0] not in LOWERED_LATER]
+    views = {o.name for o in walk(module.operation) if is_view_like(o)}
+    left = [f for f in forbidden_ops(("pytorchsim.*", "pytorchsim_tpu.*"), module)
+            if f[0] not in views]
     if left:
         raise RuntimeError(f"{NAME}: the target left {', '.join(f'{n} x{c}' for n, c, _ in left)}, which the codegen "
                            f"does not lower. First one: {left[0][2]}")

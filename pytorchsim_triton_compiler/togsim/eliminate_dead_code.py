@@ -1,9 +1,7 @@
-"""togsim-eliminate-dead-code: the original transfers and waits and the DMA the target wrote erased, then everything the TOG does not run:
-dead ops, loop iter_args and branch results nothing reads; refuses a memory read left and a loop the TOG has no
-node of."""
+"""togsim-eliminate-dead-code: the original transfers, with the DMA each holds, and waits erased, then everything the
+TOG does not run: dead ops, loop iter_args and branch results nothing reads; refuses a memory read left and a loop
+the TOG has no node of."""
 from ..dialect.pytorchsim import branch_controls, terminator_controls
-from ..passes.utils.dma_code import dma_code
-from ..targets import target
 from . import togsim_ops as ts
 from ._mlir_util import walk_ops
 from .build_tog import _LOOP_OPS, ir
@@ -223,8 +221,6 @@ def _verify_replayed_loops_are_sampled(block, builder):
 
 def run(module, state):
     block = state.block
-    for op in reversed(dma_code(module, target(state.subtarget))):
-        op.erase()
     for op in state.originals:
         try:
             op.operation.erase()

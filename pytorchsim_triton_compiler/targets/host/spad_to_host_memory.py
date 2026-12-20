@@ -16,7 +16,7 @@ _VECTOR_ACCESS = ("affine.vector_load", "affine.vector_store", "vector.transfer_
                   "vector.load", "vector.store")
 _SCALAR_ACCESS = ("memref.load", "memref.store", "affine.load", "affine.store")
 _STRIDED = ("pytorchsim.strided_load", "pytorchsim.strided_store")
-_VIEWS = ("pytorchsim_tpu.vpu.packed_view", "memref.reinterpret_cast", "memref.subview", "memref.collapse_shape", "memref.expand_shape",
+_VIEWS = ("pytorchsim_tpu.packed_view", "memref.reinterpret_cast", "memref.subview", "memref.collapse_shape", "memref.expand_shape",
           "memref.cast", "memref.reshape", "memref.get_global", "builtin.unrealized_conversion_cast")
 
 
@@ -33,7 +33,7 @@ def _indices(op, first, memref_value):
 
 def _where(module, vectorlane, op, mem, indices):
     """(flat global of `mem`'s buffer, the index in it of element `indices` of `mem`, in the lane `op` runs in, the
-    buffer's elements one element of `mem` takes): a view of other elements (vpu.packed_view: words over bf16) is
+    buffer's elements one element of `mem` takes): a view of other elements (packed_view: words over bf16) is
     addressed in the buffer's own."""
     flat, bank, root = spad.flat_ref(module, spad.root_global(mem), vectorlane)
     view = MemRefType(mem.type).element_type

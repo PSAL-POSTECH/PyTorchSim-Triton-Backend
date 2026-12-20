@@ -1,5 +1,6 @@
 """lower_dma: a pytorchsim.transfer as the model's DMA, CONFIG_DESC + MVIN/MVOUT as custom-1 inline asm over
-its 20-slot descriptor, which tpu-lower-transfer applies; a wait writes nothing (the TOG reads it)."""
+its 20-slot descriptor, written into its togsim.transfer record's block by tpu-lower-transfer; a wait writes nothing
+(the TOG reads it)."""
 
 from collections import namedtuple
 
@@ -38,11 +39,12 @@ _Desc4 = namedtuple("_Desc4", "expand shape dram spad vsa lo hi skip")
 
 _Indirect = namedtuple("_Indirect", "addr stride esize dim lanes")
 
-def lower_transfers(module, transfers, vectorlane):
-    """Each of `transfers` as CONFIG_DESC + MVIN/MVOUT before it, over descriptor globals minted once each."""
+def lower_transfers(module, written, vectorlane):
+    """Each (transfer, block) of `written` as CONFIG_DESC + MVIN/MVOUT at the end of its block, over descriptor
+    globals minted once each."""
     descs = _Descriptors(module.operation.regions[0].blocks[0])
-    for op in transfers:
-        _build_direct(_Tx(op, descs, vectorlane))
+    for op, block in written:
+        _build_direct(_Tx(op, descs, vectorlane), block)
 
 
 class _Descriptors:
@@ -290,21 +292,6 @@ class _Tx(TransferFacts):
         _build_dma_asm(self.dma_type, dram_addr, scratchpad_addr)
 
 
-def is_dma_instruction(op):
-    """Whether `op` is a CONFIG_DESC, MVIN or MVOUT: an inline asm whose text is what insn writes for one."""
-    from mlir.ir import StringAttr
-    return op.name == "llvm.inline_asm" and StringAttr(op.attributes["asm_string"]).value in {
-        insn(f, "$0", "$1") for f in (CONFIG_DESC, MVIN, MVOUT)}
-
-
-def dma_descriptor(op):
-    """The descriptor pointer of `op` when it is a CONFIG_DESC, else None."""
-    from mlir.ir import StringAttr
-    if is_dma_instruction(op) and StringAttr(op.attributes["asm_string"]).value == insn(CONFIG_DESC, "$0", "$1"):
-        return op.operands[0]
-    return None
-
-
 def read_bank(source, lane, offset, subtarget):
     """The element of scratchpad buffer `source` at element `offset` of lane `lane`'s bank, loaded through the
     address the banks lay out in memory: lane 0's bank, then `subtarget.spad_size` bytes on, each next lane's."""
@@ -388,10 +375,10 @@ def _direct(tx):
     return d4, ([0] * (tx.scratchpad_rank - 1) + [tx.sram_offset] if tx.scratchpad_rank else [])
 
 
-def _build_direct(tx):
+def _build_direct(tx, block):
     from mlir.dialects import arith
     from mlir.ir import InsertionPoint
-    with InsertionPoint(tx.op):
+    with InsertionPoint(block):
         d4, sidx = _direct(tx)
         sidx = [tx.const(i) if isinstance(i, int) else i for i in sidx]
         back = sum(lo * tx.dram_strides[d] for d, (lo, _hi) in (tx.subview or {}).items())

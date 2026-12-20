@@ -14,7 +14,7 @@ from .. import pass_name
 NAME = pass_name(__name__)
 MARKERS = RECORDS
 
-TABLE = "pytorchsim.runtime_attributes"
+TABLE = "togsim.runtime_attributes"
 """The module attribute stating the table: {"table_hash", "attributes": [{id, rank, capacity, fill,
 elem_bits, sources}]}, as JSON; `sources` the function arguments (by number) a record is read from."""
 

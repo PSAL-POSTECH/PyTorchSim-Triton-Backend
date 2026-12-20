@@ -28,21 +28,9 @@ class Target(abc.ABC):
         `lane`'s bank (index value; None: the buffer's one bank), read by an op the kernel runs."""
         raise NotImplementedError(f"{type(self).__name__} reads no lane's bank")
 
-    def is_dma_instruction(self, op):
-        """Whether `op` is one of the instructions the target's DMA is written with; none here."""
-        return False
-
-    def dma_descriptor(self, op):
-        """The descriptor operand of `op`, the instruction that configures a DMA from it; None for any other op."""
-        return None
-
     def insn(self, func7, rs1, rs2):
         """The DMA instruction as inline asm spells it."""
         raise NotImplementedError(f"{type(self).__name__} has no DMA instruction")
-
-    def walk(self, op, vectorlane):
-        """(dims, DRAM strides, lead) a transfer's descriptor walks: what TOGSim times."""
-        raise NotImplementedError(f"{type(self).__name__} has no DMA descriptor")
 
     def sram_footprints(self, op, vectorlane, interval_of):
         """What a transfer touches in each lane's bank, as its descriptor states it: nothing known here."""

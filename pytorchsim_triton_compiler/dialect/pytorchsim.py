@@ -65,11 +65,10 @@ def _refuse_a_stale_build():
 _refuse_a_stale_build()
 _load_generated("_pytorchsim_ops_gen")
 from ._pytorchsim_ops_gen import *  # noqa: E402,F401,F403
-from ._pytorchsim_ops_gen import (  # noqa: E402,F401
-    BankViewOp, RuntimeAttributeArrayOp, RuntimeAttributeElementOp, RuntimeAttributeIndexOp,
-    RuntimeAttributeScalarOp, TransferOp, WaitOp)
-RECORD_TRANSFER, RECORD_WAIT = "togsim.transfer", "togsim.wait"
-"""What tpu-lower-transfer and tpu-lower-wait leave in place of a transfer and a wait: the records the TOG reads."""
+from ._pytorchsim_ops_gen import BankViewOp, TransferOp, WaitOp  # noqa: E402,F401
+RECORD_TRANSFER, RECORD_WAIT, RECORD_ACCESS = "togsim.transfer", "togsim.wait", "togsim.access"
+"""What tpu-lower-transfer, tpu-lower-wait and the tpu strided passes leave of a transfer, a wait and a strided access: the
+records the TOG reads."""
 TRANSFER_OPS = (TransferOp.OPERATION_NAME, RECORD_TRANSFER)
 WAIT_OPS = (WaitOp.OPERATION_NAME, RECORD_WAIT)
 _TABLE = _load_generated("_pytorchsim_operands")

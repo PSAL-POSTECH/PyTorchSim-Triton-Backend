@@ -154,54 +154,6 @@ def PyTorchSim_FusionFenceOp : PyTorchSim_Op<"fusion_fence",
   let results = (outs AnyType:$fenced);
 }
 
-class PyTorchSim_RuntimeAttributeOp<string mnemonic, list<Trait> traits = []>
-    : PyTorchSim_Op<"runtime_attribute." # mnemonic, traits> {
-  let hasVerifier = 1;
-}
-
-def PyTorchSim_RuntimeAttributeScalarOp : PyTorchSim_RuntimeAttributeOp<"scalar",
-    [MemoryEffects<[MemWrite<PyTorchSim_RuntimeAttribute>]>, AllTypesMatch<["value", "result"]>]> {
-  let summary = "A value the program reads from data and its TOG must know, recorded outside every loop.";
-  let description = [{
-    Records `value` as record `id` (of rank 0), read outside every loop, and yields it.
-  }];
-  let arguments = (ins AnySignlessIntegerOrIndex:$value, I32Attr:$id, I32Attr:$rank);
-  let results = (outs AnySignlessIntegerOrIndex:$result);
-}
-
-def PyTorchSim_RuntimeAttributeArrayOp : PyTorchSim_RuntimeAttributeOp<"array",
-    [MemoryEffects<[MemWrite<PyTorchSim_RuntimeAttribute>]>]> {
-  let summary = "An array of values the program reads from data, recorded before the loop nest that reads them.";
-  let description = [{
-    Records, as record `id` (of `rank` dims), the elements `source[base + sum(t_d * strides_d)]`
-    for every trip `t` below `extents`, each dim of the record bounded by `capacity`.
-  }];
-  let arguments = (ins Arg<AnyMemRef, "", [MemRead]>:$source, Index:$base, Variadic<Index>:$extents,
-                       I32Attr:$id, I32Attr:$rank, DenseI64ArrayAttr:$strides, DenseI64ArrayAttr:$capacity);
-}
-
-def PyTorchSim_RuntimeAttributeElementOp : PyTorchSim_RuntimeAttributeOp<"element",
-    [MemoryEffects<[MemRead<PyTorchSim_RuntimeAttribute>]>, AllTypesMatch<["value", "result"]>]> {
-  let summary = "An element of an array record, where the loop reads it.";
-  let description = [{
-    Yields `value`, element `indices` (trips) of record `id`, an array record.
-  }];
-  let arguments = (ins AnySignlessIntegerOrIndex:$value, Variadic<Index>:$indices, I32Attr:$id, I32Attr:$rank);
-  let results = (outs AnySignlessIntegerOrIndex:$result);
-}
-
-def PyTorchSim_RuntimeAttributeIndexOp : PyTorchSim_RuntimeAttributeOp<"index",
-    [MemoryEffects<[MemWrite<PyTorchSim_RuntimeAttribute>]>, SameVariadicOperandSize]> {
-  let summary = "An index tile the program reads from data, recorded at each trip before the indirect transfer it addresses.";
-  let description = [{
-    Records the index tile `source` as record `id` (of `rank` dims) at trip `indices` of the
-    `extents` leading trips, just before the indirect transfer it addresses; each dim of the
-    record is bounded by `capacity`.
-  }];
-  let arguments = (ins Arg<AnyMemRef, "", [MemRead]>:$source, Variadic<Index>:$indices, Variadic<Index>:$extents,
-                       I32Attr:$id, I32Attr:$rank, DenseI64ArrayAttr:$capacity);
-}
-
 // The math functions a machine provides, one op each: the standard function of the same name on a float
 // scalar, vector or tensor, whose target lowers it (exp is e^x; minimum and maximum give NaN if either is NaN).
 def PyTorchSim_FloatLike : AnyTypeOf<[AnyFloat, VectorOfAnyRankOf<[AnyFloat]>, TensorOf<[AnyFloat]>]>;

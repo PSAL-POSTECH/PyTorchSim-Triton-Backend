@@ -33,8 +33,10 @@ def _kernel(body, check):
 
 
 def _transfer(args, index, kind, semaphore):
-    return togsim.TransferOp(None, args[0], index(0), args[1], index(0), semaphore, [], [],
-                                 pytorchsim.direction_attr(kind), 0, [8, 1], async_=True)
+    op = togsim.TransferOp(None, args[0], index(0), args[1], index(0), semaphore, [], [],
+                           pytorchsim.direction_attr(kind), 0, [8, 1], [8, 8], [8, 1], 0, async_=True)
+    op.code.blocks.append()
+    return op
 
 
 def _verify(module):

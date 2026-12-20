@@ -6,7 +6,7 @@ from ...dialect.pytorchsim import _load_generated
 
 _load_generated("_pytorchsim_tpu_ops_gen")
 from ...dialect._pytorchsim_tpu_ops_gen import *  # noqa: E402,F401,F403
-from ...dialect._pytorchsim_tpu_ops_gen import VpuPackedViewOp, _Dialect  # noqa: E402
+from ...dialect._pytorchsim_tpu_ops_gen import PackedViewOp, _Dialect  # noqa: E402
 
 register = _pytorchsim.register
 
@@ -14,4 +14,4 @@ register = _pytorchsim.register
 DIALECT = _Dialect.DIALECT_NAMESPACE
 
 #: A lane's bank read packed, as 32-bit words.
-PACKED_VIEW = VpuPackedViewOp.OPERATION_NAME
+PACKED_VIEW = PackedViewOp.OPERATION_NAME

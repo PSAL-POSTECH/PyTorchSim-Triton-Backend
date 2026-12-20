@@ -100,12 +100,9 @@ def ir_transfers(workdir):
     if not os.path.isfile(path):
         return None
     import mlir.ir as ir
-    from pytorchsim_triton_compiler.driver import machine
     from pytorchsim_triton_compiler.dialect import pytorchsim
     from pytorchsim_triton_compiler.passes.utils.descriptor import read_subview
     from pytorchsim_triton_compiler.passes.utils.ir_utils import elem_bits, walk
-    from pytorchsim_triton_compiler.targets import target
-    walked = target(machine.subtarget()).walk
     ctx = ir.Context()
     # The post-vcix IR may carry ops of a dialect this LLVM does not register
     # -- the same flag pipeline.py parses it with.
@@ -121,7 +118,8 @@ def ir_transfers(workdir):
                 continue
             tx = op.operation.opview
             spad = ir.MemRefType(tx.sram.type)
-            dims, strides, lead = walked(op, machine.VECTORLANE_SIZE)
+            dims, strides, lead = ([ir.IntegerAttr(a).value for a in tx.dims],
+                                   [ir.IntegerAttr(a).value for a in tx.strides], ir.IntegerAttr(tx.lead).value)
             masked = [ir.IntegerAttr(a).value for a in tx.bounded_dims] if tx.bounded_dims is not None else []
             sized = masked
             bound_values, moved = list(tx.bounds), pytorchsim.moved_shape(op)

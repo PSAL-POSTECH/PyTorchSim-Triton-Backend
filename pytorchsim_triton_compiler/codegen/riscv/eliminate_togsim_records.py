@@ -1,25 +1,25 @@
-"""convert-eliminate-togsim-records: every togsim.transfer and togsim.wait erased, the records the TOG reads (a pytorchsim
-transfer or wait never gets here: convert-pytorchsim-extern-to-vcix refuses it). timing=True also erases the DMA the
-target wrote (dma_code) and keeps what its stores read, for the one-tile binary gem5 times. A module
-global nothing reads after them goes too."""
-from ...dialect.pytorchsim import RECORD_TRANSFER, RECORD_WAIT, is_load
-from ...passes.utils.dma_code import dma_code
-from ...targets import target
+"""convert-eliminate-togsim-records: every togsim.transfer, togsim.wait and togsim.access erased, the records the TOG
+reads (a pytorchsim transfer or wait never gets here: convert-pytorchsim-extern-to-vcix refuses it). A transfer's code is moved out to
+where it stood; timing=True erases it with the record instead and keeps what its stores read, for the one-tile binary
+gem5 times. A module global nothing reads after them goes too."""
+from ...dialect.pytorchsim import RECORD_ACCESS, RECORD_TRANSFER, RECORD_WAIT, is_load
 from ...passes.utils.descriptor import TransferFacts
 from ...passes.utils.ir_utils import walk_ops
 
 
-def run(module, timing=False, subtarget=None, **_):
-    """Each record erased; timed, the DMA ops first, each buffer a transfer reads kept alive where it stood."""
+def run(module, timing=False, **_):
+    """Each record erased; the code of a transfer first moved out in order, or, timed, each buffer it reads kept
+    alive where it stood."""
     top = module.operation.regions[0].blocks[0]
     ops = [o.operation for o in walk_ops(top)]
     transfers = [o for o in ops if o.name == RECORD_TRANSFER]
-    records = transfers + [o for o in ops if o.name == RECORD_WAIT]
-    if timing:
-        for op in reversed(dma_code(module, target(subtarget))):
-            op.erase()
-        for op in transfers:
+    records = transfers + [o for o in ops if o.name in (RECORD_WAIT, RECORD_ACCESS)]
+    for op in transfers:
+        if timing:
             _keep_read(op)
+        else:
+            for code in list(op.regions[0].blocks[0].operations):
+                code.operation.move_before(op)
     for op in records:
         op.erase()
     _erase_globals_nothing_reads(top)

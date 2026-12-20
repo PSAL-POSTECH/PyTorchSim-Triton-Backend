@@ -2,7 +2,7 @@
 import sys
 
 from ..dialect import pytorchsim
-from ..dialect.pytorchsim import RECORD_TRANSFER, is_load
+from ..dialect.pytorchsim import RECORD_ACCESS, RECORD_TRANSFER, is_load
 from ..passes.utils.bank_layout import in_scratchpad, is_a_scratchpad_buffer
 from ..passes.utils.ir_utils import ends_lifetime, is_memref
 from ._mlir_util import walk_ops
@@ -127,9 +127,9 @@ def _skips(op, mrefs):
 
 
 _LOAD_OPS = {"vector.transfer_read", "affine.vector_load", "vector.load",
-             "memref.load", "affine.load", "pytorchsim.strided_load"}
+             "memref.load", "affine.load"}
 _STORE_OPS = {"vector.transfer_write", "affine.vector_store", "vector.store",
-              "memref.store", "affine.store", "pytorchsim.strided_store"}
+              "memref.store", "affine.store"}
 _IGNORE_OPS = {"memref.extract_aligned_pointer_as_index",
                "scf.for", "scf.while", "affine.for", "scf.if",
                "scf.yield", "affine.yield", "scf.condition", "func.return"}
@@ -174,6 +174,8 @@ def _rw_buffers_of_compute(cn):
         elif name == "memref.copy":
             rd(mrefs[0])
             wr(mrefs[-1])
+        elif name == RECORD_ACCESS:
+            (rd if is_load(op) else wr)(mrefs[0])
         elif name == RECORD_TRANSFER:
             tx = op.operation.opview
             dram, sram = tx.dram, tx.sram

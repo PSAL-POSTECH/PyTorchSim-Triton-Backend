@@ -10,18 +10,19 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
-from pytorchsim_triton_compiler.driver import machine  # noqa: E402
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.contract import machine  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
-from pytorchsim_triton_compiler.dialect.pytorchsim import TransferOp, is_load  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu.pytorchsim_tpu import MxuPopOp  # noqa: E402
-from pytorchsim_triton_compiler.passes import dump_name  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils import matmul  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import lower_dot  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import legalize_vectors  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.dialect.pytorchsim import is_load  # noqa: E402
+from pytorchsim_triton_compiler.dialect.togsim import TransferOp, WaitOp  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu.pytorchsim_tpu import MxuPopOp  # noqa: E402
+from pytorchsim_triton_compiler.support.passes import dump_name  # noqa: E402
+from pytorchsim_triton_compiler.support import matmul  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_dot  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import legalize_vectors  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
 TILE = os.path.join(ROOT, "tests", "cases", "mechanism", "tile")
 AT_POP = os.path.join(TILE, "tile_gemm_epilogue_at_pop.py")
@@ -118,7 +119,8 @@ def _root(v):
 
 def every_staging_store_follows_the_wait_on_its_last_mvout():
     """A regression guard, not a pin (the tree before the fusion passes it too): a store into a
-    staging buffer follows the wait of the MVOUT draining it (every transfer is async), in 3-target-specific."""
+    staging buffer follows the wait of the MVOUT draining it (every transfer is async), in 3-target-specific,
+    where the transfers are already togsim.transfer records."""
     with tempfile.TemporaryDirectory() as d, ir.Context() as ctx:
         ctx.allow_unregistered_dialects = True
         _compile(STAGING, d, "target-specific")
@@ -132,7 +134,7 @@ def every_staging_store_follows_the_wait_on_its_last_mvout():
         pending, stores = set(), 0
         for _ in range(2):
             for o in walk(m.operation):
-                if o.name == "pytorchsim.wait":
+                if o.name == WaitOp.OPERATION_NAME:
                     pending.discard(o.operands[0])
                 elif o in pending_after:
                     pending.add(o.opview.semaphore)

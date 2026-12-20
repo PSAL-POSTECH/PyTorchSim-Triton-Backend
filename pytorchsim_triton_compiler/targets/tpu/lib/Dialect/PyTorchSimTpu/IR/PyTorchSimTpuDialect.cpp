@@ -17,4 +17,4 @@ void PyTorchSimTpuDialect::initialize() {
 }
 
 /// A packed view is the bank it is made from, seen as other elements.
-Value VpuPackedViewOp::getViewSource() { return getBank(); }
+Value PackedViewOp::getViewSource() { return getBank(); }
