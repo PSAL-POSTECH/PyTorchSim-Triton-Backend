@@ -250,15 +250,16 @@ def the_next_panel_is_staged_among_the_inputs_of_the_one_in_use():
 
 def a_panel_with_fewer_inputs_than_pairs_is_pushed_once():
     """bf16, M = 32, K = 2048: a group of two registers (32 rows, M's), one input a panel, eight
-    panels of 8 pairs. As the program runs, every panel is 8 pushes, at most one after each input
-    that latches nothing, the rest before the next latch. Breaks if a looped K pair pushes the panel
-    the pair before already staged."""
+    panels of 8 pairs. As the program runs, every panel is 4 pushes (64 weight rows each, as the v6e
+    stages a 64 x 128 tile under inputs of fewer rows), at most one after each input that latches
+    nothing, the rest before the next latch. Breaks if a looped K pair pushes the panel the pair before
+    already staged."""
     ops = [(name, flag) for name, _, flag, _ in _ran(FEW) if name != POP]
     latches = [k for k, (name, latch) in enumerate(ops) if name == MATMUL and latch]
     assert len(latches) == 8, latches
     pushes = [sum(1 for name, _ in ops[a:b] if name == PUSH)
               for a, b in zip([0] + latches, latches)]
-    assert pushes == [8] * 8, pushes
+    assert pushes == [4] * 8, pushes
     for a, b in zip(latches, latches[1:]):
         inputs = [k for k in range(a, b) if ops[k][0] == MATMUL]
         for k, nxt in zip(inputs, inputs[1:]):
@@ -324,16 +325,17 @@ def _after_mxu(kernel):
 
 
 def a_k_short_of_a_lane_tile_pushes_zero_weights_and_zeroes_a_s_lanes_past_it():
-    """bf16 K = 32 of 128: a panel is 8 pushes of 16 rows, the first two reading B and the 6 past K the
-    zero register; every input's lanes past K are selected to zero (a select or its bitwise form).
+    """bf16 K = 32 of 128: a panel is 4 pushes of 64 rows (the v6e's 64 x 128 tile under inputs of fewer
+    rows), one reading B and the 3 past K the zero register; every input's lanes past K are selected to
+    zero (a select or its bitwise form).
 
     K = 64 walks two such blocks, a loop whose two trips come out of it: two dots."""
     units, _, names = _after_mxu(SHORT_BF16)
     pushes = [src for name, src in units if name == PUSH]
     dots = 2
-    assert len(pushes) == 8 * dots, pushes
-    assert pushes.count("arith.constant") == 6 * dots and \
-        pushes.count("vector.transfer_read") == 2 * dots, pushes
+    assert len(pushes) == 4 * dots, pushes
+    assert pushes.count("arith.constant") == 3 * dots and \
+        pushes.count("vector.transfer_read") == 1 * dots, pushes
     inputs = [src for name, src in units if name == MATMUL]
     assert inputs and all(src in ("arith.select", "arith.xori") for src in inputs), inputs
     assert names["pytorchsim_tpu.misc.lane_idx"] == dots, names

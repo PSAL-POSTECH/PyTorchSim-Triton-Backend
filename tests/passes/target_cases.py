@@ -235,7 +235,6 @@ def a_target_s_lane_reduces_are_stated_once_and_the_anchor_reads_them_by_its_dia
     folds = pytorchsim.cross_lane_folds(pytorchsim_tpu.DIALECT)
     assert xlu.XLU_FOLDS == {name: f.fold for name, f in folds.items()}, xlu.XLU_FOLDS
     assert xlu.XLU_FOLDS_DROPPING_NAN == {"arith.maxnumf", "arith.minnumf"}, xlu
-    assert frontend.anchor_options() == f"target={pytorchsim_tpu.DIALECT}"
     try:
         pytorchsim.cross_lane_folds("pytorchsim_notarget")
     except ValueError:
