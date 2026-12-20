@@ -17,11 +17,14 @@ PASS_PACKAGES = ("conversion", "transforms", "analysis")
 def pass_name(mod):
     """A pass's MLIR name, the one rule for every pass module, common, check or a target's: a module of
     conversion/ is `convert-<name>` (`conversion.tts_to_pytorchsim` is `convert-tts-to-pytorchsim`), one
-    named convert_* keeps it, any other `pytorchsim-<name>` (`vectorize` is `pytorchsim-vectorize`)."""
+    named convert_* keeps it, one of togsim/ `togsim-<name>`, any other `pytorchsim-<name>` (`vectorize` is
+    `pytorchsim-vectorize`)."""
     full = getattr(mod, "__name__", mod)
     name = full.rsplit(".", 1)[-1].replace("_", "-")
     if ".conversion." in f".{full}" or ".codegen." in f".{full}":
         return "convert-" + name
+    if ".togsim." in f".{full}":
+        return "togsim-" + name
     return name if name.startswith("convert-") else "pytorchsim-" + name
 
 

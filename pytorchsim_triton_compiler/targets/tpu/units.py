@@ -1,5 +1,5 @@
 """units: the lane-index unit (tpu::Misc vlane_idx, pytorchsim_tpu.misc.lane_idx), read by the
-vector-functions and cross-lane lowerings; no SLOT, so not a pass."""
+math and cross-lane lowerings; no SLOT, so not a pass."""
 import mlir.ir as ir  # noqa: E402
 
 from .pytorchsim_tpu import MiscLaneIdxOp

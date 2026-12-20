@@ -3,7 +3,7 @@ host's memory, the scratchpad a plain array and each DMA a copy done where it is
 it has no dialect, no DMA descriptor and no units."""
 from ..compiler import Target
 from . import (
-    lower_convert_layout, lower_distributed_reduction, lower_dot, lower_gather, lower_lane_id,
+    lower_convert_layout, lower_distributed_reduction, lower_dot, lower_gather, lower_lane_id, lower_math,
     lower_reduction, lower_strided_load, lower_strided_store, lower_transfer, spad_to_host_memory)
 
 
@@ -15,7 +15,7 @@ class HostTarget(Target):
 
     CODEGEN = "host"
     LOWER_PASSES = (lower_transfer, lower_dot, lower_distributed_reduction, lower_reduction, lower_convert_layout,
-                    lower_gather, lower_lane_id, spad_to_host_memory,
+                    lower_gather, lower_lane_id, lower_math, spad_to_host_memory,
                     lower_strided_load, lower_strided_store)
 
     @property

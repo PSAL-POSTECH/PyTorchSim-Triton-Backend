@@ -1,17 +1,18 @@
 """pytorchsim-expand-unsupported-ops: no scan, no bodiless extern and no math op that is built from
-others (EXPAND, UPSTREAM_EXPANDS) leaves here; every other math op waits for the machine's lowering."""
+others (EXPAND, UPSTREAM_EXPANDS) leaves here; each primitive one (PRIMITIVE) leaves as its pytorchsim.math op,
+for the machine's lowering. The standard ops' fast-math flags are not carried: nothing here sets or reads one."""
 
 from collections import namedtuple
 
 from ..utils.linear_layout import (
     compose_reshape, truncate_lanes, drop_dims, get_bases, spell, widen, without_idle_registers)
 from ..utils.ir_utils import elementwise_generic, funcs, int_attr, is_shaped, lanes_of_module, op_of, walk
-from ..utils.math_ops import EXPAND, UPSTREAM_EXPANDS, Native
+from ..utils.math_ops import EXPAND, PRIMITIVE, UPSTREAM_EXPANDS, Native, reissue
 
 _SCAN = ("tt.scan", "tt.scan.return", "ttx.cumsum")
 
 FORBIDS = (("tt.extern_elementwise", "tt.gather") + _SCAN
-           + tuple("math." + n for n in sorted(set(EXPAND) | set(UPSTREAM_EXPANDS))))
+           + tuple("math." + n for n in sorted(set(EXPAND) | set(UPSTREAM_EXPANDS))) + tuple(PRIMITIVE))
 
 _EXTERN_ALIAS = {
     "rcbrtf": "rcbrt", "erfinvf": "erfinv",
@@ -37,7 +38,7 @@ class _Fatal(Exception):
 
 def run(module, **_opts):
     """The externs the linalg lowering left bodiless, derived; upstream's math-expand-ops for the ops it
-    builds; then each math op EXPAND builds, and scans, here. Any other math op waits for the machine."""
+    builds; then each math op EXPAND builds, and scans, here. Each primitive math op becomes its pytorchsim.math op."""
     from mlir.ir import Location
     from mlir.passmanager import PassManager
 
@@ -56,7 +57,14 @@ def run(module, **_opts):
             PassManager.parse(
                 "builtin.module(func.func(canonicalize,cse))").run(
                     module.operation)
+        _rewrite_primitives(module)
     return module
+
+
+def _rewrite_primitives(module):
+    """Each op of PRIMITIVE as the pytorchsim.math op of the same operands and types."""
+    for op in [o for o in walk(module.operation) if o.name in PRIMITIVE]:
+        reissue(op, PRIMITIVE[op.name])
 
 
 def _rewrite_externs(func, loc):

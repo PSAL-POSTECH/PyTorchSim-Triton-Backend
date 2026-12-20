@@ -1,9 +1,10 @@
 """pytorchsim-lower-distributed-reduction: pytorchsim.distributed_reduction as loops over the tiles' banks (each column of
 src folded over its rows by `by`, combined with dst, the answer in every lane's copy of dst)."""
 from mlir.dialects import arith, memref
-from mlir.ir import InsertionPoint, MemRefType, StringAttr
+from mlir.ir import InsertionPoint, MemRefType
 
 from ...passes import pass_name
+from ...passes.utils.bank_layout import reduction_by
 from ...passes.utils.ir_utils import walk
 from . import spad, tiles as tl
 
@@ -16,7 +17,7 @@ def _distributed_reduction(module, lanes, op):
     """dst (a row every lane holds) = by(dst, the fold of src's rows by `by`), column by column, the fold in row
     order; the answer is written to every lane's copy of dst."""
     src, dst = op.operands
-    by = StringAttr(op.attributes["by"]).value
+    by = reduction_by(op)
     ss, ds = list(MemRefType(src.type).shape), list(MemRefType(dst.type).shape)
     rows, srest, drest = ss[0], ss[1:], ds[1:]
     total = 1

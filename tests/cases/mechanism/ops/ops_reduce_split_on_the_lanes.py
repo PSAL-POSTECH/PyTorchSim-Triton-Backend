@@ -63,5 +63,5 @@ SPEC = KernelSpec(
           Arg("v", IN, "bfloat16", (N * D,)), Arg("o", OUT, "float32", (R, D))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=2e-2, atol=2e-2,
     # THE SPLIT IS THE CLAIM -- p is computed once, in the dot's layout.
-    expect_ir={"2-target-independent.mlir": {"math.exp": 1}},
+    expect_ir={"2-target-independent.mlir": {"pytorchsim.math.exp": 1}},
 )

@@ -51,8 +51,11 @@ def _loop_body(ub="%c4"):
             f"    {_mvin('%x', 'memref<4096xf32>', '%oi', '%t', 'memref<16xf32, 1>', 1)}\n  }}")
 
 
+FORM = dict(zip(mark.RECORDS, "SARG"))
+
+
 def _recs(m):
-    return [(o.opview.form.value, o.opview.id.value, o.opview.rank.value) for o in mark.records(m)]
+    return [(FORM[o.name], o.opview.id.value, o.opview.rank.value) for o in mark.records(m)]
 
 
 def _refused(body, args=None):
@@ -235,7 +238,7 @@ def a_record_names_the_arguments_it_is_read_from():
                                         "  %e = memref.load %cp[]")):
         m = _module(body)
         mark.run(m, grid=(4,))
-        got.append([(o.opview.form.value, list(ir.DenseI64ArrayAttr(o.attributes[mark.SOURCES])))
+        got.append([(FORM[o.name], list(ir.DenseI64ArrayAttr(o.attributes[mark.SOURCES])))
                     for o in mark.records(m)])
     assert got == [[("S", [0])], [("A", [0]), ("R", [0])], [("S", [0])]], got
 
@@ -299,15 +302,16 @@ def the_timed_binary_erases_every_record():
 
 
 def the_skeleton_keeps_an_iter_arg_a_dma_address_runs_by():
-    """Breaks if build_skeleton reads an accumulated DMA offset as its init: a prefix sum the TOG must
+    """Breaks if the T layer reads an accumulated DMA offset as its init: a prefix sum the TOG must
     recompute would place every trip at the first trip's address."""
-    from pytorchsim_triton_compiler.togsim import build_skeleton as bs
+    from pytorchsim_triton_compiler.togsim import pipeline
+    from pytorchsim_triton_compiler.togsim.tog_state import TogState
     from pytorchsim_triton_compiler.togsim import togsim_ops as ts
     m = _module(
         "  %r = scf.for %j = %c0 to %c4 step %c1 iter_args(%off = %c0) -> (index) {\n"
         f"    {_mvin('%x', 'memref<4096xf32>', '%off', '%t', 'memref<16xf32, 1>', 1)}\n"
         "    %n = arith.addi %off, %j : index\n    scf.yield %n : index\n  }")
-    bs.build_skeleton(m)
+    pipeline.run(m, TogState(), pipeline.SKELETON)
     loop = next(o for o in walk(m.operation) if o.name == "scf.for")
     dma = next(o for o in walk(m.operation) if o.name == ts.DMA)
     assert len(loop.results) == 1, str(loop)

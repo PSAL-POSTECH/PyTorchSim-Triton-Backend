@@ -36,8 +36,6 @@ def PyTorchSim_TransferOp : PyTorchSim_Op<"transfer",
     legalize-transfers turns into such chunks, so the two never meet.
     A chunk bounded on an axis its subview covers is a pad chunk: the bounds are
     static and miss the subview, so every element of the subview takes the pad.
-    `element_masked`: a mask the box could not state selects among its elements after the move, so
-    the box may start anywhere, its first element masked off and its DRAM offset outside the argument.
   }];
   let arguments = (ins AnyMemRef:$dram, Index:$dram_offset,
                        AnyType:$sram, Index:$sram_offset,
@@ -61,7 +59,6 @@ def PyTorchSim_TransferOp : PyTorchSim_Op<"transfer",
                        OptionalAttr<TypedArrayAttrBase<DenseI64ArrayAttr,
                            "one [lo, hi] per tile axis, empty where the whole axis moves">>:$subview,
                        UnitAttr:$dram_bound,
-                       UnitAttr:$element_masked,
                        OptionalAttr<BoolAttr>:$async);
   let results = (outs Optional<AnyType>:$tile);
   let hasVerifier = 1;
@@ -73,10 +70,10 @@ def PyTorchSim_TransferOp : PyTorchSim_Op<"transfer",
 
 def PyTorchSim_DotOp : PyTorchSim_Op<"dot", [DestinationStyleOpInterface, PyTorchSim_LayoutAnchor,
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let summary = "One product on the systolic array: init + a x b, batch axes leading.";
+  let summary = "One matrix product: init + a x b, batch axes leading.";
   let description = [{
     TritonGPU's tt.dot made this machine's own op where its layouts are decided: A, B and the
-    init each carry the layout of the array's operands, which no GPU dot encoding states. The
+    init each carry the layout a matrix product's operands take, which no GPU dot encoding states. The
     init is the destination; on buffers the product is added into it. `indexing_maps`, as
     linalg.matmul's, names which axis of each operand is m, n and k once a layout has
     permuted its axes; absent, the matmul definition ([..,M,K] x [..,K,N] -> [..,M,N]).
@@ -129,13 +126,15 @@ def PyTorchSim_DistributedReductionOp : PyTorchSim_Op<"distributed_reduction"> {
   let description = [{
     `src` is spread over the distributed axis (axis 0 of its bank shape); `dst` is one row every
     lane holds (UNIFORM). Column by column, the elements of `src` along the distributed axis are
-    combined by `by` (an arith op, as it spells itself) and the result combined with what `dst`
-    held. Which unit does it is the target's (its LOWER_PASSES). Buffers only:
+    combined by the region and the result combined with what `dst` held. The region's block takes
+    the accumulated element and the next element and ends in pytorchsim.yield of the combined one.
+    Which unit does it is the target's (its LOWER_PASSES). Buffers only:
     vectorize makes it from a linalg.reduce over the distributed axis once every buffer is placed. A
     reduction that stays within each element's holder is pytorchsim.reduction.
   }];
-  let arguments = (ins Arg<AnyMemRef, "", [MemRead]>:$src, Arg<AnyMemRef, "", [MemRead, MemWrite]>:$dst,
-                       StrAttr:$by);
+  let arguments = (ins Arg<AnyMemRef, "", [MemRead]>:$src, Arg<AnyMemRef, "", [MemRead, MemWrite]>:$dst);
+  let regions = (region SizedRegion<1>:$combiner);
+  let hasVerifier = 1;
 }
 
 def PyTorchSim_ConvertLayoutOp : PyTorchSim_Op<"convert_layout", [DestinationStyleOpInterface,
@@ -189,14 +188,14 @@ def PyTorchSim_ProgramIdOp : PyTorchSim_Op<"program_id", [Pure,
 }
 
 def PyTorchSim_StridedLoadOp : PyTorchSim_Op<"strided_load"> {
-  let summary = "One vector of `count` elements `stride` apart from `indices`: a vlse.";
+  let summary = "One vector of `count` elements `stride` apart from `indices`.";
   let arguments = (ins Arg<AnyMemRef, "", [MemRead]>:$base, Variadic<Index>:$indices,
                        I64Attr:$stride, I64Attr:$count);
   let results = (outs AnyVectorOfAnyRank:$result);
 }
 
 def PyTorchSim_StridedStoreOp : PyTorchSim_Op<"strided_store"> {
-  let summary = "One vector into `count` elements `stride` apart from `indices`: a vsse.";
+  let summary = "One vector into `count` elements `stride` apart from `indices`.";
   let arguments = (ins AnyVectorOfAnyRank:$value, Arg<AnyMemRef, "", [MemWrite]>:$base,
                        Variadic<Index>:$indices, I64Attr:$stride, I64Attr:$count);
 }
@@ -217,31 +216,84 @@ def PyTorchSim_YieldOp : PyTorchSim_Op<"yield", [Pure, Terminator]> {
 def PyTorchSim_FusionFenceOp : PyTorchSim_Op<"fusion_fence",
                                          [Pure, SameOperandsAndResultType]> {
   let summary = "A value handed straight back, so nothing fuses across it.";
+  let description = [{
+    The fuse-elementwise-ops pass's own marker: it makes and erases it, and it never leaves that pass.
+  }];
   let arguments = (ins AnyType:$source);
   let results = (outs AnyType:$fenced);
 }
 
-def PyTorchSim_RuntimeAttributeOp : PyTorchSim_Op<"runtime_attribute",
-    [AttrSizedOperandSegments, DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let summary = "A value the program reads from data and its TOG must know: recorded by the run, read by the TOG.";
-  let description = [{
-    `form` says which side of record `id` (of `rank` dims) this is. "S" records `value`, read
-    outside every loop, and yields it. "A" records, before a loop nest, the elements
-    `source[base + sum(t_d * strides_d)]` for every trip `t` below `extents`. "G" records the
-    index tile `source` at trip `indices` of the `extents` leading trips, just before the
-    indirect transfer it addresses. "R" yields `value`, element `indices` (trips) of an "A"
-    record, where the loop reads it. `capacity` bounds each dim of an "A" or "G" record.
-  }];
-  let arguments = (ins Optional<AnySignlessIntegerOrIndex>:$value,
-                       Optional<AnyMemRef>:$source,
-                       Optional<Index>:$base,
-                       Variadic<Index>:$indices,
-                       Variadic<Index>:$extents,
-                       I32Attr:$id, I32Attr:$rank, StrAttr:$form,
-                       OptionalAttr<DenseI64ArrayAttr>:$strides,
-                       OptionalAttr<DenseI64ArrayAttr>:$capacity);
-  let results = (outs Optional<AnySignlessIntegerOrIndex>:$result);
+class PyTorchSim_RuntimeAttributeOp<string mnemonic, list<Trait> traits = []>
+    : PyTorchSim_Op<"runtime_attribute." # mnemonic, traits> {
   let hasVerifier = 1;
 }
+
+def PyTorchSim_RuntimeAttributeScalarOp : PyTorchSim_RuntimeAttributeOp<"scalar",
+    [MemoryEffects<[MemWrite<PyTorchSim_RuntimeAttribute>]>, AllTypesMatch<["value", "result"]>]> {
+  let summary = "A value the program reads from data and its TOG must know, recorded outside every loop.";
+  let description = [{
+    Records `value` as record `id` (of rank 0), read outside every loop, and yields it.
+  }];
+  let arguments = (ins AnySignlessIntegerOrIndex:$value, I32Attr:$id, I32Attr:$rank);
+  let results = (outs AnySignlessIntegerOrIndex:$result);
+}
+
+def PyTorchSim_RuntimeAttributeArrayOp : PyTorchSim_RuntimeAttributeOp<"array",
+    [MemoryEffects<[MemWrite<PyTorchSim_RuntimeAttribute>]>]> {
+  let summary = "An array of values the program reads from data, recorded before the loop nest that reads them.";
+  let description = [{
+    Records, as record `id` (of `rank` dims), the elements `source[base + sum(t_d * strides_d)]`
+    for every trip `t` below `extents`, each dim of the record bounded by `capacity`.
+  }];
+  let arguments = (ins Arg<AnyMemRef, "", [MemRead]>:$source, Index:$base, Variadic<Index>:$extents,
+                       I32Attr:$id, I32Attr:$rank, DenseI64ArrayAttr:$strides, DenseI64ArrayAttr:$capacity);
+}
+
+def PyTorchSim_RuntimeAttributeElementOp : PyTorchSim_RuntimeAttributeOp<"element",
+    [MemoryEffects<[MemRead<PyTorchSim_RuntimeAttribute>]>, AllTypesMatch<["value", "result"]>]> {
+  let summary = "An element of an array record, where the loop reads it.";
+  let description = [{
+    Yields `value`, element `indices` (trips) of record `id`, an array record.
+  }];
+  let arguments = (ins AnySignlessIntegerOrIndex:$value, Variadic<Index>:$indices, I32Attr:$id, I32Attr:$rank);
+  let results = (outs AnySignlessIntegerOrIndex:$result);
+}
+
+def PyTorchSim_RuntimeAttributeIndexOp : PyTorchSim_RuntimeAttributeOp<"index",
+    [MemoryEffects<[MemWrite<PyTorchSim_RuntimeAttribute>]>, SameVariadicOperandSize]> {
+  let summary = "An index tile the program reads from data, recorded at each trip before the indirect transfer it addresses.";
+  let description = [{
+    Records the index tile `source` as record `id` (of `rank` dims) at trip `indices` of the
+    `extents` leading trips, just before the indirect transfer it addresses; each dim of the
+    record is bounded by `capacity`.
+  }];
+  let arguments = (ins Arg<AnyMemRef, "", [MemRead]>:$source, Variadic<Index>:$indices, Variadic<Index>:$extents,
+                       I32Attr:$id, I32Attr:$rank, DenseI64ArrayAttr:$capacity);
+}
+
+// The math functions a machine provides, one op each: the standard function of the same name on a float
+// scalar, vector or tensor, whose target lowers it (exp is e^x; minimum and maximum give NaN if either is NaN).
+def PyTorchSim_FloatLike : AnyTypeOf<[AnyFloat, VectorOfAnyRankOf<[AnyFloat]>, TensorOf<[AnyFloat]>]>;
+
+class PyTorchSim_MathUnaryOp<string fn> : PyTorchSim_Op<"math." # fn, [Pure, SameOperandsAndResultType, ElementwiseMappable]> {
+  let summary = "Elementwise " # fn # ", as the standard math function.";
+  let arguments = (ins PyTorchSim_FloatLike:$x);
+  let results = (outs PyTorchSim_FloatLike:$result);
+}
+def PyTorchSim_MathExpOp : PyTorchSim_MathUnaryOp<"exp">;
+def PyTorchSim_MathErfOp : PyTorchSim_MathUnaryOp<"erf">;
+def PyTorchSim_MathTanhOp : PyTorchSim_MathUnaryOp<"tanh">;
+def PyTorchSim_MathSinOp : PyTorchSim_MathUnaryOp<"sin">;
+def PyTorchSim_MathCosOp : PyTorchSim_MathUnaryOp<"cos">;
+def PyTorchSim_MathLogOp : PyTorchSim_MathUnaryOp<"log">;
+def PyTorchSim_MathAtanOp : PyTorchSim_MathUnaryOp<"atan">;
+
+class PyTorchSim_MathBinaryOp<string fn> : PyTorchSim_Op<"math." # fn, [Pure, SameOperandsAndResultType, ElementwiseMappable]> {
+  let summary = "Elementwise " # fn # ", as arith." # fn # "f: NaN if either operand is NaN.";
+  let arguments = (ins PyTorchSim_FloatLike:$lhs, PyTorchSim_FloatLike:$rhs);
+  let results = (outs PyTorchSim_FloatLike:$result);
+}
+def PyTorchSim_MathMinimumOp : PyTorchSim_MathBinaryOp<"minimum">;
+def PyTorchSim_MathMaximumOp : PyTorchSim_MathBinaryOp<"maximum">;
 
 #endif

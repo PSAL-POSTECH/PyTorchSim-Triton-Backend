@@ -41,5 +41,5 @@ SPEC = KernelSpec(
     constexprs={"XBLOCK": XBLOCK},
     args=[Arg("b", IN, "float32", (C,)), Arg("x", IN, "float32", (N,)), Arg("o", OUT, "float32", (N,))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=1e-5, atol=1e-5,
-    expect_ir={"3-target-specific.mlir": {"pytorchsim.runtime_attribute": 1}},
+    expect_ir={"3-target-specific.mlir": {"pytorchsim.runtime_attribute.index": 1}},
 )

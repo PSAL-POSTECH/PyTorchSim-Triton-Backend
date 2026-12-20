@@ -1,6 +1,6 @@
 """pytorchsim-mark-runtime-attributes: every TOG-side quantity whose backward slice reaches a
-memory read is given a pytorchsim.runtime_attribute -- S at a read outside every loop (a branch's condition
-there S as itself), A before the loop nest with R at a read inside one -- or is refused by name."""
+memory read is given a runtime attribute record -- a scalar at a read outside every loop (a branch's condition
+there a scalar as itself), an array before the loop nest with an element at a read inside one -- or is refused by name."""
 import hashlib
 import json
 import math
@@ -8,7 +8,7 @@ from collections import namedtuple
 
 from ...contract.stop import Reason, Refused
 from ...dialect.pytorchsim import (
-    RuntimeAttributeOp, TransferOp, branch_controls, effects_on, is_load, is_loop, loop_like, moved_shape,
+    RuntimeAttributeArrayOp, RuntimeAttributeElementOp, RuntimeAttributeIndexOp, RuntimeAttributeScalarOp, TransferOp, branch_controls, effects_on, is_load, is_loop, loop_like, moved_shape,
     region_inputs, terminator_controls, view_root)
 from ..utils.ir_utils import const_int, funcs, is_memref, walk
 from .. import pass_name
@@ -16,7 +16,9 @@ from .. import pass_name
 NAME = pass_name(__name__)
 MARKERS = ("func.func",)
 
-RECORD = RuntimeAttributeOp.OPERATION_NAME
+SCALAR, ARRAY, ELEMENT, INDEX = (op.OPERATION_NAME for op in (
+    RuntimeAttributeScalarOp, RuntimeAttributeArrayOp, RuntimeAttributeElementOp, RuntimeAttributeIndexOp))
+RECORDS = (SCALAR, ARRAY, ELEMENT, INDEX)
 PLUMBING = "pytorchsim.runtime_attribute_plumbing"
 """Stamped on every op this pass makes besides the records: what feeds a record alone, which the TOG
 does not compute node and the ELF and the sample erase with the records."""
@@ -75,12 +77,12 @@ def run(module, **_):
 
 
 def records(module):
-    """Every runtime_attribute op of `module`, in program order."""
-    return [o for o in walk(module.operation) if o.name == RECORD]
+    """Every runtime attribute record of `module`, in program order."""
+    return [o for o in walk(module.operation) if o.name in RECORDS]
 
 
 def erase_records(module):
-    """The module as if this pass had not run: every record erased, S and R by their value, then
+    """The module as if this pass had not run: every record erased, a scalar and an element by their value, then
     every op it made for them that no other op came to read, and every stamp it left but theirs."""
     if TABLE_STAMP in module.operation.attributes:
         del module.operation.attributes[TABLE_STAMP]
@@ -127,21 +129,20 @@ def table_hash(attributes):
 
 
 def attribute_table(recs):
-    """{id: attribute} of every record id: its rank, capacity, trip dims (`fill`, a G record's),
+    """{id: attribute} of every record id: its rank, capacity, trip dims (`fill`, an index record's),
     element width and the function arguments it is read from."""
     import mlir.ir as ir
     by_id = {}
     for o in recs:
         i = ir.IntegerAttr(o.attributes["id"]).value
-        form = ir.StringAttr(o.attributes["form"]).value
         got = by_id.setdefault(i, {"id": i, "rank": ir.IntegerAttr(o.attributes["rank"]).value,
                                    "capacity": [], "fill": None, "elem_bits": 64, "sources": []})
         if SOURCES not in o.attributes:
             raise RuntimeError(f"runtime attribute {i} has a record that states no {SOURCES}")
         got["sources"] = sorted(set(got["sources"]) | set(ir.DenseI64ArrayAttr(o.attributes[SOURCES])))
-        if form in ("A", "G"):
+        if o.name in (ARRAY, INDEX):
             got["capacity"] = list(ir.DenseI64ArrayAttr(o.attributes["capacity"]))
-        if form == "G":
+        if o.name == INDEX:
             got["fill"] = len(list(o.opview.extents))
             got["elem_bits"] = ir.IntegerType(ir.MemRefType(o.opview.source.type).element_type).width
     if sorted(by_id) != list(range(len(by_id))):
@@ -150,12 +151,12 @@ def attribute_table(recs):
 
 
 def gather_pairs(recs):
-    """{gather transfer: G record} over the G records among `recs`: each gather transfer after a G, in its block
-    or inside a later op of it, whose index buffer is the G's source, up to the next write of that buffer;
-    the nearest G wins, so a gather a pass peeled into a loop keeps the G it had."""
+    """{gather transfer: index record} over the index records among `recs`: each gather transfer after one, in its block
+    or inside a later op of it, whose index buffer is the record's source, up to the next write of that buffer;
+    the nearest one wins, so a gather a pass peeled into a loop keeps the record it had."""
     from ...dialect.pytorchsim import TransferOp
     out = {}
-    for g in [o for o in recs if o.opview.form.value == "G"]:
+    for g in [o for o in recs if o.name == INDEX]:
         root = view_root(g.opview.source)
         for x in _following(g):
             if _writes(x, root):
@@ -497,10 +498,8 @@ class _Marker:
                 span = keep(arith.SubIOp(index(got.ubs[0]), index(got.lbs[0])).result)
                 extents.append(keep(arith.MaxSIOp(keep(arith.CeilDivSIOp(span, cst(step)).result),
                                                   cst(0)).result))
-            rec = ir.Operation.create(RECORD, results=[], operands=[op.opview.gather_indices] + trips + extents,
-                                      attributes=self.attrs(i, len(loops) + len(shape), "G",
-                                                            [0, 1, 0, len(loops), len(loops)],
-                                                            capacity=caps + shape))
+            rec = ir.Operation.create(INDEX, results=[], operands=[op.opview.gather_indices] + trips + extents,
+                                      attributes=self.attrs(i, len(loops) + len(shape), capacity=caps + shape))
         for o in made:
             o.attributes[PLUMBING] = ir.UnitAttr.get()
         return [rec]
@@ -517,11 +516,10 @@ class _Marker:
             raise refuse(f"a TOG-side value rests on the float value {_short(op)}")
         raise refuse(f"a TOG-side value rests on the vector value {_short(op)}, which no record can hold")
 
-    def attrs(self, i, rank, form, segments, **arrays):
+    def attrs(self, i, rank, **arrays):
         ir = self.ir
         i32 = ir.IntegerType.get_signless(32)
-        out = {"id": ir.IntegerAttr.get(i32, i), "rank": ir.IntegerAttr.get(i32, rank),
-               "form": ir.StringAttr.get(form), "operandSegmentSizes": ir.DenseI32ArrayAttr.get(segments)}
+        out = {"id": ir.IntegerAttr.get(i32, i), "rank": ir.IntegerAttr.get(i32, rank)}
         out.update({k: ir.DenseI64ArrayAttr.get(list(v)) for k, v in arrays.items()})
         return out
 
@@ -535,8 +533,8 @@ class _Marker:
     def record_scalar(self, read, i):
         ir = self.ir
         with ir.InsertionPoint(self.next_op(read.op)), read.op.location:
-            rec = ir.Operation.create(RECORD, results=[read.value.type], operands=[read.value],
-                                      attributes=self.attrs(i, 0, "S", [1, 0, 0, 0, 0]))
+            rec = ir.Operation.create(SCALAR, results=[read.value.type], operands=[read.value],
+                                      attributes=self.attrs(i, 0))
         self.yield_record(read, rec)
         return [rec]
 
@@ -751,8 +749,8 @@ class _Marker:
         return out
 
     def record_array(self, read, plan, i):
-        """The A record before the outermost loop, its base and extents made there; R at the read, its
-        trips made beside it."""
+        """The array record before the outermost loop, its base and sizes made there; the element at the read,
+        its trips made beside it."""
         from mlir.dialects import arith
         ir = self.ir
         source, outer, const, dims, cap = plan
@@ -780,16 +778,16 @@ class _Marker:
                 span = keep(arith.SubIOp(index(d.ub), index(d.lb)).result)
                 trips = keep(arith.CeilDivSIOp(span, cst(d.step)).result)
                 extents.append(keep(arith.MaxSIOp(trips, cst(0)).result))
-            whole = ir.Operation.create(RECORD, results=[], operands=[source, base] + extents,
-                                        attributes=self.attrs(i, len(dims), "A", [0, 1, 1, 0, len(dims)],
-                                                              strides=[d.stride for d in dims], capacity=cap))
+            whole = ir.Operation.create(ARRAY, results=[], operands=[source, base] + extents,
+                                        attributes=self.attrs(i, len(dims), strides=[d.stride for d in dims],
+                                                              capacity=cap))
         with ir.InsertionPoint(self.next_op(read.op)), read.op.location:
             trips = []
             for d in dims:
                 t = keep(arith.SubIOp(index(loop_like(d.loop).ivs[0]), index(d.lb)).result)
                 trips.append(keep(arith.DivSIOp(t, cst(d.step)).result) if d.step != 1 else t)
-            rec = ir.Operation.create(RECORD, results=[read.value.type], operands=[read.value] + trips,
-                                      attributes=self.attrs(i, len(dims), "R", [1, 0, 0, len(dims), 0]))
+            rec = ir.Operation.create(ELEMENT, results=[read.value.type], operands=[read.value] + trips,
+                                      attributes=self.attrs(i, len(dims)))
         self.yield_record(read, rec)
         for o in made:
             o.attributes[PLUMBING] = ir.UnitAttr.get()

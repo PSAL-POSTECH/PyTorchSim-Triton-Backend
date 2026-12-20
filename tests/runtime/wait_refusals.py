@@ -8,7 +8,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import pytorchsim_triton_compiler  # noqa: E402,F401
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.togsim import build_skeleton  # noqa: E402
+from pytorchsim_triton_compiler.togsim import lower_waits  # noqa: E402
 
 
 def _kernel(body, check):
@@ -48,7 +48,7 @@ def _verify(module):
 
 def _skeleton_wait(module, wait):
     try:
-        build_skeleton._build_one_wait(module.context, wait)
+        lower_waits._build_one_wait(module.context, wait)
     except RuntimeError as e:
         return str(e)
     return None

@@ -71,7 +71,7 @@ CHAIN = """module {
         %v = affine.load %r[%i] : memref<128xf32, 1>
         %a = arith.divf %v, %n : f32
         %b = arith.addf %a, %eps : f32
-        %q = math.exp %b : f32
+        %q = "pytorchsim.math.exp"(%b) : (f32) -> f32
         %w = vector.broadcast %q : f32 to vector<1xf32>
         affine.vector_store %w, %r[%i] : memref<128xf32, 1>, vector<1xf32>
       }
@@ -160,7 +160,7 @@ def a_reissued_scalar_chain_is_one_element_wide_and_stored_as_is():
         legalize_vectors.run(m, lanes=T.vector_lanes, vlen=T.vlen_bits, lmul=8)
         assert m.operation.verify()
         ops = list(walk(m.operation))
-        exp = [o for o in ops if o.name == "math.exp"]
+        exp = [o for o in ops if o.name == "pytorchsim.math.exp"]
         store = [o for o in ops if o.name == "affine.vector_store"]
         assert len(exp) == 1 and ir.VectorType(exp[0].results[0].type).shape == [1], exp
         assert store[-1].operands[0] == exp[0].results[0], store[-1]

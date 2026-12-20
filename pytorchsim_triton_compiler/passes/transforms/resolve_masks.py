@@ -22,7 +22,7 @@ _GS_ATTRS = ("gather_scatter_dim", "sizes", "static_offsets",
              "static_shape", "static_strides")
 _MASK_SUBVIEW = ("static_mask_dims", "static_mask_lows")
 ELEMENT_MASKED = "torchsim.element_masked"
-"""On the box load _rewrite_elem_mask leaves: its mask is a select after the move; the transfer's `element_masked`."""
+"""On the subview load _rewrite_elem_mask leaves: its mask is a select after the move, so the subview may start anywhere, its first element masked off."""
 WRAPS_PAST_THE_MASK = "torchsim.wraps_past_the_mask"
 """On an access through a make_tptr: the axes whose wrap only moves masked elements, so they are plain axes."""
 SUBVIEW_FLOOR = "torchsim.box_floor"

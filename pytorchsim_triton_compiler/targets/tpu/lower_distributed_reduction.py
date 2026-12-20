@@ -4,7 +4,7 @@ each column's lane reduce. The reduces take the machine's first two XLUs in turn
 
 from .pytorchsim_tpu import XluPopOp, XluPushReduceOp
 from ...passes.utils.bank_layout import (
-    DISTRIBUTED_REDUCTION_OP, REDUCTION_BY, get_rows_per_lane, bank_view, view_lanes)
+    DISTRIBUTED_REDUCTION_OP, get_rows_per_lane, bank_view, reduction_by, view_lanes)
 from ...passes.utils.ir_utils import const_index, transfer_read, transfer_write, walk_ops, zero_of
 from ...passes.utils.vcix import bitcast, i64 as a64
 from .units import lane_number
@@ -47,7 +47,7 @@ def _xlu_lane_reduce(move, lanes, vlen, cap, unit):
     batches of at most `cap` (the output queue's slots, OUTPUT_KEY) elements, each popped before the next is
     pushed."""
     from mlir.dialects import arith
-    by = ir.StringAttr(move.attributes[REDUCTION_BY]).value
+    by = reduction_by(move)
     src, dst = move.operands[0], move.operands[1]
     elt = ir.MemRefType(src.type).element_type
     used = view_lanes(src)
@@ -63,9 +63,6 @@ def _xlu_lane_reduce(move, lanes, vlen, cap, unit):
         return refuse(DISTRIBUTED_REDUCTION_OP, move, "a lane's run of the source is not the destination's")
     i64, i32 = ir.IntegerType.get_signless(64), ir.IntegerType.get_signless(32)
     ident = {"max": float("-inf"), "sum": 0.0, "min": float("inf")}[XLU_FOLDS[by]]
-    combine = {"arith.maximumf": arith.MaximumFOp, "arith.maxnumf": arith.MaxNumFOp,
-               "arith.addf": arith.AddFOp, "arith.minimumf": arith.MinimumFOp,
-               "arith.minnumf": arith.MinNumFOp}[by]
     step = min(rows_per_lane, 8 * vlen // (32 if used == lanes else 64), cap)
     if step < 1:
         return refuse(DISTRIBUTED_REDUCTION_OP, move, f"{OUTPUT_KEY} is {cap}: no element fits a result")
@@ -97,7 +94,7 @@ def _xlu_lane_reduce(move, lanes, vlen, cap, unit):
                 ty, words = ir.VectorType.get([w], elt), ir.VectorType.get([w], i32)
                 got = XluPopOp(words, const(i64, a64(w)), "reduce", unit=unit or None).result
                 there = transfer_read(ty, dst_bank, [const_index(0), const_index(at)], zero_of(elt), True)
-                transfer_write(combine(bitcast(got, ty), there).result, dst_bank,
-                               [const_index(0), const_index(at)], True)
+                combined = ir.Operation.create(by, results=[ty], operands=[bitcast(got, ty), there]).results[0]
+                transfer_write(combined, dst_bank, [const_index(0), const_index(at)], True)
     move.erase()
     return True

@@ -549,6 +549,14 @@ def set_indexing_maps(op, maps):
         [AffineMapAttr.get(m) for m in maps])
 
 
+def defined_outside(v, body):
+    """Whether the value `v` is made outside the block `body`."""
+    from mlir.ir import BlockArgument
+    if isinstance(v, BlockArgument):
+        return v.owner != body
+    return v.owner.operation.block != body
+
+
 def build_vector_body(ops, width, env, provide=None, index_value=None, loc=None):
     """A linalg or reduction body re-built on vectors of `width`, returning what it yields."""
     from mlir.ir import IntegerAttr, Operation, VectorType

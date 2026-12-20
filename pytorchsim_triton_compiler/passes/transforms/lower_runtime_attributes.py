@@ -7,11 +7,12 @@ from ...contract.kernel_object import RUNTIME_ATTRIBUTE_WRITE
 from ...dialect.pytorchsim import Direction, TransferOp, direction_attr, moved_shape
 from ..utils.ir_utils import walk
 from .mark_runtime_attributes import (
-    PLUMBING, RECORD, attribute_table, verify_table, erase_records, gather_pairs, records, table_hash, table_text)
+    ARRAY, INDEX, PLUMBING, RECORDS, SCALAR, attribute_table, verify_table, erase_records, gather_pairs, records,
+    table_hash, table_text)
 from .. import pass_name
 
 NAME = pass_name(__name__)
-MARKERS = (RECORD,)
+MARKERS = RECORDS
 
 TABLE = "pytorchsim.runtime_attributes"
 """The module attribute stating the table: {"table_hash", "attributes": [{id, rank, capacity, fill,
@@ -38,8 +39,8 @@ def run(module, *, timing=False, records_kept=True, **_):
 
 
 def record_bytes(a):
-    """The most bytes one record of attribute `a` writes: its extents, then its values -- an S or A
-    record its capacity of i64, a G record one trip's row of `elem_bits` entries."""
+    """The most bytes one record of attribute `a` writes: its sizes, then its values -- a scalar or array
+    record its capacity of i64, an index record one trip's row of `elem_bits` entries."""
     rows = a["capacity"][a["fill"]:] if a["fill"] is not None else a["capacity"]
     return 8 * a["rank"] + -(-math.prod(rows) * a["elem_bits"] // 64) * 8
 
@@ -76,14 +77,13 @@ class _Lowering:
         for tx, g in gather_pairs(recs).items():
             self.gathers.setdefault(g, tx)
         for o in recs:
-            form = self.ir.StringAttr(o.attributes["form"]).value
             slot = self.table[self.ir.IntegerAttr(o.attributes["id"]).value]
             with self.ir.InsertionPoint(o), o.location:
-                if form == "S":
+                if o.name == SCALAR:
                     self.scalar(o, slot)
-                elif form == "A":
+                elif o.name == ARRAY:
                     self.array(o, slot)
-                elif form == "G":
+                elif o.name == INDEX:
                     self.snapshot(o, slot)
             if len(o.results):
                 o.results[0].replace_all_uses_with(o.operands[0])

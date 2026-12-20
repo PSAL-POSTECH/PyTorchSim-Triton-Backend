@@ -4,7 +4,7 @@ starts 64 elements before its tensor (placed first, so below DRAM), its first el
 
 WHAT BREAKS IT: a transfer whose mask selects among its elements after the move taken as moving its first
 element, its DRAM offset inside its argument. Here the offset is -64 against [0, 63]: the interval is empty. The
-transfer says `element_masked`, and the box read must not touch memory below the tensor.
+box read must not touch memory below the tensor.
 """
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(

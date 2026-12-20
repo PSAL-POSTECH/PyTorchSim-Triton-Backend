@@ -7,7 +7,7 @@ from ...contract.stop import Reason, Refusal
 from ...dialect.pytorchsim import (
     DRAM_ARG_POINTER_TILE, PER_AXIS, POINTER_TILE_BASE, BasisElement, Direction, TransferOp, delinearization_basis, delinearization_entry,
     delinearized_offset, direction_attr, direction_in, is_load, is_load_kind, operand_number)
-from ..transforms.resolve_masks import SUBVIEW_FLOOR, ELEMENT_MASKED, WRAPS_PAST_THE_MASK
+from ..transforms.resolve_masks import SUBVIEW_FLOOR, WRAPS_PAST_THE_MASK
 from ..utils.ir_utils import (
     attrs_of, elem_bits, elem_bytes, elementwise_generic,
     funcs, holds_type, int_array, is_shaped, is_type, name_of, op_of, operand_segments, parallel_iterator, producer,
@@ -1137,8 +1137,6 @@ def _rewrite_into_transfer(cx, acc, dram_offset, dstride, index=None, ostride=No
                      offset_stride=ostride_op)
     if dram_bound:
         tx.opview.dram_bound = True
-    if ELEMENT_MASKED in acc.op.attributes:
-        tx.opview.element_masked = True
     if cut:
         from mlir.ir import ArrayAttr, DenseI64ArrayAttr
         tx.opview.delinearize = ArrayAttr.get([DenseI64ArrayAttr.get(f) for f in cut])

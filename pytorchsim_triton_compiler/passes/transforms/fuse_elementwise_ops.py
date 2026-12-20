@@ -5,6 +5,7 @@ back and no tile is read twice for a reduce."""
 
 from ..utils.bank_layout import is_uniform_shape
 from ..utils.ir_utils import attrs_of, funcs, int_array, name_of, op_of, parallel_iterator, rank_of, walk
+from ..utils.math_ops import EXTREMES
 
 FENCE = "pytorchsim.fusion_fence"
 
@@ -68,7 +69,7 @@ def _rewrite_broadcasts_to_generics(func):
 
 
 _COMBINERS = {"arith.addf": 0.0, "arith.addi": 0, "arith.maxnumf": float("-inf"), "arith.minnumf": float("inf"),
-              "arith.maximumf": float("-inf"), "arith.minimumf": float("inf")}
+              EXTREMES["arith.maximumf"]: float("-inf"), EXTREMES["arith.minimumf"]: float("inf")}
 
 
 def _rewrite_loop_partials_into_rows(func):

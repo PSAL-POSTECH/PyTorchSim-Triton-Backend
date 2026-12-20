@@ -4,7 +4,7 @@ import mlir.ir as ir
 
 from ..dialect.pytorchsim import (
     TransferOp, WaitOp, branch_controls, is_load, is_loop, loop_like, terminator_controls)
-from ..passes.transforms.mark_runtime_attributes import PLUMBING, RECORD, erase_records, rests_on_data
+from ..passes.transforms.mark_runtime_attributes import PLUMBING, RECORDS, erase_records, rests_on_data
 from ..passes.utils.ir_utils import bounds_lives_only, is_view, loop_bounds
 from ..contract.gem5_samples import SAMPLE_CLOSE, SAMPLE_OPEN
 from ..contract.kernel_object import CYCLE_CALL_GLOBAL
@@ -145,7 +145,7 @@ class TogBuilder:
         """Walk `op` and attach the nodes it produces under `node`."""
         name = _op_name(op)
         if (name in SKIP_OPS or is_view(op) or bounds_lives_only(op.operation)
-                or name == RECORD or PLUMBING in op.operation.attributes):
+                or name in RECORDS or PLUMBING in op.operation.attributes):
             return
 
         if name in _LOOP_OPS:
@@ -586,6 +586,26 @@ def _is_address_plumbing(op):
         return False
     return all(isinstance(r.type, ir.IndexType) or isinstance(r.type, ir.IntegerType)
                for r in results)
+
+
+def _collect_dma_nodes(builder):
+    by_op = {}
+    seen = set()
+
+    def visit(n):
+        if id(n) in seen:
+            return
+        seen.add(id(n))
+        if isinstance(n, (TOGDMANode, TOGDMAWaitNode)) and n.op is not None:
+            by_op[n.op.operation] = n
+        for c in n.children:
+            visit(c)
+
+    for ln in builder.loop_nodes:
+        visit(ln)
+    for dn in getattr(builder, "dma_nodes", ()):
+        visit(dn)
+    return by_op
 
 
 def _build(module, builder):

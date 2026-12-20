@@ -8,11 +8,17 @@ from .ir_utils import (
 
 SPAD_SPACE = 1
 
-#: `pytorchsim.distributed_reduction`(src, dst) {by}: the distributed axis folded away into one bank,
-#: each column combined over it by `by` (an arith op) with what the destination held. b07 mints it
-#: from a reduce that leaves one bank; the target's LOWER_PASSES lower it.
+#: `pytorchsim.distributed_reduction`(src, dst) with a combiner region: the distributed axis folded away into
+#: one bank, each column combined over it by the region's one elementwise op with what the destination held.
+#: vectorize mints it from a reduce that leaves one bank; the target's LOWER_PASSES lower it.
 DISTRIBUTED_REDUCTION_OP = "pytorchsim.distributed_reduction"
-REDUCTION_BY = "by"
+
+
+def reduction_by(op):
+    """The name of the one op `op`'s combiner is (pytorchsim.math.maximum for a float maximum), or the names of
+    its ops joined by "+" when it is more than one."""
+    ops = [o.operation for o in op.regions[0].blocks[0].operations][:-1]
+    return "+".join(o.name for o in ops)
 
 def need_per_lane(numel, lane_size, vectorlane):
     """Elements one lane actually HOLDS of a `numel`-element tile: its rows, once per lane round of

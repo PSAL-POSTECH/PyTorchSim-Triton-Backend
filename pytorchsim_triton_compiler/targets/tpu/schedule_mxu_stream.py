@@ -12,7 +12,7 @@ toolchain.activate_bindings(sys.path)
 import mlir.ir as ir  # noqa: E402
 
 from ...dialect.pytorchsim import LaneIdOp  # noqa: E402
-from ...passes.transforms.mark_runtime_attributes import RECORD
+from ...passes.transforms.mark_runtime_attributes import RECORDS
 from ...passes.utils.ir_utils import const_index, const_int, producer, trip_count, walk
 from .pack import PACK_OP  # noqa: E402
 from . import mxu  # noqa: E402
@@ -174,10 +174,10 @@ def _access(op):
 
 
 def _record_read(op):
-    """(buffer, [], None, False) of a runtime attribute record that takes a buffer (an A or a G): a read of
+    """(buffer, [], None, False) of a runtime attribute record that takes a buffer (an array or an index one): a read of
     all of it, as its effects state; its write is to the records' own resource, which no other op touches.
     None for any other op."""
-    if op.name != RECORD or not op.operands or not _is_memref(op.operands[0].type):
+    if op.name not in RECORDS or not op.operands or not _is_memref(op.operands[0].type):
         return None
     return op.operands[0], [], None, False
 

@@ -5,6 +5,8 @@ here). Which functions a vector unit has is its lowering's to say, under targets
 import math
 
 from ...contract.stop import Reason, Refusal
+from ...dialect.pytorchsim import (
+    MathAtanOp, MathCosOp, MathErfOp, MathExpOp, MathLogOp, MathMaximumOp, MathMinimumOp, MathSinOp, MathTanhOp)
 
 
 RVV_MATH = ("math.absf", "math.sqrt", "math.rsqrt", "math.ceil", "math.floor",
@@ -15,6 +17,32 @@ RVV_NO_INSTRUCTION = ("arith.remf",)
 
 UPSTREAM_EXPANDS = ("tan", "sinh", "cosh", "acosh", "atanh", "exp2", "fpowi")
 
+# The functions a machine provides, each standard op and the pytorchsim.math op target-independent layer
+# makes of it; FUNCTIONS are the ones its units compute, as a vector function, EXTREMES the float min and max.
+FUNCTIONS = {"math.exp": MathExpOp.OPERATION_NAME, "math.erf": MathErfOp.OPERATION_NAME,
+             "math.tanh": MathTanhOp.OPERATION_NAME, "math.sin": MathSinOp.OPERATION_NAME,
+             "math.cos": MathCosOp.OPERATION_NAME, "math.log": MathLogOp.OPERATION_NAME,
+             "math.atan": MathAtanOp.OPERATION_NAME}
+EXTREMES = {"arith.minimumf": MathMinimumOp.OPERATION_NAME, "arith.maximumf": MathMaximumOp.OPERATION_NAME}
+PRIMITIVE = {**FUNCTIONS, **EXTREMES}
+STANDARD = {new: old for old, new in PRIMITIVE.items()}
+
+
+def reissue(op, name):
+    """`op` replaced by an op `name` of its operands, result types and location."""
+    from mlir.ir import InsertionPoint, Operation
+    with InsertionPoint(op):
+        new = Operation.create(name, results=[r.type for r in op.results], operands=list(op.operands),
+                               loc=op.location)
+    op.results[0].replace_all_uses_with(new.results[0])
+    op.operation.erase()
+
+
+def is_elementwise(name):
+    """Whether an op of this name is an arith, math or pytorchsim.math op, which makes each element from the
+    operands' element."""
+    return name.split(".")[0] in ("arith", "math") or name in STANDARD
+
 
 class MathUnlowered(ValueError, Refusal):
     """A math function this lowering has no derivation for at this element type."""
@@ -23,7 +51,7 @@ class MathUnlowered(ValueError, Refusal):
 
 class Native:
     """Scalar float ops at the current IP, built only from arith, RVV_MATH and the seven functions
-    exp, log, sin, cos, tanh, erf and atan, which reach the machine as they are."""
+    exp, log, sin, cos, tanh, erf and atan, which reach the machine as pytorchsim.math ops."""
 
     def __init__(self, elem):
         self.elem = elem

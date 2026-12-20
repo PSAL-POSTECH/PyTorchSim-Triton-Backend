@@ -7,7 +7,7 @@ from collections import namedtuple
 from ..utils.ir_utils import (
     attrs_of, build_vector_body, elem_bits, enum_of, funcs, is_shaped, name_of, op_of, producer, walk,
     walk_ops)
-from ..utils.math_ops import RVV_MATH
+from ..utils.math_ops import FUNCTIONS, STANDARD, is_elementwise
 from ..utils.register_groups import GROUPS, registers_live
 from ..utils.bank_layout import build_a_scratchpad_alloc
 from .vectorize import LANE_SPLAT, REDUCE_LOOP, LANE_LOOP
@@ -487,7 +487,7 @@ def _rewrite_scalar_transcendentals(func, loc):
 def _is_scalar_transcendental(op):
     """A scalar float math op the base ISA has no instruction for: only a vector unit, or an
     expansion over vectors, can compute it."""
-    return (op.name.startswith("math.") and op.name not in RVV_MATH and len(op.results) == 1
+    return (op.name in STANDARD and STANDARD[op.name] in FUNCTIONS and len(op.results) == 1
             and not is_shaped(op.results[0]) and _is_float(op.results[0]))
 
 
@@ -513,7 +513,7 @@ def _find_chain_to_move(seeds):
 
 
 def _is_scalar_elementwise(op):
-    return (op.name.split(".", 1)[0] in ("arith", "math") and op.name != "arith.constant"
+    return (is_elementwise(op.name) and op.name != "arith.constant"
             and len(op.results) == 1 and not is_shaped(op.results[0])
             and not any(is_shaped(o) for o in op.operands))
 

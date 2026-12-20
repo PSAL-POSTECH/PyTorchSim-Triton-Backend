@@ -13,7 +13,7 @@ from ..driver import timer
 from ..driver.stage import SpadOverflow, StageError, dumps_passes
 from . import TargetPasses, dump_name, expand, forbidden, forbidden_ops, names, pass_name
 from .utils import matmul
-from .utils.math_ops import RVV_MATH, RVV_NO_INSTRUCTION, MathUnlowered
+from .utils.math_ops import RVV_MATH, RVV_NO_INSTRUCTION, STANDARD, MathUnlowered
 from .transforms import materialize_scratchpad_buffers
 from .analysis import verify_scratchpad_containment, verify_lane_values_stay_vector
 from .utils.ir_utils import module_facts, walk
@@ -24,10 +24,11 @@ from ..targets.compiler import PassGateError
 from ..targets import target
 from ..codegen import codegen
 
-# Where the target's LOWER_PASSES run: every layout convert and every pytorchsim op its units compute is
-# its own op after them.
+# Where the target's LOWER_PASSES run: every layout convert, every math function and every pytorchsim op its
+# units compute is its own op after them.
 TARGET_LOWER = TargetPasses("LOWER_PASSES", matmul.MATMUL_OPS + (
-    LaneIdOp.OPERATION_NAME, DISTRIBUTED_REDUCTION_OP, GatherOp.OPERATION_NAME, ConvertLayoutOp.OPERATION_NAME))
+    LaneIdOp.OPERATION_NAME, DISTRIBUTED_REDUCTION_OP, GatherOp.OPERATION_NAME, ConvertLayoutOp.OPERATION_NAME)
+    + tuple(STANDARD))
 
 LAYER_DIR = "passes/3-target-specific"
 CUSTOM = "3-target-specific.mlir"

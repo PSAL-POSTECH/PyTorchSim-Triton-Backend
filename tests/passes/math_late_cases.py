@@ -1,6 +1,6 @@
 """Which math a vector unit has is its lowering's to say: shared passes neither list nor choose by it,
-a math op stays as it is until the target's LOWER_PASSES, and what is left after it is refused by
-name. python3 tests/passes/math_late_cases.py        exit 0 iff every case holds"""
+a math op stays a pytorchsim.math op until the target's LOWER_PASSES, which lower it onto a unit or back to
+the standard op, and what is left after it is refused by name. python3 tests/passes/math_late_cases.py        exit 0 iff every case holds"""
 import json
 import os
 import subprocess
@@ -9,7 +9,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
 from pytorchsim_triton_compiler import toolchain  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import lower_vector_functions as v6_vf  # noqa: E402
+from pytorchsim_triton_compiler.targets.tpu import lower_math as v6_vf  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils import math_ops
 from pytorchsim_triton_compiler.passes import lower
 from pytorchsim_triton_compiler.passes.transforms import expand_unsupported_ops
@@ -21,20 +21,15 @@ import copy, json, os, sys, tempfile
 sys.path.insert(0, sys.argv[1])
 from pytorchsim_triton_compiler import cli
 from pytorchsim_triton_compiler.driver import machine
-from pytorchsim_triton_compiler.targets.tpu import lower_dma, lower_vector_functions
-from pytorchsim_triton_compiler.dialect.pytorchsim import LaneIdOp
+from pytorchsim_triton_compiler.targets.tpu import lower_dma, lower_math
 from pytorchsim_triton_compiler.passes import lower
 t = copy.copy(machine.subtarget())
-vf = lower_vector_functions
-vf.SFU_FUNCTIONS.pop(sys.argv[3])
-vf.NATIVE_FUNCTIONS = frozenset(vf.SFU_FUNCTIONS)
-vf.FORBIDS = tuple(vf.SFU_FUNCTIONS)
-vf.MARKERS = (LaneIdOp.OPERATION_NAME,) + vf.FORBIDS
+lower_math.SFU_FUNCTIONS.pop(sys.argv[3])
 machine._LAZY["SUBTARGET"] = t
 d = tempfile.mkdtemp()
 got = {"target-independent": cli.main([sys.argv[2], "--workdir", d, "--to", "target-independent"])}
 got["math"] = sorted(n for n in lower.ops_in_file(os.path.join(d, "2-target-independent.mlir"))
-                     if n.startswith("math."))
+                     if "math." in n)
 try:
     lower.run_module_passes(os.path.join(d, "2-target-independent.mlir"),
                             os.path.join(d, "3-target-specific.mlir"), lower.custom_passes(), subtarget=t,
@@ -60,9 +55,10 @@ def _compile(kernel, how):
 def shared_code_names_no_function_of_a_vector_unit():
     assert not hasattr(math_ops, "VCIX_MATH") and not hasattr(math_ops, "NATIVE_MATH")
     assert not any(o.startswith("math.") for o in lower.TARGET_LOWER.FORBIDS)
-    assert not set(v6_vf.SFU_FUNCTIONS) & set(expand_unsupported_ops.FORBIDS), expand_unsupported_ops.FORBIDS
     assert set(v6_vf.SFU_FUNCTIONS) <= set(v6_vf.FORBIDS) <= set(v6_vf.MARKERS)
-    assert lower.unlowered_math(v6_vf.SFU_FUNCTIONS) == sorted(v6_vf.SFU_FUNCTIONS)
+    assert set(v6_vf.SFU_FUNCTIONS) <= set(lower.TARGET_LOWER.FORBIDS)
+    assert lower.unlowered_math(v6_vf.SFU_FUNCTIONS) == []
+    assert lower.unlowered_math(math_ops.STANDARD) == []
     assert lower.unlowered_math(math_ops.RVV_MATH) == []
 
 
@@ -80,13 +76,13 @@ def convert_unsupported_ops_derives_what_derive_builds_and_leaves_the_rest():
         m = Module.parse(src)
         expand_unsupported_ops.run(m)
         names = lower.ops_held(m)
-    assert "math.isfinite" in names and "math.exp" in names, names
-    assert "math.log2" not in names and "math.log" in names, names
+    assert "math.isfinite" in names and "pytorchsim.math.exp" in names and "math.exp" not in names, names
+    assert "math.log2" not in names and "pytorchsim.math.log" in names, names
 
 
 def an_sfu_without_a_function_leaves_it_to_be_refused_naming_its_lowering():
-    got = _compile(_EXP, "math.exp")
-    assert got["target-independent"] == 0 and got["math"] == ["math.exp"], got
+    got = _compile(_EXP, math_ops.FUNCTIONS["math.exp"])
+    assert got["target-independent"] == 0 and got["math"] == ["pytorchsim.math.exp"], got
     said = got.get("refused", "")
     assert "math.exp" in said and "LOWER_PASSES" in said, got
     assert "do not lower it" in said, said

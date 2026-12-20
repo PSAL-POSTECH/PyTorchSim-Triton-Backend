@@ -7,7 +7,7 @@ how the run ended. What each stage does is in the module its STAGE_FN entry name
     target-specific    lower.py      the vector widths, the target's LOWER_PASSES, then the common ones ->
                                      3-target-specific, then DMA and LLVM -> 4-codegen
     codegen            codegen/      the target's codegen builds 4-codegen -> codegen/<kernel>.elf, kernel.json
-  tog (--tog)          togsim/       3-target-specific -> tog.so, tile types, cycle ELF
+  tog (--tog)          togsim/       3-target-specific -> the T layer (passes/t-togsim) -> tog.so, tile types, cycle ELF
 
 Each is imported when its stage runs, so importing this module loads no MLIR -- `doctor` must work
 on a toolchain that cannot.
@@ -99,7 +99,7 @@ STAGE_DESC = {
     "target-independent": "the tts-level backend: the target-independent passes",
     "target-specific": "matmul, vcix, xlu, descriptors -> DMA -> LLVM",
     "codegen": "mlir-translate -> llc -> link RISC-V ELF",
-    "tog": "the tile-operation-graph (TOG), the tile types and the cycle ELF (--tog)",
+    "tog": "the T layer's passes -> the tile-operation-graph (TOG), the tile types, the cycle ELF (--tog)",
 }
 
 
@@ -113,7 +113,7 @@ _WRITTEN_BY = (("1-frontend", "triton-compile"), ("passes/1-frontend/", "triton-
                ("quality.json", "target-independent"), ("3-target-specific", "target-specific"),
                ("passes/3-", "target-specific"), ("4-codegen", "target-specific"),
                ("passes/4-", "target-specific"), ("codegen/no-records/4-codegen", "target-specific"),
-               ("codegen/", "codegen"), ("tog/", "tog"))
+               ("codegen/", "codegen"), ("tog/", "tog"), ("togsim.mlir", "tog"), ("passes/t-", "tog"))
 
 
 def _written_by(fname, default):

@@ -49,9 +49,9 @@ def registers_live(ops, carried, words, vlen, free=lambda v: False):
     says holds none (a splat constant, which goes to an instruction as a scalar) counts none. A runtime
     attribute record and the ops made for it alone are no code of the timed binary, so they count none."""
     from mlir.ir import BlockArgument, IndexType, VectorType
-    from ..transforms.mark_runtime_attributes import PLUMBING, RECORD
+    from ..transforms.mark_runtime_attributes import PLUMBING, RECORDS
     from .ir_utils import elem_bits
-    ops = [o for o in ops if o.name != RECORD and PLUMBING not in o.attributes]
+    ops = [o for o in ops if o.name not in RECORDS and PLUMBING not in o.attributes]
 
     def regs(v):
         if not isinstance(v.type, VectorType) or VectorType(v.type).shape == [1] or free(v):

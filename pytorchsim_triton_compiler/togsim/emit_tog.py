@@ -9,6 +9,7 @@ from ..contract import kernel_object
 from ..contract.kernel_object import PROGRAM_KEY_SHIFT, TRAILING_GRID_PARAMS
 from ..driver import timer
 
+TOGSIM_MLIR = "togsim.mlir"
 TOG_CPP = "tog.cpp"
 TOG_SO = "tog.so"
 TILE_TYPES = "tile_types.json"
@@ -41,12 +42,15 @@ def program(spec):
                     kernel=spec.name, axes=list(axes), example=[size[a] for a in axes])
 
 
-def emit_tog(spec, workdir, pending=None):
-    """Write tog.cpp, tog.so and tile_types.json into the kernel object, and the tile ids into its
-    post-vcix IR; with `pending` (a list), tog.so's compile is appended to it running, for finish_so."""
+def emit_tog(spec, workdir, pending=None, emit=None):
+    """Write togsim.mlir, tog.cpp, tog.so and tile_types.json into the kernel object, and the tile ids into
+    its post-vcix IR; with `pending` (a list), tog.so's compile is appended to it running, for finish_so;
+    `emit(stem, module)` takes each T-layer pass's IR."""
     from . import lower_to_emitc as l2e
-    ctx, module, types = _skeleton(workdir, spec.on_chip)
+    ctx, module, types = _skeleton(workdir, spec.on_chip, emit)
     with ctx:
+        with open(os.path.join(workdir, TOGSIM_MLIR), "w") as fh:
+            fh.write(str(module))
         chip = _pop_on_chip_ids(module)
         skippable = _pop_skippable(module)
         positions = _name_scalar_scales(spec, _pop_positions(module))
@@ -84,25 +88,22 @@ def emit_tile_types(spec, workdir):
     kernel_object.add_artifact(workdir, "tile_types", TILE_TYPES)
 
 
-def _skeleton(workdir, on_chip=()):
-    """The kernel object's 3-target-specific IR, its unit ops encoded, with its program ids lowered and its skeleton built, moving no argument
+def _skeleton(workdir, on_chip=(), emit=None):
+    """The kernel object's 3-target-specific IR through the T layer (pipeline.TO_TOG), moving no argument
     `on_chip` names, the tile ids stamped into the file: (context, module, compute types)."""
     import pytorchsim_triton_compiler  # noqa: F401
 
-    from . import build_skeleton as bs
     from . import cycle_table as ct
+    from . import pipeline
     from .build_tog import ir
-    from ..codegen.riscv.to_vcix import encode
-    from ..passes.utils.liveness import lower_program_ids
+    from .tog_state import TogState
 
     postvcix = kernel_object.artifact(workdir, "target_specific_ir")
     ctx = ir.Context()
     ctx.allow_unregistered_dialects = True
     with ctx:
         module = ir.Module.parse(open(postvcix).read(), ctx)
-        encode(module, machine.subtarget())
-        lower_program_ids(module)
-        bs.build_skeleton(module, stamped=postvcix, on_chip=on_chip)
+        pipeline.run(module, TogState(machine.subtarget(), on_chip, postvcix), emit=emit)
         types = ct._compute_types(module)
     return ctx, module, types
 
@@ -152,7 +153,7 @@ def main(argv):
 
 
 def _pop_on_chip_ids(module):
-    """The on-chip buffer ids build_skeleton stamped on the kernel, removed from it; none when it stamped
+    """The on-chip buffer ids the T layer stamped on the kernel, removed from it; none when it stamped
     none."""
     from . import togsim_ops as ts
     from .build_tog import _find_kernel, ir
@@ -166,7 +167,7 @@ def _pop_on_chip_ids(module):
 
 
 def _pop_skippable(module):
-    """What build_skeleton stamped of the DMAs it runs only when non-empty (_guard_live_sizes), removed
+    """What the T layer stamped of the DMAs it runs only when non-empty (_guard_live_sizes), removed
     from the kernel; [] when it stamped nothing."""
     from . import togsim_ops as ts
     from .build_tog import _find_kernel, ir
@@ -179,7 +180,7 @@ def _pop_skippable(module):
 
 
 def _pop_positions(module):
-    """Each gather's positions entry build_skeleton stamped on the kernel (kernel_object.GATHER_POSITIONS),
+    """Each gather's positions entry the T layer stamped on the kernel (kernel_object.GATHER_POSITIONS),
     removed from it; [] when it stamped none."""
     from . import togsim_ops as ts
     from .build_tog import _find_kernel, ir
@@ -192,7 +193,7 @@ def _pop_positions(module):
 
 
 def _name_scalar_scales(spec, positions):
-    """`positions` with each scale build_skeleton read from a kernel argument ({arg}) stated by the scalar's name
+    """`positions` with each scale the T layer read from a kernel argument ({arg}) stated by the scalar's name
     ({scalar}), which the launch has the value of; a scale read from any other argument (a program id, a number of
     programs, a float) is refused: the host knows no value of it per program."""
     from ..contract.stop import Reason, Refused

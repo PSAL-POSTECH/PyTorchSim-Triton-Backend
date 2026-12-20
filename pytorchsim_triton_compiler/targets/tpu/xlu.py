@@ -4,6 +4,7 @@ pass."""
 
 from ...passes.utils.bank_layout import need_per_lane
 from ...passes.utils.layout_convert import fold_onto_lanes
+from ...passes.utils.math_ops import EXTREMES
 from ...passes.utils.ir_utils import build_trip_loop, const_index, elem_bits, transfer_read, transfer_write
 from ...passes.utils.vcix import bitcast, word_vector
 
@@ -12,11 +13,12 @@ from ...dialect import pytorchsim
 from . import pytorchsim_tpu  # noqa: E402
 
 # xlu.push_reduce: a tile of xlu_fold_type() folded across the lanes, by the fold each combiner makes, as the
-# kind states it once in C++ (dialect/src/lib/PyTorchSimTpuFolds.cpp), which the TritonGPU anchor reads too.
+# kind states it once in C++ (dialect/src/lib/PyTorchSimTpuFolds.cpp), which the TritonGPU anchor reads too; a
+# float minimum or maximum is named as layer 2 makes it, the pytorchsim.math op.
 # A combiner that drops a NaN the unit keeps has each lane push the fold's identity where it holds one.
 _FOLDS = pytorchsim.cross_lane_folds(pytorchsim_tpu.DIALECT)
-XLU_FOLDS = {name: f.fold for name, f in _FOLDS.items()}
-XLU_FOLDS_DROPPING_NAN = frozenset(name for name, f in _FOLDS.items() if f.drops_nan)
+XLU_FOLDS = {EXTREMES.get(name, name): f.fold for name, f in _FOLDS.items()}
+XLU_FOLDS_DROPPING_NAN = frozenset(EXTREMES.get(name, name) for name, f in _FOLDS.items() if f.drops_nan)
 
 
 def xlu_fold_type():

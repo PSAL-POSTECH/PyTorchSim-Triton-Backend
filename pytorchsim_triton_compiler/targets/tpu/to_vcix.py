@@ -151,7 +151,7 @@ def _sfu(opcode, imm):
 def _eup_push(op):
     """EUP (the v6e's, examples/tpuv6e): sfu_push is sf.vc.vv opcode 3 reading vs2, its 11:7 immediate the
     function (EUP_FUNCTION, 2^x unsaid), vl the vector's length."""
-    from .lower_vector_functions import EUP_FUNCTION
+    from .lower_math import EUP_FUNCTION
     x = op.operands[0]
     fn = _str(op.attributes[EUP_FUNCTION]) if EUP_FUNCTION in op.attributes else "exp2"
     if fn not in EUP_ENCODINGS:

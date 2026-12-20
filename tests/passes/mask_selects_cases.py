@@ -1,7 +1,7 @@
-"""lower_vector_functions settles a causal mask's selects before the SFU ops are placed: a loop whose
+"""lower_selects settles a causal mask's selects before the lane number is lowered: a loop whose
 trips settle a select alike is cut into one loop per run of such trips, each select folded to what it
 picks there; a running max of a value made outside the loop is folded once before it; a select by a
-compare of i32 vectors whose difference fits in an i32 is made of the difference's sign; and a
+compare of i32 vectors whose difference fits in an i32 is made of the difference's sign; and (lower_broadcasts) a
 one-element vector spread over a register group is spread over one register and concatenated. A select
 whose compare can overflow keeps its mask.
     python3 tests/passes/mask_selects_cases.py        exit 0 iff every case holds"""
@@ -14,7 +14,7 @@ from pytorchsim_triton_compiler import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import lower_vector_functions as lvf  # noqa: E402
+from pytorchsim_triton_compiler.targets.tpu import lower_broadcasts, lower_selects  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 
 # Row 3's causal mask over 8 trips of one column each: trips 0..3 keep x, 4..7 take -inf; the max
@@ -61,12 +61,13 @@ _SPREAD = """func.func @f(%m: memref<1xf32>, %o: memref<64xf32>) {
 
 
 def _run(src):
-    """`src` through lower_vector_functions on the v6e, in the current context; its ops. The module
+    """`src` through lower_selects and lower_broadcasts on the v6e, in the current context; its ops. The module
     must verify after: a cut loop's offset counter feeds affine loads, which take only a dim (the
     next stage parses the module again and fails on anything else)."""
     with ir.Location.unknown():
         m = ir.Module.parse("module {\n" + src + "\n}\n")
-        lvf.run(m, subtarget=machine.subtarget())
+        lower_selects.run(m, subtarget=machine.subtarget())
+        lower_broadcasts.run(m, subtarget=machine.subtarget())
         assert m.operation.verify()
         return [o for o in walk(m.operation)], m
 

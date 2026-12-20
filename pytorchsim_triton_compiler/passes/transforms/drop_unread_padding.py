@@ -11,6 +11,7 @@ from ..utils.ir_utils import (
     CONDITION_VALUES, FOR_ARGS, FOR_INITS, attrs_of, const_int, funcs, indexing_maps, int_array,
     lanes_of_module, op_of, parallel_iterator, producer, reduction_iterator, walk)
 from ..utils.liveness import interval, program_ids
+from ..utils.math_ops import EXTREMES
 from .fuse_elementwise_ops import CASTS, folds_lanes
 from .. import pass_name
 
@@ -33,8 +34,8 @@ _FOLD_LT = (2, 6)            # arith.cmpi predicates slt, ult
 _IDENTITY = {
     "arith.addf": lambda v: v == 0.0, "arith.addi": lambda v: v == 0,
     "arith.mulf": lambda v: v == 1.0, "arith.muli": lambda v: v == 1,
-    "arith.maxnumf": lambda v: v == -math.inf, "arith.maximumf": lambda v: v == -math.inf,
-    "arith.minnumf": lambda v: v == math.inf, "arith.minimumf": lambda v: v == math.inf,
+    "arith.maxnumf": lambda v: v == -math.inf, EXTREMES["arith.maximumf"]: lambda v: v == -math.inf,
+    "arith.minnumf": lambda v: v == math.inf, EXTREMES["arith.minimumf"]: lambda v: v == math.inf,
 }
 
 # on an elementwise copy whose mask folded and that stays: why its readers do not read its input

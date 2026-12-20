@@ -82,7 +82,11 @@ def a_broadcast_of_a_uniform_row_is_copied_in_lane():
 def a_fold_result_also_stored_is_copied_in_lane():
     moves, views = _lowered(f"%d: memref<2x16xf32, 1>, %u: {U}, %b: {B}, %o: memref<16xf32>", f"""
   %c0 = arith.constant 0 : index
-  "pytorchsim.distributed_reduction"(%d, %u) <{{by = "arith.maximumf"}}>
+  "pytorchsim.distributed_reduction"(%d, %u) ({{
+    ^bb0(%ca: f32, %cb: f32):
+      %cc = arith.maximumf %ca, %cb : f32
+      "pytorchsim.yield"(%cc) : (f32) -> ()
+  }})
       : (memref<2x16xf32, 1>, {U}) -> ()
   "pytorchsim.transfer"(%o, %c0, %u, %c0, %c0) <{{direction = #pytorchsim<direction store>,
       dram_arg = 3 : i64,

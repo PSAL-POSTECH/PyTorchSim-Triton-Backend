@@ -64,7 +64,8 @@ _refuse_a_stale_build()
 _load_generated("_pytorchsim_ops_gen")
 from ._pytorchsim_ops_gen import *  # noqa: E402,F401,F403
 from ._pytorchsim_ops_gen import (  # noqa: E402,F401
-    BankViewOp, RuntimeAttributeOp, TransferOp, WaitOp)
+    BankViewOp, RuntimeAttributeArrayOp, RuntimeAttributeElementOp, RuntimeAttributeIndexOp,
+    RuntimeAttributeScalarOp, TransferOp, WaitOp)
 _TABLE = _load_generated("_pytorchsim_operands")
 # The enum bindings import `..ir` as upstream's dialect modules do, so they load beside those.
 Direction = _load_from_build("_pytorchsim_enum_gen", "_pytorchsim_enum_gen.py", "mlir.dialects").Direction

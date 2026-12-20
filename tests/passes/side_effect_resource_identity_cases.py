@@ -61,7 +61,9 @@ def a_copy_into_the_buffer_keeps_two_loads_apart():
 
 
 def a_fold_into_the_buffer_keeps_two_loads_apart():
-    assert _reads_left(LOAD, f'"pytorchsim.distributed_reduction"(%s, %m) <{{by = "arith.addf"}}> '
+    assert _reads_left(LOAD, f'"pytorchsim.distributed_reduction"(%s, %m) ({{\n'
+                             f'      ^bb0(%ca: f32, %cb: f32):\n        %cc = arith.addf %ca, %cb : f32\n'
+                             f'        "pytorchsim.yield"(%cc) : (f32) -> ()\n    }}) '
                              f': ({BUF}, {BUF}) -> ()') == 2
 
 

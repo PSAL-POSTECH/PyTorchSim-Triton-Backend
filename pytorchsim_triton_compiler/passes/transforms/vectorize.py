@@ -6,14 +6,13 @@ import math
 from collections import namedtuple
 
 from ..utils.bank_layout import (
-    DISTRIBUTED_REDUCTION_OP, REDUCTION_BY, bank_strides, in_scratchpad, is_uniform, lane_split,
+    DISTRIBUTED_REDUCTION_OP, bank_strides, in_scratchpad, is_uniform, lane_split,
     why_no_lane_axis)
 from ..utils.ir_utils import (
     attr_is, attrs_of, build_vector_body, const_index, ends_lifetime, funcs, int_array, is_memref, is_view,
     name_of, op_of, walk)
+from ..utils.math_ops import is_elementwise
 from ..utils.vector_loops import REDUCE_KIND, VECTOR_LOOP
-
-VECTORISABLE = ("arith", "math")
 
 LANE_LOOP = "pytorchsim.lane_loop"
 
@@ -69,10 +68,10 @@ def run(module, lanes, **_):
 def _rewrite_lane_folds(module):
     """A reduce whose input rides the lanes and whose result sits in one bank folds the lanes away: it
     is no nest but a DISTRIBUTED_REDUCTION_OP for the machine's lowering, which combines its result with the
-    destination's by the body's one op (REDUCTION_BY). The anchor keeps a reduce on
+    destination's by the body's one op, as its combiner region. The anchor keeps a reduce on
     the lanes only when the machine folds it, so only the lane axis is reduced and the body is that
     combine alone; anything else broke that promise."""
-    from mlir.ir import InsertionPoint, Operation, StringAttr
+    from mlir.ir import InsertionPoint, Operation
     for red in [o for o in walk(module.operation) if o.name == "linalg.reduce"]:
         if len(red.operands) != 2 or not all(is_memref(v) for v in red.operands):
             continue
@@ -89,8 +88,13 @@ def _rewrite_lane_folds(module):
                         and list(body[1].operands) == [comb.results[0]],
                         "a reduce across the lanes is one combine of its element and its init", red)
         with InsertionPoint(red):
-            Operation.create(DISTRIBUTED_REDUCTION_OP, operands=[src, dst],
-                             attributes={REDUCTION_BY: StringAttr.get(comb.name)})
+            dist = Operation.create(DISTRIBUTED_REDUCTION_OP, operands=[src, dst], regions=1)
+            blk = dist.regions[0].blocks.append(*[a.type for a in reversed(args)])
+            with InsertionPoint(blk):
+                env = dict(zip(args, reversed(list(blk.arguments))))
+                new = Operation.create(comb.name, results=[r.type for r in comb.results],
+                                       operands=[env[v] for v in comb.operands], attributes=attrs_of(comb))
+                Operation.create("pytorchsim.yield", operands=[new.results[0]])
         red.erase()
 
 
@@ -251,7 +255,7 @@ def _get_loop_plan(op, lanes, seeds):
     body = None if op.name == "linalg.fill" else op.regions[0].blocks[0]
     for inner in (body.operations if body is not None else []):
         nm = inner.operation.name
-        if nm not in ("linalg.index", "linalg.yield") and nm.split(".")[0] not in VECTORISABLE:
+        if nm not in ("linalg.index", "linalg.yield") and not is_elementwise(nm):
             raise NotVectorisable(f"{nm} in a linalg body is not known elementwise: {op}")
     return _Plan(memrefs, n_in, body, lane_dim, rows_per_lane, active_lanes, bounds, steps, vec_len,
                  VectorType.get([vec_len], elem), pos, vec_dim, bcast, index_of, strided, reduce)
@@ -341,7 +345,7 @@ def _get_reduce_kinds(op, n_in, outs):
     seen = set(args[:n_in])
     for st in steps:
         if st.name not in ("arith.constant", "linalg.index") and (
-                st.name.split(".")[0] not in VECTORISABLE
+                not is_elementwise(st.name)
                 or any((o in inside or o in args) and o not in seen for o in st.operands)):
             return None
         seen.update(st.results)

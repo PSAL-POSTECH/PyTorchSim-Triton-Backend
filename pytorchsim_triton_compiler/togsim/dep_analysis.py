@@ -5,8 +5,8 @@ from ..dialect import pytorchsim
 from ..dialect.pytorchsim import TransferOp, is_load
 from ..passes.utils.bank_layout import in_scratchpad, is_a_scratchpad_buffer
 from ..passes.utils.ir_utils import ends_lifetime, is_memref
-from .build_tog import CORE, COMPUTE_TYPE_NAME, TogBuilder, ir
-from . import build_skeleton as _bs
+from ._mlir_util import walk_ops
+from .build_tog import CORE, COMPUTE_TYPE_NAME, TogBuilder, _build, _collect_dma_nodes, ir
 
 
 def _carried_into(arg):
@@ -220,10 +220,10 @@ def analyze(module):
     """(nodes, edges) of the TOG: each node's buffers, and an edge from a reader
     to the last writer of what it reads."""
     builder = TogBuilder()
-    _bs._build(module, builder)
+    _build(module, builder)
 
     nodes = []
-    dma_nodes = [dn for dn in dict.fromkeys(_bs._collect_dma_nodes(builder).values())
+    dma_nodes = [dn for dn in dict.fromkeys(_collect_dma_nodes(builder).values())
                  if hasattr(dn, "is_write")]
     for dn in dma_nodes:
         buf = _dma_buffer(builder, dn)
@@ -281,7 +281,7 @@ def _main():
         module = ir.Module.parse(open(path).read(), ctx)
         nodes, edges = analyze(module)
         pos = {}
-        for k, o in enumerate(_bs.walk_ops(module.body)):
+        for k, o in enumerate(walk_ops(module.body)):
             pos[o.operation] = k
     print("=== nodes ===")
     for i, n in enumerate(nodes):

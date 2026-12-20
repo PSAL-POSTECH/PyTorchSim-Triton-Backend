@@ -14,7 +14,7 @@ from ...dialect.pytorchsim import effects_of  # noqa: E402
 from ...passes.utils.ir_utils import (
     clone_ops, const_index, const_int, loop_bounds, producer, trip_count, walk)
 from . import mxu  # noqa: E402
-from .lower_vector_functions import POP, PUSH  # noqa: E402
+from .lower_math import POP, PUSH  # noqa: E402
 
 EUP_PIPELINE = "pytorchsim.eup_pipeline"
 

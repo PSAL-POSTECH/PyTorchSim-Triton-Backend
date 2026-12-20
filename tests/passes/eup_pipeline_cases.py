@@ -15,7 +15,7 @@ from mlir import ir  # noqa: E402
 from mlir.dialects import arith  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu import pytorchsim_tpu  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import lower_vector_functions as lvf  # noqa: E402
+from pytorchsim_triton_compiler.targets.tpu import lower_math as lvf, lower_packed_access as lpa  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu import schedule_vpu_stream as svs  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.vector_loops import VECTOR_LOOP  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
@@ -167,7 +167,7 @@ def _bound(holds):
         m = ir.Module.parse(f'''module {{ func.func @f(%m: memref<8192xf32>) {{
   affine.for %i = 0 to 8192 step 8192 {{
     %x = affine.vector_load %m[%i] : memref<8192xf32>, vector<8192xf32>
-    %y = math.exp %x : vector<8192xf32>
+    %y = "pytorchsim.math.exp"(%x) : (vector<8192xf32>) -> vector<8192xf32>
     affine.vector_store %y, %m[%i] : memref<8192xf32>, vector<8192xf32>
   }} {{{VECTOR_LOOP}}}
   return
@@ -189,7 +189,7 @@ def an_eup_that_holds_every_lmul_or_says_nothing_leaves_the_loop_alone():
 
 
 class _Machine:
-    """What lower_vector_functions reads of a subtarget: its VLEN and its coprocessor block."""
+    """What lower_math reads of a subtarget: its VLEN and its coprocessor block."""
     def __init__(self, cp):
         self.vlen_bits, self.cp, self.vector_lanes = VLEN, cp, 128
 
@@ -199,15 +199,15 @@ def _lowered_exp(cp):
     with ir.Context() as ctx, ir.Location.unknown():
         ctx.allow_unregistered_dialects = True
         m = ir.Module.parse('''module { func.func @f(%x: vector<32xf32>) -> vector<32xf32> {
-  %y = math.exp %x : vector<32xf32>
+  %y = "pytorchsim.math.exp"(%x) : (vector<32xf32>) -> vector<32xf32>
   return %y : vector<32xf32>
 } }''')
         lvf.run(m, subtarget=_Machine(cp))
         ops = list(walk(m.operation))
         why = [ir.StringAttr(o.attributes[svs.EUP_PIPELINE]).value for o in ops
                if o.name == "func.func" and svs.EUP_PIPELINE in o.attributes]
-        return (sum(o.name == svs.PUSH for o in ops), sum(o.name == lvf.SFU_FUNCTIONS["math.exp"] for o in ops),
-                why[0] if why else None)
+        sfu_exp = lvf.SFU_FUNCTIONS[lvf.FUNCTIONS["math.exp"]]
+        return (sum(o.name == svs.PUSH for o in ops), sum(o.name == sfu_exp for o in ops), why[0] if why else None)
 
 
 def an_exp_goes_to_the_eup_on_a_machine_that_states_it():
@@ -230,7 +230,7 @@ def _exp_of_a_difference(b_in_loop):
     %a = affine.vector_load %m[%i] : memref<256xf32>, vector<32xf32>
     {make_b}
     %d = arith.subf %a, {"%b" if b_in_loop else "%bo"} : vector<32xf32>
-    %y = math.exp %d : vector<32xf32>
+    %y = "pytorchsim.math.exp"(%d) : (vector<32xf32>) -> vector<32xf32>
     affine.vector_store %y, %m[%i] : memref<256xf32>, vector<32xf32>
   }}
   return
@@ -275,7 +275,7 @@ def an_exp_loop_storing_bf16_packs_it_and_is_still_pipelined():
   return
 } }''')
         for st in [o for o in walk(m.operation) if o.name == "affine.vector_store"]:
-            lvf._rewrite_bf16_store(st)
+            lpa._rewrite_bf16_store(st)
         views = [o.opview for o in walk(m.operation)]
         assert not _any(views, arith.TruncFOp) and _any(views, pytorchsim_tpu.MiscPackOp), views
         svs.schedule(m, HOLDS, VLEN)
@@ -300,7 +300,7 @@ def a_bf16_store_whose_halves_are_no_power_of_two_packs_them_at_their_vl():
   return
 } }''')
         for st in [o for o in walk(m.operation) if o.name == "affine.vector_store"]:
-            lvf._rewrite_bf16_store(st)
+            lpa._rewrite_bf16_store(st)
         ops = list(walk(m.operation))
         views = [o.opview for o in ops]
         assert not _any(views, arith.TruncFOp) and _any(views, pytorchsim_tpu.MiscPackOp), views

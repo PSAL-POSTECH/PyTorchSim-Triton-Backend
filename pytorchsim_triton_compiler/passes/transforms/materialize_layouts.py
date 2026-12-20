@@ -8,6 +8,7 @@ from ...contract.stop import Reason, Refusal
 from ...dialect import pytorchsim
 from ..utils.bank_layout import is_uniform_shape
 from ..utils.indexing_maps import get_kept_axes, maps_of
+from ..utils.math_ops import EXTREMES, is_elementwise
 from ..utils.ir_utils import (
     FOR_ARGS, FOR_INITS, attrs_of, funcs, get_condition_forwarded, indexing_maps, int_array, is_reshape_shape,
     iterator_types, name_of, op_of, operand_segments, parallel_iterator, producer, set_indexing_maps,
@@ -657,8 +658,8 @@ def _delinearize_reduce(op):
 
 
 # The identity of each combiner: the value a fold of none of its elements is.
-_IDENTITY = {"arith.maximumf": float("-inf"), "arith.maxnumf": float("-inf"), "arith.addf": 0.0,
-             "arith.minimumf": float("inf"), "arith.minnumf": float("inf")}
+_IDENTITY = {EXTREMES["arith.maximumf"]: float("-inf"), "arith.maxnumf": float("-inf"), "arith.addf": 0.0,
+             EXTREMES["arith.minimumf"]: float("inf"), "arith.minnumf": float("inf")}
 
 
 def _build_in_lane_first(op, xs, basis):
@@ -2324,7 +2325,7 @@ def _is_cheap(op):
     """A body of arith, math and its own indices: rebuilt per lane, it reads nothing across lanes."""
     for o in op.regions[0].blocks[0].operations:
         nm = o.operation.name
-        if not (nm.startswith(("arith.", "math."))
+        if not (is_elementwise(nm)
                 or nm in ("linalg.index", "linalg.yield")):
             return False
     return True

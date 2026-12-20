@@ -1,26 +1,42 @@
 """Stage tog (--tog): what a timing simulator reads instead of running the program, from
-3-target-specific.mlir -- the tile-operation-graph (TOG) TOGSim simulates (emit_tog.py -> tog.so), every
+3-target-specific.mlir -- the tile-operation-graph (TOG) TOGSim simulates (the T layer, pipeline.py -> togsim.mlir,
+emit_tog.py -> tog.cpp, tog.so; each pass's IR in passes/t-togsim/ with --dump-passes), every
 tile's compute type (tile_types.json), and the one-tile binary gem5 times (cycle_binary.py ->
 tog/3-target-specific.sample.mlir, tog/4-codegen.sample.mlir, codegen/cycle.*, cycle_bin)."""
+import os
+
 from . import llvm_version  # noqa: F401 -- refuses an LLVM the passes are not written against
 
 
+LAYER_DIR = "passes/t-togsim"
+
+
 def recipe():
-    return ["3-target-specific.mlir -> tog.cpp -> tog.so, tile_types.json",
+    from ..passes import names
+    from .pipeline import TO_TOG
+    return ["3-target-specific.mlir -> " + " -> ".join(names(TO_TOG)) + " -> togsim.mlir -> tog.cpp -> tog.so, tile_types.json",
             "3-target-specific.mlir -> tog/3-target-specific.sample.mlir -> tog/4-codegen.sample.mlir -> codegen/cycle.* -> cycle_bin"]
 
 
 def run(ctx):
     from . import cycle_binary, emit_tog
     from ..driver import machine, timer
-    from ..driver.stage import StageError
+    from ..driver.stage import StageError, dumps_passes
+    from ..passes.lower import pass_dir_for
     from ..targets import target_name
     if target_name(machine.subtarget()) != "tpu":
         raise StageError("tog", f"the TOG is the tpu target's: this run lowers with {target_name(machine.subtarget())}")
     from .lower_to_emitc import finish_so
     pending = []
+    pass_dir = pass_dir_for(ctx, LAYER_DIR)
+
+    def emit(stem, module):
+        if dumps_passes(ctx):
+            with open(os.path.join(pass_dir, f"{stem}.mlir"), "w") as f:
+                f.write(str(module))
+
     with timer.PROF.step("emit-tog"):
-        cpp, types = emit_tog.emit_tog(ctx.spec, ctx.workdir, pending)
+        cpp, types = emit_tog.emit_tog(ctx.spec, ctx.workdir, pending, emit)
     try:
         elf = cycle_binary.build_cycle_binary(ctx)
     except BaseException:

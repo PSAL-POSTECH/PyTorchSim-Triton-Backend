@@ -22,6 +22,7 @@ from pytorchsim_triton_compiler.passes.transforms import legalize_vectors
 from pytorchsim_triton_compiler.codegen.riscv import pytorchsim_to_llvm
 from pytorchsim_triton_compiler.passes import lower
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.passes.utils.math_ops import EXTREMES  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.register_groups import LaneBroadcastRefused, LaneReductionRefused
 
 T = machine.subtarget()
@@ -36,8 +37,8 @@ COMBINE = {"add": ("arith.addf", "arith.addi"), "maxnumf": ("arith.maxnumf", Non
            "minnumf": ("arith.minnumf", None), "maximumf": ("arith.maximumf", None),
            "maxsi": (None, "arith.maxsi"), "minui": (None, "arith.minui"),
            "xor": (None, "arith.xori"), "mul": ("arith.mulf", "arith.muli")}
-COMBINER = {"arith.mulf": arith.MulFOp, "arith.muli": arith.MulIOp, "arith.maximumf": arith.MaximumFOp,
-            "arith.addf": arith.AddFOp}
+COMBINER = {"arith.mulf": "arith.mulf", "arith.muli": "arith.muli", "arith.maximumf": EXTREMES["arith.maximumf"],
+            "arith.addf": "arith.addf"}
 
 
 def _object(text, d):
@@ -260,7 +261,7 @@ def a_kind_with_no_rvv_reduction_keeps_the_halving_tree():
             assert _count(m, vector.ShuffleOp) == 0, (kind, elem, m)
             st = [o for o in walk(m.operation) if isinstance(o.opview, affine.AffineVectorStoreOp)]
             v = st[-1].operands[0]
-            assert ir.VectorType(v.type).shape == [1] and isinstance(v.owner.opview, comb), (kind, elem, v)
+            assert ir.VectorType(v.type).shape == [1] and v.owner.name == comb, (kind, elem, v)
 
 
 def a_lane_reduction_with_no_rvv_instruction_is_refused():

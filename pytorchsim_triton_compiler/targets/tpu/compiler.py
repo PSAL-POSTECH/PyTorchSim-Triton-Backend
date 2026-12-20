@@ -3,20 +3,21 @@ package; to_vcix encodes their ops as VCIX instructions."""
 from . import pytorchsim_tpu
 from ..compiler import Target
 from . import (
-    xlu, legalize_transfers, lower_convert_layout, lower_dma, lower_distributed_reduction, lower_extremes,
-    lower_gather, lower_dot, lower_lane_id, lower_vector_functions, schedule_mxu_stream, schedule_vpu_stream,
-    to_vcix)
+    xlu, legalize_transfers, lower_broadcasts, lower_convert_layout, lower_dma, lower_distributed_reduction,
+    lower_gather, lower_dot, lower_lane_id, lower_math, lower_packed_access, lower_selects, schedule_mxu_stream,
+    schedule_vpu_stream, to_vcix)
 
 
 class TpuTarget(Target):
     """The TPU: the 20-slot descriptor DMA, the XLU's moves, the MXU, SFU, lane-index unit and XLU rules, the
     MXU's and EUP's schedules. LOWER_PASSES: one rule per op family of the units, the layout converts onto the
-    XLU first and the Misc unit's minimum and maximum last, then the transfers' waits and their cut to the
-    descriptor's axes, then the MXU's and EUP's schedules."""
+    XLU first, the selects, broadcasts and bf16 accesses made fit for them (before the lane number, which the
+    selects read) and the math functions last, then the transfers' waits and their cut to the descriptor's axes,
+    then the MXU's and EUP's schedules."""
 
-    LOWER_PASSES = (lower_convert_layout, lower_dot, lower_vector_functions, lower_lane_id, lower_distributed_reduction,
-                    lower_gather, lower_extremes, legalize_transfers, schedule_mxu_stream,
-                    schedule_vpu_stream)
+    LOWER_PASSES = (lower_convert_layout, lower_dot, lower_selects, lower_broadcasts, lower_lane_id,
+                    lower_packed_access, lower_distributed_reduction, lower_gather, lower_math, legalize_transfers,
+                    schedule_mxu_stream, schedule_vpu_stream)
 
     @property
     def TO_CUSTOM(self):
@@ -43,5 +44,5 @@ class TpuTarget(Target):
         return lower_dma.sram_footprints(op, vectorlane, interval_of)
 
     def max_lmul(self, loop):
-        return lower_vector_functions.max_lmul(loop)
+        return lower_math.max_lmul(loop)
 

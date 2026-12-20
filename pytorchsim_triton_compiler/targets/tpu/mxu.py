@@ -17,6 +17,7 @@ from ...passes.utils.ir_utils import (
     transfer_read, transfer_write, view_source, writes_through_this_operand, zero_of)
 from ...passes.utils.liveness import interval, program_ids  # noqa: E402,F401
 from ...passes.utils.matmul import KEPT_APART  # noqa: E402
+from ...passes.utils.math_ops import is_elementwise  # noqa: E402
 from ...passes.utils.vector_loops import REDUCE_KIND  # noqa: E402
 
 Pops = namedtuple("Pops", "rows words reach")
@@ -209,9 +210,6 @@ _LOADS = ("affine.vector_load", "vector.load")
 _STORES = ("affine.vector_store", "vector.store")
 
 
-_ELEMENTWISE_DIALECTS = ("arith", "math")
-
-
 _SPLATS = ("vector.broadcast", "vector.splat")
 
 
@@ -243,13 +241,13 @@ _COUNTED = {"arith.addi": 0, "arith.muli": 1, "arith.xori": 0}
 
 
 def _is_aligned(o):
-    return o.name.split(".")[0] in _ELEMENTWISE_DIALECTS or o.name in _ALIGNED
+    return is_elementwise(o.name) or o.name in _ALIGNED
 
 
 def find_epilogue(op, g, c, ip):
     """The first loop after `op`, past nothing but ops of no effect that make values from values
     (elementwise, _ALIGNED), when it reads C's elements only to write each, through elementwise
-    ops (by dialect, _ELEMENTWISE_DIALECTS: effects_on could say an op has no effect, not that it
+    ops (by dialect, is_elementwise: effects_on could say an op has no effect, not that it
     is elementwise), to the same element of one other buffer, or to fold them along each row of C (_Reduction). The
     loops around its innermost may make, a row at a time, what the row's elements take."""
     o = epilogue_loop(op)
@@ -846,7 +844,7 @@ def _carried_to(load, buf, op):
                 reads.add(_access(x))
         elif x.name in _STORES:
             stores.append(x)
-        elif x.name not in _NEST_OPS and x.name.split(".")[0] not in _ELEMENTWISE_DIALECTS:
+        elif x.name not in _NEST_OPS and not is_elementwise(x.name):
             return None
     if not stores:
         return None

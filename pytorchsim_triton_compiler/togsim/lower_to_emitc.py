@@ -156,7 +156,7 @@ def _strip_aux(module, keep=None):
 
 
 def _buffer_count(kernel):
-    """How many buffer ids the kernel names (build_skeleton's count), taken off the kernel."""
+    """How many buffer ids the kernel names (the T layer's count), taken off the kernel."""
     attrs = kernel.operation.attributes
     n = ir.IntegerAttr(attrs[ts.ATTR_BUFFER_COUNT]).value
     del attrs[ts.ATTR_BUFFER_COUNT]
@@ -177,7 +177,7 @@ def _attr(i):
 
 
 def _runtime_attribute_ranks(kernel):
-    """The rank of each runtime attribute by id (build_skeleton's table), taken off the kernel."""
+    """The rank of each runtime attribute by id (the T layer's table), taken off the kernel."""
     attrs = kernel.operation.attributes
     if ts.ATTR_RUNTIME_ATTRIBUTES not in attrs:
         return []
@@ -403,7 +403,7 @@ def _rewrite_signature(kernel, ctx):
                 else "the TOG would need its value, and shape_args carries "
                      "the grid extents and the integer scalars only")
         raise ValueError(
-            f"kernel arg {i} ({arg.type}) still used after build_skeleton, by "
+            f"kernel arg {i} ({arg.type}) still used after the T layer, by "
             f"`{str(uses[0].owner).split(chr(10))[0].strip()[:60]}` -- {what}")
     for i in reversed(range(len(block.arguments))):
         block.erase_argument(i)
@@ -940,12 +940,13 @@ def main(argv):
                         help="the bytes per lane every dispatch states (the ELF's .spad)")
     args = parser.parse_args(argv[1:])
 
-    from . import build_skeleton as bs
+    from . import pipeline
+    from .tog_state import TogState
     ctx = ir.Context()
     ctx.allow_unregistered_dialects = True
     with ctx:
         module = ir.Module.parse(open(args.input).read(), ctx)
-        bs.build_skeleton(module)
+        pipeline.run(module, TogState(), pipeline.SKELETON)
         emitc = lower_to_emitc(module, args.spad)
         if args.emit_mlir:
             open(args.emit_mlir, "w").write(str(emitc))

@@ -35,9 +35,9 @@ def the_tpu_target_is_the_v6e_s_and_the_passes_that_ask_it_open_to_custom():
     t = tpu.TpuTarget()
     assert lower.TARGET_LOWER in lower.custom_passes()
     assert [m.__name__.rsplit('.', 1)[-1] for m in t.LOWER_PASSES] == [
-        "lower_convert_layout", "lower_dot", "lower_vector_functions", "lower_lane_id", "lower_distributed_reduction",
-        "lower_gather", "lower_extremes", "legalize_transfers", "schedule_mxu_stream",
-        "schedule_vpu_stream"], t.LOWER_PASSES
+        "lower_convert_layout", "lower_dot", "lower_selects", "lower_broadcasts", "lower_lane_id",
+        "lower_packed_access", "lower_distributed_reduction", "lower_gather", "lower_math", "legalize_transfers",
+        "schedule_mxu_stream", "schedule_vpu_stream"], t.LOWER_PASSES
 
 
 def every_accelerator_a_target_lists_runs_that_target():
@@ -160,10 +160,10 @@ def the_stage_list_and_the_log_name_the_passes_that_ask_the_target():
     env = dict(os.environ, PYTORCHSIM_COMPILE_TARGET="tpuv6e")
     out = subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"),
                           "--list-stages"], env=env, capture_output=True, text=True).stdout
-    assert ("pytorchsim-lower-convert-layout -> pytorchsim-lower-dot -> pytorchsim-lower-vector-functions -> "
-            "pytorchsim-lower-lane-id -> "
+    assert ("pytorchsim-lower-convert-layout -> pytorchsim-lower-dot -> pytorchsim-lower-selects -> "
+            "pytorchsim-lower-broadcasts -> pytorchsim-lower-lane-id -> pytorchsim-lower-packed-access -> "
             "pytorchsim-lower-distributed-reduction -> pytorchsim-lower-gather -> "
-            "pytorchsim-lower-extremes -> pytorchsim-legalize-transfers -> pytorchsim-schedule-mxu-stream -> "
+            "pytorchsim-lower-math -> pytorchsim-legalize-transfers -> pytorchsim-schedule-mxu-stream -> "
             "pytorchsim-schedule-vpu-stream") in out, out
     assert "-> 3-target-specific.mlir" in out and "convert-to-vcix -> convert-pytorchsim-extern-to-vcix -> " in out, out
     with tempfile.TemporaryDirectory() as d:
@@ -239,7 +239,8 @@ def a_target_s_lane_reduces_are_stated_once_and_the_anchor_reads_them_by_its_dia
     from pytorchsim_triton_compiler import frontend
     from pytorchsim_triton_compiler.targets.tpu import xlu
     folds = pytorchsim.cross_lane_folds(pytorchsim_tpu.DIALECT)
-    assert xlu.XLU_FOLDS == {name: f.fold for name, f in folds.items()}, xlu.XLU_FOLDS
+    from pytorchsim_triton_compiler.passes.utils.math_ops import EXTREMES
+    assert xlu.XLU_FOLDS == {EXTREMES.get(name, name): f.fold for name, f in folds.items()}, xlu.XLU_FOLDS
     assert xlu.XLU_FOLDS_DROPPING_NAN == {"arith.maxnumf", "arith.minnumf"}, xlu
     assert frontend.anchor_options() == f"target={pytorchsim_tpu.DIALECT}"
     try:
