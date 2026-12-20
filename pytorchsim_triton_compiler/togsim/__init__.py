@@ -1,6 +1,6 @@
 """Stage tog (--tog): what a timing simulator reads instead of running the program, from
 3-target-specific.mlir -- the tile-operation-graph (TOG) TOGSim simulates (the T layer, pipeline.py -> togsim.mlir,
-emit_tog.py -> tog.cpp, tog.so; each pass's IR in passes/t-togsim/ with --dump-passes), every
+emit_tog.py -> tog.cpp, tog.so; each pass's IR in passes/tog/ with --dump-passes), every
 tile's compute type (tile_types.json), and the one-tile binary gem5 times (cycle_binary.py ->
 tog/3-target-specific.sample.mlir, tog/4-codegen.sample.mlir, codegen/cycle.*, cycle_bin)."""
 import os
@@ -8,7 +8,7 @@ import os
 from . import llvm_version  # noqa: F401 -- refuses an LLVM the passes are not written against
 
 
-LAYER_DIR = "passes/t-togsim"
+LAYER_DIR = "passes/tog"
 
 
 def recipe():
@@ -18,13 +18,24 @@ def recipe():
             "3-target-specific.mlir -> tog/3-target-specific.sample.mlir -> tog/4-codegen.sample.mlir -> codegen/cycle.* -> cycle_bin"]
 
 
+def has_stage():
+    """Whether the machine's target has this stage (the tpu target's alone); yes when no machine is named."""
+    from ..contract.target import TargetError
+    from ..driver import machine
+    from ..targets import target_name
+    try:
+        return target_name(machine.subtarget()) == "tpu"
+    except TargetError:
+        return True
+
+
 def run(ctx):
     from . import cycle_binary, emit_tog
     from ..driver import machine, timer
     from ..driver.stage import StageError, dumps_passes
     from ..passes.lower import pass_dir_for
     from ..targets import target_name
-    if target_name(machine.subtarget()) != "tpu":
+    if not has_stage():
         raise StageError("tog", f"the TOG is the tpu target's: this run lowers with {target_name(machine.subtarget())}")
     from .lower_to_emitc import finish_so
     pending = []

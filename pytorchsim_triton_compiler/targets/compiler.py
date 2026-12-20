@@ -23,10 +23,18 @@ class Target(abc.ABC):
     DMA_DIMS = None
     INDEX_KEY = None
 
-    def lower_transfers(self, module, transfers, vectorlane):
-        """The target's DMA for each pytorchsim.transfer of `transfers`, written before it (the pass
-        drops it)."""
-        raise NotImplementedError(f"{type(self).__name__} has no DMA descriptor")
+    def read_bank(self, module, source, lane, offset, subtarget):
+        """The element of scratchpad buffer `source` at element `offset` (index value, its static offset in) of lane
+        `lane`'s bank (index value; None: the buffer's one bank), read by an op the kernel runs."""
+        raise NotImplementedError(f"{type(self).__name__} reads no lane's bank")
+
+    def is_dma_instruction(self, op):
+        """Whether `op` is one of the instructions the target's DMA is written with; none here."""
+        return False
+
+    def dma_descriptor(self, op):
+        """The descriptor operand of `op`, the instruction that configures a DMA from it; None for any other op."""
+        return None
 
     def insn(self, func7, rs1, rs2):
         """The DMA instruction as inline asm spells it."""
@@ -39,13 +47,6 @@ class Target(abc.ABC):
     def sram_footprints(self, op, vectorlane, interval_of):
         """What a transfer touches in each lane's bank, as its descriptor states it: nothing known here."""
         return [(v, None) for v in op.operands if _in_scratchpad(v)]
-
-    def lower_wait(self, op):
-        """The target's wait for pytorchsim.wait `op`, written before it (the pass drops it); none here."""
-
-    # A unit's ops. TO_VCIX maps each unit op the target's lowerings make to its encoder, fn(op), which
-    # replaces it by its VCIX instruction.
-    TO_VCIX = {}
 
     # The target's own passes, each a module with run(module, **opts), in the order they run.
     @property

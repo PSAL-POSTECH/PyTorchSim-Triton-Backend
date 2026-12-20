@@ -11,7 +11,7 @@ toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu import lower_dma  # noqa: E402
-from pytorchsim_triton_compiler.codegen.riscv import transfers_to_dma  # noqa: E402
+from pytorchsim_triton_compiler.targets.tpu import lower_transfer  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 
 pytorchsim.register()
@@ -44,7 +44,7 @@ def _module(kind, sram_t, dram_strides, masked=None, gather=None):
 def _lowered(text):
     m = ir.Module.parse(text)
     assert m.operation.verify()
-    transfers_to_dma.run(m, vectorlane=LANES)
+    lower_transfer.run(m, vectorlane=LANES)
     return m
 
 

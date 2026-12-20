@@ -6,7 +6,7 @@ include "mlir/Interfaces/SideEffectInterfaces.td"
 include "mlir/Interfaces/ViewLikeInterface.td"
 
 // The tpu target's own ops: what its passes make (convert-pytorchsim-to-pytorchsim-tpu),
-// written as VCIX by convert-to-vcix. No common pass makes or reads one.
+// written as VCIX by tpu-to-vcix. No common pass makes or reads one.
 def PyTorchSimTpu_Dialect : Dialect {
   let name = "pytorchsim_tpu";
   let summary = "The tpu target's units' own ops.";
@@ -27,30 +27,6 @@ def PyTorchSimTpu_MiscLaneIdxOp : PyTorchSimTpu_Op<"misc.lane_idx"> {
   let summary = "Each lane's own number, read from the Misc unit (vlane_idx), `vl` elements of it.";
   let arguments = (ins AnyTypeOf<[I32, I64]>:$vl);
   let results = (outs AnyVectorOfAnyRank:$idx);
-}
-
-def PyTorchSimTpu_MiscPackOp : PyTorchSimTpu_Op<"misc.pack"> {
-  let summary = "bf16 of `lo`'s f32 then `hi`'s, rounded to nearest even, two to a word (vpack).";
-  let arguments = (ins AnyVectorOfAnyRank:$lo, AnyVectorOfAnyRank:$hi, Optional<AnyTypeOf<[I32, I64]>>:$vl);
-  let results = (outs AnyVectorOfAnyRank:$words);
-}
-
-def PyTorchSimTpu_MiscUnpackLoOp : PyTorchSimTpu_Op<"misc.unpack_lo"> {
-  let summary = "The first `vl` bf16 of `words`' 2 * vl, widened to f32.";
-  let arguments = (ins AnyVectorOfAnyRank:$words, AnyTypeOf<[I32, I64]>:$vl);
-  let results = (outs AnyVectorOfAnyRank:$wide);
-}
-
-def PyTorchSimTpu_MiscUnpackHiOp : PyTorchSimTpu_Op<"misc.unpack_hi"> {
-  let summary = "The last `vl` bf16 of `words`' 2 * vl, widened to f32.";
-  let arguments = (ins AnyVectorOfAnyRank:$words, AnyTypeOf<[I32, I64]>:$vl);
-  let results = (outs AnyVectorOfAnyRank:$wide);
-}
-
-def PyTorchSimTpu_MiscUnpackB11Op : PyTorchSimTpu_Op<"misc.unpack_b11"> {
-  let summary = "The first `vl` bytes of `words`, each an E4M3B11FNUZ, widened to f32 (vunpack.c.0.f8e4m3b11).";
-  let arguments = (ins AnyVectorOfAnyRank:$words, AnyTypeOf<[I32, I64]>:$vl);
-  let results = (outs AnyVectorOfAnyRank:$wide);
 }
 
 def PyTorchSimTpu_MiscMinimumOp : PyTorchSimTpu_Op<"misc.minimum"> {
@@ -102,7 +78,7 @@ def PyTorchSimTpu_MxuPushOp : PyTorchSimTpu_Op<"mxu.push"> {
 }
 
 def PyTorchSimTpu_MxuMatmulOp : PyTorchSimTpu_Op<"mxu.matmul"> {
-  let summary = "Streams one register of input rows (vmatmul) into `array`, else 0; `latch` first makes staged weights active. Its outputs reach the upper half's queue only if the active weights hold upper columns.";
+  let summary = "Streams one register of input rows (vmatmul) into `array`, else 0; `latch` first makes staged weights active.";
   let arguments = (ins AnyVectorOfAnyRank:$rows, AnyTypeOf<[I32, I64]>:$vl, I64Attr:$format, BoolAttr:$latch,
                        OptionalAttr<I64Attr>:$array);
 }
@@ -125,14 +101,13 @@ def PyTorchSimTpu_XluPushOp : PyTorchSimTpu_Op<"xlu.push"> {
 }
 
 def PyTorchSimTpu_XluPushReduceOp : PyTorchSimTpu_Op<"xlu.push_reduce"> {
-  let summary = "Pushes a register the XLU combines across the lanes by `kind` (max, sum or min), on `unit`, else 0; `last` closes its tile.";
-  let arguments = (ins AnyVectorOfAnyRank:$words, AnyTypeOf<[I32, I64]>:$vl, StrAttr:$kind,
-                       OptionalAttr<I64Attr>:$unit, UnitAttr:$last);
+  let summary = "Pushes a register the XLU combines across the lanes by `kind` (max, sum or min).";
+  let arguments = (ins AnyVectorOfAnyRank:$words, AnyTypeOf<[I32, I64]>:$vl, StrAttr:$kind);
 }
 
 def PyTorchSimTpu_XluPopOp : PyTorchSimTpu_Op<"xlu.pop"> {
-  let summary = "Takes the oldest push's result of `unit`, else 0; `mode` is its push's (permute, gather, transpose, reduce).";
-  let arguments = (ins AnyTypeOf<[I32, I64]>:$vl, StrAttr:$mode, OptionalAttr<I64Attr>:$unit);
+  let summary = "Takes the oldest push's result; `mode` is its push's (permute, gather, transpose, reduce).";
+  let arguments = (ins AnyTypeOf<[I32, I64]>:$vl, StrAttr:$mode);
   let results = (outs AnyVectorOfAnyRank:$words);
 }
 

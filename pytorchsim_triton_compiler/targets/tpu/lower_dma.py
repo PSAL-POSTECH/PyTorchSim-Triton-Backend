@@ -1,11 +1,11 @@
 """lower_dma: a pytorchsim.transfer as the model's DMA, CONFIG_DESC + MVIN/MVOUT as custom-1 inline asm over
-its 20-slot descriptor, which convert-transfers-to-dma applies; a wait writes nothing (the TOG reads it)."""
+its 20-slot descriptor, which tpu-lower-transfer applies; a wait writes nothing (the TOG reads it)."""
 
 from collections import namedtuple
 
 from ...dialect.pytorchsim import POINTER_TILE_BASE, Direction, direction_of, walked_shape
 from ...passes.utils.ir_utils import elem_bytes, strides_and_offset, _i64_signed
-from ...passes.utils.bank_layout import is_uniform, row_major
+from ...passes.utils.bank_layout import bank_block_strides, is_uniform, row_major
 from ...passes.utils.descriptor import TransferFacts, is_pad_chunk
 
 DMA_DIMS = 4
@@ -290,6 +290,41 @@ class _Tx(TransferFacts):
         _build_dma_asm(self.dma_type, dram_addr, scratchpad_addr)
 
 
+def is_dma_instruction(op):
+    """Whether `op` is a CONFIG_DESC, MVIN or MVOUT: an inline asm whose text is what insn writes for one."""
+    from mlir.ir import StringAttr
+    return op.name == "llvm.inline_asm" and StringAttr(op.attributes["asm_string"]).value in {
+        insn(f, "$0", "$1") for f in (CONFIG_DESC, MVIN, MVOUT)}
+
+
+def dma_descriptor(op):
+    """The descriptor pointer of `op` when it is a CONFIG_DESC, else None."""
+    from mlir.ir import StringAttr
+    if is_dma_instruction(op) and StringAttr(op.attributes["asm_string"]).value == insn(CONFIG_DESC, "$0", "$1"):
+        return op.operands[0]
+    return None
+
+
+def read_bank(source, lane, offset, subtarget):
+    """The element of scratchpad buffer `source` at element `offset` of lane `lane`'s bank, loaded through the
+    address the banks lay out in memory: lane 0's bank, then `subtarget.spad_size` bytes on, each next lane's."""
+    from mlir.dialects import arith, memref
+    from mlir.ir import IndexType, IntegerAttr, IntegerType, MemRefType, Operation, Type
+    idx, i64 = IndexType.get(), IntegerType.get_signless(64)
+    elem = MemRefType(source.type).element_type
+
+    def mul(v, n):
+        return arith.MulIOp(v, arith.ConstantOp(idx, IntegerAttr.get(idx, n)).result).result
+
+    at = mul(offset, elem_bytes(elem))
+    if lane is not None:
+        at = arith.AddIOp(at, mul(lane, subtarget.spad_size)).result
+    addr = arith.AddIOp(memref.ExtractAlignedPointerAsIndexOp(source).result, at).result
+    ptr = Operation.create("llvm.inttoptr", results=[Type.parse("!llvm.ptr")],
+                           operands=[arith.IndexCastOp(i64, addr).result]).results[0]
+    return Operation.create("llvm.load", results=[elem], operands=[ptr]).results[0]
+
+
 def sram_footprints(op, vectorlane, interval_of):
     """(memref, [lo, hi) of its elements from its buffer's start, or None) of each scratchpad side
     the descriptor `_build_direct` writes for transfer `op` reaches in one lane, the DMA's own walk
@@ -330,8 +365,7 @@ def walk(op, vectorlane):
 def _descriptor_depth(shape4, scratchpad4, vsa, lanes):
     """How many elements of one lane's bank, from the spad address on, the DMA walks for a
     descriptor of `shape4` and `scratchpad4` that spreads dim `vsa` over `lanes`."""
-    outer = -(-shape4[vsa] // (LANE_STRIDE * lanes))
-    block = [s // shape4[vsa] * LANE_STRIDE * outer if s > scratchpad4[vsa] else s for s in scratchpad4]
+    outer, block = bank_block_strides(shape4, scratchpad4, vsa, lanes)
     dims = [LANE_STRIDE if i == vsa else d for i, d in enumerate(shape4)]
     last = block[vsa] * LANE_STRIDE * (outer - 1)
     return last + sum(b * (d - 1) for b, d in zip(block, dims)) + 1

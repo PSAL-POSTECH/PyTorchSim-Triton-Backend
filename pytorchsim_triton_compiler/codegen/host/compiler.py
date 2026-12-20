@@ -1,4 +1,4 @@
-"""HostCodegen: TO_LLVM widens bf16 and fp8 and lowers to LLVM for the machine it runs on; build makes the native executable."""
+"""HostCodegen: TO_LLVM lowers to LLVM for the machine it runs on; build makes the native executable."""
 from ..base import Codegen
 
 
@@ -8,8 +8,8 @@ class HostCodegen(Codegen):
 
     @property
     def TO_LLVM(self):
-        from . import pytorchsim_to_llvm, widen_lowp
-        return [widen_lowp, pytorchsim_to_llvm]
+        from . import pytorchsim_to_llvm
+        return [pytorchsim_to_llvm]
 
     def build(self, ctx):
         from ...contract import host_cpu

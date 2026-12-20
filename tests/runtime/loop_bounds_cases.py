@@ -6,7 +6,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import pytorchsim_triton_compiler  # noqa: E402,F401
-from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
+from pytorchsim_triton_compiler.dialect import pytorchsim, togsim  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import loop_bounds, trip_count  # noqa: E402
 from pytorchsim_triton_compiler.togsim.build_tog import TogBuilder, _rewrite_loop_steps, ir
 
@@ -57,7 +57,7 @@ def _bounds(*spec):
 
 def _traced(*spec):
     def dma(args, val):
-        pytorchsim.TransferOp(None, args[0], val(0), args[1], val(0), val(0), [], [],
+        togsim.TransferOp(None, args[0], val(0), args[1], val(0), val(0), [], [],
                               pytorchsim.direction_attr(pytorchsim.Direction.load), 0, [8, 1], async_=True)
 
     def trace(loop):

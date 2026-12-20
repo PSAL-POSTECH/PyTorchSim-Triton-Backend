@@ -1,5 +1,5 @@
-"""descriptor: what a pytorchsim.transfer states that a DMA descriptor has to fit, read once for
-the pass that fits it (legalize-transfers) and the pass that writes it (convert-transfers-to-dma)."""
+"""descriptor: what a pytorchsim.transfer (or the togsim.transfer record of it) states that a DMA descriptor has to fit, read once for
+the pass that fits it (legalize-transfers) and the pass that writes it (tpu-lower-transfer)."""
 
 from ...dialect.pytorchsim import delinearized_offset, tile_shape
 from .bank_layout import bank_strides, in_scratchpad, is_uniform, why_no_lane_axis

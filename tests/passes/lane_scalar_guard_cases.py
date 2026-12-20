@@ -17,6 +17,7 @@ from pytorchsim_triton_compiler import toolchain  # noqa: E402
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.passes import lower  # noqa: E402
+from pytorchsim_triton_compiler.targets.tpu import lower_reduction  # noqa: E402
 from pytorchsim_triton_compiler.passes.analysis import verify_lane_values_stay_vector
 from pytorchsim_triton_compiler.codegen.riscv import build  # noqa: E402
 from pytorchsim_triton_compiler.passes.analysis import lane_moves  # noqa: E402
@@ -110,12 +111,11 @@ def the_guard_ends_to_llvm():
 
 
 ROW_SUM = """func.func @f(%x: memref<4x64xf32, 1>, %o: memref<4x64xf32, 1>) {
-  %z = arith.constant dense<-0.0> : vector<1xf32>
   affine.for %r = 0 to 4 {
     %v = affine.vector_load %x[%r, 0] : memref<4x64xf32, 1>, vector<64xf32>
-    %w = vector.shape_cast %v : vector<64xf32> to vector<1x64xf32>
-    %s = vector.multi_reduction <add>, %w, %z [1] : vector<1x64xf32> to vector<1xf32>
-    %b = vector.broadcast %s : vector<1xf32> to vector<64xf32>
+    %s = vector.reduction <add>, %v : vector<64xf32> into f32
+    %t = vector.broadcast %s : f32 to vector<1xf32>
+    %b = vector.broadcast %t : vector<1xf32> to vector<64xf32>
     %y = arith.subf %v, %b : vector<64xf32>
     affine.vector_store %y, %o[%r, 0] : memref<4x64xf32, 1>, vector<64xf32>
   }
@@ -153,8 +153,14 @@ def _llc_obj(ll_path, obj):
 
 
 def _object_of_mlir(text, d):
-    """`text` through TO_LLVM, mlir-translate and llc, as the build runs them: the object's path."""
+    """`text` through tpu-lower-reduction, TO_LLVM, mlir-translate and llc, as the build runs them: the object's path."""
     src, out, ll, obj = (os.path.join(d, n) for n in ("k.mlir", "l.mlir", "k.ll", "k.o"))
+    ctx = ir.Context()
+    ctx.allow_unregistered_dialects = True
+    with ctx, ir.Location.unknown():
+        m = ir.Module.parse(text)
+        lower_reduction.run(m, subtarget=T)
+        text = str(m)
     with open(src, "w") as f:
         f.write(text)
     lower.to_llvm(src, out, subtarget=T)

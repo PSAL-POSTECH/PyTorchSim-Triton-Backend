@@ -20,7 +20,7 @@ from pytorchsim_triton_compiler.targets.tpu.pytorchsim_tpu import MxuPopOp  # no
 from pytorchsim_triton_compiler.passes import dump_name  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils import matmul  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu import lower_dot  # noqa: E402
-from pytorchsim_triton_compiler.passes.transforms import legalize_vectors  # noqa: E402
+from pytorchsim_triton_compiler.targets.tpu import legalize_vectors  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 
 TILE = os.path.join(ROOT, "tests", "cases", "mechanism", "tile")

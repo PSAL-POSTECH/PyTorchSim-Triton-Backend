@@ -93,11 +93,11 @@ def _accesses(op, known, footprints, vectorlane):
     """(what, memref, [lo, hi) in its elements from its buffer's start, or None) of each access `op`
     makes of a scratchpad buffer: what its effects say it reads or writes, where its indices put it;
     an op that is no view and states nothing it does to the buffer lets its address go, unknown."""
-    from ...dialect.pytorchsim import TransferOp
+    from ...dialect.pytorchsim import TRANSFER_OPS
     scratchpad = [(k, v) for k, v in enumerate(op.operands) if in_scratchpad(v.type)]
     if not scratchpad:
         return []
-    if op.name == TransferOp.OPERATION_NAME:
+    if op.name in TRANSFER_OPS:
         if footprints is None:
             return [("transfer", v, None) for _, v in scratchpad]
         return [("transfer", v, span) for v, span in footprints(op, vectorlane, known.of)]

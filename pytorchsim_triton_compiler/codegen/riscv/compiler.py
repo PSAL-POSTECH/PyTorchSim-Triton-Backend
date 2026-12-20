@@ -1,4 +1,4 @@
-"""RiscvCodegen: TO_LLVM encodes the unit ops as VCIX, lowers to RVV and reserves .spad; build links the QEMU ELF."""
+"""RiscvCodegen: TO_LLVM encodes the kernel's vcix, lowers to RVV and reserves .spad; build links the QEMU ELF."""
 from ..base import Codegen
 
 
@@ -20,10 +20,11 @@ class RiscvCodegen(Codegen):
 
     @property
     def TO_LLVM(self):
+        from ...passes.conversion import pytorchsim_extern_to_vcix
         from ...passes.transforms import lower_runtime_attributes, materialize_scratchpad_buffers
-        from . import pytorchsim_extern_to_vcix, pytorchsim_to_llvm, to_vcix, transfers_to_dma
-        return [to_vcix, pytorchsim_extern_to_vcix, lower_runtime_attributes, materialize_scratchpad_buffers,
-                transfers_to_dma, pytorchsim_to_llvm]
+        from . import eliminate_togsim_records, pytorchsim_to_llvm
+        return [pytorchsim_extern_to_vcix, lower_runtime_attributes, materialize_scratchpad_buffers,
+                eliminate_togsim_records, pytorchsim_to_llvm]
 
     @property
     def REFUSALS(self):

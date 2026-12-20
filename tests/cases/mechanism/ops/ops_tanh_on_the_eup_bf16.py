@@ -1,5 +1,5 @@
 """gemma's softcap 30 * tanh(x / 30), bf16 in and out, its tanh pushed to the EUP two groups ahead of its pops where
-its sf.vc.v.iv was (the unpacks stay sf.vc.v.iv). Breaks if tanh goes back to its sf.vc.v.iv (the counts), or the
+its sf.vc.v.iv was. Breaks if tanh goes back to its sf.vc.v.iv (the counts), or the
 push's field is lost (the model then pushes 2^x: the values)."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 

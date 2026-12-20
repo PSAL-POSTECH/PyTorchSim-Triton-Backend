@@ -311,6 +311,7 @@ def the_skeleton_keeps_an_iter_arg_a_dma_address_runs_by():
         "  %r = scf.for %j = %c0 to %c4 step %c1 iter_args(%off = %c0) -> (index) {\n"
         f"    {_mvin('%x', 'memref<4096xf32>', '%off', '%t', 'memref<16xf32, 1>', 1)}\n"
         "    %n = arith.addi %off, %j : index\n    scf.yield %n : index\n  }")
+    m = ir.Module.parse(str(m).replace("pytorchsim.transfer", "togsim.transfer"))
     pipeline.run(m, TogState(), pipeline.SKELETON)
     loop = next(o for o in walk(m.operation) if o.name == "scf.for")
     dma = next(o for o in walk(m.operation) if o.name == ts.DMA)

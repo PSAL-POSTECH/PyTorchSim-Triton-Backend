@@ -18,7 +18,7 @@ from mlir.dialects import linalg, tensor  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils import linear_layout as L  # noqa: E402
 from pytorchsim_triton_compiler.passes.transforms import expand_unsupported_ops
-from pytorchsim_triton_compiler.passes.transforms import drop_unread_padding  # noqa: E402
+from pytorchsim_triton_compiler.passes.transforms import eliminate_unread_padding  # noqa: E402
 from pytorchsim_triton_compiler.passes.transforms import materialize_layouts  # noqa: E402
 from pytorchsim_triton_compiler.passes import transform  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import LANES_ATTR as TPW, walk  # noqa: E402
@@ -70,7 +70,7 @@ def a_module_made_for_the_machines_lanes_passes_the_check():
 def a_tile_of_other_lanes_than_its_module_says_is_refused_at_transform():
     """Breaks if transform checks only the module's attr: a 64-lane encoding in a module that says
     128 then reaches pytorchsim-materialize-layouts (which reads encodings) and
-    pytorchsim-expand-unsupported-ops/pytorchsim-drop-unread-padding (which read the attr) disagreeing."""
+    pytorchsim-expand-unsupported-ops/pytorchsim-eliminate-unread-padding (which read the attr) disagreeing."""
     l64 = "#ttg.linear<{register = [[64]], lane = [[1], [2], [4], [8], [16], [32]], warp = [], block = []}>"
     e = _transform('"%s" = %d : i32' % (TPW, machine.VECTORLANE_SIZE),
                    "    %%e = tensor.empty() : tensor<128xf32, %s>\n" % l64)
@@ -261,17 +261,17 @@ def a_scan_in_a_module_that_does_not_say_its_lanes_is_refused_by_name():
 
 
 def fit_to_numel_cuts_a_lane_axis_by_the_modules_lanes():
-    """Breaks if pytorchsim-drop-unread-padding takes the lane count it is handed (the machine's 128) instead
+    """Breaks if pytorchsim-eliminate-unread-padding takes the lane count it is handed (the machine's 128) instead
     of the module's: 384 rows of a 512-row lane axis are whole rows a lane on 128 lanes (cut), not on 256
     (kept). The 256-lane module is hypothetical; only the tpw differs between the two runs."""
-    from drop_unread_padding_cases import _REDUCE
+    from eliminate_unread_padding_cases import _REDUCE
 
     def cut(tpw):
         ctx, m = _parsed(_REDUCE.replace('"ttg.threads-per-warp" = 128', '"ttg.threads-per-warp" = %d' % tpw))
         with ctx, ir.Location.unknown():
-            drop_unread_padding.run(m, grid=(), lanes=machine.VECTORLANE_SIZE)
+            eliminate_unread_padding.run(m, grid=(), lanes=machine.VECTORLANE_SIZE)
             return [ir.RankedTensorType(o.results[0].type).shape[0] for o in walk(m.operation)
-                    if drop_unread_padding._is_fresh(o)]
+                    if eliminate_unread_padding._is_fresh(o)]
     at128, at256 = cut(128), cut(256)
     assert 384 in at128 and 384 not in at256, (at128, at256)
 

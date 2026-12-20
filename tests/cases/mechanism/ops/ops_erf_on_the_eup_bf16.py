@@ -1,10 +1,9 @@
-"""The exact GELU x / 2 * (1 + erf(x / sqrt 2)), bf16 in and out, its erf pushed to the EUP and popped, unpipelined:
-the x after the pop is the bf16 unpack's, which schedule_vpu_stream cannot make again (misc.unpack_* state no effects).
-Breaks if erf goes back to its sf.vc.v.iv, or the push's field is lost; pipelining it moves the counts to 3."""
+"""The exact GELU x / 2 * (1 + erf(x / sqrt 2)), bf16 in and out, its erf pushed to the EUP two groups ahead of its
+pops. Breaks if erf goes back to its sf.vc.v.iv (the counts), or the push's field is lost."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 N = 32768
-EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 1, '"llvm.riscv.sf.vc.v.x.se"': 1, "pytorchsim.eup_pipeline": 1}
+EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 3, '"llvm.riscv.sf.vc.v.x.se"': 3, "pytorchsim.eup_pipeline": 0}
 
 
 def kernel():

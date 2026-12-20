@@ -11,7 +11,7 @@ toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu import lower_dma  # noqa: E402
-from pytorchsim_triton_compiler.codegen.riscv import transfers_to_dma  # noqa: E402
+from pytorchsim_triton_compiler.targets.tpu import lower_transfer  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 
 pytorchsim.register()
@@ -34,10 +34,10 @@ def _module(root_t):
 
 
 def _descriptor(text):
-    """(shape4, vsa) of the one DMA descriptor convert-transfers-to-dma packs for `text`."""
+    """(shape4, vsa) of the one DMA descriptor tpu-lower-transfer packs for `text`."""
     m = ir.Module.parse(text)
     assert m.operation.verify()
-    transfers_to_dma.run(m, vectorlane=LANES)
+    lower_transfer.run(m, vectorlane=LANES)
     (g,) = [o for o in walk(m.operation) if o.name == "memref.global"
             and ir.StringAttr(o.attributes["sym_name"]).value.startswith("dma_desc_")]
     dense = ir.DenseIntElementsAttr(g.attributes["initial_value"])

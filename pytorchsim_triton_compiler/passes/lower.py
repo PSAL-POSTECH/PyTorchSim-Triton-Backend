@@ -17,7 +17,7 @@ from .utils.math_ops import RVV_MATH, RVV_NO_INSTRUCTION, STANDARD, MathUnlowere
 from .transforms import materialize_scratchpad_buffers
 from .analysis import verify_scratchpad_containment, verify_lane_values_stay_vector
 from .utils.ir_utils import module_facts, walk
-from .utils.register_groups import LaneBroadcastRefused, LaneReductionRefused
+from .utils.register_groups import LaneBroadcastRefused
 from ..dialect.pytorchsim import ConvertLayoutOp, GatherOp, LaneIdOp
 from .utils.bank_layout import DISTRIBUTED_REDUCTION_OP
 from ..targets.compiler import PassGateError
@@ -144,7 +144,7 @@ def run(ctx):
         reserved = to_llvm(custom, out, dump=dump if settled else lambda name, _: lap(name),
                            emit=emit_llvm if settled else None, subtarget=subtarget, log=ctx.log, promote=settled,
                            lap=lap)
-    except (LaneBroadcastRefused, LaneReductionRefused,
+    except (LaneBroadcastRefused,
             verify_scratchpad_containment.ScratchpadOverrun,
             materialize_scratchpad_buffers.ScratchpadAllocRefused,
             verify_lane_values_stay_vector.LaneValueMadeScalar,
@@ -208,7 +208,8 @@ def run_module_passes(in_path, out_path, passes, dump=None, emit=None, **opts):
             ran = True
             nm = pass_name(p)
             ops = list(walk(module.operation))
-            left = forbidden(nm, module, opts.get("forbids_extra"), ops)
+            left = forbidden(dump_name(p) if ".targets." in p.__name__ else nm, module,
+                              opts.get("forbids_extra"), ops)
             if left:
                 shown = ", ".join(f"{n} x{c}" for n, c, _ in left)
                 raise RuntimeError(

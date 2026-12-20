@@ -44,7 +44,7 @@ def run(module, **_):
 
 
 def _is_vcix(op):
-    """Whether `op` is a unit instruction: a vcix op, or a unit op convert-to-vcix writes as one."""
+    """Whether `op` is a unit instruction: a vcix op, or a unit op tpu-to-vcix writes as one."""
     return op.name.split(".", 1)[0] == "vcix" or op.name in _unit_ops()
 
 

@@ -16,7 +16,7 @@ from ...passes.utils import matmul as mm  # noqa: E402
 from . import pack as lib_pack  # noqa: E402
 from . import mxu  # noqa: E402
 from .to_vcix import E5M2_RD  # noqa: E402
-from .pytorchsim_tpu import MiscPackOp, MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp  # noqa: E402
+from .pytorchsim_tpu import MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp  # noqa: E402
 from ...passes.utils.bank_layout import bank_view  # noqa: E402
 from ...passes.utils.ir_utils import (
     build_trip_loop, const_index, elem_bits, transfer_read, transfer_write, zero_of)
@@ -204,7 +204,7 @@ def _groups(dots, facts, units, dead):
 def _stamp_apart(before, at, reason):
     """`reason` stamped as KEPT_APART on the first loop of the stream built between `before` and
     `at` (on its first op of no result when it has none: what makes a value can fold away), never on
-    a unit instruction, which convert-to-vcix replaces."""
+    a unit instruction, which tpu-to-vcix replaces."""
     ops = [o.operation for o in at.block.operations]
     new = ops[(ops.index(before) + 1 if before is not None else 0):ops.index(at)]
     kept = [x for x in new if not is_target_op(x)] or new
@@ -350,14 +350,6 @@ def _follows(before, op):
     if mxu.buffer_root(a) != mxu.buffer_root(b) or a.type != b.type:
         return False
     return mxu.used_between(b, before.operation, op.operation, writes=True) is None
-
-
-def _bare_bf16_cast(epi):
-    """Is the epilogue nothing but a cast of the sum to bf16, stored?"""
-    body = list(epi.body)
-    return (not epi.inputs and len(body) == 1 and body[0].name == "arith.truncf"
-            and str(ir.VectorType(body[0].results[0].type).element_type) == "bf16"
-            and epi.stored == body[0].results[0])
 
 
 def _read_after(op, buf, skip):
@@ -584,13 +576,6 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
     # The sum's last write to C is left out when nothing after the dot reads C but its epilogue,
     # which takes the sum at the pops: C would hold what nobody reads.
     u.c_read_after = u.epi is None or _read_after(op, C, u.epi.nest)
-    # An epilogue that only casts the f32 sum to bf16 goes through the unit's pack: two registers of one N
-    # tile, end to end in the buffer, rounded and packed two to a word -- the v6e's vpack -- and stored as
-    # words, so the casts take no 16-bit vtype and a pop run no vsetvli each way (see _build_pops).
-    u.dpack = None
-    if (u.epi is not None and rows == 2 * words and _bare_bf16_cast(u.epi)):
-        with ip:
-            u.dpack = lib_pack.pack(u.epi.d.value, op)
     # The store of what the dot made goes out an N pair at a time, as each pair's last pops land.
     u.split = _SplitStore.of(op, u.epi.d.value if u.epi is not None and u.epi.d is not None
                              else C, u.epi, lanes)
@@ -1421,9 +1406,7 @@ def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False
     are dropped. `dual`: arrays 0 and 1 hold the two K pairs' sums, which an int32 vpop adds as it takes them
     (vpop.add) and singles are popped from each and added (the v6e's vpop.f32 of each, vadd.f32)."""
     from mlir.dialects import arith, vector
-    pack = last and getattr(u, "dpack", None) is not None and m_rows == u.rows
     int32 = u.fmt == FORMAT_INT8
-    held = {}
     for row in range(0, u.rows, u.words):
         live = max(0, min(u.words, m_rows - row))
         for upper in (False, True)[:u.regs]:
@@ -1446,16 +1429,7 @@ def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False
             # The sum's last write to C is left out when nobody reads C but the epilogue, which takes it here.
             if not (last and not u.c_read_after):
                 transfer_write(total, u.c, at, True)
-            if pack:
-                # The first row half's sum is kept until the second's; the two go to one pack, written as
-                # words where the first half's elements sit.
-                bits = bitcast(total, u.word)
-                if not row:
-                    held[upper] = bits
-                else:
-                    got = MiscPackOp(u.word, held[upper], bits).result
-                    transfer_write(got, u.dpack, _at(n_tile, upper, u.M // 2, m_idx, u.rows // 2, 0), True)
-            elif last and u.epi is not None:
+            if last and u.epi is not None:
                 if n_at + upper not in u.open:
                     raise RuntimeError(f"{NAME}: an epilogue's pops of a row not open")
                 mxu.build_epilogue(u.epi, total, at, u.open[n_at + upper],

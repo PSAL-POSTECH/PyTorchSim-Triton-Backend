@@ -1,5 +1,5 @@
 """What the T layer's passes (pipeline.py) share beyond the module: the TogBuilder togsim-build-compute-nodes
-builds, the buffer ids in the order the passes ask them, the gathers' records and the originals the strip erases."""
+builds, the buffer ids in the order the passes ask them, the gathers' records and the originals the dead code elimination erases."""
 
 
 class BufferIds:

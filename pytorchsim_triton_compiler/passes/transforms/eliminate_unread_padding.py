@@ -1,4 +1,4 @@
-"""pytorchsim-drop-unread-padding: every scratchpad tile is cut, by its type, to the size its readers need
+"""pytorchsim-eliminate-unread-padding: every scratchpad tile is trimmed, by its type, to the size its readers need
 (768 of a numel-768 block of 1024), worked backwards from the stores, on tensors, so bufferize allocates the
 trimmed buffers; a mask that only trims past the new size folds to true. It runs after fuse-elementwise-ops,
 whose casts re-made at each reader show who reads a tile; run before it, it trims less."""

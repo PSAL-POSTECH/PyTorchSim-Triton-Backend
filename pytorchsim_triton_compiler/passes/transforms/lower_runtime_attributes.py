@@ -4,7 +4,7 @@ the codegen step writes into the manifest and the wrapper into the record file's
 import math
 
 from ...contract.kernel_object import RUNTIME_ATTRIBUTE_WRITE
-from ...dialect.pytorchsim import Direction, TransferOp, direction_attr, moved_shape
+from ...dialect.pytorchsim import moved_shape
 from ..utils.ir_utils import walk
 from .mark_runtime_attributes import (
     ARRAY, INDEX, PLUMBING, RECORDS, SCALAR, attribute_table, verify_table, erase_records, gather_pairs, records,
@@ -21,7 +21,7 @@ elem_bits, sources}]}, as JSON; `sources` the function arguments (by number) a r
 STAGING = "__pytorchsim_runtime_attribute_staging"
 
 
-def run(module, *, timing=False, records_kept=True, **_):
+def run(module, *, timing=False, records_kept=True, subtarget=None, vectorlane=None, **_):
     """Lower every record of `module`; the timed binary (`timing`) and the build the codegen step
     judges spills on (not `records_kept`) have none, as if never marked."""
     recs = records(module)
@@ -33,7 +33,7 @@ def run(module, *, timing=False, records_kept=True, **_):
     table = attribute_table(recs)
     attributes = [table[k] for k in sorted(table)]
     verify_table(module, attributes, NAME)
-    _Lowering(module, table, staging_bytes(attributes)).lower(recs)
+    _Lowering(module, table, staging_bytes(attributes), subtarget, vectorlane).lower(recs)
     import mlir.ir as ir
     module.operation.attributes[TABLE] = ir.StringAttr.get(table_text(attributes))
 
@@ -53,11 +53,13 @@ def staging_bytes(attributes):
 class _Lowering:
     """The calls one module's records lower to, through the staging global."""
 
-    def __init__(self, module, table, nbytes):
+    def __init__(self, module, table, nbytes, subtarget, lanes):
         import mlir.ir as ir
+        from ...targets import target
         self.ir = ir
         self.module = module
         self.table = table
+        self.subtarget, self.lanes, self.target = subtarget, lanes, target(subtarget)
         self.i64 = ir.IntegerType.get_signless(64)
         self.i32 = ir.IntegerType.get_signless(32)
         self.idx = ir.IndexType.get()
@@ -192,9 +194,9 @@ class _Lowering:
 
     def snapshot(self, o, slot):
         """At every trip of the loops around a gather, one record: the sizes (the trips', then the
-        row's) staged, then the trip's row -- the index tile by one DMA, or, for a masked gather, entry by
-        entry with 0 where the bounds masks the element -- and written."""
-        from mlir.dialects import arith, memref
+        row's) staged, then the trip's row -- each entry of the index tile read from its lane's bank by the
+        target (read_bank), 0 where a bounds masks the element -- and written."""
+        from mlir.dialects import arith, memref, scf
         ir = self.ir
         rec = o.opview
         src = ir.MemRefType(rec.source.type)
@@ -210,7 +212,6 @@ class _Lowering:
             self.store(head_words, len(extents) + k, self.cst(e, self.i64))
         view = memref.ViewOp(ir.MemRefType.get([n], src.element_type), self.bytes(),
                              self.cst(8 * slot["rank"]), []).result
-        i64 = self.i64
         axis = None if tx.gather_dim is None else tx.gather_dim.value
         if axis is None:
             subview = list(moved_shape(tx.operation))
@@ -218,19 +219,44 @@ class _Lowering:
             head = tail[0]
             big = next((d for d, k in enumerate(shape) if k != 1), len(shape) - 1)
             subview = [head if d == big else k for d, k in enumerate(shape)]
-        attrs = {
-            "direction": direction_attr(Direction.store), "dram_arg": ir.IntegerAttr.get(i64, -1),
-            "dram_strides": ir.ArrayAttr.get([ir.IntegerAttr.get(i64, math.prod(subview[k + 1:]))
-                                             for k in range(len(subview))]),
-            "operandSegmentSizes": ir.DenseI32ArrayAttr.get([1, 1, 1, 1, 1, 0, 0, 0, 0, 0])}
-        if subview != shape:
-            attrs["subview"] = ir.ArrayAttr.get([ir.DenseI64ArrayAttr.get([0, b] if b != k else [])
-                                                   for b, k in zip(subview, shape)])
-        ir.Operation.create(TransferOp.OPERATION_NAME, results=[], operands=[
-            view, self.cst(0), rec.source, self.cst(0), self.cst(0)], attributes=attrs)
-        if self.held_masks(tx, tail):
-            self.masked_entries(tx, tail, view)
+        masked = self.held_masks(tx, tail)
+        loop = scf.ForOp(self.cst(0), self.cst(math.prod(subview)), self.cst(1))
+        with ir.InsertionPoint(loop.body):
+            e = loop.induction_variable
+            at = [arith.RemUIOp(arith.DivUIOp(e, self.cst(math.prod(subview[d + 1:]))).result, self.cst(subview[d])).result
+                  for d in range(len(subview))]
+            v = self.read_entry(rec.source, shape, at)
+            off = None
+            for d, low, high in masked:
+                out = arith.OrIOp(arith.CmpIOp(arith.CmpIPredicate.slt, at[d], low).result,
+                                  arith.CmpIOp(arith.CmpIPredicate.sge, at[d], high).result).result
+                off = out if off is None else arith.OrIOp(off, out).result
+            if off is not None:
+                v = arith.SelectOp(off, arith.ConstantOp(v.type, ir.IntegerAttr.get(v.type, 0)).result, v).result
+            memref.StoreOp(v, view, [e])
+            scf.YieldOp([])
         self.write(slot, self.bytes(), 8 * slot["rank"] + n * bits // 8)
+
+    def read_entry(self, source, shape, at):
+        """The entry of scratchpad buffer `source` at tile coordinate `at`, from the lane's bank and the offset in
+        it that the DMA's walk of the tile gives (bank_block_strides), read by the target."""
+        from mlir.dialects import arith
+        from ..utils.bank_layout import bank_block_strides, bank_strides, is_uniform
+        from ..utils.ir_utils import strides_and_offset
+        strides = list(bank_strides(source))
+        lane = None
+        if not is_uniform(source) and shape:
+            outer, strides = bank_block_strides(shape, strides, 0, self.lanes)
+            if outer > 1:
+                lane = arith.RemUIOp(at[0], self.cst(self.lanes)).result
+                at = [arith.DivUIOp(at[0], self.cst(self.lanes)).result] + at[1:]
+            else:
+                lane = at[0]
+                at = [self.cst(0)] + at[1:]
+        offset = self.cst(strides_and_offset(source.type)[1])
+        for c, s in zip(at, strides):
+            offset = arith.AddIOp(offset, c if s == 1 else arith.MulIOp(c, self.cst(s)).result).result
+        return self.target.read_bank(self.module, source, lane, offset, self.subtarget)
 
     def gather_of(self, o):
         """The first indirect transfer the snapshot `o` is the record of (gather_pairs), whose gather axis
@@ -247,27 +273,3 @@ class _Lowering:
         bounds = list(tx.bounds)
         return [(a, bounds[2 * k], bounds[2 * k + 1])
                 for k, a in enumerate(self.ir.IntegerAttr(x).value for x in tx.bounded_dims or [])]
-
-    def masked_entries(self, tx, tail, view):
-        """`view`, a row of `tail` (the tile row-major) whose head the DMA filled with the index tile, rewritten
-        last entry first: entry e 0 where a masked axis (held_masks) lies outside its bounds, else as it was."""
-        from mlir.dialects import arith, memref, scf
-        ir = self.ir
-        masked = self.held_masks(tx, tail)
-        n = math.prod(tail)
-        dims = list(moved_shape(tx.operation))
-        loop = scf.ForOp(self.cst(0), self.cst(n), self.cst(1))
-        with ir.InsertionPoint(loop.body):
-            e = arith.SubIOp(self.cst(n - 1), loop.induction_variable).result
-            at = [arith.RemUIOp(arith.DivUIOp(e, self.cst(math.prod(dims[d + 1:]))).result,
-                                self.cst(dims[d])).result for d in range(len(dims))]
-            v = memref.LoadOp(view, [e]).result
-            off = None
-            for d, low, high in masked:
-                out = arith.OrIOp(arith.CmpIOp(arith.CmpIPredicate.slt, at[d], low).result,
-                                  arith.CmpIOp(arith.CmpIPredicate.sge, at[d], high).result).result
-                off = out if off is None else arith.OrIOp(off, out).result
-            if off is not None:
-                v = arith.SelectOp(off, arith.ConstantOp(v.type, ir.IntegerAttr.get(v.type, 0)).result, v).result
-            memref.StoreOp(v, view, [e])
-            scf.YieldOp([])

@@ -66,5 +66,5 @@ SPEC = KernelSpec(
     reference=reference,
     make_inputs=make_inputs,
     rtol=1e-2, atol=1e-2,
-    expect_ir={"3-target-specific.mlir": {"pytorchsim.transfer": 6, "chunk_sizes": 0}},
+    expect_ir={"3-target-specific.mlir": {"togsim.transfer": 6, "chunk_sizes": 0}},
 )

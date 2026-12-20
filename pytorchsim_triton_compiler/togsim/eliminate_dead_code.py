@@ -1,6 +1,9 @@
-"""togsim-strip: the original transfers and waits erased, then everything the TOG does not run: dead ops, loop
-iter_args and branch results nothing reads; refuses a memory read left and a loop the TOG has no node of."""
+"""togsim-eliminate-dead-code: the original transfers and waits and the DMA the target wrote erased, then everything the TOG does not run:
+dead ops, loop iter_args and branch results nothing reads; refuses a memory read left and a loop the TOG has no
+node of."""
 from ..dialect.pytorchsim import branch_controls, terminator_controls
+from ..passes.utils.dma_code import dma_code
+from ..targets import target
 from . import togsim_ops as ts
 from ._mlir_util import walk_ops
 from .build_tog import _LOOP_OPS, ir
@@ -28,7 +31,7 @@ def _results_unused(op):
     return True
 
 
-def _strip_loop_iter_args(block, builder=None):
+def _drop_loop_iter_args(block, builder=None):
     """Drop every loop iter_arg the TOG does not run by -- its result unread and nothing of it reaching
     a TOG op -- reading its init instead; whether any was dropped."""
     changed = False
@@ -132,7 +135,7 @@ def _rebuild_loop(op, keep):
     return new
 
 
-def _strip_branch_results(block):
+def _drop_branch_results(block):
     """Every branch whose results nothing reads rebuilt with none, its terminators forwarding nothing:
     the TOG takes a branch for the arm it picks, not for what the arm yields; whether any was."""
     victims = [op.operation for op in walk_ops(block) if branch_controls(op.operation) is not None
@@ -220,13 +223,15 @@ def _verify_replayed_loops_are_sampled(block, builder):
 
 def run(module, state):
     block = state.block
+    for op in reversed(dma_code(module, target(state.subtarget))):
+        op.erase()
     for op in state.originals:
         try:
             op.operation.erase()
         except Exception:
             pass
     _dce(block)
-    while _strip_loop_iter_args(block, state.builder) or _strip_branch_results(block):
+    while _drop_loop_iter_args(block, state.builder) or _drop_branch_results(block):
         _dce(block)
     _refuse_reads_left(block)
     _verify_replayed_loops_are_sampled(block, state.builder)

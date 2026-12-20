@@ -1,4 +1,4 @@
-"""pytorchsim-legalize-vectors leaves no constant or broadcast it stopped reading -- the step-wide value a
+"""tpu-legalize-vectors leaves no constant or broadcast it stopped reading -- the step-wide value a
 loop cut replaced, the constants of a reissued scalar chain -- and hands its retiring only values of ops
 still in the function. python3 tests/passes/legalize_dead_ops_cases.py; exit 0 iff every case holds"""
 import os
@@ -10,7 +10,7 @@ from pytorchsim_triton_compiler import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
-from pytorchsim_triton_compiler.passes.transforms import legalize_vectors  # noqa: E402
+from pytorchsim_triton_compiler.targets.tpu import legalize_vectors  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 
 sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "runtime"))
@@ -127,7 +127,7 @@ def a_reissued_scalar_chain_retires_only_values_of_ops_still_there():
 
 
 def _legalized_ops(text, as_allocs):
-    """The op names pytorchsim-legalize-vectors leaves, but a buffer's own (get_global, alloc, dealloc,
+    """The op names tpu-legalize-vectors leaves, but a buffer's own (get_global, alloc, dealloc,
     global)."""
     from alloc_twin import to_allocs
     ctx = ir.Context()
@@ -143,7 +143,7 @@ def _legalized_ops(text, as_allocs):
 
 
 def a_reduction_stored_into_an_allocated_buffer_legalizes_as_a_globals():
-    """Breaks if pytorchsim-legalize-vectors answers a reduction stored into an alloc differently from the
+    """Breaks if tpu-legalize-vectors answers a reduction stored into an alloc differently from the
     same reduction stored into a get_global (#230): the alloc twin of CUT must leave the global form's ops."""
     want = _legalized_ops(CUT, False)
     got = _legalized_ops(CUT, True)

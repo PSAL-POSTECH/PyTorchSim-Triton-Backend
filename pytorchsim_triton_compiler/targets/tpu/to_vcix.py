@@ -1,14 +1,16 @@
 """to_vcix: the TPU's unit ops (pytorchsim_tpu) as the VCIX instructions they are, an encoder an op in
-TO_VCIX, which convert-to-vcix applies; opcodes and immediates are the Coprocessor model's."""
+TO_VCIX; the last pass of the target's layer, so 3-target-specific.mlir holds the instructions. Opcodes and
+immediates are the Coprocessor model's."""
+from ...passes import pass_name
+from ...passes.utils.ir_utils import walk
+
+NAME = pass_name(__name__)
 
 # The MXU's immediate bits beside the operand format (examples/tpu/mxu.hpp).
 SECOND = 4      # a vmatprep of an input, not of weights; a vpop of the upper columns
 ADD = 8         # a vpop that adds the next array's rows (vpop.add of mxu0 and mxu1)
 LATCH = 4       # a vmatmul that first makes the staged weights the active
-XPOSE = 4       # a vmatpush whose weights are transposed (vmatpush.xpose): a lane a depth, a register's rows columns
-FIRST_HALF, SECOND_HALF = 0x08, 0x10    # which half of the depth (of the columns, transposed) a vmatpush stages
-# The discardable unit attribute lower_matmul sets on a transposed mxu.push.
-TRANSPOSED_ATTR = "pytorchsim_tpu.transposed"
+FIRST_HALF, SECOND_HALF = 0x08, 0x10    # which half of the depth a vmatpush stages, at [4:3]
 # An mxu op's `format` is the immediate's [1:0], with E5M2_RD set for the E5M2 of format 2: that bit is the
 # instruction's rd[4] (rd[3:0] the array), the immediate having no bit left for it.
 FORMAT_BITS, E5M2_RD = 0x3, 0x10
@@ -19,8 +21,6 @@ RPU_BYPASS, RPU_REPLICATE, RPU_ARBITRARY = 0, 1, 2
 XLU_FIELDS = {"permute": (RPU_ARBITRARY, 0, RPU_BYPASS), "gather": (RPU_BYPASS, 1, RPU_REPLICATE),
               "transpose": (RPU_BYPASS, 1, RPU_BYPASS)}
 XLU_REDUCE_FIELD = {"max": 0, "sum": 1, "min": 2}
-# xlu_push_reduce's field: [3] the unit (xlu0 or xlu1), LAST_FOLD the push closes its tile (examples/tpu/xlu.hpp).
-LAST_FOLD = 0x10
 
 # Each SFU function's sf.vc.v.iv (opcode, imm), and each EUP function's sfu_push field at 11:7 (examples/tpu/sfu.hpp
 # PUSHED).
@@ -130,18 +130,9 @@ def _lane_idx(op):
     _replace(op, "vcix.v.i", {"opcode": _int_attr(64, 0), "rs2": _int_attr(64, 0), "imm": _int_attr(64, 0)})
 
 
-def _pack(op):
-    """MISC: the bf16 pack and its unpack (examples/tpu/misc.hpp), sf.vc.v.vv / sf.vc.v.iv opcode 2."""
-    _replace(op, "vcix.v.sv", {"opcode": _int_attr(64, 2)})
-
-
 def _extreme(opcode):
     """MISC: the f32 minimum (opcode 0) and maximum (1) that carry a NaN (examples/tpu/misc.hpp), sf.vc.v.vv."""
     return lambda op: _replace(op, "vcix.v.sv", {"opcode": _int_attr(64, opcode)})
-
-
-def _unpack(imm):
-    return lambda op: _replace(op, "vcix.v.iv", {"opcode": _int_attr(64, 2), "imm": _int_attr(32, imm)})
 
 
 def _sfu(opcode, imm):
@@ -196,9 +187,9 @@ def _xlu_push(op):
 
 
 def _xlu_pop(op):
-    """xlu_pop is sf.vc.v.i opcode 1, with the push's bits, its unit in rs2."""
+    """xlu_pop is sf.vc.v.i opcode 1, with the push's bits."""
     imm = _xlu_mode_imm(_str(op.attributes["mode"]))
-    _replace(op, "vcix.v.i", {"opcode": _int_attr(64, 1), "imm": _int_attr(64, imm), "rs2": _int_attr(64, _unit(op))})
+    _replace(op, "vcix.v.i", {"opcode": _int_attr(64, 1), "imm": _int_attr(64, imm), "rs2": _int_attr(64, 0)})
 
 
 def _xlu_set_pattern(op):
@@ -208,22 +199,14 @@ def _xlu_set_pattern(op):
     _intrinsic(op, "llvm.riscv.sf.vc.ivv.se", [opcode, lanes, lanes, none, vl])
 
 
-def _unit(op):
-    """The XLU a cross-lane op is for: its `unit`, else 0."""
-    return _int(op.attributes["unit"]) if "unit" in op.attributes else 0
-
-
 def _xlu_push_reduce(op):
-    """xlu_push_reduce is sf.vc.ivv opcode 2, its immediate the reduce kind, the unit at [3] and LAST_FOLD where
-    the push closes its tile."""
+    """xlu_push_reduce is sf.vc.ivv opcode 2, the reduce kind its immediate."""
     import mlir.ir as ir
     w, vl = op.operands
     vt = ir.VectorType(w.type)
     opcode = _const(_int_attr(64, 2))
     zero = _const(ir.DenseElementsAttr.get_splat(vt, ir.IntegerAttr.get(vt.element_type, 0)), w.type)
-    last = LAST_FOLD if "last" in op.attributes else 0
-    field = XLU_REDUCE_FIELD[_str(op.attributes["kind"])] | _unit(op) << 3 | last
-    kind = _const(_int_attr(64, _simm5(field)))
+    kind = _const(_int_attr(64, XLU_REDUCE_FIELD[_str(op.attributes["kind"])]))
     _intrinsic(op, "llvm.riscv.sf.vc.ivv.se", [opcode, zero, w, kind, vl])
 
 
@@ -233,8 +216,7 @@ def _prep_imm(op):
 
 def _push_imm(op):
     half = SECOND_HALF if _bool(op.attributes["second_half"]) else FIRST_HALF
-    xpose = XPOSE if TRANSPOSED_ATTR in op.attributes else 0
-    return _simm5((_int(op.attributes["format"]) & FORMAT_BITS) | half | xpose)
+    return _simm5((_int(op.attributes["format"]) & FORMAT_BITS) | half)
 
 
 def _matmul_imm(op):
@@ -244,10 +226,6 @@ def _matmul_imm(op):
 #: unit op name -> its encoder, which replaces the op where it stands.
 TO_VCIX = {
     "pytorchsim_tpu.misc.lane_idx": _lane_idx,
-    "pytorchsim_tpu.misc.pack": _pack,
-    "pytorchsim_tpu.misc.unpack_lo": _unpack(8),
-    "pytorchsim_tpu.misc.unpack_hi": _unpack(9),
-    "pytorchsim_tpu.misc.unpack_b11": _unpack(10),
     "pytorchsim_tpu.misc.minimum": _extreme(0),
     "pytorchsim_tpu.misc.maximum": _extreme(1),
     **{f"pytorchsim_tpu.sfu.{fn}": _sfu(*code) for fn, code in SFU_ENCODINGS.items()},
@@ -262,3 +240,15 @@ TO_VCIX = {
     "pytorchsim_tpu.xlu.set_pattern": _xlu_set_pattern,
     "pytorchsim_tpu.xlu.push_reduce": _xlu_push_reduce,
 }
+
+FORBIDS = tuple(TO_VCIX)
+MARKERS = FORBIDS
+
+
+def run(module, **_):
+    """Every unit op replaced where it stands by its encoder's instruction."""
+    from mlir.ir import InsertionPoint
+    for op in [o for o in walk(module.operation) if o.name in TO_VCIX]:
+        with InsertionPoint(op), op.location:
+            TO_VCIX[op.name](op)
+    return module

@@ -22,7 +22,7 @@ def tile_lane_bytes(dims, elem_bytes, lanes):
 
 
 def fitted(v, lanes):
-    """The size the compiler allocates for `v` (pytorchsim-drop-unread-padding): `v` itself where it is a
+    """The size the compiler allocates for `v` (pytorchsim-eliminate-unread-padding): `v` itself where it is a
     whole number of lanes past them, else its Triton block."""
     return v if v > lanes and v % lanes == 0 else block(v, lanes)
 

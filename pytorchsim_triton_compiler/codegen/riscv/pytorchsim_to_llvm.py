@@ -1,5 +1,4 @@
-"""convert-pytorchsim-to-llvm, RISC-V: a lane value's broadcast and row reduction lowered to RVV (vrgather,
-vfred*/vred*), vector.step as vid.v, short loops promoted at the ISA's LMUL, then the scratchpad reserved in
+"""convert-pytorchsim-to-llvm, RISC-V: a lane value's broadcast lowered to RVV (vrgather), vector.step as vid.v, short loops promoted at the ISA's LMUL, then the scratchpad reserved in
 .spad. The machine-neutral steps are passes/conversion/pytorchsim_to_llvm.py's. The riscv codegen's TO_LLVM is the order."""
 
 import os
@@ -324,126 +323,26 @@ def _lower_broadcast(op, rewriter, vlen):
     return False
 
 
-# A lane's row reduction: one vfred*/vred* over the group holding the row, the answer read at element 0.
-
-_FLOAT_REDUCE = {"add": "vfredusum", "maxnumf": "vfredmax", "minnumf": "vfredmin"}
-
-_INT_REDUCE = {"add": "vredsum", "maxsi": "vredmax", "minsi": "vredmin", "maxui": "vredmaxu",
-              "minui": "vredminu", "and": "vredand", "or": "vredor", "xor": "vredxor"}
-
-_FRM_DYNAMIC = 7
-
-
-def _kind(op):
-    from ...passes.utils.ir_utils import enum_of
-    return enum_of(op.attributes["kind"], "#vector.kind<%s>",
-                   sorted(set(_FLOAT_REDUCE) | set(_INT_REDUCE) | {"mul", "maximumf", "minimumf"}))
-
-
-def lane_reduction_instruction(kind, elem):
-    """The RVV reduction that folds `kind` over `elem`, or None when the V extension has none."""
-    from mlir.ir import F32Type, F64Type, IntegerType
-    if isinstance(elem, (F32Type, F64Type)):
-        return _FLOAT_REDUCE.get(kind)
-    if isinstance(elem, IntegerType) and elem.width in (8, 16, 32, 64):
-        return _INT_REDUCE.get(kind)
-    return None
-
-
-def is_lane_reduction(op):
-    """A vector.multi_reduction of vector<1xN> over dim 1 into vector<1>."""
-    from mlir.dialects import vector
-    from mlir.ir import VectorType
-    if not isinstance(op.opview, vector.MultiDimReductionOp) \
-            or not isinstance(op.results[0].type, VectorType):
-        return False
-    src, res = VectorType(op.operands[0].type), VectorType(op.results[0].type)
-    return list(src.shape)[:1] == [1] and len(src.shape) == 2 and list(res.shape) == [1]
-
-
-def _scalable(n_regs, elem):
-    from mlir.ir import VectorType
-    return VectorType.get([n_regs * 64 // elem.width], elem, scalable=[True])
-
-
-def _build_reduction(op, vlen):
-    """`op` as its RVV reduction over the first n elements of the register group holding its row,
-    padded to the next power of two; the answer read back from element 0."""
-    from ...passes.utils.register_groups import GROUPS, LaneReductionRefused
-    from mlir.dialects import arith, llvm
-    from mlir.ir import DenseI64ArrayAttr, IntegerAttr, IntegerType, Operation, VectorType
-    src_t = VectorType(op.operands[0].type)
-    n, elem = src_t.shape[1], src_t.element_type
-    kind = _kind(op)
-    insn = lane_reduction_instruction(kind, elem)
-    if insn is None:
-        raise LaneReductionRefused(f"no RVV reduction folds <{kind}> over {elem}: {op}")
-    whole = 1 << (n - 1).bit_length()
-    m = next((m for m in GROUPS if whole * elem.width <= m * vlen), None)
-    if m is None:
-        raise LaneReductionRefused(f"a lane reduction over {n} x {elem} is wider than one "
-                                   f"LMUL-{GROUPS[-1]} group at VLEN {vlen}: {op}")
-    i64 = IntegerType.get_signless(64)
-    flat = Operation.create("vector.shape_cast", results=[VectorType.get([n], elem)],
-                            operands=[op.operands[0]]).results[0]
-    if whole != n:
-        flat = Operation.create("vector.shuffle", results=[VectorType.get([whole], elem)],
-                                operands=[flat, flat],
-                                attributes={"mask": DenseI64ArrayAttr.get(
-                                    list(range(n)) + [-1] * (whole - n))}).results[0]
-    group, one = _scalable(m, elem), _scalable(1, elem)
-    src = Operation.create("llvm.intr.vector.insert", results=[group],
-                           operands=[llvm.PoisonOp(group).result, flat],
-                           attributes={"pos": IntegerAttr.get(i64, 0)}).results[0]
-    acc = Operation.create("llvm.intr.vector.insert", results=[one],
-                           operands=[llvm.PoisonOp(one).result, op.operands[1]],
-                           attributes={"pos": IntegerAttr.get(i64, 0)}).results[0]
-    tail = [arith.ConstantOp(i64, n).result]
-    if insn == "vfredusum":
-        tail = [arith.ConstantOp(i64, _FRM_DYNAMIC).result] + tail
-    got = llvm.call_intrinsic(one, f"llvm.riscv.{insn}",
-                              [llvm.PoisonOp(one).result, src, acc] + tail, [], [])
-    return Operation.create("llvm.intr.vector.extract", results=[op.results[0].type],
-                            operands=[got], attributes={"pos": IntegerAttr.get(i64, 0)}).results[0]
-
-
-def _lower_reduction(op, rewriter, vlen):
-    """The pattern on a lane reduction `op`: its RVV reduction; True, no match, for any other."""
-    op = op.operation
-    if not is_lane_reduction(op):
-        return True
-    with rewriter.ip, op.location:
-        got = _build_reduction(op, vlen)
-    rewriter.replace_op(op, [got])
-    return False
-
-
 def _lane_patterns(patterns, subtarget):
-    """Add both patterns to the RewritePatternSet `patterns`, for `subtarget`'s VLEN, at LANE_BENEFIT."""
+    """Add the pattern to the RewritePatternSet `patterns`, for `subtarget`'s VLEN, at LANE_BENEFIT."""
     from mlir.dialects import vector
     vlen = subtarget.vlen_bits
     patterns.add(vector.BroadcastOp, lambda op, rw: _lower_broadcast(op, rw, vlen), benefit=LANE_BENEFIT)
-    patterns.add(vector.MultiDimReductionOp, lambda op, rw: _lower_reduction(op, rw, vlen),
-                 benefit=LANE_BENEFIT)
 
 
 def _refuse_lane_values_left(module):
-    """Refuse `module` if a lane value's broadcast or row reduction is left in it."""
+    """Refuse `module` if a lane value's broadcast is left in it."""
     from ...passes.utils.ir_utils import walk
-    from ...passes.utils.register_groups import LaneBroadcastRefused, LaneReductionRefused
-    ops = walk(module.operation)
-    left = [o for o in ops if is_lane_broadcast(o)]
+    from ...passes.utils.register_groups import LaneBroadcastRefused
+    left = [o for o in walk(module.operation) if is_lane_broadcast(o)]
     if left:
         raise LaneBroadcastRefused(f"the lane patterns left a lane value's broadcast: {left[0]}")
-    left = [o for o in ops if is_lane_reduction(o)]
-    if left:
-        raise LaneReductionRefused(f"the lane patterns left a lane reduction: {left[0]}")
 
 
 def lower_lane_values(module, subtarget):
-    """A lane value's broadcast and row reduction lowered by the patterns above, in a walk that neither
-    folds nor erases anything else, then refused if one is left; upstream's vector-to-LLVM patterns
-    cannot join that set from the bindings, so these run first and the standard steps never see them."""
+    """A lane value's broadcast lowered by the pattern above, in a walk that neither folds nor erases anything
+    else, then refused if one is left; upstream's vector-to-LLVM patterns cannot join that set from the
+    bindings, so this runs first and the standard steps never see it."""
     from mlir.rewrite import RewritePatternSet, walk_and_apply_patterns
     patterns = RewritePatternSet()
     _lane_patterns(patterns, subtarget)
@@ -460,19 +359,14 @@ def run(module, *, vectorlane, subtarget, dump=None, timing=False, promote=True,
     alone, and never for the timed binary (timing=True), whose data no one reads."""
     from mlir.ir import UnitAttr
     from mlir.passmanager import PassManager
-    from ...passes.utils.bank_layout import lower_bank_views, lower_retyped_views
-    from ...passes.utils.liveness import lower_program_ids
-    from ...passes.conversion import fp8_to_zvfp8
+    from ...passes.utils.bank_layout import lower_retyped_views
     ctx = module.context
     if timing:
         _remove_asserts(module)
-    lower_program_ids(module)
     lower_lane_values(module, subtarget)
-    lower_bank_views(module)
     lower_retyped_views(module)
     lower_strided_accesses(module)
     lower_steps(module, subtarget)
-    fp8_to_zvfp8.run(module, subtarget=subtarget)
     if promote:
         promote_short_loops(module, subtarget)
         forward_spad_values(module)

@@ -172,7 +172,7 @@ def the_footprint_walks_the_descriptor_the_encoder_packs():
     lower_dma._direct: a change there reaches the packed slots and the footprint alike. Before, the
     footprint re-spelled _four_dims' arguments and the address beside the encoder's."""
     from pytorchsim_triton_compiler.targets.tpu import lower_dma as L
-    from pytorchsim_triton_compiler.codegen.riscv import transfers_to_dma
+    from pytorchsim_triton_compiler.targets.tpu import lower_transfer
     from pytorchsim_triton_compiler.passes.analysis import verify_scratchpad_containment as chk
     deep = "memref<256x16xf32, 1>"
     text = _func("%d: memref<4096xf32>",
@@ -197,7 +197,7 @@ def the_footprint_walks_the_descriptor_the_encoder_packs():
             with _ctx(), ir.Location.unknown():
                 m = ir.Module.parse(text)
                 seen.append([w[1:] for w in chk.audit(m, T.vector_lanes, T).outside])
-                transfers_to_dma.run(m, vectorlane=T.vector_lanes, subtarget=T)
+                lower_transfer.run(m, vectorlane=T.vector_lanes, subtarget=T)
     finally:
         L._direct, L._pack_desc = direct, pack
     assert packed[1] == [2 * x for x in packed[0]] and packed[0] != packed[1], packed

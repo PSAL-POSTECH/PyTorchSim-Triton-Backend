@@ -154,14 +154,14 @@ def gather_pairs(recs):
     """{gather transfer: index record} over the index records among `recs`: each gather transfer after one, in its block
     or inside a later op of it, whose index buffer is the record's source, up to the next write of that buffer;
     the nearest one wins, so a gather a pass peeled into a loop keeps the record it had."""
-    from ...dialect.pytorchsim import TransferOp
+    from ...dialect.pytorchsim import TRANSFER_OPS
     out = {}
     for g in [o for o in recs if o.name == INDEX]:
         root = view_root(g.opview.source)
         for x in _following(g):
             if _writes(x, root):
                 break
-            if x.name == TransferOp.OPERATION_NAME and x.opview.gather_indices is not None and view_root(x.opview.gather_indices) == root:
+            if x.name in TRANSFER_OPS and x.opview.gather_indices is not None and view_root(x.opview.gather_indices) == root:
                 out[x] = g
     return out
 

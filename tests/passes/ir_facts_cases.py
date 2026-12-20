@@ -257,7 +257,7 @@ def a_map_result_is_an_iteration_dim_by_its_affine_expr():
         assert indexing_maps._stated_maps(other) == [[None, None, None, 1]]
 
 
-# convert-transfers-to-dma's _erase_globals_nothing_reads, dep_analysis.buffer_of: a symbol is its attribute
+# convert-eliminate-togsim-records's _erase_globals_nothing_reads, dep_analysis.buffer_of: a symbol is its attribute
 _SYMBOLS = '''memref.global "private" @"spad@" : memref<8xf32, 1>
 memref.global "private" @dead : memref<8xf32, 1>
 func.func @f() -> f32 {
@@ -269,12 +269,12 @@ func.func @f() -> f32 {
 
 
 def a_read_global_is_kept_whatever_its_name_spells():
-    """Breaks if convert-transfers-to-dma tells a global's name from its printed text, which `@"spad@"`
+    """Breaks if convert-eliminate-togsim-records tells a global's name from its printed text, which `@"spad@"`
     loses."""
-    from pytorchsim_triton_compiler.codegen.riscv import transfers_to_dma
+    from pytorchsim_triton_compiler.codegen.riscv import eliminate_togsim_records
     with _ctx(), ir.Location.unknown():
         m = _module(_SYMBOLS)
-        transfers_to_dma._erase_globals_nothing_reads(m.operation.regions[0].blocks[0])
+        eliminate_togsim_records._erase_globals_nothing_reads(m.operation.regions[0].blocks[0])
         kept = [ir.StringAttr(o.attributes["sym_name"]).value for o in ir_utils.walk(m.operation)
                 if o.name == "memref.global"]
         assert kept == ["spad@"], kept

@@ -3,12 +3,13 @@
 import mlir.ir as ir
 
 from ..dialect.pytorchsim import (
-    TransferOp, WaitOp, branch_controls, is_load, is_loop, loop_like, terminator_controls)
+    RECORD_TRANSFER, RECORD_WAIT, branch_controls, is_load, is_loop, loop_like, terminator_controls)
 from ..passes.transforms.mark_runtime_attributes import PLUMBING, RECORDS, erase_records, rests_on_data
+from ..passes.utils.dma_code import dma_code
 from ..passes.utils.ir_utils import bounds_lives_only, is_view, loop_bounds
 from ..contract.gem5_samples import SAMPLE_CLOSE, SAMPLE_OPEN
 from ..contract.kernel_object import CYCLE_CALL_GLOBAL
-TRANSFER, WAIT = TransferOp.OPERATION_NAME, WaitOp.OPERATION_NAME
+TRANSFER, WAIT = RECORD_TRANSFER, RECORD_WAIT
 
 
 COMPUTE_NODE_TYPE = 0
@@ -139,13 +140,15 @@ class TogBuilder:
         self.branch_nodes = []
         self.dma_nodes = []
         self.func = None
+        self.dma_code = set()
         self.segments = Segments(self)
 
     def visit_operation(self, op, node):
         """Walk `op` and attach the nodes it produces under `node`."""
         name = _op_name(op)
         if (name in SKIP_OPS or is_view(op) or bounds_lives_only(op.operation)
-                or name in RECORDS or PLUMBING in op.operation.attributes):
+                or name in RECORDS or PLUMBING in op.operation.attributes
+                or op.operation in self.dma_code):
             return
 
         if name in _LOOP_OPS:
@@ -614,6 +617,8 @@ def _build(module, builder):
     if func_op is None:
         return
     builder.func = func_op.operation
+    from ..targets import target
+    builder.dma_code = set(dma_code(module, target()))
 
     _erase_empty_affine_for(func_op)
 

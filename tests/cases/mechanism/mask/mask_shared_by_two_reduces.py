@@ -1,6 +1,6 @@
 """A softmax over 48 of a block of 64 columns, its one mask read by the max, the sum, the load and
 the store, as Inductor writes it. pytorchsim-fuse-elementwise-ops makes the mask in each reader's body, so
-pytorchsim-drop-unread-padding cuts every tile to the 48 columns; the padding never reaches a reduce."""
+pytorchsim-eliminate-unread-padding cuts every tile to the 48 columns; the padding never reaches a reduce."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 M, C, CB = 128, 48, 64

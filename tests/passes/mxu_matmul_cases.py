@@ -15,11 +15,12 @@ from pytorchsim_triton_compiler.contract import target as _target  # noqa: E402
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu.pytorchsim_tpu import (
-    MiscPackOp, MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp)
+    MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp)
 from pytorchsim_triton_compiler.passes import dump_name  # noqa: E402
-from pytorchsim_triton_compiler.passes.transforms import legalize_vectors  # noqa: E402
+from pytorchsim_triton_compiler.targets.tpu import legalize_vectors  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils import matmul  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu import lower_dot as mxu_pass  # noqa: E402
+from pytorchsim_triton_compiler.targets.tpu import to_vcix  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu import lower_lane_id  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 
@@ -84,8 +85,9 @@ def _dump(d, rule):
 
 
 def _units_dump(d):
-    """The passes/3-target-specific dump TO_LLVM's to-vcix reads: the last of TO_CUSTOM, holding the unit ops."""
-    dumps = sorted(os.listdir(os.path.join(d, "passes/3-target-specific")))
+    """The passes/3-target-specific dump tpu-to-vcix reads: the last before it, holding the unit ops."""
+    dumps = sorted(n for n in os.listdir(os.path.join(d, "passes/3-target-specific"))
+                   if not n.endswith(f"-{dump_name(to_vcix)}.mlir"))
     assert dumps, dumps
     return os.path.join(d, "passes/3-target-specific", dumps[-1])
 
@@ -571,15 +573,14 @@ def a_k_loop_gives_its_first_and_last_trips_apart():
 
 
 def a_k_loop_s_fill_goes_and_its_cast_runs_at_the_last_pops():
-    """No loop casts f32 to bf16 apart from the pops: every loop that casts (truncf or misc.pack) pops.
+    """No loop casts f32 to bf16 apart from the pops: every loop that casts (truncf) pops.
 
     Three dots, each two panels of two pushes (K one lane tile, first half of the depth; M = 64): N tiles
     0 and 1 a pair, each push under a vmatprep of tile 1; 2 alone with no vmatprep, tile 3 being past N, so
     its weights hold no upper columns."""
     _, _, loops, names, _, _ = _lowered(K_LOOP, MXU)
-    casts = {"arith.truncf", MiscPackOp.OPERATION_NAME}
-    assert casts & names, names
-    apart = [lp for lp in loops if casts & lp.names and POP not in lp.names]
+    assert "arith.truncf" in names, names
+    apart = [lp for lp in loops if "arith.truncf" in lp.names and POP not in lp.names]
     assert not apart, [sorted(lp.names) for lp in apart]
     ran = _ran(K_LOOP, mxu_pass)
     pushes = sum(1 for name, _, _, _ in ran if name == PUSH)

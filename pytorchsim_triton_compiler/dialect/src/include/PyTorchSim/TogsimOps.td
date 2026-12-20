@@ -2,12 +2,14 @@
 #define TOGSIM_OPS
 
 include "PyTorchSim/PyTorchSimDialect.td"
+include "PyTorchSim/PyTorchSimTransferOps.td"
 
-// The tile-operation graph as TOGSim's API has it (togsim.hpp): what togsim/ emits from a lowered
-// kernel and lower_to_emitc writes as C++. Nothing of the kernel's own lowering is here.
+// Two kinds of ops: the records the compiler's target-specific step leaves where it writes a transfer's
+// DMA and drops a wait (transfer, wait), and the TOGSim API calls (togsim.hpp) the TOG passes make from them
+// (dma, compute, attribute_read, memory_barrier) and lower_to_emitc writes as C++.
 def Togsim_Dialect : Dialect {
   let name = "togsim";
-  let summary = "The TOG's ops: TOGSim API calls, one op each.";
+  let summary = "The TOG's input and output: the transfer and wait records of the target-specific step, and the TOGSim API calls built from them.";
   let cppNamespace = "::togsim";
 }
 
@@ -37,5 +39,9 @@ def Togsim_MemoryBarrierOp : Togsim_Op<"memory_barrier", [PyTorchSim_WaitEffects
   let summary = "The TOG's barrier: one togsim::wait call, waiting every load that signaled `semaphore` since its last wait.";
   let arguments = (ins Index:$semaphore);
 }
+
+def Togsim_TransferOp : PyTorchSim_TransferBase<Togsim_Dialect, "transfer">;
+
+def Togsim_WaitOp : PyTorchSim_WaitBase<Togsim_Dialect, "wait">;
 
 #endif

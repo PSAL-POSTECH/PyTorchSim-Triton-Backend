@@ -84,7 +84,7 @@ def _recorded(so, flag, shape_args, timeout):
 
 
 def ir_transfers(workdir):
-    """Every pytorchsim.transfer in the post-vcix IR, as the tuple a dma should be.
+    """Every togsim.transfer in the post-vcix IR, as the tuple a dma should be.
 
     THE IR IS WHAT THE ELF WAS BUILT FROM, so a TOG naming other transfers is
     describing a different kernel than the one that ran. `masked` rides along
@@ -114,7 +114,7 @@ def ir_transfers(workdir):
     with ctx, ir.Location.unknown():
         module = ir.Module.parse(open(path).read())
         for op in walk(module.operation):
-            if op.name != pytorchsim.TransferOp.OPERATION_NAME:
+            if op.name != pytorchsim.RECORD_TRANSFER:
                 continue
             attrs = op.attributes
             if "direction" not in attrs or "dram_arg" not in attrs:

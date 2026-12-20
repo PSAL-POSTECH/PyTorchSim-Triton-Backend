@@ -36,6 +36,14 @@ def lane_rounds(extent, vectorlane):
     return -(-extent // vectorlane)
 
 
+def bank_block_strides(shape, strides, lane_axis, lanes):
+    """(outer, block): how many lane rounds the lane axis of `shape` wraps, and `strides` with each one past the
+    lane axis's stride rescaled to the bank's depth -- what a lane's bank is walked by, for the DMA and a direct read."""
+    outer = -(-shape[lane_axis] // lanes)
+    block = [s // shape[lane_axis] * outer if s > strides[lane_axis] else s for s in strides]
+    return outer, block
+
+
 def is_uniform_shape(shape):
     """Does a tile of `shape` sit in one bank?"""
     return not shape or shape[0] == 1

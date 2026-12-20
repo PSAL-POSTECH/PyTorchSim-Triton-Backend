@@ -622,7 +622,7 @@ def _rewrite_index_makers_into_readers(func):
     """A generic that reads no tile -- its element made of its indices and constants, as a mask
     is -- leaves no tile of its own: each generic reading it makes the element itself, from its
     own indices through its map of that operand. A mask the reduces of a softmax share is then a
-    compare on the index in each reduce, where drop-unread-padding sees how far the reduce needs to
+    compare on the index in each reduce, where eliminate-unread-padding sees how far the reduce needs to
     read."""
     for mk in [o for o in walk(func) if _is_index_maker(o)]:
         done = []

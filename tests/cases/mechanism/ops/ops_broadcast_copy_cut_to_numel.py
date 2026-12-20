@@ -1,6 +1,6 @@
 """y = x - max(x, axis 0) on a 128x16 block holding 8 columns: the column max is broadcast back over the rows
-by a pytorchsim.convert_layout, so pytorchsim-drop-unread-padding cuts every buffer to the 8 columns the store
-keeps through that copy; Spike checks the values (tests/passes/drop_unread_padding_cases.py checks the cut).
+by a pytorchsim.convert_layout, so pytorchsim-eliminate-unread-padding cuts every buffer to the 8 columns the store
+keeps through that copy; Spike checks the values (tests/passes/eliminate_unread_padding_cases.py checks the cut).
 """
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(

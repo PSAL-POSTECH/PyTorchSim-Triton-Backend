@@ -8,3 +8,5 @@ _load_generated("_togsim_ops_gen")
 from ._togsim_ops_gen import *  # noqa: E402,F401,F403
 
 register = _pytorchsim.register
+
+assert (TransferOp.OPERATION_NAME, WaitOp.OPERATION_NAME) == (_pytorchsim.RECORD_TRANSFER, _pytorchsim.RECORD_WAIT)

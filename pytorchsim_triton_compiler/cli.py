@@ -59,6 +59,11 @@ def run(ap, args):
     """Act on parsed arguments: list the stages, run doctor or target, or compile. Every subcommand is
     decided here, so a driver that extends parser() and calls run() has them all."""
     if args.list_stages:
+        if getattr(args, "target", None):
+            try:
+                machine.choose(args.target)
+            except _target.TargetError:
+                pass
         _list_stages()
         return 0
 
@@ -113,8 +118,11 @@ def _list_stages():
         show(s, f"  {i}. ")
         for step in compiler.STEPS_OF.get(s, []):
             show(step, "       ")
-    print("  with --tog, after binary:")
-    for s in compiler.TOG_STAGES:
+    from . import togsim
+    shown = [s for s in compiler.TOG_STAGES if s != "tog" or togsim.has_stage()]
+    if shown:
+        print("  with --tog, after binary:")
+    for s in shown:
         show(s, "       ")
 
 

@@ -41,6 +41,8 @@ def dump_name(mod):
 
 
 def _pass_module(name):
+    """The module of the pass called `name`: its MLIR name for a common pass or a codegen's, its dump name
+    (tpu-legalize-vectors) for a target's."""
     import importlib
     import os
     from .. import codegen
@@ -49,6 +51,13 @@ def _pass_module(name):
         folder = importlib.import_module(package, __package__).__path__[0]
         for f in sorted(os.listdir(folder)):
             if f.endswith(".py") and f != "__init__.py" and pass_name(f"{package}.{f[:-3]}") == name:
+                return importlib.import_module(f"{package}.{f[:-3]}", __package__)
+    from .. import targets
+    for t in targets.names():
+        package = f"..targets.{t}"
+        folder = importlib.import_module(package, __package__).__path__[0]
+        for f in sorted(os.listdir(folder)):
+            if f.endswith(".py") and f != "__init__.py" and dump_name(f"{package}.{f[:-3]}") == name:
                 return importlib.import_module(f"{package}.{f[:-3]}", __package__)
     return None
 

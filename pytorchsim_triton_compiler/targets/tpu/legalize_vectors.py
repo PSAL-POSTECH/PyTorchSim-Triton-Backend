@@ -1,20 +1,20 @@
-"""pytorchsim-legalize-vectors: every vector cut to a width one instruction issues, the reductions folded at
-that width, scalar transcendentals made vectors, and the lane loops gone -- the machine runs
-them."""
+"""tpu-legalize-vectors: every vector cut to a width one instruction issues, scalar transcendentals made
+vectors, and the lane loops gone -- the machine runs them. The reductions are folded after, at that width
+(tpu-lower-reduction)."""
 
 from collections import namedtuple
 
-from ..utils.ir_utils import (
-    attrs_of, build_vector_body, elem_bits, enum_of, funcs, is_shaped, name_of, op_of, producer, walk,
+from ...passes.utils.ir_utils import (
+    attrs_of, elem_bits, funcs, is_shaped, name_of, op_of, producer, walk,
     walk_ops)
-from ..utils.math_ops import FUNCTIONS, STANDARD, is_elementwise
-from ..utils.register_groups import GROUPS, registers_live
-from ..utils.bank_layout import build_a_scratchpad_alloc
-from .vectorize import LANE_SPLAT, REDUCE_LOOP, LANE_LOOP
-from ..utils.vector_loops import REDUCE_KIND, VECTOR_LOOP
+from ...passes.utils.math_ops import FUNCTIONS, STANDARD, is_elementwise
+from ...passes.utils.register_groups import GROUPS, registers_live
+from ...passes.utils.bank_layout import build_a_scratchpad_alloc
+from ...passes.transforms.vectorize import LANE_SPLAT, REDUCE_LOOP, LANE_LOOP
+from ...passes.utils.vector_loops import REDUCE_KIND, VECTOR_LOOP
 
 FORBIDS = (f"affine.for[{LANE_LOOP}]", f"affine.for[{VECTOR_LOOP}]",
-           f"affine.for[{REDUCE_LOOP}]", f"affine.*[{LANE_SPLAT}]", "pytorchsim.reduction")
+           f"affine.for[{REDUCE_LOOP}]", f"affine.*[{LANE_SPLAT}]")
 
 _Width = namedtuple("_Width", "lp step widest v tail")
 
@@ -30,9 +30,8 @@ class _Fatal(Exception):
 
 
 def run(module, *, vlen, lmul, loop_lmul=None, **_opts):
-    """Per function: each loop numbered, each marked loop's width chosen and applied, the
-    reductions rewritten at it, scalar transcendentals reissued, then the lane loops and the marks
-    taken off."""
+    """Per function: each loop numbered, each marked loop's width chosen and applied, scalar
+    transcendentals reissued, then the lane loops and the marks taken off."""
     from mlir.ir import Location
 
     loc = Location.unknown()
@@ -42,7 +41,6 @@ def run(module, *, vlen, lmul, loop_lmul=None, **_opts):
             for w in _choose_widths(func, vlen, lmul, loop_lmul or {}):
                 _apply_width(w)
                 _split_accumulators(w, vlen)
-            _rewrite_reductions(func, loc)
             _rewrite_scalar_transcendentals(func, loc)
             _remove_lane_loops(func)
             _remove_consumed_marks(func)
@@ -143,18 +141,7 @@ def _get_widest_bits(body, step):
             got = _get_vector(val)
             if got and got[0] == step:
                 widest = max(widest, elem_bits(got[1]))
-        if _widens_fp8_to_bf16(inner, step):
-            widest = max(widest, 32)
     return widest
-
-
-def _widens_fp8_to_bf16(op, step):
-    """An extf of `step` fp8 elements to bf16: fp8_to_zvfp8 lowers it through float32, its widest value."""
-    if name_of(op) != "arith.extf":
-        return False
-    src, res = _get_vector(op.operation.operands[0]), _get_vector(op.operation.results[0])
-    return (src is not None and res is not None and src[0] == step and elem_bits(src[1]) == 8
-            and str(res[1]) == "bf16")
 
 
 def _apply_width(w):
@@ -321,68 +308,6 @@ def _rewrite_crossers(lp, under, step, v):
     _retire([val for val, _ in made])
 
 
-def _rewrite_reductions(func, loc):
-    """Each reduction folded to a vector<1> answer -- one lane reduction, or a halving tree down
-    to width 1 -- combined with its accumulator there, read in place of its vector<1> broadcast."""
-    from mlir.ir import InsertionPoint
-    for red in [o for o in walk(func.operation)
-                if o.name in ("vector.reduction", "pytorchsim.reduction")]:
-        n = len(red.results)
-        srcs, accs = list(red.operands)[:n], list(red.operands)[n:]
-        width, elems = _get_vector(srcs[0])[0], [_get_vector(v)[1] for v in srcs]
-        bcasts = [_get_reduction_broadcast(r, red) for r in red.results]
-        combine = _get_combine(red, elems, loc)
-        with InsertionPoint(bcasts[0]):
-            folded = _build_lane_reduction(red, srcs[0], width, elems[0], loc)
-            if width < 2:
-                answers = list(srcs)
-            elif folded is not None:
-                answers = [folded]
-            else:
-                answers = _build_reduce_tree(srcs, width, elems, combine, loc)
-            if accs:
-                answers = combine(answers, [_build_one(a, e, loc) for a, e in zip(accs, elems)], 1)
-        for bcast, answer in zip(bcasts, answers):
-            bcast.results[0].replace_all_uses_with(answer)
-            bcast.erase()
-        red.erase()
-
-
-def _build_one(val, elem, loc):
-    """`val` as a vector<1>: itself when it already is one, a scalar broadcast, a wider vector's
-    element 0."""
-    from mlir.ir import Operation, VectorType
-    one = VectorType.get([1], elem)
-    if val.type == one:
-        return val
-    if _get_vector(val) is None:
-        return Operation.create("vector.broadcast", results=[one], operands=[val],
-                                loc=loc).results[0]
-    return _build_element0(val, elem, loc)
-
-
-def _build_lane_reduction(red, src, width, elem, loc):
-    """`src` folded by one lane reduction to vector<1>; None when `red` is not a vector.reduction
-    convert-pytorchsim-to-llvm has an RVV instruction for (lane_reduction_instruction)."""
-    from mlir.ir import DenseI64ArrayAttr, Operation, VectorType
-    from mlir.dialects import arith
-    from ...codegen.riscv.pytorchsim_to_llvm import lane_reduction_instruction
-    if red.name != "vector.reduction" or width < 2:
-        return None
-    kind = enum_of(red.attributes["kind"], "#vector.kind<%s>", sorted(_IDENTITY))
-    if kind is None or lane_reduction_instruction(kind, elem) is None:
-        return None
-    one_t = VectorType.get([1], elem)
-    acc = arith.ConstantOp(one_t, _identity(kind, one_t)).result
-    row = Operation.create("vector.shape_cast", results=[VectorType.get([1, width], elem)],
-                           operands=[src], loc=loc).results[0]
-    one = Operation.create("vector.multi_reduction", results=[one_t], operands=[row, acc],
-                           attributes={"kind": red.attributes["kind"],
-                                       "reduction_dims": DenseI64ArrayAttr.get([1])},
-                           loc=loc).results[0]
-    return one
-
-
 _IDENTITY = {"add": (-0.0, 0), "maxnumf": (float("nan"), None), "minnumf": (float("nan"), None),
              "maxsi": (None, "smin"), "minsi": (None, "smax"), "maxui": (None, 0),
              "minui": (None, -1), "and": (None, -1), "or": (None, 0), "xor": (None, 0)}
@@ -397,59 +322,6 @@ def _identity(kind, vt):
     w = elem.width
     i = {"smin": -(1 << (w - 1)), "smax": (1 << (w - 1)) - 1}.get(i, i)
     return DenseElementsAttr.get_splat(vt, IntegerAttr.get(elem, i))
-
-
-def _get_reduction_broadcast(result, red):
-    users = [op_of(u.owner) for u in result.uses]
-    if (len(users) != 1 or users[0].name != "vector.broadcast"
-            or _get_vector(users[0].results[0])[0] != 1):
-        raise _Fatal(f"a reduction not broadcast straight back to vector<1>: {red}")
-    return users[0]
-
-
-def _get_combine(red, elems, loc):
-    from mlir.ir import Operation, VectorType
-    if red.name == "pytorchsim.reduction":
-        blk = red.regions[0].blocks[0]
-        return lambda his, los, w: build_vector_body(
-            blk.operations, w, dict(zip(blk.arguments, his + los)), loc=loc)
-    kind = enum_of(red.attributes["kind"], "#vector.kind<%s>",
-                   sorted({k.lower() for k in REDUCE_KIND.values()}))
-    if kind is None:
-        raise _Fatal(f"a reduction kind REDUCE_KIND does not list: {red}")
-    kind = kind.upper()
-    ops = [o for o, k in REDUCE_KIND.items() if k == kind]
-    comb = ops[0] if len(ops) == 1 else next(
-        o for o in ops if o.endswith("f") == _is_float(red.operands[0]))
-    return lambda his, los, w: [Operation.create(
-        comb, results=[VectorType.get([w], elems[0])], operands=[his[0], los[0]],
-        loc=loc).results[0]]
-
-
-def _build_reduce_tree(vs, width, elems, combine, loc):
-    from mlir.ir import BoolAttr, DenseElementsAttr, IntegerType, VectorType
-    from mlir.dialects import arith
-    if width & (width - 1):
-        low = 1 << (width.bit_length() - 1)
-        rest = width - low
-        his = [_build_shuffle(v, e, [low + i if i < rest else 0 for i in range(low)], loc)
-               for v, e in zip(vs, elems)]
-        los = [_build_slice(v, 0, low, e, loc) for v, e in zip(vs, elems)]
-        keep_ty = VectorType.get([low], IntegerType.get_signless(1))
-        keep = arith.ConstantOp(keep_ty, DenseElementsAttr.get(
-            [BoolAttr.get(i < rest) for i in range(low)], type=keep_ty)).result
-        vs = [arith.SelectOp(keep, g, lo).result
-              for g, lo in zip(combine(his, los, low), los)]
-        width = low
-    while width > 1:
-        half = width // 2
-        his, los = [], []
-        for v, elem in zip(vs, elems):
-            his.append(_build_slice(v, half, half, elem, loc))
-            los.append(_build_slice(v, 0, half, elem, loc))
-        vs = combine(his, los, half)
-        width = half
-    return vs
 
 
 def _rewrite_scalar_transcendentals(func, loc):
@@ -486,9 +358,10 @@ def _rewrite_scalar_transcendentals(func, loc):
 
 def _is_scalar_transcendental(op):
     """A scalar float math op the base ISA has no instruction for: only a vector unit, or an
-    expansion over vectors, can compute it."""
+    expansion over vectors, can compute it. A reduction's combiner is not one: tpu-lower-reduction widens it."""
     return (op.name in STANDARD and STANDARD[op.name] in FUNCTIONS and len(op.results) == 1
-            and not is_shaped(op.results[0]) and _is_float(op.results[0]))
+            and not is_shaped(op.results[0]) and _is_float(op.results[0])
+            and op.parent.name != "pytorchsim.reduction")
 
 
 def _find_chain_to_move(seeds):

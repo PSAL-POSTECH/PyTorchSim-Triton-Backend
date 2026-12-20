@@ -225,11 +225,6 @@ class _KeptApart(Exception):
 _ALIGNED = _SPLATS + ("vector.step", "pytorchsim.lane_id")
 
 
-# Ops after a reducing loop that fold what it carried into its row's answer.
-_FOLDS = ("vector.shape_cast", "vector.multi_reduction", "vector.shuffle",
-          "vector.extract_strided_slice")
-
-
 # The combining ops whose answer does not depend on the order they take the terms in: the pops
 # reach a row's elements in another order, and fewer at a time, than the walk.
 _ORDERLESS = tuple(k for k in REDUCE_KIND if k not in ("arith.addf", "arith.mulf"))
@@ -242,6 +237,15 @@ _COUNTED = {"arith.addi": 0, "arith.muli": 1, "arith.xori": 0}
 
 def _is_aligned(o):
     return is_elementwise(o.name) or o.name in _ALIGNED
+
+
+def _is_fold(o):
+    """An op after a reducing loop that folds what it carried into its row's answer: a vector.reduction of one
+    vector that tpu-lower-reduction folds by one RVV instruction (a pytorchsim.reduction, or a kind with none, is
+    a halving tree the pops cannot make)."""
+    from .lower_reduction import lane_reduction_kind
+    return (o.name == "vector.reduction" and len(o.operands) == 1 and _one_vector(o.operands[0].type)
+            and lane_reduction_kind(o) is not None)
 
 
 def find_epilogue(op, g, c, ip):
@@ -412,7 +416,7 @@ def _match_epilogue(op, loop, g, c, ip):
         if o.name in _LOADS + _STORES:
             if (o.name in _STORES) == _among(o, prelude):
                 raise _KeptApart(f"a row of it runs {o.name} where it cannot")
-        elif o.regions or not (_is_aligned(o) or (o.name in _FOLDS and _among(o, post))):
+        elif o.regions or not (_is_aligned(o) or (_is_fold(o) and _among(o, post))):
             raise _KeptApart(f"a row of it runs {o.name}, not an elementwise op")
     # A walk's rows are taken for what it folds along them. One that only maps each row (the
     # normalize after attention's second dot) would run at the pops as well, but its store is then
@@ -532,8 +536,7 @@ def _narrow(ty, walk, width):
 
 def _narrows(o, walk):
     """Can `o` run on vectors of another width where the walk runs it on vectors `walk` wide:
-    _is_aligned (a vector constant a splat), a shape_cast that keeps the last dimension, a
-    multi_reduction over it?"""
+    _is_aligned (a vector constant a splat), a _is_fold of the walk's vector?"""
     vals = list(o.operands) + list(o.results)
     if not any(_wide(v.type, walk) for v in vals):
         return True
@@ -541,13 +544,7 @@ def _narrows(o, walk):
         return _splat_of(o.results[0]) is not None
     if _is_aligned(o):
         return True
-    if o.name == "vector.shape_cast":
-        return all(_wide(v.type, walk) for v in vals)
-    if o.name == "vector.multi_reduction":
-        dims = list(ir.DenseI64ArrayAttr(o.attributes["reduction_dims"]))
-        return len(ir.VectorType(o.operands[0].type).shape) - 1 in dims \
-            and not _wide(o.results[0].type, walk)
-    return False
+    return _is_fold(o) and _wide(o.operands[0].type, walk)
 
 
 def _invariant(v, dot, walk, width, made):

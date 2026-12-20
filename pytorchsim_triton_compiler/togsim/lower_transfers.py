@@ -1,9 +1,10 @@
-"""togsim-lower-transfers: each pytorchsim.transfer as a togsim.dma, with its buffers, live subview and gather
-position; a transfer of an on-chip argument is left out. The transfers stay for togsim-strip to erase."""
+"""togsim-lower-transfers: each togsim.transfer as a togsim.dma, with its buffers, live subview and gather
+position; a transfer of an on-chip argument is left out. The transfers stay for togsim-eliminate-dead-code
+to erase."""
 import json
 
 from ..contract.stop import Reason, Refused
-from ..dialect.pytorchsim import TransferOp, is_load, moved_shape
+from ..dialect.pytorchsim import RECORD_TRANSFER, is_load, moved_shape
 from ..passes.utils.descriptor import get_bounded_dims, is_pad_chunk, read_subview, run_time_sized_axes
 from ..passes.utils.ir_utils import const_int
 from . import dep_analysis as dep
@@ -11,7 +12,7 @@ from . import togsim_ops as ts
 from ._mlir_util import attr_int, i32, i64, i64_array, str_attr, walk_ops
 from .build_tog import _collect_dma_nodes, _find_kernel, _is_block_arg, ir
 
-TRANSFER = TransferOp.OPERATION_NAME
+TRANSFER = RECORD_TRANSFER
 
 
 def _arg_id_of(base_addr):

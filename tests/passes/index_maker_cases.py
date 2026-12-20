@@ -1,5 +1,5 @@
 """pytorchsim-fuse-elementwise-ops makes a mask that several walks read in each walk's body, so no tile holds
-it and pytorchsim-drop-unread-padding cuts every scratchpad buffer to the 48 columns the mask lets through.
+it and pytorchsim-eliminate-unread-padding cuts every scratchpad buffer to the 48 columns the mask lets through.
     python3 tests/passes/index_maker_cases.py   exit 0 iff all hold"""
 import os
 import subprocess

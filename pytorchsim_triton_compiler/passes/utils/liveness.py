@@ -1,6 +1,6 @@
 """What an integer of the kernel can be: `interval` of bounds or an index, given that each program
 id is below its axis of the launch grid (`program_ids`). Shared by every pass that asks how far a
-masked tile reaches (pytorchsim-drop-unread-padding, the matrix unit's lowering)."""
+masked tile reaches (pytorchsim-eliminate-unread-padding, the matrix unit's lowering)."""
 
 from mlir.dialects import arith
 

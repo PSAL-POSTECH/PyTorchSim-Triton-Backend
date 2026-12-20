@@ -1,17 +1,14 @@
-"""convert-widen-lowp: a bf16 or fp8 value is widened to f32 where a cast or an op reads it and narrowed where one makes it,
+"""host-legalize-float-types: a bf16 or fp8 value is widened to f32 where a cast or an op reads it and narrowed where one makes it,
 by QEMU's integer routines (softfloat f8_to_f32 / f32_to_f8, the misc unit's bf16_of). Memory keeps its width; fp8
-left in a type is i8, as riscv's fp8_to_zvfp8 has it."""
+left in a type is i8, as tpu-legalize-float-types has it."""
 from mlir.dialects import arith
 from mlir.ir import (
     DenseElementsAttr, F32Type, FloatAttr, InsertionPoint, IntegerAttr, IntegerType, MemRefType, Operation,
     RankedTensorType, StringAttr, TypeAttr, VectorType)
 
-from ...passes import forbidden_ops, pass_name
-from ...passes.conversion import fp8_to_zvfp8 as fp8
+from ...passes.utils import fp8
 from ...passes.utils.ir_utils import walk
-from ...targets.host import spad
-
-NAME = pass_name(__name__)
+from . import spad
 
 EQ, NE, SLT, SGT, UGE = 0, 1, 2, 4, 9
 ARITH = ("arith.addf", "arith.subf", "arith.mulf", "arith.divf", "arith.remf", "arith.negf", "arith.maximumf",
@@ -208,8 +205,8 @@ def _globals(module):
     """The memref.global of an fp8 element as the i8 one, its zero initial value included."""
     for op in [o for o in walk(module.operation) if o.name == "memref.global"]:
         ty = MemRefType(TypeAttr(op.attributes["type"]).value)
-        if fp8._holds_fp8(ty):
-            new = MemRefType(fp8._get_retyped(ty))
+        if fp8.holds_fp8(ty):
+            new = MemRefType(fp8.retyped(ty))
             op.attributes["type"] = TypeAttr.get(new)
             if "initial_value" in op.attributes:
                 if not StringAttr(op.attributes["sym_name"]).value.endswith(spad.SUFFIX):
@@ -220,25 +217,19 @@ def _globals(module):
 
 
 def run(module, **_):
-    """Every cast and bf16 op over a bf16 or an fp8 as integer and f32 ops; fp8 left in the types as i8. The first pass
-    of the host's codegen: refused when a pytorchsim op is left, the target having lowered every one but
-    program_id, which pytorchsim_to_llvm lowers."""
-    left = forbidden_ops(("pytorchsim.*", "-pytorchsim.program_id"), module)
-    if left:
-        raise RuntimeError(f"{NAME}: the host target left {', '.join(f'{n} x{c}' for n, c, _ in left)}, which the "
-                           f"codegen does not lower. First one: {left[0][2]}")
+    """Every cast and bf16 op over a bf16 or an fp8 as integer and f32 ops; fp8 left in the types as i8."""
     for op in walk(module.operation):
         if op.name in ("arith.extf", "arith.truncf"):
             _cast(op)
         elif op.name in ARITH and any(_kind(v.type) == "bf16" for v in list(op.operands) + list(op.results)):
             _op(op)
-    if not any(fp8._has_fp8(o) or (o.name == "memref.global" and fp8._holds_fp8(TypeAttr(o.attributes["type"]).value))
+    if not any(fp8.has_fp8(o) or (o.name == "memref.global" and fp8.holds_fp8(TypeAttr(o.attributes["type"]).value))
                for o in walk(module.operation)):
         return
-    fp8._rewrite_constants(module)
-    fp8._check_no_fp8_arithmetic(module)
+    fp8.rewrite_constants(module)
+    fp8.verify_no_fp8_arithmetic(module)
     _globals(module)
-    fp8._rewrite_storage(module)
+    fp8.rewrite_storage(module)
     for op in [o for o in walk(module.operation) if o.name in ("arith.bitcast", "vector.bitcast")]:
         if op.operands[0].type == op.results[0].type:
             op.results[0].replace_all_uses_with(op.operands[0])

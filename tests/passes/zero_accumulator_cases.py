@@ -15,6 +15,7 @@ toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu.pytorchsim_tpu import MxuPopOp  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu import lower_dot  # noqa: E402
+from pytorchsim_triton_compiler.passes import dump_name  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 
 CASES_DIR = os.path.join(ROOT, "tests", "cases")
@@ -26,10 +27,15 @@ KEY_LOOP = os.path.join(CASES_DIR, "workloads", "attention.py")
 
 
 def _transformed(kernel, d):
-    """The kernel's 2-target-independent.mlir, parsed; its expect_ir verdict is not what is read."""
+    """The IR tpu-lower-dot starts from, parsed: the last pass dump of the target's layer below its dump; the
+    kernel's expect_ir verdict is not what is read."""
+    env = dict(os.environ, PYTORCHSIM_COMPILE_DUMP_PASSES="1")
     subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
-                    "--workdir", d, "--to", "target-independent"], check=False, capture_output=True)
-    return ir.Module.parse(open(os.path.join(d, "2-target-independent.mlir")).read())
+                    "--workdir", d, "--to", "target-specific"], check=False, capture_output=True, env=env)
+    folder = os.path.join(d, "passes", "3-target-specific")
+    dumps = sorted(os.listdir(folder))
+    at = next(i for i, n in enumerate(dumps) if n.endswith(f"-{dump_name(lower_dot)}.mlir"))
+    return ir.Module.parse(open(os.path.join(folder, dumps[at - 1])).read())
 
 
 def _root(v):
@@ -175,15 +181,17 @@ def _pop_users(m):
 
 def a_key_loop_s_zero_fill_of_c_is_not_added_to():
     """The zero tile is filled in the loop over key blocks, before the dot: no copy brings it in,
-    so QK^T's pops are not added into C -- they go to its walk, which runs at them -- and only
-    PV's are."""
+    so QK^T's pops (the first half of the pops) are not added into C -- they go to its walk, which runs at
+    them -- and only PV's (the second half) are."""
     with tempfile.TemporaryDirectory() as d, ir.Context() as ctx, ir.Location.unknown():
         ctx.allow_unregistered_dialects = True
         m = _transformed(KEY_LOOP, d)
         _zero_fill_in_loop(m)
         _lower(m)
         names = _pop_users(m)
-        assert 0 < names.count("arith.addf") < len(names), names
+        half = len(names) // 2
+        assert half and len(names) == 2 * half, names
+        assert "arith.addf" not in names[:half] and set(names[half:]) == {"arith.addf"}, names
 
 
 def a_key_loop_s_non_zero_fill_of_c_adds_every_pop():

@@ -158,7 +158,7 @@ def _share(func, top):
             p = p.parent
         return lo, hi
 
-    waits = [o for o in ops if o.name == pytorchsim.WaitOp.OPERATION_NAME]
+    waits = [o for o in ops if o.name in pytorchsim.WAIT_OPS]
     for o in ops[1:]:
         for v in list(o.operands) + list(o.results):
             if not in_scratchpad(v.type):
@@ -168,7 +168,7 @@ def _share(func, top):
                 return f"{o.name} holds a scratchpad value whose buffer is not a global's view"
             if not is_view_like(o) and not is_get_global(o) and not bounds_lives_only(o):
                 touch(g, *life_at(o))
-        if o.name == pytorchsim.TransferOp.OPERATION_NAME and "async" in o.attributes \
+        if o.name in pytorchsim.TRANSFER_OPS and "async" in o.attributes \
                 and BoolAttr(o.attributes["async"]).value:
             g = _global_of(o.operands[pytorchsim.operand_number(o, "sram")])
             semaphore = o.operands[pytorchsim.operand_number(o, "semaphore")]
@@ -196,7 +196,7 @@ def _share(func, top):
         kept[ty] = slots[0][1]
     named = {FlatSymbolRefAttr(o.attributes["name"]).value for o in ops if is_get_global(o)}
     for g in sorted(named - {g for g in lives if isinstance(g, str)}):
-        if g in globals_:
+        if g in globals_ and in_scratchpad(TypeAttr(globals_[g].attributes["type"]).value):
             ty = TypeAttr(globals_[g].attributes["type"]).value
             if ty in kept:
                 rename[g] = kept[ty]

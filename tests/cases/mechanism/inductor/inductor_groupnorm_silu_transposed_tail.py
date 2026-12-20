@@ -1,7 +1,7 @@
 """Inductor's group-norm epilogue on a channel-last conv output read transposed (y0 + 64*x1), one
 2048-wide x block over 1280 live channels, per-group stats gathered through x1 // 40.
 
-WHAT IT PINS. pytorchsim-drop-unread-padding joins the axes one generic walks with one dim; a
+WHAT IT PINS. pytorchsim-eliminate-unread-padding joins the axes one generic walks with one dim; a
 view axis that is the laps of a tile's lane axis ((LAP, axis)) was not joined, so the 128x10 view of a
 tile cut to 1280 fed a 128x4x16 broadcast that was not, and verify failed in _cut.
 Before: "operand #1 has shape's dimension #2 to be 10, but found 16". After: the class keeps 2048 whole.

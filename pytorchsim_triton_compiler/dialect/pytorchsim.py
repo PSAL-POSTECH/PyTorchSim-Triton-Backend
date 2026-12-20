@@ -1,7 +1,8 @@
 """The `pytorchsim` dialect: the python extension it lives in (shared with dialect/togsim.py,
 dialect/pytorchsim_extern.py and every target's dialect module), the op
 classes ODS generates from the same .td, and what ODS cannot state -- which of a transfer's attributes
-speak per axis, and the `dram_arg` values that name no argument."""
+speak per axis, and the `dram_arg` values that name no argument. RECORD_TRANSFER and RECORD_WAIT name the togsim
+records the target-specific step leaves for them, TRANSFER_OPS and WAIT_OPS both."""
 import glob
 import hashlib
 import importlib.util
@@ -36,7 +37,8 @@ def _refuse_a_stale_build():
     here = os.path.dirname(os.path.abspath(__file__))
     src = os.path.join(here, "src", "include", "PyTorchSim")
     want = {}
-    for name in ("PyTorchSimOps.td", "PyTorchSimDialect.td", "TogsimOps.td", "PyTorchSimExternOps.td"):
+    for name in ("PyTorchSimOps.td", "PyTorchSimDialect.td", "PyTorchSimTransferOps.td", "TogsimOps.td",
+                 "PyTorchSimExternOps.td"):
         path = os.path.join(src, name)
         if not os.path.exists(path):
             return
@@ -66,6 +68,10 @@ from ._pytorchsim_ops_gen import *  # noqa: E402,F401,F403
 from ._pytorchsim_ops_gen import (  # noqa: E402,F401
     BankViewOp, RuntimeAttributeArrayOp, RuntimeAttributeElementOp, RuntimeAttributeIndexOp,
     RuntimeAttributeScalarOp, TransferOp, WaitOp)
+RECORD_TRANSFER, RECORD_WAIT = "togsim.transfer", "togsim.wait"
+"""What tpu-lower-transfer and tpu-lower-wait leave in place of a transfer and a wait: the records the TOG reads."""
+TRANSFER_OPS = (TransferOp.OPERATION_NAME, RECORD_TRANSFER)
+WAIT_OPS = (WaitOp.OPERATION_NAME, RECORD_WAIT)
 _TABLE = _load_generated("_pytorchsim_operands")
 # The enum bindings import `..ir` as upstream's dialect modules do, so they load beside those.
 Direction = _load_from_build("_pytorchsim_enum_gen", "_pytorchsim_enum_gen.py", "mlir.dialects").Direction

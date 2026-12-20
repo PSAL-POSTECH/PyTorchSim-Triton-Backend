@@ -8,7 +8,7 @@ from mlir.ir import (
 
 from ...dialect.pytorchsim import DRAM_ARG_POINTER_TILE, TransferOp, WaitOp, delinearized_offset, is_load
 from ...passes import pass_name
-from ...passes.utils.bank_layout import is_uniform
+from ...passes.utils.bank_layout import bank_block_strides, is_uniform
 from ...passes.utils.descriptor import TransferFacts
 from ...passes.utils.ir_utils import strides_and_offset, walk_ops
 from . import spad
@@ -143,9 +143,7 @@ class _Copy:
         self.flat, self.bank, _ = spad.flat_ref(self.module, spad.root_global(tx.sram), self.lanes)
         st = list(tx.tile_stride)
         if not self.uniform:
-            outer = -(-self.shape[0] // self.lanes)
-            st0 = st[0]
-            st = [st0] + [s // self.shape[0] * outer if s > st0 else s for s in st[1:]]
+            st = bank_block_strides(self.shape, st, 0, self.lanes)[1]
         self.stride = st
         if tx.indirect:
             self.iflat, self.ibank, _ = spad.flat_ref(self.module, spad.root_global(tx.gather_indices), self.lanes)

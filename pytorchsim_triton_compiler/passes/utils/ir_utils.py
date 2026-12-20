@@ -1,7 +1,7 @@
 """Small helpers shared across the MLIR passes, and DEPENDENCY-LIGHT ON PURPOSE: no top-level
 `import mlir.ir`, so a pass is importable without the bindings."""
 
-from ...dialect.pytorchsim import TransferOp, effects_on, is_load, is_view_like, operand_number, view_root
+from ...dialect.pytorchsim import TRANSFER_OPS, effects_on, is_load, is_view_like, operand_number, view_root
 
 
 def walk_ops(block):
@@ -317,7 +317,7 @@ def writes_through_this_operand(o, use):
     i = use.operand_number
     if nm in ("affine.vector_store", "memref.store", "memref.copy"):
         return i == 1
-    if nm == TransferOp.OPERATION_NAME:
+    if nm in TRANSFER_OPS:
         into = "sram" if is_load(o) else "dram"
         return i == operand_number(o, into)
     if nm in ("linalg.transpose", "linalg.copy"):
@@ -353,7 +353,7 @@ def reads_through_this_operand(o, use):
         return any(True for _ in o.regions[0].blocks[0].arguments[use.operand_number].uses)
     return nm not in ("affine.vector_store", "memref.store", "memref.copy", "linalg.transpose",
                       "linalg.copy", "linalg.fill", "linalg.broadcast", "linalg.map",
-                      TransferOp.OPERATION_NAME)
+                      *TRANSFER_OPS)
 
 
 FOR_INITS = 3

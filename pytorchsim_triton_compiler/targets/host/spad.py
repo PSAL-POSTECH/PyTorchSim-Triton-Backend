@@ -117,3 +117,10 @@ def lane_of(op):
             return p.regions[0].blocks[0].arguments[0]
         p = getattr(p.parent, "operation", p.parent)
     return None
+
+
+def read_bank(module, source, lane, offset, vectorlane):
+    """The element of scratchpad buffer `source` at element `offset` of lane `lane`'s bank (None: its one bank), read
+    from the flat global that holds every lane's bank."""
+    flat, bank, _ = flat_ref(module, root_global(source), vectorlane)
+    return memref.LoadOp(flat, [lane_offset(offset, lane, bank)]).result

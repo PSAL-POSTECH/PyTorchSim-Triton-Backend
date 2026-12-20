@@ -2,7 +2,7 @@
 import sys
 
 from ..dialect import pytorchsim
-from ..dialect.pytorchsim import TransferOp, is_load
+from ..dialect.pytorchsim import RECORD_TRANSFER, is_load
 from ..passes.utils.bank_layout import in_scratchpad, is_a_scratchpad_buffer
 from ..passes.utils.ir_utils import ends_lifetime, is_memref
 from ._mlir_util import walk_ops
@@ -174,7 +174,7 @@ def _rw_buffers_of_compute(cn):
         elif name == "memref.copy":
             rd(mrefs[0])
             wr(mrefs[-1])
-        elif name == TransferOp.OPERATION_NAME:
+        elif name == RECORD_TRANSFER:
             tx = op.operation.opview
             dram, sram = tx.dram, tx.sram
             if is_load(op):

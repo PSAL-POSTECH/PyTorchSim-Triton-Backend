@@ -5,10 +5,9 @@ from mlir.dialects import arith, vector
 from mlir.ir import Attribute, DenseI64ArrayAttr, InsertionPoint, Operation, VectorType
 from mlir.passmanager import PassManager
 
-from ...passes import pass_name
+from ...passes import forbidden_ops, pass_name
 from ...passes.conversion.pytorchsim_to_llvm import STANDARD_STEPS
 from ...passes.utils.ir_utils import walk
-from ...passes.utils.liveness import lower_program_ids
 
 NAME = pass_name(__name__)
 
@@ -49,9 +48,13 @@ def steps(module):
 
 
 def run(module, *, dump=None, lap=None, **_):
-    """Lower `module` to the LLVM dialect in place; nothing is reserved, so no reservations are returned."""
+    """Lower `module` to the LLVM dialect in place, refused when a pytorchsim op is left (the target lowers every one);
+    nothing is reserved, so no reservations are returned."""
+    left = forbidden_ops(("pytorchsim.*",), module)
+    if left:
+        raise RuntimeError(f"{NAME}: the host target left {', '.join(f'{n} x{c}' for n, c, _ in left)}, which the "
+                           f"codegen does not lower. First one: {left[0][2]}")
     ctx = module.context
-    lower_program_ids(module)
     lane_broadcasts(module)
     steps(module)
     if lap is not None:

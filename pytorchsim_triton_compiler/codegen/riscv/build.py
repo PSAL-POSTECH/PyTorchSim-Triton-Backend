@@ -193,11 +193,11 @@ def read_places(remarks):
     """The vector registers' spills and reloads llc's regalloc remarks count (NumVectorSpills,
     NumVectorReloads; fork L8), as VectorSpills: the module's spills and reloads, from each function's
     SpillReloadCopies; by location, from its per-line BlockSpillReloadCopies, the loops' own ops and the
-    matmul streams carrying pytorchsim-legalize-vectors's LOOP_FILE and matmul.DOT_FILE ({loop number: its
+    matmul streams carrying tpu-legalize-vectors's LOOP_FILE and matmul.DOT_FILE ({loop number: its
     spills and reloads}, {matmul number: ...}); and how many neither names. Each allocation run reports its
     whole function and ends in that function's SpillReloadCopies, so a function's last run is the one read."""
     from ...passes.utils.matmul import DOT_FILE
-    from ...passes.transforms.legalize_vectors import LOOP_FILE
+    from ...targets.tpu.legalize_vectors import LOOP_FILE
     lines, last = {}, {}
     for r in _regalloc_remarks(remarks):
         fn = r.get("Function")

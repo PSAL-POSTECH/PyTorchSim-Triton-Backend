@@ -5,7 +5,7 @@ layout cuts the row axis into digits, and the gathering DMA then takes its index
 entry per element (materialize_layouts._build_index_over_tile). The tail mask's bound is cut at the same digits.
 
 WHAT BREAKS IT. Refusing the gather on a cut dim (DigitRefused, the state before), or cutting the load to the
-mask's 56 live lanes without the reduction that reads it (drop-unread-padding's verifier, 56 against 64).
+mask's 56 live lanes without the reduction that reads it (eliminate-unread-padding's verifier, 56 against 64).
 """
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(

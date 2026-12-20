@@ -17,7 +17,7 @@ from pytorchsim_triton_compiler import toolchain  # noqa: E402
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from mlir.dialects import affine, scf, vector  # noqa: E402
-from pytorchsim_triton_compiler.passes.transforms import legalize_vectors  # noqa: E402
+from pytorchsim_triton_compiler.targets.tpu import legalize_vectors  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import funcs, loop_bounds, walk  # noqa: E402
 
 VLEN, LMUL = 256, 8

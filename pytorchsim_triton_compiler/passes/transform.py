@@ -7,11 +7,11 @@ import time
 from ..driver import machine
 from .. import toolchain
 from ..contract.stop import Reason, Refusal
-from ..contract.target import FP8_EXTENSION, TargetError
+from ..contract.target import TargetError
 from ..driver import stats, timer
 from ..driver.stage import StageError, dumps_passes
 from .transforms import (
-    expand_unsupported_ops, materialize_layouts, fuse_elementwise_ops, drop_unread_padding, bufferize,
+    expand_unsupported_ops, materialize_layouts, fuse_elementwise_ops, eliminate_unread_padding, bufferize,
     vectorize, resolve_masks, round_dot_operands, mark_runtime_attributes)
 from .conversion import tts_to_pytorchsim
 from . import dump_name, forbidden, forbids, names, pass_name
@@ -24,7 +24,7 @@ PHASES = [
     ("tts -> transfers", [round_dot_operands, resolve_masks, expand_unsupported_ops, tts_to_pytorchsim]),
     ("layout made into shapes", [materialize_layouts]),
     ("fusion after layout", [fuse_elementwise_ops]),
-    ("tiles fit to their numel", [drop_unread_padding]),
+    ("tiles fit to their numel", [eliminate_unread_padding]),
     ("tensor -> memref", [bufferize]),
     ("the machine is known", [vectorize, mark_runtime_attributes]),
 ]
@@ -35,9 +35,9 @@ SUPPORTED_DTYPES = frozenset((
     "i1", "i8", "i16", "i32", "i64",
     "f16", "f32", "f64", "bf16",
 ))
-# The 8-bit floats, run on a machine whose isa names FP8_EXTENSION (fp8_to_zvfp8 lowers them) or whose target's own
-# units convert them (Target.converts_fp8).
+# The 8-bit floats, run on a machine whose isa names zvfp8 (tpu-legalize-float-types lowers them).
 FP8_DTYPES = frozenset(("f8E5M2", "f8E4M3FN"))
+FP8_EXTENSION = "zvfp8"
 
 
 def recipe():
@@ -94,7 +94,7 @@ def run(ctx):
         mark[0] = time.perf_counter()
 
     passes = [(p, i >= first_known) for i, (_, ps) in enumerate(ran_phases) for p in ps]
-    stems = {p: f"{n:02d}-{dump_name(p)}" for n, (p, _) in enumerate(passes, 1)}
+    stems = [f"{n:02d}-{dump_name(p)}" for n, (p, _) in enumerate(passes, 1)]
     with mlir_ctx, Location.unknown():
         module = Module.parse(text)
         _set_grid_bound(ctx, module)
@@ -102,12 +102,12 @@ def run(ctx):
         dump("input", module)
         _refuse_other_lane_count(module, src)
         _refuse_unsupported_dtypes(module)
-        for p, at in passes:
+        for (p, at), stem in zip(passes, stems):
             try:
                 p.run(module, **(known if at else opts))
             except PassGateError as e:
                 raise StageError("target-independent", str(e), artifact=src) from e
-            dump(pass_name(p), module, stems[p])
+            dump(pass_name(p), module, stem)
         counts = stats.count(module)
         uniform = stats.count_uniform(module)
         result = module.operation.get_asm(enable_debug_info=True)
@@ -155,11 +155,9 @@ class DtypeNotRun(NotImplementedError, Refusal):
 
 def _refuse_unsupported_dtypes(module):
     from mlir.ir import FloatType, IntegerType, Type
-    from ..targets import target
     try:
-        sub = machine.subtarget()
-        fp8 = FP8_EXTENSION in sub.isa or target(sub).converts_fp8(sub)
-    except (TargetError, PassGateError):
+        fp8 = FP8_EXTENSION in machine.subtarget().isa
+    except TargetError:
         fp8 = False
     names = SUPPORTED_DTYPES | (FP8_DTYPES if fp8 else frozenset())
     allowed = {Type.parse(name, context=module.context) for name in names}
@@ -173,8 +171,8 @@ def _refuse_unsupported_dtypes(module):
                     except (TypeError, ValueError):
                         continue
                     if t not in allowed:
-                        why = (f"8-bit float runs only on a machine whose isa names {FP8_EXTENSION} or whose "
-                               f"target converts it on its own units, and this one does neither"
+                        why = (f"8-bit float runs only on a machine whose isa names {FP8_EXTENSION}, "
+                               f"and this one does not"
                                if cls is FloatType and FloatType(t).width == 8 else
                                "SUPPORTED_DTYPES lists what was measured, and nothing lowers "
                                "the rest")

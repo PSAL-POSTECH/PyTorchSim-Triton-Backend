@@ -1,5 +1,5 @@
 """fp8 arithmetic is refused: addf and mulf ON f8E5M2 vectors. The vector unit converts fp8, it does not
-compute on it. Breaks if fp8_to_zvfp8 lets an fp8 arith op through to the i8 retype, which would then add
+compute on it. Breaks if tpu-legalize-float-types lets an fp8 arith op through to the i8 retype, which would then add
 the bits as integers."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))

@@ -1,6 +1,6 @@
-"""pytorchsim-drop-unread-padding cuts each tile on tensors, before bufferize, so bufferize allocates the cut
+"""pytorchsim-eliminate-unread-padding cuts each tile on tensors, before bufferize, so bufferize allocates the cut
 buffers; a copy its mask no longer cuts is forwarded to its readers unless its input is written again.
-    python3 tests/passes/drop_unread_padding_cases.py        exit 0 iff every case holds"""
+    python3 tests/passes/eliminate_unread_padding_cases.py        exit 0 iff every case holds"""
 import os
 import sys
 
@@ -11,11 +11,11 @@ toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from mlir.dialects import linalg, memref  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.passes.transforms import drop_unread_padding as fit  # noqa: E402
+from pytorchsim_triton_compiler.passes.transforms import eliminate_unread_padding as fit  # noqa: E402
 from pytorchsim_triton_compiler.passes.transforms import bufferize  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 
-# reduce_bf16_tile_cast_in_its_readers at drop-unread-padding's input: a 384-row tile on 512-row tiles
+# reduce_bf16_tile_cast_in_its_readers at eliminate-unread-padding's input: a 384-row tile on 512-row tiles
 _REDUCE = """#map = affine_map<(d0, d1) -> (d1, d0)>
 module attributes {"ttg.global-access-any-layout", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "pytorchsim:0", "ttg.threads-per-warp" = 128 : i32} {
   func.func @reduce_bf16_tile_cast_in_its_readers_kernel(%arg0: memref<*xbf16>, %arg1: memref<*xbf16>, %arg2: i32, %arg3: i32, %arg4: i32, %arg5: i32, %arg6: i32, %arg7: i32) {
@@ -113,7 +113,7 @@ def _fresh_shapes(m):
 
 
 def bufferize_allocates_the_cut_tiles():
-    """Breaks if drop-unread-padding leaves a tile bufferize allocates at its Triton block: a 512-row buffer
+    """Breaks if eliminate-unread-padding leaves a tile bufferize allocates at its Triton block: a 512-row buffer
     is left where the store keeps 384."""
     ctx, m = _parsed(_REDUCE)
     with ctx, ir.Location.unknown():
@@ -148,7 +148,7 @@ def _forwarded(write_again):
 
 
 def a_copy_whose_input_is_written_again_before_a_reader_is_kept():
-    """Breaks if drop-unread-padding forwards a copy's readers to its input without asking whether the input
+    """Breaks if eliminate-unread-padding forwards a copy's readers to its input without asking whether the input
     is written in place before them: bufferize then copies the tile again to keep the value they read."""
     n, kept = _forwarded(False)
     assert n == 2 and not kept, (n, kept)
@@ -156,7 +156,7 @@ def a_copy_whose_input_is_written_again_before_a_reader_is_kept():
     assert any("written again" in k for k in kept), kept
 
 
-# ops_dot_cut_to_numel at drop-unread-padding's input: a 128x384 @ 384x384 dot on blocks of 512, both loads
+# ops_dot_cut_to_numel at eliminate-unread-padding's input: a 128x384 @ 384x384 dot on blocks of 512, both loads
 # filling 0 past 384
 _DOT = """#map = affine_map<(d0, d1, d2) -> (d2, d0)>
 #map1 = affine_map<(d0, d1, d2) -> (d1, d2)>
@@ -204,7 +204,7 @@ def _dot_fit(fill):
 
 
 def a_dot_is_cut_to_what_its_store_keeps_and_its_product_reaches():
-    """Breaks if drop-unread-padding takes a dot as a reader of all of its tiles: N stays at the 512 of the
+    """Breaks if eliminate-unread-padding takes a dot as a reader of all of its tiles: N stays at the 512 of the
     block where the store keeps 384, and K at 512 where both loads fill 0 past 384."""
     assert _dot_fit(0) == [[384, 128], [384, 384], [384, 128]], _dot_fit(0)
 
@@ -216,7 +216,7 @@ def a_dot_keeps_k_where_no_padding_is_0():
     assert _dot_fit(one) == [[512, 128], [384, 512], [384, 128]], _dot_fit(one)
 
 
-# ops_broadcast_copy_cut_to_numel at drop-unread-padding's input: x - max(x, axis 0) on 128x16 holding 8
+# ops_broadcast_copy_cut_to_numel at eliminate-unread-padding's input: x - max(x, axis 0) on 128x16 holding 8
 # columns, the max broadcast back over the rows by a pytorchsim.convert_layout
 _BROADCAST = """#map = affine_map<(d0, d1) -> (d0, d1)>
 module attributes {"ttg.global-access-any-layout", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "pytorchsim:0", "ttg.threads-per-warp" = 128 : i32} {
@@ -260,7 +260,7 @@ module attributes {"ttg.global-access-any-layout", "ttg.num-ctas" = 1 : i32, "tt
 
 
 def a_broadcast_copy_is_cut_through():
-    """Breaks if drop-unread-padding takes a broadcast copy as a reader of all of its source: the 1x16 max and
+    """Breaks if eliminate-unread-padding takes a broadcast copy as a reader of all of its source: the 1x16 max and
     every tile cut with it keep 16 columns where the store keeps 8."""
     ctx, m = _parsed(_BROADCAST)
     with ctx, ir.Location.unknown():
@@ -270,7 +270,7 @@ def a_broadcast_copy_is_cut_through():
     assert all(s[-1] == 8 for s in shapes), shapes
 
 
-# the conv template's dot at drop-unread-padding's input, cut down: A is a collapse of a [K, 4, 16] tile (its
+# the conv template's dot at eliminate-unread-padding's input, cut down: A is a collapse of a [K, 4, 16] tile (its
 # M merged), K on the lanes; B's load fills 0 past K = 8 of its block of 16
 _DOT_MERGED = """#map = affine_map<(d0, d1, d2) -> (d2, d0)>
 #map1 = affine_map<(d0, d1, d2) -> (d1, d2)>
@@ -299,7 +299,7 @@ module attributes {"ttg.global-access-any-layout", "ttg.num-ctas" = 1 : i32, "tt
 
 
 def a_dot_operand_through_a_merging_collapse_keeps_k_with_the_other():
-    """Breaks if drop-unread-padding loses a dot operand viewed through a collapse that merges axes: B alone
+    """Breaks if eliminate-unread-padding loses a dot operand viewed through a collapse that merges axes: B alone
     is cut to
     the 8 of K its load fills, A keeps 16, and the matmul reads past B's slot (a conv1d template)."""
     ctx, m = _parsed(_DOT_MERGED)
@@ -356,7 +356,7 @@ def _gather_merged_fit(n):
 
 
 def a_merged_view_is_cut_on_its_outermost_axis_below_the_lanes():
-    """Breaks if drop-unread-padding cuts the 1-D operands of a generic and not the merged view beside it
+    """Breaks if eliminate-unread-padding cuts the 1-D operands of a generic and not the merged view beside it
     (verify refuses the generic, ConvNeXtV2's layer norm), or cuts the merged tile's lane axis (its rows land
     in other lanes)."""
     shapes, logged = _gather_merged_fit(3072)
@@ -371,7 +371,7 @@ def a_merged_view_with_no_subview_keeps_its_class_and_says_so():
     assert any("no box" in m for m in logged), logged
 
 
-# the mm of mllama's vision attention (M 96 on a 128-row block) at drop-unread-padding's input: its A, the head
+# the mm of mllama's vision attention (M 96 on a 128-row block) at eliminate-unread-padding's input: its A, the head
 # transpose fused into the load, is a pointer-tile gather whose index tile a generic makes
 _GATHER_A = """#map = affine_map<(d0, d1) -> (d1, d0)>
 #map1 = affine_map<(d0, d1, d2) -> (d2, d0)>
@@ -467,7 +467,7 @@ module attributes {"ttg.global-access-any-layout", "ttg.num-ctas" = 1 : i32, "tt
 
 
 def a_gather_keeps_its_index_tile_with_its_tile():
-    """Breaks if drop-unread-padding cuts a pointer-tile gather's tile apart from its index tile: the gather
+    """Breaks if eliminate-unread-padding cuts a pointer-tile gather's tile apart from its index tile: the gather
     reads index element i for tile element i, so a 512x96 tile on a 512x128 index reads every row but the first
     through another's index (mllama's mm_3, wrong values)."""
     ctx, m = _parsed(_GATHER_A)

@@ -12,19 +12,13 @@ from pytorchsim_triton_compiler import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
-from mlir.dialects import arith  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import pytorchsim_tpu  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import lower_math as lvf, lower_packed_access as lpa  # noqa: E402
+from pytorchsim_triton_compiler.targets.tpu import lower_math as lvf  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu import schedule_vpu_stream as svs  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.vector_loops import VECTOR_LOOP  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 
 pytorchsim.register()
-
-
-def _any(views, cls):
-    return any(isinstance(v, cls) for v in views)
 
 
 def _loop(load, store):
@@ -253,63 +247,6 @@ def an_exp_of_a_difference_the_loop_makes_keeps_the_subtraction_and_the_product(
     assert "math.fma" not in inside and "arith.subf" in inside and "arith.mulf" in inside, inside
 
 
-def an_exp_loop_storing_bf16_packs_it_and_is_still_pipelined():
-    """An exp's pops cast to bf16 and stored go through the misc unit's pack as 32-bit words (no 16-bit vtype
-    in the loop), and the pack's view of the bf16 buffer is that buffer to the pipeliner: the loop still
-    pipelines, its pops' writes another buffer than its pushes' reads."""
-    with ir.Context() as ctx, ir.Location.unknown():
-        ctx.allow_unregistered_dialects = True
-        m = ir.Module.parse('''module { func.func @f() {
-  %a = memref.alloc() : memref<256xf32>
-  %b = memref.alloc() : memref<256xbf16>
-  %c3 = arith.constant 3 : i64
-  %c0 = arith.constant 0 : i64
-  %c32 = arith.constant 32 : i64
-  affine.for %i = 0 to 256 step 32 {
-    %x = affine.vector_load %a[%i] : memref<256xf32>, vector<32xf32>
-    "pytorchsim_tpu.eup.push"(%x) : (vector<32xf32>) -> ()
-    %y = "pytorchsim_tpu.eup.pop"() : () -> vector<32xf32>
-    %t = arith.truncf %y : vector<32xf32> to vector<32xbf16>
-    affine.vector_store %t, %b[%i] : memref<256xbf16>, vector<32xbf16>
-  }
-  return
-} }''')
-        for st in [o for o in walk(m.operation) if o.name == "affine.vector_store"]:
-            lpa._rewrite_bf16_store(st)
-        views = [o.opview for o in walk(m.operation)]
-        assert not _any(views, arith.TruncFOp) and _any(views, pytorchsim_tpu.MiscPackOp), views
-        svs.schedule(m, HOLDS, VLEN)
-        ops = list(walk(m.operation))
-        why = [ir.StringAttr(o.attributes[svs.EUP_PIPELINE]).value for o in ops
-               if o.name == "affine.for" and svs.EUP_PIPELINE in o.attributes]
-        assert not why, why
-        assert sum(o.name == svs.PUSH for o in ops) > 1, "not pipelined"
-
-
-def a_bf16_store_whose_halves_are_no_power_of_two_packs_them_at_their_vl():
-    """Twelve elements pack as halves of six (vector_softmax_1x1536's twelve a lane): the pack takes
-    them in a vector of eight, a width llc gives a vcix op, its vl six -- no truncf is left."""
-    with ir.Context() as ctx, ir.Location.unknown():
-        ctx.allow_unregistered_dialects = True
-        m = ir.Module.parse('''module { func.func @f(%x: vector<12xf32>) {
-  %b = memref.alloc() : memref<48xbf16>
-  affine.for %i = 0 to 48 step 12 {
-    %t = arith.truncf %x : vector<12xf32> to vector<12xbf16>
-    affine.vector_store %t, %b[%i] : memref<48xbf16>, vector<12xbf16>
-  }
-  return
-} }''')
-        for st in [o for o in walk(m.operation) if o.name == "affine.vector_store"]:
-            lpa._rewrite_bf16_store(st)
-        ops = list(walk(m.operation))
-        views = [o.opview for o in ops]
-        assert not _any(views, arith.TruncFOp) and _any(views, pytorchsim_tpu.MiscPackOp), views
-        pack = next(o for o in ops if isinstance(o.opview, pytorchsim_tpu.MiscPackOp))
-        assert ir.VectorType(pack.results[0].type).shape == [8], pack
-        vl = pack.operands[2].owner
-        assert ir.IntegerAttr(vl.attributes["value"]).value == 6, vl
-
-
 def a_copy_out_of_what_a_trip_stored_stays_after_the_store():
     # Each trip stores its pop into a staging buffer and copies that out, as a template's epilogue transfers its
     # output: the pipelined body must keep the copy after the store, or it sends what the store has not written.
@@ -370,8 +307,6 @@ def a_read_of_what_a_trip_stored_stays_after_the_store():
 CASES = [an_exp_goes_to_the_eup_on_a_machine_that_states_it,
          an_exp_of_a_difference_the_loop_does_not_make_is_one_fma_and_no_subtraction,
          an_exp_of_a_difference_the_loop_makes_keeps_the_subtraction_and_the_product,
-         an_exp_loop_storing_bf16_packs_it_and_is_still_pipelined,
-         a_bf16_store_whose_halves_are_no_power_of_two_packs_them_at_their_vl,
          an_exp_stays_on_vcix_v_iv_on_a_machine_that_does_not_and_says_why,
          an_in_place_loop_whose_trips_touch_their_own_elements_is_pipelined,
          a_stage0_value_read_after_the_pop_is_read_again_in_stage1,
