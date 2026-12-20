@@ -20,7 +20,7 @@ def _stated_maps(op):
             for m in maps]
 
 
-MATMUL_M, MATMUL_N, MATMUL_K = 0, 1, 2
+MATMUL_M, MATMUL_N, MATMUL_K, MATMUL_BATCH = 0, 1, 2, 3
 
 
 def matmul_axis(op, slot, dim):
@@ -65,14 +65,14 @@ def maps_of(op):
     if kind == "batch_matmul":
         stated = _stated_maps(op)
         if stated is not None:
-            ours = {0: 3, 1: MATMUL_M, 2: MATMUL_N, 3: MATMUL_K}
+            ours = {0: MATMUL_BATCH, 1: MATMUL_M, 2: MATMUL_N, 3: MATMUL_K}
             stated = [[None if d is None else ours.get(d, d) for d in dims]
                       for dims in stated]
             return _with_result(op, stated, stated[len(stated) - 1])
-        return _with_result(op, [[3, MATMUL_M, MATMUL_K],
-                                 [3, MATMUL_K, MATMUL_N],
-                                 [3, MATMUL_M, MATMUL_N]],
-                            [3, MATMUL_M, MATMUL_N])
+        return _with_result(op, [[MATMUL_BATCH, MATMUL_M, MATMUL_K],
+                                 [MATMUL_BATCH, MATMUL_K, MATMUL_N],
+                                 [MATMUL_BATCH, MATMUL_M, MATMUL_N]],
+                            [MATMUL_BATCH, MATMUL_M, MATMUL_N])
 
     if nm == "linalg.transpose":
         perm = int_array(op.attributes["permutation"])

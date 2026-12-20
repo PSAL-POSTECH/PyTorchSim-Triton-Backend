@@ -10,6 +10,7 @@ from ...support.bank_layout import is_uniform_shape
 from ...support.indexing_maps import get_kept_axes, maps_of
 from ...support.math_ops import EXTREMES, is_elementwise
 from ...support.ir_utils import (
+    array_kind,
     FOR_ARGS, FOR_INITS, funcs, get_condition_forwarded, indexing_maps, int_array, is_reshape_shape,
     iterator_types, name_of, op_of, operand_segments, parallel_iterator, producer, reassoc_groups, set_indexing_maps,
     unread_destinations, walk, writes_through_this_operand)
@@ -2036,7 +2037,7 @@ def _rewrite_maps(op, perms):
     from mlir.ir import AffineMap
     maps = indexing_maps(op)
     if maps is None and name_of(op) == "pytorchsim.dot":
-        maps = _get_matmul_maps()
+        maps = _get_matmul_maps(op)
     out = []
     for k, m in enumerate(maps):
         v = op.operands[k]
@@ -2049,8 +2050,13 @@ def _rewrite_maps(op, perms):
     set_indexing_maps(op, out)
 
 
-def _get_matmul_maps():
+def _get_matmul_maps(op):
+    """The maps of a dot that states none: m, n, k for a matrix, and for a batch of them linalg.batch_matmul's
+    (b, m, n, k), the numbering support/indexing_maps.maps_of reads a batched dot's maps in."""
     from mlir.ir import AffineDimExpr, AffineMap
+    if array_kind(op) == "batch_matmul":
+        b, m, n, k = (AffineDimExpr.get(i) for i in range(4))
+        return [AffineMap.get(4, 0, [b, m, k]), AffineMap.get(4, 0, [b, k, n]), AffineMap.get(4, 0, [b, m, n])]
     m, n, k = (AffineDimExpr.get(i) for i in range(3))
     return [AffineMap.get(3, 0, [m, k]), AffineMap.get(3, 0, [k, n]),
             AffineMap.get(3, 0, [m, n])]

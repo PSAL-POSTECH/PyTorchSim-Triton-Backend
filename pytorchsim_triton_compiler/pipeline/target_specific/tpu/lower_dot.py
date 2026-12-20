@@ -129,11 +129,13 @@ def run(module, *, subtarget, grid=(), lmul=None, **_):
         block = [o.operation for o in at.block.operations]
         before = block[block.index(at) - 1] if block.index(at) else None
         # At the last dot, where everything the run reads is defined.
-        held = _build_dot([units[i] for i in group], ir.InsertionPoint(at),
+        held = _build_dot([units[i] for i in group], _walk_batch(u, ir.InsertionPoint(at)),
                           u.n_parts, u.k_parts, u.inputs,
                           _lag(vectorlane, u.rows, queue_entries, delay, shape, u.inputs,
                                _rows_a_cycle(subtarget, shape, u.fmt, u.pack)),
                           held if facts[group[0]].follows else None)
+        if u.batch > 1:
+            held = None
         if group[0] in why:
             _stamp_apart(before, at, why[group[0]])
         for i in group:
@@ -141,6 +143,19 @@ def run(module, *, subtarget, grid=(), lmul=None, **_):
     for nest in dead:
         nest.erase()
     return module
+
+
+def _walk_batch(u, ip):
+    """`ip`, or for a batched dot the point inside a loop over its batch, where the bases of A, B and C are
+    the trip's rows of each (u.a_base, u.b_base, u.c_base)."""
+    from mlir.dialects import arith
+    if u.batch == 1:
+        return ip
+    iv, inner = build_trip_loop(ip, u.batch)
+    with inner:
+        u.a_base, u.b_base, u.c_base = (arith.MulIOp(iv, const_index(n)).result
+                                        for n in (u.M // u.pack, u.K // u.pack, u.M))
+    return inner
 
 
 def _group(op, lanes, vlen, queue, lmul, regs):
@@ -334,7 +349,7 @@ def _follows(before, op):
     its block, B the same buffer, and nothing between that writes it. The unit then still holds
     the panel `before` staged last, and a first panel of `op` that is that one is not staged
     again."""
-    if before.operation.block != op.operation.block:
+    if before.operation.block != op.operation.block or "batch_matmul" in (array_kind(before), array_kind(op)):
         return False
     a, b = before.operands[1], op.operands[1]
     if mxu.buffer_root(a) != mxu.buffer_root(b) or a.type != b.type:
@@ -377,7 +392,7 @@ def _zero_init(op, lanes, vlen):
     in the block is a zero-splat store nest over them. None otherwise. pytorchsim-bufferize fills a zero C
     again before each dot that takes it, so none is copied in."""
     C = op.operands[2]
-    if (any(mxu.buffer_root(v) == mxu.buffer_root(C) for v in op.operands[:2])
+    if array_kind(op) == "batch_matmul" or (any(mxu.buffer_root(v) == mxu.buffer_root(C) for v in op.operands[:2])
             or not mxu.is_plain(C)):
         return None
     elt = ir.MemRefType(op.operands[0].type).element_type
@@ -499,6 +514,22 @@ def _refuse_formats(elt, acc_elt, b_elt):
                 f"int8 (Coprocessor examples/tpu/mxu.hpp, format 1), summed as int32")
 
 
+def _batch_of(op, M, K, pack):
+    """The batch a dot walks (1 for a matrix): its operands, read as [lane tile, batch, minor] with the minor axis
+    the whole of M (of K for B), are laid out so each batch's rows are M (K) long, one step further than the last's."""
+    from ....support.bank_layout import bank_strides
+    from ....support.indexing_maps import MATMUL_BATCH, matmul_axis
+    if array_kind(op) != "batch_matmul":
+        return 1
+    nb = ir.MemRefType(op.operands[0].type).shape[matmul_axis(op, 0, MATMUL_BATCH)]
+    for v, minor in zip(op.operands, (M, K, M)):
+        shape = list(ir.MemRefType(v.type).shape)
+        if len(shape) != 3 or shape[1] != nb or shape[2] != minor or list(bank_strides(v)) != [nb * minor, minor, 1]:
+            raise mm.ArrayRefusal(f"a batched pytorchsim.dot whose operands are not laid out [lanes, batch, rows] "
+                                  f"with each row {minor} long: {op}")
+    return nb
+
+
 def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
     """The _Unit `op`'s stream is built from (_build_dot); the loads `hoisted` in front of it go back before
     the loop after it when that loop does not run at the pops. Short dimensions take the whole last tile, as
@@ -509,9 +540,6 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
     mtA, mtB, mtC = (ir.MemRefType(x.type) for x in (A, B, C))
     elt, acc_elt = mtA.element_type, mtC.element_type
     M, N, K = mm.get_mnk(op)
-    if array_kind(op) == "batch_matmul":
-        raise mm.ArrayRefusal(f"a batched pytorchsim.dot: this lowering walks n, k and m and has no batch "
-                              f"loop, so it would compute the first batch only: {op}")
     _refuse_formats(elt, acc_elt, mtB.element_type)
     mm.refuse_accumulator_in_its_loop(op)
     words = vlen // 32
@@ -529,7 +557,9 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
     u = _Unit(lanes=lanes, regs=regs, words=words, rows=rows, pack=pack, fmt=_format(elt), M=M, K=K,
               vec=ir.VectorType.get([rows], elt), word=word_ty,
               acc=ir.VectorType.get([words], acc_elt), inputs=inputs,
-              last_rows=_tail(M, rows), k_rows=k_rows, live=None)
+              last_rows=_tail(M, rows), k_rows=k_rows, live=None, batch=_batch_of(op, M, K, pack),
+              a_base=None, b_base=None, c_base=None)
+    u.a_ext, u.b_ext, u.c_ext = (u.batch * M // pack, u.batch * K // pack, u.batch * M)
     ip = ir.InsertionPoint(op)
     with ip:
         u.rvl = arith.ConstantOp(ir.IntegerType.get_signless(64), a64(words)).result
@@ -559,7 +589,7 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
     # that bounds those columns away read on (_live_tiles).
     g = mxu.Pops(rows, words, ((n_tiles, pairs_total, inputs), K, M, rows, lanes))
     u.epi = None
-    if u.last_rows == rows:
+    if u.last_rows == rows and u.batch == 1:
         u.epi = mxu.find_epilogue(op, g, mxu.GemmOperand(u.c, u.acc, u.acc_pad), ip)
     if u.epi is None and hoisted:
         loop = mxu.epilogue_loop(op, [])
@@ -1317,15 +1347,16 @@ def _trip_loop(ip, first, trips, step):
         return inner, (v if first == 0 else arith.AddIOp(v, const_index(first)).result)
 
 
-def _at(tile, upper, size, inner, span, at):
-    """[0, (tile + upper) * size + inner * span + at], the in-bank offset of one register."""
+def _at(tile, upper, size, inner, span, at, base=None):
+    """[0, (tile + upper) * size + inner * span + at (+ base)], the in-bank offset of one register."""
     from mlir.dialects import arith
     if upper:
         tile = arith.AddIOp(tile, const_index(1)).result
     flat = arith.MulIOp(tile, const_index(size)).result
     if inner is not None:
         flat = arith.AddIOp(flat, arith.MulIOp(inner, const_index(span)).result).result
-    return [const_index(0), arith.AddIOp(flat, const_index(at) if isinstance(at, int) else at).result]
+    at = const_index(at) if isinstance(at, int) else at
+    return [const_index(0), arith.AddIOp(flat, at if base is None else arith.AddIOp(at, base).result).result]
 
 
 def _words(u, bank, at, rows=None):
@@ -1361,12 +1392,12 @@ def _build_weights(u, n_tile, k_tile, n_upper, k_upper, k_rows, array=0):
 def _push_pair(u, n_tile, k_at, n_upper, half, at, live, array=0):
     """One register of a panel's rows at offset `at` into the depth's first or (`half`) second half: a
     vmatprep of the upper N tile (R 2 only), then the vmatpush; `live` rows are B's, the rest zeros."""
-    size = u.K // u.pack
+    size = u.b_ext
     if u.regs > 1:
-        upper = (_words(u, u.b, _at(n_tile, True, size, k_at, 1, at), live) if n_upper
+        upper = (_words(u, u.b, _at(n_tile, True, size, k_at, 1, at, u.b_base), live) if n_upper
                  else u.zero)
         _on(MxuPrepOp(upper, u.rvl, u.fmt, False), array)
-    lower = _words(u, u.b, _at(n_tile, False, size, k_at, 1, at), live)
+    lower = _words(u, u.b, _at(n_tile, False, size, k_at, 1, at, u.b_base), live)
     _on(MxuPushOp(lower, u.rvl, u.fmt, half), array)
 
 
@@ -1374,7 +1405,7 @@ def _build_input(u, k_tile, m_idx, k_upper, k_rows, latch, m_rows, arrays=(0,)):
     """One register of `m_rows` rows of A: a vmatprep of the upper K tile (R 2 only), then the vmatmul, to each
     of `arrays`, read once; zero past `k_rows`; `latch` makes the staged weights active."""
     from mlir.dialects import arith
-    size, span = u.M // u.pack, u.rows // u.pack
+    size, span = u.a_ext, u.rows // u.pack
 
     def words_of(words, last):
         if last and k_rows < u.lanes:
@@ -1382,9 +1413,9 @@ def _build_input(u, k_tile, m_idx, k_upper, k_rows, latch, m_rows, arrays=(0,)):
         return words
     upper = None
     if u.regs > 1:
-        upper = (words_of(_words(u, u.a, _at(k_tile, True, size, m_idx, span, 0), m_rows), True)
+        upper = (words_of(_words(u, u.a, _at(k_tile, True, size, m_idx, span, 0, u.a_base), m_rows), True)
                  if k_upper else u.zero)
-    lower = words_of(_words(u, u.a, _at(k_tile, False, size, m_idx, span, 0), m_rows),
+    lower = words_of(_words(u, u.a, _at(k_tile, False, size, m_idx, span, 0, u.a_base), m_rows),
                      not k_upper)
     for array in arrays:
         if upper is not None:
@@ -1412,7 +1443,7 @@ def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False
             if live < u.words:
                 got = vector.ExtractStridedSliceOp(ir.VectorType.get([live], u.acc.element_type), got,
                                                  [0], [live], [1]).result
-            at = _at(n_tile, upper, u.M, m_idx, u.rows, row)
+            at = _at(n_tile, upper, u.c_ext, m_idx, u.rows, row, u.c_base)
             if first and u.zero_c:
                 total = got
             else:
