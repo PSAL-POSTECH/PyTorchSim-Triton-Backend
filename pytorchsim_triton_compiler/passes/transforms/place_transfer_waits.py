@@ -88,14 +88,17 @@ def _join_whole_loads(transfers, anchors, order, holdable):
     one step's operands, waited together where the first of them is needed, on the semaphore of the first not in
     `holdable` (lead[i]; i itself for a holdable load or any other transfer), so compute never overlaps a step's own
     loads; a subtiled load overlaps it, as a pipeline does. A load that is that first read (a gather reading
-    another's indices) belongs to no such step."""
+    another's indices) belongs to no such step, nor one first needed after a transfer the step issues once it has
+    begun: a later step's operand read ahead, waited where it is needed, as a double buffer is."""
     out, group, lead = list(anchors), [], list(range(len(transfers)))
 
     def close():
         if group:
             first = min((anchors[i] for i in group), key=lambda a: order[a])
-            shared = [i for i in group if i not in holdable]
-            for i in group:
+            after = min((at for at, _ in transfers if at > order[first]), default=None)
+            step = [i for i in group if after is None or order[anchors[i]] < after]
+            shared = [i for i in step if i not in holdable]
+            for i in step:
                 out[i] = first
             for i in shared:
                 lead[i] = shared[0]
