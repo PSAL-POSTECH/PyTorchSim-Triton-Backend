@@ -5,8 +5,8 @@ how the run ended. What each stage does is in the module its STAGE_FN entry name
   pytorchsim-compile
     target-independent transform.py  the target-independent passes -> 2-target-independent
     target-specific    lower.py      the vector widths, the target's LOWER_PASSES, then the common ones ->
-                                     3-target-specific, then DMA and LLVM -> 4-codegen
-    codegen            codegen/      the target's codegen builds 4-codegen -> codegen/<kernel>.elf, kernel.json
+                                     3-target-specific
+    codegen            codegen/      the target's TO_LLVM -> 4-codegen, then codegen/<kernel>.elf, kernel.json
   tog (--tog)          togsim/       3-target-specific -> the T layer (passes/tog) -> tog.so, tile types, cycle ELF
 
 Each is imported when its stage runs, so importing this module loads no MLIR -- `doctor` must work
@@ -25,9 +25,8 @@ from . import machine
 from ..contract import failure
 from . import stats, timer
 from ..contract.stop import Reason, Refusal
-from .stage import Ctx, ExpectIrMismatch, SpadOverflow, SpillNotAllowed, StageError
+from .stage import Ctx, ExpectIrMismatch, SpadOverflow, StageError
 from ..targets import accelerator_target, target
-from ..codegen import codegen
 
 
 # --------------------------------------------------------------------------
@@ -97,8 +96,8 @@ STAGE_DESC = {
     "triton-compile": "triton kernel -> TTGIR -> linalg/memref/scf.for",
     "pytorchsim-compile": "tts/linalg -> the target's executable: target-independent, target-specific, codegen",
     "target-independent": "the tts-level backend: the target-independent passes",
-    "target-specific": "matmul, vcix, xlu, descriptors -> DMA -> LLVM",
-    "codegen": "mlir-translate -> llc -> link RISC-V ELF",
+    "target-specific": "matmul, vcix, xlu, descriptors -> DMA",
+    "codegen": "LLVM dialect -> mlir-translate -> llc -> link RISC-V ELF",
     "tog": "the T layer's passes -> the tile-operation-graph (TOG), the tile types, the cycle ELF (--tog)",
 }
 
@@ -111,8 +110,7 @@ STAGE_DESC = {
 _WRITTEN_BY = (("1-frontend", "triton-compile"), ("passes/1-frontend/", "triton-compile"),
                ("2-target-independent", "target-independent"), ("passes/2-", "target-independent"),
                ("quality.json", "target-independent"), ("3-target-specific", "target-specific"),
-               ("passes/3-", "target-specific"), ("4-codegen", "target-specific"),
-               ("passes/4-", "target-specific"), ("codegen/no-records/4-codegen", "target-specific"),
+               ("passes/3-", "target-specific"), ("4-codegen", "codegen"), ("passes/4-", "codegen"),
                ("codegen/", "codegen"), ("tog/", "tog"), ("togsim.mlir", "tog"), ("passes/tog/", "tog"))
 
 
@@ -224,7 +222,6 @@ def _check_expect_ir(ctx, stage, done):
 # --------------------------------------------------------------------------
 FAILURE_KINDS = [
     (SpadOverflow, failure.SPAD_OVERFLOW, ("usage", "budget")),
-    (SpillNotAllowed, failure.SPILL_NOT_ALLOWED, ()),
 ]
 
 
@@ -291,7 +288,6 @@ def _run_stages(spec, kernel_path, workdir, from_stage="triton-compile", to_stag
     failure.clear(ctx.workdir)
 
     todo, whole = _plan(from_stage, to_stage, tog)
-    _resume_settled(ctx, todo)
     _clear_expect_ir(ctx, todo)
     if "target-independent" in todo:
         pathlib.Path(ctx.path(stats.FILENAME)).unlink(missing_ok=True)
@@ -302,13 +298,7 @@ def _run_stages(spec, kernel_path, workdir, from_stage="triton-compile", to_stag
     print()
 
     checked_ir = set()
-    # A retry from codegen builds target-independent and target-specific again, and expect_ir pins the build kept: a
-    # count that differs before codegen has passed waits for it (stage, label, error, seconds).
-    held = None
-    i = 0
-    while i < len(todo):
-        name = todo[i]
-        i += 1
+    for name in todo:
         st = stage_of(name)
         shown_name = name if st in (None, name) else f"{st}:{name}"
         label = (f"[{STAGES.index(st) + 1}/{len(STAGES)}] {shown_name:<23}"
@@ -317,28 +307,9 @@ def _run_stages(spec, kernel_path, workdir, from_stage="triton-compile", to_stag
         try:
             with timer.PROF.stage(name):
                 artifact = STAGE_FN[name](ctx)
-                try:
-                    if ctx.loops_settled or name not in ("target-specific", "codegen"):
-                        _check_expect_ir(ctx, name, checked_ir)
-                except StageError as e:
-                    if name not in ("target-independent", "target-specific") or "codegen" not in todo[i:]:
-                        raise
-                    held = (name, label, e, time.time() - t0)
+                _check_expect_ir(ctx, name, checked_ir)
         except StageError as e:
             dt = time.time() - t0
-            narrowed = codegen().retry_failed(ctx, e)
-            if narrowed:
-                again, narrowed = narrowed
-                print(f"{label} RETRY ({dt:.1f}s)  {e}, which we do not allow; "
-                      f"again from {again} with {narrowed}")
-                ctx.log(f"[retry] {e}; again from {again} with {narrowed}")
-                todo, i = _rewind_to(todo, i - 1, again)
-                _clear_expect_ir(ctx, todo[i:])
-                checked_ir.clear()
-                held = None
-                continue
-            if held is not None:
-                return _report_held(ctx, spec, kernel_path, held, (name, e))
             _write_failure(ctx, name, e)
             if _stops_as_declared(spec, name, e):
                 return _report_stopped(spec, label, name, dt, str(e))
@@ -346,8 +317,6 @@ def _run_stages(spec, kernel_path, workdir, from_stage="triton-compile", to_stag
             return False
         except Exception as e:  # noqa: BLE001
             dt = time.time() - t0
-            if held is not None:
-                return _report_held(ctx, spec, kernel_path, held, (name, e))
             _write_failure(ctx, name, e)
             if _stops_as_declared(spec, name, e):
                 return _report_stopped(spec, label, name, dt,
@@ -358,55 +327,8 @@ def _run_stages(spec, kernel_path, workdir, from_stage="triton-compile", to_stag
         dt = time.time() - t0
         shown = os.path.relpath(str(artifact), ctx.workdir) if artifact else ""
         print(f"{label} ok    ({dt:.1f}s)  {STAGE_DESC[name]:<45} {shown}")
-        if name == "codegen" and held is not None:
-            return _report_held(ctx, spec, kernel_path, held)
-        if name == "codegen" and not ctx.loops_settled:
-            try:
-                with timer.PROF.stage("retry-judge"):
-                    judged = codegen().judge(ctx)
-            except StageError as e:
-                _write_failure(ctx, name, e)
-                _report_failure(ctx, spec, kernel_path, label, name, time.time() - t0, e)
-                return False
-            if judged is not None:
-                again, said = judged
-                print(f"{label} AGAIN  {said}; again from {again}")
-                ctx.log(f"[retry] {said}; again from {again}")
-                todo, i = _rewind_to(todo, i, again)
-                _clear_expect_ir(ctx, todo[i:])
-                checked_ir.clear()
-                held = None
 
     return _report_finished(ctx, spec, todo, whole, checked_ir)
-
-
-def _report_held(ctx, spec, kernel_path, held, later=None):
-    """The expect_ir count that differed in the build codegen kept, reported as its stage's failure;
-    `later` is (step, exception) of a stop after it, printed after it and never in its place."""
-    name, label, e, dt = held
-    _write_failure(ctx, name, e)
-    _report_failure(ctx, spec, kernel_path, label, name, dt, e)
-    if later is not None:
-        said = (str(later[1]).splitlines() or [""])[0][:200]
-        print(f"  and then, at {later[0]}: {type(later[1]).__name__}: {said}")
-        print()
-    return False
-
-
-def _resume_settled(ctx, todo):
-    """A run that starts past target-specific is settled when the codegen finds its 4-codegen.mlir built with the
-    retry's widths kept, so it does not judge again a build the retry kept."""
-    if "target-specific" not in todo:
-        ctx.loops_settled = codegen().settled(ctx)
-
-
-def _rewind_to(todo, at, stage):
-    """`todo` and the position to go on from: the last `stage` before `at`, or `stage` and the
-    stages after it, codegen among them, inserted at `at` when it did not run."""
-    if stage in todo[:at]:
-        return todo, todo.index(stage)
-    after = ["target-independent", "target-specific", "codegen"]
-    return todo[:at] + after[after.index(stage):] + todo[at:], at
 
 
 def _stops_as_declared(spec, stage, e):
@@ -484,8 +406,7 @@ def _report_failure(ctx, spec, kernel_path, label, name, dt, e):
                 print(f"    {line}")
     print()
     print(f"  full log: {ctx.log_path}")
-    resume = ("target-specific" if ctx.lmul < machine.ISA_MAX_LMUL and name in STEPS_OF["pytorchsim-compile"] else name)
-    print(f"  resume  : pytorchsim-triton-compiler {kernel_path} --from {resume}")
+    print(f"  resume  : pytorchsim-triton-compiler {kernel_path} --from {name}")
 
 
 def _report_finished(ctx, spec, todo, whole, checked_ir):

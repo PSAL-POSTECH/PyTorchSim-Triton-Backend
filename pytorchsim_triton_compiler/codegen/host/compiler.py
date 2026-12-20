@@ -8,8 +8,8 @@ class HostCodegen(Codegen):
 
     @property
     def TO_LLVM(self):
-        from . import pytorchsim_to_llvm
-        return [pytorchsim_to_llvm]
+        from ...passes.conversion import to_llvm
+        return [to_llvm]
 
     def build(self, ctx):
         from ...contract import host_cpu

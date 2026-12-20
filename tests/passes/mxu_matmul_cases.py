@@ -10,6 +10,7 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
 from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.driver.machine import ISA_MAX_LMUL  # noqa: E402
 from pytorchsim_triton_compiler.contract import target as _target  # noqa: E402
 
 toolchain.ensure_bindings()
@@ -594,9 +595,9 @@ def _push_rows(group, pack):
     return _target.load(MXU).vlen_bits * group // 32 * pack
 
 
-def _widths(kernel, **opts):
-    """The LMUL each dot of `kernel` is lowered at (the pass's dot_widths), in program order, the
-    pass run over its 2-target-independent.mlir with `opts`."""
+def _widths(kernel, lmul=None):
+    """The LMUL each dot of `kernel` is lowered at (the pass's _group), in program order, over its
+    tpu-legalize-vectors output with the kernel's LMUL `lmul`."""
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
                         "--workdir", d, "--to", "target-specific"], check=True, capture_output=True,
@@ -606,9 +607,12 @@ def _widths(kernel, **opts):
                 open(_dump(d, legalize_vectors)) as f:
             ctx.allow_unregistered_dialects = True
             module = ir.Module.parse(f.read())
-            got = {}
-            mxu_pass.run(module, subtarget=_target.load(MXU), dot_widths=got, **opts)
-            return [got[n] for n in sorted(got)]
+            t = _target.load(MXU)
+            queue, _ = mxu_pass._stated(t)
+            mxu_pass._peel_k_loops(module)
+            return [mxu_pass._group(o, t.vector_lanes, t.vlen_bits, queue,
+                                    ISA_MAX_LMUL if lmul is None else lmul, mxu_pass._shape(t).registers)
+                    for o in walk(module.operation) if o.name in matmul.MATMUL_OPS]
 
 
 def a_dot_s_group_is_the_widest_the_unit_its_m_and_its_epilogue_allow():
@@ -622,14 +626,12 @@ def a_dot_s_group_is_the_widest_the_unit_its_m_and_its_epilogue_allow():
         assert got == want, (os.path.basename(kernel), got, want)
 
 
-def the_retry_narrows_the_dot_it_names_and_the_kernel_s_lmul_every_dot():
-    """The retry's dot_lmul narrows that dot alone; the kernel's LMUL bounds them all."""
-    assert _widths(BF16, dot_lmul={1: 2}) == [2, 8]
+def the_kernel_s_lmul_bounds_every_dot():
     assert _widths(BF16, lmul=4) == [4, 4]
 
 
 CASES = [a_dot_s_group_is_the_widest_the_unit_its_m_and_its_epilogue_allow,
-         the_retry_narrows_the_dot_it_names_and_the_kernel_s_lmul_every_dot,
+         the_kernel_s_lmul_bounds_every_dot,
          a_panel_with_fewer_inputs_than_pairs_is_pushed_once,
          a_bf16_dot_of_k_128_stages_the_first_half_and_latches_once,
          every_half_follows_its_vmatprep,

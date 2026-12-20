@@ -111,7 +111,7 @@ def PyTorchSim_ProgramIdOp : PyTorchSim_Op<"program_id", [Pure,
   let summary = "This program's number along `axis` of the launch grid, Triton's tt.get_program_id.";
   let description = [{
     Below its axis's extent, which an i32 holds, and nothing more: the kernel object runs under
-    any grid. The TOG and convert-pytorchsim-to-llvm each make it, first thing, the function
+    any grid. The TOG and convert-to-llvm each make it, first thing, the function
     argument kernel_object.TRAILING_GRID_PARAMS names for the axis (liveness.lower_program_ids).
   }];
   let arguments = (ins ConfinedAttr<I32Attr, [IntNonNegative, IntMaxValue<2>]>:$axis);

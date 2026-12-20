@@ -36,7 +36,7 @@ def the_tpu_target_is_the_v6e_s_and_the_passes_that_ask_it_open_to_custom():
     assert lower.TARGET_LOWER in lower.custom_passes()
     assert [m.__name__.rsplit('.', 1)[-1] for m in t.LOWER_PASSES] == [
         "lower_convert_layout", "lower_dot", "lower_reduction", "lower_lane_id",
-        "lower_distributed_reduction", "lower_gather", "lower_math",
+        "lower_lane_broadcast", "lower_step", "lower_distributed_reduction", "lower_gather", "lower_math",
         "lower_bank_view", "lower_program_id", "legalize_transfers", "schedule_mxu_stream",
         "schedule_vpu_stream", "legalize_float_types", "lower_transfer", "lower_wait", "to_vcix"], t.LOWER_PASSES
 
@@ -158,6 +158,7 @@ def the_stage_list_and_the_log_name_the_passes_that_ask_the_target():
                           "--list-stages"], env=env, capture_output=True, text=True).stdout
     assert ("pytorchsim-lower-convert-layout -> pytorchsim-lower-dot -> "
             "pytorchsim-lower-reduction -> pytorchsim-lower-lane-id -> "
+            "pytorchsim-lower-lane-broadcast -> pytorchsim-lower-step -> "
             "pytorchsim-lower-distributed-reduction -> pytorchsim-lower-gather -> "
             "pytorchsim-lower-math -> pytorchsim-lower-bank-view -> "
             "pytorchsim-lower-program-id -> pytorchsim-legalize-transfers -> pytorchsim-schedule-mxu-stream -> "
@@ -167,7 +168,7 @@ def the_stage_list_and_the_log_name_the_passes_that_ask_the_target():
     assert any(ln.split()[:1] == ["tog"] for ln in out.splitlines()), out
     host = subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"),
                            "--list-stages", "--target", "host"], env=env, capture_output=True, text=True).stdout
-    assert "pytorchsim-lower-transfer -> pytorchsim-lower-dot" in host, host
+    assert "pytorchsim-lower-convert-layout -> pytorchsim-lower-dot" in host, host
     assert "pytorchsim-legalize-float-types -> 3-target-specific.mlir" in host, host
     assert "pytorchsim-lower-bank-view" not in host \
         and not any(ln.split()[:1] == ["tog"] for ln in host.splitlines()), host
@@ -263,9 +264,11 @@ def a_pass_s_mlir_name_is_one_rule_of_its_file_name():
     """Breaks if a pass's name is decided by probing for an upstream dialect: a module of conversion/ or of a codegen
     is convert-<name>, one named convert_* keeps it, any other takes the pytorchsim- prefix, an upstream
     dialect's name at its head included; or if a pass is not found by its name (what it FORBIDS)."""
-    from pytorchsim_triton_compiler.passes import forbids, pass_name
-    to_llvm = "pytorchsim_triton_compiler.codegen.riscv.pytorchsim_to_llvm"
-    assert pass_name(to_llvm) == "convert-pytorchsim-to-llvm"
+    from pytorchsim_triton_compiler.passes import dump_name, forbids, pass_name
+    to_llvm = "pytorchsim_triton_compiler.passes.conversion.to_llvm"
+    reserve = "pytorchsim_triton_compiler.codegen.riscv.reserve_scratchpad"
+    assert pass_name(to_llvm) == "convert-to-llvm" and dump_name(to_llvm) == "to-llvm"
+    assert pass_name(reserve) == "convert-reserve-scratchpad" and dump_name(reserve) == "riscv-reserve-scratchpad"
     assert pass_name("convert_a_to_b") == "convert-a-to-b"
     assert pass_name("vectorize") == "pytorchsim-vectorize"
     assert pass_name("arith_cleanup") == "pytorchsim-arith-cleanup"

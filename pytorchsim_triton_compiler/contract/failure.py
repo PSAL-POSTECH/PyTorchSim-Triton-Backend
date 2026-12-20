@@ -12,9 +12,6 @@ the stage had them."""
 SPAD_OVERFLOW = "spad-overflow"
 """The tiles take "usage" bytes of each lane's scratchpad, over "budget": shrink by usage / budget."""
 
-SPILL_NOT_ALLOWED = "spill-not-allowed"
-"""llc spilled at LMUL 1, where there is no narrower LMUL left to retry at."""
-
 REFUSED = "refuse"
 """A Refusal the compiler made on purpose, its Reason in "reason": this config of the kernel is not
 built, and another config of it may be. Never a crash, a tool fault or a verifier failure."""

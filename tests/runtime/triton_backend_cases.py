@@ -188,18 +188,6 @@ def _worker_launch_names_its_constexpr_values():
     return bool(want) and seen == [want], [seen, want]
 
 
-def _worker_elf_is_the_one_the_object_names():
-    import shutil
-    got = _compile("tests/cases/mechanism/rtattr/rtattr_embedding_gather_tog.py", pytorchsim_keep_workdir=True)
-    work, kobj = got.metadata.workdir, json.loads(got.metadata.kernel_object)
-    with open(os.path.join(work, kobj["artifacts"]["elf"]), "rb") as f:
-        named = f.read()
-    others = [os.path.join(top, n) for top, _, names in os.walk(work) for n in names
-              if n.endswith(".elf") and os.path.relpath(os.path.join(top, n), work) != kobj["artifacts"]["elf"]]
-    shutil.rmtree(work, ignore_errors=True)
-    return got.asm["obj"] == named and bool(others), others
-
-
 def _worker_spec_without_signature_reads_it_off_the_ir():
     full, derived = _compile(ADD), _compile(ADD, derive=True)
     a, b = json.loads(full.metadata.kernel_object), json.loads(derived.metadata.kernel_object)

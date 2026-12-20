@@ -91,7 +91,7 @@ def _rows_a_cycle(subtarget, shape, fmt, pack):
     return (2 if shape.word_a_cycle else 1) * shape.int8_macs
 
 
-def run(module, *, subtarget, grid=(), lmul=None, dot_lmul=None, dot_widths=None, **_):
+def run(module, *, subtarget, grid=(), lmul=None, **_):
     """Every matmul in `module` lowered in place, in three steps over the whole function.
 
     1. Shape: a loop around a dot (Inductor's mm template walks K in blocks) gives its first trip
@@ -104,8 +104,7 @@ def run(module, *, subtarget, grid=(), lmul=None, dot_lmul=None, dot_widths=None
        found dead go.
     `grid` is the launch grid, which bounds the program ids a masked load's bounds are made of. A
     dot's pushes, inputs and pops each take a group of registers (_group): `lmul` is the kernel's
-    LMUL and `dot_lmul` the retry's, by the dot's number in program order; the LMUL each dot was
-    built at goes to `dot_widths`, by that number."""
+    LMUL."""
     from ...driver.machine import ISA_MAX_LMUL
     from ...passes.utils.ir_utils import walk
     vectorlane, vlen = subtarget.vector_lanes, subtarget.vlen_bits
@@ -115,21 +114,14 @@ def run(module, *, subtarget, grid=(), lmul=None, dot_lmul=None, dot_widths=None
     dots = [o for o in walk(module.operation) if o.name in mm.MATMUL_OPS]
     hoisted = [_hoist_epilogue_loads(o) for o in dots]
     lmul = ISA_MAX_LMUL if lmul is None else lmul
-    groups_of = [_group(o, vectorlane, vlen, queue_entries, min(lmul, (dot_lmul or {}).get(n, lmul)),
-                        shape.registers)
-                 for n, o in enumerate(dots, 1)]
-    if dot_widths is not None:
-        dot_widths.update(enumerate(groups_of, 1))
-    widths = [vlen * g for g in groups_of]
-    places = [ir.Location.file(mm.DOT_FILE, n, 0) for n in range(1, len(dots) + 1)]
+    widths = [vlen * _group(o, vectorlane, vlen, queue_entries, lmul, shape.registers) for o in dots]
     facts = [_facts(o, dots[i - 1] if i else None, vectorlane, w, grid)
              for i, (o, w) in enumerate(zip(dots, widths))]
     dead = mxu.dead_initializers([f.init for f in facts if f.init is not None])
     units = []
     arrays = int(subtarget.cp.get(UNITS_KEY, 1))
-    for o, w, f, at, h in zip(dots, widths, facts, places, hoisted):
-        with at:
-            units.append(_prepare(o, vectorlane, w, queue_entries, f, shape.registers, arrays, h))
+    for o, w, f, h in zip(dots, widths, facts, hoisted):
+        units.append(_prepare(o, vectorlane, w, queue_entries, f, shape.registers, arrays, h))
     held = None
     groups, why = _groups(dots, facts, units, dead)
     for group in groups:
@@ -137,13 +129,12 @@ def run(module, *, subtarget, grid=(), lmul=None, dot_lmul=None, dot_widths=None
         at = dots[group[-1]].operation
         block = [o.operation for o in at.block.operations]
         before = block[block.index(at) - 1] if block.index(at) else None
-        # At the last dot, where everything the run reads is defined, and at its place (DOT_FILE).
-        with places[group[-1]]:
-            held = _build_dot([units[i] for i in group], ir.InsertionPoint(at),
-                              u.n_parts, u.k_parts, u.inputs,
-                              _lag(vectorlane, u.rows, queue_entries, delay, shape, u.inputs,
-                                   _rows_a_cycle(subtarget, shape, u.fmt, u.pack)),
-                              held if facts[group[0]].follows else None)
+        # At the last dot, where everything the run reads is defined.
+        held = _build_dot([units[i] for i in group], ir.InsertionPoint(at),
+                          u.n_parts, u.k_parts, u.inputs,
+                          _lag(vectorlane, u.rows, queue_entries, delay, shape, u.inputs,
+                               _rows_a_cycle(subtarget, shape, u.fmt, u.pack)),
+                          held if facts[group[0]].follows else None)
         if group[0] in why:
             _stamp_apart(before, at, why[group[0]])
         for i in group:

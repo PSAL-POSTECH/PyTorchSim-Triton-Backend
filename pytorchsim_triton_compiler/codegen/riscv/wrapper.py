@@ -9,7 +9,7 @@ from ...contract.kernel_object import (
 from ...contract.kernel_spec import is_written
 from ..c_driver import (  # noqa: F401
     C_TYPE, FLOAT_CTYPES, RUNTIME_SOURCE, call_args, decl_args, placement_decl, program_key, record_decl, runtime_flags)
-from .pytorchsim_to_llvm import KERNEL_SECTION, SCRATCHPAD_POISON_BYTES_SYMBOL, SCRATCHPAD_POISON_WORD_SYMBOL
+from .reserve_scratchpad import KERNEL_SECTION, SCRATCHPAD_POISON_BYTES_SYMBOL, SCRATCHPAD_POISON_WORD_SYMBOL
 
 
 def _name_program(subtarget):
@@ -60,7 +60,7 @@ def placement_flags(subtarget):
 
 
 def generate(spec, subtarget, single_program=False, poisoned=False, runtime_attributes=None):
-    """The C source for the driver QEMU runs: `poisoned` (convert-pytorchsim-to-llvm.poisoned) refills every
+    """The C source for the driver QEMU runs: `poisoned` (reserve_scratchpad.poisoned) refills every
     lane's slots before each program; `runtime_attributes` (the attribute table) opens the record file whose
     path follows the tensors', marks each program in it and closes it at the end."""
     lines = [

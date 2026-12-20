@@ -1,4 +1,4 @@
-"""convert-pytorchsim-to-llvm's lane pattern, applied before the standard lowering: a vector<1>'s broadcast
+"""tpu-lower-lane-broadcast, run before the standard lowering: a vector<1>'s broadcast
 hoisted out of the loop that uses it reaches llc as a vrgather; and tpu-lower-reduction's, a lane's own row folded by
 tpu-legalize-vectors as one vfred*/vred* whose answer stays in a register -- never vfmv.f.s /
 vmv.x.s, no vslidedown ladder; what has no register group or no RVV reduction is refused. Read off llc's
@@ -19,7 +19,8 @@ from mlir import ir  # noqa: E402
 from mlir.dialects import affine, arith, vector  # noqa: E402
 from pytorchsim_triton_compiler.passes.analysis import lane_moves  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu import legalize_vectors
-from pytorchsim_triton_compiler.codegen.riscv import pytorchsim_to_llvm
+from pytorchsim_triton_compiler.targets import target
+from pytorchsim_triton_compiler.targets.tpu import lower_lane_broadcast
 from pytorchsim_triton_compiler.passes import lower
 from pytorchsim_triton_compiler.targets.tpu import lower_reduction
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
@@ -48,6 +49,7 @@ def _object(text, d):
     m = _parsed(text)
     with m.context, ir.Location.unknown():
         lower_reduction.run(m, subtarget=T)
+        lower_lane_broadcast.run(m, subtarget=T)
         text = str(m)
     with open(src, "w") as f:
         f.write(text)
@@ -105,7 +107,7 @@ def _refused(text, refusal, *said):
     with m.context, ir.Location.unknown():
         try:
             lower_reduction.run(m, subtarget=T)
-            pytorchsim_to_llvm.lower_lane_values(m, T)
+            lower_lane_broadcast.run(m, subtarget=T)
         except refusal as e:
             assert all(w in str(e) for w in said), (said, str(e))
             return
@@ -149,7 +151,7 @@ def an_unused_lane_broadcast_is_erased_whatever_its_width():
                 "  %b = vector.broadcast %s : vector<1xf32> to vector<4096xf32>\n"
                 "  return\n}\n")
     with m.context, ir.Location.unknown():
-        pytorchsim_to_llvm.lower_lane_values(m, T)
+        lower_lane_broadcast.run(m, subtarget=T)
     assert _count(m, vector.BroadcastOp) == 0, m
 
 
@@ -177,7 +179,7 @@ def a_scalar_broadcast_is_uniform_and_left_alone():
                 "  %b = vector.broadcast %s : f32 to vector<64xf32>\n"
                 "  return %b : vector<64xf32>\n}\n")
     with m.context, ir.Location.unknown():
-        pytorchsim_to_llvm.lower_lane_values(m, T)
+        lower_lane_broadcast.run(m, subtarget=T)
     assert _count(m, vector.BroadcastOp) == 1, m
 
 
@@ -286,8 +288,8 @@ def the_choice_of_a_lane_reduction_over_a_halving_tree_reads_the_table_it_lowers
         assert lower_reduction.lane_reduction_instruction("add", ir.F32Type.get()) == "vfredusum"
 
 
-def the_patterns_outrank_upstream_and_no_pass_of_to_llvm_is_theirs():
-    assert pytorchsim_to_llvm.LANE_BENEFIT > 1, pytorchsim_to_llvm.LANE_BENEFIT
+def the_lane_pass_is_a_pass_of_layer_3_and_no_pass_of_to_llvm_is_theirs():
+    assert lower_lane_broadcast in target().LOWER_PASSES, target().LOWER_PASSES
     names = [p.__name__.rsplit(".", 1)[-1] for p in codegen().TO_LLVM]
     assert not [n for n in names if "lane" in n], names
 
@@ -308,7 +310,7 @@ CASES = [a_hoisted_lane_broadcast_is_a_vrgather_for_every_element_type,
          a_row_that_is_no_power_of_two_is_one_reduction_of_its_own_length,
          a_kind_with_no_rvv_reduction_keeps_the_halving_tree,
          the_choice_of_a_lane_reduction_over_a_halving_tree_reads_the_table_it_lowers_by,
-         the_patterns_outrank_upstream_and_no_pass_of_to_llvm_is_theirs]
+         the_lane_pass_is_a_pass_of_layer_3_and_no_pass_of_to_llvm_is_theirs]
 
 if __name__ == "__main__":
     bad = 0

@@ -36,7 +36,7 @@ def _transform(attrs, body=""):
         with open(os.path.join(d, "1-frontend.mlir"), "w") as f:
             f.write("module attributes {%s} {\n  func.func @k(%s) {\n%s    return\n  }\n}\n"
                     % (attrs, _GRID, body))
-        ctx = types.SimpleNamespace(workdir=d, path=lambda n: os.path.join(d, n), lmul=1, loop_lmul={},
+        ctx = types.SimpleNamespace(workdir=d, path=lambda n: os.path.join(d, n), lmul=1,
                                     spec=types.SimpleNamespace(args=[], grid=(1, 1, 1), grid_rule=True, extra=()),
                                     log=lambda *_: None)
         try:
@@ -301,7 +301,7 @@ def machine_facts_reach_only_the_passes_that_know_the_machine():
     for i, (t, _) in enumerate(saved):
         want = MACHINE_FACTS if i >= first else set()
         assert seen[t] & MACHINE_FACTS == want, (t, sorted(seen[t]))
-        assert not seen[t] & {"vlen", "lmul", "loop_lmul"}, (t, sorted(seen[t]))
+        assert not seen[t] & {"vlen", "lmul"}, (t, sorted(seen[t]))
 
 
 CASES = [a_module_made_for_other_lanes_is_refused_at_transform,

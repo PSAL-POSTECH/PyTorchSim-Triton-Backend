@@ -1,5 +1,5 @@
 """pytorchsim-materialize-scratchpad-buffers: each scratchpad alloc becomes a memref.global in space 1, which
-convert-pytorchsim-to-llvm reserves in .spad, read by a get_global where the alloc stood (its dealloc goes;
+riscv-reserve-scratchpad reserves in .spad, read by a get_global where the alloc stood (its dealloc goes;
 the globals keep the module order pytorchsim-bufferize gave them, the last minted first); then buffers of one
 type whose lives do not
 overlap share one."""

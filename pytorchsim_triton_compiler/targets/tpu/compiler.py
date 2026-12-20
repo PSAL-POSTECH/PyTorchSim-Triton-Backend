@@ -4,19 +4,19 @@ from . import pytorchsim_tpu
 from ..compiler import Target
 from . import (
     xlu, legalize_float_types, legalize_transfers, legalize_vectors, lower_bank_view, lower_convert_layout, lower_dma,
-    lower_distributed_reduction, lower_gather, lower_dot, lower_lane_id, lower_math,
+    lower_distributed_reduction, lower_gather, lower_dot, lower_lane_broadcast, lower_lane_id, lower_math, lower_step,
     lower_program_id, lower_reduction, lower_transfer, lower_wait, schedule_mxu_stream, schedule_vpu_stream, to_vcix)
 
 
 class TpuTarget(Target):
     """The TPU: the 20-slot descriptor DMA, the XLU's moves, the MXU, SFU, lane-index unit and XLU rules, the
     MXU's and EUP's schedules. LOWER_PASSES: one rule per op family of the units, the layout converts onto the
-    XLU first, the reductions folded after the dots (which read the ones they take to the pops), the math functions
-    and the program ids last, then the transfers' waits and their cut to the descriptor's axes, then the MXU's and EUP's schedules, then the 8-bit floats' converts and storage as the vector
+    XLU first, the reductions folded after the dots (which read the ones they take to the pops), the lane index, a lane value's
+    broadcast (vrgather) and vector.step (vid.v), the math functions and the program ids last, then the transfers' waits and their cut to the descriptor's axes, then the MXU's and EUP's schedules, then the 8-bit floats' converts and storage as the vector
     unit has them, then each transfer written as its DMA and each transfer and wait left as the TOG's record, then the unit ops written as VCIX."""
 
     LOWER_PASSES = (lower_convert_layout, lower_dot, lower_reduction, lower_lane_id,
-                    lower_distributed_reduction, lower_gather, lower_math,
+                    lower_lane_broadcast, lower_step, lower_distributed_reduction, lower_gather, lower_math,
                     lower_bank_view, lower_program_id, legalize_transfers, schedule_mxu_stream,
                     schedule_vpu_stream, legalize_float_types, lower_transfer, lower_wait, to_vcix)
 

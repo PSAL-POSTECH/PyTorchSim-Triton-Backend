@@ -1,6 +1,6 @@
-"""build.read_places on regalloc remarks as llc writes them for RISC-V: each allocation run (vector registers,
+"""build.vector_spills on regalloc remarks as llc writes them for RISC-V: each allocation run (vector registers,
 then scalar ones) reports the whole function and ends in its SpillReloadCopies. The last run is read, by the
-vector keys alone (NumVectorSpills/NumVectorReloads): scalar spills name no place.
+vector keys alone (NumVectorSpills/NumVectorReloads).
     python3 tests/passes/spill_places_cases.py        exit 0 iff every case holds"""
 import os
 import sys
@@ -10,50 +10,42 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from pytorchsim_triton_compiler.codegen.riscv import build  # noqa: E402
 
 
-def _remark(name, file, line, spills, reloads, units=0, vspills=0, vreloads=0, vunits=0):
-    loc = f"DebugLoc: {{ File: '{file}', Line: {line}, Column: 0 }}\n" if file else ""
+def _remark(function, spills, reloads, vspills=0, vreloads=0):
     vec = "".join(f"  - {k}: '{v}'\n" for k, v in (("NumVectorSpills", vspills),
-                                                   ("VectorSpilledRegisterUnits", vunits),
                                                    ("NumVectorReloads", vreloads)) if v)
-    return (f"--- !Missed\nPass: regalloc\nName: {name}\n{loc}Function: f\nArgs:\n"
-            f"  - NumSpills: '{spills}'\n  - SpilledRegisterUnits: '{units}'\n"
-            f"  - NumReloads: '{reloads}'\n{vec}...\n")
+    return (f"--- !Missed\nPass: regalloc\nName: SpillReloadCopies\nFunction: {function}\nArgs:\n"
+            f"  - NumSpills: '{spills}'\n  - NumReloads: '{reloads}'\n{vec}...\n")
 
 
 def _read(text):
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
         f.write(text)
     try:
-        return build.read_places(f.name)
+        return build.vector_spills(f.name)
     finally:
         os.unlink(f.name)
 
 
-def the_last_run_names_places_by_their_vector_spills():
-    """Breaks if both runs are summed (a vector spill counted twice) or a scalar spill names a place."""
-    vector_run = (_remark("BlockSpillReloadCopies", "pytorchsim-dot", 3, 2, 1, 8, 2, 1, 8)
-                  + _remark("BlockSpillReloadCopies", "pytorchsim-loop", 5, 1, 1, 2, 1, 1, 2)
-                  + _remark("SpillReloadCopies", None, 0, 4, 3, 12, 4, 3, 12))
-    scalar_run = (_remark("BlockSpillReloadCopies", "pytorchsim-dot", 3, 52, 91, 58, 2, 1, 8)
-                  + _remark("BlockSpillReloadCopies", "pytorchsim-loop", 5, 1, 1, 2, 1, 1, 2)
-                  + _remark("BlockSpillReloadCopies", "pytorchsim-loop", 9, 7, 7, 7)
-                  + _remark("SpillReloadCopies", None, 0, 61, 99, 69, 4, 3, 12))
-    got = _read(vector_run + scalar_run)
-    assert (got.spills, got.reloads) == (4, 3), got
-    assert (got.dots, got.loops) == ({3: 3}, {5: 2}), got
-    assert got.outside == 2, got.outside      # 7 vector spills and reloads, 5 of them named
+def the_last_run_of_a_function_is_the_one_read():
+    """Breaks if both runs are summed (a vector spill counted twice) or a scalar spill counts."""
+    got = _read(_remark("f", 0, 0, 4, 3) + _remark("f", 61, 99, 4, 3))
+    assert tuple(got) == (4, 3), got
 
 
-def a_function_whose_vector_run_reports_nothing_names_no_place():
-    """Breaks if the first SpillReloadCopies is taken for the vector run: with no vector spill and no
-    copy that run writes no remark, and the scalar run's spills would name loop 5."""
-    got = _read(_remark("BlockSpillReloadCopies", "pytorchsim-loop", 5, 3, 3, 3)
-                + _remark("SpillReloadCopies", None, 0, 3, 3, 3))
-    assert got == (0, 0, {}, {}, 0), got
+def the_functions_add_up():
+    got = _read(_remark("f", 0, 0, 4, 3) + _remark("g", 0, 0, 1, 2))
+    assert tuple(got) == (5, 5), got
 
 
-CASES = [the_last_run_names_places_by_their_vector_spills,
-         a_function_whose_vector_run_reports_nothing_names_no_place]
+def a_function_whose_vector_run_reports_nothing_counts_none():
+    """Breaks if the scalar run's spills are taken for vector ones."""
+    got = _read(_remark("f", 3, 3))
+    assert tuple(got) == (0, 0), got
+
+
+CASES = [the_last_run_of_a_function_is_the_one_read,
+         the_functions_add_up,
+         a_function_whose_vector_run_reports_nothing_counts_none]
 
 
 def main():

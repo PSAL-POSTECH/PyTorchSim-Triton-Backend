@@ -8,7 +8,7 @@ from . import cp_model
 MANIFEST = "kernel.json"
 
 FORMAT = 16
-"""15: the artifacts follow the layers' names, `post_vcix_ir` is `target_specific_ir` and every path is under codegen/ or tog/ where it is a codegen or TOG output; 14: no `copy_nodes` and no `graph_prefetch`, no kernel has a copy node or a prefetched operand now (an operand that stays on chip is `on_chip`); 12: the driver is a static Linux program (musl), no longer newlib for pk; 11: `on_chip`; 10: `scratchpad_bytes_per_lane`, and each copy node's; 9: `copy_nodes`; 8: runtime attributes streamed as record files, their `table_hash`, the build's `widths`;
+"""15: the artifacts follow the layers' names, `post_vcix_ir` is `target_specific_ir` and every path is under codegen/ or tog/ where it is a codegen or TOG output, and no `widths`, the build has one width decision; 14: no `copy_nodes` and no `graph_prefetch`, no kernel has a copy node or a prefetched operand now (an operand that stays on chip is `on_chip`); 12: the driver is a static Linux program (musl), no longer newlib for pk; 11: `on_chip`; 10: `scratchpad_bytes_per_lane`, and each copy node's; 9: `copy_nodes`; 8: runtime attributes streamed as record files, their `table_hash`, the build's `widths`;
 7: `runtime_attributes`; 6: no `run`; 5 made `subtarget` the machine file's keys and `file`, 4 named the
 accelerator in `run`, 3 added `run`."""
 
@@ -332,10 +332,10 @@ def source_names(spec, numbers):
 
 
 def describe(spec, subtarget, kernel_addr, artifacts, scratchpad_bytes_per_lane, runtime_attributes=None,
-             widths=None, grid_bound=None):
+             grid_bound=None):
     """The manifest for one compiled kernel, as a dict: `scratchpad_bytes_per_lane` its ELF's .spad (Scratchpad);
     `runtime_attributes` the lowered module's attribute table, its hash and each attribute's `sources` (tensor
-    args); `widths` the spill decision the ELF was built at, which the cycle binary is held to; `grid_bound` the extent per
+    args); `grid_bound` the size per
     axis (None: unbounded) the compile assumed of a launch, whose default is `spec.grid`."""
     out = {
         "format": FORMAT,
@@ -351,8 +351,6 @@ def describe(spec, subtarget, kernel_addr, artifacts, scratchpad_bytes_per_lane,
                 "kernel_addr": list(kernel_addr)},
         "artifacts": {k: v for k, v in artifacts.items() if v},
     }
-    if widths is not None:
-        out["widths"] = widths
     if runtime_attributes:
         attributes = [dict(a, sources=source_names(spec, a["sources"])) for a in runtime_attributes["attributes"]]
         out["runtime_attributes"] = dict(runtime_attributes, attributes=attributes)
@@ -360,14 +358,14 @@ def describe(spec, subtarget, kernel_addr, artifacts, scratchpad_bytes_per_lane,
 
 
 def write(workdir, spec, subtarget, kernel_addr, artifacts, scratchpad_bytes_per_lane, runtime_attributes=None,
-          widths=None, grid_bound=None):
+          grid_bound=None):
     """Write the manifest and the model's machine.yml into `workdir`; return the manifest's path."""
     subtarget.write_model_yaml(os.path.join(workdir, MACHINE_CONFIG))
     artifacts = dict(artifacts, machine_config=MACHINE_CONFIG)
     path = os.path.join(workdir, MANIFEST)
     with open(path, "w") as fh:
         json.dump(describe(spec, subtarget, kernel_addr, artifacts, scratchpad_bytes_per_lane, runtime_attributes,
-                           widths, grid_bound), fh, indent=2)
+                           grid_bound), fh, indent=2)
         fh.write("\n")
     return path
 

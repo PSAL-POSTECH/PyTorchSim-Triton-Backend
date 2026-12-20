@@ -11,10 +11,6 @@ class Codegen(abc.ABC):
         """The directory of this codegen's package, which prefixes its passes' dumps."""
         return type(self).__module__.split(".")[-2]
 
-    RETRIES = False
-    """Whether a build may be judged and built again at narrower widths (judge, retry_failed), and the kernel's records
-    erased for that judgement; none for a codegen that builds once."""
-
     @property
     def CHECKS(self):
         """What TO_LLVM's output must hold, checked once it is done (the pipeline's invariant checks, not passes):
@@ -31,7 +27,7 @@ class Codegen(abc.ABC):
     @property
     @abc.abstractmethod
     def TO_LLVM(self):
-        """The passes the target-specific step runs after 3-target-specific.mlir, in order, each a module with run(module, **opts); the
+        """The passes the codegen step runs over 3-target-specific.mlir, in order, each a module with run(module, **opts); the
         last lowers to the LLVM dialect and returns the scratchpad reservations."""
 
     @property
@@ -52,18 +48,3 @@ class Codegen(abc.ABC):
     @abc.abstractmethod
     def RECIPE(self):
         """What step codegen does, as a line of --list-stages."""
-
-    def judge(self, ctx):
-        """After a build whose widths are not settled (ctx.loops_settled): (the step to build again from, why)
-        to build again, or None when this build stands; none here (one build, nothing to judge)."""
-        return None
-
-    def retry_failed(self, ctx, error):
-        """After a build that failed with `error`: (the step to build again from, what was changed) to
-        build again, or None when the failure stands; none here."""
-        return None
-
-    def settled(self, ctx):
-        """Whether the kernel's 4-codegen.mlir was built with its widths settled, for a run resumed past
-        target-specific; no widths to settle here."""
-        return False

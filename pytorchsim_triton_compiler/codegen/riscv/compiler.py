@@ -1,10 +1,9 @@
-"""RiscvCodegen: TO_LLVM encodes the kernel's vcix, lowers to RVV and reserves .spad; build links the QEMU ELF."""
+"""RiscvCodegen: TO_LLVM encodes the kernel's vcix, lowers to the LLVM dialect and reserves .spad; build links the QEMU ELF."""
 from ..base import Codegen
 
 
 class RiscvCodegen(Codegen):
     LAUNCHER = "runtime.qemu"
-    RETRIES = True
     DIALECTS = ("llvm", "builtin", "func", "vcix")
     RECIPE = ["4-codegen.mlir + the C driver -> codegen/<kernel>.elf, kernel.json"]
 
@@ -20,29 +19,17 @@ class RiscvCodegen(Codegen):
 
     @property
     def TO_LLVM(self):
-        from ...passes.conversion import pytorchsim_extern_to_vcix
+        from ...passes.conversion import pytorchsim_extern_to_vcix, to_llvm
         from ...passes.transforms import lower_runtime_attributes, materialize_scratchpad_buffers
-        from . import eliminate_togsim_records, pytorchsim_to_llvm
+        from . import eliminate_togsim_records, reserve_scratchpad
         return [pytorchsim_extern_to_vcix, lower_runtime_attributes, materialize_scratchpad_buffers,
-                eliminate_togsim_records, pytorchsim_to_llvm]
+                eliminate_togsim_records, to_llvm, reserve_scratchpad]
 
     @property
     def REFUSALS(self):
-        from . import pytorchsim_to_llvm
-        return (pytorchsim_to_llvm.ScratchpadReservationRefused,)
+        from . import reserve_scratchpad
+        return (reserve_scratchpad.ScratchpadReservationRefused,)
 
     def build(self, ctx):
         from .build import build_kernel_object
         return build_kernel_object(ctx)
-
-    def judge(self, ctx):
-        from . import retry
-        return retry.judge(ctx)
-
-    def retry_failed(self, ctx, error):
-        from . import retry
-        return retry.retry_failed(ctx, error)
-
-    def settled(self, ctx):
-        from . import retry
-        return retry.settled(ctx)

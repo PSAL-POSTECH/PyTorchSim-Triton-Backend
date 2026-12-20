@@ -57,8 +57,7 @@ def _set_grid_bound(ctx, module):
 
 
 def run(ctx):
-    """2-target-independent.mlir keeps its locations. No pass here reads a vector width: the spill retry
-    narrows them in the target-specific step, so this runs once."""
+    """2-target-independent.mlir keeps its locations. No pass here reads a vector width."""
     src, out = ctx.path("1-frontend.mlir"), ctx.path("2-target-independent.mlir")
     toolchain.ensure_bindings()
     from mlir.ir import Context, Module, Location

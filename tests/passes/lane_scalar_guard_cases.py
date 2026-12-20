@@ -1,5 +1,5 @@
 """TO_LLVM's postcondition (verify-lane-values-stay-vector), off types: no op takes a vector to a scalar
-(a hoisted broadcast without the target's lane patterns leaves one); a scratchpad pointer is in no vector,
+(a hoisted broadcast without the target's lane pass leaves one); a scratchpad pointer is in no vector,
 two-memory access, scalar write or sub-byte vector. Past llc, the object holds no vector-to-scalar move
 (elf/lane_moves): build_elf refuses one.
     python3 tests/passes/lane_scalar_guard_cases.py        exit 0 iff every case holds"""
@@ -17,7 +17,7 @@ from pytorchsim_triton_compiler import toolchain  # noqa: E402
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.passes import lower  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import lower_reduction  # noqa: E402
+from pytorchsim_triton_compiler.targets.tpu import lower_lane_broadcast, lower_reduction  # noqa: E402
 from pytorchsim_triton_compiler.passes.analysis import verify_lane_values_stay_vector
 from pytorchsim_triton_compiler.codegen.riscv import build  # noqa: E402
 from pytorchsim_triton_compiler.passes.analysis import lane_moves  # noqa: E402
@@ -73,22 +73,22 @@ def _lane_scalars(text):
 
 
 def a_hoisted_broadcast_leaves_to_llvm_with_no_lane_value_made_scalar():
-    got = _lane_scalars(_to_llvm(HOISTED))
+    ctx = ir.Context()
+    ctx.allow_unregistered_dialects = True
+    with ctx, ir.Location.unknown():
+        m = ir.Module.parse(HOISTED)
+        lower_lane_broadcast.run(m, subtarget=T)
+        got = _lane_scalars(_to_llvm(str(m)))
     assert not got, got
 
 
-def without_the_lane_patterns_the_guard_refuses_the_extract():
-    from pytorchsim_triton_compiler.codegen.riscv import pytorchsim_to_llvm as conv
-    lower_lane_values = conv.lower_lane_values
-    conv.lower_lane_values = lambda module, subtarget: None
+def without_the_lane_pass_the_guard_refuses_the_extract():
     try:
         _to_llvm(HOISTED)
     except verify_lane_values_stay_vector.LaneValueMadeScalar as e:
         assert "llvm.extractelement" in str(e) and "vector<1xf32>" in str(e), str(e)
         return
-    finally:
-        conv.lower_lane_values = lower_lane_values
-    raise AssertionError("TO_LLVM without the lane patterns was not refused")
+    raise AssertionError("TO_LLVM without the lane pass was not refused")
 
 
 def the_guard_reads_types_so_a_wide_extract_and_an_unknown_op_are_refused_too():
@@ -153,13 +153,14 @@ def _llc_obj(ll_path, obj):
 
 
 def _object_of_mlir(text, d):
-    """`text` through tpu-lower-reduction, TO_LLVM, mlir-translate and llc, as the build runs them: the object's path."""
+    """`text` through tpu-lower-reduction, tpu-lower-lane-broadcast, TO_LLVM, mlir-translate and llc, as the build runs them: the object's path."""
     src, out, ll, obj = (os.path.join(d, n) for n in ("k.mlir", "l.mlir", "k.ll", "k.o"))
     ctx = ir.Context()
     ctx.allow_unregistered_dialects = True
     with ctx, ir.Location.unknown():
         m = ir.Module.parse(text)
         lower_reduction.run(m, subtarget=T)
+        lower_lane_broadcast.run(m, subtarget=T)
         text = str(m)
     with open(src, "w") as f:
         f.write(text)
@@ -277,7 +278,7 @@ def _refused_as(body, why):
 
 
 def a_memory_intrinsic_on_the_scratchpad_is_refused():
-    """Breaks if convert-pytorchsim-to-llvm stops reading the effects stated on a second pointer: memcpy and
+    """Breaks if verify-lane-values-stay-vector stops reading the effects stated on a second pointer: memcpy and
     memmove either way, and the inline form, move bytes no value carries."""
     for body in ['  "llvm.intr.memcpy"(%p, %d, %n) <{isVolatile = false}> : '
                  '(!llvm.ptr<1>, !llvm.ptr, i64) -> ()',
@@ -291,7 +292,7 @@ def a_memory_intrinsic_on_the_scratchpad_is_refused():
 
 
 def a_sub_byte_vector_through_a_scratchpad_pointer_is_refused():
-    """Breaks if convert-pytorchsim-to-llvm stops reading element widths: <8 x i1> stored, loaded, or
+    """Breaks if verify-lane-values-stay-vector stops reading element widths: <8 x i1> stored, loaded, or
     masked-stored under an i1 mask is bit-packed where the buffer holds a byte per element."""
     for body in ["  %v = llvm.load %d : !llvm.ptr -> vector<8xi1>\n"
                  "  llvm.store %v, %p : vector<8xi1>, !llvm.ptr<1>",
@@ -304,7 +305,7 @@ def a_sub_byte_vector_through_a_scratchpad_pointer_is_refused():
 
 
 def a_vector_of_scratchpad_pointers_is_refused():
-    """Breaks if convert-pytorchsim-to-llvm stops reading pointer vectors: a gather, a scatter, or the address
+    """Breaks if verify-lane-values-stay-vector stops reading pointer vectors: a gather, a scatter, or the address
     arithmetic that makes one gives each lane an address of its own."""
     gather = ("  %z = llvm.mlir.zero : vector<2xf32>\n"
               "  %v = llvm.intr.masked.gather %g, %k2, %z {alignment = 4 : i32} : "
@@ -319,7 +320,7 @@ def a_vector_of_scratchpad_pointers_is_refused():
 
 
 def a_scalar_write_through_a_scratchpad_pointer_is_refused():
-    """Breaks if convert-pytorchsim-to-llvm stops reading what a stated write carries: a scalar, a pointer, or
+    """Breaks if verify-lane-values-stay-vector stops reading what a stated write carries: a scalar, a pointer, or
     a memset's byte stored through ptr<1> reaches lane 0's bank alone."""
     for body in ["  %s = llvm.load %d : !llvm.ptr -> f32\n  llvm.store %s, %p : f32, !llvm.ptr<1>",
                  "  %s = llvm.load %d : !llvm.ptr -> i1\n  llvm.store volatile %s, %p : i1, !llvm.ptr<1>",
@@ -333,7 +334,7 @@ def a_scalar_write_through_a_scratchpad_pointer_is_refused():
 
 
 CASES = [a_hoisted_broadcast_leaves_to_llvm_with_no_lane_value_made_scalar,
-         without_the_lane_patterns_the_guard_refuses_the_extract,
+         without_the_lane_pass_the_guard_refuses_the_extract,
          the_guard_reads_types_so_a_wide_extract_and_an_unknown_op_are_refused_too,
          the_guard_ends_to_llvm,
          a_hoisted_broadcast_is_built_with_no_lane_value_in_a_scalar_register,

@@ -1,6 +1,7 @@
-"""Step codegen: 4-codegen.mlir -> codegen/<kernel>.elf (or the host's executable) and kernel.json. What depends on the
-ISA, the memory model and the runtime is one directory each, as targets/ does for the accelerator (codegen/<name>/,
-its Codegen subclass in compiler.py); a run's codegen is its target's (Target.CODEGEN). This package names none."""
+"""Step codegen: 3-target-specific.mlir -> TO_LLVM -> 4-codegen.mlir -> codegen/<kernel>.elf (or the host's
+executable) and kernel.json. What depends on the ISA, the memory model and the runtime is one directory each, as
+targets/ does for the accelerator (codegen/<name>/, its Codegen subclass in compiler.py); a run's codegen is its
+target's (Target.CODEGEN). This package names none."""
 import importlib
 import inspect
 import os
@@ -42,10 +43,61 @@ def recipe():
     """The build's recipe; without a machine, the line says so, as the recipe is the codegen of the machine's target."""
     from ..contract.target import TargetError
     try:
-        return list(codegen().RECIPE)
+        from ..passes import lower as lowering, pass_name
+        cg = codegen()
+        return [" -> ".join(map(pass_name, cg.TO_LLVM)) + f" -> {lowering.LOWERED}", *cg.RECIPE]
     except TargetError:
         return ["<the codegen's build>   (no machine named)"]
 
 
+def lower(ctx):
+    """3-target-specific.mlir through the codegen's TO_LLVM into 4-codegen.mlir, nothing but its DIALECTS; with
+    ctx.dump_passes each pass's IR goes to passes/4-codegen-<name>/NN-<pass>."""
+    import os
+    import time
+
+    from .. import toolchain
+    from ..driver import machine, timer
+    from ..driver.stage import StageError, dumps_passes
+    from ..passes import lower as lowering
+    from ..passes.analysis import verify_lane_values_stay_vector, verify_scratchpad_containment
+    from ..passes.transforms import materialize_scratchpad_buffers
+
+    src, out = ctx.path(lowering.CUSTOM), ctx.path(lowering.LOWERED)
+    toolchain.ensure_bindings()
+    subtarget = machine.subtarget()
+    cg = codegen(subtarget)
+    llvm_dir = lowering.pass_dir_for(ctx, f"passes/4-codegen-{cg.NAME}")
+    mark = [time.perf_counter()]
+
+    def lap(name):
+        timer.PROF.add_pass(name, time.perf_counter() - mark[0])
+        mark[0] = time.perf_counter()
+
+    def emit(stem, module):
+        if dumps_passes(ctx):
+            with open(os.path.join(llvm_dir, f"{stem}.mlir"), "w") as f:
+                f.write(str(module))
+
+    try:
+        reserved = lowering.to_llvm(src, out, dump=lambda name, _: lap(name), emit=emit, subtarget=subtarget,
+                                    log=ctx.log, lap=lap)
+    except (verify_scratchpad_containment.ScratchpadOverrun,
+            materialize_scratchpad_buffers.ScratchpadAllocRefused,
+            verify_lane_values_stay_vector.LaneValueMadeScalar,
+            verify_lane_values_stay_vector.ScratchpadAccessRefused,
+            *cg.REFUSALS) as e:
+        raise StageError("codegen", str(e), artifact=src) from e
+    ctx.log(f"[codegen] scratchpad reserved for {len(reserved)} global(s): "
+            + " ".join(f"{n}={c}x{e}" for n, c, e in reserved))
+    if dumps_passes(ctx):
+        ctx.log(f"[codegen] per-pass IR in {llvm_dir}/")
+    ctx.log("[codegen] standard lowering to LLVM dialect done")
+    residue = sorted({name.split(".")[0] for name in lowering.ops_in_file(out)} - set(cg.DIALECTS))
+    if residue:
+        raise StageError("codegen", f"non-LLVM dialects survive lowering: {residue}", artifact=out)
+
+
 def run(ctx):
+    lower(ctx)
     return codegen().build(ctx)

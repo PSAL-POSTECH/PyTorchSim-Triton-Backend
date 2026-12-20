@@ -6,7 +6,6 @@ import os
 import subprocess
 import time
 
-from . import machine
 from ..contract.stop import Reason, Refusal
 from . import timer
 
@@ -27,18 +26,6 @@ class ExpectIrMismatch(StageError):
     HEADLINE = "AN expect_ir COUNT DIFFERS"
 
 
-class SpillNotAllowed(StageError):
-    """llc spilled vector registers where we do not allow a spill -- a narrower LMUL may not spill
-    at all, so the stage machine retries at half: in the loops llc names (`loops`), in the matmul
-    streams it names (`dots`) or, for spills where it names neither (`outside`), the widest
-    streams; or the whole kernel when none of those can narrow."""
-    loops = ()
-    dots = ()
-    outside = 0
-    loop_spills = {}
-    dot_spills = {}
-
-
 class SpadOverflow(StageError, Refusal):
     """The kernel's tiles take `usage` bytes of each lane's scratchpad, over `budget`: the tile is
     bigger than the machine, and the caller that chose it can shrink it by usage / budget."""
@@ -52,7 +39,7 @@ class SpadOverflow(StageError, Refusal):
 
 
 DUMP_PASSES_ENV = "PYTORCHSIM_COMPILE_DUMP_PASSES"
-"""Set (not "" or "0"), the target-independent and target-specific steps write each pass's IR to passes/<layer>/; unset,
+"""Set (not "" or "0"), the target-independent, target-specific and codegen steps write each pass's IR to passes/<layer>/; unset,
 they do not -- printing a whole module after every pass is much of a large kernel's compile. A spec
 whose expect_ir names a file there turns it on for its own run (compiler._run_stages)."""
 
@@ -67,19 +54,13 @@ def dumps_passes(ctx):
 
 
 class Ctx:
-    """One compile: the kernel, its workdir and log, and the LMUL the retry narrows."""
+    """One compile: the kernel, its workdir and log."""
 
     def __init__(self, spec, kernel_path, workdir, verbose=False):
         self.spec = spec
         self.kernel_path = os.path.abspath(kernel_path)
         self.workdir = os.path.abspath(workdir)
         self.verbose = verbose
-        self.lmul = machine.ISA_MAX_LMUL
-        self.loop_lmul = {}     # loop number (legalize-vectors') -> the LMUL a retry narrowed it to
-        self.dot_lmul = {}      # matmul number (matmul.DOT_FILE) -> the LMUL a retry narrowed it to
-        self.dot_widths = {}    # matmul number -> the LMUL its stream was built at (the target-specific step's)
-        self.loops_settled = False  # the retry's widths stand: the target-specific step promotes one-trip loops, a spill stays
-        self.retry = None
         self.dump_passes = dump_passes_asked()  # each pass's IR to passes/<layer>/
         self.grid_bound = tuple(getattr(spec, "grid", ()))  # the size per axis the compile assumes
         self.tool_reuse = {}     # _reuse_key -> what that call left (outputs, stdout, stderr): start_tool
@@ -123,7 +104,7 @@ def run_tool(ctx, stage, cmd, **kw):
 
 REUSED_TOOLS = ("llc", "opt", "mlir-translate", "riscv64-unknown-elf-gcc")
 """Tools whose outputs follow from their command line and the contents of the files it names alone:
-a retry that rebuilds a stage to the same IR calls them again on the same inputs."""
+a call made again on the same inputs reuses what the first left."""
 
 
 def _outputs(args):

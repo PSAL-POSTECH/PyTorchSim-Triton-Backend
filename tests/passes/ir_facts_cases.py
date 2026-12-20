@@ -12,7 +12,7 @@ from pytorchsim_triton_compiler.driver import compiler  # noqa: E402
 from pytorchsim_triton_compiler import toolchain  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils import indexing_maps, ir_utils, linear_layout
 from pytorchsim_triton_compiler.passes import lower, transform
-from pytorchsim_triton_compiler.codegen.riscv import pytorchsim_to_llvm
+from pytorchsim_triton_compiler.codegen.riscv import reserve_scratchpad
 from pytorchsim_triton_compiler.driver.stage import StageError  # noqa: E402
 
 toolchain.ensure_bindings()
@@ -160,18 +160,18 @@ def a_type_named_like_a_pointer_is_not_one():
         assert not ir_utils.holds_type(ir.Type.parse("tensor<4xf32>"), "tt", "ptr")
 
 
-# convert-pytorchsim-to-llvm._flatten: an llvm.array by its dims
+# riscv-reserve-scratchpad._flatten: an llvm.array by its dims
 # ----------------------------------------------------------
 def an_llvm_array_is_read_by_its_dims():
     from mlir.dialects import llvm
     with _ctx(), ir.Location.unknown():
-        numel, elem, lanes = pytorchsim_to_llvm._flatten(
+        numel, elem, lanes = reserve_scratchpad._flatten(
             ir.Type.parse("!llvm.array<4 x array<8 x f32>>"))
         assert (numel, lanes) == (32, 4) and isinstance(elem, ir.F32Type), (numel, elem, lanes)
-        numel, elem, lanes = pytorchsim_to_llvm._flatten(
+        numel, elem, lanes = reserve_scratchpad._flatten(
             ir.Type.parse('!llvm.array<2 x struct<"array<3 x f32>", (f32)>>'))
         assert (numel, lanes) == (2, 2) and isinstance(elem, llvm.StructType), (numel, elem, lanes)
-        numel, elem, lanes = pytorchsim_to_llvm._flatten(ir.Type.parse("i32"))
+        numel, elem, lanes = reserve_scratchpad._flatten(ir.Type.parse("i32"))
         assert (numel, lanes) == (1, 1) and isinstance(elem, ir.IntegerType)
 
 
@@ -184,7 +184,7 @@ def a_scratchpad_global_reserves_exactly_its_need():
             "!llvm.array<128 x array<1 x f32>>\n"
             "llvm.mlir.global internal @b_spad_128lane() {addr_space = 1 : i32} : "
             "!llvm.array<128 x array<3 x i32>>\n")
-        got = pytorchsim_to_llvm.reserve_scratchpad_storage(m, 128, 256)
+        got = reserve_scratchpad.reserve_scratchpad_storage(m, 128, 256)
         assert [(n, c) for n, c, _ in got] == [("a_spad_128lane", 1), ("b_spad_128lane", 3)], got
 
 

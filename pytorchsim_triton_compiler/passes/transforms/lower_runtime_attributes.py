@@ -21,13 +21,12 @@ elem_bits, sources}]}, as JSON; `sources` the function arguments (by number) a r
 STAGING = "__pytorchsim_runtime_attribute_staging"
 
 
-def run(module, *, timing=False, records_kept=True, subtarget=None, vectorlane=None, **_):
-    """Lower every record of `module`; the timed binary (`timing`) and the build the codegen step
-    judges spills on (not `records_kept`) have none, as if never marked."""
+def run(module, *, timing=False, subtarget=None, vectorlane=None, **_):
+    """Lower every record of `module`; the timed binary (`timing`) has none, as if never marked."""
     recs = records(module)
     if not recs:
         return
-    if timing or not records_kept:
+    if timing:
         erase_records(module)
         return
     table = attribute_table(recs)

@@ -12,7 +12,7 @@ from pytorchsim_triton_compiler import toolchain  # noqa: E402
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.codegen.riscv import pytorchsim_to_llvm
+from pytorchsim_triton_compiler.codegen.riscv import reserve_scratchpad
 from pytorchsim_triton_compiler.passes import lower
 
 pytorchsim.register()
@@ -46,17 +46,17 @@ class _Poison:
         self.said = said
 
     def __enter__(self):
-        self.old = os.environ.get(pytorchsim_to_llvm.SCRATCHPAD_POISON_ENV)
+        self.old = os.environ.get(reserve_scratchpad.SCRATCHPAD_POISON_ENV)
         if self.said is None:
-            os.environ.pop(pytorchsim_to_llvm.SCRATCHPAD_POISON_ENV, None)
+            os.environ.pop(reserve_scratchpad.SCRATCHPAD_POISON_ENV, None)
         else:
-            os.environ[pytorchsim_to_llvm.SCRATCHPAD_POISON_ENV] = self.said
+            os.environ[reserve_scratchpad.SCRATCHPAD_POISON_ENV] = self.said
 
     def __exit__(self, *_):
         if self.old is None:
-            os.environ.pop(pytorchsim_to_llvm.SCRATCHPAD_POISON_ENV, None)
+            os.environ.pop(reserve_scratchpad.SCRATCHPAD_POISON_ENV, None)
         else:
-            os.environ[pytorchsim_to_llvm.SCRATCHPAD_POISON_ENV] = self.old
+            os.environ[reserve_scratchpad.SCRATCHPAD_POISON_ENV] = self.old
 
 
 def _filled(ety, count, byte):
@@ -98,14 +98,14 @@ def _check(said, byte, timing=False):
                 if o.name != "llvm.mlir.global":
                     continue
                 name = ir.StringAttr(o.attributes["sym_name"]).value
-                if name == pytorchsim_to_llvm.SCRATCHPAD_POISON_BYTES_SYMBOL:
+                if name == reserve_scratchpad.SCRATCHPAD_POISON_BYTES_SYMBOL:
                     reach = ir.IntegerAttr(o.attributes["value"]).value
                     continue
-                if name == pytorchsim_to_llvm.SCRATCHPAD_POISON_WORD_SYMBOL:
+                if name == reserve_scratchpad.SCRATCHPAD_POISON_WORD_SYMBOL:
                     word = ir.IntegerAttr(o.attributes["value"]).value & (1 << 64) - 1
                     assert word == int.from_bytes(bytes([byte]) * 8, "little"), hex(word)
                     continue
-                section = pytorchsim_to_llvm.SCRATCHPAD_SECTION
+                section = reserve_scratchpad.SCRATCHPAD_SECTION
                 if "section" not in o.attributes or ir.StringAttr(o.attributes["section"]).value != section:
                     continue
                 ty = ArrayType(ir.TypeAttr(o.attributes["global_type"]).value)
@@ -143,18 +143,18 @@ def the_size_takes_the_bank_top_anchors_linkage_whatever_global_comes_first():
     with ctx, ir.Location.unknown():
         m = ir.Module.parse("module {\n  llvm.mlir.global private constant @x(0 : i64) : i64\n}")
         top = m.body
-        pytorchsim_to_llvm._mint_the_bank_top_anchor(top)
+        reserve_scratchpad._mint_the_bank_top_anchor(top)
 
         def named(n):
             return next(o.operation for o in top.operations
                         if ir.StringAttr(o.operation.attributes["sym_name"]).value == n)
-        anchor, priv = named(pytorchsim_to_llvm.SCRATCHPAD_TOP_SYMBOL), named("x")
+        anchor, priv = named(reserve_scratchpad.SCRATCHPAD_TOP_SYMBOL), named("x")
         priv.move_before(top.operations[0].operation)
         took = [("a", 4, ir.F32Type.get())], 16, anchor
-        if len(inspect.signature(pytorchsim_to_llvm._mint_the_poisoned_size).parameters) == 3:
+        if len(inspect.signature(reserve_scratchpad._mint_the_poisoned_size).parameters) == 3:
             took = took[:2]
-        pytorchsim_to_llvm._mint_the_poisoned_size(top, *took)
-        ext = named(pytorchsim_to_llvm.SCRATCHPAD_POISON_BYTES_SYMBOL)
+        reserve_scratchpad._mint_the_poisoned_size(top, *took)
+        ext = named(reserve_scratchpad.SCRATCHPAD_POISON_BYTES_SYMBOL)
         assert ext.attributes["linkage"] == anchor.attributes["linkage"], str(ext)
         assert ext.attributes["linkage"] != priv.attributes["linkage"], str(ext)
 
@@ -163,9 +163,9 @@ def a_knob_that_is_not_a_byte_is_refused():
     for said in ("256", "-1", "poison"):
         try:
             with _Poison(said):
-                pytorchsim_to_llvm.scratchpad_poison()
-        except pytorchsim_to_llvm.ScratchpadReservationRefused as e:
-            assert pytorchsim_to_llvm.SCRATCHPAD_POISON_ENV in str(e), str(e)
+                reserve_scratchpad.scratchpad_poison()
+        except reserve_scratchpad.ScratchpadReservationRefused as e:
+            assert reserve_scratchpad.SCRATCHPAD_POISON_ENV in str(e), str(e)
         else:
             raise AssertionError(f"{said!r} was taken as a poison byte")
 
@@ -190,24 +190,24 @@ def the_wrapper_refills_every_lane_before_every_program_only_when_poisoned():
     call = next(k for k, line in enumerate(lines) if line.strip().startswith("k("))
     assert lines[call - 1].strip() == "poison_spad();", lines[call - 3:call + 1]
     assert f"lane < {T.vector_lanes}" in poisoned and "weak" not in poisoned, poisoned
-    for sym in (pytorchsim_to_llvm.SCRATCHPAD_POISON_BYTES_SYMBOL,
-                pytorchsim_to_llvm.SCRATCHPAD_POISON_WORD_SYMBOL):
+    for sym in (reserve_scratchpad.SCRATCHPAD_POISON_BYTES_SYMBOL,
+                reserve_scratchpad.SCRATCHPAD_POISON_WORD_SYMBOL):
         assert f"extern const" in poisoned and sym in poisoned, poisoned
 
 
 def whether_a_module_is_poisoned_is_read_off_the_module_in_either_order():
     """The reviewer's --from codegen: lowered without the knob, built with it, the wrapper emitted
     poison_spad() and the weak size made it do nothing. Now the build reads
-    convert_pytorchsim_to_llvm.poisoned(lowered): lowered plain is plain whatever the build's environment,
+    convert_reserve_scratchpad.poisoned(lowered): lowered plain is plain whatever the build's environment,
     lowered poisoned is poisoned without it."""
     with tempfile.TemporaryDirectory() as d:
         out = _lower(None, d)
         with _Poison("0xff"):
-            assert not pytorchsim_to_llvm.poisoned(out)
+            assert not reserve_scratchpad.poisoned(out)
     with tempfile.TemporaryDirectory() as d:
         out = _lower("0xff", d)
         with _Poison(None):
-            assert pytorchsim_to_llvm.poisoned(out)
+            assert reserve_scratchpad.poisoned(out)
 
 
 def the_timed_binary_is_never_poisoned():
@@ -237,7 +237,7 @@ def a_hand_written_wrapper_over_a_poisoned_module_is_refused():
             try:
                 build._write_wrapper(ctx, "codegen", "stage6", out, wrap, False)
             except StageError as e:
-                assert refused and pytorchsim_to_llvm.SCRATCHPAD_POISON_ENV in str(e), str(e)
+                assert refused and reserve_scratchpad.SCRATCHPAD_POISON_ENV in str(e), str(e)
             else:
                 assert not refused and os.path.exists(wrap), said
 

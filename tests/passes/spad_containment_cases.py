@@ -68,7 +68,7 @@ def a_vector_past_its_lanes_share_is_refused_whatever_follows_it():
 
 
 def a_cut_of_a_checked_kernel_is_lowered_unchecked():
-    """Breaks if the cycle binary's or the no-records build's lower (checked=False) runs the check its
+    """Breaks if the cycle binary's lower (checked=False) runs the check its
     kernel's own lower already ran: the same overrun lowers there."""
     store = f"    vector.store %v, %a[%c0, %c0] : {_TILE}, vector<32xf32>"
     assert _lowered(_func("%v: vector<32xf32>", store, [("a", _TILE)]), checked=False) is None

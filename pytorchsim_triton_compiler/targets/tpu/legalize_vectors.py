@@ -18,27 +18,19 @@ FORBIDS = (f"affine.for[{LANE_LOOP}]", f"affine.for[{VECTOR_LOOP}]",
 
 _Width = namedtuple("_Width", "lp step widest v tail")
 
-# The name a loop's location carries, its line the loop's number: llc's regalloc remarks name the
-# loop a spill or reload is in by that location, and the retry narrows that loop (loop_lmul).
-LOOP_FILE = "pytorchsim-loop"
-# The loops numbered: a runtime loop (a Triton `for` over a non-constant range) is an scf one.
-_LOOPS = ("affine.for", "scf.for", "scf.while")
-
-
 class _Fatal(Exception):
     pass
 
 
-def run(module, *, vlen, lmul, loop_lmul=None, **_opts):
-    """Per function: each loop numbered, each marked loop's width chosen and applied, scalar
+def run(module, *, vlen, lmul, **_opts):
+    """Per function: each marked loop's width chosen and applied, scalar
     transcendentals reissued, then the lane loops and the marks taken off."""
     from mlir.ir import Location
 
     loc = Location.unknown()
     with loc:
         for func in funcs(module):
-            _number_loops(func)
-            for w in _choose_widths(func, vlen, lmul, loop_lmul or {}):
+            for w in _choose_widths(func, vlen, lmul):
                 _apply_width(w)
                 _split_accumulators(w, vlen)
             _rewrite_scalar_transcendentals(func, loc)
@@ -47,40 +39,13 @@ def run(module, *, vlen, lmul, loop_lmul=None, **_opts):
     return module
 
 
-def _number_loops(func):
-    """Every loop of `func` (_LOOPS) numbered in program order, the number its location's line: its
-    own ops carry it, a nested loop's carry that loop's, so llc's remarks name the innermost loop
-    a spill or reload is in. Numbers are the same on every run of the same IR."""
-    from mlir.ir import Location
-    for n, lp in enumerate([o for o in walk(func.operation) if o.name in _LOOPS], 1):
-        at = Location.file(LOOP_FILE, n, 0)
-        lp.location = at
-        for region in lp.regions:
-            for block in region.blocks:
-                for inner in block.operations:
-                    if inner.operation.name not in _LOOPS:
-                        inner.operation.location = at
-
-
-def _loop_number(op):
-    """The number _number_loops gave loop `op`, read off its location; None for any other op."""
-    from mlir.ir import FileLineColLoc
-    try:
-        at = FileLineColLoc(op.location)
-    except (TypeError, ValueError):
-        return None
-    return at.start_line if at.filename == LOOP_FILE else None
-
-
-def _loop_lmul(lp, lmul, loop_lmul):
-    """`lp`'s LMUL: the kernel's, or less where a retry narrowed it, the target bounds it
-    (Target.max_lmul), or either did to a loop around it."""
+def _loop_lmul(lp, lmul):
+    """`lp`'s LMUL: the kernel's, or less where the target bounds it (Target.max_lmul) for it or a loop
+    around it."""
     from ...targets import target
     bound = target().max_lmul
     got, o = lmul, lp.operation
     while o is not None:
-        if o.name in _LOOPS and _loop_number(o) is not None:
-            got = min(got, loop_lmul.get(_loop_number(o), lmul))
         if bound(o) is not None:
             got = min(got, bound(o))
         parent = o.parent
@@ -112,7 +77,7 @@ def _from_scalars(v):
             and not any(isinstance(x.type, VectorType) for x in p.operands))
 
 
-def _choose_widths(func, vlen, lmul, loop_lmul=None):
+def _choose_widths(func, vlen, lmul):
     """Each marked loop's width: the fewest trips at most its cap (its LMUL, _loop_lmul, and its
     register bound, _register_bound), a width dividing its step when one gives them, else the cap and
     the remainder one tail trip (_apply_width)."""
@@ -125,7 +90,7 @@ def _choose_widths(func, vlen, lmul, loop_lmul=None):
         widest = _get_widest_bits(body, step)
         if not widest:
             continue
-        bound = min(_loop_lmul(lp, lmul, loop_lmul or {}), _register_bound(lp, vlen, widest, step))
+        bound = min(_loop_lmul(lp, lmul), _register_bound(lp, vlen, widest, step))
         cap = max(1, (vlen * bound) // widest)
         v = max(d for d in range(1, min(step, cap) + 1) if step % d == 0)
         if -(-step // v) > -(-step // cap):

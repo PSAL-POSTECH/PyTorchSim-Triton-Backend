@@ -16,7 +16,7 @@ os.environ.setdefault("PYTORCHSIM_COMPILE_TARGET", suite_target.NAME)
 from pytorchsim_triton_compiler.driver import compiler  # noqa: E402
 from pytorchsim_triton_compiler.contract import failure  # noqa: E402
 from pytorchsim_triton_compiler.driver.stage import (  # noqa: E402
-    Ctx, SpadOverflow, SpillNotAllowed, StageError, TritonPassFailed)
+    Ctx, SpadOverflow, StageError, TritonPassFailed)
 from pytorchsim_triton_compiler.passes.transforms.materialize_layouts import DelinearizeRefused  # noqa: E402
 
 def _compile(kernel, workdir):
@@ -65,7 +65,6 @@ def _caused(outer, inner):
 
 def _kind_is_the_type():
     raised = {"spad": SpadOverflow("codegen", "over", usage=3, budget=2),
-              "spill": SpillNotAllowed("codegen", "spilled"),
               "stage": StageError("target-specific", "refused", cmd="llc x.ll", artifact="x.ll"),
               "other": ValueError("not a stage's"),
               "refused": DelinearizeRefused("a cut dim"),
@@ -79,7 +78,6 @@ def _kind_is_the_type():
             got[what] = {k: v for k, v in failure.read(d).items() if k not in ("format", "message")}
     return got == {
         "spad": {"stage": "codegen", "kind": "spad-overflow", "usage": 3, "budget": 2},
-        "spill": {"stage": "codegen", "kind": "spill-not-allowed"},
         "stage": {"stage": "target-specific", "kind": "error", "cmd": "llc x.ll", "artifact": "x.ll"},
         "other": {"stage": "target-independent", "kind": "error"},
         "refused": {"stage": "target-independent", "kind": "refuse", "reason": "digit-refused"},
@@ -126,7 +124,7 @@ def _raised_where_found():
                        'Stop("triton-compile", "builtins.RuntimeError")')
 
 
-def _held_until_binary():
+def _in_an_earlier_step():
     return _not_a_stop({"2-target-independent.mlir": {"func.func": 99}},
                        'Stop("target-independent", Reason.DTYPE_NOT_RUN)')
 
@@ -241,38 +239,18 @@ def _lifted(expect, to=None):
     return r.returncode != 0 and len(said) == 1, {"rc": r.returncode, "said": said}
 
 
-def _unreadable_gem5_dumps_stop_the_retry_named():
-    """A spilling kernel whose retry gets gem5 dumps the reader refuses (none: no minimal real trigger
-    exists, gem5_samples.read is made to see an empty m5out) leaves failure.json at binary, naming gem5."""
-    code = ("import sys; sys.path.insert(0, %r)\n"
-            "from pytorchsim_triton_compiler.contract import gem5_samples as g\n"
-            "g.read = lambda out, n: g.rows({}, n)\n"
-            "from pytorchsim_triton_compiler.cli import main\n"
-            "sys.exit(main())\n" % ROOT)
-    with tempfile.TemporaryDirectory() as d:
-        r = subprocess.run([sys.executable, "-c", code, os.path.join(
-            ROOT, "tests/cases/mechanism/ops/ops_atan2_spills_at_lmul8.py"), "--workdir", d],
-            capture_output=True, text=True)
-        got = failure.read(d)
-    ok = (got is not None and (got["stage"], got["kind"]) == ("codegen", "error")
-          and "m5out" in got["message"] and "missing (tile, call)" in got["message"]
-          and "Traceback" not in r.stderr)
-    return ok, {"rc": r.returncode, "failure": got and got["message"][:160], "stderr": r.stderr[-200:]}
-
-
 CASES = {"kind_is_the_type": _kind_is_the_type,
          "spad_overflow_leaves_its_numbers": _scratchpad_overflow,
          "passing_run_leaves_none": _passing_run_leaves_none,
          "unloadable_file_leaves_none": _unloadable_file_leaves_none,
          "expect_ir_mismatch_raised_is_not_a_stop": _raised_where_found,
-         "expect_ir_mismatch_held_is_not_a_stop": _held_until_binary,
+         "expect_ir_mismatch_in_an_earlier_step_is_not_a_stop": _in_an_earlier_step,
          "stop_is_step_and_reason": _stop_is_step_and_reason,
          "open_names_its_exception": _open_names_its_exception,
          "non_pass_declares_its_stop": _non_pass_declares_its_stop,
          "a_stale_record_is_not_read": _a_stale_record_is_not_read,
          "blocked_whose_every_step_passes_fails": lambda: _lifted("blocked"),
          "open_whose_every_step_passes_fails": lambda: _lifted("open"),
-         "unreadable_gem5_dumps_stop_the_retry_named": _unreadable_gem5_dumps_stop_the_retry_named,
          "a_run_that_ends_before_the_stop_does_not_judge_it": lambda: _lifted("blocked", to="triton-compile")}
 
 

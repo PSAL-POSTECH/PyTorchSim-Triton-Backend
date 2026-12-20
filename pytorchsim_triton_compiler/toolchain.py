@@ -188,45 +188,33 @@ def check_llc_honours(subtarget):
     _LLC_HONOURS[key] = True
 
 
-def _vector_spill_ir(space, elems, loop_file):
+def _vector_spill_ir(space, elems):
     """Six <elems x i32> loads all live across six stores in reverse order: more vector registers than
-    the machine has, so llc must spill vectors; every instruction at line 1 of `loop_file`, so the
-    spills and reloads are placed in loop 1."""
-    ty, ptr, at = f"<{elems} x i32>", f"ptr addrspace({space})", ", !dbg !4"
-    loads = "".join(f"  %s{i} = getelementptr {ty}, {ptr} %src, i64 {i}{at}\n"
-                    f"  %v{i} = load {ty}, {ptr} %s{i}, align 4{at}\n" for i in range(6))
-    stores = "".join(f"  %d{i} = getelementptr {ty}, {ptr} %dst, i64 {i}{at}\n"
-                     f"  store {ty} %v{i}, {ptr} %d{i}, align 4{at}\n" for i in reversed(range(6)))
-    return (f"define void @witness({ptr} %src, {ptr} %dst) !dbg !3 {{\n{loads}{stores}  ret void{at}\n}}\n"
-            "!llvm.dbg.cu = !{!0}\n!llvm.module.flags = !{!5}\n"
-            "!0 = distinct !DICompileUnit(language: DW_LANG_C, file: !1, emissionKind: LineTablesOnly)\n"
-            f"!1 = !DIFile(filename: \"{loop_file}\", directory: \"\")\n"
-            "!2 = !DISubroutineType(types: !{})\n"
-            "!3 = distinct !DISubprogram(name: \"witness\", scope: !1, file: !1, line: 1, type: !2, "
-            "spFlags: DISPFlagDefinition, unit: !0)\n"
-            "!4 = !DILocation(line: 1, column: 0, scope: !3)\n"
-            "!5 = !{i32 2, !\"Debug Info Version\", i32 3}\n")
+    the machine has, so llc must spill vectors."""
+    ty, ptr = f"<{elems} x i32>", f"ptr addrspace({space})"
+    loads = "".join(f"  %s{i} = getelementptr {ty}, {ptr} %src, i64 {i}\n"
+                    f"  %v{i} = load {ty}, {ptr} %s{i}, align 4\n" for i in range(6))
+    stores = "".join(f"  %d{i} = getelementptr {ty}, {ptr} %dst, i64 {i}\n"
+                     f"  store {ty} %v{i}, {ptr} %d{i}, align 4\n" for i in reversed(range(6)))
+    return f"define void @witness({ptr} %src, {ptr} %dst) {{\n{loads}{stores}  ret void\n}}\n"
 
 
 def _check_llc_counts_vector_spills(subtarget, space):
-    """What build.read_places decides on: the remark's NumVectorSpills/NumVectorReloads, in total and by
-    location. An llc that never writes them would read as no spill, so a spill it must make in loop 1
-    has to show in both."""
-    from .codegen.riscv.build import read_places
-    from .targets.tpu.legalize_vectors import LOOP_FILE
+    """What build.vector_spills decides on: the remark's NumVectorSpills/NumVectorReloads. An llc that
+    never writes them would read as no spill, so a spill it must make has to show in both."""
+    from .codegen.riscv.build import vector_spills
     with tempfile.TemporaryDirectory() as d:
         remarks = os.path.join(d, "witness.regalloc.yaml")
         argv = [LLC, f"-march={subtarget.llc_march()}", f"-mattr={subtarget.llc_mattr()}", "-O3",
                 f"--riscv-v-vector-bits-max={subtarget.vlen_bits}", f"-pass-remarks-output={remarks}",
                 "-pass-remarks-filter=regalloc", "-o", os.devnull, "-"]
-        got = subprocess.run(argv, input=_vector_spill_ir(space, subtarget.vlen_bits // 4, LOOP_FILE),
+        got = subprocess.run(argv, input=_vector_spill_ir(space, subtarget.vlen_bits // 4),
                              capture_output=True, text=True, timeout=120)
-        counted = read_places(remarks) if got.returncode == 0 else None
-    if counted is None or not (counted.spills and counted.reloads) or not counted.loops.get(1):
+        counted = vector_spills(remarks) if got.returncode == 0 else None
+    if counted is None or not (counted.spills and counted.reloads):
         raise ToolchainError(
             f"{LLC} does not count vector spills in its regalloc remark: a function that must spill "
-            f"vectors in loop 1 exited {got.returncode} with {counted} (NumVectorSpills, "
-            f"NumVectorReloads, by location)"
+            f"vectors exited {got.returncode} with {counted} (NumVectorSpills, NumVectorReloads)"
             f"\n$ {' '.join(argv)}\n{got.stderr}")
 
 

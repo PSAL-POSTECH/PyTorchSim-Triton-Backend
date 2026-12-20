@@ -31,7 +31,7 @@ XLU_PIPELINE = "pytorchsim.xlu_pipeline"
 
 def run(module, *, subtarget, lmul=None, **_opts):
     """Each convert, in the order it stands, onto its carrier, a push or a pop a group of `lmul` registers
-    at most: the kernel's LMUL, which a spill's retry narrows."""
+    at most: the kernel's LMUL."""
     from ...driver.machine import ISA_MAX_LMUL
     from ...passes.utils.ir_utils import LANES_ATTR, lanes_of_module
     lanes = subtarget.vector_lanes

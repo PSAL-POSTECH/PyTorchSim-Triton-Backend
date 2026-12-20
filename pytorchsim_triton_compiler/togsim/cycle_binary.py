@@ -17,7 +17,7 @@ FILENAME = "timing-cycle.json"
 
 def build_cycle_binary(ctx, sample=SAMPLE_MLIR, out=CYCLE_BIN):
     """Lower the marker-annotated sample IR to a gem5-runnable binary: the post-vcix IR cut to one
-    sample tile, then the target-specific step's TO_LLVM with the DMA erased, then the codegen step's build_elf."""
+    sample tile, then the codegen's TO_LLVM with the DMA erased, then the codegen step's build_elf."""
     from ..passes.lower import to_llvm
 
     from .build_tog import run_tog
@@ -32,7 +32,6 @@ def build_cycle_binary(ctx, sample=SAMPLE_MLIR, out=CYCLE_BIN):
     lowered = ctx.path(LOWERED_MLIR)
     with timer.PROF.step("sample-lower"):
         to_llvm(src, lowered, timing=True, subtarget=machine.subtarget(), checked=False)
-    _same_widths_as_the_elf(ctx, lowered)
     elf, _ = build_elf(
         ctx, "cycle", "cycle",
         lowered=lowered,
@@ -44,18 +43,6 @@ def build_cycle_binary(ctx, sample=SAMPLE_MLIR, out=CYCLE_BIN):
         single_program=True)
     kernel_object.add_artifact(ctx.workdir, "cycle_elf", os.path.basename(elf))
     return elf
-
-
-def _same_widths_as_the_elf(ctx, lowered):
-    """The cycle binary's widths against those the kernel object's ELF was built at; refused by name
-    where they differ: gem5 would time a tile QEMU never ran."""
-    from ..passes import widths
-    from ..driver.stage import StageError
-    try:
-        widths.refuse_unless_same({"the kernel object's ELF": kernel_object.read(ctx.workdir).get("widths"),
-                                   f"{LOWERED_MLIR} (the cycle binary's)": widths.read(lowered)})
-    except widths.WidthsDiffer as e:
-        raise StageError("cycle", str(e), artifact=lowered) from e
 
 
 def main(argv):

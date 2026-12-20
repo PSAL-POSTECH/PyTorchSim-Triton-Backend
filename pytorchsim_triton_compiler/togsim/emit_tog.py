@@ -77,17 +77,6 @@ def emit_tog(spec, workdir, pending=None, emit=None):
     return so_path, types_path
 
 
-def emit_tile_types(spec, workdir):
-    """The tile ids into the post-vcix IR and tile_types.json, without the TOG: what the cycle binary and
-    the rows of its gem5 run need (the spill retry's timing)."""
-    ctx, module, types = _skeleton(workdir, spec.on_chip)
-    with ctx:
-        skippable = _pop_skippable(module)
-        _pop_positions(module)
-    _write_tile_types(spec, workdir, types, program(spec), skippable)
-    kernel_object.add_artifact(workdir, "tile_types", TILE_TYPES)
-
-
 def _skeleton(workdir, on_chip=(), emit=None):
     """The kernel object's 3-target-specific IR through the T layer (pipeline.TO_TOG), moving no argument
     `on_chip` names, the tile ids stamped into the file: (context, module, compute types)."""
