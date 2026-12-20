@@ -1,6 +1,6 @@
-"""BLOCKED, PINNED AS IT IS: a row gather masked on its gather axis, rows `i >= 3` of 8. TOGSim's Gather
-reads its row from entry 0, one entry per position, and has no start position on its axis, so the TOG keeps
-the static [8, 64] (masked rows request row 0); tog.cpp's two Dims(8, 64) become one when it can say so."""
+"""A row gather masked on its gather axis, rows `i >= 3` of 8: the TOG sizes the axis to the 5 live rows and its
+Offsets start at entry 3 of the whole-tile positions (togsim::Offsets.from), so masked rows are not moved. Breaks
+if the TOG moves the static [8, 64] again (tog.cpp's Dims(8, 64) is the store's alone)."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))))
@@ -14,7 +14,7 @@ def kernel():
     import triton.language as tl
 
     @triton.jit
-    def gather_tog_masked_on_its_axis_moves_the_whole_row(x_ptr, idx_ptr, y_ptr, N: tl.constexpr,
+    def gather_tog_masked_on_its_axis_starts_at_its_row_entry(x_ptr, idx_ptr, y_ptr, N: tl.constexpr,
                                                           C: tl.constexpr, NL: tl.constexpr):
         i = tl.arange(0, N)
         j = tl.arange(0, C)[None, :]
@@ -23,7 +23,7 @@ def kernel():
         v = tl.load(x_ptr + rows[:, None] * C + j, mask=live[:, None], other=0.0)
         tl.store(y_ptr + i[:, None] * C + j, v)
 
-    return gather_tog_masked_on_its_axis_moves_the_whole_row
+    return gather_tog_masked_on_its_axis_starts_at_its_row_entry
 
 
 def make_inputs(torch, seed=0):
@@ -40,11 +40,11 @@ def reference(inputs):
 
 
 SPEC = KernelSpec(
-    name="gather_tog_masked_on_its_axis_moves_the_whole_row", kernel=kernel,
+    name="gather_tog_masked_on_its_axis_starts_at_its_row_entry", kernel=kernel,
     signature={"x_ptr": "*fp32", "idx_ptr": "*i32", "y_ptr": "*fp32", "N": "constexpr", "C": "constexpr",
                "NL": "constexpr"},
     constexprs={"N": N, "C": C, "NL": NL},
     args=[Arg("x", IN, "float32", (V, C)), Arg("idx", IN, "int32", (N,)), Arg("y", OUT, "float32", (N, C))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    expect_ir={"tog.cpp": {"togsim::Dims(8, 64)": 2}}, expect_stage="togcheck",
+    expect_ir={"tog.cpp": {"togsim::Dims(8, 64)": 1}}, expect_stage="togcheck",
 )

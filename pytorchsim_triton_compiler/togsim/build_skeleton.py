@@ -8,7 +8,7 @@ from ..dialect.pytorchsim import (
     TransferOp, WaitOp, branch_controls, is_load, moved_shape, terminator_controls)
 TRANSFER, WAIT = TransferOp.OPERATION_NAME, WaitOp.OPERATION_NAME
 from . import togsim_ops as ts
-from ..passes.utils.descriptor import get_bounded_dims, is_pad_chunk, read_subview, run_time_sized_axes
+from ..passes.utils.descriptor import block_within, get_bounded_dims, is_pad_chunk, read_subview, run_time_sized_axes
 from ._mlir_util import attr_i64_array, attr_int, walk_ops, i32, i64, i64_array, str_attr
 from .build_tog import (
     COMPUTE_TYPE_NAME, ir, TogBuilder, _build, _find_kernel, stamp_tile_ids, tile_ids, _is_block_arg,
@@ -34,11 +34,11 @@ def _arg_id_of(base_addr):
 
 
 class _Live:
-    """What a masked transfer's DMA moves: its run-time sized dims [(Desc dim, extent)] and its DRAM start,
-    built together so the two cannot drift."""
+    """What a masked transfer's DMA moves: its run-time sized dims [(Desc dim, size)] and its DRAM start; of a
+    gather or scatter `first` too, the tile's start entry on each Desc dim (togsim::Offsets.from; None: the corner)."""
 
-    def __init__(self, extents, start):
-        self.extents, self.start = extents, start
+    def __init__(self, extents, start, first=None):
+        self.extents, self.start, self.first = extents, start, first
 
 
 def _build_live_subviews(block, dma_by_op):
@@ -63,17 +63,13 @@ def _build_live_subviews(block, dma_by_op):
 
 
 def _refuse_unsized_low(op, axes):
-    """A masked axis the DMA does not size starts at the unmasked index, so its clamp's low must be <= 0;
-    a gather's own axis is its index table's."""
+    """A masked axis the DMA does not size starts at the unmasked index, so its bounds' low must be <= 0."""
     from ..passes.utils.ir_utils import const_int
     tx, masked = op.operation.opview, get_bounded_dims(op.operation)
-    own = {ir.IntegerAttr(tx.gather_dim).value} if tx.gather_dim is not None else set()
-    if tx.gather_indices is not None and not own:
-        return
-    bounds, kept = list(tx.bounds), set(axes) | own
+    bounds = list(tx.bounds)
     for i, a in enumerate(masked):
         low = const_int(bounds[2 * i]) if 2 * i < len(bounds) else None
-        if a not in kept and (low is None or low > 0):
+        if a not in axes and (low is None or low > 0):
             raise Refused(Reason.TOG_MASK_START,
                           f"the TOG DMA moves masked axis {a} from its unmasked start, and the clamp's low "
                           f"{'is known only at run time' if low is None else f'is {low}'}: it would read "
@@ -88,16 +84,22 @@ def _build_empty(tx, node):
 
 
 def _build_live(tx, node, axes):
-    """Per masked axis, extent min(high, tile) - max(low, 0) and start shift max(low, 0) * its DRAM stride,
-    constants where the clamp is."""
+    """Per masked axis, size min(high, tile) - max(low, 0) and the tile's start max(low, 0): a DRAM start shift by
+    its stride, or on a gather or scatter, whose positions hold every stride, Offsets.from on that dim, no shift."""
     bounds, masked = list(tx.bounds), get_bounded_dims(tx.operation)
-    extents, shift = [], 0
+    extents, shift, first = [], 0, [0] * len(node.tile_size)
     for axis in axes:
         d, i = node.lead + axis, masked.index(axis)
         low = _build_max(bounds[2 * i], 0)
         extents.append((d, _build_constant(_build_sub(_build_min(bounds[2 * i + 1], node.tile_size[d]), low))))
-        shift = _build_add(shift, _build_mul(low, node.tile_stride[d]))
-    return _Live(extents, _build_constant(_build_add(tx.dram_offset, shift)))
+        if tx.gather_indices is not None:
+            first[d] = low
+        else:
+            shift = _build_add(shift, _build_mul(low, node.tile_stride[d]))
+    start = _build_constant(_build_add(tx.dram_offset, shift))
+    if all(isinstance(f, int) and f == 0 for f in first):
+        return _Live(extents, start)
+    return _Live(extents, start, [_build_constant(f) for f in first])
 
 
 def _build_max(v, k):
@@ -185,10 +187,11 @@ def _build_dma(ctx, dma_node, dram_index, semaphore, read_bufs, write_bufs, exte
         attrs[ts.ATTR_DYN_DIMS] = i64_array([a for a, _ in extents])
     tail = []
     if gather is not None:
-        gid, at, gather_indices = gather
-        attrs[ts.ATTR_GATHER] = i64_array([gid, len(at)])
+        gid, at, gather_indices, first = gather
+        first = list(first or ())
+        attrs[ts.ATTR_GATHER] = i64_array([gid, len(at), len(first)])
         attrs[ts.ATTR_INDEX_BUF] = i64(gather_indices)
-        tail = list(at)
+        tail = list(at) + first
     elif dma_node.indirect_mode:
         raise RuntimeError(f"an indirect transfer reaches the TOG with no index snapshot: {op}")
     ir.Operation.create(
@@ -525,7 +528,8 @@ def _build_one_dma(ctx, op, node, builder, bufs, live, gathers=None, positions=N
             raise RuntimeError(f"a gather has no index snapshot record of its index buffer before it: {op}")
         gid, at, rank = gathers[op.operation]
         axis = _gather_axis(op, node, rank - len(at))
-        gather = (gid, at, off_id)
+        subview = live.get(op.operation)
+        gather = (gid, at, off_id, None if subview is None else subview.first)
         if positions is not None:
             positions.append({"id": gid, "trips": len(at), "dims": list(node.tile_size),
                               "strides": list(node.tile_stride), "axis": axis, "scale": _scale_of(op.operation.opview)})
@@ -702,6 +706,34 @@ def _guard_live_sizes(block):
              attr_i64_array(op, ts.ATTR_STRIDES), attr_i64_array(op, ts.ATTR_WRITE_BUFS, [])] for op in guards]
 
 
+def _nested_ops(op):
+    """Every op inside `op`'s regions, at any depth."""
+    for region in op.regions:
+        for b in region.blocks:
+            for o in b.operations:
+                yield o.operation
+                yield from _nested_ops(o.operation)
+
+
+def _hoisted(value, anchor):
+    """`value` as an operand `anchor` may take: itself where its block encloses `anchor`'s, else a copy of the
+    arith ops it comes from, made before `anchor` (a loop's own values are never copied: descriptor.py sizes
+    an async load waited elsewhere only by bounds defined outside the loop)."""
+    owner = value.owner
+    if isinstance(owner, ir.Block) or not owner.operation.name.startswith("arith."):
+        if block_within(anchor.block, owner if isinstance(owner, ir.Block) else owner.operation.block):
+            return value
+        raise RuntimeError(f"a barrier's guard needs {value}, which sits inside the loop its loads run in")
+    if block_within(anchor.block, owner.operation.block):
+        return value
+    operands = [_hoisted(v, anchor) for v in owner.operation.operands]
+    with ir.InsertionPoint(anchor):
+        clone = owner.operation.clone()
+    for i, v in enumerate(operands):
+        clone.operands[i] = v
+    return clone.results[0]
+
+
 def _guard_barriers(block, guards):
     """Each barrier of `block` whose async loads since the last on its semaphore all run under an
     `if`, under the disjunction of theirs."""
@@ -720,13 +752,19 @@ def _guard_barriers(block, guards):
         if (dma.name == ts.DMA and attr_int(dma, ts.ATTR_DIR) == ts.DIR_LOAD
                 and ir.BoolAttr(dma.attributes[ts.ATTR_IS_ASYNC]).value):
             pending.append((dma.operands[1], guards.get(dma)))
+        elif op.name in ("scf.for", "affine.for", "scf.if", "scf.while"):
+            for inner in _nested_ops(op):
+                if (inner.name == ts.DMA and attr_int(inner, ts.ATTR_DIR) == ts.DIR_LOAD
+                        and ir.BoolAttr(inner.attributes[ts.ATTR_IS_ASYNC]).value):
+                    pending.append((inner.operands[1], guards.get(inner)))
         elif op.name == ts.MEMORY_BAR:
             conds = take(op.operands[0])
             if conds and all(c is not None for c in conds):
                 with ir.InsertionPoint(op), ir.Location.unknown():
-                    cond = conds[0]
-                    for c in conds[1:]:
-                        cond = arith.OrIOp(cond, c).result
+                    cond = None
+                    for c in conds:
+                        c = _hoisted(c, op)
+                        cond = c if cond is None else arith.OrIOp(cond, c).result
                     guard = scf.IfOp(cond)
                 with ir.InsertionPoint(guard.then_block), ir.Location.unknown():
                     scf.YieldOp([])

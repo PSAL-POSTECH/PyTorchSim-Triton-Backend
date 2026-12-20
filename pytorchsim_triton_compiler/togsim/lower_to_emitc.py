@@ -672,11 +672,15 @@ def _desc(ctx, op):
     if not gather:
         strides_v = _dims(ctx, [int(s) for s in attr_i64_array(op, ts.ATTR_STRIDES)])
         return _call(ctx, "togsim::Desc", [dram, dims_v, strides_v], "togsim::Desc", args)
-    gid, n_at = gather
-    at = _dims(ctx, [ir.Operation.create("arith.index_cast", results=[i64t], operands=[v]).results[0]
-                     for v in extents[n_dyn:n_dyn + n_at]])
-    offsets = _call(ctx, "togsim::Offsets", [at], "togsim::Offsets",
-                    [_opaque(ctx, _buf(attr_int(op, ts.ATTR_INDEX_BUF))), _opaque(ctx, _attr(gid)), _idx(0)])
+    gid, n_at, n_from = gather
+    tail = [ir.Operation.create("arith.index_cast", results=[i64t], operands=[v]).results[0]
+            for v in extents[n_dyn:n_dyn + n_at + n_from]]
+    o_args = [_opaque(ctx, _buf(attr_int(op, ts.ATTR_INDEX_BUF))), _opaque(ctx, _attr(gid)), _idx(0)]
+    o_ops = [_dims(ctx, tail[:n_at])]
+    if n_from:
+        o_args.append(_idx(1))
+        o_ops.append(_dims(ctx, tail[n_at:]))
+    offsets = _call(ctx, "togsim::Offsets", o_ops, "togsim::Offsets", o_args)
     return _call(ctx, "togsim::Desc", [dram, dims_v, _dims(ctx, []), offsets], "togsim::Desc", args + [_idx(3)])
 
 

@@ -1,6 +1,7 @@
-"""A row gather `x_ptr + idx[:, None] * 40 + ((-24) + j)` masked off its gather axis (`j >= 24`): its index
-snapshot is one entry per row and the TOG's DMA moves Dims(8, 40) from 0, not [8, 64] from -24 (x[-24..-1]).
-Breaks if the snapshot goes back to the whole tile or build_skeleton stops sizing a gather's off-row clamp."""
+"""A row gather `x_ptr + idx[:, None] * 40 + ((-24) + j)` masked off its gather axis (`j >= 24`): the TOG's DMA is
+sized to the 40 live columns and its Offsets start at entry 24 of the whole-tile positions (togsim::Offsets.from),
+which hold every stride, so the DMA's offset stays -24 where a plain masked axis moves its start by the clamp's low.
+Breaks if the DMA moves the whole [8, 64] from -24 (x[-24..-1]), or is shifted instead."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))))
@@ -46,5 +47,5 @@ SPEC = KernelSpec(
     constexprs={"N": N, "C": C, "CL": CL, "W": W},
     args=[Arg("x", IN, "float32", (V, W)), Arg("idx", IN, "int32", (N,)), Arg("y", OUT, "float32", (N, C))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    expect_ir={"tog.cpp": {"-24": 0, "togsim::Dims(8, 64)": 1}}, expect_stage="togcheck",
+    expect_ir={"tog.cpp": {"-24": 1, "togsim::Dims(8, 64)": 1}}, expect_stage="togcheck",
 )

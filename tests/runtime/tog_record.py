@@ -123,8 +123,7 @@ def ir_transfers(workdir):
             spad = ir.MemRefType(tx.sram.type)
             dims, strides, lead = walked(op, machine.VECTORLANE_SIZE)
             masked = [ir.IntegerAttr(a).value for a in tx.bounded_dims] if tx.bounded_dims is not None else []
-            own = ir.IntegerAttr(tx.gather_dim).value if tx.gather_dim is not None else None
-            sized = [] if tx.gather_indices is not None and own is None else [a for a in masked if a != own]
+            sized = masked
             bound_values, moved = list(tx.bounds), pytorchsim.moved_shape(op)
             top = (op.parent is not None and op.parent.operation.name == "func.func"
                    and len(bound_values) == 2 * len(masked))

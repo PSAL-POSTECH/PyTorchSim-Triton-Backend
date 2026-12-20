@@ -1,6 +1,6 @@
 """A 5-d gather legalize-transfers peels into a loop (wait after it), masked off its gather axis by a runtime
-`e < hi`: the DMA stays unsized and moves the whole box, and the snapshot is one entry per row (capacity [2] in
-3-target-specific: the gather axis, its record taken before the peel loop). Breaks if the snapshot goes back to the whole tile."""
+`e >= lo`: the DMA is sized in its loop and the barrier after it is guarded by the same clamp. Breaks if the
+DMA is left unsized, so it starts lo columns before the live ones."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))))
@@ -16,7 +16,7 @@ def kernel():
     import triton.language as tl
 
     @triton.jit
-    def gather_tog_off_axis_mask_left_unsized(x_ptr, idx_ptr, y_ptr, hi, A: tl.constexpr, B: tl.constexpr,
+    def gather_tog_peeled_load_sized_runtime_low(x_ptr, idx_ptr, y_ptr, lo, A: tl.constexpr, B: tl.constexpr,
                                               C: tl.constexpr, D: tl.constexpr, E: tl.constexpr,
                                               SA: tl.constexpr, SB: tl.constexpr,
                                               SC: tl.constexpr, SD: tl.constexpr):
@@ -26,10 +26,10 @@ def kernel():
         c = tl.arange(0, C)[None, None, :, None, None]
         d = tl.arange(0, D)[None, None, None, :, None]
         e = tl.arange(0, E)[None, None, None, None, :]
-        v = tl.load(x_ptr + r * SA + b * SB + c * SC + d * SD + e, mask=e < hi, other=0.0)
+        v = tl.load(x_ptr + r * SA + b * SB + c * SC + d * SD + (e - lo), mask=e >= lo, other=0.0)
         tl.store(y_ptr + (((a * B + b) * C + c) * D + d) * E + e, v)
 
-    return gather_tog_off_axis_mask_left_unsized
+    return gather_tog_peeled_load_sized_runtime_low
 
 
 def make_inputs(torch, seed=0):
@@ -45,19 +45,18 @@ def reference(inputs):
         for b in range(B):
             for c in range(C):
                 for d in range(D):
-                    base = idx[a] * SA + b * SB + c * SC + d * SD
-                    y[a, b, c, d, :E - EL] = x[base:base + E - EL]
+                    base = idx[a] * SA + b * SB + c * SC + d * SD - EL
+                    y[a, b, c, d, EL:] = x[base + EL:base + E]
     return {"y": y.reshape(-1)}
 
 
 SPEC = KernelSpec(
-    name="gather_tog_off_axis_mask_left_unsized", kernel=kernel,
-    signature={"x_ptr": "*fp32", "idx_ptr": "*i32", "y_ptr": "*fp32", "hi": "i32", "A": "constexpr", "B": "constexpr",
+    name="gather_tog_peeled_load_sized_runtime_low", kernel=kernel,
+    signature={"x_ptr": "*fp32", "idx_ptr": "*i32", "y_ptr": "*fp32", "lo": "i32", "A": "constexpr", "B": "constexpr",
                "C": "constexpr", "D": "constexpr", "E": "constexpr", "SA": "constexpr", "SB": "constexpr",
                "SC": "constexpr", "SD": "constexpr"},
     constexprs={"A": A, "B": B, "C": C, "D": D, "E": E, "SA": SA, "SB": SB, "SC": SC, "SD": SD},
     args=[Arg("x", IN, "float32", (NX,)), Arg("idx", IN, "int32", (A,)), Arg("y", OUT, "float32", (A * B * C * D * E,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    extra={"scalar_values": {"hi": E - EL}},
-    expect_ir={"3-target-specific.mlir": {"array<i64: 2>": 1}}, expect_stage="togcheck",
+    extra={"scalar_values": {"lo": EL}},
 )

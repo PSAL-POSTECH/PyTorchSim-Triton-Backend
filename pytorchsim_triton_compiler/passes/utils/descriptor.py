@@ -107,27 +107,37 @@ def get_bounded_dims(transfer):
 
 
 def run_time_sized_axes(transfer, dims, lead):
-    """The masked axes the TOG's DMA sizes from its clamp, its descriptor walking `dims` after `lead` pads;
-    of a gather those off its gather axis; none of
-    a fill piece, nor of an async load that a barrier elsewhere could not follow were it sized away."""
+    """The bounded dims the TOG's DMA sizes from its bounds, its descriptor walking `dims` after `lead` pads, a
+    gather's as a plain transfer's; none of a fill chunk, nor of an async load a barrier outside its
+    block follows by bounds defined inside that block (the barrier could not test what ran)."""
     from ...dialect.pytorchsim import is_async, is_load, moved_shape
-    from .ir_utils import const_int
     tx, o = transfer.operation.opview, transfer.operation
     masked, bounds, moved = get_bounded_dims(transfer), list(tx.bounds), moved_shape(o)
-    axes = masked
-    if tx.gather_indices is not None:
-        axes = [a for a in masked if tx.gather_dim is not None and a != tx.gather_dim.value]
-    if not axes or is_pad_chunk(o) or any(dims[lead + a] != moved[a] for a in axes):
+    if not masked or is_pad_chunk(o) or any(dims[lead + a] != moved[a] for a in masked):
         return []
-    if is_load(o) and is_async(o) and not _is_waited_in_its_block(tx.semaphore, o):
-        bound_values = [(const_int(bounds[2 * masked.index(a)]), const_int(bounds[2 * masked.index(a) + 1])) for a in axes]
-        if any(lo is None or hi is None or min(hi, moved[a]) <= max(lo, 0) for a, (lo, hi) in zip(axes, bound_values)):
-            return []
-    return axes
+    if is_load(o) and is_async(o) and not all(_reaches_waits(bounds[2 * i + k], tx.semaphore, o)
+                                              for i in range(len(masked)) for k in (0, 1)):
+        return []
+    return masked
 
 
-def _is_waited_in_its_block(semaphore, load):
-    """Whether every transfer and wait on `semaphore` sits in `load`'s block: the TOG guards barriers only there."""
-    from ...dialect.pytorchsim import TransferOp, WaitOp
-    names = (TransferOp.OPERATION_NAME, WaitOp.OPERATION_NAME)
-    return all(u.owner.name in names and u.owner.operation.block == load.block for u in semaphore.uses)
+def _reaches_waits(value, semaphore, load):
+    """Whether `value` is a constant or sits in a block holding `load`'s every user of `semaphore` outside `load`'s
+    own block, so a barrier there may recompute what `load` ran from it."""
+    from .ir_utils import const_int
+    if const_int(value) is not None:
+        return True
+    owner = value.owner
+    home = owner if hasattr(owner, "operations") else owner.operation.block
+    outside = [u.owner.operation.block for u in semaphore.uses if u.owner.operation.block != load.block]
+    return not outside or (home != load.block and all(block_within(b, home) for b in outside))
+
+
+def block_within(block, home):
+    """Whether `block` is `home` or sits inside an op of `home`."""
+    while block is not None:
+        if block == home:
+            return True
+        op = block.owner.operation
+        block = op.block if op.parent is not None else None
+    return False
