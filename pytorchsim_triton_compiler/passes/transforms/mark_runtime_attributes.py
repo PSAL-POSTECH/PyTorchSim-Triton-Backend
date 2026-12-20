@@ -1,6 +1,8 @@
 """pytorchsim-mark-runtime-attributes: every TOG-side quantity whose backward slice reaches a
 memory read is given a pytorchsim.runtime_attribute -- S at a read outside every loop (a branch's condition
 there S as itself), A before the loop nest with R at a read inside one -- or is refused by name."""
+import hashlib
+import json
 import math
 from collections import namedtuple
 
@@ -31,6 +33,10 @@ UNRECORDED = "pytorchsim.runtime_attribute_unrecorded"
 """Stamped on a gather or a read whose record has no static capacity, with the refusal: the ELF runs
 without it, and the TOG, which would read it, is refused there."""
 
+TABLE_STAMP = "pytorchsim.runtime_attribute_table"
+"""On the module, once marked: the attribute table of its records, as JSON ({"table_hash", "attributes"}), which
+the lowering of the records and the TOG build find again in the records they read."""
+
 Read = namedtuple("Read", "op value loops")
 Sink = namedtuple("Sink", "op value kind")
 Dim = namedtuple("Dim", "loop stride lb ub step")
@@ -56,24 +62,16 @@ def refuse_unrecorded(module):
             raise refuse(ir.StringAttr(o.attributes[UNRECORDED]).value.removeprefix("runtime attribute: "))
 
 
-def is_snapshot_per_row(op):
-    """Whether the gather `op`'s index snapshot is one entry per position on its gather axis: it has one, and
-    the TOG's DMA sizes every masked axis off it (run_time_sized_axes); else it holds the whole tile."""
-    from ..utils.descriptor import get_bounded_dims, run_time_sized_axes
-    from ...driver import machine
-    from ...targets import target
-    axis = op.opview.gather_dim
-    if axis is None:
-        return False
-    off = [a for a in get_bounded_dims(op) if a != axis.value]
-    dims, _, lead = target().walk(op, machine.VECTORLANE_SIZE)
-    return not off or bool(run_time_sized_axes(op, dims, lead))
-
-
 def run(module, **_):
-    """Mark every function of `module`: one record per read point, ids 0, 1, ... in program order."""
+    """Mark every function of `module`: one record per read point, ids 0, 1, ... in program order, and
+    the table of them stamped on the module (TABLE_STAMP)."""
+    import mlir.ir as ir
     for f in funcs(module):
         _Marker(f.operation).mark()
+    recs = records(module)
+    if recs:
+        table = attribute_table(recs)
+        module.operation.attributes[TABLE_STAMP] = ir.StringAttr.get(table_text([table[k] for k in sorted(table)]))
 
 
 def records(module):
@@ -83,7 +81,9 @@ def records(module):
 
 def erase_records(module):
     """The module as if this pass had not run: every record erased, S and R by their value, then
-    every op it made for them and every stamp it left."""
+    every op it made for them that no other op came to read, and every stamp it left but theirs."""
+    if TABLE_STAMP in module.operation.attributes:
+        del module.operation.attributes[TABLE_STAMP]
     for o in walk(module.operation):
         if UNRECORDED in o.attributes:
             del o.attributes[UNRECORDED]
@@ -92,7 +92,93 @@ def erase_records(module):
             o.results[0].replace_all_uses_with(o.operands[0])
         o.erase()
     for o in reversed([o for o in walk(module.operation) if PLUMBING in o.attributes]):
-        o.erase()
+        if not any(list(r.uses) for r in o.results):
+            o.erase()
+
+
+TABLE_FIELDS = ("rank", "capacity", "fill", "elem_bits", "sources")
+
+
+def table_text(attributes):
+    """The JSON a module states its table in: `attributes` and their hash."""
+    return json.dumps({"table_hash": table_hash(attributes), "attributes": attributes})
+
+
+def verify_table(module, attributes, who):
+    """`attributes`, the table `who` reads off the records of `module`, against the table the marking
+    stamped: a RuntimeError naming the first field that differs."""
+    import mlir.ir as ir
+    if TABLE_STAMP not in module.operation.attributes:
+        raise RuntimeError(f"{who}: the module has records and no {TABLE_STAMP}, which {NAME} leaves")
+    stamped = json.loads(ir.StringAttr(module.operation.attributes[TABLE_STAMP]).value)["attributes"]
+    if len(stamped) != len(attributes):
+        raise RuntimeError(f"{who}: the records state {len(attributes)} attributes, {NAME} stamped {len(stamped)}")
+    for want, got in zip(stamped, attributes):
+        for field in ("id",) + TABLE_FIELDS:
+            if want[field] != got[field]:
+                raise RuntimeError(f"{who}: runtime attribute {want['id']} has {field} {got[field]}, "
+                                   f"{NAME} stamped {want[field]}")
+
+
+def table_hash(attributes):
+    """The u64 a record file's header and the manifest both state for `attributes`."""
+    text = json.dumps(attributes, sort_keys=True).encode()
+    return int.from_bytes(hashlib.sha256(text).digest()[:8], "little")
+
+
+def attribute_table(recs):
+    """{id: attribute} of every record id: its rank, capacity, trip dims (`fill`, a G record's),
+    element width and the function arguments it is read from."""
+    import mlir.ir as ir
+    by_id = {}
+    for o in recs:
+        i = ir.IntegerAttr(o.attributes["id"]).value
+        form = ir.StringAttr(o.attributes["form"]).value
+        got = by_id.setdefault(i, {"id": i, "rank": ir.IntegerAttr(o.attributes["rank"]).value,
+                                   "capacity": [], "fill": None, "elem_bits": 64, "sources": []})
+        if SOURCES not in o.attributes:
+            raise RuntimeError(f"runtime attribute {i} has a record that states no {SOURCES}")
+        got["sources"] = sorted(set(got["sources"]) | set(ir.DenseI64ArrayAttr(o.attributes[SOURCES])))
+        if form in ("A", "G"):
+            got["capacity"] = list(ir.DenseI64ArrayAttr(o.attributes["capacity"]))
+        if form == "G":
+            got["fill"] = len(list(o.opview.extents))
+            got["elem_bits"] = ir.IntegerType(ir.MemRefType(o.opview.source.type).element_type).width
+    if sorted(by_id) != list(range(len(by_id))):
+        raise RuntimeError(f"runtime attribute ids {sorted(by_id)} are not 0..{len(by_id) - 1}")
+    return by_id
+
+
+def gather_pairs(recs):
+    """{gather transfer: G record} over the G records among `recs`: each gather transfer after a G, in its block
+    or inside a later op of it, whose index buffer is the G's source, up to the next write of that buffer;
+    the nearest G wins, so a gather a pass peeled into a loop keeps the G it had."""
+    from ...dialect.pytorchsim import TransferOp
+    out = {}
+    for g in [o for o in recs if o.opview.form.value == "G"]:
+        root = view_root(g.opview.source)
+        for x in _following(g):
+            if _writes(x, root):
+                break
+            if x.name == TransferOp.OPERATION_NAME and x.opview.gather_indices is not None and view_root(x.opview.gather_indices) == root:
+                out[x] = g
+    return out
+
+
+def _following(op):
+    """Every op after `op` in its block, in program order, those inside them too."""
+    out, seen = [], False
+    for x in op.block.operations:
+        if seen:
+            out += [x.operation] + walk(x.operation)
+        seen = seen or x.operation == op
+    return out
+
+
+def _writes(op, root):
+    """Whether `op` may write a view of the buffer `root`."""
+    return any(is_memref(v) and view_root(v) == root and effects_on(op, v) & {"write", "unknown"}
+               for v in op.operands)
 
 
 def _same(a, b):
@@ -190,8 +276,8 @@ class _Marker:
 
     def reads_of(self, value, seen=None):
         """The read points `value` rests on, walking its operands back: through a loop's iter_args to
-        their inits and yields, ending at a loop iv, a function argument or a read; any other block
-        argument is refused."""
+        their inits and yields, ending at a loop iv, a function argument or a read; a reduction's combiner argument rests
+        on the reduction's operands; any other block argument is refused."""
         seen = [] if seen is None else seen
         if any(x == value for x in seen):
             return []
@@ -208,6 +294,8 @@ class _Marker:
             if loop is not None and any(iv == value for iv in loop.ivs):
                 return []
             inputs = region_inputs(value)
+            if inputs is None and owner.name == "pytorchsim.reduction":
+                inputs = list(owner.operands)
             if loop is None and inputs is not None:
                 return [r for v in inputs for r in self.reads_of(v, seen)]
             raise refuse(f"a TOG-side value rests on a block argument of {_short(owner)} that is no "
@@ -340,8 +428,8 @@ class _Marker:
 
     def snapshot_of(self, op):
         """(loops, row shape, capacity) of the index snapshot an indirect transfer takes: a row of its
-        index tile's leading entries per trip of every loop around it -- of the whole data tile, 0 where
-        masked, unless is_snapshot_per_row -- refused where that is no fixed array."""
+        index tile's leading entries per trip of every loop around it -- one per position on the gather
+        axis, or for a gather with none the whole data tile, 0 where masked -- refused where that is no fixed array."""
         loops = self.loops_of(op)
         p = _parent_op(op)
         while loops and p is not None and not _same(p, loops[0]):
@@ -363,8 +451,6 @@ class _Marker:
             raise refuse(f"the index tile of {_short(op)} is no one entry per position of its gather")
         if axis is None and sum(d != 1 for d in tile) <= 1:
             shape = [math.prod(tile)]
-        if axis is not None and not is_snapshot_per_row(op):
-            shape = tile
         if len(loops) > 4 or len(loops) + len(shape) > MAX_RANK:
             raise refuse(f"the index snapshot of {_short(op)} would have rank {len(loops) + len(shape)}, "
                          f"more than {MAX_RANK} or {4} trip dims")

@@ -22,7 +22,6 @@ class Reason(enum.Enum):
     MATRIX_UNIT_ONE_ROW = "matrix-unit-one-row"
     MATRIX_UNIT_NO_FORMAT = "matrix-unit-no-format"
     SPAD_OVERFLOW = "spad-overflow"
-    NOT_A_PREFETCH_CANDIDATE = "not-a-prefetch-candidate"
     RUNTIME_ATTRIBUTE = "runtime-attribute"
     TOG_MASK_START = "tog-mask-start"
     MASKED_STORE_NOT_A_BOX = "masked-store-not-a-box"

@@ -115,6 +115,6 @@ The IR, pass and manifest names follow the same glossary:
 | IR attribute | `pytorchsim.vlane_loop` | `pytorchsim.lane_loop` |
 | Pass | `materialize-spad-buffers`, `verify-spad-containment` | `materialize-scratchpad-buffers`, `verify-scratchpad-containment` |
 | | `riscv-reserve-spad`, `host-lower-vlane-accesses` | `riscv-reserve-scratchpad`, `host-lower-lane-loop-accesses` |
-| `kernel.json` (format 14) | `spad_bytes_per_lane` | `scratchpad_bytes_per_lane` |
+| `kernel.json` (format 15) | `spad_bytes_per_lane` | `scratchpad_bytes_per_lane` |
 
 `sram`, `dram`, `dram_arg`, `dram_bound` and `offset_stride` stay.

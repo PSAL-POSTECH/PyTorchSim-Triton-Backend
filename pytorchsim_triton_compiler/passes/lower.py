@@ -9,16 +9,15 @@ import time
 
 from ..driver import machine
 from .. import toolchain
-from ..contract.kernel_object import ITEMSIZE
 from ..contract.target import TargetError
 from ..driver import timer
-from ..driver.stage import NotAPrefetchCandidate, SpadOverflow, StageError, dumps_passes
+from ..driver.stage import SpadOverflow, StageError, dumps_passes
 from . import TargetPasses, expand, forbidden, forbidden_ops, names, pass_name
 from .utils import matmul
 from .utils.math_ops import RVV_MATH, RVV_NO_INSTRUCTION, MathUnlowered
 from .transforms import (
     legalize_vectors, simplify_index_arithmetic, hoist_loop_invariants,
-    place_transfer_waits, legalize_transfers, plan_copy_node, mark_runtime_attributes,
+    place_transfer_waits, legalize_transfers,
     lower_runtime_attributes, materialize_scratchpad_buffers)
 from .conversion import transfers_to_dma, pytorchsim_to_llvm
 from .analysis import verify_scratchpad_containment, verify_lane_values_stay_vector
@@ -42,8 +41,6 @@ TO_CUSTOM = [
     TARGET_LOWER,
     place_transfer_waits,
     legalize_transfers,
-    plan_copy_node,
-    mark_runtime_attributes,
 ]
 
 TO_LLVM = [
@@ -71,10 +68,8 @@ def _to_custom(ctx, src, custom, passes, dump, subtarget, dims):
                           subtarget=subtarget, descriptor_dims=dims, grid=ctx.grid_bound,
                           lmul=ctx.lmul, loop_lmul=dict(ctx.loop_lmul), dot_lmul=dict(ctx.dot_lmul),
                           dot_widths=ctx.dot_widths, vlen=machine.VLEN_BITS,
-                          arg_numels={i: a.numel for i, a in enumerate(ctx.spec.args)},
-                          arg_tensors=[(tuple(a.shape), ITEMSIZE[a.dtype]) for a in ctx.spec.args],
-                          graph_prefetch=ctx.spec.graph_prefetch)
-    except (SpadOverflow, NotAPrefetchCandidate) as e:
+                          arg_numels={i: a.numel for i, a in enumerate(ctx.spec.args)})
+    except SpadOverflow as e:
         e.artifact = e.artifact or src
         raise
     except Exception as e:  # noqa: BLE001

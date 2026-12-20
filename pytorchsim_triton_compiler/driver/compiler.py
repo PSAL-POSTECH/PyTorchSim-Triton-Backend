@@ -25,7 +25,7 @@ from . import machine
 from ..contract import failure
 from . import stats, timer
 from ..contract.stop import Reason, Refusal
-from .stage import Ctx, ExpectIrMismatch, NotAPrefetchCandidate, SpadOverflow, SpillNotAllowed, StageError
+from .stage import Ctx, ExpectIrMismatch, SpadOverflow, SpillNotAllowed, StageError
 from ..targets import target
 
 
@@ -213,13 +213,12 @@ def _check_expect_ir(ctx, stage, done):
 FAILURE_KINDS = [
     (SpadOverflow, failure.SPAD_OVERFLOW, ("usage", "budget")),
     (SpillNotAllowed, failure.SPILL_NOT_ALLOWED, ()),
-    (NotAPrefetchCandidate, failure.NOT_A_PREFETCH_CANDIDATE, ()),
 ]
 
 
 def _get_deliberate_refusal(e):
     """The first Refusal on `e`'s cause chain whose Reason is a decision, not a stage that failed."""
-    undecided = (Reason.TRITON_PASS_FAILED, Reason.SPAD_OVERFLOW, Reason.NOT_A_PREFETCH_CANDIDATE)
+    undecided = (Reason.TRITON_PASS_FAILED, Reason.SPAD_OVERFLOW)
     return next((x for x in _causes(e) if isinstance(x, Refusal) and x.reason is not None
                  and x.reason not in undecided), None)
 

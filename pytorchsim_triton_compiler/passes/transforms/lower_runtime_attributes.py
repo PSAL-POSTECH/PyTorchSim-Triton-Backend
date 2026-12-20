@@ -1,14 +1,13 @@
 """pytorchsim-lower-runtime-attributes: each record a call of the wrapper's write with its extents and
 values, staged in one buffer the largest record fits; the table and its hash on the module as TABLE, which
 the binary step writes into the manifest and the wrapper into the record file's header."""
-import hashlib
-import json
 import math
 
 from ...contract.kernel_object import RUNTIME_ATTRIBUTE_WRITE
 from ...dialect.pytorchsim import Direction, TransferOp, direction_attr, moved_shape
 from ..utils.ir_utils import walk
-from .mark_runtime_attributes import PLUMBING, RECORD, SOURCES, erase_records, records
+from .mark_runtime_attributes import (
+    PLUMBING, RECORD, attribute_table, verify_table, erase_records, gather_pairs, records, table_hash, table_text)
 from .. import pass_name
 
 NAME = pass_name(__name__)
@@ -32,17 +31,10 @@ def run(module, *, timing=False, records_kept=True, **_):
         return
     table = attribute_table(recs)
     attributes = [table[k] for k in sorted(table)]
-    digest = table_hash(attributes)
+    verify_table(module, attributes, NAME)
     _Lowering(module, table, staging_bytes(attributes)).lower(recs)
     import mlir.ir as ir
-    module.operation.attributes[TABLE] = ir.StringAttr.get(json.dumps(
-        {"table_hash": digest, "attributes": attributes}))
-
-
-def table_hash(attributes):
-    """The u64 a record file's header and the manifest both state for `attributes`."""
-    text = json.dumps(attributes, sort_keys=True).encode()
-    return int.from_bytes(hashlib.sha256(text).digest()[:8], "little")
+    module.operation.attributes[TABLE] = ir.StringAttr.get(table_text(attributes))
 
 
 def record_bytes(a):
@@ -55,29 +47,6 @@ def record_bytes(a):
 def staging_bytes(attributes):
     """The staging buffer's size: the largest record any attribute writes."""
     return max(record_bytes(a) for a in attributes)
-
-
-def attribute_table(recs):
-    """{id: attribute} of every record id: its rank, capacity, trip dims (`fill`, a G record's),
-    element width and the function arguments it is read from."""
-    import mlir.ir as ir
-    by_id = {}
-    for o in recs:
-        i = ir.IntegerAttr(o.attributes["id"]).value
-        form = ir.StringAttr(o.attributes["form"]).value
-        got = by_id.setdefault(i, {"id": i, "rank": ir.IntegerAttr(o.attributes["rank"]).value,
-                                   "capacity": [], "fill": None, "elem_bits": 64, "sources": []})
-        if SOURCES not in o.attributes:
-            raise RuntimeError(f"runtime attribute {i} has a record that states no {SOURCES}")
-        got["sources"] = sorted(set(got["sources"]) | set(ir.DenseI64ArrayAttr(o.attributes[SOURCES])))
-        if form in ("A", "G"):
-            got["capacity"] = list(ir.DenseI64ArrayAttr(o.attributes["capacity"]))
-        if form == "G":
-            got["fill"] = len(list(o.opview.extents))
-            got["elem_bits"] = ir.IntegerType(ir.MemRefType(o.opview.source.type).element_type).width
-    if sorted(by_id) != list(range(len(by_id))):
-        raise RuntimeError(f"runtime attribute ids {sorted(by_id)} are not 0..{len(by_id) - 1}")
-    return by_id
 
 
 class _Lowering:
@@ -93,6 +62,7 @@ class _Lowering:
         self.idx = ir.IndexType.get()
         self.bytes_type = ir.MemRefType.get([nbytes], ir.IntegerType.get_signless(8))
         self.temps = {}
+        self.gathers = {}
         with ir.InsertionPoint.at_block_begin(module.body), ir.Location.unknown():
             ir.Operation.create("memref.global", attributes={
                 "sym_name": ir.StringAttr.get(STAGING), "sym_visibility": ir.StringAttr.get("private"),
@@ -103,6 +73,8 @@ class _Lowering:
                 "function_type": ir.TypeAttr.get(ir.FunctionType.get([self.i32, self.i64, self.i64], []))})
 
     def lower(self, recs):
+        for tx, g in gather_pairs(recs).items():
+            self.gathers.setdefault(g, tx)
         for o in recs:
             form = self.ir.StringAttr(o.attributes["form"]).value
             slot = self.table[self.ir.IntegerAttr(o.attributes["id"]).value]
@@ -243,7 +215,7 @@ class _Lowering:
         if axis is None:
             subview = list(moved_shape(tx.operation))
         else:
-            head = tail[axis] if len(tail) > 1 else tail[0]
+            head = tail[0]
             big = next((d for d, k in enumerate(shape) if k != 1), len(shape) - 1)
             subview = [head if d == big else k for d, k in enumerate(shape)]
         attrs = {
@@ -261,40 +233,35 @@ class _Lowering:
         self.write(slot, self.bytes(), 8 * slot["rank"] + n * bits // 8)
 
     def gather_of(self, o):
-        """The indirect transfer the snapshot `o` sits right before."""
-        ops = [x.operation for x in o.block.operations]
-        tx = ops[next(k for k, x in enumerate(ops) if x == o.operation) + 1]
-        if tx.name != TransferOp.OPERATION_NAME or tx.opview.gather_indices != o.opview.source:
-            raise RuntimeError(f"an index snapshot does not sit right before its gather: {o}")
-        return tx.opview
+        """The first indirect transfer the snapshot `o` is the record of (gather_pairs), whose gather axis
+        bounds are read where `o` sits."""
+        if o not in self.gathers:
+            raise RuntimeError(f"an index snapshot has no gather after it: {o}")
+        return self.gathers[o].opview
 
     def held_masks(self, tx, tail):
         """[(dim of the row, low, high)] of each masked axis the snapshot row holds: every one of a whole-tile
-        row (no gather axis, or more than one dim), only the gather axis's of a row per position."""
-        axis = None if tx.gather_dim is None else tx.gather_dim.value
-        whole = axis is None or len(tail) > 1
+        row (no gather axis); a row per position holds none, the DMA states what a mask cuts."""
+        if tx.gather_dim is not None:
+            return []
         bounds = list(tx.bounds)
-        return [((a if whole else 0), bounds[2 * k], bounds[2 * k + 1])
-                for k, a in enumerate(self.ir.IntegerAttr(x).value for x in tx.bounded_dims or [])
-                if whole or a == axis]
+        return [(a, bounds[2 * k], bounds[2 * k + 1])
+                for k, a in enumerate(self.ir.IntegerAttr(x).value for x in tx.bounded_dims or [])]
 
     def masked_entries(self, tx, tail, view):
-        """`view`, a row of `tail` (the tile row-major, or the gather axis alone) whose head the DMA filled
-        with the index tile, rewritten last entry first: entry e the index of e's position on the gather
-        axis, or 0 where a masked axis the row holds (held_masks) lies outside its bounds."""
+        """`view`, a row of `tail` (the tile row-major) whose head the DMA filled with the index tile, rewritten
+        last entry first: entry e 0 where a masked axis (held_masks) lies outside its bounds, else as it was."""
         from mlir.dialects import arith, memref, scf
         ir = self.ir
-        axis = None if tx.gather_dim is None else tx.gather_dim.value
-        whole = axis is None or len(tail) > 1
         masked = self.held_masks(tx, tail)
         n = math.prod(tail)
-        dims = list(moved_shape(tx.operation)) if whole else tail
+        dims = list(moved_shape(tx.operation))
         loop = scf.ForOp(self.cst(0), self.cst(n), self.cst(1))
         with ir.InsertionPoint(loop.body):
             e = arith.SubIOp(self.cst(n - 1), loop.induction_variable).result
             at = [arith.RemUIOp(arith.DivUIOp(e, self.cst(math.prod(dims[d + 1:]))).result,
                                 self.cst(dims[d])).result for d in range(len(dims))]
-            v = memref.LoadOp(view, [at[axis] if axis is not None and whole else e]).result
+            v = memref.LoadOp(view, [e]).result
             off = None
             for d, low, high in masked:
                 out = arith.OrIOp(arith.CmpIOp(arith.CmpIPredicate.slt, at[d], low).result,

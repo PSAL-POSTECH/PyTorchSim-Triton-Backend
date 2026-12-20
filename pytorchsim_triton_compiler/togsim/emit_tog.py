@@ -5,7 +5,6 @@ import os
 import sys
 
 from ..driver import machine
-from . import copy_node
 from ..contract import kernel_object
 from ..contract.kernel_object import PROGRAM_KEY_SHIFT, TRAILING_GRID_PARAMS
 from ..driver import timer
@@ -46,18 +45,14 @@ def emit_tog(spec, workdir, pending=None):
     """Write tog.cpp, tog.so and tile_types.json into the kernel object, and the tile ids into its
     post-vcix IR; with `pending` (a list), tog.so's compile is appended to it running, for finish_so."""
     from . import lower_to_emitc as l2e
-    ctx, module, types, held, why = _skeleton(workdir, spec.on_chip + spec.prefetch)
+    ctx, module, types = _skeleton(workdir, spec.on_chip)
     with ctx:
-        ids = _take_ids(module, "held")
-        chip = _take_ids(module, "on_chip")
+        chip = _pop_on_chip_ids(module)
         skippable = _pop_skippable(module)
         positions = _name_scalar_scales(spec, _pop_positions(module))
         item = program(spec)
         scratchpad = kernel_object.read(workdir)[kernel_object.SCRATCHPAD]
         cpp = l2e.emitc_to_cpp(l2e.lower_to_emitc(module, scratchpad, program=item))
-        nodes = [copy_node.emit(workdir, h.arg, h.element_type, h.numel, h.bytes, i) for h, i in zip(held, ids)]
-        nodes += [copy_node.emit(workdir, a, spec.args[a].dtype, spec.args[a].numel, spec.args[a].nbytes, None)
-                  for a in spec.prefetch]
 
     cpp_path = os.path.join(workdir, TOG_CPP)
     with open(cpp_path, "w") as fh:
@@ -73,16 +68,15 @@ def emit_tog(spec, workdir, pending=None):
     kernel_object.add_artifact(workdir, "tog_cpp", TOG_CPP)
     kernel_object.add_artifact(workdir, "tog_so", TOG_SO)
     kernel_object.add_artifact(workdir, "tile_types", TILE_TYPES)
-    kernel_object.set_copy_nodes(workdir, nodes)
     kernel_object.set_gather_positions(workdir, positions)
-    kernel_object.set_on_chip(workdir, spec.on_chip + spec.prefetch, chip)
-    return so_path, types_path, why
+    kernel_object.set_on_chip(workdir, spec.on_chip, chip)
+    return so_path, types_path
 
 
 def emit_tile_types(spec, workdir):
     """The tile ids into the post-vcix IR and tile_types.json, without the TOG: what the cycle binary and
     the rows of its gem5 run need (the spill retry's timing)."""
-    ctx, module, types, _, _ = _skeleton(workdir, spec.on_chip + spec.prefetch)
+    ctx, module, types = _skeleton(workdir, spec.on_chip)
     with ctx:
         skippable = _pop_skippable(module)
         _pop_positions(module)
@@ -92,8 +86,7 @@ def emit_tile_types(spec, workdir):
 
 def _skeleton(workdir, on_chip=()):
     """The kernel object's 09-custom IR, its unit ops encoded, with its program ids lowered and its skeleton built, moving no argument
-    `on_chip` names, the tile ids stamped into the file: (context, module, compute types, held loads, what the
-    copy-node plan said)."""
+    `on_chip` names, the tile ids stamped into the file: (context, module, compute types)."""
     import pytorchsim_triton_compiler  # noqa: F401
 
     from . import build_skeleton as bs
@@ -109,11 +102,9 @@ def _skeleton(workdir, on_chip=()):
         module = ir.Module.parse(open(postvcix).read(), ctx)
         encode(module, machine.subtarget())
         lower_program_ids(module)
-        why = copy_node_why(module)
-        held = bs.held_loads(module)
         bs.build_skeleton(module, stamped=postvcix, on_chip=on_chip)
         types = ct._compute_types(module)
-    return ctx, module, types, held, why
+    return ctx, module, types
 
 
 def _write_tile_types(spec, workdir, types, item, skippable):
@@ -150,8 +141,7 @@ def main(argv):
     timer.PROF.label = spec.name
     try:
         with timer.PROF.stage("tog"):
-            so, types, why = emit_tog(spec, args.workdir)
-            print(f"copy node: {why}")
+            so, types = emit_tog(spec, args.workdir)
             for p in (so, types):
                 print(p)
     finally:
@@ -161,23 +151,12 @@ def main(argv):
     return 0
 
 
-def copy_node_why(module):
-    """What the plan pass said of the module's copy node (pytorchsim-plan-copy-node's COPY_NODE), or why it
-    said nothing."""
-    from ..passes.transforms.plan_copy_node import COPY_NODE, NAME
-    from .build_tog import ir
-    attrs = module.operation.attributes
-    if COPY_NODE not in attrs:
-        return f"no copy node: {NAME} did not run"
-    return ir.StringAttr(ir.DictAttr(attrs[COPY_NODE])["why"]).value
-
-
-def _take_ids(module, kind):
-    """The `kind` ("held" or "on_chip") buffer ids build_skeleton stamped on the kernel, removed from it; none
-    when it stamped none."""
+def _pop_on_chip_ids(module):
+    """The on-chip buffer ids build_skeleton stamped on the kernel, removed from it; none when it stamped
+    none."""
     from . import togsim_ops as ts
     from .build_tog import _find_kernel, ir
-    attr = {"held": ts.ATTR_HELD_BUFFERS, "on_chip": ts.ATTR_ON_CHIP_BUFFERS}[kind]
+    attr = ts.ATTR_ON_CHIP_BUFFERS
     attrs = _find_kernel(module).operation.attributes
     if attr not in attrs:
         return []

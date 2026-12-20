@@ -25,7 +25,7 @@ def _compile(path, device_type="cpu", derive=False, with_spec=True, attrs=None, 
     from pytorchsim_triton_compiler.contract.kernel_spec import load_spec
     spec = load_spec(os.path.join(ROOT, path))
     text = json.dumps({f: ([vars(a) for a in spec.args] if f == "args" else getattr(spec, f))
-                       for f in ("name", "signature", "args", "grid", "grid_rule", "graph_prefetch",
+                       for f in ("name", "signature", "args", "grid", "grid_rule",
                                  "parallel_axes", "extra")})
     if derive:
         got = json.loads(text)
@@ -246,11 +246,10 @@ def _worker_launch_over_other_sizes_gets_a_build_for_them():
     return seen == [[[1024]] * 3, [[512]] * 3, [[512]] * 3] and len(got.run.builds) == 1, seen
 
 
-def _worker_timing_compile_returns_the_copy_nodes_tog():
+def _worker_timing_compile_returns_the_tog():
     timed = _compile("tests/cases/mechanism/ops/ops_resident_matmul.py", pytorchsim_tog=True)
-    named = [n["tog_so"] for n in json.loads(timed.metadata.kernel_object)["copy_nodes"]]
     got = json.loads(timed.metadata.artifacts)
-    return bool(named) and all(n in got for n in named), [named, sorted(got)]
+    return {"tog_so", "tog_cpp", "tile_types", "cycle_elf"} <= set(got), sorted(got)
 
 
 CASES = {name[len("_worker_"):]: fn for name, fn in globals().items() if name.startswith("_worker_")}

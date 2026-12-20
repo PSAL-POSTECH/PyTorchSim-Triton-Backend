@@ -93,9 +93,6 @@ def build(ttir, spec_text, tog, target, keep, metadata):
     for kind in wanted:
         with open(os.path.join(work, kinds[kind]), "rb") as f:
             files[kind] = {"name": kinds[kind], "data": base64.b64encode(f.read()).decode()}
-    for node in json.loads(metadata["kernel_object"]).get("copy_nodes", ()) if tog else ():
-        with open(os.path.join(work, node["tog_so"]), "rb") as f:
-            files[node["tog_so"]] = {"name": node["tog_so"], "data": base64.b64encode(f.read()).decode()}
     metadata["artifacts"] = json.dumps(files)
     with open(os.path.join(work, kinds["elf"]), "rb") as f:
         elf = f.read()

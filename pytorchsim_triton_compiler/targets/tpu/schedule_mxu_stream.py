@@ -1,8 +1,6 @@
-"""schedule_mxu_stream: where each op of a block that drives the units is issued. Each unit's ops keep their order
-(a matmul's mxu.* lower_matmul's, so its lag bound holds; the next matmul's pushes, or the next fold's, may go ahead
-of the pops before), and the units' streams interleave as an in-order core waits least on a pop, unless the lowering's
-order is asked (driver.stage.LOWERING, which the spill retry times beside it). A bank access, a loop by the accesses under it,
-or a store DMA by its tile and DRAM write, moves past another it cannot alias."""
+"""schedule_mxu_stream: where each op of a block that drives the matrix unit is issued, its unit ops
+(mxu.*) in lower_matmul's order so their lag bound holds. They take and give registers only: a bank
+access moves past them, and past another it cannot alias."""
 import functools
 import heapq
 import sys
@@ -13,14 +11,13 @@ toolchain.activate_bindings(sys.path)
 
 import mlir.ir as ir  # noqa: E402
 
-from ...dialect.pytorchsim import LaneIdOp, TransferOp, is_load  # noqa: E402
-from ...passes.utils.ir_utils import const_index, const_int, is_view, loop_bounds, producer, trip_count, walk
-from ...passes.utils.matmul import DOT_FILE
+from ...dialect.pytorchsim import LaneIdOp  # noqa: E402
+from ...passes.transforms.mark_runtime_attributes import RECORD
+from ...passes.utils.ir_utils import const_index, const_int, producer, trip_count, walk
 from .pack import PACK_OP  # noqa: E402
 from . import mxu  # noqa: E402
 from .pytorchsim_tpu import MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp  # noqa: E402
 from ...passes import pass_name  # noqa: E402
-from ...driver.stage import INTERLEAVED, LOWERING  # noqa: E402
 
 NAME = pass_name(__name__)
 
@@ -28,20 +25,21 @@ MXU_OPS = frozenset((MxuPrepOp.OPERATION_NAME, MxuPushOp.OPERATION_NAME, MxuMatm
                      MxuPopOp.OPERATION_NAME))
 
 
-def run(module, *, mxu_order=INTERLEAVED, mxu_moved=None, **_):
-    """Every block that holds a vcix op with its repeats merged and its accesses rebased, every loop that
-    drives a unit with what it does not vary moved out, and every such block's ops placed in `mxu_order`;
-    the blocks whose unit ops the interleaving moved go to `mxu_moved`."""
-    _open_single_trips(module)
+def run(module, **_):
+    """In a module that drives the matrix unit: every block that holds a vcix op with its repeats merged and
+    its accesses rebased, every loop that drives the unit with what it does not vary moved out, and every such
+    block's ops placed."""
+    if not any(o.name in MXU_OPS for o in walk(module.operation)):
+        return module
     for block in _driving_blocks(module):
         _merge_repeats(block)
         _rebase(block)
     loops = [o for o in walk(module.operation) if o.name == "affine.for" and _drives(o)]
     for loop in reversed(loops):
         _hoist_invariants(loop)
-    for k, block in enumerate(_driving_blocks(module)):
+    for block in _driving_blocks(module):
         _merge_repeats(block)
-        _schedule(block, mxu_order, k, mxu_moved)
+        _schedule(block)
     return module
 
 
@@ -58,26 +56,6 @@ def _unit_ops():
 
 def _drives(op):
     return any(_is_vcix(o) for o in walk(op))
-
-
-def _open_single_trips(module):
-    """Every affine.for of one trip and no results whose unit ops are the EUP's, with any of the MISC's, replaced by
-    its body at its lower bound, innermost first: its push and pop then stand in the block, where other work may go
-    between."""
-    for loop in reversed([o for o in walk(module.operation) if o.name == "affine.for"]):
-        if trip_count(loop) != 1 or len(loop.results):
-            continue
-        units = {_unit_of(o) for o in walk(loop) if _is_vcix(o)}
-        if "eup" not in units or not units <= {"eup", "misc"}:
-            continue
-        body = loop.regions[0].blocks[0]
-        with ir.InsertionPoint(loop):
-            iv = const_index(loop_bounds(loop)[0])
-        body.arguments[0].replace_all_uses_with(iv)
-        for o in [x.operation for x in body.operations]:
-            if o.name not in YIELDS:
-                o.move_before(loop)
-        loop.erase()
 
 
 def _driving_blocks(module):
@@ -195,6 +173,15 @@ def _access(op):
     return base, list(op.operands[at:at + rank]), shape[0] if run else None, writes
 
 
+def _record_read(op):
+    """(buffer, [], None, False) of a runtime attribute record that takes a buffer (an A or a G): a read of
+    all of it, as its effects state; its write is to the records' own resource, which no other op touches.
+    None for any other op."""
+    if op.name != RECORD or not op.operands or not _is_memref(op.operands[0].type):
+        return None
+    return op.operands[0], [], None, False
+
+
 def _root(v):
     """The buffer `v` names, as mxu reads it, through a packed view too."""
     while True:
@@ -263,107 +250,20 @@ def _uses_in(op, index):
     return out
 
 
-UNITS = ("mxu", "xlu", "eup", "misc")
-ANY = "any"
-MEMORY = {"affine.vector_load": (0, False), "affine.load": (0, False), "memref.load": (0, False),
-          "vector.load": (0, False), "vector.transfer_read": (0, False), "affine.vector_store": (1, True),
-          "affine.store": (1, True), "memref.store": (1, True), "vector.store": (1, True),
-          "vector.transfer_write": (1, True)}
-REGIONS = frozenset(("affine.for", "scf.for", "affine.if", "scf.if"))
-YIELDS = frozenset(("affine.yield", "scf.yield"))
-
-
-def _unit_of(op):
-    """The unit a unit op is for, by its name (pytorchsim_tpu.<unit>.*); ANY for a vcix op the kernel wrote."""
-    parts = op.name.split(".")
-    return parts[1] if parts[0] == "pytorchsim_tpu" and len(parts) > 2 and parts[1] in UNITS else ANY
-
-
-def _is_view_op(op):
-    """Is `op` another name for a buffer's elements, a packed view among them: it touches no memory."""
-    return not op.regions and (op.name == PACK_OP or is_view(op))
-
-
-def _summary(op):
-    """(accesses, units) of a loop or branch: (buffer, writes) of each access under it and the units its unit
-    ops are for; None when an op under it is of an effect this pass does not read."""
-    accesses, units = [], set()
-    for o in walk(op):
-        if _is_vcix(o):
-            units.add(_unit_of(o))
-        elif o.name in MEMORY:
-            at, writes = MEMORY[o.name]
-            accesses.append((o.operands[at], writes))
-        elif not (o.name in YIELDS or o.name in REGIONS or _is_value(o) or _is_view_op(o)):
-            return None
-    return accesses, units
-
-
-def _classify(op):
-    """(kind, accesses, units) of a block's op: kind "vcix" (a unit op, or a loop holding one), "value", "barrier" or
-    an access; accesses (buffer, writes, the run _access reads or None)."""
-    if _is_vcix(op):
-        return "vcix", [], {_unit_of(op)}
-    acc = _access(op)
-    if acc is not None:
-        return acc, [(acc[0], acc[3], acc)], set()
-    if _is_value(op) or _is_view_op(op):
-        return "value", [], set()
-    if op.name in MEMORY:
-        at, writes = MEMORY[op.name]
-        return ("memory",), [(op.operands[at], writes, None)], set()
-    if op.name == TransferOp.OPERATION_NAME and not op.results and not is_load(op):
-        return ("transfer",), _transfer_accesses(op), set()
-    if op.name in REGIONS:
-        got = _summary(op)
-        if got is not None:
-            accesses = [(b, w, None) for b, w in got[0]]
-            return ("vcix" if got[1] else ("memory",)), accesses, got[1]
-    return "barrier", [], set()
-
-
-def _space(v):
-    """The memory space of the buffer `v` names, as printed: buffers of two spaces never alias."""
-    ms = v.type.memory_space if isinstance(v.type, (ir.MemRefType, ir.UnrankedMemRefType)) else None
-    return "" if ms is None else str(ms)
-
-
-DMA_WRITE = "dma write"
-
-
-def _may_alias(a, b):
-    """Whether two accesses, each (memory space, a store DMA's DRAM write), may name one element: any two but a
-    store DMA's DRAM write and an access of another space."""
-    return a[0] == b[0] or not (a[1] or b[1])
-
-
-def _transfer_accesses(op):
-    """A store DMA's accesses: it reads its scratchpad tile and a gather's index, and writes DRAM. (A load stays a
-    barrier: work moved ahead of it would issue the read it was placed early for later.)"""
-    out = [(op.operands[0], True, DMA_WRITE), (op.operands[2], False, None)]
-    out += [(v, False, None) for v in list(op.operands)[5:] if _is_memref(v.type)]
-    return out
-
-
 def _depends(ops):
-    """For each op, the earlier ones it must stay after: what it reads, the op of each of its units before it,
-    an access of its memory space it could alias of which one writes (a store DMA's tile and DRAM write among
-    them), the store DMA before a store DMA, and every effect across an op of unknown effects. Also each op's
-    kind, its units and the op of its unit before it."""
+    """For each op, the earlier ones it must stay after: what it reads, the unit's op before it,
+    an access it could alias of which one writes, and every effect across an op of unknown effects. A
+    runtime attribute record is the access it states, and a value op like any other."""
     index = {o: i for i, o in enumerate(ops)}
-    kind, accs, units = [], [], []
+    kind = []
     for o in ops:
-        k, a, u = _classify(o)
-        kind.append(k), accs.append(a), units.append(u)
+        acc = _access(o) or _record_read(o)
+        kind.append("vcix" if _is_vcix(o) else acc if acc else "value" if _is_value(o)
+                    else "barrier")
     reads = [_uses_in(o, index) - {i} for i, o in enumerate(ops)]
     preds = [set(r) for r in reads]
-    chain = [None] * len(ops)
-    memo, last, last_barrier, since = {}, {}, None, []
+    memo, last_vcix, last_barrier, since = {}, None, None, []
     root_of, fresh_of = {}, {}
-    ahead = _ahead(ops, kind, units)
-    dot_last, popped_by, last_pop, last_issue = {}, {}, None, None
-    tiles, tile_of = _fold_tiles(ops, kind, units)
-    queue, eup_pushes, eup_pops = _eup_queue(), [], []
 
     def root(v):
         if v not in root_of:
@@ -375,9 +275,9 @@ def _depends(ops):
             fresh_of[r] = mxu.is_fresh(r)
         return fresh_of[r]
 
-    # The accesses since the last barrier: by root, and every one with its root; one of a root that is not fresh
-    # depends on every access of another root that it or the other writes.
-    by_root, every, last_transfer = {}, [], None
+    # The accesses since the last barrier, by root and by whether they write; `shared` holds those of
+    # a root that is not fresh, which every access of another root depends on.
+    by_root, shared, rooted = {}, ([], []), []
     for i, k in enumerate(kind):
         if k == "value":
             continue
@@ -385,332 +285,33 @@ def _depends(ops):
             preds[i].add(last_barrier)
         if k == "barrier":
             preds[i].update(since)
-            preds[i].update(last.values())
-            last_barrier, since, last = i, [], {}
-            by_root, every, last_transfer = {}, [], None
+            if last_vcix is not None:
+                preds[i].add(last_vcix)
+            last_barrier, since = i, []
+            by_root, shared, rooted = {}, ([], []), []
             continue
-        if k == ("transfer",):
-            if last_transfer is not None:
-                preds[i].add(last_transfer)
-            last_transfer = i
-        mine = units[i]
-        if ANY in mine:
-            preds[i].update(last.values())
-            for u in UNITS + (ANY,):
-                last[u] = i
-        if ahead and mine == {"mxu"}:
-            d, pop = _mxu_dot(ops[i]), ops[i].name == MxuPopOp.OPERATION_NAME
-            preds[i].update(p for p in (dot_last.get(d), last_pop if pop else last_issue) if p is not None)
-            if not pop:
-                bound = popped_by.get(ahead.get(d), last_pop) if ahead.get(d) in dot_last else last_pop
-                if bound is not None:
-                    preds[i].add(bound)
-                popped_by.setdefault(d, last_pop)
-            chain[i] = dot_last.get(d)
-            dot_last[d], last["mxu"] = i, i
-            if pop:
-                last_pop = i
-            else:
-                last_issue = i
-            mine = set()
-        if queue and mine == {"eup"} and not ops[i].regions and \
-                _eup_place(i, ops[i], preds, chain, eup_pushes, eup_pops, last, queue):
-            mine = set()
-        if i in tile_of:
-            this = tiles[tile_of[i]]
-            link, mine_at = this["link"], this["nodes"].index(i)
-            if mine_at:
-                preds[i].add(this["nodes"][mine_at - 1])
-                chain[i] = this["nodes"][mine_at - 1]
-            elif link is not None:
-                preds[i].add(tiles[link]["pushes"][-1])
-            else:
-                preds[i].update(tiles[b]["nodes"][-1] for b in this["follows"])
-                if len(this["follows"]) == 1:
-                    chain[i] = tiles[this["follows"][0]]["nodes"][-1]
-            if link is not None and this["pops"] and this["pops"][0] == i:
-                preds[i].add(tiles[link]["pops"][-1])
-            last["xlu"] = i
-            mine = mine - {"xlu"}
-        for u in mine - {ANY}:
-            for p in (last.get(u), last.get(ANY), last.get(EUP_PUSHED) if u == "eup" else None):
-                if p is not None:
-                    preds[i].add(p)
-            if len(mine) == 1:
-                chain[i] = last.get(u)
-            last[u] = i
-        got = []
-        for buf, w, run in accs[i]:
-            r = root(buf)
-            sp = (_space(buf), run == DMA_WRITE)
-            run = None if run == DMA_WRITE else run
-            if fresh(r):
-                for j, wj, rj in by_root.get(r, ()):
-                    if (w or wj) and not (run and rj and _apart(rj, run, memo)):
-                        preds[i].add(j)
-                preds[i].update(j for j, r2, wj, _, s2 in every if not fresh(r2) and (w or wj) and _may_alias(s2, sp))
-            else:
-                for j, r2, wj, rj, s2 in every:
-                    if (w or wj) and _may_alias(s2, sp) and not (r2 == r and run and rj and _apart(rj, run, memo)):
-                        preds[i].add(j)
-            got.append((r, w, run, sp))
-        for r, w, run, sp in got:
-            by_root.setdefault(r, []).append((i, w, run))
-            every.append((i, r, w, run, sp))
-        since.append(i)
-    return kind, preds, reads, units, chain
-
-
-def _coprocessor():
-    """The machine's coprocessor block, {} for a module scheduled with no machine."""
-    try:
-        from ...driver import machine
-        return machine.subtarget().cp
-    except Exception:  # noqa: BLE001
-        return {}
-
-
-def _latencies():
-    """{unit: cycles from the op before a pop to its result} for the MXU, XLU and EUP, as the machine states them
-    (0 where it does not)."""
-    cp = _coprocessor()
-    keys = {"mxu": "tpu_mxu_delay_cycles", "xlu": "tpu_xlu_fold_latency_cycles", "eup": "tpu_sfu_latency_cycles"}
-    return {u: int(cp.get(k, 0)) for u, k in keys.items()}
-
-
-EUP_PUSHED = "eup push"
-
-
-def _eup_queue():
-    """(result registers the EUP's queue holds, VLEN bits) from the machine, or None when it does not say."""
-    try:
-        from ...driver import machine
-        held, vlen = int(_coprocessor().get("tpu_sfu_queue_registers", 0)), machine.VLEN_BITS
-    except Exception:  # noqa: BLE001
-        return None
-    return (held, vlen) if held and vlen else None
-
-
-def _eup_place(i, op, preds, chain, pushes, pops, last, queue):
-    """Op `i`, an EUP push or pop, after its unit's ops it must follow: pushes in order, pops in order, a pop after
-    its own push, a push after the pop that leaves room in the queue for its registers. False, placing nothing, for
-    a pop whose push is not in the block."""
-    from .lower_vector_functions import POP
-    placed = set(pops) | {p for p, _ in pushes}
-    own = [p for p in (last.get(ANY), last.get("eup")) if p is not None and p not in placed]
-    if op.name == POP:
-        if len(pops) >= len(pushes):
-            return False
-        mine = pushes[len(pops)][0]
-        preds[i].update(own + [mine] + pops[-1:])
-        chain[i] = mine
-        pops.append(i)
-    else:
-        held, vlen = queue
-        regs = max(1, -(-ir.VectorType(op.operands[0].type).shape[0] * 32 // vlen))
-        preds[i].update(own + [p for p, _ in pushes[-1:]])
-        total, j = regs, len(pushes) - 1
-        while j >= 0 and total + pushes[j][1] <= held:
-            total, j = total + pushes[j][1], j - 1
-        if j >= 0:
-            preds[i].add(pops[j] if j < len(pops) else last.get("eup", pushes[j][0]))
-        chain[i] = pushes[-1][0] if pushes else None
-        pushes.append((i, regs))
-        last[EUP_PUSHED] = i
-    last["eup"] = i
-    return True
-
-
-def _dot_of(op):
-    """The matmul number lower_matmul gave a unit op's location (matmul.DOT_FILE), or None."""
-    loc = op.location
-    return loc.start_line if isinstance(loc, ir.FileLineColLoc) and loc.filename == DOT_FILE else None
-
-
-def _mxu_dot(op):
-    """_dot_of a unit op; of a loop, the one matmul its unit ops all issue for (MXU ops of one matmul, no pop), or
-    None."""
-    if not op.regions:
-        return _dot_of(op)
-    dots = set()
-    for o in walk(op):
-        if _is_vcix(o):
-            if _unit_of(o) != "mxu" or o.name == MxuPopOp.OPERATION_NAME:
-                return None
-            dots.add(_dot_of(o))
-    return dots.pop() if len(dots) == 1 and None not in dots else None
-
-
-def _fold_tiles(ops, kind, units):
-    """The block's cross-lane tiles in order -- each its ops ("nodes"), "pushes", "pops", the tiles whose last op it
-    follows and the tile it is "link"ed to: pushed ahead of that one's pops, popped after them -- and {op: its tile}.
-    A loop or an op of every unit is a tile of every XLU. Linked to the tile before on its XLU: both folds, that one
-    closed at its last push; or one result as the unit folds both (rules in _linked)."""
-    tiles, tile_of, cur, prev, barrier, other = [], {}, {}, {}, None, False
-    for i, o in enumerate(ops):
-        u = units[i]
-        if not u or u == {"misc"}:
+        if k == "vcix":
+            if last_vcix is not None:
+                preds[i].add(last_vcix)
+            last_vcix = i
             continue
-        if u != {"xlu"} or o.regions:
-            if "xlu" in u or ANY in u:
-                follows = sorted(set(prev.values()) | ({barrier} if barrier is not None else set()))
-                tiles.append({"nodes": [i], "pushes": [], "pops": [], "key": None, "folds": False,
-                              "closed": False, "follows": follows, "link": None})
-                tile_of[i] = barrier = len(tiles) - 1
-                cur, prev = {}, {}
-            other = True
-            continue
-        xu, pop = _xlu_unit(o), o.name.split(".")[-1] == "pop"
-        c = cur.get(xu)
-        if c is None or (not pop and c["pops"]):
-            before = prev.get(xu, barrier)
-            c = {"nodes": [], "pushes": [], "pops": [], "key": None if pop else _fold_key(o), "folds": not pop,
-                 "closed": False, "other": other, "follows": [] if before is None else [before], "link": None}
-            tiles.append(c)
-            cur[xu] = c
-            prev[xu] = len(tiles) - 1
-        if not pop:
-            if _fold_key(o) != c["key"]:
-                c["key"] = None
-            c["folds"] = c["folds"] and _fold_key(o) is not None
-            c["closed"] = "last" in o.attributes
-            c["pushes"].append(i)
-            other = False
+        r, w = root(k[0]), k[3]
+        same = by_root.setdefault(r, ([], []))
+        for j in (same[0] + same[1] if w else same[1]):
+            if not _apart(kind[j], k, memo):
+                preds[i].add(j)
+        if fresh(r):
+            preds[i].update(shared[1])
+            if w:
+                preds[i].update(shared[0])
         else:
-            named = {a.name: a.attr for a in (o.attributes[k] for k in range(len(o.attributes)))}
-            if "mode" not in named or ir.StringAttr(named["mode"]).value != "reduce":
-                c["key"], c["folds"] = None, False
-            c["pops"].append(i)
-        c["nodes"].append(i)
-        tile_of[i] = len(tiles) - 1
-    for b in tiles:
-        b["how"] = _linked(tiles[b["follows"][0]], b) if len(b["follows"]) == 1 and b["pushes"] else None
-        if b["how"]:
-            b["link"] = b["follows"][0]
-    return tiles, tile_of
-
-
-def _linked(a, b):
-    """How tile `b`, the next on `a`'s XLU, may be pushed ahead of `a`'s pops: "closed", both folds and `a` closed at
-    its last push (its result apart from `b`'s); "merged", `a` not merged itself, each one fold of one kind and width
-    popped once, no MXU or EUP op between their pushes (one result as the unit folds them); else None."""
-    if not a["pops"] or not a["pushes"]:
-        return None
-    if a["closed"] and a["folds"] and b["folds"]:
-        return "closed"
-    if (b["key"] is not None and b["key"] == a["key"] and a.get("how") != "merged" and not b["other"]
-            and len(a["pops"]) == 1 and len(b["pops"]) == 1):
-        return "merged"
-    return None
-
-
-def _xlu_unit(op):
-    """The XLU a cross-lane op is for: its `unit`, else 0."""
-    return ir.IntegerAttr(op.attributes["unit"]).value if "unit" in op.attributes else 0
-
-
-def _fold_key(op):
-    """(fold kind, pushed element type) of an xlu.push_reduce; None for any other cross-lane push."""
-    if op.name.split(".")[-1] != "push_reduce":
-        return None
-    named = {a.name: a.attr for a in (op.attributes[k] for k in range(len(op.attributes)))}
-    return ir.StringAttr(named["kind"]).value, str(ir.VectorType(op.operands[0].type).element_type)
-
-
-def _ahead(ops, kind, units):
-    """{matmul: the matmul before it} for each whose pushes may go ahead of the one before's pops: the block's MXU
-    ops at its top or in loops that issue for one matmul (_mxu_dot), each matmul's in one run that pushes all it
-    pushes before its first pop, the later one pushing weights, and the rows both leave in each output queue
-    within the queue."""
-    entries = int(_coprocessor().get("tpu_mxu_queue_entries", 0))
-    seq, rows, popped, weights = [], {}, set(), set()
-    for i, o in enumerate(ops):
-        if "mxu" not in units[i] and ANY not in units[i]:
-            continue
-        d = _mxu_dot(o) if kind[i] == "vcix" and units[i] == {"mxu"} else None
-        if d is None or (seq and seq[-1] != d and d in rows):
-            return {}
-        if not seq or seq[-1] != d:
-            seq.append(d)
-            rows[d] = {}
-        if o.name == MxuPopOp.OPERATION_NAME:
-            vl = const_int(o.operands[0])
-            if vl is None:
-                return {}
-            named = {a.name: a.attr for a in (o.attributes[k] for k in range(len(o.attributes)))}
-            q = (ir.IntegerAttr(named["array"]).value if "array" in named else 0,
-                 "upper" in named and ir.BoolAttr(named["upper"]).value)
-            rows[d][q] = rows[d].get(q, 0) + vl
-            popped.add(d)
-        elif d in popped:
-            return {}
-        elif o.name == MxuPushOp.OPERATION_NAME or any(x.name == MxuPushOp.OPERATION_NAME for x in walk(o)):
-            weights.add(d)
-    out = {}
-    for a, b in zip(seq, seq[1:]):
-        if b in weights and all(n + rows[a].get(q, 0) <= entries for q, n in rows[b].items()) \
-                and all(n + rows[b].get(q, 0) <= entries for q, n in rows[a].items()):
-            out[b] = a
-    return out
-
-
-def _is_pop(op):
-    return op is not None and not op.regions and op.name.split(".")[-1] == "pop"
-
-
-def _cost(op, lat, nested=False):
-    """Cycles the in-order core spends issuing `op`: a vector op one, a scalar none, a loop its trips over its
-    body (a pop in it waiting out its unit's latency)."""
-    if op.regions:
-        trips = (trip_count(op) or 1) if op.name in ("affine.for", "scf.for") else 1
-        body = sum(_cost(o, lat, True) for region in op.regions for b in region.blocks for o in b.operations)
-        return trips * body
-    if _is_vcix(op):
-        return 1 + (lat.get(_unit_of(op), 0) if nested and _is_pop(op) else 0)
-    if op.name in YIELDS or not op.results and op.name not in MEMORY:
-        return 0
-    return 0 if _scalar(op) and op.name not in MEMORY else 1
-
-
-def _unit_order(ops, kind, chain, preds, succs):
-    """The unit ops (and loops holding one) in the order an in-order core issues them soonest: every op
-    list-scheduled on one issue, a pop due its unit's latency after its unit's op before it, the ready op on the
-    longest path to the block's end first."""
-    lat = _latencies()
-    n = len(ops)
-    cost = [_cost(o, lat) for o in ops]
-    wait = [0] * n
-    for i in range(n):
-        j = chain[i]
-        if j is not None and _is_pop(ops[i]) and not _is_pop(ops[j]):
-            wait[i] = lat.get(_unit_of(ops[i]), 0)
-    height = [0] * n
-    for i in reversed(range(n)):
-        height[i] = cost[i] + max((height[s] + (wait[s] if chain[s] == i else 0) for s in succs[i]), default=0)
-    left = [len(p) for p in preds]
-    due = [0] * n
-    now, later, order, t = [], [], [], 0
-    for i in range(n):
-        if not left[i]:
-            heapq.heappush(later, (0, -height[i], i))
-    while now or later:
-        while later and later[0][0] <= t:
-            _, h, i = heapq.heappop(later)
-            heapq.heappush(now, (h, i))
-        if not now:
-            t = later[0][0]
-            continue
-        _, i = heapq.heappop(now)
-        t += cost[i]
-        order.append(i)
-        for s in succs[i]:
-            due[s] = max(due[s], t + (wait[s] if chain[s] == i else 0))
-            left[s] -= 1
-            if not left[s]:
-                heapq.heappush(later, (due[s], -height[s], s))
-    if len(order) != n:
-        raise RuntimeError(f"{NAME} found a cycle among a block's ops")
-    return [i for i in order if kind[i] == "vcix"]
+            preds[i].update(j for j, rj in rooted if rj != r and (w or kind[j][3]))
+        same[w].append(i)
+        if not fresh(r):
+            shared[w].append(i)
+        rooted.append((i, r))
+        since.append(i)
+    return kind, preds, reads
 
 
 def _narrow(op):
@@ -727,14 +328,14 @@ def _scalar(op):
     return all(not isinstance(r.type, (ir.VectorType, ir.ShapedType)) for r in op.results)
 
 
-def _schedule(block, order=INTERLEAVED, at=0, moved=None):
-    """The block's ops by (slot, tier, level): a unit op at its place in _unit_order's stream (the lowering's in
-    LOWERING), what a pop run's results are combined with and the operand pushed after it read before the run,
-    each pop's result used after the next pop, the rest before what waits on them; in a slot address arithmetic,
-    then breadth-first. `at` goes to `moved` when the stream is not the lowering's."""
+def _schedule(block):
+    """The block's ops by (slot, tier, level): a unit op at its place in the stream, what a pop run's
+    results are combined with and the operand pushed after it read before the run, each pop's result
+    used after the next pop, the rest before what waits on them; in a slot address arithmetic, then
+    breadth-first."""
     ops = [o.operation for o in block.operations]
     term = ops.pop() if ops and ops[-1].has_trait(ir.IsTerminatorTrait) else None
-    kind, preds, reads, _, chain = _depends(ops)
+    kind, preds, reads = _depends(ops)
     n = len(ops)
     succs, users = [[] for _ in range(n)], [[] for _ in range(n)]
     for i in range(n):
@@ -742,14 +343,7 @@ def _schedule(block, order=INTERLEAVED, at=0, moved=None):
             succs[p].append(i)
         for p in reads[i]:
             users[p].append(i)
-    lowered = [i for i in range(n) if kind[i] == "vcix"]
-    unit = lowered if order == LOWERING else _unit_order(ops, kind, chain, preds, succs)
-    if moved is not None and unit != lowered:
-        moved.add(at)
-    for a, b in zip(unit, unit[1:]):
-        if a not in preds[b]:
-            preds[b].add(a)
-            succs[a].append(b)
+    unit = [i for i in range(n) if kind[i] == "vcix"]
     order_of = {i: k for k, i in enumerate(unit)}
     slot = [None] * n
     for i in unit:
@@ -768,16 +362,16 @@ def _schedule(block, order=INTERLEAVED, at=0, moved=None):
         for i in ahead:
             if slot[i] is None or slot[i] > s:
                 slot[i] = s
-    default, after = [0] * n, len(unit)
-    for i in reversed(range(n)):
-        default[i] = after
-        if kind[i] == "vcix":
-            after = order_of[i]
+    before = 0
+    default = []
+    for i in range(n):
+        default.append(before)
+        before += kind[i] == "vcix"
     for i in reversed(range(n)):
         if kind[i] == "vcix":
             continue
         wait = [slot[u] for u in users[i]] + ([slot[i]] if slot[i] is not None else [])
-        slot[i] = min(wait) if wait else min([default[i]] + [slot[s] for s in succs[i] if slot[s] is not None])
+        slot[i] = min(wait) if wait else default[i]
     # In a slot: address arithmetic, then 32-bit vector work, then 16-bit (an epilogue's cast to bf16 and
     # its store): llc sets vtype once each way, where interleaved each pair of them costs a vsetvli, which
     # the in-order core waits out.
@@ -814,7 +408,7 @@ def _first_operand(ops, unit, k):
     """The pushes from stream position `k` that carry one operand: a vmatprep and the push after
     it, or the one push; none where `k` is past the stream or a pop."""
     out = []
-    while k < len(unit) and ops[unit[k]].name in MXU_OPS and not len(ops[unit[k]].results):
+    while k < len(unit) and not len(ops[unit[k]].results):
         out.append(unit[k])
         if not _prepares(ops[unit[k]]):
             break

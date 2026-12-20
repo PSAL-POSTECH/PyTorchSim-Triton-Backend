@@ -171,17 +171,3 @@ class TOGSimDevice(Device):
                  "admitted": {unit: u["admitted"] for unit, u in windows[last + k]["units"].items()}}
                 for k in range(tiles)]
         return result
-
-    def simulate_copy_node(self, req, machine, node):
-        """TOGSim's total cycles of one copy node (kernel_object.COPY_NODES) on the config `machine`: a TOG
-        that only loads, so its cycle and unit tables are empty and gem5 has nothing to time."""
-        so = os.path.join(req.obj_dir, node["tog_so"])
-        d = os.path.dirname(so)
-        _write_launch(d, req.manifest, [])
-        for name in (CYCLE_TSV, UNITS_TSV):
-            open(os.path.join(d, name), "w").close()
-        text = _togsim(req, [config.TOGSIM, "--config", machine, "--tog_so", so,
-                             "--cycle_table", os.path.join(d, CYCLE_TSV),
-                             "--unit_table", os.path.join(d, UNITS_TSV)], d)
-        return {"arg": node["arg"], "bytes": node["bytes"],
-                "total_cycles": int(re.search(_STATS["total_cycles"], text).group(1))}

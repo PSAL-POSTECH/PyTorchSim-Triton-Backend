@@ -86,10 +86,3 @@ class Target(abc.ABC):
     def max_lmul(self, loop):
         """The widest LMUL `loop` may take for what it computes; None: the kernel's."""
         return None
-
-    # Resident operands: a copy node loads a dot operand whole before the kernel, which reads it held; how
-    # many the graph holds is contract/copy_node.graph_prefetches'.
-    def prefetch_order(self, candidates):
-        """The {argument: contract.copy_node.Candidate} arguments in the order the target holds them: here
-        the larger first."""
-        return sorted(candidates, key=lambda a: -candidates[a].bytes)

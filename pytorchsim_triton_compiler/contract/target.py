@@ -110,8 +110,8 @@ class Subtarget:
 
     @property
     def resident_lane_bytes(self):
-        """The bytes of a lane's scratchpad a graph may hold an operand resident in across its kernels:
-        the scratchpad but the share it keeps for its kernels' own buffers (compiler.spad_scoped_kb_per_lane,
+        """The bytes of a lane's scratchpad a graph may keep a buffer on chip in across its kernels: the
+        scratchpad but the share it keeps for its kernels' own buffers (compiler.spad_scoped_kb_per_lane,
         0 when unsaid; v6e XLA keeps 32 of its 128 MiB, its default scoped VMEM limit)."""
         return self.spad_size - self.spad_scoped
 
@@ -155,8 +155,6 @@ class Subtarget:
         if not 0 <= self.spad_scoped < self.spad_size:
             bad.append(f"compiler.spad_scoped_kb_per_lane={self.spad_scoped // 1024} is not at least 0 and "
                        f"under the lane's scratchpad")
-        if self.resident_operands < 0:
-            bad.append(f"compiler.resident_operands={self.resident_operands} is negative")
         if self.max_lmul not in (1, 2, 4, 8):
             bad.append(f"vpu_max_lmul={self.max_lmul} is none of RVV's register groupings 1, 2, 4, 8")
         if self.vector_registers <= 0:
@@ -349,14 +347,12 @@ class Key:
 REQUIRED = object()
 
 # Every key parse() reads and as_dict() records, so a kernel object's subtarget names all that decides
-# its build. Unsaid, max_lmul and vector_registers are RVV's widest register group and register file,
-# and a graph holds one argument resident (resident_operands, a copy node each).
+# its build. Unsaid, max_lmul and vector_registers are RVV's widest register group and register file.
 KEYS = (
     Key(("vpu_num_lanes",), "vector_lanes", REQUIRED),
     Key(("vpu_spad_size_kb_per_lane",), "spad_size", REQUIRED, scale=1024),
     Key(("vpu_spad_buffers",), "spad_buffers", 2),
     Key((COMPILER_KEY, "spad_scoped_kb_per_lane"), "spad_scoped", 0, scale=1024),
-    Key((COMPILER_KEY, "resident_operands"), "resident_operands", 1),
     Key(("vpu_max_lmul",), "max_lmul", 8),
     Key(("vpu_vector_registers",), "vector_registers", 32),
     Key(("isa",), "isa", REQUIRED, number=False),

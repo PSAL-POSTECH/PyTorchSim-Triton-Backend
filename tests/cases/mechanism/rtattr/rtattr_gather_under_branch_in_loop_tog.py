@@ -52,7 +52,7 @@ SPEC = KernelSpec(
     args=[Arg("w", IN, "float32", (V, D)), Arg("ids", IN, "int32", (T * B,)), Arg("f", IN, "int32", (T,)),
           Arg("o", OUT, "float32", (T * B, D))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=1e-6, atol=1e-6,
-    expect="refuse", expect_stop=Stop("lower", Reason.RUNTIME_ATTRIBUTE),
+    expect="refuse", expect_stop=Stop("transform", Reason.RUNTIME_ATTRIBUTE),
     expect_why="the gather sits under `if f[t]` inside the trip loop: its snapshot would hold rows for "
                "the trips that ran alone, not one per trip",
 )

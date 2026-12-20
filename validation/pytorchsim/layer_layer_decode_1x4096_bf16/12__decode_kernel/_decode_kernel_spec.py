@@ -54,7 +54,6 @@ SPEC = KernelSpec(
     ],
     grid=(4, 1, 1),
     parallel_axes=('z', 'y', 'x'),
-    graph_prefetch=(),
     reference=reference,
     make_inputs=make_inputs,
     extra={"scalar_args": [],

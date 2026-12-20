@@ -2,7 +2,6 @@
 place."""
 
 import json
-import math
 
 from ..contract.stop import Reason, Refused
 from ..dialect.pytorchsim import (
@@ -522,26 +521,17 @@ def _build_one_dma(ctx, op, node, builder, bufs, live, gathers=None, positions=N
         off_id = bufs.of(dep.buffer_of(f["offset"]))
         if off_id not in read_bufs:
             read_bufs = read_bufs + [off_id]
-        gid, at, rank = next(g for o, g in (gathers or []) if o == op.operation)
+        if op.operation not in (gathers or {}):
+            raise RuntimeError(f"a gather has no index snapshot record of its index buffer before it: {op}")
+        gid, at, rank = gathers[op.operation]
         axis = _gather_axis(op, node, rank - len(at))
         gather = (gid, at, off_id)
-        _check_snapshot_agrees(op, axis >= 0, live.get(op.operation))
         if positions is not None:
             positions.append({"id": gid, "trips": len(at), "dims": list(node.tile_size),
                               "strides": list(node.tile_stride), "axis": axis, "scale": _scale_of(op.operation.opview)})
     subview = live.get(op.operation)
     _build_dma(ctx, node, f["dram_offset"] if subview is None else subview.start, f["semaphore"], read_bufs, write_bufs,
               () if subview is None else subview.extents, gather)
-
-
-def _check_snapshot_agrees(op, per_row, box):
-    """A gather's DMA is sized off its gather axis exactly when its snapshot is one entry per row: both follow
-    run_time_sized_axes (is_snapshot_per_row), so a disagreement is a stale record, not a choice."""
-    tx = op.operation.opview
-    off = tx.gather_dim is not None and any(a != tx.gather_dim.value for a in get_bounded_dims(op.operation))
-    if (box is not None) != (per_row and off):
-        raise RuntimeError(f"a gather's index snapshot is {'one entry per row' if per_row else 'the whole tile'} "
-                           f"and its DMA is {'sized' if box is not None else 'not sized'}: {op.operation}")
 
 
 def _signalled_by(semaphore):
@@ -574,15 +564,14 @@ def _get_const_index(v):
     return ir.IntegerAttr(v.owner.attributes["value"]).value
 
 
-def _emit_dmas_and_waits(ctx, block, builder, dma_by_op, bufs, gathers=None, held=(), on_chip=(), positions=None):
-    """Each transfer and wait as its DMA and barrier, but the loads `held` names (a copy node loads those),
-    every transfer of an argument `on_chip` names (the graph keeps it in the scratchpad) and the waits only
-    they or fill pieces signal: a fill piece's DMA never runs (_build_empty). Each gather's positions entry
-    (_build_one_dma) is appended to `positions`."""
+def _emit_dmas_and_waits(ctx, block, builder, dma_by_op, bufs, gathers=None, on_chip=(), positions=None):
+    """Each transfer and wait as its DMA and barrier, but every transfer of an argument `on_chip` names (the
+    graph keeps it in the scratchpad) and the waits only they or fill pieces signal: a fill piece's DMA never
+    runs (_build_empty). Each gather's positions entry (_build_one_dma) is appended to `positions`."""
     originals = []
     n_dma = n_wait = 0
     live = _build_live_subviews(block, dma_by_op)
-    left_out = {h.load for h in held} | _on_chip_transfers(block, on_chip)
+    left_out = _on_chip_transfers(block, on_chip)
     fills = {o.operation for o in walk_ops(block) if o.operation.name == TRANSFER and is_pad_chunk(o)}
     unsignalled = left_out | fills
     for op in list(walk_ops(block)):
@@ -606,37 +595,6 @@ def _on_chip_transfers(block, on_chip):
     """The transfers in `block` of an argument `on_chip` names."""
     return {o.operation for o in walk_ops(block) if o.operation.name == TRANSFER
             and ir.IntegerAttr(o.operation.attributes["dram_arg"]).value in on_chip}
-
-
-class Held:
-    """A load the module's COPY_NODE names: its argument, the transfer, the buffer it fills (the TOG's held
-    buffer), the argument's element type, elements and bytes (what the copy node moves)."""
-
-    def __init__(self, arg, load, buffer, element_type, numel, bytes):
-        self.arg, self.load, self.buffer = arg, load, buffer
-        self.element_type, self.numel, self.bytes = element_type, numel, bytes
-
-
-def held_loads(module):
-    """A Held for each argument the module's COPY_NODE names, the one load of it there is."""
-    from ..passes.utils.ir_utils import elem_bytes, funcs, walk
-    from ..passes.transforms.plan_copy_node import COPY_NODE
-    from . import dep_analysis as dep
-    attrs = module.operation.attributes
-    if COPY_NODE not in attrs:
-        return []
-    out = []
-    for a in ir.ArrayAttr(ir.DictAttr(attrs[COPY_NODE])["args"]):
-        arg = ir.IntegerAttr(a).value
-        loads = [op for f in funcs(module) for op in walk(f.operation) if op.name == TRANSFER
-                 and ir.IntegerAttr(op.attributes["dram_arg"]).value == arg]
-        if len(loads) != 1 or not is_load(loads[0]):
-            raise RuntimeError(f"the copy node holds argument {arg}, and {len(loads)} transfers move it, not one load")
-        dram = ir.MemRefType(loads[0].opview.dram.type)
-        numel = math.prod(dram.shape)
-        out.append(Held(arg, loads[0], dep.buffer_of(loads[0].opview.sram), dram.element_type, numel,
-                        numel * elem_bytes(dram.element_type)))
-    return out
 
 
 def _signalled_only_by(semaphore, loads):
@@ -663,11 +621,18 @@ def _refuse_reads_left(block):
 
 
 def _pop_records(module):
-    """Every runtime attribute record as the TOG has it -- an S or R a togsim.attribute_read, an A or G
-    nothing -- the rank of each id onto the kernel; returns [(transfer, (id, trips))] of each G."""
-    from ..passes.transforms.mark_runtime_attributes import records
-    ranks, gathers = {}, []
-    for o in records(module):
+    """Every runtime attribute record as the TOG has it -- an S or R a togsim.attribute_read, an A or G nothing;
+    returns {transfer: (id, trips, rank)} for each gather the nearest G before it names, by the gather's index
+    buffer, not written between them."""
+    from ..passes.transforms.mark_runtime_attributes import (
+        TABLE_STAMP, attribute_table, verify_table, gather_pairs, records)
+    recs = records(module)
+    if recs:
+        table = attribute_table(recs)
+        verify_table(module, [table[k] for k in sorted(table)], "togsim build_skeleton")
+        del module.operation.attributes[TABLE_STAMP]
+    ranks, entries = {}, {}
+    for o in recs:
         rec = o.opview
         i, rank = rec.id.value, rec.rank.value
         if ranks.setdefault(i, rank) != rank:
@@ -679,11 +644,9 @@ def _pop_records(module):
                                            attributes={"id": o.attributes["id"], "rank": o.attributes["rank"]})
             o.results[0].replace_all_uses_with(read.results[0])
         if rec.form.value == "G":
-            ops = [x.operation for x in o.block.operations]
-            nxt = ops[next(k for k, x in enumerate(ops) if x == o) + 1]
-            if nxt.name != TRANSFER or nxt.opview.gather_indices != rec.source:
-                raise RuntimeError(f"an index snapshot does not sit right before its gather: {o}")
-            gathers.append((nxt, (i, list(rec.indices), rank)))
+            entries[o] = (i, list(rec.indices), rank)
+    gathers = {x: entries[g] for x, g in gather_pairs(recs).items()}
+    for o in records(module):
         o.erase()
     if sorted(ranks) != list(range(len(ranks))):
         raise RuntimeError(f"runtime attribute ids {sorted(ranks)} are not 0..{len(ranks) - 1}")
@@ -693,16 +656,19 @@ def _pop_records(module):
 
 
 def _stamp_positions(module, positions):
-    """Each gather's positions entry onto the kernel as JSON (kernel_object.GATHER_POSITIONS), and its attribute's
-    rank the TOG declares now that of the positions the host writes: its trip dims, then the tile's dims."""
+    """Each gather's positions entry onto the kernel as JSON (kernel_object.GATHER_POSITIONS; gathers sharing a
+    record state one), and its attribute's rank the TOG declares: the trip dims, then the tile's dims."""
     if not positions:
         return
     attrs = _find_kernel(module).operation.attributes
     ranks = list(ir.DenseI32ArrayAttr(attrs[ts.ATTR_RUNTIME_ATTRIBUTES]))
+    states = {}
     for p in positions:
-        if p["id"] in [q["id"] for q in positions if q is not p]:
-            raise RuntimeError(f"runtime attribute {p['id']} snapshots the index of more than one gather")
+        if states.setdefault(p["id"], p) != p:
+            raise RuntimeError(f"runtime attribute {p['id']} snapshots the index of gathers that state different "
+                               f"positions: {states[p['id']]} and {p}")
         ranks[p["id"]] = p["trips"] + len(p["dims"])
+    positions = list(states.values())
     attrs[ts.ATTR_GATHER_POSITIONS] = str_attr(json.dumps(positions))
     attrs[ts.ATTR_RUNTIME_ATTRIBUTES] = ir.DenseI32ArrayAttr.get(ranks)
 
@@ -786,19 +752,14 @@ def build_skeleton(module, stamped=None, on_chip=()):
     gathers = _pop_records(module)
     ctx = module.context
     dma_by_op = _collect_dma_nodes(builder)
-    held = held_loads(module)
     bufs = _BufferIds()
 
     chip = [o for o in _on_chip_transfers(block, on_chip) if is_load(o)]
 
     n_compute = _build_computes(ctx, builder, bufs, tile_ids(builder, _find_kernel(module)))
     positions = []
-    originals, n_dma, n_wait = _emit_dmas_and_waits(ctx, block, builder, dma_by_op, bufs, gathers, held, on_chip,
-                                                    positions)
+    originals, n_dma, n_wait = _emit_dmas_and_waits(ctx, block, builder, dma_by_op, bufs, gathers, on_chip, positions)
     _stamp_positions(module, positions)
-    if held:
-        ids = [bufs.of(h.buffer) for h in held]
-        _find_kernel(module).operation.attributes[ts.ATTR_HELD_BUFFERS] = ir.DenseI64ArrayAttr.get(ids)
     if chip:
         from . import dep_analysis as dep
         ids = sorted({bufs.of(dep.buffer_of(o.opview.sram)) for o in chip})

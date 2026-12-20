@@ -57,13 +57,6 @@ class SpadOverflow(StageError, Refusal):
         self.budget = budget
 
 
-class NotAPrefetchCandidate(StageError, Refusal):
-    """KernelSpec.graph_prefetch holds an argument no copy node can hold in the kernel (plan-copy-node):
-    the front end's election and the kernel's IR disagree."""
-
-    reason = Reason.NOT_A_PREFETCH_CANDIDATE
-
-
 DUMP_PASSES_ENV = "PYTORCHSIM_COMPILE_DUMP_PASSES"
 """Set (not "" or "0"), transform and lower write each pass's IR to 08-passes/ and 09-passes/; unset,
 they do not -- printing a whole module after every pass is much of a large kernel's compile. A spec

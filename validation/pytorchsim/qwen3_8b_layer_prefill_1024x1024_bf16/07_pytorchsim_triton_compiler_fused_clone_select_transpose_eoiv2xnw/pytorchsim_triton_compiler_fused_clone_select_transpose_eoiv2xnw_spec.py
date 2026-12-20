@@ -49,7 +49,6 @@ SPEC = KernelSpec(
     ],
     grid=(2, 1, 1),
     parallel_axes=('x',),
-    graph_prefetch=(),
     reference=reference,
     make_inputs=make_inputs,
     extra={"scalar_args": [('xnumel', 'int32_t')],

@@ -12,7 +12,7 @@ from ..driver import stats, timer
 from ..driver.stage import StageError, dumps_passes
 from .transforms import (
     expand_unsupported_ops, materialize_layouts, fuse_elementwise_ops, drop_unread_padding, bufferize,
-    vectorize, resolve_masks, round_dot_operands)
+    vectorize, resolve_masks, round_dot_operands, mark_runtime_attributes)
 from .conversion import tts_to_pytorchsim
 from . import forbidden, forbids, names, pass_name
 from .utils.ir_utils import LANES_ATTR, elem_type, funcs, lanes_of_module, values, walk
@@ -26,7 +26,7 @@ PHASES = [
     ("fusion after layout", [fuse_elementwise_ops]),
     ("tiles fit to their numel", [drop_unread_padding]),
     ("tensor -> memref", [bufferize]),
-    ("the machine is known", [vectorize]),
+    ("the machine is known", [vectorize, mark_runtime_attributes]),
 ]
 
 MACHINE_KNOWN = "the machine is known"

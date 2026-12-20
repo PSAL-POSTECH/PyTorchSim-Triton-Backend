@@ -71,14 +71,10 @@ def _refuse_overlap(elf, t, stage):
 
 
 def _verify_scratchpad_budget(ctx, elf, stage, tag):
-    """The ELF's .spad bytes per lane, held to its budget (contract/copy_node.budget): the whole bank for a
-    kernel a copy node holds an operand of, else the double-buffer budget. What every dispatch of its TOG states."""
-    from ..contract import copy_node
-    from ..passes.transforms import plan_copy_node
-    custom = ctx.path("09-custom.mlir")
-    holds = os.path.isfile(custom) and bool(plan_copy_node.held_args(custom))
+    """The ELF's .spad bytes per lane, held to its budget (Subtarget.spad_budget, the double-buffer budget).
+    What every dispatch of its TOG states."""
     t = machine.subtarget()
-    spad_size, spad_budget = machine.SPAD_SIZE, copy_node.budget(t.spad_size, t.spad_buffers, holds)
+    spad_size, spad_budget = machine.SPAD_SIZE, t.spad_budget
     try:
         usage = _measure_spad(elf, toolchain.RISCV_READELF)
     except RuntimeError as e:
@@ -92,7 +88,7 @@ def _verify_scratchpad_budget(ctx, elf, stage, tag):
     elif usage > spad_budget:
         budget, said = spad_budget, (
             f"scratchpad usage {usage} bytes/lane exceeds the "
-            f"budget of {spad_budget} (contract/copy_node.budget), so this kernel cannot be "
+            f"budget of {spad_budget} (Subtarget.spad_budget), so this kernel cannot be "
             f"double buffered on the subtarget. THERE ARE TWO SHAPES OF THIS and "
             f"the buffer count tells them apart: a handful of globals means ONE "
             f"of them is wrong -- dump the memref.globals and look for a tile "

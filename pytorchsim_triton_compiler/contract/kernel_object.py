@@ -7,15 +7,10 @@ from . import cp_model
 
 MANIFEST = "kernel.json"
 
-FORMAT = 14
-"""12: the driver is a static Linux program (musl), no longer newlib for pk; 11: `on_chip`; 10: `scratchpad_bytes_per_lane`, and each copy node's; 9: `copy_nodes`; 8: runtime attributes streamed as record files, their `table_hash`, the build's `widths`;
+FORMAT = 15
+"""14: no `copy_nodes` and no `graph_prefetch`, no kernel has a copy node or a prefetched operand now (an operand that stays on chip is `on_chip`); 12: the driver is a static Linux program (musl), no longer newlib for pk; 11: `on_chip`; 10: `scratchpad_bytes_per_lane`, and each copy node's; 9: `copy_nodes`; 8: runtime attributes streamed as record files, their `table_hash`, the build's `widths`;
 7: `runtime_attributes`; 6: no `run`; 5 made `subtarget` the machine file's keys and `file`, 4 named the
 accelerator in `run`, 3 added `run`."""
-
-COPY_NODES = "copy_nodes"
-"""The TOGs a launch runs before the kernel's, in order, each {arg, bytes, scratchpad_bytes_per_lane, held_buffer,
-tog_so}: a copy node loads argument `arg` whole, and the kernel's TOG reads it as its buffer `held_buffer` (None:
-a prefetched input, KernelSpec.prefetch, which the TOG reads where its loads would have filled)."""
 
 GATHER_POSITIONS = "gather_positions"
 """What turns each gather's (or scatter's) index snapshot into the positions its TOG Desc reads (togsim::Offsets),
@@ -264,12 +259,6 @@ def splittable(manifest):
     return not any(a["role"] == "inout" for a in manifest["args"])
 
 
-def _prefetch_list(graph_prefetch):
-    """KernelSpec.graph_prefetch as the manifest states it: a list, or None (a manifest without it too)
-    for the compiler's own choice."""
-    return None if graph_prefetch is None else list(graph_prefetch)
-
-
 def disagreements(manifest, spec):
     """Every question BOTH sides answer, asked of both."""
     return [what for what, mine, theirs in (
@@ -281,7 +270,6 @@ def disagreements(manifest, spec):
                   [a.numel for a in spec.args]),
         ("writable", [a["name"] for a in writable(manifest)],
                      [a.name for a in spec.outputs()]),
-        ("graph_prefetch", [manifest.get("graph_prefetch")], [_prefetch_list(spec.graph_prefetch)]),
     ) if list(mine) != list(theirs)]
 
 
@@ -356,7 +344,6 @@ def describe(spec, subtarget, kernel_addr, artifacts, scratchpad_bytes_per_lane,
         "abi": {"parallel_axes": list(spec.parallel_axes),
                 "kernel_addr": list(kernel_addr)},
         "artifacts": {k: v for k, v in artifacts.items() if v},
-        "graph_prefetch": _prefetch_list(spec.graph_prefetch),
     }
     if widths is not None:
         out["widths"] = widths
@@ -377,16 +364,6 @@ def write(workdir, spec, subtarget, kernel_addr, artifacts, scratchpad_bytes_per
                            widths, grid_bound), fh, indent=2)
         fh.write("\n")
     return path
-
-
-def copy_nodes(manifest):
-    """The manifest's COPY_NODES, none when it states none (a build without the TOG stage)."""
-    return list(manifest.get(COPY_NODES, ()))
-
-
-def set_copy_nodes(workdir, nodes):
-    """State `nodes` as the existing manifest's COPY_NODES, replacing what a previous TOG stage stated."""
-    _restate(workdir, COPY_NODES, list(nodes))
 
 
 def set_gather_positions(workdir, positions):

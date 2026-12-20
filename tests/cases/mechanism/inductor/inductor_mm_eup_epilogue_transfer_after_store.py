@@ -87,7 +87,6 @@ SPEC = KernelSpec(
         Arg("out", OUT, "float32", (M * N,)),
     ],
     grid=(1,),
-    graph_prefetch=(1,),
     reference=reference,
     make_inputs=make_inputs,
     rtol=2e-2, atol=0.5,

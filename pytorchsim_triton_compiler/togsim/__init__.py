@@ -16,8 +16,7 @@ def run(ctx):
     from .lower_to_emitc import finish_so
     pending = []
     with timer.PROF.step("emit-tog"):
-        cpp, types, why = emit_tog.emit_tog(ctx.spec, ctx.workdir, pending)
-    ctx.log(f"[tog] copy node: {why}")
+        cpp, types = emit_tog.emit_tog(ctx.spec, ctx.workdir, pending)
     try:
         elf = cycle_binary.build_cycle_binary(ctx)
     except BaseException:

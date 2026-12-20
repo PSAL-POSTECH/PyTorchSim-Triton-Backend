@@ -108,7 +108,7 @@ def get_bounded_dims(transfer):
 
 def run_time_sized_axes(transfer, dims, lead):
     """The masked axes the TOG's DMA sizes from its clamp, its descriptor walking `dims` after `lead` pads;
-    of a gather all those off its gather axis or none (what keeps its snapshot one entry per row); none of
+    of a gather those off its gather axis; none of
     a fill piece, nor of an async load that a barrier elsewhere could not follow were it sized away."""
     from ...dialect.pytorchsim import is_async, is_load, moved_shape
     from .ir_utils import const_int

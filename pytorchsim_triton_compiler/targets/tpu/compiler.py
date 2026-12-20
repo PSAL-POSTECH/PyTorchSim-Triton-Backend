@@ -1,6 +1,5 @@
 """The tpu target's Target, TpuTarget (targets.target() makes it): the TPU's units each in a module of this
 package; to_vcix encodes their ops as VCIX instructions."""
-from ...contract import copy_node
 from . import pytorchsim_tpu
 from ..compiler import Target
 from . import (
@@ -11,12 +10,8 @@ from . import (
 
 class TpuTarget(Target):
     """The TPU: the 20-slot descriptor DMA, the XLU's moves, the MXU, SFU, lane-index unit and XLU rules, the
-    MXU's and EUP's schedules, and the resident operands' order (contract/copy_node).
-
-    LOWER_PASSES: the layout converts onto the XLU, then one rule per op family of the units, in order: the
-    MXU's dots, the SFU's and lane-index unit's functions, the XLU's reductions, gathers and moves, then a
-    round, clamp and cast as one rounding convert and the Misc unit's minimum and maximum, last so that it
-    takes those the rules before made too; then the MXU's and EUP's schedules."""
+    MXU's and EUP's schedules. LOWER_PASSES: the layout converts onto the XLU, one rule per op family of the units
+    (the rounding convert and the Misc unit's minimum and maximum last), then the MXU's and EUP's schedules."""
 
     LOWER_PASSES = (lower_convert, lower_matmul, lower_vector_functions, lower_distributed_reduction,
                     lower_gather, lower_xlu_moves, lower_round_convert, lower_extremes, schedule_mxu_stream,
@@ -41,7 +36,4 @@ class TpuTarget(Target):
 
     def max_lmul(self, loop):
         return lower_vector_functions.max_lmul(loop)
-
-    def prefetch_order(self, candidates):
-        return copy_node.prefetch_order(candidates)
 
