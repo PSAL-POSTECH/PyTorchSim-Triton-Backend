@@ -14,6 +14,16 @@ def __getattr__(name):
     raise AttributeError(name)
 
 
+def encode(module, subtarget):
+    """`module`'s unit ops and kernel vcix written as VCIX instructions, in place, as TO_LLVM's first
+    passes do: what the TOG reads, which 09-custom.mlir does not hold."""
+    from mlir.ir import Location
+    from . import pytorchsim_extern_to_vcix
+    with module.context, Location.unknown():
+        run(module)
+        pytorchsim_extern_to_vcix.run(module, subtarget=subtarget)
+
+
 def run(module, **_):
     from mlir.ir import InsertionPoint
     encoders = target().TO_VCIX

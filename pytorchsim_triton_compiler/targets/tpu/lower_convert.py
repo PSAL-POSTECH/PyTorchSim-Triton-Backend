@@ -6,15 +6,20 @@ model has no other carrier for it."""
 import math
 
 from ...dialect import pytorchsim
-from ...passes.utils.bank_layout import EVERY_LANE, is_uniform, view_lanes
+from ...passes.utils.bank_layout import is_uniform, view_lanes
 from ...passes.utils.layout_convert import kind_of, pairs_of, physical_groups
 from ...passes.utils.ir_utils import funcs, name_of, op_of, walk
 from .lower_in_bank import lower_in_bank
 
+FORBIDS = (pytorchsim.ConvertLayoutOp.OPERATION_NAME,)
 
-def run(module, lanes, **_opts):
+MARKERS = FORBIDS
+
+
+def run(module, *, subtarget, **_opts):
     """Each convert, in the order it stands, onto its carrier."""
     from ...passes.utils.ir_utils import LANES_ATTR, lanes_of_module
+    lanes = subtarget.vector_lanes
     per_cycle = lanes_of_module(module) if LANES_ATTR in module.operation.attributes else None
     for f in funcs(module):
         for op in [op_of(o) for o in walk(f.operation)
@@ -27,7 +32,7 @@ def _rewrite(op, lanes, per_cycle):
     """A convert from a UNIFORM buffer, which every lane holds, is each lane's copy from its own bank
     when it writes each destination row it writes in every lane the destination holds there; any
     other convert is one move of the cross-lane unit."""
-    from .xlu import XLU_PERMUTE, choose_mode, reaches_every_lane
+    from .xlu import XLU_PERMUTE, choose_mode
     if lower_in_bank(op, lanes):
         return
     kind = kind_of(op)
@@ -42,7 +47,7 @@ def _rewrite(op, lanes, per_cycle):
     if not src_uniform and _absorbed_into_its_load(
             op, _move_cost(chosen, src, dst, lanes, len(pairs), per_cycle)):
         return
-    _build_move(op, chosen, src, dst, reaches_every_lane(pairs, lanes))
+    _build_move(op, chosen, src, dst)
     op.operation.erase()
 
 
@@ -150,14 +155,10 @@ def _operation(x):
     return getattr(x, "operation", x)
 
 
-def _build_move(op, chosen, src, dst, every_lane):
-    """The target's xlu_move, stamped with its mode and its rounds; EVERY_LANE when its pairs reach every
-    lane."""
-    from mlir.ir import ArrayAttr, DenseI64ArrayAttr, InsertionPoint, UnitAttr
+def _build_move(op, chosen, src, dst):
+    """The target's xlu_move, stamped with its mode and its rounds."""
+    from mlir.ir import ArrayAttr, DenseI64ArrayAttr, InsertionPoint
     from .pytorchsim_tpu import XluMoveOp
     mode, plan = chosen
     with InsertionPoint(op):
-        move = XluMoveOp(src, dst, mode, rounds=ArrayAttr.get([DenseI64ArrayAttr.get(list(r)) for r in plan])).operation
-    if every_lane:
-        move.attributes[EVERY_LANE] = UnitAttr.get()
-    return move
+        return XluMoveOp(src, dst, mode, rounds=ArrayAttr.get([DenseI64ArrayAttr.get(list(r)) for r in plan])).operation

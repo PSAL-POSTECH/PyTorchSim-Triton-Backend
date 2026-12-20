@@ -1,5 +1,5 @@
-"""Step lower: 08-transformed.mlir -> TO_CUSTOM -> 09-custom.mlir, the post-vcix IR the TOG reads,
--> TO_LLVM -> 10-lowered.mlir, nothing but LLVM, func and vcix. A pass with MARKERS runs only when one of
+"""Step lower: 08-transformed.mlir -> TO_CUSTOM (the vector widths, then the target's lowering) -> 09-custom.mlir,
+the IR the TOG reads (the unit ops not yet instructions), -> TO_LLVM -> 10-lowered.mlir, nothing but LLVM, func and vcix. A pass with MARKERS runs only when one of
 them is in the module; with ctx.dump_passes, every pass's IR goes to 09-passes/, numbered in the order
 they ran."""
 import os
@@ -12,64 +12,66 @@ from .. import toolchain
 from ..contract.kernel_object import ITEMSIZE
 from ..contract.target import TargetError
 from ..driver import timer
-from ..driver.stage import INTERLEAVED, NotAPrefetchCandidate, SpadOverflow, StageError, dumps_passes
+from ..driver.stage import NotAPrefetchCandidate, SpadOverflow, StageError, dumps_passes
 from . import TargetPasses, expand, forbidden, forbidden_ops, names, pass_name
 from .utils import matmul
+from .utils.math_ops import RVV_MATH, RVV_NO_INSTRUCTION, MathUnlowered
 from .transforms import (
+    legalize_vectors, simplify_index_arithmetic, hoist_loop_invariants,
     place_transfer_waits, legalize_transfers, plan_copy_node, mark_runtime_attributes,
     lower_runtime_attributes, materialize_scratchpad_buffers)
 from .conversion import transfers_to_dma, pytorchsim_to_llvm
-from .analysis import verify_supported_math, verify_scratchpad_containment, verify_lane_values_stay_vector
+from .analysis import verify_scratchpad_containment, verify_lane_values_stay_vector
 from .conversion import to_vcix, pytorchsim_extern_to_vcix
 from .utils.ir_utils import module_facts, walk
 from .utils.register_groups import LaneBroadcastRefused, LaneReductionRefused
-from ..dialect.pytorchsim import GatherOp, LaneIdOp
+from ..dialect.pytorchsim import ConvertLayoutOp, GatherOp, LaneIdOp
 from .utils.bank_layout import DISTRIBUTED_REDUCTION_OP
 from ..targets.compiler import PassGateError
 from ..targets import target
 
-# Where the target's LOWER_PASSES run: every pytorchsim op its units compute is its own op after them.
+# Where the target's LOWER_PASSES run: every layout convert and every pytorchsim op its units compute is
+# its own op after them.
 TARGET_LOWER = TargetPasses("LOWER_PASSES", matmul.MATMUL_OPS + (
-    LaneIdOp.OPERATION_NAME, DISTRIBUTED_REDUCTION_OP, GatherOp.OPERATION_NAME))
+    LaneIdOp.OPERATION_NAME, DISTRIBUTED_REDUCTION_OP, GatherOp.OPERATION_NAME, ConvertLayoutOp.OPERATION_NAME))
 
 TO_CUSTOM = [
+    legalize_vectors,
+    simplify_index_arithmetic,
+    hoist_loop_invariants,
     TARGET_LOWER,
-    to_vcix,
-    pytorchsim_extern_to_vcix,
     place_transfer_waits,
     legalize_transfers,
     plan_copy_node,
     mark_runtime_attributes,
 ]
 
-# What TO_CUSTOM's and TO_LLVM's outputs must hold, checked once each list is done (the pipeline's
-# invariant checks, not passes); the scratchpad's containment is no check here: materialize-scratchpad-buffers
-# runs verify_scratchpad_containment first, as its precondition.
-CUSTOM_CHECKS = [verify_supported_math]
-
 TO_LLVM = [
+    to_vcix,
+    pytorchsim_extern_to_vcix,
     lower_runtime_attributes,
     materialize_scratchpad_buffers,
     transfers_to_dma,
     pytorchsim_to_llvm,
 ]
 
-
+# What TO_LLVM's output must hold, checked once it is done (the pipeline's invariant checks, not passes);
+# the scratchpad's containment is no check here: materialize-scratchpad-buffers runs verify_scratchpad_containment
+# first, as its precondition.
 LLVM_CHECKS = [verify_lane_values_stay_vector]
 
 
 def _to_custom(ctx, src, custom, passes, dump, subtarget, dims):
-    """TO_CUSTOM over 08-transformed.mlir into 09-custom.mlir, stamped with the dot widths and the order of
-    the matrix unit's stream it built at."""
+    """TO_CUSTOM over 08-transformed.mlir into 09-custom.mlir, stamped with the widths it built at."""
     from . import widths
     ctx.dot_widths.clear()
-    ctx.mxu_moved.clear()
     try:
-        run_module_passes(src, custom, passes, dump=dump, checks=CUSTOM_CHECKS,
+        run_module_passes(src, custom, passes, dump=dump,
                           forbids_extra=ctx.spec.extra,
                           subtarget=subtarget, descriptor_dims=dims, grid=ctx.grid_bound,
-                          lmul=ctx.lmul, dot_lmul=dict(ctx.dot_lmul), dot_widths=ctx.dot_widths,
-                          mxu_order=ctx.mxu_order, mxu_moved=ctx.mxu_moved,
+                          lmul=ctx.lmul, loop_lmul=dict(ctx.loop_lmul), dot_lmul=dict(ctx.dot_lmul),
+                          dot_widths=ctx.dot_widths, vlen=machine.VLEN_BITS,
+                          arg_numels={i: a.numel for i, a in enumerate(ctx.spec.args)},
                           arg_tensors=[(tuple(a.shape), ITEMSIZE[a.dtype]) for a in ctx.spec.args],
                           graph_prefetch=ctx.spec.graph_prefetch)
     except (SpadOverflow, NotAPrefetchCandidate) as e:
@@ -77,8 +79,7 @@ def _to_custom(ctx, src, custom, passes, dump, subtarget, dims):
         raise
     except Exception as e:  # noqa: BLE001
         raise StageError("lower", str(e), artifact=src, stderr=repr(e)) from e
-    widths.stamp_file(custom, dot_lmul=widths.decision(ctx.lmul, dot_lmul=ctx.dot_lmul)["dot_lmul"],
-                      mxu_order=ctx.mxu_order)
+    widths.stamp_file(custom, **widths.decision(ctx.lmul, ctx.loop_lmul, ctx.dot_lmul))
 
 
 def recipe():
@@ -94,7 +95,7 @@ def recipe():
 def run(ctx):
     """TO_CUSTOM then TO_LLVM, whose passes are dumped once the widths are settled. A lower from an input and
     widths an earlier lower of this run had writes the 09-custom.mlir, dumps and matmul streams TO_CUSTOM made
-    then (ctx.custom_kept, one per input, widths and stream order) instead of running it again."""
+    then (ctx.custom_kept, one per input and widths: the kernel's, each loop's and each stream's) instead of running it again."""
     src = ctx.path("08-transformed.mlir")
     custom = ctx.path("09-custom.mlir")
     out = ctx.path("10-lowered.mlir")
@@ -125,12 +126,12 @@ def run(ctx):
     ctx.log(f"[lower] TO_CUSTOM for {subtarget.name} ({', '.join(subtarget.isa)}): "
             + " -> ".join(names(passes)))
     with open(src) as f:
-        key = (f.read(), ctx.lmul, tuple(sorted(ctx.dot_lmul.items())), ctx.mxu_order)
+        key = (f.read(), ctx.lmul, tuple(sorted(ctx.loop_lmul.items())), tuple(sorted(ctx.dot_lmul.items())))
     if not hasattr(ctx, "custom_kept"):
         ctx.custom_kept = {}
     kept = ctx.custom_kept.get(key)
     if kept is not None:
-        text, dumped, streams, moved = kept
+        text, dumped, streams = kept
         for name, body in dumped:
             step[0] += 1
             with open(os.path.join(pass_dir, f"{step[0]:02d}-{name}.mlir"), "w") as f:
@@ -139,21 +140,16 @@ def run(ctx):
             f.write(text)
         ctx.dot_widths.clear()
         ctx.dot_widths.update(streams)
-        ctx.mxu_moved.clear()
-        ctx.mxu_moved.update(moved)
         mark[0] = time.perf_counter()
     else:
         _to_custom(ctx, src, custom, passes, dump, subtarget, dims)
         dumped = ([(n[3:-5], open(os.path.join(pass_dir, n)).read()) for n in sorted(os.listdir(pass_dir))]
                   if dumps_passes(ctx) else [])
-        ctx.custom_kept[key] = (open(custom).read(), dumped, dict(ctx.dot_widths), set(ctx.mxu_moved))
+        ctx.custom_kept[key] = (open(custom).read(), dumped, dict(ctx.dot_widths))
     ctx.log(f"[lower] TO_CUSTOM done ({', '.join(names(passes))})")
     if ctx.dot_widths:
         ctx.log("[lower] matmul streams: " + ", ".join(f"LMUL {w} in dot {n}"
                                                       for n, w in sorted(ctx.dot_widths.items())))
-    if ctx.mxu_moved or ctx.mxu_order != INTERLEAVED:
-        ctx.log(f"[lower] the matrix unit's stream in the {ctx.mxu_order} order"
-                + (f" ({len(ctx.mxu_moved)} block(s) interleaved)" if ctx.mxu_moved else ""))
     for why in kept_apart(custom):
         ctx.log(f"[lower] {matmul.KEPT_APART}: {why}")
 
@@ -182,10 +178,16 @@ def run(ctx):
     return out
 
 
-def run_module_passes(in_path, out_path, passes, dump=None, checks=(), **opts):
+def unlowered_math(names):
+    """Which of the op names `names` the base ISA has no instruction for: a math op outside RVV_MATH, and
+    RVV_NO_INSTRUCTION's."""
+    return sorted(n for n in names if n.startswith("math.") and n not in RVV_MATH or n in RVV_NO_INSTRUCTION)
+
+
+def run_module_passes(in_path, out_path, passes, dump=None, **opts):
     """Parse `in_path` once and run, in order, each pass that has no MARKERS or one of whose MARKERS is an op
-    of the module when its turn comes, then every check of `checks`; print once to `out_path`, or copy
-    `in_path` when no pass ran."""
+    of the module when its turn comes; print once to `out_path`, or copy `in_path` when no pass ran. Where the
+    target's passes end, what they left of FORBIDS and every math op the base ISA cannot run is refused."""
     from mlir.ir import Context, Module, Location
     ctx = Context()
     ctx.allow_unregistered_dialects = True
@@ -201,6 +203,13 @@ def run_module_passes(in_path, out_path, passes, dump=None, checks=(), **opts):
                     shown = ", ".join(f"{n} x{c}" for n, c, _ in left)
                     raise RuntimeError(f"{p} ({', '.join(names([p]))}) left {shown}, which every pass after "
                                        f"them assumes gone. First one: {left[0][2]}")
+                math = unlowered_math(ops_held(module))
+                if math:
+                    st = opts["subtarget"]
+                    raise MathUnlowered(
+                        f"{', '.join(math)} reached the end of {p} ({type(target(st)).__name__}) on "
+                        f"{st.name} (isa {', '.join(st.isa)}): the base ISA has no instruction for it, the "
+                        f"target's LOWER_PASSES do not lower it, and no expansion of it exists here")
                 continue
             if hasattr(p, "MARKERS") and held.isdisjoint(p.MARKERS):
                 continue
@@ -217,8 +226,6 @@ def run_module_passes(in_path, out_path, passes, dump=None, checks=(), **opts):
             if dump is not None:
                 dump(nm, module)
             held = {op.name for op in ops}
-        for check in checks:
-            check.run(module, **opts)
         out = module.operation.get_asm(enable_debug_info=True) if ran else None
 
     if out is None:

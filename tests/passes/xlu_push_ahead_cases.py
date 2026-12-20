@@ -57,7 +57,7 @@ def _lowered(queue):
                         "--workdir", w, "--to", "lower"], env=env, check=False,
                        capture_output=True)
         out = [f for f in sorted(os.listdir(os.path.join(w, "09-passes")))
-               if "convert-pytorchsim-to-pytorchsim-tpu" in f]
+               if f.endswith("-pytorchsim-lower-xlu-moves.mlir")]
         with ir.Context() as ctx, ir.Location.unknown():
             ctx.allow_unregistered_dialects = True
             m = ir.Module.parse(open(os.path.join(w, "09-passes", out[0])).read())

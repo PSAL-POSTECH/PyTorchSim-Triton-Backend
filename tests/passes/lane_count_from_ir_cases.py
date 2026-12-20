@@ -276,11 +276,11 @@ def fit_to_numel_cuts_a_lane_axis_by_the_modules_lanes():
     assert 384 in at128 and 384 not in at256, (at128, at256)
 
 
-MACHINE_FACTS = {"lanes", "vlen", "lmul", "loop_lmul"}
+MACHINE_FACTS = {"lanes"}
 
 
 def machine_facts_reach_only_the_passes_that_know_the_machine():
-    """Breaks if transform hands lanes/vlen/lmul/loop_lmul to a pass before MACHINE_KNOWN (rule 7):
+    """Breaks if transform hands the lanes to a pass before MACHINE_KNOWN, or the widths to any (rule 7):
     a recorder put first in every phase sees what each phase's passes are handed."""
     seen = {}
 
@@ -301,6 +301,7 @@ def machine_facts_reach_only_the_passes_that_know_the_machine():
     for i, (t, _) in enumerate(saved):
         want = MACHINE_FACTS if i >= first else set()
         assert seen[t] & MACHINE_FACTS == want, (t, sorted(seen[t]))
+        assert not seen[t] & {"vlen", "lmul", "loop_lmul"}, (t, sorted(seen[t]))
 
 
 CASES = [a_module_made_for_other_lanes_is_refused_at_transform,

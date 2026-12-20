@@ -3,8 +3,8 @@ how the run ended. What each stage does is in the module its STAGE_FN entry name
 
   triton-compile   frontend.py      kernel -> 01..07-regularized (a worker process)
   pytorchsim-compile
-    transform      transform.py     the common passes, then the target's TRANSFORM_PASSES -> 08-transformed
-    lower          lower.py         the target's LOWER_PASSES, then the common ones -> 09-custom,
+    transform      transform.py     the target-independent passes -> 08-transformed
+    lower          lower.py         the vector widths, the target's LOWER_PASSES, then the common ones -> 09-custom,
                                     then DMA and LLVM -> 10-lowered
     binary         codegen/         -> 11-<kernel>.elf, kernel.json
   tog (--tog)      togsim/          09-custom -> tog.so, tile types, cycle ELF
@@ -25,8 +25,7 @@ from . import machine
 from ..contract import failure
 from . import stats, timer
 from ..contract.stop import Reason, Refusal
-from .stage import (INTERLEAVED, LOWERING, Ctx, ExpectIrMismatch, NotAPrefetchCandidate, SpadOverflow,
-                    SpillNotAllowed, StageError)
+from .stage import Ctx, ExpectIrMismatch, NotAPrefetchCandidate, SpadOverflow, SpillNotAllowed, StageError
 from ..targets import target
 
 
@@ -96,7 +95,7 @@ STAGE_FN = {name: _run_of(name) for name in STAGE_MODULE}
 STAGE_DESC = {
     "triton-compile": "triton kernel -> TTGIR -> linalg/memref/scf.for",
     "pytorchsim-compile": "tts/linalg -> RISC-V ELF: transform, lower, binary",
-    "transform": "the tts-level backend: the common passes, then the target's TRANSFORM_PASSES",
+    "transform": "the tts-level backend: the target-independent passes",
     "lower": "matmul, vcix, xlu, descriptors -> DMA -> LLVM",
     "binary": "mlir-translate -> llc -> link RISC-V ELF",
     "tog": "the tile-operation-graph (TOG), the tile types and the cycle ELF (--tog)",
@@ -330,18 +329,6 @@ def _run_stages(spec, kernel_path, workdir, from_stage="triton-compile", to_stag
                 checked_ir.clear()
                 held = None
                 continue
-            if ctx.order_kept is not None:
-                (widths, cycles), ctx.order_kept = ctx.order_kept, None
-                _back_to_interleaved(ctx, widths)
-                said = (f"the lowering's order stops at {name} ({e}): the interleaved order stands at its "
-                        f"widths, {cycles} cycles")
-                print(f"{label} AGAIN  {said}; again from transform")
-                ctx.log(f"[retry] {said}; again from transform")
-                todo, i = _rewind_to(todo, i - 1, "transform")
-                _clear_expect_ir(ctx, todo[i:])
-                checked_ir.clear()
-                held = None
-                continue
             if held is not None:
                 return _report_held(ctx, spec, kernel_path, held, (name, e))
             _write_failure(ctx, name, e)
@@ -397,30 +384,21 @@ def _report_held(ctx, spec, kernel_path, held, later=None):
 
 
 def _judge_spills(ctx):
-    """The retry's step after a build: (the stage to build again from, why). The widths are judged
-    (_judge_widths), then, once they settle, the order of the matrix unit's stream (_judge_order)."""
-    again, said, kept = _judge_widths(ctx)
-    if not ctx.loops_settled:
-        return again, said
-    return _judge_order(ctx, again, said, kept)
-
-
-def _judge_widths(ctx):
-    """(the stage to build again from, why, the cycles of widths that settle or None). A first build that
-    spills nothing a narrower width relieves settles its widths. Any other is timed by gem5 (its tile cycles,
+    """The retry's step after a build: (the stage to build again from, why). A first build that spills
+    nothing a narrower width relieves settles its widths. Any other is timed by gem5 (its tile cycles,
     the one-trip loops promoted as they will run): a narrowing, spilling or not, that is not fewer than
     the widths before took brings those back, settled -- spills cost less than the narrower stream can;
     one that spills nothing and is fewer settles; one that spills has the places llc names narrowed
     (_narrow_for) and built again, at most max_retries() times. Settled, lower promotes the one-trip
     loops and builds once more. A kernel no TOG replays (a stop the tog stage declares) is narrowed on
-    its spills alone. While the lowering's order is judged (ctx.order_kept), a first build is timed too."""
+    its spills alone."""
     from ..togsim.measure import tile_cycles
     e, ctx.spills = ctx.spills, None
     best = ctx.retry_best
     narrowed_from = best is not None and best[1] is not None
-    if e is None and not narrowed_from and ctx.order_kept is None:
+    if e is None and not narrowed_from:
         ctx.loops_settled = True
-        return "lower", "the widths stand: lower promotes the one-trip loops", None
+        return "lower", "the widths stand: lower promotes the one-trip loops"
     try:
         cycles = tile_cycles(ctx)
     except Refusal as why:
@@ -430,66 +408,29 @@ def _judge_widths(ctx):
     if cycles is not None and narrowed_from and cycles >= best[1]:
         (ctx.lmul, loops, dots), ctx.loops_settled = best[0], True
         ctx.loop_lmul, ctx.dot_lmul = dict(loops), dict(dots)
-        return "transform", (f"narrower took {cycles} cycles, not fewer than {best[1]}: the widths "
-                             f"before stand"), best[1]
+        return "lower", (f"narrower took {cycles} cycles, not fewer than {best[1]}: the widths "
+                             f"before stand")
     if e is None:
         ctx.loops_settled = True
-        took = ("" if cycles is None else f"narrower took {cycles} cycles, fewer than {best[1]}, spilling nothing: "
-                if narrowed_from else f"{cycles} cycles, spilling nothing: ")
-        return "lower", f"{took}the widths stand: lower promotes the one-trip loops", cycles
+        took = "" if cycles is None else f"narrower took {cycles} cycles, fewer than {best[1]}, spilling nothing: "
+        return "lower", f"{took}the widths stand: lower promotes the one-trip loops"
     ctx.retry_best = ((ctx.lmul, dict(ctx.loop_lmul), dict(ctx.dot_lmul)), cycles)
     timed = cycles if cycles is not None else "untimed"
     if ctx.retries >= max_retries():
         ctx.loops_settled = True
-        return "lower", f"{ctx.retries} retries spent: the widths at {timed} cycles stand", cycles
+        return "lower", f"{ctx.retries} retries spent: the widths at {timed} cycles stand"
     ctx.retries += 1
     ctx.spill_last = None
     narrowed = _narrow_for(ctx, e)
     if narrowed is None:
         ctx.loops_settled = True
-        return "lower", f"{timed} cycles and nothing narrower to try: the widths stand", cycles
-    return narrowed[0], f"{timed} cycles with spills: {narrowed[1]}", None
-
-
-def _judge_order(ctx, again, said, kept):
-    """The settled widths' step, (the stage to build again from, why), by the order of the matrix unit's
-    stream. Widths that settle timed, after a spill, in the interleaved order of a build whose unit ops it
-    moved are kept aside, and the lowering's order is judged from the widest widths; when those settle,
-    the order whose widths gem5 timed at fewer cycles stands."""
-    if ctx.order_kept is None:
-        if ctx.order_tried or ctx.mxu_order != INTERLEAVED or not ctx.mxu_moved or kept is None or \
-                ctx.retry_best is None:
-            return again, said
-        ctx.order_kept, ctx.order_tried = ((ctx.lmul, dict(ctx.loop_lmul), dict(ctx.dot_lmul)), kept), True
-        _widest(ctx, LOWERING)
-        return "transform", (f"{said}, at {kept} cycles in the interleaved order: the lowering's order "
-                             f"from the widest widths")
-    (widths, cycles), ctx.order_kept = ctx.order_kept, None
-    if kept is not None and kept < cycles:
-        return again, (f"{said}; {kept} cycles in the lowering's order, fewer than the interleaved "
-                       f"order's {cycles}: the lowering's order stands")
-    _back_to_interleaved(ctx, widths)
-    took = "untimed" if kept is None else f"{kept} cycles"
-    return "transform", (f"{said}; the lowering's order {took}, not fewer than the interleaved order's "
-                         f"{cycles}: the interleaved order stands at its widths")
-
-
-def _widest(ctx, order):
-    """The retry from the start in `order`: the kernel's widest LMUL, no place narrowed, nothing timed."""
-    ctx.mxu_order, ctx.lmul, ctx.loop_lmul, ctx.dot_lmul = order, machine.ISA_MAX_LMUL, {}, {}
-    ctx.spill_kept, ctx.spill_last, ctx.retry_best, ctx.retries = set(), None, None, 0
-    ctx.loops_settled = False
-
-
-def _back_to_interleaved(ctx, widths):
-    """The interleaved order at the widths it settled at, settled."""
-    ctx.mxu_order, (ctx.lmul, loops, dots) = INTERLEAVED, widths
-    ctx.loop_lmul, ctx.dot_lmul, ctx.loops_settled = dict(loops), dict(dots), True
+        return "lower", f"{timed} cycles and nothing narrower to try: the widths stand"
+    return narrowed[0], f"{timed} cycles with spills: {narrowed[1]}"
 
 
 def max_retries():
-    """The builds a retry may add in one order of the matrix unit's stream: one per halving from the ISA's
-    widest LMUL to 1, as each retry halves at least the places it narrows (machine.ISA_MAX_LMUL)."""
+    """The builds a retry may add: one per halving from the ISA's widest LMUL to 1, as each retry
+    halves at least the places it narrows (machine.ISA_MAX_LMUL)."""
     from .machine import ISA_MAX_LMUL
     return ISA_MAX_LMUL.bit_length() - 1
 
@@ -510,17 +451,16 @@ def _narrow_for(ctx, e):
     first, each on its own: one whose own spills did not drop gets its width back and is kept
     (spill_kept). Then every place a narrower width may relieve is narrowed, together, to half its
     width: each width is timed, so none between is skipped. With none, a kernel the stack refuses (no
-    window, no room) narrows its widest streams, then the kernel's LMUL. A loop's width is legalize's
-    (transform), a stream's the matmul lowering's (lower)."""
+    window, no room) narrows its widest streams, then the kernel's LMUL. A loop's width is legalize's, a
+    stream's the matmul lowering's: both are lower's, so the stage built again from is always lower."""
     from ..codegen.build import narrowable
-    said, stages = [], set()
+    said = []
     places = {("loop", n): k for n, k in e.loop_spills.items()}
     places.update({("dot", n): k for n, k in e.dot_spills.items()})
     for place, width, before in ctx.spill_last or ():
         if places.get(place, 0) >= before:
             _set_width(ctx, place, width)
             ctx.spill_kept.add(place)
-            stages.add("transform" if place[0] == "loop" else "lower")
             said.append(f"LMUL {width} again in {place[0]} {place[1]} (narrower relieved none of its "
                         f"{before})")
     ctx.spill_last = None
@@ -532,10 +472,9 @@ def _narrow_for(ctx, e):
             new = max(1, width // 2)
             _set_width(ctx, place, new)
             ctx.spill_last.append((place, width, relieve[place]))
-            stages.add("transform" if place[0] == "loop" else "lower")
             said.append(f"LMUL {new} in {place[0]} {place[1]} ({relieve[place]})")
     if said:
-        return ("transform" if "transform" in stages else "lower"), ", ".join(said)
+        return "lower", ", ".join(said)
     widest = max(ctx.dot_widths.values(), default=1)
     if widest > 1:
         dots = [n for n, w in ctx.dot_widths.items() if w == widest]
@@ -544,7 +483,7 @@ def _narrow_for(ctx, e):
         return "lower", f"the stack refuses them: LMUL {widest // 2} in the widest streams {dots}"
     if ctx.lmul > 1:
         ctx.lmul //= 2
-        return "transform", f"LMUL {ctx.lmul}"
+        return "lower", f"LMUL {ctx.lmul}"
     return None
 
 
@@ -643,8 +582,7 @@ def _report_failure(ctx, spec, kernel_path, label, name, dt, e):
                 print(f"    {line}")
     print()
     print(f"  full log: {ctx.log_path}")
-    resume = ("transform" if ctx.lmul < machine.ISA_MAX_LMUL
-              and name in STEPS_OF["pytorchsim-compile"] else name)
+    resume = ("lower" if ctx.lmul < machine.ISA_MAX_LMUL and name in STEPS_OF["pytorchsim-compile"] else name)
     print(f"  resume  : pytorchsim-triton-compiler {kernel_path} --from {resume}")
 
 

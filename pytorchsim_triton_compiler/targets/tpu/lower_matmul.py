@@ -30,8 +30,8 @@ FORBIDS = mm.MATMUL_OPS
 MARKERS = FORBIDS
 
 # The operand formats the unit takes (the mxu ops' `format`): int8, 8-bit floats and bf16; 0 is no operand format
-# (an f32 operand is rounded to bf16 first, round_dot_operands). A pop's is FORMAT_F32 (singles) or FORMAT_INT8 (int32).
-FORMAT_F32, FORMAT_INT8, FORMAT_E4M3, FORMAT_BF16 = 0, 1, 2, 3
+# (an f32 operand is rounded to bf16 first, round_dot_operands). A pop's is POP_SINGLES (f32) or FORMAT_INT8 (int32).
+POP_SINGLES, FORMAT_INT8, FORMAT_E4M3, FORMAT_BF16 = 0, 1, 2, 3
 FORMAT_E5M2 = FORMAT_E4M3 | E5M2_RD
 
 
@@ -555,7 +555,7 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
         if pack > 1:
             u.a, u.b = (lib_pack.pack(x, op) for x in (u.a, u.b))
         u.word_pad = zero_of(i32)
-        u.pad, u.acc_pad = zero_of(elt), zero_of(acc_elt)
+        u.acc_pad = zero_of(acc_elt)
         if u.k_rows < lanes:
             u.live = _live_lanes(word_ty, u.k_rows)
 
@@ -1359,11 +1359,7 @@ def _words(u, bank, at, rows=None):
     if rows == 0:
         return u.zero
     n = rows // u.pack
-    if u.pack == 1:
-        got = bitcast(transfer_read(ir.VectorType.get([n], u.vec.element_type), bank, at, u.pad,
-                                    True), ir.VectorType.get([n], u.word.element_type))
-    else:
-        got = transfer_read(ir.VectorType.get([n], u.word.element_type), bank, at, u.word_pad, True)
+    got = transfer_read(ir.VectorType.get([n], u.word.element_type), bank, at, u.word_pad, True)
     if n == u.words:
         return got
     return vector.InsertStridedSliceOp(got, u.zero, [0], [1]).result
@@ -1431,7 +1427,7 @@ def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False
     for row in range(0, u.rows, u.words):
         live = max(0, min(u.words, m_rows - row))
         for upper in (False, True)[:u.regs]:
-            fmt = FORMAT_INT8 if int32 else FORMAT_F32
+            fmt = FORMAT_INT8 if int32 else POP_SINGLES
             got = bitcast(_on(MxuPopOp(u.word, u.rvl, upper, fmt), array, dual and int32).result, u.acc)
             if dual and not int32:
                 more = bitcast(_on(MxuPopOp(u.word, u.rvl, upper, fmt), 1).result, u.acc)

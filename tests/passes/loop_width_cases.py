@@ -225,13 +225,13 @@ def _judged(builds):
 
 def a_narrowing_that_takes_no_fewer_cycles_brings_the_widths_before_back():
     ctx, said = _judged([(10, 100), (5, 120)])          # fewer spills, more cycles: the sort kernel on #380
-    assert ctx.loops_settled and ctx.loop_lmul == {} and said[-1][0] == "transform", (ctx, said)
+    assert ctx.loops_settled and ctx.loop_lmul == {} and said[-1][0] == "lower", (ctx, said)
     assert "narrower took 120 cycles, not fewer than 100" in said[-1][1], said
 
 
 def a_narrowing_that_spills_nothing_and_takes_more_cycles_brings_the_widths_before_back():
     ctx, said = _judged([(2, 2963), (0, 3064)])         # the int8 GEMM of M 1024, N 256, K 2048 on tpuv6e
-    assert ctx.loops_settled and ctx.loop_lmul == {} and said[-1][0] == "transform", (ctx, said)
+    assert ctx.loops_settled and ctx.loop_lmul == {} and said[-1][0] == "lower", (ctx, said)
     assert "narrower took 3064 cycles, not fewer than 2963" in said[-1][1], said
 
 

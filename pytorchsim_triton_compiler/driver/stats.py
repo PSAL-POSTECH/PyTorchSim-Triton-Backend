@@ -6,16 +6,17 @@ FILENAME = "08-quality.json"
 
 
 def count(module):
-    """What this compile moves, off the live module: DMA loads and stores, and the moves the subtarget
-    target's units make -- the neutral DISTRIBUTED_REDUCTION_OP (a lane reduce) and every op of the
-    target's own dialect that touches memory (a view does not), by op name."""
-    from ..dialect.pytorchsim import TransferOp, is_load, is_memory_effect_free, is_target_op
+    """What this compile moves, off the live module: DMA loads and stores, and the moves the subtarget target's
+    units make -- DISTRIBUTED_REDUCTION_OP, every layout convert and every op of the target's own dialect that
+    touches memory (a view does not), by op name."""
+    from ..dialect.pytorchsim import ConvertLayoutOp, TransferOp, is_load, is_memory_effect_free, is_target_op
     from ..passes.utils.bank_layout import DISTRIBUTED_REDUCTION_OP
     from ..passes.utils.ir_utils import walk
 
     got = {"loads": 0, "stores": 0, "moves": {}}
     for op in walk(module.operation):
-        if op.name == DISTRIBUTED_REDUCTION_OP or (is_target_op(op) and not is_memory_effect_free(op)):
+        if (op.name in (DISTRIBUTED_REDUCTION_OP, ConvertLayoutOp.OPERATION_NAME)
+                or (is_target_op(op) and not is_memory_effect_free(op))):
             got["moves"][op.name] = got["moves"].get(op.name, 0) + 1
             continue
         if op.name != TransferOp.OPERATION_NAME:

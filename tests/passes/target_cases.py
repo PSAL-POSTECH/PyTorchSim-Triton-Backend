@@ -11,7 +11,7 @@ sys.path.insert(0, ROOT)
 from pytorchsim_triton_compiler.contract import target as _target  # noqa: E402
 from pytorchsim_triton_compiler import targets  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu import compiler as tpu  # noqa: E402
-from pytorchsim_triton_compiler.passes import lower, transform  # noqa: E402
+from pytorchsim_triton_compiler.passes import TargetPasses, lower, transform  # noqa: E402
 from pytorchsim_triton_compiler.targets import target  # noqa: E402
 from pytorchsim_triton_compiler.targets.compiler import PassGateError, Target  # noqa: E402
 
@@ -32,7 +32,12 @@ def _refused(fn):
 
 def the_tpu_target_is_the_v6e_s_and_the_passes_that_ask_it_open_to_custom():
     assert type(target(_machine("v", "pytorchsim_tpuv6e"))) is tpu.TpuTarget
-    assert lower.TO_CUSTOM[0] is lower.TARGET_LOWER and transform.TARGET_TRANSFORM in transform.PHASES[-1][1]
+    t = tpu.TpuTarget()
+    assert lower.TARGET_LOWER in lower.TO_CUSTOM
+    assert [m.__name__.rsplit('.', 1)[-1] for m in t.LOWER_PASSES] == [
+        "lower_convert", "lower_matmul", "lower_vector_functions", "lower_distributed_reduction", "lower_gather",
+        "lower_xlu_moves", "lower_round_convert", "lower_extremes", "schedule_mxu_stream",
+        "schedule_vpu_stream"], t.LOWER_PASSES
 
 
 def every_accelerator_a_target_lists_runs_that_target():
@@ -61,14 +66,13 @@ def a_target_missing_an_abstract_member_is_refused_when_it_is_made_naming_what_i
         said = str(e)
     else:
         raise AssertionError("made")
-    lacks = ("INDEX_KEY", "insn", "walk", "sram_footprints", "TRANSFORM_PASSES", "DIALECT")
+    lacks = ("INDEX_KEY", "insn", "walk", "sram_footprints", "LOWER_PASSES", "DIALECT")
     assert all(m in said for m in lacks), said
     assert "DMA_DIMS" not in said and "lower_transfers" not in said, said
 
 
-def the_transform_asks_the_target_once_the_machine_is_known():
-    first = [title for title, _ in transform.PHASES].index(transform.MACHINE_KNOWN)
-    assert any(transform.TARGET_TRANSFORM in ps for _, ps in transform.PHASES[first:])
+def the_transform_runs_no_pass_of_the_target():
+    assert not any(isinstance(p, TargetPasses) for _, ps in transform.PHASES for p in ps)
 
 
 # A target that writes only Target's abstract members (data movement, bank view, layout conversions),
@@ -86,7 +90,7 @@ class Minimal(Target):
     DMA_DIMS, INDEX_KEY = TPU.DMA_DIMS, TPU.INDEX_KEY
     DIALECT = TPU.DIALECT
 
-    TRANSFORM_PASSES = TPU.TRANSFORM_PASSES
+    LOWER_PASSES = TPU.LOWER_PASSES[:1]
 
     def lower_transfers(self, *a):
         TPU.lower_transfers(*a)
@@ -122,7 +126,7 @@ def a_target_that_writes_only_the_abstract_members_runs_a_kernel_that_needs_no_u
 
 def a_unit_op_the_target_does_not_lower_is_refused_by_the_pass_that_asks_it():
     said = _minimal("smoke/gemm.py")
-    assert "the target's LOWER_PASSES () left" in said, said[-3000:]
+    assert "the target's LOWER_PASSES (pytorchsim-lower-convert) left" in said, said[-3000:]
     assert "pytorchsim.dot" in said, said[-3000:]
 
 
@@ -155,15 +159,17 @@ def the_stage_list_and_the_log_name_the_passes_that_ask_the_target():
     env = dict(os.environ, PYTORCHSIM_COMPILE_TARGET="tpuv6e")
     out = subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"),
                           "--list-stages"], env=env, capture_output=True, text=True).stdout
-    from pytorchsim_triton_compiler.passes import pass_name
-    named = " -> ".join(pass_name(m) for m in tpu.TpuTarget().LOWER_PASSES)
-    assert named in out, out
+    assert ("pytorchsim-lower-convert -> pytorchsim-lower-matmul -> pytorchsim-lower-vector-functions -> "
+            "pytorchsim-lower-distributed-reduction -> pytorchsim-lower-gather -> pytorchsim-lower-xlu-moves -> "
+            "pytorchsim-lower-round-convert -> pytorchsim-lower-extremes -> pytorchsim-schedule-mxu-stream -> "
+            "pytorchsim-schedule-vpu-stream -> pytorchsim-place-transfer-waits") in out, out
+    assert "-> 09-custom.mlir" in out and "convert-to-vcix -> convert-pytorchsim-extern-to-vcix -> " in out, out
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"),
                         os.path.join(ROOT, "tests", "cases", "smoke", "gemm.py"), "--workdir", d,
                         "--to", "lower"], env=env, capture_output=True, check=True)
         log = open(os.path.join(d, "stage.log")).read()
-    assert "[lower] TO_CUSTOM for tpuv6e " in log and "convert-pytorchsim-to-pytorchsim-tpu" in log
+    assert "[lower] TO_CUSTOM for tpuv6e " in log and "pytorchsim-lower-matmul" in log
 
 
 def a_target_s_dialect_is_registered_from_its_own_directory():
@@ -233,6 +239,7 @@ def a_target_s_lane_reduces_are_stated_once_and_the_anchor_reads_them_by_its_dia
     folds = pytorchsim.cross_lane_folds(pytorchsim_tpu.DIALECT)
     assert xlu.XLU_FOLDS == {name: f.fold for name, f in folds.items()}, xlu.XLU_FOLDS
     assert xlu.XLU_FOLDS_DROPPING_NAN == {"arith.maxnumf", "arith.minnumf"}, xlu
+    assert frontend.anchor_options() == f"target={pytorchsim_tpu.DIALECT}"
     try:
         pytorchsim.cross_lane_folds("pytorchsim_notarget")
     except ValueError:
@@ -251,7 +258,7 @@ def a_pass_s_mlir_name_is_one_rule_of_its_file_name():
     from pytorchsim_triton_compiler.passes import forbids, pass_name
     to_llvm = "pytorchsim_triton_compiler.passes.conversion.pytorchsim_to_llvm"
     assert pass_name(to_llvm) == "convert-pytorchsim-to-llvm"
-    assert pass_name("convert_pytorchsim_to_pytorchsim_tpu") == "convert-pytorchsim-to-pytorchsim-tpu"
+    assert pass_name("convert_a_to_b") == "convert-a-to-b"
     assert pass_name("vectorize") == "pytorchsim-vectorize"
     assert pass_name("arith_cleanup") == "pytorchsim-arith-cleanup"
     assert forbids("pytorchsim-legalize-vectors")[0] and forbids("pytorchsim-legalize-vectors")[2]
@@ -264,7 +271,7 @@ CASES = [the_tpu_target_is_the_v6e_s_and_the_passes_that_ask_it_open_to_custom,
          every_accelerator_a_target_lists_runs_that_target,
          an_isa_naming_no_accelerator_or_an_unknown_one_has_no_target,
          a_target_missing_an_abstract_member_is_refused_when_it_is_made_naming_what_it_lacks,
-         the_transform_asks_the_target_once_the_machine_is_known,
+         the_transform_runs_no_pass_of_the_target,
          a_target_that_writes_only_the_abstract_members_runs_a_kernel_that_needs_no_unit,
          a_unit_op_the_target_does_not_lower_is_refused_by_the_pass_that_asks_it,
          a_subtarget_without_a_target_is_refused_before_any_stage_runs,

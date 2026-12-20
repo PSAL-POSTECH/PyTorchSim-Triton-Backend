@@ -39,5 +39,5 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "float32", (1, C)), Arg("o", OUT, "float32", (1,))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=1e-4, atol=1e-4,
     # THE IN-LANE STEP IS THE CLAIM: one vector reduce over a lane's 64 elements.
-    expect_ir={"08-transformed.mlir": {"vector.multi_reduction": 1}},
+    expect_ir={"09-passes/03-pytorchsim-hoist-loop-invariants.mlir": {"vector.multi_reduction": 1}},
 )

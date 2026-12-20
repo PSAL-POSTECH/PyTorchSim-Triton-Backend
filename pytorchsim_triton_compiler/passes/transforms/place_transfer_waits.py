@@ -1,6 +1,6 @@
 """pytorchsim-place-transfer-waits: every transfer, async since convert-tts-to-pytorchsim made it, takes its
 semaphore and its wait where the tile is first needed (whole-tile loads started together: where the first is),
-among the final readers (once the target's ops are instructions, before the descriptor cuts a transfer);
+among the final readers (once the target's ops are its unit ops, before the descriptor cuts a transfer);
 a store in flight is waited before its free."""
 
 import math

@@ -94,8 +94,8 @@ SPEC = KernelSpec(
     grid=(1,), reference=reference, make_inputs=make_inputs,
     # ONE GATHER, AND THE ROW IS WIDE. Drop either masked arm and the index row
     # folds into the predicate, the move disappears and nothing is pinned.
-    expect_ir={"08-transformed.mlir": {"pytorchsim_tpu.xlu_move": 0,
-                                       "pytorchsim.distributed_reduction": 0},
+    expect_ir={"09-passes/01-pytorchsim-lower-convert.mlir": {"pytorchsim_tpu.xlu_move": 0,
+                                                              "pytorchsim.distributed_reduction": 0},
                "09-custom.mlir": {"delinearize": 0, "subview": 24}},
     expect_stage="togcheck",
 )

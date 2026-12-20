@@ -12,6 +12,7 @@ os.environ.setdefault("PYTORCHSIM_COMPILE_TARGET", suite_target.NAME)
 from pytorchsim_triton_compiler import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
+from pytorchsim_triton_compiler.driver import machine  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu import lower_convert, lower_dma  # noqa: E402,F401
 from pytorchsim_triton_compiler.passes.utils.descriptor import read_delinearization  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
@@ -49,7 +50,7 @@ def _lowered(g, d):
     machine._LAZY["SUBTARGET"] = target.parse(dict(said, dma_load_latency_cycles=HOLD), "<case>")
     kv = 128 // g
     m = Module.parse(_MOD.format(n=kv * d, kv=kv, g=g, d=d))
-    lower_convert.run(m, 128)
+    lower_convert.run(m, subtarget=machine.subtarget())
     ops = list(walk(m.operation))
     moves = sum(1 for o in ops if o.name == "pytorchsim_tpu.xlu_move")
     tx = [o for o in ops if o.name == "pytorchsim.transfer"]

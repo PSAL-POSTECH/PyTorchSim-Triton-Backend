@@ -20,7 +20,7 @@ from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu.pytorchsim_tpu import MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp
 from pytorchsim_triton_compiler.targets.tpu import schedule_mxu_stream as sched  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import convert_pytorchsim_to_pytorchsim_tpu  # noqa: E402
+from pytorchsim_triton_compiler.targets.tpu import lower_matmul  # noqa: E402
 from pytorchsim_triton_compiler.passes import pass_name  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import trip_count  # noqa: E402
 from pytorchsim_triton_compiler.driver.stage import INTERLEAVED, LOWERING  # noqa: E402
@@ -43,8 +43,8 @@ EPI = os.path.join(ROOT, "tests", "cases", "mechanism", "tile", "tile_gemm_epilo
 WIDE = os.path.join(ROOT, "tests", "cases", "mechanism", "tile", "tile_gemm_wide_tile_grid.py")
 # bf16 M 32, K 2048: K pairs in a loop, each staging its panel of eight pushes (two registers a group)
 FEW = os.path.join(ROOT, "tests", "cases", "mechanism", "tile", "tile_gemm_streamed_few_inputs.py")
-LOWER_DUMP = f"01-{pass_name(convert_pytorchsim_to_pytorchsim_tpu)}.mlir"
-SCHED_DUMP = f"02-{pass_name(sched)}.mlir"
+LOWER_DUMP = f"{pass_name(lower_matmul)}.mlir"
+SCHED_DUMP = f"{pass_name(sched)}.mlir"
 _LOWERED = {}
 UNIT = (MxuPrepOp.OPERATION_NAME, MxuPushOp.OPERATION_NAME, MxuMatmulOp.OPERATION_NAME,
         MxuPopOp.OPERATION_NAME)
@@ -59,7 +59,9 @@ def _lowered(kernel):
                             "--workdir", d, "--to", "lower"], check=True, capture_output=True,
                            env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=MXU,
                                     PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
-            got = [os.path.join(d, "09-passes", LOWER_DUMP), os.path.join(d, "09-passes", SCHED_DUMP),
+            dumps = {n.split("-", 1)[1]: n for n in os.listdir(os.path.join(d, "09-passes"))}
+            got = [os.path.join(d, "09-passes", dumps.get(LOWER_DUMP, LOWER_DUMP)),
+                   os.path.join(d, "09-passes", dumps.get(SCHED_DUMP, SCHED_DUMP)),
                    os.path.join(d, "09-custom.mlir")]
             _LOWERED[kernel] = tuple(open(p).read() if os.path.exists(p) else None for p in got)
     return _LOWERED[kernel]

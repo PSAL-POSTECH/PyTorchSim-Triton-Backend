@@ -14,11 +14,6 @@ SPAD_SPACE = 1
 DISTRIBUTED_REDUCTION_OP = "pytorchsim.distributed_reduction"
 REDUCTION_BY = "by"
 
-#: A discardable marker on a target's own move whose pairs leave every lane holding the same row:
-#: verify-lane-uniformity takes such a write into a UNIFORM buffer, as it takes a DISTRIBUTED_REDUCTION_OP.
-EVERY_LANE = "pytorchsim.every_lane"
-
-
 def need_per_lane(numel, lane_size, vectorlane):
     """Elements one lane actually HOLDS of a `numel`-element tile: its rows, once per lane round of
     a lane axis longer than the machine -- a last, partial lane round as deep as a whole one, since

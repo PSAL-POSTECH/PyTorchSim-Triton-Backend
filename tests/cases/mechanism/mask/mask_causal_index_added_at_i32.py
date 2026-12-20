@@ -40,6 +40,6 @@ SPEC = KernelSpec(
     constexprs={"M": M, "N": N},
     args=[Arg("x", IN, "float32", (M, N)), Arg("o", OUT, "float32", (M, N))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=0, atol=0,
-    expect_ir={"08-transformed.mlir": {"arith.index_castui": 3},
+    expect_ir={"09-passes/03-pytorchsim-hoist-loop-invariants.mlir": {"arith.index_castui": 3},
                "11-kernel.s": {"e64, m8": 1}},
 )

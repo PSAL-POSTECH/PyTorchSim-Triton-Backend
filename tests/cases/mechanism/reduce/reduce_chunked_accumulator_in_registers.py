@@ -43,5 +43,5 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "float32", (N,)), Arg("o", OUT, "float32", (1, 1))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=1e-4, atol=1e-4,
     # THE CARRY IS THE CLAIM: the block loop carries the accumulator (a second iter_args, one scf.yield).
-    expect_ir={"08-transformed.mlir": {"iter_args": 2, "scf.yield": 1}},
+    expect_ir={"09-passes/03-pytorchsim-hoist-loop-invariants.mlir": {"iter_args": 2, "scf.yield": 1}},
 )

@@ -13,7 +13,6 @@ from pytorchsim_triton_compiler.targets.tpu import lower_vector_functions as v6_
 from pytorchsim_triton_compiler.passes.utils import math_ops
 from pytorchsim_triton_compiler.passes import lower
 from pytorchsim_triton_compiler.passes.transforms import expand_unsupported_ops
-from pytorchsim_triton_compiler.passes.analysis import verify_supported_math
 
 _EXP = "mechanism/ops/ops_exp_on_the_eup.py"
 
@@ -38,7 +37,7 @@ got["math"] = sorted(n for n in lower.ops_in_file(os.path.join(d, "08-transforme
 try:
     lower.run_module_passes(os.path.join(d, "08-transformed.mlir"),
                             os.path.join(d, "09-custom.mlir"), lower.TO_CUSTOM, subtarget=t,
-                            checks=lower.CUSTOM_CHECKS,
+                            vlen=t.vlen_bits, lmul=1, loop_lmul={}, arg_numels={},
                             descriptor_dims=lower_dma.DMA_DIMS)
 except Exception as e:
     got["refused"] = str(e)
@@ -62,8 +61,8 @@ def shared_code_names_no_function_of_a_vector_unit():
     assert not any(o.startswith("math.") for o in lower.TARGET_LOWER.FORBIDS)
     assert not set(v6_vf.SFU_FUNCTIONS) & set(expand_unsupported_ops.FORBIDS), expand_unsupported_ops.FORBIDS
     assert set(v6_vf.SFU_FUNCTIONS) <= set(v6_vf.FORBIDS) <= set(v6_vf.MARKERS)
-    markers = set(verify_supported_math.MARKERS)
-    assert set(v6_vf.SFU_FUNCTIONS) <= markers and not set(math_ops.RVV_MATH) & markers
+    assert lower.unlowered_math(v6_vf.SFU_FUNCTIONS) == sorted(v6_vf.SFU_FUNCTIONS)
+    assert lower.unlowered_math(math_ops.RVV_MATH) == []
 
 
 def convert_unsupported_ops_derives_what_derive_builds_and_leaves_the_rest():
@@ -88,26 +87,14 @@ def an_sfu_without_a_function_leaves_it_to_be_refused_naming_its_lowering():
     got = _compile(_EXP, "math.exp")
     assert got["transform"] == 0 and got["math"] == ["math.exp"], got
     said = got.get("refused", "")
-    assert verify_supported_math.NAME in said and "math.exp" in said and "LOWER_PASSES" in said, got
+    assert "math.exp" in said and "LOWER_PASSES" in said, got
     assert "do not lower it" in said, said
 
 
 def a_remainder_the_isa_has_no_instruction_for_is_refused_by_name():
-    """Breaks if arith.remf leaves convert-pytorchsim-extern-to-vcix's MARKERS: llc then makes each element a
-    fmodf call and the compile dies in ld, naming nothing."""
-    from mlir import ir
-    from pytorchsim_triton_compiler.driver import machine
-    with ir.Context(), ir.Location.unknown():
-        m = ir.Module.parse("func.func @f(%a: vector<16xf32>, %b: f32) -> (vector<16xf32>, f32) {\n"
-                            "  %r = arith.remf %a, %a : vector<16xf32>\n"
-                            "  %s = arith.remf %b, %b : f32\n"
-                            "  return %r, %s : vector<16xf32>, f32\n}")
-        try:
-            verify_supported_math.run(m, subtarget=machine.subtarget())
-        except NotImplementedError as e:
-            assert "arith.remf" in str(e), e
-            return
-    raise AssertionError("arith.remf reached the end of convert-pytorchsim-extern-to-vcix unrefused")
+    """Breaks if arith.remf leaves RVV_NO_INSTRUCTION: llc then makes each element a fmodf call and the
+    compile dies in ld, naming nothing."""
+    assert lower.unlowered_math(["arith.remf", "arith.addf", "math.absf", "math.exp"]) == ["arith.remf", "math.exp"]
 
 
 CASES = [shared_code_names_no_function_of_a_vector_unit,

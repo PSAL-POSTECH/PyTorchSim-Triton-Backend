@@ -4,26 +4,28 @@ from ...contract import copy_node
 from . import pytorchsim_tpu
 from ..compiler import Target
 from . import (
-    convert_pytorchsim_to_pytorchsim_tpu, xlu, lower_convert, lower_dma, lower_fp8_convert, lower_vector_functions,
-    round_dot_operands, schedule_mxu_stream, schedule_vpu_loads, schedule_vpu_stream, to_vcix)
+    xlu, lower_convert, lower_dma, lower_distributed_reduction, lower_extremes, lower_gather, lower_matmul,
+    lower_round_convert, lower_vector_functions, lower_xlu_moves, schedule_mxu_stream, schedule_vpu_stream,
+    to_vcix)
 
 
 class TpuTarget(Target):
     """The TPU: the 20-slot descriptor DMA, the XLU's moves, the MXU, SFU, lane-index unit and XLU rules, the
-    MXU's, EUP's and loads' schedules, and the resident operands' order (contract/copy_node)."""
+    MXU's and EUP's schedules, and the resident operands' order (contract/copy_node).
 
-    TENSOR_PASSES = (round_dot_operands,)
-    TRANSFORM_PASSES = (lower_convert,)
-    LOWER_PASSES = (convert_pytorchsim_to_pytorchsim_tpu, schedule_mxu_stream, schedule_vpu_stream,
-                    schedule_vpu_loads)
+    LOWER_PASSES: the layout converts onto the XLU, then one rule per op family of the units, in order: the
+    MXU's dots, the SFU's and lane-index unit's functions, the XLU's reductions, gathers and moves, then a
+    round, clamp and cast as one rounding convert and the Misc unit's minimum and maximum, last so that it
+    takes those the rules before made too; then the MXU's and EUP's schedules."""
+
+    LOWER_PASSES = (lower_convert, lower_matmul, lower_vector_functions, lower_distributed_reduction,
+                    lower_gather, lower_xlu_moves, lower_round_convert, lower_extremes, schedule_mxu_stream,
+                    schedule_vpu_stream)
 
     DMA_DIMS = lower_dma.DMA_DIMS
     INDEX_KEY = lower_dma.INDEX_KEY
     TO_VCIX = to_vcix.TO_VCIX
     DIALECT = pytorchsim_tpu.DIALECT
-    TRANSPOSED_WEIGHTS = True
-    FP8_WEIGHTS = True
-    K_BOUND_WEIGHTS = True
 
     def lower_transfers(self, module, transfers, vectorlane):
         lower_dma.lower_transfers(module, transfers, vectorlane)
@@ -39,9 +41,6 @@ class TpuTarget(Target):
 
     def max_lmul(self, loop):
         return lower_vector_functions.max_lmul(loop)
-
-    def converts_fp8(self, subtarget):
-        return lower_fp8_convert.converts(subtarget)
 
     def prefetch_order(self, candidates):
         return copy_node.prefetch_order(candidates)

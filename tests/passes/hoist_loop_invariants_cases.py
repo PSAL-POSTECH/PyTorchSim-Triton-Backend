@@ -11,7 +11,7 @@ toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.passes.transforms import legalize_vectors, hoist_loop_invariants
 from pytorchsim_triton_compiler.passes.transforms import place_transfer_waits
-from pytorchsim_triton_compiler.passes import lower, transform
+from pytorchsim_triton_compiler.passes import lower
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 
 ROW = "memref<4xf32, 1>"
@@ -169,9 +169,8 @@ def a_load_through_a_collapse_shape_of_a_written_root_stays():
 def the_pass_runs_after_legalize_and_before_the_waits():
     """No wait stands between a transfer and its readers while it runs: place-transfer-waits runs in
     TO_CUSTOM. Legalize leaves the strip loops it hoists out of; between them may run what makes no loop."""
-    ps = dict(transform.PHASES)[transform.MACHINE_KNOWN]
-    assert ps.index(legalize_vectors) < ps.index(hoist_loop_invariants), ps
-    assert place_transfer_waits in lower.TO_CUSTOM, lower.TO_CUSTOM
+    ps = lower.TO_CUSTOM
+    assert ps.index(legalize_vectors) < ps.index(hoist_loop_invariants) < ps.index(place_transfer_waits), ps
 
 
 CASES = [a_row_value_and_its_broadcast_leave_the_strip_loop,

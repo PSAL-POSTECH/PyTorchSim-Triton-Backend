@@ -36,5 +36,5 @@ SPEC = KernelSpec(
     grid=(1,), reference=reference, make_inputs=make_inputs,
     # THE WIDTH IS THE CLAIM: narrower, and the refusal it pins cannot fire.
     # The claim is the WIDTH, not an SSA number: %n moves when allocation does.
-    expect_ir={"08-transformed.mlir": {"math.sin": 1, ": vector<64xf32>": 1}},
+    expect_ir={"09-passes/03-pytorchsim-hoist-loop-invariants.mlir": {"math.sin": 1, ": vector<64xf32>": 1}},
 )

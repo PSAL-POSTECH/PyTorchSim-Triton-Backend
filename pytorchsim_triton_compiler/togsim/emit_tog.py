@@ -91,7 +91,7 @@ def emit_tile_types(spec, workdir):
 
 
 def _skeleton(workdir, on_chip=()):
-    """The kernel object's post-vcix IR with its program ids lowered and its skeleton built, moving no argument
+    """The kernel object's 09-custom IR, its unit ops encoded, with its program ids lowered and its skeleton built, moving no argument
     `on_chip` names, the tile ids stamped into the file: (context, module, compute types, held loads, what the
     copy-node plan said)."""
     import pytorchsim_triton_compiler  # noqa: F401
@@ -99,6 +99,7 @@ def _skeleton(workdir, on_chip=()):
     from . import build_skeleton as bs
     from . import cycle_table as ct
     from .build_tog import ir
+    from ..passes.conversion.to_vcix import encode
     from ..passes.utils.liveness import lower_program_ids
 
     postvcix = kernel_object.artifact(workdir, "post_vcix_ir")
@@ -106,6 +107,7 @@ def _skeleton(workdir, on_chip=()):
     ctx.allow_unregistered_dialects = True
     with ctx:
         module = ir.Module.parse(open(postvcix).read(), ctx)
+        encode(module, machine.subtarget())
         lower_program_ids(module)
         why = copy_node_why(module)
         held = bs.held_loads(module)

@@ -6,6 +6,9 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import suite_target  # noqa: E402
+os.environ.setdefault("PYTORCHSIM_COMPILE_TARGET", suite_target.NAME)
 from pytorchsim_triton_compiler import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
@@ -15,7 +18,7 @@ from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu import lower_convert  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu.xlu import XLU_TRANSPOSE, plan_of
 from pytorchsim_triton_compiler.targets.tpu.xlu_move import MODE_ATTR, ROUNDS_ATTR, XLU_MOVE_OP
-from pytorchsim_triton_compiler.passes.utils.bank_layout import EVERY_LANE  # noqa: E402
+from pytorchsim_triton_compiler.driver import machine  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import indexing_maps, walk  # noqa: E402
 from pytorchsim_triton_compiler.passes.transforms import materialize_layouts  # noqa: E402
 
@@ -35,17 +38,16 @@ BROADCAST = f"""
 
 
 def _lowered(args, body):
-    """`(move mode, whether it says EVERY_LANE, rounds)` of every move and the view class of every op,
+    """`(move mode, rounds)` of every move and the view class of every op,
     after lower_convert ran on a function of `args` and `body`."""
     with ir.Context() as ctx, ir.Location.unknown():
         ctx.allow_unregistered_dialects = True
         m = ir.Module.parse(f"func.func @f({args}) {{\n{body}\n  return\n}}\n")
-        lower_convert.run(m, lanes=LANES)
+        lower_convert.run(m, subtarget=machine.subtarget())
         assert m.operation.verify()
         ops = [o for o in walk(m.operation)]
         none = ir.ArrayAttr.get([])
         moves = [(ir.StringAttr(o.attributes[MODE_ATTR]).value,
-                  EVERY_LANE in o.attributes,
                   [tuple(ir.DenseI64ArrayAttr(r))
                    for r in ir.ArrayAttr(o.attributes.get(ROUNDS_ATTR, none))])
                  for o in ops if o.name == XLU_MOVE_OP]
@@ -58,7 +60,7 @@ def a_column_into_a_uniform_row_is_no_crossing():
     moves, _ = _lowered(f"%c: memref<16xf32, 1>, %u: {U}", f"""
   "pytorchsim.convert_layout"(%c, %u) <{{dst_perm = array<i64: 0, 1>, src_perm = array<i64: 0>}}>
       : (memref<16xf32, 1>, {U}) -> ()""")
-    assert [(k, e, len(r)) for k, e, r in moves] == [("gather", True, 1)], moves
+    assert [(k, len(r)) for k, r in moves] == [("gather", 1)], moves
 
 
 def a_row_picked_into_a_uniform_buffer_is_one_lane_sent_to_every_lane():
@@ -66,8 +68,8 @@ def a_row_picked_into_a_uniform_buffer_is_one_lane_sent_to_every_lane():
   "pytorchsim.convert_layout"(%d, %u) <{src_perm = array<i64: 0, 1>, dst_perm = array<i64: 0, 1>,
       static_offsets = array<i64: 3, 0>, static_sizes = array<i64: 1, 4>,
       static_strides = array<i64: 1, 1>}> : (memref<8x4xf32, 1>, memref<1x4xf32, 1>) -> ()""")
-    assert len(moves) == 1 and moves[0][1], moves
-    assert {(r[1], r[2], r[4], r[5]) for r in moves[0][2]} == {(0, 3, 0, LANES)}, moves
+    assert len(moves) == 1, moves
+    assert {(r[1], r[2], r[4], r[5]) for r in moves[0][1]} == {(0, 3, 0, LANES)}, moves
 
 
 def a_broadcast_of_a_uniform_row_is_copied_in_lane():
@@ -95,8 +97,8 @@ def a_uniform_row_into_one_row_of_a_spread_buffer_stays_a_move():
   "pytorchsim.convert_layout"(%u, %d) <{{src_perm = array<i64: 0, 1>, dst_perm = array<i64: 0, 1>,
       static_offsets = array<i64: 5, 0>, static_sizes = array<i64: 1, 16>,
       static_strides = array<i64: 1, 1>, into_window}}> : ({U}, memref<128x16xf32, 1>) -> ()""")
-    assert len(moves) == 1 and not moves[0][1], moves
-    assert {(r[4], r[5]) for r in moves[0][2]} == {(5, 6)}, moves
+    assert len(moves) == 1, moves
+    assert {(r[4], r[5]) for r in moves[0][1]} == {(5, 6)}, moves
 
 
 GATHER = """
@@ -194,7 +196,7 @@ def a_gather_into_a_uniform_row_is_one_lane_round():
     moves, _ = _lowered(f"%c: memref<64xf32, 1>, %u: memref<1x64xf32, 1>", """
   "pytorchsim.convert_layout"(%c, %u) <{added_dims = array<i64: 0>, dst_perm = array<i64: 0, 1>,
       src_perm = array<i64: 0>}> : (memref<64xf32, 1>, memref<1x64xf32, 1>) -> ()""")
-    assert [(k, e, len(r)) for k, e, r in moves] == [("gather", True, 1)], moves
+    assert [(k, len(r)) for k, r in moves] == [("gather", 1)], moves
 
 
 CASES = [a_column_into_a_uniform_row_is_no_crossing,

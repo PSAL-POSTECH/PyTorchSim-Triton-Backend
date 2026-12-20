@@ -16,8 +16,11 @@ toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu.pytorchsim_tpu import (
     MiscPackOp, MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp)
+from pytorchsim_triton_compiler.passes import pass_name  # noqa: E402
+from pytorchsim_triton_compiler.passes.transforms import hoist_loop_invariants  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils import matmul  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu import lower_matmul as mxu_pass  # noqa: E402
+from pytorchsim_triton_compiler.targets.tpu import lower_vector_functions as vector_functions  # noqa: E402
 from pytorchsim_triton_compiler.passes.conversion import to_vcix  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 
@@ -74,10 +77,18 @@ def _stages(o):
     return o.name == PUSH
 
 
+def _dump(d, rule):
+    """The 09-passes dump of `rule` (a pass module), whatever its number."""
+    got = [n for n in os.listdir(os.path.join(d, "09-passes")) if n.split("-", 1)[1] == f"{pass_name(rule)}.mlir"]
+    assert len(got) == 1, (rule, sorted(os.listdir(os.path.join(d, "09-passes"))))
+    return os.path.join(d, "09-passes", got[0])
+
+
 def _units_dump(d):
-    """The 09-passes dump convert-to-vcix reads: the last that holds the unit ops, not yet VCIX."""
+    """The 09-passes dump TO_LLVM's convert-to-vcix reads: the last of TO_CUSTOM, holding the unit ops."""
     dumps = sorted(os.listdir(os.path.join(d, "09-passes")))
-    at = [n.split("-", 1)[1] for n in dumps].index(f"{to_vcix.NAME}.mlir")
+    names = [n.split("-", 1)[1] for n in dumps]
+    at = names.index(f"{to_vcix.NAME}.mlir") if f"{to_vcix.NAME}.mlir" in names else len(names)
     assert at, dumps
     return os.path.join(d, "09-passes", dumps[at - 1])
 
@@ -126,7 +137,7 @@ def a_bf16_dot_of_k_128_stages_the_first_half_and_latches_once():
     Its 128 rows are two pops of 64 of the lower half of the columns: N is no wider than the lanes, so its
     push takes no vmatprep, the weights hold no upper columns, the unit leaves no upper half and none is popped."""
     dumps, ops, _, names, _, _ = _lowered(BF16, MXU)
-    assert "01-convert-pytorchsim-to-pytorchsim-tpu.mlir" in dumps, dumps
+    assert any(n.endswith(f"{pass_name(mxu_pass)}.mlir") for n in dumps), dumps
     count = collections.Counter(ops)
     dots, bf16 = 2, mxu_pass.FORMAT_BF16
     assert count[(PREP, bf16, False)] == 0 and count[(PUSH, bf16, False)] == dots, count
@@ -195,14 +206,14 @@ def _run_order(op, out):
 
 
 def _ran(kernel, dump=None):
-    """Every matrix unit op of `kernel`'s `dump` (one of 09-passes; _units_dump's if None) in the order
+    """Every matrix unit op of `kernel`'s `dump` (a pass whose dump is in 09-passes; _units_dump's if None) in the order
     the program issues it, as _unit gives it with the name of the op defining its first operand."""
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
                         "--workdir", d, "--to", "lower"], check=True, capture_output=True,
                        env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=MXU,
                                 PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
-        path = _units_dump(d) if dump is None else os.path.join(d, "09-passes", dump)
+        path = _units_dump(d) if dump is None else _dump(d, dump)
         with ir.Context() as ctx, open(path) as f:
             ctx.allow_unregistered_dialects = True
             module = ir.Module.parse(f.read())
@@ -305,13 +316,13 @@ def the_dot_is_one_stream_across_its_n_pairs():
 
 def _after_mxu(kernel):
     """Each matrix unit op as (name, the op defining its first operand's name), and every
-    vector.transfer_write's vector type, walked from the dump right after the matrix unit's lowering."""
+    vector.transfer_write's vector type, walked from the dump of the pass that follows the matrix unit's lowering and lowers the lane index."""
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
                         "--workdir", d, "--to", "lower"], check=True, capture_output=True,
                        env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=MXU,
                                 PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
-        path = os.path.join(d, "09-passes", "01-convert-pytorchsim-to-pytorchsim-tpu.mlir")
+        path = _dump(d, vector_functions)
         with ir.Context() as ctx, open(path) as f:
             ctx.allow_unregistered_dialects = True
             module = ir.Module.parse(f.read())
@@ -515,11 +526,11 @@ def the_second_dot_of_a_window_follows_the_first_and_a_lone_dot_none():
     for kernel, want in ((SHARED_B, [False, True]), (EPI, [False])):
         with tempfile.TemporaryDirectory() as d:
             subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
-                            "--workdir", d, "--to", "transform"], check=True, capture_output=True,
+                            "--workdir", d, "--to", "lower"], check=True, capture_output=True,
                            env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=MXU,
                                     PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
             with ir.Context() as ctx, ir.Location.unknown(), \
-                    open(os.path.join(d, "08-transformed.mlir")) as f:
+                    open(_dump(d, hoist_loop_invariants)) as f:
                 ctx.allow_unregistered_dialects = True
                 module = ir.Module.parse(f.read())
                 dots = [o for o in walk(module.operation) if o.name in matmul.MATMUL_OPS]
@@ -533,12 +544,12 @@ def _facts_of(kernel):
     from pytorchsim_triton_compiler.passes.utils.ir_utils import loop_bounds
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
-                        "--workdir", d, "--to", "transform"], check=True, capture_output=True,
+                        "--workdir", d, "--to", "lower"], check=True, capture_output=True,
                        env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=MXU,
                                 PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
         t = _target.load(MXU)
         with ir.Context() as ctx, ir.Location.unknown(), \
-                open(os.path.join(d, "08-transformed.mlir")) as f:
+                open(_dump(d, hoist_loop_invariants)) as f:
             ctx.allow_unregistered_dialects = True
             module = ir.Module.parse(f.read())
             mxu_pass._peel_k_loops(module)
@@ -573,7 +584,7 @@ def a_k_loop_s_fill_goes_and_its_cast_runs_at_the_last_pops():
     assert casts & names, names
     apart = [lp for lp in loops if casts & lp.names and POP not in lp.names]
     assert not apart, [sorted(lp.names) for lp in apart]
-    ran = _ran(K_LOOP, "01-convert-pytorchsim-to-pytorchsim-tpu.mlir")
+    ran = _ran(K_LOOP, mxu_pass)
     pushes = sum(1 for name, _, _, _ in ran if name == PUSH)
     assert pushes == 3 * 2 * 2, pushes
     held = [src for name, _, of_input, src in ran if name == PREP and not of_input]
@@ -590,11 +601,11 @@ def _widths(kernel, **opts):
     pass run over its 08-transformed.mlir with `opts`."""
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
-                        "--workdir", d, "--to", "transform"], check=True, capture_output=True,
+                        "--workdir", d, "--to", "lower"], check=True, capture_output=True,
                        env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=MXU,
                                 PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
         with ir.Context() as ctx, ir.Location.unknown(), \
-                open(os.path.join(d, "08-transformed.mlir")) as f:
+                open(_dump(d, hoist_loop_invariants)) as f:
             ctx.allow_unregistered_dialects = True
             module = ir.Module.parse(f.read())
             got = {}

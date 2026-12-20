@@ -50,19 +50,12 @@ class Target(abc.ABC):
     # replaces it by its VCIX instruction.
     TO_VCIX = {}
 
-    # Layer B: the target's own passes, each a module with run(module, **opts), in the order they run.
-    TENSOR_PASSES = ()
-    """The passes transform runs before the common ones, on the tiles 07-regularized holds; none here."""
-
+    # The target's own passes, each a module with run(module, **opts), in the order they run.
     @property
     @abc.abstractmethod
-    def TRANSFORM_PASSES(self):
-        """The passes transform runs after the common ones: every pytorchsim.convert_layout onto its
-        carrier."""
-
-    LOWER_PASSES = ()
-    """The passes lower runs before the common ones: every pytorchsim op the target's units compute -> its
-    own ops, and where they are issued; none here."""
+    def LOWER_PASSES(self):
+        """The passes lower runs before the common ones: every pytorchsim.convert_layout onto its carrier
+        and every pytorchsim op the target's units compute -> its own ops, and where they are issued."""
 
     TRANSPOSED_WEIGHTS = False
     """Whether the matrix unit pushes weights transposed: the anchor then keeps a transposed B's K on the lanes

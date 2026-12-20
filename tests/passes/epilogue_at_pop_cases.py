@@ -17,8 +17,10 @@ toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.dialect.pytorchsim import TransferOp, is_load  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu.pytorchsim_tpu import MxuPopOp  # noqa: E402
+from pytorchsim_triton_compiler.passes import pass_name  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils import matmul  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu import lower_matmul  # noqa: E402
+from pytorchsim_triton_compiler.passes.transforms import hoist_loop_invariants  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 
 TILE = os.path.join(ROOT, "tests", "cases", "mechanism", "tile")
@@ -39,6 +41,18 @@ def _compile(kernel, d, to):
                     "--workdir", d, "--to", to], check=False, capture_output=True)
 
 
+def _before_target(d):
+    """The IR the target's passes start from: the dump of the last pass before them."""
+    got = [n for n in os.listdir(os.path.join(d, "09-passes")) if n.endswith(f"-{pass_name(hoist_loop_invariants)}.mlir")]
+    return os.path.join(d, "09-passes", got[0])
+
+
+def _matmul_dump(d):
+    """The dump of the pass that lowers the dots, whatever its number."""
+    got = [n for n in os.listdir(os.path.join(d, "09-passes")) if n.endswith(f"-{pass_name(lower_matmul)}.mlir")]
+    return os.path.join(d, "09-passes", got[0])
+
+
 def _parse(path):
     return ir.Module.parse(open(path).read())
 
@@ -56,7 +70,7 @@ def the_epilogue_runs_beside_the_pops():
     with tempfile.TemporaryDirectory() as d, ir.Context() as ctx:
         ctx.allow_unregistered_dialects = True
         _compile(AT_POP, d, "lower")
-        m = _parse(os.path.join(d, "09-passes", "01-convert-pytorchsim-to-pytorchsim-tpu.mlir"))
+        m = _parse(_matmul_dump(d))
         assert "affine.vector_load" not in _names(m), "a loop still reads the accumulator"
         casts = [o for o in walk(m.operation) if o.name == "arith.truncf"]
         assert casts, "no cast left"
@@ -72,8 +86,8 @@ def a_loop_reading_another_element_stays_a_loop():
     whether the walk indexes C by two counters or by one run of a bank ([0, i])."""
     with tempfile.TemporaryDirectory() as d, ir.Context() as ctx, ir.Location.unknown():
         ctx.allow_unregistered_dialects = True
-        _compile(AT_POP, d, "transform")
-        m = _parse(os.path.join(d, "08-transformed.mlir"))
+        _compile(AT_POP, d, "lower")
+        m = _parse(_before_target(d))
         stores = [o for o in walk(m.operation) if o.name == "affine.vector_store"
                   and isinstance(o.operands[0].type, ir.VectorType)
                   and ir.VectorType(o.operands[0].type).element_type == ir.BF16Type.get()]
@@ -133,7 +147,7 @@ def a_loop_writing_the_dots_operand_stays_a_loop_and_says_why():
     with tempfile.TemporaryDirectory() as d, ir.Context() as ctx:
         ctx.allow_unregistered_dialects = True
         _compile(INTO_OPERAND, d, "lower")
-        m = _parse(os.path.join(d, "09-passes", "01-convert-pytorchsim-to-pytorchsim-tpu.mlir"))
+        m = _parse(_matmul_dump(d))
         kept = [o for o in walk(m.operation) if o.name == "affine.for"
                 and matmul.KEPT_APART in o.attributes]
         assert len(kept) == 1 and "pytorchsim.dot" in ir.StringAttr(
@@ -179,8 +193,8 @@ def _reads(m, C):
 def a_walk_folding_the_rows_runs_at_the_pops_mask_and_max_with_it():
     with tempfile.TemporaryDirectory() as d, ir.Context() as ctx, ir.Location.unknown():
         ctx.allow_unregistered_dialects = True
-        _compile(ROW_FOLD, d, "transform")
-        m = _parse(os.path.join(d, "08-transformed.mlir"))
+        _compile(ROW_FOLD, d, "lower")
+        m = _parse(_before_target(d))
         C, _, fold = _row_walk(m)
         assert fold.name == "arith.maxnumf", fold.name
         lower_matmul.run(m, subtarget=machine.subtarget())
@@ -196,8 +210,8 @@ def a_walk_summing_the_rows_stays_a_loop_and_says_why():
     time, than the walk, and a float sum's answer depends on the order."""
     with tempfile.TemporaryDirectory() as d, ir.Context() as ctx, ir.Location.unknown():
         ctx.allow_unregistered_dialects = True
-        _compile(ROW_FOLD, d, "transform")
-        m = _parse(os.path.join(d, "08-transformed.mlir"))
+        _compile(ROW_FOLD, d, "lower")
+        m = _parse(_before_target(d))
         C, outer, fold = _row_walk(m)
         with ir.InsertionPoint(fold):
             add = ir.Operation.create("arith.addf", results=[fold.results[0].type],
@@ -224,8 +238,8 @@ def _inner_fold(m, C):
 def a_walk_xoring_the_rows_from_the_identity_runs_at_the_pops():
     with tempfile.TemporaryDirectory() as d, ir.Context() as ctx, ir.Location.unknown():
         ctx.allow_unregistered_dialects = True
-        _compile(ROW_XOR, d, "transform")
-        m = _parse(os.path.join(d, "08-transformed.mlir"))
+        _compile(ROW_XOR, d, "lower")
+        m = _parse(_before_target(d))
         dot = next(o for o in walk(m.operation) if o.name == "pytorchsim.dot")
         C = _root(dot.operands[2])
         _, fold = _inner_fold(m, C)
@@ -242,8 +256,8 @@ def a_walk_xoring_the_rows_from_another_seed_stays_a_loop_and_says_why():
     from mlir.dialects import arith
     with tempfile.TemporaryDirectory() as d, ir.Context() as ctx, ir.Location.unknown():
         ctx.allow_unregistered_dialects = True
-        _compile(ROW_XOR, d, "transform")
-        m = _parse(os.path.join(d, "08-transformed.mlir"))
+        _compile(ROW_XOR, d, "lower")
+        m = _parse(_before_target(d))
         dot = next(o for o in walk(m.operation) if o.name == "pytorchsim.dot")
         C = _root(dot.operands[2])
         inner, _ = _inner_fold(m, C)
@@ -282,8 +296,8 @@ def allocated_buffers_lower_as_their_globals_do():
     """Breaks if lower_matmul takes the dealloc of an allocated C (#230) for a read after the dot:
     the sum's last write to C, left out on globals (nothing but the epilogue reads it), stays."""
     with tempfile.TemporaryDirectory() as d:
-        _compile(AT_POP, d, "transform")
-        text = open(os.path.join(d, "08-transformed.mlir")).read()
+        _compile(AT_POP, d, "lower")
+        text = open(_before_target(d)).read()
     want, got = _lowered_ops(text, False), _lowered_ops(text, True)
     assert got == want, (len(got), len(want), [x for x in set(got) if got.count(x) != want.count(x)])
 

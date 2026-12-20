@@ -325,42 +325,6 @@ def plan_of(mode, pairs, s_shape, d_shape, lanes, src_uniform, src_lanes, folded
     return None
 
 
-def reaches_every_lane(pairs, lanes):
-    """Whether these (from, to) pairs carry each destination row from one source element into all
-    `lanes` lanes: EVERY_LANE, read off the correspondence a move carries, not its buffer."""
-    from ...passes.utils.layout_convert import PairTable
-    if isinstance(pairs, PairTable):
-        return _reaches_every_lane_table(pairs, lanes)
-    src, got = {}, {}
-    for f, (lane, deep) in pairs or ():
-        had = src.setdefault(deep, f)
-        if had != f:
-            return False  # a row from two source elements: no answer below can be True
-        got.setdefault(deep, set()).add(lane)
-    every = set(range(lanes))
-    return bool(src) and all(g == every for g in got.values())
-
-
-def _reaches_every_lane_table(pairs, lanes):
-    """reaches_every_lane over a PairTable's arrays."""
-    import numpy as np
-    s_lane, s_row, d_lane, d_deep = pairs.cols
-    if not s_lane.size:
-        return False
-    order = np.lexsort((d_lane, d_deep))
-    sl, sr, dl, dd = s_lane[order], s_row[order], d_lane[order], d_deep[order]
-    same = dd[1:] == dd[:-1]
-    if np.any(same & ((sl[1:] != sl[:-1]) | (sr[1:] != sr[:-1]))):
-        return False
-    if np.any((dl < 0) | (dl >= lanes)):
-        return False
-    distinct = np.ones(dl.size, dtype=bool)
-    distinct[1:] = ~same | (dl[1:] != dl[:-1])
-    starts = np.flatnonzero(np.append(True, ~same))
-    per_row = np.add.reduceat(distinct.astype(np.int64), starts)
-    return bool(np.all(per_row == lanes))
-
-
 def choose_mode(pairs, s_shape, d_shape, lanes, src_uniform, src_lanes, modes=XLU_MODES):
     """`(the move among `modes` of fewest rounds that carries these (from, to) pairs, its plan)`, or None
     where none does."""

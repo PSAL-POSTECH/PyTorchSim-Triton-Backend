@@ -37,7 +37,7 @@ def _placed():
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), KERNEL,
                         "--workdir", w, "--to", "lower"], check=False, capture_output=True)
         out = [f for f in sorted(os.listdir(os.path.join(w, "09-passes")))
-               if "convert-pytorchsim-to-pytorchsim-tpu" in f]
+               if f.endswith("-pytorchsim-lower-gather.mlir")]
         with ir.Context() as ctx, ir.Location.unknown():
             ctx.allow_unregistered_dialects = True
             m = ir.Module.parse(open(os.path.join(w, "09-passes", out[0])).read())

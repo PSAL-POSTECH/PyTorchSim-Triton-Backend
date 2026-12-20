@@ -119,14 +119,13 @@ class CPUOptions:
     extern_libs = None
     cluster_dims: tuple = (1, 1, 1)
     shared: bool = False
-    supported_fp8_dtypes: Tuple[str] = ("fp8e5", "fp8e4nv", "fp8e4b8", "fp8e4b15", "fp8e5b16")
-    allow_fp8e4nv: bool = True
+    supported_fp8_dtypes: Tuple[str] = ()
+    allow_fp8e4nv: bool = False
     allowed_dot_input_precisions: Tuple[str] = ("ieee", )
     """Triton's own spelling of an unset f32 precision here, and of allow_tf32=False (Inductor's mm): its
     tl.dot resolves both to "ieee" when "tf32" is not offered. It is not what the TPU computes: its matrix
     unit has no f32 operand format, and an f32 dot runs at the v6e's default precision, its operands rounded
-    to bf16 and summed in f32 (targets/tpu/round_dot_operands), whatever precision the kernel states."""
-    max_num_imprecise_acc_default: int = 0
+    to bf16 and summed in f32 (passes/transforms/round_dot_operands), whatever precision the kernel states."""
     sanitize_overflow: bool = True
     pytorchsim_spec: str = ""
     """JSON, contract.kernel_spec.JSON_FIELDS: what the pipeline reads of the kernel that its Triton IR does
