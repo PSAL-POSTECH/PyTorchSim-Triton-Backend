@@ -13,7 +13,7 @@ toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
 from pytorchsim_triton_compiler.codegen.riscv import reserve_scratchpad
-from pytorchsim_triton_compiler.passes import lower
+from pytorchsim_triton_compiler.codegen import lower_file
 
 pytorchsim.register()
 T = machine.subtarget()
@@ -78,7 +78,7 @@ def _lower(said, d, timing=False):
     with _Poison(said):
         with open(src, "w") as f:
             f.write(_KINDS)
-        lower.to_llvm(src, out, subtarget=T, timing=timing)
+        lower_file(src, out, subtarget=T, timing=timing)
     return out
 
 

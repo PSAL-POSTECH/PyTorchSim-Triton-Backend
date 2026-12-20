@@ -219,7 +219,7 @@ def _verify_replayed_loops_are_sampled(block, builder):
             f"{[op.operation.name for op in orphans]}")
 
 
-def run(module, state):
+def run(module, state, **_):
     block = state.block
     for op in state.originals:
         try:

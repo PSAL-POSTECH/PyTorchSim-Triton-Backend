@@ -39,5 +39,5 @@ def _pop_records(module):
     return gathers
 
 
-def run(module, state):
+def run(module, state, **_):
     state.gathers = _pop_records(module)

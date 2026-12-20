@@ -16,7 +16,6 @@ from ..utils.ir_utils import const_int, funcs, is_memref, walk
 from .. import pass_name
 
 NAME = pass_name(__name__)
-MARKERS = ("func.func",)
 
 SCALAR, ARRAY, ELEMENT, INDEX = (op.OPERATION_NAME for op in (
     RuntimeAttributeScalarOp, RuntimeAttributeArrayOp, RuntimeAttributeElementOp, RuntimeAttributeIndexOp))

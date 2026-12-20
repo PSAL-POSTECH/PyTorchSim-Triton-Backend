@@ -18,12 +18,12 @@ FILENAME = "timing-cycle.json"
 
 def build_cycle_binary(ctx, manifest, out=CYCLE_BIN):
     """Lower the marker-annotated sample IR to a gem5-runnable binary: the post-vcix IR cut to one
-    sample tile, then the codegen's TO_LLVM with the DMA erased (both in memory, each IR written to
+    sample tile, then the codegen's PASSES with the DMA erased (both in memory, each IR written to
     passes/tog/ with pass dumps on), then the codegen step's build_elf."""
     from mlir.ir import Context, Location, Module
 
+    from ..codegen import lower_module, write_lowered
     from ..driver.stage import dumps_passes
-    from ..passes.lower import lower_to_llvm, write_lowered
 
     from .build_tog import build_tog_and_mutate
 
@@ -45,7 +45,7 @@ def build_cycle_binary(ctx, manifest, out=CYCLE_BIN):
             build_tog_and_mutate(module)
             dump(SAMPLE_DUMP, module)
         with timer.PROF.step("sample-lower"):
-            lower_to_llvm(module, timing=True, subtarget=machine.subtarget(), checked=False)
+            lower_module(module, timing=True, subtarget=machine.subtarget(), checked=False)
             write_lowered(lowered, module)
             dump(LOWERED_DUMP, module)
     elf, _ = build_elf(

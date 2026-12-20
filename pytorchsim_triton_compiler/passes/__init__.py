@@ -1,7 +1,6 @@
-"""What every pass shares: its MLIR name (pass_name), what it FORBIDS, and TargetPasses, where a pipeline
-runs the target's own. The passes are one module each, by kind as MLIR's are: conversion/, transforms/,
-analysis/ (the checks); utils/ what they share; transform.py and lower.py the order they run in; the
-target's passes in targets/<target>/."""
+"""What every pass shares: its MLIR name (pass_name) and what it FORBIDS. The passes are one module each, by
+kind as MLIR's are: conversion/, transforms/, analysis/ (the checks); utils/ what they share; transform.py the
+order the target-independent ones run in; the target's passes in targets/<target>/."""
 import sys as _sys
 
 from .. import toolchain as _toolchain
@@ -147,42 +146,12 @@ def forbidden_ops(patterns, module, ops=None):
                   key=lambda f: -f[1])
 
 
-class TargetPasses:
-    """Where a pipeline runs the target's own passes (layer B): Target.<attr>'s, in the target's order,
-    then a check that they left none of FORBIDS, the common ops every pass after them assumes gone."""
-
-    def __init__(self, attr, forbids):
-        self.attr, self.FORBIDS = attr, tuple(forbids)
-
-    def passes(self):
-        from ..targets import target
-        return tuple(getattr(target(), self.attr))
-
-    def __str__(self):
-        return f"the target's {self.attr}"
-
-
-def expand(passes):
-    """`passes` with each TargetPasses replaced by the target's passes, followed by itself, the check."""
-    out = []
-    for p in passes:
-        if isinstance(p, TargetPasses):
-            out += list(p.passes()) + [p]
-        else:
-            out.append(p)
-    return out
+def pass_key(mod):
+    """The name pass `mod`'s FORBIDS is declared and switched under (spec.extra["forbids"]): its dump name for a
+    target's pass, its MLIR name for any other."""
+    return dump_name(mod) if ".targets." in mod.__name__ else pass_name(mod)
 
 
 def names(passes):
-    """The MLIR names of `passes`, a TargetPasses as the target's when one is known, else as itself."""
-    out = []
-    for p in passes:
-        if not isinstance(p, TargetPasses):
-            out.append(pass_name(p))
-            continue
-        from ..contract.target import TargetError
-        try:
-            out += [pass_name(q) for q in p.passes()]
-        except TargetError:
-            out.append(f"<{p}>")
-    return out
+    """The MLIR names of `passes`."""
+    return [pass_name(p) for p in passes]

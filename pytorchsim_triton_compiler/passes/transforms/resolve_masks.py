@@ -16,7 +16,6 @@ from ..utils.tts_access import (
     get_operand_at_segment, get_ptr_op, get_steps, is_buffer, split_access_operands)
 
 FORBIDS = ()
-MARKERS = ("tts.load", "tts.store", "tts.gather", "tts.scatter")
 
 _GS_ATTRS = ("gather_scatter_dim", "sizes", "static_offsets",
              "static_shape", "static_strides")

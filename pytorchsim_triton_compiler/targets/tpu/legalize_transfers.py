@@ -1,5 +1,5 @@
 """pytorchsim-legalize-transfers: every transfer takes its semaphore and wait (place_waits), then a transfer of
-more axes than the provider's DMA_DIMS is folded, peeled into affine.for loops, or both, whichever issues
+more axes than the descriptor's DMA_DIMS is folded, peeled into affine.for loops, or both, whichever issues
 fewest DMAs; a cut transfer, so fitted, becomes one transfer per run of its delinearized axes, moving its `subview`
 from that run's DRAM."""
 
@@ -11,7 +11,7 @@ from ...contract.stop import Reason, Refusal
 
 from ...dialect.pytorchsim import (
     TransferOp, is_load, moved_shape, operand_number, renumber_per_axis, renumbered_per_axis, restated)
-from ...passes.utils.descriptor import TransferFacts, contiguous_ranges
+from ...passes.utils.descriptor import DMA_DIMS, TransferFacts, contiguous_ranges
 from ...passes.utils.ir_utils import int_array, strides_and_offset, walk
 from . import place_waits
 
@@ -20,21 +20,21 @@ MARKERS = (TransferOp.OPERATION_NAME,)
 Fit = namedtuple("Fit", "peeled groups dmas")
 
 
-def run(module, *, descriptor_dims, **_):
+def run(module, **_):
     """Place the semaphores and waits, then fit the transfers to the descriptor."""
     place_waits.run(module)
-    fit(module, descriptor_dims=descriptor_dims)
+    fit(module)
 
 
-def fit(module, *, descriptor_dims):
+def fit(module):
     """Fit every transfer of `module` whose tile has more axes than the descriptor has dims, and
     split every cut transfer into its chunks."""
     for op in [o for o in walk(module.operation) if o.name == TransferOp.OPERATION_NAME]:
         tx = TransferFacts(op)
-        if len(tx.tile_shape) > descriptor_dims:
-            op = _apply(tx, choose_fit(tx, descriptor_dims))
+        if len(tx.tile_shape) > DMA_DIMS:
+            op = _apply(tx, choose_fit(tx, DMA_DIMS))
         if tx.delinearize:
-            _split_delinearized(TransferFacts(op), descriptor_dims)
+            _split_delinearized(TransferFacts(op), DMA_DIMS)
 
 
 def _delinearized_contiguous_ranges(cut, shape, stride):

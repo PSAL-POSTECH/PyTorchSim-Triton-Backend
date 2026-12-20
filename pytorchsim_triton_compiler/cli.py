@@ -112,8 +112,16 @@ def _list_stages():
     def show(name, indent):
         print(f"{indent}{name:<17} {compiler.STAGE_DESC[name]}")
         if name in compiler.STAGE_MODULE:
-            for line in compiler.stage_module(name).recipe():
-                print(f"{' ' * len(indent)}{'':<17}   {line}")
+            stage = compiler.stage_class(name)
+            pad = f"{' ' * len(indent)}{'':<17}   "
+            if stage is None:
+                print(f"{pad}<the passes of the machine's stage>   (no machine named)")
+                return
+            from .passes import names
+            if stage.PASSES:
+                print(f"{pad}{' -> '.join(names(stage.PASSES))}")
+            if stage.run.__doc__:
+                print(f"{pad}{' '.join(stage.run.__doc__.split())}")
 
     for i, s in enumerate(compiler.STAGES, 1):
         show(s, f"  {i}. ")

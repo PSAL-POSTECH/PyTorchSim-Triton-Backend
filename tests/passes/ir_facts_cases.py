@@ -11,7 +11,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from pytorchsim_triton_compiler.driver import compiler  # noqa: E402
 from pytorchsim_triton_compiler import toolchain  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils import indexing_maps, ir_utils, linear_layout
-from pytorchsim_triton_compiler.passes import lower, transform
+from pytorchsim_triton_compiler.passes import transform
+from pytorchsim_triton_compiler.passes.utils.ir_utils import ops_in_file
 from pytorchsim_triton_compiler.codegen.riscv import reserve_scratchpad
 from pytorchsim_triton_compiler.contract.stage_error import StageError  # noqa: E402
 
@@ -131,7 +132,7 @@ def a_dialect_named_in_a_string_is_not_residue():
   }
 }
 ''')
-        held = lower.ops_in_file(path)
+        held = ops_in_file(path)
     assert {n.split(".")[0] for n in held} == {"llvm"}, held
 
 
@@ -144,7 +145,7 @@ def an_op_of_another_dialect_is_residue():
   }
 }
 ''')
-        held = lower.ops_in_file(path)
+        held = ops_in_file(path)
     assert "arith.constant" in held
 
 

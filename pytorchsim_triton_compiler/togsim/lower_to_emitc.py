@@ -940,13 +940,14 @@ def main(argv):
                         help="the bytes per lane every dispatch states (the ELF's .spad)")
     args = parser.parse_args(argv[1:])
 
-    from . import pipeline
+    from ..driver.stage import run_passes
+    from . import Tog
     from .tog_state import TogState
     ctx = ir.Context()
     ctx.allow_unregistered_dialects = True
     with ctx:
         module = ir.Module.parse(open(args.input).read(), ctx)
-        pipeline.run(module, TogState(), pipeline.SKELETON)
+        run_passes(module, Tog.PASSES[1:], dict(state=TogState()), stage="tog")
         emitc = lower_to_emitc(module, args.spad)
         if args.emit_mlir:
             open(args.emit_mlir, "w").write(str(emitc))

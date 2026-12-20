@@ -9,7 +9,8 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import pytorchsim_triton_compiler  # noqa: E402,F401
-from pytorchsim_triton_compiler.togsim import pipeline  # noqa: E402
+from pytorchsim_triton_compiler.driver.stage import run_passes  # noqa: E402
+from pytorchsim_triton_compiler.togsim import Tog  # noqa: E402
 from pytorchsim_triton_compiler.togsim.tog_state import TogState  # noqa: E402
 from pytorchsim_triton_compiler.togsim import togsim_ops as ts  # noqa: E402
 from pytorchsim_triton_compiler.togsim.build_tog import _find_kernel, ir  # noqa: E402
@@ -63,7 +64,7 @@ def _skeleton(text, as_allocs=False):
         if as_allocs:
             to_allocs(m)
         try:
-            pipeline.run(m, TogState(), pipeline.SKELETON)
+            run_passes(m, Tog.PASSES[1:], dict(state=TogState()), stage="tog")
         except RuntimeError as e:
             return str(e)
         k = _find_kernel(m).operation

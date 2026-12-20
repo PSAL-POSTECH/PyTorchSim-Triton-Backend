@@ -40,10 +40,9 @@ def run(module, *, vlen, lmul, **_opts):
 
 
 def _loop_lmul(lp, lmul):
-    """`lp`'s LMUL: the kernel's, or less where the target bounds it (Target.max_lmul) for it or a loop
+    """`lp`'s LMUL: the kernel's, or less where the EUP bounds it (lower_math.max_lmul) for it or a loop
     around it."""
-    from ...targets import target
-    bound = target().max_lmul
+    from .lower_math import max_lmul as bound
     got, o = lmul, lp.operation
     while o is not None:
         if bound(o) is not None:

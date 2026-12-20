@@ -21,7 +21,7 @@ from pytorchsim_triton_compiler.passes.analysis import lane_moves  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu import legalize_vectors
 from pytorchsim_triton_compiler.targets import target
 from pytorchsim_triton_compiler.targets.tpu import lower_lane_broadcast
-from pytorchsim_triton_compiler.passes import lower
+from pytorchsim_triton_compiler.codegen import lower_file
 from pytorchsim_triton_compiler.targets.tpu import lower_reduction
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.math_ops import EXTREMES  # noqa: E402
@@ -53,7 +53,7 @@ def _object(text, d):
         text = str(m)
     with open(src, "w") as f:
         f.write(text)
-    lower.to_llvm(src, out, subtarget=T)
+    lower_file(src, out, subtarget=T)
     subprocess.run([toolchain.MLIR_TRANSLATE, "-mlir-to-llvmir", out, "-o", ll], check=True)
     subprocess.run([toolchain.LLC, "-relocation-model=pic", "-march=" + T.llc_march(), "-O3",
                     "-mattr=" + T.llc_mattr(), "-filetype=obj", ll, "-o", obj], check=True)
@@ -289,8 +289,8 @@ def the_choice_of_a_lane_reduction_over_a_halving_tree_reads_the_table_it_lowers
 
 
 def the_lane_pass_is_a_pass_of_layer_3_and_no_pass_of_to_llvm_is_theirs():
-    assert lower_lane_broadcast in target().LOWER_PASSES, target().LOWER_PASSES
-    names = [p.__name__.rsplit(".", 1)[-1] for p in codegen().TO_LLVM]
+    assert lower_lane_broadcast in target().PASSES, target().PASSES
+    names = [p.__name__.rsplit(".", 1)[-1] for p in codegen().PASSES]
     assert not [n for n in names if "lane" in n], names
 
 

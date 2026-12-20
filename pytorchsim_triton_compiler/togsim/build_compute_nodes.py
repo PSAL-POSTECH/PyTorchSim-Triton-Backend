@@ -1,11 +1,11 @@
 """togsim-build-compute-nodes: the TogBuilder's loop, DMA and compute nodes of the kernel, every compute node's
 tile id stamped on its ops, and the IR so stamped written to `state.stamped`."""
-from ..passes.lower import write_atomic
+from ..passes.utils.ir_utils import write_atomic
 from ..passes.transforms.mark_runtime_attributes import refuse_unrecorded
 from .build_tog import TogBuilder, _build, _find_kernel, stamp_tile_ids
 
 
-def run(module, state):
+def run(module, state, **_):
     refuse_unrecorded(module)
     builder = TogBuilder()
     _build(module, builder)

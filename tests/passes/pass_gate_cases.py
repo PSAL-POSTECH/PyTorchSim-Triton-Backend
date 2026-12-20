@@ -1,26 +1,26 @@
-"""run_module_passes runs a pass iff one of its MARKERS names an op of the module -- not a string,
+"""run_passes runs a pass iff one of its MARKERS names an op of the module -- not a string,
 symbol, location or longer op name that spells it -- even one printed short (`return`).
     python3 tests/passes/pass_gate_cases.py        exit 0 iff every case holds"""
 import os
 import sys
-import tempfile
 import types
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler.passes import lower  # noqa: E402
+from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.driver.stage import run_passes  # noqa: E402
 
 
 def _ran(marker, body):
     """Whether a pass whose one marker is `marker` ran on a module holding `body`."""
     seen = []
-    p = types.SimpleNamespace(__name__="c99_gate_probe", MARKERS=(marker,),
-                              run=lambda module, **_: seen.append(module))
-    with tempfile.TemporaryDirectory() as d:
-        src, dst = os.path.join(d, "in.mlir"), os.path.join(d, "out.mlir")
-        with open(src, "w") as f:
-            f.write("module {\n" + body + "\n}\n")
-        lower.run_module_passes(src, dst, [p])
-        assert os.path.exists(dst)
+    p = types.ModuleType("c99_gate_probe")
+    p.MARKERS, p.run = (marker,), lambda module, **_: seen.append(module)
+    toolchain.ensure_bindings()
+    from mlir.ir import Context, Location, Module
+    ctx = Context()
+    ctx.allow_unregistered_dialects = True
+    with ctx, Location.unknown():
+        run_passes(Module.parse("module {\n" + body + "\n}\n"), [p], {}, stage="test")
     return bool(seen)
 
 

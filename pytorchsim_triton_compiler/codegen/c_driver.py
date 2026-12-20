@@ -80,7 +80,7 @@ def runtime_attribute_table(lowered):
     """The attribute table the lowered module at `lowered` states (pytorchsim-lower-runtime-attributes's
     TABLE), or None."""
     import json
-    from ..passes.transforms.lower_runtime_attributes import TABLE
+    from ..passes.utils.runtime_attribute_lowering import TABLE
     from ..passes.utils.ir_utils import module_facts
     from .. import toolchain
     toolchain.ensure_bindings()

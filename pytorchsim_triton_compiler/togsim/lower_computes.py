@@ -34,5 +34,5 @@ def _build_computes(ctx, builder, bufs, ids):
     return len(ids)
 
 
-def run(module, state):
+def run(module, state, **_):
     _build_computes(module.context, state.builder, state.bufs, tile_ids(state.builder, _find_kernel(module)))

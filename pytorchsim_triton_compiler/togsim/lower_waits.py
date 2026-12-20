@@ -46,7 +46,7 @@ def _signalled_only_by(semaphore, loads):
     return bool(users) and all(u.operation in loads for u in users)
 
 
-def run(module, state):
+def run(module, state, **_):
     for op in list(walk_ops(state.block)):
         if op.operation.name == WAIT:
             if not _signalled_only_by(op.operation.opview.semaphore, state.unsignalled):

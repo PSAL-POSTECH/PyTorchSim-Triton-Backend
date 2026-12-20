@@ -3,7 +3,6 @@ definition of one lane's share, the bank-top anchor, the poison when asked, the 
 
 import os
 
-from ...passes import pass_name
 
 SCRATCHPAD_SECTION = ".spad"
 SCRATCHPAD_TOP_SECTION = ".spadtop"
@@ -164,12 +163,13 @@ def poisoned(lowered):
     return SCRATCHPAD_POISON_BYTES_SYMBOL in module_facts(lowered)[1]
 
 
-def run(module, *, vectorlane, subtarget, dump=None, timing=False, **_):
-    """Reserve `module`'s scratchpad and return the reservations. SCRATCHPAD_POISON_ENV is read here alone, and never for
-    the timed binary (timing=True), whose data no one reads."""
+def run(module, *, vectorlane, subtarget, timing=False, log=None, **_):
+    """Reserve `module`'s scratchpad and return the reservations (`log` gets them). SCRATCHPAD_POISON_ENV is read here
+    alone, and never for the timed binary (timing=True), whose data no one reads."""
     reserved = reserve_scratchpad_storage(module, vectorlane, subtarget.vlen_bits,
                                     0 if timing else scratchpad_poison())
     place_kernel_code(module)
-    if dump is not None:
-        dump(pass_name(__name__), module)
+    if log is not None:
+        log(f"[codegen] scratchpad reserved for {len(reserved)} global(s): "
+            + " ".join(f"{n}={c}x{e}" for n, c, e in reserved))
     return reserved

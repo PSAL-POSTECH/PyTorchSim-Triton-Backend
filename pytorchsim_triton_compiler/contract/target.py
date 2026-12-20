@@ -71,6 +71,10 @@ class TargetError(RuntimeError):
     pass
 
 
+class PassGateError(TargetError):
+    """The subtarget's target or codegen cannot run the pipeline as declared."""
+
+
 def _number(value, field, where):
     if isinstance(value, bool):
         raise TargetError(f"{where}: `{field}` is a boolean, not a number")

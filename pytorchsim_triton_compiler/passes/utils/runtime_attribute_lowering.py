@@ -1,18 +1,14 @@
-"""pytorchsim-lower-runtime-attributes: each record a call of the wrapper's write with its extents and
-values, staged in one buffer the largest record fits; the table and its hash on the module as TABLE, which
-the codegen step writes into the manifest and the wrapper into the record file's header."""
+"""What the target's lower-runtime-attributes passes share: each record a call of the wrapper's write with its sizes
+and values, staged in one buffer the largest record fits; the table and its hash on the module as TABLE, which
+the codegen step writes into the manifest and the wrapper into the record file's header. The target states only how
+an element of a lane's bank is read (read_bank)."""
 import math
 
 from ...contract.kernel_object import RUNTIME_ATTRIBUTE_WRITE
 from ...dialect.pytorchsim import moved_shape
-from ..utils.ir_utils import walk
-from .mark_runtime_attributes import (
-    ARRAY, INDEX, PLUMBING, RECORDS, SCALAR, attribute_table, verify_table, erase_records, gather_pairs, records,
-    table_hash, table_text)
-from .. import pass_name
-
-NAME = pass_name(__name__)
-MARKERS = RECORDS
+from .ir_utils import walk
+from ..transforms.mark_runtime_attributes import (
+    ARRAY, INDEX, PLUMBING, SCALAR, attribute_table, verify_table, erase_records, gather_pairs, records, table_text)
 
 TABLE = "togsim.runtime_attributes"
 """The module attribute stating the table: {"table_hash", "attributes": [{id, rank, capacity, fill,
@@ -21,8 +17,9 @@ elem_bits, sources}]}, as JSON; `sources` the function arguments (by number) a r
 STAGING = "__pytorchsim_runtime_attribute_staging"
 
 
-def run(module, *, timing=False, subtarget=None, vectorlane=None, **_):
-    """Lower every record of `module`; the timed binary (`timing`) has none, as if never marked."""
+def lower(module, name, read_bank, *, timing=False, subtarget=None, vectorlane=None):
+    """Lower every record of `module`, a gather's index tile read by `read_bank(module, source, lane, offset,
+    subtarget)`; the timed binary (`timing`) has none, as if never marked. `name` is the pass's, for what it refuses."""
     recs = records(module)
     if not recs:
         return
@@ -31,8 +28,8 @@ def run(module, *, timing=False, subtarget=None, vectorlane=None, **_):
         return
     table = attribute_table(recs)
     attributes = [table[k] for k in sorted(table)]
-    verify_table(module, attributes, NAME)
-    _Lowering(module, table, staging_bytes(attributes), subtarget, vectorlane).lower(recs)
+    verify_table(module, attributes, name)
+    _Lowering(module, table, staging_bytes(attributes), subtarget, vectorlane, read_bank).lower(recs)
     import mlir.ir as ir
     module.operation.attributes[TABLE] = ir.StringAttr.get(table_text(attributes))
 
@@ -52,13 +49,12 @@ def staging_bytes(attributes):
 class _Lowering:
     """The calls one module's records lower to, through the staging global."""
 
-    def __init__(self, module, table, nbytes, subtarget, lanes):
+    def __init__(self, module, table, nbytes, subtarget, lanes, read_bank):
         import mlir.ir as ir
-        from ...targets import target
         self.ir = ir
         self.module = module
         self.table = table
-        self.subtarget, self.lanes, self.target = subtarget, lanes, target(subtarget)
+        self.subtarget, self.lanes, self.read_bank = subtarget, lanes, read_bank
         self.i64 = ir.IntegerType.get_signless(64)
         self.i32 = ir.IntegerType.get_signless(32)
         self.idx = ir.IndexType.get()
@@ -194,7 +190,7 @@ class _Lowering:
     def snapshot(self, o, slot):
         """At every trip of the loops around a gather, one record: the sizes (the trips', then the
         row's) staged, then the trip's row -- each entry of the index tile read from its lane's bank by the
-        target (read_bank), 0 where a bounds masks the element -- and written."""
+        read_bank, 0 where a bounds masks the element -- and written."""
         from mlir.dialects import arith, memref, scf
         ir = self.ir
         rec = o.opview
@@ -238,10 +234,10 @@ class _Lowering:
 
     def read_entry(self, source, shape, at):
         """The entry of scratchpad buffer `source` at tile coordinate `at`, from the lane's bank and the offset in
-        it that the DMA's walk of the tile gives (bank_block_strides), read by the target."""
+        it that the DMA's walk of the tile gives (bank_block_strides), read by read_bank."""
         from mlir.dialects import arith
-        from ..utils.bank_layout import bank_block_strides, bank_strides, is_uniform
-        from ..utils.ir_utils import strides_and_offset
+        from .bank_layout import bank_block_strides, bank_strides, is_uniform
+        from .ir_utils import strides_and_offset
         strides = list(bank_strides(source))
         lane = None
         if not is_uniform(source) and shape:
@@ -255,7 +251,7 @@ class _Lowering:
         offset = self.cst(strides_and_offset(source.type)[1])
         for c, s in zip(at, strides):
             offset = arith.AddIOp(offset, c if s == 1 else arith.MulIOp(c, self.cst(s)).result).result
-        return self.target.read_bank(self.module, source, lane, offset, self.subtarget)
+        return self.read_bank(self.module, source, lane, offset, self.subtarget)
 
     def gather_of(self, o):
         """The first indirect transfer the snapshot `o` is the record of (gather_pairs), whose gather axis

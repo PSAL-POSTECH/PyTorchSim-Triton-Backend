@@ -12,7 +12,7 @@ from pytorchsim_triton_compiler import toolchain  # noqa: E402
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.passes import lower  # noqa: E402
+from pytorchsim_triton_compiler.codegen import lower_file  # noqa: E402
 from pytorchsim_triton_compiler.passes.transforms import bufferize  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 
@@ -51,7 +51,7 @@ def a_scratchpad_alloc_reaching_llvm_lowering_is_a_scratchpad_global_not_a_mallo
         src, out = os.path.join(d, "in.mlir"), os.path.join(d, "out.mlir")
         with open(src, "w") as f:
             f.write(_TWO)
-        lower.to_llvm(src, out, subtarget=T)
+        lower_file(src, out, subtarget=T)
         with _ctx(), open(out) as f:
             m = ir.Module.parse(f.read())
             tops = [o.operation for o in m.body.operations]

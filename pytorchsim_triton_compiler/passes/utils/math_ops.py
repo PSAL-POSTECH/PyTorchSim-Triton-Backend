@@ -641,3 +641,9 @@ EXPAND = {
     "scalbn":     (2, _expand_scalbn_from_exponent_field),
     "nextafter":  (2, _expand_nextafter_from_bit_step),
 }
+
+
+def unlowered_math(names):
+    """Which of the op names `names` the base ISA has no instruction for: a math op outside RVV_MATH, and
+    RVV_NO_INSTRUCTION's."""
+    return sorted(n for n in names if n.startswith("math.") and n not in RVV_MATH or n in RVV_NO_INSTRUCTION)

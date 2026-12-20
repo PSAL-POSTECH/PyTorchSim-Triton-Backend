@@ -53,3 +53,10 @@ def get_mnk(op):
 
 
 KEPT_APART = "pytorchsim.kept_apart"
+
+
+def kept_apart(module):
+    """What each op of `module` stamped with KEPT_APART says: why a loop beside a dot was left a loop."""
+    from mlir.ir import StringAttr
+    from .ir_utils import walk
+    return [StringAttr(o.attributes[KEPT_APART]).value for o in walk(module.operation) if KEPT_APART in o.attributes]

@@ -42,12 +42,12 @@ def program(spec):
                     kernel=spec.name, axes=list(axes), example=[size[a] for a in axes])
 
 
-def emit_tog(spec, workdir, manifest, pending=None, emit=None):
+def emit_tog(spec, workdir, manifest, pending=None, dump_dir=None, dump=False):
     """Write togsim.mlir, tog.cpp, tog.so and tile_types.json into the kernel object, and the tile ids into
     its post-vcix IR, and state them in `manifest` (the caller writes it); with `pending` (a list), tog.so's compile is appended to it running, for finish_so;
-    `emit(stem, module)` takes each T-layer pass's IR."""
+    with `dump` each T-layer pass's IR goes to `dump_dir`."""
     from . import lower_to_emitc as l2e
-    ctx, module, types = _skeleton(workdir, manifest, spec.on_chip, emit)
+    ctx, module, types = _skeleton(workdir, manifest, spec.on_chip, dump_dir, dump)
     with ctx:
         with open(os.path.join(workdir, TOGSIM_MLIR), "w") as fh:
             fh.write(str(module))
@@ -76,12 +76,13 @@ def emit_tog(spec, workdir, manifest, pending=None, emit=None):
     return so_path, types_path
 
 
-def _skeleton(workdir, manifest, on_chip=(), emit=None):
-    """The kernel object's 3-target-specific IR through the T layer (pipeline.TO_TOG), moving no argument
+def _skeleton(workdir, manifest, on_chip=(), dump_dir=None, dump=False):
+    """The kernel object's 3-target-specific IR through the T layer (Tog.PASSES), moving no argument
     `on_chip` names, the tile ids stamped into the file: (context, module, compute types)."""
     import pytorchsim_triton_compiler  # noqa: F401
 
-    from . import pipeline
+    from ..driver.stage import run_passes
+    from . import Tog
     from .build_tog import ir
     from .tog_state import TogState
 
@@ -90,7 +91,9 @@ def _skeleton(workdir, manifest, on_chip=(), emit=None):
     ctx.allow_unregistered_dialects = True
     with ctx:
         module = ir.Module.parse(open(postvcix).read(), ctx)
-        pipeline.run(module, TogState(machine.subtarget(), on_chip, postvcix), emit=emit)
+        state = TogState(machine.subtarget(), on_chip, postvcix)
+        run_passes(module, Tog.PASSES, dict(state=state, subtarget=state.subtarget), stage="tog",
+                   artifact=postvcix, dump_dir=dump_dir, dump=dump)
         types = _compute_types(module)
     return ctx, module, types
 

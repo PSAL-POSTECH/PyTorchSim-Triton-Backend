@@ -1,8 +1,7 @@
 """Every target the compiler lowers for, one directory each, laid out as Triton's third_party/<backend>/:
-targets/<target>/ its Python (SUBTARGETS in __init__.py, its Target subclass in compiler.py),
+targets/<target>/ its Python (SUBTARGETS in __init__.py, its Stage subclass in compiler.py),
 include/ and lib/ its dialect, CMakeLists.txt its build. This package names no target; it finds them."""
 import importlib
-import inspect
 import os
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -26,7 +25,7 @@ def target_name(subtarget):
     """The target that lowers for `subtarget` (Subtarget.target: the machine file's `target`, else the one
     whose SUBTARGETS holds its accelerator), refused when there is none."""
     from ..contract.target import is_accel
-    from .compiler import PassGateError
+    from ..contract.target import PassGateError
     accel = next((e for e in subtarget.isa if is_accel(e)), None)
     if accel is None:
         raise PassGateError(f"{subtarget.name}'s isa ({', '.join(subtarget.isa)}) names no accelerator "
@@ -40,40 +39,38 @@ def target_name(subtarget):
     return subtarget.target
 
 
-def _concrete(module, base):
-    """The one concrete subclass of `base` `module` defines (Triton's _find_concrete_subclasses)."""
-    from .compiler import PassGateError
-    found = [c for c in vars(module).values()
-             if inspect.isclass(c) and issubclass(c, base) and not inspect.isabstract(c)]
-    if len(found) != 1:
-        raise PassGateError(f"{module.__name__} defines {len(found)} concrete {base.__name__} subclasses, "
-                            f"not one: {found}")
-    return found[0]
-
-
 def target(subtarget=None):
-    """`subtarget`'s target (the machine's, unsaid): its compiler.py's Target subclass, made once."""
+    """`subtarget`'s target (the machine's, unsaid): its compiler.py's Stage subclass, made once."""
     if subtarget is None:
         from ..contract import machine
         subtarget = machine.subtarget()
-    name = target_name(subtarget)
+    return target_of(target_name(subtarget))
+
+
+def target_of(name):
+    """The target called `name`, made once."""
     if name not in _TARGETS:
-        from .compiler import Target
-        _TARGETS[name] = _concrete(importlib.import_module(f"{__name__}.{name}.compiler"), Target)()
+        from ..driver.stage import concrete_stage
+        _TARGETS[name] = concrete_stage(importlib.import_module(f"{__name__}.{name}.compiler"))()
     return _TARGETS[name]
 
 
-def accelerator_target(subtarget=None):
-    """The target of the machine's accelerator (whose SUBTARGETS holds it), which the target-independent layers read the
-    dialect of -- the lane reduces they assume -- whichever target a run lowers with."""
+def accelerator_target_name(subtarget=None):
+    """The name of the target of the machine's accelerator (whose SUBTARGETS holds it), which the target-independent
+    layers read the dialect of -- the lane reduces they assume -- whichever target a run lowers with."""
     if subtarget is None:
         from ..contract import machine
         subtarget = machine.subtarget()
     from ..contract.target import is_accel
-    name = subtargets().get(next((e for e in subtarget.isa if is_accel(e)), None))
-    if name is None:
-        return target(subtarget)
-    if name not in _TARGETS:
-        from .compiler import Target
-        _TARGETS[name] = _concrete(importlib.import_module(f"{__name__}.{name}.compiler"), Target)()
-    return _TARGETS[name]
+    return subtargets().get(next((e for e in subtarget.isa if is_accel(e)), None)) or target_name(subtarget)
+
+
+def accelerator_target(subtarget=None):
+    """The target of the machine's accelerator (accelerator_target_name)."""
+    return target_of(accelerator_target_name(subtarget))
+
+
+def accelerator_dialect(subtarget=None):
+    """The dialect the machine's accelerator target registers: its pytorchsim_<target> module's DIALECT."""
+    name = accelerator_target_name(subtarget)
+    return importlib.import_module(f"{__name__}.{name}.pytorchsim_{name}").DIALECT

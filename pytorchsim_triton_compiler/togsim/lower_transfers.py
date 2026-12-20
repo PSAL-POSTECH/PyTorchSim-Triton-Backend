@@ -310,7 +310,7 @@ def _stamp_positions(module, positions):
     attrs[ts.ATTR_RUNTIME_ATTRIBUTES] = ir.DenseI32ArrayAttr.get(ranks)
 
 
-def run(module, state):
+def run(module, state, **_):
     """Each transfer of `state.block` the TOG moves as its DMA (buffer ids numbered in walk order, after the
     computes'), the on-chip ones left out; the gathers' positions, the on-chip buffer ids and the buffer count
     stamped on the kernel."""

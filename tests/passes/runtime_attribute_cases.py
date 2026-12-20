@@ -11,8 +11,9 @@ toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.contract.stop import Reason, Refused  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.passes.transforms import (
-    mark_runtime_attributes as mark, lower_runtime_attributes as lower)
+from pytorchsim_triton_compiler.passes.transforms import mark_runtime_attributes as mark
+from pytorchsim_triton_compiler.passes.utils import runtime_attribute_lowering as lowering
+from pytorchsim_triton_compiler.targets.tpu import lower_runtime_attributes as lower
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 
 pytorchsim.register()
@@ -262,9 +263,9 @@ def a_scalar_record_lowers_to_one_write_from_a_stack_temporary():
     alloca = [o for o in walk(m.operation) if o.name == "memref.alloca"]
     assert len(alloca) == 1 and alloca[0].parent.name == "func.func", alloca
     import json
-    table = json.loads(ir.StringAttr(m.operation.attributes[lower.TABLE]).value)
+    table = json.loads(ir.StringAttr(m.operation.attributes[lowering.TABLE]).value)
     attributes = [{"id": 0, "rank": 0, "capacity": [], "fill": None, "elem_bits": 64, "sources": [0]}]
-    assert table == {"table_hash": lower.table_hash(attributes), "attributes": attributes}, table
+    assert table == {"table_hash": mark.table_hash(attributes), "attributes": attributes}, table
 
 
 def an_array_record_writes_its_sizes_and_values_from_the_staging_buffer():
@@ -277,7 +278,7 @@ def an_array_record_writes_its_sizes_and_values_from_the_staging_buffer():
     calls = _calls(m)
     assert len(calls) == 1 and calls[0].parent.name == "func.func", calls
     g = [o for o in walk(m.operation) if o.name == "memref.global"]
-    assert len(g) == 1 and ir.StringAttr(g[0].attributes["sym_name"]).value == lower.STAGING
+    assert len(g) == 1 and ir.StringAttr(g[0].attributes["sym_name"]).value == lowering.STAGING
     assert ir.MemRefType(ir.TypeAttr(g[0].attributes["type"]).value).shape == [8 * (1 + 4)]
     assert calls[0].operands[2].owner.name == "arith.index_cast", calls[0].operands[2].owner
 
@@ -285,9 +286,9 @@ def an_array_record_writes_its_sizes_and_values_from_the_staging_buffer():
 def a_snapshot_record_is_one_trip_row():
     """Breaks if a G record is sized for more than its sizes and one trip's row of its element width:
     a 2-trip snapshot of 8 i32 entries writes 2 sizes and 32 bytes."""
-    assert lower.record_bytes({"rank": 2, "capacity": [2, 8], "fill": 1, "elem_bits": 32}) == 16 + 32
-    assert lower.record_bytes({"rank": 1, "capacity": [3], "fill": None, "elem_bits": 64}) == 8 + 24
-    assert lower.record_bytes({"rank": 0, "capacity": [], "fill": None, "elem_bits": 64}) == 8
+    assert lowering.record_bytes({"rank": 2, "capacity": [2, 8], "fill": 1, "elem_bits": 32}) == 16 + 32
+    assert lowering.record_bytes({"rank": 1, "capacity": [3], "fill": None, "elem_bits": 64}) == 8 + 24
+    assert lowering.record_bytes({"rank": 0, "capacity": [], "fill": None, "elem_bits": 64}) == 8
 
 
 def the_timed_binary_erases_every_record():
@@ -304,7 +305,8 @@ def the_timed_binary_erases_every_record():
 def the_skeleton_keeps_an_iter_arg_a_dma_address_runs_by():
     """Breaks if the T layer reads an accumulated DMA offset as its init: a prefix sum the TOG must
     recompute would place every trip at the first trip's address."""
-    from pytorchsim_triton_compiler.togsim import pipeline
+    from pytorchsim_triton_compiler.driver.stage import run_passes
+    from pytorchsim_triton_compiler.togsim import Tog
     from pytorchsim_triton_compiler.togsim.tog_state import TogState
     from pytorchsim_triton_compiler.togsim import togsim_ops as ts
     m = _module(
@@ -314,7 +316,7 @@ def the_skeleton_keeps_an_iter_arg_a_dma_address_runs_by():
     m = ir.Module.parse("\n".join(
         l.replace("pytorchsim.transfer", "togsim.transfer").replace("dram_arg", "dims = [16], strides = [1], lead = 0 : i64, dram_arg")
         .replace("}> : (", "}> ({\n^bb0:\n}) : (") if "pytorchsim.transfer" in l else l for l in str(m).splitlines()))
-    pipeline.run(m, TogState(), pipeline.SKELETON)
+    run_passes(m, Tog.PASSES[1:], dict(state=TogState()), stage="tog")
     loop = next(o for o in walk(m.operation) if o.name == "scf.for")
     dma = next(o for o in walk(m.operation) if o.name == ts.DMA)
     assert len(loop.results) == 1, str(loop)

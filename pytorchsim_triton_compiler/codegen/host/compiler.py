@@ -1,17 +1,15 @@
-"""HostCodegen: TO_LLVM lowers to LLVM for the machine it runs on; build makes the native executable."""
-from ..base import Codegen
+"""HostCodegen: PASSES lower to LLVM for the machine it runs on; run makes the native executable."""
+from ...driver.stage import Stage
+from ...passes.conversion import to_llvm
 
 
-class HostCodegen(Codegen):
+class HostCodegen(Stage):
+    PASSES = (to_llvm,)
+    DIALECTS = ("llvm", "builtin", "func")
     LAUNCHER = "runtime.host"
-    RECIPE = ["4-codegen.mlir + the C driver -> codegen/<kernel>.exe, kernel.json"]
 
-    @property
-    def TO_LLVM(self):
-        from ...passes.conversion import to_llvm
-        return [to_llvm]
-
-    def build(self, ctx):
+    def run(self, ctx):
+        """4-codegen.mlir + the C driver -> codegen/<kernel>.exe, kernel.json"""
         from ...contract import host_cpu
         from .build import build
         host_cpu.target()

@@ -1,36 +1,23 @@
-"""Step target-independent: 1-frontend.mlir -> 2-target-independent.mlir, PHASES in order. Every pass's IR goes
-to passes/2-target-independent/ as NN-<name>, NN its place in PHASES, and is held to three checks: no memref stride of zero, nothing left the pass
-FORBIDS, and -- on the input -- no element type the machine does not run."""
+"""Step target-independent: 1-frontend.mlir -> 2-target-independent.mlir, TargetIndependent's PASSES in order. Every
+pass's IR goes to passes/2-target-independent/ as NN-<name>, NN its place in PASSES, and is held to three checks:
+no memref stride of zero, nothing left the pass FORBIDS, and -- on the input -- no element type the machine does not
+run."""
 import os
-import time
 
 from ..contract import machine
 from .. import toolchain
 from ..contract.stop import Reason, Refusal
 from ..contract.target import TargetError
-from ..driver import stats, timer
+from ..driver import stats
 from ..contract.stage_error import StageError
-from ..driver.stage import dumps_passes
+from ..driver.stage import Stage, dumps_passes, pass_dir_for, run_passes
 from .transforms import (
     expand_unsupported_ops, materialize_layouts, fuse_elementwise_ops, eliminate_unread_padding, bufferize,
     vectorize, resolve_masks, round_dot_operands, mark_runtime_attributes)
 from .conversion import tts_to_pytorchsim
-from . import dump_name, forbidden, forbids, names, pass_name
+from . import names
 from .utils.ir_utils import LANES_ATTR, elem_type, funcs, lanes_of_module, values, walk
 from .utils.linear_layout import get_bases
-from .lower import pass_dir_for
-from ..targets.compiler import PassGateError
-
-PHASES = [
-    ("tts -> transfers", [round_dot_operands, resolve_masks, expand_unsupported_ops, tts_to_pytorchsim]),
-    ("layout made into shapes", [materialize_layouts]),
-    ("fusion after layout", [fuse_elementwise_ops]),
-    ("tiles fit to their numel", [eliminate_unread_padding]),
-    ("tensor -> memref", [bufferize]),
-    ("the machine is known", [vectorize, mark_runtime_attributes]),
-]
-
-MACHINE_KNOWN = "the machine is known"
 
 SUPPORTED_DTYPES = frozenset((
     "i1", "i8", "i16", "i32", "i64",
@@ -41,13 +28,20 @@ FP8_DTYPES = frozenset(("f8E5M2", "f8E4M3FN"))
 FP8_EXTENSION = "zvfp8"
 
 
-def recipe():
-    try:
-        t = machine.subtarget()
-    except TargetError:
-        t = None
-    return [f"{title}: " + " -> ".join(names(ps)) for title, ps in PHASES] + [
-        "-> 2-target-independent.mlir" + (f"   (subtarget {t.name})" if t else "")]
+class TargetIndependent(Stage):
+    PASSES = (round_dot_operands, resolve_masks, expand_unsupported_ops, tts_to_pytorchsim, materialize_layouts,
+              fuse_elementwise_ops, eliminate_unread_padding, bufferize, vectorize, mark_runtime_attributes)
+
+    def run(self, ctx):
+        """the DMA and move counts of the module (stats.json), logged"""
+        counts = stats.count(ctx.module)
+        uniform = stats.count_uniform(ctx.module)
+        stats.write(ctx.workdir, counts, uniform)
+        moves = counts["moves"]
+        ctx.log(f"[target-independent] DMA: {counts['loads']} loads, {counts['stores']} stores; "
+                f"moves on the target's units and lane reduces: {sum(moves.values())}"
+                + (" (" + ", ".join(f"{k} {n}" for k, n in sorted(moves.items()))
+                   + ")" if moves else ""))
 
 
 def _set_grid_bound(ctx, module):
@@ -57,7 +51,7 @@ def _set_grid_bound(ctx, module):
     ctx.grid_bound = grid_bound(module, ctx.spec.grid, ctx.spec.grid_rule)
 
 
-def run(ctx):
+def step(ctx):
     """2-target-independent.mlir keeps its locations. No pass here reads a vector width."""
     src, out = ctx.path("1-frontend.mlir"), ctx.path("2-target-independent.mlir")
     toolchain.ensure_bindings()
@@ -66,63 +60,29 @@ def run(ctx):
     with open(src) as f:
         text = f.read()
 
-    opts = dict(arg_numels={i: a.numel for i, a in enumerate(ctx.spec.args)},
-                grid=tuple(ctx.spec.grid))
-    known = dict(opts, lanes=machine.VECTORLANE_SIZE)
-    first_known = [title for title, _ in PHASES].index(MACHINE_KNOWN)
     mlir_ctx = Context()
     mlir_ctx.allow_unregistered_dialects = True
     pass_dir = pass_dir_for(ctx, "passes/2-target-independent")
-    mark = [time.perf_counter()]
-
-    def dump(name, module, stem=None):
-        timer.PROF.add_pass(name, time.perf_counter() - mark[0])
-        path = os.path.join(pass_dir, f"{stem or name}.mlir")
-        if dumps_passes(ctx) and stem:
-            with open(path, "w") as f:
-                f.write(str(module))
-        try:
-            _verify_no_zero_stride(name, module, path)
-            _check_forbids(ctx, name, module, path)
-        except StageError:
-            if not (dumps_passes(ctx) and stem):  # the refusal names this file: write the one it names
-                os.makedirs(pass_dir, exist_ok=True)
-                with open(path, "w") as f:
-                    f.write(str(module))
-            raise
-        mark[0] = time.perf_counter()
-
-    passes = [(p, i >= first_known) for i, (_, ps) in enumerate(PHASES) for p in ps]
-    stems = [f"{n:02d}-{dump_name(p)}" for n, (p, _) in enumerate(passes, 1)]
+    stage = TargetIndependent()
     with mlir_ctx, Location.unknown():
         module = Module.parse(text)
         _set_grid_bound(ctx, module)
-        known["grid"] = opts["grid"] = ctx.grid_bound
-        dump("input", module)
+        opts = dict(arg_numels={i: a.numel for i, a in enumerate(ctx.spec.args)}, grid=ctx.grid_bound,
+                    lanes=machine.VECTORLANE_SIZE)
+        _verify_no_zero_stride("input", module, os.path.join(pass_dir, "input.mlir"))
         _refuse_other_lane_count(module, src)
         _refuse_unsupported_dtypes(module)
-        for (p, at), stem in zip(passes, stems):
-            try:
-                p.run(module, **(known if at else opts))
-            except PassGateError as e:
-                raise StageError("target-independent", str(e), artifact=src) from e
-            dump(pass_name(p), module, stem)
-        counts = stats.count(module)
-        uniform = stats.count_uniform(module)
+        run_passes(module, stage.PASSES, opts, stage="target-independent", artifact=src,
+                   forbids_extra=ctx.spec.extra, dump_dir=pass_dir, dump=dumps_passes(ctx),
+                   checks=(_verify_no_zero_stride,))
+        ctx.module = module
         result = module.operation.get_asm(enable_debug_info=True)
+        if dumps_passes(ctx):
+            ctx.log(f"[target-independent] per-pass IR in {pass_dir}/")
+        ctx.log("[target-independent] " + " -> ".join(names(stage.PASSES)))
+        stage.run(ctx)
     with open(out, "w") as f:
         f.write(result)
-
-    if dumps_passes(ctx):
-        ctx.log(f"[target-independent] per-pass IR in {pass_dir}/")
-    for title, ps in PHASES:
-        ctx.log(f"[target-independent] {title}: " + " -> ".join(names(ps)))
-    stats.write(ctx.workdir, counts, uniform)
-    moves = counts["moves"]
-    ctx.log(f"[target-independent] DMA: {counts['loads']} loads, {counts['stores']} stores; "
-            f"moves on the target's units and lane reduces: {sum(moves.values())}"
-            + (" (" + ", ".join(f"{k} {n}" for k, n in sorted(moves.items()))
-               + ")" if moves else ""))
     return out
 
 
@@ -197,24 +157,3 @@ def _verify_no_zero_stride(name, module, artifact):
                 f"the zero means; write 1, which names the same address. The IR "
                 f"it produced is {artifact}.",
                 artifact=artifact)
-
-
-def _check_forbids(ctx, name, module, artifact):
-    left = forbidden(name, module, ctx.spec.extra)
-    if not left:
-        return
-    patterns, _, source = forbids(name)
-    shown = ", ".join(f"{n} x{c}" for n, c, _ in left)
-    total = sum(c for _, c, _ in left)
-    said = [p for p in patterns if not p.startswith("-")]
-    spared = len(patterns) - len(said)
-    raise StageError(
-        "target-independent",
-        f"{name} left {total} op(s) it declared would not survive it: {shown}. "
-        f"First at {left[0][2]}. {os.path.basename(source or '?')} declares "
-        f"FORBIDS = {tuple(said)!r}"
-        + (f" (and {spared} exemption(s))" if spared else "")
-        + f", and every pass below {name} is written as though these do not "
-        f"exist -- so whatever fails next would name something else. The IR it "
-        f"produced is {artifact}.",
-        artifact=artifact)

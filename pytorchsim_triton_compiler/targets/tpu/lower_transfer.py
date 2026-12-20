@@ -6,6 +6,7 @@ from ...passes import pass_name
 from ...passes.utils.descriptor import TransferFacts
 from ...passes.utils.ir_utils import walk_ops
 from ...passes.utils.vcix import i64
+from ...passes.utils.descriptor import DMA_DIMS
 from . import lower_dma
 
 NAME = pass_name(__name__)
@@ -27,11 +28,11 @@ def run(module, vectorlane=None, **_):
         if facts.delinearize:
             raise RuntimeError(f"a cut transfer reached {NAME}: pytorchsim-legalize-transfers "
                                f"splits every cut into its pieces: {op}")
-        if len(facts.tile_shape) > lower_dma.DMA_DIMS:
+        if len(facts.tile_shape) > DMA_DIMS:
             raise RuntimeError(
                 f"a transfer of rank {len(facts.tile_shape)} reached {NAME}: "
                 f"pytorchsim-legalize-transfers runs before it and leaves every uncut "
-                f"transfer at rank <= {lower_dma.DMA_DIMS}: {op}")
+                f"transfer at rank <= {DMA_DIMS}: {op}")
     written = []
     for op in transfers:
         attrs = {op.attributes[i].name: op.attributes[i].attr for i in range(len(op.attributes))}

@@ -7,6 +7,7 @@ from collections import namedtuple
 from ...dialect.pytorchsim import StridedLoadOp, StridedStoreOp, effects_on, view_root
 from ..utils.bank_layout import in_scratchpad, is_uniform_shape, lane_size, need_per_lane
 from ..utils.ir_utils import elem_bytes, funcs, op_of, producer, strides_and_offset, walk
+from ..utils.descriptor import sram_footprints
 from ..utils.liveness import interval
 from .. import pass_name
 
@@ -21,10 +22,10 @@ class ScratchpadOverrun(Exception):
     whichever buffer the placement happened to put next."""
 
 
-def run(module, *, vectorlane, subtarget=None, log=None, **_):
+def run(module, *, vectorlane, log=None, **_):
     """Refuse the first access of `module` that leaves its buffer's slot; `log` gets how many were
     proven inside and how many are unknown."""
-    got = audit(module, vectorlane, subtarget)
+    got = audit(module, vectorlane)
     if log is not None:
         log(f"[target-specific] {NAME}: {got.checked} access(es) inside their slot, "
             f"{len(got.unknown)} unknown, {len(got.outside)} outside")
@@ -36,16 +37,15 @@ def run(module, *, vectorlane, subtarget=None, log=None, **_):
     return module
 
 
-def audit(module, vectorlane, subtarget=None):
+def audit(module, vectorlane):
     """(checked, unknown, outside) over every access of a scratchpad buffer in `module`: how many are
     proven inside, (op, what) of each whose range is not static, (op, what, lo, hi, slot) of each
     proven to leave its slot."""
-    footprints = _dma_footprints(subtarget)
     checked, unknown, outside = 0, [], []
     for func in funcs(module):
         known = _Ranges(func)
         for op in walk(func.operation):
-            for what, v, span in _accesses(op, known, footprints, vectorlane):
+            for what, v, span in _accesses(op, known, vectorlane):
                 root = view_root(v)
                 if span is None or not _is_allocated(root):
                     unknown.append((op, what))
@@ -59,13 +59,14 @@ def audit(module, vectorlane, subtarget=None):
     return Audit(checked, unknown, outside)
 
 
-def _dma_footprints(subtarget):
-    """The target's own statement of what a transfer's descriptor touches, which it must make as it
-    states DMA_DIMS; None without a subtarget."""
-    if subtarget is None:
-        return None
-    from ...targets import target
-    return target(subtarget).sram_footprints
+def _footprints(op, vectorlane, interval_of):
+    """What transfer `op` (or its togsim.transfer record, which keeps every attribute) touches in each lane's bank,
+    as its descriptor walks it (descriptor.sram_footprints); a transfer no descriptor of four dims states is
+    unknown, as it is where the target refuses it itself."""
+    try:
+        return sram_footprints(op, vectorlane, interval_of)
+    except NotImplementedError:
+        return [(v, None) for v in op.operands if in_scratchpad(v.type)]
 
 
 def _is_allocated(root):
@@ -90,7 +91,7 @@ def _slot_bytes(root, vectorlane):
     return need_per_lane(numel, lane_size(root), vectorlane) * elem_bytes(mt.element_type)
 
 
-def _accesses(op, known, footprints, vectorlane):
+def _accesses(op, known, vectorlane):
     """(what, memref, [lo, hi) in its elements from its buffer's start, or None) of each access `op`
     makes of a scratchpad buffer: what its effects say it reads or writes, where its indices put it;
     an op that is no view and states nothing it does to the buffer lets its address go, unknown; a togsim.access
@@ -102,9 +103,7 @@ def _accesses(op, known, footprints, vectorlane):
     if not scratchpad:
         return []
     if op.name in TRANSFER_OPS:
-        if footprints is None:
-            return [("transfer", v, None) for _, v in scratchpad]
-        return [("transfer", v, span) for v, span in footprints(op, vectorlane, known.of)]
+        return [("transfer", v, span) for v, span in _footprints(op, vectorlane, known.of)]
     out = []
     for k, v in scratchpad:
         eff = effects_on(op, v)

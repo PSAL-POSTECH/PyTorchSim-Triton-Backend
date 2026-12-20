@@ -11,6 +11,7 @@ toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu import lower_dma  # noqa: E402
+from pytorchsim_triton_compiler.passes.utils.descriptor import sram_footprints  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu import lower_transfer  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 
@@ -111,7 +112,7 @@ def a_spread_tile_rides_its_axis_0_untouched():
 def the_footprint_of_a_copied_row_is_one_lanes_row():
     m = ir.Module.parse(_module("load", "memref<1x16xf32, 1>", [0, 1]))
     (tx,) = [o for o in walk(m.operation) if o.name == "pytorchsim.transfer"]
-    (got,) = lower_dma.sram_footprints(tx, LANES, lambda v: (0, 0))
+    (got,) = sram_footprints(tx, LANES, lambda v: (0, 0))
     assert got[1] == (0, 16), got
 
 

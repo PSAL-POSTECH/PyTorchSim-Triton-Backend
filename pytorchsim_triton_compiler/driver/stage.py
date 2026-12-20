@@ -1,6 +1,7 @@
 """What every stage shares: the context it runs in, and how it runs a tool. Its own module so the stage modules
 and the suite's stages can import it without importing pipeline, which imports them."""
 import os
+import shutil
 import subprocess
 import time
 
@@ -23,6 +24,127 @@ def dumps_passes(ctx):
     return getattr(ctx, "dump_passes", dump_passes_asked())
 
 
+class Stage:
+    """What every stage of the pipeline is: its passes, in the order they run (each a module with NAME and
+    run(module, **opts)), and what it does after them. A codegen's stage also states its DIALECTS (the dialects its
+    lowered module may hold) and its LAUNCHER (the module, under this package's root, whose launch() runs the kernel
+    object)."""
+
+    PASSES = ()
+
+    def run(self, ctx):
+        """"""
+
+
+def concrete_stage(module):
+    """The one Stage subclass `module` defines (Triton's _find_concrete_subclasses)."""
+    import inspect
+
+    from ..contract.target import PassGateError
+    found = [c for c in vars(module).values()
+             if inspect.isclass(c) and issubclass(c, Stage) and c.__module__ == module.__name__]
+    if len(found) != 1:
+        raise PassGateError(f"{module.__name__} defines {len(found)} Stage subclasses, not one: {found}")
+    return found[0]
+
+
+def pass_dir_for(ctx, name):
+    """The workdir's `name` dump directory, emptied when this run writes it (ctx.dump_passes) and gone
+    when it does not: either way no dump of an earlier run is left to read as this one's."""
+    path = ctx.path(name)
+    if dumps_passes(ctx):
+        return fresh_dir(path)
+    shutil.rmtree(path, ignore_errors=True)
+    return path
+
+
+def fresh_dir(path):
+    """`path` as an empty directory: a pass dump left from an earlier run would read as this one's."""
+    os.makedirs(path, exist_ok=True)
+    for stale in os.listdir(path):
+        os.remove(os.path.join(path, stale))
+    return path
+
+
+def lapper():
+    """lap(name): the seconds since the last lap (or since this was made) charged to pass `name`."""
+    mark = [time.perf_counter()]
+
+    def lap(name):
+        timer.PROF.add_pass(name, time.perf_counter() - mark[0])
+        mark[0] = time.perf_counter()
+    return lap
+
+
+def run_passes(module, passes, opts, *, stage, artifact=None, forbids_extra=None, dump_dir=None, dump=False,
+               checks=(), lap=None):
+    """`passes` in order over `module`, in place, each as pass.run(module, **opts); the one loop of every stage.
+    A pass with MARKERS none of which is an op of the module is skipped; one with CHECK has no dump and no number.
+    After each pass what it FORBIDS (unless `forbids_extra` switches that off) and each of `checks`, callables
+    (name, module, dumped file) raising a StageError, are held to the module; with `dump` its IR goes to
+    dump_dir/NN-<name>.mlir (written for a refusal to name either way). An exception a pass raises is a
+    StageError of `stage` over `artifact`. Returns {pass: what it returned}."""
+    from mlir.ir import Location
+
+    from ..passes import dump_name, forbidden, forbids, pass_key, pass_name
+    from ..passes.utils.ir_utils import walk
+
+    lap = lap or lapper()
+    marked = any(hasattr(p, "MARKERS") for p in passes)
+    held = {op.name for op in walk(module.operation)} if marked else None
+    returned, at = {}, 0
+    for p in passes:
+        check = getattr(p, "CHECK", False)
+        if check and not opts.get("checked", True):
+            continue
+        at += 0 if check else 1
+        if hasattr(p, "MARKERS") and held.isdisjoint(p.MARKERS):
+            continue
+        nm = pass_name(p)
+        try:
+            with module.context, Location.unknown():
+                returned[p] = p.run(module, **opts)
+        except StageError as e:
+            e.artifact = e.artifact or artifact
+            raise
+        except Exception as e:  # noqa: BLE001
+            raise StageError(stage, str(e), artifact=artifact, stderr=repr(e)) from e
+        path = None
+        if dump_dir and not check:
+            path = os.path.join(dump_dir, f"{at:02d}-{dump_name(p)}.mlir")
+        written = False
+        if dump and path:
+            _write_dump(path, module)
+            written = True
+        left = forbidden(pass_key(p), module, forbids_extra)
+        try:
+            if left:
+                patterns, _, source = forbids(pass_key(p))
+                said = [q for q in patterns if not q.startswith("-")]
+                raise StageError(
+                    stage, f"{nm} left {sum(c for _, c, _ in left)} op(s) it declared would not survive it: "
+                    f"{', '.join(f'{n} x{c}' for n, c, _ in left)}. First at {left[0][2]}. "
+                    f"{os.path.basename(source or '?')} declares FORBIDS = {tuple(said)!r}, and every pass below "
+                    f"{nm} is written as though these do not exist -- so whatever fails next would name something "
+                    f"else. The IR it produced is {path}.", artifact=path)
+            for c in checks:
+                c(nm, module, path)
+        except StageError:
+            if path and not written:
+                _write_dump(path, module)
+            raise
+        lap(nm)
+        if marked:
+            held = {op.name for op in walk(module.operation)}
+    return returned
+
+
+def _write_dump(path, module):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(str(module))
+
+
 class Ctx:
     """One compile: the kernel, its workdir and log."""
 
@@ -33,6 +155,7 @@ class Ctx:
         self.verbose = verbose
         self.dump_passes = dump_passes_asked()  # each pass's IR to passes/<layer>/
         self.grid_bound = tuple(getattr(spec, "grid", ()))  # the size per axis the compile assumes
+        self.module = None  # the module the stage's passes ran over, while its run executes
         os.makedirs(self.workdir, exist_ok=True)
         self.log_path = os.path.join(self.workdir, "stage.log")
 
@@ -74,19 +197,6 @@ class Running:
             finally:
                 timer.PROF.add_tool(self.cmd[0], time.perf_counter() - self._t0)
             self._done = subprocess.CompletedProcess(self.cmd, self._proc.returncode, out, err)
-        return self._done
-
-
-class Finished:
-    """A tool another way already ran (frontend_server.served), as finish_tool reads a Running."""
-
-    def __init__(self, ctx, cmd, done, seconds, how):
-        self.cmd, self.printable, self._done = cmd, " ".join(str(c) for c in cmd), done
-        ctx.log(f"$ {self.printable}")
-        ctx.log(f"[{how}]")
-        timer.PROF.add_tool(cmd[0], seconds)
-
-    def wait(self):
         return self._done
 
 

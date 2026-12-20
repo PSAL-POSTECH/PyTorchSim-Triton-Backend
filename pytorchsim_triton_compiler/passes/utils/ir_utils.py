@@ -760,3 +760,34 @@ def trip_count(loop):
     if b is None or any(x is None for x in b) or b[2] <= 0:
         return None
     return max(0, -(-(b[1] - b[0]) // b[2]))
+
+
+def ops_held(module):
+    """The name of every op under `module` -- what a pass's MARKERS, op names all, are read
+    against: a pass has work in a module that holds one of them."""
+    return {op.name for op in walk(module.operation)}
+
+
+def ops_in_file(path):
+    """The name of every op in the module at `path`, read from a parse of it: for a caller with only the file."""
+    from mlir.ir import Context, Module
+    ctx = Context()
+    ctx.allow_unregistered_dialects = True
+    with ctx, open(path) as f:
+        return ops_held(Module.parse(f.read()))
+
+
+def write_atomic(out_path, text):
+    """`text` into `out_path` through a temporary file beside it, so no reader sees it half written."""
+    import os
+    import tempfile
+    d = os.path.dirname(os.path.abspath(out_path)) or "."
+    fd, tmp = tempfile.mkstemp(dir=d, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, out_path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise

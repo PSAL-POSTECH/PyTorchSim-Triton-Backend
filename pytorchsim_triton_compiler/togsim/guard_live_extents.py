@@ -103,7 +103,7 @@ def _guard_barriers(block, guards):
                 op.move_before(list(guard.then_block.operations)[0])
 
 
-def run(module, state):
+def run(module, state, **_):
     skippable = _guard_live_sizes(state.block)
     if skippable:
         _find_kernel(module).operation.attributes[ts.ATTR_SKIPPABLE] = str_attr(json.dumps(skippable))

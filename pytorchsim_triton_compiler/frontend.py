@@ -8,11 +8,16 @@ last is in passes/1-frontend/ as NN-<name>.mlir:
                   STEPS: TTGIR with every layout decided, lowered to linalg/memref with every
                   encoding carried down, the layouts regularized
 
-run(ctx) is the stage. It runs this same file as a worker in a process of its own -- libtriton
+Frontend.run(ctx) is the stage. It runs this same file as a worker in a process of its own -- libtriton
 carries an MLIR of its own, and beside the bindings' one the dialect registries cross -- and then
 checks, on the bindings' side, that 06-linalg kept a layout on every tile."""
 import os
 import sys
+
+if __name__ == "__main__":
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+from pytorchsim_triton_compiler.driver.stage import Stage  # noqa: E402
 
 PASS_DIR = "passes/1-frontend"
 ARTIFACTS = tuple(f"{PASS_DIR}/{n}.mlir" for n in ("01-ttir", "02-ttclean", "03-ttgir", "04-anchored",
@@ -114,8 +119,8 @@ def emit_ttir(spec):
 def anchor_options():
     """The anchor's target option: the target's dialect, by which the plugin finds the reduces the target
     lane-reduces (dialect/src/targets.cmake FOLDS); built here and handed to the worker."""
-    from .targets import accelerator_target
-    return "target=%s" % accelerator_target().DIALECT
+    from .targets import accelerator_dialect
+    return "target=%s" % accelerator_dialect()
 
 
 def _convert(pm, passes, lanes, **_):
@@ -153,43 +158,33 @@ STEPS = [
 ]
 
 
-def recipe():
-    return [f"the Triton frontend -> {ARTIFACTS[0]}", f"no-ops dropped -> {ARTIFACTS[1]}"] + [
-        f"{what} -> {name}" for name, _, what in STEPS]
+class Frontend(Stage):
+    PASSES = ()
+
+    def run(self, ctx):
+        """the Triton frontend -> 01-ttir, the no-ops dropped -> 02-ttclean, then each of STEPS (TTGIR, the layouts,
+        linalg, regularized layouts) -> 1-frontend.mlir"""
+        from .contract import machine
+        from . import toolchain
+        from .contract import stop
+        from .contract.stage_error import StageError, TritonPassFailed, WorkerRefused
+        from .driver.stage import run_tool
+        stop.clear(ctx.workdir)
+        cmd = [sys.executable, os.path.abspath(__file__), ctx.kernel_path, machine.VECTORLANE_SIZE,
+               ctx.workdir, anchor_options()]
+        try:
+            run_tool(ctx, "triton-compile", cmd, env=toolchain.triton_env())
+        except StageError as e:
+            said = stop.recorded(ctx.workdir)
+            if said is None:
+                raise TritonPassFailed(e.stage, str(e), cmd=e.cmd, stderr=e.stderr) from e
+            raise WorkerRefused(said[0], e.stage, said[1], cmd=e.cmd, stderr=e.stderr) from e
+        _verify_layouts_carried(ctx.path(ARTIFACTS[5]))
+        return ctx.path(ARTIFACTS[6])
 
 
-def run(ctx):
-    from .contract import machine
-    from . import toolchain
-    from .contract import stop
-    from .contract.stage_error import StageError, TritonPassFailed, WorkerRefused
-    from .driver.stage import run_tool
-    stop.clear(ctx.workdir)
-    cmd = [sys.executable, os.path.abspath(__file__), ctx.kernel_path, machine.VECTORLANE_SIZE,
-           ctx.workdir, anchor_options()]
-    try:
-        _run_worker(ctx, cmd, toolchain.triton_env(), run_tool)
-    except StageError as e:
-        said = stop.recorded(ctx.workdir)
-        if said is None:
-            raise TritonPassFailed(e.stage, str(e), cmd=e.cmd, stderr=e.stderr) from e
-        raise WorkerRefused(said[0], e.stage, said[1], cmd=e.cmd, stderr=e.stderr) from e
-    _verify_layouts_carried(ctx.path(ARTIFACTS[5]))
-    return ctx.path(ARTIFACTS[6])
-
-
-def _run_worker(ctx, cmd, env, run_tool):
-    """The worker, forked from a frontend server that holds its imports (frontend_server) when one
-    is up for this environment; else, and while the first one starts, a process of its own."""
-    import time
-    from .driver.stage import Finished, finish_tool
-    from .frontend_server import served
-    t0 = time.perf_counter()
-    done = served(cmd, env)
-    if done is None:
-        return run_tool(ctx, "triton-compile", cmd, env=env)
-    return finish_tool(ctx, "triton-compile",
-                       Finished(ctx, cmd, done, time.perf_counter() - t0, "frontend server"))
+def step(ctx):
+    return Frontend().run(ctx)
 
 
 def _verify_layouts_carried(path):
@@ -257,8 +252,6 @@ def backend_available():
 
 
 def _main(argv):
-    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
-        os.path.abspath(__file__)))))
     from pytorchsim_triton_compiler.contract import stop
     from pytorchsim_triton_compiler.contract.kernel_spec import load_spec
 

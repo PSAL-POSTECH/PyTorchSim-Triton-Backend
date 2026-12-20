@@ -176,9 +176,10 @@ def descriptor_counts(workdir):
 def _descriptor_count(word, dma):
     """prod(high - low) over the descriptor's dims; a fill chunk, a subview of skipped dims with a
     dim no skip names empty, fills its whole subview, so that dim counts at its size."""
+    from pytorchsim_triton_compiler.passes.utils.descriptor import DMA_DIMS
     skip = (word[2 * dma.S_FLAGS + 1] >> (16 + dma.F_SKIP_SHIFT)) & 0xF
-    lo = [word[dma.W_DIM_LOW + d] for d in range(dma.DMA_DIMS)]
-    hi = [word[dma.W_DIM_HIGH + d] for d in range(dma.DMA_DIMS)]
+    lo = [word[dma.W_DIM_LOW + d] for d in range(DMA_DIMS)]
+    hi = [word[dma.W_DIM_HIGH + d] for d in range(DMA_DIMS)]
     fill = skip and any(h == l and not skip >> d & 1 for d, (l, h) in enumerate(zip(lo, hi)))
     return math.prod(word[d] if fill and h == l and not skip >> d & 1 else h - l
                      for d, (l, h) in enumerate(zip(lo, hi)))

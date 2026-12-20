@@ -1,4 +1,4 @@
-"""A subtarget lowers by its target (targets.compiler.Target): what a new target writes, and where a target
+"""A subtarget lowers by its target (a driver.stage.Stage): what a new target writes, and where a target
 that writes no unit stops a kernel. python3 tests/passes/target_cases.py        exit 0 iff every case holds"""
 import json
 import os
@@ -11,9 +11,9 @@ sys.path.insert(0, ROOT)
 from pytorchsim_triton_compiler.contract import target as _target  # noqa: E402
 from pytorchsim_triton_compiler import targets  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu import compiler as tpu  # noqa: E402
-from pytorchsim_triton_compiler.passes import TargetPasses, lower, transform  # noqa: E402
+from pytorchsim_triton_compiler.passes import transform  # noqa: E402
 from pytorchsim_triton_compiler.targets import target  # noqa: E402
-from pytorchsim_triton_compiler.targets.compiler import PassGateError, Target  # noqa: E402
+from pytorchsim_triton_compiler.contract.target import PassGateError  # noqa: E402
 
 
 def _machine(name, *isa):
@@ -30,16 +30,16 @@ def _refused(fn):
     raise AssertionError("taken")
 
 
-def the_tpu_target_is_the_v6e_s_and_the_passes_that_ask_it_open_to_custom():
+def the_tpu_target_is_the_v6e_s_and_its_passes_are_the_stage_s():
     assert type(target(_machine("v", "pytorchsim_tpuv6e"))) is tpu.TpuTarget
     t = tpu.TpuTarget()
-    assert lower.TARGET_LOWER in lower.custom_passes()
-    assert [m.__name__.rsplit('.', 1)[-1] for m in t.LOWER_PASSES] == [
-        "lower_convert_layout", "lower_dot", "lower_reduction", "lower_lane_id",
+    assert [m.__name__.rsplit('.', 1)[-1] for m in t.PASSES] == [
+        "legalize_vectors", "lower_convert_layout", "lower_dot", "lower_reduction", "lower_lane_id",
         "lower_lane_broadcast", "lower_step", "lower_distributed_reduction", "lower_gather", "lower_math",
         "lower_bank_view", "lower_program_id", "legalize_transfers", "schedule_mxu_stream",
         "schedule_vpu_stream", "legalize_float_types", "verify_scratchpad_containment", "lower_strided_load",
-        "lower_strided_store", "lower_transfer", "lower_wait", "to_vcix"], t.LOWER_PASSES
+        "lower_strided_store", "lower_transfer", "lower_wait", "to_vcix", "verify_lowered_ops",
+        "verify_math_lowered"], t.PASSES
 
 
 def every_accelerator_a_target_lists_runs_that_target():
@@ -56,47 +56,25 @@ def an_isa_naming_no_accelerator_or_an_unknown_one_has_no_target():
     assert "pytorchsim_tpuv9" in said and "no target lists it" in said, said
 
 
-def a_target_missing_an_abstract_member_is_refused_when_it_is_made_naming_what_it_lacks():
-    class Bare(Target):
-        DMA_DIMS = 4
-    try:
-        Bare()
-    except TypeError as e:
-        said = str(e)
-    else:
-        raise AssertionError("made")
-    lacks = ("LOWER_PASSES", "TO_CUSTOM")
-    assert all(m in said for m in lacks), said
-    assert not any(m in said for m in ("DMA_DIMS", "read_bank", "INDEX_KEY", "DIALECT")), said
-
-
 def the_transform_runs_no_pass_of_the_target():
-    assert not any(isinstance(p, TargetPasses) for _, ps in transform.PHASES for p in ps)
+    assert not any(".targets." in p.__name__ for p in transform.TargetIndependent.PASSES)
 
 
-# A target that writes only Target's abstract members (data movement, bank view, layout conversions),
-# borrowed from the tpu target; the case kernel run through the suite's driver (QEMU and the torch compare).
+# A target that writes only the passes data movement, bank view and layout conversions need, borrowed from the
+# tpu target; the case kernel run through the suite's driver (QEMU and the torch compare).
 _MINIMAL = r"""
 import os, runpy, sys
 root, case, work = sys.argv[1:4]
 sys.path.insert(0, root)
 from pytorchsim_triton_compiler import targets
-from pytorchsim_triton_compiler.targets.compiler import Target
+from pytorchsim_triton_compiler.driver.stage import Stage
 from pytorchsim_triton_compiler.targets.tpu.compiler import TpuTarget
 TPU = TpuTarget()
 
-class Minimal(Target):
-    DMA_DIMS, INDEX_KEY = TPU.DMA_DIMS, TPU.INDEX_KEY
-    DIALECT = TPU.DIALECT
+class Minimal(Stage):
+    CODEGEN = "riscv"
 
-    LOWER_PASSES = TPU.LOWER_PASSES[:1] + tuple(m for m in TPU.LOWER_PASSES if m.__name__.endswith(('lower_program_id', 'lower_transfer', 'lower_wait')))
-    TO_CUSTOM = TPU.TO_CUSTOM
-
-    def insn(self, *a):
-        return TPU.insn(*a)
-
-    def sram_footprints(self, *a):
-        return TPU.sram_footprints(*a)
+    PASSES = TPU.PASSES[:2] + tuple(m for m in TPU.PASSES if m.__name__.endswith(('lower_program_id', 'lower_transfer', 'lower_wait', 'verify_lowered_ops')))
 
 targets._TARGETS["tpu"] = Minimal()
 sys.argv = ["pytorchsim-compile", case, "--workdir", work]
@@ -113,15 +91,14 @@ def _minimal(case):
     return out.stdout + out.stderr
 
 
-def a_target_that_writes_only_the_abstract_members_runs_a_kernel_that_needs_no_unit():
+def a_target_that_writes_only_the_data_movement_passes_runs_a_kernel_that_needs_no_unit():
     said = _minimal("smoke/add.py")
     assert "ALL STAGES PASSED" in said, said[-3000:]
 
 
 def a_unit_op_the_target_does_not_lower_is_refused_by_the_pass_that_asks_it():
     said = _minimal("smoke/gemm.py")
-    assert ("the target's LOWER_PASSES (pytorchsim-lower-convert-layout, pytorchsim-lower-program-id, "
-            "pytorchsim-lower-transfer, pytorchsim-lower-wait) left") in said, said[-3000:]
+    assert "pytorchsim-verify-lowered-ops left" in said, said[-3000:]
     assert "pytorchsim.dot" in said, said[-3000:]
 
 
@@ -154,7 +131,7 @@ def the_stage_list_and_the_log_name_the_passes_that_ask_the_target():
     env = dict(os.environ, PYTORCHSIM_COMPILE_TARGET="tpuv6e")
     out = subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"),
                           "--list-stages"], env=env, capture_output=True, text=True).stdout
-    assert ("pytorchsim-lower-convert-layout -> pytorchsim-lower-dot -> "
+    assert ("pytorchsim-legalize-vectors -> pytorchsim-lower-convert-layout -> pytorchsim-lower-dot -> "
             "pytorchsim-lower-reduction -> pytorchsim-lower-lane-id -> "
             "pytorchsim-lower-lane-broadcast -> pytorchsim-lower-step -> "
             "pytorchsim-lower-distributed-reduction -> pytorchsim-lower-gather -> "
@@ -162,13 +139,14 @@ def the_stage_list_and_the_log_name_the_passes_that_ask_the_target():
             "pytorchsim-lower-program-id -> pytorchsim-legalize-transfers -> pytorchsim-schedule-mxu-stream -> "
             "pytorchsim-schedule-vpu-stream -> pytorchsim-legalize-float-types -> "
             "pytorchsim-verify-scratchpad-containment -> pytorchsim-lower-strided-load -> pytorchsim-lower-strided-store -> "
-            "pytorchsim-lower-transfer -> pytorchsim-lower-wait -> pytorchsim-to-vcix") in out, out
-    assert "-> 3-target-specific.mlir" in out and "convert-pytorchsim-extern-to-vcix -> " in out, out
+            "pytorchsim-lower-transfer -> pytorchsim-lower-wait -> pytorchsim-to-vcix -> "
+            "pytorchsim-verify-lowered-ops -> pytorchsim-verify-math-lowered") in out, out
+    assert "convert-pytorchsim-extern-to-vcix -> " in out, out
     assert any(ln.split()[:1] == ["tog"] for ln in out.splitlines()), out
     host = subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"),
                            "--list-stages", "--target", "host"], env=env, capture_output=True, text=True).stdout
     assert "pytorchsim-lower-convert-layout -> pytorchsim-lower-dot" in host, host
-    assert "pytorchsim-legalize-float-types -> 3-target-specific.mlir" in host, host
+    assert "pytorchsim-legalize-float-types -> pytorchsim-verify-lowered-ops" in host, host
     assert "pytorchsim-lower-bank-view" not in host \
         and not any(ln.split()[:1] == ["tog"] for ln in host.splitlines()), host
     with tempfile.TemporaryDirectory() as d:
@@ -176,7 +154,7 @@ def the_stage_list_and_the_log_name_the_passes_that_ask_the_target():
                         os.path.join(ROOT, "tests", "cases", "smoke", "gemm.py"), "--workdir", d,
                         "--to", "target-specific"], env=env, capture_output=True, check=True)
         log = open(os.path.join(d, "stage.log")).read()
-    assert "[target-specific] TO_CUSTOM for tpuv6e " in log and "pytorchsim-lower-dot" in log
+    assert "[target-specific] PASSES for tpuv6e " in log and "pytorchsim-lower-dot" in log
 
 
 def a_target_s_dialect_is_registered_from_its_own_directory():
@@ -275,14 +253,13 @@ def a_pass_s_mlir_name_is_one_rule_of_its_file_name():
     assert forbids("convert-pytorchsim-extern-to-vcix")[2].endswith(os.path.join("conversion", "pytorchsim_extern_to_vcix.py"))
 
 
-CASES = [the_tpu_target_is_the_v6e_s_and_the_passes_that_ask_it_open_to_custom,
+CASES = [the_tpu_target_is_the_v6e_s_and_its_passes_are_the_stage_s,
          a_target_s_dialect_is_registered_from_its_own_directory,
          a_target_s_lane_reduces_are_stated_once_and_the_anchor_reads_them_by_its_dialect,
          every_accelerator_a_target_lists_runs_that_target,
          an_isa_naming_no_accelerator_or_an_unknown_one_has_no_target,
-         a_target_missing_an_abstract_member_is_refused_when_it_is_made_naming_what_it_lacks,
          the_transform_runs_no_pass_of_the_target,
-         a_target_that_writes_only_the_abstract_members_runs_a_kernel_that_needs_no_unit,
+         a_target_that_writes_only_the_data_movement_passes_runs_a_kernel_that_needs_no_unit,
          a_unit_op_the_target_does_not_lower_is_refused_by_the_pass_that_asks_it,
          a_subtarget_without_a_target_is_refused_before_any_stage_runs,
          the_stage_list_and_the_log_name_the_passes_that_ask_the_target,

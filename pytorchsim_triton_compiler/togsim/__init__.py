@@ -1,21 +1,18 @@
 """Stage tog (--tog): what a timing simulator reads instead of running the program, from
-3-target-specific.mlir -- the tile-operation-graph (TOG) TOGSim simulates (the T layer, pipeline.py -> togsim.mlir,
+3-target-specific.mlir -- the tile-operation-graph (TOG) TOGSim simulates (the T layer: Tog's PASSES -> togsim.mlir,
 emit_tog.py -> tog.cpp, tog.so; each pass's IR in passes/tog/ with --dump-passes), every
 tile's compute type (tile_types.json), and the one-tile binary gem5 times (cycle_binary.py ->
 codegen/cycle.*, cycle_bin; its two IRs in passes/tog/ with --dump-passes)."""
 import os
 
+from ..driver.stage import Stage
+from ..passes.conversion import pytorchsim_extern_to_vcix
 from . import llvm_version  # noqa: F401 -- refuses an LLVM the passes are not written against
+from . import (build_compute_nodes, eliminate_dead_code, guard_live_extents, lower_computes,
+               lower_runtime_attributes, lower_transfers, lower_waits)
 
 
 LAYER_DIR = "passes/tog"
-
-
-def recipe():
-    from ..passes import names
-    from .pipeline import TO_TOG
-    return ["3-target-specific.mlir -> " + " -> ".join(names(TO_TOG)) + " -> togsim.mlir -> tog.cpp -> tog.so, tile_types.json",
-            "3-target-specific.mlir -> the sample tile's cut -> TO_LLVM -> codegen/cycle.mlir -> codegen/cycle.* -> cycle_bin"]
 
 
 def has_stage():
@@ -29,38 +26,42 @@ def has_stage():
         return True
 
 
-def run(ctx):
-    from . import cycle_binary, emit_tog
-    from ..contract import kernel_object, machine
-    from ..driver import timer
-    from ..contract.stage_error import StageError
-    from ..driver.stage import dumps_passes
-    from ..passes.lower import pass_dir_for
-    from ..targets import target_name
-    if not has_stage():
-        raise StageError("tog", f"the TOG is the tpu target's: this run lowers with {target_name(machine.subtarget())}")
-    from .lower_to_emitc import finish_so
-    pending = []
-    pass_dir = pass_dir_for(ctx, LAYER_DIR)
+class Tog(Stage):
+    PASSES = (pytorchsim_extern_to_vcix, build_compute_nodes, lower_runtime_attributes, lower_computes,
+              lower_transfers, lower_waits, eliminate_dead_code, guard_live_extents)
 
-    def emit(stem, module):
-        if dumps_passes(ctx):
-            with open(os.path.join(pass_dir, f"{stem}.mlir"), "w") as f:
-                f.write(str(module))
+    def run(self, ctx):
+        """3-target-specific.mlir -> togsim.mlir -> tog.cpp -> tog.so, tile_types.json; the sample tile's cut ->
+        the codegen's PASSES -> codegen/cycle.* -> cycle_bin"""
+        from . import cycle_binary, emit_tog
+        from ..contract import kernel_object, machine
+        from ..driver import timer
+        from ..contract.stage_error import StageError
+        from ..driver.stage import dumps_passes, pass_dir_for
+        from ..targets import target_name
+        if not has_stage():
+            raise StageError("tog", f"the TOG is the tpu target's: this run lowers with "
+                                    f"{target_name(machine.subtarget())}")
+        from .lower_to_emitc import finish_so
+        pending = []
+        pass_dir = pass_dir_for(ctx, LAYER_DIR)
+        manifest = kernel_object.read(ctx.workdir)
+        with timer.PROF.step("emit-tog"):
+            cpp, types = emit_tog.emit_tog(ctx.spec, ctx.workdir, manifest, pending, pass_dir, dumps_passes(ctx))
+        try:
+            elf = cycle_binary.build_cycle_binary(ctx, manifest)
+        except BaseException:
+            for proc, _, _ in pending:
+                proc.kill()
+                proc.wait()
+            raise
+        for started in pending:
+            finish_so(started)
+        kernel_object.save(ctx.workdir, manifest)
+        for made in (cpp, types, elf):
+            ctx.log(f"[tog] {made}")
+        return cpp
 
-    manifest = kernel_object.read(ctx.workdir)
-    with timer.PROF.step("emit-tog"):
-        cpp, types = emit_tog.emit_tog(ctx.spec, ctx.workdir, manifest, pending, emit)
-    try:
-        elf = cycle_binary.build_cycle_binary(ctx, manifest)
-    except BaseException:
-        for proc, _, _ in pending:
-            proc.kill()
-            proc.wait()
-        raise
-    for started in pending:
-        finish_so(started)
-    kernel_object.save(ctx.workdir, manifest)
-    for made in (cpp, types, elf):
-        ctx.log(f"[tog] {made}")
-    return cpp
+
+def step(ctx):
+    return Tog().run(ctx)

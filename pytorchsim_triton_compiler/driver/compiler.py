@@ -4,13 +4,13 @@ how the run ended. What each stage does is in the module its STAGE_FN entry name
   triton-compile       frontend.py   kernel -> 1-frontend (a worker process)
   pytorchsim-compile
     target-independent transform.py  the target-independent passes -> 2-target-independent
-    target-specific    lower.py      the vector widths, the target's LOWER_PASSES, then the common ones ->
+    target-specific    lower.py      the target's PASSES (the vector widths, its lowering, its checks) ->
                                      3-target-specific
-    codegen            codegen/      the target's TO_LLVM -> 4-codegen, then codegen/<kernel>.elf, kernel.json
+    codegen            codegen/      the codegen's PASSES -> 4-codegen, then codegen/<kernel>.elf, kernel.json
   tog (--tog)          togsim/       3-target-specific -> the T layer (passes/tog) -> tog.so, tile types, cycle ELF
 
-Each is imported when its stage runs, so importing this module loads no MLIR -- `doctor` must work
-on a toolchain that cannot.
+Each module's step(ctx) runs its Stage (driver/stage.py), and is imported when its stage runs, so importing this
+module loads no MLIR -- `doctor` must work on a toolchain that cannot.
 
 A run a stage stops leaves contract/failure's FILE in the workdir, saying why by the type of what it
 raised; any other run leaves none."""
@@ -80,13 +80,28 @@ STAGE_MODULE = {
 
 
 def stage_module(name):
-    """The module that does stage `name`: its run(ctx), and recipe() for --list-stages."""
+    """The module that does stage `name`: its step(ctx)."""
     return importlib.import_module(STAGE_MODULE[name], __package__)
+
+
+def stage_class(name):
+    """Stage `name`'s Stage (its PASSES and run), for --list-stages; the target's or the codegen's when the
+    machine is named, else None."""
+    from ..contract.target import TargetError
+    module = stage_module(name)
+    try:
+        return {"triton-compile": lambda: module.Frontend(),
+                "target-independent": lambda: module.TargetIndependent(),
+                "target-specific": lambda: target(),
+                "codegen": lambda: importlib.import_module("..codegen", __package__).codegen(),
+                "tog": lambda: module.Tog()}[name]()
+    except TargetError:
+        return None
 
 
 def _run_of(name):
     def run(ctx):
-        return stage_module(name).run(ctx)
+        return stage_module(name).step(ctx)
     return run
 
 
