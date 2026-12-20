@@ -1,5 +1,6 @@
 """The host as a record producer: a gather kernel's raw runtime-attribute records from a host run are the ones QEMU's
-run wrote, and prepared with the TPU compile's manifest they make the files TOGSim reads, byte for byte.
+run wrote (a pointer tile's indices too, counted from QEMU's DRAM base), and prepared with the TPU compile's manifest
+they make the files TOGSim reads, byte for byte.
     python3 tests/runtime/host_records_match_qemu_cases.py        exit 0 iff every case holds"""
 import os
 import subprocess
@@ -14,7 +15,10 @@ from pytorchsim_triton_compiler.runtime import togsim_input  # noqa: E402
 CASES = ["mechanism/gather/ptr_gather_2d_row", "mechanism/gather/gather_masked_deep_in_loop",
          "mechanism/gather/ptr_gather_masked_fill", "mechanism/gather/ptr_scatter_roundtrip",
          "mechanism/rtattr/rtattr_gather_computed_index_in_loop_tog",
-         "mechanism/inductor/inductor_gather_index_snapshot"]
+         "mechanism/inductor/inductor_gather_index_snapshot",
+         "mechanism/ptr/ptr_select_between_two_bases", "mechanism/ptr/ptr_masked_scatter_one_base",
+         "mechanism/ptr/ptr_masked_scatter", "mechanism/ptr/ptr_masked_gather_uniform_other",
+         "mechanism/ptr/ptr_broadcast_address_tile", "mechanism/ops/ops_tensor_of_ptrs"]
 
 
 def _compile(case, workdir, *flags):

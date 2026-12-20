@@ -1,6 +1,6 @@
-"""pytorchsim-lower-dot: every pytorchsim.dot as loops over the host's memory, init += A x B with the products summed from zero
+"""pytorchsim-lower-dot: every pytorchsim.dot as loops over its tiles, init += A x B with the products summed from zero
 in f32 (i32 for an integer tile); a unit-stride output dim accumulates a row of products per k as one vector."""
-from mlir.dialects import arith, memref, scf, vector
+from mlir.dialects import arith, math, memref, scf, vector
 from mlir.ir import (
     AffineDimExpr, AffineMapAttr, ArrayAttr, DenseElementsAttr, F32Type, FloatAttr, FloatType, InsertionPoint,
     IntegerAttr, IntegerType, MemRefType, Operation, VectorType)
@@ -8,7 +8,7 @@ from mlir.ir import (
 from ....support.passes import pass_name
 from ....support.ir_utils import walk
 from ....contract import host_cpu
-from . import spad, tiles as tl
+from . import tiles as tl
 
 NAME = pass_name(__name__)
 DOT = "pytorchsim.dot"
@@ -29,7 +29,7 @@ def _acc_type(elem):
     return IntegerType.get_signless(32) if isinstance(elem, IntegerType) else F32Type.get()
 
 
-def _dot_rows(module, lanes, op):
+def _dot_rows(lanes, op):
     """init += A x B over the tiles' indexing maps, f32 (i32 for an integer tile) accumulation, the products summed
     from zero and then added to init. Inputs are widened once; a unit-stride output dim accumulates `width` products per
     k as one vector."""
@@ -49,8 +49,8 @@ def _dot_rows(module, lanes, op):
     acc_ty = _acc_type(init_ty)
     isf = isinstance(acc_ty, FloatType)
     with InsertionPoint(op), op.location:
-        widened = [tl.widen(module, lanes, tl.Tile(module, lanes, v), acc_ty) for v in (a, b)]
-        tiles = [w[0] for w in widened] + [tl.Tile(module, lanes, p)]
+        widened = [tl.widen(tl.Tile(v), acc_ty) for v in (a, b)]
+        tiles = [w[0] for w in widened] + [tl.Tile(p)]
         got = tl.vector_dim(tiles, maps, out_dims, extent, lanes)
         vdim, width = got if got else (None, None)
         ty = VectorType.get([width], acc_ty) if got else acc_ty
@@ -60,18 +60,18 @@ def _dot_rows(module, lanes, op):
         def outer(ivs, _):
             idx = [None] * n_dims
             for d, v in zip(out_dims, ivs):
-                idx[d] = arith.MulIOp(v, spad.cst(width)).result if d == vdim else v
+                idx[d] = arith.MulIOp(v, tl.cst(width)).result if d == vdim else v
 
             def inner(rivs, carried):
                 for d, v in zip(red, rivs):
                     idx[d] = v
                 row = []
                 for t, m in zip(tiles[:2], maps[:2]):
-                    flat, at = t.addr(tl.map_dims(m, idx))
+                    at = tl.map_dims(m, idx)
                     if vdim in [e.position for e in m.results]:
-                        row.append(Operation.create("vector.load", results=[ty], operands=[flat, at]).results[0])
+                        row.append(Operation.create("vector.load", results=[ty], operands=[t.value] + at).results[0])
                     else:
-                        x = memref.LoadOp(flat, [at]).result
+                        x = memref.LoadOp(t.value, at).result
                         row.append(vector.BroadcastOp(ty, x).result if got else x)
                 prod = (arith.MulFOp if isf else arith.MulIOp)(row[0], row[1]).result
                 return [(arith.AddFOp if isf else arith.AddIOp)(carried[0], prod).result]
@@ -80,16 +80,16 @@ def _dot_rows(module, lanes, op):
             if got:
                 zero = DenseElementsAttr.get_splat(ty, zero)
             (total,) = tl.loops([extent[d] for d in red], inner, [arith.ConstantOp(ty, zero).result])
-            flat, at = tiles[2].addr(tl.map_dims(maps[2], idx))
+            at = tl.map_dims(maps[2], idx)
             if got:
-                old = Operation.create("vector.load", results=[init_vty], operands=[flat, at]).results[0]
+                old = Operation.create("vector.load", results=[init_vty], operands=[p] + at).results[0]
             else:
-                old = memref.LoadOp(flat, [at]).result
+                old = memref.LoadOp(p, at).result
             total = tl.cast((arith.AddFOp if isf else arith.AddIOp)(total, tl.cast(old, ty)).result, init_vty)
             if got:
-                Operation.create("vector.store", results=[], operands=[total, flat, at])
+                Operation.create("vector.store", results=[], operands=[total, p] + at)
             else:
-                memref.StoreOp(total, flat, [at])
+                memref.StoreOp(total, p, at)
             return []
         tl.loops(steps, outer)
         for _t, buf in widened:
@@ -123,23 +123,37 @@ def _plan(op, lanes):
     return maps, extent, batch, rows[0], cols[0], red[0]
 
 
-def _dot(module, lanes, op):
+def _block(acc_ty):
+    """(rows, vectors, lanes per vector) of the C block held in registers: one vector is a register of the machine's
+    width; the largest rows x vectors x lanes with rows x vectors + vectors + 1 (one B slice, one broadcast) within the
+    registers, at most 12 rows and 4 vectors; on a tie the fewest loads per k (rows broadcasts + vectors B loads)."""
+    t = host_cpu.TARGETS[host_cpu.arch()]
+    lanes = t["vector_bits"] // acc_ty.width
+    _, _, rows, vectors = max((r * v, -(r + v), r, v) for r in range(1, 13) for v in range(1, 5)
+                              if r * v + v + 1 <= t["registers"])
+    return rows, vectors, lanes
+
+
+def _dot(lanes, op):
     """init += A x B: A and B packed once into [batch][M][K] and [batch][K][N] arrays of f32 (i32), then blocks of rows by
-    16 columns held as vector accumulators across k, one fused multiply-add per row per k; tails are blocks of their own
-    size, and a dot of another shape runs the row loop."""
+    columns held as vector accumulators across k, one multiply-add per row per vector per k; tails are blocks of their own
+    size, and a dot of another shape runs the row loop. The multiply-add of a dot whose operands are narrower than f32
+    (bf16, f16, fp8: their products are exact in f32, so fusing changes no bit) is llvm.fma, fused whatever
+    -fp-contract says; an f32-operand dot (24-bit, left unrounded when its accumulator is not f32) and an integer dot
+    multiply and then add."""
     plan = _plan(op, lanes)
     a, b, p = op.operands
     if plan is None:
-        return _dot_rows(module, lanes, op)
+        return _dot_rows(lanes, op)
     maps, extent, batch, m_d, n_d, k_d = plan
-    c_tile = tl.Tile(module, lanes, p)
+    c_tile = tl.Tile(p)
     pos_c = [e.position for e in maps[2].results]
     if c_tile.unit(pos_c.index(n_d)):
         x_at, y_at, r_d, v_d = 0, 1, m_d, n_d
     elif c_tile.unit(pos_c.index(m_d)):
         x_at, y_at, r_d, v_d = 1, 0, n_d, m_d
     else:
-        return _dot_rows(module, lanes, op)
+        return _dot_rows(lanes, op)
     x, y = op.operands[x_at], op.operands[y_at]
     m_d, n_d = r_d, v_d
     init_ty = MemRefType(p.type).element_type
@@ -149,20 +163,19 @@ def _dot(module, lanes, op):
     nb = 1
     for d in batch:
         nb *= extent[d]
-    rr = 4 if host_cpu.TARGETS[host_cpu.arch()]["registers"] <= 16 else 8
+    rr, nv, vl = _block(acc_ty)
+    fused = isf and all(getattr(MemRefType(v.type).element_type, "width", 32) < 32 for v in (x, y))
     with InsertionPoint(op), op.location:
         def pack(v, m, dims):
-            tile = tl.Tile(module, lanes, v)
             buf = memref.AllocOp(MemRefType.get([nb * extent[dims[-2]] * extent[dims[-1]]], acc_ty), [], []).result
 
             def put(ivs, _):
                 idx = [None] * len(extent)
-                lin = spad.cst(0)
+                lin = tl.cst(0)
                 for d, i in zip(batch + dims[-2:], ivs):
                     idx[d] = i
-                    lin = arith.AddIOp(arith.MulIOp(lin, spad.cst(extent[d])).result, i).result
-                f, at = tile.addr(tl.map_dims(m, idx))
-                memref.StoreOp(tl.cast(memref.LoadOp(f, [at]).result, acc_ty), buf, [lin])
+                    lin = arith.AddIOp(arith.MulIOp(lin, tl.cst(extent[d])).result, i).result
+                memref.StoreOp(tl.cast(memref.LoadOp(v, tl.map_dims(m, idx)).result, acc_ty), buf, [lin])
                 return []
             tl.loops([extent[d] for d in batch + dims[-2:]], put)
             return buf
@@ -170,52 +183,60 @@ def _dot(module, lanes, op):
         zero = FloatAttr.get(acc_ty, 0.0) if isf else IntegerAttr.get(acc_ty, 0)
 
         def block(bi, m0, r, n0, w):
-            """The r x w block of C at row m0, column n0 of batch bi."""
-            vt = VectorType.get([w], acc_ty)
-            accs = [arith.ConstantOp(vt, DenseElementsAttr.get_splat(vt, zero)).result for _ in range(r)]
-            loop = scf.ForOp(spad.cst(0), spad.cst(K), spad.cst(1), accs)
+            """The r x w block of C at row m0, column n0 of batch bi, as vectors of at most vl lanes."""
+            offs = [(o, min(vl, w - o)) for o in range(0, w, vl)]
+            vts = [VectorType.get([n], acc_ty) for _, n in offs]
+            accs = [arith.ConstantOp(vt, DenseElementsAttr.get_splat(vt, zero)).result for _ in range(r) for vt in vts]
+            loop = scf.ForOp(tl.cst(0), tl.cst(K), tl.cst(1), accs)
             with InsertionPoint(loop.body):
                 k = loop.induction_variable
-                row = arith.AddIOp(arith.MulIOp(bi, spad.cst(K)).result, k).result
-                bv = Operation.create("vector.load", results=[vt], operands=[
-                    b_buf, arith.AddIOp(arith.MulIOp(row, spad.cst(N)).result, n0).result]).results[0]
+                row = arith.AddIOp(arith.MulIOp(bi, tl.cst(K)).result, k).result
+                base = arith.AddIOp(arith.MulIOp(row, tl.cst(N)).result, n0).result
+                bvs = [Operation.create("vector.load", results=[vt], operands=[
+                    b_buf, arith.AddIOp(base, tl.cst(o)).result]).results[0] for (o, _), vt in zip(offs, vts)]
                 out = []
                 for i in range(r):
-                    arow = arith.AddIOp(arith.MulIOp(bi, spad.cst(M)).result, arith.AddIOp(m0, spad.cst(i)).result).result
-                    x = memref.LoadOp(a_buf, [arith.AddIOp(arith.MulIOp(arow, spad.cst(K)).result, k).result]).result
-                    xv = vector.BroadcastOp(vt, x).result
-                    acc = loop.inner_iter_args[i]
-                    out.append(vector.FMAOp(xv, bv, acc).result if isf else
-                               arith.AddIOp(acc, arith.MulIOp(xv, bv).result).result)
+                    arow = arith.AddIOp(arith.MulIOp(bi, tl.cst(M)).result, arith.AddIOp(m0, tl.cst(i)).result).result
+                    x = memref.LoadOp(a_buf, [arith.AddIOp(arith.MulIOp(arow, tl.cst(K)).result, k).result]).result
+                    for j, vt in enumerate(vts):
+                        xv = vector.BroadcastOp(vt, x).result
+                        acc = loop.inner_iter_args[i * len(vts) + j]
+                        if fused:
+                            out.append(math.FmaOp(xv, bvs[j], acc).result)
+                        else:
+                            prod = (arith.MulFOp if isf else arith.MulIOp)(xv, bvs[j]).result
+                            out.append((arith.AddFOp if isf else arith.AddIOp)(acc, prod).result)
                 scf.YieldOp(out)
-            init_vt = VectorType.get([w], init_ty)
             for i in range(r):
                 idx = [None] * len(extent)
-                idx[m_d], idx[n_d] = arith.AddIOp(m0, spad.cst(i)).result, n0
+                idx[m_d] = arith.AddIOp(m0, tl.cst(i)).result
                 for d, bd in zip(batch, _basis(bi, [extent[d] for d in batch])):
                     idx[d] = bd
-                f, at = c_tile.addr(tl.map_dims(maps[2], idx))
-                old = Operation.create("vector.load", results=[init_vt], operands=[f, at]).results[0]
-                new = (arith.AddFOp if isf else arith.AddIOp)(loop.results[i], tl.cast(old, vt)).result
-                Operation.create("vector.store", results=[], operands=[tl.cast(new, init_vt), f, at])
+                for j, ((o, n), vt) in enumerate(zip(offs, vts)):
+                    idx[n_d] = arith.AddIOp(n0, tl.cst(o)).result
+                    at = tl.map_dims(maps[2], idx)
+                    init_vt = VectorType.get([n], init_ty)
+                    old = Operation.create("vector.load", results=[init_vt], operands=[p] + at).results[0]
+                    new = (arith.AddFOp if isf else arith.AddIOp)(loop.results[i * len(vts) + j], tl.cast(old, vt)).result
+                    Operation.create("vector.store", results=[], operands=[tl.cast(new, init_vt), p] + at)
 
         def over(count, step, body):
             """`body(start, size)` for each full block of `step` of `count`, then once for the tail."""
             main = count // step * step
             if main:
-                loop = scf.ForOp(spad.cst(0), spad.cst(main), spad.cst(step))
+                loop = scf.ForOp(tl.cst(0), tl.cst(main), tl.cst(step))
                 with InsertionPoint(loop.body):
                     body(loop.induction_variable, step)
                     scf.YieldOp([])
             if count - main:
-                body(spad.cst(main), count - main)
+                body(tl.cst(main), count - main)
 
         def per_batch(bi):
-            over(M, rr, lambda m0, r: over(N, 16, lambda n0, w: block(bi, m0, r, n0, w)))
+            over(M, rr, lambda m0, r: over(N, nv * vl, lambda n0, w: block(bi, m0, r, n0, w)))
         if nb == 1:
-            per_batch(spad.cst(0))
+            per_batch(tl.cst(0))
         else:
-            loop = scf.ForOp(spad.cst(0), spad.cst(nb), spad.cst(1))
+            loop = scf.ForOp(tl.cst(0), tl.cst(nb), tl.cst(1))
             with InsertionPoint(loop.body):
                 per_batch(loop.induction_variable)
                 scf.YieldOp([])
@@ -228,7 +249,7 @@ def _basis(i, sizes):
     """The row-major digits of the linear batch index `i` over `sizes`."""
     out, stride = [], 1
     for s in reversed(sizes):
-        out.append(arith.RemUIOp(arith.DivUIOp(i, spad.cst(stride)).result, spad.cst(s)).result)
+        out.append(arith.RemUIOp(arith.DivUIOp(i, tl.cst(stride)).result, tl.cst(s)).result)
         stride *= s
     return list(reversed(out))
 
@@ -236,4 +257,4 @@ def _basis(i, sizes):
 def run(module, vectorlane=None, **_):
     """Every pytorchsim.dot as its loops."""
     for op in [o for o in walk(module.operation) if o.name == DOT]:
-        _dot(module, vectorlane, op)
+        _dot(vectorlane, op)

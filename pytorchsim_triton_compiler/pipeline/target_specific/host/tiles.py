@@ -1,52 +1,30 @@
-"""What the host target's whole-tile rules share: where an element of a scratchpad tile sits in the host's plain memory
-(a scratchpad tile is lane-banked: row i0 of it in lane i0 % lanes, trip i0 // lanes), loops over a tile's extents, a dot operand widened once, and the addresses of a strided access's elements."""
-from mlir.dialects import arith, llvm, memref, scf
+"""What the host target's whole-tile rules share: the constants and loops over a tile's sizes they build with, the lane
+a vectorize loop runs in, a dot operand widened once, and the view and buffer a strided access copies its elements
+through. A scratchpad tile is a plain row-major memref of its logical shape here: an element is read at its coordinate."""
+from mlir.dialects import arith, memref, scf
 from mlir.ir import (
-    AffineDimExpr, FloatType, IndexType, InsertionPoint, IntegerAttr, IntegerType, MemRefType, Operation, VectorType)
+    AffineDimExpr, Attribute, FloatType, IndexType, InsertionPoint, IntegerAttr, IntegerType, MemRefType, Operation,
+    VectorType)
 
-from ....support.ir_utils import elem_bytes, strides_and_offset
-from . import spad
+from ....support.ir_utils import strides_and_offset
 
 NAME = "pytorchsim-host-tiles"
+LANE = "pytorchsim.lane_loop"
+"""The attribute of vectorize's loop over the lanes: its induction variable is the lane the ops inside run in."""
 
 
-def layout(mem):
-    """(strides, offset) of the tile `mem` as index values: the type's when it states them, else what the view's
-    descriptor holds (a view at a loop's offset)."""
-    from mlir.ir import Operation, ShapedType
-    dyn = ShapedType.get_dynamic_stride_or_offset()
-    while True:
-        d = getattr(getattr(mem, "owner", None), "operation", getattr(mem, "owner", None))
-        so = strides_and_offset(mem.type)
-        if (so is not None and dyn not in so[0] and so[1] != dyn) or getattr(d, "name", None) != "memref.cast":
-            break
-        mem = d.operands[0]
-    mt = MemRefType(mem.type)
-    if so is not None and dyn not in so[0] and so[1] != dyn:
-        return [spad.cst(s) for s in so[0]], spad.cst(so[1])
-    rank = mt.rank
-    idx = IndexType.get()
-    base = MemRefType.get([], mt.element_type, None, mt.memory_space)
-    got = Operation.create("memref.extract_strided_metadata", results=[base, idx] + [idx] * (2 * rank),
-                           operands=[mem]).results
-    return list(got)[2 + rank:], got[1]
+def cst(n):
+    return arith.ConstantOp(IndexType.get(), IntegerAttr.get(IndexType.get(), n)).result
 
 
-def locate(module, lanes, mem, idx, lane=None):
-    """(flat global, index in it) of element `idx` (index values) of scratchpad tile `mem`, a whole-tile read of the
-    lane and bank the element is in."""
-    flat, bank, elem = spad.flat_ref(module, spad.root_global(mem), lanes)
-    shape = list(MemRefType(mem.type).shape)
-    strides, off = layout(mem)
-    if shape and shape[0] > 1:
-        lane = arith.RemUIOp(idx[0], spad.cst(lanes)).result
-        trip = arith.DivUIOp(idx[0], spad.cst(lanes)).result
-    else:
-        lane, trip = (spad.cst(0) if lane is None else lane), spad.cst(0)
-    at = arith.AddIOp(off, arith.MulIOp(trip, strides[0] if strides else spad.cst(0)).result).result
-    for i, s in zip(idx[1:], strides[1:]):
-        at = arith.AddIOp(at, arith.MulIOp(i, s).result).result
-    return flat, arith.AddIOp(arith.MulIOp(lane, spad.cst(bank)).result, at).result, elem
+def lane_of(op):
+    """The induction variable of the lane loop `op` runs in, or None (outside one, an op runs in lane 0)."""
+    p = getattr(op.parent, "operation", op.parent)
+    while p is not None:
+        if LANE in p.attributes:
+            return p.regions[0].blocks[0].arguments[0]
+        p = getattr(p.parent, "operation", p.parent)
+    return None
 
 
 def map_dims(m, idx):
@@ -66,7 +44,7 @@ def loops(extents, body, inits=()):
     def rec(k, ivs, carried):
         if k == len(extents):
             return body(ivs, carried)
-        loop = scf.ForOp(spad.cst(0), spad.cst(extents[k]), spad.cst(1), list(carried))
+        loop = scf.ForOp(cst(0), cst(extents[k]), cst(1), list(carried))
         with InsertionPoint(loop.body):
             out = rec(k + 1, ivs + [loop.induction_variable], list(loop.inner_iter_args))
             scf.YieldOp(list(out))
@@ -75,52 +53,34 @@ def loops(extents, body, inits=()):
 
 
 class Tile:
-    """A dot operand: where element `idx` of it sits (a global and an offset), and whether a step along its axis
-    `pos` moves by one element. A scratchpad tile is lane-banked (axis 0 splits over the lanes); a widened copy is plain."""
+    """A dot operand: a memref of its logical shape, and whether a step along its axis `pos` moves by one element."""
 
-    def __init__(self, module, lanes, value, flat=None):
-        self.module, self.lanes, self.value, self.flat = module, lanes, value, flat
+    def __init__(self, value):
+        self.value = value
         self.shape = list(MemRefType(value.type).shape)
 
-    def addr(self, idx):
-        if self.flat is None:
-            flat, at, _ = locate(self.module, self.lanes, self.value, idx)
-            return flat, at
-        at = idx[0]
-        for i, n in zip(idx[1:], self.shape[1:]):
-            at = arith.AddIOp(arith.MulIOp(at, spad.cst(n)).result, i).result
-        return self.flat, at
-
     def unit(self, pos):
-        if self.flat is not None:
-            return pos == len(self.shape) - 1
         so = strides_and_offset(self.value.type)
-        return pos >= 1 and so is not None and so[0][pos] == 1
+        return pos == len(self.shape) - 1 and so is not None and so[0][pos] == 1
 
 
-def widen(module, lanes, tile, acc_ty):
+def widen(tile, acc_ty):
     """`tile` as a plain row-major buffer of `acc_ty`, filled once for the whole dot; (that tile, the buffer to free)."""
     elem = MemRefType(tile.value.type).element_type
     if str(elem) == str(acc_ty):
         return tile, None
-    numel = 1
-    for n in tile.shape:
-        numel *= n
-    buf = memref.AllocOp(MemRefType.get([numel], acc_ty), [], []).result
-    out = Tile(module, lanes, tile.value, buf)
+    buf = memref.AllocOp(MemRefType.get(tile.shape, acc_ty), [], []).result
 
     def copy(ivs, _):
-        flat, at = tile.addr(ivs)
-        x = memref.LoadOp(flat, [at]).result
+        x = memref.LoadOp(tile.value, ivs).result
         if isinstance(acc_ty, FloatType) and isinstance(elem, IntegerType):
             x = arith.SIToFPOp(acc_ty, x).result
         else:
             x = (arith.ExtFOp if isinstance(acc_ty, FloatType) else arith.ExtSIOp)(acc_ty, x).result
-        f2, a2 = out.addr(ivs)
-        memref.StoreOp(x, f2, [a2])
+        memref.StoreOp(x, buf, ivs)
         return []
     loops(tile.shape, copy)
-    return out, buf
+    return Tile(buf), buf
 
 
 def vector_dim(tiles, maps, out_dims, size, lanes):
@@ -163,8 +123,8 @@ def delinear(c, sizes):
         stride = 1
         for t in sizes[k + 1:]:
             stride *= t
-        out.append(arith.RemUIOp(arith.DivUIOp(c, spad.cst(stride)).result, spad.cst(s)).result if k else
-                   arith.DivUIOp(c, spad.cst(stride)).result)
+        out.append(arith.RemUIOp(arith.DivUIOp(c, cst(stride)).result, cst(s)).result if k else
+                   arith.DivUIOp(c, cst(stride)).result)
     return out
 
 
@@ -173,26 +133,27 @@ def by(name, a, b):
     return Operation.create(name, results=[a.type], operands=[a, b]).results[0]
 
 
-def strided_elements(op, mem, indices, vt):
-    """([the i64 address of each of the `count` elements a strided access of vector type `vt` through `mem` at `indices`
-    touches], their pointer type), `stride` elements apart: llc of the host crashes on llvm's vp.strided intrinsics, so
-    the access is one scalar access per element."""
+def strided_view(op, mem, indices, vt):
+    """(a one-dimensional view of `mem`'s buffer holding the `count` elements, `stride` apart, a strided access of vector
+    type `vt` through `mem` at `indices` touches, count, a buffer of `vt`'s elements made at the function's start): llc
+    of the host crashes on llvm's vp.strided intrinsics, so the access is a loop copying them through the buffer."""
     from mlir.ir import ShapedType
-    idx, i64 = IndexType.get(), IntegerType.get_signless(64)
-    esize = elem_bytes(vt.element_type)
     so = strides_and_offset(mem)
-    if so is None or ShapedType.get_dynamic_stride_or_offset() in list(so[0]) + [so[1]]:
+    dyn = ShapedType.get_dynamic_stride_or_offset()
+    if so is None or dyn in list(so[0]) + [so[1]]:
         raise NotImplementedError(f"a strided access through a memref with no static layout: {op}")
     count = min(IntegerAttr(op.attributes["count"]).value, vt.shape[0])
     stride = IntegerAttr(op.attributes["stride"]).value
-
-    def cst(ty, v):
-        return arith.ConstantOp(ty, IntegerAttr.get(ty, v)).result
-    off = cst(idx, so[1])
+    off = cst(so[1])
     for i, st in zip(indices, so[0]):
-        off = arith.AddIOp(off, arith.MulIOp(i, cst(idx, st)).result).result
-    addr = arith.AddIOp(memref.ExtractAlignedPointerAsIndexOp(mem).result,
-                        arith.MulIOp(off, cst(idx, esize)).result).result
-    base = arith.IndexCastOp(i64, addr).result
-    return [llvm.IntToPtrOp(llvm.PointerType.get(0), arith.AddIOp(base, cst(i64, k * stride * esize)).result).result
-            for k in range(count)]
+        off = arith.AddIOp(off, arith.MulIOp(i, cst(st)).result).result
+    view_ty = MemRefType.get([count], vt.element_type, Attribute.parse(f"strided<[{stride}], offset: ?>"))
+    view = memref.ReinterpretCastOp(view_ty, mem, [off], [], [], static_offsets=[dyn], static_sizes=[count],
+                                    static_strides=[stride]).result
+    func = getattr(op.parent, "operation", op.parent)
+    while func.name != "func.func":
+        func = getattr(func.parent, "operation", func.parent)
+    entry = func.regions[0].blocks[0]
+    with InsertionPoint.at_block_begin(entry):
+        buf = memref.AllocaOp(MemRefType.get(list(vt.shape), vt.element_type), [], []).result
+    return view, count, buf

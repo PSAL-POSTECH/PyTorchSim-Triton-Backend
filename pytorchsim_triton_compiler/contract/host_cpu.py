@@ -8,10 +8,12 @@ ISA = re.compile(r"^(sse\w*|ssse3|avx\w*|fma\w*|f16c|bmi\w*|abm|lzcnt|popcnt|mov
 """The x86 flags read from /proc/cpuinfo; an arm64 host lists every `Features` token."""
 
 TARGETS = {
-    "x86_64": dict(required=("avx2", "fma"), llc="+avx2,+fma", cc=["-mavx2", "-mfma"], registers=16),
-    "aarch64": dict(required=("asimd", "asimddp"), llc="+neon,+dotprod", cc=["-march=armv8.2-a+dotprod"], registers=32),
+    "x86_64": dict(required=("avx2", "fma"), llc="+avx2,+fma", cc=["-mavx2", "-mfma"], registers=16,
+                   vector_bits=256),
+    "aarch64": dict(required=("asimd", "asimddp"), llc="+neon,+dotprod", cc=["-march=armv8.2-a+dotprod"], registers=32,
+                   vector_bits=128),
 }
-"""Per architecture: the /proc/cpuinfo features it needs, llc's -mattr, the C compiler's flags, its vector registers."""
+"""Per architecture: the /proc/cpuinfo features it needs, llc's -mattr, the C compiler's flags, its vector registers and their width in bits."""
 
 
 class HostUnsupported(RuntimeError):

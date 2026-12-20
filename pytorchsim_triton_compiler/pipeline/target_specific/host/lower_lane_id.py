@@ -4,7 +4,7 @@ from mlir.ir import IndexType, InsertionPoint, VectorType
 
 from ....support.passes import pass_name
 from ....support.ir_utils import walk
-from . import spad
+from . import tiles as tl
 
 NAME = pass_name(__name__)
 LANE_ID = "pytorchsim.lane_id"
@@ -15,7 +15,7 @@ def _lane_id(op):
     """The lane a loop over the lanes runs in, in every element."""
     vt = VectorType(op.results[0].type)
     with InsertionPoint(op), op.location:
-        lane = spad.lane_of(op)
+        lane = tl.lane_of(op)
         one = lane if isinstance(vt.element_type, IndexType) else arith.IndexCastOp(vt.element_type, lane).result
         wide = vector.BroadcastOp(vt, one).result
     op.results[0].replace_all_uses_with(wide)

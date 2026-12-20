@@ -7,6 +7,7 @@ from ....contract.kernel_object import (
     FROM_ZERO_ALIGNMENT, PROGRAM_KEY_SHIFT, RUNTIME_ATTRIBUTE_PROGRAM_ID, RUNTIME_ATTRIBUTE_WRITE, TENSOR_ADDRS_FILE,
     runtime_scalars)
 from ....contract.kernel_spec import is_written
+from ...target_specific.host.lower_runtime_attributes import DRAM_BUFFER
 from ..c_driver import (
     C_TYPE, FLOAT_CTYPES, RUNTIME_SOURCE, call_args, decl_args, placement_decl, program_key, record_decl,
     runtime_flags)  # noqa: F401
@@ -19,8 +20,9 @@ PLACEMENT_SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ten
 
 
 def placement_flags():
-    """What PLACEMENT_SOURCE is compiled with: the placement file's name and the from-zero alignment."""
-    return [f'-DPYTORCHSIM_PLACEMENT_FILE="{TENSOR_ADDRS_FILE}"',
+    """What PLACEMENT_SOURCE is compiled with: the placement file's name, the from-zero alignment and the name of the
+    global its buffer's start is in, which a pointer tile's records read (host-lower-runtime-attributes)."""
+    return [f'-DPYTORCHSIM_PLACEMENT_FILE="{TENSOR_ADDRS_FILE}"', f"-DPYTORCHSIM_DRAM_BUFFER={DRAM_BUFFER}",
             f"-DPYTORCHSIM_FROM_ZERO_ALIGNMENT={FROM_ZERO_ALIGNMENT}ULL"]
 
 

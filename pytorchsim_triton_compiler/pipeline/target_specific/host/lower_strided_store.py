@@ -1,6 +1,7 @@
-"""pytorchsim-lower-strided-store: every pytorchsim.strided_store as `count` scalar stores `stride` elements apart from the
-first element's address."""
-from mlir.ir import DenseI64ArrayAttr, InsertionPoint, IntegerAttr, IntegerType, Operation, VectorType
+"""pytorchsim-lower-strided-store: every pytorchsim.strided_store as the vector stored whole into a buffer, then a loop of
+`count` scalar copies from it, `stride` elements apart from the first element."""
+from mlir.dialects import memref, scf, vector
+from mlir.ir import InsertionPoint, VectorType
 
 from ....support.passes import pass_name
 from ....support.ir_utils import walk
@@ -12,18 +13,19 @@ MARKERS = (STRIDED_STORE,)
 
 
 def _strided_store(op):
-    vec = op.operands[0]
-    vt = VectorType(vec.type)
+    vt = VectorType(op.operands[0].type)
     with InsertionPoint(op), op.location:
-        for k, at in enumerate(tl.strided_elements(op, op.operands[1], list(op.operands)[2:], vt)):
-            one = Operation.create("vector.extract", results=[vt.element_type], operands=[vec], attributes={
-                "static_position": DenseI64ArrayAttr.get([k])}).results[0]
-            Operation.create("llvm.store", operands=[one, at],
-                             attributes={"alignment": IntegerAttr.get(IntegerType.get_signless(64), 1)})
+        view, count, buf = tl.strided_view(op, op.operands[1], list(op.operands)[2:], vt)
+        vector.StoreOp(op.operands[0], buf, [tl.cst(0)])
+        loop = scf.ForOp(tl.cst(0), tl.cst(count), tl.cst(1))
+        with InsertionPoint(loop.body):
+            k = loop.induction_variable
+            memref.StoreOp(memref.LoadOp(buf, [k]).result, view, [k])
+            scf.YieldOp([])
     op.operation.erase()
 
 
 def run(module, **_):
-    """Every pytorchsim.strided_store as its scalar stores."""
+    """Every pytorchsim.strided_store as its loop of scalar copies."""
     for op in [o for o in walk(module.operation) if o.name == STRIDED_STORE]:
         _strided_store(op)

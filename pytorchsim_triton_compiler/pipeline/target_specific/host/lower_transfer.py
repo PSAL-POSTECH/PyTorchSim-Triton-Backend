@@ -1,39 +1,35 @@
 """pytorchsim-lower-transfer: every pytorchsim.transfer a copy done where it is issued, from
-what the op states (any rank, cut, piece subview, bounds, pad, runtime strides, gather index), over the host's memory
-for the scratchpad (spad.py)."""
+what the op states (any rank, delinearize, subview, bounds, pad, runtime strides, gather index), the scratchpad tile
+read and written at its coordinates."""
 from mlir.dialects import arith, memref, scf
 from mlir.ir import (
     DenseI32ArrayAttr, DenseI64ArrayAttr, FloatType, IndexType, InsertionPoint, IntegerAttr, IntegerType, MemRefType,
     Operation, ShapedType, StridedLayoutAttr, Type)
 
-from ....dialect.pytorchsim import DRAM_ARG_POINTER_TILE, TransferOp, WaitOp, delinearized_offset, is_load
+from ....dialect.pytorchsim import POINTER_TILE_BASE, TransferOp, WaitOp, delinearized_offset, is_load
 from ....support.passes import pass_name
-from ....support.bank_layout import bank_block_strides, is_uniform
 from ....support.descriptor import TransferFacts
-from ....support.ir_utils import strides_and_offset, walk_ops
-from . import spad
+from ....support.ir_utils import const_int, strides_and_offset, walk_ops
+from . import tiles as tl
 
 NAME = pass_name(__name__)
 UINT16 = 0xFFFF
 
 
-def run(module, vectorlane=None, **_):
-    """Each transfer replaced by its copy loops, refused when it moves a pointer tile (absolute addresses) or a sub-tiled
-    walk, or when a pytorchsim.wait reaches it: no pass the host runs places one."""
-    if vectorlane is None:
-        raise ValueError(f"{NAME} needs the lane count: pass vectorlane=machine.VECTORLANE_SIZE.")
+def run(module, **_):
+    """Each transfer replaced by its copy loops, refused when it is sub-tiled or at a scratchpad offset, or when a
+    pytorchsim.wait reaches it: no pass the host runs places one."""
     top = module.operation.regions[0].blocks[0]
     for w in (o for o in walk_ops(top) if o.operation.name == WaitOp.OPERATION_NAME):
         raise NotImplementedError(f"{NAME}: a wait reached the host, which has none to place: {w}")
     for op in [o.operation for o in walk_ops(top) if o.operation.name == TransferOp.OPERATION_NAME]:
         facts = TransferFacts(op)
-        if facts.pointer_tile:
-            raise NotImplementedError(f"a pointer tile holds the absolute addresses of one run, which a host run "
-                                      f"cannot reproduce: {op}")
         if facts.subtile is not None:
             raise NotImplementedError(f"a sub-tiled transfer: {op}")
+        if const_int(facts.sram_offset) != 0:
+            raise NotImplementedError(f"a transfer at a scratchpad offset: {op}")
         with InsertionPoint(op):
-            _Copy(module, facts, vectorlane).build()
+            _Copy(facts).build()
         op.erase()
 
 
@@ -44,9 +40,9 @@ def _loops(extents, body):
             body(ivs)
             return
         if extents[k] == 1:
-            rec(k + 1, ivs + [spad.cst(0)])
+            rec(k + 1, ivs + [tl.cst(0)])
             return
-        loop = scf.ForOp(spad.cst(0), spad.cst(extents[k]), spad.cst(1))
+        loop = scf.ForOp(tl.cst(0), tl.cst(extents[k]), tl.cst(1))
         with InsertionPoint(loop.body):
             rec(k + 1, ivs + [loop.induction_variable])
             scf.YieldOp([])
@@ -94,11 +90,11 @@ def _as_elem(v, ty):
 
 class _Copy:
     """One transfer's loops: tile coordinate c in the subview and inside its bounds moves DRAM element
-    dram_offset + sum(stride * c) (cut basis for a cut axis) to or from the tile's bank; outside a bounds or the argument a
+    dram_offset + sum(stride * c) (its delinearize basis elements for a delinearized axis) to or from the tile at c; outside bounds or the argument a
     load stores the pad and a store moves nothing."""
 
-    def __init__(self, module, tx, lanes):
-        self.module, self.tx, self.lanes = module, tx, lanes
+    def __init__(self, tx):
+        self.tx = tx
         self.idx = IndexType.get()
         self.i64 = IntegerType.get_signless(64)
         self.shape = list(tx.tile_shape)
@@ -107,7 +103,6 @@ class _Copy:
         self.lo = [self.subview[a][0] if a in self.subview else 0 for a in range(self.rank)]
         self.hi = [self.subview[a][1] if a in self.subview else self.shape[a] for a in range(self.rank)]
         self.load = is_load(tx.op)
-        self.uniform = tx.uniform
 
     def build(self):
         tx = self.tx
@@ -121,16 +116,6 @@ class _Copy:
         self.dram_off, self.dram_n = so[1], dram_ty.shape[0]
         self.dram_elem = dram_ty.element_type
         self.by_bytes = (_bits_of(self.dram_elem) + 7) // 8 != self.esize
-        sram_so = spad.layout(tx.sram)
-        self.sbase = (arith.AddIOp(spad.cst(sram_so[1]), tx.sram_offset).result if self.sram_type.rank
-                      else spad.cst(sram_so[1]))
-        self.flat, self.bank, _ = spad.flat_ref(self.module, spad.root_global(tx.sram), self.lanes)
-        st = list(tx.tile_stride)
-        if not self.uniform:
-            st = bank_block_strides(self.shape, st, 0, self.lanes)[1]
-        self.stride = st
-        if tx.indirect:
-            self.iflat, self.ibank, _ = spad.flat_ref(self.module, spad.root_global(tx.gather_indices), self.lanes)
         self.delinearize = tx.delinearize or {}
         self.dyn = {a: v for a, v in tx.dyn_strides}
         self.back = {a: arith.IndexCastOp(self.idx, v).result for a, v in self.dyn.items()}
@@ -140,23 +125,23 @@ class _Copy:
             extents[self.contiguous_axis] = 1
         if any(e <= 0 for e in extents):
             return
-        if self.uniform and self.load:
-            _loops([self.lanes] + extents, lambda ivs: self.element(ivs[1:], ivs[0]))
-        else:
-            _loops(extents, lambda ivs: self.element(ivs, None))
+        _loops(extents, self.element)
 
     def _bounded(self, axis):
         return any(a == axis for a, _, _ in self.tx.masked_pairs)
 
     def _get_contiguous_axis(self):
-        """The innermost axis moving more than one element whose elements are one contiguous run of DRAM and of the bank,
-        whole by one copy: nothing makes its elements differ (no bounds, delinearize, runtime stride or conversion)."""
+        """The innermost axis moving more than one element whose elements are contiguous in DRAM and in the tile, moved
+        whole by one copy: nothing makes its elements differ (no bounds, delinearize, runtime stride or conversion), and
+        a gather's index, read once per outer coordinate, names a row on another axis."""
         tx = self.tx
         more = [a for a in range(self.rank) if self.hi[a] - self.lo[a] > 1]
-        if not more or tx.indirect or tx.dram_bound or self.elem != tx.dram_ty.element_type or self.by_bytes:
+        if not more or tx.dram_bound or self.elem != tx.dram_ty.element_type or self.by_bytes:
             return None
         last = more[-1]
-        if ((last == 0 and not self.uniform) or self.stride[last] != 1 or tx.dram_strides[last] != 1
+        if tx.indirect and (tx.pointer_tile or tx.gather_axis in (None, last)):
+            return None
+        if (tx.tile_stride[last] != 1 or tx.dram_strides[last] != 1
                 or last in self.delinearize or last in self.dyn or self._bounded(last)):
             return None
         return last
@@ -175,22 +160,22 @@ class _Copy:
         total = None
         for d in reversed(basis):
             if d.radix:
-                j, c = arith.RemUIOp(c, spad.cst(d.radix)).result, arith.DivUIOp(c, spad.cst(d.radix)).result
+                j, c = arith.RemUIOp(c, tl.cst(d.radix)).result, arith.DivUIOp(c, tl.cst(d.radix)).result
             else:
-                j, c = c, spad.cst(0)
+                j, c = c, tl.cst(0)
             if d.modulus:
-                x = arith.AddIOp(spad.cst(d.phase), arith.MulIOp(j, spad.cst(d.stride)).result).result
-                w = spad.cst(d.modulus)
+                x = arith.AddIOp(tl.cst(d.phase), arith.MulIOp(j, tl.cst(d.stride)).result).result
+                w = tl.cst(d.modulus)
                 m = arith.RemSIOp(arith.AddIOp(arith.RemSIOp(x, w).result, w).result, w).result
-                term = arith.SubIOp(m, spad.cst(d.phase)).result
+                term = arith.SubIOp(m, tl.cst(d.phase)).result
             else:
-                term = arith.MulIOp(j, spad.cst(d.stride)).result
+                term = arith.MulIOp(j, tl.cst(d.stride)).result
             total = term if total is None else arith.AddIOp(total, term).result
         return total
 
-    def element(self, ivs, lane_all):
+    def element(self, ivs):
         tx = self.tx
-        coord = [arith.AddIOp(v, spad.cst(self.lo[a])).result if self.lo[a] else v for a, v in enumerate(ivs)]
+        coord = [arith.AddIOp(v, tl.cst(self.lo[a])).result if self.lo[a] else v for a, v in enumerate(ivs)]
         conds = [_and([_cmp("uge", coord[a], self._bound(a, 0)), _cmp("ult", coord[a], self._bound(a, 1))])
                  for a in sorted({a for a, _, _ in tx.masked_pairs})]
         have = _and(conds)
@@ -199,64 +184,57 @@ class _Copy:
             if a in self.delinearize:
                 at = arith.AddIOp(at, self._delinearized_offset(self.delinearize[a], coord[a])).result
             else:
-                s = self.back[a] if a in self.dyn else (spad.cst(tx.dram_strides[a]) if tx.dram_strides[a] else None)
+                s = self.back[a] if a in self.dyn else (tl.cst(tx.dram_strides[a]) if tx.dram_strides[a] else None)
                 if s is not None:
                     at = arith.AddIOp(at, arith.MulIOp(ivs[a], s).result).result
-        if self.uniform:
-            lane = spad.cst(0) if lane_all is None else lane_all
-            rel = spad.cst(0)
-            for a in range(self.rank):
-                if self.stride[a]:
-                    rel = arith.AddIOp(rel, arith.MulIOp(coord[a], spad.cst(self.stride[a])).result).result
-        else:
-            lane = arith.RemUIOp(coord[0], spad.cst(self.lanes)).result
-            rel = arith.MulIOp(arith.DivUIOp(coord[0], spad.cst(self.lanes)).result, spad.cst(self.stride[0])).result
-            for a in range(1, self.rank):
-                if self.stride[a]:
-                    rel = arith.AddIOp(rel, arith.MulIOp(coord[a], spad.cst(self.stride[a])).result).result
+        tile = coord if self.sram_type.rank else []
         if tx.indirect:
-            at = self._indexed(at, coord, lane, rel, have)
-        if tx.dram_bound:
-            seen = arith.AddIOp(at, spad.cst(self.dram_off)).result
-            bound = _cmp("ult", seen, spad.cst(self.dram_n))
+            at = self._indexed(at, coord, tile, have)
+        if tx.pointer_tile and tx.dram_bound:
+            addr = self._pointer_address(at)
+            inside = _cmp("sge", addr, arith.ConstantOp(self.i64, 0).result)
+            have = inside if have is None else _and([have, inside])
+        elif tx.dram_bound and not tx.pointer_tile:
+            seen = arith.AddIOp(at, tl.cst(self.dram_off)).result
+            bound = _cmp("ult", seen, tl.cst(self.dram_n))
             if self.by_bytes:
                 dbytes = (_bits_of(self.dram_elem) + 7) // 8
-                seen = arith.AddIOp(at, spad.cst(self.dram_off * dbytes // self.esize)).result
-                bound = _cmp("ult", seen, spad.cst(self.dram_n * dbytes // self.esize))
+                seen = arith.AddIOp(at, tl.cst(self.dram_off * dbytes // self.esize)).result
+                bound = _cmp("ult", seen, tl.cst(self.dram_n * dbytes // self.esize))
             have = bound if have is None else _and([have, bound])
-        spad_at = arith.AddIOp(arith.MulIOp(lane, spad.cst(self.bank)).result, arith.AddIOp(self.sbase, rel).result).result
         if self.contiguous_axis is not None:
-            self._copy_contiguous(have, at, spad_at)
+            self._copy_contiguous(have, at, tile)
         elif self.load:
-            self._load(have, at, spad_at)
+            self._load(have, at, tile)
         elif have is None:
-            self._store(at, spad_at)
+            self._store(at, tile)
         else:
-            _if(have, [], lambda: self._store(at, spad_at) or [])
+            _if(have, [], lambda: self._store(at, tile) or [])
 
-    def _view(self, base, at, n):
-        """The n elements of 1-D `base` from `at` on, as a contiguous view."""
+    def _view(self, base, at, n, axis):
+        """The n elements of `base` from coordinate `at` on along `axis`, as a contiguous 1-D view."""
         dyn = ShapedType.get_dynamic_stride_or_offset()
-        ty = MemRefType.get([n], MemRefType(base.type).element_type, StridedLayoutAttr.get(dyn, [1]))
-        return Operation.create("memref.subview", results=[ty], operands=[base, at], attributes={
-            "static_offsets": DenseI64ArrayAttr.get([dyn]), "static_sizes": DenseI64ArrayAttr.get([n]),
-            "static_strides": DenseI64ArrayAttr.get([1]),
-            "operandSegmentSizes": DenseI32ArrayAttr.get([1, 1, 0, 0])}).results[0]
+        mt = MemRefType(base.type)
+        ty = MemRefType.get([n], mt.element_type, StridedLayoutAttr.get(dyn, [1]), mt.memory_space)
+        return Operation.create("memref.subview", results=[ty], operands=[base] + at, attributes={
+            "static_offsets": DenseI64ArrayAttr.get([dyn] * mt.rank),
+            "static_sizes": DenseI64ArrayAttr.get([n if a == axis else 1 for a in range(mt.rank)]),
+            "static_strides": DenseI64ArrayAttr.get([1] * mt.rank),
+            "operandSegmentSizes": DenseI32ArrayAttr.get([1, mt.rank, 0, 0])}).results[0]
 
-    def _copy_contiguous(self, have, at, spad_at):
+    def _copy_contiguous(self, have, at, tile):
         """The contiguous axis as one memref.copy where it holds data; the pad where it does not."""
         n = self.hi[self.contiguous_axis] - self.lo[self.contiguous_axis]
-        dram, bank = self.tx.dram, self.flat
-        at = at
-
+        dram, sram = self.tx.dram, self.tx.sram
         def move():
-            a, b = self._view(dram, at, n), self._view(bank, spad_at, n)
+            a, b = self._view(dram, [at], n, 0), self._view(sram, tile, n, self.contiguous_axis)
             Operation.create("memref.copy", operands=[a, b] if self.load else [b, a])
             return []
 
         def pad():
             def one(ivs):
-                memref.StoreOp(self._pad(), self.flat, [arith.AddIOp(spad_at, ivs[0]).result])
+                memref.StoreOp(self._pad(), sram, [arith.AddIOp(x, ivs[0]).result if k == self.contiguous_axis else x
+                                                    for k, x in enumerate(tile)])
             _loops([n], one)
             return []
         if have is None:
@@ -266,31 +244,39 @@ class _Copy:
         else:
             _if(have, [], move)
 
-    def _indexed(self, at, coord, lane, rel, have):
+    def _indexed(self, at, coord, tile, have):
         """`at` moved by the entry of the index buffer this position names, read only where it holds data: the entry
-        of the coordinate on the gather axis, spread over the buffer's lanes, or the one at the tile's own place."""
+        of the coordinate on the gather axis, along the buffer's one axis of more than one entry, or the one at the
+        tile's own coordinate."""
         tx = self.tx
         if tx.gather_axis is not None:
-            c = coord[tx.gather_axis]
-            ln = spad.cst(1 if is_uniform(tx.gather_indices) else min(MemRefType(tx.gather_indices.type).shape[0], self.lanes))
-            where = arith.AddIOp(arith.MulIOp(arith.RemUIOp(c, ln).result, spad.cst(self.ibank)).result,
-                                 arith.DivUIOp(c, ln).result).result
+            shape = list(MemRefType(tx.gather_indices.type).shape)
+            big = next((d for d, k in enumerate(shape) if k != 1), len(shape) - 1)
+            where = [coord[tx.gather_axis] if d == big else tl.cst(0) for d in range(len(shape))]
         else:
-            where = arith.AddIOp(arith.MulIOp(lane, spad.cst(self.ibank)).result, rel).result
+            shape = list(MemRefType(tx.gather_indices.type).shape)
+            where = tile if shape == self.shape[:len(tile)] else self._regrouped(tile, shape)
         if tx.dyn_ostride is not None:
-            stride = arith.AndIOp(arith.IndexCastOp(self.idx, tx.dyn_ostride).result, spad.cst(UINT16)).result
+            stride = arith.AndIOp(arith.IndexCastOp(self.idx, tx.dyn_ostride).result, tl.cst(UINT16)).result
         else:
-            stride = spad.cst(IntegerAttr(tx.op.attributes["offset_stride"]).value & UINT16)
+            stride = tl.cst(IntegerAttr(tx.op.attributes["offset_stride"]).value & UINT16)
 
         def read():
-            v = memref.LoadOp(self.iflat, [where]).result
+            v = memref.LoadOp(tx.gather_indices, where).result
             wide = arith.ExtSIOp(self.i64, v).result if v.type != self.i64 else v
             return [arith.MulIOp(arith.IndexCastOp(self.idx, wide).result, stride).result]
         if have is None:
             (moved,) = read()
         else:
-            (moved,) = _if(have, [self.idx], read, lambda: [spad.cst(0)])
+            (moved,) = _if(have, [self.idx], read, lambda: [tl.cst(0)])
         return arith.AddIOp(at, moved).result
+
+    def _regrouped(self, tile, shape):
+        """The coordinate in an index buffer of `shape` of the element at `tile`'s coordinate, counted in row-major order."""
+        lin = tl.cst(0)
+        for c, n in zip(tile, self.shape):
+            lin = arith.AddIOp(arith.MulIOp(lin, tl.cst(n)).result, c).result
+        return tl.delinear(lin, shape)
 
     def _pad(self):
         tx = self.tx
@@ -307,30 +293,46 @@ class _Copy:
         counted in tile elements, as the descriptor counts them."""
         i64 = self.i64
         base = memref.ExtractAlignedPointerAsIndexOp(self.tx.dram).result
-        off = spad.cst(self.dram_off * ((_bits_of(self.dram_elem) + 7) // 8))
-        where = arith.AddIOp(base, arith.AddIOp(off, arith.MulIOp(at, spad.cst(self.esize)).result).result).result
+        off = tl.cst(self.dram_off * ((_bits_of(self.dram_elem) + 7) // 8))
+        where = arith.AddIOp(base, arith.AddIOp(off, arith.MulIOp(at, tl.cst(self.esize)).result).result).result
         return Operation.create("llvm.inttoptr", results=[Type.parse("!llvm.ptr")],
                                 operands=[arith.IndexCastOp(i64, where).result]).results[0]
 
+    def _pointer_address(self, at):
+        """The absolute address of a pointer tile's element `at`: POINTER_TILE_BASE plus `at` elements, the inverse of
+        the index the frontend built."""
+        scaled = arith.MulIOp(arith.IndexCastOp(self.i64, at).result,
+                              arith.ConstantOp(self.i64, self.esize).result).result
+        return arith.AddIOp(scaled, arith.ConstantOp(self.i64, POINTER_TILE_BASE).result).result
+
+    def _address(self, at):
+        if self.tx.pointer_tile:
+            return Operation.create("llvm.inttoptr", results=[Type.parse("!llvm.ptr")],
+                                    operands=[self._pointer_address(at)]).results[0]
+        return self._byte_address(at)
+
     def _dram_load(self, at):
+        if self.tx.pointer_tile:
+            return Operation.create("llvm.load", results=[_bits(self.esize)], operands=[self._address(at)],
+                                    attributes={"alignment": IntegerAttr.get(self.i64, 1)}).results[0]
         if not self.by_bytes:
             return memref.LoadOp(self.tx.dram, [at]).result
         return Operation.create("llvm.load", results=[_bits(self.esize)], operands=[self._byte_address(at)],
                                 attributes={"alignment": IntegerAttr.get(self.i64, 1)}).results[0]
 
-    def _load(self, have, at, spad_at):
+    def _load(self, have, at, tile):
         def read():
             return [_as_elem(self._dram_load(at), self.elem)]
         if have is None:
             (v,) = read()
         else:
             (v,) = _if(have, [self.elem], read, lambda: [self._pad()])
-        memref.StoreOp(v, self.flat, [spad_at])
+        memref.StoreOp(v, self.tx.sram, tile)
 
-    def _store(self, at, spad_at):
-        v = memref.LoadOp(self.flat, [spad_at]).result
-        if self.by_bytes:
-            Operation.create("llvm.store", operands=[_as_elem(v, _bits(self.esize)), self._byte_address(at)],
+    def _store(self, at, tile):
+        v = memref.LoadOp(self.tx.sram, tile).result
+        if self.by_bytes or self.tx.pointer_tile:
+            Operation.create("llvm.store", operands=[_as_elem(v, _bits(self.esize)), self._address(at)],
                              attributes={"alignment": IntegerAttr.get(self.i64, 1)})
             return
         memref.StoreOp(_as_elem(v, self.dram_elem), self.tx.dram, [at])

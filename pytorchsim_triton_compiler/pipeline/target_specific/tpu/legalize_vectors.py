@@ -9,7 +9,8 @@ from ....support.math_ops import FUNCTIONS, STANDARD, is_elementwise
 from ....support.register_groups import GROUPS, registers_live
 from ....support.bank_layout import build_a_scratchpad_alloc
 from ...target_independent.vectorize import LANE_SPLAT, REDUCE_LOOP, LANE_LOOP
-from ....support.vector_loops import REDUCE_KIND, VECTOR_LOOP
+from ....support.vector_loops import (
+    REDUCE_KIND, VECTOR_LOOP, build_shuffle, build_slice, build_two_shuffle, get_vector)
 
 FORBIDS = (f"affine.for[{LANE_LOOP}]", f"affine.for[{VECTOR_LOOP}]",
            f"affine.for[{REDUCE_LOOP}]", f"affine.*[{LANE_SPLAT}]")
@@ -100,7 +101,7 @@ def _get_widest_bits(body, step):
     widest = 0
     for inner in walk_ops(body):
         for val in list(inner.operation.operands) + list(inner.operation.results):
-            got = _get_vector(val)
+            got = get_vector(val)
             if got and got[0] == step:
                 widest = max(widest, elem_bits(got[1]))
     return widest
@@ -210,16 +211,16 @@ def _chain_tail(lp, tail, v, r):
     from mlir.ir import InsertionPoint
     for i, res in enumerate(lp.results):
         uses = [(u.owner, u.operand_number) for u in res.uses]
-        elem = _get_vector(res)[1]
+        elem = get_vector(res)[1]
         with InsertionPoint(tail):
-            seed = _build_slice(res, 0, r, elem, tail.location)
+            seed = build_slice(res, 0, r, elem, tail.location)
         old = tail.operands[i]
         tail.operands[i] = seed
         _retire([old])
         with InsertionPoint(tail):
-            wide = _build_shuffle(tail.results[i], elem, list(range(r)) + [0] * (v - r),
+            wide = build_shuffle(tail.results[i], elem, list(range(r)) + [0] * (v - r),
                                   tail.location)
-            back = _build_two_shuffle(wide, res, elem, list(range(r)) + list(range(v + r, 2 * v)),
+            back = build_two_shuffle(wide, res, elem, list(range(r)) + list(range(v + r, 2 * v)),
                                       tail.location)
         op_of(back.owner).move_after(tail)
         op_of(wide.owner).move_after(tail)
@@ -231,7 +232,7 @@ def _apply_width_inside(lp, step, v):
     from mlir.ir import VectorType
 
     def resize(val):
-        got = _get_vector(val)
+        got = get_vector(val)
         if got and got[0] == step:
             val.set_type(VectorType.get([v], got[1]))
 
@@ -256,7 +257,7 @@ def _rewrite_crossers(lp, under, step, v):
     made = {}
     for op in [lp] + under:
         for i, val in enumerate(op.operands):
-            got = _get_vector(val)
+            got = get_vector(val)
             if not got or got[0] != step or op_of(val.owner) in inside:
                 continue
             key = (val, got[1])
@@ -354,7 +355,7 @@ def _is_scalar_elementwise(op):
 
 
 def _is_float(v):
-    got = _get_vector(v)
+    got = get_vector(v)
     return str(got[1] if got else v.type) in ("f16", "bf16", "f32", "f64")
 
 
@@ -419,41 +420,10 @@ def _remove_consumed_marks(func):
                 del op.attributes[mark]
 
 
-def _get_vector(v):
-    from mlir.ir import VectorType
-    try:
-        vt = VectorType(v.type)
-    except (TypeError, ValueError):
-        return None
-    return (vt.shape[0], vt.element_type) if len(vt.shape) == 1 else None
-
-
-def _build_slice(src, off, n, elem, loc):
-    from mlir.ir import ArrayAttr, IntegerAttr, IntegerType, Operation, VectorType
-    i64 = IntegerType.get_signless(64)
-    return Operation.create(
-        "vector.extract_strided_slice", results=[VectorType.get([n], elem)], operands=[src],
-        attributes={"offsets": ArrayAttr.get([IntegerAttr.get(i64, off)]),
-                    "sizes": ArrayAttr.get([IntegerAttr.get(i64, n)]),
-                    "strides": ArrayAttr.get([IntegerAttr.get(i64, 1)])},
-        loc=loc).results[0]
-
-
-def _build_shuffle(v, elem, mask, loc):
-    return _build_two_shuffle(v, v, elem, mask, loc)
-
-
-def _build_two_shuffle(a, b, elem, mask, loc):
-    from mlir.ir import DenseI64ArrayAttr, Operation, VectorType
-    return Operation.create("vector.shuffle", results=[VectorType.get([len(mask)], elem)],
-                            operands=[a, b], attributes={"mask": DenseI64ArrayAttr.get(mask)},
-                            loc=loc).results[0]
-
-
 def _build_element0(val, elem, loc):
     """Register element 0 of `val` as a vector<1>: a position in the register, which every lane
     holds its own of, not machine lane 0."""
-    return _build_slice(val, 0, 1, elem, loc)
+    return build_slice(val, 0, 1, elem, loc)
 
 
 def _retire(vals):
@@ -473,7 +443,7 @@ def _retire(vals):
 def _build_uniform_at(val, width, loc=None):
     from mlir.ir import DenseElementsAttr, InsertionPoint, Operation, VectorType
     from mlir.dialects import arith
-    got = _get_vector(val)
+    got = get_vector(val)
     vt = VectorType.get([width], got[1] if got else val.type)
     d = op_of(val.owner)
     name = name_of(d)

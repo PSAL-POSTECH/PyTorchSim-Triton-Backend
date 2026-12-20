@@ -4,11 +4,10 @@ left in a type is i8, as tpu-legalize-float-types has it."""
 from mlir.dialects import arith
 from mlir.ir import (
     DenseElementsAttr, F32Type, FloatAttr, InsertionPoint, IntegerAttr, IntegerType, MemRefType, Operation,
-    RankedTensorType, StringAttr, TypeAttr, VectorType)
+    RankedTensorType, TypeAttr, VectorType)
 
 from ....support import fp8
 from ....support.ir_utils import walk
-from . import spad
 
 EQ, NE, SLT, SGT, UGE = 0, 1, 2, 4, 9
 ARITH = ("arith.addf", "arith.subf", "arith.mulf", "arith.divf", "arith.remf", "arith.negf", "arith.maximumf",
@@ -201,6 +200,20 @@ def _op(op):
     op.erase()
 
 
+def _zeros(init):
+    """Whether `init`, a global's initial value, is a splat of zero: the bits of an fp8 zero are an i8 one."""
+    try:
+        value = DenseElementsAttr(init).get_splat_value()
+    except (TypeError, ValueError):
+        return False
+    for kind in (FloatAttr, IntegerAttr):
+        try:
+            return kind(value).value == 0
+        except (TypeError, ValueError):
+            pass
+    return False
+
+
 def _globals(module):
     """The memref.global of an fp8 element as the i8 one, its zero initial value included."""
     for op in [o for o in walk(module.operation) if o.name == "memref.global"]:
@@ -209,7 +222,7 @@ def _globals(module):
             new = MemRefType(fp8.retyped(ty))
             op.attributes["type"] = TypeAttr.get(new)
             if "initial_value" in op.attributes:
-                if not StringAttr(op.attributes["sym_name"]).value.endswith(spad.SUFFIX):
+                if not _zeros(op.attributes["initial_value"]):
                     raise fp8.Fp8Refused(f"an fp8 global with a value: {op}")
                 i8 = _int(8)
                 op.attributes["initial_value"] = DenseElementsAttr.get_splat(

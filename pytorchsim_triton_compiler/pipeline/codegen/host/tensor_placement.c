@@ -1,6 +1,7 @@
 /* The tensors of a host run laid out as the RISC-V driver lays them out in DRAM (tensor_layout.h), in one zeroed
    page-aligned buffer of the same size in place of DRAM from PYTORCHSIM_DRAM_BASE: arguments that share a storage
-   share bytes. An argument's .raw is read in when the kernel reads it, else zero. Failures exit 3, named. */
+   share bytes, the buffer's start in PYTORCHSIM_DRAM_BUFFER. An argument's .raw is read in when the kernel reads
+   it, else zero. Failures exit 3, named. */
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -16,6 +17,8 @@ static void pytorchsim_refuse(const char *what, const char *name) {
 #include "../placement_file.h"
 #include "../tensor_layout.h"
 
+uint64_t PYTORCHSIM_DRAM_BUFFER;
+
 void pytorchsim_place_tensors(int n, const char *const *names, const uint64_t *nbytes,
                               const unsigned char *is_read, char *const *paths, void **at) {
   uint64_t addr[n], span[n];
@@ -25,6 +28,7 @@ void pytorchsim_place_tensors(int n, const char *const *names, const uint64_t *n
   if (posix_memalign(&buffer, PYTORCHSIM_PAGE, top ? top : PYTORCHSIM_PAGE))
     pytorchsim_refuse("has no memory for", "the tensors");
   memset(buffer, 0, top);
+  PYTORCHSIM_DRAM_BUFFER = (uint64_t)(uintptr_t)buffer;
   for (int i = 0; i < n; ++i) {
     at[i] = (char *)buffer + addr[i];
     if (!paths || !is_read[i] || !nbytes[i]) continue;

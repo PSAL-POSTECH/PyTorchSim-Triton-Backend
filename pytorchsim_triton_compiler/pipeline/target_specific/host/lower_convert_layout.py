@@ -1,4 +1,4 @@
-"""pytorchsim-lower-convert-layout: every pytorchsim.convert_layout as loops over the tiles' banks, each element of the walk
+"""pytorchsim-lower-convert-layout: every pytorchsim.convert_layout as loops over the tiles, each element of the walk
 (layout_convert.pairs_of's: the destination's logical shape, the window's smaller side, or the flat logical order of a
 reshape) read at its logical place in the source and written at its logical place in the destination."""
 from mlir.dialects import arith, memref
@@ -6,17 +6,16 @@ from mlir.ir import InsertionPoint, MemRefType
 
 from ....support.passes import pass_name
 from ....support.ir_utils import walk
-from . import spad, tiles as tl
+from . import tiles as tl
 
 NAME = pass_name(__name__)
 CONVERT = "pytorchsim.convert_layout"
 
-def _convert_layout(module, lanes, op):
+def _convert_layout(op):
     """dst = src as layout_convert.pairs_of says: each element of the walk (the destination's logical shape, the
     window's smaller side, or the flat logical order of a reshape) read at its logical place in the source and
-    written at its logical place in the destination; a uniform destination is written in every lane."""
+    written at its logical place in the destination."""
     from mlir.ir import DenseI64ArrayAttr
-    from ....support.bank_layout import is_uniform
     from ....support.indexing_maps import get_kept_axes
     src, dst = op.operands
     at = op.attributes
@@ -27,20 +26,10 @@ def _convert_layout(module, lanes, op):
         ss[a] = ss0[k]
     for k, a in enumerate(dp):
         ds[a] = ds0[k]
-    every_lane = is_uniform(dst)
     ints = lambda name: list(DenseI64ArrayAttr(at[name]))
     with InsertionPoint(op), op.location:
         def move(X, Y):
-            f, a1, _e = tl.locate(module, lanes, src, [X[p] for p in sp])
-            v = memref.LoadOp(f, [a1]).result
-
-            def put(lane):
-                f2, a2, _ = tl.locate(module, lanes, dst, [Y[p] for p in dp], lane=lane)
-                memref.StoreOp(v, f2, [a2])
-            if every_lane:
-                tl.loops([lanes], lambda lv, _: put(lv[0]) or [])
-            else:
-                put(None)
+            memref.StoreOp(memref.LoadOp(src, [X[p] for p in sp]).result, dst, [Y[p] for p in dp])
 
         if "added_dims" in at:
             added = set(ints("added_dims"))
@@ -55,9 +44,9 @@ def _convert_layout(module, lanes, op):
                 raise NotImplementedError(f"{NAME}: a window that keeps no axes of its tile: {op}")
 
             def win(w, _):
-                x = [spad.cst(o) for o in offs]
+                x = [tl.cst(o) for o in offs]
                 for j, a in enumerate(kept):
-                    x[a] = arith.AddIOp(x[a], arith.MulIOp(w[j], spad.cst(steps[a])).result).result
+                    x[a] = arith.AddIOp(x[a], arith.MulIOp(w[j], tl.cst(steps[a])).result).result
                 move(w, x) if into else move(x, w)
                 return []
             tl.loops(small, win)
@@ -74,7 +63,7 @@ def _convert_layout(module, lanes, op):
 MARKERS = (CONVERT,)
 
 
-def run(module, vectorlane=None, **_):
+def run(module, **_):
     """Every pytorchsim.convert_layout as its loops."""
     for op in [o for o in walk(module.operation) if o.name == CONVERT]:
-        _convert_layout(module, vectorlane, op)
+        _convert_layout(op)

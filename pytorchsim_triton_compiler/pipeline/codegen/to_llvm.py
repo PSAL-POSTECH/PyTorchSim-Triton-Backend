@@ -1,6 +1,7 @@
-"""convert-to-llvm, the one conversion to the LLVM dialect both codegens run: the registered MLIR passes in STEPS, after
-the retyped bank views as casts and, for the timed binary, the asserts erased; a pytorchsim op left past them is
-refused. What is the machine's own (the scratchpad's reservation) is the codegen's."""
+"""convert-to-llvm, the one conversion to the LLVM dialect both codegens run: the registered MLIR passes in STEPS (a second
+lower-affine after the strided metadata is expanded), after the retyped bank views as casts and, for the timed binary,
+the asserts erased; a pytorchsim op left past them is refused. What is the machine's own (the scratchpad's reservation)
+is the codegen's."""
 from ...support.passes import forbidden_ops, pass_name
 
 NAME = pass_name(__name__)
@@ -10,6 +11,7 @@ STEPS = [
     "convert-vector-to-scf{full-unroll=true}",
     "lower-affine",
     "expand-strided-metadata",
+    "lower-affine",
     "finalize-memref-to-llvm",
     "func.func(lower-vector-multi-reduction)",
     "convert-vector-to-llvm",

@@ -2,10 +2,9 @@
 its accumulators, read in place of its vector<1> broadcast. A vector.reduction the V extension has an instruction for
 is one vfred*/vred* over the register group holding the row, as the LLVM dialect's calls of the RISC-V intrinsic, the
 answer read at element 0; any other, a halving tree down to width 1."""
-from ....support.ir_utils import build_vector_body, enum_of, funcs, op_of, walk
-from ....support.vector_loops import REDUCE_KIND
-from .legalize_vectors import (
-    _IDENTITY, _Fatal, _build_element0, _build_shuffle, _build_slice, _get_vector, _identity, _is_float)
+from ....support.ir_utils import enum_of, funcs, op_of, walk
+from ....support.vector_loops import REDUCE_KIND, body_combine, build_reduce_tree, get_vector
+from .legalize_vectors import _IDENTITY, _Fatal, _build_element0, _identity, _is_float
 
 MARKERS = ("vector.reduction", "pytorchsim.reduction")
 
@@ -35,7 +34,7 @@ def lane_reduction_kind(red):
     if red.name != "vector.reduction":
         return None
     kind = enum_of(red.attributes["kind"], "#vector.kind<%s>", sorted(_IDENTITY))
-    return kind if lane_reduction_instruction(kind, _get_vector(red.operands[0])[1]) else None
+    return kind if lane_reduction_instruction(kind, get_vector(red.operands[0])[1]) else None
 
 
 def _scalable(n_regs, elem):
@@ -86,7 +85,7 @@ def _build_one(val, elem, loc):
     one = VectorType.get([1], elem)
     if val.type == one:
         return val
-    if _get_vector(val) is None:
+    if get_vector(val) is None:
         return Operation.create("vector.broadcast", results=[one], operands=[val],
                                 loc=loc).results[0]
     return _build_element0(val, elem, loc)
@@ -95,7 +94,7 @@ def _build_one(val, elem, loc):
 def _get_reduction_broadcast(result, red):
     users = [op_of(u.owner) for u in result.uses]
     if (len(users) != 1 or users[0].name != "vector.broadcast"
-            or _get_vector(users[0].results[0])[0] != 1):
+            or get_vector(users[0].results[0])[0] != 1):
         raise _Fatal(f"a reduction not broadcast straight back to vector<1>: {red}")
     return users[0]
 
@@ -103,9 +102,7 @@ def _get_reduction_broadcast(result, red):
 def _get_combine(red, elems, loc):
     from mlir.ir import Operation, VectorType
     if red.name == "pytorchsim.reduction":
-        blk = red.regions[0].blocks[0]
-        return lambda his, los, w: build_vector_body(
-            blk.operations, w, dict(zip(blk.arguments, his + los)), loc=loc)
+        return body_combine(red, loc)
     kind = enum_of(red.attributes["kind"], "#vector.kind<%s>",
                    sorted({k.lower() for k in REDUCE_KIND.values()}))
     if kind is None:
@@ -119,32 +116,6 @@ def _get_combine(red, elems, loc):
         loc=loc).results[0]]
 
 
-def _build_reduce_tree(vs, width, elems, combine, loc):
-    from mlir.ir import BoolAttr, DenseElementsAttr, IntegerType, VectorType
-    from mlir.dialects import arith
-    if width & (width - 1):
-        low = 1 << (width.bit_length() - 1)
-        rest = width - low
-        his = [_build_shuffle(v, e, [low + i if i < rest else 0 for i in range(low)], loc)
-               for v, e in zip(vs, elems)]
-        los = [_build_slice(v, 0, low, e, loc) for v, e in zip(vs, elems)]
-        keep_ty = VectorType.get([low], IntegerType.get_signless(1))
-        keep = arith.ConstantOp(keep_ty, DenseElementsAttr.get(
-            [BoolAttr.get(i < rest) for i in range(low)], type=keep_ty)).result
-        vs = [arith.SelectOp(keep, g, lo).result
-              for g, lo in zip(combine(his, los, low), los)]
-        width = low
-    while width > 1:
-        half = width // 2
-        his, los = [], []
-        for v, elem in zip(vs, elems):
-            his.append(_build_slice(v, half, half, elem, loc))
-            los.append(_build_slice(v, 0, half, elem, loc))
-        vs = combine(his, los, half)
-        width = half
-    return vs
-
-
 def _rewrite_reductions(func, loc, vlen):
     """Each reduction folded to a vector<1> answer -- one lane reduction, or a halving tree down
     to width 1 -- combined with its accumulator there, read in place of its vector<1> broadcast."""
@@ -152,7 +123,7 @@ def _rewrite_reductions(func, loc, vlen):
     for red in [o for o in walk(func.operation) if o.name in MARKERS]:
         n = len(red.results)
         srcs, accs = list(red.operands)[:n], list(red.operands)[n:]
-        width, elems = _get_vector(srcs[0])[0], [_get_vector(v)[1] for v in srcs]
+        width, elems = get_vector(srcs[0])[0], [get_vector(v)[1] for v in srcs]
         bcasts = [_get_reduction_broadcast(r, red) for r in red.results]
         combine = _get_combine(red, elems, loc)
         kind = lane_reduction_kind(red)
@@ -162,7 +133,7 @@ def _rewrite_reductions(func, loc, vlen):
             elif kind is not None:
                 answers = [_build_lane_reduction(red, kind, srcs[0], width, elems[0], vlen)]
             else:
-                answers = _build_reduce_tree(srcs, width, elems, combine, loc)
+                answers = build_reduce_tree(srcs, width, elems, combine, loc)
             if accs:
                 answers = combine(answers, [_build_one(a, e, loc) for a, e in zip(accs, elems)], 1)
         for bcast, answer in zip(bcasts, answers):
