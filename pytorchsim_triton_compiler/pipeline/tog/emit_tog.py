@@ -10,6 +10,7 @@ from ...contract.kernel_object import PROGRAM_KEY_SHIFT, TRAILING_GRID_PARAMS
 from .. import timer
 
 TOGSIM_MLIR = "togsim.mlir"
+STAMPED_MLIR = "tog-stamped.mlir"
 TOG_CPP = "tog.cpp"
 TOG_SO = "tog.so"
 TILE_TYPES = "tile_types.json"
@@ -43,8 +44,8 @@ def program(spec):
 
 
 def emit_tog(spec, workdir, manifest, pending=None, dump_dir=None, dump=False):
-    """Write togsim.mlir, tog.cpp, tog.so and tile_types.json into the kernel object, and the tile ids into
-    its post-vcix IR, and state them in `manifest` (the caller writes it); with `pending` (a list), tog.so's compile is appended to it running, for finish_so;
+    """Write togsim.mlir, tog.cpp, tog.so and tile_types.json and tog-stamped.mlir (3-target-specific.mlir with the
+    tile ids stamped) into the kernel object, and state them in `manifest` (the caller writes it); with `pending` (a list), tog.so's compile is appended to it running, for finish_so;
     with `dump` each T-layer pass's IR goes to `dump_dir`."""
     from . import emit_cpp as l2e
     ctx, module, types = _skeleton(workdir, manifest, spec.on_chip, dump_dir, dump)
@@ -69,6 +70,7 @@ def emit_tog(spec, workdir, manifest, pending=None, dump_dir=None, dump=False):
     so_path = started[2]
     types_path = _write_tile_types(spec, workdir, types, item, skippable)
 
+    kernel_object.add_artifact(manifest, "stamped_ir", STAMPED_MLIR)
     kernel_object.add_artifact(manifest, "tog_so", TOG_SO)
     kernel_object.add_artifact(manifest, "tile_types", TILE_TYPES)
     kernel_object.set_gather_positions(manifest, positions)
@@ -78,7 +80,7 @@ def emit_tog(spec, workdir, manifest, pending=None, dump_dir=None, dump=False):
 
 def _skeleton(workdir, manifest, on_chip=(), dump_dir=None, dump=False):
     """The kernel object's 3-target-specific IR through the T layer (Tog.PASSES), moving no argument
-    `on_chip` names, the tile ids stamped into the file: (context, module, compute types)."""
+    `on_chip` names, the tile ids stamped into tog-stamped.mlir: (context, module, compute types)."""
     import pytorchsim_triton_compiler  # noqa: F401
 
     from ..stage import run_passes
@@ -91,7 +93,7 @@ def _skeleton(workdir, manifest, on_chip=(), dump_dir=None, dump=False):
     ctx.allow_unregistered_dialects = True
     with ctx:
         module = ir.Module.parse(open(postvcix).read(), ctx)
-        state = TogState(machine.subtarget(), on_chip, postvcix)
+        state = TogState(machine.subtarget(), on_chip, os.path.join(workdir, STAMPED_MLIR))
         run_passes(module, Tog.PASSES, dict(state=state, subtarget=state.subtarget), stage="tog",
                    artifact=postvcix, dump_dir=dump_dir, dump=dump)
         types = _compute_types(module)

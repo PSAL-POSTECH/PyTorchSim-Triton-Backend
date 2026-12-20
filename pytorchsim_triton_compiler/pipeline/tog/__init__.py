@@ -31,7 +31,7 @@ class Tog(Stage):
               lower_transfers, lower_waits, eliminate_dead_code, guard_live_extents)
 
     def run(self, ctx):
-        """3-target-specific.mlir -> togsim.mlir -> tog.cpp -> tog.so, tile_types.json; the sample tile's cut ->
+        """3-target-specific.mlir -> togsim.mlir -> tog.cpp -> tog.so, tile_types.json, tog-stamped.mlir; the sample tile's cut ->
         the codegen's PASSES -> codegen/cycle.* -> cycle_bin"""
         from . import emit_tog, instrumented_binary
         from ...contract import kernel_object, machine

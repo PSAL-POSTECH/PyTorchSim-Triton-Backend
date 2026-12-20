@@ -188,7 +188,7 @@ def _descriptor_count(word, dma):
 def ir_branch_tiles(workdir):
     """The tile ids the post-vcix IR stamps on an op inside a branch's region: a tile the TOG emits
     only when the run's data or ids take that arm."""
-    path = os.path.join(workdir, "3-target-specific.mlir")
+    path = os.path.join(workdir, "tog-stamped.mlir")
     if not os.path.isfile(path):
         return set()
     import mlir.ir as ir

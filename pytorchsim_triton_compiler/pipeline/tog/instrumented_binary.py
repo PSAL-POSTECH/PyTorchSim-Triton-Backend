@@ -40,7 +40,7 @@ def build_cycle_binary(ctx, manifest, out=CYCLE_BIN):
     mlir_ctx.allow_unregistered_dialects = True
     with mlir_ctx, Location.unknown():
         with timer.PROF.step("sample-ir"):
-            with open(kernel_object.artifact(ctx.workdir, "target_specific_ir", manifest=manifest)) as fh:
+            with open(kernel_object.artifact(ctx.workdir, "stamped_ir", manifest=manifest)) as fh:
                 module = Module.parse(fh.read())
             build_tog_and_mutate(module)
             dump(SAMPLE_DUMP, module)
