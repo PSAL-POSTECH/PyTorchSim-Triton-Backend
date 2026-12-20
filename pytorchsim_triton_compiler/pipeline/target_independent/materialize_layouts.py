@@ -31,7 +31,9 @@ kElement = ("tensor.extract", "tensor.insert")
 def run(module, **_):
     """The layouts are DECIDED ABOVE, in the TritonGPU encodings the types carry: this pass reads
     them -- the lane axis leads -- prepares the IR, and permutes every tile into its order with the
-    copies the encodings' conversions ask for."""
+    copies the encodings' conversions ask for. A one-dimensional tile longer than the lanes is the
+    exception: TritonGPU wraps it lane-minor, and it is laid out here lane-major."""
+    _lay_out_lane_major(module)
     _rewrite_replica_broadcasts(module)
     _rewrite_reshape_pairs(module)
     _rewrite_delinearized(module)
@@ -57,6 +59,107 @@ def run(module, **_):
     _apply_plan(module, plan)
     _remove_encodings(module)
     return module
+
+
+def _lane_major(bases, shape):
+    """`bases` of a tile with one dim longer than one, a power of two, that dim wrapped lane-minor (its
+    lanes the low bits, its registers the rest), as the same tile laid out lane-major: its registers
+    the low bits, its lanes the rest. None for any other tile."""
+    regs, lanes = bases
+    big = [d for d, n in enumerate(shape) if n > 1]
+    if len(big) != 1 or not lanes or not regs:
+        return None
+    d, n = big[0], shape[big[0]]
+    width, depth = len(lanes), n >> len(lanes)
+    if n & (n - 1) or depth < 2:
+        return None
+    only = lambda b: all(x == 0 for e, x in enumerate(b) if e != d)
+    if (not all(only(b) for b in regs + lanes) or [b[d] for b in lanes] != [1 << i for i in range(width)]
+            or [b[d] for b in regs] != [1 << (width + i) for i in range(len(regs))]):
+        return None
+    scale = lambda b, f: [f(x) if e == d else x for e, x in enumerate(b)]
+    return ([scale(b, lambda x: x >> width) for b in regs], [scale(b, lambda x: x * depth) for b in lanes])
+
+
+def _is_delinearizable_transfer(op, tile):
+    """Can a transfer on `tile` be cut into lanes and depth, a one-dimensional tile's basis elements: not a wrapping
+    or stepping one, its mask on the dim a subview on them or a bound the depth divides."""
+    from mlir.ir import ArrayAttr, IntegerAttr, RankedTensorType
+    if name_of(op) != pytorchsim.TransferOp.OPERATION_NAME or tile not in (op.operands[2], *op.results):
+        return True
+    if "delinearize" in op.attributes:
+        return False
+    shape = list(RankedTensorType(tile.type).shape)
+    dim = max(range(len(shape)), key=lambda d: shape[d])
+    bases = get_bases(RankedTensorType(tile.type).encoding)
+    depth = shape[dim] >> len(bases[1])
+    if "dyn_stride_axes" in op.attributes and dim in [IntegerAttr(a).value for a in ArrayAttr(op.attributes["dyn_stride_axes"])]:
+        return False
+    if "bounded_dims" not in op.attributes:
+        return True
+    axes = [IntegerAttr(a).value for a in ArrayAttr(op.attributes["bounded_dims"])]
+    if dim not in axes:
+        return True
+    at = sum(operand_segments(op)[:6]) + 2 * axes.index(dim)
+    lo, hi = op.operands[at], op.operands[at + 1]
+    c_lo, c_hi = _const_int(lo), _const_int(hi)
+    if c_lo is None or c_hi is None:
+        return _divides(depth, lo) and _divides(depth, hi)
+    gathered = "gather_dim" in op.attributes or operand_segments(op)[5]
+    return not gathered or _basis_subview(c_lo, c_hi, [shape[dim] // depth, depth]) is not None
+
+
+def _lay_out_lane_major(module):
+    """Every tile of one-dimensional tiles alone, all of one length a power of two longer than the
+    lanes and wrapped lane-minor, retyped lane-major; a tile that meets a higher-rank tile, another
+    length or another layout in one op keeps what TritonGPU gave it, with everything it meets."""
+    from mlir.ir import Attribute, BlockArgument, RankedTensorType
+    parent, bare = {}, set()
+
+    def find(v):
+        while parent.setdefault(v, v) != v:
+            parent[v] = parent[parent[v]]
+            v = parent[v]
+        return v
+
+    tiles = lambda vs: [v for v in vs if isinstance(v.type, RankedTensorType) and not is_reshape_shape(v)
+                        and any(n > 1 for n in v.type.shape)]
+    for func in funcs(module):
+        for raw in walk(func.operation):
+            op = op_of(raw)
+            vs = list(op.operands) + list(op.results)
+            for region in op.regions:
+                for block in region.blocks:
+                    vs += list(block.arguments)
+                    if len(block.operations):
+                        last = op_of(list(block.operations)[-1])
+                        if name_of(last) in ("scf.yield", "scf.condition"):
+                            vs += list(last.operands)
+            vs = tiles(vs)
+            for v in vs[1:]:
+                parent[find(v)] = find(vs[0])
+            if vs and name_of(op) not in _DELINEARIZE_RULES and name_of(op) != "scf.yield":
+                bare.add(find(vs[0]))
+    groups = {}
+    for v in list(parent):
+        groups.setdefault(find(v), []).append(v)
+    bare = {find(v) for v in bare}
+    for root, members in groups.items():
+        if root in bare:
+            continue
+        flipped = []
+        for v in members:
+            ty = RankedTensorType(v.type)
+            bases = get_bases(ty.encoding) if ty.encoding is not None else None
+            got = None if bases is None else _lane_major(bases, list(ty.shape))
+            if got is None or max(ty.shape) != max(RankedTensorType(members[0].type).shape) \
+                    or not all(_is_delinearizable_transfer(op_of(u.owner), v) for u in v.uses) \
+                    or not (isinstance(v, BlockArgument) or _is_delinearizable_transfer(op_of(v.owner), v)):
+                break
+            flipped.append((v, ty, got))
+        else:
+            for v, ty, got in flipped:
+                v.set_type(RankedTensorType.get(list(ty.shape), ty.element_type, Attribute.parse(spell(got))))
 
 
 def _rewrite_implicit_broadcasts(func):

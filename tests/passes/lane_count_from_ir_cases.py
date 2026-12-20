@@ -126,10 +126,10 @@ def _parsed(text):
         return ctx, ir.Module.parse(text)
 
 
-def a_dim_on_the_irs_lanes_wrapped_into_registers_lays_out_as_it_is():
-    """Breaks if physical_perm asks whether a dim fills the lanes of the MACHINE (128) instead of
-    its encoding's (64): pytorchsim-materialize-layouts then cuts a [128] tile on 64 lanes, two laps a lane,
-    into [64, 2]."""
+def a_dim_on_the_irs_lanes_wrapped_into_registers_is_laid_out_lane_major_on_them():
+    """Breaks if the lane-major layout of a one-dimensional tile counts the lanes of the MACHINE (128)
+    instead of its encoding's (64): pytorchsim-materialize-layouts then leaves the [128] tile whole,
+    where on 64 lanes it is [64, 2], a lane's two elements one after the other."""
     assert machine.VECTORLANE_SIZE == 128, machine.VECTORLANE_SIZE
     ctx, m = _parsed(FILL64)
     with ctx, ir.Location.unknown():
@@ -139,7 +139,7 @@ def a_dim_on_the_irs_lanes_wrapped_into_registers_lays_out_as_it_is():
         assert m.operation.verify()
         shapes = [list(ir.RankedTensorType(r.type).shape) for o in walk(m.operation)
                   for r in o.results if isinstance(r.type, ir.RankedTensorType)]
-        assert shapes and all(s == [128] for s in shapes), shapes
+        assert shapes and all(s == [64, 2] for s in shapes), shapes
 
 
 def a_rank0_replica_takes_the_lanes_of_the_tile_it_folds():
@@ -300,7 +300,7 @@ CASES = [a_module_made_for_other_lanes_is_refused_at_transform,
          a_module_that_does_not_say_its_lanes_is_refused_by_name,
          a_module_made_for_the_machines_lanes_passes_the_check,
          a_tile_of_other_lanes_than_its_module_says_is_refused_at_transform,
-         a_dim_on_the_irs_lanes_wrapped_into_registers_lays_out_as_it_is,
+         a_dim_on_the_irs_lanes_wrapped_into_registers_is_laid_out_lane_major_on_them,
          a_rank0_replica_takes_the_lanes_of_the_tile_it_folds,
          tiles_of_two_lane_counts_meeting_are_refused_by_name,
          a_lead_replica_meeting_an_init_of_other_lanes_is_refused_by_name,
