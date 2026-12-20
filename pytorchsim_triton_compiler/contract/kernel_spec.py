@@ -146,10 +146,10 @@ prefetch, and the arguments the graph keeps on chip or copies ahead. No kernel, 
 a JSON spec is compiled, not checked."""
 
 
-_TTIR_TOKEN = {"f64": "fp64", "f32": "fp32", "f16": "fp16", "bf16": "bf16", "i64": "i64", "i32": "i32",
-               "i16": "i16", "i8": "i8", "i1": "i1"}
-_TTIR_DTYPE = {"fp64": "float64", "fp32": "float32", "fp16": "float16", "bf16": "bfloat16", "i64": "int64",
-               "i32": "int32", "i16": "int16", "i8": "int8", "i1": "bool"}
+_TTIR_TOKEN = {"f64": "fp64", "f32": "fp32", "f16": "fp16", "bf16": "bf16", "f8E4M3FN": "fp8e4nv", "f8E5M2": "fp8e5",
+               "i64": "i64", "i32": "i32", "i16": "i16", "i8": "i8", "i1": "i1"}
+_TTIR_DTYPE = {"fp64": "float64", "fp32": "float32", "fp16": "float16", "bf16": "bfloat16", "fp8e4nv": "float8_e4m3fn",
+               "fp8e5": "float8_e5m2", "i64": "int64", "i32": "int32", "i16": "int16", "i8": "int8", "i1": "bool"}
 
 
 def signature_from_ttir(ttir):
