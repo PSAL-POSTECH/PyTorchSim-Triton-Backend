@@ -27,6 +27,7 @@ class Reason(enum.Enum):
     MASKED_STORE_NOT_A_BOX = "masked-store-not-a-box"
     MASKED_BOX_BEFORE_TENSOR = "masked-box-before-tensor"
     DIGIT_REFUSED = "digit-refused"
+    EXTERN_OP_NOT_ON_HOST = "extern-op-not-on-host"
 
 
 class Refusal(Exception):

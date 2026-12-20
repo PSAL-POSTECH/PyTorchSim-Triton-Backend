@@ -1,5 +1,6 @@
-"""Why a compile stopped, for the caller that chose what it compiled: the file a run a stage stops
-leaves in its workdir, written from the type of what the stage raised, never from what it printed."""
+"""Why a compile stopped, for the caller that chose what it compiled: the file a run that a stage stops, or
+that an accelerator's declared refusal does not bind, leaves in its workdir, written from the type of what
+the stage raised, never from what it printed."""
 import json
 import os
 
@@ -15,6 +16,10 @@ SPAD_OVERFLOW = "spad-overflow"
 REFUSED = "refuse"
 """A Refusal the compiler made on purpose, its Reason in "reason": this config of the kernel is not
 built, and another config of it may be. Never a crash, a tool fault or a verifier failure."""
+
+ACCELERATOR_REFUSED = "accelerator-refused"
+"""The run finished on a target that is not the machine's accelerator's, for a kernel whose `expect` says
+that accelerator does not take it: "accelerator" is its target's name, "message" the declared reason."""
 
 ERROR = "error"
 """Anything no kind above names. A run that exits nonzero and leaves no FILE stopped outside every

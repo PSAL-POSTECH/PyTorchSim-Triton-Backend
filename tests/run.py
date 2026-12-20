@@ -72,10 +72,14 @@ sys.path.insert(0, HERE)
 import suite_target  # noqa: E402
 os.environ.setdefault("PYTORCHSIM_COMPILE_TARGET", suite_target.NAME)
 from pytorchsim_triton_compiler.contract.stage_error import ExpectIrMismatch  # noqa: E402
+from pytorchsim_triton_compiler.contract import failure  # noqa: E402
+from pytorchsim_triton_compiler.contract.stop import Reason  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import target_specific  # noqa: E402
 #: The bar, tracked in git so every branch inherits one. See the module
 #: docstring for why this is committed rather than kept per-machine.
-def baseline_path():
-    """The record for the machine being compiled for, by that subtarget's name.
+def baseline_path(target=None):
+    """The record for the machine being compiled for, by that subtarget's name; a run that chose a target (--target)
+    has the one named for it, which is not committed for a target that has none.
 
     KEYED BY TARGET because the answer depends on it: two coverage kernels give
     different results at 128 lanes and at 256, so one committed file cannot be
@@ -83,7 +87,7 @@ def baseline_path():
     """
     from pytorchsim_triton_compiler.contract import machine
     from pytorchsim_triton_compiler.pipeline import toolchain
-    return os.path.join(HERE, "baselines", machine.subtarget().name + ".txt")
+    return os.path.join(HERE, "baselines", (target or machine.subtarget().name) + ".txt")
 #: RECURSIVE, and it has to be: the suite is two layers deep now
 #: (mechanism/ptr/, mechanism/unstructured/) and a fixed depth silently reached
 #: 130 of 384 the moment workloads/ and mechanism/ appeared.
@@ -450,7 +454,7 @@ def pass_cases(path):
     return f"FAIL  {rel:<62} {(bad or [r.stderr.strip()[-WHY_WIDTH:]])[0][:WHY_WIDTH]}"
 
 
-def one(path, workroot, timeout, tog=False, timing=False):
+def one(path, workroot, timeout, tog=False, timing=False, target=None):
     """Run one kernel to completion and reduce it to a single line.
 
     NOTHING RAISES OUT OF HERE. This runs inside pool.map, and pool.map re-raises
@@ -469,7 +473,7 @@ def one(path, workroot, timeout, tog=False, timing=False):
     try:
         r = subprocess.run([sys.executable, os.path.join(HERE, "pytorchsim-compile"),
                             rel, "--workdir", wd] + (["--tog"] if tog else [])
-                           + (["--timing"] if timing else []),
+                           + (["--timing"] if timing else []) + (["--target", target] if target else []),
                            cwd=ROOT, capture_output=True, text=True,
                            timeout=timeout)
         out = r.stdout + r.stderr
@@ -497,6 +501,11 @@ def one(path, workroot, timeout, tog=False, timing=False):
             # a tracked number -- dropping it hid 12 of them the day `open`
             # moved 22 kernels onto this branch.
             return f"PASS  {rel:<62} {how} -- {why[:80]}{trip_note}"
+    stopped = failure.read(wd)
+    if stopped and stopped.get("reason") == Reason.EXTERN_OP_NOT_ON_HOST.value:
+        return f"HOST-UNSUPPORTED  {rel:<62} {stopped['message'][:80]}{trip_note}"
+    if stopped and stopped.get("kind") == failure.ACCELERATOR_REFUSED:
+        return f"{stopped['accelerator'].upper()}-REFUSED  {rel:<62} {stopped['message'][:80]}{trip_note}"
     if "NOT EXERCISED:" in out:
         why = out.split("NOT EXERCISED:", 1)[1].strip().splitlines()[0]
         return f"PASS  {rel:<62} not exercised -- {why[:80]}{trip_note}"
@@ -592,6 +601,9 @@ def main():
                     help="also emit the tile-operation-graph (TOG) for every kernel")
     ap.add_argument("--timing", action="store_true",
                     help="--tog, then gem5 tile cycles and a TOGSim run per kernel")
+    ap.add_argument("--target", default=None, choices=target_specific.names(),
+                    help="the target every kernel lowers with (pytorchsim-compile --target); the baseline is then "
+                         "tests/baselines/<target>.txt, and the pass cases, which state the machine's own, do not run")
     ap.add_argument("--breakdown", action="store_true",
                     help="also print where the sweep's wall clock went, summed "
                          "over every kernel (stage, pass, tool)")
@@ -614,15 +626,19 @@ def main():
 
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         lines = list(pool.map(
-            lambda p: one(p, workroot, args.timeout, args.tog, args.timing), files))
-    if not args.globs:
+            lambda p: one(p, workroot, args.timeout, args.tog, args.timing, args.target), files))
+    if not args.globs and not args.target:
         lines += [pass_cases(p) for d, pat in (("passes", "*.py"), ("runtime", "*_cases.py"))
                   for p in sorted(glob.glob(os.path.join(HERE, d, pat)))]
     for line in lines:
         print(line, flush=True)
 
     npass = sum(l.startswith("PASS") for l in lines)
-    print(f"\n{npass} of {len(lines)} passing")
+    nunsupported = sum(l.startswith("HOST-UNSUPPORTED") for l in lines)
+    ntpu = sum(l.startswith(f"{target_specific.accelerator_target_name().upper()}-REFUSED") for l in lines)
+    print(f"\n{npass} of {len(lines)} passing"
+          + (f", {nunsupported} host-unsupported" if nunsupported else "")
+          + (f", {ntpu} {target_specific.accelerator_target_name()}-refused" if ntpu else ""))
     print(f"{_uniform_tiles(workroot, files)} UNIFORM tiles (one bank, the same in every lane) that "
           f"have an axis that could spread -- information, not a cost")
     print(_moves_between_lanes(workroot, files))
@@ -633,7 +649,7 @@ def main():
         with open(args.out, "w") as f:
             f.write("\n".join(lines) + "\n")
 
-    baseline = args.baseline or baseline_path()
+    baseline = args.baseline or baseline_path(args.target)
     if args.update_baseline:
         os.makedirs(os.path.dirname(baseline), exist_ok=True)
         with open(baseline, "w") as f:

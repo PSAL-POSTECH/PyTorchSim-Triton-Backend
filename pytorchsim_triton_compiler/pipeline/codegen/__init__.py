@@ -17,7 +17,11 @@ def names():
 def codegen(subtarget=None):
     """The codegen of `subtarget`'s target (the machine's, unsaid): its compiler.py's Stage subclass, made once."""
     from ..target_specific import target
-    name = target(subtarget).CODEGEN
+    return codegen_of(target(subtarget).CODEGEN)
+
+
+def codegen_of(name):
+    """The codegen called `name`, made once."""
     if name not in names():
         from ...contract.target import PassGateError
         raise PassGateError(f"target {name!r}'s codegen is none the compiler builds: codegens {', '.join(names())}")

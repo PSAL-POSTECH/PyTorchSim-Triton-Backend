@@ -133,6 +133,42 @@ def _written_by(fname, default):
     return next((step for prefix, step in _WRITTEN_BY if fname.startswith(prefix)), default)
 
 
+_DUMP = re.compile(r"(passes/[34]-[^/]+)/\d+-(.+)\.mlir$")
+
+
+def _dumps_of(target_name):
+    """{(dump dir, dump name)} that a run lowering with target `target_name` writes: its PASSES' and its codegen's,
+    named by the rule that writes them (dump_name), the checks having none."""
+    from ..support.passes import dump_name
+    from .codegen import codegen_of
+    from .target_specific import LAYER_DIR, target_of
+    stage = target_of(target_name)
+    return ({(LAYER_DIR, dump_name(p)) for p in stage.PASSES if not getattr(p, "CHECK", False)}
+            | {(f"passes/4-codegen-{stage.CODEGEN}", dump_name(p)) for p in codegen_of(stage.CODEGEN).PASSES
+               if not getattr(p, "CHECK", False)})
+
+
+def _unchecked_keys(spec):
+    """{expect_ir key: why this run does not check it}: a pass dump that another target writes and this run's does
+    not, and, on a run whose target is not the machine's accelerator's, every key but a frontend or
+    target-independent artifact (the rest state what the accelerator's target leaves) and this run's own dumps."""
+    from .target_specific import accelerator_target_name, names, target_name
+    mine_name = target_name(machine.subtarget())
+    mine = _dumps_of(mine_name)
+    others = set().union(*(_dumps_of(n) for n in names())) - mine
+    accel = accelerator_target_name()
+    out = {}
+    for f in _expect_ir(spec):
+        m = _DUMP.match(f)
+        if m and m.groups() in mine:
+            continue
+        if m and m.groups() in others:
+            out[f] = "names another target's dump"
+        elif mine_name != accel and _written_by(f, None) not in ("triton-compile", "target-independent"):
+            out[f] = f"states what {accel} leaves"
+    return out
+
+
 def _expect_ir(spec):
     return spec.expect_ir_for(machine.subtarget().name)
 
@@ -210,10 +246,9 @@ def _spell(op):
 
 
 def _check_expect_ir(ctx, stage, done):
-    """The spec's expect_ir counts of the IR written so far; a run that chose another target than the machine's
-    accelerator has (--target) is not judged by them, as they state what that target leaves."""
-    from .target_specific import accelerator_target, target
-    if os.environ.get("PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR") or target() is not accelerator_target():
+    """The spec's expect_ir counts of the IR written so far, on every target; the keys `_unchecked_keys` names are
+    in `done` from the start."""
+    if os.environ.get("PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR"):
         return
     for fname, counts in _expect_ir(ctx.spec).items():
         if fname in done:
@@ -317,7 +352,10 @@ def _run_stages(spec, kernel_path, workdir, from_stage="triton-compile", to_stag
     print(f"stages   : {' -> '.join(todo)}")
     print()
 
-    checked_ir = set()
+    unchecked = _unchecked_keys(spec)
+    checked_ir = set(unchecked)
+    for fname, why in sorted(unchecked.items()):
+        ctx.log(f"[expect_ir] {fname}: {why}, not checked on this run")
     for name in todo:
         st = stage_of(name)
         shown_name = name if st in (None, name) else f"{st}:{name}"
@@ -442,11 +480,6 @@ def _report_finished(ctx, spec, todo, whole, checked_ir):
         return False
 
     print()
-    from .target_specific import accelerator_target, target
-    if target() is not accelerator_target():
-        print("NOT EXERCISED: this file states what the machine's accelerator target does, and this run chose another")
-        print("  every stage it ran passed")
-        return True
     if unreached:
         print(f"NOT EXERCISED: this file pins the {spec.expect_stage} stage, which this run "
               f"did not reach (--{'timing' if spec.expect_stage == 'timing' else 'tog'})")
@@ -456,6 +489,13 @@ def _report_finished(ctx, spec, todo, whole, checked_ir):
     if stop is not None and stop.step not in todo:
         print(f"NOT EXERCISED: this file stops at {stop.step}, which this run did not reach")
         print(f"  every stage it ran passed; expect={spec.expect!r} was not tested")
+        return True
+    from .target_specific import accelerator_target_name, target_name
+    accel = accelerator_target_name()
+    if spec.expect != "pass" and target_name(machine.subtarget()) != accel:
+        failure.write(ctx.workdir, todo[-1], failure.ACCELERATOR_REFUSED, spec.expect_why, accelerator=accel)
+        print(f"{accel.upper()}-REFUSED: {spec.expect_why}")
+        print(f"  this file's `expect` states what {accel} does, and this target is not judged by it.")
         return True
     if spec.expect == "open":
         print("THE GAP HAS CLOSED, AND EVERY STAGE PASSED")
