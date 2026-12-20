@@ -87,20 +87,5 @@ LogicalResult LaneIdOp::verify() {
   return success();
 }
 
-/// Each element is a lane's number: below the `lanes` the op states.
-void LaneIdOp::inferResultRanges(ArrayRef<ConstantIntRanges>, SetIntRangeFn setResultRange) {
-  unsigned width = ConstantIntRanges::getStorageBitwidth(getType());
-  setResultRange(getResult(), ConstantIntRanges::fromUnsigned(APInt::getZero(width),
-                                                              APInt(width, getLanes() - 1)));
-}
-
-/// A program's number is below its axis's extent, which is at most the largest i32, so the number is at most
-/// one less: no launch grid is assumed.
-void ProgramIdOp::inferResultRanges(ArrayRef<ConstantIntRanges>, SetIntRangeFn setResultRange) {
-  unsigned width = ConstantIntRanges::getStorageBitwidth(getType());
-  setResultRange(getResult(), ConstantIntRanges::fromSigned(APInt::getZero(width),
-                                                            APInt::getSignedMaxValue(width) - 1));
-}
-
 /// A bank view is the buffer it is made from, seen with a lane's bank's strides.
 Value BankViewOp::getViewSource() { return getSource(); }

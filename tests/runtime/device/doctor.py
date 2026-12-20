@@ -7,7 +7,7 @@ import os
 import re
 import shutil
 
-from pytorchsim_triton_compiler.driver import machine
+from pytorchsim_triton_compiler.contract import machine
 from pytorchsim_triton_compiler.contract import kernel_object, cp_model
 from . import config
 

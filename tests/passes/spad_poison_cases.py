@@ -6,7 +6,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler.driver import machine  # noqa: E402
+from pytorchsim_triton_compiler.contract import machine  # noqa: E402
 from pytorchsim_triton_compiler import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
@@ -220,7 +220,7 @@ def a_hand_written_wrapper_over_a_poisoned_module_is_refused():
     """A *_wrapper.c override refills nothing: over a poisoned module lane 0 would start poisoned and
     every other lane zero. Refused, never silently half-poisoned; over a plain module it is used."""
     from pytorchsim_triton_compiler.codegen.riscv import build
-    from pytorchsim_triton_compiler.driver.stage import StageError
+    from pytorchsim_triton_compiler.contract.stage_error import StageError
 
     class Ctx:
         def __init__(self, d):

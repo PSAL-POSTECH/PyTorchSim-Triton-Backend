@@ -39,7 +39,7 @@ def run(module, *, subtarget, **_):
     goes to the EUP when the machine states what the EUP holds (schedule_vpu_stream.eup_registers), else to its
     vcix.v.iv, and the function says why on EUP_PIPELINE."""
     from mlir.ir import StringAttr
-    from ...driver.machine import ISA_MAX_LMUL
+    from ...contract.machine import ISA_MAX_LMUL
     from .schedule_vpu_stream import EUP_PIPELINE, LATENCY_KEY, QUEUE_KEY, eup_registers
     vlen = subtarget.vlen_bits
     has_eup = eup_registers(subtarget) is not None
@@ -94,7 +94,7 @@ def _rewrite_standard(op):
 
 def _rewrite_transcendental(op, vlen, unit_op):
     from mlir.ir import InsertionPoint, VectorType
-    from ...driver.machine import ISA_MAX_LMUL
+    from ...contract.machine import ISA_MAX_LMUL
     try:
         vt = VectorType(op.results[0].type)
     except (TypeError, ValueError):
@@ -180,7 +180,7 @@ def _times_log2e(v, scale, vt):
 def _rewrite_eup(op, vlen):
     """`op`, an f32 function of SFU_FUNCTIONS, as the push of its operand (exp's times log2(e)) and its pop."""
     from mlir.ir import DenseElementsAttr, F32Type, FloatAttr, InsertionPoint, Operation, StringAttr, VectorType
-    from ...driver.machine import ISA_MAX_LMUL
+    from ...contract.machine import ISA_MAX_LMUL
     vt = VectorType(op.results[0].type)
     if len(vt.shape) != 1:
         raise NotImplementedError(f"{op.name} on {vt}: the EUP takes a rank-1 vector of f32: {op}")
@@ -221,7 +221,7 @@ def max_lmul(loop):
     """The widest LMUL a vector loop whose own body holds an f32 function of SFU_FUNCTIONS may take: the widest
     whose DEPTH + 1 groups the EUP holds while schedule_vpu_stream pipelines it (eup_registers), or None when
     every LMUL fits, the machine does not say what the EUP holds, or the loop holds no such function."""
-    from ...driver import machine
+    from ...contract import machine
     from .schedule_vpu_stream import eup_registers
     return eup_lmul(eup_registers(machine.subtarget())) if is_eup_loop(loop) else None
 
@@ -239,7 +239,7 @@ def is_eup_loop(loop):
 def eup_lmul(holds):
     """The widest LMUL whose DEPTH + 1 groups an EUP holding `holds` registers takes, or None when every LMUL
     fits or `holds` is unsaid (None)."""
-    from ...driver.machine import ISA_MAX_LMUL
+    from ...contract.machine import ISA_MAX_LMUL
     from .schedule_vpu_stream import DEPTH, UNROLL
     fits = [1 << k for k in range(ISA_MAX_LMUL.bit_length()) if (DEPTH + 1) * UNROLL * (1 << k) <= (holds or 0)]
     return fits[-1] if fits and fits[-1] != ISA_MAX_LMUL else None

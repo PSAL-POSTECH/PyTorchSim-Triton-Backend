@@ -76,22 +76,6 @@ def _and(conds):
     return got
 
 
-def _or(conds):
-    got = None
-    for c in conds:
-        got = c if got is None else arith.OrIOp(got, c).result
-    return got
-
-
-def _true():
-    i1 = IntegerType.get_signless(1)
-    return arith.ConstantOp(i1, IntegerAttr.get(i1, 1)).result
-
-
-def _not(c):
-    return arith.XOrIOp(c, _true()).result
-
-
 def _bits(esize):
     return IntegerType.get_signless(8 * esize)
 

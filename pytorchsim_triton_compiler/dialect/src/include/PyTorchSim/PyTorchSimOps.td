@@ -5,7 +5,6 @@ include "PyTorchSim/PyTorchSimDialect.td"
 include "PyTorchSim/PyTorchSimTransferOps.td"
 include "mlir/IR/EnumAttr.td"
 include "mlir/Interfaces/DestinationStyleOpInterface.td"
-include "mlir/Interfaces/InferIntRangeInterface.td"
 include "mlir/Interfaces/InferTypeOpInterface.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 include "mlir/Interfaces/ViewLikeInterface.td"
@@ -98,16 +97,14 @@ def PyTorchSim_BankViewOp : PyTorchSim_Op<"bank_view",
   let results = (outs AnyMemRef:$view);
 }
 
-def PyTorchSim_LaneIdOp : PyTorchSim_Op<"lane_id", [Pure, PyTorchSim_LaneVariant,
-    DeclareOpInterfaceMethods<InferIntRangeInterface, ["inferResultRanges"]>]> {
+def PyTorchSim_LaneIdOp : PyTorchSim_Op<"lane_id", [Pure]> {
   let summary = "The lane number, from the hardware and never from a loop: each element below `lanes`.";
   let arguments = (ins ConfinedAttr<I64Attr, [IntPositive]>:$lanes);
   let results = (outs VectorOfAnyRankOf<[AnySignlessIntegerOrIndex]>:$idx);
   let hasVerifier = 1;
 }
 
-def PyTorchSim_ProgramIdOp : PyTorchSim_Op<"program_id", [Pure,
-    DeclareOpInterfaceMethods<InferIntRangeInterface, ["inferResultRanges"]>]> {
+def PyTorchSim_ProgramIdOp : PyTorchSim_Op<"program_id", [Pure]> {
   let summary = "This program's number along `axis` of the launch grid, Triton's tt.get_program_id.";
   let description = [{
     Below its axis's extent, which an i32 holds, and nothing more: the kernel object runs under

@@ -59,7 +59,7 @@ def _register_bound(lp, vlen, widest, step):
     file (machine.VECTOR_REGISTERS): the width a build starts at, so that it spills seldom. A value a
     pure op makes from no vector (a constant, a step, a scalar's broadcast) holds none: llc makes it
     again where it is read, or takes it as a scalar operand."""
-    from ...driver.machine import VECTOR_REGISTERS
+    from ...contract.machine import VECTOR_REGISTERS
     block = lp.regions[0].blocks[0]
     ops, carried = [o.operation for o in block.operations], list(block.arguments)[1:]
     fits = (m for m in reversed(GROUPS)
@@ -134,7 +134,7 @@ def _split_accumulators(w, vlen):
     from mlir.dialects import affine, arith
     from mlir.ir import (AffineConstantExpr, AffineExpr, AffineMap, AffineMapAttr, IndexType, InsertionPoint,
                          Operation, VectorType)
-    from ...driver.machine import VECTOR_REGISTERS
+    from ...contract.machine import VECTOR_REGISTERS
     lp = w.lp
     if REDUCE_LOOP not in lp.attributes or w.tail or w.v == w.step:
         return

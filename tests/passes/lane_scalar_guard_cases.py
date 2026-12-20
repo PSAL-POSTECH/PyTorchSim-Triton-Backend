@@ -11,7 +11,7 @@ import types
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from pytorchsim_triton_compiler.codegen import codegen  # noqa: E402
-from pytorchsim_triton_compiler.driver import machine  # noqa: E402
+from pytorchsim_triton_compiler.contract import machine  # noqa: E402
 from pytorchsim_triton_compiler import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
@@ -237,7 +237,7 @@ def _build_with_object_of(made, d):
 
 def build_elf_refuses_an_object_that_moves_a_lane_value_to_a_scalar_register():
     """Breaks if build_elf stops reading llc's object: refused before the link, as a named failure."""
-    from pytorchsim_triton_compiler.driver.stage import StageError
+    from pytorchsim_triton_compiler.contract.stage_error import StageError
     with tempfile.TemporaryDirectory() as d:
         made = os.path.join(d, "m.ll")
         with open(made, "w") as m:

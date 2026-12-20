@@ -4,15 +4,14 @@ import collections
 import os
 import re
 import shutil
-import subprocess
 
 import yaml
 
-from ...driver import machine
+from ...contract import machine
 from ... import toolchain
 from ...contract import kernel_object
-from ...driver import stats
-from ...driver.stage import SpadOverflow, StageError, finish_tool, run_tool, start_tool
+from ...contract.stage_error import SpadOverflow, StageError
+from ...driver.stage import finish_tool, run_tool, start_tool
 from ...passes.analysis import lane_moves
 from .. import c_driver
 from . import wrapper
@@ -26,43 +25,18 @@ _LL_ELEM_BITS = {"i8": 8, "i16": 16, "i32": 32, "i64": 64, "i128": 128,
 _LL_VECTOR = re.compile(r"<(\d+) x ([a-z0-9]+)>")
 
 
-_ELF_SECTION = re.compile(
-    r"^\s*\[\s*\d+\]\s+(?P<name>\S+)\s+\S+\s+[0-9a-f]+\s+"
-    r"[0-9a-f]+\s+(?P<size>[0-9a-f]+)", re.MULTILINE)
-
-
-def _measure_spad(elf, readelf):
-    from . import reserve_scratchpad
-    r = subprocess.run([readelf, "-SW", elf], stdout=subprocess.PIPE,
-                       stderr=subprocess.PIPE, text=True)
-    if r.returncode != 0:
-        raise RuntimeError(f"readelf failed on {elf}: {r.stderr.strip()}")
-    for m in _ELF_SECTION.finditer(r.stdout):
-        if m.group("name") == reserve_scratchpad.SCRATCHPAD_SECTION:
-            return int(m.group("size"), 16)
-    return 0
-
-
-_LOAD = re.compile(r"^\s*LOAD\s+0x[0-9a-f]+\s+0x(?P<vaddr>[0-9a-f]+)\s+0x[0-9a-f]+\s+0x[0-9a-f]+\s+"
-                   r"0x(?P<memsz>[0-9a-f]+)", re.MULTILINE)
-
-
 def _refuse_overlap(elf, t, stage):
     """Refuse an ELF the driver cannot lay its memory under: a position-independent one, which the loader may
     place anywhere, or one with a segment besides .spad and .spadtop in the scratchpad window or the DRAM the
     driver maps fixed (address_map) -- whichever libc's start-up was linked in."""
-    r = subprocess.run([toolchain.RISCV_READELF, "-hlW", elf], capture_output=True, text=True)
-    if r.returncode != 0:
-        raise StageError(stage, f"readelf failed on {elf}: {r.stderr.strip()}", artifact=elf)
-    if not re.search(r"^\s*Type:\s+EXEC\b", r.stdout, re.MULTILINE):
+    if not lane_moves.elf_is_executable(elf):
         raise StageError(stage, "the driver is linked position-independent; it is laid at fixed addresses",
                          artifact=elf)
     scratchpad = (t.spad_vaddr, t.spad_vaddr + t.banked_bytes())
     windows = (("the scratchpad window", t.spad_vaddr, t.spad_vaddr + t.banked_bytes()),
                ("the DRAM", t.dram_base, t.dram_base + t.dram_size))
-    for m in _LOAD.finditer(r.stdout):
-        lo = int(m.group("vaddr"), 16)
-        hi = lo + int(m.group("memsz"), 16)
+    for lo, memsz in lane_moves.load_segments(elf):
+        hi = lo + memsz
         if lo in scratchpad or lo == hi:
             continue
         for name, a, b in windows:
@@ -76,16 +50,13 @@ def _verify_scratchpad_budget(ctx, elf, stage, tag):
     What every dispatch of its TOG states."""
     t = machine.subtarget()
     spad_size, spad_budget = machine.SPAD_SIZE, t.spad_budget
-    try:
-        usage = _measure_spad(elf, toolchain.RISCV_READELF)
-    except RuntimeError as e:
-        raise StageError(stage, f"could not measure .spad usage: {e}", artifact=elf) from e
+    from . import reserve_scratchpad
+    usage = lane_moves.section_size(elf, reserve_scratchpad.SCRATCHPAD_SECTION)
     said = None
     if usage > spad_size:
         budget, said = spad_size, (
             f"scratchpad overflow: kernel claims {usage} bytes/lane but the device maps "
-            f"only {spad_size} (--scratchpad-size). Raise PYTORCHSIM_COMPILE_SPAD_SIZE or shrink "
-            f"the tile.")
+            f"only {spad_size} (the machine's vpu_spad_size_kb_per_lane). Shrink the tile.")
     elif usage > spad_budget:
         budget, said = spad_budget, (
             f"scratchpad usage {usage} bytes/lane exceeds the "
@@ -98,8 +69,8 @@ def _verify_scratchpad_budget(ctx, elf, stage, tag):
             f"each means the TILE is too big for what the kernel fuses, and the "
             f"caller that chose the block size is the one that can fix it "
             f"(PyTorchSim's Inductor route reads usage and budget from failure.json "
-            f"and retries with a smaller R0_BLOCK). Raise PYTORCHSIM_COMPILE_SPAD_SIZE only if "
-            f"the tile is genuinely that big.")
+            f"and retries with a smaller R0_BLOCK). Raise vpu_spad_size_kb_per_lane in the machine file "
+            f"only if the tile is genuinely that big.")
     if said is not None:
         raise SpadOverflow(stage, said, usage=usage, budget=budget, artifact=elf)
     if usage:
@@ -135,19 +106,6 @@ def _verify_vector_budget(ctx, ll, stage="codegen"):
             artifact=ll)
 
 
-_CFA = re.compile(r"\.cfi_def_cfa_offset\s+(\d+)|\.cfi_escape[^#\n]*#\s*sp\s*\+"
-                  r"\s*(\d+)(?:\s*\+\s*(\d+)\s*\*\s*vlenb)?")
-
-
-def _get_stack_depth(text):
-    depth = 0
-    for m in _CFA.finditer(text):
-        got = (int(m.group(1)) if m.group(1) else int(m.group(2))
-               + int(m.group(3) or 0) * machine.VLEN_BITS // 8)
-        depth = max(depth, got)
-    return depth
-
-
 class _Remark(yaml.CSafeLoader):
     """llc's -pass-remarks-output: one tagged mapping (!Missed, !Passed, !Analysis) per remark, read by
     libyaml (the pure-Python SafeLoader took seconds over a large kernel's remarks)."""
@@ -179,10 +137,10 @@ def vector_spills(remarks):
                         sum(a.get("NumVectorReloads", 0) for a in last.values()))
 
 
-def _check_stack_is_allowed(ctx, asm, usage):
-    """The vector spills and reloads llc reported are logged, and allowed where the stack fits above the tiles."""
-    with open(asm) as f:
-        depth = _get_stack_depth(f.read())
+def _check_stack_is_allowed(ctx, obj, asm, usage):
+    """The vector spills and reloads llc reported are logged, and allowed where the stack fits above the tiles;
+    the stack is the deepest frame of `obj`'s .stack_sizes."""
+    depth = max(lane_moves.stack_sizes(obj), default=0)
     spilled = vector_spills(asm + ".regalloc.yaml")
     if spilled.spills or spilled.reloads:
         ctx.log(f"[codegen] llc spilled {spilled.spills} vector register group(s) "
@@ -298,8 +256,7 @@ def _relative_if_present(ctx, name):
 def _kernel_addr_range(ctx, elf):
     """[start, stop) of the kernel's section, from the two symbols the linker defines for it."""
     from . import reserve_scratchpad
-    out = run_tool(ctx, "codegen", [toolchain.RISCV_NM, elf]).stdout
-    at = {parts[2]: int(parts[0], 16) for parts in map(str.split, out.splitlines()) if len(parts) == 3}
+    at = lane_moves.symbol_values(elf)
     start, stop = (at.get(f"__{edge}_{reserve_scratchpad.KERNEL_SECTION}") for edge in ("start", "stop"))
     if start is None or stop is None or stop <= start:
         raise StageError(
@@ -322,7 +279,7 @@ def build_kernel_object(ctx):
                            lowered=ctx.path("4-codegen.mlir"),
                            ll=ll, obj=obj, asm=asm, wrap_c=wrap_c,
                            elf=ctx.path(f"codegen/{ctx.spec.name}.elf"))
-    _check_stack_is_allowed(ctx, asm, usage)
+    _check_stack_is_allowed(ctx, obj, asm, usage)
 
     manifest = kernel_object.write(
         ctx.workdir, ctx.spec, machine.subtarget(),
@@ -331,11 +288,7 @@ def build_kernel_object(ctx):
         runtime_attributes=c_driver.runtime_attribute_table(ctx.path("4-codegen.mlir")),
         grid_bound=ctx.grid_bound,
         artifacts={"elf": os.path.relpath(elf, ctx.workdir),
-                    "target_specific_ir": _relative_if_present(ctx, "3-target-specific.mlir"),
-                    "llvm_ir": os.path.relpath(ll, ctx.workdir),
-                    "asm": os.path.relpath(asm, ctx.workdir),
-                    "wrapper_c": os.path.relpath(wrap_c, ctx.workdir),
-                    "quality": _relative_if_present(ctx, stats.FILENAME)})
+                    "target_specific_ir": _relative_if_present(ctx, "3-target-specific.mlir")})
 
     ctx.log(f"[codegen] ELF: {elf}")
     ctx.log(f"[codegen] kernel object: {manifest}")

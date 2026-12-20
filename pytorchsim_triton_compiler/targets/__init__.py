@@ -54,7 +54,7 @@ def _concrete(module, base):
 def target(subtarget=None):
     """`subtarget`'s target (the machine's, unsaid): its compiler.py's Target subclass, made once."""
     if subtarget is None:
-        from ..driver import machine
+        from ..contract import machine
         subtarget = machine.subtarget()
     name = target_name(subtarget)
     if name not in _TARGETS:
@@ -67,7 +67,7 @@ def accelerator_target(subtarget=None):
     """The target of the machine's accelerator (whose SUBTARGETS holds it), which the target-independent layers read the
     dialect of -- the lane reduces they assume -- whichever target a run lowers with."""
     if subtarget is None:
-        from ..driver import machine
+        from ..contract import machine
         subtarget = machine.subtarget()
     from ..contract.target import is_accel
     name = subtargets().get(next((e for e in subtarget.isa if is_accel(e)), None))

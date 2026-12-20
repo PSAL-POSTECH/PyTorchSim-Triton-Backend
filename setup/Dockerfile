@@ -68,9 +68,8 @@ COPY setup/versions.env setup/toolchain.sh /workspace/pytorchsim-triton-compiler
 COPY third_party/Coprocessor /workspace/pytorchsim-triton-compiler/third_party/Coprocessor
 COPY pytorchsim_triton_compiler/__init__.py pytorchsim_triton_compiler/toolchain.py \
      /workspace/pytorchsim-triton-compiler/pytorchsim_triton_compiler/
-COPY pytorchsim_triton_compiler/driver/__init__.py pytorchsim_triton_compiler/driver/machine.py \
-     /workspace/pytorchsim-triton-compiler/pytorchsim_triton_compiler/driver/
-COPY pytorchsim_triton_compiler/contract/__init__.py pytorchsim_triton_compiler/contract/target.py \
+COPY pytorchsim_triton_compiler/contract/__init__.py pytorchsim_triton_compiler/contract/machine.py \
+     pytorchsim_triton_compiler/contract/target.py \
      /workspace/pytorchsim-triton-compiler/pytorchsim_triton_compiler/contract/
 COPY pytorchsim_triton_compiler/dialect/src /workspace/pytorchsim-triton-compiler/pytorchsim_triton_compiler/dialect/src
 COPY pytorchsim_triton_compiler/targets /workspace/pytorchsim-triton-compiler/pytorchsim_triton_compiler/targets

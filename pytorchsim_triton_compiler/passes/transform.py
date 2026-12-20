@@ -4,12 +4,13 @@ FORBIDS, and -- on the input -- no element type the machine does not run."""
 import os
 import time
 
-from ..driver import machine
+from ..contract import machine
 from .. import toolchain
 from ..contract.stop import Reason, Refusal
 from ..contract.target import TargetError
 from ..driver import stats, timer
-from ..driver.stage import StageError, dumps_passes
+from ..contract.stage_error import StageError
+from ..driver.stage import dumps_passes
 from .transforms import (
     expand_unsupported_ops, materialize_layouts, fuse_elementwise_ops, eliminate_unread_padding, bufferize,
     vectorize, resolve_masks, round_dot_operands, mark_runtime_attributes)
@@ -64,12 +65,11 @@ def run(ctx):
 
     with open(src) as f:
         text = f.read()
-    ran_phases = PHASES
 
     opts = dict(arg_numels={i: a.numel for i, a in enumerate(ctx.spec.args)},
                 grid=tuple(ctx.spec.grid))
     known = dict(opts, lanes=machine.VECTORLANE_SIZE)
-    first_known = [title for title, _ in ran_phases].index(MACHINE_KNOWN)
+    first_known = [title for title, _ in PHASES].index(MACHINE_KNOWN)
     mlir_ctx = Context()
     mlir_ctx.allow_unregistered_dialects = True
     pass_dir = pass_dir_for(ctx, "passes/2-target-independent")
@@ -92,7 +92,7 @@ def run(ctx):
             raise
         mark[0] = time.perf_counter()
 
-    passes = [(p, i >= first_known) for i, (_, ps) in enumerate(ran_phases) for p in ps]
+    passes = [(p, i >= first_known) for i, (_, ps) in enumerate(PHASES) for p in ps]
     stems = [f"{n:02d}-{dump_name(p)}" for n, (p, _) in enumerate(passes, 1)]
     with mlir_ctx, Location.unknown():
         module = Module.parse(text)
@@ -115,7 +115,7 @@ def run(ctx):
 
     if dumps_passes(ctx):
         ctx.log(f"[target-independent] per-pass IR in {pass_dir}/")
-    for title, ps in ran_phases:
+    for title, ps in PHASES:
         ctx.log(f"[target-independent] {title}: " + " -> ".join(names(ps)))
     stats.write(ctx.workdir, counts, uniform)
     moves = counts["moves"]

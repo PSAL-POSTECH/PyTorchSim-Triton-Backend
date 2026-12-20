@@ -632,14 +632,3 @@ def build_tog_and_mutate(module):
     _verify_compute_nodes_are_contiguous(builder)
     _insert_compute_markers(builder, ids)
     _pop_branches(builder)
-
-
-def run_tog(in_path, out_path):
-    """Read the post-vcix IR at `in_path` and write its sample-tile cut to `out_path`."""
-    ctx = ir.Context()
-    ctx.allow_unregistered_dialects = True
-    with ctx:
-        module = ir.Module.parse(open(in_path).read(), ctx)
-        build_tog_and_mutate(module)
-        with open(out_path, "w") as fh:
-            fh.write(str(module))

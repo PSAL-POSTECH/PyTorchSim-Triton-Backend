@@ -9,7 +9,7 @@ import types
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler.driver import machine  # noqa: E402
+from pytorchsim_triton_compiler.contract import machine  # noqa: E402
 from pytorchsim_triton_compiler import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
@@ -22,7 +22,7 @@ from pytorchsim_triton_compiler.passes.transforms import eliminate_unread_paddin
 from pytorchsim_triton_compiler.passes.transforms import materialize_layouts  # noqa: E402
 from pytorchsim_triton_compiler.passes import transform  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import LANES_ATTR as TPW, walk  # noqa: E402
-from pytorchsim_triton_compiler.driver.stage import StageError  # noqa: E402
+from pytorchsim_triton_compiler.contract.stage_error import StageError  # noqa: E402
 
 pytorchsim.register()
 

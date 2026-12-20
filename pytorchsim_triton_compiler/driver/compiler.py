@@ -21,11 +21,11 @@ import pathlib
 import re
 import time
 
-from . import machine
-from ..contract import failure
+from ..contract import failure, machine
 from . import stats, timer
+from ..contract.stage_error import ExpectIrMismatch, SpadOverflow, StageError
 from ..contract.stop import Reason, Refusal
-from .stage import Ctx, ExpectIrMismatch, SpadOverflow, StageError
+from .stage import Ctx
 from ..targets import accelerator_target, target
 
 

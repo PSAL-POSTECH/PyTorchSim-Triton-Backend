@@ -1,4 +1,4 @@
-"""What the timing devices hand TOGSim: no compute tile overlaps the next, each gem5 dump's committed
+"""What the timing devices hand TOGSim: each gem5 dump's committed
 micro-ops as an Issue row, every call's dump of each tile by the (tile, call) it names at row
 tile + tiles * call less its call's empty sample, the grid in the order of the parallel axes.
     python3 tests/runtime/timing_cases.py        exit 0 iff every case holds"""
@@ -22,13 +22,6 @@ system.cpu.commitStats0.numInsts                 1                       # Numbe
 system.cpu.commitStats0.numOps                   {ops}                       # Number of ops (including micro ops) committed (thread level) (Count)
 ---------- End Simulation Statistics   ----------
 """
-
-
-def _overlap_none():
-    from pytorchsim_triton_compiler.togsim import build_tog as bt
-    from pytorchsim_triton_compiler.togsim import cycle_table as ct
-    got = {t: ct.overlap_offset(t, 256) for t in bt.COMPUTE_TYPE_NAME}
-    return all(v is None for v in got.values()), got
 
 
 def _issue_rows():
@@ -143,7 +136,7 @@ def _shape_args_carry_the_integer_scalars():
     return got == [[3, 4, 7, 9], [5, 6, 2, 1]], got
 
 
-CASES = {"overlap_offset_none_for_every_type": _overlap_none, "issue_row_per_dump": _issue_rows,
+CASES = {"issue_row_per_dump": _issue_rows,
          "gem5_hands_on_every_call_in_row_order": _every_call_in_row_order,
          "gem5_keys_dumps_by_tile_and_call": _keyed_not_positional,
          "gem5_takes_the_empty_sample_off": _empty_sample_taken_off,

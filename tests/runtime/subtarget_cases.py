@@ -30,7 +30,7 @@ class _Linked(Exception):
 def _build_argv(t, links=None):
     """The llc and gcc argv build.build_elf spells for `t`, the tools recorded instead of run, the ones it
     starts beside another (start_tool) among them; the gcc argv whole into `links`."""
-    from pytorchsim_triton_compiler.driver import machine
+    from pytorchsim_triton_compiler.contract import machine
     from pytorchsim_triton_compiler import toolchain
     from pytorchsim_triton_compiler.codegen.riscv import build
     ran = []
@@ -377,21 +377,6 @@ def _manifest_file_must_state_its_snapshot():
     return ok, {"same": took, **{k: v[2] for k, v in got.items()}}
 
 
-def _retired_togsim_dir_refused():
-    """Breaks if the toolchain stops refusing TORCHSIM_COMPILE_TOGSIM_DIR, the retired name of the
-    PyTorchSim checkout, or refuses a name that was never one."""
-    import subprocess
-
-    def imported(**env):
-        return subprocess.run([sys.executable, "-c", "import pytorchsim_triton_compiler.toolchain"],
-                              capture_output=True, text=True, cwd=ROOT, env=dict(os.environ, **env))
-    retired = imported(TORCHSIM_COMPILE_TOGSIM_DIR="/x")
-    other = imported(PYTORCHSIM_COMPILE_TOGSIM_DIR="/x")
-    ok = (retired.returncode != 0 and "TORCHSIM_COMPILE_TOGSIM_DIR is retired" in retired.stderr
-          and other.returncode == 0)
-    return ok, {"retired": retired.stderr[-160:], "other": other.returncode}
-
-
 def _bare_name():
     got, v3 = _target.load("tpuv6e"), _target.load("tpuv3")
     try:
@@ -456,7 +441,6 @@ CASES = {"build_takes_isa_from_target": _build_takes_isa,
          "togsim_given_compiled_file": _togsim_given_the_compiled_file,
          "manifest_file_states_its_snapshot": _manifest_file_must_state_its_snapshot,
          "bare_name_is_a_togsim_config": _bare_name,
-         "retired_togsim_dir_refused": _retired_togsim_dir_refused,
          "target_subcommand_in_both_drivers": _target_subcommand_in_both_drivers,
          "default_target_is_one_statement": _default_target_is_one_statement,
          "dma_load_latency_is_togsims_key": _dma_load_latency_is_togsims_key,

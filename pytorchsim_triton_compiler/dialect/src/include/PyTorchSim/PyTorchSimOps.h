@@ -37,8 +37,6 @@ struct RuntimeAttribute : public mlir::SideEffects::Resource::Base<RuntimeAttrib
   bool isAddressable() const final { return false; }
 };
 namespace OpTrait {
-/// An op whose result differs between lanes though no operand and no bank it reads says so.
-template <typename C> class LaneVariant : public mlir::OpTrait::TraitBase<C, LaneVariant> {};
 /// A view of its source as one lane's bank, its result type all it states (PyTorchSim_BankView).
 template <typename C> class BankView : public mlir::OpTrait::TraitBase<C, BankView> {};
 /// A bank view read as elements of another type in the same descriptor (PyTorchSim_RetypedView).

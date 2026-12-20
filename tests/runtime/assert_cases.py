@@ -64,8 +64,8 @@ def _several_tensor_asserts_of_two_axes_run_to_the_end():
 def _the_timed_binary_holds_no_assert():
     with tempfile.TemporaryDirectory() as w:
         code, out = _run(workdir=w, flags=("--tog",))
-        text = {n: open(os.path.join(w, n)).read() for n in ("4-codegen.mlir", "tog/4-codegen.sample.mlir")}
-    return code == 0 and "assert_msg" in text["4-codegen.mlir"] and "assert_msg" not in text["tog/4-codegen.sample.mlir"], out[-300:]
+        text = {n: open(os.path.join(w, n)).read() for n in ("4-codegen.mlir", "codegen/cycle.mlir")}
+    return code == 0 and "assert_msg" in text["4-codegen.mlir"] and "assert_msg" not in text["codegen/cycle.mlir"], out[-300:]
 
 
 def main():

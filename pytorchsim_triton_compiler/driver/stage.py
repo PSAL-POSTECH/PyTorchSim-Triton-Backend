@@ -1,41 +1,11 @@
-"""What every stage shares: the error it raises, the context it runs in, and how it runs a tool.
-Its own module so the stage modules and the suite's stages can import it without
-importing pipeline, which imports them."""
-import hashlib
+"""What every stage shares: the context it runs in, and how it runs a tool. Its own module so the stage modules
+and the suite's stages can import it without importing pipeline, which imports them."""
 import os
 import subprocess
 import time
 
-from ..contract.stop import Reason, Refusal
+from ..contract.stage_error import StageError
 from . import timer
-
-
-class StageError(RuntimeError):
-    def __init__(self, stage, message, cmd=None, stderr=None, artifact=None):
-        super().__init__(message)
-        self.stage = stage
-        self.cmd = cmd
-        self.stderr = stderr
-        self.artifact = artifact
-
-
-class ExpectIrMismatch(StageError):
-    """An artifact's op counts differ from the kernel's expect_ir, or could not be counted: a check
-    the harness makes, so it is never the stop a refuse, blocked or open kernel declares."""
-
-    HEADLINE = "AN expect_ir COUNT DIFFERS"
-
-
-class SpadOverflow(StageError, Refusal):
-    """The kernel's tiles take `usage` bytes of each lane's scratchpad, over `budget`: the tile is
-    bigger than the machine, and the caller that chose it can shrink it by usage / budget."""
-
-    reason = Reason.SPAD_OVERFLOW
-
-    def __init__(self, stage, message, usage, budget, **kw):
-        super().__init__(stage, message, **kw)
-        self.usage = usage
-        self.budget = budget
 
 
 DUMP_PASSES_ENV = "PYTORCHSIM_COMPILE_DUMP_PASSES"
@@ -63,7 +33,6 @@ class Ctx:
         self.verbose = verbose
         self.dump_passes = dump_passes_asked()  # each pass's IR to passes/<layer>/
         self.grid_bound = tuple(getattr(spec, "grid", ()))  # the size per axis the compile assumes
-        self.tool_reuse = {}     # _reuse_key -> what that call left (outputs, stdout, stderr): start_tool
         os.makedirs(self.workdir, exist_ok=True)
         self.log_path = os.path.join(self.workdir, "stage.log")
 
@@ -83,63 +52,17 @@ class Ctx:
         print(f"          ! {msg.rstrip()}")
 
 
-class TritonPassFailed(StageError, Refusal):
-    """The triton-compile worker exited non-zero: a C++ refusal and a C++ crash are one reason until
-    the worker can tell them apart (#260 D8)."""
-    reason = Reason.TRITON_PASS_FAILED
-
-
-class WorkerRefused(StageError, Refusal):
-    """A worker process refused on purpose and wrote down why (contract.stop.record)."""
-
-    def __init__(self, reason, stage, message, **kw):
-        super().__init__(stage, message, **kw)
-        self.reason = reason
-
-
 def run_tool(ctx, stage, cmd, **kw):
     """Run `cmd`, log what it printed, and raise a StageError naming `stage` if it failed."""
     return finish_tool(ctx, stage, start_tool(ctx, cmd, **kw))
 
 
-REUSED_TOOLS = ("llc", "opt", "mlir-translate", "riscv64-unknown-elf-gcc")
-"""Tools whose outputs follow from their command line and the contents of the files it names alone:
-a call made again on the same inputs reuses what the first left."""
-
-
-def _outputs(args):
-    """The files a REUSED_TOOLS command line writes: -o's and llc's -pass-remarks-output's."""
-    out = [args[i + 1] for i, a in enumerate(args[:-1]) if a == "-o"]
-    return out + [a.split("=", 1)[1] for a in args if a.startswith("-pass-remarks-output=")]
-
-
-def _reuse_key(args, kw):
-    """What a REUSED_TOOLS call's outputs follow from: the whole command line (paths and all, as llc
-    writes its input's name into its output) and the contents of every file it reads; None for any
-    other call. The tool itself is named by its path only: one compile runs one toolchain, and
-    reading llc's own binary on every call was most of the codegen step's Python time."""
-    if kw or os.path.basename(args[0]) not in REUSED_TOOLS:
-        return None
-    outs = set(_outputs(args))
-    h = hashlib.sha256()
-    h.update(args[0].encode() + b"\0")
-    for a in args[1:]:
-        h.update(a.encode() + b"\0")
-        if a not in outs and os.path.isfile(a):
-            with open(a, "rb") as f:
-                for chunk in iter(lambda: f.read(1 << 20), b""):
-                    h.update(chunk)
-    return h.hexdigest()
-
-
 class Running:
-    """A tool start_tool() left running; wait() reads what it printed once and returns it. A
-    REUSED_TOOLS call that succeeds leaves its outputs in `reuse` under `key`."""
+    """A tool start_tool() left running; wait() reads what it printed once and returns it."""
 
-    def __init__(self, ctx, cmd, reuse=None, key=None, **kw):
+    def __init__(self, ctx, cmd, **kw):
         self.cmd, self.printable = cmd, " ".join(str(c) for c in cmd)
         ctx.log(f"$ {self.printable}")
-        self._reuse, self._key = reuse, key
         self._t0, self._done = time.perf_counter(), None
         self._proc = subprocess.Popen([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                       text=True, **kw)
@@ -151,37 +74,6 @@ class Running:
             finally:
                 timer.PROF.add_tool(self.cmd[0], time.perf_counter() - self._t0)
             self._done = subprocess.CompletedProcess(self.cmd, self._proc.returncode, out, err)
-            if self._key is not None and self._proc.returncode == 0:
-                files = _outputs([str(c) for c in self.cmd])
-                if all(os.path.isfile(f) for f in files):
-                    kept = {}
-                    for f in files:
-                        with open(f, "rb") as fh:
-                            kept[f] = (fh.read(), os.stat(f).st_mode & 0o7777)
-                    self._reuse[self._key] = (kept, out, err)
-        return self._done
-
-
-class Reused:
-    """A REUSED_TOOLS call this compile already made with the same command line and inputs: its outputs
-    written again from what that call left, with the mode that call left them (a linked ELF stays
-    executable), as finish_tool reads a Running."""
-
-    def __init__(self, ctx, cmd, kept):
-        self.cmd, self.printable = cmd, " ".join(str(c) for c in cmd)
-        files, out, err = kept
-        ctx.log(f"$ {self.printable}")
-        ctx.log("[reused: the same command on the same inputs ran earlier in this compile]")
-        for f, (data, mode) in files.items():
-            tmp = f + ".reuse.tmp"
-            with open(tmp, "wb") as fh:
-                fh.write(data)
-            os.chmod(tmp, mode)
-            os.replace(tmp, f)
-        timer.PROF.add_tool(os.path.basename(str(cmd[0])) + " (reused)", 0.0)
-        self._done = subprocess.CompletedProcess(cmd, 0, out, err)
-
-    def wait(self):
         return self._done
 
 
@@ -199,13 +91,8 @@ class Finished:
 
 
 def start_tool(ctx, cmd, **kw):
-    """`cmd` started and left running, for finish_tool; a REUSED_TOOLS call this compile already made on
-    the same inputs is not run again (Reused)."""
-    reuse = getattr(ctx, "tool_reuse", None)
-    key = _reuse_key([str(c) for c in cmd], kw) if reuse is not None else None
-    if key is not None and key in reuse:
-        return Reused(ctx, cmd, reuse[key])
-    return Running(ctx, cmd, reuse=reuse, key=key, **kw)
+    """`cmd` started and left running, for finish_tool."""
+    return Running(ctx, cmd, **kw)
 
 
 def finish_tool(ctx, stage, running):

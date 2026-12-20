@@ -2,36 +2,52 @@
 import os
 import sys
 
-from ..driver import machine
+from ..contract import machine
 from ..contract import kernel_object
 from ..driver import timer
 from ..driver.stage import Ctx
 from ..codegen.riscv.build import build_elf
 
-SAMPLE_MLIR = "tog/3-target-specific.sample.mlir"
-LOWERED_MLIR = "tog/4-codegen.sample.mlir"
+LOWERED_MLIR = "codegen/cycle.mlir"
+SAMPLE_DUMP = "passes/tog/instrumented-3-target-specific.mlir"
+LOWERED_DUMP = "passes/tog/instrumented-4-codegen.mlir"
 CYCLE_BIN = "cycle_bin"
 
 FILENAME = "timing-cycle.json"
 
 
-def build_cycle_binary(ctx, sample=SAMPLE_MLIR, out=CYCLE_BIN):
+def build_cycle_binary(ctx, manifest, out=CYCLE_BIN):
     """Lower the marker-annotated sample IR to a gem5-runnable binary: the post-vcix IR cut to one
-    sample tile, then the codegen's TO_LLVM with the DMA erased, then the codegen step's build_elf."""
-    from ..passes.lower import to_llvm
+    sample tile, then the codegen's TO_LLVM with the DMA erased (both in memory, each IR written to
+    passes/tog/ with pass dumps on), then the codegen step's build_elf."""
+    from mlir.ir import Context, Location, Module
 
-    from .build_tog import run_tog
+    from ..driver.stage import dumps_passes
+    from ..passes.lower import lower_to_llvm, write_lowered
 
-    src = ctx.path(sample)
-    os.makedirs(os.path.dirname(src), exist_ok=True)
+    from .build_tog import build_tog_and_mutate
+
     os.makedirs(ctx.path("codegen"), exist_ok=True)
-
-    with timer.PROF.step("sample-ir"):
-        run_tog(kernel_object.artifact(ctx.workdir, "target_specific_ir"), src)
-
     lowered = ctx.path(LOWERED_MLIR)
-    with timer.PROF.step("sample-lower"):
-        to_llvm(src, lowered, timing=True, subtarget=machine.subtarget(), checked=False)
+
+    def dump(path, module):
+        if dumps_passes(ctx):
+            os.makedirs(os.path.dirname(ctx.path(path)), exist_ok=True)
+            with open(ctx.path(path), "w") as fh:
+                fh.write(str(module))
+
+    mlir_ctx = Context()
+    mlir_ctx.allow_unregistered_dialects = True
+    with mlir_ctx, Location.unknown():
+        with timer.PROF.step("sample-ir"):
+            with open(kernel_object.artifact(ctx.workdir, "target_specific_ir", manifest=manifest)) as fh:
+                module = Module.parse(fh.read())
+            build_tog_and_mutate(module)
+            dump(SAMPLE_DUMP, module)
+        with timer.PROF.step("sample-lower"):
+            lower_to_llvm(module, timing=True, subtarget=machine.subtarget(), checked=False)
+            write_lowered(lowered, module)
+            dump(LOWERED_DUMP, module)
     elf, _ = build_elf(
         ctx, "cycle", "cycle",
         lowered=lowered,
@@ -41,7 +57,7 @@ def build_cycle_binary(ctx, sample=SAMPLE_MLIR, out=CYCLE_BIN):
         wrap_c=ctx.path("codegen/cycle-wrapper.c"),
         elf=ctx.path(out),
         single_program=True)
-    kernel_object.add_artifact(ctx.workdir, "cycle_elf", os.path.basename(elf))
+    kernel_object.add_artifact(manifest, "cycle_elf", os.path.basename(elf))
     return elf
 
 
@@ -54,7 +70,6 @@ def main(argv):
     ap = argparse.ArgumentParser(prog="pytorchsim_triton_compiler.togsim.cycle_binary", description=__doc__)
     ap.add_argument("spec", help="kernel spec .py")
     ap.add_argument("workdir")
-    ap.add_argument("--sample", default=SAMPLE_MLIR)
     ap.add_argument("--out", default=CYCLE_BIN)
     args = ap.parse_args(argv[1:])
 
@@ -62,8 +77,10 @@ def main(argv):
     timer.PROF.label = spec.name
     try:
         with timer.PROF.stage("cycle-binary"):
-            print(build_cycle_binary(Ctx(spec, args.spec, args.workdir),
-                                     sample=args.sample, out=args.out))
+            manifest = kernel_object.read(args.workdir)
+            print(build_cycle_binary(Ctx(spec, args.spec, args.workdir), manifest,
+                                     out=args.out))
+            kernel_object.save(args.workdir, manifest)
     finally:
         timer.PROF.write(os.path.join(os.path.abspath(args.workdir), FILENAME))
         if timer.want_report():

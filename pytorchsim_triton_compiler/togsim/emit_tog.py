@@ -4,7 +4,7 @@ import json
 import os
 import sys
 
-from ..driver import machine
+from ..contract import machine
 from ..contract import kernel_object
 from ..contract.kernel_object import PROGRAM_KEY_SHIFT, TRAILING_GRID_PARAMS
 from ..driver import timer
@@ -42,12 +42,12 @@ def program(spec):
                     kernel=spec.name, axes=list(axes), example=[size[a] for a in axes])
 
 
-def emit_tog(spec, workdir, pending=None, emit=None):
+def emit_tog(spec, workdir, manifest, pending=None, emit=None):
     """Write togsim.mlir, tog.cpp, tog.so and tile_types.json into the kernel object, and the tile ids into
-    its post-vcix IR; with `pending` (a list), tog.so's compile is appended to it running, for finish_so;
+    its post-vcix IR, and state them in `manifest` (the caller writes it); with `pending` (a list), tog.so's compile is appended to it running, for finish_so;
     `emit(stem, module)` takes each T-layer pass's IR."""
     from . import lower_to_emitc as l2e
-    ctx, module, types = _skeleton(workdir, spec.on_chip, emit)
+    ctx, module, types = _skeleton(workdir, manifest, spec.on_chip, emit)
     with ctx:
         with open(os.path.join(workdir, TOGSIM_MLIR), "w") as fh:
             fh.write(str(module))
@@ -55,7 +55,7 @@ def emit_tog(spec, workdir, pending=None, emit=None):
         skippable = _pop_skippable(module)
         positions = _name_scalar_scales(spec, _pop_positions(module))
         item = program(spec)
-        scratchpad = kernel_object.read(workdir)[kernel_object.SCRATCHPAD]
+        scratchpad = manifest[kernel_object.SCRATCHPAD]
         cpp = l2e.emitc_to_cpp(l2e.lower_to_emitc(module, scratchpad, program=item))
 
     cpp_path = os.path.join(workdir, TOG_CPP)
@@ -69,44 +69,55 @@ def emit_tog(spec, workdir, pending=None, emit=None):
     so_path = started[2]
     types_path = _write_tile_types(spec, workdir, types, item, skippable)
 
-    kernel_object.add_artifact(workdir, "tog_cpp", TOG_CPP)
-    kernel_object.add_artifact(workdir, "tog_so", TOG_SO)
-    kernel_object.add_artifact(workdir, "tile_types", TILE_TYPES)
-    kernel_object.set_gather_positions(workdir, positions)
-    kernel_object.set_on_chip(workdir, spec.on_chip, chip)
+    kernel_object.add_artifact(manifest, "tog_so", TOG_SO)
+    kernel_object.add_artifact(manifest, "tile_types", TILE_TYPES)
+    kernel_object.set_gather_positions(manifest, positions)
+    kernel_object.set_on_chip(manifest, spec.on_chip, chip)
     return so_path, types_path
 
 
-def _skeleton(workdir, on_chip=(), emit=None):
+def _skeleton(workdir, manifest, on_chip=(), emit=None):
     """The kernel object's 3-target-specific IR through the T layer (pipeline.TO_TOG), moving no argument
     `on_chip` names, the tile ids stamped into the file: (context, module, compute types)."""
     import pytorchsim_triton_compiler  # noqa: F401
 
-    from . import cycle_table as ct
     from . import pipeline
     from .build_tog import ir
     from .tog_state import TogState
 
-    postvcix = kernel_object.artifact(workdir, "target_specific_ir")
+    postvcix = kernel_object.artifact(workdir, "target_specific_ir", manifest=manifest)
     ctx = ir.Context()
     ctx.allow_unregistered_dialects = True
     with ctx:
         module = ir.Module.parse(open(postvcix).read(), ctx)
         pipeline.run(module, TogState(machine.subtarget(), on_chip, postvcix), emit=emit)
-        types = ct._compute_types(module)
+        types = _compute_types(module)
     return ctx, module, types
+
+
+def _compute_types(skeleton_module):
+    """The compute type of every tile of `skeleton_module`, in tile id order."""
+    from . import togsim_ops as ts
+    from ._mlir_util import walk_ops
+    from .build_tog import ir
+    items = []
+    for op in walk_ops(skeleton_module.body):
+        if op.operation.name != ts.COMPUTE:
+            continue
+        tid = ir.IntegerAttr(op.operation.attributes[ts.ATTR_TILE_ID]).value
+        ct = ir.IntegerAttr(op.operation.attributes[ts.ATTR_COMPUTE_TYPE]).value
+        items.append((tid, ct))
+    items.sort()
+    return [t for _, t in items]
 
 
 def _write_tile_types(spec, workdir, types, item, skippable):
     """tile_types.json: `dispatch_extents` names the axes whose sizes a program is handed after its
     program ids, `dispatch_scalars` the scalar parameters it is handed after those, and `skippable_dmas`
     [dir, arg, dims, strides, written buffers] of each DMA the TOG runs only when it moves something."""
-    from . import cycle_table as ct
     types_path = os.path.join(workdir, TILE_TYPES)
     with open(types_path, "w") as fh:
         json.dump({"compute_types": types,
-                   "overlap_offset": [ct.overlap_offset(t, machine.VECTORLANE_SIZE) for t in types],
-                   "parallel_axes": list(spec.parallel_axes),
                    "dispatch_extents": [spec.parallel_axes[i] for i in item.sizes_handed],
                    "dispatch_scalars": list(item.scalars_handed),
                    "skippable_dmas": skippable},
@@ -131,7 +142,9 @@ def main(argv):
     timer.PROF.label = spec.name
     try:
         with timer.PROF.stage("tog"):
-            so, types = emit_tog(spec, args.workdir)
+            manifest = kernel_object.read(args.workdir)
+            so, types = emit_tog(spec, args.workdir, manifest)
+            kernel_object.save(args.workdir, manifest)
             for p in (so, types):
                 print(p)
     finally:

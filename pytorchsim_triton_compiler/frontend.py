@@ -124,7 +124,7 @@ def _convert(pm, passes, lanes, **_):
 
 
 def _anchor(pm, passes, lanes, anchor):
-    from pytorchsim_triton_compiler.driver import machine
+    from pytorchsim_triton_compiler.contract import machine
     passes.plugin.pipeline(pm, ["tritongpu-pytorchsim-anchor-layouts{group-bits=%d %s}"
                                 % (machine.VLEN_BITS * machine.ISA_MAX_LMUL, anchor)])
 
@@ -159,10 +159,11 @@ def recipe():
 
 
 def run(ctx):
-    from .driver import machine
+    from .contract import machine
     from . import toolchain
     from .contract import stop
-    from .driver.stage import StageError, TritonPassFailed, WorkerRefused, run_tool
+    from .contract.stage_error import StageError, TritonPassFailed, WorkerRefused
+    from .driver.stage import run_tool
     stop.clear(ctx.workdir)
     cmd = [sys.executable, os.path.abspath(__file__), ctx.kernel_path, machine.VECTORLANE_SIZE,
            ctx.workdir, anchor_options()]
@@ -193,7 +194,7 @@ def _run_worker(ctx, cmd, env, run_tool):
 
 def _verify_layouts_carried(path):
     from . import toolchain
-    from .driver.stage import StageError
+    from .contract.stage_error import StageError
     from .passes.utils.ir_utils import is_reshape_shape, is_type, name_of, op_of, walk
     toolchain.ensure_bindings()
     from mlir.ir import Context, Location, Module, RankedTensorType

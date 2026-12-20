@@ -124,17 +124,14 @@ class TOGSimDevice(Device):
     def simulate(self, req, machine, tile_cycles, windows=None):
         """TOGSim's totals on the config `machine`, given gem5's `tile_cycles` of every row; given
         its windows, also each unit's utilization and each tile's admitted work."""
-        offsets = json.load(open(req.artifact("tile_types")))["overlap_offset"]
-        tiles = len(offsets)
+        tiles = len(json.load(open(req.artifact("tile_types")))["compute_types"])
         if len(tile_cycles) != tiles * ko.CYCLE_CALLS:
             raise req.error(f"gem5 gave {len(tile_cycles)} row cycle(s) for {tiles} compute "
                             f"tile(s) of {ko.CYCLE_CALLS} call(s); the table would key the wrong "
                             f"samples")
-        table = [(c, 0 if offsets[r % tiles] is None else max(int(c) - offsets[r % tiles], 0))
-                 for r, c in enumerate(tile_cycles)]
         d = req.obj_dir
         with open(os.path.join(d, CYCLE_TSV), "w") as fh:
-            fh.write("".join("%d\t%d\n" % (int(c), int(o)) for c, o in table))
+            fh.write("".join("%d\t0\n" % int(c) for c in tile_cycles))
         ko.refuse_grid_past_bound(req.manifest, req.manifest["grid"] if req.grid is None else req.grid)
         _write_launch(d, req.manifest, ko.shape_args(req.manifest, grid=ko.launch_shape(req.manifest, req.grid)))
         attributes = tog_record.attributes_of(req.runtime_dir)
@@ -159,7 +156,7 @@ class TOGSimDevice(Device):
         text = _togsim(req, cmd, d)
         result = {k: int(m.group(1)) for k, rx in _STATS.items() if (m := re.search(rx, text))}
         result["config"] = machine
-        result["tile_cycles"] = [c for c, _ in table]
+        result["tile_cycles"] = list(tile_cycles)
         if runs is not None:
             try:
                 result["units"] = _units(text, rows, runs)

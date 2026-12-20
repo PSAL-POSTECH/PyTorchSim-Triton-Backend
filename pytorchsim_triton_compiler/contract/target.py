@@ -113,14 +113,6 @@ class Subtarget:
         return self.spad_size - self.spad_scoped
 
     @property
-    def matmul_width(self):
-        """The columns one push of the matrix unit covers, MXU_REGISTERS_KEY registers of vector_lanes: a dot
-        tile narrower than that costs it as much. Refused when the coprocessor block does not state the key."""
-        if MXU_REGISTERS_KEY not in self.cp:
-            raise TargetError(f"{self.name}: the coprocessor block does not state {MXU_REGISTERS_KEY}")
-        return int(self.cp[MXU_REGISTERS_KEY]) * self.vector_lanes
-
-    @property
     def accel(self):
         """The accelerator extension, pytorchsim_<name>."""
         return next(e for e in self.isa if is_accel(e))

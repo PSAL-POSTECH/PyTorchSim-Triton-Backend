@@ -56,9 +56,13 @@ def lower(ctx):
     import os
     import time
 
+    from mlir.ir import Context, Location, Module
+
     from .. import toolchain
-    from ..driver import machine, timer
-    from ..driver.stage import StageError, dumps_passes
+    from ..contract import machine
+    from ..driver import timer
+    from ..contract.stage_error import StageError
+    from ..driver.stage import dumps_passes
     from ..passes import lower as lowering
     from ..passes.analysis import verify_lane_values_stay_vector, verify_scratchpad_containment
     from ..passes.transforms import materialize_scratchpad_buffers
@@ -80,8 +84,15 @@ def lower(ctx):
                 f.write(str(module))
 
     try:
-        reserved = lowering.to_llvm(src, out, dump=lambda name, _: lap(name), emit=emit, subtarget=subtarget,
-                                    log=ctx.log, lap=lap)
+        mlir_ctx = Context()
+        mlir_ctx.allow_unregistered_dialects = True
+        with mlir_ctx, Location.unknown():
+            with open(src) as f:
+                module = Module.parse(f.read())
+            reserved = lowering.lower_to_llvm(module, dump=lambda name, _: lap(name), emit=emit, subtarget=subtarget,
+                                              log=ctx.log, lap=lap)
+            residue = sorted({name.split(".")[0] for name in lowering.ops_held(module)} - set(cg.DIALECTS))
+            lowering.write_lowered(out, module)
     except (verify_scratchpad_containment.ScratchpadOverrun,
             materialize_scratchpad_buffers.ScratchpadAllocRefused,
             verify_lane_values_stay_vector.LaneValueMadeScalar,
@@ -93,7 +104,6 @@ def lower(ctx):
     if dumps_passes(ctx):
         ctx.log(f"[codegen] per-pass IR in {llvm_dir}/")
     ctx.log("[codegen] standard lowering to LLVM dialect done")
-    residue = sorted({name.split(".")[0] for name in lowering.ops_in_file(out)} - set(cg.DIALECTS))
     if residue:
         raise StageError("codegen", f"non-LLVM dialects survive lowering: {residue}", artifact=out)
 

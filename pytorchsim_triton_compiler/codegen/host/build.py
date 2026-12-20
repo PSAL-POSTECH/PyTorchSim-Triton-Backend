@@ -5,7 +5,7 @@ import subprocess
 
 from ... import toolchain
 from ...contract import host_cpu, kernel_object
-from ...driver import machine
+from ...contract import machine
 from ...driver.stage import run_tool
 from .. import c_driver
 from ..c_driver import RUNTIME_SOURCE, runtime_flags
@@ -57,8 +57,6 @@ def build(ctx, lowered):
     manifest = kernel_object.write(
         ctx.workdir, ctx.spec, machine.subtarget(), kernel_addr=[0, 0], scratchpad_bytes_per_lane=_spad_bytes(lowered),
         runtime_attributes=table, grid_bound=ctx.grid_bound,
-        artifacts={"host_binary": os.path.relpath(out, ctx.workdir), "llvm_ir": os.path.relpath(ll, ctx.workdir),
-                   "wrapper_c": os.path.relpath(wrap_c, ctx.workdir)})
-    kernel_object.set_host_cpu(ctx.workdir, host_cpu.built_for())
+        artifacts={"host_binary": os.path.relpath(out, ctx.workdir)}, host_cpu=host_cpu.built_for())
     ctx.log(f"[codegen] host binary: {out}; kernel object: {manifest}")
     return out

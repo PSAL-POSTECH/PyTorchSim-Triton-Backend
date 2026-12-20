@@ -54,7 +54,7 @@ def _collect(work, spec, ttir, stopped, done, metadata):
 def build(ttir, spec_text, tog, target, keep, metadata, lowering=""):
     """The executable of `ttir` under `spec_text` from PTB's pipeline in a process of its own (the ELF, or the host
     binary when `lowering` is host: the one the kernel object names, kernel_object.executable); its kernel object and
-    artifacts go to `metadata`. Only capacity drops a config: a scratchpad or register overflow is OutOfResources.
+    artifacts go to `metadata`. Only capacity drops a config: a scratchpad overflow is OutOfResources.
     A named refusal is a compiler gap and, like any other stop, a RuntimeError: autotune must not hide it."""
     from pytorchsim_triton_compiler.contract import failure
     spec = json.loads(spec_text)
@@ -74,9 +74,6 @@ def build(ttir, spec_text, tog, target, keep, metadata, lowering=""):
     if stopped and stopped["kind"] == failure.SPAD_OVERFLOW:
         shutil.rmtree(work, ignore_errors=True)
         raise OutOfResources(stopped["usage"], stopped["budget"], "scratchpad")
-    if stopped and stopped["kind"] == failure.SPILL_NOT_ALLOWED:
-        shutil.rmtree(work, ignore_errors=True)
-        raise OutOfResources("a vector register spill", "none allowed", "vector registers")
     if done.returncode and os.environ.get(COLLECT):
         return _collect(work, spec, ttir, stopped, done, metadata)
     if stopped and stopped["kind"] == failure.REFUSED:
@@ -89,7 +86,7 @@ def build(ttir, spec_text, tog, target, keep, metadata, lowering=""):
         metadata["kernel_object"] = f.read()
     metadata["name"] = json.loads(metadata["kernel_object"])["name"]
     kinds = json.loads(metadata["kernel_object"])["artifacts"]
-    wanted = ("machine_config",) + (("tog_so", "tog_cpp", "tile_types", "cycle_elf") if tog else ())
+    wanted = ("machine_config",) + (("tog_so", "tile_types", "cycle_elf") if tog else ())
     files = {}
     for kind in wanted:
         with open(os.path.join(work, kinds[kind]), "rb") as f:

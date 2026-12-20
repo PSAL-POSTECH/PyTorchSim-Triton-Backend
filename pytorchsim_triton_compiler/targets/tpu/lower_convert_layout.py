@@ -32,7 +32,7 @@ XLU_PIPELINE = "pytorchsim.xlu_pipeline"
 def run(module, *, subtarget, lmul=None, **_opts):
     """Each convert, in the order it stands, onto its carrier, a push or a pop a group of `lmul` registers
     at most: the kernel's LMUL."""
-    from ...driver.machine import ISA_MAX_LMUL
+    from ...contract.machine import ISA_MAX_LMUL
     from ...passes.utils.ir_utils import LANES_ATTR, lanes_of_module
     lanes = subtarget.vector_lanes
     per_cycle = lanes_of_module(module) if LANES_ATTR in module.operation.attributes else None
@@ -75,7 +75,7 @@ def _move_cost(chosen, src, dst, lanes, moved, per_cycle):
     a cycle (one a cycle unsaid); another XLU op's elements over the lanes a cycle. The core's own instructions around the pushes and pops are not counted (#291). None when a
     fact is unsaid."""
     from mlir.ir import MemRefType
-    from ...driver import machine
+    from ...contract import machine
     from ...passes.utils.ir_utils import elem_bits
     from .xlu import XLU_PERMUTE, crossing_bits, crossings_of, permute_runs, register_bits
     mode, plan = chosen
@@ -104,7 +104,7 @@ def _absorbed_into_its_load(op, move_cost):
     (renumbered_per_axis), when that load's extra chunks at dma_load_latency_cycles each cost less
     than the move; True when it was. The source buffer and its load go."""
     from mlir.ir import InsertionPoint, Operation
-    from ...driver import machine
+    from ...contract import machine
     from ...passes.utils.descriptor import read_delinearization, contiguous_ranges
     from ...passes.utils.ir_utils import attrs_of, int_array, producer
     latency = machine.subtarget().dma_load_latency_cycles
@@ -291,7 +291,7 @@ def _copy_first_lane_round(bank, lane_round, lane_rounds, elt, vlen):
     copies its own first `lane_round` rows `laps - 1` times deeper, a register group at a time; `w`
     divides `lane_round`, so no access leaves the bank."""
     import math
-    from ...driver.machine import ISA_MAX_LMUL
+    from ...contract.machine import ISA_MAX_LMUL
     w = math.gcd(lane_round, ISA_MAX_LMUL * vlen // register_bits(elt))
     ty = ir.VectorType.get([w], elt)
 

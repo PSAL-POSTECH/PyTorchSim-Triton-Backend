@@ -157,7 +157,7 @@ def _worker_launch_hands_over_the_artifacts():
     set_launcher(lambda binary, kobj, grid, args, artifacts=None: seen.append(sorted(json.loads(artifacts))))
     _compile(ADD)[(1, 1, 1)]("a", "b", "c", 8)
     _compile(ADD, pytorchsim_tog=True)[(1, 1, 1)]("a", "b", "c", 8)
-    return seen == [["machine_config"], ["cycle_elf", "machine_config", "tile_types", "tog_cpp", "tog_so"]], seen
+    return seen == [["machine_config"], ["cycle_elf", "machine_config", "tile_types", "tog_so"]], seen
 
 
 def _worker_npu_target_compiles():
@@ -238,7 +238,7 @@ def _worker_launch_over_other_sizes_gets_a_build_for_them():
 def _worker_timing_compile_returns_the_tog():
     timed = _compile("tests/cases/mechanism/ops/ops_resident_matmul.py", pytorchsim_tog=True)
     got = json.loads(timed.metadata.artifacts)
-    return {"tog_so", "tog_cpp", "tile_types", "cycle_elf"} <= set(got), sorted(got)
+    return {"tog_so", "tile_types", "cycle_elf"} <= set(got), sorted(got)
 
 
 CASES = {name[len("_worker_"):]: fn for name, fn in globals().items() if name.startswith("_worker_")}

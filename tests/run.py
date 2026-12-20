@@ -71,7 +71,7 @@ sys.path.insert(0, HERE)
 # compiler supplying half of it was a second place the machine was stated.
 import suite_target  # noqa: E402
 os.environ.setdefault("PYTORCHSIM_COMPILE_TARGET", suite_target.NAME)
-from pytorchsim_triton_compiler.driver.stage import ExpectIrMismatch  # noqa: E402
+from pytorchsim_triton_compiler.contract.stage_error import ExpectIrMismatch  # noqa: E402
 #: The bar, tracked in git so every branch inherits one. See the module
 #: docstring for why this is committed rather than kept per-machine.
 def baseline_path():
@@ -81,7 +81,7 @@ def baseline_path():
     different results at 128 lanes and at 256, so one committed file cannot be
     the bar for both.
     """
-    from pytorchsim_triton_compiler.driver import machine
+    from pytorchsim_triton_compiler.contract import machine
     from pytorchsim_triton_compiler import toolchain
     return os.path.join(HERE, "baselines", machine.subtarget().name + ".txt")
 #: RECURSIVE, and it has to be: the suite is two layers deep now
@@ -550,7 +550,7 @@ def sweep_breakdown(workroot, files):
 
 #: Checked once per --tog sweep before any kernel: the IR refusals of a wait or a barrier, the
 #: loop bounds a wait's size and the TOG's loops read, and what the timing devices hand TOGSim
-#: (overlap 0, the Issue row).
+#: (the Issue row).
 SEMAPHORE_CHECKS = ("runtime/wait_refusals.py", "runtime/loop_bounds_cases.py",
                     "runtime/timing_cases.py")
 

@@ -20,7 +20,7 @@ _COMPILE = r"""
 import copy, json, os, sys, tempfile
 sys.path.insert(0, sys.argv[1])
 from pytorchsim_triton_compiler import cli
-from pytorchsim_triton_compiler.driver import machine
+from pytorchsim_triton_compiler.contract import machine
 from pytorchsim_triton_compiler.targets.tpu import lower_dma, lower_math
 from pytorchsim_triton_compiler.passes import lower
 t = copy.copy(machine.subtarget())
@@ -33,7 +33,7 @@ got["math"] = sorted(n for n in lower.ops_in_file(os.path.join(d, "2-target-inde
 try:
     lower.run_module_passes(os.path.join(d, "2-target-independent.mlir"),
                             os.path.join(d, "3-target-specific.mlir"), lower.custom_passes(), subtarget=t,
-                            vlen=t.vlen_bits, lmul=1, arg_numels={},
+                            vlen=t.vlen_bits, lmul=1,
                             descriptor_dims=lower_dma.DMA_DIMS)
 except Exception as e:
     got["refused"] = str(e)

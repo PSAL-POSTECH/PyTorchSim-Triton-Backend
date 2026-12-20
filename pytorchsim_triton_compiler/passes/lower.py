@@ -6,11 +6,12 @@ import shutil
 import tempfile
 import time
 
-from ..driver import machine
+from ..contract import machine
 from .. import toolchain
 from ..contract.target import TargetError
 from ..driver import timer
-from ..driver.stage import SpadOverflow, StageError, dumps_passes
+from ..contract.stage_error import SpadOverflow, StageError
+from ..driver.stage import dumps_passes
 from . import TargetPasses, dump_name, expand, forbidden, forbidden_ops, names, pass_name
 from .utils import matmul
 from .utils.math_ops import RVV_MATH, RVV_NO_INSTRUCTION, STANDARD, MathUnlowered
@@ -33,14 +34,14 @@ LOWERED = "4-codegen.mlir"
 
 
 def _to_custom(ctx, src, custom, passes, dump, emit, subtarget, dims):
-    """TO_CUSTOM over 2-target-independent.mlir into 3-target-specific.mlir."""
+    """TO_CUSTOM over 2-target-independent.mlir into 3-target-specific.mlir; what its dots say of the loops
+    they left (kept_apart)."""
     try:
-        run_module_passes(src, custom, passes, dump=dump, emit=emit,
+        return run_module_passes(src, custom, passes, dump=dump, emit=emit,
                           forbids_extra=ctx.spec.extra,
                           subtarget=subtarget, vectorlane=subtarget.vector_lanes, descriptor_dims=dims,
                           grid=ctx.grid_bound,
-                          lmul=machine.ISA_MAX_LMUL, vlen=machine.VLEN_BITS,
-                          arg_numels={i: a.numel for i, a in enumerate(ctx.spec.args)})
+                          lmul=machine.ISA_MAX_LMUL, vlen=machine.VLEN_BITS)
     except SpadOverflow as e:
         e.artifact = e.artifact or src
         raise
@@ -88,9 +89,9 @@ def run(ctx):
         raise StageError("target-specific", str(e), artifact=src) from e
     ctx.log(f"[target-specific] TO_CUSTOM for {subtarget.name} ({', '.join(subtarget.isa)}): "
             + " -> ".join(names(passes)))
-    _to_custom(ctx, src, custom, passes, dump, emit_custom, subtarget, dims)
+    kept = _to_custom(ctx, src, custom, passes, dump, emit_custom, subtarget, dims)
     ctx.log(f"[target-specific] TO_CUSTOM done ({', '.join(names(passes))})")
-    for why in kept_apart(custom):
+    for why in kept:
         ctx.log(f"[target-specific] {matmul.KEPT_APART}: {why}")
     if dumps_passes(ctx):
         ctx.log(f"[target-specific] per-pass IR in {pass_dir}/")
@@ -103,9 +104,10 @@ def unlowered_math(names):
     return sorted(n for n in names if n.startswith("math.") and n not in RVV_MATH or n in RVV_NO_INSTRUCTION)
 
 
-def run_module_passes(in_path, out_path, passes, dump=None, emit=None, **opts):
+def run_module_passes(in_path, out_path, passes, dump=None, emit=None, forbids_extra=None, **opts):
     """Parse `in_path` once and run, in order, each pass with no MARKERS or one of whose MARKERS is an op of the module;
-    print once to `out_path`, or copy `in_path` when no pass ran. Where the passes end, what they left of FORBIDS
+    print once to `out_path`, or copy `in_path` when no pass ran; return what the module's ops say of the
+    loops left beside a dot (kept_apart). Where the passes end, what they left of FORBIDS
     and every math op the base ISA cannot run is refused; `emit(stem, module)` takes each pass's IR."""
     from mlir.ir import Context, Module, Location
     ctx = Context()
@@ -140,7 +142,7 @@ def run_module_passes(in_path, out_path, passes, dump=None, emit=None, **opts):
             nm = pass_name(p)
             ops = list(walk(module.operation))
             left = forbidden(dump_name(p) if ".targets." in p.__name__ else nm, module,
-                              opts.get("forbids_extra"), ops)
+                              forbids_extra, ops)
             if left:
                 shown = ", ".join(f"{n} x{c}" for n, c, _ in left)
                 raise RuntimeError(
@@ -152,13 +154,14 @@ def run_module_passes(in_path, out_path, passes, dump=None, emit=None, **opts):
                 emit(f"{at:02d}-{dump_name(p)}", module)
             held = {op.name for op in ops}
         out = module.operation.get_asm(enable_debug_info=True) if ran else None
+        kept = kept_apart(module)
 
     if out is None:
         if out_path != in_path:
             shutil.copyfile(in_path, out_path)
-        return False
+        return kept
     write_atomic(out_path, out)
-    return True
+    return kept
 
 
 def to_llvm(in_path, out_path, timing=False, dump=None, emit=None, *, subtarget, log=None, checked=True, lap=None):
@@ -173,29 +176,40 @@ def to_llvm(in_path, out_path, timing=False, dump=None, emit=None, *, subtarget,
     with ctx, Location.unknown():
         with open(in_path) as f:
             module = Module.parse(f.read())
-        reserved = None
-        passes = codegen(subtarget).TO_LLVM
-        for at, p in enumerate(passes, 1):
-            got = p.run(module, timing=timing, vectorlane=subtarget.vector_lanes, subtarget=subtarget,
-                        dump=dump, log=log, checked=checked, lap=lap)
-            if p is passes[-1]:
-                reserved = got
-            elif dump is not None:
-                dump(pass_name(p), module)
-            if emit is not None:
-                emit(f"{at:02d}-{dump_name(p)}", module)
-        for check in codegen(subtarget).CHECKS if checked else ():
-            check.run(module, subtarget=subtarget)
-            if lap is not None:
-                lap(pass_name(check))
-        with open(out_path, "w") as f:
-            f.write(module.operation.get_asm(enable_debug_info=True))
-        module_facts(out_path, module)
+        reserved = lower_to_llvm(module, timing, dump, emit, subtarget=subtarget, log=log, checked=checked, lap=lap)
+        write_lowered(out_path, module)
     return reserved
 
 
+def lower_to_llvm(module, timing=False, dump=None, emit=None, *, subtarget, log=None, checked=True, lap=None):
+    """to_llvm over `module` in place, in the context it was made in; return the scratchpad reservations."""
+    reserved = None
+    passes = codegen(subtarget).TO_LLVM
+    for at, p in enumerate(passes, 1):
+        got = p.run(module, timing=timing, vectorlane=subtarget.vector_lanes, subtarget=subtarget,
+                    dump=dump, log=log, checked=checked, lap=lap)
+        if p is passes[-1]:
+            reserved = got
+        elif dump is not None:
+            dump(pass_name(p), module)
+        if emit is not None:
+            emit(f"{at:02d}-{dump_name(p)}", module)
+    for check in codegen(subtarget).CHECKS if checked else ():
+        check.run(module, subtarget=subtarget)
+        if lap is not None:
+            lap(pass_name(check))
+    return reserved
+
+
+def write_lowered(path, module):
+    """`module`, the LLVM-dialect module, written to `path` for the tools that read a file."""
+    with open(path, "w") as f:
+        f.write(module.operation.get_asm(enable_debug_info=True))
+    module_facts(path, module)
+
+
 def ops_in_file(path):
-    """The name of every op in the module at `path`, read from a parse of it."""
+    """The name of every op in the module at `path`, read from a parse of it: for a caller with only the file."""
     from mlir.ir import Context, Module
     ctx = Context()
     ctx.allow_unregistered_dialects = True
@@ -203,16 +217,12 @@ def ops_in_file(path):
         return ops_held(Module.parse(f.read()))
 
 
-def kept_apart(path):
-    """What each op of the module at `path` stamped with matmul.KEPT_APART says: why a loop
+def kept_apart(module):
+    """What each op of `module` stamped with matmul.KEPT_APART says: why a loop
     beside a dot was left a loop."""
-    from mlir.ir import Context, Module, StringAttr
-    ctx = Context()
-    ctx.allow_unregistered_dialects = True
-    with ctx, open(path) as f:
-        module = Module.parse(f.read())
-        return [StringAttr(o.attributes[matmul.KEPT_APART]).value
-                for o in walk(module.operation) if matmul.KEPT_APART in o.attributes]
+    from mlir.ir import StringAttr
+    return [StringAttr(o.attributes[matmul.KEPT_APART]).value
+            for o in walk(module.operation) if matmul.KEPT_APART in o.attributes]
 
 
 def ops_held(module):

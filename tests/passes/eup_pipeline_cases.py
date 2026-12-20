@@ -177,7 +177,7 @@ def the_widest_lmul_the_eup_holds_bounds_an_exp_loop():
 
 
 def an_eup_that_holds_every_lmul_or_says_nothing_leaves_the_loop_alone():
-    from pytorchsim_triton_compiler.driver.machine import ISA_MAX_LMUL
+    from pytorchsim_triton_compiler.contract.machine import ISA_MAX_LMUL
     groups = (svs.DEPTH + 1) * svs.UNROLL
     assert _bound(groups * ISA_MAX_LMUL) is None and _bound(None) is None and _bound(groups - 1) is None
 

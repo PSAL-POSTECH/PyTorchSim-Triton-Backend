@@ -138,12 +138,6 @@ def is_target_op(op):
     return _ext[0].is_target_op(getattr(op, "operation", op))
 
 
-def is_lane_variant(op):
-    """Whether `op` declares the dialect's LaneVariant trait: its result differs between lanes
-    though no operand of it and no bank it reads says so."""
-    return _ext[0].is_lane_variant(getattr(op, "operation", op))
-
-
 def is_view_like(op):
     """Whether `op` is a ViewLikeOpInterface op: its result is a view of its source buffer."""
     return _ext[0].is_view_like(getattr(op, "operation", op))
@@ -205,29 +199,6 @@ def terminator_controls(op):
     None when `op` is no RegionBranchTerminatorOpInterface op."""
     got = _ext[0].terminator_controls(getattr(op, "operation", op))
     return None if got is None else list(got)
-
-
-def signed_ranges(scope, values):
-    """(smin, smax) of each of `values` as upstream's integer range analysis over `scope` proves it,
-    None where it proves nothing; the ops of this dialect state theirs (program_id, lane_id)."""
-    got = _ext[0].signed_ranges(getattr(scope, "operation", scope), list(values))
-    if got is None:
-        raise RuntimeError(f"the integer range analysis failed over {getattr(scope, 'name', scope)}")
-    return list(got)
-
-
-def has_no_signed_wrap(op):
-    """Whether `op` states nsw in its overflow flags (arith's ArithIntegerOverflowFlagsInterface)."""
-    got = _ext[0].has_no_signed_wrap(getattr(op, "operation", op))
-    if got < 0:
-        raise TypeError(f"{op.name} states no overflow flags")
-    return bool(got)
-
-
-def mark_no_signed_wrap(op):
-    """Add nsw to `op`'s overflow flags (arith's ArithIntegerOverflowFlagsInterface)."""
-    if _ext[0].mark_no_signed_wrap(getattr(op, "operation", op)) < 0:
-        raise TypeError(f"{op.name} states no overflow flags")
 
 
 def view_root(value):

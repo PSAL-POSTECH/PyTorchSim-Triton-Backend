@@ -8,9 +8,7 @@ from . import cp_model
 MANIFEST = "kernel.json"
 
 FORMAT = 16
-"""15: the artifacts follow the layers' names, `post_vcix_ir` is `target_specific_ir` and every path is under codegen/ or tog/ where it is a codegen or TOG output, and no `widths`, the build has one width decision; 14: no `copy_nodes` and no `graph_prefetch`, no kernel has a copy node or a prefetched operand now (an operand that stays on chip is `on_chip`); 12: the driver is a static Linux program (musl), no longer newlib for pk; 11: `on_chip`; 10: `scratchpad_bytes_per_lane`, and each copy node's; 9: `copy_nodes`; 8: runtime attributes streamed as record files, their `table_hash`, the build's `widths`;
-7: `runtime_attributes`; 6: no `run`; 5 made `subtarget` the machine file's keys and `file`, 4 named the
-accelerator in `run`, 3 added `run`."""
+"""The kernel.json format this compiler reads and writes: a manifest of another format is refused."""
 
 GATHER_POSITIONS = "gather_positions"
 """What turns each gather's (or scatter's) index snapshot into the positions its TOG Desc reads (togsim::Offsets),
@@ -358,22 +356,30 @@ def describe(spec, subtarget, kernel_addr, artifacts, scratchpad_bytes_per_lane,
 
 
 def write(workdir, spec, subtarget, kernel_addr, artifacts, scratchpad_bytes_per_lane, runtime_attributes=None,
-          grid_bound=None):
-    """Write the manifest and the model's machine.yml into `workdir`; return the manifest's path."""
+          grid_bound=None, host_cpu=None):
+    """Write the manifest and the model's machine.yml into `workdir`; return the manifest's path. `host_cpu`
+    ({model, features}, contract/host_cpu.py) states the CPU a host binary was built for."""
     subtarget.write_model_yaml(os.path.join(workdir, MACHINE_CONFIG))
     artifacts = dict(artifacts, machine_config=MACHINE_CONFIG)
     path = os.path.join(workdir, MANIFEST)
-    with open(path, "w") as fh:
-        json.dump(describe(spec, subtarget, kernel_addr, artifacts, scratchpad_bytes_per_lane, runtime_attributes,
-                           grid_bound), fh, indent=2)
-        fh.write("\n")
+    manifest = describe(spec, subtarget, kernel_addr, artifacts, scratchpad_bytes_per_lane, runtime_attributes,
+                        grid_bound)
+    if host_cpu is not None:
+        manifest[HOST_CPU] = host_cpu
+    save(workdir, manifest)
     return path
 
 
-def set_gather_positions(workdir, positions):
-    """State `positions` as the existing manifest's GATHER_POSITIONS, replacing what a previous TOG stage
-    stated."""
-    _restate(workdir, GATHER_POSITIONS, list(positions))
+def save(workdir, manifest):
+    """Write `manifest` as the manifest of `workdir`."""
+    with open(os.path.join(workdir, MANIFEST), "w") as fh:
+        json.dump(manifest, fh, indent=2)
+        fh.write("\n")
+
+
+def set_gather_positions(manifest, positions):
+    """State `positions` as `manifest`'s GATHER_POSITIONS, replacing what a previous TOG stage stated."""
+    manifest[GATHER_POSITIONS] = list(positions)
 
 
 def apply_casts(value, casts):
@@ -409,40 +415,19 @@ def gather_positions(entry, extents, rows, scale):
     return list(extents[:trips]) + list(dims), (base[None, :] + scale * taken).ravel()
 
 
-def set_host_cpu(workdir, cpu):
-    """State `cpu` ({model, features}, contract/host_cpu.py) as the CPU a host binary was built for."""
-    _restate(workdir, HOST_CPU, cpu)
-
-
 def on_chip(manifest):
     """The manifest's ON_CHIP, nothing kept when it states none."""
     return manifest.get(ON_CHIP) or {"args": [], "buffers": []}
 
 
-def set_on_chip(workdir, args, buffers):
-    """State `args` and `buffers` as the existing manifest's ON_CHIP, replacing what a previous TOG stage
-    stated."""
-    _restate(workdir, ON_CHIP, {"args": list(args), "buffers": list(buffers)})
+def set_on_chip(manifest, args, buffers):
+    """State `args` and `buffers` as `manifest`'s ON_CHIP, replacing what a previous TOG stage stated."""
+    manifest[ON_CHIP] = {"args": list(args), "buffers": list(buffers)}
 
 
-def _restate(workdir, key, value):
-    """The existing manifest with `key` set to `value`, written back."""
-    got = read(workdir)
-    got[key] = value
-    with open(os.path.join(workdir, MANIFEST), "w") as fh:
-        json.dump(got, fh, indent=2)
-        fh.write("\n")
-
-
-def add_artifact(workdir, kind, relpath):
-    """Name one more output in an existing manifest, and return its path."""
-    got = read(workdir)
-    got.setdefault("artifacts", {})[kind] = relpath
-    path = os.path.join(workdir, MANIFEST)
-    with open(path, "w") as fh:
-        json.dump(got, fh, indent=2)
-        fh.write("\n")
-    return path
+def add_artifact(manifest, kind, relpath):
+    """Name one more output in `manifest`."""
+    manifest.setdefault("artifacts", {})[kind] = relpath
 
 
 def read(workdir):

@@ -636,7 +636,7 @@ class _Nest:
         """A `linalg.index` in the nest -- a lane number, a vector position, or a sum of the two."""
         from mlir.dialects import arith, vector
         from mlir.ir import IndexType, VectorType
-        from ...driver import machine
+        from ...contract import machine
         from ...dialect.pytorchsim import LaneIdOp
         p = self.plan
         idx_ty = VectorType.get([p.vec_len], IndexType.get())

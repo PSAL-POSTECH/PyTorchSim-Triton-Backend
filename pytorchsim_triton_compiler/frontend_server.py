@@ -12,7 +12,7 @@ over from an older checkout.
 
 served() is the client: it runs the worker through the server, starting one beside the first call
 it finds none for, and answers None (the caller runs the worker as a subprocess) whenever the
-server is off, not up yet, or anything goes wrong on the way. This file imports only the standard
+server is not up yet, or anything goes wrong on the way. This file imports only the standard
 library at the top: the server must not hold the compiler's modules."""
 import hashlib
 import json
@@ -21,9 +21,6 @@ import socket
 import struct
 import sys
 import tempfile
-
-ENV = "PYTORCHSIM_COMPILE_FRONTEND_SERVER"
-"""Set to 0 to run every worker as a subprocess, as before the server."""
 
 IDLE_SECONDS = 600
 """A server with no request and no child for this long exits."""
@@ -89,8 +86,6 @@ def served(cmd, env, cwd=None):
     """Run the worker command `cmd` ([python, frontend.py, args...]) in a child of the server for
     `env`: a subprocess.CompletedProcess, or None when the caller should run it as a subprocess."""
     import subprocess
-    if env.get(ENV, os.environ.get(ENV, "1")) in ("0", "", "no", "false"):
-        return None
     here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "frontend.py")
     if len(cmd) < 2 or os.path.abspath(str(cmd[1])) != here:
         return None  # the server runs frontend.py and nothing else

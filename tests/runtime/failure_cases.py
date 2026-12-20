@@ -15,8 +15,8 @@ import suite_target  # noqa: E402
 os.environ.setdefault("PYTORCHSIM_COMPILE_TARGET", suite_target.NAME)
 from pytorchsim_triton_compiler.driver import compiler  # noqa: E402
 from pytorchsim_triton_compiler.contract import failure  # noqa: E402
-from pytorchsim_triton_compiler.driver.stage import (  # noqa: E402
-    Ctx, SpadOverflow, StageError, TritonPassFailed)
+from pytorchsim_triton_compiler.contract.stage_error import SpadOverflow, StageError, TritonPassFailed  # noqa: E402
+from pytorchsim_triton_compiler.driver.stage import Ctx  # noqa: E402
 from pytorchsim_triton_compiler.passes.transforms.materialize_layouts import DelinearizeRefused  # noqa: E402
 
 def _compile(kernel, workdir):
@@ -144,7 +144,7 @@ def _refusal(reason_name):
 
 
 def _wrapped(inner):
-    from pytorchsim_triton_compiler.driver.stage import StageError
+    from pytorchsim_triton_compiler.contract.stage_error import StageError
     try:
         try:
             raise inner

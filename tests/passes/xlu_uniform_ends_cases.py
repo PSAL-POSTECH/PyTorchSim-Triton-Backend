@@ -17,7 +17,7 @@ from mlir.dialects import linalg, tensor, vector  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu import lower_convert_layout  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu.xlu import XLU_TRANSPOSE, plan_of
-from pytorchsim_triton_compiler.driver import machine  # noqa: E402
+from pytorchsim_triton_compiler.contract import machine  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import indexing_maps, walk  # noqa: E402
 from pytorchsim_triton_compiler.passes.transforms import materialize_layouts  # noqa: E402
 

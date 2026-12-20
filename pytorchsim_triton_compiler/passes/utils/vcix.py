@@ -32,9 +32,9 @@ def vcix(name, operands, result_tys, attrs):
     missing = unregistered_ops(ops[0].context, (name,))
     if missing:
         raise RuntimeError(
-            f"{name} is not an op in this LLVM's MLIR. PYTORCHSIM_COMPILE_LLVM_PATH must name "
-            f"the LLVM pinned in setup/versions.env, whose branch carries them, which is "
-            f"where the VCIX side-effecting ops are -- see toolchain.LLVM_BIN.")
+            f"{name} is not an op in this LLVM's MLIR. The LLVM under PYTORCHSIM_PREFIX "
+            f"must be the LLVM pinned in setup/versions.env, whose branch carries them, which is "
+            f"where the VCIX side-effecting ops are.")
     return ir.Operation.create(name, results=list(result_tys), operands=ops,
                                attributes=dict(attrs))
 

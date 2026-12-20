@@ -12,7 +12,8 @@ faulthandler.enable()
 os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
 
 from . import targets, toolchain
-from .driver import compiler, machine
+from .contract import machine
+from .driver import compiler
 from .contract import failure
 from .contract import target as _target
 from .contract.kernel_spec import load_spec

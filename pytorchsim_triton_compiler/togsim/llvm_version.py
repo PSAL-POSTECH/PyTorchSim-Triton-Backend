@@ -21,7 +21,7 @@ def llvm_major(bin_dir=None):
 
 
 def check_llvm_version():
-    """Raise if PYTORCHSIM_COMPILE_LLVM_PATH is not REQUIRED_LLVM_MAJOR."""
+    """Raise if the LLVM under PYTORCHSIM_PREFIX is not REQUIRED_LLVM_MAJOR."""
     got = llvm_major()
     if got is None or got == REQUIRED_LLVM_MAJOR:
         return

@@ -24,7 +24,7 @@ MARKERS = FORBIDS
 
 def run(module, *, subtarget, lmul=None, **_):
     """Every gather lowered where it stands, a push or a pop a group of `lmul` registers at most."""
-    from ...driver.machine import ISA_MAX_LMUL
+    from ...contract.machine import ISA_MAX_LMUL
     queue = int(subtarget.cp[QUEUE_KEY]) if QUEUE_KEY in subtarget.cp else None
     lmul = ISA_MAX_LMUL if lmul is None else lmul
     groups = _gather_groups(module)

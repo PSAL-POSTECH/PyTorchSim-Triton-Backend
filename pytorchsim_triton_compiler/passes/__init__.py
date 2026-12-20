@@ -8,8 +8,6 @@ from .. import toolchain as _toolchain
 
 _toolchain.activate_bindings(_sys.path)
 
-FORBID_ENV = "PYTORCHSIM_COMPILE_FORBIDS"
-
 # The packages that hold passes, each module one pass: its name is pass_name's of the module's.
 PASS_PACKAGES = ("conversion", "transforms", "analysis")
 
@@ -104,14 +102,9 @@ def forbids(name):
 
 def forbids_enabled(name, extra=None):
     """Whether pass `name`'s declaration is checked on this run."""
-    import os
     _, on, _ = forbids(name)
     want = name
     settings = [(k, bool(v)) for k, v in (extra or {}).get("forbids", {}).items()]
-    for item in os.environ.get(FORBID_ENV, "").split(","):
-        k, _, v = item.strip().partition("=")
-        if k:
-            settings.append((k, v not in ("0", "false", "no")))
     for k, v in settings:
         if _pass_module(k) is None:
             raise ValueError(f"forbids names {k!r}, which is no pass")

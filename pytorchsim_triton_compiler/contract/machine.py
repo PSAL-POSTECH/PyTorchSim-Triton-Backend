@@ -1,7 +1,7 @@
 """The machine this compile targets, and the numbers that follow from it."""
 import os
 
-from ..contract import target as _target
+from . import target as _target
 
 _LAZY = {}
 

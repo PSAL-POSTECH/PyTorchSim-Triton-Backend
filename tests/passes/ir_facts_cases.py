@@ -13,7 +13,7 @@ from pytorchsim_triton_compiler import toolchain  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils import indexing_maps, ir_utils, linear_layout
 from pytorchsim_triton_compiler.passes import lower, transform
 from pytorchsim_triton_compiler.codegen.riscv import reserve_scratchpad
-from pytorchsim_triton_compiler.driver.stage import StageError  # noqa: E402
+from pytorchsim_triton_compiler.contract.stage_error import StageError  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402

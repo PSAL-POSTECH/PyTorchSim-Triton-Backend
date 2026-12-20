@@ -42,7 +42,7 @@ _BOUNDS = ("lowerBoundMap", "upperBoundMap", "step", "operandSegmentSizes")
 
 def run(module, **_):
     """Every innermost loop that pushes into the EUP, pipelined DEPTH groups deep, or marked with why not."""
-    from ...driver import machine
+    from ...contract import machine
     return schedule(module, eup_registers(machine.subtarget()), machine.VLEN_BITS)
 
 

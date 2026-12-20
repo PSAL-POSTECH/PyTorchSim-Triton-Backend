@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 
-from .driver import machine
+from .contract import machine
 from .contract.target import TargetError
 
 
@@ -46,18 +46,8 @@ def triton_env():
     return env
 
 
-# The variable that once named a PyTorchSim checkout, one directory above TOGSim's.
-RETIRED_TOGSIM_DIR = "TORCHSIM_COMPILE_TOGSIM_DIR"
-
-
 def _togsim_dir():
-    """TOGSIM_DIR, the root of a TOGSim checkout, else the third_party/TOGSim submodule. The retired
-    name, RETIRED_TOGSIM_DIR, is refused, not aliased."""
-    if RETIRED_TOGSIM_DIR in os.environ:
-        raise SystemExit(
-            f"{RETIRED_TOGSIM_DIR} is retired: it named a PyTorchSim checkout. Unset it; to "
-            "use a TOGSim other than third_party/TOGSim, set TOGSIM_DIR to the root of that "
-            "checkout (header $TOGSIM_DIR/include, binary $TOGSIM_DIR/build/bin/Simulator).")
+    """TOGSIM_DIR, the root of a TOGSim checkout, else the third_party/TOGSim submodule."""
     return _env("TOGSIM_DIR", os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "third_party", "TOGSim"))
 
@@ -71,8 +61,6 @@ HOST_CXX = _env("CXX", "g++")
 HOST_CC = _env("CC", "gcc")
 
 RISCV_GCC = os.path.join(COPROCESSOR_ENV, "riscv", "bin", "riscv64-unknown-elf-gcc")
-RISCV_READELF = os.path.join(COPROCESSOR_ENV, "riscv", "bin", "riscv64-unknown-elf-readelf")
-RISCV_NM = os.path.join(COPROCESSOR_ENV, "riscv", "bin", "riscv64-unknown-elf-nm")
 RISCV_MUSL = _env("PYTORCHSIM_RISCV_MUSL", os.path.join(COPROCESSOR_ENV, "riscv-musl"))
 RISCV_MUSL_SPECS = os.path.join(RISCV_MUSL, "lib", "elf-gcc.specs")
 

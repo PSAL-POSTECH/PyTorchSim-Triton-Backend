@@ -24,7 +24,6 @@ enum {
 int pytorchsimEffectsOn(MlirOperation op, MlirValue value);
 int pytorchsimEffectsOf(MlirOperation op);
 MlirValue pytorchsimViewRoot(MlirValue value);
-bool pytorchsimIsLaneVariant(MlirOperation op);
 bool pytorchsimIsViewLike(MlirOperation op);
 bool pytorchsimIsBankView(MlirOperation op);
 bool pytorchsimIsRetypedView(MlirOperation op);
@@ -37,10 +36,6 @@ int pytorchsimBranchControls(MlirOperation op, MlirValue *out, int cap);
 bool pytorchsimIsLoop(MlirOperation op);
 int pytorchsimRegionInputs(MlirValue arg, MlirValue *out, int cap);
 int pytorchsimTerminatorControls(MlirOperation op, MlirValue *out, int cap);
-int pytorchsimSignedRanges(MlirOperation scope, const MlirValue *values, int n, int64_t *lo, int64_t *hi,
-                           bool *known);
-int pytorchsimHasNoSignedWrap(MlirOperation op);
-int pytorchsimMarkNoSignedWrap(MlirOperation op);
 /* Every target's dialect (the build's registration list, Targets.h.inc) into `registry`. */
 void pytorchsimInsertTargetDialects(MlirDialectRegistry registry);
 /* Whether `op` is an op of a target's dialect. */

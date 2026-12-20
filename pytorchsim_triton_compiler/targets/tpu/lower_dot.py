@@ -105,7 +105,7 @@ def run(module, *, subtarget, grid=(), lmul=None, **_):
     `grid` is the launch grid, which bounds the program ids a masked load's bounds are made of. A
     dot's pushes, inputs and pops each take a group of registers (_group): `lmul` is the kernel's
     LMUL."""
-    from ...driver.machine import ISA_MAX_LMUL
+    from ...contract.machine import ISA_MAX_LMUL
     from ...passes.utils.ir_utils import walk
     vectorlane, vlen = subtarget.vector_lanes, subtarget.vlen_bits
     queue_entries, delay = _stated(subtarget)
@@ -147,7 +147,7 @@ def run(module, *, subtarget, grid=(), lmul=None, **_):
 def _group(op, lanes, vlen, queue, lmul, regs):
     """The LMUL of `op`'s push, input and pop groups: the widest up to `lmul` the unit and M take whose
     stream fits the vector registers; llc's spill check stays the guard."""
-    from ...driver.machine import ISA_MAX_LMUL, VECTOR_REGISTERS
+    from ...contract.machine import ISA_MAX_LMUL, VECTOR_REGISTERS
     A, C = op.operands[0], op.operands[2]
     elt, acc_elt = ir.MemRefType(A.type).element_type, ir.MemRefType(C.type).element_type
     M, N, K = mm.get_mnk(op)
@@ -1235,7 +1235,7 @@ def _live_lanes(word_ty, rows):
     the same in each of its elements, and the unit writes it as 64 bits: it is made as wide as one
     instruction reaches at 64 bits, as 32 bits, and repeated across the group."""
     from mlir.dialects import arith, vector
-    from ...driver import machine
+    from ...contract import machine
     from ...dialect.pytorchsim import LaneIdOp
     words = ir.VectorType(word_ty).shape[0]
     made = min(words, machine.VLEN_BITS * machine.ISA_MAX_LMUL // 64)

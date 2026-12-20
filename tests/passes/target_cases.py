@@ -129,7 +129,7 @@ _NO_TARGET = r"""
 import copy, json, sys, tempfile
 sys.path.insert(0, sys.argv[1])
 from pytorchsim_triton_compiler import cli
-from pytorchsim_triton_compiler.driver import machine
+from pytorchsim_triton_compiler.contract import machine
 t = copy.copy(machine.subtarget())
 t.isa, t.name = [e for e in t.isa if e != "pytorchsim_tpuv6e"], "no-target"
 machine._LAZY["SUBTARGET"] = t

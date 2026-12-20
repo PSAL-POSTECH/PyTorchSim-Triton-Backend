@@ -10,7 +10,7 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
 from pytorchsim_triton_compiler import toolchain  # noqa: E402
-from pytorchsim_triton_compiler.driver.machine import ISA_MAX_LMUL  # noqa: E402
+from pytorchsim_triton_compiler.contract.machine import ISA_MAX_LMUL  # noqa: E402
 from pytorchsim_triton_compiler.contract import target as _target  # noqa: E402
 
 toolchain.ensure_bindings()

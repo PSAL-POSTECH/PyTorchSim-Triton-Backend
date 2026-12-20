@@ -3,11 +3,13 @@ lanes share one scalar register file, so the value would be lane 0's alone. Read
 executable sections and the RVV encoding, never off the assembly text."""
 import struct
 
-from ...driver.stage import StageError
+from ...contract.stage_error import StageError
 
 SHF_EXECINSTR = 0x4
 SHT_SYMTAB = 2
 STT_FUNC = 2
+PT_LOAD = 1
+ET_EXEC = 2
 
 OP_V = 0x57
 VWXUNARY0 = 0x10
@@ -74,6 +76,89 @@ def instruction_words(obj):
             else:
                 yield func, pos - base, struct.unpack_from("<I", data, off + pos)[0]
                 pos += 4
+
+
+def elf_is_executable(elf):
+    """Whether the ELF64 little-endian file `elf` is a fixed-address executable, not a position-independent one."""
+    with open(elf, "rb") as f:
+        data = f.read(0x12)
+    return data[:4] == b"\x7fELF" and struct.unpack_from("<H", data, 0x10)[0] == ET_EXEC
+
+
+def section_size(elf, name):
+    """The size in the section header of the section `name` of the ELF64 little-endian file `elf`; 0 when
+    it has none."""
+    with open(elf, "rb") as f:
+        data = f.read()
+    for sec_name, _, _, size in _named_sections(data):
+        if sec_name == name:
+            return size
+    return 0
+
+
+def load_segments(elf):
+    """(vaddr, memsz) of every PT_LOAD segment of the ELF64 little-endian file `elf`."""
+    with open(elf, "rb") as f:
+        data = f.read()
+    phoff, = struct.unpack_from("<Q", data, 0x20)
+    phentsize, phnum = struct.unpack_from("<HH", data, 0x36)
+    out = []
+    for i in range(phnum):
+        typ, _, _, vaddr, _, _, memsz, _ = struct.unpack_from("<IIQQQQQQ", data, phoff + i * phentsize)
+        if typ == PT_LOAD:
+            out.append((vaddr, memsz))
+    return out
+
+
+def symbol_values(elf):
+    """{name: value} of every defined named symbol of the ELF64 little-endian file `elf`."""
+    with open(elf, "rb") as f:
+        data = f.read()
+    sections = _sections(data)
+    out = {}
+    for typ, _, off, size, link in sections:
+        if typ != SHT_SYMTAB:
+            continue
+        strtab = sections[link][2]
+        for e in range(off, off + size, 24):
+            name, _, _, shndx, value = struct.unpack_from("<IBBHQ", data, e)
+            if name and shndx:
+                out[data[strtab + name:data.index(b"\0", strtab + name)].decode()] = value
+    return out
+
+
+def stack_sizes(obj):
+    """The frame size in bytes of every function of the object `obj`, from the .stack_sizes section llc writes
+    under --stack-size-section: (address, ULEB128 size) per function."""
+    with open(obj, "rb") as f:
+        data = f.read()
+    sizes = []
+    for name, _, off, size in _named_sections(data):
+        if name != ".stack_sizes":
+            continue
+        at = off + 8
+        while at < off + size:
+            value, shift = 0, 0
+            while True:
+                byte = data[at]
+                at += 1
+                value |= (byte & 0x7F) << shift
+                shift += 7
+                if not byte & 0x80:
+                    break
+            sizes.append(value)
+            at += 8
+    return sizes
+
+
+def _named_sections(data):
+    """(name, type, offset, size) of every section header."""
+    _sections(data)
+    shoff, = struct.unpack_from("<Q", data, 0x28)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 0x3A)
+    heads = [struct.unpack_from("<IIQQQQ", data, shoff + i * shentsize) for i in range(shnum)]
+    strtab = heads[shstrndx][4]
+    return [(data[strtab + h[0]:data.index(b"\0", strtab + h[0])].decode(), h[1], h[4], h[5]) for h in heads]
 
 
 def _sections(data):
