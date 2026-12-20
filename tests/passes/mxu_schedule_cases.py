@@ -2,7 +2,7 @@
 before's pops where the lowering's order is kept for each, and places the rest around it: a steady loop reads C
 ahead of an input's pops and adds each pop's result after the next pop; a block's accesses of one bank step from one
 base; two heads' matrix and cross-lane work interleave, a loop of one matmul's pushes moved as that matmul; two folds
-take one tile.   python3 tests/passes/mxu_schedule_cases.py"""
+take one tile; an exp is pushed ahead of the pop before.   python3 tests/passes/mxu_schedule_cases.py"""
 import os
 import subprocess
 import sys
@@ -195,6 +195,26 @@ def two_folds_are_pushed_ahead_of_their_pops():
 
     assert xlu(before) == ["push_reduce", "pop", "push_reduce", "pop"], xlu(before)
     assert xlu(after) == ["push_reduce", "push_reduce", "pop", "pop"], xlu(after)
+
+
+TWO_EXPS = os.path.join(ROOT, "tests", "cases", "mechanism", "ops", "ops_two_exps_one_queue.py")
+
+
+def an_exp_is_pushed_ahead_of_the_pop_before():
+    """Two exps that share nothing, each in a loop of one trip: the lowering pushes and pops each in turn, after the
+    pass the loops are gone and both pushes go before both pops (the EUP's latency waited once)."""
+    before, after, _ = _lowered(TWO_EXPS)
+    assert after is not None, f"no {SCHED_DUMP}: the compile did not run the pass"
+
+    def eup(text):
+        return [s[1].split(".")[-1] for s in _units_in_order(text) if s[0] == "eup"]
+
+    assert eup(before) == ["push", "pop", "push", "pop"], eup(before)
+    assert eup(after) == ["push", "push", "pop", "pop"], eup(after)
+    ctx, m = _parse(after)
+    with ctx:
+        assert not [o for o in _all(m.operation) if o.name == "affine.for" and trip_count(o) == 1
+                    and any(x.name.startswith("pytorchsim_tpu.eup.") for x in _all(o))]
 
 
 def _steady_bodies(module):
@@ -446,7 +466,8 @@ CASES = [the_unit_runs_the_same_stream_the_lowering_emitted,
          each_pops_lane_number_stays_its_own,
          a_head_is_pushed_before_the_other_heads_scores_are_popped,
          a_head_pushed_in_a_loop_goes_before_the_other_heads_pops,
-         two_folds_are_pushed_ahead_of_their_pops]
+         two_folds_are_pushed_ahead_of_their_pops,
+         an_exp_is_pushed_ahead_of_the_pop_before]
 
 if __name__ == "__main__":
     failed = 0

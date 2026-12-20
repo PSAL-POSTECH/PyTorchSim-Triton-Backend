@@ -13,7 +13,7 @@ toolchain.activate_bindings(sys.path)
 import mlir.ir as ir  # noqa: E402
 
 from ...dialect.pytorchsim import LaneIdOp  # noqa: E402
-from ...passes.utils.ir_utils import const_index, const_int, is_view, producer, trip_count, walk
+from ...passes.utils.ir_utils import const_index, const_int, is_view, loop_bounds, producer, trip_count, walk
 from ...passes.utils.matmul import DOT_FILE
 from .pack import PACK_OP  # noqa: E402
 from . import mxu  # noqa: E402
@@ -29,6 +29,7 @@ MXU_OPS = frozenset((MxuPrepOp.OPERATION_NAME, MxuPushOp.OPERATION_NAME, MxuMatm
 def run(module, **_):
     """Every block that holds a vcix op with its repeats merged and its accesses rebased, every loop that
     drives a unit with what it does not vary moved out, and every such block's ops placed."""
+    _open_single_trips(module)
     for block in _driving_blocks(module):
         _merge_repeats(block)
         _rebase(block)
@@ -54,6 +55,24 @@ def _unit_ops():
 
 def _drives(op):
     return any(_is_vcix(o) for o in walk(op))
+
+
+def _open_single_trips(module):
+    """Every affine.for of one trip and no results whose unit ops are all the EUP's, replaced by its body at its
+    lower bound, innermost first: its push and pop then stand in the block, where other work may go between."""
+    for loop in reversed([o for o in walk(module.operation) if o.name == "affine.for"]):
+        if trip_count(loop) != 1 or len(loop.results):
+            continue
+        if {_unit_of(o) for o in walk(loop) if _is_vcix(o)} != {"eup"}:
+            continue
+        body = loop.regions[0].blocks[0]
+        with ir.InsertionPoint(loop):
+            iv = const_index(loop_bounds(loop)[0])
+        body.arguments[0].replace_all_uses_with(iv)
+        for o in [x.operation for x in body.operations]:
+            if o.name not in YIELDS:
+                o.move_before(loop)
+        loop.erase()
 
 
 def _driving_blocks(module):
@@ -313,6 +332,7 @@ def _depends(ops):
     ahead = _ahead(ops, kind, units)
     dot_last, popped_by, last_pop, last_issue = {}, {}, None, None
     tiles, tile_of = _fold_tiles(ops, kind, units)
+    queue, eup_pushes, eup_pops = _eup_queue(), [], []
 
     def root(v):
         if v not in root_of:
@@ -358,6 +378,9 @@ def _depends(ops):
             else:
                 last_issue = i
             mine = set()
+        if queue and mine == {"eup"} and not ops[i].regions and \
+                _eup_place(i, ops[i], preds, chain, eup_pushes, eup_pops, last, queue):
+            mine = set()
         if i in tile_of:
             t = tile_of[i]
             this, before = tiles[t], tiles[t - 1] if t else None
@@ -375,7 +398,7 @@ def _depends(ops):
             last["xlu"] = i
             mine = mine - {"xlu"}
         for u in mine - {ANY}:
-            for p in (last.get(u), last.get(ANY)):
+            for p in (last.get(u), last.get(ANY), last.get(EUP_PUSHED) if u == "eup" else None):
                 if p is not None:
                     preds[i].add(p)
             if len(mine) == 1:
@@ -416,6 +439,49 @@ def _latencies():
     cp = _coprocessor()
     keys = {"mxu": "tpu_mxu_delay_cycles", "xlu": "tpu_xlu_fold_latency_cycles", "eup": "tpu_sfu_latency_cycles"}
     return {u: int(cp.get(k, 0)) for u, k in keys.items()}
+
+
+EUP_PUSHED = "eup push"
+
+
+def _eup_queue():
+    """(result registers the EUP's queue holds, VLEN bits) from the machine, or None when it does not say."""
+    try:
+        from ...driver import machine
+        held, vlen = int(_coprocessor().get("tpu_sfu_queue_registers", 0)), machine.VLEN_BITS
+    except Exception:  # noqa: BLE001
+        return None
+    return (held, vlen) if held and vlen else None
+
+
+def _eup_place(i, op, preds, chain, pushes, pops, last, queue):
+    """Op `i`, an EUP push or pop, after its unit's ops it must follow: pushes in order, pops in order, a pop after
+    its own push, a push after the pop that leaves room in the queue for its registers. False, placing nothing, for
+    a pop whose push is not in the block."""
+    from .lower_vector_functions import POP
+    placed = set(pops) | {p for p, _ in pushes}
+    own = [p for p in (last.get(ANY), last.get("eup")) if p is not None and p not in placed]
+    if op.name == POP:
+        if len(pops) >= len(pushes):
+            return False
+        mine = pushes[len(pops)][0]
+        preds[i].update(own + [mine] + pops[-1:])
+        chain[i] = mine
+        pops.append(i)
+    else:
+        held, vlen = queue
+        regs = max(1, -(-ir.VectorType(op.operands[0].type).shape[0] * 32 // vlen))
+        preds[i].update(own + [p for p, _ in pushes[-1:]])
+        total, j = regs, len(pushes) - 1
+        while j >= 0 and total + pushes[j][1] <= held:
+            total, j = total + pushes[j][1], j - 1
+        if j >= 0:
+            preds[i].add(pops[j] if j < len(pops) else last.get("eup", pushes[j][0]))
+        chain[i] = pushes[-1][0] if pushes else None
+        pushes.append((i, regs))
+        last[EUP_PUSHED] = i
+    last["eup"] = i
+    return True
 
 
 def _dot_of(op):
