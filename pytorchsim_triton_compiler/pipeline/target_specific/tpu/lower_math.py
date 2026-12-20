@@ -3,10 +3,11 @@ goes to the EUP, pushed (eup.push, its EUP_FUNCTION) and popped (eup.pop), exp a
 of x * log2(e); an f64 one, or any without an EUP, to its sfu.<function>. An f32 rank-1 vector minimum or maximum
 no wider than a register group goes to the Misc unit's minimum / maximum, one instruction that carries a NaN as
 the v6e's vmin.f32 / vmax.f32 do, where RISC-V's vfmin / vfmax drop it and LLVM adds a compare and merge to each.
-What no unit takes is the standard op again, for the base ISA."""
+What no unit takes is the standard op again, for the base ISA, and a standard math op left that the base ISA has
+no instruction for is refused."""
 
-from ....support.ir_utils import defined_outside, walk
-from ....support.math_ops import EXTREMES, FUNCTIONS, STANDARD, reissue
+from ....support.ir_utils import defined_outside, ops_held, walk
+from ....support.math_ops import EXTREMES, FUNCTIONS, STANDARD, MathUnlowered, reissue, unlowered_math
 
 from .pytorchsim_tpu import (
     EupPopOp, EupPushOp, MiscMaximumOp, MiscMinimumOp, SfuAtanOp, SfuCosOp, SfuErfOp, SfuExpOp, SfuLogOp, SfuSinOp,
@@ -31,19 +32,18 @@ MISC_EXTREMES = {EXTREMES["arith.minimumf"]: MiscMinimumOp, EXTREMES["arith.maxi
 
 FORBIDS = tuple(STANDARD)
 
-MARKERS = FORBIDS
-
 
 def run(module, *, subtarget, **_):
     """Every pytorchsim.math op onto its unit where it stands. An f32 function
     goes to the EUP when the machine states what the EUP holds (schedule_vpu_stream.eup_registers), else to its
-    vcix.v.iv, and the function says why on EUP_PIPELINE."""
+    vcix.v.iv, and the function says why on EUP_PIPELINE. A standard math op left that the base ISA has no
+    instruction for is refused."""
     from mlir.ir import StringAttr
     from ....contract.machine import ISA_MAX_LMUL
     from .schedule_vpu_stream import EUP_PIPELINE, LATENCY_KEY, QUEUE_KEY, eup_registers
     vlen = subtarget.vlen_bits
     has_eup = eup_registers(subtarget) is not None
-    for op in [o for o in walk(module.operation) if o.name in MARKERS]:
+    for op in [o for o in walk(module.operation) if o.name in STANDARD]:
         if op.name in MISC_EXTREMES:
             _rewrite_extreme(op, vlen * ISA_MAX_LMUL)
             continue
@@ -62,6 +62,12 @@ def run(module, *, subtarget, **_):
                     f"the subtarget states no {QUEUE_KEY} and {LATENCY_KEY}: {STANDARD[op.name]} stays on the "
                     f"SFU's vcix.v.iv")
         _rewrite_transcendental(op, vlen, SFU_FUNCTIONS[op.name])
+    math = unlowered_math(ops_held(module))
+    if math:
+        raise MathUnlowered(
+            f"{', '.join(math)} reached the end of lower-math on {subtarget.name} (isa "
+            f"{', '.join(subtarget.isa)}): the base ISA has no instruction for it, the target's passes do not "
+            f"lower it, and no expansion of it exists here")
     return module
 
 

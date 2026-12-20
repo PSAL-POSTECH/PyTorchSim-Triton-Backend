@@ -38,8 +38,7 @@ def the_tpu_target_is_the_v6e_s_and_its_passes_are_the_stage_s():
         "lower_lane_broadcast", "lower_step", "lower_distributed_reduction", "lower_gather", "lower_math",
         "lower_bank_view", "lower_program_id", "legalize_transfers", "schedule_mxu_stream",
         "schedule_vpu_stream", "legalize_float_types", "verify_scratchpad_containment", "lower_strided_load",
-        "lower_strided_store", "lower_transfer", "lower_wait", "to_vcix", "verify_lowered_ops",
-        "verify_math_lowered"], t.PASSES
+        "lower_strided_store", "lower_transfer", "lower_wait", "to_vcix", "verify_lowered_ops"], t.PASSES
 
 
 def every_accelerator_a_target_lists_runs_that_target():
@@ -140,7 +139,7 @@ def the_stage_list_and_the_log_name_the_passes_that_ask_the_target():
             "pytorchsim-schedule-vpu-stream -> pytorchsim-legalize-float-types -> "
             "pytorchsim-verify-scratchpad-containment -> pytorchsim-lower-strided-load -> pytorchsim-lower-strided-store -> "
             "pytorchsim-lower-transfer -> pytorchsim-lower-wait -> pytorchsim-to-vcix -> "
-            "pytorchsim-verify-lowered-ops -> pytorchsim-verify-math-lowered") in out, out
+            "pytorchsim-verify-lowered-ops") in out, out
     assert "convert-pytorchsim-extern-to-vcix -> " in out, out
     assert any(ln.split()[:1] == ["tog"] for ln in out.splitlines()), out
     host = subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"),

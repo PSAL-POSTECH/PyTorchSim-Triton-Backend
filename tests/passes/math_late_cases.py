@@ -58,7 +58,7 @@ def _compile(kernel, how):
 def shared_code_names_no_function_of_a_vector_unit():
     assert not hasattr(math_ops, "VCIX_MATH") and not hasattr(math_ops, "NATIVE_MATH")
     assert not any(o.startswith("math.") for o in verify_lowered_ops.FORBIDS)
-    assert set(v6_vf.SFU_FUNCTIONS) <= set(v6_vf.FORBIDS) <= set(v6_vf.MARKERS)
+    assert set(v6_vf.SFU_FUNCTIONS) <= set(v6_vf.FORBIDS)
     assert set(v6_vf.SFU_FUNCTIONS) <= set(verify_lowered_ops.FORBIDS)
     assert unlowered_math(v6_vf.SFU_FUNCTIONS) == []
     assert unlowered_math(math_ops.STANDARD) == []
@@ -87,7 +87,7 @@ def an_sfu_without_a_function_leaves_it_to_be_refused_naming_its_lowering():
     got = _compile(_EXP, math_ops.FUNCTIONS["math.exp"])
     assert got["target-independent"] == 0 and got["math"] == ["pytorchsim.math.exp"], got
     said = got.get("refused", "")
-    assert "math.exp" in said and "PASSES" in said, got
+    assert "math.exp" in said and "lower-math" in said, got
     assert "do not lower it" in said, said
 
 
