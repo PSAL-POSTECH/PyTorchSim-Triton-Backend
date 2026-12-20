@@ -1137,7 +1137,7 @@ def _build_pair(us, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, targ
             with at:
                 for k, arrays, upper, rows in feeds:
                     _build_input(us[g_in], k, const_index(mv) if isinstance(mv, int) else mv,
-                                 upper, rows, v == 0, u.rows_of(m), arrays)
+                                 upper, rows, v == 0, u.rows_of(m), arrays, u.regs > 1 and not n_upper)
                 if staging:
                     st.build(v, None if hi - v == 1 else (mv, m))
             close()
@@ -1603,9 +1603,10 @@ def _transposed_weights(op):
     return matmul_axis(op, 1, MATMUL_K) == 0
 
 
-def _build_input(u, k_tile, m_idx, k_upper, k_rows, latch, m_rows, arrays=(0,)):
+def _build_input(u, k_tile, m_idx, k_upper, k_rows, latch, m_rows, arrays=(0,), lower=False):
     """One register of `m_rows` rows of A: a vmatprep of the upper K tile (R 2 only), then the vmatmul, to each
-    of `arrays`, read once; zero past `k_rows`; `latch` makes the staged weights active."""
+    of `arrays`, read once; zero past `k_rows`; `latch` makes the staged weights active; `lower`: an N pair with
+    no upper tile, whose outputs go to the lower half's queue alone."""
     from mlir.dialects import arith
     extent, span = u.M // u.pack, u.rows // u.pack
 
@@ -1617,32 +1618,33 @@ def _build_input(u, k_tile, m_idx, k_upper, k_rows, latch, m_rows, arrays=(0,)):
     if u.regs > 1:
         upper = (words_of(_words(u, u.a, _at(k_tile, True, extent, m_idx, span, 0), m_rows), True)
                  if k_upper else u.zero)
-    lower = words_of(_words(u, u.a, _at(k_tile, False, extent, m_idx, span, 0), m_rows),
+    words = words_of(_words(u, u.a, _at(k_tile, False, extent, m_idx, span, 0), m_rows),
                      not k_upper)
     for array in arrays:
         if upper is not None:
             _on(MxuPrepOp(upper, u.rvl, u.fmt, True), array)
-        _on(MxuMatmulOp(lower, u.rvl, u.fmt, bool(latch)), array)
+        _on(MxuMatmulOp(words, u.rvl, u.fmt, bool(latch), lower=lower or None), array)
 
 
 def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False, array=0):
     """One vmatmul's rows of `array`, a register of f32 (of an int8 dot, int32) at a time (the lower N tile, then
-    the upper at R 2), added into C, the epilogue at the last; an odd N tile's upper half and rows past `m_rows`
-    are dropped. `dual`: arrays 0 and 1 hold the two K pairs' sums, which an int32 vpop adds as it takes them
-    (vpop.add) and singles are popped from each and added (the v6e's vpop.f32 of each, vadd.f32)."""
+    the upper at R 2 when the pair has one: else its vmatmul left none), added into C, the epilogue at the last;
+    rows past `m_rows` are dropped. `dual`: arrays 0 and 1 hold the two K pairs' sums, which an int32 vpop adds
+    as it takes them (vpop.add) and singles are popped from each and added (the v6e's vpop.f32 of each,
+    vadd.f32)."""
     from mlir.dialects import arith, vector
     pack = last and getattr(u, "dpack", None) is not None and m_rows == u.rows
     int32 = u.fmt == FORMAT_INT8
     held = {}
     for row in range(0, u.rows, u.words):
         live = max(0, min(u.words, m_rows - row))
-        for upper in (False, True)[:u.regs]:
+        for upper in (False, True)[:u.regs if n_upper else 1]:
             fmt = FORMAT_INT8 if int32 else FORMAT_F32
             got = bitcast(_on(MxuPopOp(u.word, u.rvl, upper, fmt), array, dual and int32).result, u.acc)
             if dual and not int32:
                 more = bitcast(_on(MxuPopOp(u.word, u.rvl, upper, fmt), 1).result, u.acc)
                 got = arith.AddFOp(got, more).result
-            if (upper and not n_upper) or not live:
+            if not live:
                 continue
             if live < u.words:
                 got = vector.ExtractStridedSliceOp(ir.VectorType.get([live], u.acc.element_type), got,
