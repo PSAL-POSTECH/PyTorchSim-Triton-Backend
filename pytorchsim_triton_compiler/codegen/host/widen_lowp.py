@@ -6,7 +6,7 @@ from mlir.ir import (
     DenseElementsAttr, F32Type, FloatAttr, InsertionPoint, IntegerAttr, IntegerType, MemRefType, Operation,
     RankedTensorType, StringAttr, TypeAttr, VectorType)
 
-from ...passes import pass_name
+from ...passes import forbidden_ops, pass_name
 from ...passes.conversion import fp8_to_zvfp8 as fp8
 from ...passes.utils.ir_utils import walk
 from ...targets.host import spad
@@ -220,7 +220,13 @@ def _globals(module):
 
 
 def run(module, **_):
-    """Every cast and bf16 op over a bf16 or an fp8 as integer and f32 ops; fp8 left in the types as i8."""
+    """Every cast and bf16 op over a bf16 or an fp8 as integer and f32 ops; fp8 left in the types as i8. The first pass
+    of the host's codegen: refused when a pytorchsim op is left, the target having lowered every one but
+    program_id, which pytorchsim_to_llvm lowers."""
+    left = forbidden_ops(("pytorchsim.*", "-pytorchsim.program_id"), module)
+    if left:
+        raise RuntimeError(f"{NAME}: the host target left {', '.join(f'{n} x{c}' for n, c, _ in left)}, which the "
+                           f"codegen does not lower. First one: {left[0][2]}")
     for op in walk(module.operation):
         if op.name in ("arith.extf", "arith.truncf"):
             _cast(op)

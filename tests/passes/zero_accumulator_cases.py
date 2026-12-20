@@ -14,7 +14,7 @@ from pytorchsim_triton_compiler import toolchain  # noqa: E402
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu.pytorchsim_tpu import MxuPopOp  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import lower_matmul  # noqa: E402
+from pytorchsim_triton_compiler.targets.tpu import lower_dot  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 
 CASES_DIR = os.path.join(ROOT, "tests", "cases")
@@ -49,7 +49,7 @@ def _lower(m):
     """(accumulator roots, every loop store into one of them after the matmul lowering) for module `m`."""
     roots = {_root(o.operands[2]) for o in walk(m.operation) if o.name == "pytorchsim.dot"}
     assert roots, "no dot"
-    lower_matmul.run(m, subtarget=machine.subtarget())
+    lower_dot.run(m, subtarget=machine.subtarget())
     assert m.operation.verify()
     inits = [o for o in walk(m.operation)
              if o.name == "affine.vector_store" and _root(o.operands[1]) in roots]
@@ -120,7 +120,7 @@ def a_loaded_accumulator_adds_every_pop():
 
 
 def a_k_loop_s_first_trip_writes_its_pops_and_the_fill_goes():
-    """K = 2 * BK: the loop's two trips come out of it (lower_matmul's _peel_k_loops), the first a
+    """K = 2 * BK: the loop's two trips come out of it (lower_dot's _peel_k_loops), the first a
     dot whose C its fill proves zero, so its pops are written and the fill goes; the second's pops
     are added. (A loop that carries its C kept its fill and added every pop before the peel.)"""
     with tempfile.TemporaryDirectory() as d, ir.Context() as ctx, ir.Location.unknown():

@@ -1,4 +1,4 @@
-"""pytorchsim-lower-dma: every pytorchsim.wait erased and every pytorchsim.transfer a copy done where it is issued, from
+"""pytorchsim-lower-transfer: every pytorchsim.transfer a copy done where it is issued, from
 what the op states (any rank, cut, piece subview, bounds, pad, runtime strides, gather index), over the host's memory
 for the scratchpad (spad.py)."""
 from mlir.dialects import arith, memref, scf
@@ -18,13 +18,13 @@ UINT16 = 0xFFFF
 
 
 def run(module, vectorlane=None, **_):
-    """The waits erased, then each transfer replaced by its copy loops, refused when it moves a pointer tile
-    (absolute addresses) or a sub-tiled walk."""
+    """Each transfer replaced by its copy loops, refused when it moves a pointer tile (absolute addresses) or a sub-tiled
+    walk, or when a pytorchsim.wait reaches it: no pass the host runs places one."""
     if vectorlane is None:
         raise ValueError(f"{NAME} needs the lane count: pass vectorlane=machine.VECTORLANE_SIZE.")
     top = module.operation.regions[0].blocks[0]
-    for w in [o.operation for o in walk_ops(top) if o.operation.name == WaitOp.OPERATION_NAME]:
-        w.erase()
+    for w in (o for o in walk_ops(top) if o.operation.name == WaitOp.OPERATION_NAME):
+        raise NotImplementedError(f"{NAME}: a wait reached the host, which has none to place: {w}")
     for op in [o.operation for o in walk_ops(top) if o.operation.name == TransferOp.OPERATION_NAME]:
         facts = TransferFacts(op)
         if facts.pointer_tile:

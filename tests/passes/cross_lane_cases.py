@@ -15,7 +15,7 @@ LANES = 32
 
 def _window_pairs(n, offset, into):
     """The (from, to) pairs of a `n`-wide tile copied into (or cut out of) a longer one at
-    `offset`, as lower_convert builds them before the fold: (lane axis, in-bank)."""
+    `offset`, as lower_convert_layout builds them before the fold: (lane axis, in-bank)."""
     pairs = [((i, 0), (offset + i, 0)) for i in range(n)]
     return pairs if into else [(t, f) for f, t in pairs]
 

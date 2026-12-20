@@ -1,5 +1,5 @@
 """schedule_mxu_stream: where each op of a block that drives the matrix unit is issued, its unit ops
-(mxu.*) in lower_matmul's order so their lag bound holds. They take and give registers only: a bank
+(mxu.*) in lower_dot's order so their lag bound holds. They take and give registers only: a bank
 access moves past them, and past another it cannot alias."""
 import functools
 import heapq

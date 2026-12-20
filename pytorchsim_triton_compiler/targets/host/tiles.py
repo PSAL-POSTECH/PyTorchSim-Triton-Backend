@@ -1,10 +1,10 @@
 """What the host target's whole-tile rules share: where an element of a scratchpad tile sits in the host's plain memory
-(a scratchpad tile is lane-banked: row i0 of it in lane i0 % lanes, trip i0 // lanes), loops over a tile's extents, and a dot operand widened once."""
-from mlir.dialects import arith, memref, scf
+(a scratchpad tile is lane-banked: row i0 of it in lane i0 % lanes, trip i0 // lanes), loops over a tile's extents, a dot operand widened once, and the addresses of a strided access's elements."""
+from mlir.dialects import arith, llvm, memref, scf
 from mlir.ir import (
-    AffineDimExpr, FloatType, IndexType, InsertionPoint, IntegerType, MemRefType, Operation, VectorType)
+    AffineDimExpr, FloatType, IndexType, InsertionPoint, IntegerAttr, IntegerType, MemRefType, Operation, VectorType)
 
-from ...passes.utils.ir_utils import strides_and_offset
+from ...passes.utils.ir_utils import elem_bytes, strides_and_offset
 from . import spad
 
 NAME = "pytorchsim-host-tiles"
@@ -171,3 +171,28 @@ def delinear(c, sizes):
 def by(name, a, b):
     from mlir.ir import Operation
     return Operation.create(name, results=[a.type], operands=[a, b]).results[0]
+
+
+def strided_elements(op, mem, indices, vt):
+    """([the i64 address of each of the `count` elements a strided access of vector type `vt` through `mem` at `indices`
+    touches], their pointer type), `stride` elements apart: llc of the host crashes on llvm's vp.strided intrinsics, so
+    the access is one scalar access per element."""
+    from mlir.ir import ShapedType
+    idx, i64 = IndexType.get(), IntegerType.get_signless(64)
+    esize = elem_bytes(vt.element_type)
+    so = strides_and_offset(mem)
+    if so is None or ShapedType.get_dynamic_stride_or_offset() in list(so[0]) + [so[1]]:
+        raise NotImplementedError(f"a strided access through a memref with no static layout: {op}")
+    count = min(IntegerAttr(op.attributes["count"]).value, vt.shape[0])
+    stride = IntegerAttr(op.attributes["stride"]).value
+
+    def cst(ty, v):
+        return arith.ConstantOp(ty, IntegerAttr.get(ty, v)).result
+    off = cst(idx, so[1])
+    for i, st in zip(indices, so[0]):
+        off = arith.AddIOp(off, arith.MulIOp(i, cst(idx, st)).result).result
+    addr = arith.AddIOp(memref.ExtractAlignedPointerAsIndexOp(mem).result,
+                        arith.MulIOp(off, cst(idx, esize)).result).result
+    base = arith.IndexCastOp(i64, addr).result
+    return [llvm.IntToPtrOp(llvm.PointerType.get(0), arith.AddIOp(base, cst(i64, k * stride * esize)).result).result
+            for k in range(count)]

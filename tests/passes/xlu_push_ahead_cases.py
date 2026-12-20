@@ -1,4 +1,4 @@
-"""lower_xlu_moves pushes every round of a permute before its first pop when the machine states the
+"""lower_convert_layout pushes every round of a permute before its first pop when the machine states the
 cross-lane unit's queue; without it, each pop follows its push and says why.
     python3 tests/passes/xlu_push_ahead_cases.py   exit 0 iff all hold"""
 import os
@@ -17,8 +17,8 @@ from pytorchsim_triton_compiler.contract import target as _target  # noqa: E402
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu.pytorchsim_tpu import XluPopOp, XluPushOp  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu.xlu_move import QUEUE_KEY  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu.lower_xlu_moves import XLU_PIPELINE  # noqa: E402
+from pytorchsim_triton_compiler.targets.tpu.xlu import QUEUE_KEY  # noqa: E402
+from pytorchsim_triton_compiler.targets.tpu.lower_convert_layout import XLU_PIPELINE  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 
 KERNEL = os.path.join(ROOT, "tests", "cases", "mechanism", "ops", "ops_cumsum_bool_promoted.py")
@@ -57,7 +57,7 @@ def _lowered(queue):
                         "--workdir", w, "--to", "target-specific"], env=env, check=False,
                        capture_output=True)
         out = [f for f in sorted(os.listdir(os.path.join(w, "passes/3-target-specific")))
-               if f.endswith("-tpu-lower-xlu-moves.mlir")]
+               if f.endswith("-tpu-lower-convert-layout.mlir")]
         with ir.Context() as ctx, ir.Location.unknown():
             ctx.allow_unregistered_dialects = True
             m = ir.Module.parse(open(os.path.join(w, "passes/3-target-specific", out[0])).read())

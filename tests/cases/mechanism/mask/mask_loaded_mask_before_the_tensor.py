@@ -2,10 +2,9 @@
 `x[lane - 64]` with lanes 0..63 masked. The mask stays an element mask, so the load is a full-extent box that
 starts 64 elements before its tensor (placed first, so below DRAM), its first element masked off.
 
-WHAT BREAKS IT: a transfer whose mask selects among its elements after the move seeded as moving its first
-element, its DRAM offset inside its argument. Here the offset is -64 against [0, 63]: the interval is empty and
-simplify-index-arithmetic's worklist narrowed forever. The transfer now says `element_masked`, and the box
-read must not touch memory below the tensor.
+WHAT BREAKS IT: a transfer whose mask selects among its elements after the move taken as moving its first
+element, its DRAM offset inside its argument. Here the offset is -64 against [0, 63]: the interval is empty. The
+transfer says `element_masked`, and the box read must not touch memory below the tensor.
 """
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(

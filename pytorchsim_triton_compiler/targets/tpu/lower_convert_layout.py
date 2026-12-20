@@ -1,25 +1,27 @@
-"""lower_xlu_moves: every `pytorchsim_tpu.xlu_move` -- the tpu target's own op, minted by lower_convert --
-onto the cross-lane unit (tpu::Xlu): its pushes and pops, as the rounds written on it."""
+"""lower_convert_layout: every `pytorchsim.convert_layout` onto one move of the cross-lane unit (tpu::Xlu), as
+its xlu set_pattern, pushes and pops, or into the DMA load it copies when that load's chunks cost less; one from
+a buffer every lane holds is each lane's copy from its own bank (lower_in_bank). A convert no XLU op carries is
+refused -- the model has no other carrier for it."""
 
+import math
+
+from ...dialect import pytorchsim
 from .pytorchsim_tpu import XluPopOp, XluPushOp, XluSetPatternOp
 from ...passes.utils.bank_layout import get_rows_per_lane, bank_view, is_uniform, lane_size, view_lanes
-from ...passes.utils.ir_utils import build_trip_loop, const_index, elem_bits, transfer_read, transfer_write
-from ...passes.utils.ir_utils import walk_ops, zero_of
+from ...passes.utils.layout_convert import kind_of, pairs_of, physical_groups
+from ...passes.utils.ir_utils import build_trip_loop, const_index, elem_bits, funcs, name_of, op_of, transfer_read
+from ...passes.utils.ir_utils import transfer_write, walk, zero_of
 from ...passes.utils.vcix import bitcast, i64 as a64, word_vector
+from .lower_in_bank import lower_in_bank
 from .units import lane_number
 from .xlu import (
-    XLU_GATHER, XLU_PERMUTE, build_pop_rows, build_push_rows, build_row_loop, crossing_vector, crossing_words,
-    element_from_words, MAPPED, crossings_of, lane_runs, permute_runs, register_bits, round_rows, row_at)
-from .xlu_move import MODE_ATTR, OUTPUT_KEY, QUEUE_KEY, ROUNDS_ATTR, XLU_MOVE_OP, output_entries, refuse
-
-import math  # noqa: E402
+    OUTPUT_KEY, QUEUE_KEY, XLU_GATHER, XLU_PERMUTE, build_pop_rows, build_push_rows, build_row_loop, crossing_vector,
+    crossing_words, element_from_words, MAPPED, crossings_of, lane_runs, output_entries, permute_runs, refuse,
+    register_bits, round_rows, row_at)
 
 import mlir.ir as ir  # noqa: E402
-from ...passes import pass_name  # noqa: E402
 
-NAME = pass_name(__name__)
-
-FORBIDS = (XLU_MOVE_OP,)
+FORBIDS = (pytorchsim.ConvertLayoutOp.OPERATION_NAME,)
 
 MARKERS = FORBIDS
 
@@ -27,49 +29,172 @@ MARKERS = FORBIDS
 XLU_PIPELINE = "pytorchsim.xlu_pipeline"
 
 
-def run(module, *, subtarget, lmul=None, **_):
-    """Every xlu_move lowered where it stands, a push or a pop a group of `lmul` registers at most:
-    the kernel's LMUL, which a spill's retry narrows."""
+def run(module, *, subtarget, lmul=None, **_opts):
+    """Each convert, in the order it stands, onto its carrier, a push or a pop a group of `lmul` registers
+    at most: the kernel's LMUL, which a spill's retry narrows."""
     from ...driver.machine import ISA_MAX_LMUL
+    from ...passes.utils.ir_utils import LANES_ATTR, lanes_of_module
+    lanes = subtarget.vector_lanes
+    per_cycle = lanes_of_module(module) if LANES_ATTR in module.operation.attributes else None
     queue = int(subtarget.cp[QUEUE_KEY]) if QUEUE_KEY in subtarget.cp else None
-    moves = _xlu_moves_in(module)
-    cap = output_entries(subtarget) if moves else None
-    for move, mode in moves:
-        _lower_one_xlu_move(move, mode, subtarget.vector_lanes, subtarget.vlen_bits, cap, queue,
-                            ISA_MAX_LMUL if lmul is None else lmul)
+    converts = [op_of(o) for f in funcs(module) for o in walk(f.operation)
+                if name_of(o) == pytorchsim.ConvertLayoutOp.OPERATION_NAME]
+    cap = output_entries(subtarget) if converts else None
+    for op in converts:
+        _rewrite(op, lanes, subtarget.vlen_bits, per_cycle, cap, queue, ISA_MAX_LMUL if lmul is None else lmul)
     return module
 
 
-def _xlu_move_ends(move):
-    return move.operands[0], move.operands[1]
+def _rewrite(op, lanes, vlen, per_cycle, cap, queue, lmul):
+    """A convert from a UNIFORM buffer, which every lane holds, is each lane's copy from its own bank
+    when it writes each destination row it writes in every lane the destination holds there; any
+    other convert is one move of the cross-lane unit."""
+    from .xlu import XLU_PERMUTE, choose_mode
+    if lower_in_bank(op, lanes):
+        return
+    kind = kind_of(op)
+    src, dst = op.operands[0], op.operands[1]
+    s_shape, d_shape = list(src.type.shape), list(dst.type.shape)
+    pairs = pairs_of(op, kind, lanes)
+    src_uniform = is_uniform(src)
+    modes = {"modes": (XLU_PERMUTE,)} if "into_window" in op.attributes else {}
+    chosen = choose_mode(pairs, s_shape, d_shape, lanes, src_uniform, view_lanes(src), **modes)
+    if chosen is None:
+        raise NotImplementedError(f"a {kind} convert_layout no XLU move carries: {op}")
+    if not src_uniform and _absorbed_into_its_load(
+            op, _move_cost(chosen, src, dst, lanes, len(pairs), per_cycle)):
+        return
+    mode, plan = chosen
+    _lower_one_xlu_move(op.operation, mode, [tuple(r) for r in plan], lanes, vlen, cap, queue, lmul)
 
 
-def _lower_one_xlu_move(move, mode, lanes, vlen, cap, queue=None, lmul=1):
-    """`move` onto the unit. A permute is a move, its tile's result a slot an element pushed, so its tiles
-    are bounded by `cap` (the output queue's slots, OUTPUT_KEY); a gather's or a transpose's is an exchange,
-    whose result is a slot a lane, which the unit's output queue always holds."""
+def _move_cost(chosen, src, dst, lanes, moved, per_cycle):
+    """The unit's ideal cycles for the move, from the subtarget's cp keys and the runs the permute
+    emits (xlu.permute_runs), a permute's tile through the move stages (tpu_xlu_move_latency_cycles,
+    else tpu_xlu_fold_latency_cycles, as the unit reads them), its elements tpu_xlu_bytes_per_cycle
+    a cycle (one a cycle unsaid); another XLU op's elements over the lanes a cycle. The core's own instructions around the pushes and pops are not counted (#291). None when a
+    fact is unsaid."""
+    from mlir.ir import MemRefType
+    from ...driver import machine
+    from ...passes.utils.ir_utils import elem_bits
+    from .xlu import XLU_PERMUTE, crossing_bits, crossings_of, permute_runs, register_bits
+    mode, plan = chosen
+    if mode != XLU_PERMUTE:
+        return None if per_cycle is None else -(-moved // per_cycle)
+    t = machine.subtarget()
+    if "tpu_xlu_fold_latency_cycles" not in t.cp:
+        return None
+    latency = int(t.cp.get("tpu_xlu_move_latency_cycles", t.cp["tpu_xlu_fold_latency_cycles"]))
+    elt = MemRefType(src.type).element_type
+    # Elements a cycle, as the unit's rate(): bytes a cycle over an element of every lane, the element
+    # the crossing a push carries (crossing_bits: the element at its own width where the unit takes it,
+    # a wider one as its words).
+    per_bytes = int(t.cp.get("tpu_xlu_bytes_per_cycle", 0))
+    width = max(1, per_bytes // (t.vector_lanes * crossing_bits(elt) // 8)) if per_bytes else 1
+    crossings, _ = crossings_of(elem_bits(elt))
+    if not crossings:
+        return None
+    runs = permute_runs(plan, min(view_lanes(dst) or lanes, lanes), t.vlen_bits // register_bits(elt))
+    return latency + 1 + crossings * sum(-(-n // math.gcd(w, width)) + -(-n // w)
+                                         for _, (*_, n), w, _ in runs)
+
+
+def _absorbed_into_its_load(op, move_cost):
+    """The copy done by the one plain DMA load that fills its source, restated into its destination
+    (renumbered_per_axis), when that load's extra chunks at dma_load_latency_cycles each cost less
+    than the move; True when it was. The source buffer and its load go."""
+    from mlir.ir import InsertionPoint, Operation
+    from ...driver import machine
+    from ...passes.utils.descriptor import read_delinearization, contiguous_ranges
+    from ...passes.utils.ir_utils import attrs_of, int_array, producer
+    latency = machine.subtarget().dma_load_latency_cycles
+    src, dst = op.operands[0], op.operands[1]
+    groups = physical_groups(op)
+    load = _sole_plain_load(op) if groups is not None else None
+    if move_cost is None or latency is None or load is None:
+        return False
+    try:
+        restated = pytorchsim.renumbered_per_axis(load, groups, list(src.type.shape))
+    except NotImplementedError:
+        return False
+    attrs = {k: v for k, v in dict(attrs_of(load), **restated).items() if v is not None}
+    operands = list(load.operands)
+    operands[2] = dst
+    with InsertionPoint(op):
+        new = Operation.create(pytorchsim.TransferOp.OPERATION_NAME, operands=operands,
+                               attributes=attrs)
+    cut, shape = read_delinearization(new) or {}, list(dst.type.shape)
+    stride = list(int_array(new.attributes["dram_strides"]))
+    chunks = math.prod(len(contiguous_ranges(basis, shape[d], stride[d])) for d, basis in cut.items())
+    if (chunks - 1) * latency >= move_cost:
+        new.erase()
+        return False
+    alloc = producer(src)
+    for u in [_operation(u.owner) for u in src.uses if name_of(u.owner) == "memref.dealloc"]:
+        u.erase()
+    load.operation.erase()
+    op.operation.erase()
+    if not list(alloc.results[0].uses):
+        alloc.operation.erase()
+    return True
+
+
+_LOAD_ONLY = ("delinearize", "gather_dim", "chunk_sizes", "dyn_stride_axes", "offset_stride", "subview")
+
+
+def _sole_plain_load(op):
+    """The DMA load that is the only writer of the copy's fresh source, before it in its block, with no
+    cut, index tile or run-time stride (a mask renumbers or refuses); None for any other source."""
+    from ...passes.utils.ir_utils import producer
+    src = op.operands[0]
+    if name_of(producer(src)) != "memref.alloc":
+        return None
+    users = [_operation(u.owner) for u in src.uses]
+    loads = [u for u in users if name_of(u) == pytorchsim.TransferOp.OPERATION_NAME]
+    rest = [u for u in users if name_of(u) not in (pytorchsim.TransferOp.OPERATION_NAME,
+                                                     "memref.dealloc")]
+    if len(loads) != 1 or len(rest) != 1 or rest[0] != op.operation:
+        return None
+    load = loads[0]
+    if (load.operands[2] != src or not pytorchsim.is_load(load)
+            or any(a in load.attributes for a in _LOAD_ONLY) or any(
+                pytorchsim.operand_number(load, a) != pytorchsim.operand_number(load, b)
+                for a, b in (("gather_indices", "bounds"), ("dyn_strides", "dyn_offset_stride")))
+            or pytorchsim.operand_number(load, "dyn_offset_stride") != len(load.operands)
+            or load.block != op.operation.block):
+        return None
+    order = [_operation(o) for o in op.operation.block.operations]
+    at = lambda o: next(k for k, x in enumerate(order) if x == o)
+    return load.opview if at(load) < at(op.operation) else None
+
+
+def _operation(x):
+    return getattr(x, "operation", x)
+
+
+def _lower_one_xlu_move(move, mode, plan, lanes, vlen, cap, queue=None, lmul=1):
+    """`move`, a convert_layout, as the pushes and pops of the XLU move `mode` that carries it, by `plan`'s rounds.
+    A permute is a move, its tile's result a slot an element pushed, so its tiles are bounded by `cap` (the
+    output queue's slots, OUTPUT_KEY); a gather's or a transpose's is an exchange, whose result is a slot a
+    lane, which the unit's output queue always holds."""
     if mode == XLU_GATHER:
-        return _xlu_all_gather(move, lanes, vlen, lmul)
+        return _xlu_all_gather(move, mode, plan, lanes, vlen, lmul)
     if mode == XLU_PERMUTE:
-        return _xlu_permute(move, lanes, vlen, cap, queue, lmul)
-    src, dst = _xlu_move_ends(move)
+        return _xlu_permute(move, mode, plan, lanes, vlen, cap, queue, lmul)
+    src, dst = move.operands[0], move.operands[1]
     if not _xlu_end_is_contiguous(src, lanes) or not _xlu_end_is_contiguous(
             dst, lanes):
         return refuse(
             mode, move, "a lane's rows of one end of this move are not evenly "
             "spaced, so the bank has no single step to walk")
-    written = _get_written_rounds(move)
-    if written is None:
-        return refuse(mode, move, "no passes are written on it")
-    return _xlu_row_passes(move, lanes, vlen, mode, written, lmul)
+    return _xlu_row_passes(move, lanes, vlen, mode, plan, lmul)
 
 
-def _xlu_all_gather(move, lanes, vlen, lmul=1):
+def _xlu_all_gather(move, mode, plan, lanes, vlen, lmul=1):
     """Every pass reads depth j < rounds of the source and lands per // chunk chunks from its offset, `chunk *
     step` apart: in the destination when the last one ends inside it."""
-    mode = ir.StringAttr(move.attributes[MODE_ATTR]).value
     from mlir.dialects import arith
-    src, dst = _xlu_move_ends(move)
+    src, dst = move.operands[0], move.operands[1]
     bits = elem_bits(ir.MemRefType(src.type).element_type)
     crossings, why = crossings_of(bits)
     if not crossings:
@@ -78,11 +203,6 @@ def _xlu_all_gather(move, lanes, vlen, lmul=1):
     if got is None:
         return refuse(mode, move, "the shapes are not the unit's")
     n, per, chunk, elt = got
-    plan = _get_written_rounds(move)
-    if plan is None:
-        return refuse(
-            mode, move, "a destination lane does not spell the source in "
-            "the order one pass per value it holds delivers")
     i64 = ir.IntegerType.get_signless(64)
 
 
@@ -195,14 +315,7 @@ def _xlu_all_gather_shape(src, dst, lanes, per_reg):
     return n, per, chunk, elt
 
 
-def _get_written_rounds(op):
-    if ROUNDS_ATTR not in op.attributes:
-        return None
-    return [tuple(ir.DenseI64ArrayAttr(r))
-            for r in ir.ArrayAttr(op.attributes[ROUNDS_ATTR])]
-
-
-def _xlu_permute(move, lanes, vlen, cap, queue=None, lmul=1):
+def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None, lmul=1):
     """The move's rounds, each a push of rows and the pop that answers it, every push before the
     first pop: the unit's input queue drains into its stages with no pop, and it answers in order.
     The pushes before a pop are one tile, its result a slot an element pushed, so when they are more
@@ -213,9 +326,8 @@ def _xlu_permute(move, lanes, vlen, cap, queue=None, lmul=1):
     take it as they issue. A push takes a register group of the element; lane numbers (the pattern,
     the lanes a round writes) are i64, so a group of them is as wide as `lane_reg`. With no queue
     stated each pop follows its push, and the function says why on XLU_PIPELINE."""
-    mode = ir.StringAttr(move.attributes[MODE_ATTR]).value
     from mlir.dialects import arith
-    src, dst = _xlu_move_ends(move)
+    src, dst = move.operands[0], move.operands[1]
     if not _xlu_end_is_contiguous(src, lanes) or not _xlu_end_is_contiguous(
             dst, lanes):
         return refuse(
@@ -233,8 +345,7 @@ def _xlu_permute(move, lanes, vlen, cap, queue=None, lmul=1):
         dst_bank = bank_view(dst, lanes)
     depth = ir.MemRefType(dst_bank.type).shape[1]
     row = min(view_lanes(dst) or lanes, lanes)
-    rounds = _get_written_rounds(move)
-    if rounds is None or any(not 0 <= round_rows(r)[1] < depth for r in rounds):
+    if not rounds or any(not 0 <= round_rows(r)[1] < depth for r in rounds):
         return refuse(
             mode, move, "no rounds, or a round writes a destination row the bank "
             "does not have")
@@ -581,7 +692,7 @@ def _get_sweeps(plan):
 
 def _xlu_row_passes(move, lanes, vlen, mode, passes, lmul=1):
     from mlir.dialects import arith
-    src, dst = _xlu_move_ends(move)
+    src, dst = move.operands[0], move.operands[1]
     elt = ir.MemRefType(src.type).element_type
     bits = elem_bits(elt)
     crossings, why = crossings_of(bits)
@@ -615,10 +726,3 @@ def _xlu_row_passes(move, lanes, vlen, mode, passes, lmul=1):
                                lambda t, r: XluPopOp(t, r, mode).result, pad)
     move.erase()
     return True
-
-
-def _xlu_moves_in(module):
-    return [(o.operation, ir.StringAttr(o.operation.attributes[MODE_ATTR]).value)
-            for region in module.operation.regions for b in region.blocks
-            for o in walk_ops(b)
-            if o.operation.name == XLU_MOVE_OP]

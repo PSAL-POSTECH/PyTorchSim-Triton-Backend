@@ -8,8 +8,9 @@ from ...passes.utils.bank_layout import get_rows_per_lane, bank_view
 from .gather_in_bank import lower_gather_in_bank
 from ...passes.utils.ir_utils import const_index, elem_bits, transfer_read, transfer_write, walk_ops, zero_of
 from ...passes.utils.vcix import bitcast, i64 as a64, word_vector
-from .xlu import crossing_vector, crossing_words, crossings_of, element_from_words, register_bits
-from .xlu_move import OUTPUT_KEY, QUEUE_KEY, batches, output_entries, refuse
+from .xlu import (
+    OUTPUT_KEY, QUEUE_KEY, batches, crossing_vector, crossing_words, crossings_of, element_from_words, output_entries,
+    refuse, register_bits)
 
 import mlir.ir as ir  # noqa: E402
 from ...passes import pass_name  # noqa: E402

@@ -1,4 +1,4 @@
-"""lower_xlu_moves emits a permute's rows as the unit takes them: its bank
+"""lower_convert_layout emits a permute's rows as the unit takes them: its bank
 reads and writes are in bounds, read off the IR right after the pass.
     python3 tests/passes/xlu_permute_emission_cases.py   exit 0 iff all hold"""
 import os
@@ -33,7 +33,7 @@ def _after_cross_lane(kernel):
             subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
                             "--workdir", w, "--to", "target-specific"], check=False, capture_output=True)
             out = [f for f in sorted(os.listdir(os.path.join(w, "passes/3-target-specific")))
-                   if f.endswith("-tpu-lower-xlu-moves.mlir")]
+                   if f.endswith("-tpu-lower-convert-layout.mlir")]
             _DUMPS[kernel] = open(os.path.join(w, "passes/3-target-specific", out[0])).read()
     return _DUMPS[kernel]
 

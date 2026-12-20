@@ -118,5 +118,5 @@ SPEC = KernelSpec(
     # absorb_layout_ops takes it, no view reaches lower_to_vcix and this passes
     # vacuously.
     expect_ir={"2-target-independent.mlir": {"memref.collapse_shape": 1,
-                                   "pytorchsim_tpu.xlu_move": 0, "pytorchsim.distributed_reduction": 0}},
+                                   "pytorchsim.distributed_reduction": 0}},
 )

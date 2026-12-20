@@ -1,4 +1,4 @@
-"""lower_convert prices a copy of a fresh DMA load both ways: as its XLU move,
+"""lower_convert_layout prices a copy of a fresh DMA load both ways: as its XLU move,
 and as that load's extra chunks into the copy's destination; the cheaper one is what it emits.
     python3 tests/passes/lower_convert_cost_cases.py        exit 0 iff every case holds"""
 import os
@@ -13,7 +13,7 @@ from pytorchsim_triton_compiler import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from pytorchsim_triton_compiler.driver import machine  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import lower_convert, lower_dma  # noqa: E402,F401
+from pytorchsim_triton_compiler.targets.tpu import lower_convert_layout, lower_dma  # noqa: E402,F401
 from pytorchsim_triton_compiler.passes.utils.descriptor import read_delinearization  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 
@@ -40,7 +40,7 @@ HOLD = 27    # cycles a DMA load holds the engine, on the machine these cases st
 
 
 def _lowered(g, d):
-    """gqa's repeat of each of 128 / g kv rows g times, d wide, through lower-convert: (the moves,
+    """gqa's repeat of each of 128 / g kv rows g times, d wide, through lower-convert-layout: (the moves,
     the cut transfers' chunks, the transfers' destination shapes)."""
     from mlir.ir import MemRefType, Module
     from pytorchsim_triton_compiler.contract import target
@@ -50,9 +50,18 @@ def _lowered(g, d):
     machine._LAZY["SUBTARGET"] = target.parse(dict(said, dma_load_latency_cycles=HOLD), "<case>")
     kv = 128 // g
     m = Module.parse(_MOD.format(n=kv * d, kv=kv, g=g, d=d))
-    lower_convert.run(m, subtarget=machine.subtarget())
+    moves, lower_one = [], lower_convert_layout._lower_one_xlu_move
+
+    def record(*args):
+        moves.append(args)
+        return lower_one(*args)
+    lower_convert_layout._lower_one_xlu_move = record
+    try:
+        lower_convert_layout.run(m, subtarget=machine.subtarget())
+    finally:
+        lower_convert_layout._lower_one_xlu_move = lower_one
     ops = list(walk(m.operation))
-    moves = sum(1 for o in ops if o.name == "pytorchsim_tpu.xlu_move")
+    moves = len(moves)
     tx = [o for o in ops if o.name == "pytorchsim.transfer"]
     cut = [read_delinearization(o) for o in tx]
     return moves, cut, [list(MemRefType(o.operands[2].type).shape) for o in tx]
@@ -60,7 +69,7 @@ def _lowered(g, d):
 
 def a_copy_its_load_does_in_fewer_cycles_becomes_that_load():
     """g = 16, d = 64: the load into the [128, 64] destination is 8 chunks, 7 * 27 cycles more, and
-    the move 394 cycles. Breaks if lower-convert always moves a copy."""
+    the move 394 cycles. Breaks if lower-convert-layout always moves a copy."""
     moves, cut, shapes = _lowered(16, 64)
     assert moves == 0 and shapes == [[128, 64]] and cut[0] is not None, (moves, cut, shapes)
 
@@ -77,8 +86,8 @@ KERNEL = os.path.join(ROOT, "tests", "cases", "mechanism", "ops", "ops_xlu_all_g
 
 
 def _moves_on(rate_times):
-    """(moves, cut transfers) in KERNEL's 08-transformed.mlir, compiled for the suite's machine with a load
-    holding the DMA engine HOLD cycles and its RATE_KEY `rate_times` as high."""
+    """(moves, cut transfers) in KERNEL's IR after lower-convert-layout, compiled for the suite's machine with
+    its RATE_KEY `rate_times` as high: a move is one pop of the unit's, each copy of this kernel one pop."""
     import subprocess
     import tempfile
     import yaml
@@ -92,10 +101,10 @@ def _moves_on(rate_times):
         yaml.safe_dump(m, open(machine, "w"))
         w = os.path.join(d, "w")
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), KERNEL,
-                        "--workdir", w, "--to", "transform"], check=False, capture_output=True,
-                       env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=machine))
-        ir = open(os.path.join(w, "08-transformed.mlir")).read()
-    return ir.count("pytorchsim_tpu.xlu_move"), ir.count("cut = ")
+                        "--workdir", w, "--to", "target-specific", "--dump-passes"], check=False,
+                       capture_output=True, env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=machine))
+        ir = open(os.path.join(w, "passes", "3-target-specific", "02-tpu-lower-convert-layout.mlir")).read()
+    return ir.count("pytorchsim_tpu.xlu.pop"), ir.count("delinearize = ")
 
 
 def a_faster_unit_keeps_the_moves_its_machine_folds_into_the_load():

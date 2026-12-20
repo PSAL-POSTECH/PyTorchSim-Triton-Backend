@@ -1,5 +1,5 @@
 """f32 loads cast to bf16, M=1 N=32 K=32 in BK=16 dots: one row of A times B is a vector op, which the matrix unit
-refuses by name. Breaks if lower_matmul takes M=1 onto the array; on the tree before the M=1 rule
+refuses by name. Breaks if lower_dot takes M=1 onto the array; on the tree before the M=1 rule
 it was refused too, for a one-word register tail, so this pins the refusal, not its reason."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 from pytorchsim_triton_compiler.contract.stop import Reason, Stop
@@ -63,6 +63,6 @@ SPEC = KernelSpec(
     make_inputs=make_inputs,
     rtol=2e-2, atol=2e-2,
     expect="refuse", expect_stop=Stop("target-specific", Reason.MATRIX_UNIT_ONE_ROW),
-    expect_why="pytorchsim-lower-matmul: M=1 is one row of A times B, a vector op and not "
+    expect_why="pytorchsim-lower-dot: M=1 is one row of A times B, a vector op and not "
                "one for the matrix unit; the harness does not match the message, read it in stage.log",
 )

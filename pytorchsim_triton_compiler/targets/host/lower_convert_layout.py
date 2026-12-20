@@ -1,4 +1,4 @@
-"""pytorchsim-lower-convert: every pytorchsim.convert_layout as loops over the tiles' banks, each element of the walk
+"""pytorchsim-lower-convert-layout: every pytorchsim.convert_layout as loops over the tiles' banks, each element of the walk
 (layout_convert.pairs_of's: the destination's logical shape, the window's smaller side, or the flat logical order of a
 reshape) read at its logical place in the source and written at its logical place in the destination."""
 from mlir.dialects import arith, memref

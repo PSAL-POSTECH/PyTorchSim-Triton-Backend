@@ -45,6 +45,6 @@ SPEC = KernelSpec(
           Arg("o", OUT, "int64", (Y,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
     # ONE GATHER AND NO ROUND TRIP.
-    expect_ir={"passes/3-target-specific/04-tpu-lower-convert.mlir": {'mode = "gather"': 1,
+    expect_ir={"passes/3-target-specific/02-tpu-lower-convert-layout.mlir": {'mode = "gather"': 4,
                                        'mode = "transpose"': 0}},
 )

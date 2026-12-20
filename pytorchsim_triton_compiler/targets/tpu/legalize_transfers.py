@@ -1,6 +1,7 @@
-"""pytorchsim-legalize-transfers: a transfer of more axes than the provider's DMA_DIMS
-is folded, peeled into affine.for loops, or both, whichever issues fewest DMAs; a cut transfer, so
-fitted, becomes one transfer per run of its cut axes, moving its `subview` from that run's DRAM."""
+"""pytorchsim-legalize-transfers: every transfer takes its semaphore and wait (place_waits), then a transfer of
+more axes than the provider's DMA_DIMS is folded, peeled into affine.for loops, or both, whichever issues
+fewest DMAs; a cut transfer, so fitted, becomes one transfer per run of its delinearized axes, moving its `subview`
+from that run's DRAM."""
 
 import itertools
 import math
@@ -10,8 +11,9 @@ from ...contract.stop import Reason, Refusal
 
 from ...dialect.pytorchsim import (
     TransferOp, is_load, moved_shape, operand_number, renumber_per_axis, renumbered_per_axis, restated)
-from ..utils.descriptor import TransferFacts, contiguous_ranges
-from ..utils.ir_utils import int_array, strides_and_offset, walk
+from ...passes.utils.descriptor import TransferFacts, contiguous_ranges
+from ...passes.utils.ir_utils import int_array, strides_and_offset, walk
+from . import place_waits
 
 MARKERS = (TransferOp.OPERATION_NAME,)
 
@@ -19,6 +21,12 @@ Fit = namedtuple("Fit", "peeled groups dmas")
 
 
 def run(module, *, descriptor_dims, **_):
+    """Place the semaphores and waits, then fit the transfers to the descriptor."""
+    place_waits.run(module)
+    fit(module, descriptor_dims=descriptor_dims)
+
+
+def fit(module, *, descriptor_dims):
     """Fit every transfer of `module` whose tile has more axes than the descriptor has dims, and
     split every cut transfer into its chunks."""
     for op in [o for o in walk(module.operation) if o.name == TransferOp.OPERATION_NAME]:
@@ -73,7 +81,7 @@ def _split_delinearized(tx, dims):
 
 def _static_bounds(tx):
     """{delinearized axis: its bounds' [lo, hi) held to the axis}, refusing bounds a runtime value bounds."""
-    from ..utils.ir_utils import const_int
+    from ...passes.utils.ir_utils import const_int
     out = {}
     for d, lo, hi in tx.masked_pairs:
         if d not in tx.delinearize:

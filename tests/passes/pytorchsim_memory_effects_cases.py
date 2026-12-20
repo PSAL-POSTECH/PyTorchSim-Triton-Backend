@@ -100,12 +100,6 @@ def a_fold_into_a_buffer_keeps_the_load_inside():
     assert _in_loop(m, "affine.vector_load"), m
 
 
-def an_xlu_move_into_a_buffer_keeps_the_load_inside():
-    m = _licm(_loop(f'    "pytorchsim_tpu.xlu_move"(%s, %m) <{{mode = "permute"}}>'
-                    f' : ({BUF}, {BUF}) -> ()\n' + LOAD_M))
-    assert _in_loop(m, "affine.vector_load"), m
-
-
 def _count(text, pipeline, name):
     m = ir.Module.parse(text)
     PassManager.parse(pipeline).run(m.operation)
@@ -185,7 +179,6 @@ CASES = [a_direction_is_the_enum_load_or_store_and_nothing_else,
          copy_reading_a_buffer_lets_its_load_leave,
          dot_accumulates_into_init_keeps_the_store_inside,
          a_fold_into_a_buffer_keeps_the_load_inside,
-         an_xlu_move_into_a_buffer_keeps_the_load_inside,
          unused_tensor_mvin_survives_canonicalize,
          twin_tensor_mvins_are_not_merged,
          unused_tensor_dot_and_copy_survive,

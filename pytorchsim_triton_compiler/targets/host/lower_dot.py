@@ -1,4 +1,4 @@
-"""pytorchsim-lower-matmul: every pytorchsim.dot as loops over the host's memory, init += A x B with the products summed from zero
+"""pytorchsim-lower-dot: every pytorchsim.dot as loops over the host's memory, init += A x B with the products summed from zero
 in f32 (i32 for an integer tile); a unit-stride output dim accumulates a row of products per k as one vector."""
 from mlir.dialects import arith, memref, scf, vector
 from mlir.ir import (

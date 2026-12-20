@@ -24,7 +24,7 @@ EXTENSIONS = {
     "zvfbfmin": ("+zvfbfmin", None, "zvfbfmin"),
     # QEMU's fp8 at SEW=8 (format from vtype.altfmt); llc only assembles it, through Zvfofp8min's
     # vfncvt.f.f.q and e8alt, so the C wrapper's gcc takes none.
-    "zvfofp8min": ("+experimental-zvfofp8min", None, "zvfofp8min"),
+    "zvfp8": ("+experimental-zvfofp8min", None, "zvfp8"),
     "spad-vector-memory": ("+spad-vector-memory", None, None),
 }
 
@@ -40,10 +40,7 @@ _CANONICAL = "imafdgqlcbkjtpvh"
 # The machine file's mapping of the keys the compiler reads and TOGSim does not.
 COMPILER_KEY = "compiler"
 
-# The isa extension of the 8-bit float converts (fp8_to_zvfp8 emits its instructions).
-FP8_EXTENSION = "zvfofp8min"
-
-# The cp key of the registers a matrix-unit operand spans (lower_matmul builds its stream for it).
+# The cp key of the registers a matrix-unit operand spans (lower_dot builds its stream for it).
 MXU_REGISTERS_KEY = "tpu_mxu_registers"
 
 
@@ -160,11 +157,10 @@ class Subtarget:
         if self.vector_registers <= 0:
             bad.append(f"vpu_vector_registers={self.vector_registers} is not positive")
         if not isinstance(self.cp, dict) or not all(
-                isinstance(k, str) and (_scalar(v) or isinstance(v, dict) and all(
-                    isinstance(name, str) and _scalar(member) for name, member in v.items()))
+                isinstance(k, str) and isinstance(v, (int, float, str)) and not isinstance(v, bool)
                 for k, v in self.cp.items()):
             bad.append(f"coprocessor={self.cp!r} is not a mapping of the model's keys to numbers or "
-                       f"strings, or to a mapping of them one level deep")
+                       f"strings")
         if not isinstance(self.gem5, dict) or not all(
                 isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)
                 for k, v in self.gem5.items()):
@@ -242,13 +238,15 @@ class Subtarget:
             scope = said
             for part in outer:
                 scope = scope.setdefault(part, {})
-            scope[last] = copy.deepcopy(value)
+            scope[last] = list(value) if isinstance(value, list) else \
+                dict(value) if isinstance(value, dict) else value
         return said
 
-    def _model_description(self):
-        """This same machine as a machine description states it to QEMU and gem5, {key: text, or {member: text}
-        for a key of the coprocessor block whose value is a mapping}: the isa and the core's keys, the core clock
-        and the gem5 block's keys (gem5's machine reads them), then the coprocessor block as it is."""
+    def model_settings(self):
+        """This same machine as the accelerator model reads it: the flat {key: text} a machine description
+        is to QEMU and gem5 (each scalar's text; gem5's machine hands the model these): the isa and the
+        core's keys, the core clock and the gem5 block's keys (gem5's machine reads them), then the
+        coprocessor block as it is. write_model_yaml writes it; cp_model.units creates the model with it."""
         said = {"isa": self.isa_string(),
                 "vpu_num_lanes": str(self.vector_lanes),
                 "vpu_spad_size_kb_per_lane": str(self.spad_size // 1024),
@@ -259,46 +257,16 @@ class Subtarget:
         for key, value in list(self.gem5.items()) + list(self.cp.items()):
             if key in said:
                 raise TargetError(f"{self.name}: {key} is stated twice in the model's machine description")
-            said[key] = {name: _text(member) for name, member in value.items()} if isinstance(value, dict) \
-                else _text(value)
-        return said
-
-    def model_settings(self):
-        """This same machine as the accelerator model reads it: the flat {key: text} QEMU and gem5 hand the model
-        of a machine description (each scalar's text, and a mapping's as one entry `key.member` a member:
-        Coprocessor examples/machine_description.py). cp_model.units creates the model with it."""
-        said = {}
-        for key, value in self._model_description().items():
-            for name, text in ({f"{key}.{m}": t for m, t in value.items()} if isinstance(value, dict)
-                               else {key: value}).items():
-                if name in said:
-                    raise TargetError(f"{self.name}: {name} is stated twice in the model's machine description")
-                said[name] = text
+            said[key] = value if isinstance(value, str) else json.dumps(value)
         return said
 
     def write_model_yaml(self, path):
-        """The machine description as a YAML file, for QEMU's and gem5's --machine-config, which hand the model
-        model_settings() of it: each text plain where YAML reads it back as itself, else quoted; a mapping as a
-        block of its members."""
-        def written(text):
-            return text if _plain(text) else json.dumps(text)
+        """model_settings() as a YAML file, for QEMU's and gem5's --machine-config: each text plain where
+        YAML reads it back as itself, else quoted."""
         with open(path, "w") as f:
-            for key, value in self._model_description().items():
-                if isinstance(value, dict):
-                    f.write(f"{key}:\n" + "".join(f"  {name}: {written(text)}\n" for name, text in value.items()))
-                else:
-                    f.write(f"{key}: {written(value)}\n")
+            for key, text in self.model_settings().items():
+                f.write(f"{key}: {text if _plain(text) else json.dumps(text)}\n")
         return path
-
-
-def _scalar(value):
-    """Whether `value` is one the model is handed as text: a number or a string."""
-    return isinstance(value, (int, float, str)) and not isinstance(value, bool)
-
-
-def _text(value):
-    """The text the model is handed of a machine file's scalar: a string as it is, a number as it is written."""
-    return value if isinstance(value, str) else json.dumps(value)
 
 
 def _plain(text):

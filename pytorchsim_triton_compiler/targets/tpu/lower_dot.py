@@ -1,4 +1,4 @@
-"""lower_matmul: every pytorchsim.dot onto the matrix unit (tpu/mxu.hpp), an array R lane tiles wide and deep
+"""lower_dot: every pytorchsim.dot onto the matrix unit (tpu/mxu.hpp), an array R lane tiles wide and deep
 (R from the machine file) fed by vmatprep/vmatpush/vmatmul and drained by vpop."""
 import sys
 from collections import namedtuple

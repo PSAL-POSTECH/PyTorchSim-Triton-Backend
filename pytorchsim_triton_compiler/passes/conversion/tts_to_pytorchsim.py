@@ -200,7 +200,7 @@ class _Ctx:
 
     def transfer(self, dram, dram_offset, scratchpad, attrs, index=None, masked=(),
                  fill=None, strides=(), offset_stride=None):
-        """One transfer, async from the start: place-transfer-waits gives it its semaphore and its wait."""
+        """One transfer, async from the start: legalize-transfers gives it its semaphore and its wait."""
         from mlir.ir import RankedTensorType
         yields = (isinstance(scratchpad.type, RankedTensorType) and "direction" in attrs
                   and is_load_kind(direction_in(attrs["direction"])))

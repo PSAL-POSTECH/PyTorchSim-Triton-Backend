@@ -35,8 +35,8 @@ def the_tpu_target_is_the_v6e_s_and_the_passes_that_ask_it_open_to_custom():
     t = tpu.TpuTarget()
     assert lower.TARGET_LOWER in lower.custom_passes()
     assert [m.__name__.rsplit('.', 1)[-1] for m in t.LOWER_PASSES] == [
-        "lower_convert", "lower_matmul", "lower_vector_functions", "lower_distributed_reduction", "lower_gather",
-        "lower_xlu_moves", "lower_round_convert", "lower_extremes", "schedule_mxu_stream",
+        "lower_convert_layout", "lower_dot", "lower_vector_functions", "lower_lane_id", "lower_distributed_reduction",
+        "lower_gather", "lower_extremes", "legalize_transfers", "schedule_mxu_stream",
         "schedule_vpu_stream"], t.LOWER_PASSES
 
 
@@ -127,7 +127,7 @@ def a_target_that_writes_only_the_abstract_members_runs_a_kernel_that_needs_no_u
 
 def a_unit_op_the_target_does_not_lower_is_refused_by_the_pass_that_asks_it():
     said = _minimal("smoke/gemm.py")
-    assert "the target's LOWER_PASSES (pytorchsim-lower-convert) left" in said, said[-3000:]
+    assert "the target's LOWER_PASSES (pytorchsim-lower-convert-layout) left" in said, said[-3000:]
     assert "pytorchsim.dot" in said, said[-3000:]
 
 
@@ -160,17 +160,18 @@ def the_stage_list_and_the_log_name_the_passes_that_ask_the_target():
     env = dict(os.environ, PYTORCHSIM_COMPILE_TARGET="tpuv6e")
     out = subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"),
                           "--list-stages"], env=env, capture_output=True, text=True).stdout
-    assert ("pytorchsim-lower-convert -> pytorchsim-lower-matmul -> pytorchsim-lower-vector-functions -> "
-            "pytorchsim-lower-distributed-reduction -> pytorchsim-lower-gather -> pytorchsim-lower-xlu-moves -> "
-            "pytorchsim-lower-round-convert -> pytorchsim-lower-extremes -> pytorchsim-schedule-mxu-stream -> "
-            "pytorchsim-schedule-vpu-stream -> pytorchsim-place-transfer-waits") in out, out
+    assert ("pytorchsim-lower-convert-layout -> pytorchsim-lower-dot -> pytorchsim-lower-vector-functions -> "
+            "pytorchsim-lower-lane-id -> "
+            "pytorchsim-lower-distributed-reduction -> pytorchsim-lower-gather -> "
+            "pytorchsim-lower-extremes -> pytorchsim-legalize-transfers -> pytorchsim-schedule-mxu-stream -> "
+            "pytorchsim-schedule-vpu-stream") in out, out
     assert "-> 3-target-specific.mlir" in out and "convert-to-vcix -> convert-pytorchsim-extern-to-vcix -> " in out, out
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"),
                         os.path.join(ROOT, "tests", "cases", "smoke", "gemm.py"), "--workdir", d,
                         "--to", "target-specific"], env=env, capture_output=True, check=True)
         log = open(os.path.join(d, "stage.log")).read()
-    assert "[target-specific] TO_CUSTOM for tpuv6e " in log and "pytorchsim-lower-matmul" in log
+    assert "[target-specific] TO_CUSTOM for tpuv6e " in log and "pytorchsim-lower-dot" in log
 
 
 def a_target_s_dialect_is_registered_from_its_own_directory():

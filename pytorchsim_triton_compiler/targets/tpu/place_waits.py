@@ -1,4 +1,4 @@
-"""pytorchsim-place-transfer-waits: every transfer, async since convert-tts-to-pytorchsim made it, takes its
+"""place_waits: every transfer, async since convert-tts-to-pytorchsim made it, takes its
 semaphore and its wait where the tile is first needed (whole-tile loads started together: where the first is),
 among the final readers (once the target's ops are its unit ops, before the descriptor cuts a transfer);
 a store in flight is waited before its free."""
@@ -6,13 +6,8 @@ a store in flight is waited before its free."""
 import math
 
 from ...dialect import pytorchsim
-from ..utils.ir_utils import ends_lifetime, is_memref, name_of, op_of, reads_through_this_operand, trip_count
-from ..utils.ir_utils import walk, writes_through_this_operand
-from .. import pass_name
-
-NAME = pass_name(__name__)
-
-MARKERS = (pytorchsim.TransferOp.OPERATION_NAME,)
+from ...passes.utils.ir_utils import ends_lifetime, is_memref, name_of, op_of, reads_through_this_operand, trip_count
+from ...passes.utils.ir_utils import walk, writes_through_this_operand
 
 _LOOP_OPS = ("scf.for", "affine.for", "scf.while")
 _BRANCH_OPS = ("scf.if", "scf.index_switch")

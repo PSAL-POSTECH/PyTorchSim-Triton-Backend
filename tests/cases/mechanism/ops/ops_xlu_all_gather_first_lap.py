@@ -11,7 +11,7 @@ passes carry one value per lane into every lane; `gather_rounds` used to run the
 lane-full of the destination (`laps * rows` passes reading the same source depths `i % rows`),
 so every pass past the first lap re-sent what the first had delivered. Now the passes stop at the
 first lap and each lane copies its own first lap in-lane, a register group at a time
-(`lower_xlu_moves._copy_first_lap`). The source depths a pass reads and the offsets it writes are
+(`lower_convert_layout._copy_first_lap`). The source depths a pass reads and the offsets it writes are
 static and inside the bank, so those accesses carry no bounds check.
 
     before   the pass runs in an 8-trip loop (`affine.for 0 to 8`, one push and one pop under it);
@@ -80,6 +80,5 @@ SPEC = KernelSpec(
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=2e-2, atol=2e-2,
     # THE LAPS ARE THE CLAIM: the copy's read and its laps - 1 writes, and the dropped bounds checks.
     # V1 (vectorize) leaves these three counts alone: they are the same with it reverted.
-    expect_ir={"2-target-independent.mlir": {"pytorchsim.distributed_reduction": 2,
-                                       "pytorchsim_tpu.xlu_move": 0}},
+    expect_ir={"2-target-independent.mlir": {"pytorchsim.distributed_reduction": 2}},
 )

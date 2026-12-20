@@ -1,5 +1,5 @@
 """E5M2 dot on the matrix unit: A and B narrowed in the kernel, pushed as words of four E5M2 rows (format 2,
-rd[4] = to_vcix.E5M2_RD), f32 popped. Breaks if lower_matmul's _get_fp8_format loses E5M2 (the dot refuses),
+rd[4] = to_vcix.E5M2_RD), f32 popped. Breaks if lower_dot's _get_fp8_format loses E5M2 (the dot refuses),
 or if the rd bit is dropped: the model then reads the bytes as E4M3 and every product is wrong."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))

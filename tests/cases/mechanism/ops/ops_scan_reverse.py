@@ -110,5 +110,5 @@ SPEC = KernelSpec(
     # NO ROTATION, AND THE SHIFT GOES ROUND THROUGH DRAM. Each shifted read is
     # a slice that starts part way along the lane axis, and each use of one gets
     # a buffer of its own -- twelve of them, two legs each.
-    expect_ir={"passes/3-target-specific/04-tpu-lower-convert.mlir": {'mode = "permute"': 24}},
+    expect_ir={"passes/3-target-specific/02-tpu-lower-convert-layout.mlir": {'mode = "permute"': 48}},
 )

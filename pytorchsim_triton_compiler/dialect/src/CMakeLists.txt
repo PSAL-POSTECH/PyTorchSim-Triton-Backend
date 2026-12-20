@@ -156,7 +156,7 @@ nanobind_add_module(_pytorchsim_ext NB_STATIC
   lib/CAPI/Dialects.cpp
   lib/PyTorchSimDialect.cpp lib/PyTorchSimOps.cpp lib/PyTorchSimBufferize.cpp lib/TogsimDialect.cpp
   lib/PyTorchSimExternDialect.cpp lib/CrossLaneFolds.cpp ${TARGET_SOURCES} ${TARGET_FOLD_SOURCES}
-  lib/HoistLoopInvariants.cpp lib/Effects.cpp lib/Loops.cpp lib/Ranges.cpp lib/LinearLayouts.cpp
+  lib/Effects.cpp lib/Loops.cpp lib/Ranges.cpp lib/LinearLayouts.cpp
   ${TRITON_TOOLS}
   "${GEN}/PyTorchSim/PyTorchSimOps.h.inc" "${GEN}/PyTorchSim/PyTorchSimOps.cpp.inc"
   "${GEN}/PyTorchSim/PyTorchSimOpsDialect.h.inc" "${GEN}/PyTorchSim/PyTorchSimOpsDialect.cpp.inc"
@@ -174,7 +174,7 @@ target_link_libraries(_pytorchsim_ext PRIVATE "${MLIR_PY_CAPI}")
 set_source_files_properties(
   lib/CAPI/Dialects.cpp lib/PyTorchSimDialect.cpp lib/PyTorchSimOps.cpp lib/TogsimDialect.cpp
   lib/PyTorchSimExternDialect.cpp lib/CrossLaneFolds.cpp ${TARGET_SOURCES} ${TARGET_FOLD_SOURCES}
-  lib/PyTorchSimBufferize.cpp lib/HoistLoopInvariants.cpp lib/Effects.cpp lib/Loops.cpp lib/Ranges.cpp
+  lib/PyTorchSimBufferize.cpp lib/Effects.cpp lib/Loops.cpp lib/Ranges.cpp
   lib/LinearLayouts.cpp ${TRITON_TOOLS}
   PROPERTIES COMPILE_OPTIONS "-fno-rtti")
 add_dependencies(_pytorchsim_ext PyTorchSimPythonOps)

@@ -47,9 +47,9 @@ torch equivalent: kk = k.repeat_interleave(G, 0); s = (q*kk).sum(-1);
 
 LLaMA: repeat_kv -- a broadcast along the HEAD axis, with the heads deliberately on the lanes, from a computed rather than loaded index.
 
-WHICH CARRIER, BY COST. Each kv tile reaches its [128, 64] layout as its load in 32 DMA pieces (31 cycles
-more, one to issue each) rather than as one XLU move (284 by the target's keys): lower-convert prices
-both and expect_ir holds the pieces. Breaks if a kv tile takes the unit whatever that costs.
+WHICH CARRIER, BY COST. Each kv tile reaches its [128, 64] layout as one XLU move (202 cycles by the
+target's cp keys) rather than as its load in 32 DMA pieces (31 * 27 more): lower-convert-layout prices both
+and expect_ir holds the two moves. Breaks if a copy is folded into its load whatever that costs.
 """
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
@@ -118,6 +118,6 @@ SPEC = KernelSpec(
     reference=reference,
     make_inputs=make_inputs,
     rtol=1e-4, atol=1e-4,
-    expect_ir={"passes/3-target-specific/04-tpu-lower-convert.mlir": {"pytorchsim_tpu.xlu_move": 2},
+    expect_ir={"passes/3-target-specific/02-tpu-lower-convert-layout.mlir": {"pytorchsim_tpu.xlu.pop": 2},
                "3-target-specific.mlir": {"subview": 0}},
 )

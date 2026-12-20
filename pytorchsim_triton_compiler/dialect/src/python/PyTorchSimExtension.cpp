@@ -12,7 +12,6 @@
 namespace nb = nanobind;
 
 extern "C" void pytorchsimAttachInterfaces(MlirDialectRegistry registry);
-extern "C" void pytorchsimRegisterPasses();
 
 NB_MODULE(_pytorchsim_ext, m) {
   m.doc() = "the pytorchsim, pytorchsim_extern and togsim dialects and every target's, "
@@ -30,8 +29,6 @@ NB_MODULE(_pytorchsim_ext, m) {
       nb::arg("registry"),
       "Insert `pytorchsim`, `pytorchsim_extern`, `togsim` and every target's dialect into this "
       "registry -- every Context built from it then knows their ops.");
-  m.def("register_passes", &pytorchsimRegisterPasses,
-        "Register this extension's passes by name, so a textual pipeline can run them.");
   m.def(
       "effects_on",
       [](MlirOperation op, MlirValue value) { return pytorchsimEffectsOn(op, value); },

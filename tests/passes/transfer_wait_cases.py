@@ -6,7 +6,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler.passes.transforms import place_transfer_waits
+from pytorchsim_triton_compiler.targets.tpu import place_waits
 from pytorchsim_triton_compiler.passes.utils import ir_utils
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
 from pytorchsim_triton_compiler.dialect.pytorchsim import TransferOp, WaitOp  # noqa: E402
@@ -40,7 +40,7 @@ def _run(subtile=""):
     from mlir.ir import Module
     module = Module.parse(_MOD.format(subtile=subtile))
     _KEPT.append(module)
-    place_transfer_waits.run(module)
+    place_waits.run(module)
     assert module.operation.verify()
     ops = list(ir_utils.walk(module.operation))
     return ([o for o in ops if o.name == TransferOp.OPERATION_NAME][0],
@@ -57,7 +57,7 @@ def a_whole_transfer_takes_one_wait_before_the_loop_that_reads_it():
 
 
 def a_subtiled_transfer_takes_its_semaphore_and_one_wait_for_what_it_signals():
-    """Breaks if pytorchsim-place-transfer-waits leaves the transfer on the semaphore it came with, waits on
+    """Breaks if pytorchsim-legalize-transfers leaves the transfer on the semaphore it came with, waits on
     another one, or waits for other than what the transfer signals (moved_shape: its 4x16 subtile)."""
     tx, waits = _run(", chunk_sizes = [4, 16]")
     semaphore = tx.operands[pytorchsim.operand_number(tx, "semaphore")]
@@ -88,11 +88,11 @@ module {
 
 
 def a_subtiled_transfers_wait_lands_in_the_buffer_its_tile_views():
-    """Breaks if pytorchsim-place-transfer-waits builds a wait that names no buffer, or names the view and not
+    """Breaks if pytorchsim-legalize-transfers builds a wait that names no buffer, or names the view and not
     its buffer."""
     from mlir.ir import Module
     module = Module.parse(_VIEWED)
-    place_transfer_waits.run(module)
+    place_waits.run(module)
     assert module.operation.verify()
     ops = list(ir_utils.walk(module.operation))
     spad = [o for o in ops if o.name == "memref.get_global"][0].results[0]
@@ -126,7 +126,7 @@ _COUNTED = ("affine.for %i = 0 to 3 {", "}")
 def _looped(loop):
     from mlir.ir import Module
     module = Module.parse(_LOOPED.format(loop_open=loop[0], loop_close=loop[1]))
-    place_transfer_waits.run(module)
+    place_waits.run(module)
     assert module.operation.verify()
     ops = list(ir_utils.walk(module.operation))
     return module, ops, [o for o in ops if o.name == WaitOp.OPERATION_NAME]
@@ -165,7 +165,7 @@ def a_store_no_writer_follows_waits_before_its_buffers_free():
 
 
 def a_store_in_an_uncounted_loop_waits_at_the_end_of_each_trip():
-    """Breaks if pytorchsim-place-transfer-waits states a tail wait whose batch is not a constant, or leaves a
+    """Breaks if pytorchsim-legalize-transfers states a tail wait whose batch is not a constant, or leaves a
     store in flight at its buffer's free: past a loop of no constant trip count each trip's store is waited at
     the body's end."""
     _m, ops, waits = _looped(("%c1 = arith.constant 1 : index\n    %u = \"test.n\"() : () -> index\n"
@@ -206,7 +206,7 @@ def whole_loads_started_together_are_waited_before_the_first_of_them_is_read():
     from mlir.ir import Module
     module = Module.parse(_STEP)
     _KEPT.append(module)
-    place_transfer_waits.run(module)
+    place_waits.run(module)
     ops = [o for o in ir_utils.walk(module.operation) if o.name in (WaitOp.OPERATION_NAME, "affine.load")]
     assert [o.name for o in ops] == [WaitOp.OPERATION_NAME] * 2 + ["affine.load"] * 2, [o.name for o in ops]
 
@@ -239,7 +239,7 @@ def a_gather_waits_after_it_starts_not_where_its_indices_are_read():
     from mlir.ir import Module
     module = Module.parse(_GATHER)
     _KEPT.append(module)
-    place_transfer_waits.run(module)
+    place_waits.run(module)
     ops = [o.name for o in ir_utils.walk(module.operation)
            if o.name in (WaitOp.OPERATION_NAME, TransferOp.OPERATION_NAME, "affine.load")]
     assert ops == [TransferOp.OPERATION_NAME, WaitOp.OPERATION_NAME, TransferOp.OPERATION_NAME,
@@ -275,7 +275,7 @@ def a_tile_both_arms_of_a_branch_read_is_waited_before_the_branch():
     from mlir.ir import Module
     module = Module.parse(_BRANCHED)
     _KEPT.append(module)
-    place_transfer_waits.run(module)
+    place_waits.run(module)
     assert module.operation.verify()
     waits = [o for o in ir_utils.walk(module.operation) if o.name == WaitOp.OPERATION_NAME]
     assert len(waits) == 1, waits

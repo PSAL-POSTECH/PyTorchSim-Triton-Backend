@@ -17,7 +17,7 @@ _VECTOR_ACCESS = ("affine.vector_load", "affine.vector_store", "vector.transfer_
 _SCALAR_ACCESS = ("memref.load", "memref.store", "affine.load", "affine.store")
 _STRIDED = ("pytorchsim.strided_load", "pytorchsim.strided_store")
 _VIEWS = ("pytorchsim_tpu.vpu.packed_view", "memref.reinterpret_cast", "memref.subview", "memref.collapse_shape", "memref.expand_shape",
-          "memref.cast", "memref.reshape", "pytorchsim.bank_view", "memref.get_global", "builtin.unrealized_conversion_cast")
+          "memref.cast", "memref.reshape", "memref.get_global", "builtin.unrealized_conversion_cast")
 
 
 def _indices(op, first, memref_value):
@@ -123,9 +123,13 @@ def _rewrite_strided(module, lanes, op):
 
 def run(module, vectorlane=None, **_):
     """Every access through a scratchpad view as an access of the flat global; the views and globals dropped;
-    refused where something else still names the scratchpad."""
+    refused where something else still names the scratchpad, and at a pytorchsim.bank_view: no pass the host runs
+    makes one."""
     if vectorlane is None:
         raise ValueError(f"{NAME} needs the lane count: pass vectorlane=machine.VECTORLANE_SIZE.")
+    for op in walk(module.operation):
+        if op.name == "pytorchsim.bank_view":
+            raise NotImplementedError(f"{NAME}: a bank_view reached the host, which makes none: {op}")
     for op in walk(module.operation):
         if op.name in _VECTOR_ACCESS:
             _rewrite_vector(module, vectorlane, op)

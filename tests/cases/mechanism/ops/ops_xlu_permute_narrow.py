@@ -68,5 +68,6 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "bfloat16", (N,)), Arg("p", OUT, "bfloat16", (ROWS,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
     # the regroup reaches the unit; otherwise nothing here crosses it
-    expect_ir={"08-transformed.mlir": {'mode = "permute"': 1}},
+    expect_ir={"passes/3-target-specific/02-tpu-lower-convert-layout.mlir": {
+        '<{mode = "permute"}> : (vector<1xi16>, i64)': 1, '<{mode = "permute"}> : (i64) -> vector<1xi16>': 1}},
 )

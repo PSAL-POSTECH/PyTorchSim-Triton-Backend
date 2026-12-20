@@ -1,5 +1,5 @@
 """A copy from a UNIFORM buffer is each lane's copy from its own bank; a copy into one lists every
-lane (lower_convert); a vector broadcast along the lanes is gathered into one UNIFORM row
+lane (lower_convert_layout); a vector broadcast along the lanes is gathered into one UNIFORM row
 (materialize_layouts).
     python3 tests/passes/xlu_uniform_ends_cases.py        exit 0 iff every case holds"""
 import os
@@ -15,9 +15,8 @@ toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from mlir.dialects import linalg, tensor, vector  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import lower_convert  # noqa: E402
+from pytorchsim_triton_compiler.targets.tpu import lower_convert_layout  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu.xlu import XLU_TRANSPOSE, plan_of
-from pytorchsim_triton_compiler.targets.tpu.xlu_move import MODE_ATTR, ROUNDS_ATTR, XLU_MOVE_OP
 from pytorchsim_triton_compiler.driver import machine  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import indexing_maps, walk  # noqa: E402
 from pytorchsim_triton_compiler.passes.transforms import materialize_layouts  # noqa: E402
@@ -38,20 +37,23 @@ BROADCAST = f"""
 
 
 def _lowered(args, body):
-    """`(move mode, rounds)` of every move and the view class of every op,
-    after lower_convert ran on a function of `args` and `body`."""
+    """`(move mode, rounds)` of every move lowered and the view class of every op,
+    after lower_convert_layout ran on a function of `args` and `body`."""
     with ir.Context() as ctx, ir.Location.unknown():
         ctx.allow_unregistered_dialects = True
         m = ir.Module.parse(f"func.func @f({args}) {{\n{body}\n  return\n}}\n")
-        lower_convert.run(m, subtarget=machine.subtarget())
+        moves, lower_one = [], lower_convert_layout._lower_one_xlu_move
+
+        def record(move, mode, plan, *rest):
+            moves.append((mode, plan))
+            return lower_one(move, mode, plan, *rest)
+        lower_convert_layout._lower_one_xlu_move = record
+        try:
+            lower_convert_layout.run(m, subtarget=machine.subtarget())
+        finally:
+            lower_convert_layout._lower_one_xlu_move = lower_one
         assert m.operation.verify()
-        ops = [o for o in walk(m.operation)]
-        none = ir.ArrayAttr.get([])
-        moves = [(ir.StringAttr(o.attributes[MODE_ATTR]).value,
-                  [tuple(ir.DenseI64ArrayAttr(r))
-                   for r in ir.ArrayAttr(o.attributes.get(ROUNDS_ATTR, none))])
-                 for o in ops if o.name == XLU_MOVE_OP]
-        return moves, [type(o.opview) for o in ops]
+        return moves, [type(o.opview) for o in walk(m.operation)]
 
 
 def a_column_into_a_uniform_row_is_no_crossing():

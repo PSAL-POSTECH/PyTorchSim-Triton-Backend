@@ -43,6 +43,6 @@ SPEC = KernelSpec(
     rtol=0, atol=0,
     expect_ir={"passes/1-frontend/01-ttir.mlir": {"pytorchsim_extern.vcix": 1, "threadsPerWarp = [1, 128]": 1},
                "passes/1-frontend/04-anchored.mlir": {"pytorchsim_extern.vcix": 1, "pytorchsim_extern.layout_constraint": 2},
-               "2-target-independent.mlir": {"pytorchsim_tpu.xlu_move": 0, "pytorchsim.distributed_reduction": 0},
+               "2-target-independent.mlir": {"pytorchsim.distributed_reduction": 0},
                "4-codegen.mlir": {"vcix.v.iv": 1}},
 )

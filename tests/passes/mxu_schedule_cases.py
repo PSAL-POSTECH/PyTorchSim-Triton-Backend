@@ -20,7 +20,7 @@ from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu.pytorchsim_tpu import MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp
 from pytorchsim_triton_compiler.targets.tpu import schedule_mxu_stream as sched  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import lower_matmul  # noqa: E402
+from pytorchsim_triton_compiler.targets.tpu import lower_dot  # noqa: E402
 from pytorchsim_triton_compiler.passes import dump_name  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import trip_count  # noqa: E402
 from pytorchsim_triton_compiler.driver.stage import INTERLEAVED, LOWERING  # noqa: E402
@@ -43,7 +43,7 @@ EPI = os.path.join(ROOT, "tests", "cases", "mechanism", "tile", "tile_gemm_epilo
 WIDE = os.path.join(ROOT, "tests", "cases", "mechanism", "tile", "tile_gemm_wide_tile_grid.py")
 # bf16 M 32, K 2048: K pairs in a loop, each staging its panel of eight pushes (two registers a group)
 FEW = os.path.join(ROOT, "tests", "cases", "mechanism", "tile", "tile_gemm_streamed_few_inputs.py")
-LOWER_DUMP = f"{dump_name(lower_matmul)}.mlir"
+LOWER_DUMP = f"{dump_name(lower_dot)}.mlir"
 SCHED_DUMP = f"{dump_name(sched)}.mlir"
 _LOWERED = {}
 UNIT = (MxuPrepOp.OPERATION_NAME, MxuPushOp.OPERATION_NAME, MxuMatmulOp.OPERATION_NAME,

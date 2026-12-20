@@ -19,7 +19,6 @@ MLIR_DEFINE_CAPI_DIALECT_REGISTRATION(PyTorchSimExtern, pytorchsim_extern,
 
 namespace pytorchsim {
 void registerBufferizableOpInterfaceExternalModels(mlir::DialectRegistry &);
-void registerHoistLoopInvariantsPass();
 }
 
 extern "C" void pytorchsimAttachInterfaces(MlirDialectRegistry registry) {
@@ -66,9 +65,4 @@ extern "C" MlirAttribute pytorchsimDirectionAttrGet(MlirContext ctx, int value) 
   if (value < 0 || !d)
     return MlirAttribute{nullptr};
   return wrap(::pytorchsim::DirectionAttr::get(unwrap(ctx), *d));
-}
-
-extern "C" void pytorchsimRegisterPasses() {
-  static bool once = (::pytorchsim::registerHoistLoopInvariantsPass(), true);
-  (void)once;
 }

@@ -83,5 +83,5 @@ SPEC = KernelSpec(
     grid=(1,), reference=reference, make_inputs=make_inputs,
     # THE MOVES ARE THE CLAIM -- a loaded row would be widened in its transfer
     # instead and nothing would cross.
-    expect_ir={"passes/3-target-specific/04-tpu-lower-convert.mlir": {'mode = "permute"': 4}},
+    expect_ir={"passes/3-target-specific/02-tpu-lower-convert-layout.mlir": {'mode = "permute"': 16}},
 )

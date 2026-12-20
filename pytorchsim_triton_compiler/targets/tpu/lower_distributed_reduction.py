@@ -8,8 +8,7 @@ from ...passes.utils.bank_layout import (
 from ...passes.utils.ir_utils import const_index, transfer_read, transfer_write, walk_ops, zero_of
 from ...passes.utils.vcix import bitcast, i64 as a64
 from .units import lane_number
-from .xlu import XLU_FOLDS, XLU_FOLDS_DROPPING_NAN, xlu_fold_type
-from .xlu_move import OUTPUT_KEY, batches, output_entries, refuse
+from .xlu import OUTPUT_KEY, XLU_FOLDS, XLU_FOLDS_DROPPING_NAN, batches, output_entries, refuse, xlu_fold_type
 
 import mlir.ir as ir  # noqa: E402
 from ...passes import pass_name  # noqa: E402

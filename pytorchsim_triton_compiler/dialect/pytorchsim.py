@@ -72,14 +72,13 @@ Direction = _load_from_build("_pytorchsim_enum_gen", "_pytorchsim_enum_gen.py", 
 
 def register():
     """Put `pytorchsim`, `pytorchsim_extern`, `togsim` and every target's dialect in the
-    bindings' GLOBAL registry, once, the passes in the pass registry, and let `.opview` find the
+    bindings' GLOBAL registry, once, and let `.opview` find the
     classes above and the sibling modules'."""
     if _done[0]:
         return
     from mlir._mlir_libs import _mlir, get_dialect_registry
     ext = _load_from_build("_pytorchsim_ext", "_pytorchsim_ext*.so")
     ext.insert_into_registry(get_dialect_registry())
-    ext.register_passes()
     _ext[0] = ext
     _mlir.globals.append_dialect_search_prefix(__package__)
     _done[0] = True

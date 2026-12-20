@@ -82,5 +82,4 @@ SPEC = KernelSpec(
     grid=(1,), reference=reference, make_inputs=make_inputs,
     # THE MOVE IS THE CLAIM -- one gathering trip for a tile four deep, where a
     # loaded tile would be widened in its transfer and nothing would cross.
-    expect_ir={"2-target-independent.mlir": {"pytorchsim_tpu.xlu_move": 0}},
 )

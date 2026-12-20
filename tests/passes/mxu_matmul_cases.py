@@ -17,10 +17,10 @@ from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu.pytorchsim_tpu import (
     MiscPackOp, MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp)
 from pytorchsim_triton_compiler.passes import dump_name  # noqa: E402
-from pytorchsim_triton_compiler.passes.transforms import hoist_loop_invariants  # noqa: E402
+from pytorchsim_triton_compiler.passes.transforms import legalize_vectors  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils import matmul  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import lower_matmul as mxu_pass  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import lower_vector_functions as vector_functions  # noqa: E402
+from pytorchsim_triton_compiler.targets.tpu import lower_dot as mxu_pass  # noqa: E402
+from pytorchsim_triton_compiler.targets.tpu import lower_lane_id  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 
 CASES_DIR = os.path.join(ROOT, "tests", "cases", "mechanism")
@@ -313,13 +313,13 @@ def the_dot_is_one_stream_across_its_n_pairs():
 
 def _after_mxu(kernel):
     """Each matrix unit op as (name, the op defining its first operand's name), and every
-    vector.transfer_write's vector type, walked from the dump of the pass that follows the matrix unit's lowering and lowers the lane index."""
+    vector.transfer_write's vector type, walked from the dump of lower_lane_id, the pass that lowers the lane index."""
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
                         "--workdir", d, "--to", "target-specific"], check=True, capture_output=True,
                        env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=MXU,
                                 PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
-        path = _dump(d, vector_functions)
+        path = _dump(d, lower_lane_id)
         with ir.Context() as ctx, open(path) as f:
             ctx.allow_unregistered_dialects = True
             module = ir.Module.parse(f.read())
@@ -527,7 +527,7 @@ def the_second_dot_of_a_window_follows_the_first_and_a_lone_dot_none():
                            env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=MXU,
                                     PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
             with ir.Context() as ctx, ir.Location.unknown(), \
-                    open(_dump(d, hoist_loop_invariants)) as f:
+                    open(_dump(d, legalize_vectors)) as f:
                 ctx.allow_unregistered_dialects = True
                 module = ir.Module.parse(f.read())
                 dots = [o for o in walk(module.operation) if o.name in matmul.MATMUL_OPS]
@@ -546,7 +546,7 @@ def _facts_of(kernel):
                                 PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
         t = _target.load(MXU)
         with ir.Context() as ctx, ir.Location.unknown(), \
-                open(_dump(d, hoist_loop_invariants)) as f:
+                open(_dump(d, legalize_vectors)) as f:
             ctx.allow_unregistered_dialects = True
             module = ir.Module.parse(f.read())
             mxu_pass._peel_k_loops(module)
@@ -602,7 +602,7 @@ def _widths(kernel, **opts):
                        env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=MXU,
                                 PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
         with ir.Context() as ctx, ir.Location.unknown(), \
-                open(_dump(d, hoist_loop_invariants)) as f:
+                open(_dump(d, legalize_vectors)) as f:
             ctx.allow_unregistered_dialects = True
             module = ir.Module.parse(f.read())
             got = {}

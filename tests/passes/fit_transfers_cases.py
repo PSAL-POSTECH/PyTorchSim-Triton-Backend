@@ -7,7 +7,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from pytorchsim_triton_compiler.targets.tpu import lower_dma  # noqa: E402
-from pytorchsim_triton_compiler.passes.transforms import legalize_transfers
+from pytorchsim_triton_compiler.targets.tpu import legalize_transfers
 from pytorchsim_triton_compiler.passes.utils import ir_utils
 from pytorchsim_triton_compiler.dialect.pytorchsim import TransferOp, operand_number  # noqa: E402
 
@@ -44,7 +44,7 @@ def _fit(text):
     module = Module.parse(text)
     before = [o for o in ir_utils.walk(module.operation) if o.name == TransferOp.OPERATION_NAME]
     parent_sidx = before[0].operands[operand_number(before[0], "sram_offset")]
-    legalize_transfers.run(module, descriptor_dims=lower_dma.DMA_DIMS)
+    legalize_transfers.fit(module, descriptor_dims=lower_dma.DMA_DIMS)
     assert module.operation.verify()
     after = [o for o in ir_utils.walk(module.operation) if o.name == TransferOp.OPERATION_NAME]
     return module, after, parent_sidx

@@ -65,11 +65,6 @@ def a_fold_into_the_buffer_keeps_two_loads_apart():
                              f': ({BUF}, {BUF}) -> ()') == 2
 
 
-def an_xlu_move_into_the_buffer_keeps_two_loads_apart():
-    assert _reads_left(LOAD, f'"pytorchsim_tpu.xlu_move"(%s, %m) <{{mode = "permute"}}>'
-                       f' : ({BUF}, {BUF}) -> ()') == 2
-
-
 def a_dot_into_init_keeps_two_loads_apart():
     load = f"memref.load %c[%c0, %c0] : {T44}"
     assert _reads_left(load, f'"pytorchsim.dot"(%a, %b, %c) : ({T44}, {T44}, {T44}) -> ()') == 2
@@ -84,7 +79,6 @@ CASES = [an_upstream_store_keeps_two_loads_apart,
          an_mvin_into_the_buffer_keeps_two_loads_apart,
          a_copy_into_the_buffer_keeps_two_loads_apart,
          a_fold_into_the_buffer_keeps_two_loads_apart,
-         an_xlu_move_into_the_buffer_keeps_two_loads_apart,
          a_dot_into_init_keeps_two_loads_apart,
          an_upstream_store_keeps_two_strided_loads_apart]
 

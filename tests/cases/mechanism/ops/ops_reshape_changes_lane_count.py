@@ -52,5 +52,4 @@ SPEC = KernelSpec(
           Arg("w", IN, "int64", (DEEP, LANES)),
           Arg("o", OUT, "int64", (DEEP, LANES))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    expect_ir={"2-target-independent.mlir": {"pytorchsim_tpu.xlu_move": 0}},
 )

@@ -39,8 +39,7 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "float32", (M, N)), Arg("o", OUT, "float32", (M, N))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
     expect_ir={"passes/1-frontend/01-ttir.mlir": {"pytorchsim_extern.vcix": 2},
-               "2-target-independent.mlir": {"pytorchsim_tpu.xlu_move": 0, "pytorchsim.distributed_reduction": 0,
+               "2-target-independent.mlir": {"pytorchsim.distributed_reduction": 0,
                                        "pytorchsim_extern.vcix": 2},
-               "4-codegen.mlir": {"vcix.iv": 1, "vcix.v.i": 1, "pytorchsim_tpu.xlu_move": 0,
-                                   "pytorchsim.distributed_reduction": 0}},
+               "4-codegen.mlir": {"vcix.iv": 1, "vcix.v.i": 1, "pytorchsim.distributed_reduction": 0}},
 )

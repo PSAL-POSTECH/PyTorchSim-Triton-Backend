@@ -32,7 +32,7 @@ A 32-wide i64 index row every lane needs: pins the all-gather carrying a wide el
 """
 
 #: Three copies of the loaded rows, each folded into its load's pieces on tpuv6e and tpuv3: at either
-#: machine's tpu_xlu_bytes_per_cycle a move costs more than the pieces (lower_convert._move_cost). On a
+#: machine's tpu_xlu_bytes_per_cycle a move costs more than the pieces (lower_convert_layout._move_cost). On a
 #: faster unit they stay moves: tests/passes/lower_convert_cost_cases.py compiles this file on one.
 #: The row is an iota (pytorchsim-materialize-layouts remakes it); ..._loaded_row pins the two-half gather.
 import sys, os
@@ -94,8 +94,8 @@ SPEC = KernelSpec(
     grid=(1,), reference=reference, make_inputs=make_inputs,
     # ONE GATHER, AND THE ROW IS WIDE. Drop either masked arm and the index row
     # folds into the predicate, the move disappears and nothing is pinned.
-    expect_ir={"passes/3-target-specific/04-tpu-lower-convert.mlir": {"pytorchsim_tpu.xlu_move": 0,
-                                                                       "pytorchsim.distributed_reduction": 0},
+    expect_ir={"passes/3-target-specific/02-tpu-lower-convert-layout.mlir": {"pytorchsim_tpu.xlu.pop": 0,
+                                                                            "pytorchsim.distributed_reduction": 0},
                "3-target-specific.mlir": {"delinearize": 0, "subview": 24}},
     expect_stage="togcheck",
 )

@@ -3,30 +3,27 @@ package; to_vcix encodes their ops as VCIX instructions."""
 from . import pytorchsim_tpu
 from ..compiler import Target
 from . import (
-    xlu, lower_convert, lower_dma, lower_distributed_reduction, lower_extremes, lower_gather, lower_matmul,
-    lower_round_convert, lower_vector_functions, lower_xlu_moves, schedule_mxu_stream, schedule_vpu_stream,
+    xlu, legalize_transfers, lower_convert_layout, lower_dma, lower_distributed_reduction, lower_extremes,
+    lower_gather, lower_dot, lower_lane_id, lower_vector_functions, schedule_mxu_stream, schedule_vpu_stream,
     to_vcix)
 
 
 class TpuTarget(Target):
     """The TPU: the 20-slot descriptor DMA, the XLU's moves, the MXU, SFU, lane-index unit and XLU rules, the
-    MXU's and EUP's schedules. LOWER_PASSES: the layout converts onto the XLU, one rule per op family of the units
-    (the rounding convert and the Misc unit's minimum and maximum last), then the MXU's and EUP's schedules."""
+    MXU's and EUP's schedules. LOWER_PASSES: one rule per op family of the units, the layout converts onto the
+    XLU first and the Misc unit's minimum and maximum last, then the transfers' waits and their cut to the
+    descriptor's axes, then the MXU's and EUP's schedules."""
 
-    LOWER_PASSES = (lower_convert, lower_matmul, lower_vector_functions, lower_distributed_reduction,
-                    lower_gather, lower_xlu_moves, lower_round_convert, lower_extremes, schedule_mxu_stream,
+    LOWER_PASSES = (lower_convert_layout, lower_dot, lower_vector_functions, lower_lane_id, lower_distributed_reduction,
+                    lower_gather, lower_extremes, legalize_transfers, schedule_mxu_stream,
                     schedule_vpu_stream)
 
     @property
     def TO_CUSTOM(self):
-        """The layer: the vector widths, the index arithmetic and the hoisted invariants, LOWER_PASSES, then the transfers'
-        waits and their cut to the descriptor's axes."""
+        """The layer: the vector widths, then LOWER_PASSES."""
         from ...passes import lower
-        from ...passes.transforms import (
-            hoist_loop_invariants, legalize_transfers, legalize_vectors, place_transfer_waits,
-            simplify_index_arithmetic)
-        return (legalize_vectors, simplify_index_arithmetic, hoist_loop_invariants, lower.TARGET_LOWER,
-                place_transfer_waits, legalize_transfers)
+        from ...passes.transforms import legalize_vectors
+        return (legalize_vectors, lower.TARGET_LOWER)
 
     DMA_DIMS = lower_dma.DMA_DIMS
     INDEX_KEY = lower_dma.INDEX_KEY

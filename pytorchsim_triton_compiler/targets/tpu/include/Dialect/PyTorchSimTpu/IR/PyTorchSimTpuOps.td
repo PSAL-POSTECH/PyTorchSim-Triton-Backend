@@ -16,20 +16,6 @@ def PyTorchSimTpu_Dialect : Dialect {
 class PyTorchSimTpu_Op<string mnemonic, list<Trait> traits = []>
     : Op<PyTorchSimTpu_Dialect, mnemonic, traits>;
 
-def PyTorchSimTpu_XluMoveOp : PyTorchSimTpu_Op<"xlu_move"> {
-  let summary = "One tile carried into another's lanes by the cross-lane unit (XLU).";
-  let description = [{
-    `mode` is the move (permute, gather or transpose: the xlu.push / xlu.pop mode it lowers to) and
-    `rounds` the plan it was priced at. Buffers only: lower-convert makes it from a
-    pytorchsim.convert_layout once every buffer is placed, so it never meets a tensor.
-
-    `pytorchsim.every_lane`: every lane takes each destination element from the same source
-    element, so a UNIFORM destination stays uniform (verify-lane-uniformity reads it).
-  }];
-  let arguments = (ins Arg<AnyMemRef, "", [MemRead]>:$src, Arg<AnyMemRef, "", [MemWrite]>:$dst,
-                       StrAttr:$mode, OptionalAttr<ArrayAttr>:$rounds);
-}
-
 def PyTorchSimTpu_VpuPackedViewOp : PyTorchSimTpu_Op<"vpu.packed_view",
     [Pure, PyTorchSim_RetypedView, DeclareOpInterfaceMethods<ViewLikeOpInterface>]> {
   let summary = "A lane's bank read packed, as words of 32 bits, as many of its elements to a word as fit.";

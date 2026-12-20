@@ -1,6 +1,6 @@
 """pack: pytorchsim_tpu.vpu.packed_view, a lane's bank read as packed words -- `pack` of its
 elements to a 32-bit word, the earlier element in the low bits; a register read through it is words
-from the start. The matrix unit takes its operands so (targets/tpu/lower_matmul)."""
+from the start. The matrix unit takes its operands so (targets/tpu/lower_dot)."""
 from .pytorchsim_tpu import PACKED_VIEW
 from ...passes.utils.ir_utils import elem_bits, strides_and_offset
 

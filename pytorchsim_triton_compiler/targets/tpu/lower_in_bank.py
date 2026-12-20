@@ -1,6 +1,6 @@
 """lower_in_bank: a `pytorchsim.convert_layout` whose source every bank holds as each bank's copy from
 its own store -- the readers take the rows straight from the source in registers, or each bank spreads
-them into the destination; no lane sends anything (lower_convert tries it before the XLU)."""
+them into the destination; no lane sends anything (lower_convert_layout tries it before the XLU)."""
 
 from ...passes.utils.bank_layout import is_uniform
 from ...passes.utils.layout_convert import held_by, in_bank_rows, kind_of, pairs_of

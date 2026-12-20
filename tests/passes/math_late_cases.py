@@ -22,13 +22,14 @@ sys.path.insert(0, sys.argv[1])
 from pytorchsim_triton_compiler import cli
 from pytorchsim_triton_compiler.driver import machine
 from pytorchsim_triton_compiler.targets.tpu import lower_dma, lower_vector_functions
-from pytorchsim_triton_compiler.passes import lower
 from pytorchsim_triton_compiler.dialect.pytorchsim import LaneIdOp
+from pytorchsim_triton_compiler.passes import lower
 t = copy.copy(machine.subtarget())
 vf = lower_vector_functions
 vf.SFU_FUNCTIONS.pop(sys.argv[3])
 vf.NATIVE_FUNCTIONS = frozenset(vf.SFU_FUNCTIONS)
-vf.FORBIDS = vf.MARKERS = (LaneIdOp.OPERATION_NAME,) + tuple(vf.SFU_FUNCTIONS)
+vf.FORBIDS = tuple(vf.SFU_FUNCTIONS)
+vf.MARKERS = (LaneIdOp.OPERATION_NAME,) + vf.FORBIDS
 machine._LAZY["SUBTARGET"] = t
 d = tempfile.mkdtemp()
 got = {"target-independent": cli.main([sys.argv[2], "--workdir", d, "--to", "target-independent"])}

@@ -1,15 +1,15 @@
-"""lower_vector_functions: the lane number and the math ops of SFU_FUNCTIONS onto the model's units (to_vcix
+"""lower_vector_functions: the math ops of SFU_FUNCTIONS onto the model's units (to_vcix
 writes them as VCIX). An f32 function goes to the EUP, pushed (eup.push, its EUP_FUNCTION) and popped (eup.pop),
 exp as the v6e computes it, the 2^x of x * log2(e); an f64 one, or any without an EUP, to its sfu.<function>."""
 
 from ...passes.utils.ir_utils import walk
 
 from ...dialect.pytorchsim import LaneIdOp
+
 from .pytorchsim_tpu import (
     EupPopOp, EupPushOp, MiscPackOp, MiscUnpackHiOp, MiscUnpackLoOp, SfuAtanOp, SfuCosOp, SfuErfOp, SfuExpOp,
     SfuLogOp, SfuSinOp, SfuTanhOp)
 from ...passes.utils.vcix import bitcast, from_unit, to_unit, unit_vector
-from .units import lane_number
 from ...passes import pass_name  # noqa: E402
 
 NAME = pass_name(__name__)
@@ -34,18 +34,19 @@ EUP_FUNCTION = "pytorchsim_tpu.eup_function"
 EUP_FUNCTIONS = {"math.exp": "exp2", "math.erf": "erf", "math.tanh": "tanh", "math.sin": "sin", "math.cos": "cos",
                  "math.log": "log", "math.atan": "atan"}
 
-FORBIDS = (LaneIdOp.OPERATION_NAME,) + tuple(SFU_FUNCTIONS)
+FORBIDS = tuple(SFU_FUNCTIONS)
 
-MARKERS = FORBIDS
+# A lane number in the module runs the pass too, as the pass held its lowering: the bf16 loads and stores it
+# rewrites follow that trigger.
+MARKERS = (LaneIdOp.OPERATION_NAME,) + FORBIDS
 
 
 def run(module, *, subtarget, **_):
     """The selects a loop's trips settle folded and cut apart (_split_by_selects, then
     _hoist_idempotent_folds), the rest made of signs where they can be (_select_by_sign), the
-    broadcasts of one element made by register (_broadcast_by_register); then every lane number,
-    then every transcendental, onto its VCIX op in place. An f32 one goes to the EUP when
-    the machine states what the EUP holds (schedule_vpu_stream.eup_registers), else to its
-    vcix.v.iv, and the function says why on EUP_PIPELINE."""
+    broadcasts of one element made by register (_broadcast_by_register); then every transcendental
+    onto its VCIX op in place. An f32 one goes to the EUP when the machine states what the EUP holds
+    (schedule_vpu_stream.eup_registers), else to its vcix.v.iv, and the function says why on EUP_PIPELINE."""
     from mlir.ir import StringAttr
     from .schedule_vpu_stream import EUP_PIPELINE, LATENCY_KEY, QUEUE_KEY, eup_registers
     vlen = subtarget.vlen_bits
@@ -59,8 +60,6 @@ def run(module, *, subtarget, **_):
             _select_by_sign(op, subtarget.vector_lanes)
     for op in [o for o in walk(module.operation) if o.name == "vector.broadcast"]:
         _broadcast_by_register(op, vlen)
-    for op in [o for o in walk(module.operation) if o.name == "pytorchsim.lane_id"]:
-        _rewrite_lane_id(op)
     for op in [o for o in walk(module.operation) if o.name in SFU_FUNCTIONS]:
         if _is_f32_vector(op.results[0].type) and has_eup:
             _rewrite_eup(op, vlen)
@@ -214,33 +213,6 @@ def _rewrite_bf16_store(st):
         transfer_write(got, view, idx, True)
     st.erase()
     cast.erase()
-
-
-def _rewrite_lane_id(op):
-    from mlir.dialects import arith
-    from mlir.ir import InsertionPoint, IntegerAttr, IntegerType, VectorType
-    from mlir.ir import DenseI64ArrayAttr, Operation
-    vt = VectorType(op.results[0].type)
-    i64_ty = IntegerType.get_signless(64)
-    w = vt.shape[0]
-    wide = w if not w & (w - 1) else 1 << (w - 1).bit_length()   # the unit takes a power of two
-    with InsertionPoint(op):
-        rvl = arith.ConstantOp(i64_ty, IntegerAttr.get(i64_ty, wide)).result
-        lane = lane_number(rvl, wide)
-        if wide != w:
-            lane = Operation.create(
-                "vector.shuffle", results=[VectorType.get([w], VectorType(lane.type).element_type)],
-                operands=[lane, lane],
-                attributes={"mask": DenseI64ArrayAttr.get(list(range(w)))}).results[0]
-        elem = vt.element_type
-        if isinstance(elem, IntegerType) and IntegerType(elem).width < 64:
-            idx = arith.TruncIOp(vt, lane).result
-        elif isinstance(elem, IntegerType):
-            idx = lane
-        else:
-            idx = arith.IndexCastOp(vt, lane).result
-    op.results[0].replace_all_uses_with(idx)
-    op.erase()
 
 
 def _rewrite_transcendental(op, vlen, unit_op):
