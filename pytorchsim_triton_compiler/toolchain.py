@@ -68,6 +68,7 @@ def _togsim_dir():
 TOGSIM_DIR = _togsim_dir()
 TOGSIM_INCLUDE = os.path.join(TOGSIM_DIR, "include")
 HOST_CXX = _env("CXX", "g++")
+HOST_CC = _env("CC", "gcc")
 
 RISCV_GCC = os.path.join(COPROCESSOR_ENV, "riscv", "bin", "riscv64-unknown-elf-gcc")
 RISCV_READELF = os.path.join(COPROCESSOR_ENV, "riscv", "bin", "riscv64-unknown-elf-readelf")

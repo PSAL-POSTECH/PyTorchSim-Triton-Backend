@@ -1,50 +1,15 @@
-"""Stage `binary` -- the C driver the kernel ELF runs as: a static riscv64 Linux program (musl).
+"""Step codegen, riscv -- the C driver the kernel ELF runs as: a static riscv64 Linux program (musl).
 argv: the tensors' .raw paths, the record file's path (if any), the scalars (all or none), then an optional
 [lo, hi) slice of the flattened grid."""
 import os
 
 from ...contract.kernel_object import (
     CYCLE_CALL_GLOBAL, CYCLE_CALLS, FROM_ZERO_ALIGNMENT, PROGRAM_KEY_SHIFT, RUNTIME_ATTRIBUTE_PROGRAM_ID,
-    RUNTIME_ATTRIBUTE_TABLE_HASH, RUNTIME_ATTRIBUTE_WRITE, TENSOR_ADDRS_FILE, TOGSIM_VERSION_NUMBER,
-    TRAILING_GRID_PARAMS, parameters, runtime_scalars)
-from ...contract.kernel_spec import is_read, is_written
+    RUNTIME_ATTRIBUTE_WRITE, TENSOR_ADDRS_FILE, runtime_scalars)
+from ...contract.kernel_spec import is_written
+from ..c_driver import (  # noqa: F401
+    C_TYPE, FLOAT_CTYPES, RUNTIME_SOURCE, call_args, decl_args, placement_decl, program_key, record_decl, runtime_flags)
 from .pytorchsim_to_llvm import KERNEL_SECTION, SCRATCHPAD_POISON_BYTES_SYMBOL, SCRATCHPAD_POISON_WORD_SYMBOL
-
-C_TYPE = {
-    "float64": "double",
-    "float32": "float",
-    "float16": "_Float16", "bfloat16": "_Float16",
-    "float8_e5m2": "uint8_t", "float8_e4m3fn": "uint8_t",
-    "int64": "int64_t",
-    "int32": "int32_t",
-    "int16": "int16_t",
-    "int8": "int8_t",
-    "uint64": "uint64_t",
-    "uint32": "uint32_t",
-    "uint16": "uint16_t",
-    "uint8": "uint8_t",
-    "bool": "int8_t",
-}
-
-
-_FLOAT_CTYPES = ("float", "double", "_Float16")
-
-
-def _decl_args(spec):
-    scalars = runtime_scalars(spec)
-    parts = ["int64_t, void*" if kind == "tensor" else scalars[k][1] for kind, k in parameters(spec)]
-    parts += ["int32_t"] * len(TRAILING_GRID_PARAMS)
-    return ", ".join(parts)
-
-
-def _call_args(spec):
-    scalars = runtime_scalars(spec)
-    parts = [f"1, &d_{spec.args[k].name}" if kind == "tensor" else f"s_{scalars[k][0]}"
-             for kind, k in parameters(spec)]
-    said = {"gridX": "gx", "gridY": "gy", "gridZ": "gz",
-            "pidX": "pid_x", "pidY": "pid_y", "pidZ": "pid_z"}
-    parts += [said[p] for p in TRAILING_GRID_PARAMS]
-    return ", ".join(parts)
 
 
 def _name_program(subtarget):
@@ -52,7 +17,7 @@ def _name_program(subtarget):
     reads it since the model's index dumps are gone."""
     from ...targets import target
     dma = target(subtarget)
-    key = _program_key()
+    key = program_key()
     return (f'    __asm__ volatile("{dma.insn(dma.INDEX_KEY, "%0", "x0")}" '
             f': : "r"({key}) : "memory");')
 
@@ -75,10 +40,6 @@ def _poison_decl(subtarget):
     ]
 
 
-def _program_key():
-    return " | ".join(f"(uint64_t)pid_{a} << {s}" for a, s in PROGRAM_KEY_SHIFT.items())
-
-
 def libc_flags(musl_specs):
     """What the link takes for the driver's libc: musl through its gcc specs at `musl_specs`, static and not
     position-independent, so the program's segments sit at the linker's fixed text base, below the scratchpad
@@ -96,35 +57,6 @@ def placement_flags(subtarget):
     return [f"-DPYTORCHSIM_DRAM_BASE=0x{subtarget.dram_base:x}ULL",
             f'-DPYTORCHSIM_PLACEMENT_FILE="{TENSOR_ADDRS_FILE}"',
             f"-DPYTORCHSIM_FROM_ZERO_ALIGNMENT={FROM_ZERO_ALIGNMENT}ULL"]
-
-
-def _placement_decl(spec):
-    return ["void pytorchsim_place_tensors(int n, const char *const *names, const uint64_t *nbytes,",
-            "                              const unsigned char *is_read, char *const *paths, void **at);",
-            "static const char *const pytorchsim_names[] = {"
-            + ", ".join(f'"{a.name}"' for a in spec.args) + "};",
-            "static const uint64_t pytorchsim_nbytes[] = {"
-            + ", ".join(f"{a.nbytes}ULL" for a in spec.args) + "};",
-            "static const unsigned char pytorchsim_is_read[] = {"
-            + ", ".join("1" if is_read(a) else "0" for a in spec.args) + "};"]
-
-
-RUNTIME_SOURCE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                              "runtime_attribute.c")
-"""The C runtime a kernel's records are written by, linked with the wrapper when it records any."""
-
-
-def runtime_flags():
-    """What RUNTIME_SOURCE is compiled with: the version its record file's header states."""
-    return [f"-DPYTORCHSIM_RUNTIME_ATTRIBUTE_VERSION={TOGSIM_VERSION_NUMBER}u"]
-
-
-def _record_decl(table):
-    return [f"const uint64_t {RUNTIME_ATTRIBUTE_TABLE_HASH} = 0x{table['table_hash']:x}ULL;",
-            "void pytorchsim_runtime_attribute_open(const char *path);",
-            "extern uint64_t pytorchsim_runtime_attribute_key;",
-            f"void {RUNTIME_ATTRIBUTE_WRITE}(uint32_t id, const void *data, uint64_t nbytes);",
-            "void pytorchsim_runtime_attribute_close(void);"]
 
 
 def generate(spec, subtarget, single_program=False, poisoned=False, runtime_attributes=None):
@@ -151,7 +83,7 @@ def generate(spec, subtarget, single_program=False, poisoned=False, runtime_attr
     ]
     lines += [
         "",
-        f"void {spec.name}({_decl_args(spec)});",
+        f"void {spec.name}({decl_args(spec)});",
         "",
         "/* GNU ld defines these two only for an object that names them: the kernel's code, which the device reads",
         "   from the ELF's symbol table as the PC range of lane mode. */",
@@ -161,8 +93,8 @@ def generate(spec, subtarget, single_program=False, poisoned=False, runtime_attr
         *(_poison_decl(subtarget) if poisoned else []),
         *([f"int64_t {CYCLE_CALL_GLOBAL};   /* the call each start marker hands gem5 */"]
           if single_program else []),
-        *(_record_decl(runtime_attributes) if runtime_attributes else []),
-        *(_placement_decl(spec) if spec.args else []),
+        *(record_decl(runtime_attributes) if runtime_attributes else []),
+        *(placement_decl(spec) if spec.args else []),
         "",
         *([
             "/* An inout argument's bytes live in a private mapping of this very file (pytorchsim_place_tensors), so the",
@@ -212,7 +144,7 @@ def generate(spec, subtarget, single_program=False, poisoned=False, runtime_attr
             lines.append(f"  {ctype} s_{name} = ({ctype}){0 if default is None else default};")
         lines.append(f"  if (argc > {nargs + ns}) {{")
         for i, (name, ctype, _) in enumerate(scalars, start=nargs + 1):
-            parse = (f"strtod(argv[{i}], 0)" if ctype in _FLOAT_CTYPES
+            parse = (f"strtod(argv[{i}], 0)" if ctype in FLOAT_CTYPES
                      else f"strtoll(argv[{i}], 0, 10)")
             lines.append(f"    s_{name} = ({ctype}){parse};")
         lines.append("  }")
@@ -248,11 +180,11 @@ def generate(spec, subtarget, single_program=False, poisoned=False, runtime_attr
         "    int32_t pid_z = (int32_t)(f / ((int64_t)gx * gy));",
         *([] if single_program else [_name_program(subtarget)]),
         *(["    poison_spad();"] if poisoned else []),
-        *([f"    pytorchsim_runtime_attribute_key = {_program_key()};",
+        *([f"    pytorchsim_runtime_attribute_key = {program_key()};",
            f"    {RUNTIME_ATTRIBUTE_WRITE}(0x{RUNTIME_ATTRIBUTE_PROGRAM_ID:x}u, 0, 0);"] if records else []),
         *([f"    for ({CYCLE_CALL_GLOBAL} = 0; {CYCLE_CALL_GLOBAL} < {CYCLE_CALLS}; "
             f"++{CYCLE_CALL_GLOBAL})"] if single_program else []),
-        f"    {spec.name}({_call_args(spec)});",
+        f"    {spec.name}({call_args(spec)});",
         "  }",
         "",
     ]

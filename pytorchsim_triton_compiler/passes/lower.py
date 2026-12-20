@@ -29,11 +29,6 @@ from ..codegen import codegen
 TARGET_LOWER = TargetPasses("LOWER_PASSES", matmul.MATMUL_OPS + (
     LaneIdOp.OPERATION_NAME, DISTRIBUTED_REDUCTION_OP, GatherOp.OPERATION_NAME, ConvertLayoutOp.OPERATION_NAME))
 
-# What the codegen's TO_LLVM output must hold, checked once it is done (the pipeline's invariant checks, not
-# passes); the scratchpad's containment is no check here: materialize-scratchpad-buffers runs
-# verify_scratchpad_containment first, as its precondition.
-LLVM_CHECKS = [verify_lane_values_stay_vector]
-
 LAYER_DIR = "passes/3-target-specific"
 CUSTOM = "3-target-specific.mlir"
 LOWERED = "4-codegen.mlir"
@@ -259,7 +254,7 @@ def to_llvm(in_path, out_path, timing=False, dump=None, emit=None, *, subtarget,
                 dump(pass_name(p), module)
             if emit is not None:
                 emit(f"{at:02d}-{dump_name(p)}", module)
-        for check in LLVM_CHECKS if checked else ():
+        for check in codegen(subtarget).CHECKS if checked else ():
             check.run(module, subtarget=subtarget)
             if lap is not None:
                 lap(pass_name(check))

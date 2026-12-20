@@ -66,9 +66,9 @@ def a_target_missing_an_abstract_member_is_refused_when_it_is_made_naming_what_i
         said = str(e)
     else:
         raise AssertionError("made")
-    lacks = ("INDEX_KEY", "insn", "walk", "sram_footprints", "LOWER_PASSES", "DIALECT")
+    lacks = ("LOWER_PASSES", "TO_CUSTOM")
     assert all(m in said for m in lacks), said
-    assert "DMA_DIMS" not in said and "lower_transfers" not in said, said
+    assert not any(m in said for m in ("DMA_DIMS", "lower_transfers", "INDEX_KEY", "DIALECT")), said
 
 
 def the_transform_runs_no_pass_of_the_target():
@@ -91,6 +91,7 @@ class Minimal(Target):
     DIALECT = TPU.DIALECT
 
     LOWER_PASSES = TPU.LOWER_PASSES[:1]
+    TO_CUSTOM = TPU.TO_CUSTOM
 
     def lower_transfers(self, *a):
         TPU.lower_transfers(*a)

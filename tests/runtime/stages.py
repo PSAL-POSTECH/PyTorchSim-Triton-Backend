@@ -8,6 +8,7 @@ a compiled program -- the compiler produces one.
 """
 import os
 
+from pytorchsim_triton_compiler.codegen import codegen
 from pytorchsim_triton_compiler.contract import kernel_object
 from pytorchsim_triton_compiler.contract.kernel_spec import is_read
 from pytorchsim_triton_compiler.driver import timer
@@ -63,7 +64,7 @@ def stage_qemu(ctx):
         step=timer.PROF.step,
         error=lambda message, **kw: StageError("qemu", message, **kw))
 
-    device.get(ctx.spec.extra.get("device", "qemu")).launch(req)
+    device.get(ctx.spec.extra.get("device", codegen().LAUNCHER.rsplit(".", 1)[-1])).launch(req)
     ctx.log("[qemu] qemu finished")
     return runtime
 

@@ -25,6 +25,12 @@ ON_CHIP = "on_chip"
 """What the TOG takes the graph to keep in the scratchpad, {args, buffers}: KernelSpec.on_chip's arguments, which
 the TOG moves none of, and the buffers their loads fill, which its computes read with no writer."""
 
+HOST_CPU = "host_cpu"
+"""The CPU a host binary was built for, {model, features}: it is native code and runs only where the features are."""
+
+EXECUTABLES = ("elf", "host_binary")
+"""The artifact a codegen's run makes for a device to launch: the RISC-V ELF, or the host codegen's native binary."""
+
 SCRATCHPAD = "scratchpad_bytes_per_lane"
 """The ELF's .spad section, the bytes per lane its programs hold in the scratchpad at once: what every
 dispatch of the kernel's TOG states as its `.spad`."""
@@ -405,6 +411,11 @@ def gather_positions(entry, extents, rows, scale):
     return list(extents[:trips]) + list(dims), (base[None, :] + scale * taken).ravel()
 
 
+def set_host_cpu(workdir, cpu):
+    """State `cpu` ({model, features}, contract/host_cpu.py) as the CPU a host binary was built for."""
+    _restate(workdir, HOST_CPU, cpu)
+
+
 def on_chip(manifest):
     """The manifest's ON_CHIP, nothing kept when it states none."""
     return manifest.get(ON_CHIP) or {"args": [], "buffers": []}
@@ -455,6 +466,14 @@ def read(workdir):
             f"{got.get('format')!r} and this compiler reads and writes format {FORMAT}. "
             f"Rebuild it: compile the kernel again, into an empty workdir or cache entry.")
     return got
+
+
+def executable(manifest):
+    """The kind of the one executable artifact (EXECUTABLES) `manifest` names, whichever codegen built it."""
+    got = [k for k in EXECUTABLES if k in manifest.get("artifacts", {})]
+    if len(got) != 1:
+        raise ObjectError(f"{manifest.get('name')}: names {len(got)} executable artifacts of {', '.join(EXECUTABLES)}")
+    return got[0]
 
 
 def artifact(workdir, kind, required=True, manifest=None):

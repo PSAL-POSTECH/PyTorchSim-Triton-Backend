@@ -15,6 +15,12 @@ class Codegen(abc.ABC):
     """Whether a build may be judged and built again at narrower widths (judge, retry_failed), and the kernel's records
     erased for that judgement; none for a codegen that builds once."""
 
+    @property
+    def CHECKS(self):
+        """What TO_LLVM's output must hold, checked once it is done (the pipeline's invariant checks, not passes):
+        modules with run(module, subtarget=...); none here."""
+        return ()
+
     DIALECTS = ("llvm", "builtin", "func")
     """The dialects the lowered module may hold, and no other."""
 

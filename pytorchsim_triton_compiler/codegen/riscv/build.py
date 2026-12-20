@@ -14,6 +14,7 @@ from ...contract import kernel_object
 from ...driver import stats
 from ...driver.stage import SpadOverflow, SpillNotAllowed, StageError, finish_tool, run_tool, start_tool
 from ...passes.analysis import lane_moves
+from .. import c_driver
 from . import retry, wrapper
 
 
@@ -373,7 +374,7 @@ def _write_wrapper(ctx, stage, tag, lowered, wrap_c, single_program):
     from . import pytorchsim_to_llvm
     toolchain.ensure_bindings()
     poisoned = pytorchsim_to_llvm.poisoned(lowered)
-    table = None if single_program else runtime_attribute_table(lowered)
+    table = None if single_program else c_driver.runtime_attribute_table(lowered)
     override = wrapper.find_override(ctx.kernel_path)
     if override and single_program:
         raise StageError(
@@ -409,17 +410,6 @@ def _write_wrapper(ctx, stage, tag, lowered, wrap_c, single_program):
     ctx.log(f"[{tag}] generated wrapper (see {os.path.basename(wrap_c)} "
             f"for the assumed ABI)" + (", refilling the .spad poison" if poisoned else ""))
     return bool(table)
-
-
-def runtime_attribute_table(lowered):
-    """The attribute table the lowered module at `lowered` states (pytorchsim-lower-runtime-attributes's
-    TABLE), or None."""
-    import json
-    from ...passes.transforms.lower_runtime_attributes import TABLE
-    from ...passes.utils.ir_utils import module_facts
-    toolchain.ensure_bindings()
-    attrs = module_facts(lowered)[0]
-    return json.loads(attrs[TABLE]) if TABLE in attrs else None
 
 
 def _relative_if_present(ctx, name):
@@ -518,7 +508,7 @@ def build_kernel_object(ctx):
         ctx.workdir, ctx.spec, machine.subtarget(),
         kernel_addr=_kernel_addr_range(ctx, elf),
         scratchpad_bytes_per_lane=usage,
-        runtime_attributes=runtime_attribute_table(ctx.path("4-codegen.mlir")),
+        runtime_attributes=c_driver.runtime_attribute_table(ctx.path("4-codegen.mlir")),
         widths=built_at, grid_bound=ctx.grid_bound,
         artifacts={"elf": os.path.relpath(elf, ctx.workdir),
                     "target_specific_ir": _relative_if_present(ctx, "3-target-specific.mlir"),

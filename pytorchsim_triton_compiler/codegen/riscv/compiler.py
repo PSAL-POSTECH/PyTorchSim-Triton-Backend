@@ -8,6 +8,12 @@ class RiscvCodegen(Codegen):
     DIALECTS = ("llvm", "builtin", "func", "vcix")
     RECIPE = ["4-codegen.mlir + the C driver -> codegen/<kernel>.elf, kernel.json"]
 
+    @property
+    def CHECKS(self):
+        """The scratchpad's containment is no check here: materialize-scratchpad-buffers runs verify_scratchpad_containment first."""
+        from ...passes.analysis import verify_lane_values_stay_vector
+        return [verify_lane_values_stay_vector]
+
     def unlowered_math(self, names):
         from ...passes.lower import unlowered_math
         return unlowered_math(names)

@@ -52,7 +52,8 @@ def _collect(work, spec, ttir, stopped, done, metadata):
 
 
 def build(ttir, spec_text, tog, target, keep, metadata, lowering=""):
-    """The ELF of `ttir` under `spec_text` from PTB's pipeline in a process of its own; its kernel object and
+    """The executable of `ttir` under `spec_text` from PTB's pipeline in a process of its own (the ELF, or the host
+    binary when `lowering` is host: the one the kernel object names, kernel_object.executable); its kernel object and
     artifacts go to `metadata`. Only capacity drops a config: a scratchpad or register overflow is OutOfResources.
     A named refusal is a compiler gap and, like any other stop, a RuntimeError: autotune must not hide it."""
     from pytorchsim_triton_compiler.contract import failure
@@ -94,7 +95,8 @@ def build(ttir, spec_text, tog, target, keep, metadata, lowering=""):
         with open(os.path.join(work, kinds[kind]), "rb") as f:
             files[kind] = {"name": kinds[kind], "data": base64.b64encode(f.read()).decode()}
     metadata["artifacts"] = json.dumps(files)
-    with open(os.path.join(work, kinds["elf"]), "rb") as f:
+    from pytorchsim_triton_compiler.contract import kernel_object
+    with open(os.path.join(work, kinds[kernel_object.executable(json.loads(metadata["kernel_object"]))]), "rb") as f:
         elf = f.read()
     if keep:
         metadata["workdir"] = work

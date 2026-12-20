@@ -26,7 +26,7 @@ from ..contract import failure
 from . import stats, timer
 from ..contract.stop import Reason, Refusal
 from .stage import Ctx, ExpectIrMismatch, SpadOverflow, SpillNotAllowed, StageError
-from ..targets import target
+from ..targets import accelerator_target, target
 from ..codegen import codegen
 
 
@@ -194,7 +194,9 @@ def _spell(op):
 
 
 def _check_expect_ir(ctx, stage, done):
-    if os.environ.get("PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR"):
+    """The spec's expect_ir counts of the IR written so far; a run that chose another target than the machine's
+    accelerator has (--target) is not judged by them, as they state what that target leaves."""
+    if os.environ.get("PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR") or target() is not accelerator_target():
         return
     for fname, counts in _expect_ir(ctx.spec).items():
         if fname in done:
@@ -499,6 +501,10 @@ def _report_finished(ctx, spec, todo, whole, checked_ir):
         return False
 
     print()
+    if target() is not accelerator_target():
+        print("NOT EXERCISED: this file states what the machine's accelerator target does, and this run chose another")
+        print("  every stage it ran passed")
+        return True
     if unreached:
         print(f"NOT EXERCISED: this file pins the {spec.expect_stage} stage, which this run "
               f"did not reach (--{'timing' if spec.expect_stage == 'timing' else 'tog'})")

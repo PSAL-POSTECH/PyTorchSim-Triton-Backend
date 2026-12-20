@@ -117,8 +117,7 @@ def run_time_sized_axes(transfer, dims, lead):
     axes = masked
     if tx.gather_indices is not None:
         axes = [a for a in masked if tx.gather_dim is not None and a != tx.gather_dim.value]
-    if (not axes or len(bounds) != 2 * len(masked) or is_pad_chunk(o)
-            or any(dims[lead + a] != moved[a] for a in axes)):
+    if not axes or is_pad_chunk(o) or any(dims[lead + a] != moved[a] for a in axes):
         return []
     if is_load(o) and is_async(o) and not _is_waited_in_its_block(tx.semaphore, o):
         bound_values = [(const_int(bounds[2 * masked.index(a)]), const_int(bounds[2 * masked.index(a) + 1])) for a in axes]
