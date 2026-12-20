@@ -9,8 +9,8 @@ from ..utils.bank_layout import (
     DISTRIBUTED_REDUCTION_OP, REDUCTION_BY, bank_strides, in_scratchpad, is_uniform, lane_split,
     why_no_lane_axis)
 from ..utils.ir_utils import (
-    attr_is, attrs_of, build_vector_body, const_index, ends_lifetime, funcs, int_array, is_memref, is_view,
-    name_of, op_of, walk)
+    attr_is, attrs_of, build_vector_body, const_index, elem_bits, ends_lifetime, funcs, int_array, is_memref,
+    is_view, name_of, op_of, walk)
 from ..utils.vector_loops import REDUCE_KIND, VECTOR_LOOP
 
 VECTORISABLE = ("arith", "math")
@@ -42,7 +42,7 @@ def _check_contract(holds, what, op):
         raise NotVectorisable(f"an upstream pass broke its promise -- {what}: {op}")
 
 
-def run(module, lanes, **_):
+def run(module, lanes, vlen=None, lmul=None, **_):
     """Every reduce and elementwise op in program order: its plan, its loops, its body."""
     from mlir.ir import Location
     from mlir.passmanager import PassManager
@@ -58,7 +58,7 @@ def run(module, lanes, **_):
             at = next((i for i, (r, _s) in enumerate(seeded) if r == op), None)
             plan = _get_loop_plan(op, lanes, seeded.pop(at)[1] if at is not None else {})
             with _build_loops(op, plan) as nest:
-                _build_body(op, plan, nest)
+                _build_body(op, plan, nest, vlen * lmul if vlen and lmul else 0)
             op.erase()
         _make_scalar_writes_uniform(module)
     PassManager.parse("builtin.module(func.func(canonicalize,cse))").run(module.operation)
@@ -458,7 +458,7 @@ def _build_loops(op, plan):
                 ip.__exit__(None, None, None)
 
 
-def _build_body(op, plan, nest):
+def _build_body(op, plan, nest, group_bits=0):
     from mlir.ir import InsertionPoint, MemRefType, UnitAttr, VectorType
     from mlir.dialects import affine, vector
     if plan.body is None:
@@ -497,6 +497,8 @@ def _build_body(op, plan, nest):
              if k in red.seeds else
              _identity_vector(red.kinds[k], plan.vec_len, MemRefType(plan.memrefs[k].type).element_type)
              if k in late else nest.load(k) for k in outs]
+    if not red.along and _build_halving_reduce(op, plan, nest, outs, seeds, group_bits):
+        return
     loop = affine.AffineForOp(0, red.extent, red.extent if red.along else 1, iter_args=seeds)
     if red.along:
         loop.operation.attributes[VECTOR_LOOP] = UnitAttr.get()
@@ -518,6 +520,48 @@ def _build_body(op, plan, nest):
             if k in late:
                 got = _combine(red.kinds[k], got, late[k])
         nest.store(got, k)
+
+
+def _build_halving_reduce(op, plan, nest, outs, seeds, group_bits):
+    """A reduce by one combiner over a dim a lane holds right after its vector (stride the vector's length, a power of
+    two long) whose run fits a register group of `group_bits`: one load of the run folded in halves, no loop. False,
+    building nothing, for any other."""
+    from mlir.dialects import affine, vector
+    from mlir.ir import MemRefType, VectorType
+    red, n, w = plan.reduce, plan.reduce.extent, plan.vec_len
+    if plan.n_in != 1 or len(outs) != 1 or not _one_combine(plan.body) or n < 2 or n & (n - 1) \
+            or 0 in plan.strided or plan.bcast[0] or plan.bounds[-1] != w:
+        return False
+    at, here = plan.index_of[0], len(plan.bounds)
+    if at.count(here) != 1 or at.count(here - 1) != 1:
+        return False
+    strides = bank_strides(plan.memrefs[0])
+    elem = MemRefType(plan.memrefs[0].type).element_type
+    bits = elem_bits(elem)
+    if strides[at.index(here - 1)] != 1 or strides[at.index(here)] != w or not bits or n * w * bits > group_bits:
+        return False
+    nest.ivs.append(const_index(0))
+    run = affine.AffineVectorLoadOp(VectorType.get([n * w], elem), plan.memrefs[0], nest.indices(0),
+                                    nest.amap_of(0)).result
+    nest.ivs.pop()
+    args, size = list(plan.body.arguments), n * w
+    while size > w:
+        size //= 2
+        half = VectorType.get([size], elem)
+        lo = vector.ExtractStridedSliceOp(half, run, [0], [size], [1]).result
+        hi = vector.ExtractStridedSliceOp(half, run, [size], [size], [1]).result
+        run = build_vector_body(plan.body.operations, size, {args[0]: lo, args[1]: hi}, loc=op.location)[0]
+    nest.store(build_vector_body(plan.body.operations, w, {args[0]: run, args[1]: seeds[0]},
+                                 loc=op.location)[0], outs[0])
+    return True
+
+
+def _one_combine(body):
+    """Whether a reduce's body is one combiner of REDUCE_KIND over its element and its accumulator."""
+    ops_ = [i.operation for i in body.operations]
+    args = list(body.arguments)
+    return (len(ops_) == 2 and len(args) == 2 and ops_[0].name in REDUCE_KIND
+            and set(ops_[0].operands) == set(args) and list(ops_[1].operands) == [ops_[0].results[0]])
 
 
 def _build_combined_reduce(op, plan, nest, vector_body, outs):
