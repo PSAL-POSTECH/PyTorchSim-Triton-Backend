@@ -23,6 +23,9 @@ COPROCESSOR_BUILD = _env("PYTORCHSIM_COPROCESSOR_BUILD", os.path.join(PREFIX, "c
 GEM5 = os.path.join(COPROCESSOR_ENV, "gem5", "build", "RISCV", "gem5.opt")
 # The fork of QEMU linux-user that loads the model.
 QEMU = os.path.join(COPROCESSOR_ENV, "qemu", "bin", "qemu-riscv64")
+# Coprocessor's Spike, which loads the model too, and the pk it runs a kernel's ELF under.
+SPIKE = os.path.join(COPROCESSOR_ENV, "spike", "bin", "spike")
+PK = os.path.join(COPROCESSOR_ENV, "pk", "riscv64-unknown-elf", "bin", "pk")
 
 LLVM_BIN = os.path.join(PREFIX, "llvm-project", "build", "install", "bin")
 MLIR_TRANSLATE = os.path.join(LLVM_BIN, "mlir-translate")

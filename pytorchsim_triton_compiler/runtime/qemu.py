@@ -83,12 +83,13 @@ def programs(manifest, grid=None):
     return total
 
 
-def jobs(manifest, total, log, want=None):
+def jobs(manifest, total, log, want=None, name="qemu"):
     """How many processes walk the grid: 1 when an inout argument lets one program read another's store,
-    else `want` (the caller's override), else min(8, half the cores); never more than `total`."""
+    else `want` (the caller's override), else min(8, half the cores); never more than `total`. `name` is the
+    launcher the log line is of."""
     if not ko.splittable(manifest):
         inout = [a["name"] for a in manifest["args"] if a["role"] == "inout"]
-        log(f"[qemu] one process: {', '.join(inout)} is read as well as "
+        log(f"[{name}] one process: {', '.join(inout)} is read as well as "
             f"written, so a program may depend on another one's store")
         return 1
     if want:
