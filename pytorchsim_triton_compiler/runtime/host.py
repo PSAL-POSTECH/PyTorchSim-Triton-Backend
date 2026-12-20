@@ -1,11 +1,11 @@
 """The host, the functional device that is the machine itself: the kernel object's native executable over the
 .raw files of its arguments, the whole grid in one process, leaving what QEMU leaves: each written argument in
-its .raw and the runtime attributes under runtime/runtime_attribute/."""
+its .raw and the raw runtime-attribute records under runtime/runtime_attribute/."""
 import os
 import subprocess
 
 from ..contract import host_cpu, kernel_object as ko
-from .qemu import record_attributes, start_records
+from .qemu import start_records
 
 
 class LaunchError(RuntimeError):
@@ -47,12 +47,10 @@ def command(binary, manifest, raw_paths, scalar_values=None, grid=None):
 
 def launch(binary, manifest, runtime, raw_paths, options=None, *, log, run=None, error=HostError, want_jobs=None,
            scalar_values=None, grid=None, **_):
-    """Run the whole grid in one process, leaving each written argument in its .raw and the runtime attributes under
-    runtime/runtime_attribute/; `run(cmd, cwd)` spawns it and `error(message)` is what a failed record raises."""
+    """Run the whole grid in one process, leaving each written argument in its .raw and the raw records under
+    runtime/runtime_attribute/ (togsim_input converts them); `run(cmd, cwd)` spawns it."""
     refuse_other_cpu(manifest, error)
     spawn = run or (lambda cmd, cwd: run_process(cmd, cwd, log))
-    os.makedirs(os.path.join(runtime, "dma_access"), exist_ok=True)
     start_records(runtime)
     spawn(command(binary, manifest, raw_paths, scalar_values, grid), runtime)
-    record_attributes(manifest, runtime, [0], log, error, scalar_values)
     return runtime

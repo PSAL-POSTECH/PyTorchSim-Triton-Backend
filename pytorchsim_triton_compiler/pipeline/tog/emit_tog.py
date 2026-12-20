@@ -53,7 +53,7 @@ def emit_tog(spec, workdir, manifest, pending=None, dump_dir=None, dump=False):
             fh.write(str(module))
         chip = _pop_on_chip_ids(module)
         skippable = _pop_skippable(module)
-        positions = _name_scalar_scales(spec, _pop_positions(module))
+        positions = _name_scalar_strides(spec, _pop_positions(module))
         item = program(spec)
         scratchpad = manifest[kernel_object.SCRATCHPAD]
         cpp = l2e.emitc_to_cpp(l2e.lower_to_emitc(module, scratchpad, program=item))
@@ -197,24 +197,24 @@ def _pop_positions(module):
     return got
 
 
-def _name_scalar_scales(spec, positions):
-    """`positions` with each scale the T layer read from a kernel argument ({arg}) stated by the scalar's name
-    ({scalar}), which the launch has the value of; a scale read from any other argument (a program id, a number of
-    programs, a float) is refused: the host knows no value of it per program."""
+def _name_scalar_strides(spec, positions):
+    """`positions` with each offset stride the T layer read from a kernel argument ({arg}) stated by the scalar's
+    name ({scalar}), which the launch has the value of; one read from any other argument (a program id, a number
+    of programs, a float) is refused: the host knows no value of it per program."""
     from ...contract.stop import Reason, Refused
     params = kernel_object.parameters(spec)
     entries = kernel_object.scalar_entries(spec)
     for p in positions:
-        scale = p["scale"]
-        if not isinstance(scale, dict) or "arg" not in scale:
+        stride = p["offset_stride"]
+        if not isinstance(stride, dict) or "arg" not in stride:
             continue
-        n = scale["arg"]
+        n = stride["arg"]
         kind, k = params[n] if n < len(params) else (None, None)
         if kind != "scalar" or entries[k]["ctype"] in kernel_object.FLOAT_CTYPES:
             raise Refused(Reason.RUNTIME_ATTRIBUTE,
-                          f"a gather's scale is the kernel's argument {n}, which is not an integer scalar of "
+                          f"a gather's offset stride is the kernel's argument {n}, which is not an integer scalar of "
                           f"{spec.name}'s signature: the host has no value of it to state the positions with")
-        p["scale"] = {"scalar": entries[k]["name"], "casts": scale["casts"]}
+        p["offset_stride"] = {"scalar": entries[k]["name"], "casts": stride["casts"]}
     return positions
 
 

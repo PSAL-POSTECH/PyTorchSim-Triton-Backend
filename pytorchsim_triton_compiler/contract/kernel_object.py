@@ -12,12 +12,12 @@ FORMAT = 16
 
 GATHER_POSITIONS = "gather_positions"
 """What turns each gather's (or scatter's) index snapshot into the positions its TOG Desc reads (togsim::Offsets),
-one {id, trips, dims, strides, axis, scale} per G runtime attribute the TOG stage stated: element i of the tile
-(row-major over `dims`) sits at sum_k strides_k * i_k + scale * row[i_axis] past the DMA's offset (`axis` -1:
-row[i], the snapshot one entry per element). `scale` is an int, or {attribute, casts}: the rank-0 runtime
-attribute the run reads it from, or {scalar, casts}: the kernel's scalar argument of that name, its value the
-launch's (scalar_value), each through apply_casts. Not in the hashed runtime_attributes table: the records
-ELF writes the raw snapshot, and the launch writes the positions (gather_positions)."""
+one {id, trips, dims, strides, axis, offset_stride} per G runtime attribute the TOG stage stated: element i of
+the tile (row-major over `dims`) sits at sum_k strides_k * i_k + offset_stride * row[i_axis] past the DMA's offset
+(`axis` -1: row[i], the snapshot one entry per element). `offset_stride` is an int, or {attribute, casts}: the
+rank-0 runtime attribute the run reads it from, or {scalar, casts}: the kernel's scalar argument of that name,
+its value the launch's (scalar_value), each through apply_casts. Not in the hashed runtime_attributes table: the records
+ELF writes the raw snapshot, and the TOGSim input step writes the positions (runtime/togsim_input.py)."""
 
 ON_CHIP = "on_chip"
 """What the TOG takes the graph to keep in the scratchpad, {args, buffers}: KernelSpec.on_chip's arguments, which
@@ -396,7 +396,7 @@ def apply_casts(value, casts):
     return value
 
 
-def gather_positions(entry, extents, rows, scale):
+def gather_positions(entry, extents, rows, offset_stride):
     """(sizes, values) of the positions attribute for one key: the snapshot's trip `extents` (its leading
     `trips`) then the tile's dims, and per trip row of `rows` (the raw snapshot, one row a trip, stacked) the
     position of each tile element, row-major (GATHER_POSITIONS); ObjectError where the snapshot's row is not
@@ -412,7 +412,7 @@ def gather_positions(entry, extents, rows, scale):
     base = (np.array(strides, dtype=np.int64)[:, None] * coords).sum(axis=0)
     rows = np.asarray(rows, dtype=np.int64).reshape(math.prod(extents[:trips]), math.prod(row_shape))
     taken = rows[:, coords[axis]] if axis >= 0 else rows
-    return list(extents[:trips]) + list(dims), (base[None, :] + scale * taken).ravel()
+    return list(extents[:trips]) + list(dims), (base[None, :] + offset_stride * taken).ravel()
 
 
 def on_chip(manifest):

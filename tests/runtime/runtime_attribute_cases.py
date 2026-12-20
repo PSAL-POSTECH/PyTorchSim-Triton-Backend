@@ -1,4 +1,4 @@
-"""What a launch makes of a kernel's record files: the attribute files a TOG reads, and every record that
+"""What togsim_input makes of a kernel's record files: the attribute files a TOG reads, and every record that
 cannot be one refused by name; the C runtime's file read back, and a manifest of another format.
     python3 tests/runtime/runtime_attribute_cases.py        exit 0 iff every case gets what it names"""
 import os
@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 import numpy as np  # noqa: E402
 
 from pytorchsim_triton_compiler.contract import kernel_object as ko  # noqa: E402
-from pytorchsim_triton_compiler.runtime import qemu  # noqa: E402
+from pytorchsim_triton_compiler.runtime import togsim_input as ti  # noqa: E402
 
 HASH = 0x0123456789ABCDEF
 PROGRAM = ko.RUNTIME_ATTRIBUTE_PROGRAM_ID
@@ -43,7 +43,17 @@ def _convert(out, *files, manifest=MANIFEST):
     for w, data in enumerate(files):
         if data is not None:
             open(os.path.join(out, ko.record_file(w)), "wb").write(data)
-    return qemu.write_runtime_attributes(manifest, out, list(range(len(files))))[0]
+    return _prepared(manifest, out, list(range(len(files))))
+
+
+def _prepared(manifest, out, workers):
+    """The sorted program keys of `workers`' records written as the files TOGSim reads, under `out`, which has
+    no record file left."""
+    records = ti.expand_gather_positions(ti.collect_records(manifest, out, workers), manifest)
+    keys = ti.write_togsim_files(records, os.path.join(out, ko.RUNTIME_ATTRIBUTE_DIR))[0]
+    for w in workers:
+        os.remove(os.path.join(out, ko.record_file(w)))
+    return keys
 
 
 def _refused(out, *files, manifest=MANIFEST):
@@ -193,7 +203,7 @@ def the_c_runtime_writes_what_the_conversion_reads(out):
     path = os.path.join(out, ko.record_file(0))
     subprocess.run([exe, path], check=True)
     assert open(path, "rb").read() == _file(_program(7, S7, A7, *G7))
-    assert qemu.write_runtime_attributes(MANIFEST, out, [0])[0] == [7]
+    assert _prepared(MANIFEST, out, [0]) == [7]
     assert _attr(out, "attr_7_2.bin")[1] == [7, 2, 3, 1, 2, 3, 4, 5, 6]
 
 

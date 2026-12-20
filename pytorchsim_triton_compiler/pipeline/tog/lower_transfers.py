@@ -222,12 +222,12 @@ def _width(t):
     return 64 if isinstance(t, ir.IndexType) else ir.IntegerType(t).width
 
 
-def _scale_of(tx):
-    """A gather's scale as the host states its positions with (kernel_object.GATHER_POSITIONS): the literal, or
-    for a scale the run makes, where the host reads it -- the rank-0 runtime attribute ({attribute}) or the
+def _offset_stride_of(tx):
+    """A gather's offset stride as the host states its positions with (kernel_object.GATHER_POSITIONS): the
+    literal, or for one the run makes, where the host reads it -- the rank-0 runtime attribute ({attribute}) or the
     kernel's own argument ({arg}, its index among the kernel function's arguments; emit_tog names the scalar) --
     and the casts it goes through on the way, innermost first: ["trunc", n] keeps the low n bits signed,
-    ["zext", n] reads the low n bits unsigned. Any other run-time scale is refused: the host knows no other
+    ["zext", n] reads the low n bits unsigned. Any other run-time offset stride is refused: the host knows no other
     value of the run."""
     if tx.dyn_offset_stride is None:
         return ir.IntegerAttr(tx.offset_stride).value
@@ -281,7 +281,8 @@ def _build_one_dma(ctx, op, node, bufs, live, gathers=None, positions=None):
         gather = (gid, at, off_id, None if subview is None else subview.first)
         if positions is not None:
             positions.append({"id": gid, "trips": len(at), "dims": list(node.tile_size),
-                              "strides": list(node.tile_stride), "axis": axis, "scale": _scale_of(op.operation.opview)})
+                              "strides": list(node.tile_stride), "axis": axis,
+                              "offset_stride": _offset_stride_of(op.operation.opview)})
     subview = live.get(op.operation)
     _build_dma(ctx, node, f["dram_offset"] if subview is None else subview.start, f["semaphore"], read_bufs, write_bufs,
               () if subview is None else subview.extents, gather)

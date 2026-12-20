@@ -1,6 +1,6 @@
 """The stages that run what the compiler built: qemu runs the kernel object and verify checks
-what it computed; togcheck records the TOG and checks it (--tog); timing runs gem5 and TOGSim
-(--timing).
+what it computed; prepare-togsim makes the records TOGSim reads from the raw ones; togcheck records the TOG
+and checks it (--tog); timing runs gem5 and TOGSim (--timing).
 
 Registered onto the compiler's pipeline by this package's __init__. They live
 here and not in it because this repository's suite is the only caller that runs
@@ -47,7 +47,7 @@ def stage_qemu(ctx):
     """
     run = _run(ctx)
     runtime = run.runtime_dir
-    os.makedirs(os.path.join(runtime, "dma_access"), exist_ok=True)
+    os.makedirs(runtime, exist_ok=True)
 
     with timer.PROF.step("materialise_inputs"):
         _materialise_inputs(ctx, run)
@@ -116,6 +116,33 @@ FP8_DTYPES = ("float8_e5m2", "float8_e4m3fn")
 def _np_dtype(name):
     from .verify import NP_DTYPE
     return NP_DTYPE[name]
+
+
+# --------------------------------------------------------------------------
+# prepare-togsim -- the raw runtime-attribute records as TOGSim reads them
+# --------------------------------------------------------------------------
+def stage_prepare_togsim(ctx):
+    """Convert the raw records the run left under runtime/runtime_attribute/ (one <worker>.rec each, found by
+    listing the directory) into attr_<key>_<id>.bin and programs.bin, expanding a gather's index with this
+    workdir's own kernel.json, and remove them, since TOGSim refuses other files there; a kernel with no
+    runtime attributes has nothing to convert."""
+    from pytorchsim_triton_compiler.runtime import togsim_input
+    runtime = _run(ctx).runtime_dir
+    manifest = kernel_object.read(ctx.workdir)
+    if not manifest.get("runtime_attributes"):
+        return runtime
+    out = os.path.join(runtime, kernel_object.RUNTIME_ATTRIBUTE_DIR)
+    workers = sorted(int(n[:-4]) for n in os.listdir(out) if n.endswith(".rec"))
+    try:
+        records = togsim_input.collect_records(manifest, runtime, workers)
+        records = togsim_input.expand_gather_positions(records, manifest)
+    except kernel_object.ObjectError as e:
+        raise StageError("prepare-togsim", str(e)) from None
+    keys, nbytes = togsim_input.write_togsim_files(records, out)
+    for w in workers:
+        os.remove(os.path.join(runtime, kernel_object.record_file(w)))
+    ctx.log(f"[qemu] runtime attributes of {len(keys)} program(s), {nbytes} record bytes, in {out}")
+    return runtime
 
 
 # --------------------------------------------------------------------------

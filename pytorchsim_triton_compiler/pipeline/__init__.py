@@ -39,7 +39,7 @@ TOG_STAGES = ["tog"]
 
 TOG_AFTER = {}
 """A --tog stage that reads what a main-chain stage leaves -> that stage: togcheck records the TOG
-with the runtime attributes qemu records, so it runs right after qemu."""
+with the runtime attributes the suite prepares after qemu, so it runs right after that stage."""
 
 
 def steps():
