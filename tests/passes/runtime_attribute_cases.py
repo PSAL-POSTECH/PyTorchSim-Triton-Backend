@@ -76,7 +76,7 @@ def a_read_reaching_an_address_outside_loops_is_one_scalar_record():
 
 
 def a_function_no_read_reaches_is_left_as_it_was():
-    """Breaks if marking touches a kernel whose TOG reads no data: its 09-custom.mlir would move."""
+    """Breaks if marking touches a kernel whose TOG reads no data: its 3-target-specific.mlir would move."""
     m = _module(_scalar_body(feeds=False))
     before = str(m)
     mark.run(m, grid=(4,))

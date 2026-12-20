@@ -51,7 +51,7 @@ def _collect(work, spec, ttir, stopped, done, metadata):
     return ttir.encode()
 
 
-def build(ttir, spec_text, tog, target, keep, metadata):
+def build(ttir, spec_text, tog, target, keep, metadata, lowering=""):
     """The ELF of `ttir` under `spec_text` from PTB's pipeline in a process of its own; its kernel object and
     artifacts go to `metadata`. Only capacity drops a config: a scratchpad or register overflow is OutOfResources.
     A named refusal is a compiler gap and, like any other stop, a RuntimeError: autotune must not hide it."""
@@ -67,7 +67,7 @@ def build(ttir, spec_text, tog, target, keep, metadata):
         env["PYTORCHSIM_COMPILE_TARGET"] = target
     done = subprocess.run([sys.executable, "-m", "pytorchsim_triton_compiler.cli",
                            os.path.join(work, "spec.json"), "--workdir", work]
-                          + (["--tog"] if tog else []),
+                          + (["--tog"] if tog else []) + (["--target", lowering] if lowering else []),
                           capture_output=True, text=True, env=env)
     stopped = failure.read(work) if done.returncode else None
     if stopped and stopped["kind"] == failure.SPAD_OVERFLOW:
@@ -134,6 +134,8 @@ class CPUOptions:
     """Keep the stage's workdir for its dumps (also PYTORCHSIM_KEEP_WORKDIR=1); metadata["workdir"] names it."""
     pytorchsim_target: str = ""
     """The machine, a name under $TOGSIM_DIR/configs or a path; empty: PYTORCHSIM_COMPILE_TARGET."""
+    pytorchsim_lowering: str = ""
+    """The target to lower with (--target), whose codegen builds the ELF; empty: the machine file's own. Part of the hash."""
 
     def __post_init__(self):
         pass
@@ -192,9 +194,11 @@ class CPUBackend(BaseBackend):
         ttir = re.sub(r" \{tt\.divisibility = \d+ : i32\}", "", str(mod))
         target = options.pytorchsim_target or os.environ.get("PYTORCHSIM_COMPILE_TARGET", "")
         keep = options.pytorchsim_keep_workdir or os.environ.get("PYTORCHSIM_KEEP_WORKDIR") == "1"
-        elf = build(ttir, options.pytorchsim_spec, options.pytorchsim_tog, target, keep, metadata)
+        elf = build(ttir, options.pytorchsim_spec, options.pytorchsim_tog, target, keep, metadata,
+                    options.pytorchsim_lowering)
         metadata["rebuild"] = json.dumps({"ttir": ttir, "spec": options.pytorchsim_spec,
-                                          "tog": options.pytorchsim_tog, "target": target})
+                                          "tog": options.pytorchsim_tog, "target": target,
+                                          "lowering": options.pytorchsim_lowering})
         return elf
 
     @staticmethod
@@ -206,7 +210,8 @@ class CPUBackend(BaseBackend):
             arg["shape"] = [span]
         spec["extra"]["scalar_values"] = {**spec["extra"].get("scalar_values", {}), **scalars}
         got = {}
-        elf = build(rebuild["ttir"], json.dumps(spec), rebuild["tog"], rebuild["target"], False, got)
+        elf = build(rebuild["ttir"], json.dumps(spec), rebuild["tog"], rebuild["target"], False, got,
+                    rebuild.get("lowering", ""))
         return elf, got["kernel_object"], got["artifacts"]
 
     @staticmethod

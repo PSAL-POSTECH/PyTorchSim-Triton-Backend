@@ -35,9 +35,9 @@ def a_reused_output_keeps_its_execute_bits(d):
         f.write(TOOL)
     os.chmod(tool, 0o755)
     out, ctx = os.path.join(d, "k.elf"), _Ctx()
-    stage.run_tool(ctx, "binary", [tool, "-o", out])
+    stage.run_tool(ctx, "codegen", [tool, "-o", out])
     os.remove(out)
-    stage.run_tool(ctx, "binary", [tool, "-o", out])
+    stage.run_tool(ctx, "codegen", [tool, "-o", out])
     runs = open(os.path.join(d, "runs")).read().split()
     assert len(runs) == 1, f"the tool ran {len(runs)} times"
     assert os.stat(out).st_mode & 0o777 == 0o755, oct(os.stat(out).st_mode & 0o777)

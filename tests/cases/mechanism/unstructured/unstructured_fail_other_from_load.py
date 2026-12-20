@@ -89,7 +89,7 @@ SPEC = KernelSpec(
           Arg("t", IN, "float32", (N,)), Arg("o", OUT, "float32", (N,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
     expect="refuse",
-    expect_stop=Stop("transform", Reason.FILL_VARIES),
+    expect_stop=Stop("target-independent", Reason.FILL_VARIES),
     expect_why="OUR refusal is what stops it: `a tensor tt.load whose other= "
                "varies per element is not wired; the gather's fill is a "
                "single value`. Same message as ptr_gather_other_varies "

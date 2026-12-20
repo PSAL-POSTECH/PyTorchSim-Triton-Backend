@@ -35,12 +35,12 @@ def _placed():
     with tempfile.TemporaryDirectory() as d:
         w = os.path.join(d, "w")
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), KERNEL,
-                        "--workdir", w, "--to", "lower"], check=False, capture_output=True)
-        out = [f for f in sorted(os.listdir(os.path.join(w, "09-passes")))
-               if f.endswith("-pytorchsim-lower-gather.mlir")]
+                        "--workdir", w, "--to", "target-specific"], check=False, capture_output=True)
+        out = [f for f in sorted(os.listdir(os.path.join(w, "passes/3-target-specific")))
+               if f.endswith("-tpu-lower-gather.mlir")]
         with ir.Context() as ctx, ir.Location.unknown():
             ctx.allow_unregistered_dialects = True
-            m = ir.Module.parse(open(os.path.join(w, "09-passes", out[0])).read())
+            m = ir.Module.parse(open(os.path.join(w, "passes/3-target-specific", out[0])).read())
             pops, pushes = [], []
             for o in walk(m.operation):
                 if o.name == XluPushOp.OPERATION_NAME:

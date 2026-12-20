@@ -126,6 +126,6 @@ SPEC = KernelSpec(
     reference=reference,
     make_inputs=make_inputs,
     expect="refuse",
-    expect_stop=Stop("transform", Reason.POINTER_BASE_UNTRACED),
+    expect_stop=Stop("target-independent", Reason.POINTER_BASE_UNTRACED),
     expect_why="a make_tptr base coming out of an scf.if, so the operand is a select PtrAnalysis will not walk",
 )

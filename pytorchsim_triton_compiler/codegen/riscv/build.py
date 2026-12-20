@@ -8,13 +8,13 @@ import subprocess
 
 import yaml
 
-from ..driver import machine
-from .. import toolchain
-from ..contract import kernel_object
-from ..driver import stats
-from ..driver.stage import SpadOverflow, SpillNotAllowed, StageError, finish_tool, run_tool, start_tool
-from ..passes.analysis import lane_moves
-from . import wrapper
+from ...driver import machine
+from ... import toolchain
+from ...contract import kernel_object
+from ...driver import stats
+from ...driver.stage import SpadOverflow, SpillNotAllowed, StageError, finish_tool, run_tool, start_tool
+from ...passes.analysis import lane_moves
+from . import retry, wrapper
 
 
 _LL_ELEM_BITS = {"i8": 8, "i16": 16, "i32": 32, "i64": 64, "i128": 128,
@@ -31,7 +31,7 @@ _ELF_SECTION = re.compile(
 
 
 def _measure_spad(elf, readelf):
-    from ..passes.conversion import pytorchsim_to_llvm
+    from . import pytorchsim_to_llvm
     r = subprocess.run([readelf, "-SW", elf], stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, text=True)
     if r.returncode != 0:
@@ -106,7 +106,7 @@ def _verify_scratchpad_budget(ctx, elf, stage, tag):
     return usage
 
 
-def _verify_vector_budget(ctx, ll, stage="binary"):
+def _verify_vector_budget(ctx, ll, stage="codegen"):
     budget = machine.VLEN_BITS * machine.ISA_MAX_LMUL
     with open(ll) as f:
         text = f.read()
@@ -195,8 +195,8 @@ def read_places(remarks):
     matmul streams carrying pytorchsim-legalize-vectors's LOOP_FILE and matmul.DOT_FILE ({loop number: its
     spills and reloads}, {matmul number: ...}); and how many neither names. Each allocation run reports its
     whole function and ends in that function's SpillReloadCopies, so a function's last run is the one read."""
-    from ..passes.utils.matmul import DOT_FILE
-    from ..passes.transforms.legalize_vectors import LOOP_FILE
+    from ...passes.utils.matmul import DOT_FILE
+    from ...passes.transforms.legalize_vectors import LOOP_FILE
     lines, last = {}, {}
     for r in _regalloc_remarks(remarks):
         fn = r.get("Function")
@@ -224,15 +224,15 @@ def read_places(remarks):
 
 def narrowable(ctx, loops, dots):
     """The places llc names for a spill that a narrower width may relieve: a loop or a matmul stream
-    wider than one register the retry has not found its width does nothing for (ctx.spill_kept)."""
+    wider than one register the retry has not found its width does nothing for (retry.state(ctx).spill_kept)."""
     out = {("loop", n): k for n, k in loops.items() if ctx.loop_lmul.get(n, ctx.lmul) > 1}
     out.update({("dot", n): k for n, k in dots.items() if ctx.dot_widths.get(n, 1) > 1})
-    return {p: k for p, k in out.items() if p not in ctx.spill_kept}
+    return {p: k for p, k in out.items() if p not in retry.state(ctx).spill_kept}
 
 
 def _check_stack_is_allowed(ctx, asm, obj, usage):
     """A spill a narrower loop or matmul stream may relieve is handed to the retry, which times the
-    build and narrows those places while that takes fewer cycles (driver.compiler._judge_spills). What no
+    build and narrows those places while that takes fewer cycles (codegen.riscv.retry.judge). What no
     narrowing relieves is allowed where the stack fits, as any spill is."""
     with open(asm) as f:
         text = f.read()
@@ -241,35 +241,35 @@ def _check_stack_is_allowed(ctx, asm, obj, usage):
     depth = _get_stack_depth(text)
     fits = usage + depth <= machine.SPAD_SIZE
     if stores or loads:
-        ctx.log(f"[binary] llc spilled {stores} vector register group(s) "
+        ctx.log(f"[codegen] llc spilled {stores} vector register group(s) "
                 f"and reloads {loads} at LMUL {ctx.lmul}; the stack is "
                 f"{depth} bytes over {usage} bytes/lane of tiles in a "
                 f"{machine.SPAD_SIZE}-byte bank")
         loops, dots, outside = spilled.loops, spilled.dots, spilled.outside
         relieve = narrowable(ctx, loops, dots)
         if not relieve and (loops or dots or outside):
-            ctx.log(f"[binary] spills no narrower loop or stream relieves: loops {loops or 'none'}, "
+            ctx.log(f"[codegen] spills no narrower loop or stream relieves: loops {loops or 'none'}, "
                     f"streams {dots or 'none'}, where neither is named {outside}")
         if ctx.loops_settled and fits:
-            ctx.log("[binary] the widths are settled and the one-trip loops promoted: the spills stay")
+            ctx.log("[codegen] the widths are settled and the one-trip loops promoted: the spills stay")
         elif not fits or relieve:
             err = SpillNotAllowed(
-                "binary",
+                "codegen",
                 f"llc spilled {stores} vector register group(s) "
                 + ("even at LMUL 1" if ctx.lmul == 1 else f"at LMUL {ctx.lmul}"),
                 artifact=obj)
             err.loops, err.dots, err.outside = sorted(loops), sorted(dots), outside
             err.loop_spills, err.dot_spills = loops, dots
-            ctx.log(f"[binary] loops that spill or reload: {loops or 'none located'}; matmul "
+            ctx.log(f"[codegen] loops that spill or reload: {loops or 'none located'}; matmul "
                     f"streams: {dots or 'none located'}; where neither is named: {outside}")
             if not fits:
-                ctx.log("[binary] spill not allowed: the stack does not fit above the tiles")
+                ctx.log("[codegen] spill not allowed: the stack does not fit above the tiles")
                 raise err
-            ctx.log("[binary] a narrower loop or matmul stream may relieve them: the retry judges")
-            ctx.spills = err
+            ctx.log("[codegen] a narrower loop or matmul stream may relieve them: the retry judges")
+            retry.state(ctx).spills = err
     if not fits:
         raise StageError(
-            "binary",
+            "codegen",
             f"the kernel's stack, {depth} bytes, does not fit above its tiles, "
             f"{usage} bytes/lane, in a {machine.SPAD_SIZE}-byte bank: the "
             f"device lays the stack on the top of each lane's bank and stops with "
@@ -279,29 +279,6 @@ def _check_stack_is_allowed(ctx, asm, obj, usage):
 KERNEL_ALIGNMENT_LOG2 = 12
 """Every function of the kernel module starts on a page: gem5's tile cycles then do not move with the code the
 wrapper and its runtime put before it in the link, whatever the instruction cache's line."""
-
-
-FMA_KEY = "tpu_vpu_fp_fma"
-"""The coprocessor key that says whether the vector unit has a float fused multiply-add (0: no, as the v6e)."""
-
-
-def _fuses_fp(spec, t):
-    """Whether llc may fuse a float multiply and the add of its product: the kernel allows it (fp_fusion, as
-    Triton's enable_fp_fusion does) and the machine has the instruction (FMA_KEY; unstated, it has)."""
-    return getattr(spec, "fp_fusion", True) and bool(int(t.cp.get(FMA_KEY, 1)))
-
-
-SOURCE_ORDER_FLAGS = ("-enable-misched=false", "-pre-RA-sched=source")
-"""llc's flags for a module that states schedule_vpu_loads.SOURCE_ORDER: its instructions in the order the IR
-gives them, which llc's own scheduler, knowing nothing of the core, would undo."""
-
-
-def _source_order(lowered):
-    """llc's scheduling flags for the module at `lowered`; none when there is no such file."""
-    from ..passes.utils.ir_utils import module_facts
-    from ..targets.tpu.schedule_vpu_loads import SOURCE_ORDER
-    stated = os.path.exists(lowered) and module_facts(lowered)[0].get(SOURCE_ORDER)
-    return list(SOURCE_ORDER_FLAGS) if stated else []
 
 
 def build_elf(ctx, stage, tag, lowered, ll, obj, asm, wrap_c, elf,
@@ -323,8 +300,6 @@ def build_elf(ctx, stage, tag, lowered, ll, obj, asm, wrap_c, elf,
     toolchain.check_llc_honours(t)
     common = ["-relocation-model=pic", f"-march={t.llc_march()}", "-O3", "--stack-size-section",
               f"-align-all-functions={KERNEL_ALIGNMENT_LOG2}",
-              *(["-fp-contract=fast"] if _fuses_fp(ctx.spec, t) else []),
-              *_source_order(lowered),
               f"-mattr={t.llc_mattr()}", f"--riscv-v-vector-bits-max={t.vlen_bits}", ll]
     remarks = asm + ".regalloc.yaml"
     regalloc = [f"-pass-remarks-output={remarks}", "-pass-remarks-filter=regalloc"]
@@ -351,7 +326,7 @@ def build_elf(ctx, stage, tag, lowered, ll, obj, asm, wrap_c, elf,
         unrotated = _spills_and_reloads(remarks)
         if unrotated < spilled:
             keep_rotated = False
-            ctx.log(f"[binary] the rotated loops spill and reload {spilled} times, the loops as they "
+            ctx.log(f"[codegen] the rotated loops spill and reload {spilled} times, the loops as they "
                     f"were {unrotated}; the loops as they were are kept")
         else:
             shutil.copy(kept, ll)
@@ -371,7 +346,7 @@ def build_elf(ctx, stage, tag, lowered, ll, obj, asm, wrap_c, elf,
 
     records = _write_wrapper(ctx, stage, tag, lowered, wrap_c, single_program)
 
-    from ..passes.conversion import pytorchsim_to_llvm
+    from . import pytorchsim_to_llvm
     runtime = [*wrapper.runtime_flags(), wrapper.RUNTIME_SOURCE] if records else []
     if not os.path.isfile(toolchain.RISCV_MUSL_SPECS):
         raise StageError(stage, f"the driver links against musl, and there is none at {toolchain.RISCV_MUSL}: "
@@ -395,7 +370,7 @@ def _write_wrapper(ctx, stage, tag, lowered, wrap_c, single_program):
     poison when convert_pytorchsim_to_llvm.poisoned(`lowered`) says the module carries it -- refused for a
     hand-written one; whether the kernel writes runtime attribute records, which the runtime linked beside it
     takes."""
-    from ..passes.conversion import pytorchsim_to_llvm
+    from . import pytorchsim_to_llvm
     toolchain.ensure_bindings()
     poisoned = pytorchsim_to_llvm.poisoned(lowered)
     table = None if single_program else runtime_attribute_table(lowered)
@@ -440,8 +415,8 @@ def runtime_attribute_table(lowered):
     """The attribute table the lowered module at `lowered` states (pytorchsim-lower-runtime-attributes's
     TABLE), or None."""
     import json
-    from ..passes.transforms.lower_runtime_attributes import TABLE
-    from ..passes.utils.ir_utils import module_facts
+    from ...passes.transforms.lower_runtime_attributes import TABLE
+    from ...passes.utils.ir_utils import module_facts
     toolchain.ensure_bindings()
     attrs = module_facts(lowered)[0]
     return json.loads(attrs[TABLE]) if TABLE in attrs else None
@@ -453,17 +428,17 @@ def _relative_if_present(ctx, name):
 
 def _kernel_addr_range(ctx, elf):
     """[start, stop) of the kernel's section, from the two symbols the linker defines for it."""
-    from ..passes.conversion import pytorchsim_to_llvm
-    out = run_tool(ctx, "binary", [toolchain.RISCV_NM, elf]).stdout
+    from . import pytorchsim_to_llvm
+    out = run_tool(ctx, "codegen", [toolchain.RISCV_NM, elf]).stdout
     at = {parts[2]: int(parts[0], 16) for parts in map(str.split, out.splitlines()) if len(parts) == 3}
     start, stop = (at.get(f"__{edge}_{pytorchsim_to_llvm.KERNEL_SECTION}") for edge in ("start", "stop"))
     if start is None or stop is None or stop <= start:
         raise StageError(
-            "binary",
+            "codegen",
             f"no __start_/__stop_{pytorchsim_to_llvm.KERNEL_SECTION} in the ELF -- cannot tell a device "
             f"the kernel PC range, and without it the vector unit runs single-lane",
             artifact=elf)
-    ctx.log(f"[binary] kernel {ctx.spec.name} at 0x{start:x}..0x{stop:x}")
+    ctx.log(f"[codegen] kernel {ctx.spec.name} at 0x{start:x}..0x{stop:x}")
     return [start, stop]
 
 
@@ -473,11 +448,12 @@ def _decide_without_records(ctx, lowered):
     spills and reloads, or None for a kernel with no records."""
     if not os.path.exists(lowered):
         return None
-    tag, chose = "11-no-records", {}
-    asm, obj = ctx.path(f"{tag}.s"), ctx.path(f"{tag}.o")
-    _, usage = build_elf(ctx, "binary", "stage6", lowered=lowered, ll=ctx.path(f"{tag}.ll"), obj=obj,
-                         asm=asm, wrap_c=ctx.path(f"{tag}-wrapper.c"), elf=ctx.path(f"{tag}.elf"),
-                         chose=chose)
+    chose = {}
+    dest = os.path.dirname(lowered)
+    asm, obj = os.path.join(dest, "kernel.s"), os.path.join(dest, "kernel.o")
+    _, usage = build_elf(ctx, "codegen", "stage6", lowered=lowered, ll=os.path.join(dest, "kernel.ll"), obj=obj,
+                         asm=asm, wrap_c=os.path.join(dest, "wrapper.c"),
+                         elf=os.path.join(dest, f"{ctx.spec.name}.elf"), chose=chose)
     _check_stack_is_allowed(ctx, asm, obj, usage)
     got = read_places(asm + ".regalloc.yaml")
     return chose["rotated"], got.spills + got.reloads
@@ -492,12 +468,12 @@ def _check_record_spills(ctx, asm, usage, decided):
         depth = _get_stack_depth(f.read())
     more = got.spills + got.reloads - decided
     if more > 0:
-        ctx.log(f"[binary] the runtime attribute record calls add {more} vector spills and reloads "
+        ctx.log(f"[codegen] the runtime attribute record calls add {more} vector spills and reloads "
                 f"(record-free build {decided}, this one {got.spills + got.reloads}); the stack is "
                 f"{depth} bytes over {usage} bytes/lane of tiles in a {machine.SPAD_SIZE}-byte bank")
     if usage + depth > machine.SPAD_SIZE:
         raise StageError(
-            "binary",
+            "codegen",
             f"the runtime attribute record calls make the kernel's stack {depth} bytes, which does "
             f"not fit above its tiles, {usage} bytes/lane, in a {machine.SPAD_SIZE}-byte bank; the "
             f"build without them fits", artifact=asm)
@@ -505,31 +481,32 @@ def _check_record_spills(ctx, asm, usage, decided):
 
 def _one_decision(ctx, no_records):
     """The widths the functional ELF, the build its spills were judged on and the cycle binary's source
-    (09-custom.mlir) were all lowered at; refused by name where any two differ."""
-    from ..passes import widths
-    stated = {"10-lowered.mlir (the functional ELF's)": widths.read(ctx.path("10-lowered.mlir"))}
+    (3-target-specific.mlir) were all lowered at; refused by name where any two differ."""
+    from ...passes import widths
+    stated = {"4-codegen.mlir (the functional ELF's)": widths.read(ctx.path("4-codegen.mlir"))}
     if os.path.exists(ctx.path(no_records)):
         stated[f"{no_records} (the spill decision's)"] = widths.read(ctx.path(no_records))
-    stated["09-custom.mlir (the cycle binary's)"] = widths.read(ctx.path("09-custom.mlir"))
+    stated["3-target-specific.mlir (the cycle binary's)"] = widths.read(ctx.path("3-target-specific.mlir"))
     try:
         return widths.refuse_unless_same(stated)
     except widths.WidthsDiffer as e:
-        raise StageError("binary", str(e), artifact=ctx.path("10-lowered.mlir")) from e
+        raise StageError("codegen", str(e), artifact=ctx.path("4-codegen.mlir")) from e
 
 
 def build_kernel_object(ctx):
     """The ELF a device runs, linked and checked, and the manifest naming it. A kernel with runtime
     attribute records is judged on the build without them, whose decision its ELF takes."""
-    from ..passes.lower import NO_RECORDS
-    ll = ctx.path("11-kernel.ll")
-    asm = ctx.path("11-kernel.s")
-    wrap_c = ctx.path("11-wrapper.c")
-    obj = ctx.path("11-kernel.o")
+    from ...passes.lower import NO_RECORDS
+    os.makedirs(ctx.path("codegen"), exist_ok=True)
+    ll = ctx.path("codegen/kernel.ll")
+    asm = ctx.path("codegen/kernel.s")
+    wrap_c = ctx.path("codegen/wrapper.c")
+    obj = ctx.path("codegen/kernel.o")
     decided = _decide_without_records(ctx, ctx.path(NO_RECORDS))
-    elf, usage = build_elf(ctx, "binary", "stage6",
-                           lowered=ctx.path("10-lowered.mlir"),
+    elf, usage = build_elf(ctx, "codegen", "stage6",
+                           lowered=ctx.path("4-codegen.mlir"),
                            ll=ll, obj=obj, asm=asm, wrap_c=wrap_c,
-                           elf=ctx.path(f"11-{ctx.spec.name}.elf"),
+                           elf=ctx.path(f"codegen/{ctx.spec.name}.elf"),
                            rotated=None if decided is None else decided[0])
     if decided is None:
         _check_stack_is_allowed(ctx, asm, obj, usage)
@@ -541,15 +518,15 @@ def build_kernel_object(ctx):
         ctx.workdir, ctx.spec, machine.subtarget(),
         kernel_addr=_kernel_addr_range(ctx, elf),
         scratchpad_bytes_per_lane=usage,
-        runtime_attributes=runtime_attribute_table(ctx.path("10-lowered.mlir")),
+        runtime_attributes=runtime_attribute_table(ctx.path("4-codegen.mlir")),
         widths=built_at, grid_bound=ctx.grid_bound,
-        artifacts={"elf": os.path.basename(elf),
-                    "post_vcix_ir": _relative_if_present(ctx, "09-custom.mlir"),
-                    "llvm_ir": os.path.basename(ll),
-                    "asm": os.path.basename(asm),
-                    "wrapper_c": os.path.basename(wrap_c),
+        artifacts={"elf": os.path.relpath(elf, ctx.workdir),
+                    "target_specific_ir": _relative_if_present(ctx, "3-target-specific.mlir"),
+                    "llvm_ir": os.path.relpath(ll, ctx.workdir),
+                    "asm": os.path.relpath(asm, ctx.workdir),
+                    "wrapper_c": os.path.relpath(wrap_c, ctx.workdir),
                     "quality": _relative_if_present(ctx, stats.FILENAME)})
 
-    ctx.log(f"[binary] ELF: {elf}")
-    ctx.log(f"[binary] kernel object: {manifest}")
+    ctx.log(f"[codegen] ELF: {elf}")
+    ctx.log(f"[codegen] kernel object: {manifest}")
     return elf

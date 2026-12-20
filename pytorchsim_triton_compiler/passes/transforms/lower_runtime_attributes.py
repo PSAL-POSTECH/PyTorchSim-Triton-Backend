@@ -1,6 +1,6 @@
 """pytorchsim-lower-runtime-attributes: each record a call of the wrapper's write with its extents and
 values, staged in one buffer the largest record fits; the table and its hash on the module as TABLE, which
-the binary step writes into the manifest and the wrapper into the record file's header."""
+the codegen step writes into the manifest and the wrapper into the record file's header."""
 import math
 
 from ...contract.kernel_object import RUNTIME_ATTRIBUTE_WRITE
@@ -21,7 +21,7 @@ STAGING = "__pytorchsim_runtime_attribute_staging"
 
 
 def run(module, *, timing=False, records_kept=True, **_):
-    """Lower every record of `module`; the timed binary (`timing`) and the build the binary step
+    """Lower every record of `module`; the timed binary (`timing`) and the build the codegen step
     judges spills on (not `records_kept`) have none, as if never marked."""
     recs = records(module)
     if not recs:

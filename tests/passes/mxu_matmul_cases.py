@@ -16,12 +16,11 @@ toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu.pytorchsim_tpu import (
     MiscPackOp, MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp)
-from pytorchsim_triton_compiler.passes import pass_name  # noqa: E402
+from pytorchsim_triton_compiler.passes import dump_name  # noqa: E402
 from pytorchsim_triton_compiler.passes.transforms import hoist_loop_invariants  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils import matmul  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu import lower_matmul as mxu_pass  # noqa: E402
 from pytorchsim_triton_compiler.targets.tpu import lower_vector_functions as vector_functions  # noqa: E402
-from pytorchsim_triton_compiler.passes.conversion import to_vcix  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 
 CASES_DIR = os.path.join(ROOT, "tests", "cases", "mechanism")
@@ -78,19 +77,17 @@ def _stages(o):
 
 
 def _dump(d, rule):
-    """The 09-passes dump of `rule` (a pass module), whatever its number."""
-    got = [n for n in os.listdir(os.path.join(d, "09-passes")) if n.split("-", 1)[1] == f"{pass_name(rule)}.mlir"]
-    assert len(got) == 1, (rule, sorted(os.listdir(os.path.join(d, "09-passes"))))
-    return os.path.join(d, "09-passes", got[0])
+    """The passes/3-target-specific dump of `rule` (a pass module), whatever its number."""
+    got = [n for n in os.listdir(os.path.join(d, "passes/3-target-specific")) if n.split("-", 1)[1] == f"{dump_name(rule)}.mlir"]
+    assert len(got) == 1, (rule, sorted(os.listdir(os.path.join(d, "passes/3-target-specific"))))
+    return os.path.join(d, "passes/3-target-specific", got[0])
 
 
 def _units_dump(d):
-    """The 09-passes dump TO_LLVM's convert-to-vcix reads: the last of TO_CUSTOM, holding the unit ops."""
-    dumps = sorted(os.listdir(os.path.join(d, "09-passes")))
-    names = [n.split("-", 1)[1] for n in dumps]
-    at = names.index(f"{to_vcix.NAME}.mlir") if f"{to_vcix.NAME}.mlir" in names else len(names)
-    assert at, dumps
-    return os.path.join(d, "09-passes", dumps[at - 1])
+    """The passes/3-target-specific dump TO_LLVM's to-vcix reads: the last of TO_CUSTOM, holding the unit ops."""
+    dumps = sorted(os.listdir(os.path.join(d, "passes/3-target-specific")))
+    assert dumps, dumps
+    return os.path.join(d, "passes/3-target-specific", dumps[-1])
 
 
 def _lowered(kernel, subtarget):
@@ -99,7 +96,7 @@ def _lowered(kernel, subtarget):
     many pops sit in no loop that also stages weights). The kernel's expect_ir is not read."""
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
-                        "--workdir", d, "--to", "lower"], check=True, capture_output=True,
+                        "--workdir", d, "--to", "target-specific"], check=True, capture_output=True,
                        env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=subtarget,
                                 PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
         found, loops, free = [], [], [0]
@@ -127,7 +124,7 @@ def _lowered(kernel, subtarget):
             names = {o.name for o in everything}
             kept = [ir.StringAttr(o.attributes[matmul.KEPT_APART]).value
                     for o in everything if matmul.KEPT_APART in o.attributes]
-        return sorted(os.listdir(os.path.join(d, "09-passes"))), found, loops, names, kept, free[0]
+        return sorted(os.listdir(os.path.join(d, "passes/3-target-specific"))), found, loops, names, kept, free[0]
 
 
 def a_bf16_dot_of_k_128_stages_the_first_half_and_latches_once():
@@ -137,7 +134,7 @@ def a_bf16_dot_of_k_128_stages_the_first_half_and_latches_once():
     Its 128 rows are two pops of 64 of the lower half of the columns: N is no wider than the lanes, so its
     push takes no vmatprep, the weights hold no upper columns, the unit leaves no upper half and none is popped."""
     dumps, ops, _, names, _, _ = _lowered(BF16, MXU)
-    assert any(n.endswith(f"{pass_name(mxu_pass)}.mlir") for n in dumps), dumps
+    assert any(n.endswith(f"{dump_name(mxu_pass)}.mlir") for n in dumps), dumps
     count = collections.Counter(ops)
     dots, bf16 = 2, mxu_pass.FORMAT_BF16
     assert count[(PREP, bf16, False)] == 0 and count[(PUSH, bf16, False)] == dots, count
@@ -206,11 +203,11 @@ def _run_order(op, out):
 
 
 def _ran(kernel, dump=None):
-    """Every matrix unit op of `kernel`'s `dump` (a pass whose dump is in 09-passes; _units_dump's if None) in the order
+    """Every matrix unit op of `kernel`'s `dump` (a pass whose dump is in passes/3-target-specific; _units_dump's if None) in the order
     the program issues it, as _unit gives it with the name of the op defining its first operand."""
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
-                        "--workdir", d, "--to", "lower"], check=True, capture_output=True,
+                        "--workdir", d, "--to", "target-specific"], check=True, capture_output=True,
                        env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=MXU,
                                 PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
         path = _units_dump(d) if dump is None else _dump(d, dump)
@@ -319,7 +316,7 @@ def _after_mxu(kernel):
     vector.transfer_write's vector type, walked from the dump of the pass that follows the matrix unit's lowering and lowers the lane index."""
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
-                        "--workdir", d, "--to", "lower"], check=True, capture_output=True,
+                        "--workdir", d, "--to", "target-specific"], check=True, capture_output=True,
                        env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=MXU,
                                 PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
         path = _dump(d, vector_functions)
@@ -526,7 +523,7 @@ def the_second_dot_of_a_window_follows_the_first_and_a_lone_dot_none():
     for kernel, want in ((SHARED_B, [False, True]), (EPI, [False])):
         with tempfile.TemporaryDirectory() as d:
             subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
-                            "--workdir", d, "--to", "lower"], check=True, capture_output=True,
+                            "--workdir", d, "--to", "target-specific"], check=True, capture_output=True,
                            env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=MXU,
                                     PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
             with ir.Context() as ctx, ir.Location.unknown(), \
@@ -539,12 +536,12 @@ def the_second_dot_of_a_window_follows_the_first_and_a_lone_dot_none():
 
 
 def _facts_of(kernel):
-    """The pass's step 2 on `kernel`'s 08-transformed.mlir, after step 1: each dot's _Facts, and
+    """The pass's step 2 on `kernel`'s 2-target-independent.mlir, after step 1: each dot's _Facts, and
     every scf.for left, as (lower bound, upper bound) of constants."""
     from pytorchsim_triton_compiler.passes.utils.ir_utils import loop_bounds
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
-                        "--workdir", d, "--to", "lower"], check=True, capture_output=True,
+                        "--workdir", d, "--to", "target-specific"], check=True, capture_output=True,
                        env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=MXU,
                                 PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
         t = _target.load(MXU)
@@ -598,10 +595,10 @@ def _push_rows(group, pack):
 
 def _widths(kernel, **opts):
     """The LMUL each dot of `kernel` is lowered at (the pass's dot_widths), in program order, the
-    pass run over its 08-transformed.mlir with `opts`."""
+    pass run over its 2-target-independent.mlir with `opts`."""
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
-                        "--workdir", d, "--to", "lower"], check=True, capture_output=True,
+                        "--workdir", d, "--to", "target-specific"], check=True, capture_output=True,
                        env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=MXU,
                                 PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
         with ir.Context() as ctx, ir.Location.unknown(), \

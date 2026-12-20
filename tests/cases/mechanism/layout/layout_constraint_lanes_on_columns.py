@@ -35,7 +35,7 @@ SPEC = KernelSpec(
     constexprs={"M": M, "N": N},
     args=[Arg("x", IN, "float32", (M, N)), Arg("o", OUT, "float32", (M, N))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    expect_ir={"04-anchored.mlir": {"pytorchsim_extern.layout_constraint": 1},
-               "05-layouts.mlir": {"pytorchsim_extern.layout_constraint": 0, "ttg.convert_layout": 0,
+    expect_ir={"passes/1-frontend/04-anchored.mlir": {"pytorchsim_extern.layout_constraint": 1},
+               "passes/1-frontend/05-layouts.mlir": {"pytorchsim_extern.layout_constraint": 0, "ttg.convert_layout": 0,
                                    "threadsPerWarp = [128, 1]": 0}},
 )

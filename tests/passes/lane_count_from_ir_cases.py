@@ -33,7 +33,7 @@ def _transform(attrs, body=""):
     """transform.run on a kernel holding `body`, with the grid parameters every kernel ends with, whose
     module says `attrs`: None, or the StageError."""
     with tempfile.TemporaryDirectory() as d:
-        with open(os.path.join(d, "07-regularized.mlir"), "w") as f:
+        with open(os.path.join(d, "1-frontend.mlir"), "w") as f:
             f.write("module attributes {%s} {\n  func.func @k(%s) {\n%s    return\n  }\n}\n"
                     % (attrs, _GRID, body))
         ctx = types.SimpleNamespace(workdir=d, path=lambda n: os.path.join(d, n), lmul=1, loop_lmul={},

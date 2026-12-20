@@ -32,7 +32,7 @@ def _build_argv(t, links=None):
     starts beside another (start_tool) among them; the gcc argv whole into `links`."""
     from pytorchsim_triton_compiler.driver import machine
     from pytorchsim_triton_compiler import toolchain
-    from pytorchsim_triton_compiler.codegen import build
+    from pytorchsim_triton_compiler.codegen.riscv import build
     ran = []
 
     def record(ctx, stage, cmd, **kw):
@@ -45,9 +45,9 @@ def _build_argv(t, links=None):
     saved = (build.run_tool, build.wrapper.find_override, build.wrapper.generate, dict(machine._LAZY),
              build.lane_moves.refuse_lane_moves, build.start_tool, build.finish_tool)
     build.run_tool, build.wrapper.find_override = record, lambda path: None
-    build.start_tool = lambda ctx, cmd, **kw: types.SimpleNamespace(wait=lambda: record(ctx, "binary", cmd))
+    build.start_tool = lambda ctx, cmd, **kw: types.SimpleNamespace(wait=lambda: record(ctx, "codegen", cmd))
     build.finish_tool = lambda ctx, stage, running: running.wait()
-    build.lane_moves.refuse_lane_moves = lambda obj, stage="binary": None
+    build.lane_moves.refuse_lane_moves = lambda obj, stage="codegen": None
     build.wrapper.generate = lambda spec, subtarget, single_program=False, poisoned=False, **_: ""
     machine._LAZY.clear()
     machine._LAZY["SUBTARGET"] = t
@@ -60,7 +60,7 @@ def _build_argv(t, links=None):
             open(f["k.ll"], "w").close()
             open(f["k.s"], "w").close()
             try:
-                build.build_elf(ctx, "binary", "t", f["k.mlir"], f["k.ll"], f["k.o"], f["k.s"],
+                build.build_elf(ctx, "codegen", "t", f["k.mlir"], f["k.ll"], f["k.o"], f["k.s"],
                                 f["w.c"], f["k.elf"])
             except _Linked:
                 pass
@@ -117,7 +117,7 @@ def _manifest_states_the_machine_once():
         run = ko.run_options(back, d, config.COPROCESSOR_BUILD, got)
         yml = open(run["machine_config"]).read()
         machine_config = run["machine_config"].replace(d, "<d>")
-    ok = (got["format"] == ko.FORMAT == 15 and "run" not in got and back.file == t.file
+    ok = (got["format"] == ko.FORMAT == 16 and "run" not in got and back.file == t.file
           and "qemu_cpu" not in run
           and yml.splitlines()[0] == "isa: rv64gcv_zfh_zvfh_zvfbfmin"
           and f"vpu_vector_length_bits: {t.vlen_bits}" in yml.splitlines()

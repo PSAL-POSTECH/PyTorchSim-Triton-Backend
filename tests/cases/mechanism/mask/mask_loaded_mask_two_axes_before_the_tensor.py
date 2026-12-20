@@ -55,7 +55,7 @@ SPEC = KernelSpec(
     reference=reference,
     make_inputs=make_inputs,
     expect="refuse",
-    expect_stop=Stop("transform", Reason.MASKED_BOX_BEFORE_TENSOR),
+    expect_stop=Stop("target-independent", Reason.MASKED_BOX_BEFORE_TENSOR),
     expect_why="an element-masked box of two moving axes that starts before its tensor: no exact clamp, and a "
                "masked-off element must not be read",
 )

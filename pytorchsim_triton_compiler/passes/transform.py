@@ -1,5 +1,5 @@
-"""Step transform: 07-regularized.mlir -> 08-transformed.mlir, PHASES in order. Every pass's IR goes
-to 08-passes/ and is held there to three checks: no memref stride of zero, nothing left the pass
+"""Step target-independent: 1-frontend.mlir -> 2-target-independent.mlir, PHASES in order. Every pass's IR goes
+to passes/2-target-independent/ as NN-<name>, NN its place in PHASES, and is held to three checks: no memref stride of zero, nothing left the pass
 FORBIDS, and -- on the input -- no element type the machine does not run."""
 import os
 import time
@@ -14,7 +14,7 @@ from .transforms import (
     expand_unsupported_ops, materialize_layouts, fuse_elementwise_ops, drop_unread_padding, bufferize,
     vectorize, resolve_masks, round_dot_operands, mark_runtime_attributes)
 from .conversion import tts_to_pytorchsim
-from . import forbidden, forbids, names, pass_name
+from . import dump_name, forbidden, forbids, names, pass_name
 from .utils.ir_utils import LANES_ATTR, elem_type, funcs, lanes_of_module, values, walk
 from .utils.linear_layout import get_bases
 from .lower import pass_dir_for
@@ -46,20 +46,20 @@ def recipe():
     except TargetError:
         t = None
     return [f"{title}: " + " -> ".join(names(ps)) for title, ps in PHASES] + [
-        "-> 08-transformed.mlir" + (f"   (subtarget {t.name})" if t else "")]
+        "-> 2-target-independent.mlir" + (f"   (subtarget {t.name})" if t else "")]
 
 
 def _set_grid_bound(ctx, module):
     """ctx.grid_bound: the size per axis the compile assumes of a launch (liveness.grid_bound), read once
-    from the IR the passes start from and kept for the lower stage and kernel.json."""
+    from the IR the passes start from and kept for the target-specific step and kernel.json."""
     from .utils.liveness import grid_bound
     ctx.grid_bound = grid_bound(module, ctx.spec.grid, ctx.spec.grid_rule)
 
 
 def run(ctx):
-    """08-transformed.mlir keeps its locations. No pass here reads a vector width: the spill retry
-    narrows them in lower, so this runs once."""
-    src, out = ctx.path("07-regularized.mlir"), ctx.path("08-transformed.mlir")
+    """2-target-independent.mlir keeps its locations. No pass here reads a vector width: the spill retry
+    narrows them in the target-specific step, so this runs once."""
+    src, out = ctx.path("1-frontend.mlir"), ctx.path("2-target-independent.mlir")
     toolchain.ensure_bindings()
     from mlir.ir import Context, Module, Location
 
@@ -73,22 +73,20 @@ def run(ctx):
     first_known = [title for title, _ in ran_phases].index(MACHINE_KNOWN)
     mlir_ctx = Context()
     mlir_ctx.allow_unregistered_dialects = True
-    pass_dir = pass_dir_for(ctx, "08-passes")
-    ran = []
+    pass_dir = pass_dir_for(ctx, "passes/2-target-independent")
     mark = [time.perf_counter()]
 
-    def dump(name, module):
+    def dump(name, module, stem=None):
         timer.PROF.add_pass(name, time.perf_counter() - mark[0])
-        ran.append(name)
-        path = os.path.join(pass_dir, f"{len(ran):02d}-{name}.mlir")
-        if dumps_passes(ctx):
+        path = os.path.join(pass_dir, f"{stem or name}.mlir")
+        if dumps_passes(ctx) and stem:
             with open(path, "w") as f:
                 f.write(str(module))
         try:
             _verify_no_zero_stride(name, module, path)
             _check_forbids(ctx, name, module, path)
         except StageError:
-            if not dumps_passes(ctx):  # the refusal names this file: write the one it names
+            if not (dumps_passes(ctx) and stem):  # the refusal names this file: write the one it names
                 os.makedirs(pass_dir, exist_ok=True)
                 with open(path, "w") as f:
                     f.write(str(module))
@@ -96,6 +94,7 @@ def run(ctx):
         mark[0] = time.perf_counter()
 
     passes = [(p, i >= first_known) for i, (_, ps) in enumerate(ran_phases) for p in ps]
+    stems = {p: f"{n:02d}-{dump_name(p)}" for n, (p, _) in enumerate(passes, 1)}
     with mlir_ctx, Location.unknown():
         module = Module.parse(text)
         _set_grid_bound(ctx, module)
@@ -107,8 +106,8 @@ def run(ctx):
             try:
                 p.run(module, **(known if at else opts))
             except PassGateError as e:
-                raise StageError("transform", str(e), artifact=src) from e
-            dump(pass_name(p), module)
+                raise StageError("target-independent", str(e), artifact=src) from e
+            dump(pass_name(p), module, stems[p])
         counts = stats.count(module)
         uniform = stats.count_uniform(module)
         result = module.operation.get_asm(enable_debug_info=True)
@@ -116,12 +115,12 @@ def run(ctx):
         f.write(result)
 
     if dumps_passes(ctx):
-        ctx.log(f"[transform] per-pass IR in {pass_dir}/")
+        ctx.log(f"[target-independent] per-pass IR in {pass_dir}/")
     for title, ps in ran_phases:
-        ctx.log(f"[transform] {title}: " + " -> ".join(names(ps)))
+        ctx.log(f"[target-independent] {title}: " + " -> ".join(names(ps)))
     stats.write(ctx.workdir, counts, uniform)
     moves = counts["moves"]
-    ctx.log(f"[transform] DMA: {counts['loads']} loads, {counts['stores']} stores; "
+    ctx.log(f"[target-independent] DMA: {counts['loads']} loads, {counts['stores']} stores; "
             f"moves on the target's units and lane reduces: {sum(moves.values())}"
             + (" (" + ", ".join(f"{k} {n}" for k, n in sorted(moves.items()))
                + ")" if moves else ""))
@@ -136,16 +135,16 @@ def _refuse_other_lane_count(module, src):
     try:
         said = lanes_of_module(module)
     except ValueError as e:
-        raise StageError("transform", str(e), artifact=src) from None
+        raise StageError("target-independent", str(e), artifact=src) from None
     if said != machine.VECTORLANE_SIZE:
-        raise StageError("transform", f"the module was made for {said} lanes ({LANES_ATTR}) and "
+        raise StageError("target-independent", f"the module was made for {said} lanes ({LANES_ATTR}) and "
                          f"the machine has {machine.VECTORLANE_SIZE}", artifact=src)
     for v in values(module.operation):
         if not isinstance(v.type, RankedTensorType) or v.type.encoding is None:
             continue
         bases = get_bases(v.type.encoding)
         if bases is not None and 1 << len(bases[1]) != said:
-            raise StageError("transform", f"a tile of {1 << len(bases[1])} lanes in a module made for "
+            raise StageError("target-independent", f"a tile of {1 << len(bases[1])} lanes in a module made for "
                              f"{said} ({LANES_ATTR}): {v.type}", artifact=src)
 
 
@@ -192,7 +191,7 @@ def _verify_no_zero_stride(name, module, artifact):
         strides = list(ty.layout.strides)
         if 0 in strides:
             raise StageError(
-                "transform",
+                "target-independent",
                 f"{name} left a memref type with a zero stride: "
                 f"{ty}. Our own MLIR parses that back and the "
                 f"one reading the file may not -- PyTorchSim's says 'strides "
@@ -213,7 +212,7 @@ def _check_forbids(ctx, name, module, artifact):
     said = [p for p in patterns if not p.startswith("-")]
     spared = len(patterns) - len(said)
     raise StageError(
-        "transform",
+        "target-independent",
         f"{name} left {total} op(s) it declared would not survive it: {shown}. "
         f"First at {left[0][2]}. {os.path.basename(source or '?')} declares "
         f"FORBIDS = {tuple(said)!r}"

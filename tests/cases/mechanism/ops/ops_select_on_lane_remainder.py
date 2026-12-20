@@ -47,5 +47,5 @@ SPEC = KernelSpec(
     constexprs={"D": D, "HALF": HALF, "BLOCK": BLOCK},
     args=[Arg("x", IN, "float32", (R * D,)), Arg("o", OUT, "float32", (R * D,))],
     grid=(2,), reference=reference, make_inputs=make_inputs,
-    expect_ir={"09-passes/03-pytorchsim-hoist-loop-invariants.mlir": {"vector.step": 0}},
+    expect_ir={"passes/3-target-specific/03-hoist-loop-invariants.mlir": {"vector.step": 0}},
 )

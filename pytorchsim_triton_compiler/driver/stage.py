@@ -10,12 +10,6 @@ from . import machine
 from ..contract.stop import Reason, Refusal
 from . import timer
 
-INTERLEAVED = "interleaved"
-"""schedule_mxu_stream interleaves the units' streams, a matmul's pushes ahead of the one before's pops."""
-
-LOWERING = "lowering"
-"""schedule_mxu_stream keeps the unit ops in the lowering's order; the spill retry times it beside INTERLEAVED."""
-
 
 class StageError(RuntimeError):
     def __init__(self, stage, message, cmd=None, stderr=None, artifact=None):
@@ -58,7 +52,7 @@ class SpadOverflow(StageError, Refusal):
 
 
 DUMP_PASSES_ENV = "PYTORCHSIM_COMPILE_DUMP_PASSES"
-"""Set (not "" or "0"), transform and lower write each pass's IR to 08-passes/ and 09-passes/; unset,
+"""Set (not "" or "0"), the target-independent and target-specific steps write each pass's IR to passes/<layer>/; unset,
 they do not -- printing a whole module after every pass is much of a large kernel's compile. A spec
 whose expect_ir names a file there turns it on for its own run (compiler._run_stages)."""
 
@@ -83,18 +77,10 @@ class Ctx:
         self.lmul = machine.ISA_MAX_LMUL
         self.loop_lmul = {}     # loop number (legalize-vectors') -> the LMUL a retry narrowed it to
         self.dot_lmul = {}      # matmul number (matmul.DOT_FILE) -> the LMUL a retry narrowed it to
-        self.dot_widths = {}    # matmul number -> the LMUL its stream was built at (the lower stage's)
-        self.spill_kept = set()  # ("loop" | "dot", number) whose narrowing relieved none of its spills
-        self.spill_last = None   # [(place, its width before, its spills before)] the last retry narrowed
-        self.loops_settled = False  # the retry's widths stand: lower promotes one-trip loops, a spill stays
-        self.spills = None       # the build's spills a narrower width may relieve (SpillNotAllowed)
-        self.retry_best = None   # ((lmul, loop_lmul, dot_lmul), the tile cycles gem5 timed them at)
-        self.retries = 0         # the builds the retry added (compiler.max_retries bounds them)
-        self.mxu_order = INTERLEAVED  # the order of the matrix unit's stream lower builds
-        self.mxu_moved = set()   # the blocks whose unit ops the interleaving moved (the lower stage's)
-        self.order_kept = None   # ((lmul, loop_lmul, dot_lmul), cycles) the interleaved order settled at
-        self.order_tried = False  # the retry timed the lowering's order beside the interleaved one
-        self.dump_passes = dump_passes_asked()  # each pass's IR to 08-passes/, 09-passes/
+        self.dot_widths = {}    # matmul number -> the LMUL its stream was built at (the target-specific step's)
+        self.loops_settled = False  # the retry's widths stand: the target-specific step promotes one-trip loops, a spill stays
+        self.retry = None
+        self.dump_passes = dump_passes_asked()  # each pass's IR to passes/<layer>/
         self.grid_bound = tuple(getattr(spec, "grid", ()))  # the size per axis the compile assumes
         self.tool_reuse = {}     # _reuse_key -> what that call left (outputs, stdout, stderr): start_tool
         os.makedirs(self.workdir, exist_ok=True)
@@ -150,7 +136,7 @@ def _reuse_key(args, kw):
     """What a REUSED_TOOLS call's outputs follow from: the whole command line (paths and all, as llc
     writes its input's name into its output) and the contents of every file it reads; None for any
     other call. The tool itself is named by its path only: one compile runs one toolchain, and
-    reading llc's own binary on every call was most of the binary stage's Python time."""
+    reading llc's own binary on every call was most of the codegen step's Python time."""
     if kw or os.path.basename(args[0]) not in REUSED_TOOLS:
         return None
     outs = set(_outputs(args))

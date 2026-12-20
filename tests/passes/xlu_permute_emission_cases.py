@@ -31,10 +31,10 @@ def _after_cross_lane(kernel):
         with tempfile.TemporaryDirectory() as d:
             w = os.path.join(d, "w")
             subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
-                            "--workdir", w, "--to", "lower"], check=False, capture_output=True)
-            out = [f for f in sorted(os.listdir(os.path.join(w, "09-passes")))
-                   if f.endswith("-pytorchsim-lower-xlu-moves.mlir")]
-            _DUMPS[kernel] = open(os.path.join(w, "09-passes", out[0])).read()
+                            "--workdir", w, "--to", "target-specific"], check=False, capture_output=True)
+            out = [f for f in sorted(os.listdir(os.path.join(w, "passes/3-target-specific")))
+                   if f.endswith("-tpu-lower-xlu-moves.mlir")]
+            _DUMPS[kernel] = open(os.path.join(w, "passes/3-target-specific", out[0])).read()
     return _DUMPS[kernel]
 
 

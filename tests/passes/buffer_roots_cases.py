@@ -1,5 +1,5 @@
 """What tells a scratchpad buffer from a view of one takes a buffer an op allocates (a space-1
-memref.alloc, #230) as it takes a global: the UNIFORM count of 08-quality.json, and the buffer
+memref.alloc, #230) as it takes a global: the UNIFORM count of quality.json, and the buffer
 mxu's schedulers trust no other root to name.
     python3 tests/passes/buffer_roots_cases.py        exit 0 iff every case holds"""
 import os

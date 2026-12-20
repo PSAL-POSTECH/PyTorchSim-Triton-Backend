@@ -54,13 +54,13 @@ def _lowered(queue):
         env = dict(os.environ, PYTORCHSIM_COMPILE_TARGET=_machine(d, queue))
         w = os.path.join(d, "w")
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), KERNEL,
-                        "--workdir", w, "--to", "lower"], env=env, check=False,
+                        "--workdir", w, "--to", "target-specific"], env=env, check=False,
                        capture_output=True)
-        out = [f for f in sorted(os.listdir(os.path.join(w, "09-passes")))
-               if f.endswith("-pytorchsim-lower-xlu-moves.mlir")]
+        out = [f for f in sorted(os.listdir(os.path.join(w, "passes/3-target-specific")))
+               if f.endswith("-tpu-lower-xlu-moves.mlir")]
         with ir.Context() as ctx, ir.Location.unknown():
             ctx.allow_unregistered_dialects = True
-            m = ir.Module.parse(open(os.path.join(w, "09-passes", out[0])).read())
+            m = ir.Module.parse(open(os.path.join(w, "passes/3-target-specific", out[0])).read())
             why, pushes, waiting, deepest = None, 0, {}, 0
             for o in walk(m.operation):
                 if o.name == "func.func" and XLU_PIPELINE in o.attributes:

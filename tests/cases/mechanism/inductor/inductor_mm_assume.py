@@ -3,14 +3,14 @@ It never reaches it: the text drop in front of the linalg lowering drops the op 
 IR, above the linalg lowering. Hand the raw ttir over instead and this is what comes
 back, measured today:
 
-    01-ttir.mlir:17:5: error: Dialect `llvm' not found for custom op 'llvm.intr.assume'
+    passes/1-frontend/01-ttir.mlir:17:5: error: Dialect `llvm' not found for custom op 'llvm.intr.assume'
     note: Available dialects: arith, bufferization, builtin, cf, func, linalg,
           math, memref, ptr, scf, tensor, tptr, tt, tts, ttx, ub
 
 Deleting only those lines from the ttir makes the same stage-2 command succeed
 and produce a `linalg.matmul`:
 
-    $ grep -v llvm.intr.assume 01-ttir.mlir > noassume.mlir
+    $ grep -v llvm.intr.assume passes/1-frontend/01-ttir.mlir > noassume.mlir
     $ triton-shared-opt --triton-to-structured --cse --canonicalize \\
         --triton-to-unstructured --triton-arith-to-linalg=tensor-ptr-to-linalg=true \\
         --triton-ptr-to-memref --mlir-print-op-generic noassume.mlir -o out.mlir

@@ -19,6 +19,16 @@ def subtarget():
     return _LAZY["SUBTARGET"]
 
 
+def choose(target_name):
+    """The machine this run reads, lowered by the target `target_name` instead of the one its file states: a run's own
+    choice (--target), made before any stage reads the machine; its codegen is that target's."""
+    import copy
+    chosen = copy.copy(subtarget())
+    chosen.target_said = target_name
+    _LAZY["SUBTARGET"] = chosen
+    return chosen
+
+
 def _read_the_subtarget():
     said = os.environ.get("PYTORCHSIM_COMPILE_TARGET")
     if not said:

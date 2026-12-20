@@ -12,7 +12,7 @@ from pytorchsim_triton_compiler.driver import compiler  # noqa: E402
 from pytorchsim_triton_compiler import toolchain  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils import indexing_maps, ir_utils, linear_layout
 from pytorchsim_triton_compiler.passes import lower, transform
-from pytorchsim_triton_compiler.passes.conversion import pytorchsim_to_llvm
+from pytorchsim_triton_compiler.codegen.riscv import pytorchsim_to_llvm
 from pytorchsim_triton_compiler.driver.stage import StageError  # noqa: E402
 
 toolchain.ensure_bindings()
@@ -31,6 +31,7 @@ def _module(body):
 
 def _file(d, name, text):
     path = os.path.join(d, name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
         f.write(text)
     return path
@@ -115,7 +116,7 @@ def a_triton_artifact_is_counted_by_the_triton_frontend():
 }
 '''
     with tempfile.TemporaryDirectory() as d:
-        path = _file(d, "01-ttir.mlir", ttir)
+        path = _file(d, "passes/1-frontend/01-ttir.mlir", ttir)
         ops, attrs = compiler._op_counts_of(path, "probe")
     assert ops.get("tt.load") == 1 and ops.get("tt.store", 0) == 0 and attrs == {}, (ops, attrs)
 
@@ -123,7 +124,7 @@ def a_triton_artifact_is_counted_by_the_triton_frontend():
 # lower: the dialects left after lowering ------------------------------------------------------
 def a_dialect_named_in_a_string_is_not_residue():
     with tempfile.TemporaryDirectory() as d:
-        path = _file(d, "10-lowered.mlir", '''module {
+        path = _file(d, "4-codegen.mlir", '''module {
   llvm.func @f() {
     %0 = llvm.mlir.constant(1 : i32) {note = "pytorchsim.transfer arith.addi"} : i32
     llvm.return
@@ -136,7 +137,7 @@ def a_dialect_named_in_a_string_is_not_residue():
 
 def an_op_of_another_dialect_is_residue():
     with tempfile.TemporaryDirectory() as d:
-        path = _file(d, "10-lowered.mlir", '''module {
+        path = _file(d, "4-codegen.mlir", '''module {
   llvm.func @f() {
     %0 = arith.constant 1 : i32
     llvm.return
@@ -270,7 +271,7 @@ func.func @f() -> f32 {
 def a_read_global_is_kept_whatever_its_name_spells():
     """Breaks if convert-transfers-to-dma tells a global's name from its printed text, which `@"spad@"`
     loses."""
-    from pytorchsim_triton_compiler.passes.conversion import transfers_to_dma
+    from pytorchsim_triton_compiler.codegen.riscv import transfers_to_dma
     with _ctx(), ir.Location.unknown():
         m = _module(_SYMBOLS)
         transfers_to_dma._erase_globals_nothing_reads(m.operation.regions[0].blocks[0])
@@ -315,7 +316,7 @@ print(n, " ".join(sorted(left)))
 '''
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     with tempfile.TemporaryDirectory() as d:
-        path = _file(d, "01-ttir.mlir", ttir)
+        path = _file(d, "passes/1-frontend/01-ttir.mlir", ttir)
         env = toolchain.triton_env()
         env["PYTHONPATH"] = root + os.pathsep + env["PYTHONPATH"]
         got = subprocess.run([sys.executable, "-c", probe, path], env=env, capture_output=True,

@@ -1,6 +1,6 @@
 """A 5-d gather legalize-transfers peels into a loop (wait after it), masked off its gather axis by a runtime
 `e < hi`: the DMA stays unsized and moves the whole box, and the snapshot is one entry per row (capacity [2] in
-09-custom: the gather axis, its record taken before the peel loop). Breaks if the snapshot goes back to the whole tile."""
+3-target-specific: the gather axis, its record taken before the peel loop). Breaks if the snapshot goes back to the whole tile."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))))
@@ -59,5 +59,5 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "float32", (NX,)), Arg("idx", IN, "int32", (A,)), Arg("y", OUT, "float32", (A * B * C * D * E,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
     extra={"scalar_values": {"hi": E - EL}},
-    expect_ir={"09-custom.mlir": {"array<i64: 2>": 1}}, expect_stage="togcheck",
+    expect_ir={"3-target-specific.mlir": {"array<i64: 2>": 1}}, expect_stage="togcheck",
 )

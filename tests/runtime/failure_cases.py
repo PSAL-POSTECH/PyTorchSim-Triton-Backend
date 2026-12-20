@@ -28,13 +28,13 @@ def _compile(kernel, workdir):
 
 def _stale(workdir):
     """A failure.json an earlier run in `workdir` left."""
-    failure.write(workdir, "binary", failure.SPAD_OVERFLOW, "over", usage=2, budget=1)
+    failure.write(workdir, "codegen", failure.SPAD_OVERFLOW, "over", usage=2, budget=1)
 
 
 def _scratchpad_overflow():
     with tempfile.TemporaryDirectory() as d:
         got = _compile(os.path.join(ROOT, "tests/cases/mechanism/tile/tile_spad_over_budget.py"), d)
-    ok = (got is not None and (got["stage"], got["kind"]) == ("binary", "spad-overflow")
+    ok = (got is not None and (got["stage"], got["kind"]) == ("codegen", "spad-overflow")
           and isinstance(got["usage"], int) and isinstance(got["budget"], int)
           and got["usage"] > got["budget"] > 0)
     return ok, got and {k: v for k, v in got.items() if k != "message"}
@@ -64,26 +64,26 @@ def _caused(outer, inner):
 
 
 def _kind_is_the_type():
-    raised = {"spad": SpadOverflow("binary", "over", usage=3, budget=2),
-              "spill": SpillNotAllowed("binary", "spilled"),
-              "stage": StageError("lower", "refused", cmd="llc x.ll", artifact="x.ll"),
+    raised = {"spad": SpadOverflow("codegen", "over", usage=3, budget=2),
+              "spill": SpillNotAllowed("codegen", "spilled"),
+              "stage": StageError("target-specific", "refused", cmd="llc x.ll", artifact="x.ll"),
               "other": ValueError("not a stage's"),
               "refused": DelinearizeRefused("a cut dim"),
-              "refused_in_a_stage": _caused(StageError("transform", "wrapped"), DelinearizeRefused("under a stage")),
+              "refused_in_a_stage": _caused(StageError("target-independent", "wrapped"), DelinearizeRefused("under a stage")),
               "worker_crash": TritonPassFailed("triton-compile", "the worker died")}
     got = {}
     with tempfile.TemporaryDirectory() as d:
         ctx = Ctx(None, __file__, d)
         for what, e in raised.items():
-            compiler._write_failure(ctx, "transform", e)
+            compiler._write_failure(ctx, "target-independent", e)
             got[what] = {k: v for k, v in failure.read(d).items() if k not in ("format", "message")}
     return got == {
-        "spad": {"stage": "binary", "kind": "spad-overflow", "usage": 3, "budget": 2},
-        "spill": {"stage": "binary", "kind": "spill-not-allowed"},
-        "stage": {"stage": "lower", "kind": "error", "cmd": "llc x.ll", "artifact": "x.ll"},
-        "other": {"stage": "transform", "kind": "error"},
-        "refused": {"stage": "transform", "kind": "refuse", "reason": "digit-refused"},
-        "refused_in_a_stage": {"stage": "transform", "kind": "refuse", "reason": "digit-refused"},
+        "spad": {"stage": "codegen", "kind": "spad-overflow", "usage": 3, "budget": 2},
+        "spill": {"stage": "codegen", "kind": "spill-not-allowed"},
+        "stage": {"stage": "target-specific", "kind": "error", "cmd": "llc x.ll", "artifact": "x.ll"},
+        "other": {"stage": "target-independent", "kind": "error"},
+        "refused": {"stage": "target-independent", "kind": "refuse", "reason": "digit-refused"},
+        "refused_in_a_stage": {"stage": "target-independent", "kind": "refuse", "reason": "digit-refused"},
         "worker_crash": {"stage": "triton-compile", "kind": "error"}}, got
 
 
@@ -122,13 +122,13 @@ def _not_a_stop(expect_ir, stop):
 
 def _raised_where_found():
     """Breaks if _stops_as_declared takes an ExpectIrMismatch, a RuntimeError, for a stop naming that class."""
-    return _not_a_stop({"07-regularized.mlir": {"func.func": 99}},
+    return _not_a_stop({"1-frontend.mlir": {"func.func": 99}},
                        'Stop("triton-compile", "builtins.RuntimeError")')
 
 
 def _held_until_binary():
-    return _not_a_stop({"08-transformed.mlir": {"func.func": 99}},
-                       'Stop("transform", Reason.DTYPE_NOT_RUN)')
+    return _not_a_stop({"2-target-independent.mlir": {"func.func": 99}},
+                       'Stop("target-independent", Reason.DTYPE_NOT_RUN)')
 
 
 def _judged(stop, step, e):
@@ -151,7 +151,7 @@ def _wrapped(inner):
         try:
             raise inner
         except Exception as e:
-            raise StageError("transform", str(e)) from e
+            raise StageError("target-independent", str(e)) from e
     except StageError as outer:
         return outer
 
@@ -159,12 +159,12 @@ def _wrapped(inner):
 def _stop_is_step_and_reason():
     """Only the declared Refusal at the declared step, found through __cause__, is the stop."""
     from pytorchsim_triton_compiler.contract.stop import Reason, Stop
-    stop = Stop("transform", Reason.DTYPE_NOT_RUN)
-    got = {"declared_through_its_cause": _judged(stop, "transform", _wrapped(_refusal("DTYPE_NOT_RUN"))),
-           "unrelated_error": _judged(stop, "transform", _wrapped(KeyError("k"))),
-           "generic_not_implemented": _judged(stop, "transform", NotImplementedError("n")),
-           "another_reason": _judged(stop, "transform", _refusal("FILL_VARIES")),
-           "another_step": _judged(stop, "lower", _refusal("DTYPE_NOT_RUN"))}
+    stop = Stop("target-independent", Reason.DTYPE_NOT_RUN)
+    got = {"declared_through_its_cause": _judged(stop, "target-independent", _wrapped(_refusal("DTYPE_NOT_RUN"))),
+           "unrelated_error": _judged(stop, "target-independent", _wrapped(KeyError("k"))),
+           "generic_not_implemented": _judged(stop, "target-independent", NotImplementedError("n")),
+           "another_reason": _judged(stop, "target-independent", _refusal("FILL_VARIES")),
+           "another_step": _judged(stop, "target-specific", _refusal("DTYPE_NOT_RUN"))}
     return got == {"declared_through_its_cause": True, "unrelated_error": False,
                    "generic_not_implemented": False, "another_reason": False,
                    "another_step": False}, got
@@ -172,9 +172,9 @@ def _stop_is_step_and_reason():
 
 def _open_names_its_exception():
     from pytorchsim_triton_compiler.contract.stop import Stop
-    stop = Stop("transform", "builtins.IndexError")
-    got = {"IndexError": _judged(stop, "transform", IndexError("i")),
-           "KeyError": _judged(stop, "transform", KeyError("k"))}
+    stop = Stop("target-independent", "builtins.IndexError")
+    got = {"IndexError": _judged(stop, "target-independent", IndexError("i")),
+           "KeyError": _judged(stop, "target-independent", KeyError("k"))}
     return got == {"IndexError": True, "KeyError": False}, got
 
 
@@ -185,9 +185,9 @@ def _non_pass_declares_its_stop():
                 reference=None, make_inputs=None)
     got = {}
     for what, kw in (("refuse_without_stop", dict(expect="refuse", expect_why="w")),
-                     ("pass_with_stop", dict(expect_stop=Stop("lower", Reason.SPAD_OVERFLOW))),
+                     ("pass_with_stop", dict(expect_stop=Stop("target-specific", Reason.SPAD_OVERFLOW))),
                      ("refuse_with_stop", dict(expect="refuse", expect_why="w",
-                                               expect_stop=Stop("lower", Reason.SPAD_OVERFLOW)))):
+                                               expect_stop=Stop("target-specific", Reason.SPAD_OVERFLOW)))):
         try:
             KernelSpec(**base, **kw)
             got[what] = "accepted"
@@ -221,7 +221,7 @@ def _lifted(expect, to=None):
     with open(ADD) as f:
         src = f.read()
     src = src.replace(LAST, "    make_inputs=make_inputs,\n    expect=%r, expect_why=\"it used to stop\",\n"
-                      "    expect_stop=Stop(\"transform\", Reason.DTYPE_NOT_RUN),\n)" % expect)
+                      "    expect_stop=Stop(\"target-independent\", Reason.DTYPE_NOT_RUN),\n)" % expect)
     src = src.replace("import KernelSpec, Arg, IN, OUT\n", "import KernelSpec, Arg, IN, OUT\n"
                       "from pytorchsim_triton_compiler.contract.stop import Reason, Stop\n")
     src = src.replace("sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))",
@@ -254,7 +254,7 @@ def _unreadable_gem5_dumps_stop_the_retry_named():
             ROOT, "tests/cases/mechanism/ops/ops_atan2_spills_at_lmul8.py"), "--workdir", d],
             capture_output=True, text=True)
         got = failure.read(d)
-    ok = (got is not None and (got["stage"], got["kind"]) == ("binary", "error")
+    ok = (got is not None and (got["stage"], got["kind"]) == ("codegen", "error")
           and "m5out" in got["message"] and "missing (tile, call)" in got["message"]
           and "Traceback" not in r.stderr)
     return ok, {"rc": r.returncode, "failure": got and got["message"][:160], "stderr": r.stderr[-200:]}

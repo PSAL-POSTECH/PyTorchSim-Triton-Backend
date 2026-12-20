@@ -1,7 +1,7 @@
 """torch's int8 quantize, x * inv_scale rounded to nearest even, clamped to [-128, 127] and cast: the clamp is the
 int8's own range, so lower_round_convert converts first and clamps the int32 (RVV's vnclip narrows it saturating)
 instead of a Misc minimum and maximum against two f32 constants each trip. Breaks if the f32 clamp comes back:
-the vcix minimum / maximum reappear in 09-custom."""
+the vcix minimum / maximum reappear in 3-target-specific."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 M, N = 128, 1024
@@ -42,5 +42,5 @@ SPEC = KernelSpec(
     constexprs={"M": M, "N": N},
     args=[Arg("x", IN, "float32", (M * N,)), Arg("s", IN, "float32", (M,)), Arg("q", OUT, "int8", (M * N,))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=0, atol=0,
-    expect_ir={"09-custom.mlir": {"vcix.v.sv": 0, "arith.maxsi": 1, "arith.minsi": 1}},
+    expect_ir={"3-target-specific.mlir": {"vcix.v.sv": 0, "arith.maxsi": 1, "arith.minsi": 1}},
 )

@@ -101,5 +101,5 @@ SPEC = KernelSpec(
     rtol=2e-2, atol=2e-2,
     # The store is the access that wraps two axes; a scatter here means the
     # per-axis merge went back to refusing the pair.
-    expect_ir={"07-regularized.mlir": {"tts.scatter": 0, "tts.make_tptr": 3}},
+    expect_ir={"1-frontend.mlir": {"tts.scatter": 0, "tts.make_tptr": 3}},
 )

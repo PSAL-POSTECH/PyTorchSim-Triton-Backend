@@ -168,6 +168,6 @@ SPEC = KernelSpec(
                            ("si", "int32_t"), ("fill", "float")],
            "scalar_values": {"n": 64, "sh": 0, "si": 0, "fill": 0.0}},
     expect="refuse",
-    expect_stop=Stop("transform", Reason.POINTER_BASE_UNTRACED),
+    expect_stop=Stop("target-independent", Reason.POINTER_BASE_UNTRACED),
     expect_why="part negative by design: the last load's base is a TENSOR of tt.int_to_ptr",
 )

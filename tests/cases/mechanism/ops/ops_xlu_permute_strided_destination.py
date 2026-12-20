@@ -52,5 +52,5 @@ SPEC = KernelSpec(
           Arg("w", IN, "int64", (DEEP, LANES)),
           Arg("o", OUT, "int64", (DEEP, LANES))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    expect_ir={"09-passes/01-pytorchsim-lower-convert.mlir": {'mode = "permute"': 1}},
+    expect_ir={"passes/3-target-specific/04-tpu-lower-convert.mlir": {'mode = "permute"': 1}},
 )

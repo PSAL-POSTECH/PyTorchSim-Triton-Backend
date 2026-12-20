@@ -53,7 +53,7 @@ SPEC = KernelSpec(
     args=[Arg("k", IN, "float32", (NPAGE, P, D)), Arg("bt", IN, "int32", (S, NB)),
           Arg("rm", IN, "int32", (NPAGE,)), Arg("o", OUT, "float32", (S, D))],
     grid=(S,), reference=reference, make_inputs=make_inputs, rtol=1e-4, atol=1e-4,
-    expect="refuse", expect_stop=Stop("transform", Reason.RUNTIME_ATTRIBUTE),
+    expect="refuse", expect_stop=Stop("target-independent", Reason.RUNTIME_ATTRIBUTE),
     expect_why="remap[bt[j]]: the second read's address rests on the first, read in the same trip "
                "(two-level indirection), which no array record states",
 )

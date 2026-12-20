@@ -48,6 +48,6 @@ SPEC = KernelSpec(
     args=[Arg("s", IN, "float32", (M, N)), Arg("v", IN, "bfloat16", (N, D)),
           Arg("o", OUT, "float32", (M, D))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=2e-2, atol=2e-2,
-    expect_ir={"04-anchored.mlir": {"math.exp": 1},
-               "05-layouts.mlir": {"math.exp": 1}},
+    expect_ir={"passes/1-frontend/04-anchored.mlir": {"math.exp": 1},
+               "passes/1-frontend/05-layouts.mlir": {"math.exp": 1}},
 )

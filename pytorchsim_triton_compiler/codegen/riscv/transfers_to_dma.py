@@ -3,9 +3,9 @@
 unwritten, for the one-tile binary gem5 times. A module global nothing reads after them goes too."""
 from ...dialect.pytorchsim import TransferOp, WaitOp, is_load
 from ...targets import target
-from ..utils.descriptor import TransferFacts
-from ..utils.ir_utils import walk_ops
-from .. import pass_name
+from ...passes.utils.descriptor import TransferFacts
+from ...passes.utils.ir_utils import walk_ops
+from ...passes import pass_name
 
 NAME = pass_name(__name__)
 

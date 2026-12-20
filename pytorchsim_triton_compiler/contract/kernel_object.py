@@ -7,8 +7,8 @@ from . import cp_model
 
 MANIFEST = "kernel.json"
 
-FORMAT = 15
-"""14: no `copy_nodes` and no `graph_prefetch`, no kernel has a copy node or a prefetched operand now (an operand that stays on chip is `on_chip`); 12: the driver is a static Linux program (musl), no longer newlib for pk; 11: `on_chip`; 10: `scratchpad_bytes_per_lane`, and each copy node's; 9: `copy_nodes`; 8: runtime attributes streamed as record files, their `table_hash`, the build's `widths`;
+FORMAT = 16
+"""15: the artifacts follow the layers' names, `post_vcix_ir` is `target_specific_ir` and every path is under codegen/ or tog/ where it is a codegen or TOG output; 14: no `copy_nodes` and no `graph_prefetch`, no kernel has a copy node or a prefetched operand now (an operand that stays on chip is `on_chip`); 12: the driver is a static Linux program (musl), no longer newlib for pk; 11: `on_chip`; 10: `scratchpad_bytes_per_lane`, and each copy node's; 9: `copy_nodes`; 8: runtime attributes streamed as record files, their `table_hash`, the build's `widths`;
 7: `runtime_attributes`; 6: no `run`; 5 made `subtarget` the machine file's keys and `file`, 4 named the
 accelerator in `run`, 3 added `run`."""
 
@@ -446,7 +446,7 @@ def read(workdir):
         raise ObjectError(
             f"{path}: {e.strerror}. A kernel object carries its own manifest -- "
             f"a directory without one was not produced by a compile that "
-            f"reached the binary stage.")
+            f"reached the codegen step.")
     except json.JSONDecodeError as e:
         raise ObjectError(f"{path}: not valid JSON ({e})")
     if got.get("format") != FORMAT:

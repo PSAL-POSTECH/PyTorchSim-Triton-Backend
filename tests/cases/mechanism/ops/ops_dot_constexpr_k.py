@@ -30,7 +30,7 @@ the claim lives. The counts do not move under PYTORCHSIM_COMPILE_BANK_VIEW.
 
 one constexpr-K float dot, no enclosing loop
 
-LAYOUT PIN. `expect_ir` holds `ttg.dot_op` in 05-layouts.mlir at 0; what that pins is the dot anchor
+LAYOUT PIN. `expect_ir` holds `ttg.dot_op` in passes/1-frontend/05-layouts.mlir at 0; what that pins is the dot anchor
 (tritongpu-pytorchsim-anchor-layouts) giving A, B and C each a lane layout of its own shape; the conversion's
 dot_op (A replicated in every lane) is not this machine's.
 """
@@ -85,7 +85,7 @@ SPEC = KernelSpec(
     args=[Arg("a", IN, "float32", (M * K,)), Arg("b", IN, "float32", (K * M,)),
           Arg("o", OUT, "float32", (M * M,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    expect_ir={"05-layouts.mlir": {"ttg.dot_op": 0},
-               "10-lowered.mlir": {"vcix.iv": 10, "vcix.v.i": 5}},
-    expect_ir_on={"tpuv3": {"10-lowered.mlir": {"vcix.iv": 5, "vcix.v.i": 3}}},
+    expect_ir={"passes/1-frontend/05-layouts.mlir": {"ttg.dot_op": 0},
+               "4-codegen.mlir": {"vcix.iv": 10, "vcix.v.i": 5}},
+    expect_ir_on={"tpuv3": {"4-codegen.mlir": {"vcix.iv": 5, "vcix.v.i": 3}}},
 )

@@ -53,7 +53,7 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "float32", (NROW, D)), Arg("head", IN, "int32", (S,)),
           Arg("next", IN, "int32", (NROW,)), Arg("o", OUT, "float32", (S * L, D))],
     grid=(S,), reference=reference, make_inputs=make_inputs, rtol=1e-4, atol=1e-4,
-    expect="refuse", expect_stop=Stop("transform", Reason.RUNTIME_ATTRIBUTE),
+    expect="refuse", expect_stop=Stop("target-independent", Reason.RUNTIME_ATTRIBUTE),
     expect_why="the address of next[cur] rests on what the previous trip read (pointer chasing): no "
                "runtime attribute recorded before the loop states it",
 )

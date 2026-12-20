@@ -96,7 +96,7 @@ def ir_transfers(workdir):
     empty IR and every dma the TOG emitted looked invented. The transfer's ODS
     owns the operand and attribute names; asking it cannot go stale.
     """
-    path = os.path.join(workdir, "09-custom.mlir")
+    path = os.path.join(workdir, "3-target-specific.mlir")
     if not os.path.isfile(path):
         return None
     import mlir.ir as ir
@@ -151,9 +151,9 @@ def ir_transfers(workdir):
 
 
 def descriptor_counts(workdir):
-    """The element counts the DMA descriptors of 10-lowered.mlir walk (_descriptor_count),
+    """The element counts the DMA descriptors of 4-codegen.mlir walk (_descriptor_count),
     decoded through the bindings in the tpu target's own word layout (lower_dma); None without the file."""
-    path = os.path.join(workdir, "10-lowered.mlir")
+    path = os.path.join(workdir, "4-codegen.mlir")
     if not os.path.isfile(path):
         return None
     import mlir.ir as ir
@@ -190,7 +190,7 @@ def _descriptor_count(word, dma):
 def ir_branch_tiles(workdir):
     """The tile ids the post-vcix IR stamps on an op inside a branch's region: a tile the TOG emits
     only when the run's data or ids take that arm."""
-    path = os.path.join(workdir, "09-custom.mlir")
+    path = os.path.join(workdir, "3-target-specific.mlir")
     if not os.path.isfile(path):
         return set()
     import mlir.ir as ir
@@ -218,7 +218,7 @@ def ir_scalar_dram(workdir):
     dma. A memref.load/store straight to a DRAM argument is real traffic that
     togsim_dma never carries, so an arg the TOG leaves untouched may be moved
     after all -- by an access the TOG cannot express."""
-    path = os.path.join(workdir, "09-custom.mlir")
+    path = os.path.join(workdir, "3-target-specific.mlir")
     if not os.path.isfile(path):
         return {}
     import mlir.ir as ir
@@ -399,7 +399,7 @@ def check(workdir):
         if math.prod(k[2]) not in walks:
             bad.append(f"the TOG states {math.prod(k[2])} elements for dir={k[0]} "
                        f"arg={k[1]} dims={list(k[2])}, and no descriptor in "
-                       f"10-lowered.mlir walks that many: {sorted(walks)}")
+                       f"4-codegen.mlir walks that many: {sorted(walks)}")
 
     approximate = _get_approximate(transfers, items, manifest, matches, notes)
 

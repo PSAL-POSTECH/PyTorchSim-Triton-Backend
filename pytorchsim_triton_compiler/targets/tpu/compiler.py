@@ -17,6 +17,17 @@ class TpuTarget(Target):
                     lower_gather, lower_xlu_moves, lower_round_convert, lower_extremes, schedule_mxu_stream,
                     schedule_vpu_stream)
 
+    @property
+    def TO_CUSTOM(self):
+        """The layer: the vector widths, the index arithmetic and the hoisted invariants, LOWER_PASSES, then the transfers'
+        waits and their cut to the descriptor's axes."""
+        from ...passes import lower
+        from ...passes.transforms import (
+            hoist_loop_invariants, legalize_transfers, legalize_vectors, place_transfer_waits,
+            simplify_index_arithmetic)
+        return (legalize_vectors, simplify_index_arithmetic, hoist_loop_invariants, lower.TARGET_LOWER,
+                place_transfer_waits, legalize_transfers)
+
     DMA_DIMS = lower_dma.DMA_DIMS
     INDEX_KEY = lower_dma.INDEX_KEY
     TO_VCIX = to_vcix.TO_VCIX

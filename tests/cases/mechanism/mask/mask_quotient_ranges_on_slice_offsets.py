@@ -59,5 +59,5 @@ SPEC = KernelSpec(
     reference=reference,
     make_inputs=make_inputs,
     rtol=0, atol=0,
-    expect_ir={"07-regularized.mlir": {"tts.gather": 0, "static_mask_lows": 2}},
+    expect_ir={"1-frontend.mlir": {"tts.gather": 0, "static_mask_lows": 2}},
 )

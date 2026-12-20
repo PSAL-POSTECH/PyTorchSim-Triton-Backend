@@ -12,7 +12,7 @@ from pytorchsim_triton_compiler import toolchain  # noqa: E402
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.passes.conversion import pytorchsim_to_llvm
+from pytorchsim_triton_compiler.codegen.riscv import pytorchsim_to_llvm
 from pytorchsim_triton_compiler.passes import lower
 
 pytorchsim.register()
@@ -180,7 +180,7 @@ def _spec():
 def the_wrapper_refills_every_lane_before_every_program_only_when_poisoned():
     """Whether to refill is the `poisoned` it is handed, never the environment; the word and the
     size are the lowered module's symbols, strong, so a module without them does not link."""
-    from pytorchsim_triton_compiler.codegen import wrapper
+    from pytorchsim_triton_compiler.codegen.riscv import wrapper
     with _Poison("0x7f"):
         plain = wrapper.generate(_spec(), T)
     with _Poison(None):
@@ -196,7 +196,7 @@ def the_wrapper_refills_every_lane_before_every_program_only_when_poisoned():
 
 
 def whether_a_module_is_poisoned_is_read_off_the_module_in_either_order():
-    """The reviewer's --from binary: lowered without the knob, built with it, the wrapper emitted
+    """The reviewer's --from codegen: lowered without the knob, built with it, the wrapper emitted
     poison_spad() and the weak size made it do nothing. Now the build reads
     convert_pytorchsim_to_llvm.poisoned(lowered): lowered plain is plain whatever the build's environment,
     lowered poisoned is poisoned without it."""
@@ -219,7 +219,7 @@ def the_timed_binary_is_never_poisoned():
 def a_hand_written_wrapper_over_a_poisoned_module_is_refused():
     """A *_wrapper.c override refills nothing: over a poisoned module lane 0 would start poisoned and
     every other lane zero. Refused, never silently half-poisoned; over a plain module it is used."""
-    from pytorchsim_triton_compiler.codegen import build
+    from pytorchsim_triton_compiler.codegen.riscv import build
     from pytorchsim_triton_compiler.driver.stage import StageError
 
     class Ctx:
@@ -235,7 +235,7 @@ def a_hand_written_wrapper_over_a_poisoned_module_is_refused():
                 f.write("int main(void) { return 0; }\n")
             ctx, wrap = Ctx(d), os.path.join(d, "w.c")
             try:
-                build._write_wrapper(ctx, "binary", "stage6", out, wrap, False)
+                build._write_wrapper(ctx, "codegen", "stage6", out, wrap, False)
             except StageError as e:
                 assert refused and pytorchsim_to_llvm.SCRATCHPAD_POISON_ENV in str(e), str(e)
             else:

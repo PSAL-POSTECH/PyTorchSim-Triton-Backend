@@ -144,7 +144,7 @@ def _worker_keep_option_leaves_the_workdir():
     gone = _compile(ADD)
     kept = _compile(ADD, pytorchsim_keep_workdir=True)
     work = kept.metadata.workdir
-    ok = os.path.isdir(work) and any(n.startswith("05-") for n in os.listdir(work)) and "workdir" not in gone.metadata._asdict()
+    ok = os.path.isdir(work) and "1-frontend.mlir" in os.listdir(work) and "workdir" not in gone.metadata._asdict()
     shutil.rmtree(work, ignore_errors=True)
     return ok, work
 
@@ -194,7 +194,8 @@ def _worker_elf_is_the_one_the_object_names():
     work, kobj = got.metadata.workdir, json.loads(got.metadata.kernel_object)
     with open(os.path.join(work, kobj["artifacts"]["elf"]), "rb") as f:
         named = f.read()
-    others = [n for n in os.listdir(work) if n.endswith(".elf") and n != kobj["artifacts"]["elf"]]
+    others = [os.path.join(top, n) for top, _, names in os.walk(work) for n in names
+              if n.endswith(".elf") and os.path.relpath(os.path.join(top, n), work) != kobj["artifacts"]["elf"]]
     shutil.rmtree(work, ignore_errors=True)
     return got.asm["obj"] == named and bool(others), others
 

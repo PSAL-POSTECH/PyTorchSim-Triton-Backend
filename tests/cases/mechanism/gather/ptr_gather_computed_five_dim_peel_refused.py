@@ -64,7 +64,7 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "float32", (ROWS * W,)), Arg("o", INOUT, "float32", (BM * W,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
     expect="refuse",
-    expect_stop=Stop("lower", Reason.DESCRIPTOR_CANNOT_STATE),
+    expect_stop=Stop("target-specific", Reason.DESCRIPTOR_CANNOT_STATE),
     expect_why="an indirect transfer with no indirect_dim reads its "
                "tile-shaped index buffer from the start, so a peel's pieces would all read the "
                "first piece's indices",

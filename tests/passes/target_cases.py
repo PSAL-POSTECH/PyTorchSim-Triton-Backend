@@ -33,7 +33,7 @@ def _refused(fn):
 def the_tpu_target_is_the_v6e_s_and_the_passes_that_ask_it_open_to_custom():
     assert type(target(_machine("v", "pytorchsim_tpuv6e"))) is tpu.TpuTarget
     t = tpu.TpuTarget()
-    assert lower.TARGET_LOWER in lower.TO_CUSTOM
+    assert lower.TARGET_LOWER in lower.custom_passes()
     assert [m.__name__.rsplit('.', 1)[-1] for m in t.LOWER_PASSES] == [
         "lower_convert", "lower_matmul", "lower_vector_functions", "lower_distributed_reduction", "lower_gather",
         "lower_xlu_moves", "lower_round_convert", "lower_extremes", "schedule_mxu_stream",
@@ -139,7 +139,7 @@ t = copy.copy(machine.subtarget())
 t.isa, t.name = [e for e in t.isa if e != "pytorchsim_tpuv6e"], "no-target"
 machine._LAZY["SUBTARGET"] = t
 d = tempfile.mkdtemp()
-print("NO-TARGET " + json.dumps({"rc": cli.main([sys.argv[2], "--workdir", d, "--to", "transform"])}))
+print("NO-TARGET " + json.dumps({"rc": cli.main([sys.argv[2], "--workdir", d, "--to", "target-independent"])}))
 """
 
 
@@ -163,13 +163,13 @@ def the_stage_list_and_the_log_name_the_passes_that_ask_the_target():
             "pytorchsim-lower-distributed-reduction -> pytorchsim-lower-gather -> pytorchsim-lower-xlu-moves -> "
             "pytorchsim-lower-round-convert -> pytorchsim-lower-extremes -> pytorchsim-schedule-mxu-stream -> "
             "pytorchsim-schedule-vpu-stream -> pytorchsim-place-transfer-waits") in out, out
-    assert "-> 09-custom.mlir" in out and "convert-to-vcix -> convert-pytorchsim-extern-to-vcix -> " in out, out
+    assert "-> 3-target-specific.mlir" in out and "convert-to-vcix -> convert-pytorchsim-extern-to-vcix -> " in out, out
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"),
                         os.path.join(ROOT, "tests", "cases", "smoke", "gemm.py"), "--workdir", d,
-                        "--to", "lower"], env=env, capture_output=True, check=True)
+                        "--to", "target-specific"], env=env, capture_output=True, check=True)
         log = open(os.path.join(d, "stage.log")).read()
-    assert "[lower] TO_CUSTOM for tpuv6e " in log and "pytorchsim-lower-matmul" in log
+    assert "[target-specific] TO_CUSTOM for tpuv6e " in log and "pytorchsim-lower-matmul" in log
 
 
 def a_target_s_dialect_is_registered_from_its_own_directory():
@@ -184,7 +184,7 @@ def a_target_s_dialect_is_registered_from_its_own_directory():
     pytorchsim.register()
     tpu = os.path.join(ROOT, "pytorchsim_triton_compiler", "targets", "tpu")
     assert os.path.exists(os.path.join(tpu, "CMakeLists.txt")), tpu
-    assert targets.names() == ("tpu",), targets.names()
+    assert targets.names() == ("host", "tpu"), targets.names()
     text = ("func.func @f(%m: memref<1x4xbf16, 1>) {\n"
             '  %w = "pytorchsim_tpu.vpu.packed_view"(%m) : (memref<1x4xbf16, 1>) -> memref<1x2xi32, 1>\n'
             '  %v = "pytorchsim.bank_view"(%m) : (memref<1x4xbf16, 1>) -> memref<1x4xbf16, 1>\n'
@@ -252,17 +252,17 @@ def a_target_s_lane_reduces_are_stated_once_and_the_anchor_reads_them_by_its_dia
 
 
 def a_pass_s_mlir_name_is_one_rule_of_its_file_name():
-    """Breaks if a pass's name is decided by probing for an upstream dialect: a module of conversion/ is
-    convert-<name>, one named convert_* keeps it, any other takes the pytorchsim- prefix, an upstream
+    """Breaks if a pass's name is decided by probing for an upstream dialect: a module of conversion/ or of a codegen
+    is convert-<name>, one named convert_* keeps it, any other takes the pytorchsim- prefix, an upstream
     dialect's name at its head included; or if a pass is not found by its name (what it FORBIDS)."""
     from pytorchsim_triton_compiler.passes import forbids, pass_name
-    to_llvm = "pytorchsim_triton_compiler.passes.conversion.pytorchsim_to_llvm"
+    to_llvm = "pytorchsim_triton_compiler.codegen.riscv.pytorchsim_to_llvm"
     assert pass_name(to_llvm) == "convert-pytorchsim-to-llvm"
     assert pass_name("convert_a_to_b") == "convert-a-to-b"
     assert pass_name("vectorize") == "pytorchsim-vectorize"
     assert pass_name("arith_cleanup") == "pytorchsim-arith-cleanup"
     assert forbids("pytorchsim-legalize-vectors")[0] and forbids("pytorchsim-legalize-vectors")[2]
-    assert forbids("convert-to-vcix")[2].endswith(os.path.join("conversion", "to_vcix.py"))
+    assert forbids("convert-to-vcix")[2].endswith(os.path.join("riscv", "to_vcix.py"))
 
 
 CASES = [the_tpu_target_is_the_v6e_s_and_the_passes_that_ask_it_open_to_custom,

@@ -55,6 +55,6 @@ SPEC = KernelSpec(
           Arg("s", OUT, "float32", (COLS,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
     # THE PATH IS THE CLAIM: a crossing for the sum's conversion, nothing for the collapse.
-    expect_ir={"08-transformed.mlir": {'mode = "permute"': 0,
+    expect_ir={"2-target-independent.mlir": {'mode = "permute"': 0,
                                        "pytorchsim.distributed_reduction": 1}},
 )

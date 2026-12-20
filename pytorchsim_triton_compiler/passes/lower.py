@@ -1,7 +1,6 @@
-"""Step lower: 08-transformed.mlir -> TO_CUSTOM (the vector widths, then the target's lowering) -> 09-custom.mlir,
-the IR the TOG reads (the unit ops not yet instructions), -> TO_LLVM -> 10-lowered.mlir, nothing but LLVM, func and vcix. A pass with MARKERS runs only when one of
-them is in the module; with ctx.dump_passes, every pass's IR goes to 09-passes/, numbered in the order
-they ran."""
+"""Step target-specific: 2-target-independent.mlir -> TO_CUSTOM (vector widths, the target's lowering) ->
+3-target-specific.mlir, the IR the TOG reads, -> TO_LLVM -> 4-codegen.mlir, nothing but LLVM, func and vcix. A pass with
+MARKERS runs only when one is in the module; with ctx.dump_passes each pass's IR goes to passes/<layer>/NN-<name>."""
 import os
 import shutil
 import tempfile
@@ -12,60 +11,43 @@ from .. import toolchain
 from ..contract.target import TargetError
 from ..driver import timer
 from ..driver.stage import SpadOverflow, StageError, dumps_passes
-from . import TargetPasses, expand, forbidden, forbidden_ops, names, pass_name
+from . import TargetPasses, dump_name, expand, forbidden, forbidden_ops, names, pass_name
 from .utils import matmul
 from .utils.math_ops import RVV_MATH, RVV_NO_INSTRUCTION, MathUnlowered
-from .transforms import (
-    legalize_vectors, simplify_index_arithmetic, hoist_loop_invariants,
-    place_transfer_waits, legalize_transfers,
-    lower_runtime_attributes, materialize_scratchpad_buffers)
-from .conversion import transfers_to_dma, pytorchsim_to_llvm
+from .transforms import materialize_scratchpad_buffers
 from .analysis import verify_scratchpad_containment, verify_lane_values_stay_vector
-from .conversion import to_vcix, pytorchsim_extern_to_vcix
 from .utils.ir_utils import module_facts, walk
 from .utils.register_groups import LaneBroadcastRefused, LaneReductionRefused
 from ..dialect.pytorchsim import ConvertLayoutOp, GatherOp, LaneIdOp
 from .utils.bank_layout import DISTRIBUTED_REDUCTION_OP
 from ..targets.compiler import PassGateError
 from ..targets import target
+from ..codegen import codegen
 
 # Where the target's LOWER_PASSES run: every layout convert and every pytorchsim op its units compute is
 # its own op after them.
 TARGET_LOWER = TargetPasses("LOWER_PASSES", matmul.MATMUL_OPS + (
     LaneIdOp.OPERATION_NAME, DISTRIBUTED_REDUCTION_OP, GatherOp.OPERATION_NAME, ConvertLayoutOp.OPERATION_NAME))
 
-TO_CUSTOM = [
-    legalize_vectors,
-    simplify_index_arithmetic,
-    hoist_loop_invariants,
-    TARGET_LOWER,
-    place_transfer_waits,
-    legalize_transfers,
-]
-
-TO_LLVM = [
-    to_vcix,
-    pytorchsim_extern_to_vcix,
-    lower_runtime_attributes,
-    materialize_scratchpad_buffers,
-    transfers_to_dma,
-    pytorchsim_to_llvm,
-]
-
-# What TO_LLVM's output must hold, checked once it is done (the pipeline's invariant checks, not passes);
-# the scratchpad's containment is no check here: materialize-scratchpad-buffers runs verify_scratchpad_containment
-# first, as its precondition.
+# What the codegen's TO_LLVM output must hold, checked once it is done (the pipeline's invariant checks, not
+# passes); the scratchpad's containment is no check here: materialize-scratchpad-buffers runs
+# verify_scratchpad_containment first, as its precondition.
 LLVM_CHECKS = [verify_lane_values_stay_vector]
 
+LAYER_DIR = "passes/3-target-specific"
+CUSTOM = "3-target-specific.mlir"
+LOWERED = "4-codegen.mlir"
 
-def _to_custom(ctx, src, custom, passes, dump, subtarget, dims):
-    """TO_CUSTOM over 08-transformed.mlir into 09-custom.mlir, stamped with the widths it built at."""
+
+def _to_custom(ctx, src, custom, passes, dump, emit, subtarget, dims):
+    """TO_CUSTOM over 2-target-independent.mlir into 3-target-specific.mlir, stamped with the widths it built at."""
     from . import widths
     ctx.dot_widths.clear()
     try:
-        run_module_passes(src, custom, passes, dump=dump,
+        run_module_passes(src, custom, passes, dump=dump, emit=emit,
                           forbids_extra=ctx.spec.extra,
-                          subtarget=subtarget, descriptor_dims=dims, grid=ctx.grid_bound,
+                          subtarget=subtarget, vectorlane=subtarget.vector_lanes, descriptor_dims=dims,
+                          grid=ctx.grid_bound,
                           lmul=ctx.lmul, loop_lmul=dict(ctx.loop_lmul), dot_lmul=dict(ctx.dot_lmul),
                           dot_widths=ctx.dot_widths, vlen=machine.VLEN_BITS,
                           arg_numels={i: a.numel for i, a in enumerate(ctx.spec.args)})
@@ -73,52 +55,65 @@ def _to_custom(ctx, src, custom, passes, dump, subtarget, dims):
         e.artifact = e.artifact or src
         raise
     except Exception as e:  # noqa: BLE001
-        raise StageError("lower", str(e), artifact=src, stderr=repr(e)) from e
+        raise StageError("target-specific", str(e), artifact=src, stderr=repr(e)) from e
     widths.stamp_file(custom, **widths.decision(ctx.lmul, ctx.loop_lmul, ctx.dot_lmul))
 
 
+def custom_passes(subtarget=None):
+    """The target-specific layer's passes as `subtarget`'s target states them (Target.TO_CUSTOM)."""
+    return list(target(subtarget).TO_CUSTOM)
+
+
 def recipe():
+    """The stage's passes; without a machine, TO_CUSTOM alone, as TO_LLVM is the machine's codegen's."""
     try:
         t = machine.subtarget()
     except TargetError:
         t = None
-    return [" -> ".join(names(TO_CUSTOM)) + " -> 09-custom.mlir"
-            + (f"   (subtarget {t.name})" if t else ""),
-            " -> ".join(map(pass_name, TO_LLVM)) + " -> 10-lowered.mlir"]
+    custom = " -> ".join(names(custom_passes())) + f" -> {CUSTOM}" + (f"   (subtarget {t.name})" if t else "")
+    if t is None:
+        return [custom, f"<the codegen's TO_LLVM> -> {LOWERED}   (no machine named)"]
+    return [custom, " -> ".join(map(pass_name, codegen(t).TO_LLVM)) + f" -> {LOWERED}"]
 
 
 def run(ctx):
-    """TO_CUSTOM then TO_LLVM, whose passes are dumped once the widths are settled. A lower from an input and
-    widths an earlier lower of this run had writes the 09-custom.mlir, dumps and matmul streams TO_CUSTOM made
+    """TO_CUSTOM then TO_LLVM, whose passes are dumped once the widths are settled. A run from an input and
+    widths an earlier target-specific run had writes the 3-target-specific.mlir, dumps and matmul streams TO_CUSTOM made
     then (ctx.custom_kept, one per input and widths: the kernel's, each loop's and each stream's) instead of running it again."""
-    src = ctx.path("08-transformed.mlir")
-    custom = ctx.path("09-custom.mlir")
-    out = ctx.path("10-lowered.mlir")
+    src = ctx.path("2-target-independent.mlir")
+    custom = ctx.path(CUSTOM)
+    out = ctx.path(LOWERED)
     toolchain.ensure_bindings()
 
-    pass_dir = pass_dir_for(ctx, "09-passes")
-    step = [0]
+    pass_dir = pass_dir_for(ctx, LAYER_DIR)
     mark = [time.perf_counter()]
 
     def dump(name, module):
         timer.PROF.add_pass(name, time.perf_counter() - mark[0])
-        step[0] += 1
-        if dumps_passes(ctx):
-            with open(os.path.join(pass_dir, f"{step[0]:02d}-{name}.mlir"), "w") as f:
-                f.write(str(module))
         mark[0] = time.perf_counter()
+
+    def emit_custom(stem, module):
+        if dumps_passes(ctx):
+            with open(os.path.join(pass_dir, f"{stem}.mlir"), "w") as f:
+                f.write(str(module))
+
+    def emit_llvm(stem, module):
+        if dumps_passes(ctx):
+            with open(os.path.join(llvm_dir, f"{stem}.mlir"), "w") as f:
+                f.write(str(module))
 
     def lap(name):
         timer.PROF.add_pass(name, time.perf_counter() - mark[0])
         mark[0] = time.perf_counter()
 
     subtarget = machine.subtarget()
+    llvm_dir = pass_dir_for(ctx, f"passes/4-codegen-{codegen(subtarget).NAME}")
     try:
-        passes = TO_CUSTOM
+        passes = custom_passes(subtarget)
         dims = target(subtarget).DMA_DIMS
     except PassGateError as e:
-        raise StageError("lower", str(e), artifact=src) from e
-    ctx.log(f"[lower] TO_CUSTOM for {subtarget.name} ({', '.join(subtarget.isa)}): "
+        raise StageError("target-specific", str(e), artifact=src) from e
+    ctx.log(f"[target-specific] TO_CUSTOM for {subtarget.name} ({', '.join(subtarget.isa)}): "
             + " -> ".join(names(passes)))
     with open(src) as f:
         key = (f.read(), ctx.lmul, tuple(sorted(ctx.loop_lmul.items())), tuple(sorted(ctx.dot_lmul.items())))
@@ -128,8 +123,7 @@ def run(ctx):
     if kept is not None:
         text, dumped, streams = kept
         for name, body in dumped:
-            step[0] += 1
-            with open(os.path.join(pass_dir, f"{step[0]:02d}-{name}.mlir"), "w") as f:
+            with open(os.path.join(pass_dir, name), "w") as f:
                 f.write(body)
         with open(custom, "w") as f:
             f.write(text)
@@ -137,39 +131,42 @@ def run(ctx):
         ctx.dot_widths.update(streams)
         mark[0] = time.perf_counter()
     else:
-        _to_custom(ctx, src, custom, passes, dump, subtarget, dims)
-        dumped = ([(n[3:-5], open(os.path.join(pass_dir, n)).read()) for n in sorted(os.listdir(pass_dir))]
+        _to_custom(ctx, src, custom, passes, dump, emit_custom, subtarget, dims)
+        dumped = ([(n, open(os.path.join(pass_dir, n)).read()) for n in sorted(os.listdir(pass_dir))]
                   if dumps_passes(ctx) else [])
         ctx.custom_kept[key] = (open(custom).read(), dumped, dict(ctx.dot_widths))
-    ctx.log(f"[lower] TO_CUSTOM done ({', '.join(names(passes))})")
+    ctx.log(f"[target-specific] TO_CUSTOM done ({', '.join(names(passes))})")
     if ctx.dot_widths:
-        ctx.log("[lower] matmul streams: " + ", ".join(f"LMUL {w} in dot {n}"
+        ctx.log("[target-specific] matmul streams: " + ", ".join(f"LMUL {w} in dot {n}"
                                                       for n, w in sorted(ctx.dot_widths.items())))
     for why in kept_apart(custom):
-        ctx.log(f"[lower] {matmul.KEPT_APART}: {why}")
+        ctx.log(f"[target-specific] {matmul.KEPT_APART}: {why}")
 
+    cg = codegen(subtarget)
+    settled = ctx.loops_settled or not cg.RETRIES
     try:
-        reserved = to_llvm(custom, out, dump=dump if ctx.loops_settled else lambda name, _: lap(name),
-                           subtarget=subtarget, log=ctx.log, promote=ctx.loops_settled, lap=lap)
+        reserved = to_llvm(custom, out, dump=dump if settled else lambda name, _: lap(name),
+                           emit=emit_llvm if settled else None, subtarget=subtarget, log=ctx.log, promote=settled,
+                           lap=lap)
     except (LaneBroadcastRefused, LaneReductionRefused,
             verify_scratchpad_containment.ScratchpadOverrun,
             materialize_scratchpad_buffers.ScratchpadAllocRefused,
-            pytorchsim_to_llvm.ScratchpadReservationRefused,
             verify_lane_values_stay_vector.LaneValueMadeScalar,
-            verify_lane_values_stay_vector.ScratchpadAccessRefused) as e:
-        raise StageError("lower", str(e), artifact=custom) from e
-    ctx.log(f"[lower] scratchpad reserved for {len(reserved)} global(s): "
+            verify_lane_values_stay_vector.ScratchpadAccessRefused,
+            *cg.REFUSALS) as e:
+        raise StageError("target-specific", str(e), artifact=custom) from e
+    ctx.log(f"[target-specific] scratchpad reserved for {len(reserved)} global(s): "
             + " ".join(f"{n}={c}x{e}" for n, c, e in reserved))
     if dumps_passes(ctx):
-        ctx.log(f"[lower] per-pass IR in {pass_dir}/")
-    ctx.log("[lower] standard lowering to LLVM dialect done")
+        ctx.log(f"[target-specific] per-pass IR in {pass_dir}/ and {llvm_dir}/")
+    ctx.log("[target-specific] standard lowering to LLVM dialect done")
 
-    _lower_without_records(ctx, custom, out, subtarget)
+    if cg.RETRIES:
+        _lower_without_records(ctx, custom, out, subtarget)
 
-    residue = sorted({name.split(".")[0] for name in ops_in_file(out)}
-                     - {"llvm", "builtin", "func", "vcix"})
+    residue = sorted({name.split(".")[0] for name in ops_in_file(out)} - set(cg.DIALECTS))
     if residue:
-        raise StageError("lower", f"non-LLVM dialects survive lowering: {residue}", artifact=out)
+        raise StageError("target-specific", f"non-LLVM dialects survive lowering: {residue}", artifact=out)
     return out
 
 
@@ -179,10 +176,10 @@ def unlowered_math(names):
     return sorted(n for n in names if n.startswith("math.") and n not in RVV_MATH or n in RVV_NO_INSTRUCTION)
 
 
-def run_module_passes(in_path, out_path, passes, dump=None, **opts):
-    """Parse `in_path` once and run, in order, each pass that has no MARKERS or one of whose MARKERS is an op
-    of the module when its turn comes; print once to `out_path`, or copy `in_path` when no pass ran. Where the
-    target's passes end, what they left of FORBIDS and every math op the base ISA cannot run is refused."""
+def run_module_passes(in_path, out_path, passes, dump=None, emit=None, **opts):
+    """Parse `in_path` once and run, in order, each pass with no MARKERS or one of whose MARKERS is an op of the module;
+    print once to `out_path`, or copy `in_path` when no pass ran. Where the passes end, what they left of FORBIDS
+    and every math op the base ISA cannot run is refused; `emit(stem, module)` takes each pass's IR."""
     from mlir.ir import Context, Module, Location
     ctx = Context()
     ctx.allow_unregistered_dialects = True
@@ -191,6 +188,7 @@ def run_module_passes(in_path, out_path, passes, dump=None, **opts):
         with open(in_path) as f:
             module = Module.parse(f.read())
         held = ops_held(module)
+        at = 0
         for p in expand(passes):
             if isinstance(p, TargetPasses):
                 left = forbidden_ops(p.FORBIDS, module)
@@ -198,7 +196,8 @@ def run_module_passes(in_path, out_path, passes, dump=None, **opts):
                     shown = ", ".join(f"{n} x{c}" for n, c, _ in left)
                     raise RuntimeError(f"{p} ({', '.join(names([p]))}) left {shown}, which every pass after "
                                        f"them assumes gone. First one: {left[0][2]}")
-                math = unlowered_math(ops_held(module))
+                math = (unlowered_math(ops_held(module))
+                        if target(opts["subtarget"]).CODEGEN == "riscv" else [])
                 if math:
                     st = opts["subtarget"]
                     raise MathUnlowered(
@@ -206,6 +205,7 @@ def run_module_passes(in_path, out_path, passes, dump=None, **opts):
                         f"{st.name} (isa {', '.join(st.isa)}): the base ISA has no instruction for it, the "
                         f"target's LOWER_PASSES do not lower it, and no expansion of it exists here")
                 continue
+            at += 1
             if hasattr(p, "MARKERS") and held.isdisjoint(p.MARKERS):
                 continue
             p.run(module, **opts)
@@ -220,6 +220,8 @@ def run_module_passes(in_path, out_path, passes, dump=None, **opts):
                     f"{shown}. First one: {left[0][2]}")
             if dump is not None:
                 dump(nm, module)
+            if emit is not None:
+                emit(f"{at:02d}-{dump_name(p)}", module)
             held = {op.name for op in ops}
         out = module.operation.get_asm(enable_debug_info=True) if ran else None
 
@@ -231,13 +233,14 @@ def run_module_passes(in_path, out_path, passes, dump=None, **opts):
     return True
 
 
-def to_llvm(in_path, out_path, timing=False, dump=None, *, subtarget, log=None, records_kept=True,
+def to_llvm(in_path, out_path, timing=False, dump=None, emit=None, *, subtarget, log=None, records_kept=True,
             promote=True, checked=True, lap=None):
     """TO_LLVM as `subtarget` runs it over `in_path`, written to `out_path`; return the scratchpad
     reservations. timing=True erases the DMA, for the one-tile binary gem5 times; records_kept=False
     the runtime attribute records alone; `log(line)` takes what a pass reports; promote=False keeps
     one-trip loops loops while the retry sets widths; checked=False skips the checks, for a cut of a kernel
-    whose own lower ran them; `lap(name)` times a step that writes no dump."""
+    whose own target-specific step ran them; `lap(name)` times a step that writes no dump; `emit(stem, module)`
+    takes each pass's IR under the stem NN-<name>, NN its place in TO_LLVM."""
     from mlir.ir import Context, Module, Location
     ctx = Context()
     ctx.allow_unregistered_dialects = True
@@ -245,14 +248,17 @@ def to_llvm(in_path, out_path, timing=False, dump=None, *, subtarget, log=None, 
         with open(in_path) as f:
             module = Module.parse(f.read())
         reserved = None
-        for p in TO_LLVM:
+        passes = codegen(subtarget).TO_LLVM
+        for at, p in enumerate(passes, 1):
             got = p.run(module, timing=timing, vectorlane=subtarget.vector_lanes, subtarget=subtarget,
                         dump=dump, log=log, records_kept=records_kept, promote=promote, checked=checked,
                         lap=lap)
-            if p is pytorchsim_to_llvm:
+            if p is passes[-1]:
                 reserved = got
             elif dump is not None:
                 dump(pass_name(p), module)
+            if emit is not None:
+                emit(f"{at:02d}-{dump_name(p)}", module)
         for check in LLVM_CHECKS if checked else ():
             check.run(module, subtarget=subtarget)
             if lap is not None:
@@ -268,8 +274,8 @@ def to_llvm(in_path, out_path, timing=False, dump=None, *, subtarget, log=None, 
     return reserved
 
 
-NO_RECORDS = "10-lowered-no-records.mlir"
-"""09-custom.mlir lowered with its runtime attribute records erased, when it has any: what the binary
+NO_RECORDS = "codegen/no-records/4-codegen.mlir"
+"""3-target-specific.mlir lowered with its runtime attribute records erased, when it has any: what the binary
 step decides the transform's widths on, since the timed binary has no records either."""
 
 
@@ -280,10 +286,11 @@ def _lower_without_records(ctx, custom, out, subtarget):
         os.remove(path)
     if not module_states(out, TABLE):
         return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     with timer.PROF.step("no-records-lower"):
         to_llvm(custom, path, subtarget=subtarget, records_kept=False, promote=ctx.loops_settled,
                 checked=False)
-    ctx.log(f"[lower] {NO_RECORDS}: the records erased, for the spill check the widths answer to")
+    ctx.log(f"[target-specific] {NO_RECORDS}: the records erased, for the spill check the widths answer to")
 
 
 def module_states(path, name):

@@ -68,5 +68,5 @@ SPEC = KernelSpec(
     grid=(1,), reference=reference, make_inputs=make_inputs,
     # ONE ROTATION IN FRONT OF EACH READER, the way ops_scan_reverse records --
     # six here because this is the sum arm alone.
-    expect_ir={"09-passes/01-pytorchsim-lower-convert.mlir": {'mode = "permute"': 12}},
+    expect_ir={"passes/3-target-specific/04-tpu-lower-convert.mlir": {'mode = "permute"': 12}},
 )

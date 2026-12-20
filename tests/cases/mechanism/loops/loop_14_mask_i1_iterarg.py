@@ -103,7 +103,7 @@ SPEC = KernelSpec(
     grid=(1,),
     reference=reference,
     make_inputs=make_inputs,
-    expect_ir={"07-regularized.mlir": {"tts.gather": 0, "tts.scatter": 0}},
+    expect_ir={"1-frontend.mlir": {"tts.gather": 0, "tts.scatter": 0}},
     extra={"scalar_args": [("n", "int32_t"), ("iters", "int32_t")],
            "scalar_values": {"n": NBOUND, "iters": ITERS}},
 )

@@ -2,7 +2,7 @@
 import json
 import os
 
-FILENAME = "08-quality.json"
+FILENAME = "quality.json"
 
 
 def count(module):

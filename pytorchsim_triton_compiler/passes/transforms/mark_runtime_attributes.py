@@ -43,7 +43,7 @@ Dim = namedtuple("Dim", "loop stride lb ub step")
 
 
 def refuse(message):
-    """The kernel stops at lower for a value no runtime attribute can state."""
+    """The kernel stops at the target-specific step for a value no runtime attribute can state."""
     return Refused(Reason.RUNTIME_ATTRIBUTE, "runtime attribute: " + message)
 
 

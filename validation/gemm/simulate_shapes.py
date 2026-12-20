@@ -41,13 +41,13 @@ RAN_ON = ("target", "accel", "model", "togsim_config")
 #: The ELF and its manifest, without the TOG: togcheck records a TOG with the records of a Spike run, so whether one
 #: runs is the manifest's to say. Then the TOG and its timing alone, or, for a kernel with runtime attributes, the TOG,
 #: Spike (whose records togcheck and TOGSim read) and timing.
-BINARY = ("binary", ["--to", "binary"])
-STEPS = (("tog", ["--from", "binary", "--to", "binary", "--tog"]),
+BINARY = ("codegen", ["--to", "codegen"])
+STEPS = (("tog", ["--from", "codegen", "--to", "codegen", "--tog"]),
          ("timing", ["--from", "timing", "--to", "timing", "--timing"]))
-SPIKE_THEN_TIMING = (("timing", ["--from", "binary", "--to", "timing", "--timing"]),)
+SPIKE_THEN_TIMING = (("timing", ["--from", "codegen", "--to", "timing", "--timing"]),)
 BUNDLE = os.path.join(os.path.dirname(HERE), "pytorchsim")
 #: Kept per kernel in OUT/ir/<workload>/<dir>/ for the error loop's diagnosis.
-IR_KEPT = ("08-transformed.mlir", "togsim.json")
+IR_KEPT = ("2-target-independent.mlir", "togsim.json")
 KEYS = ("M", "K", "N")
 SHAPE_COLS = ("kernel", "kernels", "launches", "cost", "ci", "picked")
 #: What times a kernel besides its own object: the harness that runs the timing step (tests/runtime, the driver,
@@ -305,7 +305,7 @@ def simulate_shape(shape, work, logs, timeout, machine, keys=KEYS, reuse=None, o
     got.update(rc=0, failed_step=None, workdir=os.path.join(work, kernel),
                log=os.path.relpath(log, os.path.dirname(logs)), kernels=[])
     t0 = time.monotonic()
-    step = "binary"
+    step = "codegen"
     try:
         with open(log, "w") as fh:
             for launch in shape["dirs"]:

@@ -1,6 +1,6 @@
 """The cycles gem5 times a build at: its tile types and one-tile binary made (stage tog's, without the
 TOG), the cycle binary run on the model's gem5 machine, every call of every tile summed. The spill retry
-compares two widths by it (driver.compiler._judge_spills)."""
+compares two widths by it (codegen.riscv.retry.judge)."""
 import json
 import subprocess
 
@@ -29,13 +29,13 @@ def tile_cycles(ctx):
                             "--model", run["model"], "--machine-config", run["machine_config"]],
                            capture_output=True, text=True, errors="replace")
     if p.returncode != 0:
-        raise StageError("binary", f"gem5 exit {p.returncode} timing the retry's build ({out}/sto.log)",
+        raise StageError("codegen", f"gem5 exit {p.returncode} timing the retry's build ({out}/sto.log)",
                          cmd=" ".join(p.args), stderr=p.stderr[-2000:] or None)
     tiles = json.load(open(kernel_object.artifact(ctx.workdir, "tile_types", manifest=manifest)))
     try:
         rows = gem5_samples.read(out, len(tiles["compute_types"]))
     except gem5_samples.SampleError as e:
-        raise StageError("binary", f"gem5's m5out for the retry's build is not what the sample reader "
+        raise StageError("codegen", f"gem5's m5out for the retry's build is not what the sample reader "
                          f"takes: {e} ({out})", cmd=" ".join(p.args), stderr=p.stderr[-2000:] or None,
                          artifact=out) from e
     total = sum(w["cycles"] for w in rows)

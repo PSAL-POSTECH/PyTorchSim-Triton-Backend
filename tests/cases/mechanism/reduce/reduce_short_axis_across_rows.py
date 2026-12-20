@@ -69,5 +69,5 @@ SPEC = KernelSpec(
           Arg("y", IN, "bfloat16", (ROWS, H)), Arg("w", IN, "bfloat16", (TOK * K,)),
           Arg("out", OUT, "bfloat16", (TOK * H,))],
     grid=(1, 1), reference=reference, make_inputs=make_inputs, rtol=2e-2, atol=2e-2,
-    expect_ir={"08-transformed.mlir": {"vector.multi_reduction": 0}},
+    expect_ir={"2-target-independent.mlir": {"vector.multi_reduction": 0}},
 )

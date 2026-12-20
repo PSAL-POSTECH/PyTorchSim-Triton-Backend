@@ -169,7 +169,7 @@ def a_load_through_a_collapse_shape_of_a_written_root_stays():
 def the_pass_runs_after_legalize_and_before_the_waits():
     """No wait stands between a transfer and its readers while it runs: place-transfer-waits runs in
     TO_CUSTOM. Legalize leaves the strip loops it hoists out of; between them may run what makes no loop."""
-    ps = lower.TO_CUSTOM
+    ps = lower.custom_passes()
     assert ps.index(legalize_vectors) < ps.index(hoist_loop_invariants) < ps.index(place_transfer_waits), ps
 
 

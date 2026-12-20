@@ -45,6 +45,6 @@ SPEC = KernelSpec(
           Arg("c", OUT, "float32", (B, M, N))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=1e-3, atol=1e-3,
     expect="open",
-    expect_stop=Stop("lower", "builtins.ValueError"),
+    expect_stop=Stop("target-specific", "builtins.ValueError"),
     expect_why="lib_indexing_maps raises a ValueError on the batched dot before lib_matmul refuse_batched can refuse it: ours to fix (#260)",
 )

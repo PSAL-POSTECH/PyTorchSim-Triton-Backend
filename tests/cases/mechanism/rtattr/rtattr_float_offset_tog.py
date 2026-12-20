@@ -40,7 +40,7 @@ SPEC = KernelSpec(
     constexprs={"D": D},
     args=[Arg("x", IN, "float32", (NROW, D)), Arg("f", IN, "float32", (S,)), Arg("o", OUT, "float32", (S, D))],
     grid=(S,), reference=reference, make_inputs=make_inputs, rtol=1e-4, atol=1e-4,
-    expect="refuse", expect_stop=Stop("transform", Reason.RUNTIME_ATTRIBUTE),
+    expect="refuse", expect_stop=Stop("target-independent", Reason.RUNTIME_ATTRIBUTE),
     expect_why="the row a program loads is a float read turned into an integer; a runtime attribute "
                "holds integers alone",
 )

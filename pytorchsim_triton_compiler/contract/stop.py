@@ -6,7 +6,7 @@ import enum
 import json
 import os
 
-RECORD = "00-stop.json"
+RECORD = "stop.json"
 
 
 class Reason(enum.Enum):

@@ -1,9 +1,11 @@
-"""Stage triton-compile: a kernel file's SPEC -> 07-regularized.mlir, the tensor IR pytorchsim-compile
-reads, on Triton with the pytorchsim extension plugged in (setup/triton.sh builds it).
+"""Stage triton-compile: a kernel file's SPEC -> 1-frontend.mlir, the tensor IR pytorchsim-compile
+reads, on Triton with the pytorchsim extension plugged in (setup/triton.sh builds it). Each step's IR but the
+last is in passes/1-frontend/ as NN-<name>.mlir:
 
   01-ttir         the Triton frontend, where an atomic is refused
   02-ttclean      the no-ops nothing below can parse erased, each tensor tt.assert made a scalar one (a plugin pass)
-  03..07          STEPS: TTGIR with every layout decided, lowered to linalg/memref with every
+  03..06, then 1-frontend.mlir
+                  STEPS: TTGIR with every layout decided, lowered to linalg/memref with every
                   encoding carried down, the layouts regularized
 
 run(ctx) is the stage. It runs this same file as a worker in a process of its own -- libtriton
@@ -12,8 +14,9 @@ checks, on the bindings' side, that 06-linalg kept a layout on every tile."""
 import os
 import sys
 
-ARTIFACTS = ("01-ttir.mlir", "02-ttclean.mlir", "03-ttgir.mlir", "04-anchored.mlir",
-             "05-layouts.mlir", "06-linalg.mlir", "07-regularized.mlir")
+PASS_DIR = "passes/1-frontend"
+ARTIFACTS = tuple(f"{PASS_DIR}/{n}.mlir" for n in ("01-ttir", "02-ttclean", "03-ttgir", "04-anchored",
+                                                   "05-layouts", "06-linalg")) + ("1-frontend.mlir",)
 
 TTIR_OPTIONS = {
     "supported_fp8_dtypes": ("fp8e5", "fp8e4nv", "fp8e4b8", "fp8e4b15", "fp8e5b16"),
@@ -59,7 +62,7 @@ def refuse_atomics(module):
     module.walk(lambda op: found.add(op.get_name()) if op.get_name() in ATOMICS else None)
     if found:
         raise Refused(Reason.ATOMICS,
-                      f"{', '.join(sorted(found))} in 01-ttir.mlir: atomics are refused on this "
+                      f"{', '.join(sorted(found))} in passes/1-frontend/01-ttir.mlir: atomics are refused on this "
                       f"backend, and that is a decision rather than a lowering still missing")
 
 
@@ -109,12 +112,10 @@ def emit_ttir(spec):
 
 
 def anchor_options():
-    """The anchor's target options: the target's dialect, by which the plugin finds the reduces the target
-    lane-reduces (dialect/src/targets.cmake FOLDS), and whether its matrix unit pushes weights transposed;
-    built here and handed to the worker."""
-    from .targets import target
-    t = target()
-    return "target=%s transposed-weights=%d" % (t.DIALECT, int(t.TRANSPOSED_WEIGHTS))
+    """The anchor's target option: the target's dialect, by which the plugin finds the reduces the target
+    lane-reduces (dialect/src/targets.cmake FOLDS); built here and handed to the worker."""
+    from .targets import accelerator_target
+    return "target=%s" % accelerator_target().DIALECT
 
 
 def _convert(pm, passes, lanes, **_):
@@ -144,16 +145,16 @@ def _regularize(pm, passes, lanes, **_):
 
 
 STEPS = [
-    ("03-ttgir.mlir", _convert, "pytorchsim-convert-triton-to-tritongpu"),
-    ("04-anchored.mlir", _anchor, "tritongpu-pytorchsim-anchor-layouts"),
-    ("05-layouts.mlir", _propagate, "remove-layout-conversions, strip-pins, canonicalize, cse"),
-    ("06-linalg.mlir", _to_linalg, "triton-to-structured .. triton-to-ptr (TO_LINALG)"),
-    ("07-regularized.mlir", _regularize, "tritongpu-pytorchsim-regularize-layouts"),
+    (ARTIFACTS[2], _convert, "pytorchsim-convert-triton-to-tritongpu"),
+    (ARTIFACTS[3], _anchor, "tritongpu-pytorchsim-anchor-layouts"),
+    (ARTIFACTS[4], _propagate, "remove-layout-conversions, strip-pins, canonicalize, cse"),
+    (ARTIFACTS[5], _to_linalg, "triton-to-structured .. triton-to-ptr (TO_LINALG)"),
+    (ARTIFACTS[6], _regularize, "tritongpu-pytorchsim-regularize-layouts"),
 ]
 
 
 def recipe():
-    return ["the Triton frontend -> 01-ttir.mlir", "no-ops dropped -> 02-ttclean.mlir"] + [
+    return [f"the Triton frontend -> {ARTIFACTS[0]}", f"no-ops dropped -> {ARTIFACTS[1]}"] + [
         f"{what} -> {name}" for name, _, what in STEPS]
 
 
@@ -172,8 +173,8 @@ def run(ctx):
         if said is None:
             raise TritonPassFailed(e.stage, str(e), cmd=e.cmd, stderr=e.stderr) from e
         raise WorkerRefused(said[0], e.stage, said[1], cmd=e.cmd, stderr=e.stderr) from e
-    _verify_layouts_carried(ctx.path("06-linalg.mlir"))
-    return ctx.path("07-regularized.mlir")
+    _verify_layouts_carried(ctx.path(ARTIFACTS[5]))
+    return ctx.path(ARTIFACTS[6])
 
 
 def _run_worker(ctx, cmd, env, run_tool):
@@ -222,7 +223,7 @@ def _verify_layouts_carried(path):
 
 
 def emit_linalg(clean, workdir, lanes, anchor):
-    """02-ttclean.mlir through STEPS, each read from the one before and written to its artifact; `anchor`
+    """passes/1-frontend/02-ttclean.mlir through STEPS, each read from the one before and written to its artifact; `anchor`
     is anchor_options()."""
     from triton._C.libtriton import ir, passes
 
@@ -273,6 +274,7 @@ def _main(argv):
 
     kernel, lanes, workdir, anchor = argv[1], int(argv[2]), argv[3], argv[4]
     ttir_path, clean_path = (os.path.join(workdir, a) for a in ARTIFACTS[:2])
+    os.makedirs(os.path.join(workdir, PASS_DIR), exist_ok=True)
 
     print("[triton-compile] frontend", flush=True)
     module, ctx = emit_ttir(load_spec(kernel))

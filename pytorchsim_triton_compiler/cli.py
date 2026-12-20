@@ -11,8 +11,8 @@ sys.stdout.reconfigure(line_buffering=True)
 faulthandler.enable()
 os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
 
-from . import toolchain
-from .driver import compiler
+from . import targets, toolchain
+from .driver import compiler, machine
 from .contract import failure
 from .contract import target as _target
 from .contract.kernel_spec import load_spec
@@ -42,9 +42,12 @@ def parser():
     ap.add_argument("--breakdown", action="store_true",
                     help="print where the wall clock went: stage, pass, tool")
     ap.add_argument("--dump-passes", action="store_true",
-                    help="write each pass's IR to 08-passes/ and 09-passes/ (also "
+                    help="write each pass's IR to passes/<layer>/ (also "
                          "$PYTORCHSIM_COMPILE_DUMP_PASSES=1); off, only a spec whose expect_ir reads "
                          "one writes them")
+    ap.add_argument("--target", default=None, choices=targets.names(),
+                    help="the target to lower with, over the machine file's `target`; its codegen builds the "
+                         "result (tpu: riscv, the default)")
     ap.add_argument("--tog", action="store_true",
                     help="also emit the tile-operation-graph (TOG) TOGSim simulates, C++ and .so")
     ap.add_argument("--list-stages", action="store_true",
@@ -79,6 +82,9 @@ def run(ap, args):
     if not os.path.exists(args.kernel):
         print(f"no such kernel file: {args.kernel}", file=sys.stderr)
         return 2
+
+    if getattr(args, "target", None):
+        machine.choose(args.target)
 
     if getattr(args, "dump_passes", False):
         from .driver.stage import DUMP_PASSES_ENV

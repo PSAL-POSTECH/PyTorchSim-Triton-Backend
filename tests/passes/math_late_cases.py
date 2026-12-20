@@ -31,12 +31,12 @@ vf.NATIVE_FUNCTIONS = frozenset(vf.SFU_FUNCTIONS)
 vf.FORBIDS = vf.MARKERS = (LaneIdOp.OPERATION_NAME,) + tuple(vf.SFU_FUNCTIONS)
 machine._LAZY["SUBTARGET"] = t
 d = tempfile.mkdtemp()
-got = {"transform": cli.main([sys.argv[2], "--workdir", d, "--to", "transform"])}
-got["math"] = sorted(n for n in lower.ops_in_file(os.path.join(d, "08-transformed.mlir"))
+got = {"target-independent": cli.main([sys.argv[2], "--workdir", d, "--to", "target-independent"])}
+got["math"] = sorted(n for n in lower.ops_in_file(os.path.join(d, "2-target-independent.mlir"))
                      if n.startswith("math."))
 try:
-    lower.run_module_passes(os.path.join(d, "08-transformed.mlir"),
-                            os.path.join(d, "09-custom.mlir"), lower.TO_CUSTOM, subtarget=t,
+    lower.run_module_passes(os.path.join(d, "2-target-independent.mlir"),
+                            os.path.join(d, "3-target-specific.mlir"), lower.custom_passes(), subtarget=t,
                             vlen=t.vlen_bits, lmul=1, loop_lmul={}, arg_numels={},
                             descriptor_dims=lower_dma.DMA_DIMS)
 except Exception as e:
@@ -85,7 +85,7 @@ def convert_unsupported_ops_derives_what_derive_builds_and_leaves_the_rest():
 
 def an_sfu_without_a_function_leaves_it_to_be_refused_naming_its_lowering():
     got = _compile(_EXP, "math.exp")
-    assert got["transform"] == 0 and got["math"] == ["math.exp"], got
+    assert got["target-independent"] == 0 and got["math"] == ["math.exp"], got
     said = got.get("refused", "")
     assert "math.exp" in said and "LOWER_PASSES" in said, got
     assert "do not lower it" in said, said

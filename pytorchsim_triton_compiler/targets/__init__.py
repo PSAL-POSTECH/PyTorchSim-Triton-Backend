@@ -61,3 +61,19 @@ def target(subtarget=None):
         from .compiler import Target
         _TARGETS[name] = _concrete(importlib.import_module(f"{__name__}.{name}.compiler"), Target)()
     return _TARGETS[name]
+
+
+def accelerator_target(subtarget=None):
+    """The target of the machine's accelerator (whose SUBTARGETS holds it), which the target-independent layers read the
+    dialect of -- the lane reduces they assume -- whichever target a run lowers with."""
+    if subtarget is None:
+        from ..driver import machine
+        subtarget = machine.subtarget()
+    from ..contract.target import is_accel
+    name = subtargets().get(next((e for e in subtarget.isa if is_accel(e)), None))
+    if name is None:
+        return target(subtarget)
+    if name not in _TARGETS:
+        from .compiler import Target
+        _TARGETS[name] = _concrete(importlib.import_module(f"{__name__}.{name}.compiler"), Target)()
+    return _TARGETS[name]

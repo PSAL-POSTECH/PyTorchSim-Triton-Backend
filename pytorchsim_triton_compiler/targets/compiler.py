@@ -5,43 +5,40 @@ import abc
 from ..contract.target import TargetError
 
 
+def _in_scratchpad(value):
+    from ..passes.utils.bank_layout import in_scratchpad
+    return in_scratchpad(value.type)
+
+
 class PassGateError(TargetError):
     """The subtarget's target cannot run the pipelines as declared."""
 
 
 class Target(abc.ABC):
-    """What a target answers. A new target writes the abstract members, its dialect, data movement and the
-    passes that carry its layout conversions, which every kernel needs, and is refused when it is made
-    without one; every other member has its default here, and an op a default leaves is refused where the
-    target's passes end (passes.TargetPasses)."""
+    """What a target answers: its passes (LOWER_PASSES, TO_CUSTOM), the codegen that builds its output (CODEGEN), and
+    its dialect and DMA descriptor where it has them; a target is refused when made without an abstract member, and an
+    op its passes leave is refused where they end (passes.TargetPasses)."""
 
-    # Data movement: the DMA and the descriptor it encodes.
-    @property
-    @abc.abstractmethod
-    def DMA_DIMS(self):
-        """The axes one descriptor walks; legalize-transfers cuts a transfer to this many."""
+    # Data movement: the DMA and its descriptor; a target with none (the host's) states none of these.
+    DMA_DIMS = None
+    INDEX_KEY = None
 
-    @property
-    @abc.abstractmethod
-    def INDEX_KEY(self):
-        """The func7 of the instruction that names the program to the model."""
-
-    @abc.abstractmethod
     def lower_transfers(self, module, transfers, vectorlane):
         """The target's DMA for each pytorchsim.transfer of `transfers`, written before it (the pass
         drops it)."""
+        raise NotImplementedError(f"{type(self).__name__} has no DMA descriptor")
 
-    @abc.abstractmethod
     def insn(self, func7, rs1, rs2):
         """The DMA instruction as inline asm spells it."""
+        raise NotImplementedError(f"{type(self).__name__} has no DMA instruction")
 
-    @abc.abstractmethod
     def walk(self, op, vectorlane):
         """(dims, DRAM strides, lead) a transfer's descriptor walks: what TOGSim times."""
+        raise NotImplementedError(f"{type(self).__name__} has no DMA descriptor")
 
-    @abc.abstractmethod
     def sram_footprints(self, op, vectorlane, interval_of):
-        """What a transfer touches in each lane's bank, as its descriptor states it."""
+        """What a transfer touches in each lane's bank, as its descriptor states it: nothing known here."""
+        return [(v, None) for v in op.operands if _in_scratchpad(v)]
 
     def lower_wait(self, op):
         """The target's wait for pytorchsim.wait `op`, written before it (the pass drops it); none here."""
@@ -54,8 +51,8 @@ class Target(abc.ABC):
     @property
     @abc.abstractmethod
     def LOWER_PASSES(self):
-        """The passes lower runs before the common ones: every pytorchsim.convert_layout onto its carrier
-        and every pytorchsim op the target's units compute -> its own ops, and where they are issued."""
+        """The passes that lower every pytorchsim op the target computes (layout converts, dots, reductions,
+        gathers, lane ids) to ops of its own or to plain ones."""
 
     TRANSPOSED_WEIGHTS = False
     """Whether the matrix unit pushes weights transposed: the anchor then keeps a transposed B's K on the lanes
@@ -77,9 +74,14 @@ class Target(abc.ABC):
 
     @property
     @abc.abstractmethod
-    def DIALECT(self):
-        """The target's dialect, which its CMakeLists.txt registers with the build, and which keys what
-        the C++ asks of the target (its lane reduces)."""
+    def TO_CUSTOM(self):
+        """The target-specific layer, in order: common passes and the TargetPasses marker (passes.lower.TARGET_LOWER)
+        where LOWER_PASSES run."""
+
+    CODEGEN = "riscv"
+    """The codegen (codegen/<name>/) that lowers this target's output to LLVM and builds it."""
+
+    DIALECT = None
 
     # Speed.
 

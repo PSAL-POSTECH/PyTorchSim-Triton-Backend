@@ -11,8 +11,7 @@ import sys
 from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler.driver import compiler  # noqa: E402
-from pytorchsim_triton_compiler.driver.stage import INTERLEAVED  # noqa: E402
+from pytorchsim_triton_compiler.codegen.riscv import retry  # noqa: E402
 from pytorchsim_triton_compiler import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
@@ -135,9 +134,7 @@ def a_divisor_as_few_trips_as_the_cap_takes_no_tail():
 
 
 def _ctx(**kw):
-    c = SimpleNamespace(lmul=LMUL, loop_lmul={}, dot_lmul={}, dot_widths={}, spill_kept=set(),
-                        spill_last=None, mxu_order=INTERLEAVED, mxu_moved=set(), order_kept=None,
-                        order_tried=False)
+    c = SimpleNamespace(lmul=LMUL, loop_lmul={}, dot_lmul={}, dot_widths={}, retry=None)
     for k, v in kw.items():
         setattr(c, k, v)
     return c
@@ -149,31 +146,32 @@ def _spill(loops=None, dots=None):
 
 def every_place_that_spills_is_halved_together():
     ctx = _ctx(dot_widths={7: 8})
-    compiler._narrow_for(ctx, _spill(loops={2: 5}, dots={7: 40}))
+    retry._narrow_for(ctx, _spill(loops={2: 5}, dots={7: 40}))
     assert ctx.dot_lmul == {7: 4} and ctx.loop_lmul == {2: 4} and ctx.lmul == LMUL, ctx
 
 
 def a_place_however_far_over_narrows_by_half_a_step():
     ctx = _ctx(dot_widths={7: 4}, dot_lmul={7: 4})
-    compiler._narrow_for(ctx, _spill(dots={7: 18}))
+    retry._narrow_for(ctx, _spill(dots={7: 18}))
     assert ctx.dot_lmul == {7: 2}, ctx
 
 
 def a_narrowing_that_relieved_none_goes_back_and_is_kept():
-    ctx = _ctx(dot_widths={7: 4}, dot_lmul={7: 4}, spill_last=[(("dot", 7), 8, 40)])
-    compiler._narrow_for(ctx, _spill(loops={2: 5}, dots={7: 40}))
-    assert ctx.dot_lmul[7] == 8 and ("dot", 7) in ctx.spill_kept and ctx.loop_lmul == {2: 4}, ctx
+    ctx = _ctx(dot_widths={7: 4}, dot_lmul={7: 4})
+    retry.state(ctx).spill_last = [(("dot", 7), 8, 40)]
+    retry._narrow_for(ctx, _spill(loops={2: 5}, dots={7: 40}))
+    assert ctx.dot_lmul[7] == 8 and ("dot", 7) in retry.state(ctx).spill_kept and ctx.loop_lmul == {2: 4}, ctx
 
 
 def a_spill_no_place_names_halves_the_widest_streams():
     ctx = _ctx(dot_widths={1: 4, 2: 8, 3: 8})
-    got = compiler._narrow_for(ctx, _spill())
-    assert got[0] == "lower" and ctx.dot_lmul == {2: 4, 3: 4} and ctx.lmul == LMUL, (got, ctx)
+    got = retry._narrow_for(ctx, _spill())
+    assert got[0] == "target-specific" and ctx.dot_lmul == {2: 4, 3: 4} and ctx.lmul == LMUL, (got, ctx)
 
 
 def no_place_to_narrow_halves_the_kernel():
     ctx = _ctx()
-    compiler._narrow_for(ctx, _spill())
+    retry._narrow_for(ctx, _spill())
     assert ctx.lmul == 4 and ctx.loop_lmul == {}, ctx
 
 # five f32 vectors live at once before the first add: 5 x 8 registers at LMUL 8 is over 32, 5 x 4 fits
@@ -209,13 +207,13 @@ def _judged(builds):
     """The retry's answers for builds that spill in loop 2, `builds` (spills, gem5 cycles) in turn; a build
     of 0 spills spills nothing."""
     from pytorchsim_triton_compiler.togsim import measure
-    ctx = _ctx(retry_best=None, retries=0, loops_settled=False, log=lambda _: None)
+    ctx = _ctx(loops_settled=False, log=lambda _: None)
     said, timed, real = [], iter(c for _, c in builds), measure.tile_cycles
     measure.tile_cycles = lambda _: next(timed)
     try:
         for n, _ in builds:
-            ctx.spills = _spill(loops={2: n}) if n else None
-            said.append(compiler._judge_spills(ctx))
+            retry.state(ctx).spills = _spill(loops={2: n}) if n else None
+            said.append(retry.judge(ctx))
             if ctx.loops_settled:
                 break
     finally:
@@ -225,26 +223,26 @@ def _judged(builds):
 
 def a_narrowing_that_takes_no_fewer_cycles_brings_the_widths_before_back():
     ctx, said = _judged([(10, 100), (5, 120)])          # fewer spills, more cycles: the sort kernel on #380
-    assert ctx.loops_settled and ctx.loop_lmul == {} and said[-1][0] == "lower", (ctx, said)
+    assert ctx.loops_settled and ctx.loop_lmul == {} and said[-1][0] == "target-specific", (ctx, said)
     assert "narrower took 120 cycles, not fewer than 100" in said[-1][1], said
 
 
 def a_narrowing_that_spills_nothing_and_takes_more_cycles_brings_the_widths_before_back():
     ctx, said = _judged([(2, 2963), (0, 3064)])         # the int8 GEMM of M 1024, N 256, K 2048 on tpuv6e
-    assert ctx.loops_settled and ctx.loop_lmul == {} and said[-1][0] == "lower", (ctx, said)
+    assert ctx.loops_settled and ctx.loop_lmul == {} and said[-1][0] == "target-specific", (ctx, said)
     assert "narrower took 3064 cycles, not fewer than 2963" in said[-1][1], said
 
 
 def a_narrowing_that_spills_nothing_and_takes_fewer_cycles_stands():
     ctx, said = _judged([(2, 100), (0, 80)])
-    assert ctx.loops_settled and ctx.loop_lmul == {2: LMUL // 2} and said[-1][0] == "lower", (ctx, said)
+    assert ctx.loops_settled and ctx.loop_lmul == {2: LMUL // 2} and said[-1][0] == "target-specific", (ctx, said)
     assert "narrower took 80 cycles, fewer than 100, spilling nothing" in said[-1][1], said
 
 
 def the_retry_stops_after_max_retries_on_the_widths_it_reached():
-    assert compiler.max_retries() == 3              # the ISA's LMUL 8 halves three times to 1
+    assert retry.max_retries() == 3, "the ISA's LMUL 8 halves three times to 1"
     ctx, said = _judged([(40, 400), (30, 300), (20, 200), (10, 100), (5, 50)])
-    assert ctx.loops_settled and ctx.retries == 3, (ctx, said)
+    assert ctx.loops_settled and retry.state(ctx).retries == 3, (ctx, said)
     assert "3 retries spent: the widths at 100 cycles stand" in said[-1][1] and len(said) == 4, said
 
 

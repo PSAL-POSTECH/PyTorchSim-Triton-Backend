@@ -14,7 +14,8 @@ toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from mlir.dialects import affine, arith, llvm, memref, vector  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.passes.conversion import pytorchsim_to_llvm  # noqa: E402
+from pytorchsim_triton_compiler.codegen.riscv import pytorchsim_to_llvm  # noqa: E402
+from pytorchsim_triton_compiler.passes.conversion import pytorchsim_to_llvm as to_llvm_common  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 
 pytorchsim.register()
@@ -88,7 +89,7 @@ def _forwarded(body):
     """(transfer_reads, transfer_writes) left after forward_spad_values over `body`."""
     ctx, m = _module(body, _GLOBALS)
     with ctx, ir.Location.unknown():
-        pytorchsim_to_llvm.forward_spad_values(m)
+        to_llvm_common.forward_spad_values(m)
         return _count(m, vector.TransferReadOp), _count(m, vector.TransferWriteOp)
 
 

@@ -20,19 +20,33 @@ def pass_name(mod):
     named convert_* keeps it, any other `pytorchsim-<name>` (`vectorize` is `pytorchsim-vectorize`)."""
     full = getattr(mod, "__name__", mod)
     name = full.rsplit(".", 1)[-1].replace("_", "-")
-    if ".conversion." in f".{full}":
+    if ".conversion." in f".{full}" or ".codegen." in f".{full}":
         return "convert-" + name
     return name if name.startswith("convert-") else "pytorchsim-" + name
+
+
+def dump_name(mod):
+    """What follows NN- in a pass's dump file: the module's name with dashes, a leading `pytorchsim-` dropped,
+    and `<target>-` before it for a pass under targets/<target>/, `<codegen>-` for one under codegen/<codegen>/."""
+    full = getattr(mod, "__name__", mod)
+    name = full.rsplit(".", 1)[-1].replace("_", "-")
+    name = name[len("pytorchsim-"):] if name.startswith("pytorchsim-") else name
+    for owner in (".targets.", ".codegen."):
+        if owner in f".{full}":
+            return f"{full.split(owner, 1)[1].split('.')[0]}-{name}"
+    return name
 
 
 def _pass_module(name):
     import importlib
     import os
-    here = os.path.dirname(os.path.abspath(__file__))
-    for package in PASS_PACKAGES:
-        for f in sorted(os.listdir(os.path.join(here, package))):
+    from .. import codegen
+    packages = [f"..codegen.{c}" for c in codegen.names()] + [f".{p}" for p in PASS_PACKAGES]
+    for package in packages:
+        folder = importlib.import_module(package, __package__).__path__[0]
+        for f in sorted(os.listdir(folder)):
             if f.endswith(".py") and f != "__init__.py" and pass_name(f"{package}.{f[:-3]}") == name:
-                return importlib.import_module(f".{package}.{f[:-3]}", __package__)
+                return importlib.import_module(f"{package}.{f[:-3]}", __package__)
     return None
 
 

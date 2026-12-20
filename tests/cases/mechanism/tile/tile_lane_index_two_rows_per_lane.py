@@ -1,6 +1,5 @@
-"""linalg.index on the lane dim when a lane holds two rows (512 over 256 lanes) is lane + slot * lanes, in
-each of two nests the slot read from the position in one vector over both rows (a vector.step each); breaks if the
-slot term is dropped."""
+"""linalg.index on the lane dim when a lane holds two rows (512 over 256 lanes) is lane + slot * lanes;
+breaks if index_value drops the slot term."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))))
@@ -43,5 +42,5 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "float32", (R, C)), Arg("z", IN, "float32", (R,)),
           Arg("y", OUT, "float32", (R, C)), Arg("w", OUT, "float32", (R,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    expect_ir={"08-passes/07-pytorchsim-vectorize.mlir": {"pytorchsim.lane_id": 2, "vector.step": 2}},
+    expect_ir={"passes/2-target-independent/09-vectorize.mlir": {"pytorchsim.lane_id": 2, "vector.step": 1}},
 )

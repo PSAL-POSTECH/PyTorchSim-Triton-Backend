@@ -43,6 +43,6 @@ SPEC = KernelSpec(
     constexprs={"M": M, "H": H, "D": D, "BM": BM},
     args=[Arg("x", IN, "float32", (H * M * D,)), Arg("o", OUT, "float32", (M * H * D,))],
     grid=(M // BM,), reference=reference, make_inputs=make_inputs,
-    expect_ir={"07-regularized.mlir": {"tts.gather": 0}},
+    expect_ir={"1-frontend.mlir": {"tts.gather": 0}},
     extra={"scalar_args": [("n_prog", "int32_t")], "scalar_values": {"n_prog": M // BM}},
 )

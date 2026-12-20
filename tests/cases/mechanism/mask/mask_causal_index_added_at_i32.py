@@ -2,8 +2,8 @@
 and compared, as i32, with the row index. The integer range analysis proves n fits i32, the
 narrowest integer width the function already has, so the add runs at i32 and not at the index
 width (XLEN) only to be cast down for the compare -- one e64 vtype fewer in the kernel. Pins the
-three index_castui the narrowing leaves in 08-transformed and the one e64,m8 vsetvli left in
-11-kernel.s. torch: x.masked_fill(triu(ones, 1), -1e30)."""
+three index_castui the narrowing leaves in 2-target-independent and the one e64,m8 vsetvli left in
+codegen/kernel.s. torch: x.masked_fill(triu(ones, 1), -1e30)."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 M, N = 128, 128
@@ -40,6 +40,6 @@ SPEC = KernelSpec(
     constexprs={"M": M, "N": N},
     args=[Arg("x", IN, "float32", (M, N)), Arg("o", OUT, "float32", (M, N))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=0, atol=0,
-    expect_ir={"09-passes/03-pytorchsim-hoist-loop-invariants.mlir": {"arith.index_castui": 3},
-               "11-kernel.s": {"e64, m8": 1}},
+    expect_ir={"passes/3-target-specific/03-hoist-loop-invariants.mlir": {"arith.index_castui": 3},
+               "codegen/kernel.s": {"e64, m8": 1}},
 )

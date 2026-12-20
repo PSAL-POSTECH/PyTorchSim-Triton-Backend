@@ -62,7 +62,7 @@ SPEC = KernelSpec(
     reference=reference,
     make_inputs=make_inputs,
     rtol=2e-2, atol=2e-2,
-    expect="refuse", expect_stop=Stop("lower", Reason.MATRIX_UNIT_ONE_ROW),
+    expect="refuse", expect_stop=Stop("target-specific", Reason.MATRIX_UNIT_ONE_ROW),
     expect_why="pytorchsim-lower-matmul: M=1 is one row of A times B, a vector op and not "
                "one for the matrix unit; the harness does not match the message, read it in stage.log",
 )

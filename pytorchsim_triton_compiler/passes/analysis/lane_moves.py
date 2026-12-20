@@ -27,7 +27,7 @@ class LaneValueMadeScalar(StageError):
         self.moves = moves
 
 
-def refuse_lane_moves(obj, stage="binary"):
+def refuse_lane_moves(obj, stage="codegen"):
     """Raise LaneValueMadeScalar when the object `obj` holds a vector-to-scalar move."""
     moves = vector_to_scalar_moves(obj)
     if moves:

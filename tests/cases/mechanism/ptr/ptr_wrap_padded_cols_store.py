@@ -48,6 +48,6 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "float32", (M * C,)), Arg("y", INOUT, "float32", (M * W,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
     rtol=0, atol=0,
-    expect_ir={"08-transformed.mlir": {"memref<128x128xf32": 0, "memref<128x96xf32": 6},
-               "09-custom.mlir": {"pytorchsim.transfer": 3}},
+    expect_ir={"2-target-independent.mlir": {"memref<128x128xf32": 0, "memref<128x96xf32": 6},
+               "3-target-specific.mlir": {"pytorchsim.transfer": 3}},
 )

@@ -6,9 +6,10 @@ from ..driver import machine
 from ..contract import kernel_object
 from ..driver import timer
 from ..driver.stage import Ctx
-from ..codegen.build import build_elf
+from ..codegen.riscv.build import build_elf
 
-SAMPLE_MLIR = "09-sample.mlir"
+SAMPLE_MLIR = "tog/3-target-specific.sample.mlir"
+LOWERED_MLIR = "tog/4-codegen.sample.mlir"
 CYCLE_BIN = "cycle_bin"
 
 FILENAME = "timing-cycle.json"
@@ -16,27 +17,29 @@ FILENAME = "timing-cycle.json"
 
 def build_cycle_binary(ctx, sample=SAMPLE_MLIR, out=CYCLE_BIN):
     """Lower the marker-annotated sample IR to a gem5-runnable binary: the post-vcix IR cut to one
-    sample tile, then lower's TO_LLVM with the DMA erased, then binary's build_elf."""
+    sample tile, then the target-specific step's TO_LLVM with the DMA erased, then the codegen step's build_elf."""
     from ..passes.lower import to_llvm
 
     from .build_tog import run_tog
 
     src = ctx.path(sample)
+    os.makedirs(os.path.dirname(src), exist_ok=True)
+    os.makedirs(ctx.path("codegen"), exist_ok=True)
 
     with timer.PROF.step("sample-ir"):
-        run_tog(kernel_object.artifact(ctx.workdir, "post_vcix_ir"), src)
+        run_tog(kernel_object.artifact(ctx.workdir, "target_specific_ir"), src)
 
-    lowered = ctx.path("10-sample-lowered.mlir")
+    lowered = ctx.path(LOWERED_MLIR)
     with timer.PROF.step("sample-lower"):
         to_llvm(src, lowered, timing=True, subtarget=machine.subtarget(), checked=False)
     _same_widths_as_the_elf(ctx, lowered)
     elf, _ = build_elf(
         ctx, "cycle", "cycle",
         lowered=lowered,
-        ll=ctx.path("11-cycle.ll"),
-        obj=ctx.path("11-cycle.o"),
-        asm=ctx.path("11-cycle.s"),
-        wrap_c=ctx.path("11-cycle-wrapper.c"),
+        ll=ctx.path("codegen/cycle.ll"),
+        obj=ctx.path("codegen/cycle.o"),
+        asm=ctx.path("codegen/cycle.s"),
+        wrap_c=ctx.path("codegen/cycle-wrapper.c"),
         elf=ctx.path(out),
         single_program=True)
     kernel_object.add_artifact(ctx.workdir, "cycle_elf", os.path.basename(elf))
@@ -50,7 +53,7 @@ def _same_widths_as_the_elf(ctx, lowered):
     from ..driver.stage import StageError
     try:
         widths.refuse_unless_same({"the kernel object's ELF": kernel_object.read(ctx.workdir).get("widths"),
-                                   "10-sample-lowered.mlir (the cycle binary's)": widths.read(lowered)})
+                                   f"{LOWERED_MLIR} (the cycle binary's)": widths.read(lowered)})
     except widths.WidthsDiffer as e:
         raise StageError("cycle", str(e), artifact=lowered) from e
 

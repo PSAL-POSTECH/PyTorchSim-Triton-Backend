@@ -73,6 +73,6 @@ SPEC = KernelSpec(
     rtol=1e-5, atol=1e-5,
     # Two loads, each a gather over BLOCK/g = 4 rows folded back by one
     # collapse_shape; before the row cut this was 0 collapses.
-    expect_ir={"07-regularized.mlir": {"tts.make_gather_scatter_tptr": 2,
+    expect_ir={"1-frontend.mlir": {"tts.make_gather_scatter_tptr": 2,
                                        "tensor.collapse_shape": 2}},
 )

@@ -51,6 +51,6 @@ SPEC = KernelSpec(
     reference=reference,
     make_inputs=make_inputs,
     expect="refuse",
-    expect_stop=Stop("lower", Reason.DTYPE_NOT_RUN),
+    expect_stop=Stop("target-specific", Reason.DTYPE_NOT_RUN),
     expect_why="fp8 is storage, convert and matrix-unit input; arithmetic on it is not run",
 )

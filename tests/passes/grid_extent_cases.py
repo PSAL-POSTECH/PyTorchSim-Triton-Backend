@@ -161,7 +161,7 @@ def _recorded(kernel, shape):
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"),
                         os.path.join(ROOT, "tests", "cases", "mechanism", kernel), "--workdir", d,
-                        "--tog", "--to", "binary"], check=True, capture_output=True)
+                        "--tog", "--to", "codegen"], check=True, capture_output=True)
         manifest = ko.read(d)
         launch = ko.launch_shape(manifest)
         return (launch, tog_record.record(d, ko.shape_args(manifest)),

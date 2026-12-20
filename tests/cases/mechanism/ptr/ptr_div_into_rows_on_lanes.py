@@ -55,6 +55,6 @@ SPEC = KernelSpec(
     grid=(N // BLOCK,), reference=reference, make_inputs=make_inputs,
     rtol=1e-5, atol=1e-5,
     # The division keeps its per-element gather: no row cut, no collapse.
-    expect_ir={"07-regularized.mlir": {"tts.make_gather_scatter_tptr": 2,
+    expect_ir={"1-frontend.mlir": {"tts.make_gather_scatter_tptr": 2,
                                        "tensor.collapse_shape": 0}},
 )

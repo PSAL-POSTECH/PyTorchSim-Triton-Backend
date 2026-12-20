@@ -79,6 +79,6 @@ SPEC = KernelSpec(
     extra={"scalar_args": [("flag", "int32_t")],
            "scalar_values": {"flag": FLAG}},
     expect="refuse",
-    expect_stop=Stop("transform", Reason.POINTER_TILE_UNCONVERTED),
+    expect_stop=Stop("target-independent", Reason.POINTER_TILE_UNCONVERTED),
     expect_why="TritonToUnstructured leaves a tensor of pointers that cannot bufferize",
 )
