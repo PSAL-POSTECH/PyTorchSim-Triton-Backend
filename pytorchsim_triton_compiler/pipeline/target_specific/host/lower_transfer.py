@@ -125,7 +125,61 @@ class _Copy:
             extents[self.contiguous_axis] = 1
         if any(e <= 0 for e in extents):
             return
-        _loops(extents, self.element)
+        self._nest(self._order(extents), extents)
+
+    def _order(self, extents):
+        """The axes outermost first: the axis of the smallest static DRAM stride innermost (ties and the contiguous-axis
+        case keep tile order), the rest in tile order; a runtime-stride or delinearized axis stays outer, and a store
+        with a stride-0 axis keeps tile order, as the last write to an address is the one that stays."""
+        tx = self.tx
+        order = list(range(self.rank))
+        if self.contiguous_axis is not None:
+            return order
+        if not self.load and any(extents[a] > 1 and not tx.dram_strides[a] and a not in self.dyn for a in order):
+            return order
+        cands = [(abs(tx.dram_strides[a]), -a) for a in order
+                 if extents[a] > 1 and a not in self.dyn and a not in self.delinearize]
+        if not cands:
+            return order
+        best = -min(cands)[1]
+        return [a for a in order if a != best] + [best]
+
+    def _nest(self, order, extents):
+        """One scf.for per axis of extent above 1 in `order`; each axis's bounds condition and DRAM offset term are
+        computed where its induction variable is defined and passed inward."""
+        ivs, coord = [None] * self.rank, [None] * self.rank
+
+        def rec(k, at, have):
+            if k == len(order):
+                self.element(ivs, coord, at, have)
+                return
+            a = order[k]
+
+            def inner(iv):
+                ivs[a] = iv
+                coord[a] = arith.AddIOp(iv, tl.cst(self.lo[a])).result if self.lo[a] else iv
+                h = have
+                if self._bounded(a):
+                    cond = _and([_cmp("uge", coord[a], self._bound(a, 0)), _cmp("ult", coord[a], self._bound(a, 1))])
+                    h = cond if h is None else _and([h, cond])
+                term = self._axis_term(a, iv, coord[a])
+                rec(k + 1, at if term is None else arith.AddIOp(at, term).result, h)
+            if extents[a] == 1:
+                inner(tl.cst(0))
+                return
+            loop = scf.ForOp(tl.cst(0), tl.cst(extents[a]), tl.cst(1))
+            with InsertionPoint(loop.body):
+                inner(loop.induction_variable)
+                scf.YieldOp([])
+        rec(0, self.tx.dram_offset, None)
+
+    def _axis_term(self, a, iv, c):
+        """The DRAM offset `axis` adds at induction variable `iv` and coordinate `c`, None when it adds none."""
+        tx = self.tx
+        if a in self.delinearize:
+            return self._delinearized_offset(self.delinearize[a], c)
+        s = self.back[a] if a in self.dyn else (tl.cst(tx.dram_strides[a]) if tx.dram_strides[a] else None)
+        return None if s is None else arith.MulIOp(iv, s).result
 
     def _bounded(self, axis):
         return any(a == axis for a, _, _ in self.tx.masked_pairs)
@@ -173,20 +227,8 @@ class _Copy:
             total = term if total is None else arith.AddIOp(total, term).result
         return total
 
-    def element(self, ivs):
+    def element(self, ivs, coord, at, have):
         tx = self.tx
-        coord = [arith.AddIOp(v, tl.cst(self.lo[a])).result if self.lo[a] else v for a, v in enumerate(ivs)]
-        conds = [_and([_cmp("uge", coord[a], self._bound(a, 0)), _cmp("ult", coord[a], self._bound(a, 1))])
-                 for a in sorted({a for a, _, _ in tx.masked_pairs})]
-        have = _and(conds)
-        at = tx.dram_offset
-        for a in range(self.rank):
-            if a in self.delinearize:
-                at = arith.AddIOp(at, self._delinearized_offset(self.delinearize[a], coord[a])).result
-            else:
-                s = self.back[a] if a in self.dyn else (tl.cst(tx.dram_strides[a]) if tx.dram_strides[a] else None)
-                if s is not None:
-                    at = arith.AddIOp(at, arith.MulIOp(ivs[a], s).result).result
         tile = coord if self.sram_type.rank else []
         if tx.indirect:
             at = self._indexed(at, coord, tile, have)
