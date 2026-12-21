@@ -5,8 +5,8 @@ WHAT IT PINS. The loops of one trip are opened and the second exp's push goes ah
 EUP's latency is waited once; each exp's own result is unchanged.
 
 WHAT WOULD BREAK IT. Every EUP op held in the lowering's order, or kept in its loop; or a pop moved ahead of another
-pop or of its own push, which would hand it the other exp's result. (A store between the exps is a DMA, which nothing
-moves across: both are stored after both are taken.)
+pop or of its own push, which would hand it the other exp's result. (A store between the exps is a DMA, which the
+second push moves past: it touches neither the DMA's tile nor DRAM.)
 
 torch equivalent: x.exp(), y.exp().
 """
