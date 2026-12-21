@@ -633,16 +633,17 @@ GS_STRIDE_SEG, GS_OFFSET_SEG, GS_SHAPE_SEG = 2, 3, 4
 GS_MASK_SEG, GS_BASE_SEG = 5, 6
 
 
-def transfer_read(vec_ty, source, indices, padding, in_bounds=False):
+def transfer_read(vec_ty, source, indices, padding, in_bounds=False, mask=None):
     """A `vector.transfer_read` of `vec_ty` at `indices`, padded with `padding`; `in_bounds` when the
-    caller has shown the read never leaves `source`, so the lowering needs no bounds check."""
+    caller has shown the read never leaves `source`, so the lowering needs no bounds check; only the
+    elements `mask` holds true are read when it is given, the rest `padding`."""
     import mlir.ir as ir
     from mlir.dialects import vector
     src_rank = len(ir.MemRefType(source.type).shape)
     vec_rank = len(ir.VectorType(vec_ty).shape)
     perm = ir.AffineMap.get_minor_identity(src_rank, vec_rank)
     return vector.TransferReadOp(vec_ty, source, list(indices), perm, padding,
-                                 [in_bounds] * vec_rank).result
+                                 [in_bounds] * vec_rank, mask=mask).result
 
 
 def transfer_write(value, dest, indices, in_bounds=False, mask=None):

@@ -1415,20 +1415,20 @@ def _at(tile, upper, extent, inner, span, at):
 
 def _words(u, bank, at, rows=None):
     """One register of the operand at `at` -- an offset in words where the bank is packed -- as
-    the words the unit takes; of `rows` < a register's, the rest zero words and never read."""
+    the words the unit takes; of `rows` < a register's, one read of the register's width that takes only
+    those rows' words, the rest zero words and never read."""
     from mlir.dialects import vector
     rows = u.rows if rows is None else rows
     if rows == 0:
         return u.zero
     n = rows // u.pack
+    mask = None
+    if n != u.words:
+        mask = vector.ConstantMaskOp(ir.VectorType.get([u.words], ir.IntegerType.get_signless(1)), [n]).result
     if u.pack == 1:
-        got = bitcast(transfer_read(ir.VectorType.get([n], u.vec.element_type), bank, at, u.pad,
-                                    True), ir.VectorType.get([n], u.word.element_type))
-    else:
-        got = transfer_read(ir.VectorType.get([n], u.word.element_type), bank, at, u.word_pad, True)
-    if n == u.words:
-        return got
-    return vector.InsertStridedSliceOp(got, u.zero, [0], [1]).result
+        got = transfer_read(ir.VectorType.get([u.words], u.vec.element_type), bank, at, u.pad, True, mask)
+        return bitcast(got, ir.VectorType.get([u.words], u.word.element_type))
+    return transfer_read(ir.VectorType.get([u.words], u.word.element_type), bank, at, u.word_pad, True, mask)
 
 
 def _build_weights(u, n_tile, k_tile, n_upper, k_upper, k_rows, array=0):

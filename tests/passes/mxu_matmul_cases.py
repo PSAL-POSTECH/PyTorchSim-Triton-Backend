@@ -343,10 +343,10 @@ def a_k_short_of_a_lane_tile_pushes_zero_weights_and_zeroes_a_s_lanes_past_it():
 
 
 def an_m_short_of_a_register_pushes_zero_words_and_writes_only_its_rows():
-    """bf16 M = 8 of a register's 16: the input reads four words into a zero register, and every
-    write of a pop into C is the eight rows."""
+    """bf16 M = 8 of a register's 16: the input is one read of a register's width that takes its four
+    words under a mask, the rest zero, and every write of a pop into C is the eight rows."""
     _, writes, names = _after_mxu(SHORT_BF16)
-    assert names["vector.insert_strided_slice"] >= 1, names
+    assert names["vector.constant_mask"] >= 1 and not names["vector.insert_strided_slice"], names
     assert writes and all(w == ((8,), True) for w in writes), writes
 
 
