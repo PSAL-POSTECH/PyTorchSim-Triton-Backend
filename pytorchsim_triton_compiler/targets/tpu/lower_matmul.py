@@ -15,7 +15,7 @@ from ...dialect.pytorchsim import is_bank_view, is_retyped_view, is_target_op  #
 from ...passes.utils import matmul as mm  # noqa: E402
 from . import pack as lib_pack  # noqa: E402
 from . import mxu  # noqa: E402
-from .to_vcix import E5M2_RD, TRANSPOSED_ATTR  # noqa: E402
+from .to_vcix import E5M2_RD  # noqa: E402
 from .pytorchsim_tpu import MiscPackOp, MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp  # noqa: E402
 from ...passes.utils.bank_layout import bank_view  # noqa: E402
 from ...passes.utils.ir_utils import (
@@ -24,7 +24,6 @@ from ...passes.utils.vcix import bitcast, i64 as a64  # noqa: E402
 from ...passes import pass_name  # noqa: E402
 
 NAME = pass_name(__name__)
-TRANSFER_OP = "pytorchsim.transfer"
 
 FORBIDS = mm.MATMUL_OPS
 
@@ -39,23 +38,15 @@ FORMAT_E5M2 = FORMAT_E4M3 | E5M2_RD
 # The model's keys the lowering reads from the subtarget's coprocessor block: each array's queue size, which
 # the subtarget must state, and its delay in cycles, which it may.
 QUEUE_KEY, DELAY_KEY = "tpu_mxu_queue_entries", "tpu_mxu_delay_cycles"
-# The matrix unit's shape the subtarget must state (the model reads the same keys): the registers an operand
-# spans, and a mapping of each operand format to the multiply-accumulates a processing element does a cycle on
-# it. The member a format's rate is read from (the model's MACS_KEYS); a format with none the machine has not.
-REGISTERS_KEY, MACS_KEY = MXU_REGISTERS_KEY, "tpu_mxu_macs_per_pe"
-MACS_MEMBER = {FORMAT_INT8: "int8", FORMAT_E4M3: "fp8", FORMAT_E5M2: "fp8", FORMAT_BF16: "bf16"}
-# The rows that enter an array's line together at most (the model's LINE_ROWS).
-LINE_ROWS = 4
+# The matrix unit's shape the subtarget must state (the model reads the same keys); the int8 rate only for an
+# int8 dot.
+REGISTERS_KEY, WORD_KEY, INT8_KEY = MXU_REGISTERS_KEY, "tpu_mxu_word_a_cycle", "tpu_mxu_int8_macs_per_pe"
 # Arrays of the unit: with two, a dot's K pairs go to them by twos and one pop takes both sums, or its N pairs by
 # twos where that leaves each array less of the dot (_spread), as the v6e gives each array half the panels.
 UNITS_KEY = "tpu_mxu_units"
-# The fewest rows a vmatpush stages: the v6e's is a 64 x 128 tile (its LLO of the vLLM decode attention pushes 512
-# a unit for 4 Mi elements of K or V, bf16 and E4M3 alike), whatever the rows of the inputs under it.
-PUSH_ROWS = 64
 # The array a unit op is for (rd[3:0], a vpop's rs2) and a vpop that adds the next array's rows ([3]).
 ARRAY_ATTR, ADD_ATTR = "array", "add"
-# The registers of an operand, and {format member: multiply-accumulates a cycle} as the machine states them.
-Shape = namedtuple("Shape", "registers macs")
+Shape = namedtuple("Shape", "registers word_a_cycle int8_macs")
 
 
 def _stated(subtarget):
@@ -70,39 +61,34 @@ def _stated(subtarget):
 
 
 def _shape(subtarget):
-    """The subtarget's Shape, its macs the members of MACS_KEY the formats read; refused, by key, when the
-    registers or the mapping are unstated, R is not 1 or 2, the key is no mapping, or R times a member is not 1 to
-    LINE_ROWS rows a cycle (the model's check)."""
+    """The subtarget's Shape, int8_macs None when unstated; refused, by key, when the registers or the word
+    are unstated, when R is not 1 or 2, or when a stated int8 rate is not 1 or 2."""
     from ...contract.target import TargetError
-    missing = [k for k in (REGISTERS_KEY, MACS_KEY) if k not in subtarget.cp]
+    missing = [k for k in (REGISTERS_KEY, WORD_KEY) if k not in subtarget.cp]
     if missing:
         raise TargetError(f"{subtarget.name}: the coprocessor block does not state {', '.join(missing)}, the "
                           f"matrix unit's shape {NAME} builds the stream for")
-    stated = subtarget.cp[MACS_KEY]
-    if not isinstance(stated, dict):
-        raise TargetError(f"{subtarget.name}: {MACS_KEY} is {stated!r}, not a mapping of the operand formats "
-                          f"({', '.join(sorted(set(MACS_MEMBER.values())))}) to multiply-accumulates a cycle")
-    shape = Shape(int(subtarget.cp[REGISTERS_KEY]),
-                  {m: int(stated[m]) for m in sorted(set(MACS_MEMBER.values())) if m in stated})
+    int8 = int(subtarget.cp[INT8_KEY]) if INT8_KEY in subtarget.cp else None
+    shape = Shape(int(subtarget.cp[REGISTERS_KEY]), bool(int(subtarget.cp[WORD_KEY])), int8)
     if shape.registers not in (1, 2):
         raise TargetError(f"{subtarget.name}: {REGISTERS_KEY} is {shape.registers}; an operand is one "
                           f"register or two")
-    for member, macs in shape.macs.items():
-        if macs < 1 or shape.registers * macs > LINE_ROWS:
-            raise TargetError(f"{subtarget.name}: {MACS_KEY}.{member} is {macs}; {REGISTERS_KEY} "
-                              f"({shape.registers}) times it is 1 to {LINE_ROWS} rows a cycle")
+    if int8 not in (None, 1, 2):
+        raise TargetError(f"{subtarget.name}: {INT8_KEY} is {int8}; an int8 row a cycle is the work of one "
+                          f"or two 16-bit rows")
     return shape
 
 
-def _rows_a_cycle(subtarget, shape, fmt):
-    """Rows of `fmt` that enter the array a cycle, as the model's rows_a_cycle: the registers times the format's
-    member of MACS_KEY; refused, by the key and the member, for a format the mapping has no member for."""
+def _rows_a_cycle(subtarget, shape, fmt, pack):
+    """Rows of `fmt`, `pack` a word, that enter the array a cycle, as the model's rows_a_cycle: a word under
+    word_a_cycle, else a row; int8's tpu_mxu_int8_macs_per_pe times a 16-bit format's, refused unstated."""
     from ...contract.target import TargetError
-    member = MACS_MEMBER[fmt]
-    if member not in shape.macs:
-        raise TargetError(f"{subtarget.name}: {MACS_KEY} has no {member}, so the machine's matrix unit takes no "
-                          f"operand of that format, which {NAME} builds a dot's stream for")
-    return shape.registers * shape.macs[member]
+    if fmt != FORMAT_INT8:
+        return pack if shape.word_a_cycle else 1
+    if shape.int8_macs is None:
+        raise TargetError(f"{subtarget.name}: the coprocessor block does not state {INT8_KEY}, the int8 rows a "
+                          f"cycle {NAME} builds an int8 dot's stream for")
+    return (2 if shape.word_a_cycle else 1) * shape.int8_macs
 
 
 def run(module, *, subtarget, grid=(), lmul=None, dot_lmul=None, dot_widths=None, **_):
@@ -116,7 +102,7 @@ def run(module, *, subtarget, grid=(), lmul=None, dot_lmul=None, dot_widths=None
        is used where it is made -- the epilogue at the last pops, a panel the unit still holds.
     3. Each run of dots on the same weights (_groups) rewritten as one stream; the fills step 2
        found dead go.
-    `grid` is the launch grid, which bounds the program ids a masked load's clamp is made of. A
+    `grid` is the launch grid, which bounds the program ids a masked load's bounds are made of. A
     dot's pushes, inputs and pops each take a group of registers (_group): `lmul` is the kernel's
     LMUL and `dot_lmul` the retry's, by the dot's number in program order; the LMUL each dot was
     built at goes to `dot_widths`, by that number."""
@@ -151,13 +137,12 @@ def run(module, *, subtarget, grid=(), lmul=None, dot_lmul=None, dot_widths=None
         at = dots[group[-1]].operation
         block = [o.operation for o in at.block.operations]
         before = block[block.index(at) - 1] if block.index(at) else None
-        # The inputs' rate; the weights' format, where it is another, is the machine's as well or refused.
-        rates = {fmt: _rows_a_cycle(subtarget, shape, fmt) for fmt in (u.fmt, u.wt.fmt)}
         # At the last dot, where everything the run reads is defined, and at its place (DOT_FILE).
         with places[group[-1]]:
             held = _build_dot([units[i] for i in group], ir.InsertionPoint(at),
                               u.n_parts, u.k_parts, u.inputs,
-                              _lag(vectorlane, u.rows, queue_entries, delay, shape, u.inputs, rates[u.fmt]),
+                              _lag(vectorlane, u.rows, queue_entries, delay, shape, u.inputs,
+                                   _rows_a_cycle(subtarget, shape, u.fmt, u.pack)),
                               held if facts[group[0]].follows else None)
         if group[0] in why:
             _stamp_apart(before, at, why[group[0]])
@@ -340,7 +325,7 @@ def _live_tiles(op, lanes, reach, known):
     along K and B's along N (mxu.data_reach). A K tile where A or B holds only its load's zeros
     adds nothing to any sum. An N tile where B holds only zeros computes zeros, and it is left out
     when nothing reads C there: C, and whatever an elementwise loop moves it to (the epilogue
-    among them), is read past the dot only by stores that clamp to the same columns."""
+    among them), is read past the dot only by stores bounded to the same columns."""
     from ...passes.utils.indexing_maps import MATMUL_N, matmul_axis
     _, N, K = mm.get_mnk(op)
     n_tiles, k_tiles = -(-N // lanes), -(-K // lanes)
@@ -362,7 +347,7 @@ def _follows(before, op):
     if before.operation.block != op.operation.block:
         return False
     a, b = before.operands[1], op.operands[1]
-    if mxu.buffer_root(a) != mxu.buffer_root(b) or a.type != b.type or _k_bound(before) != _k_bound(op):
+    if mxu.buffer_root(a) != mxu.buffer_root(b) or a.type != b.type:
         return False
     return mxu.used_between(b, before.operation, op.operation, writes=True) is None
 
@@ -478,7 +463,7 @@ class NoMatrixFormat(NotImplementedError, Refusal):
 
 
 def _refuse(op, M, K, rows, pack, queue, elt, acc_elt):
-    """A dot the unit cannot take: one row of A (M = 1, a vector op, not a matrix one), a row of A that
+    """A dot the unit cannot take: one row of A (M = 1, a vector op, not a matrix one), a row that
     ends inside a word, or queues of `queue` rows that hold less than one input."""
     if not _pack(elt):
         raise mm.ArrayRefusal(
@@ -507,7 +492,7 @@ def _tail(d, tile):
 def _refuse_formats(elt, acc_elt, b_elt):
     """Element types the unit has no format for: its words are four int8, four fp8 or two bf16
     (formats 1 to 3), one per push, and its pops, int32 of an int8 dot and f32 of the rest, are added into C."""
-    if b_elt != elt and not (_get_fp8_format(b_elt) is not None and isinstance(elt, ir.BF16Type)):
+    if b_elt != elt:
         raise NotImplementedError(
             f"matmul operands A ({elt}) and B ({b_elt}) have "
             f"different element types; every push is typed from A's element type at one sew, "
@@ -548,17 +533,7 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
     words = vlen // 32
     pack = _pack(elt)
     rows = words * pack
-    bt = _transposed_weights(op)
-    mixed = _get_fp8_format(mtB.element_type) is not None and isinstance(mtA.element_type, ir.BF16Type)
-    b_elt = mtB.element_type if mixed else elt
-    pack_b = _pack(b_elt)
     _refuse(op, M, K, rows, pack, queue, elt, acc_elt)
-    if (N if bt else K) % pack_b:
-        raise mm.ArrayRefusal(f"matmul {'N' if bt else 'K'}={N if bt else K} rows of {b_elt} end inside a word of "
-                              f"{pack_b}, so its tiles start inside one: {op}")
-    if bt and N % lanes and N > lanes:
-        raise mm.ArrayRefusal(f"transposed weights of N={N}, past one tile and no multiple of {lanes} lanes: a "
-                              f"register's columns would run past the last tile's: {op}")
 
     i32 = ir.IntegerType.get_signless(32)
     word_ty = ir.VectorType.get([words], i32)
@@ -567,8 +542,7 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
     n_live, k_live = facts.live
     # The last K tile computed is short only when it is K's own last tile.
     k_rows = _tail(K, lanes) if k_live == k_tiles else lanes
-    u = _Unit(lanes=lanes, regs=regs, words=words, rows=rows, pack=pack, fmt=_format(elt), M=M, K=K, N=N, bt=bt,
-              k_step=(N if bt else lanes) // pack_b,
+    u = _Unit(lanes=lanes, regs=regs, words=words, rows=rows, pack=pack, fmt=_format(elt), M=M, K=K,
               vec=ir.VectorType.get([rows], elt), word=word_ty,
               acc=ir.VectorType.get([words], acc_elt), inputs=inputs,
               last_rows=_tail(M, rows), k_rows=k_rows, live=None)
@@ -584,19 +558,8 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
         u.pad, u.acc_pad = zero_of(elt), zero_of(acc_elt)
         if u.k_rows < lanes:
             u.live = _live_lanes(word_ty, u.k_rows)
-        u.k_bound = None
-        if _k_bound(op) is not None:
-            if bt:
-                raise mm.ArrayRefusal(f"a k_bound on transposed weights, whose K rides the lanes: {op}")
-            u.k_bound = arith.IndexCastOp(ir.IndexType.get(), _k_bound(op)).result
-        u.wt = _weights_unit(u, b_elt, pack_b, lanes, vlen, N if bt else K)
-        if u.k_bound is not None:
-            _bound_rows(u.wt)
-            if _tail_free(op, B) and _zero_tail(u.wt, n_tiles):
-                u.wt.k_bound = None
 
-    # Lane tiles go to the array in pairs; an odd last N tile goes alone, its pushes with no vmatprep, so the
-    # weights hold no upper columns and the unit leaves none of its outputs in the upper half's queue;
+    # Lane tiles go to the array in pairs; an odd last N tile goes with zeros for its upper columns,
     # an odd last K tile stages the first half of the depth alone. The dot's inputs are one stream
     # over every (N pair, K pair) in turn: the input `lag` behind the one pushed is popped before
     # the push, weights change while results are on their way, and what is left is popped at the
@@ -605,11 +568,11 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
     # is settled here, pair by pair, and the loops are cut where it changes: no input tests it at
     # run time.
     n_parts, k_parts = _spread(_pairs(n_live, lanes, lanes, regs), _pairs(k_live, u.k_rows, lanes, regs), regs,
-                               arrays, k_dual=not bt)
+                               arrays)
     pairs_total = sum(part[1] for part in k_parts)
     u.zero_c = facts.init is not None
     # The epilogue is matched against all of C: past the live N tiles it reads what only stores
-    # that clamp those columns away read on (_live_tiles).
+    # that bounds those columns away read on (_live_tiles).
     g = mxu.Pops(rows, words, ((n_tiles, pairs_total, inputs), K, M, rows, lanes))
     u.epi = None
     if u.last_rows == rows:
@@ -636,31 +599,6 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
     # last pops, closed after its last.
     u.open = {}
     return u
-
-
-def _weights_unit(u, b_elt, pack_b, lanes, vlen, depth):
-    """`u` as the weights' pushes see it: `u` itself, or a push of up to PUSH_ROWS rows (a power of two no more than
-    B's `depth`, the lanes and a group the ISA has) in B's own words -- four a word for 8-bit float weights under
-    bf16 inputs."""
-    from mlir.dialects import arith
-    from ...driver.machine import ISA_MAX_LMUL
-    rows = u.rows
-    cap = min(PUSH_ROWS, lanes, depth, vlen * ISA_MAX_LMUL // 32 * pack_b)
-    if rows < PUSH_ROWS and cap >= pack_b:
-        rows = max(rows, 1 << (cap.bit_length() - 1))
-    if pack_b == u.pack and rows == u.rows:
-        return u
-    i32 = ir.IntegerType.get_signless(32)
-    words = rows // pack_b
-    word = ir.VectorType.get([words], i32)
-    w = _Unit(**dict(u.__dict__))
-    w.pack, w.words, w.word, w.fmt, w.rows = pack_b, words, word, _format(b_elt), rows
-    w.vec = ir.VectorType.get([rows], b_elt)
-    w.rvl = arith.ConstantOp(ir.IntegerType.get_signless(64), a64(words)).result
-    w.zero = arith.ConstantOp(word, ir.DenseElementsAttr.get_splat(word, ir.IntegerAttr.get(i32, 0))).result
-    w.pad = u.pad
-    w.live = _live_lanes(word, u.k_rows) if u.bt and u.k_rows < lanes else None
-    return w
 
 
 def _finish(op, u):
@@ -732,9 +670,9 @@ class _SplitStore:
         tx = store.opview
         self.shape = list(ir.MemRefType(tx.sram.type).shape)
         self.stride0 = bank_strides(tx.sram)[0]
-        self.dram_stride0 = ir.IntegerAttr(ir.ArrayAttr(tx.dram_stride)[0]).value
-        self.masked = ([] if tx.masked_axes is None
-                       else [ir.IntegerAttr(a).value for a in ir.ArrayAttr(tx.masked_axes)])
+        self.dram_stride0 = ir.IntegerAttr(ir.ArrayAttr(tx.dram_strides)[0]).value
+        self.masked = ([] if tx.bounded_dims is None
+                       else [ir.IntegerAttr(a).value for a in ir.ArrayAttr(tx.bounded_dims)])
         self.emitted = []
 
     @classmethod
@@ -754,9 +692,9 @@ class _SplitStore:
             if o.name != TransferOp.OPERATION_NAME or is_load(o):
                 return None
             tx = o.opview
-            if (mxu.buffer_root(tx.sram) != root or tx.index is not None or len(tx.dyn_strides)
-                    or tx.dyn_offset_stride is not None or tx.dyn_fill is not None
-                    or any(a in o.attributes for a in ("subtile_size", "cut", "indirect_dim"))):
+            if (mxu.buffer_root(tx.sram) != root or tx.gather_indices is not None or len(tx.dyn_strides)
+                    or tx.dyn_offset_stride is not None or tx.dyn_pad is not None
+                    or any(a in o.attributes for a in ("chunk_sizes", "delinearize", "gather_dim"))):
                 return None
             split = cls(o, lanes)
             if len(split.shape) != 2 or split.shape[0] % lanes or not set(split.masked) <= {0, 1}:
@@ -772,37 +710,37 @@ class _SplitStore:
         from mlir.dialects import arith
         w = width * self.lanes
         if isinstance(tile, int):
-            n0, dram_off, sram_off = tile * self.lanes, None, None
+            n0, dram_off, row_offset = tile * self.lanes, None, None
         else:
             with ip:
                 n0 = arith.MulIOp(tile, const_index(self.lanes)).result
                 dram_off = arith.MulIOp(tile, const_index(self.lanes * self.dram_stride0)).result
-                sram_off = arith.MulIOp(tile, const_index(self.stride0)).result
+                row_offset = arith.MulIOp(tile, const_index(self.stride0)).result
         tx = self.store.opview
-        clamp = list(tx.clamp)
-        first = len(list(self.store.operands)) - len(clamp) - len(list(tx.dyn_strides)) \
-            - (tx.dyn_fill is not None) - (tx.dyn_offset_stride is not None)
+        bounds = list(tx.bounds)
+        first = len(list(self.store.operands)) - len(bounds) - len(list(tx.dyn_strides)) \
+            - (tx.dyn_pad is not None) - (tx.dyn_offset_stride is not None)
         with ip:
             # The operands first, then the store that takes them.
-            dram_idx = arith.AddIOp(tx.dram_idx, const_index(n0 * self.dram_stride0)
+            dram_offset = arith.AddIOp(tx.dram_offset, const_index(n0 * self.dram_stride0)
                                     if dram_off is None else dram_off).result
             # Axis 0 rides the lanes: a lane tile further on is one row of axis 0 further in a bank.
-            sram_idx = arith.AddIOp(tx.sram_idx, const_index(tile * self.stride0)
-                                    if sram_off is None else sram_off).result
+            sram_offset = arith.AddIOp(tx.sram_offset, const_index(tile * self.stride0)
+                                    if row_offset is None else row_offset).result
             if 0 in self.masked:
                 k = self.masked.index(0)
                 for j in (2 * k, 2 * k + 1):
-                    v = arith.SubIOp(clamp[j], const_index(n0) if isinstance(n0, int) else n0).result
+                    v = arith.SubIOp(bounds[j], const_index(n0) if isinstance(n0, int) else n0).result
                     v = arith.MaxSIOp(v, const_index(0)).result
-                    clamp[j] = arith.MinSIOp(v, const_index(w)).result
+                    bounds[j] = arith.MinSIOp(v, const_index(w)).result
             new = self.store.clone(ip=ip)
             new = new.operation if hasattr(new, "operation") else new
-            new.operands[1] = dram_idx
-            new.operands[3] = sram_idx
-            for j, v in enumerate(clamp):
+            new.operands[1] = dram_offset
+            new.operands[3] = sram_offset
+            for j, v in enumerate(bounds):
                 new.operands[first + j] = v
             i64 = ir.IntegerType.get_signless(64)
-            new.attributes["subtile_size"] = ir.ArrayAttr.get(
+            new.attributes["chunk_sizes"] = ir.ArrayAttr.get(
                 [ir.IntegerAttr.get(i64, w)] + [ir.IntegerAttr.get(i64, d) for d in self.shape[1:]])
         self.emitted.extend((t, width) for t in (tiles if tiles is not None else [tile]))
 
@@ -924,7 +862,7 @@ def _build_dot(us, ip, n_parts, k_parts, inputs, lag, held=None):
             return not epilogue_at(i, q - 1)
         return n_index > 0 and not epilogue_at(i - 1, pt - 1)
 
-    def emit_n(n_ip, i, n_tile, n_upper, n_index, step=None, trips=1):
+    def build_n(n_ip, i, n_tile, n_upper, n_index, step=None, trips=1):
         """The K pairs of N pair `i`, numbered `n_index`. A loop of K pairs stages each next one; a part's
         last pair is emitted on its own, as what it stages is another part's, another N pair's or none.
         With `step`, `n_tile` is the index value of a loop over N pairs `step` tiles apart (_n_runs), and
@@ -988,7 +926,7 @@ def _build_dot(us, ip, n_parts, k_parts, inputs, lag, held=None):
                 q = hi
             before += part_pairs
     def code_of(i):
-        """What emit_n builds for N pair `i`, its tiles aside: the pairs' plans and stagings, whether a
+        """What build_n builds for N pair `i`, its tiles aside: the pairs' plans and stagings, whether a
         pair follows and whether that one has an upper tile (its panel is staged ahead), and the upper
         tiles of the pairs its pops are of; each with whether it is dual."""
         backs = sorted({pop.back for q in range(pt) for _, _, pop in plan(i, q) if pop is not None})
@@ -1032,9 +970,9 @@ def _build_dot(us, ip, n_parts, k_parts, inputs, lag, held=None):
                 j += 1
         if j - i > 1:
             loop_ip, tile = _trip_loop(ip, n_tile_of(i), j - i, step)
-            emit_n(loop_ip, i, tile, n_upper_of(i), i, step, j - i)
+            build_n(loop_ip, i, tile, n_upper_of(i), i, step, j - i)
         else:
-            emit_n(ip, i, const_index_at(ip, n_tile_of(i)), n_upper_of(i), i)
+            build_n(ip, i, const_index_at(ip, n_tile_of(i)), n_upper_of(i), i)
         i = j
     for b_lo, b_hi, (g_b, d, is_short) in _plan_drain(total, lag, per, inputs, short):
         n_b, k_b = divmod(g_b, pt)
@@ -1073,9 +1011,7 @@ def _build_pair(us, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, targ
     """A panel (unless `weights` is False, the unit holding it from the dot before or the pair
     before; with `staged_rest`, the pairs the pair before did not stage), then the pair's inputs
     segment by segment behind their pops; `target(back)` is a pop's N tile, whether it has an
-    upper one and whether it is dual, `tile_at(back)` the same as numbers. The first input latches the panel it
-    or the pair before staged (one the unit holds active from the dot before is computed with as it is: a latch
-    with no push since the last would take weights of no upper columns, tpu/mxu.hpp); a
+    upper one and whether it is dual, `tile_at(back)` the same as numbers. The first input latches the panel; a
     segment that ends a dot's N pair is followed by `finished(ip, back, dot)`. `ahead`, the stream's next
     panel (_Staging's) or None, is staged under these inputs, as the v6e
     pushes the next tile between the vmatmuls of the one in use (_Staging). `looped`: the pair is a
@@ -1143,7 +1079,7 @@ def _build_pair(us, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, targ
             with at:
                 for k, arrays, upper, rows in feeds:
                     _build_input(us[g_in], k, const_index(mv) if isinstance(mv, int) else mv,
-                                 upper, rows, v == 0 and (weights or staged_rest), u.rows_of(m), arrays)
+                                 upper, rows, v == 0, u.rows_of(m), arrays)
                 if staging:
                     st.build(v, None if hi - v == 1 else (mv, m))
             close()
@@ -1162,21 +1098,17 @@ class _Staging:
     def __init__(self, u, ahead, inputs):
         self.u = u
         self.n_tile, self.n_upper, self.n_dual, self.k_tile, self.k_upper, self.k_rows, self.dual = ahead
-        self.half = u.lanes // u.wt.rows
-        self.depths = [self._sched((upper, rows)) for _, _, _, upper, rows in
+        self.half = u.lanes // u.rows
+        self.depths = [(upper, rows) for _, _, _, upper, rows in
                        _panels(u, 0, 0, self.n_dual, self.dual, self.k_upper, self.k_rows)]
         self.P = max((2 if upper else 1) * self.half for upper, _ in self.depths)
         self.end = min(inputs, self.P)
 
-    def _sched(self, depth):
-        """What a panel's pairs walk: its depth (upper, rows), or with transposed weights its columns."""
-        return (self.n_upper, self.u.lanes) if self.u.bt else depth
-
     def _pair(self, j, depth):
         """(whether it stages the depth's second half, the row, of its rows how many are B's) of pair j of an
-        array whose panel is `depth` (upper, rows) deep, or None past its pairs; transposed, of its columns."""
-        u = self.u.wt
-        upper, rows = self._sched(depth)
+        array whose panel is `depth` (upper, rows) deep, or None past its pairs."""
+        u = self.u
+        upper, rows = depth
         if j >= (2 if upper else 1) * self.half:
             return None
         h, k = divmod(j, self.half)
@@ -1192,7 +1124,7 @@ class _Staging:
         from mlir.dialects import arith
         k_tile = const_index(self.k_tile) if isinstance(self.k_tile, int) else self.k_tile
         n_tile = const_index(self.n_tile) if isinstance(self.n_tile, int) else self.n_tile
-        return [(array, n, arith.MulIOp(k, const_index(self.u.k_step)).result, (upper, rows))
+        return [(array, n, arith.MulIOp(k, const_index(self.u.lanes // self.u.pack)).result, (upper, rows))
                 for array, n, k, upper, rows in
                 _panels(self.u, n_tile, k_tile, self.n_dual, self.dual, self.k_upper, self.k_rows)]
 
@@ -1201,15 +1133,15 @@ class _Staging:
         a loop over inputs that stage as m does."""
         from mlir.dialects import arith
         u = self.u
-        k_ats = [(array, n_tile, k_at, p, depth) for array, n_tile, k_at, depth in self._k_at()
+        k_ats = [(array, n_tile, k_at, p) for array, n_tile, k_at, depth in self._k_at()
                  for p in [self._pair(m, depth)] if p is not None]
-        off = k_ats[0][3][1] // u.wt.pack
+        off = k_ats[0][3][1] // u.pack
         if at is not None:
-            step = u.wt.rows // u.wt.pack
+            step = u.rows // u.pack
             off = arith.SubIOp(const_index(off + step * at[1]),
                                arith.MulIOp(at[0], const_index(step)).result).result
-        for array, n_tile, k_at, (half, _, live), depth in k_ats:
-            _push_pair(u, n_tile, k_at, self.n_upper, half, off, live, array, depth)
+        for array, n_tile, k_at, (half, _, live) in k_ats:
+            _push_pair(u, n_tile, k_at, self.n_upper, half, off, live, array)
 
     def build_rest(self):
         """The pairs no input staged."""
@@ -1218,7 +1150,7 @@ class _Staging:
             for array, n_tile, k_at, depth in k_ats:
                 p = self._pair(j, depth)
                 if p is not None:
-                    _push_pair(self.u, n_tile, k_at, self.n_upper, p[0], p[1] // self.u.wt.pack, p[2], array, depth)
+                    _push_pair(self.u, n_tile, k_at, self.n_upper, p[0], p[1] // self.u.pack, p[2], array)
 
 
 class _Unit:
@@ -1272,9 +1204,9 @@ def _split(parts, regs, lone=False):
     return out
 
 
-def _spread(n_pairs, k_pairs, regs, arrays, k_dual=True):
-    """(N parts, K parts) as _split's: with two arrays the K pairs by twos (unless not `k_dual`), or the N pairs
-    where array 0 is then left fewer (N pair, K pair) panels; with one, none dual."""
+def _spread(n_pairs, k_pairs, regs, arrays):
+    """(N parts, K parts) as _split's: with two arrays the K pairs by twos, or the N pairs where array 0 is then
+    left fewer (N pair, K pair) panels; with one, none dual."""
     def plain(parts):
         return [p + (False,) for p in parts]
 
@@ -1283,7 +1215,7 @@ def _spread(n_pairs, k_pairs, regs, arrays, k_dual=True):
     if arrays < 2:
         return plain(n_pairs), plain(k_pairs)
     by_n, by_k = _split(n_pairs, regs), _split(k_pairs, regs, lone=True)
-    if not k_dual or trips(by_n) * trips(k_pairs) < trips(n_pairs) * trips(by_k):
+    if trips(by_n) * trips(k_pairs) < trips(n_pairs) * trips(by_k):
         return by_n, plain(k_pairs)
     return plain(n_pairs), by_k
 
@@ -1408,12 +1340,12 @@ def _trip_loop(ip, first, trips, step):
         return inner, (v if first == 0 else arith.AddIOp(v, const_index(first)).result)
 
 
-def _at(tile, upper, extent, inner, span, at):
-    """[0, (tile + upper) * extent + inner * span + at], the in-bank offset of one register."""
+def _at(tile, upper, size, inner, span, at):
+    """[0, (tile + upper) * size + inner * span + at], the in-bank offset of one register."""
     from mlir.dialects import arith
     if upper:
         tile = arith.AddIOp(tile, const_index(1)).result
-    flat = arith.MulIOp(tile, const_index(extent)).result
+    flat = arith.MulIOp(tile, const_index(size)).result
     if inner is not None:
         flat = arith.AddIOp(flat, arith.MulIOp(inner, const_index(span)).result).result
     return [const_index(0), arith.AddIOp(flat, const_index(at) if isinstance(at, int) else at).result]
@@ -1421,20 +1353,20 @@ def _at(tile, upper, extent, inner, span, at):
 
 def _words(u, bank, at, rows=None):
     """One register of the operand at `at` -- an offset in words where the bank is packed -- as
-    the words the unit takes; of `rows` < a register's, one read of the register's width that takes only
-    those rows' words, the rest zero words and never read."""
+    the words the unit takes; of `rows` < a register's, the rest zero words and never read."""
     from mlir.dialects import vector
     rows = u.rows if rows is None else rows
     if rows == 0:
         return u.zero
     n = rows // u.pack
-    mask = None
-    if n != u.words:
-        mask = vector.ConstantMaskOp(ir.VectorType.get([u.words], ir.IntegerType.get_signless(1)), [n]).result
     if u.pack == 1:
-        got = transfer_read(ir.VectorType.get([u.words], u.vec.element_type), bank, at, u.pad, True, mask)
-        return bitcast(got, ir.VectorType.get([u.words], u.word.element_type))
-    return transfer_read(ir.VectorType.get([u.words], u.word.element_type), bank, at, u.word_pad, True, mask)
+        got = bitcast(transfer_read(ir.VectorType.get([n], u.vec.element_type), bank, at, u.pad,
+                                    True), ir.VectorType.get([n], u.word.element_type))
+    else:
+        got = transfer_read(ir.VectorType.get([n], u.word.element_type), bank, at, u.word_pad, True)
+    if n == u.words:
+        return got
+    return vector.InsertStridedSliceOp(got, u.zero, [0], [1]).result
 
 
 def _build_weights(u, n_tile, k_tile, n_upper, k_upper, k_rows, array=0):
@@ -1443,179 +1375,33 @@ def _build_weights(u, n_tile, k_tile, n_upper, k_upper, k_rows, array=0):
     the upper N tile's columns. Rows past the last tile's `k_rows`, or of no tile, are zeros."""
     from mlir.dialects import arith
     # Offsets are in the bank's elements, words where a word is `pack` of B's.
-    k_at = arith.MulIOp(k_tile, const_index(u.k_step)).result
-    upper, held = (n_upper, (u.lanes if n_upper else 0) + u.lanes) if u.bt else (k_upper, (u.lanes if k_upper else 0) + k_rows)
+    k_at = arith.MulIOp(k_tile, const_index(u.lanes // u.pack)).result
+    held = (u.lanes if k_upper else 0) + k_rows
     for half, base in ((False, 0), (True, u.lanes)):
-        if base and not upper:
+        if base and not k_upper:
             continue
-        for row in range(base + u.lanes - u.wt.rows, base - 1, -u.wt.rows):
-            _push_pair(u, n_tile, k_at, n_upper, half, row // u.wt.pack,
-                       max(0, min(u.wt.rows, held - row)), array, (k_upper, k_rows))
+        for row in range(base + u.lanes - u.rows, base - 1, -u.rows):
+            _push_pair(u, n_tile, k_at, n_upper, half, row // u.pack,
+                       max(0, min(u.rows, held - row)), array)
 
 
-def _push_pair(u, n_tile, k_at, n_upper, half, at, live, array=0, depth=None):
+def _push_pair(u, n_tile, k_at, n_upper, half, at, live, array=0):
     """One register of a panel's rows at offset `at` into the depth's first or (`half`) second half: a
-    vmatprep of the upper N tile where the pair has one (R 2 only), then the vmatpush; `live` rows are B's, the
-    rest zeros. A pair with no upper N tile takes no vmatprep: the push then stages zero upper columns, and the
-    unit sends the outputs of weights that hold none to the lower half's queue alone (tpu/mxu.hpp), which is all
-    _build_pops takes of such a pair. Transposed weights (u.bt) go by _push_pair_transposed."""
-    if u.bt:
-        return _push_pair_transposed(u.wt, n_tile, k_at, half, at, live, array, depth)
-    w = u.wt
-    extent = w.K // w.pack
-    if w.regs > 1 and n_upper:
-        upper = _bounded(w, _words(w, w.b, _at(n_tile, True, extent, k_at, 1, at), live), k_at, at, live)
-        _on(MxuPrepOp(upper, w.rvl, w.fmt, False), array)
-    lower = _bounded(w, _words(w, w.b, _at(n_tile, False, extent, k_at, 1, at), live), k_at, at, live)
-    _on(MxuPushOp(lower, w.rvl, w.fmt, half), array)
-
-
-def _k_bound(op):
-    """The dot's k_bound (its rows of B at and past it are zeros), or None."""
-    return op.operands[3] if len(op.operands) > 3 else None
-
-
-def _bound_rows(w):
-    """The weights unit `w` of a dot with a k_bound given, once a dot: the row numbers of a register as elements of
-    B's own width (`k_rows`) and their zeros (`k_zero`), which _bounded compares and selects by."""
-    import numpy as np
-    from mlir.dialects import arith
-    n = w.words * w.pack
-    elems = ir.VectorType.get([n], ir.IntegerType.get_signless(32 // w.pack))
-    w.k_elems = elems
-    w.k_rows = arith.ConstantOp(elems, ir.DenseElementsAttr.get(
-        np.arange(n, dtype=f"int{32 // w.pack}"), type=elems)).result
-    w.k_zero = arith.ConstantOp(elems, ir.DenseElementsAttr.get_splat(
-        elems, ir.IntegerAttr.get(elems.element_type, 0))).result
-
-
-def _bounded(w, words, k_at, at, live):
-    """`words`, the register of weights `_words` read at K word `k_at` + `at`, with its rows at and past the dot's
-    k_bound zeros -- the select by k < bound the dot was folded from, made as the v6e's masked vmatprep makes it;
-    `words` itself on a dot with none, or whose rows past the bound _zero_tail made zeros in B."""
-    from mlir.dialects import arith
-    if w.k_bound is None or not live:
-        return words
-    first = arith.AddIOp(k_at, const_index(at) if isinstance(at, int) else at).result
-    return _rows_below(w, words, arith.MulIOp(first, const_index(w.pack)).result)
-
-
-def _rows_below(w, words, first):
-    """`words`, a register of the weights whose first row is B's K row `first`, with its rows at and past the dot's
-    k_bound zeros: one compare of its row numbers with the rows left before the bound, and one select, both at B's
-    own width."""
-    from mlir.dialects import arith, vector
-    n = w.words * w.pack
-    left = arith.MaxSIOp(arith.MinSIOp(arith.SubIOp(w.k_bound, first).result, const_index(n)).result,
-                         const_index(0)).result
-    left = vector.BroadcastOp(w.k_elems, arith.IndexCastOp(w.k_elems.element_type, left).result).result
-    mask = arith.CmpIOp(arith.CmpIPredicate.slt, w.k_rows, left).result
-    kept = arith.SelectOp(mask, vector.BitCastOp(w.k_elems, words).result, w.k_zero).result
-    return vector.BitCastOp(w.word, kept).result
-
-
-def _zero_tail(w, n_tiles):
-    """B's rows at and past the dot's k_bound made zeros in its buffer, once, before the dot: from the register the
-    bound falls inside to the end of each N tile's depth, a register at a time (_rows_below), so its pushes read B as
-    it is. False, writing nothing, where B is not words of packed rows, its depth no whole number of registers or a
-    register's rows no power of two (the TOG's C states the first register by a shift)."""
-    from mlir.dialects import arith, scf
-    from ...passes.utils.ir_utils import transfer_write
-    extent = w.K // w.pack
-    per = w.words * w.pack
-    if w.pack == 1 or w.K % w.pack or extent % w.words or per & (per - 1):
-        return False
-    i64 = ir.IntegerType.get_signless(64)
-    start = arith.MaxSIOp(arith.MinSIOp(w.k_bound, const_index(w.K)).result, const_index(0)).result
-    first = arith.ShRUIOp(arith.IndexCastOp(i64, start).result,
-                          arith.ConstantOp(i64, ir.IntegerAttr.get(i64, per.bit_length() - 1)).result).result
-    first = arith.IndexCastOp(ir.IndexType.get(), first).result
-    for n_tile in range(n_tiles):
-        loop = scf.ForOp(first, const_index(extent // w.words), const_index(1))
-        with ir.InsertionPoint(loop.body):
-            c = loop.induction_variable
-            at = [const_index(0), arith.AddIOp(const_index(n_tile * extent),
-                                               arith.MulIOp(c, const_index(w.words)).result).result]
-            words = transfer_read(w.word, w.b, at, w.word_pad, True)
-            transfer_write(_rows_below(w, words, arith.MulIOp(c, const_index(per)).result), w.b, at, True)
-            scf.YieldOp([])
-    return True
-
-
-def _tail_free(op, buf):
-    """Whether, after the dot `op`, `buf`'s buffer is written again (a DMA into it, a store) before anything reads
-    it -- on to the end of the function and, in each loop around `op`, into its next trip -- so B's rows past the
-    bound may be made zeros in place. Any op that touches it otherwise counts as a reader."""
-    from ...passes.utils.ir_utils import touches_data, walk, writes_through_this_operand
-    root = mxu.buffer_root(buf)
-    writers = (TRANSFER_OP, "affine.vector_store", "memref.store", "vector.transfer_write")
-
-    def first(ops):
-        for o in ops:
-            for x in [o] + walk(o):
-                for k, v in enumerate(list(x.operands)):
-                    if not isinstance(v.type, ir.MemRefType) or mxu.buffer_root(v) != root:
-                        continue
-                    if not touches_data(x, mxu._Use(k)):
-                        continue
-                    if x.name in writers and writes_through_this_operand(x, mxu._Use(k)):
-                        return "write"
-                    return "read"
-        return None
-    o = op.operation
-    while o is not None and o.name != "func.func":
-        ops = [x.operation for x in o.block.operations]
-        got = first(ops[ops.index(o) + 1:])
-        if got is not None:
-            return got == "write"
-        parent = mxu._parent(o)
-        parent = parent.operation if parent is not None and hasattr(parent, "operation") else parent
-        if parent is not None and parent.name in ("scf.for", "affine.for", "scf.while"):
-            if first([x.operation for x in o.block.operations]) != "write":
-                return False
-        o = parent
-    return True
-
-
-def _push_pair_transposed(u, n_tile, k_at, half, at, live, array, depth):
-    """_push_pair of transposed weights, B a [K, N] buffer with K on the lanes: `live` columns of the N pair from
-    `at` (words) at every depth, the K tile from the lanes and the next (`depth`'s upper) under the vmatprep;
-    lanes past the last K tile's rows read zeros. The unit sends outputs to the upper half's queue only once a
-    push of the columns' second half (`half`) came since the last latch, which a pair with an upper N tile has."""
-    from mlir.dialects import arith
-    k_upper, k_rows = depth
-    if u.N < u.lanes:
-        live = max(0, min(live, u.N - (at if isinstance(at, int) else 0) * u.pack))
-    n_at = arith.MulIOp(const_index(n_tile) if isinstance(n_tile, int) else n_tile,
-                        const_index(u.lanes // u.pack)).result
-    base = arith.AddIOp(k_at, n_at).result
-    base = arith.AddIOp(base, const_index(at) if isinstance(at, int) else at).result
-
-    def lanes_of(words, last):
-        if last and k_rows < u.lanes:
-            return arith.SelectOp(u.live, words, u.zero).result
-        return words
+    vmatprep of the upper N tile (R 2 only), then the vmatpush; `live` rows are B's, the rest zeros."""
+    size = u.K // u.pack
     if u.regs > 1:
-        upper = (lanes_of(_words(u, u.b, [const_index(0), arith.AddIOp(base, const_index(u.k_step)).result], live),
-                          True) if k_upper else u.zero)
+        upper = (_words(u, u.b, _at(n_tile, True, size, k_at, 1, at), live) if n_upper
+                 else u.zero)
         _on(MxuPrepOp(upper, u.rvl, u.fmt, False), array)
-    lower = lanes_of(_words(u, u.b, [const_index(0), base], live), not k_upper)
-    push = _on(MxuPushOp(lower, u.rvl, u.fmt, half), array)
-    (push.operation if hasattr(push, "operation") else push).attributes[TRANSPOSED_ATTR] = ir.UnitAttr.get()
-
-
-def _transposed_weights(op):
-    """Whether the dot's B is laid with K on the lanes ([K, N], the anchor's choice for a B that is a transposed
-    tile): the unit takes it pushed transposed (vmatpush.xpose)."""
-    from ...passes.utils.indexing_maps import MATMUL_K, matmul_axis
-    return matmul_axis(op, 1, MATMUL_K) == 0
+    lower = _words(u, u.b, _at(n_tile, False, size, k_at, 1, at), live)
+    _on(MxuPushOp(lower, u.rvl, u.fmt, half), array)
 
 
 def _build_input(u, k_tile, m_idx, k_upper, k_rows, latch, m_rows, arrays=(0,)):
     """One register of `m_rows` rows of A: a vmatprep of the upper K tile (R 2 only), then the vmatmul, to each
     of `arrays`, read once; zero past `k_rows`; `latch` makes the staged weights active."""
     from mlir.dialects import arith
-    extent, span = u.M // u.pack, u.rows // u.pack
+    size, span = u.M // u.pack, u.rows // u.pack
 
     def words_of(words, last):
         if last and k_rows < u.lanes:
@@ -1623,36 +1409,34 @@ def _build_input(u, k_tile, m_idx, k_upper, k_rows, latch, m_rows, arrays=(0,)):
         return words
     upper = None
     if u.regs > 1:
-        upper = (words_of(_words(u, u.a, _at(k_tile, True, extent, m_idx, span, 0), m_rows), True)
+        upper = (words_of(_words(u, u.a, _at(k_tile, True, size, m_idx, span, 0), m_rows), True)
                  if k_upper else u.zero)
-    words = words_of(_words(u, u.a, _at(k_tile, False, extent, m_idx, span, 0), m_rows),
+    lower = words_of(_words(u, u.a, _at(k_tile, False, size, m_idx, span, 0), m_rows),
                      not k_upper)
     for array in arrays:
         if upper is not None:
             _on(MxuPrepOp(upper, u.rvl, u.fmt, True), array)
-        _on(MxuMatmulOp(words, u.rvl, u.fmt, bool(latch)), array)
+        _on(MxuMatmulOp(lower, u.rvl, u.fmt, bool(latch)), array)
 
 
 def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False, array=0):
     """One vmatmul's rows of `array`, a register of f32 (of an int8 dot, int32) at a time (the lower N tile, then
-    the upper at R 2 when the pair has one: else its weights held no upper columns and the unit left none), added
-    into C, the epilogue at the last;
-    rows past `m_rows` are dropped. `dual`: arrays 0 and 1 hold the two K pairs' sums, which an int32 vpop adds
-    as it takes them (vpop.add) and singles are popped from each and added (the v6e's vpop.f32 of each,
-    vadd.f32)."""
+    the upper at R 2), added into C, the epilogue at the last; an odd N tile's upper half and rows past `m_rows`
+    are dropped. `dual`: arrays 0 and 1 hold the two K pairs' sums, which an int32 vpop adds as it takes them
+    (vpop.add) and singles are popped from each and added (the v6e's vpop.f32 of each, vadd.f32)."""
     from mlir.dialects import arith, vector
     pack = last and getattr(u, "dpack", None) is not None and m_rows == u.rows
     int32 = u.fmt == FORMAT_INT8
     held = {}
     for row in range(0, u.rows, u.words):
         live = max(0, min(u.words, m_rows - row))
-        for upper in (False, True)[:u.regs if n_upper else 1]:
+        for upper in (False, True)[:u.regs]:
             fmt = FORMAT_INT8 if int32 else FORMAT_F32
             got = bitcast(_on(MxuPopOp(u.word, u.rvl, upper, fmt), array, dual and int32).result, u.acc)
             if dual and not int32:
                 more = bitcast(_on(MxuPopOp(u.word, u.rvl, upper, fmt), 1).result, u.acc)
                 got = arith.AddFOp(got, more).result
-            if not live:
+            if (upper and not n_upper) or not live:
                 continue
             if live < u.words:
                 got = vector.ExtractStridedSliceOp(ir.VectorType.get([live], u.acc.element_type), got,

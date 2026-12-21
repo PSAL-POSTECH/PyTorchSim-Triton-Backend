@@ -1,4 +1,4 @@
-"""What an integer of the kernel can be: `interval` of a clamp or an index, given that each program
+"""What an integer of the kernel can be: `interval` of bounds or an index, given that each program
 id is below its axis of the launch grid (`program_ids`). Shared by every pass that asks how far a
 masked tile reaches (pytorchsim-drop-unread-padding, the matrix unit's lowering)."""
 
@@ -68,9 +68,9 @@ def program_ids(op, grid):
 
 
 def grid_bound(module, grid, rule=True):
-    """The extent per axis (x, y, z) the compile assumes of a launch: for an axis, the largest first dead
+    """The size per axis (x, y, z) the compile assumes of a launch: for an axis, the largest first dead
     program among the DRAM accesses whose address moves with its id, where an access is dead once one of its
-    mask extents (tts.load/store dims) is <= 0 for every later id; `grid`'s extent where `rule` is off, or
+    mask sizes (tts.load/store dims) is <= 0 for every later id; `grid`'s size where `rule` is off, or
     any such access (unmasked, low-bounded only, gather, ...) has no dead program; None for an axis with no id."""
     from ...dialect.pytorchsim import ProgramIdOp
     from .ir_utils import funcs, walk
@@ -105,7 +105,7 @@ def _get_dead_from(accesses, axis):
 
 
 def _get_access_dead_from(o, axis):
-    """The first program id from which one of `o`'s mask extents stays <= 0, or None."""
+    """The first program id from which one of `o`'s mask sizes stays <= 0, or None."""
     from .ir_utils import int_array
     if o.name not in ("tts.load", "tts.store") or "static_mask_dims" not in o.attributes:
         return None
@@ -211,7 +211,7 @@ def _piece_at(f, p):
 
 
 def _get_crossings(f, g, s, cuts):
-    """The integer points around where the two pieces of f and g live at `s` cross, inside that segment."""
+    """The integer points around where the two chunks of f and g live at `s` cross, inside that segment."""
     (_, a1, b1), (_, a2, b2) = _piece_at(f, s), _piece_at(g, s)
     end = next((c for c in cuts if c > s), None)
     if a1 == a2:

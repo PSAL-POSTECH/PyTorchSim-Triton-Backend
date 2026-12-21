@@ -45,7 +45,7 @@ def run(module, **_):
         tx = op.operation.opview
         entry = _get_func(op).regions[0].blocks[0]
         slot_v = index(slot)
-        op.operands[pytorchsim.operand_number(op, "sem")] = slot_v
+        op.operands[pytorchsim.operand_number(op, "semaphore")] = slot_v
         moved = math.prod(pytorchsim.moved_shape(tx))
         if anchor is None and not pytorchsim.is_load(tx):
             _wait_before_the_free(op, tx, at, order, slot_v, moved, index)
@@ -67,7 +67,7 @@ def _first_need(tx, at, order, users):
 
 
 def _join_whole_loads(transfers, anchors, order):
-    """Loads of whole tiles (no subtile_size) started in one block before any of them is read are one step's
+    """Loads of whole tiles (no chunk_sizes) started in one block before any of them is read are one step's
     operands: each is waited where the first of them is needed, so compute never overlaps a step's own loads;
     only a subtiled load overlaps the compute, as a pipeline does. A load that is itself that first read (a
     gather reading another's indices) starts after it, so it is no operand of that step."""
@@ -82,7 +82,7 @@ def _join_whole_loads(transfers, anchors, order):
 
     for i, (at, op) in enumerate(transfers):
         tx = op.operation.opview
-        if not pytorchsim.is_load(tx) or tx.subtile_size is not None or anchors[i] is None:
+        if not pytorchsim.is_load(tx) or tx.chunk_sizes is not None or anchors[i] is None:
             continue
         if group and (op.operation.parent != transfers[group[0]][1].operation.parent
                       or at >= min(order[anchors[j]] for j in group)):
@@ -154,7 +154,7 @@ def _place_wait(op, anchor):
 def _out_of_loops_without(where, op):
     """`where` moved out of every loop and branch around it that is not around `op`: a tile moved once is
     not waited for each trip of a loop that reads it, and a branch arm's read does not leave the others'
-    reads, or the work-item's end, unwaited."""
+    reads, or the program's end, unwaited."""
     p = where.parent
     while p is not None and name_of(p) != "func.func":
         if name_of(p) in _LOOP_OPS + _BRANCH_OPS and not _is_inside(op.operation, p):

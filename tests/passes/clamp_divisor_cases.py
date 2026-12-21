@@ -1,4 +1,4 @@
-"""materialize_layouts._divides: a runtime DMA bound on a dim cut into digits is a box on its outer digit when the
+"""materialize_layouts._divides: a runtime DMA bound on a dim delinearized is a subview on its outer basis element when the
 inner run divides it, read from the bound's producers. The bound is convnextv2's masked tail, built as Inductor's
 `xindex < xnumel` lowers it: min(max(min(pid*8192 + 8192, xnumel), pid*8192) - pid*8192, 8192).
     python3 tests/passes/clamp_divisor_cases.py        exit 0 iff every case holds"""
@@ -58,13 +58,13 @@ def _quotient(xnumel, by):
 
 
 def a_tail_bound_over_a_multiple_of_the_lanes_is_a_multiple_of_them():
-    """Breaks if the bound stops being read through its producers: the cut dim's mask is refused again."""
+    """Breaks if the bound stops being read through its producers: the delinearized dim's mask is refused again."""
     m, v = _bound(6272)
     assert materialize_layouts._divides(128, v)
 
 
 def a_tail_bound_over_any_other_count_is_not():
-    """Breaks if a bound the lanes do not divide is taken as a box on the outer digit, which drops elements."""
+    """Breaks if a bound the lanes do not divide is taken as a subview on the outer basis element, which drops elements."""
     m, v = _bound(6200)
     assert not materialize_layouts._divides(128, v)
 
@@ -89,7 +89,7 @@ module {{
     %lo_b = arith.constant {lo_b} : index
     %hi = arith.constant 64 : index
     %lo = arith.subi %lo_a, %lo_b : index
-    "test.transfer"(%lo, %hi) <{{masked_axes = [0], operandSegmentSizes = array<i32: 0, 0, 0, 0, 0, 0, 2>}}> : (index, index) -> ()
+    "test.transfer"(%lo, %hi) <{{bounded_dims = [0], operandSegmentSizes = array<i32: 0, 0, 0, 0, 0, 0, 2>}}> : (index, index) -> ()
     return %hi, %hi : index, index
   }}
 }}
@@ -97,8 +97,8 @@ module {{
 
 
 def a_negative_runtime_low_on_a_cut_dim_stays_negative_on_its_digit():
-    """Breaks if the clamp on a cut dim's outer digit is a logical shift: lo = 8 - 24 = -16 over an inner run
-    of 8 is digit -2, and shrui made it 2^61 - 2, masking the whole tile."""
+    """Breaks if the bounds on a delinearized dim's outer basis element is a logical shift: lo = 8 - 24 = -16 over an inner run
+    of 8 is basis element -2, and shrui made it 2^61 - 2, masking the whole tile."""
     from mlir.ir import InsertionPoint, IntegerAttr, Module
     from mlir.passmanager import PassManager
     from mlir.dialects import func
@@ -109,7 +109,7 @@ def a_negative_runtime_low_on_a_cut_dim_stays_negative_on_its_digit():
     tx, ret = ops[4], ops[5]
     form = materialize_layouts._Form([64], [[8, 8]], False, 3)
     with InsertionPoint(tx):
-        axes, bounds, unboxed = materialize_layouts._get_clamp_bounds_on_digits(tx, form)
+        axes, bounds, unboxed = materialize_layouts._get_bounds_on_basis(tx, form)
     assert axes == [0] and not unboxed, (axes, unboxed)
     with InsertionPoint(ret):
         func.ReturnOp(bounds)

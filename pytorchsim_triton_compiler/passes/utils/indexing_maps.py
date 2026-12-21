@@ -38,13 +38,13 @@ def maps_of(op):
     """Per-operand axis -> iteration dim, or None when the op relates no axes."""
     nm = name_of(op)
 
-    if nm == TransferOp.OPERATION_NAME and op.operation.opview.index is not None:
-        tile, index = op.operation.opview.sram, op.operation.opview.index
+    if nm == TransferOp.OPERATION_NAME and op.operation.opview.gather_indices is not None:
+        tile, index = op.operation.opview.sram, op.operation.opview.gather_indices
         n = rank_of(tile) or 0
         if n and rank_of(index) == n:
-            maps = [None] * (operand_number(op, "index") + 1)
+            maps = [None] * (operand_number(op, "gather_indices") + 1)
             maps[operand_number(op, "sram")] = list(range(n))
-            maps[operand_number(op, "index")] = list(range(n))
+            maps[operand_number(op, "gather_indices")] = list(range(n))
             return maps
         return None
 

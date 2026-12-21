@@ -4,7 +4,7 @@ each column's lane reduce. The reduces take the machine's first two XLUs in turn
 
 from .pytorchsim_tpu import XluPopOp, XluPushReduceOp
 from ...passes.utils.bank_layout import (
-    DISTRIBUTED_REDUCTION_OP, REDUCTION_BY, bank_depth, bank_view, view_lanes)
+    DISTRIBUTED_REDUCTION_OP, REDUCTION_BY, get_rows_per_lane, bank_view, view_lanes)
 from ...passes.utils.ir_utils import const_index, transfer_read, transfer_write, walk_ops, zero_of
 from ...passes.utils.vcix import bitcast, i64 as a64
 from .units import lane_number
@@ -59,18 +59,18 @@ def _xlu_lane_reduce(move, lanes, vlen, cap, unit):
         return refuse(DISTRIBUTED_REDUCTION_OP, move,
                       f"the source rides {used} lanes, more than the {lanes} the machine has: "
                       "materialize_layouts reduces the laps in each lane first")
-    depth = bank_depth(src, lanes)
-    if depth is None or bank_depth(dst, lanes) != depth:
+    rows_per_lane = get_rows_per_lane(src, lanes)
+    if rows_per_lane is None or get_rows_per_lane(dst, lanes) != rows_per_lane:
         return refuse(DISTRIBUTED_REDUCTION_OP, move, "a lane's run of the source is not the destination's")
     i64, i32 = ir.IntegerType.get_signless(64), ir.IntegerType.get_signless(32)
     ident = {"max": float("-inf"), "sum": 0.0, "min": float("inf")}[XLU_FOLDS[by]]
     combine = {"arith.maximumf": arith.MaximumFOp, "arith.maxnumf": arith.MaxNumFOp,
                "arith.addf": arith.AddFOp, "arith.minimumf": arith.MinimumFOp,
                "arith.minnumf": arith.MinNumFOp}[by]
-    step = min(depth, 8 * vlen // (32 if used == lanes else 64), cap)
+    step = min(rows_per_lane, 8 * vlen // (32 if used == lanes else 64), cap)
     if step < 1:
         return refuse(DISTRIBUTED_REDUCTION_OP, move, f"{OUTPUT_KEY} is {cap}: no element fits a result")
-    chunks = [(at, min(step, depth - at)) for at in range(0, depth, step)]
+    chunks = [(at, min(step, rows_per_lane - at)) for at in range(0, rows_per_lane, step)]
 
     def const(t, v):
         return arith.ConstantOp(t, v).result

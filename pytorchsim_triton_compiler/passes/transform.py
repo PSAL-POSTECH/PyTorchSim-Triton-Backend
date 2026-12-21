@@ -67,7 +67,7 @@ def recipe():
 
 
 def _set_grid_bound(ctx, module):
-    """ctx.grid_bound: the extent per axis the compile assumes of a launch (liveness.grid_bound), read once
+    """ctx.grid_bound: the size per axis the compile assumes of a launch (liveness.grid_bound), read once
     from the IR the passes start from and kept for the lower stage and kernel.json."""
     from .utils.liveness import grid_bound
     ctx.grid_bound = grid_bound(module, ctx.spec.grid, ctx.spec.grid_rule)
@@ -105,7 +105,7 @@ def run(ctx):
             with open(path, "w") as f:
                 f.write(str(module))
         try:
-            _check_no_zero_stride(name, module, path)
+            _verify_no_zero_stride(name, module, path)
             _check_forbids(ctx, name, module, path)
         except StageError:
             if not dumps_passes(ctx):  # the refusal names this file: write the one it names
@@ -231,7 +231,7 @@ def _refuse_unsupported_dtypes(module):
                             f"{t} is not an element type this machine runs -- {why}: {op}")
 
 
-def _check_no_zero_stride(name, module, artifact):
+def _verify_no_zero_stride(name, module, artifact):
     from mlir.ir import MemRefType, StridedLayoutAttr
     for v in values(module.operation):
         ty = v.type

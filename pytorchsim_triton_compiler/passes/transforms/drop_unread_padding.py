@@ -1,12 +1,12 @@
-"""pytorchsim-drop-unread-padding: every scratchpad tile is cut, by its type, to the extent its readers need
+"""pytorchsim-drop-unread-padding: every scratchpad tile is cut, by its type, to the size its readers need
 (768 of a numel-768 block of 1024), worked backwards from the stores, on tensors, so bufferize allocates the
-cut buffers; a mask that only cuts past the new extent folds to true. It runs after fuse-elementwise-ops,
-whose casts re-made at each reader show who reads a tile; run before it, it cuts less."""
+trimmed buffers; a mask that only trims past the new size folds to true. It runs after fuse-elementwise-ops,
+whose casts re-made at each reader show who reads a tile; run before it, it trims less."""
 
 import logging
 import math
 
-from ..utils.bank_layout import is_one_bank
+from ..utils.bank_layout import is_uniform_shape
 from ..utils.ir_utils import (
     CONDITION_VALUES, FOR_ARGS, FOR_INITS, attrs_of, const_int, funcs, indexing_maps, int_array,
     lanes_of_module, op_of, parallel_iterator, producer, reduction_iterator, walk)
@@ -20,9 +20,9 @@ LOG = logging.getLogger(__name__)
 _LINALG = ("linalg.generic", "linalg.reduce", "linalg.fill")
 _DOT = "pytorchsim.dot"
 
-# a view axis that is part of a tile's lane axis split into [lanes, laps]: (LANE, axis) or (LAP, axis);
+# a view axis that is part of a tile's lane axis split into [lanes, lane rounds]: (LANE, axis) or (LANE_ROUND, axis);
 # a view axis a collapse merged from several tile axes, in order: (MERGED, (axis, ...))
-LANE, LAP, MERGED = "lane", "lap", "merged"
+LANE, LANE_ROUND, MERGED = "lane", "lap", "merged"
 _VIEWS = ("tensor.expand_shape", "tensor.collapse_shape")
 _TRANSFER = "pytorchsim.transfer"
 _REGIONS = ("scf.for", "scf.while", "scf.if", "scf.yield", "scf.condition")
@@ -40,7 +40,7 @@ _IDENTITY = {
 # on an elementwise copy whose mask folded and that stays: why its readers do not read its input
 COPY_KEPT = "pytorchsim.copy_kept_because"
 
-# a last axis is cut only to a multiple of this
+# a last axis is trimmed only to a multiple of this
 _VECTOR_GRAIN = 8
 
 
@@ -73,10 +73,10 @@ class _Live:
                     self.shape[(v, n)] = list(_shape(v))
         self.tied = _Union()     # (key, axis) -> the axes region-carried values make one
         self.group = _Union()    # key -> the keys region-carried values make one buffer
-        self.pinned = {}         # key -> why it keeps its extents
+        self.pinned = {}         # key -> why it keeps its sizes
         self._tie_regions()
         self._tie_gathers()
-        self.need = {}           # tied (key, axis) -> extent its readers need
+        self.need = {}           # tied (key, axis) -> size its readers need
         self.readers = {}        # key group -> ops that read it
         for o in self.ops:
             for k, v in enumerate(o.operands):
@@ -139,10 +139,10 @@ class _Live:
             big = [i for i in g if (out[i] if expand else src[i]) != 1]
             if len(big) > 1 and expand and len(big) == 2 and isinstance(up[1][s], int) \
                     and up[1][s] == 0 and out[big[0]] == self.lanes \
-                    and not is_one_bank(self.shape[up[0]]):
+                    and not is_uniform_shape(self.shape[up[0]]):
                 for i in g:
                     axes[i] = None
-                axes[big[0]], axes[big[1]] = (LANE, 0), (LAP, 0)
+                axes[big[0]], axes[big[1]] = (LANE, 0), (LANE_ROUND, 0)
                 continue
             if len(big) > 1 and not expand and all(isinstance(up[1][i], int) for i in big):
                 axes[s] = (MERGED, tuple(up[1][i] for i in big))
@@ -160,7 +160,7 @@ class _Live:
 
     def _tie_regions(self):
         """A loop's carried value and what a trip yields for it, and a branch's result and what each arm
-        yields, are one buffer: their axes one extent. A side this does not follow pins the other."""
+        yields, are one buffer: their axes one size. A side this does not follow pins the other."""
         for o in walk(self.func.operation):
             pairs = []
             if o.name == "scf.for":
@@ -178,9 +178,9 @@ class _Live:
 
     def _tie_gathers(self):
         """A pointer-tile gather reads its index tile element for element with the tile it loads: their axes
-        one extent, cut together. Tiles this does not follow, or of other shapes, are both kept."""
+        one size, trimmed together. Tiles this does not follow, or of other shapes, are both kept."""
         for o in self.ops:
-            if o.name != _TRANSFER or not _is_load(o) or "indirect_dim" in o.attributes or _index_slot(o) is None:
+            if o.name != _TRANSFER or not _is_load(o) or "gather_dim" in o.attributes or _index_slot(o) is None:
                 continue
             x, y = self.ref_at(o, _sram_slot(o)), self.ref_at(o, _index_slot(o))
             if x is None or y is None or _shape(o.operands[_sram_slot(o)]) != _shape(o.operands[_index_slot(o)]):
@@ -248,7 +248,7 @@ class _Live:
         for _ in range(64):
             if not self._sweep():
                 break
-        self._cut(self._extents())
+        self._trim(self._sizes())
 
     def _sweep(self):
         changed = False
@@ -285,12 +285,12 @@ class _Live:
                 continue
             if isinstance(a, tuple):
                 if a[0] == MERGED:
-                    box = self._box(b, a[1])
+                    subview = self._subview(b, a[1])
                     for x in a[1]:
-                        e = None if box is None or x != box[0] or extents is None else extents[i]
+                        e = None if subview is None or x != subview[0] or extents is None else extents[i]
                         want[x] = self.shape[b][x] if e is None else max(
-                            want[x], min(-(-e // box[1]), self.shape[b][x]))
-                if a[0] == LAP:
+                            want[x], min(-(-e // subview[1]), self.shape[b][x]))
+                if a[0] == LANE_ROUND:
                     laps = self.shape[b][a[1]] // self.lanes
                     e = laps if extents is None or extents[i] is None else extents[i]
                     want[a[1]] = max(want[a[1]], min(e, laps) * self.lanes)
@@ -308,11 +308,11 @@ class _Live:
                 changed = True
         return changed
 
-    def _box(self, b, merged):
+    def _subview(self, b, merged):
         """(axis, scale) by which a view merging `b`'s axes `merged` (row-major in a lane's bank) is
-        cut: its outermost axis but the lane axis, to an extent `scale` times smaller than the view's;
+        trimmed: its outermost axis but the lane axis, to a size `scale` times smaller than the view's;
         the other merged axes stay whole. None when they are out of order or the lane axis wraps."""
-        lane = 0 if not is_one_bank(self.shape[b]) else None
+        lane = 0 if not is_uniform_shape(self.shape[b]) else None
         if list(merged) != sorted(merged) or lane in merged and self.shape[b][0] > self.lanes:
             return None
         axis = next((x for x in merged if x != lane), None)
@@ -343,7 +343,7 @@ class _Live:
         if not _whole_tile(tx, self.known):
             return None
         out = list(shape)
-        for a, (lo, hi) in _clamps(tx).items():
+        for a, (lo, hi) in _bounds(tx).items():
             l, h = interval(lo, self.known), interval(hi, self.known)
             if l == (0, 0) and h is not None:
                 out[a] = max(0, min(shape[a], h[1]))
@@ -367,9 +367,9 @@ class _Live:
             for i, d in enumerate(maps[k]):
                 if d is not None:
                     a = axes[i]
-                    box = self._box(b, a[1]) if isinstance(a, tuple) and a[0] == MERGED else None
-                    it[d] = max(it[d], need[box[0]] * box[1] if box
-                                else full[d] if a is None or (isinstance(a, tuple) and a[0] != LAP)
+                    subview = self._subview(b, a[1]) if isinstance(a, tuple) and a[0] == MERGED else None
+                    it[d] = max(it[d], need[subview[0]] * subview[1] if subview
+                                else full[d] if a is None or (isinstance(a, tuple) and a[0] != LANE_ROUND)
                                 else -(-need[a[1]] // self.lanes) if isinstance(a, tuple)
                                 else need[a])
         for d in self._reduced(o):
@@ -378,7 +378,7 @@ class _Live:
         vec = max((d for m in maps for d in m if d is not None), default=None)
         for d in range(len(it)):
             if d == lane:
-                it[d] = self._lane_cut(it[d], full[d])
+                it[d] = self._lane_trim(it[d], full[d])
             elif it[d] <= 0 or it[d] >= full[d]:
                 it[d] = full[d]
             elif d == vec and it[d] % _VECTOR_GRAIN:
@@ -389,11 +389,11 @@ class _Live:
         """Is the tile `o` takes at `k` held by one lane: its key's shape one bank, whatever a view says."""
         ref = self.ref_at(o, k)
         under = [ref[0]] if ref is not None else self._roots_under(o.operands[k])
-        return is_one_bank(self.shape[under[0]] if under else list(_shape(o.operands[k])))
+        return is_uniform_shape(self.shape[under[0]] if under else list(_shape(o.operands[k])))
 
-    def _lane_cut(self, want, full):
-        """The extent a lane axis is cut to: `want` itself when it is a whole number of rows a
-        lane, every lane full and the same depth; else the axis whole. A cut that leaves masked
+    def _lane_trim(self, want, full):
+        """The size a lane axis is trimmed to: `want` itself when it is a whole number of rows a
+        lane, every lane full and the same depth; else the axis whole. A trim that leaves masked
         rows (327 of 384, 3 a lane) moves its partial lanes differently from the tile it was
         (327 of 512, 4 a lane): the masked load's rows then land in other lanes than the ops read
         them from."""
@@ -430,7 +430,7 @@ class _Live:
         if ref is None:
             return full
         a = ref[1][maps[0].index(d)]
-        if isinstance(a, tuple) and a[0] != LAP:
+        if isinstance(a, tuple) and a[0] != LANE_ROUND:
             return full
         pad = self._padding(o.operands[0], ref[0], a[1] if isinstance(a, tuple) else a)
         if pad is None or not _IDENTITY[body[0].name](pad[1]):
@@ -469,13 +469,13 @@ class _Live:
         sel = producer(x)
         if sel is None or sel.name != "arith.select":
             return full
-        value, cut = _float_const(sel.operands[2]), _mask_cut(sel.operands[0], d)
-        if value is None or cut is None or not _IDENTITY[comb.name](value):
+        value, trim = _float_const(sel.operands[2]), _mask_trim(sel.operands[0], d)
+        if value is None or trim is None or not _IDENTITY[comb.name](value):
             return full
-        return min(cut, full)
+        return min(trim, full)
 
     def _padding(self, v, b, axis):
-        """(extent, value): past `extent` along axis `axis` of tile `b` the op that wrote `v` (through
+        """(size, value): past `size` along axis `axis` of tile `b` the op that wrote `v` (through
         views) leaves `value`: a masked load that fills, or a generic that selects."""
         while producer(v) is not None and producer(v).name in _VIEWS:
             v = producer(v).operands[0]
@@ -485,19 +485,19 @@ class _Live:
             return None
         j = ref[1].index(axis)
         if w.name == _TRANSFER:
-            if not _whole_tile(w, self.known) or "masked_fill" not in w.attributes:
+            if not _whole_tile(w, self.known) or "pad" not in w.attributes:
                 return None
-            if "dyn_fill" in w.attributes:
+            if "dyn_pad" in w.attributes:
                 return None
-            got = _clamps(w).get(j)
+            got = _bounds(w).get(j)
             if got is None:
                 return None
             lo, hi = interval(got[0], self.known), interval(got[1], self.known)
             if lo != (0, 0) or hi is None:
                 return None
             from mlir.ir import IntegerAttr, ShapedType
-            bits = IntegerAttr(w.attributes["masked_fill"]).value
-            value = _fill_value(bits, ShapedType(v.type).element_type)
+            bits = IntegerAttr(w.attributes["pad"]).value
+            value = _pad(bits, ShapedType(v.type).element_type)
             if value is None:
                 return None
             return min(hi[1], self.shape[b][axis]), value
@@ -508,18 +508,18 @@ class _Live:
             if d is None or sel is None or sel.name != "arith.select":
                 return None
             value = _float_const(sel.operands[2])
-            cut = _mask_cut(sel.operands[0], d)
-            if value is None or cut is None:
+            trim = _mask_trim(sel.operands[0], d)
+            if value is None or trim is None:
                 return None
-            return min(cut, self.shape[b][axis]), value
+            return min(trim, self.shape[b][axis]), value
         return None
 
-    # ---- cutting -----------------------------------------------------------------------------
+    # ---- trimming -----------------------------------------------------------------------------
 
-    def _extents(self):
-        """{key: new shape}: axes one op walks with one dim, or a region carries as one, form a class cut to
-        the most any needs (a merged view axis joins by its _box). Kept, and logged: walked with a view not
-        followed, pinned (_tie), disagreeing on extent or scale, or with no box; a lane axis: _lane_cut."""
+    def _sizes(self):
+        """{key: new shape}: axes one op walks with one dim, or a region carries as one, form a class trimmed to
+        the most any needs (a merged view axis joins by its _subview). Kept, and logged: walked with a view not
+        followed, pinned (_tie), disagreeing on size or scale, or with no subview; a lane axis: _lane_trim."""
         from fractions import Fraction
         parent, rel, why, clash = {}, {}, {}, []
 
@@ -558,11 +558,11 @@ class _Live:
                     if d is None or not _is_tensor(v):
                         continue
                     a = None if ref is None else ref[1][i]
-                    box = (self._box(ref[0], a[1]) if isinstance(a, tuple) and a[0] == MERGED
+                    subview = (self._subview(ref[0], a[1]) if isinstance(a, tuple) and a[0] == MERGED
                            else None)
-                    if box is not None:
-                        by_dim.setdefault(d, []).append(((ref[0], box[0]), box[1]))
-                    elif isinstance(a, tuple) and a[0] == LAP:
+                    if subview is not None:
+                        by_dim.setdefault(d, []).append(((ref[0], subview[0]), subview[1]))
+                    elif isinstance(a, tuple) and a[0] == LANE_ROUND:
                         by_dim.setdefault(d, []).append(((ref[0], a[1]), Fraction(1, self.lanes)))
                     elif ref is None or isinstance(a, tuple) and a[0] == MERGED:
                         if _shape(v)[i] != 1:
@@ -600,8 +600,8 @@ class _Live:
             step = math.lcm(*(sc * (_VECTOR_GRAIN if a == len(self.shape[b]) - 1 else 1)
                               for b, a, sc in members))
             want = -(-need // step) * step
-            if any(a == 0 and not is_one_bank(self.shape[b]) for b, a, _ in members):
-                want = self._lane_cut(want, full)
+            if any(a == 0 and not is_uniform_shape(self.shape[b]) for b, a, _ in members):
+                want = self._lane_trim(want, full)
             if 0 < want < full:
                 for b, a, sc in members:
                     out[b][a] = want // sc
@@ -612,31 +612,31 @@ class _Live:
         return out
 
     def _keep(self, members, reason):
-        """Log that the class of `members` keeps its extent, and why, when a member needs less."""
+        """Log that the class of `members` keeps its size, and why, when a member needs less."""
         if any(self._need(b)[a] < self.shape[b][a] for b, a, _ in members):
             LOG.warning("%s keeps %s whole: %s", NAME, ", ".join(
                 f"axis {a} of {b[0].type}" for b, a, _ in members), reason)
 
-    def _cut(self, shapes):
-        """Every value of a cut tile retyped, its views' output shapes with it; a fresh tensor whose uses
-        are cut apart made again for each extent but its first use's."""
+    def _trim(self, shapes):
+        """Every value of a trimmed tile retyped, its views' output shapes with it; a fresh tensor whose uses
+        are trimmed apart made again for each size but its first use's."""
         from mlir.ir import DenseI64ArrayAttr, RankedTensorType
-        cut = {b: s for b, s in shapes.items() if s != self.shape[b]}
-        if cut:
+        trim = {b: s for b, s in shapes.items() if s != self.shape[b]}
+        if trim:
             plan = []
             for v in [r for o in walk(self.func.operation) for r in o.results] + [
                     a for o in walk(self.func.operation) if o.name in _REGIONS
                     for r in o.regions for blk in r.blocks for a in blk.arguments]:
                 ref = self.root(v)
-                if ref is None or ref[0] not in cut:
+                if ref is None or ref[0] not in trim:
                     continue
-                s = _view_shape(list(_shape(v)), ref[1], cut[ref[0]], self.lanes)
+                s = _view_shape(list(_shape(v)), ref[1], trim[ref[0]], self.lanes)
                 if s != list(_shape(v)):
                     plan.append((v, s))
             for e, uses in list(self.fresh.items()):
                 by_shape = {}
                 for n, use in enumerate(uses):
-                    by_shape.setdefault(tuple(cut.get((e, n), self.shape[(e, n)])), []).append(n)
+                    by_shape.setdefault(tuple(trim.get((e, n), self.shape[(e, n)])), []).append(n)
                 for i, (s, ns) in enumerate(by_shape.items()):
                     plan.append((self._split(e, ns) if i else e, list(s)))
             for v, s in plan:
@@ -666,7 +666,7 @@ class _Live:
         return made
 
     def _fold_bodies(self):
-        """Every generic's masks that only cut past its (new) extents folded, its body simplified."""
+        """Every generic's masks that only trim past its (new) sizes folded, its body simplified."""
         from mlir.ir import IntegerAttr, IntegerType, InsertionPoint
         from mlir.dialects import arith
         folded = []
@@ -801,11 +801,11 @@ def _carries(o, k):
     return any(_tied_operand(o, i) == k for i in range(len(o.results)))
 
 
-def _view_shape(old, axes, cut, lanes):
-    """The shape of a value whose axes are `axes` of a tile cut to `cut`."""
+def _view_shape(old, axes, trim, lanes):
+    """The shape of a value whose axes are `axes` of a tile trimmed to `delinearize`."""
     return [old[i] if a is None else lanes if isinstance(a, tuple) and a[0] == LANE
-            else math.prod(cut[x] for x in a[1]) if isinstance(a, tuple) and a[0] == MERGED
-            else cut[a[1]] // lanes if isinstance(a, tuple) else cut[a]
+            else math.prod(trim[x] for x in a[1]) if isinstance(a, tuple) and a[0] == MERGED
+            else trim[a[1]] // lanes if isinstance(a, tuple) else trim[a]
             for i, a in enumerate(axes)]
 
 
@@ -947,28 +947,28 @@ def _sram_slot(tx):
 def _index_slot(tx):
     """Where a transfer's gather index operand sits, None when it has none."""
     from ...dialect.pytorchsim import operand_number
-    k = operand_number(tx, "index")
-    return k if operand_number(tx, "clamp") > k else None
+    k = operand_number(tx, "gather_indices")
+    return k if operand_number(tx, "bounds") > k else None
 
 
 def _whole_tile(tx, known):
-    """A transfer of its whole scratchpad tile, at its start: no gather, subtile or piece. A cut may stay:
-    it says only where in DRAM each element is, and a fit keeps dram_idx and every tile coordinate."""
+    """A transfer of its whole scratchpad tile, at its start: no gather, subtile or chunk. A trim may stay:
+    it says only where in DRAM each element is, and a fit keeps dram_offset and every tile coordinate."""
     from ...dialect.pytorchsim import operand_number
-    for name in ("subtile_size", "indirect_dim", "piece_box"):
+    for name in ("chunk_sizes", "gather_dim", "subview"):
         if name in tx.attributes:
             return False
-    idx = tx.operands[operand_number(tx, "sram_idx")]
+    idx = tx.operands[operand_number(tx, "sram_offset")]
     return interval(idx, known) == (0, 0)
 
 
-def _clamps(tx):
+def _bounds(tx):
     """{tile axis: (low, high)} of a masked transfer."""
-    if "masked_axes" not in tx.attributes:
+    if "bounded_dims" not in tx.attributes:
         return {}
-    axes = list(int_array(tx.attributes["masked_axes"]))
-    clamp = list(tx.opview.clamp)
-    return {a: (clamp[2 * i], clamp[2 * i + 1]) for i, a in enumerate(axes)}
+    axes = list(int_array(tx.attributes["bounded_dims"]))
+    bounds = list(tx.opview.bounds)
+    return {a: (bounds[2 * i], bounds[2 * i + 1]) for i, a in enumerate(axes)}
 
 
 def _copy_chain(o):
@@ -1059,8 +1059,8 @@ def _erase_dead(block):
             x.erase()
 
 
-def _fill_value(bits, elem):
-    """A transfer's `masked_fill` -- the element's bit pattern -- as the number it is."""
+def _pad(bits, elem):
+    """A transfer's `pad` -- the element's bit pattern -- as the number it is."""
     import struct
     from mlir.ir import BF16Type, F16Type, F32Type, IntegerType
     if isinstance(elem, F32Type):
@@ -1112,7 +1112,7 @@ def _index_dim(v):
     return IntegerAttr(o.attributes["dim"]).value
 
 
-def _mask_cut(cond, d):
+def _mask_trim(cond, d):
     """C when `cond` is false for every index past C along dim `d`: `linalg.index d < C`, or an
     `and` with such a compare on one side."""
     from mlir.ir import IntegerAttr
@@ -1120,9 +1120,9 @@ def _mask_cut(cond, d):
     if o is None:
         return None
     if o.name == "arith.andi":
-        cuts = [c for c in (_mask_cut(o.operands[0], d), _mask_cut(o.operands[1], d))
+        trims = [c for c in (_mask_trim(o.operands[0], d), _mask_trim(o.operands[1], d))
                 if c is not None]
-        return min(cuts) if cuts else None
+        return min(trims) if trims else None
     if o.name != "arith.cmpi":
         return None
     pred = IntegerAttr(o.attributes["predicate"]).value

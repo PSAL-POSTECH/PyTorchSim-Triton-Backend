@@ -44,7 +44,7 @@ class Profile:
 
     @contextmanager
     def step(self, name):
-        """Time a named piece of a stage that is not one of its passes."""
+        """Time a named chunk of a stage that is not one of its passes."""
         t0 = time.perf_counter()
         try:
             yield

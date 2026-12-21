@@ -10,10 +10,10 @@ from ..utils.ir_utils import (
 from ..utils.math_ops import RVV_MATH
 from ..utils.register_groups import GROUPS, registers_live
 from ..utils.bank_layout import build_a_scratchpad_alloc
-from .vectorize import LANE_SPLAT, REDUCE_LOOP, VLANE_LOOP
+from .vectorize import LANE_SPLAT, REDUCE_LOOP, LANE_LOOP
 from ..utils.vector_loops import REDUCE_KIND, VECTOR_LOOP
 
-FORBIDS = (f"affine.for[{VLANE_LOOP}]", f"affine.for[{VECTOR_LOOP}]",
+FORBIDS = (f"affine.for[{LANE_LOOP}]", f"affine.for[{VECTOR_LOOP}]",
            f"affine.for[{REDUCE_LOOP}]", f"affine.*[{LANE_SPLAT}]", "pytorchsim.reduction")
 
 _Width = namedtuple("_Width", "lp step widest v tail")
@@ -44,7 +44,7 @@ def run(module, *, vlen, lmul, loop_lmul=None, **_opts):
                 _split_accumulators(w, vlen)
             _rewrite_reductions(func, loc)
             _rewrite_scalar_transcendentals(func, loc)
-            _remove_vlane_loops(func)
+            _remove_lane_loops(func)
             _remove_consumed_marks(func)
     return module
 
@@ -567,11 +567,11 @@ def _build_scalar_out_of_lanes(func, wide, loc):
     return memref.LoadOp(buf, [zero]).result
 
 
-def _remove_vlane_loops(func):
-    """Unwrap each loop over the lanes used that pytorchsim-vectorize put around a nest: a vector op already
+def _remove_lane_loops(func):
+    """Unwrap each loop over the active lanes that pytorchsim-vectorize put around a nest: a vector op already
     runs in every lane at once, so the loop names the lanes and is no code."""
     for f in reversed([o for o in walk(func.operation)
-                       if o.name == "affine.for" and VLANE_LOOP in o.attributes]):
+                       if o.name == "affine.for" and LANE_LOOP in o.attributes]):
         for inner in list(f.regions[0].blocks[0].operations)[:-1]:
             inner.operation.move_before(f)
         f.erase()

@@ -29,7 +29,7 @@ def _module(root_t):
             f"    %v = \"pytorchsim.bank_view\"(%s) : ({root_t}) -> {VIEW}\n"
             f"    \"pytorchsim.transfer\"(%d, %c0, %v, %c0, "
             f"%c0) <{{direction = #pytorchsim<direction load>, dram_arg = 0 : i64, "
-            f"dram_stride = [0, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}> "
+            f"dram_strides = [0, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}> "
             f": ({DRAM}, index, {VIEW}, index, index) -> ()\n    return\n  }}\n}}\n")
 
 

@@ -37,7 +37,7 @@ def _measure_spad(elf, readelf):
     if r.returncode != 0:
         raise RuntimeError(f"readelf failed on {elf}: {r.stderr.strip()}")
     for m in _ELF_SECTION.finditer(r.stdout):
-        if m.group("name") == pytorchsim_to_llvm.SPAD_SECTION:
+        if m.group("name") == pytorchsim_to_llvm.SCRATCHPAD_SECTION:
             return int(m.group("size"), 16)
     return 0
 
@@ -56,13 +56,13 @@ def _refuse_overlap(elf, t, stage):
     if not re.search(r"^\s*Type:\s+EXEC\b", r.stdout, re.MULTILINE):
         raise StageError(stage, "the driver is linked position-independent; it is laid at fixed addresses",
                          artifact=elf)
-    spad = (t.spad_vaddr, t.spad_vaddr + t.banked_bytes())
+    scratchpad = (t.spad_vaddr, t.spad_vaddr + t.banked_bytes())
     windows = (("the scratchpad window", t.spad_vaddr, t.spad_vaddr + t.banked_bytes()),
                ("the DRAM", t.dram_base, t.dram_base + t.dram_size))
     for m in _LOAD.finditer(r.stdout):
         lo = int(m.group("vaddr"), 16)
         hi = lo + int(m.group("memsz"), 16)
-        if lo in spad or lo == hi:
+        if lo in scratchpad or lo == hi:
             continue
         for name, a, b in windows:
             if lo < b and a < hi:
@@ -70,7 +70,7 @@ def _refuse_overlap(elf, t, stage):
                                         f"which the driver maps for itself", artifact=elf)
 
 
-def _check_spad_budget(ctx, elf, stage, tag):
+def _verify_scratchpad_budget(ctx, elf, stage, tag):
     """The ELF's .spad bytes per lane, held to its budget (contract/copy_node.budget): the whole bank for a
     kernel a copy node holds an operand of, else the double-buffer budget. What every dispatch of its TOG states."""
     from ..contract import copy_node
@@ -110,7 +110,7 @@ def _check_spad_budget(ctx, elf, stage, tag):
     return usage
 
 
-def _check_vector_budget(ctx, ll, stage="binary"):
+def _verify_vector_budget(ctx, ll, stage="binary"):
     budget = machine.VLEN_BITS * machine.ISA_MAX_LMUL
     with open(ll) as f:
         text = f.read()
@@ -322,7 +322,7 @@ def build_elf(ctx, stage, tag, lowered, ll, obj, asm, wrap_c, elf,
     plain = ll + ".unrotated"
     shutil.copy(ll, plain)
     run_tool(ctx, stage, [toolchain.OPT, "-S", "-passes=loop-rotate", plain, "-o", ll])
-    _check_vector_budget(ctx, ll, stage)
+    _verify_vector_budget(ctx, ll, stage)
     t = machine.subtarget()
     toolchain.check_llc_honours(t)
     common = ["-relocation-model=pic", f"-march={t.llc_march()}", "-O3", "--stack-size-section",
@@ -383,14 +383,14 @@ def build_elf(ctx, stage, tag, lowered, ll, obj, asm, wrap_c, elf,
     link = [toolchain.RISCV_GCC, *wrapper.libc_flags(toolchain.RISCV_MUSL_SPECS), "-O3",
             f"-march={t.gcc_march()}", f"-mabi={t.gcc_mabi()}",
             wrap_c, *wrapper.placement_flags(t), wrapper.PLACEMENT_SOURCE, *runtime, obj, "-o", elf,
-            f"-Wl,--section-start={pytorchsim_to_llvm.SPAD_SECTION}"
+            f"-Wl,--section-start={pytorchsim_to_llvm.SCRATCHPAD_SECTION}"
             f"=0x{t.spad_vaddr:x}",
-            f"-Wl,--section-start={pytorchsim_to_llvm.SPAD_TOP_SECTION}"
+            f"-Wl,--section-start={pytorchsim_to_llvm.SCRATCHPAD_TOP_SECTION}"
             f"=0x{t.spad_vaddr + t.banked_bytes():x}"]
     run_tool(ctx, stage, link)
     _refuse_overlap(elf, t, stage)
 
-    usage = _check_spad_budget(ctx, elf, stage, tag)
+    usage = _verify_scratchpad_budget(ctx, elf, stage, tag)
     return elf, usage
 
 
@@ -421,11 +421,11 @@ def _write_wrapper(ctx, stage, tag, lowered, wrap_c, single_program):
     if override and poisoned:
         raise StageError(
             stage,
-            f"{os.path.basename(lowered)} was lowered with {pytorchsim_to_llvm.SPAD_POISON_ENV} on, "
+            f"{os.path.basename(lowered)} was lowered with {pytorchsim_to_llvm.SCRATCHPAD_POISON_ENV} on, "
             f"and "
             f"{os.path.basename(override)} is a hand-written wrapper that does not refill the "
             f"poison in every lane before every program: lane 0 would start poisoned and the "
-            f"rest zero. Lower again with {pytorchsim_to_llvm.SPAD_POISON_ENV} unset, or drop the "
+            f"rest zero. Lower again with {pytorchsim_to_llvm.SCRATCHPAD_POISON_ENV} unset, or drop the "
             f"override.",
             artifact=override)
     if override:
@@ -544,7 +544,7 @@ def build_kernel_object(ctx):
     manifest = kernel_object.write(
         ctx.workdir, ctx.spec, machine.subtarget(),
         kernel_addr=_kernel_addr_range(ctx, elf),
-        spad_bytes_per_lane=usage,
+        scratchpad_bytes_per_lane=usage,
         runtime_attributes=runtime_attribute_table(ctx.path("10-lowered.mlir")),
         widths=built_at, grid_bound=ctx.grid_bound,
         artifacts={"elf": os.path.basename(elf),

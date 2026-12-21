@@ -1,11 +1,11 @@
-"""A lane axis longer than the machine folds onto its lanes lane-full by lane-full, a last partial
-lane-full as deep as a whole one -- in the bank's reserve and in the XLU's rounds alike.
+"""A lane axis longer than the machine folds onto its lanes lane round by lane round, a last partial
+lane round as deep as a whole one -- in the bank's reserve and in the XLU's rounds alike.
     python3 tests/passes/cross_lane_cases.py        exit 0 iff every case holds"""
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler.passes.utils.bank_layout import lane_fulls, need_per_lane
+from pytorchsim_triton_compiler.passes.utils.bank_layout import lane_rounds, need_per_lane
 from pytorchsim_triton_compiler.targets.tpu.xlu import (
     MAPPED, XLU_PERMUTE, choose_mode, gather_rounds, permute_groups)
 from pytorchsim_triton_compiler.passes.utils.layout_convert import fold_onto_lanes  # noqa: E402
@@ -20,8 +20,8 @@ def _window_pairs(n, offset, into):
     return pairs if into else [(t, f) for f, t in pairs]
 
 
-def a_partial_lane_full_is_as_deep_as_a_whole_one():
-    assert lane_fulls(48, LANES) == 2 and lane_fulls(64, LANES) == 2 and lane_fulls(32, LANES) == 1
+def a_partial_lane_round_is_as_deep_as_a_whole_one():
+    assert lane_rounds(48, LANES) == 2 and lane_rounds(64, LANES) == 2 and lane_rounds(32, LANES) == 1
     assert need_per_lane(48, 48, LANES) == 2
     assert need_per_lane(48 * 4, 48, LANES) == 8, "48 x 4 over 32 lanes: two lane-fulls, 4 deep"
     assert need_per_lane(64 * 4, 64, LANES) == 8
@@ -29,7 +29,7 @@ def a_partial_lane_full_is_as_deep_as_a_whole_one():
     assert need_per_lane(12 * 16, 12, 8) == 32
 
 
-def the_fold_puts_the_second_lane_full_one_row_deeper():
+def the_fold_puts_the_second_lane_round_one_row_deeper():
     got = fold_onto_lanes(_window_pairs(32, 16, True), [32], [48], LANES)
     assert got[0] == ((0, 0), (16, 0)) and got[15] == ((15, 0), (31, 0))
     assert got[16] == ((16, 0), (0, 1)) and got[31] == ((31, 0), (15, 1))
@@ -73,22 +73,22 @@ def a_tile_within_the_lanes_is_not_folded():
     assert got == _window_pairs(8, 4, True)
 
 
-def a_gather_into_a_destination_of_two_laps_passes_over_the_first_only():
-    """Breaks if a lapping DISTRIBUTED destination is refused or gathered lap by lap: a [128] vector
-    onto [256, 128] is one pass, and the lowering copies lap 0 into lap 1 in-lane."""
+def a_gather_into_a_destination_of_two_lane_rounds_passes_over_the_first_only():
+    """Breaks if a lapping DISTRIBUTED destination is refused or gathered lane round by lane round: a [128] vector
+    onto [256, 128] is one pass, and the lowering copies lane round 0 into lane round 1 in-lane."""
     pairs = [((j, 0), (i, j)) for i in range(2 * LANES) for j in range(LANES)]
     got = gather_rounds(pairs, [LANES], [2 * LANES, LANES], LANES, False)
     assert got == [(0, 0, 1)], got
 
 
-CASES = [a_partial_lane_full_is_as_deep_as_a_whole_one,
-         the_fold_puts_the_second_lane_full_one_row_deeper,
+CASES = [a_partial_lane_round_is_as_deep_as_a_whole_one,
+         the_fold_puts_the_second_lane_round_one_row_deeper,
          the_fold_keeps_the_rows_of_a_deeper_tile_together,
          a_shift_into_the_padded_tile_is_a_permute_of_two_rounds,
          a_lane_xor_is_one_mapped_round_a_row,
          a_shift_out_of_the_padded_tile_reads_both_rows,
          a_tile_within_the_lanes_is_not_folded,
-         a_gather_into_a_destination_of_two_laps_passes_over_the_first_only]
+         a_gather_into_a_destination_of_two_lane_rounds_passes_over_the_first_only]
 
 
 def main():

@@ -24,7 +24,7 @@ def run(module, timing=False, vectorlane=None, subtarget=None, **_):
     transfers = [o.operation for o in walk_ops(top) if o.operation.name == TransferOp.OPERATION_NAME]
     for op in transfers:
         facts = TransferFacts(op)
-        if facts.cut:
+        if facts.delinearize:
             raise RuntimeError(f"a cut transfer reached {NAME}: pytorchsim-legalize-transfers "
                                f"splits every cut into its pieces: {op}")
         if len(facts.tile_shape) > tgt.DMA_DIMS:
@@ -49,7 +49,7 @@ def _keep_read(op):
     from mlir.dialects import arith, llvm, memref
     from mlir.ir import InsertionPoint, IntegerType, MemRefType
     facts = TransferFacts(op)
-    read = [b for b in ([] if is_load(op) else [facts.sram]) + ([facts.offset_buf] if facts.indirect else [])
+    read = [b for b in ([] if is_load(op) else [facts.sram]) + ([facts.gather_indices] if facts.indirect else [])
             if isinstance(b.type, MemRefType)]
     with InsertionPoint(op):
         for buf in read:

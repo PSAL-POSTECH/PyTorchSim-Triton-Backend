@@ -9,48 +9,48 @@ using namespace pytorchsim;
 #define GET_OP_CLASSES
 #include "PyTorchSim/PyTorchSimOps.cpp.inc"
 
-// A piece clamped on an axis its box bounds only fills: the clamp is static and misses the box.
-static LogicalResult verifyFillPiece(TransferOp op, ArrayAttr box) {
-  if (!op.getMaskedAxes())
+// A chunk bounded on an axis its subview covers only pads: the bounds are static and miss the subview.
+static LogicalResult verifyPadChunk(TransferOp op, ArrayAttr box) {
+  if (!op.getBoundedDims())
     return success();
-  auto boxes = box.getAsRange<DenseI64ArrayAttr>();
-  for (auto [i, axis] : llvm::enumerate(op.getMaskedAxes()->getAsRange<IntegerAttr>())) {
+  auto subviews = subview.getAsRange<DenseI64ArrayAttr>();
+  for (auto [i, axis] : llvm::enumerate(op.getBoundedDims()->getAsRange<IntegerAttr>())) {
     int64_t d = axis.getInt();
-    if (d < 0 || d >= (int64_t)box.size())
+    if (d < 0 || d >= (int64_t)subview.size())
       continue;
-    ArrayRef<int64_t> lohi = (*std::next(boxes.begin(), d)).asArrayRef();
+    ArrayRef<int64_t> lohi = (*std::next(subviews.begin(), d)).asArrayRef();
     if (lohi.empty())
       continue;
     APInt lo, hi;
-    if (!matchPattern(op.getClamp()[2 * i], m_ConstantInt(&lo)) ||
-        !matchPattern(op.getClamp()[2 * i + 1], m_ConstantInt(&hi)) ||
+    if (!matchPattern(op.getBounds()[2 * i], m_ConstantInt(&lo)) ||
+        !matchPattern(op.getBounds()[2 * i + 1], m_ConstantInt(&hi)) ||
         std::max(lo.getSExtValue(), lohi[0]) < std::min(hi.getSExtValue(), lohi[1]))
-      return op.emitOpError("axis ") << d << " is boxed and clamped, and its clamp is not a "
-             << "static one missing the box, which is the only one a piece can state";
+      return op.emitOpError("axis ") << d << " has a subview and bounds, and its bounds are not a "
+             << "static one missing the subview, which is the only one a chunk can state";
   }
   return success();
 }
 
-// A cut's digits per tile axis: (radix, stride, modulus, phase) records, the outermost radix 0,
-// every inner one above 1, a phase only on a wrapping digit, the inner stride the axis's dram_stride.
-static LogicalResult verifyCut(TransferOp op, ArrayAttr cut) {
+// A delinearize's basis per tile axis: (radix, stride, modulus, phase) records, the outermost radix 0,
+// every inner one above 1, a phase only on a wrapping element, the inner stride the axis's dram_strides entry.
+static LogicalResult verifyDelinearize(TransferOp op, ArrayAttr cut) {
   auto shaped = dyn_cast<ShapedType>(op.getSram().getType());
-  ArrayAttr strides = op.getDramStride();
-  if (shaped && shaped.hasRank() && cut.size() != (size_t)std::max<int64_t>(shaped.getRank(), 1))
-    return op.emitOpError("cut has ") << cut.size() << " entries for a rank-"
+  ArrayAttr strides = op.getDramStrides();
+  if (shaped && shaped.hasRank() && delinearize.size() != (size_t)std::max<int64_t>(shaped.getRank(), 1))
+    return op.emitOpError("delinearize has ") << delinearize.size() << " entries for a rank-"
            << shaped.getRank() << " tile";
-  for (auto [d, entry] : llvm::enumerate(cut.getAsRange<DenseI64ArrayAttr>())) {
+  for (auto [d, entry] : llvm::enumerate(delinearize.getAsRange<DenseI64ArrayAttr>())) {
     ArrayRef<int64_t> v = entry.asArrayRef();
     if (v.empty())
       continue;
     if (v.size() % 4)
-      return op.emitOpError("cut entry ") << d << " is not whole (radix, stride, modulus, phase) digits";
+      return op.emitOpError("delinearize entry ") << d << " is not whole (radix, stride, modulus, phase) digits";
     for (size_t k = 0; k < v.size(); k += 4)
       if ((k == 0 ? v[k] != 0 : v[k] < 2) || v[k + 2] < 0 || (v[k + 2] == 0 && v[k + 3] != 0))
-        return op.emitOpError("cut entry ") << d << " digit " << k / 4
+        return op.emitOpError("delinearize entry ") << d << " basis element " << k / 4
                << " is not an outermost radix 0, an inner radix above 1, and a phase only where it wraps";
     if (d >= strides.size() || cast<IntegerAttr>(strides[d]).getInt() != v[v.size() - 3])
-      return op.emitOpError("cut entry ") << d << "'s inner digit does not step the axis's dram_stride";
+      return op.emitOpError("delinearize entry ") << d << "'s inner digit does not step the axis's dram_strides entry";
   }
   return success();
 }
@@ -62,29 +62,29 @@ LogicalResult TransferOp::verify() {
            << sram;
   if (getNumResults() == 1 && getTile().getType() != sram)
     return emitOpError("the tile it yields is not the type it was handed");
-  size_t masked = getMaskedAxes() ? getMaskedAxes()->size() : 0;
-  if (getClamp().size() != 2 * masked)
-    return emitOpError("clamps ") << getClamp().size() << " bounds for "
-           << masked << " masked axes; each takes a low and a high";
+  size_t masked = getBoundedDims() ? getBoundedDims()->size() : 0;
+  if (getBounds().size() != 2 * masked)
+    return emitOpError("carries ") << getBounds().size() << " bounds for "
+           << masked << " bounded dims; each takes a low and a high";
   size_t strided = getDynStrideAxes() ? getDynStrideAxes()->size() : 0;
   if (getDynStrides().size() != strided)
     return emitOpError("carries ") << getDynStrides().size()
            << " runtime strides for " << strided << " dyn_stride_axes";
-  if (getDynFill() && !masked)
+  if (getDynPad() && !masked)
     return emitOpError("a runtime fill with no masked axis fills nothing");
-  if (bool(getIndex()) != bool(getOffsetStride()))
+  if (bool(getGatherIndices()) != bool(getOffsetStride()))
     return emitOpError("an index and the stride it is read at come together");
-  if (!getIndex() && (getDynOffsetStride() || getIndirectDim()))
+  if (!getGatherIndices() && (getDynOffsetStride() || getGatherDim()))
     return emitOpError("states how an index is read but has no index");
-  if (auto cut = getCutAttr())
-    if (failed(verifyCut(*this, cut)))
+  if (auto cut = getDelinearizeAttr())
+    if (failed(verifyDelinearize(*this, cut)))
       return failure();
-  if (auto box = getPieceBoxAttr()) {
-    if (getCutAttr())
+  if (auto box = getSubviewAttr()) {
+    if (getDelinearizeAttr())
       return emitOpError("a piece of a cut transfer is not cut again");
     auto shaped = dyn_cast<ShapedType>(sram);
-    if (shaped && shaped.hasRank() && box.size() != (size_t)std::max<int64_t>(shaped.getRank(), 1))
-      return emitOpError("piece_box has ") << box.size() << " entries for a rank-"
+    if (shaped && shaped.hasRank() && subview.size() != (size_t)std::max<int64_t>(shaped.getRank(), 1))
+      return emitOpError("subview has ") << box.size() << " entries for a rank-"
              << shaped.getRank() << " tile";
     for (auto [d, entry] : llvm::enumerate(box.getAsRange<DenseI64ArrayAttr>())) {
       ArrayRef<int64_t> lohi = entry.asArrayRef();
@@ -93,9 +93,9 @@ LogicalResult TransferOp::verify() {
       int64_t extent = shaped && shaped.hasRank() && shaped.getRank() ? shaped.getDimSize(d) : 1;
       if (lohi.size() != 2 || lohi[0] < 0 || lohi[0] >= lohi[1] ||
           (!ShapedType::isDynamic(extent) && lohi[1] > extent))
-        return emitOpError("piece_box entry ") << d << " is not a [lo, hi] inside the axis";
+        return emitOpError("subview entry ") << d << " is not a [lo, hi] inside the axis";
     }
-    if (failed(verifyFillPiece(*this, box)))
+    if (failed(verifyPadChunk(*this, box)))
       return failure();
   }
   return success();
@@ -106,7 +106,7 @@ LogicalResult WaitOp::verify() {
   if (matchPattern(getAmount(), m_ConstantInt(&amount)) && !amount.isStrictlyPositive())
     return emitOpError("waits for ") << amount.getSExtValue()
            << " elements; a transfer signalling its semaphore moves at least one";
-  for (Value v : getLanding()) {
+  for (Value v : getInFlightBuffers()) {
     auto space = dyn_cast_or_null<IntegerAttr>(cast<BaseMemRefType>(v.getType()).getMemorySpace());
     if (!space || space.getInt() != kScratchpadSpace)
       return emitOpError("lands in ") << v.getType() << ", which is not a scratchpad buffer";
@@ -128,7 +128,7 @@ static void addOnBuffer(EffectList &effects, MemoryEffects::Effect *effect, OpOp
 }
 
 /// Signals its semaphore in every form. A load reads `dram` and writes a buffer `sram`; a store
-/// reads a buffer `sram` and writes `dram`; a buffer `index` is read. A tensor `sram` is a value,
+/// reads a buffer `sram` and writes `dram`; a buffer `gather_indices` is read. A tensor `sram` is a value,
 /// not memory, and the scalars are no memory at all.
 void TransferOp::getEffects(EffectList &effects) {
   effects.emplace_back(MemoryEffects::Write::get(), Semaphore::get());
@@ -136,7 +136,7 @@ void TransferOp::getEffects(EffectList &effects) {
   MemoryEffects::Effect *read = MemoryEffects::Read::get(), *write = MemoryEffects::Write::get();
   effects.emplace_back(load ? read : write, &getDramMutable(), SideEffects::DefaultResource::get());
   addOnBuffer(effects, load ? write : read, getSramMutable());
-  for (OpOperand &o : getIndexMutable())
+  for (OpOperand &o : getGatherIndicesMutable())
     addOnBuffer(effects, read, o);
 }
 

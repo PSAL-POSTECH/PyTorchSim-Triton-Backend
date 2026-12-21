@@ -17,9 +17,9 @@ from . import TargetPasses, expand, forbidden, forbidden_ops, names, pass_name
 from .utils import matmul
 from .transforms import (
     place_transfer_waits, legalize_transfers, plan_copy_node, mark_runtime_attributes,
-    lower_runtime_attributes, materialize_spad_buffers)
+    lower_runtime_attributes, materialize_scratchpad_buffers)
 from .conversion import transfers_to_dma, pytorchsim_to_llvm
-from .analysis import verify_supported_math, verify_spad_containment, verify_lane_values_stay_vector
+from .analysis import verify_supported_math, verify_scratchpad_containment, verify_lane_values_stay_vector
 from .conversion import to_vcix, pytorchsim_extern_to_vcix
 from .utils.ir_utils import module_facts, walk
 from .utils.register_groups import LaneBroadcastRefused, LaneReductionRefused
@@ -43,13 +43,13 @@ TO_CUSTOM = [
 ]
 
 # What TO_CUSTOM's and TO_LLVM's outputs must hold, checked once each list is done (the pipeline's
-# invariant checks, not passes); the scratchpad's containment is no check here: materialize-spad-buffers
-# runs verify_spad_containment first, as its precondition.
+# invariant checks, not passes); the scratchpad's containment is no check here: materialize-scratchpad-buffers
+# runs verify_scratchpad_containment first, as its precondition.
 CUSTOM_CHECKS = [verify_supported_math]
 
 TO_LLVM = [
     lower_runtime_attributes,
-    materialize_spad_buffers,
+    materialize_scratchpad_buffers,
     transfers_to_dma,
     pytorchsim_to_llvm,
 ]
@@ -161,9 +161,9 @@ def run(ctx):
         reserved = to_llvm(custom, out, dump=dump if ctx.loops_settled else lambda name, _: lap(name),
                            subtarget=subtarget, log=ctx.log, promote=ctx.loops_settled, lap=lap)
     except (LaneBroadcastRefused, LaneReductionRefused,
-            verify_spad_containment.SpadOverrun,
-            materialize_spad_buffers.SpadAllocRefused,
-            pytorchsim_to_llvm.SpadReservationRefused,
+            verify_scratchpad_containment.ScratchpadOverrun,
+            materialize_scratchpad_buffers.ScratchpadAllocRefused,
+            pytorchsim_to_llvm.ScratchpadReservationRefused,
             verify_lane_values_stay_vector.LaneValueMadeScalar,
             verify_lane_values_stay_vector.ScratchpadAccessRefused) as e:
         raise StageError("lower", str(e), artifact=custom) from e

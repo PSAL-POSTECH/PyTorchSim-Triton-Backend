@@ -11,15 +11,18 @@ from ..contract.kernel_object import CYCLE_CALL_GLOBAL
 TRANSFER, WAIT = TransferOp.OPERATION_NAME, WaitOp.OPERATION_NAME
 
 
-SEGMENT_COMPUTE = 0
-"""A segment holds the core for its cycles; TOGSim's vector pipeline is the one queue per core."""
+COMPUTE_NODE_TYPE = 0
+"""A compute node holds the core for its cycles; TOGSim's vector pipeline is the one queue per core."""
 
-COMPUTE_TYPE_NAME = {SEGMENT_COMPUTE: "VectorCompute"}
+COMPUTE_TYPE_NAME = {COMPUTE_NODE_TYPE: "VectorCompute"}
 """Every compute type the TOG emits, by the name its marker carries."""
 
+CORE = "__CORE__"
+"""The buffer every compute node reads and writes: one core runs its compute nodes in program order."""
+
 TILE_ID = "pytorchsim.tile_id"
-"""The tile a post-vcix op's segment is: stamped once by the skeleton (stamp_tile_ids), read back by
-the TOG and the cycle binary (tile_ids), so the two walks name each segment the same tile."""
+"""The tile a post-vcix op's compute node is: stamped once by the skeleton (stamp_tile_ids), read back by
+the TOG and the cycle binary (tile_ids), so the two walks name each compute node the same tile."""
 
 
 class TOGNode:
@@ -103,8 +106,8 @@ SKIP_OPS = {
 
 
 class Segments:
-    """Compute grouped by boundaries alone: a segment is what one core runs between two ops that cut
-    (cuts). Every segment is SEGMENT_COMPUTE."""
+    """Compute grouped by boundaries alone: a compute node is what one core runs between two ops that cut
+    (cuts). Every compute node is COMPUTE_NODE_TYPE and reads and writes CORE."""
 
     def __init__(self, builder):
         self.builder = builder
@@ -114,15 +117,15 @@ class Segments:
         return cuts(loop, self.builder.func)
 
     def append(self, op, node):
-        """`op` joins the segment its parent left open in its own block, or opens one: what closes a
-        segment is an op that cuts becoming the parent's last child."""
+        """`op` joins the compute node its parent left open in its own block, or opens one: what closes a
+        compute node is an op that cuts becoming the parent's last child."""
         if cuts(op, self.builder.func):
             raise RuntimeError(f"{_op_name(op)} cuts a segment, yet no TOG node takes it")
         last = node.get_last_child()
         if isinstance(last, TOGComputeNode) and last.operations[-1].operation.block == op.operation.block:
             last.operations.append(op)
             return
-        cn = TOGComputeNode(SEGMENT_COMPUTE)
+        cn = TOGComputeNode(COMPUTE_NODE_TYPE)
         cn.operations.append(op)
         cn.op = op
         node.add_child(cn)
@@ -222,7 +225,7 @@ class TogBuilder:
         return {
             "src": src, "src_type": src.type,
             "dst": dst, "dst_type": dst.type,
-            "offset": tx.index,
+            "offset": tx.gather_indices,
         }
 
     def _handle_dma_start(self, op, node):
@@ -312,7 +315,7 @@ def _erase_empty_affine_for(func_op):
             changed = True
 
 
-def _make_inline_asm(ctx, ip, asm_string, compute_type=None, tile_id=None):
+def _build_inline_asm(ctx, ip, asm_string, compute_type=None, tile_id=None):
     """A marker the backend keeps in place: it clobbers memory and the VCIX state register, which
     LLVM's VCIX instructions read and write; a start marker hands gem5 its tile id in a0, call in a1."""
     i64 = ir.IntegerType.get_signless(64)
@@ -417,7 +420,7 @@ def _one_trip(loop):
     loop.erase()
 
 
-def _take_branches(builder):
+def _pop_branches(builder):
     """Every branch the TOG holds runs each of its regions once in the sample, so gem5 times what the
     TOG may run: an scf.if's then on the op itself, its else on a copy right after it."""
     i1 = ir.IntegerType.get_signless(1)
@@ -448,7 +451,7 @@ def _set_controls(op, controls, value):
 
 
 def stamp_tile_ids(builder):
-    """Each segment's tile id, its place in program order, onto every op it holds: the one place a
+    """Each compute node's tile id, its place in program order, onto every op it holds: the one place a
     tile id is decided."""
     i64 = ir.IntegerType.get_signless(64)
     for tile_id, cn in enumerate(builder.compute_nodes):
@@ -459,8 +462,8 @@ def stamp_tile_ids(builder):
 
 
 def tile_ids(builder, func_op):
-    """The tile id stamped on each segment, in program order; refused unless every op of a segment
-    carries the same one, they run 0, 1, ... and no op outside a segment carries one."""
+    """The tile id stamped on each compute node, in program order; refused unless every op of a compute node
+    carries the same one, they run 0, 1, ... and no op outside a compute node carries one."""
     ids, held = [], set()
     for cn in builder.compute_nodes:
         got = {ir.IntegerAttr(o.operation.attributes[TILE_ID]).value
@@ -488,8 +491,8 @@ def _all_ops(op):
                 yield from _all_ops(inner)
 
 
-def _check_segments_are_contiguous(builder):
-    """Each segment's markers bracket its own ops alone: they are siblings in program order, and
+def _verify_compute_nodes_are_contiguous(builder):
+    """Each compute node's markers bracket its own ops alone: they are siblings in program order, and
     nothing between the first and the last is or holds a DMA or a wait."""
     in_block = {}
     for cn in builder.compute_nodes:
@@ -514,9 +517,9 @@ def _insert_compute_markers(builder, ids):
         back = ops[-1]
         ctx = front.operation.context
         ctype_name = COMPUTE_TYPE_NAME[node.compute_type]
-        close = _make_inline_asm(ctx, ir.InsertionPoint.at_block_begin(back.operation.block), SAMPLE_CLOSE)
+        close = _build_inline_asm(ctx, ir.InsertionPoint.at_block_begin(back.operation.block), SAMPLE_CLOSE)
         close.move_after(back.operation)
-        _make_inline_asm(ctx, ir.InsertionPoint(front), SAMPLE_OPEN, ctype_name, tile_id)
+        _build_inline_asm(ctx, ir.InsertionPoint(front), SAMPLE_OPEN, ctype_name, tile_id)
 
 
 def _find_kernel(module):
@@ -529,8 +532,8 @@ def _find_kernel(module):
 
 
 def cuts(op, func):
-    """Whether `op` of `func` ends the segment before it: a DMA, a wait, a branch, a loop whose control
-    rests on data (rests_on_data), or an op whose regions hold one. The one test of a segment's end."""
+    """Whether `op` of `func` ends the compute node before it: a DMA, a wait, a branch, a loop whose control
+    rests on data (rests_on_data), or an op whose regions hold one. The one test of a compute node's end."""
     return _is_boundary(op, func) or _holds(op, lambda o: _is_boundary(o, func))
 
 
@@ -586,7 +589,7 @@ def _is_address_plumbing(op):
 
 
 def _build(module, builder):
-    """Walk `@kernel` into `builder`: its loops, DMAs, waits and the segments between them."""
+    """Walk `@kernel` into `builder`: its loops, DMAs, waits and the compute nodes between them."""
     func_op = _find_kernel(module)
     if func_op is None:
         return
@@ -605,15 +608,15 @@ def _build(module, builder):
 def build_tog_and_mutate(module):
     """Cut the post-vcix IR to one sample tile in place: every replayed loop makes one trip, every
     branch runs each region, and the runtime attribute records the timed binary does not make are
-    erased first; each segment is bracketed by markers carrying its stamped tile id."""
+    erased first; each compute node is bracketed by markers carrying its stamped tile id."""
     erase_records(module)
     builder = TogBuilder()
     _build(module, builder)
     ids = tile_ids(builder, _find_kernel(module))
     _rewrite_loop_steps(builder)
-    _check_segments_are_contiguous(builder)
+    _verify_compute_nodes_are_contiguous(builder)
     _insert_compute_markers(builder, ids)
-    _take_branches(builder)
+    _pop_branches(builder)
 
 
 def run_tog(in_path, out_path):

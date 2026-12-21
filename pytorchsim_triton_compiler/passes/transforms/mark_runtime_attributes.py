@@ -17,7 +17,7 @@ MARKERS = ("func.func",)
 RECORD = RuntimeAttributeOp.OPERATION_NAME
 PLUMBING = "pytorchsim.runtime_attribute_plumbing"
 """Stamped on every op this pass makes besides the records: what feeds a record alone, which the TOG
-does not segment and the ELF and the sample erase with the records."""
+does not compute node and the ELF and the sample erase with the records."""
 
 MAX_ATTRIBUTES, MAX_RANK = 128, 8
 
@@ -59,13 +59,13 @@ def refuse_unrecorded(module):
 def is_snapshot_per_row(op):
     """Whether the gather `op`'s index snapshot is one entry per position on its gather axis: it has one, and
     the TOG's DMA sizes every masked axis off it (run_time_sized_axes); else it holds the whole tile."""
-    from ..utils.descriptor import get_masked_axes, run_time_sized_axes
+    from ..utils.descriptor import get_bounded_dims, run_time_sized_axes
     from ...driver import machine
     from ...targets import target
-    axis = op.opview.indirect_dim
+    axis = op.opview.gather_dim
     if axis is None:
         return False
-    off = [a for a in get_masked_axes(op) if a != axis.value]
+    off = [a for a in get_bounded_dims(op) if a != axis.value]
     dims, _, lead = target().walk(op, machine.VECTORLANE_SIZE)
     return not off or bool(run_time_sized_axes(op, dims, lead))
 
@@ -161,13 +161,13 @@ class _Marker:
         return out[::-1]
 
     def sinks(self):
-        """Every value the TOG states or runs by: a transfer's address, clamps and offset stride, a
+        """Every value the TOG states or runs by: a transfer's address, bounds and offset stride, a
         loop's bounds and step, a branch's controls."""
         out = []
         for o in self.ops:
             if o.name == TransferOp.OPERATION_NAME:
                 tx = o.opview
-                vals = [tx.dram_idx] + list(tx.clamp)
+                vals = [tx.dram_offset] + list(tx.bounds)
                 if tx.dyn_offset_stride is not None:
                     vals.append(tx.dyn_offset_stride)
                 out += [Sink(o, v, "transfer") for v in vals]
@@ -243,7 +243,7 @@ class _Marker:
                 conditions += [] if any(c == s.value for c in conditions) else [s.value]
                 continue
             reached += [r for r in got if not _in(r, reached)]
-        gathers = [o for o in self.ops if o.name == TransferOp.OPERATION_NAME and o.opview.index is not None]
+        gathers = [o for o in self.ops if o.name == TransferOp.OPERATION_NAME and o.opview.gather_indices is not None]
         if len(reached) + len(conditions) + len(gathers) > MAX_ATTRIBUTES:
             raise refuse(f"{len(reached) + len(conditions) + len(gathers)} reads, conditions and gathers "
                          f"reach the TOG; a TOG declares at most {MAX_ATTRIBUTES}")
@@ -256,7 +256,7 @@ class _Marker:
         plans = [p for p in sorted(plans, key=lambda p: p[0]) if p[3] is not False]
         for i, (_, kind, what, plan) in enumerate(plans):
             seen = []
-            src = self.buffer_sources(what.opview.index, seen) if kind == "gather" else \
+            src = self.buffer_sources(what.opview.gather_indices, seen) if kind == "gather" else \
                 self.read_sources(what.op, seen)
             if kind == "gather":
                 made = self.record_snapshot(what, plan, i)
@@ -349,9 +349,9 @@ class _Marker:
                 raise refuse(f"the indirect transfer {_short(op)} sits under {_short(p)} inside "
                              f"{_short(loops[0])}")
             p = _parent_op(p)
-        ty = self.ir.MemRefType(op.opview.index.type)
+        ty = self.ir.MemRefType(op.opview.gather_indices.type)
         tile = list(moved_shape(op))
-        axis = op.opview.indirect_dim
+        axis = op.opview.gather_dim
         shape = list(ty.shape)
         if axis is not None and sum(d != 1 for d in shape) <= 1 and math.prod(shape) >= tile[axis.value]:
             shape = [tile[axis.value]]
@@ -411,7 +411,7 @@ class _Marker:
                 span = keep(arith.SubIOp(index(got.ubs[0]), index(got.lbs[0])).result)
                 extents.append(keep(arith.MaxSIOp(keep(arith.CeilDivSIOp(span, cst(step)).result),
                                                   cst(0)).result))
-            rec = ir.Operation.create(RECORD, results=[], operands=[op.opview.index] + trips + extents,
+            rec = ir.Operation.create(RECORD, results=[], operands=[op.opview.gather_indices] + trips + extents,
                                       attributes=self.attrs(i, len(loops) + len(shape), "G",
                                                             [0, 1, 0, len(loops), len(loops)],
                                                             capacity=caps + shape))
@@ -504,15 +504,15 @@ class _Marker:
         if [self.at(x) for x in self.loops_of(w)] != [self.at(x) for x in read.loops]:
             raise refuse(f"{_short(op)} reads a tile {_short(w)} fills in another trip")
         tx = w.opview
-        if (tx.index is not None or tx.masked_axes is not None or "piece_box" in w.attributes
-                or "cut" in w.attributes):
+        if (tx.gather_indices is not None or tx.bounded_dims is not None or "subview" in w.attributes
+                or "delinearize" in w.attributes):
             raise refuse(f"{_short(op)} reads a tile {_short(w)} fills by a gather, a mask or in pieces")
         n = 1
         for d in moved_shape(w):
             n *= d
         if n != 1 or self.ir.MemRefType(tx.dram.type).rank != 1:
             raise refuse(f"{_short(op)} reads one element of a {n}-element tile {_short(w)}")
-        return tx.dram, tx.dram_idx
+        return tx.dram, tx.dram_offset
 
     def bounds_of(self, loop, read):
         """(lb, ub, step) of a loop an in-loop read moves with: bounds defined above the loop nest, a
@@ -647,7 +647,7 @@ class _Marker:
         return False
 
     def capacity(self, source, dims, read):
-        """Each dim's bound on its extent: its loop's trip count when its bounds are constants, else
+        """Each dim's bound on its size: its loop's trip count when its bounds are constants, else
         how many elements of `source` its stride reaches; refused when neither is static."""
         ir = self.ir
         ty = ir.MemRefType(source.type)

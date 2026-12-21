@@ -197,7 +197,7 @@ def _row(kind, elem="f32", n=128):
             f"        %w = vector.broadcast %v : {elem} to vector<1x{elem}>\n"
             f"        affine.vector_store %w, %r[%i] : {r}, vector<1x{elem}>\n"
             "      }\n"
-            "    } {pytorchsim.vlane_loop = true}\n"
+            "    } {pytorchsim.lane_loop = true}\n"
             "    return\n  }\n}\n")
 
 

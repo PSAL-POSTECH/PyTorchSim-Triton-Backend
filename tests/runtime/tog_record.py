@@ -97,8 +97,8 @@ def ir_transfers(workdir):
     because the ABI has no field for it -- see check().
 
     READ THROUGH THE BINDINGS, NOT A REGEX. This parsed the text once, and all
-    three of its patterns aged out of the IR at once -- the op name, the spad
-    memref's layout and the dense spelling of dram_stride -- so it reported an
+    three of its patterns aged out of the IR at once -- the op name, the scratchpad
+    memref's layout and the dense spelling of dram_strides -- so it reported an
     empty IR and every dma the TOG emitted looked invented. The transfer's ODS
     owns the operand and attribute names; asking it cannot go stale.
     """
@@ -108,7 +108,7 @@ def ir_transfers(workdir):
     import mlir.ir as ir
     from pytorchsim_triton_compiler.driver import machine
     from pytorchsim_triton_compiler.dialect import pytorchsim
-    from pytorchsim_triton_compiler.passes.utils.descriptor import read_piece_box
+    from pytorchsim_triton_compiler.passes.utils.descriptor import read_subview
     from pytorchsim_triton_compiler.passes.utils.ir_utils import elem_bits, walk
     from pytorchsim_triton_compiler.targets import target
     walked = target(machine.subtarget()).walk
@@ -128,16 +128,16 @@ def ir_transfers(workdir):
             tx = op.operation.opview
             spad = ir.MemRefType(tx.sram.type)
             dims, strides, lead = walked(op, machine.VECTORLANE_SIZE)
-            masked = [ir.IntegerAttr(a).value for a in tx.masked_axes] if tx.masked_axes is not None else []
-            own = ir.IntegerAttr(tx.indirect_dim).value if tx.indirect_dim is not None else None
-            sized = [] if tx.index is not None and own is None else [a for a in masked if a != own]
-            clamp, moved = list(tx.clamp), pytorchsim.moved_shape(op)
+            masked = [ir.IntegerAttr(a).value for a in tx.bounded_dims] if tx.bounded_dims is not None else []
+            own = ir.IntegerAttr(tx.gather_dim).value if tx.gather_dim is not None else None
+            sized = [] if tx.gather_indices is not None and own is None else [a for a in masked if a != own]
+            bound_values, moved = list(tx.bounds), pytorchsim.moved_shape(op)
             top = (op.parent is not None and op.parent.operation.name == "func.func"
-                   and len(clamp) == 2 * len(masked))
-            box = read_piece_box(op) or {}
-            bounds = [(_get_box_expr(clamp[2 * masked.index(a)], box, a),
-                       _get_box_expr(clamp[2 * masked.index(a) + 1], box, a), moved[a])
-                      for a in sized] if len(clamp) == 2 * len(masked) else []
+                   and len(bound_values) == 2 * len(masked))
+            subview = read_subview(op) or {}
+            bounds = [(_get_subview_expr(bound_values[2 * masked.index(a)], subview, a),
+                       _get_subview_expr(bound_values[2 * masked.index(a) + 1], subview, a), moved[a])
+                      for a in sized] if len(bound_values) == 2 * len(masked) else []
             live = bounds if top else []
             out.append({
                 "nargs": len(op.parent.regions[0].blocks[0].arguments) if top else None,
@@ -148,10 +148,10 @@ def ir_transfers(workdir):
                 "dims": tuple(dims),
                 "strides": tuple(strides),
                 "elem_bits": elem_bits(spad.element_type),
-                "masked": "masked_axes" in attrs,
+                "masked": "bounded_dims" in attrs,
                 "clamped_axes": tuple(lead + a for a in sized),
                 "runtime_strides": tx.dyn_stride_axes is not None,
-                "indirect": tx.index is not None,
+                "indirect": tx.gather_indices is not None,
             })
     return out
 
@@ -183,8 +183,8 @@ def descriptor_counts(workdir):
 
 
 def _descriptor_count(word, dma):
-    """prod(high - low) over the descriptor's dims; a fill piece, a box of skipped dims with a
-    dim no skip names empty, fills its whole box, so that dim counts at its extent."""
+    """prod(high - low) over the descriptor's dims; a fill chunk, a subview of skipped dims with a
+    dim no skip names empty, fills its whole subview, so that dim counts at its size."""
     skip = (word[2 * dma.S_FLAGS + 1] >> (16 + dma.F_SKIP_SHIFT)) & 0xF
     lo = [word[dma.W_DIM_LOW + d] for d in range(dma.DMA_DIMS)]
     hi = [word[dma.W_DIM_HIGH + d] for d in range(dma.DMA_DIMS)]
@@ -268,7 +268,7 @@ def ir_scalar_dram(workdir):
 
 def _footprint(event):
     """Element indices the event touches, as an array that may repeat one, or None past the cap.
-    Dims pair with strides as zip() pairs them; a zero extent touches nothing. An index past int64
+    Dims pair with strides as zip() pairs them; a zero size touches nothing. An index past int64
     (offset is a uint64) stays a Python int, in an object array, so no bound wraps."""
     dims = event["dims"] or [1]
     strides = event["strides"] or [1] * len(dims)
@@ -297,8 +297,8 @@ def _key(t):
             t["elem_bits"], indirect)
 
 
-def _handed_extents(workdir, manifest, types, axes, grid, events):
-    """Problems with what a work-item is handed after its ids: the extents of the axes
+def _handed_sizes(workdir, manifest, types, axes, grid, events):
+    """Problems with what a program is handed after its ids: the sizes of the axes
     tile_types.json names, then the values of the scalars it names, the same in every dispatch, on
     `grid` and on a grid one program longer on every axis -- the shape the TOG is run with, not the
     one it was compiled for."""
@@ -326,7 +326,7 @@ def check(workdir):
     """(problems, notes) for the TOG in `workdir`. Empty problems is a pass.
 
     A NOTE IS NOT A NEAR-MISS: it names an approximation the TOG ABI cannot
-    express (a clamped mask, a lapped cut), which is why the coverage checks
+    express (a bounded mask, a lapped cut), which is why the coverage checks
     below stand down for the args that carry one; every non-gather dma still stays inside its tensor.
     """
     manifest = json.load(open(os.path.join(workdir, "kernel.json")))
@@ -339,10 +339,11 @@ def check(workdir):
     events = record(workdir, kernel_object.shape_args(manifest))
     copies = kernel_object.copy_nodes(manifest)
     held_args = {c["arg"] for c in copies}
+    held_buffers = {c["held_buffer"] for c in copies}
     bad += [p for c in copies for p in copy_node_problems(workdir, c, args)]
     every = ir_transfers(workdir) or []
     chip = kernel_object.on_chip(manifest)
-    chip_args = set(chip["args"])
+    chip_args, chip_buffers = set(chip["args"]), set(chip["buffers"])
     bad += [f"the copy node holds arg {a}, and the IR moves it by {n} transfers, not one load"
             for a in held_args - chip_args for n in [sum(t["arg"] == a for t in every)]
             if n != 1 or any(t["arg"] == a and t["dir"] != 0 for t in every)]
@@ -354,7 +355,7 @@ def check(workdir):
     bad += [f"the TOG moves arg {e['arg']}, which the graph keeps on chip" for e in events
             if e["op"] == "dma" and e["arg"] in chip_args]
 
-    bad += spad_problems(manifest, events, manifest[kernel_object.SPAD], "the TOG")
+    bad += scratchpad_problems(manifest, events, manifest[kernel_object.SCRATCHPAD], "the TOG")
 
     # 1. one dispatch per program, and the ids enumerate the grid
     want = [list(reversed(w))
@@ -372,10 +373,10 @@ def check(workdir):
             bad.append(f"work item {e['iv']} is dispatched under key {e['key']}, and the "
                        f"wrapper names that program {key}: its runtime attribute records would not be found")
             break
-    bad += _handed_extents(workdir, manifest, types, axes, grid, events)
+    bad += _handed_sizes(workdir, manifest, types, axes, grid, events)
 
-    # 2. the TOG names the same transfers the IR does. A clamped axis may be sized at run
-    # time, so there a dma matches a transfer whose extent is at least its own.
+    # 2. the TOG names the same transfers the IR does. A bounded axis may be sized at run
+    # time, so there a dma matches a transfer whose size is at least its own.
     def matches(t, k):
         d, a, dims, strides, bits, indirect = k
         if ((d, a, strides, bits, indirect) != _key(t)[:2] + _key(t)[3:]
@@ -385,7 +386,7 @@ def check(workdir):
                    for i, (x, y) in enumerate(zip(dims, t["dims"])))
 
     in_tog = {_key(e) for e in events if e["op"] == "dma"}
-    items = [it for it in _work_items(events) if it[0]["op"] == "dispatch"]
+    items = [it for it in _programs(events) if it[0]["op"] == "dispatch"]
     skipped = {id(t): [True if t.get("empty")
                        else _is_skipped(t, _get_item_env(manifest, t.get("nargs"), it[0]["iv"]))
                        if t.get("live") else None for it in items] for t in transfers}
@@ -515,6 +516,11 @@ def check(workdir):
         elif call != CYCLE_CALLS - 1:
             bad.append(f"a compute names row {e['tile']}, call {call} of tile {t}; the TOG "
                        f"computes on call {CYCLE_CALLS - 1}")
+        elif table[t] != e["type"]:
+            bad.append(f"tile {t} is type {e['type']} in the TOG and "
+                       f"{table[t]} in tile_types.json")
+        if not e["read"] and not e["write"]:
+            notes.append(f"tile {t} reads nothing and writes nothing")
     conditional = ir_conditional_tiles(workdir)
     for t in range(len(table)):
         if t not in seen and t in conditional:
@@ -522,7 +528,24 @@ def check(workdir):
         elif t not in seen:
             bad.append(f"tile {t} is in tile_types.json and never emitted")
 
-    # 6. what TOGSim refuses as it builds a work item: a DMA with a dim of 0 or less, and the semaphores'
+    # 6. dataflow inside a program. A NODE'S OWN WRITE SATISFIES ITS OWN READ:
+    # the TOG fuses a zero-init with the accumulate that follows, so one tile
+    # both reads and writes the accumulator and that is not a dangling read.
+    skippable = types.get("skippable_dmas", [])
+    for n, item in enumerate(items):
+        filled = {b for t in transfers if t["dir"] == 0 and skipped[id(t)][n]
+                  for d in skippable if d[:4] == [t["dir"], t["arg"], list(t["dims"]), list(t["strides"])]
+                  for b in d[4]}
+        written = set()
+        for e in item:
+            written |= set(writes(e))
+        for e in item:
+            for b in reads(e):
+                if b not in written and b not in held_buffers | chip_buffers and b not in filled:
+                    bad.append(f"tile {e.get('tile', e.get('arg'))} reads buffer "
+                               f"{b}, which nothing in the work item writes")
+
+    # 7. what TOGSim refuses as it builds a program: a DMA with a dim of 0 or less, and the semaphores'
     # rules (every wait the compiler emits is the full wait)
     bad += list(dict.fromkeys(f"a dma of dir={e['dir']} arg={e['arg']} has dims {e['dims']}: TOGSim refuses a DMA "
                               f"with a dim of 0 or less" for e in events
@@ -533,16 +556,34 @@ def check(workdir):
     return bad, sorted(set(notes))
 
 
+def reads(e):
+    """The buffers a recorded call reads: a compute's reads, the buffer a store drains (none for a dma without
+    one, as a test's hand-made event may be), and the index buffer a gather or scatter reads its positions by."""
+    if e["op"] == "compute":
+        return e["read"]
+    if e["op"] != "dma":
+        return []
+    return ([e["buf"]] if e["dir"] == 1 and "buf" in e else []) + ([e["index"]] if e.get("index", -1) >= 0 else [])
+
+
+def writes(e):
+    """The buffers a recorded call writes: a compute's writes, the buffer a load fills."""
+    if e["op"] == "compute":
+        return e["write"]
+    return [e["buf"]] if e["op"] == "dma" and e["dir"] == 0 and "buf" in e else []
+
+
 def semaphore_problems(item):
-    """What TOGSim 2.1.0 refuses in the calls of one work item, in its words, and a wait that is not the full
+    """What TOGSim 2.0.0 refuses in the calls of one program, in its words, and a wait that is not the full
     wait (the compiler emits only full waits): a load adds its "bytes" (togsim_bytes of its elements) to its
-    semaphore, a wait holds until it counts `bytes` and takes `consume`; a semaphore waited at least once holds
-    nothing at the end. What a call reads is not in the record: that a read follows the wait on its load is
-    judged on the skeleton (togsim/verify_reads.py)."""
-    held, waited, bad = {}, set(), []
+    semaphore, a wait holds until it counts `bytes` and takes `consume`; a buffer a load fills is read only after
+    a full wait on that load's semaphore; a semaphore waited at least once holds nothing at the end."""
+    held, waited, pending, bad = {}, set(), {}, []
     for e in item:
         if e["op"] == "dma" and e["dir"] == 0:
             held[e["sem"]] = held.get(e["sem"], 0) + e["bytes"]
+            for b in writes(e):
+                pending.setdefault(b, set()).add(e["sem"])
         elif e["op"] == "barrier":
             s, n, c = e["sem"], e["bytes"], e["consume"]
             have = held.get(s, 0)
@@ -554,8 +595,14 @@ def semaphore_problems(item):
             elif n != have or c != n:
                 bad.append(f"sem {s} waits for {n} bytes and consumes {c}, not the full wait on the {have} its "
                            f"loads add")
+            else:
+                pending = {b: t - {s} for b, t in pending.items() if t - {s}}
             held[s] = have - c
             waited.add(s)
+        for b in reads(e):
+            for s in sorted(pending.get(b, ())):
+                bad.append(f"read before its wait: a {e['op']} reads buffer {b}, which a load on sem {s} fills, "
+                           f"before a full wait on sem {s}")
     bad += [f"semaphore not 0 at the end: sem {s} holds {held[s]} bytes its waits did not consume"
             for s in sorted(waited) if held.get(s)]
     return bad
@@ -563,7 +610,7 @@ def semaphore_problems(item):
 
 def _get_approximate(transfers, items, manifest, matches, notes):
     """The args whose footprint is not the kernel's, each noted: a masked transfer whose dmas do not move its
-    clamp's live box (_is_unsized), a runtime stride (stated as 0), a gather (its index snapshot is not followed)."""
+    bounds' live subview (_is_unsized), a runtime stride (stated as 0), a gather (its index snapshot is not followed)."""
     approximate = set()
     for t in transfers:
         if t["masked"] and _is_unsized(t, items, manifest, matches):
@@ -579,8 +626,8 @@ def _get_approximate(transfers, items, manifest, matches, notes):
 
 
 def _is_unsized(t, items, manifest, matches):
-    """Whether some work item's dma of masked transfer `t` moves other than min(high, tile) - max(low, 0) on
-    each axis its clamp may size, by togcheck's own evaluation of the clamp; a clamp it cannot evaluate counts."""
+    """Whether some program's dma of masked transfer `t` moves other than min(high, tile) - max(low, 0) on
+    each axis its bounds may size, by togcheck's own evaluation of the bounds; bounds it cannot evaluate counts."""
     for it in items:
         dmas = [e for e in it if e["op"] == "dma" and matches(t, _key(e))]
         if not dmas:
@@ -604,7 +651,7 @@ _CASTS = ("arith.index_cast", "arith.index_castui", "arith.extsi", "arith.extui"
 
 
 def _get_expr(v, depth=0):
-    """`v` as a tree togcheck evaluates per work item -- ("const", n), ("arg", i) of the kernel's own
+    """`v` as a tree togcheck evaluates per program -- ("const", n), ("arg", i) of the kernel's own
     arguments, (op, a, b) of _EVAL -- or None where it rests on anything else (a load, a loop)."""
     import mlir.ir as ir
     if depth > 64:
@@ -627,17 +674,17 @@ def _get_expr(v, depth=0):
 
 
 def _is_statically_empty(bounds):
-    """Whether some axis of `bounds` [(low, high, extent)] is empty whatever the launch: both its bounds
-    constant and min(high, extent) - max(low, 0) <= 0."""
+    """Whether some axis of `bounds` [(low, high, size)] is empty whatever the launch: both its bounds
+    constant and min(high, size) - max(low, 0) <= 0."""
     got = [(_get_value(lo, {}), _get_value(hi, {}), n) for lo, hi, n in bounds
            if lo is not None and hi is not None]
     return any(lo is not None and hi is not None and min(hi, n) - max(lo, 0) <= 0 for lo, hi, n in got)
 
 
-def _get_box_expr(v, box, axis):
-    """`v`, a clamp bound in tile coordinates, as _get_expr's tree in the coordinates of a piece's `box` on
-    `axis`, where the piece's moved extent starts."""
-    e, lo = _get_expr(v), box.get(axis, (0,))[0]
+def _get_subview_expr(v, subview, axis):
+    """`v`, bounds bound in tile coordinates, as _get_expr's tree in the coordinates of a chunk's `subview` on
+    `axis`, where the chunk's moved size starts."""
+    e, lo = _get_expr(v), subview.get(axis, (0,))[0]
     return e if e is None or not lo else ("arith.subi", e, ("const", lo))
 
 
@@ -654,8 +701,8 @@ def _get_value(e, env):
 
 
 def _get_item_env(manifest, nargs, iv):
-    """The kernel's integer arguments as one work item runs it: the launch's scalars, then the trailing
-    grid extents and this item's program ids (TRAILING_GRID_PARAMS), by argument number."""
+    """The kernel's integer arguments as one program runs it: the launch's scalars, then the trailing
+    grid sizes and this item's program ids (TRAILING_GRID_PARAMS), by argument number."""
     axes = manifest["abi"]["parallel_axes"]
     grid = dict(zip("xyz", kernel_object.grid3(manifest["grid"])))
     trail = [grid["x"], grid["y"], grid["z"]] + [iv[axes.index(a)] if a in axes else 0 for a in "xyz"]
@@ -669,8 +716,8 @@ def _get_item_env(manifest, nargs, iv):
 
 
 def _is_skipped(t, env):
-    """Whether the sized transfer `t` moves nothing in a work item of `env`: some sized axis's
-    min(high, tile) - max(low, 0) <= 0; None where its clamp is no value togcheck can compute."""
+    """Whether the sized transfer `t` moves nothing in a program of `env`: some sized axis's
+    min(high, tile) - max(low, 0) <= 0; None where its bounds are no value togcheck can compute."""
     if not t.get("live"):
         return None
     got = [(_get_value(lo, env), _get_value(hi, env), n) for lo, hi, n in t.get("live")]
@@ -704,14 +751,14 @@ def copy_node_problems(workdir, node, args):
         bad.append(f"the copy node of arg {arg} says {node['bytes']} B; the arg is {numel} {args[arg]['dtype']}")
     manifest = kernel_object.read(workdir)
     lanes = manifest["target"]["vpu_num_lanes"]
-    bad += spad_problems(manifest, events, -(-node["bytes"] // lanes), f"the copy node of arg {arg}")
-    if node.get(kernel_object.SPAD) != -(-node["bytes"] // lanes):
-        bad.append(f"the copy node of arg {arg} states {node.get(kernel_object.SPAD)} bytes/lane in kernel.json; "
+    bad += scratchpad_problems(manifest, events, -(-node["bytes"] // lanes), f"the copy node of arg {arg}")
+    if node.get(kernel_object.SCRATCHPAD) != -(-node["bytes"] // lanes):
+        bad.append(f"the copy node of arg {arg} states {node.get(kernel_object.SCRATCHPAD)} bytes/lane in kernel.json; "
                    f"its {node['bytes']} B over {lanes} lanes are {-(-node['bytes'] // lanes)}")
     return bad
 
 
-def spad_problems(manifest, events, want, who):
+def scratchpad_problems(manifest, events, want, who):
     """What is wrong with the `.spad` each dispatch of `events` states, as TOGSim takes it: `want` bytes per
     lane, no more than a lane's scratchpad."""
     lane = manifest["target"]["vpu_spad_size_kb_per_lane"] * 1024
@@ -721,8 +768,8 @@ def spad_problems(manifest, events, want, who):
     return bad
 
 
-def _work_items(events):
-    """The event stream cut at each dispatch, one list per work item."""
+def _programs(events):
+    """The event stream cut at each dispatch, one list per program."""
     item, out = [], []
     for e in events:
         if e["op"] == "dispatch" and item:

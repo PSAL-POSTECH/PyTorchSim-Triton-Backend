@@ -89,7 +89,7 @@ FILL64 = """module attributes {"ttg.threads-per-warp" = 64 : i32} {
     %e = tensor.empty() : tensor<128xf32, L64>
     %f = linalg.fill ins(%x : f32) outs(%e : tensor<128xf32, L64>) -> tensor<128xf32, L64>
     "pytorchsim.transfer"(%d, %c0, %f, %c0, %c0) <{direction = #pytorchsim<direction store>,
-        dram_arg = 0 : i64, dram_stride = [1],
+        dram_arg = 0 : i64, dram_strides = [1],
         operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
         : (memref<128xf32>, index, tensor<128xf32, L64>, index, index) -> ()
     return
@@ -149,7 +149,7 @@ def a_rank0_replica_takes_the_lanes_of_the_tile_it_folds():
     with ctx, ir.Location.unknown():
         red = next(o for o in walk(m.operation) if isinstance(o.opview, linalg.ReduceOp))
         with ir.InsertionPoint(red):
-            materialize_layouts._cut_reduce(red)
+            materialize_layouts._delinearize_reduce(red)
         inits = [o for o in walk(m.operation) if isinstance(o.opview, tensor.ExpandShapeOp)
                  and not ir.RankedTensorType(o.operands[0].type).shape]
         assert inits, "no rank-0 init was cut"
@@ -165,22 +165,22 @@ def tiles_of_two_lane_counts_meeting_are_refused_by_name():
         cv = next(o for o in walk(m.operation) if o.name == "ttg.convert_layout")
         try:
             with ir.InsertionPoint(cv):
-                materialize_layouts._cut_convert(cv)
-        except materialize_layouts.DigitRefused as e:
+                materialize_layouts._delinearize_convert(cv)
+        except materialize_layouts.DelinearizeRefused as e:
             assert "lane bases" in str(e), e
             return
         raise AssertionError("cut without refusal")
 
 
-def _cut_refused(text, cls, cut):
-    """`cut` of the first op of class `cls` in `text`: the DigitRefused message, or None."""
+def _delinearize_refused(text, cls, cut):
+    """`delinearize` of the first op of class `cls` in `text`: the DelinearizeRefused message, or None."""
     ctx, m = _parsed(text)
     with ctx, ir.Location.unknown():
         op = next(o for o in walk(m.operation) if isinstance(o.opview, cls))
         try:
             with ir.InsertionPoint(op):
                 cut(op)
-        except materialize_layouts.DigitRefused as e:
+        except materialize_layouts.DelinearizeRefused as e:
             return str(e)
     return None
 
@@ -201,15 +201,15 @@ def a_lead_replica_meeting_an_init_of_other_lanes_is_refused_by_name():
     """Breaks if pytorchsim-materialize-layouts compares lane bases only when a reduce PROMOTES its input to
     lead: an input already lead (a 64-lane replica) with a 128-lane rank-0 init is then cut, the init's lanes
     lost."""
-    got = _cut_refused(REDUCE64.replace("tensor<f32>", "tensor<f32, R0>").replace("R0", R0_7),
-                       linalg.ReduceOp, materialize_layouts._cut_reduce)
+    got = _delinearize_refused(REDUCE64.replace("tensor<f32>", "tensor<f32, R0>").replace("R0", R0_7),
+                       linalg.ReduceOp, materialize_layouts._delinearize_reduce)
     assert got is not None and "lane bases" in got, got
 
 
 def a_lead_broadcast_of_a_replica_of_other_lanes_is_refused_by_name():
     """Breaks if pytorchsim-materialize-layouts compares lane bases only when a broadcast PROMOTES its result
     to lead: a 128-lane replica result of a 64-lane replica source is then cut as if the lanes agreed."""
-    got = _cut_refused(BROADCAST, linalg.BroadcastOp, materialize_layouts._cut_broadcast)
+    got = _delinearize_refused(BROADCAST, linalg.BroadcastOp, materialize_layouts._delinearize_broadcast)
     assert got is not None and "lane bases" in got, got
 
 

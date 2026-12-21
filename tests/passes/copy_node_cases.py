@@ -97,17 +97,17 @@ module {{
     %ta = memref.alloc() : memref<32x32xbf16, 1>
     %tb = memref.alloc() : memref<32x32xbf16, 1>
     %acc = memref.alloc() : memref<32x32xf32, 1>
-    "pytorchsim.transfer"(%b, %c0, %tb, %c0, %c0) <{{direction = #pytorchsim<direction load>, dram_arg = 1 : i64, dram_stride = [1, 32],
+    "pytorchsim.transfer"(%b, %c0, %tb, %c0, %c0) <{{direction = #pytorchsim<direction load>, dram_arg = 1 : i64, dram_strides = [1, 32],
         operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}>
         : (memref<1024xbf16>, index, memref<32x32xbf16, 1>, index, index) -> ()
     {pre}
     affine.for %i = 0 to 2 {{
-      "pytorchsim.transfer"(%a, %c0, %ta, %c0, %c0) <{{direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_stride = [1, 32],
+      "pytorchsim.transfer"(%a, %c0, %ta, %c0, %c0) <{{direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_strides = [1, 32],
           operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}>
           : (memref<{na}xbf16>, index, memref<32x32xbf16, 1>, index, index) -> ()
       "pytorchsim.dot"(%ta, %tb, %acc) <{{indexing_maps = [#map, #map1, #map2]}}>
           : (memref<32x32xbf16, 1>, memref<32x32xbf16, 1>, memref<32x32xf32, 1>) -> ()
-      "pytorchsim.transfer"(%c, %c0, %acc, %c0, %c0) <{{direction = #pytorchsim<direction store>, dram_arg = 2 : i64, dram_stride = [1, 32],
+      "pytorchsim.transfer"(%c, %c0, %acc, %c0, %c0) <{{direction = #pytorchsim<direction store>, dram_arg = 2 : i64, dram_strides = [1, 32],
           operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}>
           : (memref<1024xf32>, index, memref<32x32xf32, 1>, index, index) -> ()
     }}
@@ -154,11 +154,11 @@ def two_whole_loads_make_one_copy_node():
     holds A, the lower buffer id; more use elements, then an earlier latest use, go first (prefetch_order)."""
     from mlir.ir import ArrayAttr, DictAttr, IntegerAttr, Module
     a_in_loop = ('      "pytorchsim.transfer"(%a, %c0, %ta, %c0, %c0) <{{direction = #pytorchsim<direction load>, dram_arg = 0 : i64, '
-                 'dram_stride = [1, 32],\n          operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}>\n'
+                 'dram_strides = [1, 32],\n          operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}>\n'
                  '          : (memref<{na}xbf16>, index, memref<32x32xbf16, 1>, index, index) -> ()\n')
     assert a_in_loop in _MOD
     text = _MOD.replace(a_in_loop, "").format(na=1024, pre=(
-        '"pytorchsim.transfer"(%a, %c0, %ta, %c0, %c0) <{direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_stride = [1, 32], '
+        '"pytorchsim.transfer"(%a, %c0, %ta, %c0, %c0) <{direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_strides = [1, 32], '
         'operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}> : '
         '(memref<1024xbf16>, index, memref<32x32xbf16, 1>, index, index) -> ()'))
     module = Module.parse(text)
@@ -176,7 +176,7 @@ def two_whole_loads_make_one_copy_node():
 def an_argument_moved_twice_is_none():
     again = ('"pytorchsim.transfer"(%b, %c0, %tb, %c0, %c0) <{direction = #pytorchsim<direction load>, '
              'dram_arg = 1 : i64, '
-             'dram_stride = [1, 32], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}> : '
+             'dram_strides = [1, 32], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}> : '
              '(memref<1024xbf16>, index, memref<32x32xbf16, 1>, index, index) -> ()')
     args, why = _stamped(pre=again)
     assert args == [] and "moved by more than one transfer" in why, (args, why)
@@ -295,7 +295,7 @@ module {
     %c0 = arith.constant 0 : index
     %tx = memref.alloc() : memref<32x32xf32, 1>
     %ty = memref.alloc() : memref<32xf32, 1>
-    "pytorchsim.transfer"(%x, %c0, %tx, %c0, %c0) <{direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_stride = [1, 32],
+    "pytorchsim.transfer"(%x, %c0, %tx, %c0, %c0) <{direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_strides = [1, 32],
         operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
         : (memref<1024xf32>, index, memref<32x32xf32, 1>, index, index) -> ()
     linalg.reduce ins(%tx : memref<32x32xf32, 1>) outs(%ty : memref<32xf32, 1>) dimensions = [1]
@@ -303,7 +303,7 @@ module {
         %s = arith.addf %in, %acc : f32
         linalg.yield %s : f32
       }
-    "pytorchsim.transfer"(%y, %c0, %ty, %c0, %c0) <{direction = #pytorchsim<direction store>, dram_arg = 1 : i64, dram_stride = [1],
+    "pytorchsim.transfer"(%y, %c0, %ty, %c0, %c0) <{direction = #pytorchsim<direction store>, dram_arg = 1 : i64, dram_strides = [1],
         operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
         : (memref<32xf32>, index, memref<32xf32, 1>, index, index) -> ()
     return
@@ -328,7 +328,7 @@ def an_input_another_op_reads_too_is_not_held_and_says_why():
     from mlir.ir import Module
     store = ('    "pytorchsim.transfer"(%x, %c0, %tx, %c0, '
              '%c0) <{direction = #pytorchsim<direction store>, dram_arg = 0 : i64, '
-             'dram_stride = [1, 32], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}> : '
+             'dram_strides = [1, 32], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}> : '
              '(memref<1024xf32>, index, memref<32x32xf32, 1>, index, index) -> ()\n    return')
     module = Module.parse(_REDUCE.replace("    return", store, 1))
     bufferize.mark_prefetch_operands(module)

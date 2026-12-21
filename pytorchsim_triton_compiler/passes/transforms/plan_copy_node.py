@@ -120,8 +120,8 @@ def held_alone(op, transfers, writers):
     o = next((w for w in writers.get(view_root(op.opview.sram), ()) if w != op), None)
     if o is not None:
         return f"its buffer is written by {o.name} at {o.location} too"
-    if _is_async(op) and any(t != op and _is_async(t) and _sem(t) == _sem(op) for t in transfers):
-        return f"its semaphore {_sem(op)} is signalled by another transfer too"
+    if _is_async(op) and any(t != op and _is_async(t) and _semaphore(t) == _semaphore(op) for t in transfers):
+        return f"its semaphore {_semaphore(op)} is signalled by another transfer too"
     return None
 
 
@@ -146,7 +146,7 @@ def _is_async(op):
     return "async" in op.attributes and BoolAttr(op.attributes["async"]).value
 
 
-def _sem(op):
+def _semaphore(op):
     """The semaphore an async transfer signals: its constant id, else the value."""
     sem = op.opview.sem
     got = _const(sem)
@@ -164,8 +164,8 @@ def whole_load(func, op, transfers):
         return "moved by more than one transfer"
     dram = MemRefType(op.opview.dram.type)
     moved = _moved_count(op)
-    if not dram.has_static_shape or moved != math.prod(dram.shape) or _const(op.opview.dram_idx) != 0:
-        return f"the load moves {moved} elements of {dram} from offset {_const(op.opview.dram_idx)}, not all of it"
+    if not dram.has_static_shape or moved != math.prod(dram.shape) or _const(op.opview.dram_offset) != 0:
+        return f"the load moves {moved} elements of {dram} from offset {_const(op.opview.dram_offset)}, not all of it"
     return None
 
 
@@ -175,10 +175,10 @@ def _moved_count(op):
     from mlir.ir import IntegerAttr
     tx = op.opview
     shape = moved_shape(op)
-    if tx.masked_axes is None:
+    if tx.bounded_dims is None:
         return math.prod(shape)
-    clamp = [_const(v) for v in tx.clamp]
-    axes = [IntegerAttr(a).value for a in tx.masked_axes]
+    clamp = [_const(v) for v in tx.bounds]
+    axes = [IntegerAttr(a).value for a in tx.bounded_dims]
     if None in clamp or len(clamp) != 2 * len(axes):
         return None
     for i, a in enumerate(axes):

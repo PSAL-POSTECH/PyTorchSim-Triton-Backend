@@ -1,4 +1,4 @@
-"""pytorchsim-materialize-spad-buffers: each scratchpad alloc becomes a memref.global in space 1, which
+"""pytorchsim-materialize-scratchpad-buffers: each scratchpad alloc becomes a memref.global in space 1, which
 convert-pytorchsim-to-llvm reserves in .spad, read by a get_global where the alloc stood (its dealloc goes;
 the globals keep the module order pytorchsim-bufferize gave them, the last minted first); then buffers of one
 type whose lives do not
@@ -9,7 +9,7 @@ from ...dialect.pytorchsim import effects_on, is_view_like
 from ..utils.bank_layout import in_scratchpad, is_a_scratchpad_buffer, scratchpad_lives_left
 from ..utils.ir_utils import bounds_lives_only, funcs, is_get_global, is_global, op_of, walk
 from .. import pass_name
-from ..analysis import verify_spad_containment
+from ..analysis import verify_scratchpad_containment
 
 NAME = pass_name(__name__)
 
@@ -18,17 +18,17 @@ SHARED_NOT = "pytorchsim.spad_shared_not"
 _LOOPS = ("affine.for", "scf.for", "scf.while", "scf.parallel", "affine.parallel")
 
 
-class SpadAllocRefused(Exception):
+class ScratchpadAllocRefused(Exception):
     """A scratchpad alloc this pass cannot make a global, or one left after it: a compile error, never
     a heap allocation."""
 
 
 def run(module, **opts):
-    """Every access first checked inside its buffer's slot (verify_spad_containment, before anything is
+    """Every access first checked inside its buffer's slot (verify_scratchpad_containment, before anything is
     placed, unless opts' checked is False), then every function's scratchpad allocs as globals, the entry's
     last first, each at the module's top, then shared by their lives (share_globals)."""
     if opts.get("checked", True):
-        verify_spad_containment.run(module, **opts)
+        verify_scratchpad_containment.run(module, **opts)
     taken = _symbols(module)
     count = 0
     for func in funcs(module):
@@ -36,7 +36,7 @@ def run(module, **opts):
             count = _materialize(module, op, taken, count)
     left = scratchpad_lives_left(module)
     if left:
-        raise SpadAllocRefused(f"a scratchpad buffer is still allocated or freed after {NAME}: {left[0]}")
+        raise ScratchpadAllocRefused(f"a scratchpad buffer is still allocated or freed after {NAME}: {left[0]}")
     share_globals(module)
     return module
 
@@ -68,7 +68,7 @@ def _allocs_of(func):
         if not any(in_scratchpad(r.type) and "allocate" in effects_on(op, r) for r in op.results):
             continue
         if op.operation.block != entry or len(op.results) != 1 or len(op.operands):
-            raise SpadAllocRefused(f"a scratchpad alloc that is not one static buffer at its "
+            raise ScratchpadAllocRefused(f"a scratchpad alloc that is not one static buffer at its "
                                    f"function's entry has no one global to stand for it: {op}")
         got.append(op)
     return got
@@ -81,7 +81,7 @@ def _materialize(module, op, taken, count):
     ends = [op_of(u.owner) for u in v.uses]
     ends = [e for e in ends if "free" in effects_on(e, v)]
     if any(not bounds_lives_only(e) for e in ends):
-        raise SpadAllocRefused(f"an op frees a scratchpad buffer and does more, so it cannot simply "
+        raise ScratchpadAllocRefused(f"an op frees a scratchpad buffer and does more, so it cannot simply "
                                f"go: {ends[0]}")
     while f"spad{count}" in taken:
         count += 1
@@ -171,8 +171,8 @@ def _share(func, top):
         if o.name == pytorchsim.TransferOp.OPERATION_NAME and "async" in o.attributes \
                 and BoolAttr(o.attributes["async"]).value:
             g = _global_of(o.operands[pytorchsim.operand_number(o, "sram")])
-            sem = o.operands[pytorchsim.operand_number(o, "sem")]
-            mine = [w for w in waits if w.operands[0] == sem]
+            semaphore = o.operands[pytorchsim.operand_number(o, "semaphore")]
+            mine = [w for w in waits if w.operands[0] == semaphore]
             for w in mine:
                 touch(g, *life_at(w))
             if not mine:

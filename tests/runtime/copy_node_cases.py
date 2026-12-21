@@ -1,5 +1,5 @@
 """ops_resident_matmul built and timed: the object lists B's copy node (one whole load and its wait), the kernel's TOG
-loads no B, togcheck takes that only as declared, and the timing stage and simulate_shapes count the copy
+reads B held, togcheck takes that only as declared, and the timing stage and simulate_shapes count the copy
 node beside the kernel; stated graph_prefetch () holds nothing, (0,) (A, streamed) stops.
 python3 tests/runtime/copy_node_cases.py        exit 0 iff every case holds"""
 import json
@@ -43,7 +43,7 @@ def the_copy_node_states_b_over_the_lanes_and_the_kernel_its_elf(wd, manifest):
     copy = {e["spad"] for e in tog_record.record_copy_node(wd, node) if e["op"] == "dispatch"}
     kernel = {e["spad"] for e in tog_record.record(wd, ko.shape_args(manifest)) if e["op"] == "dispatch"}
     elf = _measure_spad(ko.artifact(wd, "elf"), toolchain.RISCV_READELF)
-    assert copy == {-(-B_BYTES // lanes)} == {node[ko.SPAD]}, (copy, node)
+    assert copy == {-(-B_BYTES // lanes)} == {node[ko.SCRATCHPAD]}, (copy, node)
     assert kernel == {elf} and elf >= -(-B_BYTES // lanes), (kernel, elf)
 
 
@@ -56,50 +56,30 @@ def the_copy_node_is_one_load_of_b_whole_and_its_wait(wd, manifest):
     assert [e["consume"] for e in events if e["op"] == "barrier"] == [B_BYTES], events
 
 
-def the_kernel_loads_no_b(wd, manifest):
+def the_kernel_loads_no_b_and_reads_its_held_buffer(wd, manifest):
+    held = ko.copy_nodes(manifest)[0]["held_buffer"]
     events = tog_record.record(wd, ko.shape_args(manifest))
     loads = [e for e in events if e["op"] == "dma" and e["dir"] == 0]
     assert loads and all(e["arg"] != B for e in loads), loads
-
-
-def _unread_after(flow, unread):
-    """The buffers a load filled and no call has read since, after `flow` entered with `unread` (a loop runs
-    at least once, a branch takes any arm); asserts that no load fills one of them."""
-    from pytorchsim_triton_compiler.togsim import verify_reads as vr
-    for step in flow:
-        if isinstance(step, vr._Call):
-            unread = unread - set(step.reads)
-            if step.slot is not None:
-                assert not unread & set(step.loads), (sorted(unread & set(step.loads)), step.text)
-                unread = unread | set(step.loads)
-        elif isinstance(step, vr._Branch):
-            unread = frozenset().union(*[_unread_after(arm, unread) for arm in step.arms],
-                                       unread if step.may_skip else ())
-        elif isinstance(step, vr._Loop):
-            entered, left = set(), frozenset()
-            while unread not in entered:
-                entered.add(unread)
-                for body in step.bodies:
-                    unread = _unread_after(body, unread)
-                left |= unread
-            unread = left
-    return unread
+    assert any(held in e["read"] for e in events if e["op"] == "compute"), held
+    assert not any(held in tog_record.writes(e) for e in events), held
 
 
 def each_reload_follows_the_compute_that_read_its_buffer(wd, manifest):
     """Breaks if a streamed load of a kernel that holds an operand is called before the compute that reads what
-    the load before it filled: TOGSim issues in call order and orders nothing by buffer, so in a 16384x4096x4096
-    resident mm such a load would overwrite the one buffer the ELF has for it under its reader. Read on the
-    skeleton, whose ops state the buffers they read and fill (the TOG's calls do not) in the order the
-    work-item calls them."""
-    from pytorchsim_triton_compiler.togsim import build_skeleton as bs
-    from pytorchsim_triton_compiler.togsim import emit_tog
-    from pytorchsim_triton_compiler.togsim import verify_reads as vr
-    ctx, module, *_ = emit_tog._skeleton(wd, tuple(ko.on_chip(manifest)["args"]))
-    with ctx:
-        flow = vr._read_block(bs._kernel_block(module))
-        assert any(c.slot is not None for c in vr._calls(flow)), "the skeleton has no load"
-        _unread_after(flow, frozenset())
+    the load before it filled: 2.0.0 issues in call order and orders nothing by buffer, so in a 16384x4096x4096
+    resident mm such a load would overwrite the one buffer the ELF has for it under its reader."""
+    for item in tog_record._programs(tog_record.record(wd, ko.shape_args(manifest))):
+        last = {}
+        for e in item:
+            if e["op"] == "dma" and e["dir"] == 0:
+                b = e["buf"]
+                assert last.get(b, "read") == "read", (b, item[:12])
+                last[b] = "filled"
+            elif e["op"] == "compute":
+                for b in e["read"]:
+                    if b in last:
+                        last[b] = "read"
 
 
 def togcheck_takes_the_held_read_as_declared(wd, manifest):
@@ -107,7 +87,7 @@ def togcheck_takes_the_held_read_as_declared(wd, manifest):
     assert problems == [], problems
 
 
-def togcheck_refuses_the_held_load_undeclared(wd, manifest):
+def togcheck_refuses_the_held_read_undeclared(wd, manifest):
     with tempfile.TemporaryDirectory() as d:
         for name in os.listdir(wd):
             src = os.path.join(wd, name)
@@ -117,6 +97,8 @@ def togcheck_refuses_the_held_load_undeclared(wd, manifest):
         with open(os.path.join(d, ko.MANIFEST), "w") as fh:
             json.dump({k: v for k, v in manifest.items() if k != ko.COPY_NODES}, fh)
         problems, _ = tog_record.check(d)
+    held = ko.copy_nodes(manifest)[0]["held_buffer"]
+    assert any(f"reads buffer {held}, which nothing" in p for p in problems), problems
     assert any("never emits: dir=0 arg=1" in p for p in problems), problems
 
 
@@ -158,9 +140,9 @@ def the_timing_key_reads_the_copy_node(wd, manifest):
 
 CASES = [the_object_lists_one_copy_node_of_b, the_copy_node_states_b_over_the_lanes_and_the_kernel_its_elf,
          the_copy_node_is_one_load_of_b_whole_and_its_wait,
-         the_kernel_loads_no_b, each_reload_follows_the_compute_that_read_its_buffer,
+         the_kernel_loads_no_b_and_reads_its_held_buffer, each_reload_follows_the_compute_that_read_its_buffer,
          togcheck_takes_the_held_read_as_declared,
-         togcheck_refuses_the_held_load_undeclared, the_elf_keeps_the_one_load_the_copy_node_times, the_timing_stage_counts_the_copy_node,
+         togcheck_refuses_the_held_read_undeclared, the_elf_keeps_the_one_load_the_copy_node_times, the_timing_stage_counts_the_copy_node,
          simulate_shapes_reads_the_launch_and_its_parts, the_timing_key_reads_the_copy_node]
 
 

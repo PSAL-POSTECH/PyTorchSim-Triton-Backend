@@ -50,7 +50,7 @@ def a_wait_keeps_two_loads_apart():
 def an_mvin_into_the_buffer_keeps_two_loads_apart():
     mvin = (f'"pytorchsim.transfer"(%d, %i, %m, %c0, %c0) <{{direction = #pytorchsim<direction load>, '
             f'dram_arg = 0 : i64, '
-            f"dram_stride = [1], {SEG5}}}> : ({DRAM}, index, {BUF}, index, index) -> ()")
+            f"dram_strides = [1], {SEG5}}}> : ({DRAM}, index, {BUF}, index, index) -> ()")
     assert _reads_left(LOAD, mvin) == 2
 
 

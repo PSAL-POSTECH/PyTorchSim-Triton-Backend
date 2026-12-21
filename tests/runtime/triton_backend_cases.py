@@ -230,7 +230,7 @@ def _worker_alignment_hints_are_dropped():
     return "tt.divisibility" not in text, kernel.name
 
 
-def _worker_launch_over_other_extents_gets_a_build_for_them():
+def _worker_launch_over_other_sizes_gets_a_build_for_them():
     import torch
     from triton.runtime import driver
     from triton.backends.pytorchsim.driver import CPUDriver, set_launcher

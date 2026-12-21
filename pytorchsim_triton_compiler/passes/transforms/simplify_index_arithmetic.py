@@ -155,14 +155,14 @@ class _Bounds:
         got = []
         for o in walk(self.func.operation):
             t = o.opview
-            if not isinstance(t, TransferOp) or t.index is not None or t.element_masked or t.cut is not None:
+            if not isinstance(t, TransferOp) or t.gather_indices is not None or t.element_masked or t.delinearize is not None:
                 continue
-            clamp = [const_int(c) for c in t.clamp]
+            clamp = [const_int(c) for c in t.bounds]
             if None in clamp or any(not lo <= 0 < hi for lo, hi in zip(clamp[::2], clamp[1::2])):
                 continue
             numel = self.arg_numels.get(t.dram_arg.value)
-            if numel and self.narrow(t.dram_idx, 0, int(numel) - 1):
-                got.append(t.dram_idx)
+            if numel and self.narrow(t.dram_offset, 0, int(numel) - 1):
+                got.append(t.dram_offset)
         return got
 
     def down(self, v):

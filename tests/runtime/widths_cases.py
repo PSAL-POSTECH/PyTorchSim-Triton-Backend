@@ -120,7 +120,7 @@ def every_dispatch_states_the_elfs_spad(d):
     manifest = ko.read(work)
     elf = _measure_spad(ko.artifact(work, "elf"), toolchain.RISCV_READELF)
     said = sorted({e["spad"] for e in tog_record.record(work, ko.shape_args(manifest)) if e["op"] == "dispatch"})
-    ok = elf > 0 and said == [elf] and manifest[ko.SPAD] == elf
+    ok = elf > 0 and said == [elf] and manifest[ko.SCRATCHPAD] == elf
     return ok, {"elf": elf, "kernel.json": manifest.get(ko.SPAD), "dispatches": said}
 
 

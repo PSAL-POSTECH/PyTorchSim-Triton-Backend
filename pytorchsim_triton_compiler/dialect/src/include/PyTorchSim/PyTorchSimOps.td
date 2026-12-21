@@ -22,44 +22,44 @@ def PyTorchSim_TransferOp : PyTorchSim_Op<"transfer",
      DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "One DMA between DRAM and a scratchpad tile.";
   let description = [{
-    `direction` is load (DRAM into the scratchpad) or store. The scratchpad side is
-    the operand every axis reader relates; the DRAM side carries no layout, only `dram_stride`. A tensor tile and one result is the
+    `direction` is load (DRAM into the scratchpad) or store. The scratchpad side `sram` is
+    the operand every axis reader relates; the DRAM side carries no layout, only `dram_strides`. A tensor tile and one result is the
     form above bufferization, a memref tile and no result the form below.
-    Past the six fixed slots: the gather `index` (read at `offset_stride`), a
-    [low, high] `clamp` per `masked_axes` entry, a runtime `dyn_fill`, one
+    Past the six fixed slots: the `gather_indices` (read at `offset_stride`), a
+    [low, high] `bounds` per `bounded_dims` entry, a runtime `dyn_pad`, one
     `dyn_strides` value per `dyn_stride_axes` entry, a runtime offset stride.
-    A `cut` states an axis's DRAM offset as digits, outer to inner, each a
+    A `delinearize` states an axis's DRAM offset by a basis, outer to inner, each element a
     (radix, stride, modulus, phase) record: the outermost radix 0 is the rest
-    of the axis, a modulus 0 an affine digit, and the axis's `dram_stride` is
-    its inner digit's. A `piece_box` moves only that box of the tile,
-    `dram_idx` addressing its first element; a `cut` is what
-    legalize-transfers turns into such pieces, so the two never meet.
-    A piece clamped on an axis its box bounds is a fill piece: the clamp is
-    static and misses the box, so every element of the box takes the fill.
+    of the axis, a modulus 0 an affine element, and the axis's `dram_strides` entry is
+    its inner element's. A `subview` moves only that rectangle of the tile,
+    `dram_offset` addressing its first element; a `delinearize` is what
+    legalize-transfers turns into such chunks, so the two never meet.
+    A chunk bounded on an axis its subview covers is a pad chunk: the bounds are
+    static and miss the subview, so every element of the subview takes the pad.
     `element_masked`: a mask the box could not state selects among its elements after the move, so
     the box may start anywhere, its first element masked off and its DRAM offset outside the argument.
   }];
-  let arguments = (ins AnyMemRef:$dram, Index:$dram_idx,
-                       AnyType:$sram, Index:$sram_idx,
-                       Index:$sem,
-                       Optional<AnyShaped>:$index,
-                       Variadic<Index>:$clamp,
-                       Optional<I64>:$dyn_fill,
+  let arguments = (ins AnyMemRef:$dram, Index:$dram_offset,
+                       AnyType:$sram, Index:$sram_offset,
+                       Index:$semaphore,
+                       Optional<AnyShaped>:$gather_indices,
+                       Variadic<Index>:$bounds,
+                       Optional<I64>:$dyn_pad,
                        Variadic<I64>:$dyn_strides,
                        Optional<I64>:$dyn_offset_stride,
                        PyTorchSim_DirectionAttr:$direction,
                        I64Attr:$dram_arg,
-                       I64ArrayAttr:$dram_stride,
-                       OptionalAttr<I64ArrayAttr>:$masked_axes,
-                       OptionalAttr<I64Attr>:$masked_fill,
+                       I64ArrayAttr:$dram_strides,
+                       OptionalAttr<I64ArrayAttr>:$bounded_dims,
+                       OptionalAttr<I64Attr>:$pad,
                        OptionalAttr<I64ArrayAttr>:$dyn_stride_axes,
                        OptionalAttr<I64Attr>:$offset_stride,
-                       OptionalAttr<I64Attr>:$indirect_dim,
-                       OptionalAttr<I64ArrayAttr>:$subtile_size,
+                       OptionalAttr<I64Attr>:$gather_dim,
+                       OptionalAttr<I64ArrayAttr>:$chunk_sizes,
                        OptionalAttr<TypedArrayAttrBase<DenseI64ArrayAttr,
-                           "one digit list per tile axis, empty where it is uncut">>:$cut,
+                           "one basis per tile axis, empty where it is not delinearized">>:$delinearize,
                        OptionalAttr<TypedArrayAttrBase<DenseI64ArrayAttr,
-                           "one [lo, hi] per tile axis, empty where the whole axis moves">>:$piece_box,
+                           "one [lo, hi] per tile axis, empty where the whole axis moves">>:$subview,
                        UnitAttr:$dram_bound,
                        UnitAttr:$element_masked,
                        OptionalAttr<BoolAttr>:$async);
@@ -109,18 +109,18 @@ def PyTorchSim_GatherOp : PyTorchSim_Op<"gather", [DestinationStyleOpInterface,
   }];
 }
 
-def PyTorchSim_WaitOp : PyTorchSim_Op<"wait", [PyTorchSim_Landing]> {
-  let summary = "Block until every transfer signalled on `sem` since its last wait has landed.";
+def PyTorchSim_WaitOp : PyTorchSim_Op<"wait", [PyTorchSim_WaitEffects]> {
+  let summary = "Block until every transfer signalled on `semaphore` since its last wait has landed.";
   let description = [{
-    A transfer signals `sem` with the elements it moves; one wait covers every transfer signalled
-    on `sem` since its previous wait, in any completion order, and `amount` is their sum.
-    `landing` names the scratchpad buffers those transfers move into or out of: what the wait reads
+    A transfer signals `semaphore` with the elements it moves; one wait covers every transfer signalled
+    on `semaphore` since its previous wait, in any completion order, and `amount` is their sum.
+    `in_flight_buffers` names the scratchpad buffers those transfers move into or out of: what the wait reads
     and writes of them is the transfers in flight there (InFlight), not one element of their
     data; it is where their lives must still reach.
   }];
-  let arguments = (ins Index:$sem, Index:$amount,
+  let arguments = (ins Index:$semaphore, Index:$amount,
                        Arg<Variadic<AnyMemRef>, "",
-                           [MemRead<PyTorchSim_InFlight>, MemWrite<PyTorchSim_InFlight>]>:$landing);
+                           [MemRead<PyTorchSim_InFlight>, MemWrite<PyTorchSim_InFlight>]>:$in_flight_buffers);
   let hasVerifier = 1;
 }
 

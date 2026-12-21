@@ -4,7 +4,7 @@ destination; a gather inside each lane's bank is the shared vrgather lowering (g
 
 from ...dialect.pytorchsim import GatherOp
 from .pytorchsim_tpu import XluPopOp, XluPushOp, XluSetPatternOp
-from ...passes.utils.bank_layout import bank_depth, bank_view
+from ...passes.utils.bank_layout import get_rows_per_lane, bank_view
 from .gather_in_bank import lower_gather_in_bank
 from ...passes.utils.ir_utils import const_index, elem_bits, transfer_read, transfer_write, walk_ops, zero_of
 from ...passes.utils.vcix import bitcast, i64 as a64, word_vector
@@ -78,7 +78,7 @@ def _block_ops(op):
     return []
 
 
-def _consumer_rows(group, depth):
+def _consumer_rows(group, rows_per_lane):
     """The loop right after `group` that reads a destination and walks the banks a register group of
     rows a trip, in order from the first, touching each destination only at its own rows: (that loop,
     the loads of each destination, whether the loop stores each one, the rows a trip), or None."""
@@ -97,7 +97,7 @@ def _consumer_rows(group, depth):
     if any(trip_count(o) != 1 or loop_bounds(o)[0] != 0 for o in outer):
         return None
     first, end, step = loop_bounds(loop)
-    if first != 0 or end != depth or not step or depth % step:
+    if first != 0 or end != rows_per_lane or not step or rows_per_lane % step:
         return None
     ivs = [o.regions[0].blocks[0].arguments[0] for o in outer + [loop]]
     body = loop.regions[0].blocks[0]
@@ -146,23 +146,23 @@ def _lower_gather(group, lanes, vlen, cap, queue=None, lmul=1):
         if ir.MemRefType(g.operands[0].type).shape[0] > lanes:
             return refuse("gather", g, f"its axis is longer than the {lanes} lanes, so an index may "
                                     "name another register's element")
-    depth = bank_depth(index, lanes)
-    if depth is None or any(bank_depth(v, lanes) != depth for g in group for v in (g.operands[0], g.operands[2])):
+    rows_per_lane = get_rows_per_lane(index, lanes)
+    if rows_per_lane is None or any(get_rows_per_lane(v, lanes) != rows_per_lane for g in group for v in (g.operands[0], g.operands[2])):
         return refuse("gather", op, "its sources, index and destinations are not one bank shape")
     i64, i32 = ir.IntegerType.get_signless(64), ir.IntegerType.get_signless(32)
     ielt = ir.MemRefType(index.type).element_type
-    w = min([depth, lmul * vlen // 64] + [lmul * vlen // register_bits(ir.MemRefType(g.operands[0].type).element_type)
+    w = min([rows_per_lane, lmul * vlen // 64] + [lmul * vlen // register_bits(ir.MemRefType(g.operands[0].type).element_type)
                                           for g in group])
     # The elements a row of every member pushes: a push of each word of the element.
     per_row = sum(crossings_of(elem_bits(ir.MemRefType(g.operands[0].type).element_type))[0] for g in group)
-    consumer = _consumer_rows(group, depth) if queue is not None and depth * per_row <= cap else None
+    consumer = _consumer_rows(group, rows_per_lane) if queue is not None and rows_per_lane * per_row <= cap else None
     if consumer is not None:
         w = consumer[3]
     w = min(w, cap // per_row)
     if w < 1:
         return refuse("gather", op, f"a row of its {len(group)} gathers pushes {per_row} elements, more "
                                     f"than the {cap} slots of the output queue ({OUTPUT_KEY})")
-    groups = [(at, min(w, depth - at)) for at in range(0, depth, w)]
+    groups = [(at, min(w, rows_per_lane - at)) for at in range(0, rows_per_lane, w)]
     with ir.InsertionPoint(op):
         idx_bank = bank_view(index, lanes)
         members = [(bank_view(g.operands[0], lanes), bank_view(g.operands[2], lanes),

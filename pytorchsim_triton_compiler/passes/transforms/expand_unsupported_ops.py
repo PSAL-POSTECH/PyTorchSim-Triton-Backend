@@ -1,17 +1,17 @@
 """pytorchsim-expand-unsupported-ops: no scan, no bodiless extern and no math op that is built from
-others (DERIVE, UPSTREAM_EXPANDS) leaves here; every other math op waits for the machine's lowering."""
+others (EXPAND, UPSTREAM_EXPANDS) leaves here; every other math op waits for the machine's lowering."""
 
 from collections import namedtuple
 
 from ..utils.linear_layout import (
-    compose_reshape, cut_lanes, drop_dims, get_bases, spell, widen, without_idle_registers)
+    compose_reshape, truncate_lanes, drop_dims, get_bases, spell, widen, without_idle_registers)
 from ..utils.ir_utils import elementwise_generic, funcs, int_attr, is_shaped, lanes_of_module, op_of, walk
-from ..utils.math_ops import DERIVE, UPSTREAM_EXPANDS, Native
+from ..utils.math_ops import EXPAND, UPSTREAM_EXPANDS, Native
 
 _SCAN = ("tt.scan", "tt.scan.return", "ttx.cumsum")
 
 FORBIDS = (("tt.extern_elementwise", "tt.gather") + _SCAN
-           + tuple("math." + n for n in sorted(set(DERIVE) | set(UPSTREAM_EXPANDS))))
+           + tuple("math." + n for n in sorted(set(EXPAND) | set(UPSTREAM_EXPANDS))))
 
 _EXTERN_ALIAS = {
     "rcbrtf": "rcbrt", "erfinvf": "erfinv",
@@ -37,7 +37,7 @@ class _Fatal(Exception):
 
 def run(module, **_opts):
     """The externs the linalg lowering left bodiless, derived; upstream's math-expand-ops for the ops it
-    builds; then each math op DERIVE builds, and scans, here. Any other math op waits for the machine."""
+    builds; then each math op EXPAND builds, and scans, here. Any other math op waits for the machine."""
     from mlir.ir import Location
     from mlir.passmanager import PassManager
 
@@ -81,9 +81,9 @@ def _get_canon_of_extern(op):
             f"ExternElementwise converters do not know the symbol -- and "
             f"neither does this pass. Nothing downstream can hold a tt.* "
             f"op: add it to _EXTERN_ALIAS: {op}")
-    if canon not in DERIVE:
+    if canon not in EXPAND:
         raise _Fatal(
-            f"{sym} spells the canon {canon!r}, which DERIVE does not build: add "
+            f"{sym} spells the canon {canon!r}, which EXPAND does not build: add "
             f"the derivation, or, if the symbol IS a math op, map it in "
             f"the linalg lowering's ExternElementwise table: {op}")
     return canon
@@ -105,7 +105,7 @@ def _rewrite_derived_math(func, loc):
     changed = 0
     for op in list(walk(func.operation)):
         name = op.name
-        if not name.startswith("math.") or name.split(".", 1)[1] not in DERIVE:
+        if not name.startswith("math.") or name.split(".", 1)[1] not in EXPAND:
             continue
         new = _build_derivation(op, name.split(".", 1)[1], loc)
         op.results[0].replace_all_uses_with(new)
@@ -192,8 +192,8 @@ def _build_scan_ladder(srcs, axis, rev, combine, loc):
     for k in shifts:
         kc = arith.ConstantOp(idx, IntegerAttr.get(idx, n - k if rev
                                                    else k)).result
-        here = _build_scan_cut(tile, bufs, home)
-        back = _build_scan_cut(tile, bufs, home + k if rev else home - k)
+        here = _build_scan_truncate(tile, bufs, home)
+        back = _build_scan_truncate(tile, bufs, home + k if rev else home - k)
 
         def step(*args, kc=kc):
             """One rung: combine this slice with the shifted one, and keep the combined value only
@@ -207,7 +207,7 @@ def _build_scan_ladder(srcs, axis, rev, combine, loc):
 
         res = elementwise_generic(here + back, elems, step, loc, shape)
         bufs = _build_scan_put(tile, res, bufs)
-    return _build_scan_cut(tile, bufs, home)
+    return _build_scan_truncate(tile, bufs, home)
 
 
 def _get_hillis_steele_shifts(n):
@@ -223,12 +223,12 @@ def _get_encoding_of(v):
     return RankedTensorType(v.type).encoding
 
 
-def _get_widened_encoding(enc, axis, extent):
+def _get_widened_encoding(enc, axis, size):
     from mlir.ir import Attribute
     bases = get_bases(enc) if enc is not None else None
     if bases is None:
         return enc
-    return Attribute.parse(spell(widen(bases, axis, extent)))
+    return Attribute.parse(spell(widen(bases, axis, size)))
 
 
 def _build_empty(shape, elem, enc):
@@ -247,7 +247,7 @@ def _get_scan_offsets(t, offset):
     return ([0] * t.axis + [offset] + [0] * (t.rank - t.axis - 1))
 
 
-def _build_scan_cut(t, bufs, offset):
+def _build_scan_truncate(t, bufs, offset):
     from mlir.dialects import tensor
     return [tensor.ExtractSliceOp(ty, b, [], [], [],
                                   _get_scan_offsets(t, offset), t.shape, t.ones).result
@@ -271,7 +271,7 @@ def _build_blocked_scan(srcs, axis, rev, combine, loc, base):
     fold_bases = compose_reshape(bases, shape, folded)
     fold = Attribute.parse(spell(fold_bases))
     per_row_enc = Attribute.parse(spell(without_idle_registers(drop_dims(fold_bases, [axis + 1]))))
-    tot_enc = Attribute.parse(spell(without_idle_registers(cut_lanes(fold_bases, axis + 1, 1))))
+    tot_enc = Attribute.parse(spell(without_idle_registers(truncate_lanes(fold_bases, axis + 1, 1))))
     wide = [tensor.ExpandShapeOp(RankedTensorType.get(folded, e, fold), v, groups, [],
                                  folded).result for v, e in zip(srcs, elems)]
     inner = _build_scan(wide, axis + 1, rev, combine, loc, base)
@@ -319,7 +319,7 @@ def _build_scan_shift(vals, axis, rev):
                      [1] * len(shape))
     wide_enc = _get_widened_encoding(enc, axis, shape[axis] + 1)
     bufs = _build_scan_put(tile, vals, [_build_empty(tile.wide, e, wide_enc) for e in elems])
-    return _build_scan_cut(tile, bufs, home + 1 if rev else home - 1)
+    return _build_scan_truncate(tile, bufs, home + 1 if rev else home - 1)
 
 
 def _get_scan_combiner(op):
@@ -354,7 +354,7 @@ def _get_scan_combiner(op):
 
 def _build_derivation(op, canon, loc):
     from mlir.ir import InsertionPoint, ShapedType
-    arity, rule = DERIVE[canon]
+    arity, rule = EXPAND[canon]
     args, res = list(op.operands), op.results[0]
     if len(args) != arity:
         raise _Fatal(f"{op.name} takes {arity} operands here, got {len(args)}: {op}")

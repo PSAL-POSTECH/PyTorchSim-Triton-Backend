@@ -102,7 +102,7 @@ class Ctx:
         self.order_kept = None   # ((lmul, loop_lmul, dot_lmul), cycles) the interleaved order settled at
         self.order_tried = False  # the retry timed the lowering's order beside the interleaved one
         self.dump_passes = dump_passes_asked()  # each pass's IR to 08-passes/, 09-passes/
-        self.grid_bound = tuple(getattr(spec, "grid", ()))  # the extent per axis the compile assumes
+        self.grid_bound = tuple(getattr(spec, "grid", ()))  # the size per axis the compile assumes
         self.tool_reuse = {}     # _reuse_key -> what that call left (outputs, stdout, stderr): start_tool
         os.makedirs(self.workdir, exist_ok=True)
         self.log_path = os.path.join(self.workdir, "stage.log")

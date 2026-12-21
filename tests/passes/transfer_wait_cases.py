@@ -19,7 +19,7 @@ module {{
     %s = memref.get_global @spad : memref<8x16xf32, 1>
     "pytorchsim.transfer"(%x, %c0, %s, %c0, %c0) <{{async = true, direction = #pytorchsim<direction load>,
         dram_arg = 0 : i64,
-        dram_stride = [16, 1]{subtile}, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}>
+        dram_strides = [16, 1]{subtile}, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}>
         : (memref<65536xf32>, index, memref<8x16xf32, 1>, index, index) -> ()
     %z = arith.constant 0.0 : f32
     %r = affine.for %i = 0 to 8 iter_args(%acc = %z) -> (f32) {{
@@ -59,11 +59,11 @@ def a_whole_transfer_takes_one_wait_before_the_loop_that_reads_it():
 def a_subtiled_transfer_takes_its_semaphore_and_one_wait_for_what_it_signals():
     """Breaks if pytorchsim-place-transfer-waits leaves the transfer on the semaphore it came with, waits on
     another one, or waits for other than what the transfer signals (moved_shape: its 4x16 subtile)."""
-    tx, waits = _run(", subtile_size = [4, 16]")
-    sem = tx.operands[pytorchsim.operand_number(tx, "sem")]
+    tx, waits = _run(", chunk_sizes = [4, 16]")
+    semaphore = tx.operands[pytorchsim.operand_number(tx, "semaphore")]
     assert len(waits) == 1, waits
-    assert sem != tx.operands[pytorchsim.operand_number(tx, "dram_idx")], "semaphore not assigned"
-    assert waits[0].opview.sem == sem, (waits[0], sem)
+    assert semaphore != tx.operands[pytorchsim.operand_number(tx, "dram_offset")], "semaphore not assigned"
+    assert waits[0].opview.semaphore == semaphore, (waits[0], semaphore)
     assert _amount(waits[0]) == 4 * 16, _amount(waits[0])
 
 
@@ -77,7 +77,7 @@ module {
         : memref<8x16xf32, 1> to memref<8x16xf32, strided<[16, 1]>, 1>
     "pytorchsim.transfer"(%x, %c0, %v, %c0, %c0) <{async = true, direction = #pytorchsim<direction load>,
         dram_arg = 0 : i64,
-        dram_stride = [16, 1], subtile_size = [4, 16],
+        dram_strides = [16, 1], chunk_sizes = [4, 16],
         operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
         : (memref<65536xf32>, index, memref<8x16xf32, strided<[16, 1]>, 1>, index, index) -> ()
     %r = affine.load %v[0, 0] : memref<8x16xf32, strided<[16, 1]>, 1>
@@ -97,7 +97,7 @@ def a_subtiled_transfers_wait_lands_in_the_buffer_its_tile_views():
     ops = list(ir_utils.walk(module.operation))
     spad = [o for o in ops if o.name == "memref.get_global"][0].results[0]
     waits = [o for o in ops if o.name == WaitOp.OPERATION_NAME]
-    assert len(waits) == 1 and list(waits[0].opview.landing) == [spad], waits
+    assert len(waits) == 1 and list(waits[0].opview.in_flight_buffers) == [spad], waits
 
 
 _LOOPED = """
@@ -110,7 +110,7 @@ module {{
       linalg.fill ins(%z : f32) outs(%s : memref<8x16xf32, 1>)
       "pytorchsim.transfer"(%y, %c0, %s, %c0, %c0) <{{async = true,
           direction = #pytorchsim<direction store>, dram_arg = 0 : i64,
-          dram_stride = [16, 1], subtile_size = [4, 16],
+          dram_strides = [16, 1], chunk_sizes = [4, 16],
           operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}>
           : (memref<65536xf32>, index, memref<8x16xf32, 1>, index, index) -> ()
     {loop_close}
@@ -151,7 +151,7 @@ def a_looped_store_waits_before_the_next_trips_writer_and_once_more_before_its_f
     i = after.index(tail[0])
     assert after[i + 1].name == "memref.dealloc", after[i + 1]
     assert _amount(tail[0]) == 4 * 16 == _amount(inner[0]), (_amount(tail[0]), _amount(inner[0]))
-    assert list(tail[0].opview.landing) == [ops[[o.name for o in ops].index("memref.alloc")].results[0]]
+    assert list(tail[0].opview.in_flight_buffers) == [ops[[o.name for o in ops].index("memref.alloc")].results[0]]
 
 
 def a_store_no_writer_follows_waits_before_its_buffers_free():
@@ -185,10 +185,10 @@ module {
     %a = memref.get_global @a : memref<8x16xf32, 1>
     %b = memref.get_global @b : memref<8x16xf32, 1>
     "pytorchsim.transfer"(%x, %c0, %a, %c0, %c0) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : i64,
-        dram_stride = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
+        dram_strides = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
         : (memref<65536xf32>, index, memref<8x16xf32, 1>, index, index) -> ()
     "pytorchsim.transfer"(%x, %c0, %b, %c0, %c0) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : i64,
-        dram_stride = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
+        dram_strides = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
         : (memref<65536xf32>, index, memref<8x16xf32, 1>, index, index) -> ()
     %u = affine.load %a[0, 0] : memref<8x16xf32, 1>
     %v = arith.addf %u, %u : f32
@@ -220,10 +220,10 @@ module {
     %i = memref.get_global @i : memref<8xi64, 1>
     %g = memref.get_global @g : memref<8x16xf32, 1>
     "pytorchsim.transfer"(%y, %c0, %i, %c0, %c0) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 1 : i64,
-        dram_stride = [1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
+        dram_strides = [1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
         : (memref<65536xi64>, index, memref<8xi64, 1>, index, index) -> ()
     "pytorchsim.transfer"(%x, %c0, %g, %c0, %c0, %i) <{async = true,
-        direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_stride = [0, 1], indirect_dim = 0 : i64,
+        direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_strides = [0, 1], gather_dim = 0 : i64,
         offset_stride = 16 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 1, 0, 0, 0, 0>}>
         : (memref<65536xf32>, index, memref<8x16xf32, 1>, index, index, memref<8xi64, 1>) -> ()
     %u = affine.load %g[0, 0] : memref<8x16xf32, 1>
@@ -254,7 +254,7 @@ module {
     %s = memref.get_global @spad : memref<8x16xf32, 1>
     "pytorchsim.transfer"(%x, %c0, %s, %c0, %c0) <{async = true, direction = #pytorchsim<direction load>,
         dram_arg = 0 : i64,
-        dram_stride = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
+        dram_strides = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
         : (memref<65536xf32>, index, memref<8x16xf32, 1>, index, index) -> ()
     %r = scf.if %p -> (f32) {
       %a = affine.load %s[0, 0] : memref<8x16xf32, 1>
@@ -271,7 +271,7 @@ module {
 
 def a_tile_both_arms_of_a_branch_read_is_waited_before_the_branch():
     """Breaks if the wait sits in the arm holding the first read: the other arm reads the tile unwaited,
-    and its work-item ends with the load in flight (togsim.hpp refuses the TOG)."""
+    and its program ends with the load in flight (togsim.hpp refuses the TOG)."""
     from mlir.ir import Module
     module = Module.parse(_BRANCHED)
     _KEPT.append(module)

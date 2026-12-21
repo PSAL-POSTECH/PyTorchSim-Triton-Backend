@@ -3,7 +3,7 @@ decided, a broadcast included; a cast is re-made at each reader, an op only a re
 reduce's body, and two reduces of one tile are one walk, so no made tile is written to the scratchpad and read
 back and no tile is read twice for a reduce."""
 
-from ..utils.bank_layout import is_one_bank
+from ..utils.bank_layout import is_uniform_shape
 from ..utils.ir_utils import attrs_of, funcs, int_array, name_of, op_of, parallel_iterator, rank_of, walk
 
 FENCE = "pytorchsim.fusion_fence"
@@ -337,7 +337,7 @@ def folds_lanes(red):
     as a move across them, so no walk takes it into its body."""
     from mlir.ir import ShapedType
     shape = list(ShapedType(red.operands[0].type).shape)
-    return 0 in list(int_array(red.attributes["dimensions"])) and not is_one_bank(shape)
+    return 0 in list(int_array(red.attributes["dimensions"])) and not is_uniform_shape(shape)
 
 
 def _rewrite_readers_into_producers(func):

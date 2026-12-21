@@ -1,9 +1,12 @@
-"""dep_analysis.py -- the buffers each TOG node reads and writes."""
+"""dep_analysis.py -- the buffers each TOG node reads and writes, and the edges they make."""
+import sys
+
 from ..dialect import pytorchsim
 from ..dialect.pytorchsim import TransferOp, is_load
 from ..passes.utils.bank_layout import in_scratchpad, is_a_scratchpad_buffer
 from ..passes.utils.ir_utils import ends_lifetime, is_memref
-from .build_tog import ir
+from .build_tog import CORE, COMPUTE_TYPE_NAME, TogBuilder, ir
+from . import build_skeleton as _bs
 
 
 def _carried_into(arg):
@@ -101,6 +104,23 @@ def buffer_of(memref_val):
     return None
 
 
+def buffer_order(pos):
+    """A sort key over buffer_of's keys: CORE and globals by name, then allocated buffers in the
+    order `pos` (op -> walk position) puts the ops allocating them."""
+    at = {getattr(o, "operation", o): k for o, k in pos.items()}
+
+    def key(b):
+        return (0, b, 0) if isinstance(b, str) else (1, "", at.get(b.owner.operation, 1 << 30))
+    return key
+
+
+def _label(b, pos):
+    """A buffer_of key as text for a log: a global's symbol, or where its allocation stands."""
+    if isinstance(b, str):
+        return b
+    return f"alloc@{buffer_order(pos)(b)[2]}"
+
+
 def _skips(op, mrefs):
     """Does `op` only end the lives of the buffers it takes (ends_lifetime), touching no data?"""
     return all(ends_lifetime(op, v) for v in mrefs)
@@ -113,6 +133,8 @@ _STORE_OPS = {"vector.transfer_write", "affine.vector_store", "vector.store",
 _IGNORE_OPS = {"memref.extract_aligned_pointer_as_index",
                "scf.for", "scf.while", "affine.for", "scf.if",
                "scf.yield", "affine.yield", "scf.condition", "func.return"}
+
+
 
 
 def _walk_compute_ops(cn):
@@ -178,6 +200,98 @@ def _rw_buffers_of_compute(cn):
     return list(reads), list(writes)
 
 
+def _dma_buffer(builder, dma_node):
+    try:
+        f = builder._dma_start_fields(dma_node.op)
+    except Exception:
+        return None
+    val = f["dst"] if not dma_node.is_write else f["src"]
+    return buffer_of(val)
+
+
 def compute_buffers(cn):
-    """(read_buffers, write_buffers) for one segment: the scratchpad buffers its ops touch."""
-    return _rw_buffers_of_compute(cn)
+    """(read_buffers, write_buffers) for one compute node: the scratchpad globals its ops touch, and
+    CORE, which orders it after the core's previous compute node."""
+    reads, writes = _rw_buffers_of_compute(cn)
+    return reads + [CORE], writes + [CORE]
+
+
+def analyze(module):
+    """(nodes, edges) of the TOG: each node's buffers, and an edge from a reader
+    to the last writer of what it reads."""
+    builder = TogBuilder()
+    _bs._build(module, builder)
+
+    nodes = []
+    dma_nodes = [dn for dn in dict.fromkeys(_bs._collect_dma_nodes(builder).values())
+                 if hasattr(dn, "is_write")]
+    for dn in dma_nodes:
+        buf = _dma_buffer(builder, dn)
+        nodes.append({
+            "kind": "STORE" if dn.is_write else "LOAD",
+            "buf": buf, "arg": str(dn.base_addr),
+            "reads": [buf] if dn.is_write else [],
+            "writes": [buf] if not dn.is_write else [],
+            "node": dn,
+        })
+    for cn in builder.compute_nodes:
+        if not cn.operations:
+            continue
+        creads, cwrites = compute_buffers(cn)
+        nodes.append({
+            "kind": COMPUTE_TYPE_NAME[cn.compute_type],
+            "reads": creads,
+            "writes": cwrites,
+            "node": cn,
+            "compute_type": cn.compute_type,
+        })
+
+    pos = {}
+    idx = [0]
+    def _index(op):
+        pos[op] = idx[0]; idx[0] += 1
+        for r in op.regions:
+            for b in r.blocks:
+                for o in b.operations:
+                    _index(o)
+    _index(module.operation)
+    def _key(n):
+        node = n["node"]
+        op = getattr(node, "op", None) or (node.operations[0] if getattr(node, "operations", None) else None)
+        return pos.get(op, 1 << 30)
+    nodes.sort(key=_key)
+
+    edges = []
+    last_writer = {}
+    order = buffer_order(pos)
+    for i, n in enumerate(nodes):
+        for b in sorted(n["reads"], key=order):
+            if b in last_writer:
+                edges.append((i, last_writer[b], f"reads {_label(b, pos)}"))
+        for b in n["writes"]:
+            last_writer[b] = i
+    return nodes, edges
+
+
+def _main():
+    """Command line: print the nodes and edges of one post-vcix .mlir."""
+    path = sys.argv[1]
+    ctx = ir.Context(); ctx.allow_unregistered_dialects = True
+    with ctx:
+        module = ir.Module.parse(open(path).read(), ctx)
+        nodes, edges = analyze(module)
+        pos = {}
+        for k, o in enumerate(_bs.walk_ops(module.body)):
+            pos[o.operation] = k
+    print("=== nodes ===")
+    for i, n in enumerate(nodes):
+        r = ",".join(_label(b, pos) for b in sorted(n["reads"], key=buffer_order(pos))) or "-"
+        w = ",".join(_label(b, pos) for b in sorted(n["writes"], key=buffer_order(pos))) or "-"
+        print(f"  #{i:<2} {n['kind']:<16} reads[{r}] writes[{w}]")
+    print("=== edges (consumer -> producer) ===")
+    for c, p, why in edges:
+        print(f"  #{c} ({nodes[c]['kind']}) -> #{p} ({nodes[p]['kind']})   [{why}]")
+
+
+if __name__ == "__main__":
+    _main()

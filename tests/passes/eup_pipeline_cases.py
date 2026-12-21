@@ -338,7 +338,7 @@ def a_copy_out_of_what_a_trip_stored_stays_after_the_store():
 
 def a_read_of_what_a_trip_stored_stays_after_the_store():
     # Each trip stores a partial into a staging buffer and reads it back to add the next, as a template's
-    # epilogue sums the K pieces of two MXUs: the pipelined body must keep that read after the store.
+    # epilogue sums the K chunks of two MXUs: the pipelined body must keep that read after the store.
     body = """func.func @f() {
   %m = memref.alloc() : memref<256xf32>
   %s = memref.alloc() : memref<32xf32>

@@ -1,4 +1,4 @@
-"""pytorchsim-materialize-spad-buffers' sharing: scratchpad buffers of one type whose lives do not overlap
+"""pytorchsim-materialize-scratchpad-buffers' sharing: scratchpad buffers of one type whose lives do not overlap
 share one global; overlapping ones, or of another type, keep their own.
     python3 tests/passes/share_spad_buffers_cases.py        exit 0 iff every case holds"""
 import os
@@ -9,7 +9,7 @@ from pytorchsim_triton_compiler import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
-from pytorchsim_triton_compiler.passes.transforms import materialize_spad_buffers as share
+from pytorchsim_triton_compiler.passes.transforms import materialize_scratchpad_buffers as share
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 
 _HEAD = """module {
@@ -87,7 +87,7 @@ def a_loop_that_touches_a_buffer_is_its_life_whole():
 
 _TX = ('"pytorchsim.transfer"(%d, %c0, %a, %c0, %s) <{async = true, '
        'direction = #pytorchsim<direction store>, dram_arg = 1 : i64, '
-       'dram_stride = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}> '
+       'dram_strides = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}> '
        ': (memref<128xf32>, index, memref<8x16xf32, 1>, index, index) -> ()')
 
 

@@ -79,12 +79,11 @@ def _move_cost(chosen, src, dst, lanes, moved, per_cycle):
 
 def _absorbed_into_its_load(op, move_cost):
     """The copy done by the one plain DMA load that fills its source, restated into its destination
-    (renumbered_per_axis), when that load's extra pieces cost less than the move; True when it was. A
-    piece costs the cycles it holds the engine (dma_load_latency_cycles), and at least the one it issues
-    in: a core issues one instruction a cycle (TOGSim docs/tog-abi.md). The source buffer and its load go."""
+    (renumbered_per_axis), when that load's extra chunks at dma_load_latency_cycles each cost less
+    than the move; True when it was. The source buffer and its load go."""
     from mlir.ir import InsertionPoint, Operation
     from ...driver import machine
-    from ...passes.utils.descriptor import read_cut, runs_of
+    from ...passes.utils.descriptor import read_delinearization, contiguous_ranges
     from ...passes.utils.ir_utils import attrs_of, int_array, producer
     latency = machine.subtarget().dma_load_latency_cycles
     src, dst = op.operands[0], op.operands[1]
@@ -102,10 +101,10 @@ def _absorbed_into_its_load(op, move_cost):
     with InsertionPoint(op):
         new = Operation.create(pytorchsim.TransferOp.OPERATION_NAME, operands=operands,
                                attributes=attrs)
-    cut, shape = read_cut(new) or {}, list(dst.type.shape)
-    stride = list(int_array(new.attributes["dram_stride"]))
-    pieces = math.prod(len(runs_of(digits, shape[d], stride[d])) for d, digits in cut.items())
-    if (pieces - 1) * max(latency, 1) >= move_cost:
+    cut, shape = read_delinearization(new) or {}, list(dst.type.shape)
+    stride = list(int_array(new.attributes["dram_strides"]))
+    chunks = math.prod(len(contiguous_ranges(basis, shape[d], stride[d])) for d, basis in cut.items())
+    if (chunks - 1) * latency >= move_cost:
         new.erase()
         return False
     alloc = producer(src)
@@ -118,7 +117,7 @@ def _absorbed_into_its_load(op, move_cost):
     return True
 
 
-_LOAD_ONLY = ("cut", "indirect_dim", "subtile_size", "dyn_stride_axes", "offset_stride", "piece_box")
+_LOAD_ONLY = ("delinearize", "gather_dim", "chunk_sizes", "dyn_stride_axes", "offset_stride", "subview")
 
 
 def _sole_plain_load(op):
@@ -138,7 +137,7 @@ def _sole_plain_load(op):
     if (load.operands[2] != src or not pytorchsim.is_load(load)
             or any(a in load.attributes for a in _LOAD_ONLY) or any(
                 pytorchsim.operand_number(load, a) != pytorchsim.operand_number(load, b)
-                for a, b in (("index", "clamp"), ("dyn_strides", "dyn_offset_stride")))
+                for a, b in (("gather_indices", "bounds"), ("dyn_strides", "dyn_offset_stride")))
             or pytorchsim.operand_number(load, "dyn_offset_stride") != len(load.operands)
             or load.block != op.operation.block):
         return None

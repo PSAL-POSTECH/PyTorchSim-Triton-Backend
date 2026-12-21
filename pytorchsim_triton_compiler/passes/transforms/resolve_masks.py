@@ -1,7 +1,7 @@
 """pytorchsim-resolve-masks: tts -> tts. After it every access says what it moves, so convert-tts-to-pytorchsim
-converts it without judging a mask: a read's element mask is a select after a box read, a write's an aliasing-aware
-box read-modify-write, a gather's a select over its offsets, a box stays inside its tensor. Refuses a masked store
-on a structured address that cannot be a box write and a box that starts before its tensor."""
+converts it without judging a mask: a read's element mask is a select after a subview read, a write's an aliasing-aware
+subview read-modify-write, a gather's a select over its offsets, a subview stays inside its tensor. Refuses a masked store
+on a structured address that cannot be a subview write and a subview that starts before its tensor."""
 
 import itertools
 import math
@@ -11,7 +11,7 @@ from ..utils.ir_utils import (
     GATHER_MASK, GATHER_OTHER, GATHER_OFF, GATHER_PTR, GS_MASK_SEG, elem_type, funcs, gather, int_array, int_attr,
     name_of, op_of, operand_segments, splat, walk, zero_of)
 from ..utils.tts_access import (
-    GATHER_PTR_OP, KDYN, MAX_WRAP_PIECES, Fatal, build_read_park, build_select, get_base_offset, get_descriptor,
+    GATHER_PTR_OP, KDYN, MAX_WRAP_CHUNKS, Fatal, build_read_masked_offset, build_select, get_base_offset, get_descriptor,
     get_dram_arg, get_dram_strides, get_flat_shape, get_gather_ptr_facts, get_int, get_mask_window,
     get_operand_at_segment, get_ptr_op, get_steps, is_buffer, split_access_operands)
 
@@ -20,29 +20,29 @@ MARKERS = ("tts.load", "tts.store", "tts.gather", "tts.scatter")
 
 _GS_ATTRS = ("gather_scatter_dim", "sizes", "static_offsets",
              "static_shape", "static_strides")
-_MASK_BOX = ("static_mask_dims", "static_mask_lows")
+_MASK_SUBVIEW = ("static_mask_dims", "static_mask_lows")
 ELEMENT_MASKED = "torchsim.element_masked"
 """On the box load _rewrite_elem_mask leaves: its mask is a select after the move; the transfer's `element_masked`."""
 WRAPS_PAST_THE_MASK = "torchsim.wraps_past_the_mask"
 """On an access through a make_tptr: the axes whose wrap only moves masked elements, so they are plain axes."""
-BOX_FLOOR = "torchsim.box_floor"
-"""On an element-masked box load: [axis, stride], the one moving axis whose positions before the tensor take the fill."""
+SUBVIEW_FLOOR = "torchsim.box_floor"
+"""On an element-masked subview load: [axis, stride], the one moving axis whose positions before the tensor take the fill."""
 
 
-class MaskedStoreNotABox(Fatal, Refusal):
-    """A masked store on a structured address whose box cannot be read-modified-written."""
+class MaskedStoreNotASubview(Fatal, Refusal):
+    """A masked store on a structured address whose subview cannot be read-modified-written."""
     reason = Reason.MASKED_STORE_NOT_A_BOX
 
 
-class MaskedBoxBeforeTensor(Fatal, Refusal):
-    """An element-masked box read of several moving axes that starts before its tensor."""
+class MaskedSubviewBeforeTensor(Fatal, Refusal):
+    """An element-masked subview read of several moving axes that starts before its tensor."""
     reason = Reason.MASKED_BOX_BEFORE_TENSOR
 
 
 def run(module, arg_numels=None, **opts):
-    """The table of contents, in the file's order: 1 boxes over the launch, 2 boxes inside their tensors, 3 read
-    masks into selects, 4 write masks into box read-modify-writes, 5 boxes over gathered rows, 6 the facts a
-    structured box hands down, 7 the check that nothing is left unresolved."""
+    """The table of contents, in the file's order: 1 subviews over the launch, 2 subviews inside their tensors, 3 read
+    masks into selects, 4 write masks into subview read-modify-writes, 5 subviews over gathered rows, 6 the facts a
+    structured subview hands down, 7 the check that nothing is left unresolved."""
     from mlir.ir import Location
 
     if arg_numels is None:
@@ -50,28 +50,28 @@ def run(module, arg_numels=None, **opts):
                     "DRAM args (the memref<*xf32> params are unranked).")
     loc = Location.unknown()
     with loc:
-        _rewrite_boxes_known_over_the_grid(module, opts.get("grid"))
-        _rewrite_boxes_into_their_tensors(module, arg_numels)
+        _rewrite_subviews_known_over_the_grid(module, opts.get("grid"))
+        _rewrite_subviews_into_their_tensors(module, arg_numels)
         _rewrite_read_masks(module, loc)
         _rewrite_write_masks(module, arg_numels, loc)
-        _rewrite_boxes_over_gathered_rows(module)
-        _rewrite_structured_boxes(module, opts.get("grid"))
-        _check_masks_resolved(module)
+        _rewrite_subviews_over_gathered_rows(module)
+        _rewrite_structured_subviews(module, opts.get("grid"))
+        _verify_masks_resolved(module)
     return module
 
 
-def _rewrite_boxes_known_over_the_grid(module, grid):
-    """A box end the launch decides becomes static: a dim or low that keeps one value at every program id below
+def _rewrite_subviews_known_over_the_grid(module, grid):
+    """A subview end the launch decides becomes static: a dim or low that keeps one value at every program id below
     the grid's bound takes it, so a numel mask that never cuts (Inductor's `x < N` where the block divides N)
-    leaves no runtime clamp. An end that varies with the id, or moves with two axes, stays as it is."""
+    leaves no runtime bounds. An end that varies with the id, or moves with two axes, stays as it is."""
     for func in funcs(module):
         for op in list(walk(func.operation)):
             if name_of(op) in ("tts.load", "tts.store") and "static_mask_dims" in op.attributes:
-                _rewrite_box_ends_known(op, grid)
+                _rewrite_subview_ends_known(op, grid)
 
 
-def _rewrite_box_ends_known(access_op, grid):
-    """Rebuild `access_op` with every box end the grid decides made static; nothing is built if none is."""
+def _rewrite_subview_ends_known(access_op, grid):
+    """Rebuild `access_op` with every subview end the grid decides made static; nothing is built if none is."""
     from mlir.ir import DenseI32ArrayAttr, DenseI64ArrayAttr, InsertionPoint, Operation
     dims, lows, _, _ = split_access_operands(access_op)
     seg = operand_segments(access_op)
@@ -116,11 +116,11 @@ def _get_ends_known(static, values, grid, least):
     return out, kept
 
 
-def _rewrite_boxes_into_their_tensors(module, arg_numels):
+def _rewrite_subviews_into_their_tensors(module, arg_numels):
     for func in funcs(module):
         for op in walk(func.operation):
             if name_of(op) == "tts.load" and _has_element_mask(op):
-                _fold_the_argument_into_the_box(op, arg_numels)
+                _fold_the_argument_into_the_subview(op, arg_numels)
 
 
 def _rewrite_read_masks(module, loc):
@@ -144,7 +144,7 @@ def _rewrite_write_masks(module, arg_numels, loc):
             _rewrite_store_elem_mask(arg_numels, tensor_args, op, loc)
 
 
-def _rewrite_boxes_over_gathered_rows(module):
+def _rewrite_subviews_over_gathered_rows(module):
     for func in funcs(module):
         for op in walk(func.operation):
             if name_of(op) not in ("tts.load", "tts.store"):
@@ -156,10 +156,10 @@ def _rewrite_boxes_over_gathered_rows(module):
             if gs_mask is None:
                 continue
             _refuse_read_mask_on_pointer(gs, op)
-            _open_box_over_gathered(op, sizes, int_attr(gs, "gather_scatter_dim"))
+            _open_subview_over_gathered(op, sizes, int_attr(gs, "gather_scatter_dim"))
 
 
-def _rewrite_structured_boxes(module, grid):
+def _rewrite_structured_subviews(module, grid):
     from mlir.ir import DenseI64ArrayAttr
     from ..utils.liveness import program_ids
 
@@ -173,7 +173,7 @@ def _rewrite_structured_boxes(module, grid):
             sdims = {d for d, k in enumerate(get_steps(ptr)) if k}
             wdims = {d for d, w in enumerate(wrap) if not (isinstance(w, int) and w == 0)}
             past = _get_wraps_past_the_mask(op, sizes, strides, offsets, wrap, wdims - sdims)
-            _check_mask_leaves_box(op, split_access_operands(op)[3])
+            _verify_mask_leaves_subview(op, split_access_operands(op)[3])
             if past:
                 op.attributes[WRAPS_PAST_THE_MASK] = DenseI64ArrayAttr.get(sorted(past))
             if wdims - past or sdims or get_flat_shape(ptr) is not None:
@@ -183,10 +183,10 @@ def _rewrite_structured_boxes(module, grid):
                 known, op, sizes, get_dram_strides(sizes, strides),
                 list(offsets) + ([] if base is None else [base]))
             if floor is not None:
-                op.attributes[BOX_FLOOR] = DenseI64ArrayAttr.get(list(floor))
+                op.attributes[SUBVIEW_FLOOR] = DenseI64ArrayAttr.get(list(floor))
 
 
-def _check_masks_resolved(module):
+def _verify_masks_resolved(module):
     for op in walk(module.operation):
         name = name_of(op)
         if name == "tts.load" and _has_element_mask(op):
@@ -205,7 +205,7 @@ def _has_element_mask(access_op):
     return len(seg) >= 5 and bool(seg[4])
 
 
-def _fold_the_argument_into_the_box(load_op, arg_numels):
+def _fold_the_argument_into_the_subview(load_op, arg_numels):
     from mlir.ir import DenseI64ArrayAttr
     ptr = get_ptr_op(load_op)
     if ptr.name != "tts.make_tptr":
@@ -338,7 +338,7 @@ def _rewrite_gs_mask(load_op, loc):
         ops = list(gs.operands)
         idx_at = sum(gseg[:1])
         idx = ops[idx_at]
-        ops[idx_at] = build_select(mask, idx, splat(_build_parked_index(gs, idx, loc), idx, loc), loc)
+        ops[idx_at] = build_select(mask, idx, splat(_build_masked_offset_index(gs, idx, loc), idx, loc), loc)
         bare_ptr = Operation.create(
             "tts.make_gather_scatter_tptr", results=[gs.results[0].type],
             operands=ops[:mask_at] + ops[mask_at + 1:],
@@ -367,16 +367,16 @@ def _rewrite_gs_mask(load_op, loc):
     return True
 
 
-def _build_parked_index(gs, idx, loc):
-    """The index a masked-off row of `gs` reads, parked by build_read_park against the gather's base."""
+def _build_masked_offset_index(gs, idx, loc):
+    """The index a masked-off row of `gs` reads, pointed at its masked offset, by build_read_masked_offset against the gather's base."""
     _, _, strides, _, _, _, base = get_gather_ptr_facts(gs)
-    return build_read_park(base, strides[int_attr(gs, "gather_scatter_dim")], elem_type(idx), loc)
+    return build_read_masked_offset(base, strides[int_attr(gs, "gather_scatter_dim")], elem_type(idx), loc)
 
 
 def _rewrite_store_elem_mask(arg_numels, tensor_args, store_op, loc):
-    """An element-masked store becomes, per lap, a box read-modify-write: a lap is a run of tile
-    positions inside one period of the address map, injective, so the laps run in program order and a
-    later one reads what an earlier wrote. Refused (False) where the laps cannot be computed."""
+    """An element-masked store becomes, per wrap, a subview read-modify-write: a wrap is a contiguous range of tile
+    positions inside one period of the address map, injective, so the wraps run in program order and a
+    later one reads what an earlier wrote. Refused (False) where the wraps cannot be computed."""
     from mlir.ir import DenseI32ArrayAttr, InsertionPoint, Operation
     seg = operand_segments(store_op)
     if len(seg) < 5 or not seg[4]:
@@ -388,8 +388,8 @@ def _rewrite_store_elem_mask(arg_numels, tensor_args, store_op, loc):
         return False
     sizes, strides, offsets, wrap = get_descriptor(ptr_op)
     window = get_mask_window(store_op, sizes)
-    laps = _get_laps(sizes, strides, wrap, window)
-    if laps is None:
+    wraps = _get_wraps(sizes, strides, wrap, window)
+    if wraps is None:
         return False
     bounds = _get_tile_bounds(sizes, strides, offsets, wrap,
                           get_base_offset(ptr_op))
@@ -398,31 +398,31 @@ def _rewrite_store_elem_mask(arg_numels, tensor_args, store_op, loc):
                               and bounds[1] < arg_numels[arg_index]):
         return False
     ops = list(store_op.operands)
-    box = ops[seg[0] + seg[1]:seg[0] + seg[1] + seg[2] + seg[3]]
+    subview = ops[seg[0] + seg[1]:seg[0] + seg[1] + seg[2] + seg[3]]
     value, mask = ops[seg[0]], ops[-1]
     with InsertionPoint(store_op):
-        for lap in laps:
-            keep = {n: store_op.attributes[n] for n in _MASK_BOX if n in store_op.attributes}
-            if lap:
-                keep = {"static_mask_dims": _get_lap_attr(store_op, "static_mask_dims", sizes, lap, 1),
-                        "static_mask_lows": _get_lap_attr(store_op, "static_mask_lows", sizes, lap, 0)}
+        for one_wrap in wraps:
+            keep = {n: store_op.attributes[n] for n in _MASK_SUBVIEW if n in store_op.attributes}
+            if one_wrap:
+                keep = {"static_mask_dims": _get_wrap_attr(store_op, "static_mask_dims", sizes, one_wrap, 1),
+                        "static_mask_lows": _get_wrap_attr(store_op, "static_mask_lows", sizes, one_wrap, 0)}
             held = Operation.create(
-                "tts.load", results=[value.type], operands=ops[:seg[0]] + box,
+                "tts.load", results=[value.type], operands=ops[:seg[0]] + subview,
                 attributes=dict({"operandSegmentSizes": DenseI32ArrayAttr.get(
                     [seg[0], seg[2], seg[3], 0, 0])}, **keep), loc=loc).results[0]
             Operation.create(
                 "tts.store", results=[],
-                operands=ops[:seg[0]] + [build_select(mask, value, held, loc)] + box,
+                operands=ops[:seg[0]] + [build_select(mask, value, held, loc)] + subview,
                 attributes=dict({"operandSegmentSizes": DenseI32ArrayAttr.get(
                     [seg[0], seg[1], seg[2], seg[3], 0])}, **keep), loc=loc)
     store_op.operation.erase()
     return True
 
 
-def _get_laps(sizes, strides, wrap, window):
-    """Each repeating axis (stride 0, or a wrap of period W/gcd(W, stride) shorter than its window) cut
-    into one-period runs, one box per combination in program order; [{}] when nothing repeats. None
-    where the laps are runtime, too many, or a lap still shares an address."""
+def _get_wraps(sizes, strides, wrap, window):
+    """Each repeating axis (stride 0, or a wrap of period W/gcd(W, stride) shorter than its window) split
+    into one-period wraps, one subview per combination in program order; [{}] when nothing repeats. None
+    where the wraps are runtime, too many, or a wrap still shares an address."""
     runs, spans = [], []
     for d, n in enumerate(sizes):
         st = get_int(strides[d])
@@ -437,12 +437,12 @@ def _get_laps(sizes, strides, wrap, window):
             if dyn:
                 return None
             runs.append((d, [(a, min(a + period, hi)) for a in range(lo, hi, period)]))
-        extent = min(max(hi - lo, 0), period)
+        size = min(max(hi - lo, 0), period)
         g = math.gcd(W, abs(st)) if W else abs(st)
-        spans.append((g, W - g if W else (extent - 1) * g, extent))
+        spans.append((g, W - g if W else (size - 1) * g, size))
     reach = 0
-    for g, span, extent in sorted(spans):
-        if extent <= 1:
+    for g, span, size in sorted(spans):
+        if size <= 1:
             continue
         if g <= reach:
             return None
@@ -450,19 +450,19 @@ def _get_laps(sizes, strides, wrap, window):
     total = 1
     for _, chunks in runs:
         total *= len(chunks)
-    if total > MAX_WRAP_PIECES:
+    if total > MAX_WRAP_CHUNKS:
         return None
     return [{d: c for (d, _), c in zip(runs, combo)}
             for combo in itertools.product(*[c for _, c in runs])]
 
 
-def _get_lap_attr(access_op, attr, sizes, lap, end):
-    """`attr` with the lap's axes replaced by its (low, high)[`end`]; the others keep what the access said."""
+def _get_wrap_attr(access_op, attr, sizes, one_wrap, end):
+    """`attr` with the wrap's axes replaced by its (low, high)[`end`]; the others keep what the access said."""
     from mlir.ir import DenseI64ArrayAttr
     old = int_array(access_op.attributes[attr]) if attr in access_op.attributes else []
     if len(old) != len(sizes):
         old = list(sizes) if end else [0] * len(sizes)
-    return DenseI64ArrayAttr.get([lap[d][end] if d in lap else v for d, v in enumerate(old)])
+    return DenseI64ArrayAttr.get([one_wrap[d][end] if d in one_wrap else v for d, v in enumerate(old)])
 
 
 def _get_tile_bounds(sizes, strides, offsets, wrap, base):
@@ -500,7 +500,7 @@ def _refuse_read_mask_on_pointer(gs_op, access_op):
                     f"left that carrier full: {gs_op}")
 
 
-def _open_box_over_gathered(access_op, sizes, gather_dim):
+def _open_subview_over_gathered(access_op, sizes, gather_dim):
     from mlir.ir import DenseI64ArrayAttr
     if "static_mask_dims" not in access_op.attributes:
         return
@@ -515,16 +515,16 @@ def _open_box_over_gathered(access_op, sizes, gather_dim):
         access_op.attributes["static_mask_lows"] = DenseI64ArrayAttr.get(lo)
 
 
-def _check_mask_leaves_box(access_op, elem_mask):
+def _verify_mask_leaves_subview(access_op, elem_mask):
     if elem_mask is not None:
-        raise MaskedStoreNotABox(
+        raise MaskedStoreNotASubview(
             f"a masked store on a structured address cannot be a box write: a box "
             f"read-modify-write needs distinct, in-bounds, unwrapped addresses, and "
             f"a mask never turns it into a per-element transfer: {access_op}")
 
 
 def _get_wraps_past_the_mask(access_op, sizes, strides, offsets, wrap, wdims):
-    """The wrapping axes whose every element inside the access's static mask sits in the wrap's first lap: the
+    """The wrapping axes whose every element inside the access's static mask sits in the address map's first wrap: the
     wrap moves only masked elements there, so the axis is a plain one (a head index (k // D) % H under a K tile
     wider than H * D)."""
     if "static_mask_dims" not in access_op.attributes:
@@ -547,8 +547,8 @@ def _get_wraps_past_the_mask(access_op, sizes, strides, offsets, wrap, wdims):
 
 
 def _get_axis_below_the_tensor(known, access_op, sizes, dstride, offsets):
-    """(axis, stride) of an element-masked box whose start (its offsets plus its box's static lows) may lie
-    before its tensor and whose one moving axis can be clamped exactly; else None."""
+    """(axis, stride) of an element-masked subview whose start (its offsets plus its subview's static lows) may lie
+    before its tensor and whose one moving axis can be bounded exactly; else None."""
     from ..utils.liveness import interval
     if ELEMENT_MASKED not in access_op.attributes:
         return None
@@ -567,7 +567,7 @@ def _get_axis_below_the_tensor(known, access_op, sizes, dstride, offsets):
     moving = [d for d, n in enumerate(sizes) if n > 1 and not (isinstance(dstride[d], int) and dstride[d] == 0)]
     if len(moving) != 1 or not isinstance(dstride[moving[0]], int) or dstride[moving[0]] < 0:
         if lo is not None:
-            raise MaskedBoxBeforeTensor(
+            raise MaskedSubviewBeforeTensor(
                 f"an element-masked read of {len(moving)} moving axes may start {-lo} elements before its tensor: "
                 f"clamping an axis would drop the valid elements of the rows it cuts, "
                 f"and a masked-off element must not be read: {access_op}")

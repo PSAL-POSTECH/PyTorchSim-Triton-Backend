@@ -27,7 +27,7 @@ module attributes {"ttg.global-access-any-layout", "ttg.num-ctas" = 1 : i32, "tt
     %reinterpret_cast = memref.reinterpret_cast %arg1 to offset: [0], sizes: [3072], strides: [1] : memref<*xbf16> to memref<3072xbf16>
     %reinterpret_cast_1 = memref.reinterpret_cast %arg0 to offset: [0], sizes: [3072], strides: [1] : memref<*xbf16> to memref<3072xbf16>
     %0 = bufferization.alloc_tensor() : tensor<512x8xbf16>
-    %1 = "pytorchsim.transfer"(%reinterpret_cast_1, %c0, %0, %c0, %c0, %c0, %c384) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_stride = [1, 384], masked_axes = [0], masked_fill = 0 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>}> : (memref<3072xbf16>, index, tensor<512x8xbf16>, index, index, index, index) -> tensor<512x8xbf16>
+    %1 = "pytorchsim.transfer"(%reinterpret_cast_1, %c0, %0, %c0, %c0, %c0, %c384) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_strides = [1, 384], bounded_dims = [0], pad = 0 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>}> : (memref<3072xbf16>, index, tensor<512x8xbf16>, index, index, index, index) -> tensor<512x8xbf16>
     %2 = tensor.empty() : tensor<512x8xf32>
     %3 = linalg.generic {indexing_maps = [#map, #map], iterator_types = ["parallel", "parallel"]} ins(%1 : tensor<512x8xbf16>) outs(%2 : tensor<512x8xf32>) {
     ^bb0(%in: bf16, %out: f32):
@@ -93,7 +93,7 @@ module attributes {"ttg.global-access-any-layout", "ttg.num-ctas" = 1 : i32, "tt
       %18 = arith.truncf %17 : f32 to bf16
       linalg.yield %18 : bf16
     } -> tensor<512x8xbf16>
-    "pytorchsim.transfer"(%reinterpret_cast, %c0, %16, %c0, %c0, %c0, %c384) <{async = true, direction = #pytorchsim<direction store>, dram_arg = 1 : i64, dram_stride = [1, 384], masked_axes = [0], masked_fill = 0 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>}> : (memref<3072xbf16>, index, tensor<512x8xbf16>, index, index, index, index) -> ()
+    "pytorchsim.transfer"(%reinterpret_cast, %c0, %16, %c0, %c0, %c0, %c384) <{async = true, direction = #pytorchsim<direction store>, dram_arg = 1 : i64, dram_strides = [1, 384], bounded_dims = [0], pad = 0 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>}> : (memref<3072xbf16>, index, tensor<512x8xbf16>, index, index, index, index) -> ()
     return
   }
 }"""
@@ -171,9 +171,9 @@ module attributes {"ttg.global-access-any-layout", "ttg.num-ctas" = 1 : i32, "tt
     %reinterpret_cast_0 = memref.reinterpret_cast %arg1 to offset: [0], sizes: [147456], strides: [1] : memref<*xbf16> to memref<147456xbf16>
     %reinterpret_cast_1 = memref.reinterpret_cast %arg0 to offset: [0], sizes: [49152], strides: [1] : memref<*xbf16> to memref<49152xbf16>
     %0 = bufferization.alloc_tensor() : tensor<512x128xbf16>
-    %1 = "pytorchsim.transfer"(%reinterpret_cast_1, %c0, %0, %c0, %c0, %c0, %c384) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_stride = [1, 384], masked_axes = [0], masked_fill = 0 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>}> : (memref<49152xbf16>, index, tensor<512x128xbf16>, index, index, index, index) -> tensor<512x128xbf16>
+    %1 = "pytorchsim.transfer"(%reinterpret_cast_1, %c0, %0, %c0, %c0, %c0, %c384) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_strides = [1, 384], bounded_dims = [0], pad = 0 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>}> : (memref<49152xbf16>, index, tensor<512x128xbf16>, index, index, index, index) -> tensor<512x128xbf16>
     %2 = bufferization.alloc_tensor() : tensor<512x512xbf16>
-    %3 = "pytorchsim.transfer"(%reinterpret_cast_0, %c0, %2, %c0, %c0, %c0, %c384, %c0, %c384) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 1 : i64, dram_stride = [1, 384], masked_axes = [1, 0], masked_fill = 0 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 4, 0, 0, 0>}> : (memref<147456xbf16>, index, tensor<512x512xbf16>, index, index, index, index, index, index) -> tensor<512x512xbf16>
+    %3 = "pytorchsim.transfer"(%reinterpret_cast_0, %c0, %2, %c0, %c0, %c0, %c384, %c0, %c384) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 1 : i64, dram_strides = [1, 384], bounded_dims = [1, 0], pad = 0 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 4, 0, 0, 0>}> : (memref<147456xbf16>, index, tensor<512x512xbf16>, index, index, index, index, index, index) -> tensor<512x512xbf16>
     %4 = tensor.empty() : tensor<512x128xf32>
     %5 = linalg.fill ins(%cst : f32) outs(%4 : tensor<512x128xf32>) -> tensor<512x128xf32>
     %6 = "pytorchsim.dot"(%1, %3, %5) <{indexing_maps = [#map, #map1, #map2]}> : (tensor<512x128xbf16>, tensor<512x512xbf16>, tensor<512x128xf32>) -> tensor<512x128xf32>
@@ -183,20 +183,20 @@ module attributes {"ttg.global-access-any-layout", "ttg.num-ctas" = 1 : i32, "tt
       %9 = arith.truncf %in : f32 to bf16
       linalg.yield %9 : bf16
     } -> tensor<512x128xbf16>
-    "pytorchsim.transfer"(%reinterpret_cast, %c0, %8, %c0, %c0, %c0, %c384) <{async = true, direction = #pytorchsim<direction store>, dram_arg = 2 : i64, dram_stride = [1, 384], masked_axes = [0], masked_fill = 0 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>}> : (memref<49152xbf16>, index, tensor<512x128xbf16>, index, index, index, index) -> ()
+    "pytorchsim.transfer"(%reinterpret_cast, %c0, %8, %c0, %c0, %c0, %c384) <{async = true, direction = #pytorchsim<direction store>, dram_arg = 2 : i64, dram_strides = [1, 384], bounded_dims = [0], pad = 0 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>}> : (memref<49152xbf16>, index, tensor<512x128xbf16>, index, index, index, index) -> ()
     return
   }
 }"""
 
 
 def _dot_fit(fill):
-    """The dot's operand shapes after the pass, both loads' masked_fill set to `fill` (bf16 bits)."""
+    """The dot's operand shapes after the pass, both loads' pad set to `fill` (bf16 bits)."""
     ctx, m = _parsed(_DOT)
     with ctx, ir.Location.unknown():
         for o in walk(m.operation):
-            if isinstance(o.opview, pytorchsim.TransferOp) and "masked_fill" in o.attributes and \
+            if isinstance(o.opview, pytorchsim.TransferOp) and "pad" in o.attributes and \
                     pytorchsim.is_load(o):
-                o.attributes["masked_fill"] = ir.IntegerAttr.get(ir.IntegerType.get_signless(64), fill)
+                o.attributes["pad"] = ir.IntegerAttr.get(ir.IntegerType.get_signless(64), fill)
         fit.run(m, grid=())
         assert m.operation.verify()
         (dot,) = [o for o in walk(m.operation) if isinstance(o.opview, pytorchsim.DotOp)]
@@ -227,7 +227,7 @@ module attributes {"ttg.global-access-any-layout", "ttg.num-ctas" = 1 : i32, "tt
     %reinterpret_cast = memref.reinterpret_cast %arg1 to offset: [0], sizes: [1024], strides: [1] : memref<*xbf16> to memref<1024xbf16>
     %reinterpret_cast_0 = memref.reinterpret_cast %arg0 to offset: [0], sizes: [1024], strides: [1] : memref<*xbf16> to memref<1024xbf16>
     %0 = bufferization.alloc_tensor() : tensor<128x16xbf16>
-    %1 = "pytorchsim.transfer"(%reinterpret_cast_0, %c0, %0, %c0, %c0, %c0, %c8) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_stride = [8, 1], masked_axes = [1], masked_fill = 0 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>}> : (memref<1024xbf16>, index, tensor<128x16xbf16>, index, index, index, index) -> tensor<128x16xbf16>
+    %1 = "pytorchsim.transfer"(%reinterpret_cast_0, %c0, %0, %c0, %c0, %c0, %c8) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_strides = [8, 1], bounded_dims = [1], pad = 0 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>}> : (memref<1024xbf16>, index, tensor<128x16xbf16>, index, index, index, index) -> tensor<128x16xbf16>
     %2 = tensor.empty() : tensor<128x16xf32>
     %3 = linalg.generic {indexing_maps = [#map, #map], iterator_types = ["parallel", "parallel"]} ins(%1 : tensor<128x16xbf16>) outs(%2 : tensor<128x16xf32>) {
     ^bb0(%in: bf16, %out: f32):
@@ -253,7 +253,7 @@ module attributes {"ttg.global-access-any-layout", "ttg.num-ctas" = 1 : i32, "tt
       %12 = arith.truncf %11 : f32 to bf16
       linalg.yield %12 : bf16
     } -> tensor<128x16xbf16>
-    "pytorchsim.transfer"(%reinterpret_cast, %c0, %9, %c0, %c0, %c0, %c8) <{async = true, direction = #pytorchsim<direction store>, dram_arg = 1 : i64, dram_stride = [8, 1], masked_axes = [1], masked_fill = 0 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>}> : (memref<1024xbf16>, index, tensor<128x16xbf16>, index, index, index, index) -> ()
+    "pytorchsim.transfer"(%reinterpret_cast, %c0, %9, %c0, %c0, %c0, %c8) <{async = true, direction = #pytorchsim<direction store>, dram_arg = 1 : i64, dram_strides = [8, 1], bounded_dims = [1], pad = 0 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>}> : (memref<1024xbf16>, index, tensor<128x16xbf16>, index, index, index, index) -> ()
     return
   }
 }"""
@@ -288,11 +288,11 @@ module attributes {"ttg.global-access-any-layout", "ttg.num-ctas" = 1 : i32, "tt
     %1 = linalg.fill ins(%cst_1 : f32) outs(%0 : tensor<16x4x16xf32>) -> tensor<16x4x16xf32>
     %collapsed = tensor.collapse_shape %1 [[0], [1, 2]] : tensor<16x4x16xf32> into tensor<16x64xf32>
     %2 = bufferization.alloc_tensor() : tensor<16x16xf32>
-    %3 = "pytorchsim.transfer"(%reinterpret_cast_2, %c0, %2, %c0, %c0, %c0, %c8) <{direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_stride = [24, 1], masked_axes = [1], masked_fill = 0 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>}> : (memref<384xf32>, index, tensor<16x16xf32>, index, index, index, index) -> tensor<16x16xf32>
+    %3 = "pytorchsim.transfer"(%reinterpret_cast_2, %c0, %2, %c0, %c0, %c0, %c8) <{direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_strides = [24, 1], bounded_dims = [1], pad = 0 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>}> : (memref<384xf32>, index, tensor<16x16xf32>, index, index, index, index) -> tensor<16x16xf32>
     %4 = tensor.empty() : tensor<16x64xf32>
     %5 = linalg.fill ins(%cst : f32) outs(%4 : tensor<16x64xf32>) -> tensor<16x64xf32>
     %6 = "pytorchsim.dot"(%collapsed, %3, %5) <{indexing_maps = [#map, #map1, #map2]}> : (tensor<16x64xf32>, tensor<16x16xf32>, tensor<16x64xf32>) -> tensor<16x64xf32>
-    "pytorchsim.transfer"(%reinterpret_cast, %c0, %6, %c0, %c0, %c0, %c16) <{direction = #pytorchsim<direction store>, dram_arg = 1 : i64, dram_stride = [64, 1], masked_axes = [0], masked_fill = 0 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>}> : (memref<1024xf32>, index, tensor<16x64xf32>, index, index, index, index) -> ()
+    "pytorchsim.transfer"(%reinterpret_cast, %c0, %6, %c0, %c0, %c0, %c16) <{direction = #pytorchsim<direction store>, dram_arg = 1 : i64, dram_strides = [64, 1], bounded_dims = [0], pad = 0 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>}> : (memref<1024xf32>, index, tensor<16x64xf32>, index, index, index, index) -> ()
     return
   }
 }"""
@@ -321,7 +321,7 @@ module attributes {"ttg.global-access-any-layout", "ttg.num-ctas" = 1 : i32, "tt
     %cst = arith.constant 1.000000e+00 : f32
     %reinterpret_cast = memref.reinterpret_cast %arg0 to offset: [0], sizes: [N], strides: [1] : memref<*xf32> to memref<Nxf32>
     %0 = bufferization.alloc_tensor() : tensor<4096xf32>
-    %1 = "pytorchsim.transfer"(%reinterpret_cast, %c0, %0, %c0, %c0, %c0, %cN) <{direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_stride = [1], masked_axes = [0], masked_fill = 0 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>}> : (memref<Nxf32>, index, tensor<4096xf32>, index, index, index, index) -> tensor<4096xf32>
+    %1 = "pytorchsim.transfer"(%reinterpret_cast, %c0, %0, %c0, %c0, %c0, %cN) <{direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_strides = [1], bounded_dims = [0], pad = 0 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>}> : (memref<Nxf32>, index, tensor<4096xf32>, index, index, index, index) -> tensor<4096xf32>
     %2 = tensor.empty() : tensor<128x8x2x2xf32>
     %3 = linalg.fill ins(%cst : f32) outs(%2 : tensor<128x8x2x2xf32>) -> tensor<128x8x2x2xf32>
     %collapsed = tensor.collapse_shape %3 [[0, 1, 2, 3]] : tensor<128x8x2x2xf32> into tensor<4096xf32>
@@ -331,7 +331,7 @@ module attributes {"ttg.global-access-any-layout", "ttg.num-ctas" = 1 : i32, "tt
       %6 = arith.addf %in, %in_2 : f32
       linalg.yield %6 : f32
     } -> tensor<4096xf32>
-    "pytorchsim.transfer"(%reinterpret_cast, %c0, %5, %c0, %c0, %c0, %cN) <{direction = #pytorchsim<direction store>, dram_arg = 0 : i64, dram_stride = [1], masked_axes = [0], masked_fill = 0 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>}> : (memref<Nxf32>, index, tensor<4096xf32>, index, index, index, index) -> ()
+    "pytorchsim.transfer"(%reinterpret_cast, %c0, %5, %c0, %c0, %c0, %cN) <{direction = #pytorchsim<direction store>, dram_arg = 0 : i64, dram_strides = [1], bounded_dims = [0], pad = 0 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>}> : (memref<Nxf32>, index, tensor<4096xf32>, index, index, index, index) -> ()
     return
   }
 }"""
@@ -364,7 +364,7 @@ def a_merged_view_is_cut_on_its_outermost_axis_below_the_lanes():
     assert not logged, logged
 
 
-def a_merged_view_with_no_box_keeps_its_class_and_says_so():
+def a_merged_view_with_no_subview_keeps_its_class_and_says_so():
     """Breaks if a class whose numel is no whole number of the merged view's rows is cut, or kept silently."""
     shapes, logged = _gather_merged_fit(3600)
     assert shapes == [[4096], [128, 8, 2, 2], [4096]], shapes
@@ -431,7 +431,7 @@ module attributes {"ttg.global-access-any-layout", "ttg.num-ctas" = 1 : i32, "tt
     } -> tensor<512x128xi32>
     %15 = bufferization.alloc_tensor() copy(%14) : tensor<512x128xi32>
     %16 = bufferization.alloc_tensor() : tensor<512x128xf32>
-    %17 = "pytorchsim.transfer"(%reinterpret_cast_0, %c0, %16, %c0, %c0, %15) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 1 : i64, dram_stride = [0, 0], offset_stride = 1 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 1, 0, 0, 0, 0>}> : (memref<49152xf32>, index, tensor<512x128xf32>, index, index, tensor<512x128xi32>) -> tensor<512x128xf32>
+    %17 = "pytorchsim.transfer"(%reinterpret_cast_0, %c0, %16, %c0, %c0, %15) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 1 : i64, dram_strides = [0, 0], offset_stride = 1 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 1, 0, 0, 0, 0>}> : (memref<49152xf32>, index, tensor<512x128xf32>, index, index, tensor<512x128xi32>) -> tensor<512x128xf32>
     %18 = tensor.empty() : tensor<512x128xf32>
     %19 = linalg.fill ins(%cst : f32) outs(%18 : tensor<512x128xf32>) -> tensor<512x128xf32>
     %20 = linalg.generic {indexing_maps = [#map, #map], iterator_types = ["parallel", "parallel"]} ins(%17 : tensor<512x128xf32>) outs(%18 : tensor<512x128xf32>) {
@@ -449,7 +449,7 @@ module attributes {"ttg.global-access-any-layout", "ttg.num-ctas" = 1 : i32, "tt
     %24 = arith.maxsi %23, %13 : index
     %25 = arith.subi %24, %13 : index
     %26 = bufferization.alloc_tensor() : tensor<512x512xf32>
-    %27 = "pytorchsim.transfer"(%reinterpret_cast_1, %21, %26, %c0, %c0, %c0, %25) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_stride = [512, 1], masked_axes = [0], masked_fill = 0 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>}> : (memref<262144xf32>, index, tensor<512x512xf32>, index, index, index, index) -> tensor<512x512xf32>
+    %27 = "pytorchsim.transfer"(%reinterpret_cast_1, %21, %26, %c0, %c0, %c0, %25) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_strides = [512, 1], bounded_dims = [0], pad = 0 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>}> : (memref<262144xf32>, index, tensor<512x512xf32>, index, index, index, index) -> tensor<512x512xf32>
     %28 = "pytorchsim.dot"(%20, %27, %19) <{indexing_maps = [#map1, #map2, #map3]}> : (tensor<512x128xf32>, tensor<512x512xf32>, tensor<512x128xf32>) -> tensor<512x128xf32>
     %29 = arith.muli %11, %c512 : index
     %30 = arith.addi %13, %29 : index
@@ -459,7 +459,7 @@ module attributes {"ttg.global-access-any-layout", "ttg.num-ctas" = 1 : i32, "tt
     %34 = arith.subi %33, %11 : index
     %35 = arith.minsi %34, %c128 : index
     %36 = arith.minsi %25, %c512 : index
-    "pytorchsim.transfer"(%reinterpret_cast, %30, %28, %c0, %c0, %c0, %35, %c0, %36) <{async = true, direction = #pytorchsim<direction store>, dram_arg = 2 : i64, dram_stride = [1, 512], masked_axes = [1, 0], masked_fill = 0 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 4, 0, 0, 0>}> : (memref<49152xf32>, index, tensor<512x128xf32>, index, index, index, index, index, index) -> ()
+    "pytorchsim.transfer"(%reinterpret_cast, %30, %28, %c0, %c0, %c0, %35, %c0, %36) <{async = true, direction = #pytorchsim<direction store>, dram_arg = 2 : i64, dram_strides = [1, 512], bounded_dims = [1, 0], pad = 0 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 4, 0, 0, 0>}> : (memref<49152xf32>, index, tensor<512x128xf32>, index, index, index, index, index, index) -> ()
     return
   }
 }
@@ -476,9 +476,9 @@ def a_gather_keeps_its_index_tile_with_its_tile():
         assert m.operation.verify()
         slot = pytorchsim.operand_number
         gathers = [o for o in walk(m.operation) if isinstance(o.opview, pytorchsim.TransferOp)
-                   and slot(o, "clamp") > slot(o, "index")]
+                   and slot(o, "bounds") > slot(o, "gather_indices")]
         shapes = [(list(ir.ShapedType(o.operands[slot(o, "sram")].type).shape),
-                   list(ir.ShapedType(o.operands[slot(o, "index")].type).shape)) for o in gathers]
+                   list(ir.ShapedType(o.operands[slot(o, "gather_indices")].type).shape)) for o in gathers]
     assert shapes and all(a == b for a, b in shapes), shapes
 
 
@@ -486,7 +486,7 @@ CASES = [bufferize_allocates_the_cut_tiles, a_copy_whose_input_is_written_again_
          a_dot_is_cut_to_what_its_store_keeps_and_its_product_reaches, a_dot_keeps_k_where_no_padding_is_0,
          a_broadcast_copy_is_cut_through, a_dot_operand_through_a_merging_collapse_keeps_k_with_the_other,
          a_merged_view_is_cut_on_its_outermost_axis_below_the_lanes,
-         a_merged_view_with_no_box_keeps_its_class_and_says_so, a_gather_keeps_its_index_tile_with_its_tile]
+         a_merged_view_with_no_subview_keeps_its_class_and_says_so, a_gather_keeps_its_index_tile_with_its_tile]
 
 
 def main():

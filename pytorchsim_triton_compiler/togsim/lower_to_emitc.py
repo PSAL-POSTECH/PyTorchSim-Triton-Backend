@@ -1,10 +1,10 @@
 """lower_to_emitc pass (C4): skeleton+API MLIR -> EmitC -> the TOG's C++, written against TOGSim's
-togsim.hpp (TOGSim 2.1.0) with the same types and calls a hand-written TOG uses.
+togsim.hpp (TOGSim 2.0.0) with the same types and calls a hand-written TOG uses.
 
-A work-item's calls issue in the order the body makes them, which is the order of the skeleton's ops: every
-load signals a semaphore, every barrier is the full wait on it (togsim::Wait(sem): it waits for and consumes
+A program's calls issue in the order the body makes them, which is the order of the skeleton's ops: every
+load signals a semaphore, every barrier is the full wait on it (togsim::Wait(semaphore): it waits for and consumes
 every byte, togsim_bytes(elements, elem_bits), loaded on the semaphore since its last wait), and a compute
-holds the work-item until it finishes, so a load overlaps a compute only where it is called before it."""
+holds the program until it finishes, so a load overlaps a compute only where it is called before it."""
 
 import os
 import subprocess
@@ -48,6 +48,14 @@ def _opaque(ctx, text):
 
 def _type(ctx, cxx):
     return ir.Type.parse('!emitc.opaque<"%s">' % cxx, ctx)
+
+
+def _buf(i):
+    return f"BUF{int(i)}"
+
+
+def _bufs(ids):
+    return "{%s}" % ", ".join(_buf(b) for b in ids)
 
 
 def _node(t):
@@ -113,8 +121,8 @@ def _tog_computable(value, entry):
     return ok, ops
 
 
-def _refuse_uncomputable_extents(kernel):
-    """Every DMA extent sized at run time is one the TOG computes: from program ids, its loops' ivs,
+def _refuse_uncomputable_sizes(kernel):
+    """Every DMA size sized at run time is one the TOG computes: from program ids, its loops' ivs,
     the launch's integer scalars, runtime attributes and constants."""
     entry = kernel.regions[0].blocks[0]
     for op in walk_ops(entry):
@@ -147,6 +155,14 @@ def _strip_aux(module, keep=None):
         op.operation.erase()
 
 
+def _buffer_count(kernel):
+    """How many buffer ids the kernel names (build_skeleton's count), taken off the kernel."""
+    attrs = kernel.operation.attributes
+    n = ir.IntegerAttr(attrs[ts.ATTR_BUFFER_COUNT]).value
+    del attrs[ts.ATTR_BUFFER_COUNT]
+    return n
+
+
 def _node_count(kernel):
     """How many compute nodes the kernel has; their tile ids must be 0 .. count-1."""
     ids = sorted(attr_int(op, ts.ATTR_TILE_ID) for op in walk_ops(kernel.regions[0].blocks[0])
@@ -170,10 +186,10 @@ def _runtime_attribute_ranks(kernel):
     return ranks
 
 
-def _emit_globals(module, spad, n_nodes, args_fields, ranks=()):
-    """The TOG's constants before its functions: SPAD (what every dispatch states), a togsim::Attribute per
-    runtime attribute, a togsim::Node per compute node and the work-item's argument struct; after them, the
-    one register_tog."""
+def _build_globals(module, n_bufs, scratchpad, n_nodes, args_fields, ranks=()):
+    """The TOG's constants before its functions: a togsim::Buf per buffer id, Scratchpad (what every dispatch
+    states), a togsim::Attribute per runtime attribute, a togsim::Node per compute node and the program's
+    argument struct; after them, the one register_tog."""
     ctx = module.context
 
     def const(name, cxx, value):
@@ -183,7 +199,9 @@ def _emit_globals(module, spad, n_nodes, args_fields, ranks=()):
             "const_specifier": ir.UnitAttr.get()})
 
     with ir.InsertionPoint.at_block_begin(module.body), ir.Location.unknown(ctx):
-        const(SPAD, "int64_t", str(int(spad)))
+        for i in range(n_bufs):
+            const(_buf(i), "togsim::Buf", f"{{.id = {i}}}")
+        const(SPAD, "int64_t", str(int(scratchpad)))
         for i, r in enumerate(ranks):
             const(_attr(i), "togsim::Attribute", f"{{.id = {i}, .rank = {int(r)}}}")
         for t in range(n_nodes):
@@ -193,23 +211,23 @@ def _emit_globals(module, spad, n_nodes, args_fields, ranks=()):
                 "emitc.class @%s {\n%s}" % (ARGS, "".join(f"  emitc.field @{f} : i64\n"
                                                           for f in args_fields)), context=ctx))
     with ir.InsertionPoint(module.body), ir.Location.unknown(ctx):
-        attrs = ("{%s}" % ", ".join(_attr(i) for i in range(len(ranks)))) if ranks else ""
-        const("tog", "bool", f"togsim::register_tog<{ENTRY}>({attrs})")
+        attrs = (", {%s}" % ", ".join(_attr(i) for i in range(len(ranks)))) if ranks else ""
+        const("tog", "bool", f"togsim::register_tog<{ENTRY}>({_bufs(range(n_bufs))}{attrs})")
 
 
-class WorkItem:
-    """A kernel whose body is ONE work-item, plus the grid over it; `key_shifts` places each
-    axis's program id in the work-item's key (kernel_object.PROGRAM_KEY_SHIFT). `grid_args` are
+class Program:
+    """A kernel whose body is ONE program, plus the grid over it; `key_shifts` places each
+    axis's program id in the program's key (kernel_object.PROGRAM_KEY_SHIFT). `grid_args` are
     the arguments holding each axis's number of programs, `fixed_args` arguments of a known value,
     `scalar_args` the (argument, name, example) of each scalar shape_args carries after the grid.
     `kernel`, `axes` and `example` (the compiled grid) name the shape the TOG reads."""
 
-    extents_handed = ()
-    """Indices into `grid` of the extents a work-item is handed after its program ids, in that
+    sizes_handed = ()
+    """Indices into `grid` of the sizes a program is handed after its program ids, in that
     order; lower_to_emitc sets it."""
 
     scalars_handed = ()
-    """Names of the scalar_args a work-item is handed after those extents, in that order;
+    """Names of the scalar_args a program is handed after those sizes, in that order;
     lower_to_emitc sets it."""
 
     def __init__(self, parallel_args, grid, key_shifts=None, grid_args=None, fixed_args=None,
@@ -237,11 +255,11 @@ class WorkItem:
 
     @property
     def dynamic_axes(self):
-        """Indices into `grid` whose extent arrives at run time."""
+        """Indices into `grid` whose size arrives at run time."""
         return [i for i, g in enumerate(self.grid) if g is None]
 
 
-def _materialize_grid_loop(kernel, work_item, ctx):
+def _materialize_grid_loop(kernel, program, ctx):
     """One loop per grid axis around the body: a program-id argument becomes its loop's iv, a
     number-of-programs argument its loop's upper bound, a used scalar_args argument a placeholder.
     Returns the (shape_args index, placeholder) of each dynamic axis's bound and each scalar."""
@@ -251,7 +269,7 @@ def _materialize_grid_loop(kernel, work_item, ctx):
     idxty = ir.IndexType.get()
     loc = ir.Location.unknown(ctx)
 
-    pid_args = [block.arguments[i] for i in work_item.parallel_args]
+    pid_args = [block.arguments[i] for i in program.parallel_args]
     body_ops = [o for o in block.operations
                 if o.operation.name not in _LOOP_TERMINATORS]
     terminator = [o for o in block.operations
@@ -261,11 +279,11 @@ def _materialize_grid_loop(kernel, work_item, ctx):
         c0 = arith.ConstantOp(idxty, ir.IntegerAttr.get(idxty, 0)).result
         c1 = arith.ConstantOp(idxty, ir.IntegerAttr.get(idxty, 1)).result
         ubs = [arith.ConstantOp(idxty, ir.IntegerAttr.get(idxty, e or 1)).result
-               for e in work_item.grid]
+               for e in program.grid]
         held = [(len(ubs) + j, block.arguments[a],
                  arith.ConstantOp(block.arguments[a].type,
                                   ir.IntegerAttr.get(block.arguments[a].type, v)).result)
-                for j, (a, _, v) in enumerate(work_item.scalar_args)
+                for j, (a, _, v) in enumerate(program.scalar_args)
                 if list(block.arguments[a].uses)]
     for _, arg, placeholder in held:
         _replace_all_uses(arg, placeholder)
@@ -288,8 +306,8 @@ def _materialize_grid_loop(kernel, work_item, ctx):
     for op in body_ops:
         op.operation.move_before(inner_term)
 
-    grid_args = [block.arguments[i] for i in work_item.grid_args]
-    fixed = [(block.arguments[i], v) for i, v in work_item.fixed_args.items()]
+    grid_args = [block.arguments[i] for i in program.grid_args]
+    fixed = [(block.arguments[i], v) for i, v in program.fixed_args.items()]
     with ir.InsertionPoint(inner_block.operations[0]), loc:
         new = [(pid, loop.body.arguments[0]) for loop, pid in zip(loops, pid_args)]
         new += [(arg, ub) for arg, ub in zip(grid_args, ubs) if list(arg.uses)]
@@ -301,26 +319,26 @@ def _materialize_grid_loop(kernel, work_item, ctx):
     for arg, value in new:
         _replace_all_uses(arg, value)
 
-    return ([(i, ubs[i]) for i in work_item.dynamic_axes]
+    return ([(i, ubs[i]) for i in program.dynamic_axes]
             + [(k, placeholder) for k, _, placeholder in held])
 
 
-def _bind_runtime_bounds(pending, kernel_arg, work_item, ctx):
+def _bind_runtime_bounds(pending, kernel_arg, program, ctx):
     """The kernel's shape, togsim::shape<one per grid axis, then one per scalar_args>, read first;
     each `pending` placeholder becomes its value. Returns the scalars' (value, name)."""
-    if work_item is None or not (work_item.grid or work_item.scalar_args):
+    if program is None or not (program.grid or program.scalar_args):
         return []
     from mlir.dialects import arith
 
     i64 = ir.IntegerType.get_signless(64)
     loc = ir.Location.unknown(ctx)
-    n_grid = len(work_item.grid)
-    n = n_grid + len(work_item.scalar_args)
-    names = work_item.axes + [name for _, name, _ in work_item.scalar_args]
-    example = work_item.example + [v for _, _, v in work_item.scalar_args]
-    extents = ", .extents = %d" % n_grid if work_item.scalar_args else ""
+    n_grid = len(program.grid)
+    n = n_grid + len(program.scalar_args)
+    names = program.axes + [name for _, name, _ in program.scalar_args]
+    example = program.example + [v for _, _, v in program.scalar_args]
+    extents = ", .extents = %d" % n_grid if program.scalar_args else ""
     shape = ("{.kernel = \"%s\", .names = \"%s\", .example = {%s}%s}"
-             % (work_item.kernel, " ".join(names), ", ".join(map(str, example)), extents))
+             % (program.kernel, " ".join(names), ", ".join(map(str, example)), extents))
     block = kernel_arg.owner
     with ir.InsertionPoint.at_block_begin(block):
         shape_arg = _call(ctx, "togsim::shape", [kernel_arg], f"std::array<int64_t, {n}>",
@@ -429,8 +447,8 @@ def _const_op(value):
     return owner if owner.name in ("arith.constant", "emitc.constant") else None
 
 
-def _work_item_key(ctx, ivs, key_shifts, loc):
-    """The work-item's key as an i64: each program id shifted into its field, or'ed."""
+def _program_key(ctx, ivs, key_shifts, loc):
+    """The program's key as an i64: each program id shifted into its field, or'ed."""
     from mlir.dialects import arith
     i64 = ir.IntegerType.get_signless(64)
     key = arith.ConstantOp(i64, ir.IntegerAttr.get(i64, 0), loc=loc).result
@@ -444,7 +462,7 @@ def _work_item_key(ctx, ivs, key_shifts, loc):
 def _entry_values(body, entry, chain, scalars=()):
     """(value, field) of each entry value `body` reads, constants aside: a loop bound of `chain` (its
     axis index) in first-read order, then a `scalars` (value, name) (its name) in their order. Any
-    other value the work-item cannot be handed, and is refused."""
+    other value the program cannot be handed, and is refused."""
     found = []
 
     def walk(block):
@@ -469,10 +487,10 @@ def _entry_values(body, entry, chain, scalars=()):
             + [(s, name) for s, name in scalars if any(s == v for v in found)])
 
 
-def _outline_work_item(ctx, kernel, kernel_arg, work_item, keyed=False, scalars=()):
-    """Move the innermost grid loop's body into the work-item function, dispatched under the program's
-    key with ARGS fields: its ids, the run-time grid extents it reads, the `scalars` it reads. Returns
-    (those extents' axes, those scalars' names, the field names, the function, its Item argument)."""
+def _outline_program(ctx, kernel, kernel_arg, program, keyed=False, scalars=()):
+    """Move the innermost grid loop's body into the program function, dispatched under the program's
+    key with ARGS fields: its ids, the run-time grid sizes it reads, the `scalars` it reads. Returns
+    (those sizes' axes, those scalars' names, the field names, the function, its Item argument)."""
     kblk = kernel.regions[0].blocks[0]
     chain = _parallel_loop_chain(kblk)
     if chain:
@@ -486,8 +504,8 @@ def _outline_work_item(ctx, kernel, kernel_arg, work_item, keyed=False, scalars=
     n_ids = len(ivs)
     handed = _entry_values(Lbody, kblk, chain, scalars) if chain else []
     ivs = ivs + [v for v, _ in handed]
-    key_shifts = work_item.key_shifts if work_item is not None else ()
-    axes = work_item.axes if work_item is not None else []
+    key_shifts = program.key_shifts if program is not None else ()
+    axes = program.axes if program is not None else []
     fields = ([f"pid_{a}" for a in axes[:n_ids]]
               + [f"arg_{i}" if isinstance(i, str) else f"grid_{axes[i]}" for _, i in handed]
               if len(axes) >= n_ids else [f"iv{k}" for k in range(len(ivs))])
@@ -586,7 +604,7 @@ def _outline_work_item(ctx, kernel, kernel_arg, work_item, keyed=False, scalars=
         if ivs:
             vals = [_to_i64(iv) for iv in ivs]
             args = _call(ctx, ARGS, vals, ARGS)
-            key = _work_item_key(ctx, ivs[:n_ids], key_shifts, loc)
+            key = _program_key(ctx, ivs[:n_ids], key_shifts, loc)
             handle = _call(ctx, f"togsim::Keyed<{ARGS}>", [key, args], f"togsim::Keyed<{ARGS}>",
                            args=[_idx(0), _opaque(ctx, SPAD), _idx(1)])
             _call(ctx, "togsim::dispatch", [kernel_arg, handle], template=fn)
@@ -613,7 +631,7 @@ def _elem(op):
 
 
 def _rewrite_attribute_reads(ctx, tile, item):
-    """Every togsim.attribute_read of the work-item as the togsim.hpp read it is: togsim::scalar of
+    """Every togsim.attribute_read of the program as the togsim.hpp read it is: togsim::scalar of
     a rank-0 attribute, togsim::element at its indices of an array, cast to the type it yields."""
     from mlir.dialects import arith
     i64t = ir.IntegerType.get_signless(64)
@@ -638,10 +656,10 @@ def _rewrite_attribute_reads(ctx, tile, item):
 def _desc(ctx, op):
     """togsim::Desc of a skeleton DMA: its argument, element type, offset and dims (its dyn_dims sized at run
     time), then where its elements sit: its strides, or for a gather or scatter no strides and the
-    togsim::Offsets of its positions -- the runtime attribute the host writes the positions into
-    (kernel_object.GATHER_POSITIONS) and the trip it reads them at."""
+    togsim::Offsets of its positions -- the index buffer it reads, the runtime attribute the host writes the
+    positions into (kernel_object.GATHER_POSITIONS) and the trip it reads them at."""
     i64t = ir.IntegerType.get_signless(64)
-    dram, _sem, *extents = op.operation.operands
+    dram, _semaphore, *extents = op.operation.operands
     n_dyn = len(attr_i64_array(op, ts.ATTR_DYN_DIMS, []))
     dims = attr_i64_array(op, ts.ATTR_DIMS)
     dyn = dict(zip(attr_i64_array(op, ts.ATTR_DYN_DIMS, []), extents))
@@ -658,13 +676,13 @@ def _desc(ctx, op):
     at = _dims(ctx, [ir.Operation.create("arith.index_cast", results=[i64t], operands=[v]).results[0]
                      for v in extents[n_dyn:n_dyn + n_at]])
     offsets = _call(ctx, "togsim::Offsets", [at], "togsim::Offsets",
-                    [_opaque(ctx, _attr(gid)), _idx(0)])
+                    [_opaque(ctx, _buf(attr_int(op, ts.ATTR_INDEX_BUF))), _opaque(ctx, _attr(gid)), _idx(0)])
     return _call(ctx, "togsim::Desc", [dram, dims_v, _dims(ctx, []), offsets], "togsim::Desc", args + [_idx(3)])
 
 
-def _sem_slot(op):
-    sem = op.operation.operands[0 if op.operation.name == ts.MEMORY_BAR else 1]
-    c = _const_op(sem)
+def _semaphore_slot(op):
+    semaphore = op.operation.operands[0 if op.operation.name == ts.MEMORY_BAR else 1]
+    c = _const_op(semaphore)
     if c is None:
         raise ValueError(f"a load or a barrier on a semaphore that is not a constant: "
                          f"{str(op).splitlines()[0][:80]}")
@@ -674,7 +692,7 @@ def _sem_slot(op):
 def _assign_semaphores(ops, tile):
     """Op index -> the togsim::Semaphore each load and barrier uses, and how many are made.
     In a straight-line block a barrier frees its semaphore for a later slot (togsim.hpp caps a
-    work-item at 64); a barrier or load under a region keeps one per slot."""
+    program at 64); a barrier or load under a region keeps one per slot."""
     sync = [op for op in ops if op.operation.name == ts.MEMORY_BAR
             or (op.operation.name == ts.DMA and _attr_bool(op, ts.ATTR_IS_ASYNC))]
     straight = all(op.operation.parent == tile for op in sync)
@@ -684,10 +702,10 @@ def _assign_semaphores(ops, tile):
         is_load = o.name == ts.DMA and attr_int(op, ts.ATTR_DIR) == ts.DIR_LOAD
         if is_load and not _attr_bool(op, ts.ATTR_IS_ASYNC):
             raise ValueError("a load that signals no semaphore: every togsim.hpp load signals one, and a wait "
-                             "on it is what lets its data be read")
+                             "on it is what lets its buffer be read")
         if not is_load and o.name != ts.MEMORY_BAR:
             continue
-        slot = _sem_slot(op)
+        slot = _semaphore_slot(op)
         if is_load and slot not in live:
             live[slot] = free.pop() if free else made
             made += 0 if live[slot] < made else 1
@@ -700,7 +718,7 @@ def _assign_semaphores(ops, tile):
 
 
 def _rewrite_togsim_ops(ctx, tile, item):
-    """Every skeleton op of the work-item as the togsim.hpp call it is: a load, a store, a wait or
+    """Every skeleton op of the program as the togsim.hpp call it is: a load, a store, a wait or
     a compute. A togsim::Semaphore is made at entry for each slot in flight at once; a load signals it
     and a barrier waits it."""
     block = tile.regions[0].blocks[0]
@@ -708,30 +726,41 @@ def _rewrite_togsim_ops(ctx, tile, item):
     ops = list(walk_ops(block))
     phys, made = _assign_semaphores(ops, tile)
     with ir.InsertionPoint(block.operations[0]), loc:
-        sems = [_call(ctx, "togsim::semaphore", [item], "togsim::Semaphore") for _ in range(made)]
+        semaphores = [_call(ctx, "togsim::semaphore", [item], "togsim::Semaphore") for _ in range(made)]
 
     for i, op in enumerate(ops):
         name = op.operation.name
         if name not in ts.OP_NAMES:
             continue
         with ir.InsertionPoint(op), loc:
+            reads = attr_i64_array(op, ts.ATTR_READ_BUFS, [])
+            writes = attr_i64_array(op, ts.ATTR_WRITE_BUFS, [])
             if name == ts.DMA and attr_int(op, ts.ATTR_DIR) == ts.DIR_LOAD:
-                load = _call(ctx, "togsim::Load", [_desc(ctx, op), sems[phys[i]]], "togsim::Load")
+                if len(writes) != 1:
+                    raise ValueError(f"a load writes buffers {writes}, not one")
+                desc = _desc(ctx, op)
+                args = [_idx(0), _opaque(ctx, _buf(writes[0])), _idx(1)]
+                load = _call(ctx, "togsim::Load", [desc, semaphores[phys[i]]], "togsim::Load", args)
                 _call(ctx, "togsim::load", [item, load])
             elif name == ts.DMA:
-                store = _call(ctx, "togsim::Store", [_desc(ctx, op)], "togsim::Store")
+                if not reads or writes:
+                    raise ValueError(f"a store reads buffers {reads} and writes {writes}")
+                desc = _desc(ctx, op)
+                args = [_opaque(ctx, _buf(reads[0])), _idx(0)]
+                store = _call(ctx, "togsim::Store", [desc], "togsim::Store", args)
                 _call(ctx, "togsim::store", [item, store])
             elif name == ts.MEMORY_BAR:
                 # The full wait: togsim.hpp passes every byte loaded on the semaphore since its last wait as
                 # both .bytes and .consume, each load's counted as TOGSim counts it (togsim_bytes).
-                wait = _call(ctx, "togsim::Wait", [sems[phys[i]]], "togsim::Wait")
+                wait = _call(ctx, "togsim::Wait", [semaphores[phys[i]]], "togsim::Wait")
                 _call(ctx, "togsim::wait", [item, wait])
             else:
                 if attr_int(op, ts.ATTR_COMPUTE_TYPE):
                     raise ValueError("a typed compute: togsim.hpp computes are untyped")
                 t = attr_int(op, ts.ATTR_TILE_ID)
                 _call(ctx, "togsim::compute", [item], args=[_idx(0), _opaque(
-                    ctx, f"{{.node = {_node(t)}, .variant = {VARIANT}}}")])
+                    ctx, f"{{.node = {_node(t)}, .variant = {VARIANT}, "
+                         f".reads = {_bufs(reads)}, .writes = {_bufs(writes)}}}")])
         op.operation.erase()
 
 
@@ -808,38 +837,39 @@ def _expand_signed_index_div(module):
     return len(victims)
 
 
-def lower_to_emitc(skeleton_module, spad_bytes_per_lane, work_item=None):
+def lower_to_emitc(skeleton_module, scratchpad_bytes_per_lane, program=None):
     """Lower a skeleton+API module (in place) to an EmitC module of a togsim.hpp TOG: the entry
-    ENTRY, the work-item WORK_ITEM dispatched with `.spad` `spad_bytes_per_lane`, their constants and
-    register_tog; and record on `work_item` which grid extents a work-item is handed."""
+    ENTRY, the program WORK_ITEM dispatched with `.spad` `scratchpad_bytes_per_lane`, their constants and
+    register_tog; and record on `program` which grid sizes a program is handed."""
     ctx = skeleton_module.context
     kernel = _find_kernel(skeleton_module)
     if kernel is None:
         raise ValueError("no kernel function found in skeleton module")
 
     _strip_aux(skeleton_module, keep=kernel)
+    n_bufs = _buffer_count(kernel)
     ranks = _runtime_attribute_ranks(kernel)
     n_nodes = _node_count(kernel)
     pending = []
-    if work_item is not None:
-        pending = _materialize_grid_loop(kernel, work_item, ctx)
-    _refuse_uncomputable_extents(kernel)
+    if program is not None:
+        pending = _materialize_grid_loop(kernel, program, ctx)
+    _refuse_uncomputable_sizes(kernel)
     kernel_arg = _rewrite_signature(kernel, ctx)
-    scalars = _bind_runtime_bounds(pending, kernel_arg, work_item, ctx)
-    handed, handed_scalars, fields, tile, item = _outline_work_item(
-        ctx, kernel, kernel_arg, work_item, keyed=bool(ranks), scalars=scalars)
+    scalars = _bind_runtime_bounds(pending, kernel_arg, program, ctx)
+    handed, handed_scalars, fields, tile, item = _outline_program(
+        ctx, kernel, kernel_arg, program, keyed=bool(ranks), scalars=scalars)
     _rewrite_attribute_reads(ctx, tile, item)
     _rewrite_togsim_ops(ctx, tile, item)
-    if work_item is not None:
-        work_item.extents_handed = tuple(handed)
-        work_item.scalars_handed = tuple(handed_scalars)
+    if program is not None:
+        program.sizes_handed = tuple(handed)
+        program.scalars_handed = tuple(handed_scalars)
     _expand_int_minmax(skeleton_module)
     _expand_signed_index_div(skeleton_module)
 
     PassManager.parse(_PIPELINE, ctx).run(skeleton_module.operation)
 
     _retype_for_to_size_t(skeleton_module)
-    _emit_globals(skeleton_module, spad_bytes_per_lane, n_nodes, fields, ranks)
+    _build_globals(skeleton_module, n_bufs, scratchpad_bytes_per_lane, n_nodes, fields, ranks)
     return skeleton_module
 
 

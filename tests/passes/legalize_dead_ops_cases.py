@@ -36,7 +36,7 @@ CUT = """module {
         %w = vector.broadcast %v : f32 to vector<1xf32>
         affine.vector_store %w, %r[%i] : memref<128xf32, 1>, vector<1xf32>
       }
-    } {pytorchsim.vlane_loop = true}
+    } {pytorchsim.lane_loop = true}
     return
   }
 }
@@ -54,7 +54,7 @@ TRANSCENDENTAL = """module {
         %q = math.rsqrt %d : vector<1xf32>
         affine.vector_store %q, %r[%i] : memref<128xf32, 1>, vector<1xf32>
       } {pytorchsim.vector_loop}
-    } {pytorchsim.vlane_loop = true}
+    } {pytorchsim.lane_loop = true}
     return
   }
 }
@@ -75,7 +75,7 @@ CHAIN = """module {
         %w = vector.broadcast %q : f32 to vector<1xf32>
         affine.vector_store %w, %r[%i] : memref<128xf32, 1>, vector<1xf32>
       }
-    } {pytorchsim.vlane_loop = true}
+    } {pytorchsim.lane_loop = true}
     return
   }
 }
@@ -106,10 +106,10 @@ def a_reissued_scalar_transcendental_leaves_no_constant_of_its_chain():
 
 def a_reissued_scalar_chain_retires_only_values_of_ops_still_there():
     from pytorchsim_triton_compiler.passes.utils.ir_utils import op_of
-    kept, gone, box = legalize_vectors._retire, [], {}
+    kept, gone, subview = legalize_vectors._retire, [], {}
 
     def spy(vals):
-        live = set(walk(box["m"].operation))
+        live = set(walk(subview["m"].operation))
         gone.extend(op_of(v.owner).name for v in vals
                     if hasattr(op_of(v.owner), "name") and op_of(v.owner) not in live)
         return kept(vals)
@@ -118,9 +118,9 @@ def a_reissued_scalar_chain_retires_only_values_of_ops_still_there():
         ctx = ir.Context()
         ctx.allow_unregistered_dialects = True
         with ctx, ir.Location.unknown():
-            box["m"] = ir.Module.parse(CHAIN)
-            legalize_vectors.run(box["m"], lanes=T.vector_lanes, vlen=T.vlen_bits, lmul=8)
-            assert box["m"].operation.verify()
+            subview["m"] = ir.Module.parse(CHAIN)
+            legalize_vectors.run(subview["m"], lanes=T.vector_lanes, vlen=T.vlen_bits, lmul=8)
+            assert subview["m"].operation.verify()
     finally:
         legalize_vectors._retire = kept
     assert not gone, gone

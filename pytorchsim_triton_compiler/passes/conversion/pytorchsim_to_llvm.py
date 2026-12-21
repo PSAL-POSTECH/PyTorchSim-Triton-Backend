@@ -6,17 +6,17 @@ convert-transfers-to-dma; lower.TO_LLVM is the order."""
 
 import os
 
-SPAD_SECTION = ".spad"
-SPAD_TOP_SECTION = ".spadtop"
+SCRATCHPAD_SECTION = ".spad"
+SCRATCHPAD_TOP_SECTION = ".spadtop"
 KERNEL_SECTION = "pytorchsim_compute_kernel"
-SPAD_TOP_SYMBOL = "spad_bank_top"
+SCRATCHPAD_TOP_SYMBOL = "spad_bank_top"
 
-SPAD_POISON_ENV = "PYTORCHSIM_COMPILE_SPAD_POISON"
-SPAD_POISON_BYTES_SYMBOL = "pytorchsim_spad_poison_bytes"
-SPAD_POISON_WORD_SYMBOL = "pytorchsim_spad_poison_word"
+SCRATCHPAD_POISON_ENV = "PYTORCHSIM_COMPILE_SPAD_POISON"
+SCRATCHPAD_POISON_BYTES_SYMBOL = "pytorchsim_spad_poison_bytes"
+SCRATCHPAD_POISON_WORD_SYMBOL = "pytorchsim_spad_poison_word"
 
 
-class SpadReservationRefused(Exception):
+class ScratchpadReservationRefused(Exception):
     """No storage can be reserved for a global: a compile error, never a bank slice of the wrong
     size."""
 
@@ -64,23 +64,23 @@ def _zero_tile(count, ety):
     if isinstance(ety, FloatType):
         return DenseElementsAttr.get_splat(RankedTensorType.get([count], ety),
                                            FloatAttr.get(ety, 0.0))
-    raise SpadReservationRefused(
+    raise ScratchpadReservationRefused(
         f"a scratchpad global of `{ety}` has no zero this pass can write, so it "
         f"would stay an `external` declaration and the link would fail with an "
         f"undefined reference to it. Every tile this compiler banks is an integer or "
         f"a float -- a new element type needs its zero added to _zero_tile.")
 
 
-def spad_poison():
-    """The byte every .spad slot starts as, SPAD_POISON_ENV's; 0, the zero _zero_tile writes, when
+def scratchpad_poison():
+    """The byte every .spad slot starts as, SCRATCHPAD_POISON_ENV's; 0, the zero _zero_tile writes, when
     it is unset -- a non-zero one shows a kernel reading what nothing wrote."""
-    said = os.environ.get(SPAD_POISON_ENV, "").strip()
+    said = os.environ.get(SCRATCHPAD_POISON_ENV, "").strip()
     try:
         got = int(said, 0) if said else 0
     except ValueError:
         got = -1
     if not 0 <= got <= 0xFF:
-        raise SpadReservationRefused(f"{SPAD_POISON_ENV}={said!r} is not a byte (0 is off)")
+        raise ScratchpadReservationRefused(f"{SCRATCHPAD_POISON_ENV}={said!r} is not a byte (0 is off)")
     return got
 
 
@@ -101,7 +101,7 @@ def _poison_tile(count, ety, byte):
 
 
 def _mint_the_bank_top_anchor(top):
-    """SPAD_TOP_SYMBOL in .spadtop, the op made."""
+    """SCRATCHPAD_TOP_SYMBOL in .spadtop, the op made."""
     from mlir.ir import (
         Attribute, DenseElementsAttr, InsertionPoint, IntegerAttr, IntegerType, Operation, RankedTensorType,
         StringAttr, Type, TypeAttr)
@@ -110,16 +110,16 @@ def _mint_the_bank_top_anchor(top):
         return Operation.create(
             "llvm.mlir.global", results=[], operands=[], regions=1,
             attributes={
-                "sym_name": StringAttr.get(SPAD_TOP_SYMBOL),
+                "sym_name": StringAttr.get(SCRATCHPAD_TOP_SYMBOL),
                 "global_type": TypeAttr.get(Type.parse("!llvm.array<4 x i32>")),
                 "linkage": Attribute.parse("#llvm.linkage<external>"),
                 "addr_space": IntegerAttr.get(i32, 0),
-                "section": StringAttr.get(SPAD_TOP_SECTION),
+                "section": StringAttr.get(SCRATCHPAD_TOP_SECTION),
                 "value": DenseElementsAttr.get_splat(
                     RankedTensorType.get([4], i32), IntegerAttr.get(i32, 0))})
 
 
-def reserve_spad_storage(module, vectorlane, vlen_bits, poison=0):
+def reserve_scratchpad_storage(module, vectorlane, vlen_bits, poison=0):
     """Every scratchpad global as a dso_local DEFINITION of ONE lane's share in `.spad` (llc reaches
     it PC-relatively), starting on a vector-register boundary (a whole-register load never straddles
     two), plus the bank-top anchor; every slot `poison` in each byte when it is not 0."""
@@ -137,14 +137,14 @@ def reserve_spad_storage(module, vectorlane, vlen_bits, poison=0):
         value = _poison_tile(count, elem, poison) if poison else _zero_tile(count, elem)
         op.attributes["global_type"] = TypeAttr.get(ArrayType.get(elem, count))
         op.attributes["value"] = value
-        op.attributes["section"] = StringAttr.get(SPAD_SECTION)
+        op.attributes["section"] = StringAttr.get(SCRATCHPAD_SECTION)
         op.attributes["dso_local"] = UnitAttr.get()
         op.attributes["alignment"] = IntegerAttr.get(IntegerType.get_signless(64), vlen_bits // 8)
         reserved.append((name, count, elem))
     if reserved:
         anchor = _mint_the_bank_top_anchor(top)
         if poison:
-            _mint_the_poisoned_extent(top, reserved, vlen_bits // 8, anchor, poison)
+            _mint_the_poisoned_size(top, reserved, vlen_bits // 8, anchor, poison)
     return reserved
 
 
@@ -157,9 +157,9 @@ def place_kernel_code(module):
             op.attributes["section"] = StringAttr.get(KERNEL_SECTION)
 
 
-def _mint_the_poisoned_extent(top, reserved, align, anchor, byte=0xFF):
-    """SPAD_POISON_BYTES_SYMBOL (how many bytes from a bank's start the slots reach, each aligned)
-    and SPAD_POISON_WORD_SYMBOL (`byte` in each of 8), i64s at `anchor`'s linkage: the wrapper's one
+def _mint_the_poisoned_size(top, reserved, align, anchor, byte=0xFF):
+    """SCRATCHPAD_POISON_BYTES_SYMBOL (how many bytes from a bank's start the slots reach, each aligned)
+    and SCRATCHPAD_POISON_WORD_SYMBOL (`byte` in each of 8), i64s at `anchor`'s linkage: the wrapper's one
     statement that this module is poisoned, and what it refills every lane with before each program."""
     from mlir.ir import InsertionPoint, IntegerAttr, IntegerType, Operation, StringAttr, TypeAttr, UnitAttr
     from ..utils.ir_utils import _i64_signed, elem_bytes
@@ -167,8 +167,8 @@ def _mint_the_poisoned_extent(top, reserved, align, anchor, byte=0xFF):
     reach = sum(-(-count * elem_bytes(elem) // align) * align for _, count, elem in reserved)
     word = int.from_bytes(bytes([byte]) * 8, "little")
     with InsertionPoint.at_block_begin(top):
-        for name, value in ((SPAD_POISON_BYTES_SYMBOL, reach),
-                            (SPAD_POISON_WORD_SYMBOL, _i64_signed(word))):
+        for name, value in ((SCRATCHPAD_POISON_BYTES_SYMBOL, reach),
+                            (SCRATCHPAD_POISON_WORD_SYMBOL, _i64_signed(word))):
             Operation.create(
                 "llvm.mlir.global", results=[], operands=[], regions=1,
                 attributes={"sym_name": StringAttr.get(name),
@@ -179,10 +179,10 @@ def _mint_the_poisoned_extent(top, reserved, align, anchor, byte=0xFF):
 
 
 def poisoned(lowered):
-    """Whether the LLVM-dialect module in file `lowered` defines SPAD_POISON_BYTES_SYMBOL: the one
+    """Whether the LLVM-dialect module in file `lowered` defines SCRATCHPAD_POISON_BYTES_SYMBOL: the one
     reading of whether its .spad is poisoned, by its symbol table, whatever the environment says now."""
     from ..utils.ir_utils import module_facts
-    return SPAD_POISON_BYTES_SYMBOL in module_facts(lowered)[1]
+    return SCRATCHPAD_POISON_BYTES_SYMBOL in module_facts(lowered)[1]
 
 
 def lower_strided_accesses(module):
@@ -717,7 +717,7 @@ def _remove_asserts(module):
 
 def run(module, *, vectorlane, subtarget, dump=None, timing=False, promote=True, lap=None, **_):
     """Lower `module` to the LLVM dialect in place and return the scratchpad reservations;
-    `dump(name, module)`, when given, runs after each standard step. SPAD_POISON_ENV is read here
+    `dump(name, module)`, when given, runs after each standard step. SCRATCHPAD_POISON_ENV is read here
     alone, and never for the timed binary (timing=True), whose data no one reads."""
     from mlir.ir import UnitAttr
     from mlir.passmanager import PassManager
@@ -747,9 +747,9 @@ def run(module, *, vectorlane, subtarget, dump=None, timing=False, promote=True,
         for step in STANDARD_STEPS:
             PassManager.parse(f"builtin.module({step})", ctx).run(module.operation)
             dump(step.split("{")[0].split("(")[-1].rstrip(")"), module)
-    reserved = reserve_spad_storage(module, vectorlane, subtarget.vlen_bits,
-                                    0 if timing else spad_poison())
+    reserved = reserve_scratchpad_storage(module, vectorlane, subtarget.vlen_bits,
+                                    0 if timing else scratchpad_poison())
     place_kernel_code(module)
     if dump is not None:
-        dump("pytorchsim-reserve-spad-storage", module)
+        dump("pytorchsim-reserve-scratchpad-storage", module)
     return reserved

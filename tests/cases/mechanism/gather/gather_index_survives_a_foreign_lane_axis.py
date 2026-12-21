@@ -54,5 +54,5 @@ SPEC = KernelSpec(
     expect_ir={"08-passes/07-pytorchsim-bufferize.mlir": {
         ("memref<16xi32>", "memref<1x16xi32>"): 2,
         ("memref<16x8xi32>", "memref<1x8x16xi32>"): 0,
-        "indirect_dim": 1}},
+        "gather_dim": 1}},
 )

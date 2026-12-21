@@ -30,7 +30,7 @@ def _transfer(kind, sram, sram_t, extra="", index=None):
         extra += ", offset_stride = 1 : i64"
     res = " -> tensor<64xf32>" if sram_t.startswith("tensor") else " -> ()"
     return (f'"pytorchsim.transfer"({operands}) <{{direction = #pytorchsim<direction {kind}>, '
-            f"dram_arg = 0 : i64, dram_stride = [1]{extra}, {seg}}}> : ({types}){res}")
+            f"dram_arg = 0 : i64, dram_strides = [1]{extra}, {seg}}}> : ({types}){res}")
 
 
 def _loop(body):

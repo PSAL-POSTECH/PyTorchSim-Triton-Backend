@@ -6,14 +6,14 @@ import math
 
 from ...contract.stop import Reason, Refusal
 from ...dialect import pytorchsim
-from ..utils.bank_layout import is_one_bank
+from ..utils.bank_layout import is_uniform_shape
 from ..utils.indexing_maps import get_kept_axes, maps_of
 from ..utils.ir_utils import (
     FOR_ARGS, FOR_INITS, attrs_of, funcs, get_condition_forwarded, indexing_maps, int_array, is_reshape_shape,
     iterator_types, name_of, op_of, operand_segments, parallel_iterator, producer, set_indexing_maps,
     unread_destinations, walk, writes_through_this_operand)
 from ..utils.linear_layout import (
-    compose_reshape, digit_bounds, drop_dims, get_bases, lanes_on_one_dim, physical_perm, spell)
+    compose_reshape, basis_bounds, drop_dims, get_bases, lanes_on_one_dim, physical_perm, spell)
 
 kHandled = ("tensor.empty", "tensor.splat", "bufferization.alloc_tensor", "linalg.generic",
             "linalg.fill", "linalg.transpose", "linalg.broadcast",
@@ -33,7 +33,7 @@ def run(module, **_):
     copies the encodings' conversions ask for."""
     _rewrite_replica_broadcasts(module)
     _rewrite_reshape_pairs(module)
-    _rewrite_into_digits(module)
+    _rewrite_delinearized(module)
     _fold_reshape_round_trips(module)
     for func in funcs(module):
         _rewrite_implicit_broadcasts(func)
@@ -69,7 +69,7 @@ def _rewrite_implicit_broadcasts(func):
         walked = [d for d in maps[-1] if d is not None]
         if len(walked) != len(maps[-1]):
             continue
-        extents = _get_iteration_extents(op, maps)
+        extents = _get_iteration_sizes(op, maps)
         values = list(op.operands) + list(op.results)
         if op.attributes.get("indexing_maps") is None:
             continue
@@ -113,7 +113,7 @@ def _rewrite_implicit_broadcasts(func):
             op.attributes["indexing_maps"] = ArrayAttr.get(got)
 
 
-def _get_iteration_extents(op, maps):
+def _get_iteration_sizes(op, maps):
     from mlir.ir import ShapedType
     out = {}
     values = list(op.operands) + list(op.results)
@@ -327,7 +327,7 @@ def _rewrite_replica_broadcasts(module):
                         # no producer makes its copies (a loop carries it, say): it is spread
                         got = _build_spread_fold(x, ty, kept, op)
                     if got is None:
-                        raise DigitRefused("a replica read across the lanes whose producer, %s, "
+                        raise DelinearizeRefused("a replica read across the lanes whose producer, %s, "
                                            "cannot make its copies; innermost: %s" % (
                                                name_of(producer(x)), memo.get(_MISSES, ["?"])[0]))
                     maps[k] = AffineMap.get_identity(rank)
@@ -339,7 +339,7 @@ def _rewrite_replica_broadcasts(module):
                                               Attribute.parse(spell(spread)))
                     got = _build_replica_in_shape(x, ty, list(range(ty.rank)), op, {})
                     if got is None:
-                        raise DigitRefused("a replica read along the lanes whose producer, %s, "
+                        raise DelinearizeRefused("a replica read along the lanes whose producer, %s, "
                                            "cannot lay it out so" % name_of(producer(x)))
                 op.operands[k] = got
                 changed = True
@@ -348,13 +348,13 @@ def _rewrite_replica_broadcasts(module):
     _erase_unused(module)
 
 
-class DigitRefused(NotImplementedError, Refusal):
-    """A tile this pass cannot cut into digits, and why."""
+class DelinearizeRefused(NotImplementedError, Refusal):
+    """A tile this pass cannot delinearized, and why."""
     reason = Reason.DIGIT_REFUSED
 
 
 class _Form:
-    """A tile's digits; `lane_bits` how many lane bases its encoding has (None with no encoding),
+    """A tile's basis elements; `lane_bits` how many lane bases its encoding has (None with no encoding),
     so a replica's lead dim takes the lanes of the tile it came from, which its encoding says."""
 
     def __init__(self, shape, groups, lead, lane_bits):
@@ -362,14 +362,14 @@ class _Form:
         self.lane_bits = lane_bits
 
     @property
-    def digits(self):
+    def basis(self):
         return ([1] if self.lead else []) + [x for g in self.groups for x in g]
 
     def is_plain(self):
         return not self.lead and all(len(g) == 1 for g in self.groups)
 
     def reassociation(self):
-        """Each dim's digits, the lead joined to the first dim's (the unit stands before it)."""
+        """Each dim's basis elements, the lead joined to the first dim's (the unit stands before it)."""
         out, at = [], 1 if self.lead else 0
         for g in self.groups:
             out.append(list(range(at, at + len(g))))
@@ -379,29 +379,29 @@ class _Form:
         return out
 
     def dims_of(self, d):
-        """The digit dims dim `d` became."""
+        """The basis element dims dim `d` became."""
         return self.reassociation()[d] if not (self.lead and d == 0) else self.reassociation()[0][1:]
 
     def __eq__(self, other):
         return self.groups == other.groups and self.lead == other.lead
 
 
-def _get_form(ty, laps=False):
-    """The digits `ty` is cut into: none when its layout lays out as it is; with `laps`, a lane axis
-    longer than the lanes is cut at the lanes even then, its laps a digit of their own."""
+def _get_form(ty, lane_rounds=False):
+    """The basis elements `ty` is cut into: none when its layout lays out as it is; with `lane_rounds`, a lane axis
+    longer than the lanes is cut at the lanes even then, its lane rounds a basis element of their own."""
     from mlir.ir import RankedTensorType
     ty = RankedTensorType(ty)
     shape = list(ty.shape)
     bases = get_bases(ty.encoding) if ty.encoding is not None else None
-    if bases is None or not shape or (isinstance(physical_perm(bases, shape), list) and not laps):
+    if bases is None or not shape or (isinstance(physical_perm(bases, shape), list) and not lane_rounds):
         return _Form(shape, [[n] for n in shape], False, None if bases is None else len(bases[1]))
-    bounds = digit_bounds(bases, shape)
+    bounds = basis_bounds(bases, shape)
     if bounds is None:
-        raise DigitRefused("a basis that steps more than one bit: %s" % ty)
+        raise DelinearizeRefused("a basis that steps more than one bit: %s" % ty)
     groups = []
     for n, cuts in zip(shape, bounds):
         if cuts and n & (n - 1):
-            raise DigitRefused("a dim no power of two that the layout cuts: %s" % ty)
+            raise DelinearizeRefused("a dim no power of two that the layout cuts: %s" % ty)
         width = max(n - 1, 0).bit_length()
         edges = [0] + list(cuts) + [width]
         groups.append([1 << (edges[i + 1] - edges[i]) for i in reversed(range(len(edges) - 1))]
@@ -414,7 +414,7 @@ def _get_lane_bits(*forms):
     """The lane bases the forms' encodings say, refused by name when two say different ones."""
     said = sorted({f.lane_bits for f in forms if f.lane_bits is not None})
     if len(said) > 1:
-        raise DigitRefused("tiles of %s lane bases meet in one op" % said)
+        raise DelinearizeRefused("tiles of %s lane bases meet in one op" % said)
     return said[0] if said else None
 
 
@@ -426,17 +426,17 @@ def _form_type(ty, form):
     enc = None
     if bases is None and form.lead and not shape:
         if form.lane_bits is None:
-            raise DigitRefused("a rank-0 replica whose lanes no encoding says: %s" % ty)
+            raise DelinearizeRefused("a rank-0 replica whose lanes no encoding says: %s" % ty)
         bases = ([], [[] for _ in range(form.lane_bits)])
     if bases is not None:
         b = compose_reshape(bases, shape, [x for g in form.groups for x in g]) if shape else bases
         if form.lead:
             b = ([[0] + x for x in b[0]], [[0] + x for x in b[1]])
         enc = Attribute.parse(spell(b))
-    return RankedTensorType.get(form.digits, ty.element_type, enc)
+    return RankedTensorType.get(form.basis, ty.element_type, enc)
 
 
-def _build_cut(v, form):
+def _build_delinearized(v, form):
     from mlir.dialects import tensor
     if form.is_plain():
         return v
@@ -444,7 +444,7 @@ def _build_cut(v, form):
     if name_of(p) == "tensor.collapse_shape" and p.operands[0].type == _form_type(v.type, form):
         return p.operands[0]
     ty = _form_type(v.type, form)
-    return tensor.ExpandShapeOp(ty, v, form.reassociation(), [], form.digits).result
+    return tensor.ExpandShapeOp(ty, v, form.reassociation(), [], form.basis).result
 
 
 def _rewrite_reshape_pairs(module):
@@ -466,7 +466,7 @@ def _rewrite_reshape_pairs(module):
             first.operation.erase()
 
 
-def _rewrite_into_digits(module):
+def _rewrite_delinearized(module):
     from mlir.ir import InsertionPoint, RankedTensorType
     for func in funcs(module):
         ops = [op_of(r) for r in walk(func.operation)
@@ -474,15 +474,15 @@ def _rewrite_into_digits(module):
         for op in ops:
             tiles = [v for v in list(op.operands) + list(op.results)
                      if isinstance(v.type, RankedTensorType)]
-            laps = name_of(op) == "linalg.reduce" and _folds_lanes(op)
-            if not tiles or all(_get_form(v.type, laps).is_plain() for v in tiles):
+            lane_rounds = name_of(op) == "linalg.reduce" and _folds_lanes(op)
+            if not tiles or all(_get_form(v.type, lane_rounds).is_plain() for v in tiles):
                 continue
             nm = name_of(op)
             if nm == "scf.yield":
                 continue        # its loop's rule cuts what it yields
-            rule = _DIGIT_RULES.get(nm)
+            rule = _DELINEARIZE_RULES.get(nm)
             if rule is None:
-                raise DigitRefused("%s on a tile cut into digits" % nm)
+                raise DelinearizeRefused("%s on a tile cut into digits" % nm)
             with InsertionPoint(op):
                 got = rule(op)
             for old, new in zip(op.results, got):
@@ -523,7 +523,7 @@ def _only_units_differ(a, b):
 
 
 def _fold_reshape_round_trips(module):
-    """A reshape that undoes the one it reads -- the digits regrouped back, then cut again -- is the
+    """A reshape that undoes the one it reads -- the basis elements regrouped back, then cut again -- is the
     tile it started from, or one reshape from it when the pair only adds or drops unit dims."""
     from mlir.ir import InsertionPoint
     pair = {"tensor.expand_shape": "tensor.collapse_shape",
@@ -548,7 +548,7 @@ def _fold_reshape_round_trips(module):
     _erase_unused(module)
 
 
-def _digit_index(new_dims, sizes):
+def _delinearized_index(new_dims, sizes):
     from mlir.dialects import arith
     from mlir.ir import IndexType, IntegerAttr, Operation
     idx = IndexType.get()
@@ -570,7 +570,7 @@ def IntegerType_i64():
     return IntegerType.get_signless(64)
 
 
-def _clone_body_into_digits(src_op, dst_op, form):
+def _clone_body_into_basis(src_op, dst_op, form):
     from mlir.ir import InsertionPoint, IntegerAttr, Operation
     body = src_op.regions[0].blocks[0]
     blk = dst_op.regions[0].blocks.append(*[a.type for a in body.arguments])
@@ -580,7 +580,7 @@ def _clone_body_into_digits(src_op, dst_op, form):
             old = old.operation
             if old.name == "linalg.index":
                 d = IntegerAttr(attrs_of(old)["dim"]).value
-                env[old.results[0]] = _digit_index(form.dims_of(d), form.groups[d])
+                env[old.results[0]] = _delinearized_index(form.dims_of(d), form.groups[d])
                 continue
             new = Operation.create(old.name, results=[r.type for r in old.results],
                                    operands=[env.get(x, x) for x in old.operands],
@@ -588,15 +588,15 @@ def _clone_body_into_digits(src_op, dst_op, form):
             env.update(zip(old.results, new.results))
 
 
-def _cut_generic(op):
+def _delinearize_generic(op):
     from mlir.ir import (
         AffineConstantExpr, AffineDimExpr, AffineMap, AffineMapAttr, ArrayAttr, Operation, RankedTensorType)
     maps, n_in = indexing_maps(op), operand_segments(op)[0]
     form = _get_form(op.results[0].type)
-    rank = len(form.digits)
+    rank = len(form.basis)
     if any(m != AffineMap.get_identity(m.n_dims) for m in maps[n_in:]) or any(
             _get_form(r.type) != form for r in op.results):
-        raise DigitRefused("a generic whose outputs are not one tile of digits")
+        raise DelinearizeRefused("a generic whose outputs are not one tile of digits")
     iters = iterator_types(op)
     new_iters = ([parallel_iterator()] if form.lead else []) + [
         iters[i] for i in range(len(form.groups)) for _ in form.groups[i]]
@@ -608,13 +608,13 @@ def _cut_generic(op):
             continue
         dims = _get_map_dims(m)
         if dims is None:
-            raise DigitRefused("a generic map that is no projection")
+            raise DelinearizeRefused("a generic map that is no projection")
         shape = list(RankedTensorType(x.type).shape)
         groups = [[1] if d is None else form.groups[d] for d in dims]
         if [__import__("math").prod(g) for g in groups] != shape:
-            raise DigitRefused("an operand whose dims are not its op's")
+            raise DelinearizeRefused("an operand whose dims are not its op's")
         xf = _Form(shape, groups, form.lead, form.lane_bits)
-        operands.append(_build_cut(x, xf))
+        operands.append(_build_delinearized(x, xf))
         exprs = [AffineDimExpr.get(0)] if form.lead else []
         for d in dims:
             exprs += ([AffineConstantExpr.get(0)] if d is None
@@ -625,15 +625,15 @@ def _cut_generic(op):
     attrs["iterator_types"] = ArrayAttr.get(new_iters)
     g = Operation.create("linalg.generic", results=[_form_type(r.type, form) for r in op.results],
                          operands=operands, attributes=attrs, regions=1)
-    _clone_body_into_digits(op, g, form)
+    _clone_body_into_basis(op, g, form)
     return list(g.results)
 
 
-def _cut_reduce(op):
+def _delinearize_reduce(op):
     from mlir.ir import DenseI64ArrayAttr, Operation
     n = len(op.operands) // 2
-    # a fold over a lane axis longer than the lanes reduces its laps in each lane first
-    form = _get_form(op.operands[0].type, laps=_folds_lanes(op))
+    # a fold over a lane axis longer than the lanes reduces its lane rounds in each lane first
+    form = _get_form(op.operands[0].type, lane_rounds=_folds_lanes(op))
     # A reduce that folds the lanes away leaves a replica, which stands in one bank on a unit dim
     # before its own: the input takes that unit dim too, so the reduce keeps its dims.
     init_forms = [_get_form(i.type) for i in list(op.operands)[n:]]
@@ -643,16 +643,16 @@ def _cut_reduce(op):
     kept = [d for d in range(len(form.groups)) if d not in dims]
     out_form = _Form([form.shape[d] for d in kept], [form.groups[d] for d in kept], form.lead,
                      form.lane_bits)
-    xs = [_build_cut(x, _Form(form.shape, form.groups, form.lead, form.lane_bits))
+    xs = [_build_delinearized(x, _Form(form.shape, form.groups, form.lead, form.lane_bits))
           for x in list(op.operands)[:n]]
-    inits = [_build_cut(i, out_form) for i in list(op.operands)[n:]]
+    inits = [_build_delinearized(i, out_form) for i in list(op.operands)[n:]]
     attrs = attrs_of(op)
-    digits = sorted(k for d in dims for k in form.dims_of(d))
-    xs, digits = _build_in_lane_first(op, xs, digits)
-    attrs["dimensions"] = DenseI64ArrayAttr.get(digits)
+    basis = sorted(k for d in dims for k in form.dims_of(d))
+    xs, basis = _build_in_lane_first(op, xs, basis)
+    attrs["dimensions"] = DenseI64ArrayAttr.get(basis)
     r = Operation.create("linalg.reduce", results=[i.type for i in inits], operands=xs + inits,
                          attributes=attrs, regions=1)
-    _clone_body(op, r, list(range(len(form.digits))))
+    _clone_body(op, r, list(range(len(form.basis))))
     return list(r.results)
 
 
@@ -661,25 +661,25 @@ _IDENTITY = {"arith.maximumf": float("-inf"), "arith.maxnumf": float("-inf"), "a
              "arith.minimumf": float("inf"), "arith.minnumf": float("inf")}
 
 
-def _build_in_lane_first(op, xs, digits):
-    """A fold over the lanes that also reduces digits each lane holds reduces those first, in each
+def _build_in_lane_first(op, xs, basis):
+    """A fold over the lanes that also reduces basis elements each lane holds reduces those first, in each
     lane, into a tile that keeps the lanes: what folds across them is then one element a lane per
-    kept position. (xs, digits) for the reduce that is left."""
+    kept position. (xs, basis elements) for the reduce that is left."""
     from mlir.dialects import arith, linalg, tensor
     from mlir.ir import Attribute, DenseI64ArrayAttr, FloatAttr, Operation, RankedTensorType
     if len(xs) != 1:
-        return xs, digits
+        return xs, basis
     xt = RankedTensorType(xs[0].type)
     bases = get_bases(xt.encoding) if xt.encoding is not None else None
     if bases is None:
-        return xs, digits
+        return xs, basis
     lanes = {d for b in bases[1] for d, x in enumerate(b) if x}
-    inner = [d for d in digits if d not in lanes]
+    inner = [d for d in basis if d not in lanes]
     comb = [o.operation.name for o in op.regions[0].blocks[0].operations][0]
-    if not (lanes & set(digits)) or not inner or comb not in _IDENTITY:
-        return xs, digits
-    x, rest = xs[0], list(digits)
-    # one digit a reduce, the last first, as a lane's walk reduces one axis at a time
+    if not (lanes & set(basis)) or not inner or comb not in _IDENTITY:
+        return xs, basis
+    x, rest = xs[0], list(basis)
+    # one basis element a reduce, the last first, as a lane's walk reduces one axis at a time
     for d in sorted(inner, reverse=True):
         xt = RankedTensorType(x.type)
         regs, lns = drop_dims(get_bases(xt.encoding), {d})
@@ -699,23 +699,23 @@ def _build_in_lane_first(op, xs, digits):
     return [x], rest
 
 
-def _cut_transfer(op):
-    """`op` onto its tile of digits; a constant bound no box on a cut dim's digits splits it into pieces
-    (`_digit_pieces`), a load's fill pieces chained after; a gather whose other dims are all 1 has an index
+def _delinearize_transfer(op):
+    """`op` onto its tile of basis elements; a constant bound no subview on a delinearized dim's basis elements splits it into chunks
+    (`_basis_chunks`), a load's fill chunks chained after; a gather whose other dims are all 1 has an index
     per element, so a cut gathered dim reads its index buffer per element."""
     from mlir.ir import ArrayAttr, DenseI32ArrayAttr, IntegerAttr, IntegerType, Operation
     tile = op.operands[2]
     form = _get_form(op.results[0].type if op.results else tile.type)
-    gather = IntegerAttr(op.attributes["indirect_dim"]).value if "indirect_dim" in op.attributes else None
+    gather = IntegerAttr(op.attributes["gather_dim"]).value if "gather_dim" in op.attributes else None
     elementwise = gather is not None and all(n == 1 for d, n in enumerate(form.shape) if d != gather)
     spread = None
     if gather is not None and len(form.groups[gather]) != 1 and not elementwise:
         spread = _build_index_over_tile(op, tile, gather)
     if spread is not None or (elementwise and len(form.groups[gather]) != 1):
         gather = None
-    if "cut" in op.attributes:
-        raise DigitRefused("a wrapping or stepping DMA onto a tile of digits")
-    old = [IntegerAttr(a).value for a in ArrayAttr(op.attributes["dram_stride"])]
+    if "delinearize" in op.attributes:
+        raise DelinearizeRefused("a wrapping or stepping DMA onto a tile of digits")
+    old = [IntegerAttr(a).value for a in ArrayAttr(op.attributes["dram_strides"])]
     strides = [0] if form.lead else []
     for st, g in zip(old, form.groups):
         for k in range(len(g)):
@@ -725,53 +725,53 @@ def _cut_transfer(op):
             strides.append(st * below)
     attrs = attrs_of(op)
     i64 = IntegerType.get_signless(64)
-    attrs["dram_stride"] = ArrayAttr.get([IntegerAttr.get(i64, x) for x in strides])
+    attrs["dram_strides"] = ArrayAttr.get([IntegerAttr.get(i64, x) for x in strides])
     operands = list(op.operands)
     if "dyn_stride_axes" in attrs:
         axes = [IntegerAttr(a).value for a in ArrayAttr(attrs["dyn_stride_axes"])]
         if any(len(form.groups[a]) != 1 for a in axes):
-            raise DigitRefused("a DMA dyn_stride_axes on a dim cut into digits")
+            raise DelinearizeRefused("a DMA dyn_stride_axes on a dim cut into digits")
         attrs["dyn_stride_axes"] = ArrayAttr.get([IntegerAttr.get(i64, form.dims_of(a)[0])
                                                   for a in axes])
     if gather is not None:
-        attrs["indirect_dim"] = IntegerAttr.get(i64, form.dims_of(gather)[0])
+        attrs["gather_dim"] = IntegerAttr.get(i64, form.dims_of(gather)[0])
     else:
-        attrs.pop("indirect_dim", None)
-    axes, clamp, pieces = [], [], [(True, {})]
-    if "masked_axes" in attrs:
-        axes, clamp, unboxed = _get_clamp_bounds_on_digits(op, form)
+        attrs.pop("gather_dim", None)
+    axes, bound_values, chunks = [], [], [(True, {})]
+    if "bounded_dims" in attrs:
+        axes, bound_values, unboxed = _get_bounds_on_basis(op, form)
         if unboxed and (gather is not None or operand_segments(op)[5]):
-            raise DigitRefused("an indexed DMA whose bound on a dim cut into digits is no box on them")
-        pieces = _get_pieces(unboxed, pytorchsim.is_load(op))
-    operands[2] = _build_cut(tile, form)
+            raise DelinearizeRefused("an indexed DMA whose bound on a dim cut into digits is no box on them")
+        chunks = _get_chunks(unboxed, pytorchsim.is_load(op))
+    operands[2] = _build_delinearized(tile, form)
     if spread is not None:
         operands[5] = spread
     elif operand_segments(op)[5]:
-        operands[5] = _build_cut(operands[5], _get_form(operands[5].type))
+        operands[5] = _build_delinearized(operands[5], _get_form(operands[5].type))
     seg = operand_segments(op)
     at = sum(seg[:6])
-    rank = len(form.digits)
+    rank = len(form.basis)
     results = []
-    for data, box in pieces:
-        p_axes, p_clamp, p_operands = list(axes), list(clamp), list(operands)
+    for data, subview in chunks:
+        p_axes, p_bounds, p_operands = list(axes), list(bound_values), list(operands)
         if not data:
-            p_axes, p_clamp = [min(box)], [_build_index(0), _build_index(0)]
+            p_axes, p_bounds = [min(subview)], [_build_index(0), _build_index(0)]
         p_attrs, p_seg = dict(attrs), list(seg)
         if p_axes:
-            p_attrs["masked_axes"] = ArrayAttr.get([IntegerAttr.get(i64, a) for a in p_axes])
+            p_attrs["bounded_dims"] = ArrayAttr.get([IntegerAttr.get(i64, a) for a in p_axes])
         else:
-            p_attrs.pop("masked_axes", None)
-            p_attrs.pop("masked_fill", None)
+            p_attrs.pop("bounded_dims", None)
+            p_attrs.pop("pad", None)
             del p_operands[at + seg[6]:at + seg[6] + seg[7]]
             p_seg[7] = 0
-        if box:
-            p_attrs["piece_box"] = ArrayAttr.get([_dense_i64(box.get(d, ()))
+        if subview:
+            p_attrs["subview"] = ArrayAttr.get([_dense_i64(subview.get(d, ()))
                                                   for d in range(rank)])
-            shift = sum(lo * strides[d] for d, (lo, _) in box.items())
+            shift = sum(lo * strides[d] for d, (lo, _) in subview.items())
             if shift:
                 p_operands[1] = _build_index_sum(p_operands[1], shift)
-        p_operands[at:at + seg[6]] = p_clamp
-        p_seg[6] = len(p_clamp)
+        p_operands[at:at + seg[6]] = p_bounds
+        p_seg[6] = len(p_bounds)
         p_attrs["operandSegmentSizes"] = DenseI32ArrayAttr.get(p_seg)
         if results:
             p_operands[2] = results[0]
@@ -782,14 +782,14 @@ def _cut_transfer(op):
 
 
 def _build_index_over_tile(op, tile, gather):
-    """The rank-1 index of a gather along cut dim `gather`, broadcast to the data tile and cut like it:
+    """The rank-1 index of a gather along delinearized dim `gather`, broadcast to the data tile and cut like it:
     the DMA then reads one index per element, as for a gather whose other dims are all 1."""
     from mlir.dialects import linalg, tensor
     from mlir.ir import DenseI64ArrayAttr, InsertionPoint, RankedTensorType
     index = op.operands[5]
     ity, dty = RankedTensorType(index.type), RankedTensorType(tile.type)
     if ity.rank != 1 or list(ity.shape) != [dty.shape[gather]]:
-        raise DigitRefused("a gathering DMA whose gathered dim is cut into digits and whose index is "
+        raise DelinearizeRefused("a gathering DMA whose gathered dim is cut into digits and whose index is "
                            "not one entry per position: %s" % ity)
     wide_ty = RankedTensorType.get(list(dty.shape), ity.element_type, dty.encoding)
     init = tensor.EmptyOp(list(dty.shape), ity.element_type, encoding=dty.encoding).result
@@ -798,7 +798,7 @@ def _build_index_over_tile(op, tile, gather):
     blk = wide.regions[0].blocks.append(ity.element_type, ity.element_type)
     with InsertionPoint(blk):
         linalg.YieldOp([blk.arguments[0]])
-    return _cut_broadcast(wide.operation)[0]
+    return _delinearize_broadcast(wide.operation)[0]
 
 
 def _dense_i64(vals):
@@ -818,75 +818,75 @@ def _build_index_sum(v, c):
     return arith.AddIOp(v, _build_index(c)).result
 
 
-def _get_pieces(unboxed, load):
-    """The pieces of a DMA whose bounds on `unboxed` [(dims, digits, lo, hi)] are no box: (moves
-    data, {digit dim: (lo, hi)}) over every combination of each group's boxes, a store's fill ones
-    dropped; a box whole on a digit leaves it out."""
+def _get_chunks(unboxed, load):
+    """The chunks of a DMA whose bounds on `unboxed` [(dims, basis elements, lo, hi)] are no subview: (moves
+    data, {basis element dim: (lo, hi)}) over every combination of each group's subviews, a store's fill ones
+    dropped; a subview whole on a basis element leaves it out."""
     import itertools
     per_group = []
-    for dims, digits, lo, hi in unboxed:
-        per_group.append([(data, {dims[k]: r for k, r in enumerate(ranges) if r != (0, digits[k])})
-                          for data, ranges in _digit_pieces(lo, hi, digits)])
+    for dims, basis, lo, hi in unboxed:
+        per_group.append([(data, {dims[k]: r for k, r in enumerate(ranges) if r != (0, basis[k])})
+                          for data, ranges in _basis_chunks(lo, hi, basis)])
     out = []
     for combo in itertools.product(*per_group):
         data = all(d for d, _ in combo)
-        box = {k: v for _, b in combo for k, v in b.items()}
+        subview = {k: v for _, b in combo for k, v in b.items()}
         if data or load:
-            out.append((data, box))
+            out.append((data, subview))
     return out
 
 
-def _digit_pieces(lo, hi, digits):
-    """[lo, hi) of a dim cut into `digits` (outermost first) as boxes that partition the digits:
-    (inside [lo, hi), per-digit (lo, hi)); a run of whole laps of the inner digits is one box, a
-    partial lap at either end the boxes of its own inner range, every lap outside a fill box."""
-    n = digits[0]
-    whole = [(0, x) for x in digits[1:]]
+def _basis_chunks(lo, hi, basis):
+    """[lo, hi) of a dim cut into `basis` (outermost first) as subviews that partition the basis elements:
+    (inside [lo, hi), per basis element (lo, hi)); a run of whole lane rounds of the inner basis elements is one subview, a
+    partial lane round at either end the subviews of its own inner range, every lane round outside a fill subview."""
+    n = basis[0]
+    whole = [(0, x) for x in basis[1:]]
     if lo >= hi:
         return [(False, [(0, n)] + whole)]
-    if len(digits) == 1:
+    if len(basis) == 1:
         return ([(False, [(0, lo)])] if lo else []) + [(True, [(lo, hi)])] + (
             [(False, [(hi, n)])] if hi < n else [])
     inner = 1
-    for x in digits[1:]:
+    for x in basis[1:]:
         inner *= x
     q_lo, q_hi = lo // inner, (hi - 1) // inner
     out = [(False, [(0, q_lo)] + whole)] if q_lo else []
 
-    def lap(q, a, b):
-        return [(data, [(q, q + 1)] + rest) for data, rest in _digit_pieces(a, b, digits[1:])]
+    def lane_round(q, a, b):
+        return [(data, [(q, q + 1)] + rest) for data, rest in _basis_chunks(a, b, basis[1:])]
 
     if q_lo == q_hi:
-        out += lap(q_lo, lo - q_lo * inner, hi - q_lo * inner)
+        out += lane_round(q_lo, lo - q_lo * inner, hi - q_lo * inner)
     else:
         start, end = q_lo, q_hi + 1
         if lo % inner:
-            out += lap(q_lo, lo % inner, inner)
+            out += lane_round(q_lo, lo % inner, inner)
             start += 1
         if hi % inner:
             end -= 1
         if start < end:
             out.append((True, [(start, end)] + whole))
         if hi % inner:
-            out += lap(q_hi, 0, hi % inner)
+            out += lane_round(q_hi, 0, hi % inner)
     if q_hi + 1 < n:
         out.append((False, [(q_hi + 1, n)] + whole))
     return out
 
 
-def _get_clamp_bounds_on_digits(op, form):
-    """The DMA's mask on the digits: (masked digit dims, their clamps, [(digit dims, digits, lo, hi)]
-    of each cut dim whose constant bound is no box on them). A kept dim keeps its bounds, a cut dim's box
-    is `_digit_box`'s, a runtime one the inner run divides its exact (signed) quotient, else refused."""
+def _get_bounds_on_basis(op, form):
+    """The DMA's mask on the basis elements: (masked basis element dims, their bounds, [(basis element dims, basis elements, lo, hi)]
+    of each delinearized dim whose constant bound is no subview on them). A kept dim keeps its bounds, a delinearized dim's subview
+    is `_basis_subview`'s, a runtime one the inner run divides its exact (signed) quotient, else refused."""
     from mlir.dialects import arith
     from mlir.ir import ArrayAttr, IndexType, IntegerAttr
-    axes = [IntegerAttr(a).value for a in ArrayAttr(op.attributes["masked_axes"])]
+    axes = [IntegerAttr(a).value for a in ArrayAttr(op.attributes["bounded_dims"])]
     at = sum(operand_segments(op)[:6])
-    clamp = list(op.operands)[at:at + 2 * len(axes)]
+    bound_values = list(op.operands)[at:at + 2 * len(axes)]
     idx = IndexType.get()
     out_axes, out, unboxed = [], [], []
     for k, a in enumerate(axes):
-        lo, hi = clamp[2 * k], clamp[2 * k + 1]
+        lo, hi = bound_values[2 * k], bound_values[2 * k + 1]
         dims = form.dims_of(a)
         if len(dims) == 1:
             out_axes.append(dims[0])
@@ -899,48 +899,48 @@ def _get_clamp_bounds_on_digits(op, form):
             out += [arith.DivSIOp(v, _build_index(inner)).result for v in (lo, hi)]
             continue
         if c_lo is None or c_hi is None:
-            raise DigitRefused("a DMA masked_axes on a dim cut into digits %s whose bound is not "
+            raise DelinearizeRefused("a DMA bounded_dims entry on a dim cut into digits %s whose bound is not "
                                "constant" % (form.groups[a],))
-        box = _digit_box(c_lo, c_hi, form.groups[a])
-        if box is None:
+        subview = _basis_subview(c_lo, c_hi, form.groups[a])
+        if subview is None:
             unboxed.append((dims, form.groups[a], c_lo, c_hi))
             continue
-        for d, b_lo, b_hi in box:
+        for d, b_lo, b_hi in subview:
             out_axes.append(dims[d])
             out += [arith.ConstantOp(idx, IntegerAttr.get(idx, b_lo)).result,
                     arith.ConstantOp(idx, IntegerAttr.get(idx, b_hi)).result]
     return out_axes, out, unboxed
 
 
-def _digit_box(lo, hi, digits):
-    """[lo, hi) of a dim cut into `digits` (outermost first) as bounds on the digits, [(digit, lo,
-    hi)], a digit left out unbounded: bounds the inner run divides bound the outer digit alone, ones
-    inside one run bound it to that run and the rest on the inner digits; None when it is no box."""
-    if len(digits) == 1:
+def _basis_subview(lo, hi, basis):
+    """[lo, hi) of a dim cut into `basis` (outermost first) as bounds on the basis elements, [(basis element, lo,
+    hi)], a basis element left out unbounded: bounds the inner run divides bound the outer basis element alone, ones
+    inside one run bound it to that run and the rest on the inner basis elements; None when it is no subview."""
+    if len(basis) == 1:
         return [(0, lo, hi)]
     inner = 1
-    for x in digits[1:]:
+    for x in basis[1:]:
         inner *= x
     if lo % inner == 0 and hi % inner == 0:
         return [(0, lo // inner, hi // inner)]
     q = lo // inner
     if (hi - 1) // inner != q:
         return None
-    rest = _digit_box(lo - q * inner, hi - q * inner, digits[1:])
+    rest = _basis_subview(lo - q * inner, hi - q * inner, basis[1:])
     return [(0, q, q + 1)] + [(d + 1, b_lo, b_hi) for d, b_lo, b_hi in rest]
 
 
 _DIVISOR_GCD = ("arith.addi", "arith.subi", "arith.minsi", "arith.maxsi", "arith.minui", "arith.maxui",
                 "arith.select")
 _DIVISOR_SAME = ("arith.index_cast", "arith.index_castui", "arith.extsi", "arith.extui")
-#: An exact division by a constant, as PtrAnalysis writes when it cuts a wrap walked in whole laps.
+#: An exact division by a constant, as PtrAnalysis writes when it cuts a wrap walked in whole lane rounds.
 _DIVISOR_QUOTIENT = {"arith.divsi": None, "arith.divui": None, "arith.shrsi": 2, "arith.shrui": 2}
 
 
 def _divides(n, v):
     """Whether every value `v` takes is a multiple of `n`, from its producers: a constant, a product,
     the sums, differences, min, max and selects of multiples, and an exact division of one; a bound a
-    cut dim's inner run divides."""
+    delinearized dim's inner run divides."""
     return _divisor(v) % n == 0
 
 
@@ -983,18 +983,18 @@ def _const_int(v):
         return None
 
 
-def _cut_fill(op):
+def _delinearize_fill(op):
     from mlir.ir import Operation
     form = _get_form(op.results[0].type)
-    out = _build_cut(op.operands[1], form)
+    out = _build_delinearized(op.operands[1], form)
     f = Operation.create("linalg.fill", results=[out.type], operands=[op.operands[0], out],
                          attributes=attrs_of(op), regions=1)
     _clone_body(op, f, [])
     return list(f.results)
 
 
-def _cut_splat(op):
-    """A scalar splat onto a tile of digits is a fill of the digits' shape (bufferization has no
+def _delinearize_splat(op):
+    """A scalar splat onto a tile of basis elements is a fill of the basis elements' shape (bufferization has no
     memory space for a splat)."""
     from mlir.dialects import linalg, tensor
     form = _get_form(op.results[0].type)
@@ -1003,29 +1003,29 @@ def _cut_splat(op):
     return [linalg.fill(op.operands[0], outs=[empty])]
 
 
-def _cut_fresh(op):
+def _delinearize_fresh(op):
     from mlir.ir import Operation
     if len(op.operands):
-        raise DigitRefused("%s with operands on a tile cut into digits" % name_of(op))
+        raise DelinearizeRefused("%s with operands on a tile cut into digits" % name_of(op))
     form = _get_form(op.results[0].type)
     return list(Operation.create(name_of(op), results=[_form_type(op.results[0].type, form)],
                                  attributes=attrs_of(op)).results)
 
 
-def _cut_reshape(op):
+def _delinearize_reshape(op):
     src_form, dst_form = _get_form(op.operands[0].type), _get_form(op.results[0].type)
-    src = _build_cut(op.operands[0], src_form)
+    src = _build_delinearized(op.operands[0], src_form)
     return [_build_regrouped(src, _form_type(op.results[0].type, dst_form))]
 
 
-def _cut_transpose(op):
+def _delinearize_transpose(op):
     from mlir.ir import DenseI64ArrayAttr, Operation
     form = _get_form(op.operands[0].type)
     perm = list(int_array(op.attributes["permutation"]))
     out_form = _Form([form.shape[p] for p in perm], [form.groups[p] for p in perm], form.lead,
                      form.lane_bits)
-    src = _build_cut(op.operands[0], form)
-    init = _build_cut(op.operands[1], out_form)
+    src = _build_delinearized(op.operands[0], form)
+    init = _build_delinearized(op.operands[1], out_form)
     new = ([0] if form.lead else []) + [k for p in perm for k in form.dims_of(p)]
     attrs = attrs_of(op)
     attrs["permutation"] = DenseI64ArrayAttr.get(new)
@@ -1035,7 +1035,7 @@ def _cut_transpose(op):
     return list(t.results)
 
 
-def _cut_convert(op):
+def _delinearize_convert(op):
     from mlir.ir import Operation
     a, b = _get_form(op.operands[0].type), _get_form(op.results[0].type)
     both = _get_common_form(a, b)
@@ -1044,7 +1044,7 @@ def _cut_convert(op):
         # 0..6 of a dim whose bit 7 is a register): cut at its own runs too
         a, b = _get_form(op.operands[0].type, True), _get_form(op.results[0].type, True)
         both = _get_common_form(a, b)
-    src = _build_cut(op.operands[0], a)
+    src = _build_delinearized(op.operands[0], a)
     if both != a:
         src = _build_regrouped(src, _form_type(op.operands[0].type, both))
     moved = Operation.create("ttg.convert_layout", results=[_form_type(op.results[0].type, both)],
@@ -1055,7 +1055,7 @@ def _cut_convert(op):
 
 
 def _lays_out(ty, form):
-    """Does `ty` cut into `form` lay out as its digits are, no dim split between lanes and registers?"""
+    """Does `ty` cut into `form` lay out as its basis elements are, no dim split between lanes and registers?"""
     from mlir.ir import RankedTensorType
     t = RankedTensorType(_form_type(ty, form))
     bases = get_bases(t.encoding) if t.encoding is not None else None
@@ -1106,21 +1106,21 @@ def _build_regrouped(v, ty):
     return got
 
 
-def _cut_alloc(op):
+def _delinearize_alloc(op):
     from mlir.ir import Operation
     seg = operand_segments(op)
     if seg[0] or seg[2]:
-        raise DigitRefused("an alloc with dynamic sizes on a tile cut into digits")
+        raise DelinearizeRefused("an alloc with dynamic sizes on a tile cut into digits")
     if not seg[1]:
-        return _cut_fresh(op)
+        return _delinearize_fresh(op)
     form = _get_form(op.results[0].type)
-    src = _build_cut(op.operands[0], form)
+    src = _build_delinearized(op.operands[0], form)
     return list(Operation.create("bufferization.alloc_tensor",
                                  results=[_form_type(op.results[0].type, form)], operands=[src],
                                  attributes=attrs_of(op)).results)
 
 
-def _cut_broadcast(op):
+def _delinearize_broadcast(op):
     from mlir.ir import DenseI64ArrayAttr, Operation, RankedTensorType
     form = _get_form(op.results[0].type)
     # a replica spread across the lanes stands on the unit dim it has in one bank: the result
@@ -1130,9 +1130,9 @@ def _cut_broadcast(op):
     added = sorted(int_array(op.attributes["dimensions"]))
     kept = [d for d in range(len(form.groups)) if d not in added]
     shape = list(RankedTensorType(op.operands[0].type).shape)
-    src = _build_cut(op.operands[0], _Form(shape, [form.groups[d] for d in kept], form.lead,
+    src = _build_delinearized(op.operands[0], _Form(shape, [form.groups[d] for d in kept], form.lead,
                                            form.lane_bits))
-    init = _build_cut(op.operands[1], form)
+    init = _build_delinearized(op.operands[1], form)
     attrs = attrs_of(op)
     attrs["dimensions"] = DenseI64ArrayAttr.get(sorted(k for d in added for k in form.dims_of(d)))
     b = Operation.create("linalg.broadcast", results=[init.type], operands=[src, init],
@@ -1141,7 +1141,7 @@ def _cut_broadcast(op):
     return list(b.results)
 
 
-def _get_cut_window(form, offs, sizes, strides):
+def _get_delinearized_window(form, offs, sizes, strides):
     o2, s2, t2 = ([0], [1], [1]) if form.lead else ([], [], [])
     for d, g in enumerate(form.groups):
         if len(g) == 1:
@@ -1154,11 +1154,11 @@ def _get_cut_window(form, offs, sizes, strides):
         elif offs[d] % g[-1] + sizes[d] <= g[-1]:
             below = g[-1]
             rest = offs[d] // below
-            digits = []
+            basis = []
             for x in reversed(g[:-1]):
-                digits.append(rest % x)
+                basis.append(rest % x)
                 rest //= x
-            o2 += list(reversed(digits)) + [offs[d] % below]
+            o2 += list(reversed(basis)) + [offs[d] % below]
             s2 += [1] * (len(g) - 1) + [sizes[d]]
             t2 += [1] * len(g)
         else:
@@ -1166,20 +1166,20 @@ def _get_cut_window(form, offs, sizes, strides):
     return o2, s2, t2
 
 
-def _cut_slice(op):
+def _delinearize_slice(op):
     from mlir.dialects import tensor
     from mlir.ir import RankedTensorType
     nm = name_of(op)
     if any(operand_segments(op)[-3:]):
-        raise DigitRefused("a window with dynamic bounds on a tile cut into digits")
+        raise DelinearizeRefused("a window with dynamic bounds on a tile cut into digits")
     big = op.results[0] if nm == "tensor.insert_slice" else op.operands[0]
     small = op.operands[0] if nm == "tensor.insert_slice" else op.results[0]
     form = _get_form(big.type)
     offs, sizes, strides = (list(int_array(op.attributes[k]))
                             for k in ("static_offsets", "static_sizes", "static_strides"))
-    got = _get_cut_window(form, offs, sizes, strides)
+    got = _get_delinearized_window(form, offs, sizes, strides)
     if got is None:
-        raise DigitRefused("a window across a dim cut into digits")
+        raise DelinearizeRefused("a window across a dim cut into digits")
     o2, s2, t2 = got
     small_shape = list(RankedTensorType(small.type).shape)
     kept_dims = [d for d in range(len(sizes)) if sizes[d] != 1 or len(small_shape) == len(sizes)]
@@ -1191,22 +1191,22 @@ def _cut_slice(op):
                        form.lane_bits)
     small_ty = _form_type(small.type, small_form)
     if nm == "tensor.insert_slice":
-        dst = _build_cut(op.operands[1], form)
-        src = _build_cut(op.operands[0], small_form)
+        dst = _build_delinearized(op.operands[1], form)
+        src = _build_delinearized(op.operands[0], small_form)
         return [tensor.InsertSliceOp(src, dst, [], [], [], o2, s2, t2).result]
-    src = _build_cut(op.operands[0], form)
+    src = _build_delinearized(op.operands[0], form)
     return [tensor.ExtractSliceOp(small_ty, src, [], [], [], o2, s2, t2).result]
 
 
-def _cut_for(op):
-    """A loop that carries a tile cut into digits carries the cut: the inits are cut, the body
+def _delinearize_for(op):
+    """A loop that carries a tile delinearized carries the cut: the inits are cut, the body
     sees each carried tile regrouped back, and what it yields is cut again."""
     from mlir.dialects import scf
     from mlir.ir import InsertionPoint, RankedTensorType
     lb, ub, step = op.operands[0], op.operands[1], op.operands[2]
     inits = list(op.operands)[3:]
     forms = [_get_form(v.type) if isinstance(v.type, RankedTensorType) else None for v in inits]
-    new_inits = [v if f is None else _build_cut(v, f) for v, f in zip(inits, forms)]
+    new_inits = [v if f is None else _build_delinearized(v, f) for v, f in zip(inits, forms)]
     loop = scf.ForOp(lb, ub, step, new_inits)
     old = op.regions[0].blocks[0]
     ops = list(old.operations)
@@ -1220,19 +1220,19 @@ def _cut_for(op):
     with InsertionPoint(yld):
         for k, f in enumerate(forms):
             if f is not None:
-                yld.operands[k] = _build_cut(yld.operands[k], f)
+                yld.operands[k] = _build_delinearized(yld.operands[k], f)
     return list(loop.results)
 
 
-_DIGIT_RULES = {
-    "linalg.generic": _cut_generic, "linalg.reduce": _cut_reduce,
-    "pytorchsim.transfer": _cut_transfer, "linalg.fill": _cut_fill,
-    "tensor.empty": _cut_fresh, "tensor.splat": _cut_splat, "bufferization.alloc_tensor": _cut_alloc,
-    "linalg.broadcast": _cut_broadcast, "tensor.insert_slice": _cut_slice,
-    "tensor.extract_slice": _cut_slice, "tensor.collapse_shape": _cut_reshape,
-    "tensor.expand_shape": _cut_reshape, "tensor.reshape": _cut_reshape,
-    "linalg.transpose": _cut_transpose,
-    "ttg.convert_layout": _cut_convert, "scf.for": _cut_for,
+_DELINEARIZE_RULES = {
+    "linalg.generic": _delinearize_generic, "linalg.reduce": _delinearize_reduce,
+    "pytorchsim.transfer": _delinearize_transfer, "linalg.fill": _delinearize_fill,
+    "tensor.empty": _delinearize_fresh, "tensor.splat": _delinearize_splat, "bufferization.alloc_tensor": _delinearize_alloc,
+    "linalg.broadcast": _delinearize_broadcast, "tensor.insert_slice": _delinearize_slice,
+    "tensor.extract_slice": _delinearize_slice, "tensor.collapse_shape": _delinearize_reshape,
+    "tensor.expand_shape": _delinearize_reshape, "tensor.reshape": _delinearize_reshape,
+    "linalg.transpose": _delinearize_transpose,
+    "ttg.convert_layout": _delinearize_convert, "scf.for": _delinearize_for,
 }
 
 
@@ -1549,34 +1549,34 @@ def _build_replicated_load(o, ty, kept, at, memo):
     from mlir.ir import ArrayAttr, DenseI64ArrayAttr, InsertionPoint, IntegerAttr, IntegerType, Operation
     seg = operand_segments(o)
     if len(o.results) != 1 or any(seg[7:]) or any(
-            a in o.attributes for a in ("dyn_stride_axes", "indirect_dim", "subtile_size")):
+            a in o.attributes for a in ("dyn_stride_axes", "gather_dim", "chunk_sizes")):
         return None
-    masked = [IntegerAttr(a).value for a in ArrayAttr(o.attributes["masked_axes"])] \
-        if "masked_axes" in o.attributes else []
+    masked = [IntegerAttr(a).value for a in ArrayAttr(o.attributes["bounded_dims"])] \
+        if "bounded_dims" in o.attributes else []
     if any(kept[a] is None for a in masked):
         return None
-    cut = [list(int_array(c)) for c in ArrayAttr(o.attributes["cut"])] if "cut" in o.attributes else []
+    cut = [list(int_array(c)) for c in ArrayAttr(o.attributes["delinearize"])] if "delinearize" in o.attributes else []
     if any(c and kept[k] is None for k, c in enumerate(cut)):
         return None
     init = _build_replica_in_shape(o.operands[2], ty, kept, at, memo)
     if init is None:
         return None
     i64 = IntegerType.get_signless(64)
-    old = [IntegerAttr(a).value for a in ArrayAttr(o.attributes["dram_stride"])]
+    old = [IntegerAttr(a).value for a in ArrayAttr(o.attributes["dram_strides"])]
     strides = [0] * len(ty.shape)
     for k, d in enumerate(kept):
         if d is not None:
             strides[d] = old[k]
     attrs = attrs_of(o)
-    attrs["dram_stride"] = ArrayAttr.get([IntegerAttr.get(i64, x) for x in strides])
+    attrs["dram_strides"] = ArrayAttr.get([IntegerAttr.get(i64, x) for x in strides])
     if masked:
-        attrs["masked_axes"] = ArrayAttr.get([IntegerAttr.get(i64, kept[a]) for a in masked])
+        attrs["bounded_dims"] = ArrayAttr.get([IntegerAttr.get(i64, kept[a]) for a in masked])
     if cut:
         moved = [[] for _ in ty.shape]
         for k, c in enumerate(cut):
             if c:
                 moved[kept[k]] = c
-        attrs["cut"] = ArrayAttr.get([DenseI64ArrayAttr.get(c) for c in moved])
+        attrs["delinearize"] = ArrayAttr.get([DenseI64ArrayAttr.get(c) for c in moved])
     operands = list(o.operands)
     operands[2] = init
     if seg[5]:
@@ -2103,7 +2103,7 @@ def _rewrite_transpose(op):
     perm = list(int_array(op.attributes["permutation"]))
     src, init, res = op.operands[0], op.operands[1], op.results[0]
     s_shape, d_shape = list(src.type.shape), list(res.type.shape)
-    if perm[0] == 0 or (is_one_bank(s_shape) and is_one_bank(d_shape)):
+    if perm[0] == 0 or (is_uniform_shape(s_shape) and is_uniform_shape(d_shape)):
         got = _build_in_bank_copy(op, perm, src, init)
     else:
         got = _build_copy_op(op, src, init, list(range(len(perm))), perm)
@@ -2141,11 +2141,11 @@ def _rewrite_broadcast_across_lanes(op):
     d_shape, s_shape = list(res.type.shape), list(src.type.shape)
     if not d_shape or 0 not in added:
         return
-    if is_one_bank(d_shape) and is_one_bank(s_shape):
+    if is_uniform_shape(d_shape) and is_uniform_shape(s_shape):
         return
     got = _build_again_in_shape(
         src, res.type, [d for d in range(len(d_shape)) if d not in added], op)
-    if got is None and is_one_bank(s_shape):
+    if got is None and is_uniform_shape(s_shape):
         got = _build_spread_across_lanes(op, src, op.operands[1], added)
     if got is not None:
         res.replace_all_uses_with(got)

@@ -46,17 +46,17 @@ class _Poison:
         self.said = said
 
     def __enter__(self):
-        self.old = os.environ.get(pytorchsim_to_llvm.SPAD_POISON_ENV)
+        self.old = os.environ.get(pytorchsim_to_llvm.SCRATCHPAD_POISON_ENV)
         if self.said is None:
-            os.environ.pop(pytorchsim_to_llvm.SPAD_POISON_ENV, None)
+            os.environ.pop(pytorchsim_to_llvm.SCRATCHPAD_POISON_ENV, None)
         else:
-            os.environ[pytorchsim_to_llvm.SPAD_POISON_ENV] = self.said
+            os.environ[pytorchsim_to_llvm.SCRATCHPAD_POISON_ENV] = self.said
 
     def __exit__(self, *_):
         if self.old is None:
-            os.environ.pop(pytorchsim_to_llvm.SPAD_POISON_ENV, None)
+            os.environ.pop(pytorchsim_to_llvm.SCRATCHPAD_POISON_ENV, None)
         else:
-            os.environ[pytorchsim_to_llvm.SPAD_POISON_ENV] = self.old
+            os.environ[pytorchsim_to_llvm.SCRATCHPAD_POISON_ENV] = self.old
 
 
 def _filled(ety, count, byte):
@@ -84,7 +84,7 @@ def _lower(said, d, timing=False):
 
 def _check(said, byte, timing=False):
     """TO_LLVM over _KINDS with the knob at `said`: every slot holds `byte` throughout (0, the zero
-    _zero_tile writes, when off); the poisoned extent's value, or None when none is stated."""
+    _zero_tile writes, when off); the poisoned size's value, or None when none is stated."""
     from mlir.dialects.llvm import ArrayType
     with tempfile.TemporaryDirectory() as d:
         out = _lower(said, d, timing)
@@ -98,14 +98,14 @@ def _check(said, byte, timing=False):
                 if o.name != "llvm.mlir.global":
                     continue
                 name = ir.StringAttr(o.attributes["sym_name"]).value
-                if name == pytorchsim_to_llvm.SPAD_POISON_BYTES_SYMBOL:
+                if name == pytorchsim_to_llvm.SCRATCHPAD_POISON_BYTES_SYMBOL:
                     reach = ir.IntegerAttr(o.attributes["value"]).value
                     continue
-                if name == pytorchsim_to_llvm.SPAD_POISON_WORD_SYMBOL:
+                if name == pytorchsim_to_llvm.SCRATCHPAD_POISON_WORD_SYMBOL:
                     word = ir.IntegerAttr(o.attributes["value"]).value & (1 << 64) - 1
                     assert word == int.from_bytes(bytes([byte]) * 8, "little"), hex(word)
                     continue
-                section = pytorchsim_to_llvm.SPAD_SECTION
+                section = pytorchsim_to_llvm.SCRATCHPAD_SECTION
                 if "section" not in o.attributes or ir.StringAttr(o.attributes["section"]).value != section:
                     continue
                 ty = ArrayType(ir.TypeAttr(o.attributes["global_type"]).value)
@@ -116,7 +116,7 @@ def _check(said, byte, timing=False):
             return reach
 
 
-def off_by_default_every_slot_is_zero_and_no_extent_is_stated():
+def off_by_default_every_slot_is_zero_and_no_size_is_stated():
     for said in (None, "0", ""):
         assert _check(said, 0) is None, said
 
@@ -127,15 +127,15 @@ def a_poison_byte_fills_every_byte_of_every_element_whatever_its_type():
         _check(hex(byte), byte)
 
 
-def the_poisoned_extent_covers_every_slot_at_its_alignment():
+def the_poisoned_size_covers_every_slot_at_its_alignment():
     """Four slots of 4 elements, each rounded to the register boundary .spad aligns them at."""
     reach = _check("0xff", 0xFF)
     assert reach == 4 * (T.vlen_bits // 8), reach
 
 
-def the_extent_takes_the_bank_top_anchors_linkage_whatever_global_comes_first():
-    """The extent must link as the wrapper's extern finds it: it takes the linkage of the anchor
-    reserve_spad_storage just made, not of whichever llvm.mlir.global happens to be first (here a
+def the_size_takes_the_bank_top_anchors_linkage_whatever_global_comes_first():
+    """The size must link as the wrapper's extern finds it: it takes the linkage of the anchor
+    reserve_scratchpad_storage just made, not of whichever llvm.mlir.global happens to be first (here a
     private one). Before, it copied the first global's, so call order decided it."""
     import inspect
     ctx = ir.Context()
@@ -148,13 +148,13 @@ def the_extent_takes_the_bank_top_anchors_linkage_whatever_global_comes_first():
         def named(n):
             return next(o.operation for o in top.operations
                         if ir.StringAttr(o.operation.attributes["sym_name"]).value == n)
-        anchor, priv = named(pytorchsim_to_llvm.SPAD_TOP_SYMBOL), named("x")
+        anchor, priv = named(pytorchsim_to_llvm.SCRATCHPAD_TOP_SYMBOL), named("x")
         priv.move_before(top.operations[0].operation)
         took = [("a", 4, ir.F32Type.get())], 16, anchor
-        if len(inspect.signature(pytorchsim_to_llvm._mint_the_poisoned_extent).parameters) == 3:
+        if len(inspect.signature(pytorchsim_to_llvm._mint_the_poisoned_size).parameters) == 3:
             took = took[:2]
-        pytorchsim_to_llvm._mint_the_poisoned_extent(top, *took)
-        ext = named(pytorchsim_to_llvm.SPAD_POISON_BYTES_SYMBOL)
+        pytorchsim_to_llvm._mint_the_poisoned_size(top, *took)
+        ext = named(pytorchsim_to_llvm.SCRATCHPAD_POISON_BYTES_SYMBOL)
         assert ext.attributes["linkage"] == anchor.attributes["linkage"], str(ext)
         assert ext.attributes["linkage"] != priv.attributes["linkage"], str(ext)
 
@@ -163,9 +163,9 @@ def a_knob_that_is_not_a_byte_is_refused():
     for said in ("256", "-1", "poison"):
         try:
             with _Poison(said):
-                pytorchsim_to_llvm.spad_poison()
-        except pytorchsim_to_llvm.SpadReservationRefused as e:
-            assert pytorchsim_to_llvm.SPAD_POISON_ENV in str(e), str(e)
+                pytorchsim_to_llvm.scratchpad_poison()
+        except pytorchsim_to_llvm.ScratchpadReservationRefused as e:
+            assert pytorchsim_to_llvm.SCRATCHPAD_POISON_ENV in str(e), str(e)
         else:
             raise AssertionError(f"{said!r} was taken as a poison byte")
 
@@ -179,7 +179,7 @@ def _spec():
 
 def the_wrapper_refills_every_lane_before_every_program_only_when_poisoned():
     """Whether to refill is the `poisoned` it is handed, never the environment; the word and the
-    extent are the lowered module's symbols, strong, so a module without them does not link."""
+    size are the lowered module's symbols, strong, so a module without them does not link."""
     from pytorchsim_triton_compiler.codegen import wrapper
     with _Poison("0x7f"):
         plain = wrapper.generate(_spec(), T)
@@ -190,14 +190,14 @@ def the_wrapper_refills_every_lane_before_every_program_only_when_poisoned():
     call = next(k for k, line in enumerate(lines) if line.strip().startswith("k("))
     assert lines[call - 1].strip() == "poison_spad();", lines[call - 3:call + 1]
     assert f"lane < {T.vector_lanes}" in poisoned and "weak" not in poisoned, poisoned
-    for sym in (pytorchsim_to_llvm.SPAD_POISON_BYTES_SYMBOL,
-                pytorchsim_to_llvm.SPAD_POISON_WORD_SYMBOL):
+    for sym in (pytorchsim_to_llvm.SCRATCHPAD_POISON_BYTES_SYMBOL,
+                pytorchsim_to_llvm.SCRATCHPAD_POISON_WORD_SYMBOL):
         assert f"extern const" in poisoned and sym in poisoned, poisoned
 
 
 def whether_a_module_is_poisoned_is_read_off_the_module_in_either_order():
     """The reviewer's --from binary: lowered without the knob, built with it, the wrapper emitted
-    poison_spad() and the weak extent made it do nothing. Now the build reads
+    poison_spad() and the weak size made it do nothing. Now the build reads
     convert_pytorchsim_to_llvm.poisoned(lowered): lowered plain is plain whatever the build's environment,
     lowered poisoned is poisoned without it."""
     with tempfile.TemporaryDirectory() as d:
@@ -212,7 +212,7 @@ def whether_a_module_is_poisoned_is_read_off_the_module_in_either_order():
 
 def the_timed_binary_is_never_poisoned():
     """gem5's one-tile binary times, and no one reads its data: TO_LLVM with timing=True reserves
-    zeros and states no extent whatever the knob says, so its wrapper refills nothing."""
+    zeros and states no size whatever the knob says, so its wrapper refills nothing."""
     assert _check("0xff", 0, timing=True) is None
 
 
@@ -237,15 +237,15 @@ def a_hand_written_wrapper_over_a_poisoned_module_is_refused():
             try:
                 build._write_wrapper(ctx, "binary", "stage6", out, wrap, False)
             except StageError as e:
-                assert refused and pytorchsim_to_llvm.SPAD_POISON_ENV in str(e), str(e)
+                assert refused and pytorchsim_to_llvm.SCRATCHPAD_POISON_ENV in str(e), str(e)
             else:
                 assert not refused and os.path.exists(wrap), said
 
 
-CASES = [off_by_default_every_slot_is_zero_and_no_extent_is_stated,
+CASES = [off_by_default_every_slot_is_zero_and_no_size_is_stated,
          a_poison_byte_fills_every_byte_of_every_element_whatever_its_type,
-         the_poisoned_extent_covers_every_slot_at_its_alignment,
-         the_extent_takes_the_bank_top_anchors_linkage_whatever_global_comes_first,
+         the_poisoned_size_covers_every_slot_at_its_alignment,
+         the_size_takes_the_bank_top_anchors_linkage_whatever_global_comes_first,
          a_knob_that_is_not_a_byte_is_refused,
          the_wrapper_refills_every_lane_before_every_program_only_when_poisoned,
          whether_a_module_is_poisoned_is_read_off_the_module_in_either_order,

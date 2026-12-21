@@ -19,7 +19,7 @@ pytorchsim.register()
 BUF = "memref<128xf32, 1>"
 _STORE = ('"pytorchsim.transfer"(%d, {at}, %a, %c0, %c0) <{{async = true, '
           'direction = #pytorchsim<direction store>, '
-          'dram_arg = 0 : i64, dram_stride = [1], '
+          'dram_arg = 0 : i64, dram_strides = [1], '
           'operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}> '
           f': (memref<4096xf32>, index, {BUF}, index, index) -> ()')
 

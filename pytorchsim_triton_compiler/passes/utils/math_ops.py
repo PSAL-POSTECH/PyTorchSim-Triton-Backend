@@ -1,5 +1,5 @@
 """math_ops: the math the base ISA does in one instruction (RVV_MATH) or in none (RVV_NO_INSTRUCTION,
-which llc makes a libm call nothing links), functions built from math ops (UPSTREAM_EXPANDS, DERIVE
+which llc makes a libm call nothing links), functions built from math ops (UPSTREAM_EXPANDS, EXPAND
 here). Which functions a vector unit has is its lowering's to say, under targets/."""
 
 import math
@@ -203,71 +203,71 @@ _PI = math.pi
 _INF = float("inf")
 
 
-def _derive_exp10_from_exp(f, x):   return f.exp(f.mul(x, f.k(_LN10)))
+def _expand_exp10_from_exp(f, x):   return f.exp(f.mul(x, f.k(_LN10)))
 
 
-def _derive_log2_from_log(f, x):    return f.mul(f.log(x), f.k(1.0 / _LN2))
+def _expand_log2_from_log(f, x):    return f.mul(f.log(x), f.k(1.0 / _LN2))
 
 
-def _derive_log10_from_log(f, x):   return f.mul(f.log(x), f.k(1.0 / _LN10))
+def _expand_log10_from_log(f, x):   return f.mul(f.log(x), f.k(1.0 / _LN10))
 
 
-def _derive_sinpi_from_sin(f, x):   return f.sin(f.mul(x, f.k(_PI)))
+def _expand_sinpi_from_sin(f, x):   return f.sin(f.mul(x, f.k(_PI)))
 
 
-def _derive_cospi_from_cos(f, x):   return f.cos(f.mul(x, f.k(_PI)))
+def _expand_cospi_from_cos(f, x):   return f.cos(f.mul(x, f.k(_PI)))
 
 
-def _derive_absi_from_compare(f, x):
+def _expand_absi_from_compare(f, x):
     from mlir.ir import IntegerType
     z = f.ki(0, IntegerType(x.type).width)
     return f.sel(f.cmpi("slt", x, z), f.subi(z, x), x)
 
 
-def _derive_saturate_from_minmax(f, x): return f.minnum(f.maxnum(x, f.k(0.0)),
+def _expand_saturate_from_minmax(f, x): return f.minnum(f.maxnum(x, f.k(0.0)),
                                                         f.k(1.0))
 
 
-def _derive_fdim_from_max(f, x, y):   return f.maxnum(f.sub(x, y), f.k(0.0))
+def _expand_fdim_from_max(f, x, y):   return f.maxnum(f.sub(x, y), f.k(0.0))
 
 
-def _derive_hypot_from_sqrt(f, x, y): return f.sqrt(f.add(f.mul(x, x),
+def _expand_hypot_from_sqrt(f, x, y): return f.sqrt(f.add(f.mul(x, x),
                                                           f.mul(y, y)))
 
 
-def _derive_rhypot_from_rsqrt(f, x, y): return f.rsqrt(f.add(f.mul(x, x),
+def _expand_rhypot_from_rsqrt(f, x, y): return f.rsqrt(f.add(f.mul(x, x),
                                                              f.mul(y, y)))
 
 
-def _derive_log1p_from_log(f, x):
+def _expand_log1p_from_log(f, x):
     return f.log(f.add(f.k(1.0), x))
 
 
-def _derive_expm1_from_exp(f, x):
+def _expand_expm1_from_exp(f, x):
     return f.sub(f.exp(x), f.k(1.0))
 
 
-def _derive_asinh_from_log(f, x):
+def _expand_asinh_from_log(f, x):
     a = f.absf(x)
     r = f.log(f.add(a, f.sqrt(f.add(f.mul(a, a), f.k(1.0)))))
     return f.copysign(r, x)
 
 
-def _derive_asin_from_atan(f, x):
+def _expand_asin_from_atan(f, x):
     t = f.sub(f.k(1.0), f.mul(x, x))
     r = f.atan(f.div(x, f.sqrt(t)))
     edge = f.copysign(f.k(_PI / 2), x)
     return f.sel(f.cmp("OEQ", t, f.k(0.0)), edge, r)
 
 
-def _derive_acos_from_asin(f, x):
-    return f.sub(f.k(_PI / 2), _derive_asin_from_atan(f, x))
+def _expand_acos_from_asin(f, x):
+    return f.sub(f.k(_PI / 2), _expand_asin_from_atan(f, x))
 
 
-def _derive_atan2_from_atan_and_signbit(f, y, x):
+def _expand_atan2_from_atan_and_signbit(f, y, x):
     base = f.atan(f.div(y, x))
     shift = f.copysign(f.k(_PI), y)
-    neg_x = f.cmpi("ne", _derive_signbit_from_sign_bit(f, x), f.kbits(0))
+    neg_x = f.cmpi("ne", _expand_signbit_from_sign_bit(f, x), f.kbits(0))
     r = f.sel(neg_x, f.add(base, shift), base)
     at_origin = f.sel(neg_x, shift, f.copysign(f.k(0.0), y))
     on_axis = f.sel(f.cmp("OEQ", y, f.k(0.0)), at_origin,
@@ -275,7 +275,7 @@ def _derive_atan2_from_atan_and_signbit(f, y, x):
     return f.sel(f.cmp("OEQ", x, f.k(0.0)), on_axis, r)
 
 
-def _derive_pow_from_exp_log(f, x, y):
+def _expand_pow_from_exp_log(f, x, y):
     mag = f.exp(f.mul(y, f.log(f.absf(x))))
     at0 = f.sel(f.cmp("OGT", y, f.k(0.0)), f.k(0.0), f.k(_INF))
     mag = f.sel(f.cmp("OEQ", x, f.k(0.0)), at0, mag)
@@ -289,7 +289,7 @@ def _derive_pow_from_exp_log(f, x, y):
     frac_over_neg = f.andi(f.cmp("OLT", x, f.k(0.0)), f.not_(is_int))
     mag = f.sel(frac_over_neg, nan, mag)
 
-    neg_x = f.cmpi("ne", _derive_signbit_from_sign_bit(f, x), f.kbits(0))
+    neg_x = f.cmpi("ne", _expand_signbit_from_sign_bit(f, x), f.kbits(0))
     r = f.sel(f.andi(neg_x, f.andi(is_int, is_odd)), f.neg(mag), mag)
     r = f.sel(f.cmp("UNO", y, y), nan, r)
     one = f.andi(f.cmp("OEQ", f.absf(x), f.k(1.0)), f.cmp("OEQ", f.absf(y), f.k(_INF)))
@@ -297,21 +297,21 @@ def _derive_pow_from_exp_log(f, x, y):
     return f.sel(f.ori(one, f.cmp("OEQ", y, f.k(0.0))), f.k(1.0), r)
 
 
-def _derive_cbrt_from_exp_log(f, x):
+def _expand_cbrt_from_exp_log(f, x):
     r = f.exp(f.mul(f.log(f.absf(x)), f.k(1.0 / 3.0)))
     r = f.copysign(r, x)
     return f.sel(f.cmp("OEQ", x, f.k(0.0)), x, r)
 
 
-def _derive_rcbrt_from_cbrt(f, x):
-    return f.div(f.k(1.0), _derive_cbrt_from_exp_log(f, x))
+def _expand_rcbrt_from_cbrt(f, x):
+    return f.div(f.k(1.0), _expand_cbrt_from_exp_log(f, x))
 
 
-def _derive_fmod_from_trunc(f, x, y):
+def _expand_fmod_from_trunc(f, x, y):
     return f.sub(x, f.mul(f.trunc(f.div(x, y)), y))
 
 
-def _derive_remainder_from_roundeven(f, x, y):
+def _expand_remainder_from_roundeven(f, x, y):
     return f.sub(x, f.mul(f.roundeven(f.div(x, y)), y))
 
 
@@ -319,64 +319,64 @@ _ERFC_SPLIT = 2.0
 _ERFCX_CF_DEPTH = 16
 
 
-def _derive_erfcx_tail_by_continued_fraction(f, a):
+def _expand_erfcx_tail_by_continued_fraction(f, a):
     r = f.k(0.0)
     for k in range(_ERFCX_CF_DEPTH, 0, -1):
         r = f.div(f.k(k * 0.5), f.add(a, r))
     return f.div(f.k(1.0 / math.sqrt(math.pi)), f.add(a, r))
 
 
-def _derive_erfc_from_erf_and_tail(f, x):
+def _expand_erfc_from_erf_and_tail(f, x):
     a = f.absf(x)
     small = f.sub(f.k(1.0), f.erf(x))
     big = f.mul(f.exp(f.neg(f.mul(a, a))),
-                _derive_erfcx_tail_by_continued_fraction(f, a))
+                _expand_erfcx_tail_by_continued_fraction(f, a))
     tail = f.sel(f.cmp("OLT", x, f.k(0.0)), f.sub(f.k(2.0), big), big)
     return f.sel(f.cmp("OLE", a, f.k(_ERFC_SPLIT)), small, tail)
 
 
-def _derive_erfcx_from_scaled_erfc(f, x):
+def _expand_erfcx_from_scaled_erfc(f, x):
     a = f.absf(x)
     small = f.mul(f.exp(f.mul(a, a)), f.sub(f.k(1.0), f.erf(a)))
     pos = f.sel(f.cmp("OLE", a, f.k(_ERFC_SPLIT)), small,
-                _derive_erfcx_tail_by_continued_fraction(f, a))
+                _expand_erfcx_tail_by_continued_fraction(f, a))
     neg = f.sub(f.mul(f.k(2.0), f.exp(f.mul(a, a))), pos)
     return f.sel(f.cmp("OLT", x, f.k(0.0)), neg, pos)
 
 
-def _derive_normcdf_from_erfc(f, x):
+def _expand_normcdf_from_erfc(f, x):
     return f.mul(f.k(0.5),
-                 _derive_erfc_from_erf_and_tail(
+                 _expand_erfc_from_erf_and_tail(
                      f, f.div(f.neg(x), f.k(math.sqrt(2.0)))))
 
 
-def _derive_ilogb_from_exponent_field(f, x):
+def _expand_ilogb_from_exponent_field(f, x):
     shift, mask, bias = f.exponent_field("ilogb")
     return f.subi(f.andi(f.shri(f.bits(x), shift), mask), bias)
 
 
-def _derive_logb_from_ilogb(f, x):
-    return f.itof(_derive_ilogb_from_exponent_field(f, x))
+def _expand_logb_from_ilogb(f, x):
+    return f.itof(_expand_ilogb_from_exponent_field(f, x))
 
 
-def _derive_scalbn_from_exponent_field(f, x, n):
+def _expand_scalbn_from_exponent_field(f, x, n):
     shift, _, bias = f.exponent_field("scalbn")
     return f.mul(x, f.unbits(f.shli(f.addi(n, bias), shift)))
 
 
-def _derive_signbit_from_sign_bit(f, x):
+def _expand_signbit_from_sign_bit(f, x):
     return f.andi(f.shri(f.bits(x), f.sign_bit()), f.kbits(1))
 
 
-def _derive_isnan_from_unordered_compare(f, x):
+def _expand_isnan_from_unordered_compare(f, x):
     return f.cmp("UNO", x, x)
 
 
-def _derive_isinf_from_compare(f, x):
+def _expand_isinf_from_compare(f, x):
     return f.cmp("OEQ", f.absf(x), f.k(_INF))
 
 
-def _derive_nextafter_from_bit_step(f, x, y):
+def _expand_nextafter_from_bit_step(f, x, y):
     b = f.bits(x)
     up = f.cmp("OLT", x, y)
     away = f.cmpi("eq", f.cmp("OGE", x, f.k(0.0)), up)
@@ -387,7 +387,7 @@ def _derive_nextafter_from_bit_step(f, x, y):
     return f.sel(f.cmp("OEQ", x, y), y, r)
 
 
-def _derive_erfinv_from_w(f, w, x):
+def _expand_erfinv_from_w(f, w, x):
     wc = f.sub(w, f.k(2.5))
     pc = f.poly(wc, [2.81022636e-08, 3.43273939e-07, -3.5233877e-06,
                      -4.39150654e-06, 0.00021858087, -0.00125372503,
@@ -407,19 +407,19 @@ def _derive_erfinv_from_w(f, w, x):
     return f.sel(f.cmp("OEQ", w, f.k(_INF)), f.copysign(f.k(_INF), x), r)
 
 
-def _derive_erfinv_by_giles_minimax(f, x):
-    return _derive_erfinv_from_w(
+def _expand_erfinv_by_giles_minimax(f, x):
+    return _expand_erfinv_from_w(
         f, f.neg(f.log(f.sub(f.k(1.0), f.mul(x, x)))), x)
 
 
-def _derive_erfcinv_from_erfinv(f, y):
+def _expand_erfcinv_from_erfinv(f, y):
     w = f.neg(f.log(f.mul(y, f.sub(f.k(2.0), y))))
-    return _derive_erfinv_from_w(f, w, f.sub(f.k(1.0), y))
+    return _expand_erfinv_from_w(f, w, f.sub(f.k(1.0), y))
 
 
-def _derive_normcdfinv_from_erfcinv(f, p):
+def _expand_normcdfinv_from_erfcinv(f, p):
     return f.neg(f.mul(f.k(math.sqrt(2.0)),
-                       _derive_erfcinv_from_erfinv(f, f.mul(f.k(2.0), p))))
+                       _expand_erfcinv_from_erfinv(f, f.mul(f.k(2.0), p))))
 
 
 _GAMMLN_COF = (76.18009172947146, -86.50532032941677, 24.01409824083091,
@@ -427,7 +427,7 @@ _GAMMLN_COF = (76.18009172947146, -86.50532032941677, 24.01409824083091,
 _SQRT_2PI = math.sqrt(2.0 * math.pi)
 
 
-def _derive_log_gamma_by_lanczos(f, z):
+def _expand_log_gamma_by_lanczos(f, z):
     tmp = f.add(z, f.k(5.5))
     tmp = f.sub(tmp, f.mul(f.add(z, f.k(0.5)), f.log(tmp)))
     ser = f.k(1.000000000190015)
@@ -438,19 +438,19 @@ def _derive_log_gamma_by_lanczos(f, z):
     return f.add(f.neg(tmp), f.log(f.div(f.mul(f.k(_SQRT_2PI), ser), z)))
 
 
-def _derive_lgamma_from_lanczos(f, x):
+def _expand_lgamma_from_lanczos(f, x):
     lo = f.cmp("OLT", x, f.k(0.5))
     big = f.sel(lo, f.sub(f.k(1.0), x), x)
-    lg = _derive_log_gamma_by_lanczos(f, big)
+    lg = _expand_log_gamma_by_lanczos(f, big)
     refl = f.sub(f.log(f.div(f.k(_PI), f.absf(f.sin(f.mul(f.k(_PI), x))))), lg)
     pole = f.andi(f.cmp("OLE", x, f.k(0.0)), f.cmp("OEQ", f.roundeven(x), x))
     return f.sel(pole, f.k(_INF), f.sel(lo, refl, lg))
 
 
-def _derive_tgamma_from_lanczos(f, x):
+def _expand_tgamma_from_lanczos(f, x):
     lo = f.cmp("OLT", x, f.k(0.5))
     big = f.sel(lo, f.sub(f.k(1.0), x), x)
-    g = f.exp(_derive_log_gamma_by_lanczos(f, big))
+    g = f.exp(_expand_log_gamma_by_lanczos(f, big))
     refl = f.div(f.k(_PI), f.mul(f.sin(f.mul(f.k(_PI), x)), g))
     r = f.sel(lo, refl, g)
     pole = f.andi(f.cmp("OLT", x, f.k(0.0)), f.cmp("OEQ", f.roundeven(x), x))
@@ -478,59 +478,59 @@ _BESS_SPLIT = 3.0
 _TWO_OVER_PI = 2.0 / math.pi
 
 
-def _derive_bessel_far_field(f, a, amp_c, phase_c):
+def _expand_bessel_far_field(f, a, amp_c, phase_c):
     u = f.div(f.k(_BESS_SPLIT), a)
     return f.poly_asc(u, amp_c), f.add(a, f.poly_asc(u, phase_c))
 
 
-def _derive_j0_from_series_and_far_field(f, x):
+def _expand_j0_from_series_and_far_field(f, x):
     a = f.absf(x)
     near = f.poly_asc(f.mul(f.div(a, f.k(_BESS_SPLIT)),
                             f.div(a, f.k(_BESS_SPLIT))), _J0_NEAR)
-    amp, th = _derive_bessel_far_field(f, a, _J0_AMP, _J0_PHASE)
+    amp, th = _expand_bessel_far_field(f, a, _J0_AMP, _J0_PHASE)
     far = f.mul(f.div(amp, f.sqrt(a)), f.cos(th))
     return f.sel(f.cmp("OLT", a, f.k(_BESS_SPLIT)), near, far)
 
 
-def _derive_j1_from_series_and_far_field(f, x):
+def _expand_j1_from_series_and_far_field(f, x):
     a = f.absf(x)
     near = f.mul(a, f.poly_asc(f.mul(f.div(a, f.k(_BESS_SPLIT)),
                                      f.div(a, f.k(_BESS_SPLIT))), _J1_NEAR))
-    amp, th = _derive_bessel_far_field(f, a, _J1_AMP, _J1_PHASE)
+    amp, th = _expand_bessel_far_field(f, a, _J1_AMP, _J1_PHASE)
     far = f.mul(f.div(amp, f.sqrt(a)), f.cos(th))
     r = f.sel(f.cmp("OLT", a, f.k(_BESS_SPLIT)), near, far)
     return f.sel(f.cmp("OLT", x, f.k(0.0)), f.neg(r), r)
 
 
-def _derive_j0_near_field(f, x):
+def _expand_j0_near_field(f, x):
     return f.poly_asc(f.mul(f.div(x, f.k(_BESS_SPLIT)),
                             f.div(x, f.k(_BESS_SPLIT))), _J0_NEAR)
 
 
-def _derive_j1_near_field(f, x):
+def _expand_j1_near_field(f, x):
     return f.mul(x, f.poly_asc(f.mul(f.div(x, f.k(_BESS_SPLIT)),
                                      f.div(x, f.k(_BESS_SPLIT))), _J1_NEAR))
 
 
-def _derive_y0_from_series_and_far_field(f, x):
+def _expand_y0_from_series_and_far_field(f, x):
     near = f.add(f.mul(f.mul(f.k(_TWO_OVER_PI),
                              f.log(f.mul(x, f.k(0.5)))),
-                       _derive_j0_near_field(f, x)),
+                       _expand_j0_near_field(f, x)),
                  f.poly_asc(f.mul(f.div(x, f.k(_BESS_SPLIT)),
                                   f.div(x, f.k(_BESS_SPLIT))), _Y0_NEAR))
-    amp, th = _derive_bessel_far_field(f, x, _J0_AMP, _J0_PHASE)
+    amp, th = _expand_bessel_far_field(f, x, _J0_AMP, _J0_PHASE)
     far = f.mul(f.div(amp, f.sqrt(x)), f.sin(th))
     r = f.sel(f.cmp("OLT", x, f.k(_BESS_SPLIT)), near, far)
     return f.sel(f.cmp("OGT", x, f.k(0.0)), r, f.nan())
 
 
-def _derive_y1_from_series_and_far_field(f, x):
+def _expand_y1_from_series_and_far_field(f, x):
     near = f.div(
         f.add(f.mul(f.mul(f.k(_TWO_OVER_PI), f.log(f.mul(x, f.k(0.5)))),
-                    f.mul(x, _derive_j1_near_field(f, x))),
+                    f.mul(x, _expand_j1_near_field(f, x))),
               f.poly_asc(f.mul(f.div(x, f.k(_BESS_SPLIT)),
                                f.div(x, f.k(_BESS_SPLIT))), _Y1_NEAR)), x)
-    amp, th = _derive_bessel_far_field(f, x, _J1_AMP, _J1_PHASE)
+    amp, th = _expand_bessel_far_field(f, x, _J1_AMP, _J1_PHASE)
     far = f.mul(f.div(amp, f.sqrt(x)), f.sin(th))
     r = f.sel(f.cmp("OLT", x, f.k(_BESS_SPLIT)), near, far)
     return f.sel(f.cmp("OGT", x, f.k(0.0)), r, f.nan())
@@ -547,69 +547,69 @@ _I1_FAR = (0.39894228, -0.03988024, -0.00362018, 0.00163801, -0.01031555,
 _I_SPLIT = 3.75
 
 
-def _derive_bessel_i_far_field(f, a, coeffs):
+def _expand_bessel_i_far_field(f, a, coeffs):
     return f.mul(f.div(f.exp(a), f.sqrt(a)),
                  f.poly_asc(f.div(f.k(_I_SPLIT), a), coeffs))
 
 
-def _derive_i0_from_series_and_far_field(f, x):
+def _expand_i0_from_series_and_far_field(f, x):
     a = f.absf(x)
     t = f.mul(f.div(a, f.k(_I_SPLIT)), f.div(a, f.k(_I_SPLIT)))
     return f.sel(f.cmp("OLT", a, f.k(_I_SPLIT)),
                  f.poly_asc(t, _I0_NEAR),
-                 _derive_bessel_i_far_field(f, a, _I0_FAR))
+                 _expand_bessel_i_far_field(f, a, _I0_FAR))
 
 
-def _derive_i1_from_series_and_far_field(f, x):
+def _expand_i1_from_series_and_far_field(f, x):
     a = f.absf(x)
     t = f.mul(f.div(a, f.k(_I_SPLIT)), f.div(a, f.k(_I_SPLIT)))
     r = f.sel(f.cmp("OLT", a, f.k(_I_SPLIT)),
               f.mul(a, f.poly_asc(t, _I1_NEAR)),
-              _derive_bessel_i_far_field(f, a, _I1_FAR))
+              _expand_bessel_i_far_field(f, a, _I1_FAR))
     return f.sel(f.cmp("OLT", x, f.k(0.0)), f.neg(r), r)
 
 
-DERIVE = {
-    "exp10":      (1, _derive_exp10_from_exp),
-    "log2":       (1, _derive_log2_from_log),
-    "log10":      (1, _derive_log10_from_log),
-    "log1p":      (1, _derive_log1p_from_log),
-    "expm1":      (1, _derive_expm1_from_exp),
-    "asin":       (1, _derive_asin_from_atan),
-    "acos":       (1, _derive_acos_from_asin),
-    "asinh":      (1, _derive_asinh_from_log),
-    "erfc":       (1, _derive_erfc_from_erf_and_tail),
-    "erfcx":      (1, _derive_erfcx_from_scaled_erfc),
-    "cbrt":       (1, _derive_cbrt_from_exp_log),
-    "rcbrt":      (1, _derive_rcbrt_from_cbrt),
-    "sinpi":      (1, _derive_sinpi_from_sin),
-    "cospi":      (1, _derive_cospi_from_cos),
-    "saturate":   (1, _derive_saturate_from_minmax),
-    "normcdf":    (1, _derive_normcdf_from_erfc),
-    "normcdfinv": (1, _derive_normcdfinv_from_erfcinv),
-    "erfinv":     (1, _derive_erfinv_by_giles_minimax),
-    "erfcinv":    (1, _derive_erfcinv_from_erfinv),
-    "ilogb":      (1, _derive_ilogb_from_exponent_field),
-    "logb":       (1, _derive_logb_from_ilogb),
-    "lgamma":     (1, _derive_lgamma_from_lanczos),
-    "tgamma":     (1, _derive_tgamma_from_lanczos),
-    "j0":         (1, _derive_j0_from_series_and_far_field),
-    "j1":         (1, _derive_j1_from_series_and_far_field),
-    "y0":         (1, _derive_y0_from_series_and_far_field),
-    "y1":         (1, _derive_y1_from_series_and_far_field),
-    "i0":         (1, _derive_i0_from_series_and_far_field),
-    "i1":         (1, _derive_i1_from_series_and_far_field),
-    "signbit":    (1, _derive_signbit_from_sign_bit),
-    "isnan":      (1, _derive_isnan_from_unordered_compare),
-    "isinf":      (1, _derive_isinf_from_compare),
-    "absi":       (1, _derive_absi_from_compare),
-    "atan2":      (2, _derive_atan2_from_atan_and_signbit),
-    "powf":       (2, _derive_pow_from_exp_log),
-    "fmod":       (2, _derive_fmod_from_trunc),
-    "remainder":  (2, _derive_remainder_from_roundeven),
-    "hypot":      (2, _derive_hypot_from_sqrt),
-    "rhypot":     (2, _derive_rhypot_from_rsqrt),
-    "fdim":       (2, _derive_fdim_from_max),
-    "scalbn":     (2, _derive_scalbn_from_exponent_field),
-    "nextafter":  (2, _derive_nextafter_from_bit_step),
+EXPAND = {
+    "exp10":      (1, _expand_exp10_from_exp),
+    "log2":       (1, _expand_log2_from_log),
+    "log10":      (1, _expand_log10_from_log),
+    "log1p":      (1, _expand_log1p_from_log),
+    "expm1":      (1, _expand_expm1_from_exp),
+    "asin":       (1, _expand_asin_from_atan),
+    "acos":       (1, _expand_acos_from_asin),
+    "asinh":      (1, _expand_asinh_from_log),
+    "erfc":       (1, _expand_erfc_from_erf_and_tail),
+    "erfcx":      (1, _expand_erfcx_from_scaled_erfc),
+    "cbrt":       (1, _expand_cbrt_from_exp_log),
+    "rcbrt":      (1, _expand_rcbrt_from_cbrt),
+    "sinpi":      (1, _expand_sinpi_from_sin),
+    "cospi":      (1, _expand_cospi_from_cos),
+    "saturate":   (1, _expand_saturate_from_minmax),
+    "normcdf":    (1, _expand_normcdf_from_erfc),
+    "normcdfinv": (1, _expand_normcdfinv_from_erfcinv),
+    "erfinv":     (1, _expand_erfinv_by_giles_minimax),
+    "erfcinv":    (1, _expand_erfcinv_from_erfinv),
+    "ilogb":      (1, _expand_ilogb_from_exponent_field),
+    "logb":       (1, _expand_logb_from_ilogb),
+    "lgamma":     (1, _expand_lgamma_from_lanczos),
+    "tgamma":     (1, _expand_tgamma_from_lanczos),
+    "j0":         (1, _expand_j0_from_series_and_far_field),
+    "j1":         (1, _expand_j1_from_series_and_far_field),
+    "y0":         (1, _expand_y0_from_series_and_far_field),
+    "y1":         (1, _expand_y1_from_series_and_far_field),
+    "i0":         (1, _expand_i0_from_series_and_far_field),
+    "i1":         (1, _expand_i1_from_series_and_far_field),
+    "signbit":    (1, _expand_signbit_from_sign_bit),
+    "isnan":      (1, _expand_isnan_from_unordered_compare),
+    "isinf":      (1, _expand_isinf_from_compare),
+    "absi":       (1, _expand_absi_from_compare),
+    "atan2":      (2, _expand_atan2_from_atan_and_signbit),
+    "powf":       (2, _expand_pow_from_exp_log),
+    "fmod":       (2, _expand_fmod_from_trunc),
+    "remainder":  (2, _expand_remainder_from_roundeven),
+    "hypot":      (2, _expand_hypot_from_sqrt),
+    "rhypot":     (2, _expand_rhypot_from_rsqrt),
+    "fdim":       (2, _expand_fdim_from_max),
+    "scalbn":     (2, _expand_scalbn_from_exponent_field),
+    "nextafter":  (2, _expand_nextafter_from_bit_step),
 }

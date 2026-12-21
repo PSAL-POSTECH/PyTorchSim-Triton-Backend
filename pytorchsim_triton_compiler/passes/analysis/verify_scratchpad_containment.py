@@ -1,11 +1,11 @@
-"""pytorchsim-verify-spad-containment: every access of a scratchpad buffer stays inside that
+"""pytorchsim-verify-scratchpad-containment: every access of a scratchpad buffer stays inside that
 buffer's own slot, one lane's need_per_lane share; past it is a compile error whatever sits beside
 it in .spad, and an access whose range is not static is counted unknown, never refused."""
 
 from collections import namedtuple
 
 from ...dialect.pytorchsim import StridedLoadOp, StridedStoreOp, effects_on, view_root
-from ..utils.bank_layout import in_scratchpad, is_one_bank, lane_extent, need_per_lane
+from ..utils.bank_layout import in_scratchpad, is_uniform_shape, lane_size, need_per_lane
 from ..utils.ir_utils import elem_bytes, funcs, op_of, producer, strides_and_offset, walk
 from ..utils.liveness import interval
 from .. import pass_name
@@ -15,7 +15,7 @@ NAME = pass_name(__name__)
 Audit = namedtuple("Audit", "checked unknown outside")
 
 
-class SpadOverrun(Exception):
+class ScratchpadOverrun(Exception):
     """An access reaches past its scratchpad buffer's own slot: a compile error, never a write into
     whichever buffer the placement happened to put next."""
 
@@ -29,7 +29,7 @@ def run(module, *, vectorlane, subtarget=None, log=None, **_):
             f"{len(got.unknown)} unknown, {len(got.outside)} outside")
     if got.outside:
         op, what, lo, hi, slot = got.outside[0]
-        raise SpadOverrun(
+        raise ScratchpadOverrun(
             f"{len(got.outside)} access(es) leave their scratchpad buffer's slot. First: {what} "
             f"reaches bytes [{lo}, {hi}) of a slot of {slot} per lane (need_per_lane): {op}")
     return module
@@ -86,7 +86,7 @@ def _slot_bytes(root, vectorlane):
     numel = 1
     for d in mt.shape:
         numel *= d
-    return need_per_lane(numel, lane_extent(root), vectorlane) * elem_bytes(mt.element_type)
+    return need_per_lane(numel, lane_size(root), vectorlane) * elem_bytes(mt.element_type)
 
 
 def _accesses(op, known, footprints, vectorlane):
@@ -94,21 +94,21 @@ def _accesses(op, known, footprints, vectorlane):
     makes of a scratchpad buffer: what its effects say it reads or writes, where its indices put it;
     an op that is no view and states nothing it does to the buffer lets its address go, unknown."""
     from ...dialect.pytorchsim import TransferOp
-    spad = [(k, v) for k, v in enumerate(op.operands) if in_scratchpad(v.type)]
-    if not spad:
+    scratchpad = [(k, v) for k, v in enumerate(op.operands) if in_scratchpad(v.type)]
+    if not scratchpad:
         return []
     if op.name == TransferOp.OPERATION_NAME:
         if footprints is None:
-            return [("transfer", v, None) for _, v in spad]
+            return [("transfer", v, None) for _, v in scratchpad]
         return [("transfer", v, span) for v, span in footprints(op, vectorlane, known.of)]
     out = []
-    for k, v in spad:
+    for k, v in scratchpad:
         eff = effects_on(op, v)
         if eff & {"read", "write"}:
-            out.append((op.name, v, _indexed_span(op, k, v, known)))
+            out.append((op.name, v, _indexed_bounds(op, k, v, known)))
         elif _is_a_view_of(op, v):
             if _is_reinterpreting_view(op, v):
-                out.append(("view", op.results[0], _view_span(op.results[0])))
+                out.append(("view", op.results[0], _view_bounds(op.results[0])))
         elif not eff & _STATED:
             out.append((op.name, v, None))
     return out
@@ -132,15 +132,15 @@ def _is_reinterpreting_view(op, v):
         return False
     r = op.results[0]
     return view_root(r) == view_root(v) and r != view_root(r) \
-        and is_one_bank(list(MemRefType(r.type).shape))
+        and is_uniform_shape(list(MemRefType(r.type).shape))
 
 
-def _view_span(r):
+def _view_bounds(r):
     from mlir.ir import MemRefType
     so = strides_and_offset(r)
     if not _static(so):
         return None
-    return _span(so, [(0, n - 1) for n in MemRefType(r.type).shape])
+    return _reach_bounds(so, [(0, n - 1) for n in MemRefType(r.type).shape])
 
 
 def _static(so):
@@ -149,7 +149,7 @@ def _static(so):
     return so is not None and so[1] != dyn and dyn not in so[0]
 
 
-def _span(so, reach):
+def _reach_bounds(so, reach):
     """[lo, hi) of the elements reached through strides and offset `so` by indices running over
     `reach`, one inclusive (first, last) per dim."""
     strides, offset = so
@@ -159,7 +159,7 @@ def _span(so, reach):
     return lo, hi + 1
 
 
-def _indexed_span(op, k, v, known):
+def _indexed_bounds(op, k, v, known):
     """Where an op reading or writing `v` (operand `k`) at the indices after it reaches: a vector runs
     along the trailing dims (a transfer's along its permutation map, cut at the dim's end where not in
     bounds), a strided one `count` steps of `stride`; None when not static or masked."""
@@ -176,7 +176,7 @@ def _indexed_span(op, k, v, known):
         return None
     reach = [(a, min(b + n - 1, shape[d] - 1) if d in cut else b + n - 1)
              for d, ((a, b), n) in enumerate(zip(idx, runs))]
-    lo, hi = _span(so, reach)
+    lo, hi = _reach_bounds(so, reach)
     return lo + min(0, tail), hi + max(0, tail)
 
 

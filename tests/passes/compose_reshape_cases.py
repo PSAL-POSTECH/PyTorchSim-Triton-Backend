@@ -1,4 +1,4 @@
-"""compose_reshape: a dim a reshape keeps whole goes through at its power-of-two extent, and a dim not a
+"""compose_reshape: a dim a reshape keeps whole goes through at its power-of-two size, and a dim not a
 power of two that the reshape merges or splits is still refused. The bases are yolov5s's maxpool tile.
     python3 tests/passes/compose_reshape_cases.py        exit 0 iff every case holds"""
 import os

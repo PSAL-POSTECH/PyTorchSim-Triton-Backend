@@ -121,7 +121,7 @@ def every_staging_store_follows_the_wait_on_its_last_mvout():
                 if o.name == "pytorchsim.wait":
                     pending.discard(o.operands[0])
                 elif o in pending_after:
-                    pending.add(o.opview.sem)
+                    pending.add(o.opview.semaphore)
                 elif o.name in ("vector.transfer_write", "affine.vector_store") \
                         and _root(o.operands[1]) in staging:
                     stores += 1

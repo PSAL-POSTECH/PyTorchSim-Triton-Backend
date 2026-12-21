@@ -1,5 +1,5 @@
 """The cycle binary's walk against the TOG's: every replayed loop makes exactly one trip from its own
-start, and a segment is the tile the skeleton stamped on it, refused when the two walks disagree.
+start, and a compute node is the tile the skeleton stamped on it, refused when the two walks disagree.
     python3 tests/runtime/tile_id_cases.py        exit 0 iff every case gets what it names"""
 import os
 import sys
@@ -79,8 +79,8 @@ def _built(m):
     return builder
 
 
-def _two_segments(tamper=None):
-    """Two segments a DMA parts, stamped as the skeleton stamps them, then `tamper(ops)`; the
+def _two_compute_nodes(tamper=None):
+    """Two compute nodes a DMA parts, stamped as the skeleton stamps them, then `tamper(ops)`; the
     tile ids the cycle binary's markers carry, or its refusal."""
     from mlir.ir import IntegerAttr, IntegerType
 
@@ -158,11 +158,11 @@ def _carried_empty_affine_for():
         return bt._is_empty_affine_for(loop)
 
 
-def _empty_segment():
+def _empty_compute_node():
     m, ctx = _kernel(lambda args, const: None)
     with ctx:
         builder = bt.TogBuilder()
-        builder.compute_nodes.append(bt.TOGComputeNode(bt.SEGMENT_COMPUTE))
+        builder.compute_nodes.append(bt.TOGComputeNode(bt.COMPUTE_NODE_TYPE))
         try:
             bt.stamp_tile_ids(builder)
         except RuntimeError as e:
@@ -181,12 +181,12 @@ CASES = {
     "scf.for ub < lb refused": (lambda: _loop_trips(scf.ForOp, 128, 64, 64), "makes no trip"),
     "affine.for no trip refused": (lambda: _loop_trips(affine.AffineForOp, 64, 64, 64), "makes no trip"),
     "carried affine.for kept": (_carried_empty_affine_for, False),
-    "markers carry ids": (lambda: _two_segments(), [0, 1]),
-    "unstamped refused": (lambda: _two_segments("unstamped"), "not one stamped id"),
-    "dropped id refused": (lambda: _two_segments("dropped"), "not one stamped id"),
-    "swapped ids refused": (lambda: _two_segments("swapped"), "not 0..1"),
-    "stray id refused": (lambda: _two_segments("stray"), "outside every segment"),
-    "empty segment refused": (_empty_segment, "holds no op"),
+    "markers carry ids": (lambda: _two_compute_nodes(), [0, 1]),
+    "unstamped refused": (lambda: _two_compute_nodes("unstamped"), "not one stamped id"),
+    "dropped id refused": (lambda: _two_compute_nodes("dropped"), "not one stamped id"),
+    "swapped ids refused": (lambda: _two_compute_nodes("swapped"), "not 0..1"),
+    "stray id refused": (lambda: _two_compute_nodes("stray"), "outside every segment"),
+    "empty segment refused": (_empty_compute_node, "holds no op"),
     "markers hand gem5 tile and call": (_start_markers, [_start(0), _start(1)]),
 }
 

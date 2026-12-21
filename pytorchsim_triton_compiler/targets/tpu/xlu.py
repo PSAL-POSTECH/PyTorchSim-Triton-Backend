@@ -196,7 +196,7 @@ def _get_lane_runs(seen):
 
 def gather_rounds(pairs, src_shape, dst_shape, lanes, src_uniform):
     """Every pass of a gathering move, `(source depth, destination depth, step)`, one per source row
-    of a lane-full; a destination lapping the lanes takes its first lap only, which the lowering
+    of a lane round; a destination lapping the lanes takes its first lane round only, which the lowering
     copies in-lane into the rest (lower_xlu_moves._copy_first_lap)."""
     if pairs is None or not dst_shape or not src_shape or src_uniform:
         return None
@@ -220,11 +220,11 @@ def gather_rounds(pairs, src_shape, dst_shape, lanes, src_uniform):
         at, step = 1, rows
     else:
         return None
-    if _laps(dst_shape, lanes) is None:
+    if _lane_rounds(dst_shape, lanes) is None:
         return None
     return [(i, i * at, step) for i in range(rows)]
 
-def _laps(shape, lanes):
+def _lane_rounds(shape, lanes):
     if shape[0] <= lanes:
         return 1
     return None if shape[0] % lanes else shape[0] // lanes

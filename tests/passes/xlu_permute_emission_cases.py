@@ -119,7 +119,7 @@ def _pop_stores(kernel):
 
 def every_permute_transfer_is_in_bounds():
     """The rounds' rows are checked inside the banks before any is emitted, so no transfer of a
-    push or a pop carries a bounds check. Breaks if the permute drops `in_bounds`."""
+    push or a pop carries bounds check. Breaks if the permute drops `in_bounds`."""
     for kernel in (SPLIT, CUMSUM):
         with ir.Context() as ctx, ir.Location.unknown():
             ctx.allow_unregistered_dialects = True

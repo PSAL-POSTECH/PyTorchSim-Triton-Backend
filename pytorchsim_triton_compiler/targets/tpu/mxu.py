@@ -11,7 +11,7 @@ toolchain.activate_bindings(sys.path)
 import mlir.ir as ir  # noqa: E402
 
 from ...dialect.pytorchsim import TransferOp, effects_on, is_bank_view, is_retyped_view, is_load
-from ...passes.utils.bank_layout import bank_layout, bank_view, lane_extent  # noqa: E402
+from ...passes.utils.bank_layout import bank_layout, bank_view, lane_size  # noqa: E402
 from ...passes.utils.ir_utils import (
     const_int, eval_affine, int_array, is_get_global, is_view, loop_bounds, op_of, producer, touches_data,
     transfer_read, transfer_write, view_source, writes_through_this_operand, zero_of)
@@ -287,8 +287,8 @@ def whole_tile_load(o):
     if o.name != TransferOp.OPERATION_NAME or not is_load(o):
         return False
     tx = o.opview
-    return not (tx.index is not None or len(tx.dyn_strides) or tx.dyn_offset_stride is not None
-                or tx.dyn_fill is not None or any(a in o.attributes for a in ("subtile_size", "cut", "indirect_dim")))
+    return not (tx.gather_indices is not None or len(tx.dyn_strides) or tx.dyn_offset_stride is not None
+                or tx.dyn_pad is not None or any(a in o.attributes for a in ("chunk_sizes", "delinearize", "gather_dim")))
 
 
 def runs_at_pops(op, g, vec):
@@ -636,7 +636,7 @@ def _banked_alike(x, C):
         return False
     tx, tc = ir.MemRefType(x.type), ir.MemRefType(C.type)
     return (list(tx.shape) == list(tc.shape) and bank_layout(x) == bank_layout(C)
-            and lane_extent(x) == lane_extent(C) and lane_extent(C) is not None)
+            and lane_size(x) == lane_size(C) and lane_size(C) is not None)
 
 
 def _dominates(v, at):
@@ -788,23 +788,23 @@ def build_epilogue(epi, total, at, row, column):
 
 def data_reach(op, buf, axis, known):
     """How far the data of `buf` reaches along its `axis` when `op` runs, or None for all of it:
-    its last writer in the block is a load of the whole tile, `buf` itself, that clamps the axis
-    and fills what is past the clamp with zeros -- the high end of that clamp."""
+    its last writer in the block is a load of the whole tile, `buf` itself, that bounds the axis
+    and fills what is past the bounds with zeros -- the high end of that bounds."""
     w = last_writer(op.operation, buf)
     if w is None or w.name != TransferOp.OPERATION_NAME or not is_load(w):
         return None
     tx = w.opview
-    if (tx.index is not None or tx.dyn_fill is not None or tx.masked_axes is None
-            or tx.masked_fill is None or ir.IntegerAttr(tx.masked_fill).value != 0
-            or tx.sram.type != buf.type or interval(tx.sram_idx, known) != (0, 0)):
+    if (tx.gather_indices is not None or tx.dyn_pad is not None or tx.bounded_dims is None
+            or tx.pad is None or ir.IntegerAttr(tx.pad).value != 0
+            or tx.sram.type != buf.type or interval(tx.sram_offset, known) != (0, 0)):
         return None
-    if tx.subtile_size is not None and \
-            list(int_array(tx.subtile_size)) != list(ir.MemRefType(buf.type).shape):
+    if tx.chunk_sizes is not None and \
+            list(int_array(tx.chunk_sizes)) != list(ir.MemRefType(buf.type).shape):
         return None
-    axes = list(int_array(tx.masked_axes))
+    axes = list(int_array(tx.bounded_dims))
     if axis not in axes:
         return None
-    high = interval(list(tx.clamp)[2 * axes.index(axis) + 1], known)
+    high = interval(list(tx.bounds)[2 * axes.index(axis) + 1], known)
     return None if high is None else high[1]
 
 
@@ -860,7 +860,7 @@ def _carried_to(load, buf, op):
 
 def read_only_within(op, buf, axis, columns, known, depth=0):
     """Whether nothing reads `buf` past its first `columns` along `axis` but what cannot tell:
-    every user is the dot `op`, a write, a store to memory that clamps the axis within the
+    every user is the dot `op`, a write, a store to memory that bounds the axis within the
     columns, or a loop that moves the buffer element for element to another of which the same
     holds (_carried_to: the same indices, so the same axis)."""
     for o, k in _users(buf):
@@ -868,8 +868,8 @@ def read_only_within(op, buf, axis, columns, known, depth=0):
             continue
         if o.name == TransferOp.OPERATION_NAME and not is_load(o):
             tx = o.opview
-            axes = [] if tx.masked_axes is None else list(int_array(tx.masked_axes))
-            high = (interval(list(tx.clamp)[2 * axes.index(axis) + 1], known) if axis in axes
+            axes = [] if tx.bounded_dims is None else list(int_array(tx.bounded_dims))
+            high = (interval(list(tx.bounds)[2 * axes.index(axis) + 1], known) if axis in axes
                     else None)
             if high is None or high[1] > columns:
                 return False

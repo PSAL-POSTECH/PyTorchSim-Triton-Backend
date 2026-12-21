@@ -135,6 +135,6 @@ def fitted(v, lanes):
 
 
 def block(v, lanes):
-    """`v` as a Triton block extent: the next power of two, a multiple of `lanes` past them."""
+    """`v` as a Triton block size: the next power of two, a multiple of `lanes` past them."""
     p = 1 << (int(v) - 1).bit_length()
     return p if p <= lanes else -(-p // lanes) * lanes

@@ -9,7 +9,7 @@ from ..dialect.pytorchsim import (
     TransferOp, WaitOp, branch_controls, is_load, moved_shape, terminator_controls)
 TRANSFER, WAIT = TransferOp.OPERATION_NAME, WaitOp.OPERATION_NAME
 from . import togsim_ops as ts
-from ..passes.utils.descriptor import get_masked_axes, is_fill_piece, read_piece_box, run_time_sized_axes
+from ..passes.utils.descriptor import get_bounded_dims, is_pad_chunk, read_subview, run_time_sized_axes
 from ._mlir_util import attr_i64_array, attr_int, walk_ops, i32, i64, i64_array, str_attr
 from .build_tog import (
     COMPUTE_TYPE_NAME, ir, TogBuilder, _build, _find_kernel, stamp_tile_ids, tile_ids, _is_block_arg,
@@ -42,16 +42,16 @@ class _Live:
         self.extents, self.start = extents, start
 
 
-def _build_live_boxes(block, dma_by_op):
-    """{transfer: _Live} of each transfer whose clamp its DMA states (run_time_sized_axes): the clamp's
-    [low, high) held to the tile, which may be empty, and the start moved to its low corner; a fill piece's
-    box is empty."""
+def _build_live_subviews(block, dma_by_op):
+    """{transfer: _Live} of each transfer whose bounds its DMA states (run_time_sized_axes): the bounds'
+    [low, high) held to the tile, which may be empty, and the start moved to its low corner; a fill chunk's
+    subview is empty."""
     out = {}
     for op in list(walk_ops(block)):
         node = dma_by_op.get(op.operation)
         if op.operation.name != TRANSFER or node is None:
             continue
-        if is_fill_piece(op):
+        if is_pad_chunk(op):
             with ir.InsertionPoint(op), ir.Location.unknown():
                 out[op.operation] = _build_empty(op.operation.opview, node)
             continue
@@ -67,13 +67,13 @@ def _refuse_unsized_low(op, axes):
     """A masked axis the DMA does not size starts at the unmasked index, so its clamp's low must be <= 0;
     a gather's own axis is its index table's."""
     from ..passes.utils.ir_utils import const_int
-    tx, masked = op.operation.opview, get_masked_axes(op.operation)
-    own = {ir.IntegerAttr(tx.indirect_dim).value} if tx.indirect_dim is not None else set()
-    if tx.index is not None and not own:
+    tx, masked = op.operation.opview, get_bounded_dims(op.operation)
+    own = {ir.IntegerAttr(tx.gather_dim).value} if tx.gather_dim is not None else set()
+    if tx.gather_indices is not None and not own:
         return
-    clamp, kept = list(tx.clamp), set(axes) | own
+    bounds, kept = list(tx.bounds), set(axes) | own
     for i, a in enumerate(masked):
-        low = const_int(clamp[2 * i]) if 2 * i < len(clamp) else None
+        low = const_int(bounds[2 * i]) if 2 * i < len(bounds) else None
         if a not in kept and (low is None or low > 0):
             raise Refused(Reason.TOG_MASK_START,
                           f"the TOG DMA moves masked axis {a} from its unmasked start, and the clamp's low "
@@ -82,23 +82,23 @@ def _refuse_unsized_low(op, axes):
 
 
 def _build_empty(tx, node):
-    """A fill piece's live box: extent 0 on each masked axis its box lies on, so the DMA never runs."""
-    box = read_piece_box(tx.operation)
-    return _Live([(node.lead + a, _build_constant(0)) for a in get_masked_axes(tx.operation) if a in box],
-                 tx.dram_idx)
+    """A fill chunk's live subview: size 0 on each masked axis its subview lies on, so the DMA never runs."""
+    subview = read_subview(tx.operation)
+    return _Live([(node.lead + a, _build_constant(0)) for a in get_bounded_dims(tx.operation) if a in subview],
+                 tx.dram_offset)
 
 
 def _build_live(tx, node, axes):
     """Per masked axis, extent min(high, tile) - max(low, 0) and start shift max(low, 0) * its DRAM stride,
     constants where the clamp is."""
-    clamp, masked = list(tx.clamp), get_masked_axes(tx.operation)
+    bounds, masked = list(tx.bounds), get_bounded_dims(tx.operation)
     extents, shift = [], 0
     for axis in axes:
         d, i = node.lead + axis, masked.index(axis)
-        low = _build_max(clamp[2 * i], 0)
-        extents.append((d, _build_constant(_build_sub(_build_min(clamp[2 * i + 1], node.tile_size[d]), low))))
+        low = _build_max(bounds[2 * i], 0)
+        extents.append((d, _build_constant(_build_sub(_build_min(bounds[2 * i + 1], node.tile_size[d]), low))))
         shift = _build_add(shift, _build_mul(low, node.tile_stride[d]))
-    return _Live(extents, _build_constant(_build_add(tx.dram_idx, shift)))
+    return _Live(extents, _build_constant(_build_add(tx.dram_offset, shift)))
 
 
 def _build_max(v, k):
@@ -168,7 +168,7 @@ def _elem(dma_node):
                        f"which a TOG cannot state")
 
 
-def _emit_dma(ctx, dma_node, dram_index, sem, read_bufs, write_bufs, extents=(), gather=None):
+def _build_dma(ctx, dma_node, dram_index, semaphore, read_bufs, write_bufs, extents=(), gather=None):
     op = dma_node.op
     attrs = {
         ts.ATTR_DIR: i32(ts.DIR_STORE if dma_node.is_write else ts.DIR_LOAD),
@@ -186,30 +186,30 @@ def _emit_dma(ctx, dma_node, dram_index, sem, read_bufs, write_bufs, extents=(),
         attrs[ts.ATTR_DYN_DIMS] = i64_array([a for a, _ in extents])
     tail = []
     if gather is not None:
-        gid, at, index_buf = gather
+        gid, at, gather_indices = gather
         attrs[ts.ATTR_GATHER] = i64_array([gid, len(at)])
-        attrs[ts.ATTR_INDEX_BUF] = i64(index_buf)
+        attrs[ts.ATTR_INDEX_BUF] = i64(gather_indices)
         tail = list(at)
     elif dma_node.indirect_mode:
         raise RuntimeError(f"an indirect transfer reaches the TOG with no index snapshot: {op}")
     ir.Operation.create(
         ts.DMA,
         results=[],
-        operands=[dram_index, sem] + [e for _, e in extents] + tail,
+        operands=[dram_index, semaphore] + [e for _, e in extents] + tail,
         attributes=attrs,
         loc=ir.Location.unknown(ctx),
         ip=ir.InsertionPoint(op),
     )
 
 
-def _emit_memory_bar(ctx, anchor_op, sem):
-    """A barrier on `sem`: the TOG waits every load that signaled `sem` since its last wait."""
+def _build_memory_bar(ctx, anchor_op, semaphore):
+    """A barrier on `semaphore`: the TOG waits every load that signaled `semaphore` since its last wait."""
     ir.Operation.create(
-        ts.MEMORY_BAR, results=[], operands=[sem],
+        ts.MEMORY_BAR, results=[], operands=[semaphore],
         loc=ir.Location.unknown(ctx), ip=ir.InsertionPoint(anchor_op))
 
 
-def _emit_compute(ctx, compute_node, tile_id, type_name, read_bufs, write_bufs):
+def _build_compute(ctx, compute_node, tile_id, type_name, read_bufs, write_bufs):
     front = compute_node.operations[0]
     attrs = {
         ts.ATTR_TILE_ID: i64(tile_id),
@@ -418,8 +418,8 @@ class _BufferIds:
         self._ids = {}
 
     def of(self, name):
-        """The id of buffer_of's key `name` (a global's symbol, an allocated value), given in the order
-        asked; -1 for None."""
+        """The id of buffer_of's key `name` (a global's symbol, an allocated value, CORE), given in
+        the order asked; -1 for None."""
         if name is None:
             return -1
         return self._ids.setdefault(name, len(self._ids))
@@ -428,16 +428,12 @@ class _BufferIds:
         """Every name given an id, in id order."""
         return list(self._ids)
 
-    def labels(self):
-        """Each name as text for a message, in id order: a global's symbol, or the op allocating the value."""
-        return [n if isinstance(n, str) else str(n.owner).splitlines()[0][:120] for n in self._ids]
 
-
-def _emit_computes(ctx, builder, bufs, ids):
+def _build_computes(ctx, builder, bufs, ids):
     from . import dep_analysis as dep
     for tile_id, cn in zip(ids, builder.compute_nodes, strict=True):
         reads, writes = dep.compute_buffers(cn)
-        _emit_compute(ctx, cn, tile_id, COMPUTE_TYPE_NAME[cn.compute_type],
+        _build_compute(ctx, cn, tile_id, COMPUTE_TYPE_NAME[cn.compute_type],
                       sorted(bufs.of(b) for b in reads),
                       sorted(bufs.of(b) for b in writes))
     return len(ids)
@@ -445,9 +441,9 @@ def _emit_computes(ctx, builder, bufs, ids):
 
 def _transfer_fields(op):
     tx = op.operation.opview
-    return {"dram": tx.dram, "dram_idx": tx.dram_idx, "sram": tx.sram,
-            "sram_idx": tx.sram_idx, "sem": tx.sem,
-            "offset": tx.index}
+    return {"dram": tx.dram, "dram_offset": tx.dram_offset, "sram": tx.sram,
+            "sram_offset": tx.sram_offset, "semaphore": tx.semaphore,
+            "offset": tx.gather_indices}
 
 
 def _gather_axis(op, node, row_rank):
@@ -455,7 +451,7 @@ def _gather_axis(op, node, row_rank):
     load's lane copies repeat the row), or -1 for a row of every element, which no lane copy repeats."""
     tile = moved_shape(op.operation)
     if row_rank == 1:
-        d = op.operation.opview.indirect_dim
+        d = op.operation.opview.gather_dim
         d = ir.IntegerAttr(d).value if d is not None else next(
             (k for k, e in enumerate(tile) if e != 1), len(tile) - 1)
         return node.lead + d
@@ -515,12 +511,12 @@ def _is_kernel_arg(v):
     return owner is not None and owner.operation.name == "func.func"
 
 
-def _emit_one_dma(ctx, op, node, builder, bufs, live, gathers=None, positions=None):
+def _build_one_dma(ctx, op, node, builder, bufs, live, gathers=None, positions=None):
     from . import dep_analysis as dep
     f = _transfer_fields(op)
-    spad_id = bufs.of(dep.buffer_of(f["sram"]))
-    read_bufs = [spad_id] if node.is_write else []
-    write_bufs = [] if node.is_write else [spad_id]
+    scratchpad_id = bufs.of(dep.buffer_of(f["sram"]))
+    read_bufs = [scratchpad_id] if node.is_write else []
+    write_bufs = [] if node.is_write else [scratchpad_id]
     gather = None
     if f["offset"] is not None:
         off_id = bufs.of(dep.buffer_of(f["offset"]))
@@ -533,42 +529,42 @@ def _emit_one_dma(ctx, op, node, builder, bufs, live, gathers=None, positions=No
         if positions is not None:
             positions.append({"id": gid, "trips": len(at), "dims": list(node.tile_size),
                               "strides": list(node.tile_stride), "axis": axis, "scale": _scale_of(op.operation.opview)})
-    box = live.get(op.operation)
-    _emit_dma(ctx, node, f["dram_idx"] if box is None else box.start, f["sem"], read_bufs, write_bufs,
-              () if box is None else box.extents, gather)
+    subview = live.get(op.operation)
+    _build_dma(ctx, node, f["dram_offset"] if subview is None else subview.start, f["semaphore"], read_bufs, write_bufs,
+              () if subview is None else subview.extents, gather)
 
 
 def _check_snapshot_agrees(op, per_row, box):
     """A gather's DMA is sized off its gather axis exactly when its snapshot is one entry per row: both follow
     run_time_sized_axes (is_snapshot_per_row), so a disagreement is a stale record, not a choice."""
     tx = op.operation.opview
-    off = tx.indirect_dim is not None and any(a != tx.indirect_dim.value for a in get_masked_axes(op.operation))
+    off = tx.gather_dim is not None and any(a != tx.gather_dim.value for a in get_bounded_dims(op.operation))
     if (box is not None) != (per_row and off):
         raise RuntimeError(f"a gather's index snapshot is {'one entry per row' if per_row else 'the whole tile'} "
                            f"and its DMA is {'sized' if box is not None else 'not sized'}: {op.operation}")
 
 
-def _signalled_by(sem):
-    """For each transfer that signals `sem`, whether it is a load."""
+def _signalled_by(semaphore):
+    """For each transfer that signals `semaphore`, whether it is a load."""
     loads = set()
-    for use in sem.uses:
+    for use in semaphore.uses:
         user = use.owner
-        if user.name == TRANSFER and user.operation.opview.sem == sem:
+        if user.name == TRANSFER and user.operation.opview.semaphore == semaphore:
             loads.add(is_load(user))
     return loads
 
 
-def _emit_one_wait(ctx, op):
+def _build_one_wait(ctx, op):
     """A barrier for a load wait; a store wait is not lowered and returns False."""
     wait = op.operation.opview
-    loads = _signalled_by(wait.sem)
+    loads = _signalled_by(wait.semaphore)
     if loads == {False}:
         return False
     if False in loads:
         raise RuntimeError(f"a wait's semaphore is signalled by a load and a store at once: {op}")
     if _get_const_index(wait.amount) is None:
         raise RuntimeError(f"a wait whose amount is not a constant cannot be stated in a TOG: {op}")
-    _emit_memory_bar(ctx, op, wait.sem)
+    _build_memory_bar(ctx, op, wait.semaphore)
     return True
 
 
@@ -582,12 +578,12 @@ def _emit_dmas_and_waits(ctx, block, builder, dma_by_op, bufs, gathers=None, hel
     """Each transfer and wait as its DMA and barrier, but the loads `held` names (a copy node loads those),
     every transfer of an argument `on_chip` names (the graph keeps it in the scratchpad) and the waits only
     they or fill pieces signal: a fill piece's DMA never runs (_build_empty). Each gather's positions entry
-    (_emit_one_dma) is appended to `positions`."""
+    (_build_one_dma) is appended to `positions`."""
     originals = []
     n_dma = n_wait = 0
-    live = _build_live_boxes(block, dma_by_op)
+    live = _build_live_subviews(block, dma_by_op)
     left_out = {h.load for h in held} | _on_chip_transfers(block, on_chip)
-    fills = {o.operation for o in walk_ops(block) if o.operation.name == TRANSFER and is_fill_piece(o)}
+    fills = {o.operation for o in walk_ops(block) if o.operation.name == TRANSFER and is_pad_chunk(o)}
     unsignalled = left_out | fills
     for op in list(walk_ops(block)):
         name = op.operation.name
@@ -596,11 +592,11 @@ def _emit_dmas_and_waits(ctx, block, builder, dma_by_op, bufs, gathers=None, hel
             if node is None:
                 continue
             if op.operation not in left_out:
-                _emit_one_dma(ctx, op, node, builder, bufs, live, gathers, positions)
+                _build_one_dma(ctx, op, node, builder, bufs, live, gathers, positions)
                 n_dma += 1
             originals.append(op)
         elif name == WAIT:
-            if not _signalled_only_by(op.operation.opview.sem, unsignalled) and _emit_one_wait(ctx, op):
+            if not _signalled_only_by(op.operation.opview.semaphore, unsignalled) and _build_one_wait(ctx, op):
                 n_wait += 1
             originals.append(op)
     return originals, n_dma, n_wait
@@ -643,9 +639,9 @@ def held_loads(module):
     return out
 
 
-def _signalled_only_by(sem, loads):
-    """Whether every transfer that signals `sem` is one of `loads` (and one does)."""
-    users = [u.owner for u in sem.uses if u.owner.name == TRANSFER and u.owner.operation.opview.sem == sem]
+def _signalled_only_by(semaphore, loads):
+    """Whether every transfer that signals `semaphore` is one of `loads` (and one does)."""
+    users = [u.owner for u in semaphore.uses if u.owner.name == TRANSFER and u.owner.operation.opview.semaphore == semaphore]
     return bool(users) and all(u.operation in loads for u in users)
 
 
@@ -666,7 +662,7 @@ def _refuse_reads_left(block):
             raise RuntimeError(f"a scalar DRAM read reaches the TOG unmarked: {str(o).splitlines()[0][:160]}")
 
 
-def _take_records(module):
+def _pop_records(module):
     """Every runtime attribute record as the TOG has it -- an S or R a togsim.attribute_read, an A or G
     nothing -- the rank of each id onto the kernel; returns [(transfer, (id, trips))] of each G."""
     from ..passes.transforms.mark_runtime_attributes import records
@@ -685,7 +681,7 @@ def _take_records(module):
         if rec.form.value == "G":
             ops = [x.operation for x in o.block.operations]
             nxt = ops[next(k for k, x in enumerate(ops) if x == o) + 1]
-            if nxt.name != TRANSFER or nxt.opview.index != rec.source:
+            if nxt.name != TRANSFER or nxt.opview.gather_indices != rec.source:
                 raise RuntimeError(f"an index snapshot does not sit right before its gather: {o}")
             gathers.append((nxt, (i, list(rec.indices), rank)))
         o.erase()
@@ -711,8 +707,10 @@ def _stamp_positions(module, positions):
     attrs[ts.ATTR_RUNTIME_ATTRIBUTES] = ir.DenseI32ArrayAttr.get(ranks)
 
 
-def _guard_live_extents(block):
-    """A sized DMA runs under `if` its extents are positive, a barrier under `if` one of its loads ran."""
+def _guard_live_sizes(block):
+    """A sized DMA runs under `if` its sizes are positive, a barrier under `if` one of its loads ran;
+    returns [dir, arg, dims, strides, written buffers] of each DMA so guarded (a skipped load's buffers hold
+    its masked fill)."""
     from mlir.dialects import arith, scf
     idx = ir.IndexType.get()
     guards = {}
@@ -734,6 +732,8 @@ def _guard_live_extents(block):
             guards[op] = cond
     for b in dict.fromkeys(o.operation.block for o in walk_ops(block)):
         _guard_barriers(b, guards)
+    return [[attr_int(op, ts.ATTR_DIR), attr_int(op, ts.ATTR_ARG_ID), attr_i64_array(op, ts.ATTR_DIMS),
+             attr_i64_array(op, ts.ATTR_STRIDES), attr_i64_array(op, ts.ATTR_WRITE_BUFS, [])] for op in guards]
 
 
 def _guard_barriers(block, guards):
@@ -742,9 +742,9 @@ def _guard_barriers(block, guards):
     from mlir.dialects import arith, scf
     pending = []
 
-    def take(sem):
-        got = [c for s, c in pending if s == sem]
-        pending[:] = [(s, c) for s, c in pending if s != sem]
+    def take(semaphore):
+        got = [c for s, c in pending if s == semaphore]
+        pending[:] = [(s, c) for s, c in pending if s != semaphore]
         return got
 
     for op in [o.operation for o in block.operations]:
@@ -772,7 +772,6 @@ def build_skeleton(module, stamped=None, on_chip=()):
     names; first, every segment's tile id is stamped on its ops, and the post-vcix IR so stamped written to
     `stamped`."""
     from ..passes.transforms.mark_runtime_attributes import refuse_unrecorded
-    from .verify_reads import refuse_unfilled_reads
     refuse_unrecorded(module)
     builder = TogBuilder()
     _build(module, builder)
@@ -784,7 +783,7 @@ def build_skeleton(module, stamped=None, on_chip=()):
     if stamped is not None:
         from ..passes.lower import write_atomic
         write_atomic(stamped, str(module))
-    gathers = _take_records(module)
+    gathers = _pop_records(module)
     ctx = module.context
     dma_by_op = _collect_dma_nodes(builder)
     held = held_loads(module)
@@ -792,15 +791,19 @@ def build_skeleton(module, stamped=None, on_chip=()):
 
     chip = [o for o in _on_chip_transfers(block, on_chip) if is_load(o)]
 
-    n_compute = _emit_computes(ctx, builder, bufs, tile_ids(builder, _find_kernel(module)))
+    n_compute = _build_computes(ctx, builder, bufs, tile_ids(builder, _find_kernel(module)))
     positions = []
     originals, n_dma, n_wait = _emit_dmas_and_waits(ctx, block, builder, dma_by_op, bufs, gathers, held, on_chip,
                                                     positions)
     _stamp_positions(module, positions)
-    from . import dep_analysis as dep
-    held_ids = [bufs.of(h.buffer) for h in held]
-    chip_ids = sorted({bufs.of(dep.buffer_of(o.opview.sram)) for o in chip})
-    labels = bufs.labels()
+    if held:
+        ids = [bufs.of(h.buffer) for h in held]
+        _find_kernel(module).operation.attributes[ts.ATTR_HELD_BUFFERS] = ir.DenseI64ArrayAttr.get(ids)
+    if chip:
+        from . import dep_analysis as dep
+        ids = sorted({bufs.of(dep.buffer_of(o.opview.sram)) for o in chip})
+        _find_kernel(module).operation.attributes[ts.ATTR_ON_CHIP_BUFFERS] = ir.DenseI64ArrayAttr.get(ids)
+    _find_kernel(module).operation.attributes[ts.ATTR_BUFFER_COUNT] = i64(len(bufs.names()))
 
     for op in originals:
         try:
@@ -812,14 +815,15 @@ def build_skeleton(module, stamped=None, on_chip=()):
         _dce(block)
 
     _refuse_reads_left(block)
-    refuse_unfilled_reads(block, held_ids + chip_ids, labels)
-    _guard_live_extents(block)
-    _check_replayed_loops_are_sampled(block, builder)
+    skippable = _guard_live_sizes(block)
+    if skippable:
+        _find_kernel(module).operation.attributes[ts.ATTR_SKIPPABLE] = str_attr(json.dumps(skippable))
+    _verify_replayed_loops_are_sampled(block, builder)
     return ("skeleton: compute=%d dma=%d wait=%d (store waits not lowered)"
             % (n_compute, n_dma, n_wait))
 
 
-def _check_replayed_loops_are_sampled(block, builder):
+def _verify_replayed_loops_are_sampled(block, builder):
     from .build_tog import _LOOP_OPS
 
     def carries_work(op):

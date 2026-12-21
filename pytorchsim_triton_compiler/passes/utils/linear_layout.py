@@ -69,7 +69,7 @@ def physical_perm(bases, shape):
 
 def compose_reshape(bases, src_shape, dst_shape):
     """The bases after a row-major reshape -- each coordinate renamed, none moved -- as Triton's
-    reshapeLayout gives them; a dim kept whole goes through at its power-of-two extent, and any other
+    reshapeLayout gives them; a dim kept whole goes through at its power-of-two size, and any other
     dim not a power of two is refused (ValueError)."""
     src, dst = _whole_at_power_of_two(list(src_shape), list(dst_shape))
     got = dict(reshape_layout([("register", bases[0]), ("lane", bases[1])], src, dst))
@@ -113,16 +113,16 @@ def without_idle_registers(bases):
     return [b for b in bases[0] if any(b)], bases[1]
 
 
-def cut_lanes(bases, dim, extent):
-    """The bases of the first `extent` positions along `dim` (a power of two): a basis stepping
+def truncate_lanes(bases, dim, size):
+    """The bases of the first `size` positions along `dim` (a power of two): a basis stepping
     `dim` past them steps nothing."""
-    cut = lambda b: [0 if d == dim and x >= extent else x for d, x in enumerate(b)]
-    return [cut(b) for b in bases[0]], [cut(b) for b in bases[1]]
+    truncate = lambda b: [0 if d == dim and x >= size else x for d, x in enumerate(b)]
+    return [truncate(b) for b in bases[0]], [truncate(b) for b in bases[1]]
 
 
-def digit_bounds(bases, shape):
+def basis_bounds(bases, shape):
     """For each dim, the bit positions where its run changes -- lane to register, or one register
-    run to another -- as a sorted list inside (0, log2 extent): cut there, every piece (digit) is
+    run to another -- as a sorted list inside (0, log2 size): cut there, every chunk (basis element) is
     wholly lanes or wholly one run of registers."""
     regs, lanes = bases
     owner = {}
@@ -145,8 +145,8 @@ def digit_bounds(bases, shape):
     return out
 
 
-def widen(bases, dim, extent):
-    """The bases of a tile grown along `dim` to `extent` (rounded up to a power of two, the hull):
+def widen(bases, dim, size):
+    """The bases of a tile grown along `dim` to `size` (rounded up to a power of two, the hull):
     each new bit of `dim` the next idle lane where the dim rides the lanes, else the next register
     -- the tile laid out as its source, with more of the same dim."""
     regs, lanes = [list(b) for b in bases[0]], [list(b) for b in bases[1]]
@@ -155,7 +155,7 @@ def widen(bases, dim, extent):
     top = max(have) if have else 0
     on_lanes = bool(steps(lanes)) and (not steps(regs) or max(steps(lanes)) == top)
     bit = top * 2 if top else 1
-    while bit < extent:
+    while bit < size:
         idle = next((b for b in lanes if not any(b)), None) if on_lanes else None
         if idle is not None:
             idle[dim] = bit

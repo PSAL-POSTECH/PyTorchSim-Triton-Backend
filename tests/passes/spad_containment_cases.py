@@ -1,4 +1,4 @@
-"""pytorchsim-verify-spad-containment: an access past its own buffer's slot (need_per_lane, one
+"""pytorchsim-verify-scratchpad-containment: an access past its own buffer's slot (need_per_lane, one
 lane's share) is refused whatever sits beside it; one whose range is not static is counted unknown.
     python3 tests/passes/spad_containment_cases.py        exit 0 iff every case holds"""
 import os
@@ -33,20 +33,20 @@ def _func(args, body, allocs, extra=""):
 
 def _lowered(text, **kw):
     """`text` through TO_LLVM; the refusal's message, or None when it lowered."""
-    from pytorchsim_triton_compiler.passes.analysis import verify_spad_containment as chk
+    from pytorchsim_triton_compiler.passes.analysis import verify_scratchpad_containment as chk
     with tempfile.TemporaryDirectory() as d:
         src, out = os.path.join(d, "in.mlir"), os.path.join(d, "out.mlir")
         with open(src, "w") as f:
             f.write(text)
         try:
             lower.to_llvm(src, out, subtarget=T, **kw)
-        except chk.SpadOverrun as e:
+        except chk.ScratchpadOverrun as e:
             return str(e)
     return None
 
 
 def _audit(text):
-    from pytorchsim_triton_compiler.passes.analysis import verify_spad_containment as chk
+    from pytorchsim_triton_compiler.passes.analysis import verify_scratchpad_containment as chk
     with _ctx(), ir.Location.unknown():
         m = ir.Module.parse(text)
         assert m.operation.verify()
@@ -123,7 +123,7 @@ def a_transfers_footprint_is_the_dmas_own_walk_of_its_descriptor():
     tx = ('    %at = arith.constant {at} : index\n'
           '    "pytorchsim.transfer"(%d, %c0, %a, %at, %c0) <{{direction = #pytorchsim<direction load>, '
           'dram_arg = 0 : i64, '
-          'dram_stride = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}> : '
+          'dram_strides = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}> : '
           f'(memref<4096xf32>, index, {deep}, index, index) -> ()')
     assert _audit(_func("%d: memref<4096xf32>", tx.format(at=0), [("a", deep)])) == (1, 0, [])
     got = _audit(_func("%d: memref<4096xf32>", tx.format(at=16), [("a", deep)]))[2]
@@ -167,17 +167,17 @@ def a_masked_access_moves_what_its_mask_says_so_it_is_unknown_not_refused():
 
 
 def the_footprint_walks_the_descriptor_the_encoder_packs():
-    """sram_footprints and _emit_direct take a transfer's descriptor and sram indices from one helper,
+    """sram_footprints and _build_direct take a transfer's descriptor and sram indices from one helper,
     lower_dma._direct: a change there reaches the packed slots and the footprint alike. Before, the
     footprint re-spelled _four_dims' arguments and the address beside the encoder's."""
     from pytorchsim_triton_compiler.targets.tpu import lower_dma as L
     from pytorchsim_triton_compiler.passes.conversion import transfers_to_dma
-    from pytorchsim_triton_compiler.passes.analysis import verify_spad_containment as chk
+    from pytorchsim_triton_compiler.passes.analysis import verify_scratchpad_containment as chk
     deep = "memref<256x16xf32, 1>"
     text = _func("%d: memref<4096xf32>",
                  '    "pytorchsim.transfer"(%d, %c0, %a, %c0, '
                  '%c0) <{direction = #pytorchsim<direction load>, dram_arg = 0 : '
-                 'i64, dram_stride = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, '
+                 'i64, dram_strides = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, '
                  f'0, 0>}}> : (memref<4096xf32>, index, {deep}, index, index) -> ()', [("a", deep)])
     direct, pack = L._direct, L._pack_desc
     packed, seen = [], []
@@ -186,9 +186,9 @@ def the_footprint_walks_the_descriptor_the_encoder_packs():
         d4, sidx = direct(tx)
         return d4._replace(spad=[2 * x for x in d4.spad]), sidx
 
-    def record(shape4, dram4, spad4, *a, **k):
-        packed.append(list(spad4))
-        return pack(shape4, dram4, spad4, *a, **k)
+    def record(shape4, dram4, scratchpad4, *a, **k):
+        packed.append(list(scratchpad4))
+        return pack(shape4, dram4, scratchpad4, *a, **k)
     try:
         L._pack_desc = record
         for use in (direct, wide):
@@ -214,19 +214,19 @@ def the_counts_reach_the_stage_log():
             f.write(_func("%v: vector<16xf32>, %i: index", known + late, [("a", _TILE)]))
         lines = []
         lower.to_llvm(src, out, subtarget=T, log=lines.append)
-    said = [x for x in lines if "verify-spad-containment" in x]
-    assert said == ["[lower] pytorchsim-verify-spad-containment: 1 access(es) inside their "
+    said = [x for x in lines if "verify-scratchpad-containment" in x]
+    assert said == ["[lower] pytorchsim-verify-scratchpad-containment: 1 access(es) inside their "
                     "slot, 1 unknown, 0 outside"], lines
 
 
 def the_check_runs_in_to_llvm_after_the_last_access_is_made_and_before_buffers_are_placed():
-    """It is materialize-spad-buffers' precondition; that pass follows the last one that makes an access."""
+    """It is materialize-scratchpad-buffers' precondition; that pass follows the last one that makes an access."""
     from pytorchsim_triton_compiler.passes.transforms import (
-        lower_runtime_attributes, materialize_spad_buffers)
-    from pytorchsim_triton_compiler.passes.analysis import verify_spad_containment
-    assert verify_spad_containment not in lower.TO_LLVM, lower.TO_LLVM
+        lower_runtime_attributes, materialize_scratchpad_buffers)
+    from pytorchsim_triton_compiler.passes.analysis import verify_scratchpad_containment
+    assert verify_scratchpad_containment not in lower.TO_LLVM, lower.TO_LLVM
     assert (lower.TO_LLVM.index(lower_runtime_attributes)
-            < lower.TO_LLVM.index(materialize_spad_buffers))
+            < lower.TO_LLVM.index(materialize_scratchpad_buffers))
 
 
 CASES = [a_vector_past_its_lanes_share_is_refused_whatever_follows_it,

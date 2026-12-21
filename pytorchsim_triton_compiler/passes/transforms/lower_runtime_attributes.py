@@ -170,15 +170,15 @@ class _Lowering:
         return self.temps[str(key)]
 
     def scalar(self, o, slot):
-        """The value stored to the stack temporary and written: rank 0, so no extents."""
+        """The value stored to the stack temporary and written: rank 0, so no sizes."""
         t = self.temp(o)
         self.store(t, 0, self.as_i64(o.operands[0]))
         self.write(slot, t, 8)
 
     def array(self, o, slot):
-        """The extents staged, then each element of `source[base + sum(t_d * strides_d)]` below the
-        capacity packed row-major by those extents, and the record written: as many values as the
-        extents hold, at most the capacity, which the conversion holds the extents to."""
+        """The sizes staged, then each element of `source[base + sum(t_d * strides_d)]` below the
+        capacity packed row-major by those sizes, and the record written: as many values as the
+        sizes hold, at most the capacity, which the conversion holds the sizes to."""
         from mlir.dialects import arith, memref, scf
         ir = self.ir
         rec = o.opview
@@ -219,9 +219,9 @@ class _Lowering:
         self.write(slot, row, arith.IndexCastOp(self.i64, nbytes).result)
 
     def snapshot(self, o, slot):
-        """At every trip of the loops around a gather, one record: the extents (the trips', then the
+        """At every trip of the loops around a gather, one record: the sizes (the trips', then the
         row's) staged, then the trip's row -- the index tile by one DMA, or, for a masked gather, entry by
-        entry with 0 where the clamp masks the element -- and written."""
+        entry with 0 where the bounds masks the element -- and written."""
         from mlir.dialects import arith, memref
         ir = self.ir
         rec = o.opview
@@ -239,21 +239,21 @@ class _Lowering:
         view = memref.ViewOp(ir.MemRefType.get([n], src.element_type), self.bytes(),
                              self.cst(8 * slot["rank"]), []).result
         i64 = self.i64
-        axis = None if tx.indirect_dim is None else tx.indirect_dim.value
+        axis = None if tx.gather_dim is None else tx.gather_dim.value
         if axis is None:
-            box = list(moved_shape(tx.operation))
+            subview = list(moved_shape(tx.operation))
         else:
             head = tail[axis] if len(tail) > 1 else tail[0]
             big = next((d for d, k in enumerate(shape) if k != 1), len(shape) - 1)
-            box = [head if d == big else k for d, k in enumerate(shape)]
+            subview = [head if d == big else k for d, k in enumerate(shape)]
         attrs = {
             "direction": direction_attr(Direction.store), "dram_arg": ir.IntegerAttr.get(i64, -1),
-            "dram_stride": ir.ArrayAttr.get([ir.IntegerAttr.get(i64, math.prod(box[k + 1:]))
-                                             for k in range(len(box))]),
+            "dram_strides": ir.ArrayAttr.get([ir.IntegerAttr.get(i64, math.prod(subview[k + 1:]))
+                                             for k in range(len(subview))]),
             "operandSegmentSizes": ir.DenseI32ArrayAttr.get([1, 1, 1, 1, 1, 0, 0, 0, 0, 0])}
-        if box != shape:
-            attrs["piece_box"] = ir.ArrayAttr.get([ir.DenseI64ArrayAttr.get([0, b] if b != k else [])
-                                                   for b, k in zip(box, shape)])
+        if subview != shape:
+            attrs["subview"] = ir.ArrayAttr.get([ir.DenseI64ArrayAttr.get([0, b] if b != k else [])
+                                                   for b, k in zip(subview, shape)])
         ir.Operation.create(TransferOp.OPERATION_NAME, results=[], operands=[
             view, self.cst(0), rec.source, self.cst(0), self.cst(0)], attributes=attrs)
         if self.held_masks(tx, tail):
@@ -264,27 +264,27 @@ class _Lowering:
         """The indirect transfer the snapshot `o` sits right before."""
         ops = [x.operation for x in o.block.operations]
         tx = ops[next(k for k, x in enumerate(ops) if x == o.operation) + 1]
-        if tx.name != TransferOp.OPERATION_NAME or tx.opview.index != o.opview.source:
+        if tx.name != TransferOp.OPERATION_NAME or tx.opview.gather_indices != o.opview.source:
             raise RuntimeError(f"an index snapshot does not sit right before its gather: {o}")
         return tx.opview
 
     def held_masks(self, tx, tail):
         """[(dim of the row, low, high)] of each masked axis the snapshot row holds: every one of a whole-tile
         row (no gather axis, or more than one dim), only the gather axis's of a row per position."""
-        axis = None if tx.indirect_dim is None else tx.indirect_dim.value
+        axis = None if tx.gather_dim is None else tx.gather_dim.value
         whole = axis is None or len(tail) > 1
-        clamp = list(tx.clamp)
-        return [((a if whole else 0), clamp[2 * k], clamp[2 * k + 1])
-                for k, a in enumerate(self.ir.IntegerAttr(x).value for x in tx.masked_axes or [])
+        bounds = list(tx.bounds)
+        return [((a if whole else 0), bounds[2 * k], bounds[2 * k + 1])
+                for k, a in enumerate(self.ir.IntegerAttr(x).value for x in tx.bounded_dims or [])
                 if whole or a == axis]
 
     def masked_entries(self, tx, tail, view):
         """`view`, a row of `tail` (the tile row-major, or the gather axis alone) whose head the DMA filled
         with the index tile, rewritten last entry first: entry e the index of e's position on the gather
-        axis, or 0 where a masked axis the row holds (held_masks) lies outside its clamp."""
+        axis, or 0 where a masked axis the row holds (held_masks) lies outside its bounds."""
         from mlir.dialects import arith, memref, scf
         ir = self.ir
-        axis = None if tx.indirect_dim is None else tx.indirect_dim.value
+        axis = None if tx.gather_dim is None else tx.gather_dim.value
         whole = axis is None or len(tail) > 1
         masked = self.held_masks(tx, tail)
         n = math.prod(tail)

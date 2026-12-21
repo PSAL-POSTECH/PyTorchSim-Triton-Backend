@@ -1,5 +1,5 @@
 """lower_convert prices a copy of a fresh DMA load both ways: as its XLU move,
-and as that load's extra pieces into the copy's destination; the cheaper one is what it emits.
+and as that load's extra chunks into the copy's destination; the cheaper one is what it emits.
     python3 tests/passes/lower_convert_cost_cases.py        exit 0 iff every case holds"""
 import os
 import sys
@@ -13,7 +13,7 @@ from pytorchsim_triton_compiler import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from pytorchsim_triton_compiler.targets.tpu import lower_convert, lower_dma  # noqa: E402,F401
-from pytorchsim_triton_compiler.passes.utils.descriptor import read_cut  # noqa: E402
+from pytorchsim_triton_compiler.passes.utils.descriptor import read_delinearization  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 
 _MOD = """
@@ -24,7 +24,7 @@ module attributes {{"ttg.threads-per-warp" = 128 : i32}} {{
     %c = memref.alloc() {{alignment = 64 : i64}} : memref<128x{d}xf32, 1>
     "pytorchsim.transfer"(%x, %c0, %b, %c0, %c0) <{{direction = #pytorchsim<direction load>,
         dram_arg = 0 : i64,
-        dram_stride = [{d}, 0, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}>
+        dram_strides = [{d}, 0, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}>
         : (memref<{n}xf32>, index, memref<{kv}x{g}x{d}xf32, 1>, index, index) -> ()
     "pytorchsim.convert_layout"(%b, %c) <{{dst_perm = array<i64: 0, 1>, src_perm = array<i64: 0, 1, 2>}}>
         : (memref<{kv}x{g}x{d}xf32, 1>, memref<128x{d}xf32, 1>) -> ()
@@ -39,9 +39,8 @@ HOLD = 27    # cycles a DMA load holds the engine, on the machine these cases st
 
 
 def _lowered(g, d):
-    """gqa's repeat of each of 128 / g kv rows g times, d wide, through lower-convert on the suite's machine
-    with a load holding the DMA engine HOLD cycles: (the moves, the cut transfers' pieces, the
-    transfers' destination shapes)."""
+    """gqa's repeat of each of 128 / g kv rows g times, d wide, through lower-convert: (the moves,
+    the cut transfers' chunks, the transfers' destination shapes)."""
     from mlir.ir import MemRefType, Module
     from pytorchsim_triton_compiler.contract import target
     from pytorchsim_triton_compiler.driver import machine
@@ -54,19 +53,19 @@ def _lowered(g, d):
     ops = list(walk(m.operation))
     moves = sum(1 for o in ops if o.name == "pytorchsim_tpu.xlu_move")
     tx = [o for o in ops if o.name == "pytorchsim.transfer"]
-    cut = [read_cut(o) for o in tx]
+    cut = [read_delinearization(o) for o in tx]
     return moves, cut, [list(MemRefType(o.operands[2].type).shape) for o in tx]
 
 
 def a_copy_its_load_does_in_fewer_cycles_becomes_that_load():
-    """g = 16, d = 64: the load into the [128, 64] destination is 8 pieces, 7 * HOLD cycles more, and
+    """g = 16, d = 64: the load into the [128, 64] destination is 8 chunks, 7 * 27 cycles more, and
     the move 394 cycles. Breaks if lower-convert always moves a copy."""
     moves, cut, shapes = _lowered(16, 64)
     assert moves == 0 and shapes == [[128, 64]] and cut[0] is not None, (moves, cut, shapes)
 
 
 def a_copy_the_unit_moves_in_fewer_cycles_stays_a_move():
-    """g = 4, d = 64: 32 pieces, 31 * HOLD cycles more, against a move of 202. Breaks if a copy whose
+    """g = 4, d = 64: 32 chunks, 31 * 27 cycles more, against a move of 202. Breaks if a copy whose
     source one plain load fills is folded into it whatever it costs."""
     moves, cut, shapes = _lowered(4, 64)
     assert moves == 1 and shapes == [[32, 4, 64]] and cut == [None], (moves, cut, shapes)
@@ -99,9 +98,9 @@ def _moves_on(rate_times):
 
 
 def a_faster_unit_keeps_the_moves_its_machine_folds_into_the_load():
-    """ops_xlu_all_gather_i64's three copies are each a load's pieces at the machine's own XLU rate, and
+    """ops_xlu_all_gather_i64's three copies are each a load's chunks at the machine's own XLU rate, and
     moves once the unit is 16 times as fast. Breaks if the move's cost stops reading the rate, or if no
-    rate makes a move cheaper than the pieces."""
+    rate makes a move cheaper than the chunks."""
     got = {times: _moves_on(times) for times in (1, 16)}
     assert got == {1: (0, 3), 16: (3, 0)}, got
 

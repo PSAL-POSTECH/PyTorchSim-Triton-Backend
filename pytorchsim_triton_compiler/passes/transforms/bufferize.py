@@ -47,7 +47,7 @@ def run(module, **_opts):
     with Location.unknown():
         for func in funcs(module):
             _rewrite_generators_per_write(func)
-    _apply_spad_encoding(module)
+    _apply_scratchpad_encoding(module)
     PassManager.parse(BUFFERIZE_PIPELINE, module.context).run(module.operation)
 
     with Location.unknown():
@@ -67,7 +67,7 @@ def run(module, **_opts):
         "builtin.module(func.func(canonicalize,cse))").run(module.operation)
     symbols = _get_symbols(module)
     PassManager.parse(DEALLOC_PIPELINE, module.context).run(module.operation)
-    _check_static_lifetimes(module, symbols)
+    _verify_static_lifetimes(module, symbols)
     mark_prefetch_operands(module)
     return module
 
@@ -751,7 +751,7 @@ def _get_truncated_source(v, i1, i8):
     return src if src.type == i8 and v.type == i1 else None
 
 
-def _apply_spad_encoding(module):
+def _apply_scratchpad_encoding(module):
     """Every tensor but a constant typed with the scratchpad's space as its encoding, which one-shot-bufferize
     gives each buffer it makes (use-encoding-for-memory-space); a constant stays a global."""
     from mlir.dialects import arith
@@ -787,7 +787,7 @@ def _place_allocs_at_entry(module):
             first = entry.operations[0].operation
             if first != op:
                 op.move_before(first)
-            _check_aliases_are_views(op.results[0])
+            _verify_aliases_are_views(op.results[0])
 
 
 def _get_allocs(func):
@@ -815,7 +815,7 @@ def _get_symbols(module):
             if "sym_name" in o.operation.attributes}
 
 
-def _check_static_lifetimes(module, symbols):
+def _verify_static_lifetimes(module, symbols):
     """Each scratchpad buffer is one static-shape alloc at its function's entry, freed once, by an
     unconditional dealloc in that same block; the pipeline left no runtime ownership (a helper
     function, a bufferization op) and no buffer outside the scratchpad."""
@@ -860,7 +860,7 @@ def _check_static_lifetimes(module, symbols):
                              f"{op_of(r.owner)}")
 
 
-def _check_aliases_are_views(value):
+def _verify_aliases_are_views(value):
     """Every memref an op makes from `value`, through loops and views, is a view of it."""
     from mlir.dialects import memref
     for use in list(value.uses):
@@ -868,7 +868,7 @@ def _check_aliases_are_views(value):
         carried = _get_region_carried_values(owner, use)
         if carried:
             for v in carried:
-                _check_aliases_are_views(v)
+                _verify_aliases_are_views(v)
             continue
         mem_results = [r for r in owner.results if is_memref(r.type)]
         if not mem_results or isinstance(owner.opview, memref.MemorySpaceCastOp):
@@ -876,7 +876,7 @@ def _check_aliases_are_views(value):
         if not is_view(owner):
             _refuse_not_a_view(owner)
         for r in mem_results:
-            _check_aliases_are_views(r)
+            _verify_aliases_are_views(r)
 
 
 def _get_region_carried_values(owner, use):

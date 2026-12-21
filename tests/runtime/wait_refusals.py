@@ -32,8 +32,8 @@ def _kernel(body, check):
         return check(m, built)
 
 
-def _transfer(args, index, kind, sem):
-    return pytorchsim.TransferOp(None, args[0], index(0), args[1], index(0), sem, [], [],
+def _transfer(args, index, kind, semaphore):
+    return pytorchsim.TransferOp(None, args[0], index(0), args[1], index(0), semaphore, [], [],
                                  pytorchsim.direction_attr(kind), 0, [8, 1], async_=True)
 
 
@@ -48,7 +48,7 @@ def _verify(module):
 
 def _skeleton_wait(module, wait):
     try:
-        build_skeleton._emit_one_wait(module.context, wait)
+        build_skeleton._build_one_wait(module.context, wait)
     except RuntimeError as e:
         return str(e)
     return None
@@ -62,46 +62,46 @@ def wait_of_no_elements():
     return _kernel(lambda a, i: pytorchsim.WaitOp(i(0), i(0), []), lambda m, _: _verify(m))
 
 
-def load_and_store_on_one_sem():
+def load_and_store_on_one_semaphore():
     def body(a, i):
-        sem = i(0)
-        _transfer(a, i, pytorchsim.Direction.load, sem)
-        _transfer(a, i, pytorchsim.Direction.store, sem)
-        return pytorchsim.WaitOp(sem, i(64), [a[1]])
+        semaphore = i(0)
+        _transfer(a, i, pytorchsim.Direction.load, semaphore)
+        _transfer(a, i, pytorchsim.Direction.store, semaphore)
+        return pytorchsim.WaitOp(semaphore, i(64), [a[1]])
     return _kernel(body, _verified_then_traced)
 
 
 def amount_not_a_constant():
     def body(a, i):
-        sem = i(0)
-        _transfer(a, i, pytorchsim.Direction.load, sem)
-        return pytorchsim.WaitOp(sem, a[2], [a[1]])
+        semaphore = i(0)
+        _transfer(a, i, pytorchsim.Direction.load, semaphore)
+        return pytorchsim.WaitOp(semaphore, a[2], [a[1]])
     return _kernel(body, _verified_then_traced)
 
 
 def one_load_waited():
     def body(a, i):
-        sem = i(0)
-        _transfer(a, i, pytorchsim.Direction.load, sem)
-        return pytorchsim.WaitOp(sem, i(64), [a[1]])
+        semaphore = i(0)
+        _transfer(a, i, pytorchsim.Direction.load, semaphore)
+        return pytorchsim.WaitOp(semaphore, i(64), [a[1]])
     return _kernel(body, _verified_then_traced)
 
 
-def wait_landing_in_dram():
-    """Breaks if WaitOp::verify stops holding `landing` to scratchpad buffers."""
+def wait_on_in_flight_buffers_in_dram():
+    """Breaks if WaitOp::verify stops holding `in_flight_buffers` to scratchpad buffers."""
     def body(a, i):
-        sem = i(0)
-        _transfer(a, i, pytorchsim.Direction.load, sem)
-        return pytorchsim.WaitOp(sem, i(64), [a[0]])
+        semaphore = i(0)
+        _transfer(a, i, pytorchsim.Direction.load, semaphore)
+        return pytorchsim.WaitOp(semaphore, i(64), [a[0]])
     return _kernel(body, _verified_then_traced)
 
 
 CASES = {
     one_load_waited: None,
     wait_of_no_elements: "waits for 0 elements",
-    load_and_store_on_one_sem: "signalled by a load and a store at once",
+    load_and_store_on_one_semaphore: "signalled by a load and a store at once",
     amount_not_a_constant: "amount is not a constant",
-    wait_landing_in_dram: "which is not a scratchpad buffer",
+    wait_on_in_flight_buffers_in_dram: "which is not a scratchpad buffer",
 }
 
 

@@ -17,29 +17,29 @@ TILE_TYPES = "tile_types.json"
 FILENAME = "timing-tog.json"
 
 
-def work_item(spec):
-    """The WorkItem describing where this kernel's program ids and numbers of programs are; an
-    axis the launch does not spread over has the extent 1 (a launch past it is refused), a constant;
-    the other extents are the TOG's run-time shape, `example` the default launch's."""
-    from .lower_to_emitc import WorkItem
+def program(spec):
+    """The Program describing where this kernel's program ids and numbers of programs are; an
+    axis the launch does not spread over has the size 1 (a launch past it is refused), a constant;
+    the other sizes are the TOG's run-time shape, `example` the default launch's."""
+    from .lower_to_emitc import Program
 
     params = kernel_object.parameters(spec)
     entries = kernel_object.scalar_entries(spec)
     handed = kernel_object.launch_scalars(entries)
     axes = spec.parallel_axes
     at = {name: len(params) + i for i, name in enumerate(TRAILING_GRID_PARAMS)}
-    extent = dict(zip("xyz", kernel_object.grid3(spec.grid)))
-    return WorkItem(parallel_args=[at[f"pid{a.upper()}"] for a in axes],
+    size = dict(zip("xyz", kernel_object.grid3(spec.grid)))
+    return Program(parallel_args=[at[f"pid{a.upper()}"] for a in axes],
                     scalar_args=[(params.index(("scalar", entries.index(s))), s["name"], s["default"] or 0)
                                  for s in handed],
                     grid=[None] * len(axes),
                     key_shifts=[PROGRAM_KEY_SHIFT[a] for a in axes],
                     grid_args=[at[f"grid{a.upper()}"] for a in axes],
-                    fixed_args={**{at[f"grid{a.upper()}"]: 1 for a in extent if a not in axes},
+                    fixed_args={**{at[f"grid{a.upper()}"]: 1 for a in size if a not in axes},
                                 # an axis the launch has one program on: its program id is 0, as the
                                 # wrapper's loop hands it (a kernel reading program_id(2) on a 2D grid)
-                                **{at[f"pid{a.upper()}"]: 0 for a in extent if a not in axes}},
-                    kernel=spec.name, axes=list(axes), example=[extent[a] for a in axes])
+                                **{at[f"pid{a.upper()}"]: 0 for a in size if a not in axes}},
+                    kernel=spec.name, axes=list(axes), example=[size[a] for a in axes])
 
 
 def emit_tog(spec, workdir, pending=None):
@@ -48,12 +48,15 @@ def emit_tog(spec, workdir, pending=None):
     from . import lower_to_emitc as l2e
     ctx, module, types, held, why = _skeleton(workdir, spec.on_chip + spec.prefetch)
     with ctx:
-        positions = _name_scalar_scales(spec, _take_positions(module))
-        item = work_item(spec)
-        spad = kernel_object.read(workdir)[kernel_object.SPAD]
-        cpp = l2e.emitc_to_cpp(l2e.lower_to_emitc(module, spad, work_item=item))
-        nodes = [copy_node.emit(workdir, h.arg, h.element_type, h.numel, h.bytes) for h in held]
-        nodes += [copy_node.emit(workdir, a, spec.args[a].dtype, spec.args[a].numel, spec.args[a].nbytes)
+        ids = _take_ids(module, "held")
+        chip = _take_ids(module, "on_chip")
+        skippable = _pop_skippable(module)
+        positions = _name_scalar_scales(spec, _pop_positions(module))
+        item = program(spec)
+        scratchpad = kernel_object.read(workdir)[kernel_object.SCRATCHPAD]
+        cpp = l2e.emitc_to_cpp(l2e.lower_to_emitc(module, scratchpad, program=item))
+        nodes = [copy_node.emit(workdir, h.arg, h.element_type, h.numel, h.bytes, i) for h, i in zip(held, ids)]
+        nodes += [copy_node.emit(workdir, a, spec.args[a].dtype, spec.args[a].numel, spec.args[a].nbytes, None)
                   for a in spec.prefetch]
 
     cpp_path = os.path.join(workdir, TOG_CPP)
@@ -65,14 +68,14 @@ def emit_tog(spec, workdir, pending=None):
     else:
         pending.append(started)
     so_path = started[2]
-    types_path = _write_tile_types(spec, workdir, types, item)
+    types_path = _write_tile_types(spec, workdir, types, item, skippable)
 
     kernel_object.add_artifact(workdir, "tog_cpp", TOG_CPP)
     kernel_object.add_artifact(workdir, "tog_so", TOG_SO)
     kernel_object.add_artifact(workdir, "tile_types", TILE_TYPES)
     kernel_object.set_copy_nodes(workdir, nodes)
     kernel_object.set_gather_positions(workdir, positions)
-    kernel_object.set_on_chip(workdir, spec.on_chip + spec.prefetch)
+    kernel_object.set_on_chip(workdir, spec.on_chip + spec.prefetch, chip)
     return so_path, types_path, why
 
 
@@ -81,8 +84,9 @@ def emit_tile_types(spec, workdir):
     the rows of its gem5 run need (the spill retry's timing)."""
     ctx, module, types, _, _ = _skeleton(workdir, spec.on_chip + spec.prefetch)
     with ctx:
-        _take_positions(module)
-    _write_tile_types(spec, workdir, types, work_item(spec))
+        skippable = _pop_skippable(module)
+        _pop_positions(module)
+    _write_tile_types(spec, workdir, types, program(spec), skippable)
     kernel_object.add_artifact(workdir, "tile_types", TILE_TYPES)
 
 
@@ -110,17 +114,19 @@ def _skeleton(workdir, on_chip=()):
     return ctx, module, types, held, why
 
 
-def _write_tile_types(spec, workdir, types, item):
-    """tile_types.json: `dispatch_extents` names the axes whose extents a work-item is handed after its
-    program ids, and `dispatch_scalars` the scalar parameters it is handed after those."""
+def _write_tile_types(spec, workdir, types, item, skippable):
+    """tile_types.json: `dispatch_extents` names the axes whose sizes a program is handed after its
+    program ids, `dispatch_scalars` the scalar parameters it is handed after those, and `skippable_dmas`
+    [dir, arg, dims, strides, written buffers] of each DMA the TOG runs only when it moves something."""
     from . import cycle_table as ct
     types_path = os.path.join(workdir, TILE_TYPES)
     with open(types_path, "w") as fh:
         json.dump({"compute_types": types,
                    "overlap_offset": [ct.overlap_offset(t, machine.VECTORLANE_SIZE) for t in types],
                    "parallel_axes": list(spec.parallel_axes),
-                   "dispatch_extents": [spec.parallel_axes[i] for i in item.extents_handed],
-                   "dispatch_scalars": list(item.scalars_handed)},
+                   "dispatch_extents": [spec.parallel_axes[i] for i in item.sizes_handed],
+                   "dispatch_scalars": list(item.scalars_handed),
+                   "skippable_dmas": skippable},
                   fh, indent=2)
         fh.write("\n")
     return types_path
@@ -164,7 +170,34 @@ def copy_node_why(module):
     return ir.StringAttr(ir.DictAttr(attrs[COPY_NODE])["why"]).value
 
 
-def _take_positions(module):
+def _take_ids(module, kind):
+    """The `kind` ("held" or "on_chip") buffer ids build_skeleton stamped on the kernel, removed from it; none
+    when it stamped none."""
+    from . import togsim_ops as ts
+    from .build_tog import _find_kernel, ir
+    attr = {"held": ts.ATTR_HELD_BUFFERS, "on_chip": ts.ATTR_ON_CHIP_BUFFERS}[kind]
+    attrs = _find_kernel(module).operation.attributes
+    if attr not in attrs:
+        return []
+    got = list(ir.DenseI64ArrayAttr(attrs[attr]))
+    del attrs[attr]
+    return got
+
+
+def _pop_skippable(module):
+    """What build_skeleton stamped of the DMAs it runs only when non-empty (_guard_live_sizes), removed
+    from the kernel; [] when it stamped nothing."""
+    from . import togsim_ops as ts
+    from .build_tog import _find_kernel, ir
+    attrs = _find_kernel(module).operation.attributes
+    if ts.ATTR_SKIPPABLE not in attrs:
+        return []
+    got = json.loads(ir.StringAttr(attrs[ts.ATTR_SKIPPABLE]).value)
+    del attrs[ts.ATTR_SKIPPABLE]
+    return got
+
+
+def _pop_positions(module):
     """Each gather's positions entry build_skeleton stamped on the kernel (kernel_object.GATHER_POSITIONS),
     removed from it; [] when it stamped none."""
     from . import togsim_ops as ts

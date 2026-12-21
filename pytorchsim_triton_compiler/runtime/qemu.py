@@ -58,7 +58,7 @@ def name_trap(e):
 
 def command(qemu, elf, manifest, runtime, raw_paths, options, scalar_values=None, worker=0, grid=None):
     """(argv, env) of QEMU for the whole `grid` (default: the manifest's) under `options`: the .raw basenames
-    (cwd=runtime), the record file of `worker`, the scalars, then the grid's three extents. The model, machine
+    (cwd=runtime), the record file of `worker`, the scalars, then the grid's three sizes. The model, machine
     config and base path are the driver's PYTORCHSIM_* environment."""
     argv = [qemu, elf,
             *(os.path.basename(raw_paths[n]) for n in ko.argv_order(manifest)),
@@ -174,22 +174,22 @@ def read_records(manifest, path):
 
 
 def _values(a, key, body):
-    """(extents, values as int64) of one record of attribute `a` for `key`: its extents, then as many
+    """(sizes, values as int64) of one record of attribute `a` for `key`: its sizes, then as many
     values of `elem_bits` as they hold -- for a G record, one trip's row."""
     import numpy as np
     rank, bits = a["rank"], a.get("elem_bits", 64)
     if len(body) < 8 * rank:
-        raise ko.ObjectError(f"key {key} attribute {a['id']}: {len(body)} bytes cannot hold its {rank} extents")
-    extents = [int(e) for e in np.frombuffer(body[:8 * rank], dtype=np.int64)]
-    if any(e < 0 for e in extents) or any(e > c for e, c in zip(extents, a["capacity"])):
-        raise ko.ObjectError(f"key {key} attribute {a['id']} extents {extents} exceed its static capacity "
+        raise ko.ObjectError(f"key {key} attribute {a['id']}: {len(body)} bytes cannot hold its {rank} sizes")
+    sizes = [int(e) for e in np.frombuffer(body[:8 * rank], dtype=np.int64)]
+    if any(e < 0 for e in sizes) or any(e > c for e, c in zip(sizes, a["capacity"])):
+        raise ko.ObjectError(f"key {key} attribute {a['id']} sizes {sizes} exceed its static capacity "
                              f"{a['capacity']}")
-    count = math.prod(extents[a["fill"]:] if a.get("fill") is not None else extents)
+    count = math.prod(sizes[a["fill"]:] if a.get("fill") is not None else sizes)
     if len(body) != 8 * rank + count * bits // 8:
-        raise ko.ObjectError(f"key {key} attribute {a['id']}: {len(body)} bytes, its extents {extents} of "
+        raise ko.ObjectError(f"key {key} attribute {a['id']}: {len(body)} bytes, its sizes {sizes} of "
                              f"{bits}-bit values need {8 * rank + count * bits // 8}")
     dtype = {8: np.int8, 16: np.int16, 32: np.int32, 64: np.int64}[bits]
-    return extents, np.frombuffer(body[8 * rank:], dtype=dtype).astype(np.int64)
+    return sizes, np.frombuffer(body[8 * rank:], dtype=dtype).astype(np.int64)
 
 
 def write_runtime_attributes(manifest, runtime, workers, scalar_values=None):
@@ -231,29 +231,29 @@ def write_runtime_attributes(manifest, runtime, workers, scalar_values=None):
     for (key, i), bodies in sorted(grouped.items()):
         a = by_id[i]
         parsed = [_values(a, key, b) for b in bodies]
-        extents = parsed[0][0]
+        sizes = parsed[0][0]
         if a.get("fill") is None:
             if len(parsed) != 1:
                 raise ko.ObjectError(f"key {key} recorded attribute {i} {len(parsed)} times")
         else:
-            if any(e != extents for e, _ in parsed):
-                raise ko.ObjectError(f"key {key} attribute {i}: its records' extents differ, "
+            if any(e != sizes for e, _ in parsed):
+                raise ko.ObjectError(f"key {key} attribute {i}: its records' sizes differ, "
                                      f"{sorted({tuple(e) for e, _ in parsed})}")
-            if len(parsed) != math.prod(extents[:a["fill"]]):
+            if len(parsed) != math.prod(sizes[:a["fill"]]):
                 raise ko.ObjectError(f"key {key} attribute {i} filled {len(parsed)} of "
-                                     f"{math.prod(extents[:a['fill']])} trip rows")
-        files[key, i] = (extents, np.concatenate([v for _, v in parsed]).astype(np.int64))
+                                     f"{math.prod(sizes[:a['fill']])} trip rows")
+        files[key, i] = (sizes, np.concatenate([v for _, v in parsed]).astype(np.int64))
     positions = {p["id"]: p for p in manifest.get(ko.GATHER_POSITIONS) or ()}
-    for (key, i), (extents, values) in sorted(files.items()):
+    for (key, i), (sizes, values) in sorted(files.items()):
         if i in positions:
             p = positions[i]
             scale = _scale(p["scale"], files, key, manifest, scalar_values)
-            extents, values = ko.gather_positions(p, extents, values, scale)
+            sizes, values = ko.gather_positions(p, sizes, values, scale)
         with open(os.path.join(out, f"attr_{key}_{i}.bin"), "wb") as fh:
-            np.array([ko.ATTRIBUTE_FILE_MAGIC, ko.TOGSIM_VERSION_NUMBER, i, len(extents)],
+            np.array([ko.ATTRIBUTE_FILE_MAGIC, ko.TOGSIM_VERSION_NUMBER, i, len(sizes)],
                      dtype=np.uint32).tofile(fh)
             np.array([key], dtype=np.uint64).tofile(fh)
-            np.array(extents, dtype=np.int64).tofile(fh)
+            np.array(sizes, dtype=np.int64).tofile(fh)
             np.asarray(values, dtype=np.int64).tofile(fh)
     with open(os.path.join(out, ko.PROGRAMS_FILE), "wb") as fh:
         np.array([ko.PROGRAMS_MAGIC, ko.TOGSIM_VERSION_NUMBER], dtype=np.uint32).tofile(fh)

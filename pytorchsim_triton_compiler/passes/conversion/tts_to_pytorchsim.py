@@ -5,21 +5,21 @@ from collections import namedtuple
 
 from ...contract.stop import Reason, Refusal
 from ...dialect.pytorchsim import (
-    DRAM_ARG_POINTER_TILE, PER_AXIS, POINTER_TILE_BASE, Digit, Direction, TransferOp, cut_digits, cut_entry,
-    cut_offset, direction_attr, direction_in, is_load, is_load_kind, operand_number)
-from ..transforms.resolve_masks import BOX_FLOOR, ELEMENT_MASKED, WRAPS_PAST_THE_MASK
+    DRAM_ARG_POINTER_TILE, PER_AXIS, POINTER_TILE_BASE, BasisElement, Direction, TransferOp, delinearization_basis, delinearization_entry,
+    delinearized_offset, direction_attr, direction_in, is_load, is_load_kind, operand_number)
+from ..transforms.resolve_masks import SUBVIEW_FLOOR, ELEMENT_MASKED, WRAPS_PAST_THE_MASK
 from ..utils.ir_utils import (
     attrs_of, elem_bits, elem_bytes, elementwise_generic,
     funcs, holds_type, int_array, is_shaped, is_type, name_of, op_of, operand_segments, parallel_iterator, producer,
     rank_of, splat, walk)
 from ..utils.tts_access import (
-    GATHER_PTR_OP, KDYN, MAX_WRAP_PIECES, Fatal, build_select, get_base_offset, get_descriptor,
+    GATHER_PTR_OP, KDYN, MAX_WRAP_CHUNKS, Fatal, build_select, get_base_offset, get_descriptor,
     get_dram_arg, get_dram_strides, get_flat_shape, get_gather_ptr_facts, get_int, get_mask_window,
-    get_ptr_op, get_steps, is_buffer, split_access_operands, build_read_park)
+    get_ptr_op, get_steps, is_buffer, split_access_operands, build_read_masked_offset)
 
 FORBIDS = ("tts.*", "tt.*", "ttx.*")
 
-BOXED_ACCESS = ("tts.load", "tts.store")
+SUBVIEW_ACCESS = ("tts.load", "tts.store")
 _PTR_CARRIERS = ("linalg.fill", "linalg.generic", "tensor.empty")
 _PTR_IDENTITY = ("tptr.inttoptr", "tptr.ptrtoint")
 _ADDRESS_AGNOSTIC = ("arith.select",)
@@ -123,25 +123,25 @@ class _Ctx:
         index."""
         return get_dram_arg(base, self.tensor_args)
 
-    def mask_and_fill(self, access_op, sizes, elem):
-        """The clamp + `other=` fill of one tts.load/store -> (masked axes, clamp operands, runtime
+    def bounds_and_pad(self, access_op, sizes, elem):
+        """The bounds + `other=` fill of one tts.load/store -> (bounded dims, bounds operands, runtime
         fill operand or None, static fill bits)."""
         from mlir.dialects import arith
-        dims, lows, mask_ops, low_ops, other = _get_mask_box(access_op, sizes)
+        dims, lows, mask_ops, low_ops, other = _get_mask_subview(access_op, sizes)
         covers = _covered_axes(dims, lows, sizes)
-        fill, dyn_fill = 0, False
+        fill, dyn_pad = 0, False
         if other is not None and dims and not all(covers):
-            bits = _get_fill_bits(other, elem)
-            fill, dyn_fill = (0, True) if bits is None else (bits, False)
-        axes, clamp = self._clamp_operands(access_op, dims, lows, covers,
+            bits = _get_pad_bits(other, elem)
+            fill, dyn_pad = (0, True) if bits is None else (bits, False)
+        axes, bounds = self._bounds_operands(access_op, dims, lows, covers,
                                            mask_ops, low_ops)
-        fill_op = (_build_fill_value_i64(other, elem, arith, self.i64)
-                   if dyn_fill else None)
-        return axes, clamp, fill_op, fill
+        pad_op = (_build_pad_i64(other, elem, arith, self.i64)
+                   if dyn_pad else None)
+        return axes, bounds, pad_op, fill
 
-    def _clamp_operands(self, access_op, dims, lows, covers, mask_ops, low_ops):
+    def _bounds_operands(self, access_op, dims, lows, covers, mask_ops, low_ops):
         from mlir.dialects import arith
-        axes, clamp = [], []
+        axes, bounds = [], []
         mit, lit = iter(mask_ops), iter(low_ops)
         for axis, m in enumerate(dims):
             if covers[axis]:
@@ -154,20 +154,20 @@ class _Ctx:
             else:
                 high = self.const(lo + m)
             axes.append(axis)
-            clamp += [low, high]
-        return axes, clamp
+            bounds += [low, high]
+        return axes, bounds
 
-    def _runtime_attrs(self, attrs, masked_axes, fill, dyn_stride_axes):
+    def _runtime_attrs(self, attrs, bounded_dims, fill, dyn_stride_axes):
         from mlir.ir import IntegerAttr
         from ..utils.ir_utils import _i64_signed
-        if masked_axes:
-            attrs["masked_axes"] = self._i64_arr(masked_axes)
-            attrs["masked_fill"] = IntegerAttr.get(self.i64, _i64_signed(fill))
+        if bounded_dims:
+            attrs["bounded_dims"] = self._i64_arr(bounded_dims)
+            attrs["pad"] = IntegerAttr.get(self.i64, _i64_signed(fill))
         if dyn_stride_axes:
             attrs["dyn_stride_axes"] = self._i64_arr(dyn_stride_axes)
 
     def stride_attrs(self, dstride):
-        """Split a dram_stride list into (static list, dynamic axes, ops)."""
+        """Split a dram_strides list into (static list, dynamic axes, ops)."""
         from mlir.dialects import arith
         axes = [i for i, s in enumerate(dstride) if not isinstance(s, int)]
         ops = [arith.IndexCastOp(self.i64, dstride[i]).result for i in axes]
@@ -189,32 +189,32 @@ class _Ctx:
         return acc if acc is not None else self.const(0)
 
     def base_attrs(self, kind, dstride, arg_index):
-        """THE CONTRACT: every transfer carries direction, dram_arg and dram_stride -- the three its
+        """THE CONTRACT: every transfer carries direction, dram_arg and dram_strides -- the three its
         ODS requires -- and no hardware."""
         from mlir.ir import IntegerAttr
         return {
             "direction": direction_attr(kind),
             "dram_arg": IntegerAttr.get(self.i64, arg_index),
-            "dram_stride": self._i64_arr(dstride),
+            "dram_strides": self._i64_arr(dstride),
         }
 
-    def transfer(self, dram, dram_idx, spad, attrs, index=None, masked=(),
+    def transfer(self, dram, dram_offset, scratchpad, attrs, index=None, masked=(),
                  fill=None, strides=(), offset_stride=None):
         """One transfer, async from the start: place-transfer-waits gives it its semaphore and its wait."""
         from mlir.ir import RankedTensorType
-        yields = (isinstance(spad.type, RankedTensorType) and "direction" in attrs
+        yields = (isinstance(scratchpad.type, RankedTensorType) and "direction" in attrs
                   and is_load_kind(direction_in(attrs["direction"])))
         return TransferOp(
-            spad.type if yields else None, dram, dram_idx, spad, self.const(0),
-            self.const(0), list(masked), list(strides), index=index,
-            dyn_fill=fill, dyn_offset_stride=offset_stride, async_=True, **attrs).operation
+            scratchpad.type if yields else None, dram, dram_offset, scratchpad, self.const(0),
+            self.const(0), list(masked), list(strides), gather_indices=index,
+            dyn_pad=fill, dyn_offset_stride=offset_stride, async_=True, **attrs).operation
 
-    def note_staging(self, tile, spad, tx):
-        """Record that `tx` filled `spad`, which `tile` reads -- so that _widen_index_to_tile can
+    def note_staging(self, tile, scratchpad, tx):
+        """Record that `tx` filled `scratchpad`, which `tile` reads -- so that _widen_index_to_tile can
         ASK which transfer staged an index instead of pattern-matching the IR back for it (rule
         9/14)."""
         if tile is not None:
-            self.staged[tile] = (spad, tx)
+            self.staged[tile] = (scratchpad, tx)
 
 
 def _rewrite_pointer_tiles(cx, func, loc):
@@ -279,7 +279,7 @@ def _rewrite_pointer_access(cx, op, access, loc):
         idx = _build_pointer_index(access.addr, elem, sizes, op, loc)
         acc = _Access(op, None, Direction.load if load else Direction.store, sizes, elem,
                       cx.any_argument(), DRAM_ARG_POINTER_TILE)
-        tx = _rewrite_indirect(
+        tx = _rewrite_gather(
             cx, acc, idx, [] if access.mask is None else [(access.mask, 1)], [],
             [0] * len(sizes), value=None if load else access.value)
     if fill is None:
@@ -560,51 +560,51 @@ def _rewrite_access(cx, access_op):
     _rewrite_affine(cx, access_op, ptr, kind)
 
 
-def _rewrite_affine(cx, access_op, make_tptr_op, kind):
+def _rewrite_affine(cx, access_op, build_tptr_op, kind):
     from mlir.ir import InsertionPoint
-    sizes, strides, offsets, wrap = get_descriptor(make_tptr_op)
-    step = get_steps(make_tptr_op)
+    sizes, strides, offsets, wrap = get_descriptor(build_tptr_op)
+    step = get_steps(build_tptr_op)
     sdims = {d for d, k in enumerate(step) if k}
     wdims = {d for d, w in enumerate(wrap)
              if not (isinstance(w, int) and w == 0)}
     if WRAPS_PAST_THE_MASK in access_op.attributes:
         wdims -= set(int_array(access_op.attributes[WRAPS_PAST_THE_MASK]))
-    flat = get_flat_shape(make_tptr_op)
-    base = get_base_offset(make_tptr_op)
+    flat = get_flat_shape(build_tptr_op)
+    base = get_base_offset(build_tptr_op)
     runs = None
     dstride = get_dram_strides(sizes, strides)
     for d in sdims:
         dstride[d] = 0
     if wdims or sdims or flat is not None:
         if flat is None:
-            runs = _get_cut_facts(access_op, sizes, strides, offsets,
+            runs = _get_delinearization_facts(access_op, sizes, strides, offsets,
                               wrap, wdims, step, sdims, dstride)
         if runs is None:
-            return _rewrite_per_element(cx, access_op, make_tptr_op, kind, sizes,
+            return _rewrite_per_element(cx, access_op, build_tptr_op, kind, sizes,
                                      strides, offsets, wrap, wdims, flat, sdims)
     if base is not None:
         offsets = list(offsets) + [base]
-    acc = _get_access(cx, access_op, kind, make_tptr_op.operands[0],
-                  make_tptr_op, sizes)
-    floor = (tuple(int_array(access_op.attributes[BOX_FLOOR])) if BOX_FLOOR in access_op.attributes else None)
+    acc = _get_access(cx, access_op, kind, build_tptr_op.operands[0],
+                  build_tptr_op, sizes)
+    floor = (tuple(int_array(access_op.attributes[SUBVIEW_FLOOR])) if SUBVIEW_FLOOR in access_op.attributes else None)
     with InsertionPoint(access_op):
         _rewrite_into_transfer(cx, acc, cx._flat_offset(offsets), dstride,
                 note=True, cut=runs, floor=floor)
 
 
-def _get_cut_facts(access_op, sizes, strides, offsets, wrap, wdims,
+def _get_delinearization_facts(access_op, sizes, strides, offsets, wrap, wdims,
                step, sdims, dstride):
     if _narrowed_at_runtime(access_op) & (wdims | sdims):
         return None
     facts, total = [[] for _ in sizes], 1
     for d in sorted(wdims | sdims):
-        got = _get_axis_cut(sizes, strides, offsets, wrap, step, d, dstride[d],
+        got = _get_axis_delinearization(sizes, strides, offsets, wrap, step, d, dstride[d],
                             d in wdims, d in sdims)
         if got is None:
             return None
         facts[d], count = got
         total *= count
-    if total > MAX_WRAP_PIECES:
+    if total > MAX_WRAP_CHUNKS:
         return None
     if name_of(access_op) == "tts.store" and _revisits_a_row(
             sizes, facts, wdims, get_mask_window(access_op, sizes)):
@@ -613,8 +613,8 @@ def _get_cut_facts(access_op, sizes, strides, offsets, wrap, wdims,
 
 
 def _narrowed_at_runtime(access_op):
-    """The axes a mask bounds by a runtime value: a piece's box is static, so a cut axis takes a
-    static clamp only (pytorchsim-legalize-transfers intersects it with each piece's box)."""
+    """The axes a mask bounds by a runtime value: a chunk's subview is static, so a delinearized axis takes a
+    static bounds only (pytorchsim-legalize-transfers intersects it with each chunk's subview)."""
     if "static_mask_dims" not in access_op.attributes:
         return set()
     hi = int_array(access_op.attributes["static_mask_dims"])
@@ -623,23 +623,23 @@ def _narrowed_at_runtime(access_op):
     return {d for d in range(len(hi)) if KDYN in (lo[d], hi[d])}
 
 
-def _get_axis_cut(sizes, strides, offsets, wrap, step, d, dstride, wraps, steps):
-    """Axis `d`'s digits and how many runs they make: the rest of the axis at its stride, wrapping
-    at W from its offset if it wraps, over a K-row digit of stride 0 if it steps once every K rows."""
+def _get_axis_delinearization(sizes, strides, offsets, wrap, step, d, dstride, wraps, steps):
+    """Axis `d`'s basis elements and how many runs they make: the rest of the axis at its stride, wrapping
+    at W from its offset if it wraps, over a K-row basis element of stride 0 if it steps once every K rows."""
     n, st = get_int(sizes[d]), get_int(strides[d])
     K = step[d] if steps else 1
     if n is None or st is None or n < 1 or (steps and K <= 1):
         return None
     walk_at = st if steps else dstride
-    outer, runs = Digit(0, walk_at, 0, 0), -(-n // K)
+    outer, runs = BasisElement(0, walk_at, 0, 0), -(-n // K)
     if wraps:
         W, o = get_int(wrap[d]), get_int(offsets[d])
         if None in (W, o) or W <= 0:
             return None
-        outer = Digit(0, walk_at, W, o)
+        outer = BasisElement(0, walk_at, W, o)
         if not steps:
             runs = abs((o + (n - 1) * st) // W - o // W) + 1
-    return cut_entry([outer] + ([Digit(K, 0, 0, 0)] if steps else [])), runs
+    return delinearization_entry([outer] + ([BasisElement(K, 0, 0, 0)] if steps else [])), runs
 
 
 def _revisits_a_row(sizes, facts, wdims, window):
@@ -647,33 +647,33 @@ def _revisits_a_row(sizes, facts, wdims, window):
         n = get_int(sizes[d])
         if n is None or n < 1:
             continue
-        digits = cut_digits(facts[d])
+        basis = delinearization_basis(facts[d])
         lo, hi = window[d]
         lo, hi = (0, n) if KDYN in (lo, hi) else (max(lo, 0), min(hi, n))
-        if len({cut_offset(digits, p) for p in range(lo, hi)}) != hi - lo:
+        if len({delinearized_offset(basis, p) for p in range(lo, hi)}) != hi - lo:
             return True
     return False
 
 
-def _rewrite_per_element(cx, access_op, make_tptr_op, kind, sizes, strides,
+def _rewrite_per_element(cx, access_op, build_tptr_op, kind, sizes, strides,
                       offsets, wrap, wdims, flat, sdims=frozenset()):
     from mlir.ir import InsertionPoint
     rank = len(sizes)
-    acc = _get_access(cx, access_op, kind, make_tptr_op.operands[0],
-                  make_tptr_op, sizes)
+    acc = _get_access(cx, access_op, kind, build_tptr_op.operands[0],
+                  build_tptr_op, sizes)
     inside = set(range(rank)) if flat is not None else set(wdims) | set(sdims)
     dstride = get_dram_strides(sizes, strides)
     for d in inside:
         dstride[d] = 0
     with InsertionPoint(access_op):
         idx_t = _build_address_tile(sizes, strides, offsets, wrap, wdims, flat,
-                              inside, stepv=get_steps(make_tptr_op), sdims=sdims,
+                              inside, stepv=get_steps(build_tptr_op), sdims=sdims,
                               encoding=_get_access_encoding(access_op))
-        _rewrite_indirect(
+        _rewrite_gather(
             cx, acc,
             idx_t, [],
             _outside_offsets(offsets, wdims, flat,
-                             get_base_offset(make_tptr_op)), dstride)
+                             get_base_offset(build_tptr_op)), dstride)
 
 
 def _build_address_tile(sizes, strides, offsets, wrap, wdims, flat, inside,
@@ -747,14 +747,14 @@ def _rewrite_partial_unstructured(cx, access_op, gs_op, kind=Direction.load):
     gather_dim = IntegerAttr(gs_op.attributes["gather_scatter_dim"]).value
     acc = _get_access(cx, access_op, kind, gs_op.operands[0], gs_op, sizes)
     idx_t = gs_op.operands[1]
-    parked = False
+    has_masked_offset = False
     if gs_mask is not None:
         if not wdims:
             with InsertionPoint(access_op):
-                idx_t = _park_masked_offsets(
+                idx_t = _rewrite_masked_offsets(
                     cx, idx_t, gs_mask, acc.arg_index, acc.elem,
                     access_op, stride=strides[gather_dim], kind=kind)
-            parked = True
+            has_masked_offset = True
     ish = ShapedType(idx_t.type)
     widen_idx = None
     one_per_row = _is_one_entry_per_row(cx, idx_t, ish, sizes, gather_dim)
@@ -789,8 +789,8 @@ def _rewrite_partial_unstructured(cx, access_op, gs_op, kind=Direction.load):
             ostride = 1
         masks = _get_remaining_masks(gs_mask, elem_mask, sizes, gather_dim, wdims,
                                  ostride, enc)
-        _rewrite_indirect(cx, acc, idx_t, masks, flat, dstride,
-                       ostride=ostride, parked=parked,
+        _rewrite_gather(cx, acc, idx_t, masks, flat, dstride,
+                       ostride=ostride, has_masked_offset=has_masked_offset,
                        gather_dim=gather_dim if one_per_row else None)
 
 
@@ -844,9 +844,9 @@ def _widen_index_to_tile(cx, idx_t, sizes, gather_dim, enc):
 
 
 def _has_axis_facts(tx):
-    """Whether `tx` states a per-axis fact beyond the dram_stride every transfer carries."""
+    """Whether `tx` states a per-axis fact beyond the dram_strides every transfer carries."""
     for name in PER_AXIS:
-        if name == "dram_stride" or name not in tx.attributes:
+        if name == "dram_strides" or name not in tx.attributes:
             continue
         try:
             if len(tx.attributes[name]):
@@ -860,7 +860,7 @@ def _widen_staged_index(cx, src, idx_t, sizes, gather_dim, elem, enc):
     from mlir.ir import InsertionPoint, RankedTensorType
     init, tx = cx.staged[idx_t]
     alloc = op_of(init.owner)
-    ds = tx.attributes["dram_stride"]
+    ds = tx.attributes["dram_strides"]
     if len(ds) != 1 or _has_axis_facts(tx):
         return None
     strd = [0] * len(sizes)
@@ -868,7 +868,7 @@ def _widen_staged_index(cx, src, idx_t, sizes, gather_dim, elem, enc):
     wide_t = RankedTensorType.get(sizes, elem, enc)
     if (len(list(init.uses)) == 1
             and _can_widen_in_place(idx_t, sizes, gather_dim)):
-        tx.attributes["dram_stride"] = cx._i64_arr(strd)
+        tx.attributes["dram_strides"] = cx._i64_arr(strd)
         init.set_type(wide_t)
         idx_t.set_type(wide_t)
         return idx_t
@@ -878,7 +878,7 @@ def _widen_staged_index(cx, src, idx_t, sizes, gather_dim, elem, enc):
         tx2 = tx.clone()
         tx2.operands[operand_number(tx2, "sram")] = a2.results[0]
         tx2.results[0].set_type(wide_t)
-        tx2.attributes["dram_stride"] = cx._i64_arr(strd)
+        tx2.attributes["dram_strides"] = cx._i64_arr(strd)
     wide = tx2.results[0]
     cx.note_staging(wide, a2.results[0], tx2)
     return wide
@@ -948,7 +948,7 @@ def _rewrite_unstructured(cx, access_op, kind):
     acc = _get_access(cx, access_op, kind, base, None, sizes,
                   None if is_gather else value_t)
     with InsertionPoint(access_op):
-        _rewrite_indirect(
+        _rewrite_gather(
             cx, acc, offsets_t, [(scatter_mask, 1)] if scatter_mask is not None else [],
             [], [0] * rank, value=None if is_gather else value_t)
 
@@ -974,8 +974,8 @@ def _rewrite_scalar(cx, access_op, is_gather):
     scalar = RankedTensorType.get([], want)
 
     def read():
-        spad = bufferization.AllocTensorOp(scalar, []).result
-        tx = cx.transfer(dram, idx, spad, cx.base_attrs(Direction.load, [1], arg_index))
+        scratchpad = bufferization.AllocTensorOp(scalar, []).result
+        tx = cx.transfer(dram, idx, scratchpad, cx.base_attrs(Direction.load, [1], arg_index))
         return tensor.ExtractOp(tx.results[0], []).result
 
     with InsertionPoint(access_op):
@@ -987,38 +987,38 @@ def _rewrite_scalar(cx, access_op, is_gather):
             # A write mask bounds the one element, [0, mask ? 1 : 0), as a tile's mask bounds its
             # axes: masked off, the transfer moves nothing -- no read of the element, no write past
             # the buffer -- and the TOG still sees one transfer, as it has no branch.
-            spad = tensor.InsertOp(access_op.operands[2],
+            scratchpad = tensor.InsertOp(access_op.operands[2],
                                    bufferization.AllocTensorOp(scalar, []).result, []).result
             attrs, masked = cx.base_attrs(Direction.store, [1], arg_index), ()
             if mask is not None:
                 one = arith.SelectOp(mask, cx.const(1), cx.const(0)).result
                 masked = (cx.const(0), one)
                 cx._runtime_attrs(attrs, [0], 0, [])
-            cx.transfer(dram, idx, spad, attrs, masked=masked)
+            cx.transfer(dram, idx, scratchpad, attrs, masked=masked)
     if is_gather:
         access_op.results[0].replace_all_uses_with(got)
     access_op.operation.erase()
 
 
-def _rewrite_indirect(cx, acc, idx_t, masks, rest, dstride, ostride=1,
-                   value=None, gather_dim=None, parked=False):
+def _rewrite_gather(cx, acc, idx_t, masks, rest, dstride, ostride=1,
+                   value=None, gather_dim=None, has_masked_offset=False):
     flat = cx._flat_offset(rest)
-    for mask, park_stride in masks:
-        idx_t = _park_masked_offsets(cx, idx_t, mask, acc.arg_index, acc.elem,
-                                     acc.op, stride=park_stride, kind=acc.kind, base=flat)
-        parked = True
+    for mask, masked_offset_stride in masks:
+        idx_t = _rewrite_masked_offsets(cx, idx_t, mask, acc.arg_index, acc.elem,
+                                     acc.op, stride=masked_offset_stride, kind=acc.kind, base=flat)
+        has_masked_offset = True
     return _rewrite_into_transfer(cx, acc, flat, dstride,
             index=_build_index_buffer(cx, idx_t),
             ostride=ostride, value=value,
             gather_dim=None if masks else gather_dim,
-            dram_bound=parked and (not is_load_kind(acc.kind)
+            dram_bound=has_masked_offset and (not is_load_kind(acc.kind)
                                    or acc.arg_index == DRAM_ARG_POINTER_TILE))
 
 
-def _park_masked_offsets(cx, offsets_t, mask, arg_index, tile_elem, access_op,
+def _rewrite_masked_offsets(cx, offsets_t, mask, arg_index, tile_elem, access_op,
                          stride=1, kind=Direction.store, base=None):
-    """offsets_t with each masked-off entry parked: a read's in its tensor's first row whatever `base` the
-    transfer adds (build_read_park), a write's past its tensor's end (_park_offset)."""
+    """offsets_t with each masked-off entry moved to its masked offset: a read's in its tensor's first row whatever `base` the
+    transfer adds (build_read_masked_offset), a write's past its tensor's end (_masked_offset)."""
     from mlir.ir import (
         AffineMap, AffineMapAttr, ArrayAttr, DenseI32ArrayAttr, Operation, RankedTensorType, ShapedType)
     from mlir.dialects import arith, linalg, tensor
@@ -1026,23 +1026,23 @@ def _park_masked_offsets(cx, offsets_t, mask, arg_index, tile_elem, access_op,
     st = ShapedType(offsets_t.type)
     shape, elem = list(st.shape), st.element_type
     if is_load_kind(kind) and arg_index != DRAM_ARG_POINTER_TILE:
-        cst = build_read_park(base, stride, elem, access_op.location)
+        cst = build_read_masked_offset(base, stride, elem, access_op.location)
     else:
-        park = _park_offset(cx, arg_index, tile_elem, access_op, stride)
-        if not (-2 ** 31 <= park < 2 ** 31) and elem_bits(elem) <= 32:
-            raise Fatal(f"parking offset {park} does not fit the index element "
+        masked_offset = _masked_offset(cx, arg_index, tile_elem, access_op, stride)
+        if not (-2 ** 31 <= masked_offset < 2 ** 31) and elem_bits(elem) <= 32:
+            raise Fatal(f"parking offset {masked_offset} does not fit the index element "
                          f"{elem}: {access_op}")
-        cst = arith.ConstantOp(elem, park).result
+        cst = arith.ConstantOp(elem, masked_offset).result
     rank = len(shape)
     ident = AffineMapAttr.get(AffineMap.get_identity(rank))
     par = parallel_iterator()
 
-    parked = splat(cst, offsets_t, access_op.location)
-    parked_ty = RankedTensorType.get(shape, elem, RankedTensorType(offsets_t.type).encoding)
-    empty2 = Operation.create("tensor.empty", results=[parked_ty]).results[0]
+    has_masked_offset = splat(cst, offsets_t, access_op.location)
+    masked_offset_ty = RankedTensorType.get(shape, elem, RankedTensorType(offsets_t.type).encoding)
+    empty2 = Operation.create("tensor.empty", results=[masked_offset_ty]).results[0]
     gen = Operation.create(
-        "linalg.generic", results=[parked_ty],
-        operands=[mask, offsets_t, parked, empty2],
+        "linalg.generic", results=[masked_offset_ty],
+        operands=[mask, offsets_t, has_masked_offset, empty2],
         attributes={"indexing_maps": ArrayAttr.get([ident] * 4),
                     "iterator_types": ArrayAttr.get([par] * rank),
                     "operandSegmentSizes": DenseI32ArrayAttr.get([3, 1])},
@@ -1056,19 +1056,19 @@ def _park_masked_offsets(cx, offsets_t, mask, arg_index, tile_elem, access_op,
     return gen.results[0]
 
 
-def _park_offset(cx, arg_index, elem, access_op, stride=1):
+def _masked_offset(cx, arg_index, elem, access_op, stride=1):
     from mlir.ir import ShapedType
     if arg_index == DRAM_ARG_POINTER_TILE:
         return -(1 << 60)
     arg_elem = ShapedType(cx.tensor_args[arg_index].type).element_type
     total = cx.arg_numels[arg_index] * elem_bytes(arg_elem)
-    park = (((total + 63) // 64) * 64) // elem_bytes(elem)
+    masked_offset = (((total + 63) // 64) * 64) // elem_bytes(elem)
     if stride != 1:
         if not isinstance(stride, int) or stride < 1:
             raise Fatal(f"cannot park a masked scatter whose gathered stride "
                          f"{stride} is not a positive constant: {access_op}")
-        park = -(-park // stride)
-    return park
+        masked_offset = -(-masked_offset // stride)
+    return masked_offset
 
 
 def _build_index_buffer(cx, idx_t):
@@ -1104,20 +1104,20 @@ def _already_a_tile(idx_t):
     return idx_t
 
 
-def _rewrite_into_transfer(cx, acc, dram_idx, dstride, index=None, ostride=None, value=None,
+def _rewrite_into_transfer(cx, acc, dram_offset, dstride, index=None, ostride=None, value=None,
             note=False, gather_dim=None, cut=None, dram_bound=False, floor=None):
     from mlir.ir import IntegerAttr, IntegerType
     from mlir.dialects import arith
     i64 = IntegerType.get_signless(64)
-    if name_of(acc.op) in BOXED_ACCESS:
-        masked_axes, clamp, fill_op, fill = cx.mask_and_fill(
+    if name_of(acc.op) in SUBVIEW_ACCESS:
+        bounded_dims, bounds, pad_op, fill = cx.bounds_and_pad(
             acc.op, acc.sizes, acc.elem)
     else:
-        masked_axes, clamp, fill_op, fill = [], [], None, 0
+        bounded_dims, bounds, pad_op, fill = [], [], None, 0
     if floor is not None:
-        masked_axes, clamp = _build_floor_clamp(cx, masked_axes, clamp, acc.sizes, floor, dram_idx)
+        bounded_dims, bounds = _build_floor_bounds(cx, bounded_dims, bounds, acc.sizes, floor, dram_offset)
     dstride, dyn_stride_axes, dyn_stride_ops = cx.stride_attrs(dstride)
-    spad = _build_tile_buffer(acc.op, acc.kind, acc.sizes, acc.elem, value)
+    scratchpad = _build_tile_buffer(acc.op, acc.kind, acc.sizes, acc.elem, value)
     attrs = cx.base_attrs(acc.kind, dstride, acc.arg_index)
     ostride_op = None
     if index is not None:
@@ -1130,10 +1130,10 @@ def _rewrite_into_transfer(cx, acc, dram_idx, dstride, index=None, ostride=None,
                              f"descriptor's uint16 field: {acc.op}")
             attrs["offset_stride"] = IntegerAttr.get(i64, ostride)
         if gather_dim is not None:
-            attrs["indirect_dim"] = IntegerAttr.get(i64, gather_dim)
-    cx._runtime_attrs(attrs, masked_axes, fill, dyn_stride_axes)
-    tx = cx.transfer(acc.dram, dram_idx, spad, attrs, index=index, masked=clamp,
-                     fill=fill_op, strides=dyn_stride_ops,
+            attrs["gather_dim"] = IntegerAttr.get(i64, gather_dim)
+    cx._runtime_attrs(attrs, bounded_dims, fill, dyn_stride_axes)
+    tx = cx.transfer(acc.dram, dram_offset, scratchpad, attrs, index=index, masked=bounds,
+                     fill=pad_op, strides=dyn_stride_ops,
                      offset_stride=ostride_op)
     if dram_bound:
         tx.opview.dram_bound = True
@@ -1141,31 +1141,31 @@ def _rewrite_into_transfer(cx, acc, dram_idx, dstride, index=None, ostride=None,
         tx.opview.element_masked = True
     if cut:
         from mlir.ir import ArrayAttr, DenseI64ArrayAttr
-        tx.opview.cut = ArrayAttr.get([DenseI64ArrayAttr.get(f) for f in cut])
+        tx.opview.delinearize = ArrayAttr.get([DenseI64ArrayAttr.get(f) for f in cut])
     retired = _retire_access(acc.op, acc.kind, tx, acc.ptr)
     if note:
-        cx.note_staging(retired, spad, tx)
+        cx.note_staging(retired, scratchpad, tx)
     return tx
 
 
-def _build_floor_clamp(cx, axes, clamp, sizes, floor, dram_idx):
-    """`axes`, `clamp` with the lower end of `floor`'s axis raised to its first position inside the tensor,
-    ceil(-dram_idx / stride): a position below it addresses before the tensor and takes the fill."""
+def _build_floor_bounds(cx, axes, bounds, sizes, floor, dram_offset):
+    """`axes`, `bounds` with the lower end of `floor`'s axis raised to its first position inside the tensor,
+    ceil(-dram_offset / stride): a position below it addresses before the tensor and takes the pad."""
     from mlir.dialects import arith
     axis, stride = floor
     zero = cx.const(0)
-    first = arith.MaxSIOp(zero, arith.CeilDivSIOp(arith.SubIOp(zero, dram_idx).result, cx.const(stride)).result).result
-    axes, clamp = list(axes), list(clamp)
+    first = arith.MaxSIOp(zero, arith.CeilDivSIOp(arith.SubIOp(zero, dram_offset).result, cx.const(stride)).result).result
+    axes, bounds = list(axes), list(bounds)
     if axis in axes:
         at = 2 * axes.index(axis)
-        low = arith.MaxSIOp(clamp[at], first).result
-        clamp[at:at + 2] = [low, arith.MaxSIOp(clamp[at + 1], low).result]
-        return axes, clamp
+        low = arith.MaxSIOp(bounds[at], first).result
+        bounds[at:at + 2] = [low, arith.MaxSIOp(bounds[at + 1], low).result]
+        return axes, bounds
     low = arith.MinSIOp(first, cx.const(sizes[axis])).result
     at = 2 * sum(1 for a in axes if a < axis)
     axes.insert(at // 2, axis)
-    clamp[at:at] = [low, cx.const(sizes[axis])]
-    return axes, clamp
+    bounds[at:at] = [low, cx.const(sizes[axis])]
+    return axes, bounds
 
 
 def _build_tile_buffer(access_op, kind, sizes, elem, value=None):
@@ -1259,7 +1259,7 @@ def _drop_dead_ptr_casts(func):
             op.operation.erase()
 
 
-def _get_mask_box(access_op, sizes):
+def _get_mask_subview(access_op, sizes):
     dims = (int_array(access_op.attributes["static_mask_dims"])
             if "static_mask_dims" in access_op.attributes else [])
     lows = (int_array(access_op.attributes["static_mask_lows"])
@@ -1288,7 +1288,7 @@ def _covered_axes(dims, lows, sizes):
             for lo, m, s in zip(lows, dims, sizes)]
 
 
-def _get_fill_bits(other, elem_type):
+def _get_pad_bits(other, elem_type):
     import struct
     from mlir.ir import FloatAttr, FloatType, IntegerAttr, IntegerType
     owner = getattr(other, "owner", None)
@@ -1313,7 +1313,7 @@ def _get_fill_bits(other, elem_type):
     return int.from_bytes(struct.pack(fmt, v), "little")
 
 
-def _build_fill_value_i64(other, elem_type, arith, i64):
+def _build_pad_i64(other, elem_type, arith, i64):
     from mlir.ir import IntegerType, FloatType
     if isinstance(elem_type, IntegerType):
         width, v = IntegerType(elem_type).width, other

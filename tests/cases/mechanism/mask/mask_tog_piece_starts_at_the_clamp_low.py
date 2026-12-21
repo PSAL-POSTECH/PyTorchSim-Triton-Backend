@@ -46,5 +46,5 @@ SPEC = KernelSpec(
     constexprs={"WR": WR, "N": N, "ST": ST, "C": C, "CL": CL, "W": W},
     args=[Arg("x", IN, "float32", (WR, W)), Arg("y", OUT, "float32", (N, C))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    expect_ir={"09-custom.mlir": {"piece_box": 3}, "tog.cpp": {"-24": 0}}, expect_stage="togcheck",
+    expect_ir={"09-custom.mlir": {"subview": 3}, "tog.cpp": {"-24": 0}}, expect_stage="togcheck",
 )

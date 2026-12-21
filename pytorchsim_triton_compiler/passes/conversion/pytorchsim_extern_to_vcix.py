@@ -47,16 +47,16 @@ def _convert(op, lanes, vlen):
     elt = ir.MemRefType(tiles[0].type).element_type
     with ir.InsertionPoint(op), op.location:
         banks = [bank_view(t, lanes) for t in tiles]
-        depth = ir.MemRefType(banks[0].type).shape[1]
-        nr = min(vlen // elem_bits(elt), depth)
-        if depth % nr or any(ir.MemRefType(b.type).shape[1] != depth for b in banks):
-            raise NotImplementedError(f"{NAME}: {depth} rows per lane are not a whole number of "
+        rows_per_lane = ir.MemRefType(banks[0].type).shape[1]
+        nr = min(vlen // elem_bits(elt), rows_per_lane)
+        if rows_per_lane % nr or any(ir.MemRefType(b.type).shape[1] != rows_per_lane for b in banks):
+            raise NotImplementedError(f"{NAME}: {rows_per_lane} rows per lane are not a whole number of "
                                       f"{nr}-wide registers, or its tiles differ in depth: {op}")
         vec = ir.VectorType.get([nr], elt)
-        if depth == nr:
+        if rows_per_lane == nr:
             _one(None, banks, n_in, vec, form, opcode, imm)
         else:
-            iv, inside = build_trip_loop(ir.InsertionPoint.current, depth // nr)
+            iv, inside = build_trip_loop(ir.InsertionPoint.current, rows_per_lane // nr)
             with inside:
                 _one(iv, banks, n_in, vec, form, opcode, imm)
     op.erase()

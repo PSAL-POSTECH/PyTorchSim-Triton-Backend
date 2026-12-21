@@ -172,7 +172,7 @@ def run(ctx):
         if said is None:
             raise TritonPassFailed(e.stage, str(e), cmd=e.cmd, stderr=e.stderr) from e
         raise WorkerRefused(said[0], e.stage, said[1], cmd=e.cmd, stderr=e.stderr) from e
-    _check_layouts_carried(ctx.path("06-linalg.mlir"))
+    _verify_layouts_carried(ctx.path("06-linalg.mlir"))
     return ctx.path("07-regularized.mlir")
 
 
@@ -190,7 +190,7 @@ def _run_worker(ctx, cmd, env, run_tool):
                        Finished(ctx, cmd, done, time.perf_counter() - t0, "frontend server"))
 
 
-def _check_layouts_carried(path):
+def _verify_layouts_carried(path):
     from . import toolchain
     from .driver.stage import StageError
     from .passes.utils.ir_utils import is_reshape_shape, is_type, name_of, op_of, walk

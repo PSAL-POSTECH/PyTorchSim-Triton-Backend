@@ -17,7 +17,7 @@ from pytorchsim_triton_compiler.driver import compiler  # noqa: E402
 from pytorchsim_triton_compiler.contract import failure  # noqa: E402
 from pytorchsim_triton_compiler.driver.stage import (  # noqa: E402
     Ctx, SpadOverflow, SpillNotAllowed, StageError, TritonPassFailed)
-from pytorchsim_triton_compiler.passes.transforms.materialize_layouts import DigitRefused  # noqa: E402
+from pytorchsim_triton_compiler.passes.transforms.materialize_layouts import DelinearizeRefused  # noqa: E402
 
 def _compile(kernel, workdir):
     """The compiler in its own process, as a caller runs it: the failure.json it left, or None."""
@@ -31,7 +31,7 @@ def _stale(workdir):
     failure.write(workdir, "binary", failure.SPAD_OVERFLOW, "over", usage=2, budget=1)
 
 
-def _spad_overflow():
+def _scratchpad_overflow():
     with tempfile.TemporaryDirectory() as d:
         got = _compile(os.path.join(ROOT, "tests/cases/mechanism/tile/tile_spad_over_budget.py"), d)
     ok = (got is not None and (got["stage"], got["kind"]) == ("binary", "spad-overflow")
@@ -68,8 +68,8 @@ def _kind_is_the_type():
               "spill": SpillNotAllowed("binary", "spilled"),
               "stage": StageError("lower", "refused", cmd="llc x.ll", artifact="x.ll"),
               "other": ValueError("not a stage's"),
-              "refused": DigitRefused("a cut dim"),
-              "refused_in_a_stage": _caused(StageError("transform", "wrapped"), DigitRefused("under a stage")),
+              "refused": DelinearizeRefused("a cut dim"),
+              "refused_in_a_stage": _caused(StageError("transform", "wrapped"), DelinearizeRefused("under a stage")),
               "worker_crash": TritonPassFailed("triton-compile", "the worker died")}
     got = {}
     with tempfile.TemporaryDirectory() as d:
@@ -261,7 +261,7 @@ def _unreadable_gem5_dumps_stop_the_retry_named():
 
 
 CASES = {"kind_is_the_type": _kind_is_the_type,
-         "spad_overflow_leaves_its_numbers": _spad_overflow,
+         "spad_overflow_leaves_its_numbers": _scratchpad_overflow,
          "passing_run_leaves_none": _passing_run_leaves_none,
          "unloadable_file_leaves_none": _unloadable_file_leaves_none,
          "expect_ir_mismatch_raised_is_not_a_stop": _raised_where_found,

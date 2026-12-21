@@ -19,23 +19,23 @@ REDUCTION_BY = "by"
 EVERY_LANE = "pytorchsim.every_lane"
 
 
-def need_per_lane(numel, lane_extent, vectorlane):
-    """Elements one lane actually HOLDS of a `numel`-element tile: its rows, once per lane-full of
-    a lane axis longer than the machine -- a last, partial lane-full as deep as a whole one, since
+def need_per_lane(numel, lane_size, vectorlane):
+    """Elements one lane actually HOLDS of a `numel`-element tile: its rows, once per lane round of
+    a lane axis longer than the machine -- a last, partial lane round as deep as a whole one, since
     the lanes it leaves idle hold nothing else."""
-    if lane_extent and lane_extent > vectorlane:
-        return lane_fulls(lane_extent, vectorlane) * (numel // lane_extent)
-    used = lane_extent or vectorlane
+    if lane_size and lane_size > vectorlane:
+        return lane_rounds(lane_size, vectorlane) * (numel // lane_size)
+    used = lane_size or vectorlane
     return -(-numel // max(used, 1))
 
 
-def lane_fulls(extent, vectorlane):
+def lane_rounds(extent, vectorlane):
     """How many times a lane axis of `extent` wraps the machine's lanes -- the last time partially,
     where `extent` is no multiple of them."""
     return -(-extent // vectorlane)
 
 
-def is_one_bank(shape):
+def is_uniform_shape(shape):
     """Does a tile of `shape` sit in one bank?"""
     return not shape or shape[0] == 1
 
@@ -44,7 +44,7 @@ def is_uniform(value):
     """Is `value` UNIFORM, its buffer held by one lane: its view_root's shape is one bank, whatever
     a view's own type says."""
     from mlir.ir import MemRefType
-    return is_one_bank(list(MemRefType(view_root(value).type).shape))
+    return is_uniform_shape(list(MemRefType(view_root(value).type).shape))
 
 
 def bank_layout(value):
@@ -172,8 +172,8 @@ def scratchpad_lives_left(module):
 
 def lanes_of_shape(shape):
     """How many lanes a scratchpad buffer of `shape` spreads over: 1 in one bank, else its axis 0's
-    extent -- the one reading both the reservation and every reader of a buffer's type share."""
-    return 1 if is_one_bank(shape) else shape[0]
+    size -- the one reading both the reservation and every reader of a buffer's type share."""
+    return 1 if is_uniform_shape(shape) else shape[0]
 
 
 @functools.lru_cache(maxsize=4096)
@@ -201,17 +201,17 @@ def is_a_scratchpad_buffer(v):
 
 
 def lanes_of_a_buffer(op):
-    """`lane_extent` for a scratchpad buffer, off the type a `memref.global` declares or an op that
+    """`lane_size` for a scratchpad buffer, off the type a `memref.global` declares or an op that
     allocates one makes (is_a_scratchpad_buffer); None for any other op."""
     from mlir.ir import TypeAttr
     op = op_of(op)
     if op is not None and len(op.results) == 1 and not is_get_global(op) \
             and is_a_scratchpad_buffer(op.results[0]):
-        return lane_extent(op.results[0])
+        return lane_size(op.results[0])
     if not is_global(op) or "type" not in op.attributes:
         return None
     try:
-        return _lane_extent_of_type(TypeAttr(op.attributes["type"]).value)
+        return _lane_size_of_type(TypeAttr(op.attributes["type"]).value)
     except (TypeError, ValueError):
         return None
 
@@ -230,25 +230,25 @@ def lane_split(shape, one_lane, lanes):
     return (dim // lanes if dim > lanes else 1), min(dim, lanes)
 
 
-def lane_extent(value):
+def lane_size(value):
     """How many lanes the buffer `value` is a view of spreads over: lanes_of_shape of its view_root's
     type, None when it is no scratchpad memref."""
-    return _lane_extent_of_type(view_root(value).type)
+    return _lane_size_of_type(view_root(value).type)
 
 
 def view_lanes(value):
-    """How many lanes `value`'s own elements ride, off its own type: a view's question, as bank_depth
-    is; lane_extent asks it of the buffer."""
-    return _lane_extent_of_type(value.type)
+    """How many lanes `value`'s own elements ride, off its own type: a view's question, as get_rows_per_lane
+    is; lane_size asks it of the buffer."""
+    return _lane_size_of_type(value.type)
 
 
-def _lane_extent_of_type(ty):
+def _lane_size_of_type(ty):
     from mlir.ir import MemRefType
     return lanes_of_shape(list(MemRefType(ty).shape)) if in_scratchpad(ty) else None
 
 
 def why_no_lane_axis(value):
-    """Why `lane_extent` answered None, for a caller's own refusal."""
+    """Why `lane_size` answered None, for a caller's own refusal."""
     return "%s is not a scratchpad buffer, so no lane rides it" % value.type
 
 
@@ -256,14 +256,14 @@ def bank_view(v, lanes):
     """`v` as the `[1, in-bank]` view a lane's bank really has, a pytorchsim.bank_view,
     from the depth `v` starts at (a view's own offset -- the cast's is absolute), depth as
     need_per_lane defines it."""
-    depth = bank_depth(v, lanes)
-    if depth is None:
+    rows_per_lane = get_rows_per_lane(v, lanes)
+    if rows_per_lane is None:
         raise NotImplementedError(
             "a lane's rows of %s are not a run at one step" % v.type)
-    return bank_cast(v, bank_offset(v), [1, depth], [depth, 1])
+    return bank_cast(v, bank_offset(v), [1, rows_per_lane], [rows_per_lane, 1])
 
 
-def bank_depth(v, lanes):
+def get_rows_per_lane(v, lanes):
     """How many elements one lane's bank holds of `v`, as one run from where `v` starts."""
     from mlir.ir import MemRefType
     shape = list(MemRefType(v.type).shape)

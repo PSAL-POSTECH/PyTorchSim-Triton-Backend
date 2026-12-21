@@ -82,7 +82,7 @@ def a_fold_result_also_stored_is_copied_in_lane():
       : (memref<2x16xf32, 1>, {U}) -> ()
   "pytorchsim.transfer"(%o, %c0, %u, %c0, %c0) <{{direction = #pytorchsim<direction store>,
       dram_arg = 3 : i64,
-      dram_stride = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}>
+      dram_strides = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}>
       : (memref<16xf32>, index, {U}, index, index) -> (){BROADCAST}""")
     assert moves == [] and _any(views, pytorchsim.DistributedReductionOp), (moves, views)
     assert _any(views, vector.TransferWriteOp), views
@@ -190,7 +190,7 @@ def a_fold_over_the_lanes_of_the_broadcast_takes_the_row_copied_in_lane():
       linalg.yield %c : f32 }""", check)
 
 
-def a_gather_into_a_uniform_row_is_one_lap():
+def a_gather_into_a_uniform_row_is_one_lane_round():
     moves, _ = _lowered(f"%c: memref<64xf32, 1>, %u: memref<1x64xf32, 1>", """
   "pytorchsim.convert_layout"(%c, %u) <{added_dims = array<i64: 0>, dst_perm = array<i64: 0, 1>,
       src_perm = array<i64: 0>}> : (memref<64xf32, 1>, memref<1x64xf32, 1>) -> ()""")
@@ -206,7 +206,7 @@ CASES = [a_column_into_a_uniform_row_is_no_crossing,
          a_reader_that_states_no_map_takes_the_row_copied_in_lane,
          a_named_reader_reads_the_row_as_the_generic_of_its_maps,
          a_fold_over_the_lanes_of_the_broadcast_takes_the_row_copied_in_lane,
-         a_gather_into_a_uniform_row_is_one_lap]
+         a_gather_into_a_uniform_row_is_one_lane_round]
 
 if __name__ == "__main__":
     bad = 0

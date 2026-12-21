@@ -1,5 +1,5 @@
 """What a tts access and the pointer it is made through say: the descriptor (sizes, strides, offsets, wrap, step),
-the mask box, the gather's own facts, and the exceptions of the passes that read them. Shared by
+the mask subview, the gather's own facts, and the exceptions of the passes that read them. Shared by
 pytorchsim-resolve-masks and convert-tts-to-pytorchsim; each answer is read from the op, never decided here."""
 
 from ...contract.stop import Reason, Refusal
@@ -11,7 +11,7 @@ KDYN = -9223372036854775808
 GATHER_PTR_OP = "tts.make_gather_scatter_tptr"
 TPTR_BASE_OFFSET_SEG = 4
 TPTR_FLAT_SHAPE_SEG = 5
-MAX_WRAP_PIECES = 12
+MAX_WRAP_CHUNKS = 12
 
 
 class Fatal(Exception):
@@ -68,14 +68,14 @@ def get_ptr_op(op):
     return op_of(op.operands[0].owner)
 
 
-def get_descriptor(make_tptr_op):
-    a = make_tptr_op.attributes
+def get_descriptor(build_tptr_op):
+    a = build_tptr_op.attributes
     sizes = int_array(a["sizes"])
     strides = int_array(a["static_strides"])
     static_offsets = int_array(a["static_offsets"])
     shape = int_array(a["static_shape"])
     seg = int_array(a["operandSegmentSizes"])
-    ops = list(make_tptr_op.operands)
+    ops = list(build_tptr_op.operands)
     p = 1
     stride_ops = ops[p:p + seg[1]]; p += seg[1]
     offset_ops = ops[p:p + seg[2]]; p += seg[2]
@@ -87,18 +87,18 @@ def get_descriptor(make_tptr_op):
     return sizes, resolved, offsets, wrap
 
 
-def get_steps(make_tptr_op):
-    a = make_tptr_op.attributes
+def get_steps(build_tptr_op):
+    a = build_tptr_op.attributes
     n = len(int_array(a["sizes"]))
     return int_array(a["static_step"]) if "static_step" in a else [0] * n
 
 
-def get_base_offset(make_tptr_op):
-    return get_operand_at_segment(make_tptr_op, TPTR_BASE_OFFSET_SEG)
+def get_base_offset(build_tptr_op):
+    return get_operand_at_segment(build_tptr_op, TPTR_BASE_OFFSET_SEG)
 
 
-def get_flat_shape(make_tptr_op):
-    return get_operand_at_segment(make_tptr_op, TPTR_FLAT_SHAPE_SEG)
+def get_flat_shape(build_tptr_op):
+    return get_operand_at_segment(build_tptr_op, TPTR_FLAT_SHAPE_SEG)
 
 
 def get_operand_at_segment(op, seg):
@@ -195,8 +195,8 @@ def get_gather_ptr_facts(gs_op):
             get_operand_at_segment(gs_op, GS_BASE_SEG))
 
 
-def build_read_park(base, stride, elem, loc):
-    """-floor(base / stride) as `elem`: base + park * stride is then in [0, stride), the tensor's first row,
+def build_read_masked_offset(base, stride, elem, loc):
+    """-floor(base / stride) as `elem`: base + masked offset * stride is then in [0, stride), the tensor's first row,
     where a bare 0 would read at base, before the tensor when base < 0. 0 without a base or a stride."""
     from mlir.dialects import arith
     from mlir.ir import IndexType, IntegerAttr

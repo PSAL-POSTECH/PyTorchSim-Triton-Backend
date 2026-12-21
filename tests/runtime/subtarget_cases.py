@@ -111,7 +111,7 @@ def _manifest_states_the_machine_once():
     from runtime.device import config
     t = _target.load(V6E)
     with tempfile.TemporaryDirectory() as d:
-        ko.write(d, _spec(), t, [0x100, 0x200], {"elf": "k.elf"}, spad_bytes_per_lane=0)
+        ko.write(d, _spec(), t, [0x100, 0x200], {"elf": "k.elf"}, scratchpad_bytes_per_lane=0)
         got = ko.read(d)
         back = _target.as_compiled(got["target"], "<case>")
         run = ko.run_options(back, d, config.COPROCESSOR_BUILD, got)

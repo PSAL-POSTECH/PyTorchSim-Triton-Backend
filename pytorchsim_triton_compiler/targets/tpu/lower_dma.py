@@ -6,7 +6,7 @@ from collections import namedtuple
 from ...dialect.pytorchsim import POINTER_TILE_BASE, Direction, direction_of, walked_shape
 from ...passes.utils.ir_utils import elem_bytes, strides_and_offset, _i64_signed
 from ...passes.utils.bank_layout import is_uniform, row_major
-from ...passes.utils.descriptor import TransferFacts, is_fill_piece
+from ...passes.utils.descriptor import TransferFacts, is_pad_chunk
 
 DMA_DIMS = 4
 
@@ -32,7 +32,7 @@ W_DRAM_BASE = 2 * S_DRAM_BASE
 F_INDIRECT, F_MASKED = 1, 2
 F_SKIP_SHIFT = 4
 CONFIG_TYPE = {MVIN: 0, MVOUT: 3}
-VLANE_STRIDE = 1
+LANE_STRIDE = 1
 
 _Desc4 = namedtuple("_Desc4", "expand shape dram spad vsa lo hi skip")
 
@@ -42,7 +42,7 @@ def lower_transfers(module, transfers, vectorlane):
     """Each of `transfers` as CONFIG_DESC + MVIN/MVOUT before it, over descriptor globals minted once each."""
     descs = _Descriptors(module.operation.regions[0].blocks[0])
     for op in transfers:
-        _emit_direct(_Tx(op, descs, vectorlane))
+        _build_direct(_Tx(op, descs, vectorlane))
 
 
 class _Descriptors:
@@ -188,11 +188,10 @@ class _Tx(TransferFacts):
         self.vectorlane = vectorlane
         self.i64 = IntegerType.get_signless(64)
         self.idx_ty = IndexType.get()
-        self.box = self.piece_box
-        self.skip_axes = tuple(sorted(self.box)) if self.box else ()
-        boxed = set(self.box or ())
-        self.fill_only = is_fill_piece(op)
-        self.masked_pairs = [p for p in self.masked_pairs if p[0] not in boxed]
+        self.skip_axes = tuple(sorted(self.subview)) if self.subview else ()
+        in_subview = set(self.subview or ())
+        self.fill_only = is_pad_chunk(op)
+        self.masked_pairs = [p for p in self.masked_pairs if p[0] not in in_subview]
 
     def const(self, v):
         from mlir.ir import IntegerAttr
@@ -200,27 +199,27 @@ class _Tx(TransferFacts):
         return arith.ConstantOp(self.idx_ty, IntegerAttr.get(self.idx_ty,
                                                              v)).result
 
-    def _four_dims(self, cfg_shape, dram_strides, spad_strides, box, skip_axes,
+    def _four_dims(self, cfg_shape, dram_strides, scratchpad_strides, subview, skip_axes,
                    subtile_shape):
         expand = DMA_DIMS - len(cfg_shape)
         shape4 = [1] * expand + list(cfg_shape)
         dram4 = [0] * expand + list(dram_strides)
-        spad4 = [0] * expand + list(spad_strides)
-        vsa = _lane_dim(self, shape4, dram4, spad4, expand)
+        scratchpad4 = [0] * expand + list(scratchpad_strides)
+        vsa = _lane_dim(self, shape4, dram4, scratchpad4, expand)
         lo4 = hi4 = None
-        if box:
+        if subview:
             if subtile_shape is not None:
                 raise NotImplementedError(
                     f"a wrapped tile that is also sub-tiled: the descriptor "
-                    f"describes the subtile and the box names tile rows: "
+                    f"describes the subtile and the subview names tile rows: "
                     f"{self.op}")
             lo4, hi4 = [0] * DMA_DIMS, list(shape4)
-            for d, (lo, hi) in box.items():
+            for d, (lo, hi) in subview.items():
                 lo4[expand + d], hi4[expand + d] = lo, hi
             if self.fill_only:
                 empty = _empty_dim(skip_axes, self.masked_pairs, expand, self.op)
                 lo4[empty] = hi4[empty] = 0
-        return _Desc4(expand, shape4, dram4, spad4, vsa,
+        return _Desc4(expand, shape4, dram4, scratchpad4, vsa,
                       lo4, hi4, sum(1 << (expand + d) for d in skip_axes))
 
     def _indirect_fields(self, gather_axis, subtile_shape, expand):
@@ -234,10 +233,10 @@ class _Tx(TransferFacts):
                 f"coordinate the DMA reads restarts: {self.op}")
         if not self.indirect:
             return _Indirect(None, 0, 0, 0, 0)
-        off_ty = MemRefType(self.offset_buf.type)
+        off_ty = MemRefType(self.gather_indices.type)
         addr = arith.IndexCastOp(
             self.i64,
-            memref.ExtractAlignedPointerAsIndexOp(self.offset_buf).result).result
+            memref.ExtractAlignedPointerAsIndexOp(self.gather_indices).result).result
         esize = elem_bytes(off_ty.element_type)
         stride = IntegerAttr(self.op.attributes["offset_stride"]).value
         dim = 0 if gather_axis is None else expand + gather_axis + 1
@@ -253,51 +252,51 @@ class _Tx(TransferFacts):
     def _dram_bound_fields(self):
         from mlir.dialects import arith, memref
         if self.pointer_tile:
-            return _emit_i64_const(0), 1 << 63
+            return _build_i64_const(0), 1 << 63
         return (arith.IndexCastOp(
             self.i64,
             memref.ExtractAlignedPointerAsIndexOp(self.dram).result).result,
             self.dram_ty.shape[0] * elem_bytes(self.dram_ty.element_type))
 
-    def asm(self, d4, sram_mem, sram_indices, dram_idx_val, subtile_shape,
+    def asm(self, d4, sram_mem, sram_indices, dram_offset_val, subtile_shape,
             desc_masked_pairs=None, desc_stride_pairs=None, gather_axis=None,
             dram_bound=False):
         """The config descriptor `d4` and the one DMA instruction that reads it."""
         from mlir.ir import MemRefType
         expand = d4.expand
-        dram_addr = (_emit_i64_const(POINTER_TILE_BASE) if self.pointer_tile else
-                     _emit_elem_addr_i64(self.dram, [dram_idx_val], self.dram_ty,
+        dram_addr = (_build_i64_const(POINTER_TILE_BASE) if self.pointer_tile else
+                     _build_elem_addr_i64(self.dram, [dram_offset_val], self.dram_ty,
                                          self.bytes))
-        spad_addr = _emit_elem_addr_i64(sram_mem, sram_indices,
+        scratchpad_addr = _build_elem_addr_i64(sram_mem, sram_indices,
                                         MemRefType(sram_mem.type), self.bytes)
         ind = self._indirect_fields(gather_axis, subtile_shape, expand)
         dram_base_i64, dram_bytes = (
             self._dram_bound_fields() if dram_bound else (None, 0))
         slots = _pack_desc(d4.shape, d4.dram, d4.spad, self.bytes,
-                           VLANE_STRIDE, d4.vsa,
+                           LANE_STRIDE, d4.vsa,
                            CONFIG_TYPE[self.dma_type], self.indirect,
                            ind.stride, ind.esize, hi=d4.hi, lo=d4.lo,
                            ind_dim=ind.dim, ind_lanes=ind.lanes, skip_axes=d4.skip,
                            dram_bytes=dram_bytes)
         if self.fill_only:
-            slots[S_FILL] = self.masked_fill & 0xFFFFFFFFFFFFFFFF
+            slots[S_FILL] = self.pad & 0xFFFFFFFFFFFFFFFF
         pairs4 = [(expand + d, lo, hi)
                   for d, lo, hi in (desc_masked_pairs or ())]
         strides4 = [(expand + d, v) for d, v in (desc_stride_pairs or ())]
-        desc_ptr_val = self.descs.ptr(slots, pairs4, self.masked_fill, ind.addr,
-                                      self.dyn_fill, strides4, self.dyn_ostride,
+        desc_ptr_val = self.descs.ptr(slots, pairs4, self.pad, ind.addr,
+                                      self.dyn_pad, strides4, self.dyn_ostride,
                                       ind.esize, dram_base_i64)
-        _emit_dma_asm(CONFIG_DESC, desc_ptr_val, _emit_i64_const(0))
-        _emit_dma_asm(self.dma_type, dram_addr, spad_addr)
+        _build_dma_asm(CONFIG_DESC, desc_ptr_val, _build_i64_const(0))
+        _build_dma_asm(self.dma_type, dram_addr, scratchpad_addr)
 
 
 def sram_footprints(op, vectorlane, interval_of):
     """(memref, [lo, hi) of its elements from its buffer's start, or None) of each scratchpad side
-    the descriptor `_emit_direct` writes for transfer `op` reaches in one lane, the DMA's own walk
-    (dma.hpp): the tile from its address, and a gather's index buffer; a cut's box only narrows it."""
+    the descriptor `_build_direct` writes for transfer `op` reaches in one lane, the DMA's own walk
+    (dma.hpp): the tile from its address, and a gather's index buffer; a cut's subview only narrows it."""
     tx = _Tx(op, None, vectorlane)
     if len(walked_shape(op)) > DMA_DIMS:
-        return [(tx.sram, None)] + ([(tx.offset_buf, None)] if tx.indirect else [])
+        return [(tx.sram, None)] + ([(tx.gather_indices, None)] if tx.indirect else [])
     d4, sidx = _direct(tx)
     depth = _descriptor_depth(d4.shape, d4.spad, d4.vsa, vectorlane)
     at = _elem_offset(tx.sram_ty, sidx)
@@ -309,68 +308,68 @@ def sram_footprints(op, vectorlane, interval_of):
     if tx.indirect:
         axis = None if tx.gather_axis is None else d4.expand + tx.gather_axis
         rows = depth if axis is None else (d4.shape[axis] - 1) // _index_lanes(tx) + 1
-        out.append((tx.offset_buf, (0, rows)))
+        out.append((tx.gather_indices, (0, rows)))
     return out
 
 
 def walk(op, vectorlane):
-    """(dims, DRAM strides, lead) the descriptor `_emit_direct` writes for transfer `op` walks, its
-    box narrowing them as moved_shape does, a uniform MVIN's lane copies included; leading extent-1
+    """(dims, DRAM strides, lead) the descriptor `_build_direct` writes for transfer `op` walks, its
+    subview narrowing them as moved_shape does, a uniform MVIN's lane copies included; leading size-1
     pad dims are left out, and `lead` counts the pad dims kept ahead of the tile's axis 0."""
     tx = _Tx(op, None, vectorlane)
     if len(tx.tile_shape) > DMA_DIMS:
         _unfitted(tx)
     d4, _ = _direct(tx)
     shape = list(d4.shape)
-    for d, (lo, hi) in (tx.box or {}).items():
+    for d, (lo, hi) in (tx.subview or {}).items():
         shape[d4.expand + d] = hi - lo
     start = next((i for i in range(d4.expand) if shape[i] != 1), d4.expand)
     return shape[start:], list(d4.dram[start:]), d4.expand - start
 
 
-def _descriptor_depth(shape4, spad4, vsa, lanes):
+def _descriptor_depth(shape4, scratchpad4, vsa, lanes):
     """How many elements of one lane's bank, from the spad address on, the DMA walks for a
-    descriptor of `shape4` and `spad4` that spreads dim `vsa` over `lanes`."""
-    outer = -(-shape4[vsa] // (VLANE_STRIDE * lanes))
-    block = [s // shape4[vsa] * VLANE_STRIDE * outer if s > spad4[vsa] else s for s in spad4]
-    dims = [VLANE_STRIDE if i == vsa else d for i, d in enumerate(shape4)]
-    last = block[vsa] * VLANE_STRIDE * (outer - 1)
+    descriptor of `shape4` and `scratchpad4` that spreads dim `vsa` over `lanes`."""
+    outer = -(-shape4[vsa] // (LANE_STRIDE * lanes))
+    block = [s // shape4[vsa] * LANE_STRIDE * outer if s > scratchpad4[vsa] else s for s in scratchpad4]
+    dims = [LANE_STRIDE if i == vsa else d for i, d in enumerate(shape4)]
+    last = block[vsa] * LANE_STRIDE * (outer - 1)
     return last + sum(b * (d - 1) for b, d in zip(block, dims)) + 1
 
 
 def _index_lanes(tx):
     """How many lanes hold a gather's index buffer, as the descriptor names them."""
     from mlir.ir import MemRefType
-    if is_uniform(tx.offset_buf):
+    if is_uniform(tx.gather_indices):
         return 1
-    return min(MemRefType(tx.offset_buf.type).shape[0], tx.vectorlane)
+    return min(MemRefType(tx.gather_indices.type).shape[0], tx.vectorlane)
 
 
 def _direct(tx):
     """The descriptor a direct transfer `tx` packs and the sram indices (an int, or tx's index
-    value) its address is taken at: the one statement of both, emitted by _emit_direct and walked
+    value) its address is taken at: the one statement of both, emitted by _build_direct and walked
     by sram_footprints."""
-    d4 = tx._four_dims(walked_shape(tx.op), tx.dram_stride, tx.tile_stride,
-                       tx.box, tx.skip_axes, tx.subtile)
-    return d4, ([0] * (tx.spad_rank - 1) + [tx.sram_idx] if tx.spad_rank else [])
+    d4 = tx._four_dims(walked_shape(tx.op), tx.dram_strides, tx.tile_stride,
+                       tx.subview, tx.skip_axes, tx.subtile)
+    return d4, ([0] * (tx.scratchpad_rank - 1) + [tx.sram_offset] if tx.scratchpad_rank else [])
 
 
-def _emit_direct(tx):
+def _build_direct(tx):
     from mlir.dialects import arith
     from mlir.ir import InsertionPoint
     with InsertionPoint(tx.op):
         d4, sidx = _direct(tx)
         sidx = [tx.const(i) if isinstance(i, int) else i for i in sidx]
-        back = sum(lo * tx.dram_stride[d] for d, (lo, _hi) in (tx.box or {}).items())
-        dram_idx = (tx.dram_idx if not back
-                    else arith.AddIOp(tx.dram_idx, tx.const(-back)).result)
-        tx.asm(d4, tx.sram, sidx, dram_idx, tx.subtile, tx.masked_pairs, tx.dyn_strides,
+        back = sum(lo * tx.dram_strides[d] for d, (lo, _hi) in (tx.subview or {}).items())
+        dram_offset = (tx.dram_offset if not back
+                    else arith.AddIOp(tx.dram_offset, tx.const(-back)).result)
+        tx.asm(d4, tx.sram, sidx, dram_offset, tx.subtile, tx.masked_pairs, tx.dyn_strides,
                gather_axis=tx.gather_axis, dram_bound=tx.dram_bound)
 
 
 def _empty_dim(skip_axes, masked_pairs, expand, op):
-    """A descriptor dim no skip and no runtime clamp names: an empty [0, 0) there puts every element
-    outside the box but inside the skipped axes' boxes, which an MVIN fills (dma.hpp)."""
+    """A descriptor dim no skip and no runtime bounds names: an empty [0, 0) there puts every element
+    outside the subview but inside the skipped axes' subviews, which an MVIN fills (dma.hpp)."""
     named = {expand + d for d in skip_axes} | {expand + d for d, _lo, _hi in masked_pairs}
     for d in range(DMA_DIMS):
         if d not in named:
@@ -393,13 +392,13 @@ def _i32_signed(v):
     return v - (1 << 32) if v >= (1 << 31) else v
 
 
-def _lane_dim(tx, shape4, dram4, spad4, expand):
-    """The dim the lanes ride: a spread side's axis 0; a uniform side's free extent-1 dim, which an
-    MVIN widens in place to every lane at DRAM stride 0 and a spad stride no other dim exceeds, so
+def _lane_dim(tx, shape4, dram4, scratchpad4, expand):
+    """The dim the lanes ride: a spread side's axis 0; a uniform side's free size-1 dim, which an
+    MVIN widens in place to every lane at DRAM stride 0 and a scratchpad stride no other dim exceeds, so
     each bank gets the whole tile and dma.hpp rescales no block stride; an MVOUT reads lane 0 alone."""
     if not tx.uniform:
         return expand
-    named = ({expand + d for d in (tx.box or {})} | {expand + d for d in tx.skip_axes}
+    named = ({expand + d for d in (tx.subview or {})} | {expand + d for d in tx.skip_axes}
              | {expand + d for d, _lo, _hi in tx.masked_pairs}
              | {expand + d for d, _v in tx.dyn_strides}
              | ({expand + tx.gather_axis} if tx.indirect and tx.gather_axis is not None else set()))
@@ -407,23 +406,23 @@ def _lane_dim(tx, shape4, dram4, spad4, expand):
     assert slot not in named, (slot, named)
     if tx.dma_type != MVIN:
         return slot
-    shape4[slot], dram4[slot], spad4[slot] = tx.vectorlane, 0, max(spad4)
+    shape4[slot], dram4[slot], scratchpad4[slot] = tx.vectorlane, 0, max(scratchpad4)
     return slot
 
 
 def _one_lane_slot(shape4, named, op):
-    """The first extent-1 dim of `shape4` no runtime field or box names, refused by name if none is."""
-    for d, extent in enumerate(shape4):
-        if extent == 1 and d not in named:
+    """The first size-1 dim of `shape4` no runtime field or subview names, refused by name if none is."""
+    for d, size in enumerate(shape4):
+        if size == 1 and d not in named:
             return d
     raise NotImplementedError(
-        f"this tile sits in one bank, but its descriptor {shape4} has no extent-1 dim that a box, "
+        f"this tile sits in one bank, but its descriptor {shape4} has no size-1 dim that a subview, "
         f"a clamp, a runtime stride, a skip or a gather leaves free (named: {sorted(named)}), so "
         f"there is no dim to name as the lane axis -- for an MVIN, none to spread its copies over "
         f"every lane: {op}")
 
 
-def _emit_i64_const(value):
+def _build_i64_const(value):
     from mlir.dialects import arith
     from mlir.ir import IntegerAttr, IntegerType
     i64 = IntegerType.get_signless(64)
@@ -440,7 +439,7 @@ def _elem_offset(mtype, indices):
     return so[1], [(i, st) for i, st in zip(indices, row_major(list(mtype.shape))) if st != 0]
 
 
-def _emit_elem_addr_i64(memref_val, indices, mtype, elem_bytes):
+def _build_elem_addr_i64(memref_val, indices, mtype, elem_bytes):
     from mlir.dialects import arith, memref
     from mlir.ir import IndexType, IntegerAttr, IntegerType
     i64 = IntegerType.get_signless(64)
@@ -463,7 +462,7 @@ def _emit_elem_addr_i64(memref_val, indices, mtype, elem_bytes):
     return arith.IndexCastOp(i64, base).result
 
 
-def _pack_desc(shape4, dram4, spad4, elem_bytes, vlstride, vsa4, cfg_type, indirect,
+def _pack_desc(shape4, dram4, scratchpad4, elem_bytes, vlstride, vsa4, cfg_type, indirect,
                ind_stride, ind_esize, hi=None, lo=None, ind_dim=0, ind_lanes=0,
                skip_axes=0, dram_bytes=0):
     lo = [0, 0, 0, 0] if lo is None else list(lo)
@@ -477,7 +476,7 @@ def _pack_desc(shape4, dram4, spad4, elem_bytes, vlstride, vsa4, cfg_type, indir
         s2(lo[0], lo[1]), s2(lo[2], lo[3]),
         s2(hi[0], hi[1]), s2(hi[2], hi[3]),
         dram4[0] & m, dram4[1] & m, dram4[2] & m, dram4[3] & m,
-        spad4[0] & m, spad4[1] & m, spad4[2] & m, spad4[3] & m,
+        scratchpad4[0] & m, scratchpad4[1] & m, scratchpad4[2] & m, scratchpad4[3] & m,
         (elem_bytes & 0xFFFF) | ((vlstride & 0xFFFF) << 16) | ((vsa4 & 0xFF) << 32)
             | ((cfg_type & 0xFF) << 40)
             | (((F_INDIRECT if indirect else 0) | (F_MASKED if masked else 0)
@@ -492,7 +491,7 @@ def _pack_desc(shape4, dram4, spad4, elem_bytes, vlstride, vsa4, cfg_type, indir
     return slots
 
 
-def _emit_dma_asm(func7, rs1, rs2):
+def _build_dma_asm(func7, rs1, rs2):
     from mlir.dialects import llvm
     llvm.InlineAsmOp(None, [rs1, rs2], insn(func7, "$0", "$1"), CONSTRAINTS,
                      has_side_effects=True, asm_dialect=0)

@@ -10,7 +10,7 @@ from ..contract.kernel_object import (
 from ..contract.gem5_samples import EDGE_TILE, SAMPLE_CLOSE, SAMPLE_OPEN
 from ..contract.kernel_spec import is_read, is_written
 from ..passes.conversion.pytorchsim_to_llvm import (
-    KERNEL_SECTION, SPAD_POISON_BYTES_SYMBOL, SPAD_POISON_WORD_SYMBOL)
+    KERNEL_SECTION, SCRATCHPAD_POISON_BYTES_SYMBOL, SCRATCHPAD_POISON_WORD_SYMBOL)
 
 C_TYPE = {
     "float64": "double",
@@ -64,14 +64,14 @@ def _poison_decl(subtarget):
     poison word -- .spad's own image reaches lane 0 alone. Strong externs: a module lowered without
     poison does not link with it."""
     return [
-        f"extern const int64_t {SPAD_POISON_BYTES_SYMBOL};",
-        f"extern const uint64_t {SPAD_POISON_WORD_SYMBOL};",
+        f"extern const int64_t {SCRATCHPAD_POISON_BYTES_SYMBOL};",
+        f"extern const uint64_t {SCRATCHPAD_POISON_WORD_SYMBOL};",
         "static void poison_spad(void) {",
         f"  for (int64_t lane = 0; lane < {subtarget.vector_lanes}; ++lane) {{",
         f"    volatile uint64_t *p = (volatile uint64_t *)(0x{subtarget.spad_vaddr:x}ULL + "
         f"(uint64_t)lane * {subtarget.spad_size}ULL);",
-        f"    for (int64_t i = 0; i < {SPAD_POISON_BYTES_SYMBOL} / 8; ++i) "
-        f"p[i] = {SPAD_POISON_WORD_SYMBOL};",
+        f"    for (int64_t i = 0; i < {SCRATCHPAD_POISON_BYTES_SYMBOL} / 8; ++i) "
+        f"p[i] = {SCRATCHPAD_POISON_WORD_SYMBOL};",
         "  }",
         "}",
     ]

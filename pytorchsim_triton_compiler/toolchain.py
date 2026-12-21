@@ -1,4 +1,4 @@
-"""Where every external tool is, and whether this box can actually run one."""
+"""Where every external tool is, and whether this subview can actually run one."""
 import os
 import shutil
 import subprocess

@@ -1,5 +1,5 @@
-"""togcheck's footprint verdicts at their edges -- a zero extent, an index past either end, two dmas on one
-element, an element nothing stores, a uint64 offset, an extent past the cap -- and 2^24 elements checked in seconds.
+"""togcheck's footprint verdicts at their edges -- a zero size, an index past either end, two dmas on one
+element, an element nothing stores, a uint64 offset, a size past the cap -- and 2^24 elements checked in seconds.
     python3 tests/runtime/togcheck_footprint_cases.py        exit 0 iff every case gets what it names"""
 import json
 import os
@@ -29,7 +29,7 @@ def _dma(offset, dims, strides, dir=1):
 
 
 def _check(dmas, numel, role="out"):
-    """check() of one work item moving `dmas` on one fp32 arg of `numel` elements; the IR names the same
+    """check() of one program moving `dmas` on one fp32 arg of `numel` elements; the IR names the same
     transfers, so only the footprint verdicts can speak."""
     events = [{"op": "dispatch", "key": 0, "spad": 0, "iv": [0]}] + dmas
     transfers = [{"dir": e["dir"], "arg": 0, "dims": tuple(e["dims"]), "strides": tuple(e["strides"]),
@@ -43,7 +43,7 @@ def _check(dmas, numel, role="out"):
     try:
         with tempfile.TemporaryDirectory() as d:
             json.dump({"args": [{"name": "y", "dtype": "fp32", "role": role, "shape": [numel]}],
-                       "grid": [1], "abi": {"parallel_axes": ["x"]}, "spad_bytes_per_lane": 0,
+                       "grid": [1], "abi": {"parallel_axes": ["x"]}, "scratchpad_bytes_per_lane": 0,
                        "target": {"vpu_spad_size_kb_per_lane": 0}}, open(os.path.join(d, "kernel.json"), "w"))
             json.dump({"compute_types": [], "dispatch_extents": []}, open(os.path.join(d, "tile_types.json"), "w"))
             return tog_record.check(d)
