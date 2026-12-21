@@ -27,7 +27,7 @@ FORBIDS = ("linalg.*",)
 _Plan = namedtuple(
     "_Plan",
     "memrefs n_in body lane_dim depth lanes_used bounds steps vec_len vec_ty pos vec_dim bcast "
-    "index_of strided reduce")
+    "index_of strided reduce merged")
 
 _Reduce = namedtuple("_Reduce", "dim extent along kinds seeds rows")
 
@@ -56,9 +56,10 @@ def run(module, lanes, vlen=None, lmul=None, **_):
                 op.erase()
                 continue
             at = next((i for i, (r, _s) in enumerate(seeded) if r == op), None)
-            plan = _get_loop_plan(op, lanes, seeded.pop(at)[1] if at is not None else {})
+            group_bits = vlen * lmul if vlen and lmul else 0
+            plan = _get_loop_plan(op, lanes, seeded.pop(at)[1] if at is not None else {}, group_bits)
             with _build_loops(op, plan) as nest:
-                _build_body(op, plan, nest, vlen * lmul if vlen and lmul else 0)
+                _build_body(op, plan, nest, group_bits)
             op.erase()
         _make_scalar_writes_uniform(module)
     PassManager.parse("builtin.module(func.func(canonicalize,cse))").run(module.operation)
@@ -165,7 +166,7 @@ def _find_seeding_fills(module):
     return out
 
 
-def _get_loop_plan(op, lanes, seeds):
+def _get_loop_plan(op, lanes, seeds, group_bits=0):
     from mlir.ir import MemRefType, VectorType
     memrefs = [v for v in op.operands if is_memref(v)]
     n_in = len(op.operands) // 2 if op.name == "linalg.reduce" else \
@@ -226,9 +227,11 @@ def _get_loop_plan(op, lanes, seeds):
         reduce = _Reduce(dim, iter_shape[dim], along, kinds,
                          {k: v for k, v in seeds.items() if k in rows}, rows)
 
+    merged = ()
     if reduce is None:
-        n = _contiguous_run(op, memrefs, maps, nord, bounds)
+        n = _contiguous_run(op, memrefs, maps, nord, bounds, group_bits)
         if n > 1:
+            merged = tuple(zip([maps[-1][a] for a in nord[-n:]], bounds[-n:]))
             for a in nord[-n:-1]:
                 del pos[maps[-1][a]]
             bounds = bounds[:-n] + [math.prod(bounds[-n:])]
@@ -254,18 +257,16 @@ def _get_loop_plan(op, lanes, seeds):
         if nm not in ("linalg.index", "linalg.yield") and nm.split(".")[0] not in VECTORISABLE:
             raise NotVectorisable(f"{nm} in a linalg body is not known elementwise: {op}")
     return _Plan(memrefs, n_in, body, lane_dim, depth, lanes_used, bounds, steps, vec_len,
-                 VectorType.get([vec_len], elem), pos, vec_dim, bcast, index_of, strided, reduce)
+                 VectorType.get([vec_len], elem), pos, vec_dim, bcast, index_of, strided, reduce, merged)
 
 
-def _contiguous_run(op, memrefs, maps, nord, bounds):
+def _contiguous_run(op, memrefs, maps, nord, bounds, group_bits=0):
     """How many of an elementwise nest's trailing loops walk ONE run of every operand's bank: every
     operand maps the dims alike over one shape, the last steps 1, and each one before steps the
     elements of the loops inside it -- one vector then covers them all, and legalize cuts it to
-    what an instruction issues."""
+    what an instruction issues. A body reading an index merges a loop more only while the run is shorter than one
+    register group: past it, merging adds index arithmetic and removes no vector."""
     from mlir.ir import MemRefType
-    body = None if op.name == "linalg.fill" else op.regions[0].blocks[0]
-    if body is not None and any(o.operation.name == "linalg.index" for o in body.operations):
-        return 1
     shape = list(MemRefType(memrefs[-1].type).shape)
     if nord[-1] is None or any(m != maps[-1] for m in maps) \
             or any(list(MemRefType(v.type).shape) != shape for v in memrefs):
@@ -280,6 +281,13 @@ def _contiguous_run(op, memrefs, maps, nord, bounds):
     # of one trip around it add no element, and merging them only rewrites the nest
     while n > 1 and bounds[-n] == 1:
         n -= 1
+    body = None if op.name == "linalg.fill" else op.regions[0].blocks[0]
+    if body is not None and any(o.operation.name == "linalg.index" for o in body.operations):
+        fits = group_bits // elem_bits(MemRefType(memrefs[-1].type).element_type) if group_bits else 0
+        k = 1
+        while k < n and math.prod(bounds[-k:]) < fits:
+            k += 1
+        n = k
     return n
 
 
@@ -680,6 +688,9 @@ class _Nest:
         from ...dialect.pytorchsim import LaneIdOp
         p = self.plan
         idx_ty = VectorType.get([p.vec_len], IndexType.get())
+        dims = [d for d, _ in p.merged]
+        if dim in dims:
+            return self._merged_index(dim, dims, idx_ty)
         if dim == p.vec_dim and dim != p.lane_dim:
             step = vector.StepOp(idx_ty).result
             base = vector.BroadcastOp(idx_ty, self.ivs[-1]).result
@@ -695,6 +706,28 @@ class _Nest:
             span = vector.BroadcastOp(idx_ty, const_index(p.lanes_used)).result
             lane = arith.AddIOp(arith.MulIOp(slot, span).result, lane).result
         return lane
+
+    def _merged_index(self, dim, dims, idx_ty):
+        """`dim`'s index where one vector walks the merged run: the position over the extents inside it, modulo its
+        own, and on the lane dim that lap times the lanes plus the lane."""
+        from mlir.dialects import arith, vector
+        from ...driver import machine
+        from ...dialect.pytorchsim import LaneIdOp
+        p = self.plan
+        k = dims.index(dim)
+        inner, extent = math.prod(e for _, e in p.merged[k + 1:]), p.merged[k][1]
+
+        def splat(n):
+            return vector.BroadcastOp(idx_ty, const_index(n)).result
+        at = arith.AddIOp(vector.BroadcastOp(idx_ty, self.ivs[-1]).result, vector.StepOp(idx_ty).result).result
+        if inner > 1:
+            at = arith.DivUIOp(at, splat(inner)).result
+        if k > 0:
+            at = arith.RemUIOp(at, splat(extent)).result
+        if dim != p.lane_dim:
+            return at
+        lane = LaneIdOp(idx_ty, machine.VECTORLANE_SIZE).result
+        return arith.AddIOp(arith.MulIOp(at, splat(p.lanes_used)).result, lane).result
 
 
 def _make_scalar_writes_uniform(module):
