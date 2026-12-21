@@ -1,7 +1,7 @@
 """schedule_mxu_stream: where each op of a block that drives the units is issued. Each unit's ops keep their order
 (a matmul's mxu.* lower_matmul's, so its lag bound holds; the next matmul's pushes, or the next fold's, may go ahead
-of the pops before), and the units' streams interleave as an in-order core waits least on a pop. A bank access, or a
-loop by the accesses under it, moves past another it cannot alias."""
+of the pops before), and the units' streams interleave as an in-order core waits least on a pop. A bank access, a loop
+by the accesses under it, or a store DMA by its tile and DRAM write, moves past another it cannot alias."""
 import functools
 import heapq
 import sys
@@ -12,7 +12,7 @@ toolchain.activate_bindings(sys.path)
 
 import mlir.ir as ir  # noqa: E402
 
-from ...dialect.pytorchsim import LaneIdOp  # noqa: E402
+from ...dialect.pytorchsim import LaneIdOp, TransferOp, is_load  # noqa: E402
 from ...passes.utils.ir_utils import const_index, const_int, is_view, loop_bounds, producer, trip_count, walk
 from ...passes.utils.matmul import DOT_FILE
 from .pack import PACK_OP  # noqa: E402
@@ -58,12 +58,14 @@ def _drives(op):
 
 
 def _open_single_trips(module):
-    """Every affine.for of one trip and no results whose unit ops are all the EUP's, replaced by its body at its
-    lower bound, innermost first: its push and pop then stand in the block, where other work may go between."""
+    """Every affine.for of one trip and no results whose unit ops are the EUP's, with any of the MISC's, replaced by
+    its body at its lower bound, innermost first: its push and pop then stand in the block, where other work may go
+    between."""
     for loop in reversed([o for o in walk(module.operation) if o.name == "affine.for"]):
         if trip_count(loop) != 1 or len(loop.results):
             continue
-        if {_unit_of(o) for o in walk(loop) if _is_vcix(o)} != {"eup"}:
+        units = {_unit_of(o) for o in walk(loop) if _is_vcix(o)}
+        if "eup" not in units or not units <= {"eup", "misc"}:
             continue
         body = loop.regions[0].blocks[0]
         with ir.InsertionPoint(loop):
@@ -307,6 +309,8 @@ def _classify(op):
     if op.name in MEMORY:
         at, writes = MEMORY[op.name]
         return ("memory",), [(op.operands[at], writes, None)], set()
+    if op.name == TransferOp.OPERATION_NAME and not op.results and not is_load(op):
+        return ("transfer",), _transfer_accesses(op), set()
     if op.name in REGIONS:
         got = _summary(op)
         if got is not None:
@@ -315,10 +319,34 @@ def _classify(op):
     return "barrier", [], set()
 
 
+def _space(v):
+    """The memory space of the buffer `v` names, as printed: buffers of two spaces never alias."""
+    ms = v.type.memory_space if isinstance(v.type, (ir.MemRefType, ir.UnrankedMemRefType)) else None
+    return "" if ms is None else str(ms)
+
+
+DMA_WRITE = "dma write"
+
+
+def _may_alias(a, b):
+    """Whether two accesses, each (memory space, a store DMA's DRAM write), may name one element: any two but a
+    store DMA's DRAM write and an access of another space."""
+    return a[0] == b[0] or not (a[1] or b[1])
+
+
+def _transfer_accesses(op):
+    """A store DMA's accesses: it reads its scratchpad tile and a gather's index, and writes DRAM. (A load stays a
+    barrier: work moved ahead of it would issue the read it was placed early for later.)"""
+    out = [(op.operands[0], True, DMA_WRITE), (op.operands[2], False, None)]
+    out += [(v, False, None) for v in list(op.operands)[5:] if _is_memref(v.type)]
+    return out
+
+
 def _depends(ops):
     """For each op, the earlier ones it must stay after: what it reads, the op of each of its units before it,
-    an access it could alias of which one writes, and every effect across an op of unknown effects. Also each
-    op's kind, its units and the op of its unit before it."""
+    an access of its memory space it could alias of which one writes (a store DMA's tile and DRAM write among
+    them), the store DMA before a store DMA, and every effect across an op of unknown effects. Also each op's
+    kind, its units and the op of its unit before it."""
     index = {o: i for i, o in enumerate(ops)}
     kind, accs, units = [], [], []
     for o in ops:
@@ -346,7 +374,7 @@ def _depends(ops):
 
     # The accesses since the last barrier: by root, and every one with its root; one of a root that is not fresh
     # depends on every access of another root that it or the other writes.
-    by_root, every = {}, []
+    by_root, every, last_transfer = {}, [], None
     for i, k in enumerate(kind):
         if k == "value":
             continue
@@ -356,8 +384,12 @@ def _depends(ops):
             preds[i].update(since)
             preds[i].update(last.values())
             last_barrier, since, last = i, [], {}
-            by_root, every = {}, []
+            by_root, every, last_transfer = {}, [], None
             continue
+        if k == ("transfer",):
+            if last_transfer is not None:
+                preds[i].add(last_transfer)
+            last_transfer = i
         mine = units[i]
         if ANY in mine:
             preds[i].update(last.values())
@@ -407,19 +439,21 @@ def _depends(ops):
         got = []
         for buf, w, run in accs[i]:
             r = root(buf)
+            sp = (_space(buf), run == DMA_WRITE)
+            run = None if run == DMA_WRITE else run
             if fresh(r):
                 for j, wj, rj in by_root.get(r, ()):
                     if (w or wj) and not (run and rj and _apart(rj, run, memo)):
                         preds[i].add(j)
-                preds[i].update(j for j, r2, wj, _ in every if not fresh(r2) and (w or wj))
+                preds[i].update(j for j, r2, wj, _, s2 in every if not fresh(r2) and (w or wj) and _may_alias(s2, sp))
             else:
-                for j, r2, wj, rj in every:
-                    if (w or wj) and not (r2 == r and run and rj and _apart(rj, run, memo)):
+                for j, r2, wj, rj, s2 in every:
+                    if (w or wj) and _may_alias(s2, sp) and not (r2 == r and run and rj and _apart(rj, run, memo)):
                         preds[i].add(j)
-            got.append((r, w, run))
-        for r, w, run in got:
+            got.append((r, w, run, sp))
+        for r, w, run, sp in got:
             by_root.setdefault(r, []).append((i, w, run))
-            every.append((i, r, w, run))
+            every.append((i, r, w, run, sp))
         since.append(i)
     return kind, preds, reads, units, chain
 
