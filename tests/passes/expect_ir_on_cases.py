@@ -10,7 +10,7 @@ from pytorchsim_triton_compiler import pipeline as compiler  # noqa: E402
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec  # noqa: E402
 
 COUNTS = {"3-target-specific.mlir": {"vcix.iv": 10, "vcix.v.i": 3}, "passes/1-frontend/05-layouts.mlir": {"ttg.dot_op": 0}}
-ON = {"tpuv3": {"3-target-specific.mlir": {"vcix.iv": 5}, "codegen/kernel.s": {"vpop": 2}}}
+ON = {"tpuv3": {"3-target-specific.mlir": {"vcix.iv": 5}, "4-codegen.mlir": {"vpop": 2}}}
 
 
 def _spec(**kw):
@@ -21,7 +21,7 @@ def _spec(**kw):
 def a_machine_s_counts_replace_the_keys_they_name_and_add_their_artifacts():
     got = _spec(expect_ir=COUNTS, expect_ir_on=ON).expect_ir_for("tpuv3")
     assert got == {"3-target-specific.mlir": {"vcix.iv": 5, "vcix.v.i": 3}, "passes/1-frontend/05-layouts.mlir": {"ttg.dot_op": 0},
-                   "codegen/kernel.s": {"vpop": 2}}, got
+                   "4-codegen.mlir": {"vpop": 2}}, got
 
 
 def another_machine_takes_expect_ir_as_it_is():

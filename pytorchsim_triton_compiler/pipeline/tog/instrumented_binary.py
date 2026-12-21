@@ -53,7 +53,6 @@ def build_cycle_binary(ctx, manifest, out=CYCLE_BIN):
         lowered=lowered,
         ll=ctx.path("codegen/cycle.ll"),
         obj=ctx.path("codegen/cycle.o"),
-        asm=ctx.path("codegen/cycle.s"),
         wrap_c=ctx.path("codegen/cycle-wrapper.c"),
         elf=ctx.path(out),
         single_program=True)

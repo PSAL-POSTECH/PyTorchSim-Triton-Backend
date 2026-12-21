@@ -152,9 +152,8 @@ def _vector_copy_ir(space):
 
 
 def check_llc_honours(subtarget):
-    """When `subtarget` asks for spad-vector-memory: LLC compiles a vector copy through SPAD_SPACE, refuses
-    one through address space 0, and counts a forced vector spill in its regalloc remark; else
-    ToolchainError naming LLC with what it printed. Once per (LLC, its mtime, -mattr)."""
+    """When `subtarget` asks for spad-vector-memory: LLC compiles a vector copy through SPAD_SPACE and refuses one
+    through address space 0; else ToolchainError naming LLC with what it printed. Once per (LLC, its mtime, -mattr)."""
     if SPAD_VECTOR_MEMORY not in subtarget.isa:
         return
     from ..support.bank_layout import SPAD_SPACE
@@ -175,38 +174,7 @@ def check_llc_honours(subtarget):
                 f"ptr addrspace({space}) exited {got.returncode}, and it must "
                 + ("compile" if compiles else "be refused")
                 + f"\n$ {' '.join(argv)}\n{got.stderr}")
-    _check_llc_counts_vector_spills(subtarget, SPAD_SPACE)
     _LLC_HONOURS[key] = True
-
-
-def _vector_spill_ir(space, elems):
-    """Six <elems x i32> loads all live across six stores in reverse order: more vector registers than
-    the machine has, so llc must spill vectors."""
-    ty, ptr = f"<{elems} x i32>", f"ptr addrspace({space})"
-    loads = "".join(f"  %s{i} = getelementptr {ty}, {ptr} %src, i64 {i}\n"
-                    f"  %v{i} = load {ty}, {ptr} %s{i}, align 4\n" for i in range(6))
-    stores = "".join(f"  %d{i} = getelementptr {ty}, {ptr} %dst, i64 {i}\n"
-                     f"  store {ty} %v{i}, {ptr} %d{i}, align 4\n" for i in reversed(range(6)))
-    return f"define void @witness({ptr} %src, {ptr} %dst) {{\n{loads}{stores}  ret void\n}}\n"
-
-
-def _check_llc_counts_vector_spills(subtarget, space):
-    """What build.vector_spills decides on: the remark's NumVectorSpills/NumVectorReloads. An llc that
-    never writes them would read as no spill, so a spill it must make has to show in both."""
-    from .codegen.riscv.build import vector_spills
-    with tempfile.TemporaryDirectory() as d:
-        remarks = os.path.join(d, "witness.regalloc.yaml")
-        argv = [LLC, f"-march={subtarget.llc_march()}", f"-mattr={subtarget.llc_mattr()}", "-O3",
-                f"--riscv-v-vector-bits-max={subtarget.vlen_bits}", f"-pass-remarks-output={remarks}",
-                "-pass-remarks-filter=regalloc", "-o", os.devnull, "-"]
-        got = subprocess.run(argv, input=_vector_spill_ir(space, subtarget.vlen_bits // 4),
-                             capture_output=True, text=True, timeout=120)
-        counted = vector_spills(remarks) if got.returncode == 0 else None
-    if counted is None or not (counted.spills and counted.reloads):
-        raise ToolchainError(
-            f"{LLC} does not count vector spills in its regalloc remark: a function that must spill "
-            f"vectors exited {got.returncode} with {counted} (NumVectorSpills, NumVectorReloads)"
-            f"\n$ {' '.join(argv)}\n{got.stderr}")
 
 
 TOOLS = (

@@ -1,17 +1,14 @@
 """The ELF QEMU runs: LLVM IR to object, the C driver beside it, the link, and the budgets the
 result is held to."""
-import collections
 import os
 import re
 import shutil
-
-import yaml
 
 from ....contract import machine
 from ... import toolchain
 from ....contract import kernel_object
 from ....contract.stage_error import SpadOverflow, StageError
-from ...stage import finish_tool, run_tool, start_tool
+from ...stage import run_tool
 from . import lane_moves
 from .. import c_driver
 from . import wrapper
@@ -106,54 +103,16 @@ def _verify_vector_budget(ctx, ll, stage="codegen"):
             artifact=ll)
 
 
-class _Remark(yaml.CSafeLoader):
-    """llc's -pass-remarks-output: one tagged mapping (!Missed, !Passed, !Analysis) per remark, read by
-    libyaml (the pure-Python SafeLoader took seconds over a large kernel's remarks)."""
-
-
-for _tag in ("!Missed", "!Passed", "!Analysis", "!Failure", "!AnalysisFPCommute", "!AnalysisAliasing"):
-    _Remark.add_constructor(_tag, lambda loader, node: loader.construct_mapping(node, deep=True))
-
-
-VectorSpills = collections.namedtuple("VectorSpills", "spills reloads")
-
-
-def _vector_args(remark):
-    return {k: int(v) for a in remark.get("Args", []) for k, v in a.items()
-            if k in ("NumVectorSpills", "NumVectorReloads")}
-
-
-def vector_spills(remarks):
-    """The vector registers' spills and reloads llc's regalloc remarks count (NumVectorSpills,
-    NumVectorReloads; fork L8), as VectorSpills: the sum of each function's SpillReloadCopies. Each
-    allocation run reports its whole function, so a function's last run is the one read."""
-    with open(remarks) as f:
-        found = [r for r in yaml.load_all(f, Loader=_Remark) if r and r.get("Pass") == "regalloc"]
-    last = {}
-    for r in found:
-        if r.get("Name") == "SpillReloadCopies":
-            last[r.get("Function")] = _vector_args(r)
-    return VectorSpills(sum(a.get("NumVectorSpills", 0) for a in last.values()),
-                        sum(a.get("NumVectorReloads", 0) for a in last.values()))
-
-
-def _check_stack_is_allowed(ctx, obj, asm, usage):
-    """The vector spills and reloads llc reported are logged, and allowed where the stack fits above the tiles;
-    the stack is the deepest frame of `obj`'s .stack_sizes."""
+def _check_stack_is_allowed(ctx, obj, usage):
+    """The stack must fit above the tiles; it is the deepest frame of `obj`'s .stack_sizes."""
     depth = max(lane_moves.stack_sizes(obj), default=0)
-    spilled = vector_spills(asm + ".regalloc.yaml")
-    if spilled.spills or spilled.reloads:
-        ctx.log(f"[codegen] llc spilled {spilled.spills} vector register group(s) "
-                f"and reloads {spilled.reloads}; the stack is "
-                f"{depth} bytes over {usage} bytes/lane of tiles in a "
-                f"{machine.SPAD_SIZE}-byte bank")
     if usage + depth > machine.SPAD_SIZE:
         raise StageError(
             "codegen",
             f"the kernel's stack, {depth} bytes, does not fit above its tiles, "
             f"{usage} bytes/lane, in a {machine.SPAD_SIZE}-byte bank: the "
             f"device lays the stack on the top of each lane's bank and stops with "
-            f"INVALID_SPAD_ACCESS (exit code 200).", artifact=asm)
+            f"INVALID_SPAD_ACCESS (exit code 200).", artifact=obj)
 
 
 KERNEL_ALIGNMENT_LOG2 = 12
@@ -161,7 +120,7 @@ KERNEL_ALIGNMENT_LOG2 = 12
 wrapper and its runtime put before it in the link, whatever the instruction cache's line."""
 
 
-def build_elf(ctx, stage, tag, lowered, ll, obj, asm, wrap_c, elf, single_program=False):
+def build_elf(ctx, stage, tag, lowered, ll, obj, wrap_c, elf, single_program=False):
     """LLVM-dialect MLIR -> `(ELF, .spad bytes/lane)`, with the vector and scratchpad budgets checked."""
     run_tool(ctx, stage, [toolchain.MLIR_TRANSLATE, "-mlir-to-llvmir", lowered, "-o", ll])
     _verify_vector_budget(ctx, ll, stage)
@@ -170,16 +129,7 @@ def build_elf(ctx, stage, tag, lowered, ll, obj, asm, wrap_c, elf, single_progra
     common = ["-relocation-model=pic", f"-march={t.llc_march()}", "-O3", "--stack-size-section",
               f"-align-all-functions={KERNEL_ALIGNMENT_LOG2}",
               f"-mattr={t.llc_mattr()}", f"--riscv-v-vector-bits-max={t.vlen_bits}", ll]
-    remarks = asm + ".regalloc.yaml"
-    regalloc = [f"-pass-remarks-output={remarks}", "-pass-remarks-filter=regalloc"]
-    to_obj = [toolchain.LLC, *common, "-filetype=obj", "-o", obj]
-    objected = start_tool(ctx, to_obj)
-    try:
-        run_tool(ctx, stage, [toolchain.LLC, *common, *regalloc, "-o", asm])
-    except StageError:
-        objected.wait()
-        raise
-    finish_tool(ctx, stage, objected)
+    run_tool(ctx, stage, [toolchain.LLC, *common, "-filetype=obj", "-o", obj])
     lane_moves.refuse_lane_moves(obj, stage)
 
     records = _write_wrapper(ctx, stage, tag, lowered, wrap_c, single_program)
@@ -272,14 +222,13 @@ def build_kernel_object(ctx):
     """The ELF a device runs, linked and checked, and the manifest naming it."""
     os.makedirs(ctx.path("codegen"), exist_ok=True)
     ll = ctx.path("codegen/kernel.ll")
-    asm = ctx.path("codegen/kernel.s")
     wrap_c = ctx.path("codegen/wrapper.c")
     obj = ctx.path("codegen/kernel.o")
     elf, usage = build_elf(ctx, "codegen", "stage6",
                            lowered=ctx.path("4-codegen.mlir"),
-                           ll=ll, obj=obj, asm=asm, wrap_c=wrap_c,
+                           ll=ll, obj=obj, wrap_c=wrap_c,
                            elf=ctx.path(f"codegen/{ctx.spec.name}.elf"))
-    _check_stack_is_allowed(ctx, obj, asm, usage)
+    _check_stack_is_allowed(ctx, obj, usage)
 
     manifest = kernel_object.write(
         ctx.workdir, ctx.spec, machine.subtarget(),

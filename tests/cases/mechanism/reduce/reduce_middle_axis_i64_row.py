@@ -36,7 +36,7 @@ WHAT PROVES IT FIRED (2-target-independent.mlir)
         %4 = affine.for %arg10 = 0 to 2 iter_args(%arg11 = %3) -> (vector<64xi64>)
       } {pytorchsim.vector_loop}
   64 at VLEN 512, where 64 i64 is 4096 bits -- LMUL 8, one instruction; at
-  VLEN 256 the same loop is cut to 32. codegen/kernel.s issues it at `e64, m8`.
+  VLEN 256 the same loop is cut to 32. The assembly issues it at `e64, m8`.
 
 WHERE IT WAS FOUND. Qwen2-MoE and Qwen3-MoE on transformers 5.15.0, whose
 `grouped_mm_experts_forward` sorts the flattened (token, expert) pairs. Inductor

@@ -160,7 +160,7 @@ def _walk_batch(u, ip):
 
 def _group(op, lanes, vlen, queue, lmul, regs):
     """The LMUL of `op`'s push, input and pop groups: the widest up to `lmul` the unit and M take whose
-    stream fits the vector registers; llc's spill check stays the guard."""
+    stream fits the vector registers."""
     from ....contract.machine import ISA_MAX_LMUL, VECTOR_REGISTERS
     A, C = op.operands[0], op.operands[2]
     elt, acc_elt = ir.MemRefType(A.type).element_type, ir.MemRefType(C.type).element_type

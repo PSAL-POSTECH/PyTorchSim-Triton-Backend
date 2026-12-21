@@ -28,8 +28,7 @@ class _Linked(Exception):
 
 
 def _build_argv(t, links=None):
-    """The llc and gcc argv build.build_elf spells for `t`, the tools recorded instead of run, the ones it
-    starts beside another (start_tool) among them; the gcc argv whole into `links`."""
+    """The llc and gcc argv build.build_elf spells for `t`, the tools recorded instead of run; the gcc argv whole into `links`."""
     from pytorchsim_triton_compiler.contract import machine
     from pytorchsim_triton_compiler.pipeline import toolchain
     from pytorchsim_triton_compiler.pipeline.codegen.riscv import build
@@ -37,16 +36,11 @@ def _build_argv(t, links=None):
 
     def record(ctx, stage, cmd, **kw):
         ran.append(cmd)
-        for a in cmd:
-            if a.startswith("-pass-remarks-output="):
-                open(a.split("=", 1)[1], "w").close()
         if cmd[0] == toolchain.RISCV_GCC:
             raise _Linked()
     saved = (build.run_tool, build.wrapper.find_override, build.wrapper.generate, dict(machine._LAZY),
-             build.lane_moves.refuse_lane_moves, build.start_tool, build.finish_tool)
+             build.lane_moves.refuse_lane_moves)
     build.run_tool, build.wrapper.find_override = record, lambda path: None
-    build.start_tool = lambda ctx, cmd, **kw: types.SimpleNamespace(wait=lambda: record(ctx, "codegen", cmd))
-    build.finish_tool = lambda ctx, stage, running: running.wait()
     build.lane_moves.refuse_lane_moves = lambda obj, stage="codegen": None
     build.wrapper.generate = lambda spec, subtarget, single_program=False, poisoned=False, **_: ""
     machine._LAZY.clear()
@@ -54,19 +48,17 @@ def _build_argv(t, links=None):
     ctx = types.SimpleNamespace(kernel_path="k.py", spec=None, log=lambda *_: None)
     try:
         with tempfile.TemporaryDirectory() as d:
-            f = {k: os.path.join(d, k) for k in ("k.mlir", "k.ll", "k.s", "k.o", "w.c", "k.elf")}
+            f = {k: os.path.join(d, k) for k in ("k.mlir", "k.ll", "k.o", "w.c", "k.elf")}
             with open(f["k.mlir"], "w") as m:
                 m.write("module {\n}\n")
             open(f["k.ll"], "w").close()
-            open(f["k.s"], "w").close()
             try:
-                build.build_elf(ctx, "codegen", "t", f["k.mlir"], f["k.ll"], f["k.o"], f["k.s"],
-                                f["w.c"], f["k.elf"])
+                build.build_elf(ctx, "codegen", "t", f["k.mlir"], f["k.ll"], f["k.o"], f["w.c"], f["k.elf"])
             except _Linked:
                 pass
     finally:
         build.run_tool, build.wrapper.find_override, build.wrapper.generate, _, \
-            build.lane_moves.refuse_lane_moves, build.start_tool, build.finish_tool = saved
+            build.lane_moves.refuse_lane_moves = saved
         machine._LAZY.clear()
         machine._LAZY.update(saved[3])
     llc = [c for c in ran if c[0] == toolchain.LLC]
@@ -82,8 +74,8 @@ def _build_takes_isa():
     raw = dict(v6e.as_dict(), isa=[e for e in v6e.isa if e not in ("zvfbfmin", "zvfh")])
     lean = _target.parse(raw, "<no zvfbfmin, no zvfh>")
     (mattr, march), (lean_mattr, lean_march) = _build_argv(v6e), _build_argv(lean)
-    ok = (mattr == [f"-mattr={v6e.llc_mattr()}"] * 2 and march == [f"-march={v6e.gcc_march()}"]
-          and lean_mattr == [f"-mattr={lean.llc_mattr()}"] * 2
+    ok = (mattr == [f"-mattr={v6e.llc_mattr()}"] and march == [f"-march={v6e.gcc_march()}"]
+          and lean_mattr == [f"-mattr={lean.llc_mattr()}"]
           and lean_march == ["-march=rv64gcv"] and "zvfbfmin" not in lean_mattr[0])
     return ok, {"tpuv6e": [mattr[:1], march], "lean": [lean_mattr[:1], lean_march]}
 
