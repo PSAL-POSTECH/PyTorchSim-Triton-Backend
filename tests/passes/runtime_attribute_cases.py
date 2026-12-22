@@ -185,18 +185,20 @@ def a_compute_loop_whose_trip_count_is_data_is_replayed():
     its bound is recorded (S) and the TOG replays it around its compute, the sample timing one trip."""
     m = _module(f"  {_mvin('%ids', 'memref<32xi32>', '%p', '%buf', 'memref<i32, 1>', 0)}\n"
                 "  %n = memref.load %buf[] : memref<i32, 1>\n  %ni = arith.index_cast %n : i32 to index\n"
-                "  scf.for %j = %c0 to %ni step %c1 {\n    %z = arith.addi %j, %c1 : index\n  }")
+                "  scf.for %j = %c0 to %ni step %c1 {\n    %v = memref.load %t[%j] : memref<16xf32, 1>\n"
+                "    %z = arith.addf %v, %v : f32\n  }")
     mark.run(m, grid=(4,))
     assert _recs(m) == [("S", 0, 0)], _recs(m)
     b = _cut(m)
     assert [n.op.operation.name for n in b.loop_nodes] == ["scf.for"], b.loop_nodes
     inner = [c for c in b.compute_nodes if c.operations[0].operation.parent.name == "scf.for"]
-    assert [[o.operation.name for o in c.operations] for c in inner] == [["arith.addi"]]
+    assert [[o.operation.name for o in c.operations] for c in inner] == [["memref.load", "arith.addf"]]
 
 
 def _branch(cond):
-    return (f"{cond}\n  scf.if %c {{\n    %q = arith.addi %p, %c1 : index\n  }} else {{\n"
-            "    %q = arith.muli %p, %c4 : index\n    %r = arith.addi %q, %c1 : index\n  }")
+    return (f"{cond}\n  %v = memref.load %t[%c0] : memref<16xf32, 1>\n  scf.if %c {{\n"
+            "    %q = arith.addf %v, %v : f32\n  } else {\n"
+            "    %q = arith.mulf %v, %v : f32\n    %r = arith.addf %q, %v : f32\n  }")
 
 
 def a_branch_on_a_float_read_records_its_condition():
@@ -221,7 +223,7 @@ def a_compute_only_branch_cuts_a_segment_per_arm():
     b = _cut(m)
     assert [n.op.operation.name for n in b.branch_nodes] == ["scf.if"], b.branch_nodes
     arms = [[o.operation.name for o in c.operations] for c in b.compute_nodes]
-    assert arms[-2:] == [["arith.addi"], ["arith.muli", "arith.addi"]], arms
+    assert arms[-2:] == [["arith.addf"], ["arith.mulf", "arith.addf"]], arms
 
 
 def a_record_names_the_arguments_it_is_read_from():

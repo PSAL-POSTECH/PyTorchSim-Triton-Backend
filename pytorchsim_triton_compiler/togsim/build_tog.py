@@ -603,6 +603,26 @@ def _build(module, builder):
         if _is_address_plumbing(op):
             continue
         builder.visit_operation(op, root)
+    _drop_plumbing(builder, root)
+
+
+def _drop_plumbing(builder, node):
+    """Drop every segment under `node` that holds address plumbing alone, in a loop as at the top: the TOG
+    computes a transfer's address itself, so such a segment is no compute of the core's."""
+    dropped = set()
+
+    def walk(n):
+        kept = []
+        for c in n.children:
+            if isinstance(c, TOGComputeNode) and all(_is_address_plumbing(o) for o in c.operations):
+                dropped.add(id(c))
+                continue
+            walk(c)
+            kept.append(c)
+        n.children = kept
+
+    walk(node)
+    builder.compute_nodes = [cn for cn in builder.compute_nodes if id(cn) not in dropped]
 
 
 def build_tog_and_mutate(module):

@@ -158,6 +158,26 @@ def _carried_empty_affine_for():
         return bt._is_empty_affine_for(loop)
 
 
+def _plumbing_in_a_loop(mixed):
+    """The ops of each segment a replayed loop holds when address plumbing comes before its DMA, alone
+    or (`mixed`) after a compute of its own."""
+    from mlir.ir import InsertionPoint
+
+    def body(args, const):
+        loop = scf.ForOp(const(0), const(1024), const(64))
+        with InsertionPoint(loop.body):
+            if mixed:
+                _compute(args)
+            arith.MulIOp(loop.induction_variable, const(4))
+            _dma(args, const)
+            _compute(args)
+            scf.YieldOp([])
+
+    m, ctx = _kernel(body)
+    with ctx:
+        return [[o.operation.name for o in cn.operations] for cn in _built(m).compute_nodes]
+
+
 def _empty_segment():
     m, ctx = _kernel(lambda args, const: None)
     with ctx:
@@ -187,6 +207,9 @@ CASES = {
     "swapped ids refused": (lambda: _two_segments("swapped"), "not 0..1"),
     "stray id refused": (lambda: _two_segments("stray"), "outside every segment"),
     "empty segment refused": (_empty_segment, "holds no op"),
+    "plumbing alone no segment": (lambda: _plumbing_in_a_loop(False), [["arith.addf"]]),
+    "plumbing with compute kept": (lambda: _plumbing_in_a_loop(True),
+                                   [["arith.addf", "arith.muli"], ["arith.addf"]]),
     "markers hand gem5 tile and call": (_start_markers, [_start(0), _start(1)]),
 }
 
