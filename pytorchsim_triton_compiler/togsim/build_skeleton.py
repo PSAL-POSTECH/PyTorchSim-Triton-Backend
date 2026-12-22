@@ -418,8 +418,8 @@ class _BufferIds:
         self._ids = {}
 
     def of(self, name):
-        """The id of buffer_of's key `name` (a global's symbol, an allocated value, CORE), given in
-        the order asked; -1 for None."""
+        """The id of buffer_of's key `name` (a global's symbol, an allocated value), given in the
+        order asked; -1 for None."""
         if name is None:
             return -1
         return self._ids.setdefault(name, len(self._ids))

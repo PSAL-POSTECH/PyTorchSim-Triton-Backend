@@ -5,7 +5,7 @@ from ..dialect import pytorchsim
 from ..dialect.pytorchsim import TransferOp, is_load
 from ..passes.utils.bank_layout import in_scratchpad, is_a_scratchpad_buffer
 from ..passes.utils.ir_utils import ends_lifetime, is_memref
-from .build_tog import CORE, COMPUTE_TYPE_NAME, TogBuilder, ir
+from .build_tog import COMPUTE_TYPE_NAME, TogBuilder, ir
 from . import build_skeleton as _bs
 
 
@@ -105,7 +105,7 @@ def buffer_of(memref_val):
 
 
 def buffer_order(pos):
-    """A sort key over buffer_of's keys: CORE and globals by name, then allocated buffers in the
+    """A sort key over buffer_of's keys: globals by name, then allocated buffers in the
     order `pos` (op -> walk position) puts the ops allocating them."""
     at = {getattr(o, "operation", o): k for o, k in pos.items()}
 
@@ -148,7 +148,8 @@ def _walk_compute_ops(cn):
                     stack.extend(block.operations)
 
 
-def _rw_buffers_of_compute(cn):
+def compute_buffers(cn):
+    """(read_buffers, write_buffers) for one segment: the scratchpad buffers its ops touch."""
     reads, writes = {}, {}
     def rd(v):
         b = buffer_of(v)
@@ -207,13 +208,6 @@ def _dma_buffer(builder, dma_node):
         return None
     val = f["dst"] if not dma_node.is_write else f["src"]
     return buffer_of(val)
-
-
-def compute_buffers(cn):
-    """(read_buffers, write_buffers) for one segment: the scratchpad globals its ops touch, and
-    CORE, which orders it after the core's previous segment."""
-    reads, writes = _rw_buffers_of_compute(cn)
-    return reads + [CORE], writes + [CORE]
 
 
 def analyze(module):
