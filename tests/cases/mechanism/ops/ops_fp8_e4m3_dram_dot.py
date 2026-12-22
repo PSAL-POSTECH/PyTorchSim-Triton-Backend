@@ -1,6 +1,5 @@
-"""E4M3FN operands from DRAM, a dot accumulated in f32, as a quantized linear multiplies them. On tpuv6e
-(tpu_vpu_fp8_b11) A is widened to bf16 by the vector unit (misc.unpack_b11 and its corrections) and B pushed as E4M3
-under it; elsewhere both go as words of four E4M3 rows (format 2). The dot
+"""E4M3FN operands from DRAM, a dot accumulated in f32, as a quantized linear multiplies them: A and B go as words of
+four E4M3 rows (format 2), neither widened by the vector unit (no misc.unpack_b11). The dot
 names no max_num_imprecise_acc, as Inductor's templates do not: the backend's default (0) is taken."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
@@ -43,9 +42,6 @@ def reference(inputs):
     return {"c": torch.matmul(inputs["a"].double(), inputs["b"].double()).float()}
 
 
-#: A vmatmul (vcix.iv opcode 0) of an E4M3 A: format 2, with or without the latch (4) and the lower half alone (8).
-E4M3_MATMUL = tuple(f"imm = {2 | latch | lower} : i64, opcode = 0" for latch in (0, 4) for lower in (0, 8))
-
 SPEC = KernelSpec(
     name="ops_fp8_e4m3_dram_dot_kernel",
     kernel=kernel,
@@ -59,6 +55,5 @@ SPEC = KernelSpec(
     reference=reference,
     make_inputs=make_inputs,
     rtol=1e-5, atol=1e-4,
-    expect_ir_on={"tpuv6e": {"09-custom.mlir": {E4M3_MATMUL: 0}},
-                  "tpuv3": {"09-custom.mlir": {"imm = 10 : i32, opcode = 2": 0}}},
+    expect_ir={"3-target-specific.mlir": {"imm = 10 : i32, opcode = 2": 0}},
 )

@@ -1,10 +1,11 @@
 """E5M2 round trip, f32 -> f8E5M2 -> f32: tt.fp_to_fp both ways, as vfncvt.f.f.q (one rounding) and
 vfwcvt.f.f.v at e8alt. Breaks if the narrowing goes through f16 (double rounding), if get_fp8_sew loses
-f8E5M2, or if a machine without zvfp8 in its isa stops refusing fp8 at transform."""
+f8E5M2. The v6e converts E4M3FN alone: without zvfofp8min in its isa the E5M2 converts are refused."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))))
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
+from pytorchsim_triton_compiler.contract.stop import Reason, Stop
 
 N = 128
 BLOCK = 128
@@ -44,5 +45,7 @@ SPEC = KernelSpec(
     grid=(1,),
     reference=reference,
     make_inputs=make_inputs,
-    expect="pass",
+    expect="refuse",
+    expect_stop=Stop("target-specific", Reason.DTYPE_NOT_RUN),
+    expect_why="the v6e converts E4M3FN alone; an E5M2 convert needs Zvfofp8min, which its isa does not name",
 )

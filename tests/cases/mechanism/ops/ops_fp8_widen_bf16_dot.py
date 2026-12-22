@@ -1,6 +1,6 @@
-"""E4M3 B widened to bf16 for a bf16 dot, as a machine with no fp8 matrix unit runs an fp8 matmul: the K tail
-masked with other=0 on the fp8 load (fill bits of an 8-bit float), the widening through f16 and f32 (no f16 to bf16
-extf), and the legalized width counted at f32. Breaks if any of the three is lost."""
+"""E4M3 B widened to bf16 for a bf16 dot: the K tail masked with other=0 on the fp8 load (fill bits of an 8-bit
+float), and B taken by the dot as the 8-bit tile its extf widened (tts_to_pytorchsim), pushed as E4M3 words under
+the bf16 inputs on the v6e. Breaks if the fill bits or the fold are lost."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))))

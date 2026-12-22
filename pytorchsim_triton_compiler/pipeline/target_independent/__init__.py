@@ -7,7 +7,6 @@ import os
 from ...contract import machine
 from .. import toolchain
 from ...contract.stop import Reason, Refusal
-from ...contract.target import TargetError
 from .. import stats
 from ...contract.stage_error import StageError
 from ..stage import Stage, dumps_passes, pass_dir_for, run_passes
@@ -19,13 +18,11 @@ from ...support.passes import names
 from ...support.ir_utils import LANES_ATTR, elem_type, funcs, lanes_of_module, values, walk
 from ...support.linear_layout import get_bases
 
+# The 8-bit floats among them: each target's legalize-float-types decides what of them its machine converts.
 SUPPORTED_DTYPES = frozenset((
     "i1", "i8", "i16", "i32", "i64",
-    "f16", "f32", "f64", "bf16",
+    "f16", "f32", "f64", "bf16", "f8E5M2", "f8E4M3FN",
 ))
-# The 8-bit floats, run on a machine whose isa names zvfp8 (tpu-legalize-float-types lowers them).
-FP8_DTYPES = frozenset(("f8E5M2", "f8E4M3FN"))
-FP8_EXTENSION = "zvfp8"
 
 
 class TargetIndependent(Stage):
@@ -114,12 +111,7 @@ class DtypeNotRun(NotImplementedError, Refusal):
 
 def _refuse_unsupported_dtypes(module):
     from mlir.ir import FloatType, IntegerType, Type
-    try:
-        fp8 = FP8_EXTENSION in machine.subtarget().isa
-    except TargetError:
-        fp8 = False
-    names = SUPPORTED_DTYPES | (FP8_DTYPES if fp8 else frozenset())
-    allowed = {Type.parse(name, context=module.context) for name in names}
+    allowed = {Type.parse(name, context=module.context) for name in SUPPORTED_DTYPES}
     for func in funcs(module):
         for op in walk(func.operation):
             for v in list(op.operands) + list(op.results):
@@ -130,13 +122,9 @@ def _refuse_unsupported_dtypes(module):
                     except (TypeError, ValueError):
                         continue
                     if t not in allowed:
-                        why = (f"8-bit float runs only on a machine whose isa names {FP8_EXTENSION}, "
-                               f"and this one does not"
-                               if cls is FloatType and FloatType(t).width == 8 else
-                               "SUPPORTED_DTYPES lists what was measured, and nothing lowers "
-                               "the rest")
                         raise DtypeNotRun(
-                            f"{t} is not an element type this machine runs -- {why}: {op}")
+                            f"{t} is not an element type this machine runs -- SUPPORTED_DTYPES lists what was "
+                            f"measured, and nothing lowers the rest: {op}")
 
 
 def _verify_no_zero_stride(name, module, artifact):

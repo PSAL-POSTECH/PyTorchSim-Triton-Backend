@@ -1,6 +1,7 @@
-"""E4M3 dot on the matrix unit: A and B narrowed in the kernel, pushed as words of four E4M3 rows (format 2),
-f32 popped. Breaks if lower_dot's _get_fp8_format loses E4M3 (the dot refuses), if the model's format 2
-stops being E4M3, or if packed_view reads the bytes in another order than the model unpacks them."""
+"""E4M3 dot on the matrix unit: A and B narrowed in the kernel, both pushed as words of four E4M3 rows (format 2),
+neither widened by the vector unit (no misc.unpack_b11), f32 popped. Breaks if lower_dot loses the E4M3
+tpu-legalize-float-types names on the dot (the dot refuses), if the model's format 2 stops being E4M3, or if
+packed_view reads the bytes in another order than the model unpacks them."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))))
@@ -58,4 +59,5 @@ SPEC = KernelSpec(
     make_inputs=make_inputs,
     rtol=1e-3, atol=1e-3,
     expect="pass",
+    expect_ir={"3-target-specific.mlir": {"imm = 10 : i32, opcode = 2": 0}},
 )

@@ -1,9 +1,12 @@
 """fp8 in DRAM: an *fp8e5 argument loaded and widened at once, so 8 bits cross the bus and the
 storage retype (fp8 -> i8 in every type) is all that carries it. Breaks if the retype misses a
-memref, if the runtime writes the input as a float cast instead of its bits, or extf loses the format."""
+memref, if the runtime writes the input as a float cast instead of its bits, or extf loses the format. The v6e
+converts E4M3FN alone: without zvfofp8min in its isa the E5M2 widening is refused."""
 import sys, os
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__))))))
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
+from pytorchsim_triton_compiler.contract.stop import Reason, Stop
 
 N = 128
 BLOCK = 128
@@ -42,5 +45,7 @@ SPEC = KernelSpec(
     grid=(1,),
     reference=reference,
     make_inputs=make_inputs,
-    expect="pass",
+    expect="refuse",
+    expect_stop=Stop("target-specific", Reason.DTYPE_NOT_RUN),
+    expect_why="the v6e converts E4M3FN alone; an E5M2 convert needs Zvfofp8min, which its isa does not name",
 )

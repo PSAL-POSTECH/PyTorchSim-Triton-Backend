@@ -1,16 +1,19 @@
 """pytorchsim-lower-transfer: every pytorchsim.transfer a copy done where it is issued, from
 what the op states (any rank, delinearize, subview, bounds, pad, runtime strides, gather index), the scratchpad tile
-read and written at its coordinates."""
+read and written at its coordinates. A bf16 or 8-bit float in DRAM is widened to the f32 tile host-legalize-float-types
+made of it as it is loaded and narrowed as it is stored; the 8-bit floats left in DRAM's types are i8 after."""
 from mlir.dialects import arith, memref, scf
 from mlir.ir import (
     DenseI32ArrayAttr, DenseI64ArrayAttr, FloatType, IndexType, InsertionPoint, IntegerAttr, IntegerType, MemRefType,
     Operation, ShapedType, StridedLayoutAttr, Type)
 
 from ....dialect.pytorchsim import POINTER_TILE_BASE, TransferOp, WaitOp, delinearized_offset, is_load
+from ....support import fp8
 from ....support.passes import pass_name
 from ....support.descriptor import TransferFacts
 from ....support.ir_utils import const_int, strides_and_offset, walk_ops
 from . import tiles as tl
+from .legalize_float_types import from_bits, to_bits, _kind
 
 NAME = pass_name(__name__)
 UINT16 = 0xFFFF
@@ -31,6 +34,11 @@ def run(module, **_):
         with InsertionPoint(op):
             _Copy(facts).build()
         op.erase()
+    fp8.rewrite_storage(module)
+    for op in [o.operation for o in walk_ops(top) if o.operation.name == "arith.bitcast"]:
+        if op.operands[0].type == op.results[0].type:
+            op.results[0].replace_all_uses_with(op.operands[0])
+            op.erase()
 
 
 def _loops(extents, body):
@@ -108,8 +116,11 @@ class _Copy:
         tx = self.tx
         self.sram_type = MemRefType(tx.sram.type)
         self.elem = self.sram_type.element_type
-        self.esize = tx.bytes
         dram_ty = MemRefType(tx.dram.type)
+        # The element the DMA moves: DRAM's narrow float where the tile is its f32, else the tile's.
+        self.kind = _kind(dram_ty.element_type) if str(self.elem) == "f32" else None
+        self.moved = dram_ty.element_type if self.kind else self.elem
+        self.esize = (_bits_of(self.moved) + 7) // 8 if self.kind else tx.bytes
         so = strides_and_offset(tx.dram.type)
         if len(dram_ty.shape) != 1 or so is None or so[0] != [1] or so[1] == ShapedType.get_dynamic_stride_or_offset():
             raise NotImplementedError(f"a DRAM side that is not one unit-stride run of known offset: {dram_ty}")
@@ -190,7 +201,7 @@ class _Copy:
         a gather's index, read once per outer coordinate, names a row on another axis."""
         tx = self.tx
         more = [a for a in range(self.rank) if self.hi[a] - self.lo[a] > 1]
-        if not more or tx.dram_bound or self.elem != tx.dram_ty.element_type or self.by_bytes:
+        if not more or tx.dram_bound or self.elem != tx.dram_ty.element_type or self.by_bytes or self.kind:
             return None
         last = more[-1]
         if tx.indirect and (tx.pointer_tile or tx.gather_axis in (None, last)):
@@ -328,7 +339,7 @@ class _Copy:
         else:
             v = arith.ConstantOp(bits, IntegerAttr.get(bits, _signed(tx.pad & ((1 << bits.width) - 1),
                                                                        bits.width))).result
-        return _as_elem(v, self.elem)
+        return from_bits(v, self.kind) if self.kind else _as_elem(v, self.elem)
 
     def _byte_address(self, at):
         """The address of the tile element `at` of a DRAM argument whose element is not the tile's: the argument's bytes are
@@ -364,6 +375,8 @@ class _Copy:
 
     def _load(self, have, at, tile):
         def read():
+            if self.kind:
+                return [from_bits(_as_elem(self._dram_load(at), _bits(self.esize)), self.kind)]
             return [_as_elem(self._dram_load(at), self.elem)]
         if have is None:
             (v,) = read()
@@ -373,6 +386,8 @@ class _Copy:
 
     def _store(self, at, tile):
         v = memref.LoadOp(self.tx.sram, tile).result
+        if self.kind:
+            v = to_bits(v, self.kind)
         if self.by_bytes or self.tx.pointer_tile:
             Operation.create("llvm.store", operands=[_as_elem(v, _bits(self.esize)), self._address(at)],
                              attributes={"alignment": IntegerAttr.get(self.i64, 1)})

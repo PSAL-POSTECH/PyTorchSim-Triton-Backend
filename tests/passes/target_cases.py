@@ -34,10 +34,10 @@ def the_tpu_target_is_the_v6e_s_and_its_passes_are_the_stage_s():
     assert type(target(_machine("v", "pytorchsim_tpuv6e"))) is tpu.TpuTarget
     t = tpu.TpuTarget()
     assert [m.__name__.rsplit('.', 1)[-1] for m in t.PASSES] == [
-        "legalize_vectors", "lower_convert_layout", "lower_dot", "lower_reduction", "lower_lane_id",
-        "lower_lane_broadcast", "lower_step", "lower_distributed_reduction", "lower_gather", "lower_math",
-        "lower_bank_view", "lower_program_id", "legalize_transfers", "schedule_mxu_stream",
-        "schedule_vpu_stream", "legalize_float_types", "verify_scratchpad_containment", "lower_strided_load",
+        "legalize_float_types", "legalize_vectors", "lower_convert_layout", "lower_dot", "lower_reduction",
+        "lower_lane_id", "lower_lane_broadcast", "lower_step", "lower_distributed_reduction", "lower_gather",
+        "lower_math", "lower_bank_view", "lower_program_id", "legalize_transfers", "schedule_mxu_stream",
+        "schedule_vpu_stream", "verify_scratchpad_containment", "lower_strided_load",
         "lower_strided_store", "lower_transfer", "lower_wait", "to_vcix", "verify_lowered_ops"], t.PASSES
 
 
@@ -130,13 +130,14 @@ def the_stage_list_and_the_log_name_the_passes_that_ask_the_target():
     env = dict(os.environ, PYTORCHSIM_COMPILE_TARGET="tpuv6e")
     out = subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"),
                           "--list-stages"], env=env, capture_output=True, text=True).stdout
-    assert ("pytorchsim-legalize-vectors -> pytorchsim-lower-convert-layout -> pytorchsim-lower-dot -> "
+    assert ("pytorchsim-legalize-float-types -> pytorchsim-legalize-vectors -> pytorchsim-lower-convert-layout -> "
+            "pytorchsim-lower-dot -> "
             "pytorchsim-lower-reduction -> pytorchsim-lower-lane-id -> "
             "pytorchsim-lower-lane-broadcast -> pytorchsim-lower-step -> "
             "pytorchsim-lower-distributed-reduction -> pytorchsim-lower-gather -> "
             "pytorchsim-lower-math -> pytorchsim-lower-bank-view -> "
             "pytorchsim-lower-program-id -> pytorchsim-legalize-transfers -> pytorchsim-schedule-mxu-stream -> "
-            "pytorchsim-schedule-vpu-stream -> pytorchsim-legalize-float-types -> "
+            "pytorchsim-schedule-vpu-stream -> "
             "pytorchsim-verify-scratchpad-containment -> pytorchsim-lower-strided-load -> pytorchsim-lower-strided-store -> "
             "pytorchsim-lower-transfer -> pytorchsim-lower-wait -> pytorchsim-to-vcix -> "
             "pytorchsim-verify-lowered-ops") in out, out
@@ -145,7 +146,7 @@ def the_stage_list_and_the_log_name_the_passes_that_ask_the_target():
     host = subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"),
                            "--list-stages", "--target", "host"], env=env, capture_output=True, text=True).stdout
     assert "pytorchsim-lower-convert-layout -> pytorchsim-lower-dot" in host, host
-    assert "pytorchsim-legalize-float-types -> pytorchsim-verify-lowered-ops" in host, host
+    assert "pytorchsim-legalize-float-types -> pytorchsim-legalize-vectors" in host, host
     assert "pytorchsim-lower-bank-view" not in host \
         and not any(ln.split()[:1] == ["tog"] for ln in host.splitlines()), host
     with tempfile.TemporaryDirectory() as d:

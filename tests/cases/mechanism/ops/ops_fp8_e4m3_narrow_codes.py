@@ -1,8 +1,8 @@
 """f32 narrowed to E4M3FN, the codes compared with torch's: both zeros, the subnormal steps and their ties, the
 normal range's ties, 448 and the tie at 464, NaN of both signs, and random values within 464. Past 464 torch saturates
 to 448 where the v6e and RISC-V give the NaN code, so no input goes there (a quantize clamps to 448 first); a NaN code
-is compared as 0x7F (RISC-V's convert gives the positive one, torch and the v6e keep the sign). On tpuv6e
-(tpu_vpu_fp8_b11) the narrowing is the v6e's integer arithmetic; a wrong rounding shows as a code one off."""
+is compared as 0x7F (RISC-V's convert gives the positive one, torch and the v6e keep the sign). On tpuv6e (no
+zvfofp8min in its isa) the narrowing is the v6e's integer arithmetic; a wrong rounding shows as a code one off."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))))
@@ -48,5 +48,5 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "float32", (N,)), Arg("o", OUT, "int32", (N,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
     rtol=0, atol=0,
-    expect_ir_on={"tpuv6e": {"11-kernel.s": {"vfncvt.f.f.q": 0}}},
+    expect_ir_on={"tpuv6e": {"3-target-specific.mlir": {"vfncvt": 0}}},
 )

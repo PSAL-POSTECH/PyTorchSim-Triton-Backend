@@ -41,6 +41,6 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "float32", (1, N)), Arg("o", OUT, "float32", (1, N))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=1e-4, atol=1e-4,
     # THE COPY IS THE CLAIM: one fold, no cross-lane move, and no row written as a vector of one.
-    expect_ir={"passes/3-target-specific/02-tpu-lower-convert-layout.mlir": {"pytorchsim.distributed_reduction": 1, "pytorchsim_tpu.xlu.pop": 0,
+    expect_ir={"passes/3-target-specific/03-tpu-lower-convert-layout.mlir": {"pytorchsim.distributed_reduction": 1, "pytorchsim_tpu.xlu.pop": 0,
                                "vector<1xf32>, memref": 0}},
 )

@@ -118,6 +118,6 @@ SPEC = KernelSpec(
     reference=reference,
     make_inputs=make_inputs,
     rtol=1e-4, atol=1e-4,
-    expect_ir={"passes/3-target-specific/02-tpu-lower-convert-layout.mlir": {"pytorchsim_tpu.xlu.pop": 2},
+    expect_ir={"passes/3-target-specific/03-tpu-lower-convert-layout.mlir": {"pytorchsim_tpu.xlu.pop": 2},
                "3-target-specific.mlir": {"subview": 0}},
 )

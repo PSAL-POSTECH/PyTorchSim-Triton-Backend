@@ -6,8 +6,9 @@ from .math_ops import is_elementwise
 CARRIERS = ("arith.select", "arith.bitcast", "arith.constant")
 
 
-class Fp8Refused(NotImplementedError):
-    """An fp8 op this lowering has no Zvfp8 instruction for."""
+class Fp8Refused(NotImplementedError, Refusal):
+    """An fp8 op this target's lowering has no instruction for."""
+    reason = Reason.DTYPE_NOT_RUN
 
 
 class Fp8ArithmeticRefused(NotImplementedError, Refusal):
@@ -159,10 +160,16 @@ def is_a(ty, cls):
 
 
 def is_zero(attr):
-    """Is this float constant (scalar or dense) zero everywhere?"""
+    """Is this float constant (scalar or dense) zero everywhere? An 8-bit float dense one, whose elements the
+    bindings do not read, by its splat value."""
     import mlir.ir as ir
     try:
         return all(float(x) == 0.0 for x in ir.DenseFPElementsAttr(attr))
+    except (TypeError, ValueError):
+        pass
+    try:
+        dense = ir.DenseElementsAttr(attr)
+        return dense.is_splat and float(ir.FloatAttr(dense.get_splat_value()).value) == 0.0
     except (TypeError, ValueError):
         pass
     try:

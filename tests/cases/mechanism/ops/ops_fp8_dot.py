@@ -1,8 +1,10 @@
-"""E5M2 dot on the matrix unit: A and B narrowed in the kernel, pushed as words of four E5M2 rows (format 2,
-rd[4] = to_vcix.E5M2_RD), f32 popped. Breaks if lower_dot's _get_fp8_format loses E5M2 (the dot refuses),
-or if the rd bit is dropped: the model then reads the bytes as E4M3 and every product is wrong."""
+"""E5M2 dot on the matrix unit: A and B E5M2 from DRAM (the v6e converts no E5M2, so the kernel narrows none),
+pushed as words of four E5M2 rows (format 2, rd[4] = to_vcix.E5M2_RD), f32 popped. Breaks if lower_dot loses the
+E5M2 tpu-legalize-float-types names on the dot (the dot refuses), or if the rd bit is dropped: the model then reads
+the bytes as E4M3 and every product is wrong."""
 import sys, os
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__))))))
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 M, N, K = 128, 128, 256
@@ -24,8 +26,7 @@ def kernel():
         for k in range(0, K, BK):
             a = tl.load(a_ptr + offs_m[:, None] * K + (k + offs_k)[None, :])
             b = tl.load(b_ptr + (k + offs_k)[:, None] * N + offs_n[None, :])
-            acc += tl.dot(a.to(tl.float8e5), b.to(tl.float8e5),
-                          out_dtype=tl.float32, max_num_imprecise_acc=0)
+            acc += tl.dot(a, b, out_dtype=tl.float32, max_num_imprecise_acc=0)
         tl.store(c_ptr + offs_m[:, None] * N + offs_n[None, :], acc)
 
     return ops_fp8_dot_kernel
@@ -33,24 +34,23 @@ def kernel():
 
 def make_inputs(torch, seed=0):
     g = torch.Generator().manual_seed(seed)
-    return {"a": torch.randn(M, K, generator=g, dtype=torch.float32),
-            "b": torch.randn(K, N, generator=g, dtype=torch.float32)}
+    return {"a": torch.randn(M, K, generator=g, dtype=torch.float32).to(torch.float8_e5m2),
+            "b": torch.randn(K, N, generator=g, dtype=torch.float32).to(torch.float8_e5m2)}
 
 
 def reference(inputs):
     import torch
-    d = torch.float8_e5m2
-    return {"c": torch.matmul(inputs["a"].to(d).float(), inputs["b"].to(d).float())}
+    return {"c": torch.matmul(inputs["a"].float(), inputs["b"].float())}
 
 
 SPEC = KernelSpec(
     name="ops_fp8_dot_kernel",
     kernel=kernel,
-    signature={"a_ptr": "*fp32", "b_ptr": "*fp32", "c_ptr": "*fp32",
+    signature={"a_ptr": "*fp8e5", "b_ptr": "*fp8e5", "c_ptr": "*fp32",
                "M": "constexpr", "N": "constexpr", "K": "constexpr",
                "BM": "constexpr", "BN": "constexpr", "BK": "constexpr"},
     constexprs={"M": M, "N": N, "K": K, "BM": BM, "BN": BN, "BK": BK},
-    args=[Arg("a", IN, "float32", (M, K)), Arg("b", IN, "float32", (K, N)),
+    args=[Arg("a", IN, "float8_e5m2", (M, K)), Arg("b", IN, "float8_e5m2", (K, N)),
           Arg("c", OUT, "float32", (M, N))],
     grid=(M // BM, N // BN),
     reference=reference,

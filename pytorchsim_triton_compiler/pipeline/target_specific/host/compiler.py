@@ -16,14 +16,14 @@ class HostTarget(Stage):
     """The host: one pass per op family in the tpu's order (the layout converts, dots, reductions, lane indexes,
     distributed reductions, gathers, math, program ids, transfers; lower-math first refuses the math the tpu cannot
     compute), the accesses of the lane loops indexed by row after
-    them, the scratchpad's memory space erased, the strided accesses after (they address plain memory), then the
-    bf16 and fp8 values widened to f32 where they are read. PASSES start with legalize-vectors, which walks each
-    vector loop by chunks of a few host registers, then verify-no-extern-ops, which refuses an accelerator's own
-    instruction, then materialize-scratchpad-buffers, which makes the globals the tiles are, and
+    them, the scratchpad's memory space erased, the strided accesses after (they address plain memory). PASSES start
+    with legalize-float-types, which makes every bf16 and fp8 value and tile f32 (the transfers convert), then
+    legalize-vectors, which walks each vector loop by chunks of a few host registers, then verify-no-extern-ops,
+    which refuses an accelerator's own instruction, then materialize-scratchpad-buffers, which makes the globals the tiles are, and
     lower-runtime-attributes after it reads a gather's index tile from them."""
 
     CODEGEN = "host"
-    PASSES = (legalize_vectors, verify_no_extern_ops, materialize_scratchpad_buffers, lower_runtime_attributes,
-              lower_convert_layout, lower_dot, lower_reduction, lower_lane_id, lower_distributed_reduction,
+    PASSES = (legalize_float_types, legalize_vectors, verify_no_extern_ops, materialize_scratchpad_buffers,
+              lower_runtime_attributes, lower_convert_layout, lower_dot, lower_reduction, lower_lane_id, lower_distributed_reduction,
               lower_gather, lower_math, lower_program_id, lower_transfer, lower_lane_loop_accesses,
-              erase_scratchpad_space, lower_strided_load, lower_strided_store, legalize_float_types, verify_lowered_ops)
+              erase_scratchpad_space, lower_strided_load, lower_strided_store, verify_lowered_ops)

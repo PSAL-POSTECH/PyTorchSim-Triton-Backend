@@ -171,6 +171,7 @@ PASS  tests/cases/mechanism/ops/ops_dot_3d.py                        0
 PASS  tests/cases/mechanism/ops/ops_dot_constexpr_k.py               1.90735e-06
 PASS  tests/cases/mechanism/ops/ops_f16_elementwise.py               0
 PASS  tests/cases/mechanism/ops/ops_f32_matmul_short_tiles.py        1.90735e-06
+PASS  tests/cases/mechanism/ops/ops_fp8_roundtrip.py                 refused by design -- 8-bit float is not on this backend's path, and that is a decision rather than a 
 PASS  tests/cases/mechanism/ops/ops_func_pid_call.py                 0
 PASS  tests/cases/mechanism/ops/ops_lane_vector_past_bank.py         4.76837e-07
 PASS  tests/cases/mechanism/ops/ops_math_asinh_large_negative.py     4.76837e-07

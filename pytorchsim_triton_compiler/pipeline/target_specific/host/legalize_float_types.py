@@ -1,17 +1,16 @@
-"""host-legalize-float-types: a bf16 or fp8 value is widened to f32 where a cast or an op reads it and narrowed where one makes it,
-by QEMU's integer routines (softfloat f8_to_f32 / f32_to_f8, the misc unit's bf16_of). Memory keeps its width; fp8
-left in a type is i8, as tpu-legalize-float-types has it."""
+"""host-legalize-float-types, the target's first pass: every bf16 and 8-bit float value and scratchpad tile is f32,
+holding a value of its format. A convert to one is a rounding to it by QEMU's integer routines (softfloat f32_to_f8,
+the misc unit's bf16_of) that stays f32, a bf16 op's result is rounded so, and a convert from one is the value itself;
+DRAM keeps its width, and host-lower-transfer converts at the copies (widen, narrow)."""
 from mlir.dialects import arith
 from mlir.ir import (
-    DenseElementsAttr, F32Type, FloatAttr, InsertionPoint, IntegerAttr, IntegerType, MemRefType, Operation,
-    RankedTensorType, TypeAttr, VectorType)
+    DenseElementsAttr, F32Type, FloatAttr, InsertionPoint, IntegerAttr, IntegerType, MemRefType, VectorType)
 
 from ....support import fp8
+from ....support.bank_layout import in_scratchpad
 from ....support.ir_utils import walk
 
 EQ, NE, SLT, SGT, UGE = 0, 1, 2, 4, 9
-ARITH = ("arith.addf", "arith.subf", "arith.mulf", "arith.divf", "arith.remf", "arith.negf", "arith.maximumf",
-         "arith.minimumf", "arith.maxnumf", "arith.minnumf", "arith.cmpf", "arith.select")
 E4M3 = dict(mant=3, expmask=0xF, off=0x78, sd=20, scale=2.0 ** -9, nar_sd=16, hidden=0x80, nar_off=0x79, exp_max=0x0E,
             sig_ovf=0x0F, ovf=0x7F, nan=0x7F)
 E5M2 = dict(mant=2, expmask=0x1F, off=0x70, sd=21, scale=2.0 ** -16, nar_sd=17, hidden=0x40, nar_off=0x71, exp_max=0x1D,
@@ -127,9 +126,14 @@ def widen(x):
     are the f32's upper half)."""
     kind = _kind(x.type)
     bits = arith.BitcastOp(_like(x.type, _int(16 if kind == "bf16" else 8)), x).result
-    t = _like(x.type, _int(32))
+    return from_bits(bits, kind)
+
+
+def from_bits(bits, kind):
+    """The f32 value of the narrow float `kind` whose bits are the integer `bits` (scalar or vector), exactly."""
+    t = _like(bits.type, _int(32))
     b = arith.ExtUIOp(t, bits).result
-    f32 = _like(x.type, F32Type.get())
+    f32 = _like(bits.type, F32Type.get())
     if kind == "bf16":
         return arith.BitcastOp(f32, arith.ShLIOp(b, _k(b, 16)).result).result
     p = KINDS[kind]
@@ -149,101 +153,144 @@ def widen(x):
     return arith.BitcastOp(f32, got).result
 
 
-def narrow(x, kind):
-    """The narrow float `kind` of the f32 value `x`, as the bits QEMU's convert gives, as a value of that float type."""
+def to_bits(x, kind):
+    """The bits (an integer of the format's width, scalar or vector) of the f32 `x` rounded once to the narrow float
+    `kind`, as QEMU's convert gives them."""
     u = arith.BitcastOp(_like(x.type, _int(32)), x).result
-    bits = (arith.TruncIOp(_like(x.type, _int(16)), bf16_bits(u)).result if kind == "bf16"
-            else f8_bits(u, KINDS[kind]))
-    return arith.BitcastOp(_like(x.type, _narrow_type(kind)), bits).result
+    return arith.TruncIOp(_like(x.type, _int(16)), bf16_bits(u)).result if kind == "bf16" else f8_bits(u, KINDS[kind])
 
 
-def _narrow_type(kind):
-    import mlir.ir as ir
-    return {"bf16": ir.BF16Type, "f8E5M2": ir.Float8E5M2Type, "f8E4M3FN": ir.Float8E4M3FNType}[kind].get()
+def _round(x, kind):
+    """The f32 `x` rounded to the narrow float `kind`, kept f32."""
+    return from_bits(to_bits(x, kind), kind)
 
 
-def _as_f32(x, like):
-    """`x` (f16, f32, f64 or a narrow float) as f32 over the shape of `like`."""
-    f32 = _like(like, F32Type.get())
-    if _kind(x.type):
-        return widen(x)
+def _f32(x):
+    """`x` (f16, f32, f64, or a narrow float that is f32 already) as f32."""
     name = str(_elem(x.type))
-    if name == "f32":
+    if name in ("f32",) or name in KINDS:
         return x
+    f32 = _like(x.type, F32Type.get())
     return (arith.TruncFOp if name == "f64" else arith.ExtFOp)(f32, x).result
 
 
-def _cast(op):
+def _cast(op, kind_in, kind_out):
+    """An extf from a narrow float as its value (through f32 to f16 or f64), a truncf to one as the rounding to it;
+    `kind_in`, `kind_out` the narrow floats its operand and result were before any was rewritten."""
     src, res = op.operands[0], op.results[0]
     with InsertionPoint(op), op.location:
-        if op.name == "arith.extf" and _kind(src.type):
-            got = widen(src)
-            if str(_elem(res.type)) != "f32":
-                got = (arith.TruncFOp if str(_elem(res.type)) == "f16" else arith.ExtFOp)(res.type, got).result
-        elif op.name == "arith.truncf" and _kind(res.type):
-            got = narrow(_as_f32(src, res.type), _kind(res.type))
+        if op.name == "arith.extf" and kind_in:
+            name = str(_elem(res.type))
+            got = src if kind_out or name == "f32" else (
+                arith.TruncFOp if name == "f16" else arith.ExtFOp)(_like(res.type, _elem_f(name)), src).result
+        elif op.name == "arith.truncf" and kind_out:
+            got = _round(_f32(src), kind_out)
         else:
             return
     res.replace_all_uses_with(got)
     op.erase()
 
 
-def _op(op):
-    """A bf16 arithmetic op as f32 arithmetic, its narrow result narrowed again."""
-    kinds = [_kind(r.type) for r in op.results]
-    types = [_like(r.type, F32Type.get()) if k else r.type for r, k in zip(op.results, kinds)]
+def _elem_f(name):
+    import mlir.ir as ir
+    return {"f16": ir.F16Type, "f64": ir.F64Type}[name].get()
+
+
+def _bitcast(op, kind_in, kind_out):
+    """A bitcast between a narrow float and its bits: the bits of the f32 value, or the f32 value of the bits."""
+    src, res = op.operands[0], op.results[0]
+    if kind_in == kind_out:
+        return
+    if list(getattr(src.type, "shape", [])) != list(getattr(res.type, "shape", [])):
+        raise NotImplementedError(f"a bitcast of a narrow float that changes the vector's length: {op}")
     with InsertionPoint(op), op.location:
-        wide = [widen(v) if _kind(v.type) else v for v in op.operands]
-        new = Operation.create(op.name, results=types, operands=wide, attributes={a.name: a.attr for a in (op.attributes[i] for i in range(len(op.attributes)))})
-        for r, n, k in zip(op.results, new.results, kinds):
-            r.replace_all_uses_with(narrow(n, k) if k else n)
+        got = to_bits(src, kind_in) if kind_in else from_bits(src, kind_out)
+    res.replace_all_uses_with(got)
     op.erase()
 
 
-def _zeros(init):
-    """Whether `init`, a global's initial value, is a splat of zero: the bits of an fp8 zero are an i8 one."""
-    try:
-        value = DenseElementsAttr(init).get_splat_value()
-    except (TypeError, ValueError):
-        return False
-    for kind in (FloatAttr, IntegerAttr):
+_CONVERTS = ("arith.extf", "arith.truncf")
+_EXACT = ("arith.negf", "arith.maximumf", "arith.minimumf", "arith.maxnumf", "arith.minnumf", "arith.select",
+          "arith.cmpf", "arith.constant", "arith.bitcast", "arith.extf", "arith.truncf")
+
+
+_VECTOR_MATH = ("vector.reduction", "vector.multi_reduction", "vector.fma")
+
+
+def _rounded(op, kinds):
+    """A bf16 op's narrow results (`kinds`), computed on f32, rounded to bf16 again where they are read."""
+    for r, kind in zip(op.results, kinds):
+        if not kind:
+            continue
+        uses = [(u.owner, u.operand_number) for u in r.uses]
+        with InsertionPoint.after(op), op.location:
+            got = _round(r, kind)
+        for owner, k in uses:
+            owner.operands[k] = got
+
+
+def _constant(op, kind):
+    """A narrow float constant as the f32 one of its value; an 8-bit float one only zero, whose elements the bindings
+    do not read."""
+    res = op.results[0]
+    f32 = _like(res.type, F32Type.get())
+    attr = op.attributes["value"]
+    with InsertionPoint(op), op.location:
+        if kind != "bf16":
+            if not fp8.is_zero(attr):
+                raise fp8.Fp8Refused(f"a non-zero fp8 constant would be rounded by the compiler: {op}")
+            one = FloatAttr.get(F32Type.get(), 0.0)
+            value = DenseElementsAttr.get_splat(f32, one) if _vector(f32) else one
+        elif _vector(f32):
+            dense = DenseElementsAttr(attr)
+            value = (DenseElementsAttr.get_splat(f32, FloatAttr.get(F32Type.get(), FloatAttr(
+                dense.get_splat_value()).value)) if dense.is_splat else
+                DenseElementsAttr.get([float(x) for x in dense], type=f32))
+        else:
+            value = FloatAttr.get(F32Type.get(), FloatAttr(attr).value)
+        got = arith.ConstantOp(f32, value).result
+    res.replace_all_uses_with(got)
+    op.erase()
+
+
+def retyped(ty):
+    """`ty` with its narrow float element as f32: a value's type, or a scratchpad memref's; a DRAM memref keeps it."""
+    if not _kind(ty) and not (_vector(ty) and _kind(VectorType(ty).element_type)):
         try:
-            return kind(value).value == 0
+            mt = MemRefType(ty)
         except (TypeError, ValueError):
-            pass
-    return False
-
-
-def _globals(module):
-    """The memref.global of an fp8 element as the i8 one, its zero initial value included."""
-    for op in [o for o in walk(module.operation) if o.name == "memref.global"]:
-        ty = MemRefType(TypeAttr(op.attributes["type"]).value)
-        if fp8.holds_fp8(ty):
-            new = MemRefType(fp8.retyped(ty))
-            op.attributes["type"] = TypeAttr.get(new)
-            if "initial_value" in op.attributes:
-                if not _zeros(op.attributes["initial_value"]):
-                    raise fp8.Fp8Refused(f"an fp8 global with a value: {op}")
-                i8 = _int(8)
-                op.attributes["initial_value"] = DenseElementsAttr.get_splat(
-                    RankedTensorType.get(list(new.shape), i8), IntegerAttr.get(i8, 0))
+            return ty
+        if not in_scratchpad(ty) or not _kind(mt.element_type):
+            return ty
+        return MemRefType.get(list(mt.shape), F32Type.get(), mt.layout, mt.memory_space)
+    return _like(ty, F32Type.get())
 
 
 def run(module, **_):
-    """Every cast and bf16 op over a bf16 or an fp8 as integer and f32 ops; fp8 left in the types as i8."""
+    """Arithmetic on an 8-bit float refused; then every narrow float convert, bitcast, constant and bf16 op as f32 ops,
+    each by the narrow floats it read and made before any was rewritten, then every value and scratchpad tile of a
+    narrow float retyped to f32."""
     for op in walk(module.operation):
-        if op.name in ("arith.extf", "arith.truncf"):
-            _cast(op)
-        elif op.name in ARITH and any(_kind(v.type) == "bf16" for v in list(op.operands) + list(op.results)):
-            _op(op)
-    if not any(fp8.has_fp8(o) or (o.name == "memref.global" and fp8.holds_fp8(TypeAttr(o.attributes["type"]).value))
-               for o in walk(module.operation)):
-        return
-    fp8.rewrite_constants(module)
-    fp8.verify_no_fp8_arithmetic(module)
-    _globals(module)
-    fp8.rewrite_storage(module)
-    for op in [o for o in walk(module.operation) if o.name in ("arith.bitcast", "vector.bitcast")]:
-        if op.operands[0].type == op.results[0].type:
-            op.results[0].replace_all_uses_with(op.operands[0])
-            op.erase()
+        if (op.name.split(".")[0] in ("arith", "math") and op.name not in _CONVERTS + fp8.CARRIERS
+                and fp8.has_fp8(op)):
+            raise fp8.Fp8ArithmeticRefused(f"{op.name} on an 8-bit float: fp8 is converted, not computed on; widen "
+                                           f"it first: {op}")
+    work = [(op, [_kind(v.type) for v in op.operands], [_kind(r.type) for r in op.results])
+            for op in walk(module.operation)]
+    for op, kind_in, kind_out in [w for w in work if any(w[1] + w[2])]:
+        if op.name in _CONVERTS:
+            _cast(op, kind_in[0], kind_out[0])
+        elif op.name in ("arith.bitcast", "vector.bitcast"):
+            _bitcast(op, kind_in[0], kind_out[0])
+        elif op.name == "arith.constant":
+            _constant(op, kind_out[0])
+        elif (op.name.split(".")[0] in ("arith", "math") and op.name not in _EXACT) or op.name in _VECTOR_MATH:
+            _rounded(op, kind_out)
+    for op in walk(module.operation):
+        for r in op.results:
+            r.set_type(retyped(r.type))
+        for region in op.regions:
+            for block in region.blocks:
+                for a in block.arguments:
+                    a.set_type(retyped(a.type))
+    return module

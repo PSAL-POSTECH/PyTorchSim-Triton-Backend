@@ -2,7 +2,8 @@
 compute on it. Breaks if tpu-legalize-float-types lets an fp8 arith op through to the i8 retype, which would then add
 the bits as integers."""
 import sys, os
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__))))))
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 from pytorchsim_triton_compiler.contract.stop import Reason, Stop
 

@@ -52,6 +52,6 @@ SPEC = KernelSpec(
           Arg("s", OUT, "int64", (COLS,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
     # THE PATH IS THE CLAIM: a crossing for the sum's conversion, nothing for the collapse.
-    expect_ir={"passes/3-target-specific/02-tpu-lower-convert-layout.mlir": {'mode = "permute"': 0,
+    expect_ir={"passes/3-target-specific/03-tpu-lower-convert-layout.mlir": {'mode = "permute"': 0,
                                        'mode = "transpose"': 4}},
 )

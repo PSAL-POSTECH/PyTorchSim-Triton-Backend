@@ -1,13 +1,14 @@
-"""tpu-legalize-float-types: every convert to or from an 8-bit float as Zvfofp8min's instruction (format in vtype.altfmt,
-e8 = E4M3, e8alt = E5M2), then every fp8 left in a type retyped to i8. The vector unit only converts fp8: arithmetic on
-it is refused."""
+"""tpu-legalize-float-types, the target's first pass: every convert to or from an 8-bit float as explicit ops, each
+dot's 8-bit float operands named on it for lower_dot, then every fp8 left in a type retyped to i8. The vector unit
+only converts fp8: arithmetic on it is refused."""
 from ....support import fp8
 from ....support.fp8 import Fp8Refused
 
-_LMUL = {1: "mf8", 2: "mf4", 4: "mf2", 8: "m1", 16: "m2", 32: "m4", 64: "m8"}
-
-_UNARY_ASM = "li t0, {n}\nvsetvli zero, t0, {sew}, {lmul}, ta, ma\n{op} $0, $1"
-_UNARY_CONSTRAINTS = "=&^vr,^vr,~{t0}"
+# The isa extension of the official fp8 converts (Zvfofp8min); without it the v6e's E4M3FN rules hold.
+FP8_EXTENSION = "zvfofp8min"
+# The attributes a pytorchsim.dot carries for its fp8 A and B: "e4m3" or "e5m2".
+FP8_OPERAND_ATTRS = ("a_fp8", "b_fp8")
+_FORMATS = {"e8": "e4m3", "e8alt": "e5m2"}
 
 
 def run(module, *, subtarget, **_):
@@ -15,88 +16,148 @@ def run(module, *, subtarget, **_):
     from ....support.ir_utils import walk
     if not any(fp8.has_fp8(o) for o in walk(module.operation)):
         return module
-    vlen = subtarget.vlen_bits
-    _rewrite_converts(module, vlen)
+    _name_dot_operands(module)
+    _rewrite_converts(module, FP8_EXTENSION in subtarget.isa)
     fp8.rewrite_constants(module)
     fp8.verify_no_fp8_arithmetic(module)
     fp8.rewrite_storage(module)
+    for op in [o for o in walk(module.operation) if o.name == "vector.bitcast"]:
+        if op.operands[0].type == op.results[0].type:
+            op.results[0].replace_all_uses_with(op.operands[0])
+            op.erase()
     return module
 
 
-def _rewrite_converts(module, vlen):
-    """Every truncf/extf across an fp8 -> one Zvfp8 convert: f32 -> fp8 in one rounding
-    (vfncvt.f.f.q), f16 -> fp8 (vfncvt.f.f.w), fp8 -> f16 (vfwcvt.f.f.v) then extf to the rest."""
+def _name_dot_operands(module):
+    """Each dot's 8-bit float A and B named by its format (FP8_OPERAND_ATTRS), which the retype to i8 loses."""
+    import mlir.ir as ir
+    from ....dialect.pytorchsim import DotOp
+    from ....support.ir_utils import walk
+    for op in [o for o in walk(module.operation) if o.name == DotOp.OPERATION_NAME]:
+        for name, v in zip(FP8_OPERAND_ATTRS, op.operands[:2]):
+            sew = fp8.get_fp8_sew(ir.ShapedType(v.type).element_type)
+            if sew is not None:
+                op.attributes[name] = ir.StringAttr.get(_FORMATS[sew])
+
+
+def _rewrite_converts(module, official):
+    """Every extf/truncf across an fp8, through f32 (bf16 and f16 on its either side): with Zvfofp8min, its
+    instructions (fp8 <-> bf16, f32 -> fp8); without, the v6e's E4M3FN rules (_widen_e4m3, _narrow_e4m3), and an
+    E5M2 convert refused. An f64 one and a scalar one are refused."""
     import mlir.ir as ir
     from mlir.dialects import arith
     from ....support.ir_utils import walk
     todo = [o for o in walk(module.operation) if o.name in ("arith.truncf", "arith.extf")
-            and (fp8.get_fp8_vector(o.results[0]) or fp8.get_fp8_vector(o.operands[0]))]
+            and (fp8.holds_fp8(o.results[0].type) or fp8.holds_fp8(o.operands[0].type))]
     for op in todo:
         res, src = op.results[0], op.operands[0]
+        narrow = res if fp8.holds_fp8(res.type) else src
+        got = fp8.get_fp8_vector(narrow)
+        if got is None:
+            raise Fp8Refused(f"a scalar fp8 convert: the vector unit converts fp8 vectors: {op}")
+        n, sew = got
+        wide = ir.VectorType((src if narrow is res else res).type).element_type
+        if fp8.is_a(wide, ir.F64Type):
+            raise Fp8Refused(f"an f64 <-> fp8 convert: the vector unit has none: {op}")
+        if not official and sew != "e8":
+            raise Fp8Refused(f"an E5M2 convert on a machine whose isa does not name {FP8_EXTENSION}: the v6e "
+                             f"converts E4M3FN alone: {op}")
+        f32, bf16 = (ir.VectorType.get([n], t) for t in (ir.F32Type.get(), ir.BF16Type.get()))
+        i8 = ir.VectorType.get([n], ir.IntegerType.get_signless(8))
         with ir.InsertionPoint(op), op.location:
-            if fp8.get_fp8_vector(res):
-                n, sew = fp8.get_fp8_vector(res)
-                wide = ir.VectorType(src.type).element_type
-                if fp8.is_a(wide, ir.F32Type):
-                    bits = _build_convert(src, n, vlen, sew, "vfncvt.f.f.q", 4)
-                elif fp8.is_a(wide, ir.F16Type):
-                    bits = _build_convert(src, n, vlen, sew, "vfncvt.f.f.w", 2)
+            if narrow is src:
+                bits = _as_i8(src, i8)
+                if official:
+                    half = _convert(bf16, bits, sew)
+                    new = half if res.type == bf16 else _from_f32(arith.ExtFOp(f32, half).result, res.type)
                 else:
-                    raise Fp8Refused(f"{wide} -> fp8 has no one-rounding Zvfp8 convert: {op}")
-                new = fp8.build_from_i8(bits, res.type)
+                    new = _from_f32(_widen_e4m3(bits, f32), res.type)
             else:
-                n, sew = fp8.get_fp8_vector(src)
-                half = _build_convert(_build_as_i8(src), n, vlen, sew, "vfwcvt.f.f.v", 2,
-                                      to=ir.F16Type.get())
-                new = half if half.type == res.type else arith.ExtFOp(res.type, half).result
+                if official and fp8.is_a(wide, ir.BF16Type):
+                    bits = _convert(i8, src, sew)
+                else:
+                    x = src if fp8.is_a(wide, ir.F32Type) else arith.ExtFOp(f32, src).result
+                    bits = _convert(i8, x, sew) if official else _narrow_e4m3(x, i8)
+                new = _from_i8(bits, res.type)
         res.replace_all_uses_with(new)
         op.erase()
 
 
-def _build_convert(src, n, vlen, sew, op, ratio, to=None):
-    """One Zvfp8 convert of `src` (n elements); `ratio` is the wide side's bits over 8, and the
-    result is i8 unless `to` names the wide element type."""
-    return _build_asm([src], n, vlen, sew, op, 64 // ratio, to=to)
+def _convert(ty, x, sew):
+    from .pytorchsim_tpu import Fp8ConvertOp
+    return Fp8ConvertOp(ty, x, e5m2=(sew == "e8alt") or None).result
 
 
-def _build_asm(operands, n, vlen, sew, op, max_eighths, to=None):
-    """`op` under `vsetvli n, sew` as inline asm over scalable registers: each fixed operand inserted
-    at element 0, the fixed result extracted back. THE VSETVLI IS THE i8 SIDE's: a wide operand is the
-    same scalable count at a wider LMUL, so `max_eighths` keeps the widest within m8."""
-    import mlir.ir as ir
-    from mlir.dialects import llvm
-    eighths = _get_eighths(n, vlen)
-    if eighths > max_eighths:
-        raise Fp8Refused(f"an {n}-element fp8 {op} needs LMUL {eighths}/8 on the e8 side, and its "
-                         f"widest operand would pass m8")
-    i64 = ir.IntegerType.get_signless(64)
-    big = []
-    for v in operands:
-        sc = ir.VectorType.get([eighths], ir.VectorType(v.type).element_type, scalable=[True])
-        big.append(ir.Operation.create(
-            "llvm.intr.vector.insert", results=[sc], operands=[llvm.PoisonOp(sc).result, v],
-            attributes={"pos": ir.IntegerAttr.get(i64, 0)}).results[0])
-    out_elt = to if to is not None else ir.IntegerType.get_signless(8)
-    out_sc = ir.VectorType.get([eighths], out_elt, scalable=[True])
-    asm = _UNARY_ASM.format(n=n, sew=sew, lmul=_LMUL[eighths], op=op)
-    got = llvm.InlineAsmOp(out_sc, big, asm, _UNARY_CONSTRAINTS,
-                           has_side_effects=False, asm_dialect=0).res
-    return ir.Operation.create(
-        "llvm.intr.vector.extract", results=[ir.VectorType.get([n], out_elt)], operands=[got],
-        attributes={"pos": ir.IntegerAttr.get(i64, 0)}).results[0]
-
-
-def _get_eighths(n, vlen):
-    """The e8 side's LMUL in eighths for n elements: the scalable count k with vscale * k >= n."""
-    vscale, k = vlen // 64, 1
-    while vscale * k < n:
-        k *= 2
-    return k
-
-
-def _build_as_i8(v):
-    """`v`, an fp8 vector, as the i8 vector of its bits."""
-    import mlir.ir as ir
+def _as_i8(v, i8):
     from mlir.dialects import vector
-    vt = ir.VectorType(v.type)
-    return vector.BitCastOp(ir.VectorType.get(list(vt.shape), ir.IntegerType.get_signless(8)), v).result
+    return vector.BitCastOp(i8, v).result
+
+
+def _from_i8(v, ty):
+    from mlir.dialects import vector
+    return vector.BitCastOp(ty, v).result
+
+
+def _from_f32(x, ty):
+    """The f32 vector `x` as `ty`: itself, or truncf to bf16 or f16, exact for any fp8 value."""
+    from mlir.dialects import arith
+    return x if x.type == ty else arith.TruncFOp(ty, x).result
+
+
+def _splat(vt, value):
+    """`value` broadcast to `vt` from a scalar constant -- an int for an integer element (two's complement above
+    2^31), a float for a float one -- so tpu-legalize-vectors, cutting the vector, cuts it too."""
+    import mlir.ir as ir
+    from mlir.dialects import arith, vector
+    elt = vt.element_type
+    if isinstance(elt, ir.IntegerType):
+        bits = ir.IntegerType(elt).width
+        attr = ir.IntegerAttr.get(elt, value - (1 << bits) if value >= 1 << (bits - 1) else value)
+    else:
+        attr = ir.FloatAttr.get(elt, value)
+    return vector.BroadcastOp(vt, arith.ConstantOp(elt, attr).result).result
+
+
+def _widen_e4m3(bits, f32):
+    """E4M3FN bytes as the v6e widens them: the Misc unit's E4M3B11FNUZ unpack (y), then y * 16, -0 where y is a
+    NaN (0x80), and a NaN where |y| > 29 (0x7F, 0xFF)."""
+    import mlir.ir as ir
+    from mlir.dialects import arith
+    from ....support.vcix import bitcast
+    from .pytorchsim_tpu import MiscUnpackB11Op
+    vi = ir.VectorType.get(ir.VectorType(f32).shape, ir.IntegerType.get_signless(32))
+    y = MiscUnpackB11Op(f32, bits).result
+    mag = bitcast(arith.AndIOp(bitcast(y, vi), _splat(vi, 0x7FFFFFFF)).result, f32)
+    nan = arith.CmpFOp(arith.CmpFPredicate.UNE, y, y).result
+    z = arith.MulFOp(y, _splat(f32, 16.0)).result
+    big = arith.CmpFOp(arith.CmpFPredicate.OGT, mag, _splat(f32, 29.0)).result
+    z = arith.SelectOp(nan, _splat(f32, -0.0), z).result
+    return arith.SelectOp(big, _splat(f32, float("nan")), z).result
+
+
+def _narrow_e4m3(x, i8):
+    """The E4M3FN bytes of the f32 vector `x` as the v6e narrows, on its bits a: below 2^-6, |a| + 2^14 rounds it to a
+    subnormal code; else |a| rebiased, rounded to nearest even and shifted; a NaN, or |a| past 464, the NaN code; the
+    sign. No saturation."""
+    import mlir.ir as ir
+    from mlir.dialects import arith
+    from ....support.vcix import bitcast
+    vf = ir.VectorType(x.type)
+    vi = ir.VectorType.get(vf.shape, ir.IntegerType.get_signless(32))
+    a = bitcast(x, vi)
+    m = arith.AndIOp(a, _splat(vi, 0x7FFFFFFF)).result
+    high = arith.ShRUIOp(a, _splat(vi, 20)).result
+    sign = arith.AndIOp(a, _splat(vi, 0x80000000)).result
+    nan = arith.CmpFOp(arith.CmpFPredicate.UNE, x, x).result
+    sub = arith.AddFOp(bitcast(m, vf), _splat(vf, 16384.0)).result
+    lsb = arith.AndIOp(high, _splat(vi, 1)).result
+    normal = arith.AddIOp(m, _splat(vi, 0xC407FFFF)).result
+    small = arith.CmpIOp(arith.CmpIPredicate.slt, m, _splat(vi, 0x3C800000)).result
+    big = arith.CmpIOp(arith.CmpIPredicate.sge, m, _splat(vi, 0x43E80001)).result
+    sub = arith.AddIOp(bitcast(sub, vi), _splat(vi, 0xB9800000)).result
+    normal = arith.ShRUIOp(arith.AddIOp(normal, lsb).result, _splat(vi, 20)).result
+    code = arith.SelectOp(small, sub, normal).result
+    code = arith.SelectOp(big, _splat(vi, 127), code).result
+    code = arith.SelectOp(nan, _splat(vi, 127), code).result
+    code = arith.OrIOp(code, arith.ShRUIOp(sign, _splat(vi, 24)).result).result
+    return arith.TruncIOp(i8, code).result

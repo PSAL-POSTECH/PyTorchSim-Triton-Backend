@@ -29,6 +29,18 @@ def PyTorchSimTpu_MiscLaneIdxOp : PyTorchSimTpu_Op<"misc.lane_idx"> {
   let results = (outs AnyVectorOfAnyRank:$idx);
 }
 
+def PyTorchSimTpu_MiscUnpackB11Op : PyTorchSimTpu_Op<"misc.unpack_b11"> {
+  let summary = "Each byte of `bytes` read as an E4M3B11FNUZ and widened to f32, element by element (vunpack.c.0.f8e4m3b11).";
+  let arguments = (ins AnyVectorOfAnyRank:$bytes);
+  let results = (outs AnyVectorOfAnyRank:$wide);
+}
+
+def PyTorchSimTpu_Fp8ConvertOp : PyTorchSimTpu_Op<"fp8.convert"> {
+  let summary = "Zvfofp8min's convert of `x`, element by element: 8-bit floats (as i8) to bf16 (vfwcvtbf16.f.f.v), bf16 to them (vfncvtbf16.f.f.w) or f32 to them (vfncvt.f.f.q); `e5m2` names E5M2 (vtype.altfmt), else E4M3.";
+  let arguments = (ins AnyVectorOfAnyRank:$x, UnitAttr:$e5m2);
+  let results = (outs AnyVectorOfAnyRank:$y);
+}
+
 def PyTorchSimTpu_MiscMinimumOp : PyTorchSimTpu_Op<"misc.minimum"> {
   let summary = "The least of `lhs`' and `rhs`' f32 words, element by element over `vl`: a NaN if either is, -0 below +0 (vmin.f32).";
   let arguments = (ins AnyVectorOfAnyRank:$lhs, AnyVectorOfAnyRank:$rhs, AnyTypeOf<[I32, I64]>:$vl);

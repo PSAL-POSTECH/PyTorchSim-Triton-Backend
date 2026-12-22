@@ -24,6 +24,13 @@ XLU_REDUCE_FIELD = {"max": 0, "sum": 1, "min": 2}
 # xlu_push_reduce's field: [3] the unit (xlu0 or xlu1), LAST_FOLD the push closes its tile (examples/tpu/xlu.hpp).
 LAST_FOLD = 0x10
 
+# The Misc unit's unpack of E4M3B11FNUZ bytes to f32 (vunpack.c.0.f8e4m3b11): sf.vc.v.iv opcode 2, this immediate.
+UNPACK_B11_IMM = 10
+
+# Zvfofp8min's converts, by the element types they read: the instruction and the wide side's bits over 8.
+FP8_CONVERTS = {"i8": ("vfwcvtbf16.f.f.v", 2), "bf16": ("vfncvtbf16.f.f.w", 2), "f32": ("vfncvt.f.f.q", 4)}
+_LMUL = {1: "mf8", 2: "mf4", 4: "mf2", 8: "m1", 16: "m2", 32: "m4", 64: "m8"}
+
 # Each SFU function's sf.vc.v.iv (opcode, imm), and each EUP function's sfu_push field at 11:7 (examples/tpu/sfu.hpp
 # PUSHED).
 SFU_ENCODINGS = {"exp": (3, 0), "erf": (0, 0), "tanh": (1, 0), "sin": (2, 0), "cos": (2, 1), "log": (2, 2),
@@ -137,6 +144,70 @@ def _extreme(opcode):
     return lambda op: _replace(op, "vcix.v.sv", {"opcode": _int_attr(64, opcode)})
 
 
+def _unpack_b11(op):
+    """misc.unpack_b11: the bytes put first in a vector of words, sf.vc.v.iv opcode 2 UNPACK_B11_IMM over `vl` of
+    them, the f32 words it writes read back as many."""
+    import mlir.ir as ir
+    from mlir.dialects import vector
+    from ....support.vcix import bitcast, from_unit, unit_vector
+    x = op.operands[0]
+    n = ir.VectorType(x.type).shape[0]
+    u = unit_vector(n)
+    i8, i32 = ir.IntegerType.get_signless(8), ir.IntegerType.get_signless(32)
+    first = ir.Operation.create("vector.shuffle", results=[ir.VectorType.get([4 * u], i8)], operands=[x, x],
+                                attributes={"mask": ir.DenseI64ArrayAttr.get(list(range(n)) + [-1] * (4 * u - n))})
+    words = vector.BitCastOp(ir.VectorType.get([u], i32), first.results[0]).result
+    got = ir.Operation.create("vcix.v.iv", results=[ir.VectorType.get([u], i32)],
+                              operands=[words, _const(_int_attr(64, n))],
+                              attributes={"opcode": _int_attr(64, 2), "imm": _int_attr(32, UNPACK_B11_IMM)})
+    op.results[0].replace_all_uses_with(bitcast(from_unit(got.results[0], n), op.results[0].type))
+    op.erase()
+
+
+def _fp8_convert(op):
+    """fp8.convert: Zvfofp8min's instruction (FP8_CONVERTS) under one `vsetvli n` of the 8-bit side (e8, e8alt for
+    E5M2), as inline asm over scalable registers; a count that is no power of two padded to one for llc."""
+    import mlir.ir as ir
+    from mlir.dialects import llvm
+    x = op.operands[0]
+    n = ir.VectorType(x.type).shape[0]
+    insn, ratio = FP8_CONVERTS[str(ir.VectorType(x.type).element_type)]
+    out_elt = ir.VectorType(op.results[0].type).element_type
+    sew = "e8alt" if "e5m2" in op.attributes else "e8"
+    from ....contract import machine
+    vscale, eighths = machine.VLEN_BITS // 64, 1
+    while vscale * eighths < n:
+        eighths *= 2
+    if eighths > 64 // ratio:
+        raise NotImplementedError(f"an {n}-element {insn} needs LMUL {eighths}/8 on the 8-bit side, and its wide "
+                                  f"operand would pass m8: {op}")
+    i64 = ir.IntegerType.get_signless(64)
+    padded = 1 << (n - 1).bit_length()
+    sc = ir.VectorType.get([eighths], ir.VectorType(x.type).element_type, scalable=[True])
+    big = ir.Operation.create("llvm.intr.vector.insert", results=[sc],
+                              operands=[llvm.PoisonOp(sc).result, _padded(x, padded)],
+                              attributes={"pos": ir.IntegerAttr.get(i64, 0)}).results[0]
+    out_sc = ir.VectorType.get([eighths], out_elt, scalable=[True])
+    asm = f"li t0, {n}\nvsetvli zero, t0, {sew}, {_LMUL[eighths]}, ta, ma\n{insn} $0, $1"
+    got = llvm.InlineAsmOp(out_sc, [big], asm, "=&^vr,^vr,~{t0}", has_side_effects=False, asm_dialect=0).res
+    out = ir.Operation.create("llvm.intr.vector.extract", results=[ir.VectorType.get([padded], out_elt)],
+                              operands=[got], attributes={"pos": ir.IntegerAttr.get(i64, 0)}).results[0]
+    op.results[0].replace_all_uses_with(_padded(out, n))
+    op.erase()
+
+
+def _padded(v, n):
+    """The first n elements of fixed vector `v`, its element 0 again past its end (llvm.shufflevector); `v` itself
+    when it has n."""
+    import mlir.ir as ir
+    vt = ir.VectorType(v.type)
+    if vt.shape[0] == n:
+        return v
+    return ir.Operation.create(
+        "llvm.shufflevector", results=[ir.VectorType.get([n], vt.element_type)], operands=[v, v],
+        attributes={"mask": ir.DenseI32ArrayAttr.get([i if i < vt.shape[0] else 0 for i in range(n)])}).results[0]
+
+
 def _sfu(opcode, imm):
     return lambda op: _replace(op, "vcix.v.iv", {"opcode": _int_attr(64, opcode), "imm": _int_attr(32, imm)})
 
@@ -236,6 +307,8 @@ def _matmul_imm(op):
 #: unit op name -> its encoder, which replaces the op where it stands.
 TO_VCIX = {
     "pytorchsim_tpu.misc.lane_idx": _lane_idx,
+    "pytorchsim_tpu.misc.unpack_b11": _unpack_b11,
+    "pytorchsim_tpu.fp8.convert": _fp8_convert,
     "pytorchsim_tpu.misc.minimum": _extreme(0),
     "pytorchsim_tpu.misc.maximum": _extreme(1),
     **{f"pytorchsim_tpu.sfu.{fn}": _sfu(*code) for fn, code in SFU_ENCODINGS.items()},
