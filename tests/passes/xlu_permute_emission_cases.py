@@ -26,12 +26,14 @@ _DUMPS = {}
 
 
 def _after_cross_lane(kernel):
-    """The text of the IR right after the cross-lane move pass, compiled once per kernel."""
+    """The text of the IR right after the cross-lane move pass, compiled once per kernel on a machine whose loads
+    take a chunk's cycles (suite_target.priced_machine), so a copy is a move where it costs less."""
     if kernel not in _DUMPS:
         with tempfile.TemporaryDirectory() as d:
             w = os.path.join(d, "w")
             subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
-                            "--workdir", w, "--to", "target-specific"], check=False, capture_output=True)
+                            "--workdir", w, "--to", "target-specific"], check=False, capture_output=True,
+                           env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=suite_target.priced_machine(d)))
             out = [f for f in sorted(os.listdir(os.path.join(w, "passes/3-target-specific")))
                    if f.endswith("-tpu-lower-convert-layout.mlir")]
             _DUMPS[kernel] = open(os.path.join(w, "passes/3-target-specific", out[0])).read()

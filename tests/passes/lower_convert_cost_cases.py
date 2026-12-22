@@ -36,30 +36,29 @@ module attributes {{"ttg.threads-per-warp" = 128 : i32}} {{
 }}"""
 
 
-HOLD = 27    # cycles a DMA load holds the engine, on the machine these cases state
-
-
 def _lowered(g, d):
-    """gqa's repeat of each of 128 / g kv rows g times, d wide, through lower-convert-layout: (the moves,
-    the cut transfers' chunks, the transfers' destination shapes)."""
+    """gqa's repeat of each of 128 / g kv rows g times, d wide, through lower-convert-layout on the suite's machine
+    with its loads at suite_target.LOAD_CHUNK_CYCLES a chunk: (the moves, the cut transfers' chunks, the transfers'
+    destination shapes)."""
+    import copy
     from mlir.ir import MemRefType, Module
-    from pytorchsim_triton_compiler.contract import target
-    from pytorchsim_triton_compiler.driver import machine
-    said = target.load(os.environ["PYTORCHSIM_COMPILE_TARGET"]).as_dict()
-    machine._LAZY.clear()
-    machine._LAZY["SUBTARGET"] = target.parse(dict(said, dma_load_latency_cycles=HOLD), "<case>")
     kv = 128 // g
     m = Module.parse(_MOD.format(n=kv * d, kv=kv, g=g, d=d))
     moves, lower_one = [], lower_convert_layout._lower_one_xlu_move
+    said = machine.subtarget()
+    priced = copy.copy(said)
+    priced.dma_load_latency_cycles = suite_target.LOAD_CHUNK_CYCLES
 
     def record(*args):
         moves.append(args)
         return lower_one(*args)
     lower_convert_layout._lower_one_xlu_move = record
+    machine._LAZY["SUBTARGET"] = priced
     try:
-        lower_convert_layout.run(m, subtarget=machine.subtarget())
+        lower_convert_layout.run(m, subtarget=priced)
     finally:
         lower_convert_layout._lower_one_xlu_move = lower_one
+        machine._LAZY["SUBTARGET"] = said
     ops = list(walk(m.operation))
     moves = len(moves)
     tx = [o for o in ops if o.name == "pytorchsim.transfer"]
@@ -87,18 +86,12 @@ KERNEL = os.path.join(ROOT, "tests", "cases", "mechanism", "ops", "ops_xlu_all_g
 
 def _moves_on(rate_times):
     """(moves, cut transfers) in KERNEL's IR after lower-convert-layout, compiled for the suite's machine with
-    its RATE_KEY `rate_times` as high: a move is one pop of the unit's, each copy of this kernel one pop."""
+    its loads priced (suite_target.priced_machine) and its RATE_KEY `rate_times` as high: a move is one pop of the
+    unit's, each copy of this kernel one pop."""
     import subprocess
     import tempfile
-    import yaml
-    from pytorchsim_triton_compiler.contract import target
     with tempfile.TemporaryDirectory() as d:
-        src = target.resolve(os.environ["PYTORCHSIM_COMPILE_TARGET"])
-        m = yaml.safe_load(open(src))
-        m["dma_load_latency_cycles"] = HOLD
-        m["coprocessor"][RATE_KEY] = int(m["coprocessor"][RATE_KEY]) * rate_times
-        machine = os.path.join(d, os.path.basename(src))
-        yaml.safe_dump(m, open(machine, "w"))
+        machine = suite_target.priced_machine(d, **{RATE_KEY: rate_times})
         w = os.path.join(d, "w")
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), KERNEL,
                         "--workdir", w, "--to", "target-specific", "--dump-passes"], check=False,
