@@ -70,14 +70,19 @@ def _join_whole_loads(transfers, anchors, order):
     """Loads of whole tiles (no subtile_size) started in one block before any of them is read are one step's
     operands: each is waited where the first of them is needed, so compute never overlaps a step's own loads;
     only a subtiled load overlaps the compute, as a pipeline does. A load that is itself that first read (a
-    gather reading another's indices) starts after it, so it is no operand of that step."""
+    gather reading another's indices) starts after it, so it is no operand of that step. The step ends at the
+    next load the program starts: a load first read after that was read ahead for a later step, and is waited
+    at its own first read."""
     out, group = list(anchors), []
 
     def close():
         if group:
             first = min((anchors[i] for i in group), key=lambda a: order[a])
+            end = min((at for at, op in transfers if at > order[first] and pytorchsim.is_load(op.operation.opview)),
+                      default=None)
             for i in group:
-                out[i] = first
+                if end is None or order[anchors[i]] < end:
+                    out[i] = first
         group.clear()
 
     for i, (at, op) in enumerate(transfers):

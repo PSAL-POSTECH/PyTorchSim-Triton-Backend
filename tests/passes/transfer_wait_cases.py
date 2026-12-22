@@ -211,6 +211,49 @@ def whole_loads_started_together_are_waited_before_the_first_of_them_is_read():
     assert [o.name for o in ops] == [WaitOp.OPERATION_NAME] * 2 + ["affine.load"] * 2, [o.name for o in ops]
 
 
+_READ_AHEAD = """
+module {
+  memref.global "private" @a : memref<8x16xf32, 1>
+  memref.global "private" @b : memref<8x16xf32, 1>
+  memref.global "private" @c : memref<8x16xf32, 1>
+  func.func @f(%x: memref<65536xf32>) -> f32 {
+    %c0 = arith.constant 0 : index
+    %a = memref.get_global @a : memref<8x16xf32, 1>
+    %b = memref.get_global @b : memref<8x16xf32, 1>
+    %c = memref.get_global @c : memref<8x16xf32, 1>
+    "pytorchsim.transfer"(%x, %c0, %a, %c0, %c0) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : i64,
+        dram_stride = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
+        : (memref<65536xf32>, index, memref<8x16xf32, 1>, index, index) -> ()
+    "pytorchsim.transfer"(%x, %c0, %b, %c0, %c0) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : i64,
+        dram_stride = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
+        : (memref<65536xf32>, index, memref<8x16xf32, 1>, index, index) -> ()
+    %u = affine.load %a[0, 0] : memref<8x16xf32, 1>
+    "pytorchsim.transfer"(%x, %c0, %c, %c0, %c0) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : i64,
+        dram_stride = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
+        : (memref<65536xf32>, index, memref<8x16xf32, 1>, index, index) -> ()
+    %v = affine.load %b[0, 0] : memref<8x16xf32, 1>
+    %w = affine.load %c[0, 0] : memref<8x16xf32, 1>
+    %s = arith.addf %u, %v : f32
+    %r = arith.addf %s, %w : f32
+    return %r : f32
+  }
+}
+"""
+
+
+def a_load_read_ahead_for_the_next_step_is_not_waited_with_this_one():
+    """Breaks if a double-buffered loop loses its overlap: b is started with a but read only after the program
+    starts c, so it is the next step's and the compute on a must not wait for it."""
+    from mlir.ir import Module
+    module = Module.parse(_READ_AHEAD)
+    _KEPT.append(module)
+    place_transfer_waits.run(module)
+    ops = [o.name for o in ir_utils.walk(module.operation)
+           if o.name in (WaitOp.OPERATION_NAME, TransferOp.OPERATION_NAME, "affine.load")]
+    load, wait, read = TransferOp.OPERATION_NAME, WaitOp.OPERATION_NAME, "affine.load"
+    assert ops == [load, load, wait, read, load, wait, read, wait, read], ops
+
+
 _GATHER = """
 module {
   memref.global "private" @i : memref<8xi64, 1>
@@ -288,6 +331,7 @@ CASES = [a_whole_transfer_takes_one_wait_before_the_loop_that_reads_it,
          a_tile_both_arms_of_a_branch_read_is_waited_before_the_branch,
          a_gather_waits_after_it_starts_not_where_its_indices_are_read,
          whole_loads_started_together_are_waited_before_the_first_of_them_is_read,
+         a_load_read_ahead_for_the_next_step_is_not_waited_with_this_one,
          a_subtiled_transfer_takes_its_semaphore_and_one_wait_for_what_it_signals,
          a_subtiled_transfers_wait_lands_in_the_buffer_its_tile_views,
          a_looped_store_waits_before_the_next_trips_writer_and_once_more_before_its_free,
