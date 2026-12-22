@@ -64,6 +64,18 @@ class Target(abc.ABC):
     """The passes lower runs before the common ones: every pytorchsim op the target's units compute -> its
     own ops, and where they are issued; none here."""
 
+    TRANSPOSED_WEIGHTS = False
+    """Whether the matrix unit pushes weights transposed: the anchor then keeps a transposed B's K on the lanes
+    (its transposed-weights option) and the matmul lowering pushes it so."""
+
+    FP8_WEIGHTS = False
+    """Whether the matrix unit takes 8-bit float weights under wider inputs: fold_widen_into_dot then hands a dot
+    the 8-bit B its extf widened, and the matmul lowering pushes it in its own format."""
+
+    K_BOUND_WEIGHTS = False
+    """Whether the matrix unit's weights may be masked past a run-time row as they are pushed: fold_row_mask_into_dot
+    then hands a dot the tile a select by k < bound made zero past the bound, and its bound (the dot's k_bound)."""
+
     @property
     @abc.abstractmethod
     def DIALECT(self):

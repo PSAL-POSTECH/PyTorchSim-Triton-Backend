@@ -29,6 +29,9 @@ SAMPLE_OPEN = ".insn r CUSTOM_3, 0, 0x40, x0, x0, x0"
 tile id in a0 and its call in a1."""
 SAMPLE_CLOSE = ".insn r CUSTOM_3, 0, 0x41, x0, x0, x0"
 """gem5's RISC-V m5op dumpstats (funct7 M5OP_DUMP_STATS): closes the sample, one dump of stats.txt."""
+EDGE_TILE = -2
+"""The tile id of the empty sample the cycle binary takes before each call: what a sample's two markers cost
+alone (gem5 drains the pipeline on each, so every sample starts empty), taken off each tile of that call."""
 
 
 class SampleError(ValueError):
@@ -160,8 +163,22 @@ def rows(by_key, n_tiles):
     return [by_key[(t, c)] for c in range(CYCLE_CALLS) for t in range(n_tiles)]
 
 
+def _fewest_cycles(w):
+    """The fewest cycles a dump's units take its work in: each unit's admitted over its capacity a cycle."""
+    return max([-(-int(u["admitted"]) // int(u["capacity"])) for u in w["units"].values()
+                if u.get("capacity") and "admitted" in u] or [0])
+
+
 def read(m5out, n_tiles):
-    """The dumps of a cycle binary's gem5 run in `m5out`, one per row: every call of every tile."""
+    """The dumps of a cycle binary's gem5 run in `m5out`, one per row: every call of every tile, its cycles less
+    the cycles of its call's empty sample (EDGE_TILE) when the binary took one, never below what its units admit."""
     config = json.load(open(os.path.join(m5out, CONFIG)))
     with open(os.path.join(m5out, STATS)) as fh:
-        return rows(samples(fh.read(), issue_width(config), model_counters(config)), n_tiles)
+        by_key = samples(fh.read(), issue_width(config), model_counters(config))
+    edge = {c: by_key.pop((EDGE_TILE, c))["cycles"] for c in range(CYCLE_CALLS) if (EDGE_TILE, c) in by_key}
+    out = rows(by_key, n_tiles)
+    for w in out:
+        if w["call"] in edge:
+            w["cycles"] = max(w["cycles"] - edge[w["call"]], _fewest_cycles(w))
+            w["units"][ISSUE]["cycles"] = w["cycles"]
+    return out

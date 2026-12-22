@@ -109,10 +109,12 @@ def emit_ttir(spec):
 
 
 def anchor_options():
-    """The anchor's target option: the target's dialect, by which the plugin finds the reduces the target
-    lane-reduces (dialect/src/targets.cmake FOLDS); built here and handed to the worker."""
+    """The anchor's target options: the target's dialect, by which the plugin finds the reduces the target
+    lane-reduces (dialect/src/targets.cmake FOLDS), and whether its matrix unit pushes weights transposed;
+    built here and handed to the worker."""
     from .targets import target
-    return "target=%s" % target().DIALECT
+    t = target()
+    return "target=%s transposed-weights=%d" % (t.DIALECT, int(t.TRANSPOSED_WEIGHTS))
 
 
 def _convert(pm, passes, lanes, **_):

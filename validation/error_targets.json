@@ -8,6 +8,8 @@
     {"name": "GEMM", "suite": "gemm", "rest": true},
     {"name": "attention prefill", "suite": "attention", "match": {"kind": ["prefill"]}},
     {"name": "attention decode", "suite": "attention", "match": {"kind": ["decode"]}},
+    {"name": "RPA v3 decode, bf16 KV", "suite": "attention", "match": {"kind": ["rpa3_bf16_1seq", "rpa3_bf16_8seq"]}},
+    {"name": "RPA v3 decode, E4M3 KV", "suite": "attention", "match": {"kind": ["rpa3_e4m3_1seq", "rpa3_e4m3_8seq"]}},
     {"name": "vector softmax", "suite": "vector", "match": {"program": ["softmax"]}},
     {"name": "vector max", "suite": "vector", "match": {"program": ["max"]}},
     {"name": "vector sum", "suite": "vector", "match": {"program": ["sum"]}},

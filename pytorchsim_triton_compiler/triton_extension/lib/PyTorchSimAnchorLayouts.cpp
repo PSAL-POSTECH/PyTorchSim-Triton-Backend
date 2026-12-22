@@ -211,10 +211,19 @@ DenseSet<Operation *> turnedDots(ArrayRef<DotOp> dots, unsigned lanes) {
   return turned;
 }
 
+// Whether `v` is a tt.trans of a rank-2 tile, through layout conversions.
+bool isTransposedTile(Value v) {
+  while (auto cvt = v.getDefiningOp<ConvertLayoutOp>())
+    v = cvt.getSrc();
+  auto t = v.getDefiningOp<TransOp>();
+  return t && t.getType().getRank() == 2;
+}
+
 // The array takes A with K on the lanes, B and the product with N. A turned dot is computed as
 // C^T = B^T A^T: B is the array's A, A its B, and every operand has its first axis on the lanes,
-// the rows the reduce keeps there.
-void anchorDot(DotOp dot, unsigned lanes, bool turned) {
+// the rows the reduce keeps there. With `transposed` weights a B that is a transposed tile keeps K on
+// the lanes, as its tile had them before the transpose, and the unit pushes it transposed.
+void anchorDot(DotOp dot, unsigned lanes, bool turned, bool transposed) {
   OpBuilder b(dot);
   Location loc = dot.getLoc();
   auto ct = cast<RankedTensorType>(dot.getC().getType());
@@ -222,7 +231,11 @@ void anchorDot(DotOp dot, unsigned lanes, bool turned) {
   auto laid = [&](Value v) {
     return convertTo(b, loc, v, laneLayoutOf(cast<RankedTensorType>(v.getType()), axis, lanes));
   };
-  Value a = laid(dot.getA()), bv = laid(dot.getB());
+  Value a = laid(dot.getA());
+  Value bv = !turned && transposed && isTransposedTile(dot.getB())
+                 ? convertTo(b, loc, dot.getB(),
+                             laneLayoutOf(cast<RankedTensorType>(dot.getB().getType()), 0, lanes))
+                 : laid(dot.getB());
 
   Value c;
   if (isZeroSplat(dot.getC())) {
@@ -244,7 +257,7 @@ void anchorDot(DotOp dot, unsigned lanes, bool turned) {
                                     AffineMap::get(3, 0, {n, m}, b.getContext())});
     std::swap(a, bv);
   }
-  auto product = ::pytorchsim::DotOp::create(b, loc, c.getType(), a, bv, c, maps);
+  auto product = ::pytorchsim::DotOp::create(b, loc, c.getType(), a, bv, c, Value(), maps);
   auto back = ConvertLayoutOp::create(b, loc, dot.getType(), product.getResult());
   dot.replaceAllUsesWith(back.getResult());
   dot.erase();
@@ -766,7 +779,7 @@ public:
         return signalPassFailure();
     DenseSet<Operation *> turned = turnedDots(dots, lanes);
     for (DotOp d : dots)
-      anchorDot(d, lanes, turned.contains(d));
+      anchorDot(d, lanes, turned.contains(d), transposedWeights);
     for (ReshapeOp s : reshapes)
       anchorReorderReshape(s);
     for (CatOp c : cats)

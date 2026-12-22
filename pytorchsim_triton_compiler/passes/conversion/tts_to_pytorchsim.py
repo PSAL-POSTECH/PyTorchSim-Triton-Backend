@@ -1304,6 +1304,8 @@ def _get_fill_bits(other, elem_type):
     v = FloatAttr(attr).value
     if str(elem_type) == "bf16":
         return int.from_bytes(struct.pack("<f", v), "little") >> 16
+    if FloatType(elem_type).width == 8 and v == 0.0:
+        return 0x80 if struct.pack("<d", v)[7] & 0x80 else 0
     fmt = {16: "<e", 32: "<f", 64: "<d"}.get(FloatType(elem_type).width)
     if fmt is None:
         raise Fatal(f"`other=` on element type {elem_type} not supported "

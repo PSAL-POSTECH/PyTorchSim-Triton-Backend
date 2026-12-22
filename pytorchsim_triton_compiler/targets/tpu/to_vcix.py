@@ -5,7 +5,11 @@ TO_VCIX, which convert-to-vcix applies; opcodes and immediates are the Coprocess
 SECOND = 4      # a vmatprep of an input, not of weights; a vpop of the upper columns
 ADD = 8         # a vpop that adds the next array's rows (vpop.add of mxu0 and mxu1)
 LATCH = 4       # a vmatmul that first makes the staged weights the active
-FIRST_HALF, SECOND_HALF = 0x08, 0x10    # which half of the depth a vmatpush stages, at [4:3]
+LOWER = 8       # a vmatmul whose outputs go to the lower half's queue alone (no upper half to pop)
+XPOSE = 4       # a vmatpush whose weights are transposed (vmatpush.xpose): a lane a depth, a register's rows columns
+FIRST_HALF, SECOND_HALF = 0x08, 0x10    # which half of the depth (of the columns, transposed) a vmatpush stages
+# The discardable unit attribute lower_matmul sets on a transposed mxu.push.
+TRANSPOSED_ATTR = "pytorchsim_tpu.transposed"
 # An mxu op's `format` is the immediate's [1:0], with E5M2_RD set for the E5M2 of format 2: that bit is the
 # instruction's rd[4] (rd[3:0] the array), the immediate having no bit left for it.
 FORMAT_BITS, E5M2_RD = 0x3, 0x10
@@ -220,11 +224,13 @@ def _prep_imm(op):
 
 def _push_imm(op):
     half = SECOND_HALF if _bool(op.attributes["second_half"]) else FIRST_HALF
-    return _simm5((_int(op.attributes["format"]) & FORMAT_BITS) | half)
+    xpose = XPOSE if TRANSPOSED_ATTR in op.attributes else 0
+    return _simm5((_int(op.attributes["format"]) & FORMAT_BITS) | half | xpose)
 
 
 def _matmul_imm(op):
-    return (_int(op.attributes["format"]) & FORMAT_BITS) | (LATCH if _bool(op.attributes["latch"]) else 0)
+    return ((_int(op.attributes["format"]) & FORMAT_BITS) | (LATCH if _bool(op.attributes["latch"]) else 0)
+            | (LOWER if "lower" in op.attributes else 0))
 
 
 #: unit op name -> its encoder, which replaces the op where it stands.
@@ -233,6 +239,7 @@ TO_VCIX = {
     "pytorchsim_tpu.misc.pack": _pack,
     "pytorchsim_tpu.misc.unpack_lo": _unpack(8),
     "pytorchsim_tpu.misc.unpack_hi": _unpack(9),
+    "pytorchsim_tpu.misc.unpack_b11": _unpack(10),
     "pytorchsim_tpu.misc.minimum": _extreme(0),
     "pytorchsim_tpu.misc.maximum": _extreme(1),
     **{f"pytorchsim_tpu.sfu.{fn}": _sfu(*code) for fn, code in SFU_ENCODINGS.items()},

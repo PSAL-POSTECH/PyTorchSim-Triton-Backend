@@ -4,6 +4,7 @@ naming its commit on every row: python3 validation/measured.py ARCHIVE. The rows
 builds its kernel bundle for (validation/pytorchsim)."""
 import argparse
 import csv
+import json
 import os
 import subprocess
 
@@ -40,6 +41,33 @@ PICKS = (
 )
 
 
+#: vLLM TPU's ragged paged attention v3, one decode step over a paged KV cache: the archive's run and the copy here.
+RPA3 = ("runs/v6e/rpa3_kv/rpa3/rows.jsonl", "attention/tpu_v6e_rpa3_kv.csv")
+#: The most cached tokens a step reads, over its sequences, that is compared: 8 x 32768 takes a CI step past its limit.
+RPA3_TOKENS = 128 * 1024
+
+
+def rpa3_rows(path):
+    """The attention report's rows of the RPA v3 run at `path`: `kind` names the cache's type and the sequences, S the
+    tokens of each, the time is the decode kernel's (its RPAd op, median of 9 steps), not the step's."""
+    with open(path) as fh:
+        points = [json.loads(line) for line in fh]
+    rows = []
+    for p in points:
+        got, B, S, hq, hkv, d = p["variants"]["plain"], p["seqs"], p["kv_len"], p["hq"], p["hkv"], p["d"]
+        if B * S > RPA3_TOKENS:
+            continue
+        op, us = next((o, v[1]) for o, v in got["ops_us"].items() if o.startswith("RPAd"))
+        kv_bytes = {"bf16": 2, "e4m3": 1}[p["kv"]]
+        rows.append({"device": "v6e", "framework": "pallas", "op": "attention", "run_id": "v6e/rpa3_kv",
+                     "dtype_in": "bf16", "dtype_out": "bf16", "kind": f"rpa3_{p['kv']}_{B}seq", "Hq": hq, "Hkv": hkv,
+                     "S": S, "latency_ns": round(us * 1000), "kernel": op, "kernel_us": us,
+                     "step_us": got["median_us"], "flops": 4 * hq * d * S * B,
+                     "bytes": B * d * (2 * 2 * hq + kv_bytes * 2 * hkv * S), "status": got["status"],
+                     "trace": got["trace"]})
+    return rows
+
+
 def copy_archive(archive):
     """Copy each table's compared rows out of the checkout at `archive`, naming its commit."""
     commit = subprocess.check_output(["git", "-C", archive, "rev-parse", "--short=7", "HEAD"], text=True).strip()
@@ -48,11 +76,19 @@ def copy_archive(archive):
             rd = csv.DictReader(fh)
             rows = [dict(r, archive_repo=ARCHIVE_REPO, archive_commit=commit) for r in rd if keep(r)]
             cols = rd.fieldnames + ["archive_repo", "archive_commit"]
-        with open(os.path.join(HERE, dst), "w", newline="") as fh:
-            w = csv.DictWriter(fh, fieldnames=cols)
-            w.writeheader()
-            w.writerows(rows)
-        print(f"{len(rows)} rows of {src} at {commit} -> {dst}")
+        write(rows, cols, src, commit, dst)
+    src, dst = RPA3
+    rows = [dict(r, archive_repo=ARCHIVE_REPO, archive_commit=commit) for r in rpa3_rows(os.path.join(archive, src))]
+    write(rows, list(rows[0]), src, commit, dst)
+
+
+def write(rows, cols, src, commit, dst):
+    """The table `dst` here from `rows` of the archive's `src`."""
+    with open(os.path.join(HERE, dst), "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=cols)
+        w.writeheader()
+        w.writerows(rows)
+    print(f"{len(rows)} rows of {src} at {commit} -> {dst}")
 
 
 if __name__ == "__main__":

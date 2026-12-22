@@ -5,8 +5,7 @@ from ...contract.stop import Reason, Refusal
 
 _LMUL = {1: "mf8", 2: "mf4", 4: "mf2", 8: "m1", 16: "m2", 32: "m4", 64: "m8"}
 
-_UNARY_ASM = "li t0, {n}\nvsetvli zero, t0, {sew}, {lmul}, ta, ma\n{op} $0, $1"
-_UNARY_CONSTRAINTS = "=&^vr,^vr,~{t0}"
+_VSETVLI_ASM = "li t0, {n}\nvsetvli zero, t0, {sew}, {lmul}, ta, ma"
 
 _CARRIERS = ("arith.select", "arith.bitcast", "arith.constant")
 
@@ -35,33 +34,91 @@ def run(module, *, subtarget):
 
 def _rewrite_converts(module, vlen):
     """Every truncf/extf across an fp8 -> one Zvfp8 convert: f32 -> fp8 in one rounding
-    (vfncvt.f.f.q), f16 -> fp8 (vfncvt.f.f.w), fp8 -> f16 (vfwcvt.f.f.v) then extf to the rest."""
+    (vfncvt.f.f.q), f16 -> fp8 (vfncvt.f.f.w), fp8 -> f16 (vfwcvt.f.f.v) then extf to the rest;
+    a run of alike converts (_get_runs) is one inline asm under one vsetvli, at the run's last."""
     import mlir.ir as ir
-    from mlir.dialects import arith
     from ..utils.ir_utils import walk
     todo = [o for o in walk(module.operation) if o.name in ("arith.truncf", "arith.extf")
             and (_get_fp8_vector(o.results[0]) or _get_fp8_vector(o.operands[0]))]
-    for op in todo:
-        res, src = op.results[0], op.operands[0]
-        with ir.InsertionPoint(op), op.location:
-            if _get_fp8_vector(res):
-                n, sew = _get_fp8_vector(res)
-                wide = ir.VectorType(src.type).element_type
-                if _is_a(wide, ir.F32Type):
-                    bits = _build_convert(src, n, vlen, sew, "vfncvt.f.f.q", 4)
-                elif _is_a(wide, ir.F16Type):
-                    bits = _build_convert(src, n, vlen, sew, "vfncvt.f.f.w", 2)
-                else:
-                    raise Fp8Refused(f"{wide} -> fp8 has no one-rounding Zvfp8 convert: {op}")
-                new = _build_from_i8(bits, res.type)
-            else:
-                n, sew = _get_fp8_vector(src)
-                half = _build_convert(_build_as_i8(src), n, vlen, sew, "vfwcvt.f.f.v", 2,
-                                      to=ir.F16Type.get())
-                new = half if half.type == res.type else arith.ExtFOp(res.type, half).result
-        res.replace_all_uses_with(new)
-        op.erase()
+    for run in _get_runs(todo, vlen):
+        op, n, sew, ratio, to = _get_convert(run[0])
+        last = run[-1]
+        with ir.InsertionPoint(last), last.location:
+            srcs = [o.operands[0] if to is None else _build_as_i8(o.operands[0]) for o in run]
+            outs = _build_asm(srcs, n, vlen, sew, op, 64 // ratio, to=to)
+            news = [_build_from_i8(v, o.results[0].type) if to is None else
+                    v if v.type == o.results[0].type else _widen_half(v, o.results[0].type)
+                    for o, v in zip(run, outs)]
+        for o, new in zip(run, news):
+            o.results[0].replace_all_uses_with(new)
+            o.erase()
 
+
+def _get_convert(op):
+    """(instruction, elements, vsetvli element, wide bits over 8, f16 for a widening else None) of
+    an fp8 truncf/extf, the key under which converts share one vsetvli."""
+    import mlir.ir as ir
+    res, src = op.results[0], op.operands[0]
+    if not _get_fp8_vector(res):
+        n, sew = _get_fp8_vector(src)
+        return "vfwcvt.f.f.v", n, sew, 2, ir.F16Type.get()
+    n, sew = _get_fp8_vector(res)
+    wide = ir.VectorType(src.type).element_type
+    if _is_a(wide, ir.F32Type):
+        return "vfncvt.f.f.q", n, sew, 4, None
+    if _is_a(wide, ir.F16Type):
+        return "vfncvt.f.f.w", n, sew, 2, None
+    raise Fp8Refused(f"{wide} -> fp8 has no one-rounding Zvfp8 convert: {op}")
+
+
+def _get_registers(op, vlen):
+    """The vector registers an fp8 convert's operand and result take in its asm, each at its own LMUL."""
+    _, n, _, ratio, _ = _get_convert(op)
+    eighths = _get_eighths(n, vlen)
+    return sum(max(1, eighths * r // 8) for r in (1, ratio))
+
+
+def _get_runs(todo, vlen):
+    """`todo` (program order) in runs that one vsetvli serves: alike converts in one block, each
+    earlier one's result read only after the run's last, where the run is built, and no more of them
+    than the vector registers hold: one asm's operands are all live at once."""
+    from ...driver.machine import VECTOR_REGISTERS
+    runs = []
+    for op in todo:
+        run = runs[-1] if runs else None
+        if (run and _get_convert(run[0]) == _get_convert(op)
+                and (len(run) + 1) * _get_registers(op, vlen) <= VECTOR_REGISTERS
+                and all(_is_read_after(o, op) for o in run)):
+            run.append(op)
+        else:
+            runs.append([op])
+    return runs
+
+
+def _is_read_after(op, last):
+    """Is `op` in `last`'s block, and every reader of its result (or the op of that block holding
+    the reader) after `last`?"""
+    block = last.operation.block
+    if op.operation.block != block:
+        return False
+    for use in op.results[0].uses:
+        p = getattr(use.owner, "operation", use.owner)
+        while p is not None and (p.parent is None or p.block != block):
+            p = p.parent
+        if p is None or not last.operation.is_before_in_block(p):
+            return False
+    return True
+
+
+
+def _widen_half(half, to):
+    """f16 `half` as type `to`: extf, or for bf16 extf to f32 then truncf, exact for any fp8 value."""
+    import mlir.ir as ir
+    from mlir.dialects import arith
+    if not _is_a(ir.VectorType(to).element_type, ir.BF16Type):
+        return arith.ExtFOp(to, half).result
+    wide = arith.ExtFOp(ir.VectorType.get(ir.VectorType(to).shape, ir.F32Type.get()), half).result
+    return arith.TruncFOp(to, wide).result
 
 def _rewrite_constants(module):
     """Every fp8 zero constant, scalar or vector -> the i8 zero, bitcast back. Any other value would be
@@ -124,16 +181,10 @@ def _rewrite_storage(module):
                 raise Fp8Refused(f"an fp8 value in attribute {name} has no i8 spelling here: {op}")
 
 
-def _build_convert(src, n, vlen, sew, op, ratio, to=None):
-    """One Zvfp8 convert of `src` (n elements); `ratio` is the wide side's bits over 8, and the
-    result is i8 unless `to` names the wide element type."""
-    return _build_asm([src], n, vlen, sew, op, 64 // ratio, to=to)
-
-
 def _build_asm(operands, n, vlen, sew, op, max_eighths, to=None):
-    """`op` under `vsetvli n, sew` as inline asm over scalable registers: each fixed operand inserted
-    at element 0, the fixed result extracted back. THE VSETVLI IS THE i8 SIDE's: a wide operand is the
-    same scalable count at a wider LMUL, so `max_eighths` keeps the widest within m8."""
+    """`op` on each fixed operand under one `vsetvli n, sew`, one inline asm over scalable registers; the
+    fixed results, one per operand. THE VSETVLI IS THE i8 SIDE's: a wide operand is the same scalable count
+    at a wider LMUL, so `max_eighths` keeps the widest within m8."""
     import mlir.ir as ir
     from mlir.dialects import llvm
     eighths = _get_eighths(n, vlen)
@@ -141,20 +192,44 @@ def _build_asm(operands, n, vlen, sew, op, max_eighths, to=None):
         raise Fp8Refused(f"an {n}-element fp8 {op} needs LMUL {eighths}/8 on the e8 side, and its "
                          f"widest operand would pass m8")
     i64 = ir.IntegerType.get_signless(64)
+    padded = 1 << (n - 1).bit_length()
     big = []
     for v in operands:
         sc = ir.VectorType.get([eighths], ir.VectorType(v.type).element_type, scalable=[True])
         big.append(ir.Operation.create(
-            "llvm.intr.vector.insert", results=[sc], operands=[llvm.PoisonOp(sc).result, v],
+            "llvm.intr.vector.insert", results=[sc], operands=[llvm.PoisonOp(sc).result, _shuffle(v, padded)],
             attributes={"pos": ir.IntegerAttr.get(i64, 0)}).results[0])
     out_elt = to if to is not None else ir.IntegerType.get_signless(8)
     out_sc = ir.VectorType.get([eighths], out_elt, scalable=[True])
-    asm = _UNARY_ASM.format(n=n, sew=sew, lmul=_LMUL[eighths], op=op)
-    got = llvm.InlineAsmOp(out_sc, big, asm, _UNARY_CONSTRAINTS,
-                           has_side_effects=False, asm_dialect=0).res
+    k = len(big)
+    asm = "\n".join([_VSETVLI_ASM.format(n=n, sew=sew, lmul=_LMUL[eighths])]
+                    + [f"{op} ${i}, ${k + i}" for i in range(k)])
+    constraints = ",".join(["=&^vr"] * k + ["^vr"] * k + ["~{t0}"])
+    ty = out_sc if k == 1 else ir.Type.parse(f"!llvm.struct<({', '.join([str(out_sc)] * k)})>")
+    got = llvm.InlineAsmOp(ty, big, asm, constraints, has_side_effects=False, asm_dialect=0).res
+    scs = [got] if k == 1 else [ir.Operation.create(
+        "llvm.extractvalue", results=[out_sc], operands=[got],
+        attributes={"position": ir.DenseI64ArrayAttr.get([i])}).results[0] for i in range(k)]
+    outs = []
+    for v in scs:
+        out = ir.Operation.create(
+            "llvm.intr.vector.extract", results=[ir.VectorType.get([padded], out_elt)], operands=[v],
+            attributes={"pos": ir.IntegerAttr.get(i64, 0)}).results[0]
+        outs.append(_shuffle(out, n))
+    return outs
+
+
+def _shuffle(v, n):
+    """The first n elements of fixed vector `v`, repeating its element 0 past its end (llvm.shufflevector); `v`
+    itself when it has n: a power-of-two count is what llc can insert into or extract from a scalable register."""
+    import mlir.ir as ir
+    vt = ir.VectorType(v.type)
+    if vt.shape[0] == n:
+        return v
+    mask = [i if i < vt.shape[0] else 0 for i in range(n)]
     return ir.Operation.create(
-        "llvm.intr.vector.extract", results=[ir.VectorType.get([n], out_elt)], operands=[got],
-        attributes={"pos": ir.IntegerAttr.get(i64, 0)}).results[0]
+        "llvm.shufflevector", results=[ir.VectorType.get([n], vt.element_type)], operands=[v, v],
+        attributes={"mask": ir.DenseI32ArrayAttr.get(mask)}).results[0]
 
 
 def _get_eighths(n, vlen):
@@ -256,10 +331,16 @@ def _is_a(ty, cls):
 
 
 def _is_zero(attr):
-    """Is this float constant (scalar or dense) zero everywhere?"""
+    """Is this float constant (scalar or dense) zero everywhere? An 8-bit float dense one, whose elements the
+    bindings do not read, by its splat value."""
     import mlir.ir as ir
     try:
         return all(float(x) == 0.0 for x in ir.DenseFPElementsAttr(attr))
+    except (TypeError, ValueError):
+        pass
+    try:
+        dense = ir.DenseElementsAttr(attr)
+        return dense.is_splat and float(ir.FloatAttr(dense.get_splat_value()).value) == 0.0
     except (TypeError, ValueError):
         pass
     try:

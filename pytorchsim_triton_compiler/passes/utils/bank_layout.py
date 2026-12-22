@@ -277,11 +277,15 @@ def bank_depth(v, lanes):
 
 
 def _is_one_run_per_lane(subview, lanes):
+    """Whether a lane's elements of `subview` are one run: its lane dim the source's whole first dim from 0 (unit
+    dims a rank-reducing subview drops aside), and every other dim contiguous inside the lane."""
     from mlir.ir import MemRefType
     src, res = subview.operands[0], subview.results[0]
     shape = list(MemRefType(res.type).shape)
     so = strides_and_offset(res)
-    if (so is None or len(shape) != len(MemRefType(src.type).shape) or not shape
+    sizes = int_array(subview.attributes["static_sizes"])
+    if (so is None or not shape or len(shape) > len(MemRefType(src.type).shape)
+            or (len(shape) < len(sizes) and (not sizes or sizes[0] != shape[0]))
             or int_array(subview.attributes["static_offsets"])[0] != 0
             or shape[0] > lanes):
         return False

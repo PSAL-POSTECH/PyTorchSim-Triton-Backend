@@ -193,15 +193,15 @@ def _descriptor_count(word, dma):
                      for d, (l, h) in enumerate(zip(lo, hi)))
 
 
-def ir_branch_tiles(workdir):
-    """The tile ids the post-vcix IR stamps on an op inside a branch's region: a tile the TOG emits
-    only when the run's data or ids take that arm."""
+def ir_conditional_tiles(workdir):
+    """The tile ids the post-vcix IR stamps on an op inside a branch's region, or inside a loop whose trip
+    count is no constant: a tile the TOG emits only when the run's data or ids take that arm or that loop."""
     path = os.path.join(workdir, "09-custom.mlir")
     if not os.path.isfile(path):
         return set()
     import mlir.ir as ir
     from pytorchsim_triton_compiler.dialect import pytorchsim
-    from pytorchsim_triton_compiler.passes.utils.ir_utils import walk
+    from pytorchsim_triton_compiler.passes.utils.ir_utils import trip_count, walk
     from pytorchsim_triton_compiler.togsim.build_tog import TILE_ID
     ctx = ir.Context()
     ctx.allow_unregistered_dialects = True
@@ -212,7 +212,8 @@ def ir_branch_tiles(workdir):
             if TILE_ID not in op.attributes:
                 continue
             p = op.parent
-            while p is not None and pytorchsim.branch_controls(p) is None:
+            while p is not None and pytorchsim.branch_controls(p) is None \
+                    and not (pytorchsim.is_loop(p) and trip_count(p) is None):
                 p = p.parent
             if p is not None:
                 out.add(ir.IntegerAttr(op.attributes[TILE_ID]).value)
@@ -341,11 +342,13 @@ def check(workdir):
     held_buffers = {c["held_buffer"] for c in copies}
     bad += [p for c in copies for p in copy_node_problems(workdir, c, args)]
     every = ir_transfers(workdir) or []
-    bad += [f"the copy node holds arg {a}, and the IR moves it by {n} transfers, not one load"
-            for a in held_args for n in [sum(t["arg"] == a for t in every)]
-            if n != 1 or any(t["arg"] == a and t["dir"] != 0 for t in every)]
     chip = kernel_object.on_chip(manifest)
     chip_args, chip_buffers = set(chip["args"]), set(chip["buffers"])
+    bad += [f"the copy node holds arg {a}, and the IR moves it by {n} transfers, not one load"
+            for a in held_args - chip_args for n in [sum(t["arg"] == a for t in every)]
+            if n != 1 or any(t["arg"] == a and t["dir"] != 0 for t in every)]
+    bad += [f"the graph prefetches arg {a}, and the IR stores to it" for a in held_args & chip_args
+            if any(t["arg"] == a and t["dir"] != 0 for t in every)]
     transfers = [t for t in every if t["arg"] not in held_args | chip_args]
     bad += [f"the TOG loads arg {e['arg']}, which its copy node holds" for e in events
             if e["op"] == "dma" and e["dir"] == 0 and e["arg"] in held_args]
@@ -518,10 +521,10 @@ def check(workdir):
                        f"{table[t]} in tile_types.json")
         if not e["read"] and not e["write"]:
             notes.append(f"tile {t} reads nothing and writes nothing")
-    armed = ir_branch_tiles(workdir)
+    conditional = ir_conditional_tiles(workdir)
     for t in range(len(table)):
-        if t not in seen and t in armed:
-            notes.append(f"tile {t} sits in a branch arm this run never took")
+        if t not in seen and t in conditional:
+            notes.append(f"tile {t} sits in a branch arm or a loop this run never took")
         elif t not in seen:
             bad.append(f"tile {t} is in tile_types.json and never emitted")
 

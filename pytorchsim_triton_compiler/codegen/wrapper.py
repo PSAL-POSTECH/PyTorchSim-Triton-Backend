@@ -7,6 +7,7 @@ from ..contract.kernel_object import (
     CYCLE_CALL_GLOBAL, CYCLE_CALLS, FROM_ZERO_ALIGNMENT, PROGRAM_KEY_SHIFT, RUNTIME_ATTRIBUTE_PROGRAM_ID,
     RUNTIME_ATTRIBUTE_TABLE_HASH, RUNTIME_ATTRIBUTE_WRITE, TENSOR_ADDRS_FILE, TOGSIM_VERSION_NUMBER,
     TRAILING_GRID_PARAMS, parameters, runtime_scalars)
+from ..contract.gem5_samples import EDGE_TILE, SAMPLE_CLOSE, SAMPLE_OPEN
 from ..contract.kernel_spec import is_read, is_written
 from ..passes.conversion.pytorchsim_to_llvm import (
     KERNEL_SECTION, SPAD_POISON_BYTES_SYMBOL, SPAD_POISON_WORD_SYMBOL)
@@ -251,8 +252,11 @@ def generate(spec, subtarget, single_program=False, poisoned=False, runtime_attr
         *([f"    pytorchsim_runtime_attribute_key = {_program_key()};",
            f"    {RUNTIME_ATTRIBUTE_WRITE}(0x{RUNTIME_ATTRIBUTE_PROGRAM_ID:x}u, 0, 0);"] if records else []),
         *([f"    for ({CYCLE_CALL_GLOBAL} = 0; {CYCLE_CALL_GLOBAL} < {CYCLE_CALLS}; "
-            f"++{CYCLE_CALL_GLOBAL})"] if single_program else []),
+            f"++{CYCLE_CALL_GLOBAL}) {{",
+           f"      __asm__ volatile(\"li a0, {EDGE_TILE}\\n\\tmv a1, %0\\n\\t{SAMPLE_OPEN}\\n\\t{SAMPLE_CLOSE}\" "
+           f":: \"r\"({CYCLE_CALL_GLOBAL}) : \"a0\", \"a1\", \"memory\");"] if single_program else []),
         f"    {spec.name}({_call_args(spec)});",
+        *(["    }"] if single_program else []),
         "  }",
         "",
     ]

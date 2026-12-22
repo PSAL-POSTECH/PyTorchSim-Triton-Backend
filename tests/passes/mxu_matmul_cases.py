@@ -122,7 +122,8 @@ def a_bf16_dot_of_k_128_stages_the_first_half_and_latches_once():
     """K = 128 a block, eight registers a group: one pair into the first half of the depth (format 3). K walks
     two blocks, peeled into two dots (_peel_k_loops); M = 128 is one input a dot, which latches.
 
-    Its 128 rows are two pops of 64 a half of the columns."""
+    Its 128 rows are two pops of 64 of the lower half of the columns: N is no wider than the lanes, so its
+    vmatmul leaves no upper half and none is popped."""
     dumps, ops, _, names, _, _ = _lowered(BF16, MXU)
     assert "01-convert-pytorchsim-to-pytorchsim-tpu.mlir" in dumps, dumps
     count = collections.Counter(ops)
@@ -131,7 +132,7 @@ def a_bf16_dot_of_k_128_stages_the_first_half_and_latches_once():
     assert not any(name == PUSH and second for name, _, second in ops), count
     assert count[(PREP, bf16, True)] == dots, count
     assert count[(MATMUL, bf16, True)] == dots and count[(MATMUL, bf16, False)] == 0, count
-    assert count[(POP, 0, False)] == 2 * dots and count[(POP, 0, True)] == 2 * dots, count
+    assert count[(POP, 0, False)] == 2 * dots and count[(POP, 0, True)] == 0, count
     assert "vcix.i" not in names, "a compute marker on the matrix unit"
 
 
@@ -151,15 +152,15 @@ def an_operand_of_one_register_takes_no_vmatprep_and_no_upper_half():
 
 def an_int8_dot_is_format_1_throughout_and_pops_int32():
     """An int8 dot (i8 x i8 -> i32): every vmatprep, vmatpush, vmatmul and vpop of format 1, four int8 rows a
-    word in and int32 out, added into C as integers; K walks two blocks, one latch a dot; on pytorchsim_tpuv3
-    the same with no vmatprep and no upper half."""
+    word in and int32 out, added into C as integers; K walks two blocks, one latch a dot; N no wider than the
+    lanes, so no upper half is popped; on pytorchsim_tpuv3 the same with no vmatprep."""
     int8 = mxu_pass.FORMAT_INT8
     for machine, regs in ((MXU, 2), (V3, 1)):
         _, ops, _, names, _, _ = _lowered(INT8, machine)
         count = collections.Counter(ops)
         assert ops and all(fmt == int8 for _, fmt, _ in ops), count
         assert count[(MATMUL, int8, True)] == 2 and count[(MATMUL, int8, False)] == 0, count
-        assert count[(POP, int8, False)] > 0 and count[(POP, int8, True)] == (regs - 1) * count[(POP, int8, False)], count
+        assert count[(POP, int8, False)] > 0 and count[(POP, int8, True)] == 0, count
         assert (count[(PREP, int8, False)] > 0) == (regs > 1), count
         assert "arith.addf" not in names and "arith.addi" in names, sorted(names)
 
@@ -250,15 +251,16 @@ def the_next_panel_is_staged_among_the_inputs_of_the_one_in_use():
 
 def a_panel_with_fewer_inputs_than_pairs_is_pushed_once():
     """bf16, M = 32, K = 2048: a group of two registers (32 rows, M's), one input a panel, eight
-    panels of 8 pairs. As the program runs, every panel is 8 pushes, at most one after each input
-    that latches nothing, the rest before the next latch. Breaks if a looped K pair pushes the panel
-    the pair before already staged."""
+    panels of 8 pairs. As the program runs, every panel is 4 pushes (64 weight rows each, as the v6e
+    stages a 64 x 128 tile under inputs of fewer rows), at most one after each input that latches
+    nothing, the rest before the next latch. Breaks if a looped K pair pushes the panel the pair before
+    already staged."""
     ops = [(name, flag) for name, _, flag, _ in _ran(FEW) if name != POP]
     latches = [k for k, (name, latch) in enumerate(ops) if name == MATMUL and latch]
     assert len(latches) == 8, latches
     pushes = [sum(1 for name, _ in ops[a:b] if name == PUSH)
               for a, b in zip([0] + latches, latches)]
-    assert pushes == [8] * 8, pushes
+    assert pushes == [4] * 8, pushes
     for a, b in zip(latches, latches[1:]):
         inputs = [k for k in range(a, b) if ops[k][0] == MATMUL]
         for k, nxt in zip(inputs, inputs[1:]):
@@ -324,36 +326,37 @@ def _after_mxu(kernel):
 
 
 def a_k_short_of_a_lane_tile_pushes_zero_weights_and_zeroes_a_s_lanes_past_it():
-    """bf16 K = 32 of 128: a panel is 8 pushes of 16 rows, the first two reading B and the 6 past K the
-    zero register; every input's lanes past K are selected to zero (a select or its bitwise form).
+    """bf16 K = 32 of 128: a panel is 4 pushes of 64 rows (the v6e's 64 x 128 tile under inputs of fewer
+    rows), one reading B and the 3 past K the zero register; every input's lanes past K are selected to
+    zero (a select or its bitwise form).
 
     K = 64 walks two such blocks, a loop whose two trips come out of it: two dots."""
     units, _, names = _after_mxu(SHORT_BF16)
     pushes = [src for name, src in units if name == PUSH]
     dots = 2
-    assert len(pushes) == 8 * dots, pushes
-    assert pushes.count("arith.constant") == 6 * dots and \
-        pushes.count("vector.transfer_read") == 2 * dots, pushes
+    assert len(pushes) == 4 * dots, pushes
+    assert pushes.count("arith.constant") == 3 * dots and \
+        pushes.count("vector.transfer_read") == 1 * dots, pushes
     inputs = [src for name, src in units if name == MATMUL]
     assert inputs and all(src in ("arith.select", "arith.xori") for src in inputs), inputs
     assert names["pytorchsim_tpu.misc.lane_idx"] == dots, names
 
 
 def an_m_short_of_a_register_pushes_zero_words_and_writes_only_its_rows():
-    """bf16 M = 8 of a register's 16: the input reads four words into a zero register, and every
-    write of a pop into C is the eight rows."""
+    """bf16 M = 8 of a register's 16: the input is one read of a register's width that takes its four
+    words under a mask, the rest zero, and every write of a pop into C is the eight rows."""
     _, writes, names = _after_mxu(SHORT_BF16)
-    assert names["vector.insert_strided_slice"] >= 1, names
+    assert names["vector.constant_mask"] >= 1 and not names["vector.insert_strided_slice"], names
     assert writes and all(w == ((8,), True) for w in writes), writes
 
 
 def the_rows_past_m_are_popped_and_dropped():
-    """bf16 M = 8 of a register's 16, N = 64 of a lane tile: each input is four pops (two registers
-    of f32 rows, lower and upper columns) and one of them -- rows 0..7, lower columns -- is
-    written."""
+    """bf16 M = 8 of a register's 16, N = 64 of a lane tile: each input is two pops (two registers
+    of f32 rows of the lower columns; no upper half, its vmatmul leaving none) and one of them --
+    rows 0..7 -- is written."""
     units, writes, _ = _after_mxu(SHORT_BF16)
     pops = sum(1 for name, _ in units if name == POP)
-    assert pops and pops == 4 * len(writes), (pops, writes)
+    assert pops and pops == 2 * len(writes), (pops, writes)
 
 
 def one_row_is_refused_and_a_one_word_tail_is_taken():
