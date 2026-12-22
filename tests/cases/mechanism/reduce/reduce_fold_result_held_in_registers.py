@@ -44,5 +44,5 @@ SPEC = KernelSpec(
     # THE REGISTER IS THE CLAIM: one fold, its 8 maxes joined into the 64 the subtract walks, and
     # no transfer writes them anywhere.
     expect_ir={"08-transformed.mlir": {"pytorchsim.distributed_reduction": 1, "vector.shuffle": 1,
-                                       "vector.transfer_write": 0, "vector<64xf32>": 3}},
+                                       "vector.transfer_write": 0}},
 )

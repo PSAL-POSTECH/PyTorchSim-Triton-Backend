@@ -295,6 +295,19 @@ def _fuses_fp(spec, t):
     return getattr(spec, "fp_fusion", True) and bool(int(t.cp.get(FMA_KEY, 1)))
 
 
+SOURCE_ORDER_FLAGS = ("-enable-misched=false", "-pre-RA-sched=source")
+"""llc's flags for a module that states schedule_vpu_loads.SOURCE_ORDER: its instructions in the order the IR
+gives them, which llc's own scheduler, knowing nothing of the core, would undo."""
+
+
+def _source_order(lowered):
+    """llc's scheduling flags for the module at `lowered`; none when there is no such file."""
+    from ..passes.utils.ir_utils import module_facts
+    from ..targets.tpu.schedule_vpu_loads import SOURCE_ORDER
+    stated = os.path.exists(lowered) and module_facts(lowered)[0].get(SOURCE_ORDER)
+    return list(SOURCE_ORDER_FLAGS) if stated else []
+
+
 def build_elf(ctx, stage, tag, lowered, ll, obj, asm, wrap_c, elf,
               single_program=False, rotated=None, chose=None):
     """LLVM-dialect MLIR -> `(ELF, .spad bytes/lane)`, with the vector and scratchpad budgets
@@ -315,6 +328,7 @@ def build_elf(ctx, stage, tag, lowered, ll, obj, asm, wrap_c, elf,
     common = ["-relocation-model=pic", f"-march={t.llc_march()}", "-O3", "--stack-size-section",
               f"-align-all-functions={KERNEL_ALIGNMENT_LOG2}",
               *(["-fp-contract=fast"] if _fuses_fp(ctx.spec, t) else []),
+              *_source_order(lowered),
               f"-mattr={t.llc_mattr()}", f"--riscv-v-vector-bits-max={t.vlen_bits}", ll]
     remarks = asm + ".regalloc.yaml"
     regalloc = [f"-pass-remarks-output={remarks}", "-pass-remarks-filter=regalloc"]

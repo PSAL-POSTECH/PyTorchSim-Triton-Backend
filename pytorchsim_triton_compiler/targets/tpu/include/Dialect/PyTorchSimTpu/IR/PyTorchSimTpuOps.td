@@ -139,13 +139,14 @@ def PyTorchSimTpu_XluPushOp : PyTorchSimTpu_Op<"xlu.push"> {
 }
 
 def PyTorchSimTpu_XluPushReduceOp : PyTorchSimTpu_Op<"xlu.push_reduce"> {
-  let summary = "Pushes a register the XLU combines across the lanes by `kind` (max, sum or min).";
-  let arguments = (ins AnyVectorOfAnyRank:$words, AnyTypeOf<[I32, I64]>:$vl, StrAttr:$kind);
+  let summary = "Pushes a register the XLU combines across the lanes by `kind` (max, sum or min), on `unit`, else 0; `last` closes its tile.";
+  let arguments = (ins AnyVectorOfAnyRank:$words, AnyTypeOf<[I32, I64]>:$vl, StrAttr:$kind,
+                       OptionalAttr<I64Attr>:$unit, UnitAttr:$last);
 }
 
 def PyTorchSimTpu_XluPopOp : PyTorchSimTpu_Op<"xlu.pop"> {
-  let summary = "Takes the oldest push's result; `mode` is its push's (permute, gather, transpose, reduce).";
-  let arguments = (ins AnyTypeOf<[I32, I64]>:$vl, StrAttr:$mode);
+  let summary = "Takes the oldest push's result of `unit`, else 0; `mode` is its push's (permute, gather, transpose, reduce).";
+  let arguments = (ins AnyTypeOf<[I32, I64]>:$vl, StrAttr:$mode, OptionalAttr<I64Attr>:$unit);
   let results = (outs AnyVectorOfAnyRank:$words);
 }
 

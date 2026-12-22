@@ -12,7 +12,7 @@ from .. import toolchain
 from ..contract.kernel_object import ITEMSIZE
 from ..contract.target import TargetError
 from ..driver import timer
-from ..driver.stage import NotAPrefetchCandidate, SpadOverflow, StageError, dumps_passes
+from ..driver.stage import INTERLEAVED, NotAPrefetchCandidate, SpadOverflow, StageError, dumps_passes
 from . import TargetPasses, expand, forbidden, forbidden_ops, names, pass_name
 from .utils import matmul
 from .transforms import (
@@ -59,14 +59,17 @@ LLVM_CHECKS = [verify_lane_values_stay_vector]
 
 
 def _to_custom(ctx, src, custom, passes, dump, subtarget, dims):
-    """TO_CUSTOM over 08-transformed.mlir into 09-custom.mlir, stamped with the dot widths it built at."""
+    """TO_CUSTOM over 08-transformed.mlir into 09-custom.mlir, stamped with the dot widths and the order of
+    the matrix unit's stream it built at."""
     from . import widths
     ctx.dot_widths.clear()
+    ctx.mxu_moved.clear()
     try:
         run_module_passes(src, custom, passes, dump=dump, checks=CUSTOM_CHECKS,
                           forbids_extra=ctx.spec.extra,
                           subtarget=subtarget, descriptor_dims=dims, grid=ctx.grid_bound,
                           lmul=ctx.lmul, dot_lmul=dict(ctx.dot_lmul), dot_widths=ctx.dot_widths,
+                          mxu_order=ctx.mxu_order, mxu_moved=ctx.mxu_moved,
                           arg_tensors=[(tuple(a.shape), ITEMSIZE[a.dtype]) for a in ctx.spec.args],
                           graph_prefetch=ctx.spec.graph_prefetch)
     except (SpadOverflow, NotAPrefetchCandidate) as e:
@@ -74,7 +77,8 @@ def _to_custom(ctx, src, custom, passes, dump, subtarget, dims):
         raise
     except Exception as e:  # noqa: BLE001
         raise StageError("lower", str(e), artifact=src, stderr=repr(e)) from e
-    widths.stamp_file(custom, dot_lmul=widths.decision(ctx.lmul, dot_lmul=ctx.dot_lmul)["dot_lmul"])
+    widths.stamp_file(custom, dot_lmul=widths.decision(ctx.lmul, dot_lmul=ctx.dot_lmul)["dot_lmul"],
+                      mxu_order=ctx.mxu_order)
 
 
 def recipe():
@@ -90,7 +94,7 @@ def recipe():
 def run(ctx):
     """TO_CUSTOM then TO_LLVM, whose passes are dumped once the widths are settled. A lower from an input and
     widths an earlier lower of this run had writes the 09-custom.mlir, dumps and matmul streams TO_CUSTOM made
-    then (ctx.custom_kept, one per input and widths) instead of running it again."""
+    then (ctx.custom_kept, one per input, widths and stream order) instead of running it again."""
     src = ctx.path("08-transformed.mlir")
     custom = ctx.path("09-custom.mlir")
     out = ctx.path("10-lowered.mlir")
@@ -121,12 +125,12 @@ def run(ctx):
     ctx.log(f"[lower] TO_CUSTOM for {subtarget.name} ({', '.join(subtarget.isa)}): "
             + " -> ".join(names(passes)))
     with open(src) as f:
-        key = (f.read(), ctx.lmul, tuple(sorted(ctx.dot_lmul.items())))
+        key = (f.read(), ctx.lmul, tuple(sorted(ctx.dot_lmul.items())), ctx.mxu_order)
     if not hasattr(ctx, "custom_kept"):
         ctx.custom_kept = {}
     kept = ctx.custom_kept.get(key)
     if kept is not None:
-        text, dumped, streams = kept
+        text, dumped, streams, moved = kept
         for name, body in dumped:
             step[0] += 1
             with open(os.path.join(pass_dir, f"{step[0]:02d}-{name}.mlir"), "w") as f:
@@ -135,16 +139,21 @@ def run(ctx):
             f.write(text)
         ctx.dot_widths.clear()
         ctx.dot_widths.update(streams)
+        ctx.mxu_moved.clear()
+        ctx.mxu_moved.update(moved)
         mark[0] = time.perf_counter()
     else:
         _to_custom(ctx, src, custom, passes, dump, subtarget, dims)
         dumped = ([(n[3:-5], open(os.path.join(pass_dir, n)).read()) for n in sorted(os.listdir(pass_dir))]
                   if dumps_passes(ctx) else [])
-        ctx.custom_kept[key] = (open(custom).read(), dumped, dict(ctx.dot_widths))
+        ctx.custom_kept[key] = (open(custom).read(), dumped, dict(ctx.dot_widths), set(ctx.mxu_moved))
     ctx.log(f"[lower] TO_CUSTOM done ({', '.join(names(passes))})")
     if ctx.dot_widths:
         ctx.log("[lower] matmul streams: " + ", ".join(f"LMUL {w} in dot {n}"
                                                       for n, w in sorted(ctx.dot_widths.items())))
+    if ctx.mxu_moved or ctx.mxu_order != INTERLEAVED:
+        ctx.log(f"[lower] the matrix unit's stream in the {ctx.mxu_order} order"
+                + (f" ({len(ctx.mxu_moved)} block(s) interleaved)" if ctx.mxu_moved else ""))
     for why in kept_apart(custom):
         ctx.log(f"[lower] {matmul.KEPT_APART}: {why}")
 
