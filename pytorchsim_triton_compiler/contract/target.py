@@ -22,9 +22,9 @@ EXTENSIONS = {
     "v": ("+v", "v", "v"),
     "zvfh": ("+zvfh", "zfh", "zfh,zvfh"),
     "zvfbfmin": ("+zvfbfmin", None, "zvfbfmin"),
-    # QEMU's fp8 at SEW=8 (format from vtype.altfmt); llc only assembles it, through Zvfofp8min's
-    # vfncvt.f.f.q and e8alt, so the C wrapper's gcc takes none.
-    "zvfp8": ("+experimental-zvfofp8min", None, "zvfp8"),
+    # The official fp8 conversions (vfwcvtbf16.f.f.v, vfncvtbf16.f.f.w, vfncvt.f.f.q, the format from
+    # vtype.altfmt); llc only assembles them, so the C wrapper's gcc takes none.
+    "zvfofp8min": ("+experimental-zvfofp8min", None, "zvfofp8min"),
     "spad-vector-memory": ("+spad-vector-memory", None, None),
 }
 
@@ -152,11 +152,14 @@ class Subtarget:
             bad.append(f"vpu_max_lmul={self.max_lmul} is none of RVV's register groupings 1, 2, 4, 8")
         if self.vector_registers <= 0:
             bad.append(f"vpu_vector_registers={self.vector_registers} is not positive")
+        def scalar(v):
+            return isinstance(v, (int, float, str)) and not isinstance(v, bool)
         if not isinstance(self.cp, dict) or not all(
-                isinstance(k, str) and isinstance(v, (int, float, str)) and not isinstance(v, bool)
+                isinstance(k, str) and (scalar(v) or isinstance(v, dict) and all(
+                    isinstance(m, str) and scalar(x) for m, x in v.items()))
                 for k, v in self.cp.items()):
-            bad.append(f"coprocessor={self.cp!r} is not a mapping of the model's keys to numbers or "
-                       f"strings")
+            bad.append(f"coprocessor={self.cp!r} is not a mapping of the model's keys to numbers, strings or "
+                       f"one level of named numbers or strings")
         if not isinstance(self.gem5, dict) or not all(
                 isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)
                 for k, v in self.gem5.items()):
@@ -242,7 +245,8 @@ class Subtarget:
         """This same machine as the accelerator model reads it: the flat {key: text} a machine description
         is to QEMU and gem5 (each scalar's text; gem5's machine hands the model these): the isa and the
         core's keys, the core clock and the gem5 block's keys (gem5's machine reads them), then the
-        coprocessor block as it is. write_model_yaml writes it; cp_model.units creates the model with it."""
+        coprocessor block, a one-level mapping in it as `key.member` entries. write_model_yaml writes it;
+        cp_model.units creates the model with it."""
         said = {"isa": self.isa_string(),
                 "vpu_num_lanes": str(self.vector_lanes),
                 "vpu_spad_size_kb_per_lane": str(self.spad_size // 1024),
@@ -250,7 +254,10 @@ class Subtarget:
                 "vpu_vector_length_bits": str(self.vlen_bits)}
         if self.core_freq_mhz is not None:
             said["core_freq_mhz"] = str(self.core_freq_mhz)
-        for key, value in list(self.gem5.items()) + list(self.cp.items()):
+        cp = []
+        for key, value in self.cp.items():
+            cp += [(f"{key}.{m}", v) for m, v in value.items()] if isinstance(value, dict) else [(key, value)]
+        for key, value in list(self.gem5.items()) + cp:
             if key in said:
                 raise TargetError(f"{self.name}: {key} is stated twice in the model's machine description")
             said[key] = value if isinstance(value, str) else json.dumps(value)
