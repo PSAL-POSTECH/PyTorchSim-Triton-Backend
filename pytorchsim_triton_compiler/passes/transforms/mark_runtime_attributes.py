@@ -19,7 +19,7 @@ PLUMBING = "pytorchsim.runtime_attribute_plumbing"
 """Stamped on every op this pass makes besides the records: what feeds a record alone, which the TOG
 does not segment and the ELF and the sample erase with the records."""
 
-MAX_ATTRIBUTES, MAX_RANK = 64, 8
+MAX_ATTRIBUTES, MAX_RANK = 128, 8
 
 _CASTS = ("arith.index_cast", "arith.index_castui", "arith.extsi", "arith.extui", "arith.trunci")
 
