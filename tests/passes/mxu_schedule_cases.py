@@ -2,7 +2,8 @@
 before's pops where the lowering's order is kept for each, and places the rest around it: a steady loop reads C
 ahead of an input's pops and adds each pop's result after the next pop; a block's accesses of one bank step from one
 base; two heads' matrix and cross-lane work interleave, a loop of one matmul's pushes moved as that matmul; two folds
-take one tile; an exp is pushed ahead of the pop before, and of a store's DMA between them.
+take one tile; an exp is pushed ahead of the pop before, and of a store's DMA between them; in the lowering's order
+the stream is the lowering's.
 python3 tests/passes/mxu_schedule_cases.py"""
 import os
 import subprocess
@@ -22,6 +23,7 @@ from pytorchsim_triton_compiler.targets.tpu import schedule_mxu_stream as sched 
 from pytorchsim_triton_compiler.targets.tpu import convert_pytorchsim_to_pytorchsim_tpu  # noqa: E402
 from pytorchsim_triton_compiler.passes import pass_name  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import trip_count  # noqa: E402
+from pytorchsim_triton_compiler.driver.stage import INTERLEAVED, LOWERING  # noqa: E402
 
 
 def _one_array(name):
@@ -165,6 +167,21 @@ def a_head_is_pushed_before_the_other_heads_scores_are_popped():
     xlu_push = next(i for i, s in enumerate(now) if s[0] == "xlu" and not s[1].endswith(".pop"))
     assert issues[push_b] < pops[0], (issues[push_b], pops[0])
     assert xlu_push < pops[second_run - 1], (xlu_push, pops[second_run - 1])
+
+
+def the_lowerings_order_keeps_the_stream_the_lowering_emitted():
+    """The two heads in the lowering's order keep the stream the lowering emitted, and no block is reported
+    moved; in the interleaved order the stream moves and its block is reported."""
+    before, _, _ = _lowered(TWO_HEADS)
+    was, got = _units_in_order(before), {}
+    for order in (LOWERING, INTERLEAVED):
+        ctx, m = _parse(before)
+        moved = set()
+        with ctx, ir.Location.unknown():
+            sched.run(m, mxu_order=order, mxu_moved=moved)
+            got[order] = (_units_in_order(str(m)), moved)
+    assert got[LOWERING] == (was, set()), got[LOWERING][1]
+    assert got[INTERLEAVED][0] != was and got[INTERLEAVED][1], got[INTERLEAVED][1]
 
 
 LOOP_HEADS = os.path.join(ROOT, "tests", "cases", "mechanism", "ops", "ops_two_heads_decode_pushes_in_a_loop.py")
@@ -522,6 +539,7 @@ CASES = [the_unit_runs_the_same_stream_the_lowering_emitted,
          a_read_of_c_stays_behind_a_write_that_overlaps_it,
          each_pops_lane_number_stays_its_own,
          a_head_is_pushed_before_the_other_heads_scores_are_popped,
+         the_lowerings_order_keeps_the_stream_the_lowering_emitted,
          a_head_pushed_in_a_loop_goes_before_the_other_heads_pops,
          two_folds_are_pushed_ahead_of_their_pops,
          a_closed_fold_lets_the_next_on_its_xlu_go_ahead,

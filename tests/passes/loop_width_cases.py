@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from pytorchsim_triton_compiler.driver import compiler  # noqa: E402
+from pytorchsim_triton_compiler.driver.stage import INTERLEAVED  # noqa: E402
 from pytorchsim_triton_compiler import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
@@ -135,7 +136,8 @@ def a_divisor_as_few_trips_as_the_cap_takes_no_tail():
 
 def _ctx(**kw):
     c = SimpleNamespace(lmul=LMUL, loop_lmul={}, dot_lmul={}, dot_widths={}, spill_kept=set(),
-                        spill_last=None)
+                        spill_last=None, mxu_order=INTERLEAVED, mxu_moved=set(), order_kept=None,
+                        order_tried=False)
     for k, v in kw.items():
         setattr(c, k, v)
     return c
