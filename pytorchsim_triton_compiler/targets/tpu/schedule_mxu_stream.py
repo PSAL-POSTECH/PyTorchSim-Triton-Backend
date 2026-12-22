@@ -382,19 +382,19 @@ def _depends(ops):
                 _eup_place(i, ops[i], preds, chain, eup_pushes, eup_pops, last, queue):
             mine = set()
         if i in tile_of:
-            t = tile_of[i]
-            this, before = tiles[t], tiles[t - 1] if t else None
-            mine_at = this["nodes"].index(i)
+            this = tiles[tile_of[i]]
+            link, mine_at = this["link"], this["nodes"].index(i)
             if mine_at:
                 preds[i].add(this["nodes"][mine_at - 1])
-            elif before is not None:
-                preds[i].add(before["pushes"][-1] if this["linked"] else before["nodes"][-1])
-            if mine_at:
                 chain[i] = this["nodes"][mine_at - 1]
-            elif before is not None and not this["linked"]:
-                chain[i] = before["nodes"][-1]
-            if this["linked"] and this["pops"] and this["pops"][0] == i:
-                preds[i].add(before["pops"][-1])
+            elif link is not None:
+                preds[i].add(tiles[link]["pushes"][-1])
+            else:
+                preds[i].update(tiles[b]["nodes"][-1] for b in this["follows"])
+                if len(this["follows"]) == 1:
+                    chain[i] = tiles[this["follows"][0]]["nodes"][-1]
+            if link is not None and this["pops"] and this["pops"][0] == i:
+                preds[i].add(tiles[link]["pops"][-1])
             last["xlu"] = i
             mine = mine - {"xlu"}
         for u in mine - {ANY}:
@@ -505,46 +505,71 @@ def _mxu_dot(op):
 
 
 def _fold_tiles(ops, kind, units):
-    """The block's cross-lane tiles in order -- each its ops ("nodes"), "pushes", "pops" and whether it is "linked":
-    pushed ahead of the tile before's pop, one result as the unit folds them -- and {op: its tile}. Linked: it and the
-    tile before (itself unlinked) each one fold of one kind and width popped once, no MXU or EUP op between their pushes."""
-    tiles, tile_of, cur, other = [], {}, None, False
+    """The block's cross-lane tiles in order -- each its ops ("nodes"), "pushes", "pops", the tiles whose last op it
+    follows and the tile it is "link"ed to: pushed ahead of that one's pops, popped after them -- and {op: its tile}.
+    A loop or an op of every unit is a tile of every XLU. Linked to the tile before on its XLU: both folds, that one
+    closed at its last push; or one result as the unit folds both (rules in _linked)."""
+    tiles, tile_of, cur, prev, barrier, other = [], {}, {}, {}, None, False
     for i, o in enumerate(ops):
         u = units[i]
         if not u or u == {"misc"}:
             continue
         if u != {"xlu"} or o.regions:
             if "xlu" in u or ANY in u:
-                cur = {"nodes": [i], "pushes": [], "pops": [], "key": None, "linked": False}
-                tiles.append(cur)
-                tile_of[i] = len(tiles) - 1
-                cur = None
+                follows = sorted(set(prev.values()) | ({barrier} if barrier is not None else set()))
+                tiles.append({"nodes": [i], "pushes": [], "pops": [], "key": None, "folds": False,
+                              "closed": False, "follows": follows, "link": None})
+                tile_of[i] = barrier = len(tiles) - 1
+                cur, prev = {}, {}
             other = True
             continue
-        pop = o.name.split(".")[-1] == "pop"
-        if not pop and (cur is None or cur["pops"]):
-            cur = {"nodes": [], "pushes": [], "pops": [], "linked": False, "other": other,
-                   "key": _fold_key(o)}
-            tiles.append(cur)
-        elif cur is None:
-            cur = {"nodes": [], "pushes": [], "pops": [], "key": None, "linked": False, "other": other}
-            tiles.append(cur)
+        xu, pop = _xlu_unit(o), o.name.split(".")[-1] == "pop"
+        c = cur.get(xu)
+        if c is None or (not pop and c["pops"]):
+            before = prev.get(xu, barrier)
+            c = {"nodes": [], "pushes": [], "pops": [], "key": None if pop else _fold_key(o), "folds": not pop,
+                 "closed": False, "other": other, "follows": [] if before is None else [before], "link": None}
+            tiles.append(c)
+            cur[xu] = c
+            prev[xu] = len(tiles) - 1
         if not pop:
-            if _fold_key(o) != cur["key"]:
-                cur["key"] = None
-            cur["pushes"].append(i)
+            if _fold_key(o) != c["key"]:
+                c["key"] = None
+            c["folds"] = c["folds"] and _fold_key(o) is not None
+            c["closed"] = "last" in o.attributes
+            c["pushes"].append(i)
             other = False
         else:
             named = {a.name: a.attr for a in (o.attributes[k] for k in range(len(o.attributes)))}
             if "mode" not in named or ir.StringAttr(named["mode"]).value != "reduce":
-                cur["key"] = None
-            cur["pops"].append(i)
-        cur["nodes"].append(i)
+                c["key"], c["folds"] = None, False
+            c["pops"].append(i)
+        c["nodes"].append(i)
         tile_of[i] = len(tiles) - 1
-    for a, b in zip(tiles, tiles[1:]):
-        b["linked"] = (b["key"] is not None and b["key"] == a["key"] and not a["linked"] and not b.get("other")
-                       and len(a["pops"]) == 1 and len(b["pops"]) == 1)
+    for b in tiles:
+        b["how"] = _linked(tiles[b["follows"][0]], b) if len(b["follows"]) == 1 and b["pushes"] else None
+        if b["how"]:
+            b["link"] = b["follows"][0]
     return tiles, tile_of
+
+
+def _linked(a, b):
+    """How tile `b`, the next on `a`'s XLU, may be pushed ahead of `a`'s pops: "closed", both folds and `a` closed at
+    its last push (its result apart from `b`'s); "merged", `a` not merged itself, each one fold of one kind and width
+    popped once, no MXU or EUP op between their pushes (one result as the unit folds them); else None."""
+    if not a["pops"] or not a["pushes"]:
+        return None
+    if a["closed"] and a["folds"] and b["folds"]:
+        return "closed"
+    if (b["key"] is not None and b["key"] == a["key"] and a.get("how") != "merged" and not b["other"]
+            and len(a["pops"]) == 1 and len(b["pops"]) == 1):
+        return "merged"
+    return None
+
+
+def _xlu_unit(op):
+    """The XLU a cross-lane op is for: its `unit`, else 0."""
+    return ir.IntegerAttr(op.attributes["unit"]).value if "unit" in op.attributes else 0
 
 
 def _fold_key(op):

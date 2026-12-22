@@ -1,7 +1,7 @@
 """Two row sums of tiles that share nothing, each of 4 rows of 128 so their columns go on the lanes and fold.
 
-WHAT IT PINS. The second sum's push goes ahead of the first sum's pop, so the cross-lane unit folds both as one
-tile and its latency is waited once; each sum's own result is unchanged.
+WHAT IT PINS. The second sum's push goes ahead of the first sum's pop, so the cross-lane latency is waited once (on
+the v6e each sum on its own XLU, xlu0 and xlu1); each sum's own result is unchanged.
 
 WHAT WOULD BREAK IT. Every cross-lane op held in the lowering's order; or a push let in between a tile's pops, or
 two folds of different kinds put in one tile, which the unit refuses.
