@@ -8,7 +8,7 @@ from ...contract.stop import Reason, Refused
 from ...dialect.pytorchsim import (
     RuntimeAttributeOp, TransferOp, branch_controls, effects_on, is_load, is_loop, loop_like, moved_shape,
     region_inputs, terminator_controls, view_root)
-from ..utils.ir_utils import const_int, funcs, is_memref, walk
+from ..utils.ir_utils import const_int, funcs, is_memref, producer, walk
 from .. import pass_name
 
 NAME = pass_name(__name__)
@@ -34,6 +34,39 @@ without it, and the TOG, which would read it, is refused there."""
 Read = namedtuple("Read", "op value loops")
 Sink = namedtuple("Sink", "op value kind")
 Dim = namedtuple("Dim", "loop stride lb ub step")
+
+
+_MIN_FIRST = (2, 3, 6, 7)
+"""arith.cmpi predicates (slt, sle, ult, ule) under which select(cmp(a, b), a, b) is the lesser of a and b."""
+
+
+def static_upper(v, depth=8):
+    """The least constant `v` is proven at or below, a loop bound's capacity when the bound itself is read at
+    run time: its own value when constant; the least of what bounds either operand of a min (arith.minsi,
+    arith.minui, or a select of the lesser of two); what bounds a widening cast's operand. None when nothing does."""
+    c = const_int(v)
+    if c is not None or depth == 0:
+        return c
+    p = producer(v)
+    if p is None:
+        return None
+    if p.name in ("arith.index_cast", "arith.index_castui", "arith.extsi", "arith.extui"):
+        return static_upper(p.operands[0], depth - 1)
+    pair = None
+    if p.name in ("arith.minsi", "arith.minui"):
+        pair = list(p.operands)
+    elif p.name == "arith.select":
+        cmp = producer(p.operands[0])
+        if cmp is not None and cmp.name == "arith.cmpi":
+            from mlir.ir import IntegerAttr
+            a, b = cmp.operands
+            if IntegerAttr(cmp.attributes["predicate"]).value in _MIN_FIRST \
+                    and p.operands[1] == a and p.operands[2] == b:
+                pair = [a, b]
+    if pair is None:
+        return None
+    got = [u for u in (static_upper(x, depth - 1) for x in pair) if u is not None and u >= 0]
+    return min(got) if got else None
 
 
 def refuse(message):
@@ -375,6 +408,8 @@ class _Marker:
                             for b in (got.lbs[0], got.ubs[0], got.steps[0]))
             if step is None or step <= 0:
                 raise refuse(f"the step of {_short(loop)} rests on a value that is no positive constant")
+            if ub is None:
+                ub = static_upper(got.ubs[0])
             if lb is None or ub is None:
                 raise NoCapacity(f"attribute of the index snapshot of {_short(op)} has no static capacity "
                                  f"on dim {len(caps)}")
