@@ -120,6 +120,11 @@ KERNEL_ALIGNMENT_LOG2 = 12
 wrapper and its runtime put before it in the link, whatever the instruction cache's line."""
 
 
+LLC_SCHEDULE_FLAGS = ("-enable-misched=false", "-enable-post-misched=false", "-pre-RA-sched=source")
+"""llc keeps the instructions in the order the IR gives them: the target's schedule passes order them for the core,
+which llc's own schedulers, knowing nothing of it, would undo."""
+
+
 def build_elf(ctx, stage, tag, lowered, ll, obj, wrap_c, elf, single_program=False):
     """LLVM-dialect MLIR -> `(ELF, .spad bytes/lane)`, with the vector and scratchpad budgets checked."""
     run_tool(ctx, stage, [toolchain.MLIR_TRANSLATE, "-mlir-to-llvmir", lowered, "-o", ll])
@@ -128,7 +133,7 @@ def build_elf(ctx, stage, tag, lowered, ll, obj, wrap_c, elf, single_program=Fal
     toolchain.check_llc_honours(t)
     common = ["-relocation-model=pic", f"-march={t.llc_march()}", "-O3", "--stack-size-section",
               f"-align-all-functions={KERNEL_ALIGNMENT_LOG2}",
-              f"-mattr={t.llc_mattr()}", f"--riscv-v-vector-bits-max={t.vlen_bits}", ll]
+              f"-mattr={t.llc_mattr()}", f"--riscv-v-vector-bits-max={t.vlen_bits}", *LLC_SCHEDULE_FLAGS, ll]
     run_tool(ctx, stage, [toolchain.LLC, *common, "-filetype=obj", "-o", obj])
     lane_moves.refuse_lane_moves(obj, stage)
 
