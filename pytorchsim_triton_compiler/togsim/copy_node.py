@@ -62,17 +62,19 @@ def skeleton(arg, element_type, numel):
 
 SPEC_ELEM = {"float64": "f64", "float32": "f32", "float16": "f16", "bfloat16": "bf16", "int64": "i64",
              "int32": "i32", "int16": "i16", "int8": "i8", "uint64": "i64", "uint32": "i32", "uint16": "i16",
-             "uint8": "i8", "bool": "i8"}
+             "uint8": "i8", "bool": "i8", "float8_e4m3fn": "i8", "float8_e5m2": "i8"}
 
 
 def _elem(ty):
-    """The togsim.hpp element type of `ty`, a spec dtype name or an MLIR element type by its type class."""
+    """The togsim.hpp element type of `ty`, a spec dtype name or an MLIR element type by its type class; an
+    8-bit float's is i8, its bytes: togsim.hpp has no 8-bit float, and a transfer is timed by its bytes."""
     from .build_tog import ir
     if isinstance(ty, str):
         if ty not in SPEC_ELEM:
             raise RuntimeError(f"a copy node of {ty} elements moves no type a TOG can state")
         return SPEC_ELEM[ty]
-    for cls, name in ((ir.BF16Type, "bf16"), (ir.F16Type, "f16"), (ir.F32Type, "f32"), (ir.F64Type, "f64")):
+    for cls, name in ((ir.BF16Type, "bf16"), (ir.F16Type, "f16"), (ir.F32Type, "f32"), (ir.F64Type, "f64"),
+                      (ir.Float8E4M3FNType, "i8"), (ir.Float8E5M2Type, "i8")):
         if ty.typeid == cls.static_typeid:
             return name
     if ty.typeid == ir.IntegerType.static_typeid and ir.IntegerType(ty).width in (8, 16, 32, 64):

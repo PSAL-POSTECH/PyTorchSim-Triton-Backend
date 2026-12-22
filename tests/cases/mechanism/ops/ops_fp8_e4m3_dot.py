@@ -1,6 +1,8 @@
 """E4M3 dot on the matrix unit: A and B narrowed in the kernel, pushed as words of four E4M3 rows (format 2),
-f32 popped. Breaks if lower_matmul's _get_fp8_format loses E4M3 (the dot refuses), if the model's format 2
-stops being E4M3, or if packed_view reads the bytes in another order than the model unpacks them."""
+f32 popped; on tpuv6e (tpu_vpu_fp8_b11), A widened to bf16 by the vector unit
+(misc.unpack_b11) and B pushed as E4M3 under it.
+Breaks if lower_matmul's _get_fp8_format loses E4M3 (the dot refuses), if the model's format 2 stops being E4M3,
+or if packed_view reads the bytes in another order than the model unpacks them."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))))
@@ -44,6 +46,9 @@ def reference(inputs):
     return {"c": torch.matmul(inputs["a"].to(d).float(), inputs["b"].to(d).float())}
 
 
+#: A vmatmul (vcix.iv opcode 0) of an E4M3 A: format 2, with or without the latch (4) and the lower half alone (8).
+E4M3_MATMUL = tuple(f"imm = {2 | latch | lower} : i64, opcode = 0" for latch in (0, 4) for lower in (0, 8))
+
 SPEC = KernelSpec(
     name="ops_fp8_e4m3_dot_kernel",
     kernel=kernel,
@@ -58,4 +63,6 @@ SPEC = KernelSpec(
     make_inputs=make_inputs,
     rtol=1e-3, atol=1e-3,
     expect="pass",
+    expect_ir_on={"tpuv6e": {"09-custom.mlir": {E4M3_MATMUL: 0}},
+                  "tpuv3": {"09-custom.mlir": {"imm = 10 : i32, opcode = 2": 0}}},
 )
