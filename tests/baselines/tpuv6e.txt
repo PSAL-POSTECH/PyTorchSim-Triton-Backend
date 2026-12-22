@@ -246,6 +246,7 @@ PASS  tests/cases/mechanism/ops/ops_cos_on_the_eup.py                5.96046e-08
 PASS  tests/cases/mechanism/ops/ops_cumsum.py                        9.53674e-07 0 1.78814e-07
 PASS  tests/cases/mechanism/ops/ops_cumsum_bool_promoted.py          0  [6 UNIFORM]
 PASS  tests/cases/mechanism/ops/ops_cumsum_bound_lost_through_a_scale.py 0
+PASS  tests/cases/mechanism/ops/ops_cumsum_rank4.py                  4.76837e-07
 PASS  tests/cases/mechanism/ops/ops_debug_barrier.py                 0
 PASS  tests/cases/mechanism/ops/ops_dot.py                           0
 PASS  tests/cases/mechanism/ops/ops_dot_3d.py                        0
