@@ -285,6 +285,16 @@ KERNEL_ALIGNMENT_LOG2 = 12
 wrapper and its runtime put before it in the link, whatever the instruction cache's line."""
 
 
+FMA_KEY = "tpu_vpu_fp_fma"
+"""The coprocessor key that says whether the vector unit has a float fused multiply-add (0: no, as the v6e)."""
+
+
+def _fuses_fp(spec, t):
+    """Whether llc may fuse a float multiply and the add of its product: the kernel allows it (fp_fusion, as
+    Triton's enable_fp_fusion does) and the machine has the instruction (FMA_KEY; unstated, it has)."""
+    return getattr(spec, "fp_fusion", True) and bool(int(t.cp.get(FMA_KEY, 1)))
+
+
 def build_elf(ctx, stage, tag, lowered, ll, obj, asm, wrap_c, elf,
               single_program=False, rotated=None, chose=None):
     """LLVM-dialect MLIR -> `(ELF, .spad bytes/lane)`, with the vector and scratchpad budgets
@@ -304,6 +314,7 @@ def build_elf(ctx, stage, tag, lowered, ll, obj, asm, wrap_c, elf,
     toolchain.check_llc_honours(t)
     common = ["-relocation-model=pic", f"-march={t.llc_march()}", "-O3", "--stack-size-section",
               f"-align-all-functions={KERNEL_ALIGNMENT_LOG2}",
+              *(["-fp-contract=fast"] if _fuses_fp(ctx.spec, t) else []),
               f"-mattr={t.llc_mattr()}", f"--riscv-v-vector-bits-max={t.vlen_bits}", ll]
     remarks = asm + ".regalloc.yaml"
     regalloc = [f"-pass-remarks-output={remarks}", "-pass-remarks-filter=regalloc"]
