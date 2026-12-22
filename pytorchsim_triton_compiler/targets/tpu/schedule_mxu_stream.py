@@ -15,21 +15,15 @@ from ...dialect.pytorchsim import LaneIdOp  # noqa: E402
 from ...passes.utils.ir_utils import const_index, const_int, producer, trip_count, walk
 from .pack import PACK_OP  # noqa: E402
 from . import mxu  # noqa: E402
-from .pytorchsim_tpu import MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp  # noqa: E402
+from .pytorchsim_tpu import MxuPopOp, MxuPrepOp  # noqa: E402
 from ...passes import pass_name  # noqa: E402
 
 NAME = pass_name(__name__)
 
-MXU_OPS = frozenset((MxuPrepOp.OPERATION_NAME, MxuPushOp.OPERATION_NAME, MxuMatmulOp.OPERATION_NAME,
-                     MxuPopOp.OPERATION_NAME))
-
 
 def run(module, **_):
-    """In a module that drives the matrix unit: every block that holds a vcix op with its repeats merged and
-    its accesses rebased, every loop that drives the unit with what it does not vary moved out, and every such
-    block's ops placed."""
-    if not any(o.name in MXU_OPS for o in walk(module.operation)):
-        return module
+    """Every block that holds a vcix op with its repeats merged and its accesses rebased, every loop that
+    drives a unit with what it does not vary moved out, and every such block's ops placed."""
     for block in _driving_blocks(module):
         _merge_repeats(block)
         _rebase(block)
