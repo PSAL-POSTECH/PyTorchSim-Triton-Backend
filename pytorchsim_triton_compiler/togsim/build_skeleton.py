@@ -428,6 +428,10 @@ class _BufferIds:
         """Every name given an id, in id order."""
         return list(self._ids)
 
+    def labels(self):
+        """Each name as text for a message, in id order: a global's symbol, or the op allocating the value."""
+        return [n if isinstance(n, str) else str(n.owner).splitlines()[0][:120] for n in self._ids]
+
 
 def _emit_computes(ctx, builder, bufs, ids):
     from . import dep_analysis as dep
@@ -772,6 +776,7 @@ def build_skeleton(module, stamped=None, on_chip=()):
     names; first, every segment's tile id is stamped on its ops, and the post-vcix IR so stamped written to
     `stamped`."""
     from ..passes.transforms.mark_runtime_attributes import refuse_unrecorded
+    from .verify_reads import refuse_unfilled_reads
     refuse_unrecorded(module)
     builder = TogBuilder()
     _build(module, builder)
@@ -796,14 +801,15 @@ def build_skeleton(module, stamped=None, on_chip=()):
     originals, n_dma, n_wait = _emit_dmas_and_waits(ctx, block, builder, dma_by_op, bufs, gathers, held, on_chip,
                                                     positions)
     _stamp_positions(module, positions)
+    from . import dep_analysis as dep
+    held_ids = [bufs.of(h.buffer) for h in held]
+    chip_ids = sorted({bufs.of(dep.buffer_of(o.opview.sram)) for o in chip})
     if held:
-        ids = [bufs.of(h.buffer) for h in held]
-        _find_kernel(module).operation.attributes[ts.ATTR_HELD_BUFFERS] = ir.DenseI64ArrayAttr.get(ids)
+        _find_kernel(module).operation.attributes[ts.ATTR_HELD_BUFFERS] = ir.DenseI64ArrayAttr.get(held_ids)
     if chip:
-        from . import dep_analysis as dep
-        ids = sorted({bufs.of(dep.buffer_of(o.opview.sram)) for o in chip})
-        _find_kernel(module).operation.attributes[ts.ATTR_ON_CHIP_BUFFERS] = ir.DenseI64ArrayAttr.get(ids)
+        _find_kernel(module).operation.attributes[ts.ATTR_ON_CHIP_BUFFERS] = ir.DenseI64ArrayAttr.get(chip_ids)
     _find_kernel(module).operation.attributes[ts.ATTR_BUFFER_COUNT] = i64(len(bufs.names()))
+    labels = bufs.labels()
 
     for op in originals:
         try:
@@ -815,6 +821,7 @@ def build_skeleton(module, stamped=None, on_chip=()):
         _dce(block)
 
     _refuse_reads_left(block)
+    refuse_unfilled_reads(block, held_ids + chip_ids, labels)
     skippable = _guard_live_extents(block)
     if skippable:
         _find_kernel(module).operation.attributes[ts.ATTR_SKIPPABLE] = str_attr(json.dumps(skippable))
