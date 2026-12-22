@@ -40,5 +40,5 @@ SPEC = KernelSpec(
     constexprs={"N": N},
     args=[Arg("x", IN, "bfloat16", (N,)), Arg("o", OUT, "bfloat16", (N,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    rtol=0, atol=0, fp_fusion=False,
+    rtol=0, atol=0,
 )

@@ -158,7 +158,7 @@ def spec(kv, token, k_scale, v_scale):
               Arg("v", IN, kv, (B, HKV, D)), Arg("c", INOUT, kv, (B * PPS, PS, 2 * HKV, D)),
               Arg("lens", IN, "int32", (B,)), Arg("pages", IN, "int32", (B * PPS,)),
               Arg("o", OUT, "bfloat16", (B, HKV * G, D))],
-        grid=(B,), reference=reference, make_inputs=make_inputs, prefetch=(4, 5),
+        grid=(B,), reference=reference, make_inputs=make_inputs,
         rtol=2e-2, atol=2e-2, expect="pass")
 
 

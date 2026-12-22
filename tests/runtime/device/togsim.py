@@ -32,8 +32,7 @@ _UNIT = re.compile(r"(Core \[(\d+)\]|Total) : (\S+) utilization\(%\): ([\d.]+), 
 def _runs_per_row(workdir, manifest, tiles, attributes=None, grid=None):
     """How many times each row (call c of tile t at t + tiles * c) runs over the grid, from a
     recording of the TOG; a compute of a row gem5 did not sample, or of a call other than the last,
-    raises, and so does a tile gem5 sampled whose last call the TOG never runs outside a branch arm
-    or a loop of a trip count that is no constant."""
+    raises, and so does a tile gem5 sampled whose last call the TOG never runs outside a branch arm."""
     rows, last = tiles * ko.CYCLE_CALLS, tiles * (ko.CYCLE_CALLS - 1)
     runs = [0] * rows
     for e in tog_record.record(workdir, ko.shape_args(manifest, grid=ko.launch_shape(manifest, grid)),
@@ -44,8 +43,8 @@ def _runs_per_row(workdir, manifest, tiles, attributes=None, grid=None):
             raise ValueError(f"the TOG computes on row {e['tile']}; gem5's last call is rows "
                              f"{last}..{rows - 1}")
         runs[e["tile"]] += 1
-    conditional = tog_record.ir_conditional_tiles(workdir)
-    idle = [k for k in range(tiles) if runs[last + k] == 0 and k not in conditional]
+    armed = tog_record.ir_branch_tiles(workdir)
+    idle = [k for k in range(tiles) if runs[last + k] == 0 and k not in armed]
     if idle:
         raise ValueError(f"gem5 sampled tile(s) {idle}; the TOG never runs them")
     return runs
