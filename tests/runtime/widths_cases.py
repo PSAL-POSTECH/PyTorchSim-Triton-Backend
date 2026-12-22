@@ -28,7 +28,7 @@ def _module(d, stamped=True):
         m = Module.parse("module {}")
         if stamped:
             widths.stamp(m, lmul=D["lmul"], loop_lmul=D["loop_lmul"])
-            widths.stamp(m, dot_lmul=D["dot_lmul"])
+            widths.stamp(m, dot_lmul=D["dot_lmul"], mxu_order=D["mxu_order"])
         open(path, "w").write(str(m))
     return path
 
@@ -36,7 +36,7 @@ def _module(d, stamped=True):
 def a_stamp_reads_back_as_the_decision(d):
     """Breaks if transform's and lower's halves of the stamp do not merge into the decision they state."""
     got = widths.read(_module(d))
-    return got == D == {"lmul": 8, "loop_lmul": {"7": 4}, "dot_lmul": {"1": 2}}, got
+    return got == D == {"lmul": 8, "loop_lmul": {"7": 4}, "dot_lmul": {"1": 2}, "mxu_order": "interleaved"}, got
 
 
 def builds_at_other_widths_are_refused(d):
@@ -79,8 +79,9 @@ def records_do_not_move_the_widths(d):
             shapes |= {tuple(VectorType(r.type).shape) for r in op.results if isinstance(r.type, VectorType)}
             stack.extend(o for region in op.regions for block in region.blocks for o in block.operations)
     stated = json.load(open(os.path.join(work, "kernel.json"))).get("widths")
-    want = widths.decision(8)
-    return shapes == {(64,)} and stated == want, {"vector shapes": sorted(shapes), "widths": stated}
+    order = (stated or {}).pop("mxu_order", None)
+    want = {k: v for k, v in widths.decision(8).items() if k != "mxu_order"}
+    return shapes == {(64,)} and stated == want, {"vector shapes": sorted(shapes), "widths": stated, "order": order}
 
 
 def a_run_from_binary_keeps_the_widths_it_finds(d):

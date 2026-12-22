@@ -1,7 +1,8 @@
 """schedule_mxu_stream: where each op of a block that drives the units is issued. Each unit's ops keep their order
 (a matmul's mxu.* lower_matmul's, so its lag bound holds; the next matmul's pushes, or the next fold's, may go ahead
-of the pops before), and the units' streams interleave as an in-order core waits least on a pop. A bank access, a loop
-by the accesses under it, or a store DMA by its tile and DRAM write, moves past another it cannot alias."""
+of the pops before), and the units' streams interleave as an in-order core waits least on a pop, unless the lowering's
+order is asked (driver.stage.LOWERING, which the spill retry times beside it). A bank access, a loop by the accesses under it,
+or a store DMA by its tile and DRAM write, moves past another it cannot alias."""
 import functools
 import heapq
 import sys
@@ -19,6 +20,7 @@ from .pack import PACK_OP  # noqa: E402
 from . import mxu  # noqa: E402
 from .pytorchsim_tpu import MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp  # noqa: E402
 from ...passes import pass_name  # noqa: E402
+from ...driver.stage import INTERLEAVED, LOWERING  # noqa: E402
 
 NAME = pass_name(__name__)
 
@@ -26,9 +28,10 @@ MXU_OPS = frozenset((MxuPrepOp.OPERATION_NAME, MxuPushOp.OPERATION_NAME, MxuMatm
                      MxuPopOp.OPERATION_NAME))
 
 
-def run(module, **_):
+def run(module, *, mxu_order=INTERLEAVED, mxu_moved=None, **_):
     """Every block that holds a vcix op with its repeats merged and its accesses rebased, every loop that
-    drives a unit with what it does not vary moved out, and every such block's ops placed."""
+    drives a unit with what it does not vary moved out, and every such block's ops placed in `mxu_order`;
+    the blocks whose unit ops the interleaving moved go to `mxu_moved`."""
     _open_single_trips(module)
     for block in _driving_blocks(module):
         _merge_repeats(block)
@@ -36,9 +39,9 @@ def run(module, **_):
     loops = [o for o in walk(module.operation) if o.name == "affine.for" and _drives(o)]
     for loop in reversed(loops):
         _hoist_invariants(loop)
-    for block in _driving_blocks(module):
+    for k, block in enumerate(_driving_blocks(module)):
         _merge_repeats(block)
-        _schedule(block)
+        _schedule(block, mxu_order, k, mxu_moved)
     return module
 
 
@@ -724,11 +727,11 @@ def _scalar(op):
     return all(not isinstance(r.type, (ir.VectorType, ir.ShapedType)) for r in op.results)
 
 
-def _schedule(block):
-    """The block's ops by (slot, tier, level): a unit op at its place in _unit_order's stream, what a pop run's
-    results are combined with and the operand pushed after it read before the run, each pop's result
-    used after the next pop, the rest before what waits on them; in a slot address arithmetic, then
-    breadth-first."""
+def _schedule(block, order=INTERLEAVED, at=0, moved=None):
+    """The block's ops by (slot, tier, level): a unit op at its place in _unit_order's stream (the lowering's in
+    LOWERING), what a pop run's results are combined with and the operand pushed after it read before the run,
+    each pop's result used after the next pop, the rest before what waits on them; in a slot address arithmetic,
+    then breadth-first. `at` goes to `moved` when the stream is not the lowering's."""
     ops = [o.operation for o in block.operations]
     term = ops.pop() if ops and ops[-1].has_trait(ir.IsTerminatorTrait) else None
     kind, preds, reads, _, chain = _depends(ops)
@@ -739,7 +742,10 @@ def _schedule(block):
             succs[p].append(i)
         for p in reads[i]:
             users[p].append(i)
-    unit = _unit_order(ops, kind, chain, preds, succs)
+    lowered = [i for i in range(n) if kind[i] == "vcix"]
+    unit = lowered if order == LOWERING else _unit_order(ops, kind, chain, preds, succs)
+    if moved is not None and unit != lowered:
+        moved.add(at)
     for a, b in zip(unit, unit[1:]):
         if a not in preds[b]:
             preds[b].add(a)
