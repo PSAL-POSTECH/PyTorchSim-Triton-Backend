@@ -126,6 +126,7 @@ class CPUOptions:
     tl.dot resolves both to "ieee" when "tf32" is not offered. It is not what the TPU computes: its matrix
     unit has no f32 operand format, and an f32 dot runs at the v6e's default precision, its operands rounded
     to bf16 and summed in f32 (targets/tpu/round_dot_operands), whatever precision the kernel states."""
+    max_num_imprecise_acc_default: int = 0
     sanitize_overflow: bool = True
     pytorchsim_spec: str = ""
     """JSON, contract.kernel_spec.JSON_FIELDS: what the pipeline reads of the kernel that its Triton IR does
