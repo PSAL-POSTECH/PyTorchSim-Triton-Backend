@@ -73,6 +73,9 @@ class KernelSpec:
     prefetch: tuple = ()
     """The inputs (spec.args indices) the graph copies into the scratchpad ahead of this kernel, beside the
     kernels before it: each a copy node, which the TOG reads instead of moving it. The binary still moves it."""
+    fp_fusion: bool = True
+    """Whether a float multiply and an add of its product may be one fused multiply-add, as Triton's
+    enable_fp_fusion allows by default; a machine whose vector unit has none (build.FMA_KEY) fuses nothing."""
 
     def __post_init__(self):
         if not self.parallel_axes:
