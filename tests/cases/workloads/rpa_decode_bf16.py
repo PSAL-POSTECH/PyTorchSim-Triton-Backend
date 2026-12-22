@@ -95,8 +95,8 @@ def kernel():
                     ahead = ahead + (pair_kv(c_ptr, pages_ptr, b, i * NP + hp + AHEAD + 1, HKV, D, PS, PPS, BKV),)
                 kva, kvb = ahead[0]
                 ahead = rest(ahead)
-                ka, va = tl.split(layout_constraint(tl.permute(kva, (0, 2, 1)), lane_layout(1, 3, (0, 2))))
-                kb, vb = tl.split(layout_constraint(tl.permute(kvb, (0, 2, 1)), lane_layout(1, 3, (0, 2))))
+                ka, va = tl.split(layout_constraint(tl.permute(kva, (0, 2, 1)), lane_layout((1, 0, 2))))
+                kb, vb = tl.split(layout_constraint(tl.permute(kvb, (0, 2, 1)), lane_layout((1, 0, 2))))
                 sa = scores(qs[2 * hp], ka, live, SCALE)
                 sb = scores(qs[2 * hp + 1], kb, live, SCALE)
                 ma, mb = ms[2 * hp], ms[2 * hp + 1]

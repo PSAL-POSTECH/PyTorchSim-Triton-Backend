@@ -1,4 +1,4 @@
-"""A loop-carried 128x128 accumulator pinned inside an scf.for (layout_constraint, lane_layout(1), on
+"""A loop-carried 128x128 accumulator pinned inside an scf.for (layout_constraint, lane_layout((1, 0)), on
 acc + load): the pin's layout reaches the yield, iter_arg and result, so the loop body, its load and the
 store after the loop take it, with no convert left. Breaks if propagation stops at the loop boundary."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
@@ -17,7 +17,7 @@ def kernel():
         offs = tl.arange(0, M)[:, None] * N + tl.arange(0, N)[None, :]
         acc = tl.zeros((M, N), dtype=tl.float32)
         for k in range(K):
-            acc = pytorchsim.layout_constraint(acc + tl.load(x_ptr + k * M * N + offs), pytorchsim.lane_layout(1))
+            acc = pytorchsim.layout_constraint(acc + tl.load(x_ptr + k * M * N + offs), pytorchsim.lane_layout((1, 0)))
         tl.store(o_ptr + offs, acc)
 
     return layout_constraint_loop_carried_kernel

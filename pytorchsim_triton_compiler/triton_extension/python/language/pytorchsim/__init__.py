@@ -7,13 +7,18 @@ from triton.runtime.jit import constexpr_function
 
 
 @constexpr_function
-def lane_layout(axis, rank=2):
-    """The machine's lanes along `axis`, one element each; the lane count is the target's."""
+def lane_layout(order):
+    """The machine's lanes along order[0], one element each, the lane count the target's; `order` is a Triton
+    BlockedLayout order, the fastest dim first, so the rank is len(order) and a dim given last is each lane's
+    outermost."""
     from pytorchsim_triton_compiler.contract import machine
     from triton.experimental.gluon.language._layouts import BlockedLayout
+    order = [int(getattr(d, "value", d)) for d in getattr(order, "value", order)]
+    rank = len(order)
+    if sorted(order) != list(range(rank)):
+        raise ValueError(f"lane_layout: {order} is no order of {rank} dims")
     tpw = [1] * rank
-    tpw[axis] = machine.VECTORLANE_SIZE
-    order = [axis] + [d for d in reversed(range(rank)) if d != axis]
+    tpw[order[0]] = machine.VECTORLANE_SIZE
     return BlockedLayout(size_per_thread=[1] * rank, threads_per_warp=tpw,
                          warps_per_cta=[1] * rank, order=order)
 

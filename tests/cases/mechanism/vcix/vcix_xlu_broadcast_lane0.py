@@ -15,8 +15,8 @@ def kernel():
     def vcix_xlu_broadcast_kernel(x_ptr, o_ptr, M: tl.constexpr, N: tl.constexpr):
         offs = tl.arange(0, M)[:, None] * N + tl.arange(0, N)[None, :]
         x = tl.load(x_ptr + offs)
-        pytorchsim.vcix("iv", opcode=3, imm=1, args=[x], layout=pytorchsim.lane_layout(1))
-        y = pytorchsim.vcix("v.i", opcode=1, imm=1, args=[], layout=pytorchsim.lane_layout(1),
+        pytorchsim.vcix("iv", opcode=3, imm=1, args=[x], layout=pytorchsim.lane_layout((1, 0)))
+        y = pytorchsim.vcix("v.i", opcode=1, imm=1, args=[], layout=pytorchsim.lane_layout((1, 0)),
                           out=(M, N), dtype=tl.float32)
         tl.store(o_ptr + offs, y)
 

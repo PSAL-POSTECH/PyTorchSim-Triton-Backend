@@ -1,11 +1,11 @@
 """A head's K and V loaded as one [N, 2, D] tile (one DMA per token row), split in the scratchpad and fed to the two
 decode dots: s = q @ k.T and o = p @ v.
 
-WHAT IT PINS. lane_layout(1, 3, (0, 2)) keeps the permuted [N, D, 2] tile with its lanes on D and the split digit
+WHAT IT PINS. lane_layout((1, 0, 2)) keeps the permuted [N, D, 2] tile with its lanes on D and the split digit
 each lane's outermost, so each half is a run of N elements per lane; the dots take the halves as rank-reducing
 subviews of that buffer (bank_layout's _is_one_run_per_lane drops the split dim).
 
-WHAT WOULD BREAK IT. lane_layout without `inner` puts the split digit innermost (each half strided by 2); a subview
+WHAT WOULD BREAK IT. an order with the split dim second, (1, 2, 0), puts the split digit innermost (each half strided by 2); a subview
 that drops a unit dim refused as "not a run at one step".
 
 torch equivalent: kv.view(N, 2, D) -> k, v = kv[:, 0], kv[:, 1]; q @ k.t() and p @ v.
@@ -25,7 +25,7 @@ def kernel():
                                                  N: tl.constexpr, D: tl.constexpr):
         rm, rn, rd = tl.arange(0, M), tl.arange(0, N), tl.arange(0, D)
         kv = tl.reshape(tl.load(kv_ptr + rn[:, None] * (2 * D) + tl.arange(0, 2 * D)[None, :]), (N, 2, D))
-        k, v = tl.split(pytorchsim.layout_constraint(tl.permute(kv, (0, 2, 1)), pytorchsim.lane_layout(1, 3, (0, 2))))
+        k, v = tl.split(pytorchsim.layout_constraint(tl.permute(kv, (0, 2, 1)), pytorchsim.lane_layout((1, 0, 2))))
         q = tl.load(q_ptr + rm[:, None] * D + rd[None, :])
         tl.store(s_ptr + rm[:, None] * N + rn[None, :], tl.dot(q, tl.trans(k), out_dtype=tl.float32))
         p = tl.load(p_ptr + rm[:, None] * N + rn[None, :])

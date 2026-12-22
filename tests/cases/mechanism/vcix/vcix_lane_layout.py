@@ -16,7 +16,7 @@ def kernel():
     def vcix_lane_layout_kernel(x_ptr, o_ptr, M: tl.constexpr, N: tl.constexpr):
         offs = tl.arange(0, M)[:, None] * N + tl.arange(0, N)[None, :]
         x = tl.load(x_ptr + offs)
-        y = pytorchsim.vcix("v.iv", opcode=2, imm=8, args=[x], layout=pytorchsim.lane_layout(1))
+        y = pytorchsim.vcix("v.iv", opcode=2, imm=8, args=[x], layout=pytorchsim.lane_layout((1, 0)))
         tl.store(o_ptr + offs, y)
 
     return vcix_lane_layout_kernel
