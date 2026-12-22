@@ -17,7 +17,8 @@ import yaml
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORST = 10
-KINDS = ("prefill", "decode")
+RPA3 = ("rpa3_bf16_1seq", "rpa3_bf16_8seq", "rpa3_e4m3_1seq", "rpa3_e4m3_8seq")
+KINDS = ("prefill", "decode") + RPA3
 
 
 def gemm_report():
@@ -29,10 +30,13 @@ def gemm_report():
     return mod
 
 
-def measured(attention_csv):
-    """(kind, Hq, Hkv, S) -> the archive row measured for it."""
-    with open(attention_csv, newline="") as fh:
-        return {(r["kind"], int(r["Hq"]), int(r["Hkv"]), int(r["S"])): r for r in csv.DictReader(fh)}
+def measured(*tables):
+    """(kind, Hq, Hkv, S) -> the archive row measured for it, over every table."""
+    real = {}
+    for path in tables:
+        with open(path, newline="") as fh:
+            real.update({(r["kind"], int(r["Hq"]), int(r["Hkv"]), int(r["S"])): r for r in csv.DictReader(fh)})
+    return real
 
 
 def join_rows(shapes_csv, real, results):
@@ -114,8 +118,8 @@ def count_chips(rows):
 def emit_summary(rows, chips, meta):
     """Markdown for a job summary: the chips, the per-kind table, failures, shapes not run, the worst outliers."""
     out = [f"### Attention validation: TOGSim vs TPU v6e ({len(rows)} shapes) @ `{meta['commit'][:12]}`", "",
-           f"Ran on {meta['ran_on']}. Kernels are PyTorchSim's for SDPA (causal prefill, one-token decode); CI times "
-           f"every shape (validation/attention/simulate_shapes.py).", "",
+           f"Ran on {meta['ran_on']}. Kernels are PyTorchSim's for SDPA (causal prefill, one-token decode) and for "
+           f"vLLM's ragged paged attention v3 (rpa3: one decode step a sequence, bf16 or E4M3 KV); CI times every shape (validation/attention/simulate_shapes.py).", "",
            "| " + " | ".join(label for _, label, _ in chips) + " |", "|" + "---|" * len(chips),
            "| " + " | ".join(f"**{value}**" for value, _, _ in chips) + " |", "",
            "| kind | S | run | ±10% | ±20% | median abs error | ratio geomean |", "|---|---|---:|---:|---:|---:|---:|"]
@@ -186,6 +190,7 @@ def main():
     ap.add_argument("--out", required=True, help="report.html, summary.md and results.csv go here")
     ap.add_argument("--shapes", required=True, help="the shapes.csv simulate_shapes generated (OUT/generated)")
     ap.add_argument("--attention", default=os.path.join(HERE, "tpu_v6e_attention_torchxla.csv"))
+    ap.add_argument("--rpa3", default=os.path.join(HERE, "tpu_v6e_rpa3_kv.csv"))
     ap.add_argument("--device", default=os.path.join(os.path.dirname(HERE), "gemm", "tpu_v6e.yaml"))
     ap.add_argument("--commit", default="unknown")
     ap.add_argument("--commit-url")
@@ -200,7 +205,7 @@ def main():
         results = json.load(fh)
     with open(args.device) as fh:
         device = yaml.safe_load(fh)
-    real = measured(args.attention)
+    real = measured(args.attention, args.rpa3)
     rows = join_rows(args.shapes, real, results)
     gemm_report().attach_baseline(rows, args.baseline, ("kind", "Hq", "Hkv", "S"))
     chips = count_chips(rows)
@@ -226,12 +231,12 @@ PAGE = r"""<!doctype html>
 <style>
 :root{--bg:#f4f5f3;--panel:#fff;--fg:#1c2321;--muted:#5d6864;--line:#d6dcd9;--accent:#2f6b5e;
 --roof:#1c2321;--ok:#e3efe9;--mid:#f5ecd6;--bad:#f3dcd6;--fast:#dfe7f3;--fail:#e2e2e2;--skip:#efefec;
---p0:#b5562a;--p1:#4d5fa8;
+--p0:#b5562a;--p1:#4d5fa8;--p2:#2f7d5b;--p3:#8a6d1c;--p4:#8b4a86;--p5:#3b7f93;
 --sans:system-ui,-apple-system,sans-serif;--mono:ui-monospace,Menlo,Consolas,monospace}
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#131917;--panel:#1b2220;--fg:#e3e9e6;--muted:#9aa5a1;--line:#2f3936;--accent:#74c2ad;
---roof:#e3e9e6;--ok:#1f3a31;--mid:#3a3420;--bad:#46271f;--fast:#1f2b3d;--fail:#30302e;--skip:#232a28;--p0:#e59a6c;--p1:#93a5ef;color-scheme:dark}}
+--roof:#e3e9e6;--ok:#1f3a31;--mid:#3a3420;--bad:#46271f;--fast:#1f2b3d;--fail:#30302e;--skip:#232a28;--p0:#e59a6c;--p1:#93a5ef;--p2:#7fcaa6;--p3:#d6b75f;--p4:#d495ce;--p5:#86c5d8;color-scheme:dark}}
 :root[data-theme="dark"]{--bg:#131917;--panel:#1b2220;--fg:#e3e9e6;--muted:#9aa5a1;--line:#2f3936;--accent:#74c2ad;
---roof:#e3e9e6;--ok:#1f3a31;--mid:#3a3420;--bad:#46271f;--fast:#1f2b3d;--fail:#30302e;--skip:#232a28;--p0:#e59a6c;--p1:#93a5ef;color-scheme:dark}
+--roof:#e3e9e6;--ok:#1f3a31;--mid:#3a3420;--bad:#46271f;--fast:#1f2b3d;--fail:#30302e;--skip:#232a28;--p0:#e59a6c;--p1:#93a5ef;--p2:#7fcaa6;--p3:#d6b75f;--p4:#d495ce;--p5:#86c5d8;color-scheme:dark}
 body{background:var(--bg);color:var(--fg);font-family:var(--sans);font-size:15px;line-height:1.6;margin:0}
 a{color:var(--accent)}
 .wrap{max-width:1240px;margin:0 auto;padding-inline:16px;padding-block:28px 56px;display:grid;gap:22px}
@@ -269,8 +274,8 @@ p,li{max-width:80ch}ul{margin:6px 0;padding-left:20px}
 <div class="wrap">
 <header style="display:grid;gap:6px">
 <div class="meta">@@HEAD@@</div>
-<h1>TOGSim vs TPU v6e: @@N@@ attention shapes (causal prefill · paged decode)</h1>
-<p class="meta" style="margin:0">Every workload runs the kernels PyTorchSim launches for scaled_dot_product_attention at that shape (validation/pytorchsim; the bundle.json this run used is generated/bundle.json in the artifact): prefill causal over S queries, decode one query over S keys, head_dim 128, GQA; a workload of several kernels is timed as the sum of its launches.</p>
+<h1>TOGSim vs TPU v6e: @@N@@ attention shapes (causal prefill · paged decode · RPA v3 decode)</h1>
+<p class="meta" style="margin:0">Every workload runs the kernels PyTorchSim launches for scaled_dot_product_attention at that shape (validation/pytorchsim; the bundle.json this run used is generated/bundle.json in the artifact): prefill causal over S queries, decode one query over S keys, head_dim 128, GQA; an rpa3 workload is one decode step of vLLM TPU's ragged paged attention v3 for 1 or 8 sequences of S cached tokens, the KV cache bf16 or E4M3, against the decode kernel's own time; a workload of several kernels is timed as the sum of its launches.</p>
 </header>
 <section class="chips" id="chips"></section>
 <section class="box" id="failbox" hidden><h2>Simulation failures</h2>
@@ -282,6 +287,7 @@ p,li{max-width:80ch}ul{margin:6px 0;padding-left:20px}
   <div class="scroll"><table id="heat-prefill"></table></div></div>
  <div class="box"><h2>decode error table (TOGSim ÷ measured)</h2>
   <div class="scroll"><table id="heat-decode"></table></div>
+  <div class="scroll" style="margin-top:12px"><table id="heat-rpa3"></table></div>
   <p class="meta" style="margin-top:8px">Rows are Hq/Hkv, columns are S (prefill: Sq = Skv; decode: the KV length). Above 1 means TOGSim is slower.</p>
   <div class="legend"><span><i class="sw" style="background:var(--ok)"></i>within ±10%</span><span><i class="sw" style="background:var(--mid)"></i>±10~20%</span><span><i class="sw" style="background:var(--bad)"></i>&gt;20% slower</span><span><i class="sw" style="background:var(--fast)"></i>&gt;20% faster</span><span><i class="sw" style="background:var(--fail)"></i>failed</span><span><i class="sw" style="background:var(--skip)"></i>over the CI cap, not run</span></div></div>
 </div>
@@ -328,6 +334,8 @@ for(const k of ['prefill','decode']){const rs=R.filter(r=>r.kind===k),Hs=[...new
  let h='<tr><th>Hq/Hkv \\ S</th>'+Ss.map(s=>`<th>${s}</th>`).join('')+'</tr>';
  for(const hh of Hs)h+=`<tr><th>${hh}</th>`+Ss.map(s=>cell(rs.find(x=>x.Hq+'/'+x.Hkv===hh&&x.S===s))).join('')+'</tr>';
  document.getElementById('heat-'+k).innerHTML=rs.length?h:`<tr><td>no ${k} shapes</td></tr>`}
+{const rs=R.filter(r=>r.kind.startsWith('rpa3')),Ss=[...new Set(rs.map(r=>r.S))].sort((a,b)=>a-b);
+ document.getElementById('heat-rpa3').innerHTML=rs.length?'<tr><th>RPA v3 decode \\ S</th>'+Ss.map(s=>`<th>${s}</th>`).join('')+'</tr>'+KINDS.filter(k=>k.startsWith('rpa3')).map(k=>`<tr><th>${k.slice(5).replace('_',' KV, ')}</th>`+Ss.map(s=>cell(rs.find(x=>x.kind===k&&x.S===s))).join('')+'</tr>').join(''):'<tr><td>no RPA v3 shapes</td></tr>'}
 (function(){const st=rs=>{const cap=rs.filter(r=>r.skipped).length;rs=rs.filter(r=>!r.skipped);const ok=rs.filter(r=>r.ratio!==null),e=ok.map(r=>Math.abs(r.ratio-1)).sort((a,b)=>a-b);
   return {cap,n:rs.length,d:ok.length,w10:e.filter(x=>x<=.1).length,w20:e.filter(x=>x<=.2).length,med:e.length?e[Math.floor(e.length/2)]:null,
    gm:ok.length?Math.exp(ok.reduce((s,r)=>s+Math.log(r.ratio),0)/ok.length):null}};

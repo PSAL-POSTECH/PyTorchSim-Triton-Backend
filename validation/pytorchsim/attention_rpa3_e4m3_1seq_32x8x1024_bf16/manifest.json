@@ -1,0 +1,16 @@
+{
+ "workload": "attention_rpa3_e4m3_1seq_32x8x1024_bf16",
+ "suite": "attention",
+ "kind": "rpa3_e4m3_1seq",
+ "Hq": 32,
+ "Hkv": 8,
+ "S": 1024,
+ "dtype": "bf16",
+ "launches": [
+  {
+   "kernel": "_rpa_decode_kernel",
+   "dir": "00__rpa_decode_kernel"
+  }
+ ],
+ "externs": []
+}
