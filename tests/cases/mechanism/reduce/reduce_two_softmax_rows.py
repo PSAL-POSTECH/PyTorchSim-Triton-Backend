@@ -52,5 +52,5 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "float32", (R, C)), Arg("y", IN, "float32", (R, C)),
           Arg("ox", OUT, "float32", (R,)), Arg("oy", OUT, "float32", (R,))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=1e-3, atol=1e-3,
-    expect_ir={"08-transformed.mlir": {"pytorchsim.distributed_reduction": 4}},
+    expect_ir={"2-target-independent.mlir": {"pytorchsim.distributed_reduction": 4}},
 )
