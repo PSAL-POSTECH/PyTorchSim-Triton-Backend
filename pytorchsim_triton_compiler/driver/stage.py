@@ -10,6 +10,12 @@ from . import machine
 from ..contract.stop import Reason, Refusal
 from . import timer
 
+INTERLEAVED = "interleaved"
+"""schedule_mxu_stream interleaves the units' streams, a matmul's pushes ahead of the one before's pops."""
+
+LOWERING = "lowering"
+"""schedule_mxu_stream keeps the unit ops in the lowering's order; the spill retry times it beside INTERLEAVED."""
+
 
 class StageError(RuntimeError):
     def __init__(self, stage, message, cmd=None, stderr=None, artifact=None):
@@ -91,6 +97,10 @@ class Ctx:
         self.spills = None       # the build's spills a narrower width may relieve (SpillNotAllowed)
         self.retry_best = None   # ((lmul, loop_lmul, dot_lmul), the tile cycles gem5 timed them at)
         self.retries = 0         # the builds the retry added (compiler.max_retries bounds them)
+        self.mxu_order = INTERLEAVED  # the order of the matrix unit's stream lower builds
+        self.mxu_moved = set()   # the blocks whose unit ops the interleaving moved (the lower stage's)
+        self.order_kept = None   # ((lmul, loop_lmul, dot_lmul), cycles) the interleaved order settled at
+        self.order_tried = False  # the retry timed the lowering's order beside the interleaved one
         self.dump_passes = dump_passes_asked()  # each pass's IR to 08-passes/, 09-passes/
         self.grid_bound = tuple(getattr(spec, "grid", ()))  # the extent per axis the compile assumes
         self.tool_reuse = {}     # _reuse_key -> what that call left (outputs, stdout, stderr): start_tool

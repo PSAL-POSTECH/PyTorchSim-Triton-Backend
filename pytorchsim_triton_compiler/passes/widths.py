@@ -1,20 +1,23 @@
 """The vector widths a build was lowered at -- the kernel LMUL, the per-loop LMULs legalize took and the
-per-stream LMULs the matmul lowering took, as the spill retry decided them -- stamped on the module, so
-every binary built from one decision can be shown to be built from that one."""
+per-stream LMULs the matmul lowering took, as the spill retry decided them -- and the order of the matrix unit's
+stream it took, stamped on the module, so every binary built from one decision can be shown to be built from that
+one."""
 import json
 
+from ..driver.stage import INTERLEAVED
+
 WIDTHS = "pytorchsim.widths"
-"""The module attribute: {"lmul", "loop_lmul": {loop: LMUL}, "dot_lmul": {dot: LMUL}}, as JSON."""
+"""The module attribute: {"lmul", "loop_lmul": {loop: LMUL}, "dot_lmul": {dot: LMUL}, "mxu_order"}, as JSON."""
 
 
 class WidthsDiffer(RuntimeError):
     """Two binaries of one kernel would be built at different widths."""
 
 
-def decision(lmul, loop_lmul=None, dot_lmul=None):
+def decision(lmul, loop_lmul=None, dot_lmul=None, mxu_order=INTERLEAVED):
     """The widths as stamped: every key a string, so a stamp read back compares equal."""
     return {"lmul": int(lmul), "loop_lmul": {str(k): int(v) for k, v in sorted((loop_lmul or {}).items())},
-            "dot_lmul": {str(k): int(v) for k, v in sorted((dot_lmul or {}).items())}}
+            "dot_lmul": {str(k): int(v) for k, v in sorted((dot_lmul or {}).items())}, "mxu_order": mxu_order}
 
 
 def stamp(module, **fields):
