@@ -83,32 +83,15 @@ def _layout_bytes(t):
 
 
 def _byte_base(v):
-    """(value, byte shift) an access through `v` counts its bytes from: `v`, or the source of a view (is_view) that
-    is that source's own bytes from its first -- both types of static shape and a dense row-major layout of offset
-    0, and as many bytes -- looked through as far as such views go. Nothing more is read into a view: one of
-    another size or layout is a base of its own (its bytes are not known against its source's)."""
+    """(value, byte shift) an access through `v` counts its bytes from: `v`, or the buffer its views are of. A view
+    keeps its source's aligned pointer, and the offset and strides of its type count from that pointer, not from the
+    source's own first element (MLIR's strided memref layout): so what `_layout_bytes` reads off the type of any view
+    of a buffer counts from one address, whatever the view's size. memref.view alone moves the pointer: it is a base
+    of its own."""
     from .....support.ir_utils import view_source
     while True:
         p = producer(v)
-        src = view_source(p) if p is not None else None
-        if src is None or not (_dense_bytes(v.type) is not None and _dense_bytes(v.type) == _dense_bytes(src.type)):
+        src = view_source(p) if p is not None and p.name != "memref.view" else None
+        if src is None:
             return v, 0
         v = src
-
-
-def _dense_bytes(t):
-    """The bytes of a memref type of static shape and a dense row-major layout of offset 0, else None."""
-    got = _layout_bytes(t)
-    if got is None:
-        return None
-    strides, offset, width = got
-    shape = list(ir.MemRefType(t).shape)
-    if offset != 0 or any(not isinstance(x, int) or x < 0 for x in shape):
-        return None
-    want, size = [], 1
-    for dim in reversed(shape):
-        want.append(size)
-        size *= dim
-    if strides != list(reversed(want)):
-        return None
-    return size * width
