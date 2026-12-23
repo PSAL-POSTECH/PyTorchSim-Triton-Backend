@@ -31,6 +31,7 @@ def run(module, **_opts):
             _rewrite_casts_into_readers(f.operation)
             PassManager.parse("func.func(linalg-fuse-elementwise-ops)").run(f.operation)
             _erase_fences(f.operation)
+            _rewrite_index_makers_into_readers(f.operation)
             _rewrite_loop_partials_into_rows(f.operation)
             _rewrite_producers_into_reduces(f.operation)
             _rewrite_sibling_reduces(f.operation)
@@ -335,9 +336,13 @@ def _sibling_reduces(func):
 def folds_lanes(red):
     """A reduce over the lane axis (axis 0 of a tile not in one bank) folds the lanes: it is lowered
     as a move across them, so no walk takes it into its body."""
+    return _folds_lanes(red.operands[0], list(int_array(red.attributes["dimensions"])))
+
+
+def _folds_lanes(tile, dims):
+    """Whether folding `tile` along `dims` folds its lanes (folds_lanes)."""
     from mlir.ir import ShapedType
-    shape = list(ShapedType(red.operands[0].type).shape)
-    return 0 in list(int_array(red.attributes["dimensions"])) and not is_one_bank(shape)
+    return 0 in dims and not is_one_bank(list(ShapedType(tile.type).shape))
 
 
 def _rewrite_readers_into_producers(func):
@@ -394,13 +399,16 @@ def _is_parallel_maker(op):
 
 
 def _dominates(v, op):
-    """`v` is available where `op` is: a value of an earlier op of its block, or an argument of a
-    block that holds it."""
+    """`v` is available where `op` is: a value of an op before `op`, or before the op that holds `op`,
+    in its block (a constant of the function read in a loop), or an argument of a block that holds it."""
     owner = getattr(v, "owner", None)
     blk = op.operation.block
     if hasattr(owner, "name") or hasattr(owner, "operation"):
-        o = op_of(owner)
-        return o.operation.block == blk and o.operation.is_before_in_block(op.operation)
+        o = op_of(owner).operation
+        at = op.operation
+        while at is not None and at.block != o.block:
+            at = at.parent
+        return at is not None and o.is_before_in_block(at)
     b = blk
     while b is not None:
         if b == owner:
@@ -570,6 +578,58 @@ def _reduce_reader_into(g):
             red.erase()
             g.erase()
             return True
+    return _reduction_reader_into(g)
+
+
+def _reduction_reader_into(g):
+    """A `linalg.generic` that folds the last dim of `g`'s tiles into a row -- its loops `g`'s, the last a
+    reduction, every input one of `g`'s results read as `g` writes it (a masked max reads its key index
+    with linalg.index), everything else that reads `g` after it: one generic at it, as _reduce_reader_into."""
+    from mlir.dialects import linalg
+    from mlir.ir import AffineDimExpr, AffineMap, AffineMapAttr, ArrayAttr, Attribute, InsertionPoint
+    rank = rank_of(g.results[0])
+    g_in = len(g.operands) - len(g.results)
+    gmaps = [AffineMapAttr(m).value for m in ArrayAttr(g.attributes["indexing_maps"])]
+    reduction = Attribute.parse("#linalg.iterator_type<reduction>")
+    iters = [parallel_iterator()] * (rank - 1) + [reduction]
+    kept = AffineMap.get(rank, 0, [AffineDimExpr.get(d) for d in range(rank - 1)])
+    results = list(g.results)
+    for r in results:
+        for red in dict.fromkeys(op_of(u.owner) for u in r.uses):
+            if name_of(red) != "linalg.generic" or len(red.results) != 1 or red == g:
+                continue
+            r_in = len(red.operands) - 1
+            rmaps = [AffineMapAttr(m).value for m in ArrayAttr(red.attributes["indexing_maps"])]
+            if list(ArrayAttr(red.attributes["iterator_types"])) != iters or rmaps[-1] != kept:
+                continue
+            ins = list(red.operands)[:r_in]
+            if not all(v in results and rmaps[k] == gmaps[g_in + results.index(v)] for k, v in enumerate(ins)):
+                continue
+            if any(rmaps[k] != AffineMap.get_identity(rank) for k in range(r_in)):
+                continue
+            if any(_folds_lanes(v, [rank - 1]) for v in ins):
+                continue
+            if not all(_after_or_at(op_of(u.owner), red) for x in results for u in x.uses):
+                continue
+            init = red.operands[r_in]
+            if init in list(g.operands)[g_in:]:
+                continue
+            with InsertionPoint(red):
+                new, blk = _generic(list(g.operands)[:g_in], list(g.operands)[g_in:] + [init],
+                                    gmaps + [kept], iters, red.location)
+            gb, rb = g.regions[0].blocks[0], red.regions[0].blocks[0]
+            args = list(blk.arguments)
+            with InsertionPoint(blk):
+                made = _inline_body(gb, dict(zip(list(gb.arguments)[:g_in], args[:g_in])))
+                env = {rb.arguments[k]: made[results.index(v)] for k, v in enumerate(ins)}
+                env[rb.arguments[r_in]] = args[-1]
+                comb = _inline_body(rb, env)
+                linalg.YieldOp(made + comb)
+            for a, b in zip(results + list(red.results), new.results):
+                a.replace_all_uses_with(b)
+            red.erase()
+            g.erase()
+            return True
     return False
 
 
@@ -622,7 +682,9 @@ def _rewrite_index_makers_into_readers(func):
     is -- leaves no tile of its own: each generic reading it makes the element itself, from its
     own indices through its map of that operand. A mask the reduces of a softmax share is then a
     compare on the index in each reduce, where drop-unread-padding sees how far the reduce needs to
-    read."""
+    read. Run once upstream's fusion is done (it fuses a producer of one reader only, so a mask
+    several heads' selects read is left a tile), before the rewrites into reduces take the selects
+    in, and again at the end."""
     for mk in [o for o in walk(func) if _is_index_maker(o)]:
         done = []
         while True:

@@ -10,6 +10,8 @@ SPAD_SECTION = ".spad"
 SPAD_TOP_SECTION = ".spadtop"
 KERNEL_SECTION = "pytorchsim_compute_kernel"
 SPAD_TOP_SYMBOL = "spad_bank_top"
+SPAD_IMAGE_SYMBOL = "spad_image"
+"""The one global that is `.spad`: every scratchpad slot, at its offset (reserve_spad_storage)."""
 
 SPAD_POISON_ENV = "PYTORCHSIM_COMPILE_SPAD_POISON"
 SPAD_POISON_BYTES_SYMBOL = "pytorchsim_spad_poison_bytes"
@@ -119,33 +121,78 @@ def _mint_the_bank_top_anchor(top):
                     RankedTensorType.get([4], i32), IntegerAttr.get(i32, 0))})
 
 
-def reserve_spad_storage(module, vectorlane, vlen_bits, poison=0):
-    """Every scratchpad global as a dso_local DEFINITION of ONE lane's share in `.spad` (llc reaches
-    it PC-relatively), starting on a vector-register boundary (a whole-register load never straddles
-    two), plus the bank-top anchor; every slot `poison` in each byte when it is not 0."""
+def reserve_spad_storage(module, vectorlane, vlen_bits, poison=0, spad_vaddr=None):
+    """Every scratchpad global's slot: ONE lane's share, at an offset of the compiler's in the bank, each slot
+    starting on a vector-register boundary (a whole-register load never straddles two), every byte `poison`
+    when it is not 0; plus the bank-top anchor. The slots are one global, SPAD_IMAGE_SYMBOL, the whole of
+    `.spad`, which the link starts at the machine's scratchpad address (build.py's --section-start); every
+    read of a slot's address is that address plus the slot's offset as a constant (`spad_vaddr`, the
+    machine's vpu_spad_base_vaddr). An RVV load or store takes no offset, so each access needs its address in a
+    register: as a constant llc can make it again where it is used (two instructions) rather than hold all of
+    them and spill them. Without `spad_vaddr` the slots stay globals of their own, the linker's to place."""
     from mlir.dialects.llvm import ArrayType
-    from mlir.ir import IntegerAttr, IntegerType, StringAttr, TypeAttr, UnitAttr
+    from mlir.ir import (DenseElementsAttr, FlatSymbolRefAttr, InsertionPoint, IntegerAttr, IntegerType,
+                         Operation, RankedTensorType, StringAttr, TypeAttr, UnitAttr)
     from ..utils.bank_layout import SPAD_SPACE, need_per_lane
+    from ..utils.ir_utils import elem_bytes, walk
     top = module.operation.regions[0].blocks[0]
-    reserved = []
-    for op in [o.operation for o in top.operations
-               if o.operation.name == "llvm.mlir.global"
-               and IntegerAttr(o.operation.attributes["addr_space"]).value == SPAD_SPACE]:
+    align = vlen_bits // 8
+    reserved, slots, at = [], {}, 0
+    globals_ = [o.operation for o in top.operations
+                if o.operation.name == "llvm.mlir.global"
+                and IntegerAttr(o.operation.attributes["addr_space"]).value == SPAD_SPACE]
+    for op in globals_:
         name = StringAttr(op.attributes["sym_name"]).value
         numel, elem, lanes = _flatten(TypeAttr(op.attributes["global_type"]).value)
         count = need_per_lane(numel, lanes, vectorlane)
         value = _poison_tile(count, elem, poison) if poison else _zero_tile(count, elem)
-        op.attributes["global_type"] = TypeAttr.get(ArrayType.get(elem, count))
-        op.attributes["value"] = value
-        op.attributes["section"] = StringAttr.get(SPAD_SECTION)
-        op.attributes["dso_local"] = UnitAttr.get()
-        op.attributes["alignment"] = IntegerAttr.get(IntegerType.get_signless(64), vlen_bits // 8)
         reserved.append((name, count, elem))
+        if spad_vaddr is None:
+            op.attributes["global_type"] = TypeAttr.get(ArrayType.get(elem, count))
+            op.attributes["value"] = value
+            op.attributes["section"] = StringAttr.get(SPAD_SECTION)
+            op.attributes["dso_local"] = UnitAttr.get()
+            op.attributes["alignment"] = IntegerAttr.get(IntegerType.get_signless(64), align)
+            continue
+        slots[name] = at
+        at += -(-count * elem_bytes(elem) // align) * align
+    if spad_vaddr is not None and globals_:
+        i8, i64 = IntegerType.get_signless(8), IntegerType.get_signless(64)
+        for op in [o for o in walk(module.operation) if o.name == "llvm.mlir.addressof"
+                   and FlatSymbolRefAttr(o.attributes["global_name"]).value in slots]:
+            offset = slots[FlatSymbolRefAttr(op.attributes["global_name"]).value]
+            with InsertionPoint(op), op.location:
+                address = Operation.create("llvm.mlir.constant", results=[i64], operands=[],
+                                           attributes={"value": IntegerAttr.get(i64, spad_vaddr + offset)})
+                cast = Operation.create("llvm.inttoptr", results=[op.results[0].type],
+                                        operands=[address.results[0]])
+            op.results[0].replace_all_uses_with(cast.results[0])
+            op.erase()
+        with InsertionPoint(globals_[0]), globals_[0].location:
+            Operation.create(
+                "llvm.mlir.global", results=[], operands=[], regions=1,
+                attributes={
+                    "sym_name": StringAttr.get(SPAD_IMAGE_SYMBOL),
+                    "global_type": TypeAttr.get(ArrayType.get(i8, at)),
+                    "linkage": globals_[0].attributes["linkage"],
+                    "addr_space": IntegerAttr.get(IntegerType.get_signless(32), SPAD_SPACE),
+                    "value": DenseElementsAttr.get_splat(RankedTensorType.get([at], i8),
+                                                         IntegerAttr.get(i8, _signed_byte(poison))),
+                    "section": StringAttr.get(SPAD_SECTION),
+                    "dso_local": UnitAttr.get(),
+                    "alignment": IntegerAttr.get(i64, align)})
+        for op in globals_:
+            op.erase()
     if reserved:
         anchor = _mint_the_bank_top_anchor(top)
         if poison:
-            _mint_the_poisoned_extent(top, reserved, vlen_bits // 8, anchor, poison)
+            _mint_the_poisoned_extent(top, reserved, align, anchor, poison)
     return reserved
+
+
+def _signed_byte(byte):
+    """`byte` as the i8 attribute value that holds its bits."""
+    return byte - 256 if byte > 127 else byte
 
 
 def place_kernel_code(module):
@@ -183,6 +230,62 @@ def poisoned(lowered):
     reading of whether its .spad is poisoned, by its symbol table, whatever the environment says now."""
     from ..utils.ir_utils import module_facts
     return SPAD_POISON_BYTES_SYMBOL in module_facts(lowered)[1]
+
+
+RESIDENT_AT_SYMBOL = "pytorchsim_resident{arg}_at"
+"""The wrapper's uint64 holding the address, in lane 0's bank, of argument `arg`'s resident in this launch."""
+
+
+def copies_residents(lowered):
+    """Whether the LLVM-dialect module in file `lowered` reads a resident's address (RESIDENT_AT_SYMBOL)."""
+    from ..utils.ir_utils import module_facts
+    head, tail = RESIDENT_AT_SYMBOL.split("{arg}")
+    return any(s.startswith(head) and s.endswith(tail) for s in module_facts(lowered)[1])
+
+
+def lower_resident_addresses(module):
+    """Every read of a resident's global (lower_residents.RESIDENT) as the address the launch gives it
+    (RESIDENT_AT_SYMBOL), and the global gone: it has no slot in .spad, and no buffer pass sees its writes as
+    unread ones."""
+    from mlir.dialects import arith
+    from mlir.ir import (
+        Attribute, DenseI64ArrayAttr, FlatSymbolRefAttr, InsertionPoint, IntegerAttr, IntegerType, MemRefType,
+        Operation, StringAttr, Type, TypeAttr)
+    from ..transforms.lower_residents import RESIDENT
+    from ..utils.ir_utils import is_get_global, is_global, walk
+    i32, i64 = IntegerType.get_signless(32), IntegerType.get_signless(64)
+    ptr, spad = Type.parse("!llvm.ptr"), Type.parse("!llvm.ptr<1>")
+    top = module.operation.regions[0].blocks[0]
+    made = {}
+    for op in [o.operation for o in top.operations if is_global(o) and RESIDENT in o.operation.attributes]:
+        symbol = RESIDENT_AT_SYMBOL.format(arg=IntegerAttr(op.attributes[RESIDENT]).value)
+        made[StringAttr(op.attributes["sym_name"]).value] = symbol
+        with InsertionPoint(op), op.location:
+            Operation.create("llvm.mlir.global", results=[], operands=[], regions=1, attributes={
+                "sym_name": StringAttr.get(symbol), "global_type": TypeAttr.get(i64),
+                "linkage": Attribute.parse("#llvm.linkage<external>"), "addr_space": IntegerAttr.get(i32, 0)})
+        op.erase()
+    for op in [o for o in walk(module.operation) if is_get_global(o)]:
+        symbol = made.get(FlatSymbolRefAttr(op.attributes["name"]).value)
+        if symbol is None:
+            continue
+        ty = MemRefType(op.results[0].type)
+        lanes, depth = ty.shape
+        with InsertionPoint(op), op.location:
+            def make(name, result, operands=(), **attrs):
+                return Operation.create(name, results=[result], operands=list(operands), attributes=attrs).results[0]
+            at = make("llvm.load", i64, [make("llvm.mlir.addressof", ptr, global_name=FlatSymbolRefAttr.get(symbol))],
+                      ordering=IntegerAttr.get(i64, 0))
+            start = make("llvm.inttoptr", spad, [at])
+            form = Type.parse("!llvm.struct<(ptr<1>, ptr<1>, i64, array<2 x i64>, array<2 x i64>)>")
+            out = make("llvm.mlir.poison", form)
+            for value, place in ((start, [0]), (start, [1]), (0, [2]), (lanes, [3, 0]), (depth, [3, 1]),
+                                 (depth, [4, 0]), (1, [4, 1])):
+                if isinstance(value, int):
+                    value = arith.ConstantOp(i64, IntegerAttr.get(i64, value)).result
+                out = make("llvm.insertvalue", form, [out, value], position=DenseI64ArrayAttr.get(place))
+            op.results[0].replace_all_uses_with(make("builtin.unrealized_conversion_cast", ty, [out]))
+        op.erase()
 
 
 def lower_strided_accesses(module):
@@ -728,6 +831,7 @@ def run(module, *, vectorlane, subtarget, dump=None, timing=False, promote=True,
     if timing:
         _remove_asserts(module)
     lower_program_ids(module)
+    lower_resident_addresses(module)
     lower_lane_values(module, subtarget)
     lower_bank_views(module)
     lower_retyped_views(module)
@@ -748,7 +852,7 @@ def run(module, *, vectorlane, subtarget, dump=None, timing=False, promote=True,
             PassManager.parse(f"builtin.module({step})", ctx).run(module.operation)
             dump(step.split("{")[0].split("(")[-1].rstrip(")"), module)
     reserved = reserve_spad_storage(module, vectorlane, subtarget.vlen_bits,
-                                    0 if timing else spad_poison())
+                                    0 if timing else spad_poison(), spad_vaddr=subtarget.spad_vaddr)
     place_kernel_code(module)
     if dump is not None:
         dump("pytorchsim-reserve-spad-storage", module)

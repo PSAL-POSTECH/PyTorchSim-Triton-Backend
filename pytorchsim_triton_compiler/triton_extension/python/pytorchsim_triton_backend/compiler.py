@@ -113,7 +113,8 @@ class CPUOptions:
     arch: str = None
     num_warps: int = 0
     num_ctas: int = 0
-    num_stages: int = 1
+    num_stages: int = 2
+    """The stages of a kernel that does not say: passes/transforms/pipeline_loads.DEFAULT."""
     enable_warp_specialization: bool = False
     enable_fp_fusion: bool = False
     extern_libs = None
@@ -196,8 +197,9 @@ class CPUBackend(BaseBackend):
         ttir = re.sub(r" \{tt\.divisibility = \d+ : i32\}", "", str(mod))
         target = options.pytorchsim_target or os.environ.get("PYTORCHSIM_COMPILE_TARGET", "")
         keep = options.pytorchsim_keep_workdir or os.environ.get("PYTORCHSIM_KEEP_WORKDIR") == "1"
-        elf = build(ttir, options.pytorchsim_spec, options.pytorchsim_tog, target, keep, metadata)
-        metadata["rebuild"] = json.dumps({"ttir": ttir, "spec": options.pytorchsim_spec,
+        spec = json.dumps({**json.loads(options.pytorchsim_spec), "num_stages": options.num_stages})
+        elf = build(ttir, spec, options.pytorchsim_tog, target, keep, metadata)
+        metadata["rebuild"] = json.dumps({"ttir": ttir, "spec": spec,
                                           "tog": options.pytorchsim_tog, "target": target})
         return elf
 

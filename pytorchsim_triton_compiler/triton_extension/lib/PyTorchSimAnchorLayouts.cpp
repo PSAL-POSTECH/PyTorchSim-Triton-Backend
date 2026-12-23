@@ -123,7 +123,8 @@ bool isZeroSplat(Value v) {
 
 // What an elementwise chain joins `v` to, a tt.trans turning the chain's axes around on the way:
 // the reduces over `v`'s last axis and over its first, each of which keeps the lanes off the axis
-// it reduces (anchorReduce), and the dots whose operand or product the chain is.
+// it reduces (anchorReduce), and the dots whose operand or product the chain is. A pin on the chain
+// is as good as a reduce: with the first axis on the lanes, one over the last, and the reverse.
 struct Meets {
   bool rowReduce = false, colReduce = false;
   SetVector<Operation *> dots;
@@ -135,6 +136,7 @@ Meets meetsOf(Value v) {
   auto chains = [](Operation *op) {
     auto trans = dyn_cast_or_null<TransOp>(op);
     return op && (op->hasTrait<OpTrait::Elementwise>() || isa<ConvertLayoutOp>(op) ||
+                  isa<::pytorchsim::external::LayoutConstraintOp>(op) ||
                   (trans && trans.getType().getRank() == 2));
   };
   Meets met;
@@ -153,6 +155,12 @@ Meets meetsOf(Value v) {
   };
   while (!todo.empty()) {
     auto [x, turned] = todo.pop_back_val();
+    if (x.getDefiningOp<::pytorchsim::external::LayoutConstraintOp>())
+      for (int d : laneDims(cast<RankedTensorType>(x.getType()))) {
+        int axis = turned ? last - d : d;
+        met.rowReduce |= axis == 0;
+        met.colReduce |= axis == last;
+      }
     for (Operation *user : x.getUsers()) {
       if (auto red = dyn_cast<ReduceOp>(user)) {
         int axis = turned ? last - red.getAxis() : red.getAxis();
@@ -173,40 +181,60 @@ Meets meetsOf(Value v) {
   return met;
 }
 
-// The dots turned around: each whose product or operand a row reduce meets, when its M rows fill
-// as many lanes as its N columns would and turning breaks no other layout the dot's values meet --
-// no reduce over a first axis (it wants that axis off the lanes turning puts there) and no dot
-// left as it is (it keeps the other axis on the lanes). Then the turn only removes the reduce's
-// crossing; where it would trade it for another, the dot stays as it is.
+// The dots turned around: each whose product or operand a row reduce meets, when its M rows fill as many
+// lanes as its N columns would and no reduce over a first axis meets it (it wants that axis off the lanes
+// turning puts there). A dot left as it is that shares a value with a turned one keeps the other axis on the
+// lanes, so the value between them is converted: the turn stays only while what those conversions move is
+// less than what the row reduce moves across the lanes unturned -- a partial of each of its M rows in every
+// lane its N columns fill. Otherwise the dot stays as it is.
 DenseSet<Operation *> turnedDots(ArrayRef<DotOp> dots, unsigned lanes) {
   auto filled = [&](int64_t n) { return std::min<int64_t>(n, lanes); };
-  DenseMap<Operation *, SetVector<Operation *>> peers;
+  auto bytes = [](Value v) {
+    auto t = cast<RankedTensorType>(v.getType());
+    return t.getNumElements() * int64_t(std::max<unsigned>(8, t.getElementTypeBitWidth()) / 8);
+  };
+  struct Link {
+    Value v;
+    SetVector<Operation *> dots;
+  };
+  DenseMap<Operation *, SmallVector<Link>> links;
+  DenseMap<Operation *, int64_t> crossing;
   DenseSet<Operation *> turned;
   for (DotOp dot : dots) {
     auto ct = cast<RankedTensorType>(dot.getC().getType());
     if (ct.getRank() != 2 || filled(ct.getShape()[0]) < filled(ct.getShape()[1]))
       continue;
     Meets all;
+    SmallVector<Link> ls;
     for (Value v : {dot.getA(), dot.getB(), dot.getD()}) {
       Meets m = meetsOf(v);
       all.rowReduce |= m.rowReduce;
       all.colReduce |= m.colReduce;
-      all.dots.insert(m.dots.begin(), m.dots.end());
+      m.dots.remove(dot);
+      if (!m.dots.empty())
+        ls.push_back({v, std::move(m.dots)});
     }
-    all.dots.remove(dot);
     if (all.rowReduce && !all.colReduce) {
       turned.insert(dot);
-      peers[dot] = std::move(all.dots);
+      links[dot] = std::move(ls);
+      crossing[dot] = ct.getShape()[0] * filled(ct.getShape()[1]) *
+                      int64_t(std::max<unsigned>(8, ct.getElementTypeBitWidth()) / 8);
     }
   }
   for (bool changed = true; changed;) {
     changed = false;
-    for (auto &[dot, met] : peers)
-      if (turned.contains(dot) &&
-          llvm::any_of(met, [&](Operation *o) { return !turned.contains(o); })) {
+    for (auto &[dot, ls] : links) {
+      if (!turned.contains(dot))
+        continue;
+      int64_t converted = 0;
+      for (const Link &l : ls)
+        if (llvm::any_of(l.dots, [&](Operation *o) { return !turned.contains(o); }))
+          converted += bytes(l.v);
+      if (converted && converted >= crossing[dot]) {
         turned.erase(dot);
         changed = true;
       }
+    }
   }
   return turned;
 }
@@ -709,6 +737,134 @@ LogicalResult anchorVcix(::pytorchsim::external::VcixOp op, unsigned lanes) {
   return success();
 }
 
+// The one constant every element of `v` is, or none.
+std::optional<int64_t> splatInt(Value v) {
+  while (Operation *def = v.getDefiningOp()) {
+    if (!isa<ConvertLayoutOp, SplatOp, BroadcastOp, ExpandDimsOp, arith::ExtSIOp, arith::ExtUIOp>(def))
+      break;
+    v = def->getOperand(0);
+  }
+  Attribute value;
+  if (!matchPattern(v, m_Constant(&value)))
+    return std::nullopt;
+  if (auto dense = dyn_cast<SplatElementsAttr>(value))
+    value = dense.getSplatValue<Attribute>();
+  if (auto i = dyn_cast<IntegerAttr>(value))
+    return i.getValue().getSExtValue();
+  return std::nullopt;
+}
+
+// How far `v`, an address or an index of one, moves in storage elements for a step along tile axis
+// `axis`: 0 where it is the same all along it, none where the arithmetic does not say.
+std::optional<int64_t> stepAlong(Value v, int axis) {
+  auto t = dyn_cast<RankedTensorType>(v.getType());
+  if (!t || t.getShape()[axis] == 1)
+    return 0;
+  Operation *def = v.getDefiningOp();
+  if (!def)
+    return std::nullopt;
+  if (isa<SplatOp>(def) || splatInt(v))
+    return 0;
+  if (isa<MakeRangeOp>(def))
+    return 1;
+  if (auto e = dyn_cast<ExpandDimsOp>(def))
+    return stepAlong(e.getSrc(), axis - (axis > int(e.getAxis())));
+  if (auto tr = dyn_cast<TransOp>(def))
+    return stepAlong(tr.getSrc(), tr.getOrder()[axis]);
+  if (isa<ConvertLayoutOp, BroadcastOp, arith::ExtSIOp, arith::ExtUIOp>(def))
+    return stepAlong(def->getOperand(0), axis);
+  // An axis padded past its extent wraps there (a batched template's `rm % M`): inside it, it steps as before.
+  if (isa<arith::RemSIOp>(def))
+    return stepAlong(def->getOperand(0), axis);
+  if (!isa<AddPtrOp, arith::AddIOp, arith::SubIOp, arith::MulIOp>(def))
+    return std::nullopt;
+  auto a = stepAlong(def->getOperand(0), axis), b = stepAlong(def->getOperand(1), axis);
+  if (!a || !b)
+    return std::nullopt;
+  if (!isa<arith::MulIOp>(def))
+    return isa<arith::SubIOp>(def) ? *a - *b : *a + *b;
+  if (!*a && !*b)
+    return 0;
+  auto k = splatInt(def->getOperand(*a ? 1 : 0));
+  return k ? std::optional<int64_t>((*a ? *a : *b) * *k) : std::nullopt;
+}
+
+// The function argument the address `v` is computed from, or null.
+Value pointerArgument(Value v) {
+  while (Operation *def = v.getDefiningOp()) {
+    if (!isa<AddPtrOp, SplatOp, ConvertLayoutOp, BroadcastOp, ExpandDimsOp, TransOp>(def))
+      return {};
+    v = def->getOperand(0);
+  }
+  return v;
+}
+
+// Each load (or stored value) of an argument the scratchpad keeps, pinned with the tile axis that steps
+// by the resident's lane step on the lanes, so a tile meets its resident lane by lane and what the kernel
+// computes in another layout is converted beside it. An access no axis of which is seen to step so is
+// left as it is: lower-residents refuses it by name if its lanes differ.
+LogicalResult pinResidents(ModuleOp mod, StringRef residents, unsigned lanes) {
+  SmallVector<StringRef> uses;
+  residents.split(uses, '/', -1, false);
+  for (StringRef use : uses) {
+    SmallVector<StringRef> said;
+    use.split(said, ':');
+    unsigned arg;
+    int64_t step;
+    if (said.size() != 3 || said[0].getAsInteger(10, arg) || said[2].getAsInteger(10, step) ||
+        (said[1] != "in" && said[1] != "out"))
+      return mod.emitError("pytorchsim-anchor-layouts: a resident is argument:in|out:step, not ") << use;
+    auto axisOf = [&](Value ptr) -> int {
+      Value root = pointerArgument(ptr);
+      auto a = dyn_cast_or_null<BlockArgument>(root);
+      auto fn = a ? dyn_cast<FunctionOpInterface>(a.getOwner()->getParentOp()) : FunctionOpInterface();
+      if (!fn || !isa<PointerType>(a.getType()) || !isa<RankedTensorType>(ptr.getType()))
+        return -1;
+      unsigned at = llvm::count_if(fn.getArguments().take_front(a.getArgNumber()),
+                                   [](Value v) { return isa<PointerType>(v.getType()); });
+      if (at != arg)
+        return -1;
+      auto shape = cast<RankedTensorType>(ptr.getType()).getShape();
+      for (int d = 0; d < int(shape.size()); ++d)
+        if (shape[d] > 1 && stepAlong(ptr, d) == std::optional<int64_t>(step))
+          return d;
+      return -1;
+    };
+    auto layout = [&](Value tile, int axis) {
+      return axisOnLanes(mod.getContext(), cast<RankedTensorType>(tile.getType()).getRank(), axis, lanes);
+    };
+    SmallVector<std::pair<Operation *, int>> found;
+    mod.walk([&](Operation *op) {
+      auto load = dyn_cast<LoadOp>(op);
+      auto store = dyn_cast<StoreOp>(op);
+      int axis = load && said[1] == "in" ? axisOf(load.getPtr())
+                 : store && said[1] == "out" ? axisOf(store.getPtr()) : -1;
+      if (axis >= 0)
+        found.push_back({op, axis});
+    });
+    for (auto [op, axis] : found) {
+      OpBuilder b(op);
+      if (auto store = dyn_cast<StoreOp>(op)) {
+        Value v = store.getValue();
+        Value pinned = pin(b, op->getLoc(), v, layout(v, axis));
+        store.getValueMutable().set(
+            convertTo(b, op->getLoc(), pinned, cast<RankedTensorType>(v.getType()).getEncoding()));
+        continue;
+      }
+      Value v = op->getResult(0);
+      SmallVector<OpOperand *> readers;
+      for (OpOperand &u : v.getUses())
+        readers.push_back(&u);
+      b.setInsertionPointAfter(op);
+      Value pinned = pin(b, op->getLoc(), v, layout(v, axis));
+      Value back = convertTo(b, op->getLoc(), pinned, cast<RankedTensorType>(v.getType()).getEncoding());
+      for (OpOperand *u : readers)
+        u->set(back);
+    }
+  }
+  return success();
+}
+
 LogicalResult refuseWhatPropagationNeverFinishes(ModuleOp mod) {
   WalkResult r = mod.walk([](scf::ForOp loop) {
     bool rank3 = llvm::any_of(loop.getRegionIterArgs(), [](Value v) {
@@ -774,6 +930,8 @@ public:
     for (::pytorchsim::external::LayoutConstraintOp c : constraints)
       if (failed(anchorConstraint(c, lanes)))
         return signalPassFailure();
+    if (failed(pinResidents(mod, residents, lanes)))
+      return signalPassFailure();
     for (::pytorchsim::external::VcixOp v : vcixes)
       if (failed(anchorVcix(v, lanes)))
         return signalPassFailure();

@@ -11,11 +11,12 @@ _RANGED = (arith.AddIOp, arith.SubIOp, arith.MulIOp, arith.MinSIOp, arith.MaxSIO
            arith.RemSIOp)
 
 
-def interval(v, known, depth=0):
+def interval(v, known, depth=0, choices=False):
     """(low, high), inclusive, of the integer `v`, or None: constants, the values `known` maps to theirs
     (the program ids, each within its axis of the launch grid), and what arith's add, sub, mul,
     min, max, and div and rem of non-negatives by positives make of them. An over-estimate: the
-    two sides of an op are taken apart, so `x - x` is not 0."""
+    two sides of an op are taken apart, so `x - x` is not 0. `choices` also reads a product with 0, whatever the
+    other side, and a select whose comparison the bounds decide, and is exact on a remainder of two known numbers."""
     if v in known:
         return known[v]
     o = producer(v)
@@ -25,11 +26,16 @@ def interval(v, known, depth=0):
     if c is not None:
         return c, c
     if isinstance(o.opview, _CASTS):
-        return interval(o.operands[0], known, depth + 1)
+        return interval(o.operands[0], known, depth + 1, choices)
+    if choices and isinstance(o.opview, arith.SelectOp):
+        held = _decided(o.operands[0], known, depth + 1)
+        return None if held is None else interval(o.operands[1 if held else 2], known, depth + 1, choices)
     if not isinstance(o.opview, _RANGED):
         return None
-    a = interval(o.operands[0], known, depth + 1)
-    b = interval(o.operands[1], known, depth + 1)
+    a = interval(o.operands[0], known, depth + 1, choices)
+    b = interval(o.operands[1], known, depth + 1, choices)
+    if choices and isinstance(o.opview, arith.MulIOp) and (0, 0) in (a, b):
+        return 0, 0
     if a is None or b is None:
         return None
     if isinstance(o.opview, arith.AddIOp):
@@ -47,7 +53,21 @@ def interval(v, known, depth=0):
         return None
     if isinstance(o.opview, arith.DivSIOp):
         return a[0] // b[1], a[1] // b[0]
+    if choices and a[0] == a[1] and b[0] == b[1]:
+        return a[0] % b[0], a[0] % b[0]
     return 0, min(a[1], b[1] - 1)
+
+
+def _decided(v, known, depth):
+    """Whether the signed `<` `v` holds for every value of its sides, or for none; None otherwise."""
+    from mlir.ir import IntegerAttr
+    o = producer(v)
+    if o is None or not isinstance(o.opview, arith.CmpIOp) or IntegerAttr(o.attributes["predicate"]).value != 2:
+        return None
+    a, b = (interval(x, known, depth, True) for x in o.operands)
+    if a is None or b is None:
+        return None
+    return True if a[1] < b[0] else False if a[0] >= b[1] else None
 
 
 def program_ids(op, grid):

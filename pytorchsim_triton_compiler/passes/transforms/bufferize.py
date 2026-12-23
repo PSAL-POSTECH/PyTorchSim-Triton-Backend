@@ -47,6 +47,7 @@ def run(module, **_opts):
     with Location.unknown():
         for func in funcs(module):
             _rewrite_generators_per_write(func)
+            _rewrite_empties_per_async_read(func)
     _apply_spad_encoding(module)
     PassManager.parse(BUFFERIZE_PIPELINE, module.context).run(module.operation)
 
@@ -170,6 +171,27 @@ def _rewrite_generators_per_write(func):
                     g, InsertionPoint(owner)).results[res.result_number]
         if all(not list(r.uses) for r in g.results):
             g.erase()
+
+
+def _rewrite_empties_per_async_read(func):
+    """An empty tensor several ops write in place, one of whose results an async op reads (a store's
+    transfer, as each head's scores of a trip): each writer gets an empty tensor of its own, so a buffer
+    a transfer is still reading is not the one the next writer writes (one-shot-bufferize would keep one
+    buffer for them all -- legal in program order -- and the next writer would wait for the transfer)."""
+    from mlir.ir import InsertionPoint
+    for e in [o for o in walk(func.operation) if name_of(o) == "tensor.empty"]:
+        writes = [(op_of(u.owner), u.operand_number) for u in e.results[0].uses
+                  if _writes_in_place(op_of(u.owner), u)]
+        if len(writes) < 2 or not any(_read_async(o) for o, _ in writes):
+            continue
+        for owner, n in writes[1:]:
+            owner.operands[n] = e.clone(ip=InsertionPoint(owner)).results[0]
+
+
+def _read_async(o):
+    """A result of `o` is read by an op that runs on its own (async = true)."""
+    return any("async" in op_of(u.owner).attributes and str(op_of(u.owner).attributes["async"]) == "true"
+               for r in o.results for u in r.uses)
 
 
 def _is_generator(op):

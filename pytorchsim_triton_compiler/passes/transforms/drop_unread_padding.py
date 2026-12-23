@@ -392,15 +392,17 @@ class _Live:
         return is_one_bank(self.shape[under[0]] if under else list(_shape(o.operands[k])))
 
     def _lane_cut(self, want, full):
-        """The extent a lane axis is cut to: `want` itself when it is a whole number of rows a
-        lane, every lane full and the same depth; else the axis whole. A cut that leaves masked
+        """The extent a lane axis is cut to: `want` rounded up to a whole number of rows a lane, every
+        lane full and the same depth (the rows past `want` stay padding, as the rows past it in the
+        whole axis were); the axis whole when that is no less. A cut that leaves masked
         rows (327 of 384, 3 a lane) moves its partial lanes differently from the tile it was
         (327 of 512, 4 a lane): the masked load's rows then land in other lanes than the ops read
         them from."""
         n = self.lanes
-        if not n or full <= n or want <= 0 or want % n or want >= full:
+        if not n or full <= n or want <= 0:
             return full
-        return want
+        want = -(-want // n) * n
+        return want if want < full else full
 
     def _reduced(self, o):
         if o.name == _DOT:

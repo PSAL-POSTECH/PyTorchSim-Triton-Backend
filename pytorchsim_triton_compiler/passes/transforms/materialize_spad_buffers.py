@@ -2,13 +2,14 @@
 convert-pytorchsim-to-llvm reserves in .spad, read by a get_global where the alloc stood (its dealloc goes;
 the globals keep the module order pytorchsim-bufferize gave them, the last minted first); then buffers of one
 type whose lives do not
-overlap share one."""
+overlap share one; a resident's (lower_residents.RESIDENT), which outlives the kernel, is no buffer of those."""
 
 from ...dialect import pytorchsim
 from ...dialect.pytorchsim import effects_on, is_view_like
 from ..utils.bank_layout import in_scratchpad, is_a_scratchpad_buffer, scratchpad_lives_left
 from ..utils.ir_utils import bounds_lives_only, funcs, is_get_global, is_global, op_of, walk
 from .. import pass_name
+from .lower_residents import RESIDENT
 from ..analysis import verify_spad_containment
 
 NAME = pass_name(__name__)
@@ -178,7 +179,7 @@ def _share(func, top):
             if not mine:
                 touch(g, index[o], len(ops) - 1)
     globals_ = {StringAttr(o.operation.attributes["sym_name"]).value: o.operation
-                for o in top.operations if is_global(o)}
+                for o in top.operations if is_global(o) and RESIDENT not in o.operation.attributes}
     by_type = {}
     for g, life in lives.items():
         if isinstance(g, str) and g in globals_:

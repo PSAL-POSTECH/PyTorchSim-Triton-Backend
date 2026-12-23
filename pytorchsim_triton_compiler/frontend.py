@@ -108,13 +108,16 @@ def emit_ttir(spec):
     return module, ctx
 
 
-def anchor_options():
-    """The anchor's target options: the target's dialect, by which the plugin finds the reduces the target
-    lane-reduces (dialect/src/targets.cmake FOLDS), and whether its matrix unit pushes weights transposed;
-    built here and handed to the worker."""
+def anchor_options(residents=()):
+    """The anchor's options: the target's dialect, by which the plugin finds the reduces the target
+    lane-reduces (dialect/src/targets.cmake FOLDS), whether its matrix unit pushes weights transposed, and what is
+    pinned of the `residents` the kernel copies, each one's lane step in storage elements; built here and handed to
+    the worker."""
     from .targets import target
     t = target()
-    return "target=%s transposed-weights=%d" % (t.DIALECT, int(t.TRANSPOSED_WEIGHTS))
+    pins = "/".join("%d:%s:%d" % (r.arg, r.dir, r.placement[0][1]) for r in residents if r.cost == "copy")
+    return "target=%s transposed-weights=%d" % (t.DIALECT, int(t.TRANSPOSED_WEIGHTS)) + (
+        " residents=%s" % pins if pins else "")
 
 
 def _convert(pm, passes, lanes, **_):
@@ -164,7 +167,7 @@ def run(ctx):
     from .driver.stage import StageError, TritonPassFailed, WorkerRefused, run_tool
     stop.clear(ctx.workdir)
     cmd = [sys.executable, os.path.abspath(__file__), ctx.kernel_path, machine.VECTORLANE_SIZE,
-           ctx.workdir, anchor_options()]
+           ctx.workdir, anchor_options(ctx.spec.residents)]
     try:
         _run_worker(ctx, cmd, toolchain.triton_env(), run_tool)
     except StageError as e:

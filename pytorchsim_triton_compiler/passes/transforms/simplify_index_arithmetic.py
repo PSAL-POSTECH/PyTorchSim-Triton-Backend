@@ -494,6 +494,127 @@ def _narrow(module, func):
                           module.context).run(func.operation)
 
 
+def _decide(module, func):
+    """Comparisons whose answer is the same for every value their operands can take replaced by it, and a
+    mask that is then all true taken out of what reads it: an `andi` with it is its other operand, a `select`
+    on it its true value. A mask every lane of a loop's trips passes -- a walk's columns all below the extent
+    it is masked to -- is no work. The ranges are exact for what makes indices (_range): a loop counter takes
+    only the values its step reaches, which upstream's analysis widens to the bound."""
+    from mlir.dialects import arith
+    from mlir.ir import BoolAttr, DenseElementsAttr, InsertionPoint, IntegerType, VectorType
+    from ..utils.ir_utils import walk
+    memo, folded = {}, 0
+    for o in list(walk(func.operation)):
+        if not isinstance(o.opview, arith.CmpIOp):
+            continue
+        answer = _compare(o, _range(o.operands[0], memo), _range(o.operands[1], memo))
+        if answer is None:
+            continue
+        t = o.results[0].type
+        with InsertionPoint(o), o.location:
+            attr = (DenseElementsAttr.get_splat(t, BoolAttr.get(answer)) if isinstance(t, VectorType)
+                    else BoolAttr.get(answer))
+            c = arith.ConstantOp(t, attr)
+        o.results[0].replace_all_uses_with(c.result)
+        folded += 1
+    if not folded:
+        return 0
+    for o in list(walk(func.operation)):
+        v = o.opview
+        if isinstance(v, arith.AndIOp):
+            for x, y in ((o.operands[0], o.operands[1]), (o.operands[1], o.operands[0])):
+                if _all_true(x):
+                    o.results[0].replace_all_uses_with(y)
+                    break
+        elif isinstance(v, arith.SelectOp) and _all_true(o.operands[0]):
+            o.results[0].replace_all_uses_with(o.operands[1])
+    _erase_dead(func)
+    return folded
+
+
+_SIGNED = {0: "eq", 1: "ne", 2: "slt", 3: "sle", 4: "sgt", 5: "sge", 6: "ult", 7: "ule", 8: "ugt", 9: "uge"}
+
+
+def _compare(o, a, b):
+    """True or False when the cmpi `o` answers so for every value in the ranges `a`, `b`; else None."""
+    from mlir.ir import IntegerAttr
+    if a is None or b is None:
+        return None
+    pred = _SIGNED[IntegerAttr(o.attributes["predicate"]).value]
+    if pred[0] == "u" and (a[0] < 0 or b[0] < 0):
+        return None
+    lt = (a[1] < b[0], a[0] >= b[1])
+    le = (a[1] <= b[0], a[0] > b[1])
+    gt, ge = (le[1], le[0]), (lt[1], lt[0])
+    eq = (a[0] == a[1] == b[0] == b[1], a[1] < b[0] or b[1] < a[0])
+    yes, no = {"lt": lt, "le": le, "gt": gt, "ge": ge, "eq": eq, "ne": (eq[1], eq[0])}[pred.lstrip("su")]
+    return True if yes else False if no else None
+
+
+def _range(v, memo):
+    """[lo, hi] of every value (every lane of a vector) `v` takes, from what makes it: a constant, a loop
+    counter (the values its constant bounds and step reach), a step, and casts, broadcasts, adds and
+    multiplies of those; None for anything else or a value that leaves its width."""
+    from mlir.dialects import arith, vector
+    from mlir.ir import BlockArgument
+    from ..utils.ir_utils import loop_bounds, producer
+    if v in memo:
+        return memo[v]
+    memo[v] = None
+    got = None
+    if isinstance(v, BlockArgument):
+        owner = v.owner.owner
+        # an scf.for that compares its counter unsigned (unsignedCmp) runs over other values than its signed
+        # bounds say: refused
+        unsigned = owner is not None and owner.name == "scf.for" and "unsignedCmp" in owner.attributes
+        b = loop_bounds(owner) if owner is not None and v.arg_number == 0 and not unsigned else None
+        if b is not None and None not in b and b[2] > 0 and b[1] > b[0]:
+            got = (b[0], b[0] + (b[1] - 1 - b[0]) // b[2] * b[2])
+    else:
+        o = producer(v)
+        ov = o.opview if o is not None else None
+        if isinstance(ov, arith.ConstantOp):
+            x = _const(v)
+            got = None if x is None else (x, x)
+        elif isinstance(ov, vector.StepOp):
+            from mlir.ir import VectorType
+            got = (0, VectorType(v.type).shape[0] - 1)
+        elif isinstance(ov, (vector.BroadcastOp, arith.IndexCastOp, arith.ExtSIOp)):
+            got = _range(o.operands[0], memo)
+        elif isinstance(ov, (arith.IndexCastUIOp, arith.ExtUIOp)):
+            r = _range(o.operands[0], memo)
+            got = r if r is not None and r[0] >= 0 else None
+        elif isinstance(ov, (arith.AddIOp, arith.SubIOp, arith.MulIOp)):
+            x, y = _range(o.operands[0], memo), _range(o.operands[1], memo)
+            if x is not None and y is not None:
+                if isinstance(ov, arith.AddIOp):
+                    got = (x[0] + y[0], x[1] + y[1])
+                elif isinstance(ov, arith.SubIOp):
+                    got = (x[0] - y[1], x[1] - y[0])
+                else:
+                    c = [p * q for p in x for q in y]
+                    got = (min(c), max(c))
+    if got is not None and not _fits(v, *got):
+        got = None
+    memo[v] = got
+    return got
+
+
+def _all_true(v):
+    """Whether `v` is an i1 constant (or splat) of true."""
+    from mlir.ir import DenseIntElementsAttr, IntegerAttr, IntegerType, VectorType
+    if getattr(v.owner, "name", None) != "arith.constant":
+        return False
+    t = VectorType(v.type).element_type if isinstance(v.type, VectorType) else v.type
+    if not (isinstance(t, IntegerType) and IntegerType(t).width == 1):
+        return False
+    a = v.owner.attributes["value"]
+    if isinstance(v.type, VectorType):
+        d = DenseIntElementsAttr(a)
+        return d.is_splat and bool(IntegerAttr(d.get_splat_value()).value)
+    return bool(IntegerAttr(a).value)
+
+
 def run(module, arg_numels=None, **_opts):
     """The three parts over every function in order: nsw marked, remainders folded, arithmetic narrowed."""
     from mlir.dialects import arith
@@ -508,5 +629,7 @@ def run(module, arg_numels=None, **_opts):
         rems = [o for o in walk(func.operation) if isinstance(o.opview, (arith.RemSIOp, arith.RemUIOp))]
         if sum(_fold(func, r) for r in rems):
             _erase_dead(func)
+        if _decide(module, func):
+            LOG.info("%s: %s: masks every lane passes taken out", NAME, func.attributes["sym_name"])
         _narrow(module, func)
     return module

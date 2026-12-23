@@ -11,9 +11,9 @@ from ..contract.target import FP8_EXTENSION, TargetError
 from ..driver import stats, timer
 from ..driver.stage import StageError, dumps_passes
 from .transforms import (
-    expand_unsupported_ops, materialize_layouts, fuse_elementwise_ops, drop_unread_padding, bufferize,
-    vectorize, legalize_vectors, simplify_index_arithmetic, hoist_loop_invariants, resolve_masks, fold_widen_into_dot,
-    fold_row_mask_into_dot)
+    expand_unsupported_ops, materialize_layouts, fuse_elementwise_ops, commute_rounding, drop_unread_padding, bufferize,
+    vectorize, legalize_vectors, simplify_index_arithmetic, hoist_loop_invariants, resolve_masks, pipeline_loads,
+    fold_widen_into_dot, fold_row_mask_into_dot, fold_round_trip)
 from .conversion import tts_to_pytorchsim
 from . import TargetPasses, expand, forbidden, forbidden_ops, forbids, names, pass_name
 from .analysis import verify_lane_uniformity
@@ -32,12 +32,12 @@ PHASES = [
     ("tts -> transfers", [TARGET_TENSOR, resolve_masks, fold_widen_into_dot, fold_row_mask_into_dot, expand_unsupported_ops,
                           tts_to_pytorchsim]),
     ("layout made into shapes", [materialize_layouts]),
-    ("fusion after layout", [fuse_elementwise_ops]),
+    ("fusion after layout", [fuse_elementwise_ops, commute_rounding, fold_round_trip]),
     ("tiles fit to their numel", [drop_unread_padding]),
     ("tensor -> memref", [bufferize]),
     ("the machine is known", [vectorize, legalize_vectors, simplify_index_arithmetic,
                               hoist_loop_invariants,
-                              TARGET_TRANSFORM]),
+                              TARGET_TRANSFORM, pipeline_loads]),
 ]
 
 # What the transform's output must hold, checked once its passes are done: run as the pipeline's
@@ -89,7 +89,8 @@ def run(ctx):
     opts = dict(arg_numels={i: a.numel for i, a in enumerate(ctx.spec.args)},
                 grid=tuple(ctx.spec.grid))
     known = dict(opts, lanes=machine.VECTORLANE_SIZE, vlen=machine.VLEN_BITS, lmul=ctx.lmul,
-                 loop_lmul=dict(getattr(ctx, "loop_lmul", {})))
+                 loop_lmul=dict(getattr(ctx, "loop_lmul", {})), subtarget=machine.subtarget(),
+                 num_stages=ctx.spec.num_stages)
     first_known = [title for title, _ in ran_phases].index(MACHINE_KNOWN)
     mlir_ctx = Context()
     mlir_ctx.allow_unregistered_dialects = True
@@ -159,6 +160,7 @@ def run(ctx):
         widths.stamp(module, lmul=d["lmul"], loop_lmul=d["loop_lmul"])
         counts = stats.count(module)
         uniform = stats.count_uniform(module)
+        stage_notes = pipeline_loads.notes(module)
         result = module.operation.get_asm(enable_debug_info=True)
     with open(out, "w") as f:
         f.write(result)
@@ -167,6 +169,8 @@ def run(ctx):
         ctx.log(f"[transform] per-pass IR in {pass_dir}/")
     for title, ps in ran_phases:
         ctx.log(f"[transform] {title}: " + " -> ".join(names(ps)))
+    for note in stage_notes:
+        ctx.log(f"[transform] {pipeline_loads.NAME}: {note}")
     stats.write(ctx.workdir, counts, uniform)
     moves = counts["moves"]
     ctx.log(f"[transform] DMA: {counts['loads']} loads, {counts['stores']} stores; "

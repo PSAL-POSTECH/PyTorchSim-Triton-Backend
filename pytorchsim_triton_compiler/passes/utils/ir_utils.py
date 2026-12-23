@@ -752,3 +752,31 @@ def trip_count(loop):
     if b is None or any(x is None for x in b) or b[2] <= 0:
         return None
     return max(0, -(-(b[1] - b[0]) // b[2]))
+
+
+_LOOPS = ("scf.for", "affine.for", "scf.while", "scf.parallel", "scf.forall", "affine.parallel")
+_BRANCHES = ("scf.if", "scf.index_switch")
+
+
+def _arms(o):
+    """(branch op, the number of its region `o` is under), innermost first, for each branch op around `o` that
+    no loop is around."""
+    up, o = [], op_of(o)
+    while o is not None and o.name != "func.func":
+        try:
+            p = o.parent
+        except (ValueError, AttributeError):
+            break
+        p = op_of(p) if p is not None else None
+        if p is not None:
+            up.append((p, next((i for i, r in enumerate(p.regions) if o.block in list(r.blocks)), None)))
+        o = p
+    return [(p, i) for n, (p, i) in enumerate(up) if p.name in _BRANCHES and i is not None
+            and not any(q.name in _LOOPS for q, _ in up[n + 1:])]
+
+
+def never_together(a, b):
+    """Whether no run of the function runs both of the ops `a` and `b`: they are under different regions of one
+    branch op that no loop is around. Inside a loop one trip may take one region and a later trip the other, so
+    both run."""
+    return any(p == q and i != j for p, i in _arms(a) for q, j in _arms(b))
