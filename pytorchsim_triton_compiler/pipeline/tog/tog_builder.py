@@ -140,6 +140,11 @@ class TogBuilder:
                 or name in RECORDS or PLUMBING in op.operation.attributes):
             return
 
+        if not len(op.operation.regions) and not cuts(op, self.func):
+            if node is not None:
+                self.segments.append(op, node)
+            return
+
         if name in _LOOP_OPS:
             oper = op.operation
             if not self.segments.replays(op):

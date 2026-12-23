@@ -155,6 +155,7 @@ class Ctx:
         self.forks = forks      # whether parts of it may be done beside each other (beside.py)
         self.dump_passes = dump_passes_asked()  # each pass's IR to passes/<layer>/
         self.grid_bound = tuple(getattr(spec, "grid", ()))  # the size per axis the compile assumes
+        self.llvm_ir = None     # the LLVM IR file translated from the module in memory (codegen.write_llvm_ir)
         self.module = None  # the module the stage's passes ran over, while its run executes
         os.makedirs(self.workdir, exist_ok=True)
         self.log_path = os.path.join(self.workdir, "stage.log")

@@ -22,13 +22,13 @@ def build_cycle_binary(ctx, stamped, out=CYCLE_BIN):
     passes/tog/ with pass dumps on), then the codegen step's build_elf."""
     from mlir.ir import Context, Location, Module
 
-    from ..codegen import lower_module, write_lowered
+    from ..codegen import lower_module, write_llvm_ir, write_lowered
     from ..stage import dumps_passes
 
     from .tog_builder import build_tog_and_mutate
 
     os.makedirs(ctx.path("codegen"), exist_ok=True)
-    lowered = ctx.path(LOWERED_MLIR)
+    lowered, ll = ctx.path(LOWERED_MLIR), ctx.path("codegen/cycle.ll")
 
     def dump(path, module):
         if dumps_passes(ctx):
@@ -48,10 +48,11 @@ def build_cycle_binary(ctx, stamped, out=CYCLE_BIN):
             lower_module(module, timing=True, subtarget=machine.subtarget(), checked=False)
             write_lowered(lowered, module)
             dump(LOWERED_DUMP, module)
+            write_llvm_ir(ctx, module, ll)
     elf, _ = build_elf(
         ctx, "cycle", "cycle",
         lowered=lowered,
-        ll=ctx.path("codegen/cycle.ll"),
+        ll=ll,
         obj=ctx.path("codegen/cycle.o"),
         wrap_c=ctx.path("codegen/cycle-wrapper.c"),
         elf=ctx.path(out),
