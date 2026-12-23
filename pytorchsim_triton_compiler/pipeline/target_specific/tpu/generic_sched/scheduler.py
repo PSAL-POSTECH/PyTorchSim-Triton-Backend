@@ -3136,17 +3136,17 @@ def run(module, subtarget, report, **kw):
     from ....common import pytorchsim_extern_to_vcix as ext
     calls = [o for o in s.u.walk(module.operation) if o.name == ext.VcixOp.OPERATION_NAME]
     if calls:
-        lower_generic_calls(ext, module, dict(kw, subtarget=subtarget))
+        lower_generic_calls(ext, module, subtarget)
     s.run(module)
     return module
 
 
-def lower_generic_calls(ext, module, kw):
+def lower_generic_calls(ext, module, subtarget):
     """The kernel's generic unit calls written as instructions, by the compiler's own pass, at the scheduling
     point. A call names its instruction by form, opcode and imm (the fields it leaves free are 0); what the
     instruction is to this run -- a declared unit's op, opaque, or a clash -- is check_declared's word, on the
     instructions as written."""
-    ext.run(module, **kw)
+    ext.convert(module, subtarget=subtarget)
     left = [o for o in ir_walk(module) if o.name == ext.VcixOp.OPERATION_NAME]
     if left:
         raise Refused("generic_sched: %d generic unit call(s) are not instructions after %s (not on tiles): "
