@@ -15,6 +15,7 @@ import mlir.ir as ir  # noqa: E402
 from ....dialect.pytorchsim import LaneIdOp, effects_list  # noqa: E402
 from ....support.ir_utils import (  # noqa: E402
     const_index, const_int, loop_bounds, producer, trip_count, view_source, walk)
+from ....support.matmul import KEPT_APART  # noqa: E402
 from ....support.passes import pass_name  # noqa: E402
 from .pack import PACK_OP  # noqa: E402
 from . import mxu  # noqa: E402
@@ -51,6 +52,7 @@ def schedule(module, subtarget, report=None, **opts):
     placed by its critical path on the machine's declared units). `report`: a dict the scheduler's model of the run is
     appended to under "models" (None: not kept)."""
     from . import generic_sched
+    _reasons_to_functions(module)
     _open_single_trips(module)
     matmul = any(o.name.startswith(MXU_PREFIX) for o in walk(module.operation))
     for block in _driving_blocks(module) if matmul else ():
@@ -112,6 +114,18 @@ def _in_the_graph(op):
     """Whether `op` acts on what the graph of the kernel's transfers is made of: a semaphore, a runtime record."""
     from .generic_sched.order import RECORD, SEMAPHORE
     return any(resource in (SEMAPHORE, RECORD) for _, resource, _ in effects_list(op) or ())
+
+
+def _reasons_to_functions(module):
+    """Why each loop beside a dot was kept (KEPT_APART) as a list on its function: the loop itself may be unrolled
+    here, and the stage logs the reasons after its last pass."""
+    for f in [o for o in walk(module.operation) if o.name == "func.func"]:
+        why = []
+        for o in [o for o in walk(f) if KEPT_APART in o.attributes]:
+            why.append(o.attributes[KEPT_APART])
+            del o.attributes[KEPT_APART]
+        if why:
+            f.attributes[KEPT_APART] = ir.ArrayAttr.get(why)
 
 
 def _open_single_trips(module):

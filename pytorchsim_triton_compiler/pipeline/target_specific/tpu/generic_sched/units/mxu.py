@@ -1,7 +1,7 @@
 """Declaration of the matrix unit (tpu::Mxu, Coprocessor examples/tpu/mxu.hpp) for the generic scheduler: data and
 small pure functions, no scheduler code. The form is scheduler.UNIT_FIELDS.
 
-The model: tpu_mxu_units arrays (a key the model requires), each an input queue -> a delay line -> one output queue per half of
+The model: tpu_mxu_units arrays (one where the machine file does not say), each an input queue -> a delay line -> one output queue per half of
 its columns ("lower", and "upper" when an operand spans two registers, tpu_mxu_registers 2). A vmatmul puts its rows
 in its array's input queue (carry_out: it waits while input.available() < rows); a finished word leaves the line only
 when EVERY output queue of the array it goes to has room for its rows (Array::flow): both halves', or the lower
@@ -52,7 +52,8 @@ WEIGHTS, INPUTS = 0, 1
 
 
 def _arrays(c):
-    return c.key(ARRAYS)
+    """The machine's arrays: one where its file does not say, as lower_dot builds the stream."""
+    return c.key(ARRAYS, 1)
 
 
 def _halves(c):

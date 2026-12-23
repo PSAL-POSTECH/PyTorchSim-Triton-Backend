@@ -3,7 +3,7 @@ package; to_vcix, the last pass, encodes their ops as VCIX instructions."""
 from ...stage import Stage
 from ...common import verify_lowered_ops, verify_scratchpad_containment
 from ....support import matmul
-from mlir.ir import StringAttr  # noqa: E402
+from mlir.ir import ArrayAttr, StringAttr  # noqa: E402
 from ....support.ir_utils import walk
 from . import (
     xlu, legalize_float_types, legalize_transfers, legalize_vectors, lower_bank_view, lower_convert_layout,
@@ -35,4 +35,6 @@ class TpuTarget(Stage):
         """the loops a dot left beside it are logged, each with why (kept_apart)"""
         for o in walk(ctx.module.operation):
             if matmul.KEPT_APART in o.attributes:
-                ctx.log(f"[target-specific] {matmul.KEPT_APART}: {StringAttr(o.attributes[matmul.KEPT_APART]).value}")
+                for why in ArrayAttr(o.attributes[matmul.KEPT_APART]):
+                    ctx.log(f"[target-specific] {matmul.KEPT_APART}: {StringAttr(why).value}")
+                del o.attributes[matmul.KEPT_APART]

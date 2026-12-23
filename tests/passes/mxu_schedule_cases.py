@@ -23,12 +23,12 @@ from pytorchsim_triton_compiler.support.ir_utils import trip_count  # noqa: E402
 
 
 def _one_array(name):
-    """The machine file `name` resolves to, copied into a directory of its own with tpu_mxu_units 1: one matrix
+    """The machine file `name` resolves to, copied into a directory of its own without tpu_mxu_units: one matrix
     array, the stream these cases pin (two arrays split a dot's pairs between them)."""
     import yaml
     src = _target.resolve(name)
     m = yaml.safe_load(open(src))
-    m["coprocessor"]["tpu_mxu_units"] = 1
+    m.get("coprocessor", {}).pop("tpu_mxu_units", None)
     out = os.path.join(tempfile.mkdtemp(prefix="one_array_"), os.path.basename(src))
     yaml.safe_dump(m, open(out, "w"))
     return out
