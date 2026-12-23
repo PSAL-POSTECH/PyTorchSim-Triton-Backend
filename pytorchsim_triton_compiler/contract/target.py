@@ -24,7 +24,7 @@ EXTENSIONS = {
     "zvfbfmin": ("+zvfbfmin", None, "zvfbfmin"),
     # QEMU's fp8 at SEW=8 (format from vtype.altfmt); llc only assembles it, through Zvfofp8min's
     # vfncvt.f.f.q and e8alt, so the C wrapper's gcc takes none.
-    "zvfp8": ("+experimental-zvfofp8min", None, "zvfp8"),
+    "zvfofp8min": ("+experimental-zvfofp8min", None, "zvfofp8min"),
     "spad-vector-memory": ("+spad-vector-memory", None, None),
 }
 
@@ -39,6 +39,9 @@ _CANONICAL = "imafdgqlcbkjtpvh"
 
 # The machine file's mapping of the keys the compiler reads and TOGSim does not.
 COMPILER_KEY = "compiler"
+
+# The isa extension of the 8-bit float converts (fp8_to_zvfp8 emits its instructions).
+FP8_EXTENSION = "zvfofp8min"
 
 # The cp key of the registers a matrix-unit operand spans (lower_matmul builds its stream for it).
 MXU_REGISTERS_KEY = "tpu_mxu_registers"

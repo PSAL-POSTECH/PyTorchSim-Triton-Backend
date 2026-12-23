@@ -7,7 +7,7 @@ import time
 from ..driver import machine
 from .. import toolchain
 from ..contract.stop import Reason, Refusal
-from ..contract.target import TargetError
+from ..contract.target import FP8_EXTENSION, TargetError
 from ..driver import stats, timer
 from ..driver.stage import StageError, dumps_passes
 from .transforms import (
@@ -52,9 +52,8 @@ SUPPORTED_DTYPES = frozenset((
     "i1", "i8", "i16", "i32", "i64",
     "f16", "f32", "f64", "bf16",
 ))
-# The 8-bit floats, run on a machine whose isa names zvfp8 (fp8_to_zvfp8 lowers them).
+# The 8-bit floats, run on a machine whose isa names FP8_EXTENSION (fp8_to_zvfp8 lowers them).
 FP8_DTYPES = frozenset(("f8E5M2", "f8E4M3FN"))
-FP8_EXTENSION = "zvfp8"
 
 
 def recipe():

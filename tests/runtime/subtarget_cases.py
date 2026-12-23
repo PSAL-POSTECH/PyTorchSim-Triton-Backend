@@ -119,7 +119,7 @@ def _manifest_states_the_machine_once():
         machine_config = run["machine_config"].replace(d, "<d>")
     ok = (got["format"] == ko.FORMAT == 14 and "run" not in got and back.file == t.file
           and "qemu_cpu" not in run
-          and yml.splitlines()[0] == "isa: rv64gcv_zfh_zvfh_zvfbfmin_zvfp8"
+          and yml.splitlines()[0] == "isa: rv64gcv_zfh_zvfh_zvfbfmin"
           and f"vpu_vector_length_bits: {t.vlen_bits}" in yml.splitlines()
           and os.path.basename(run["model"]) == "libtpuv6e.so"
           and machine_config == "<d>/machine.yml" and "tpu_mxu_queue_entries: 512" in yml
