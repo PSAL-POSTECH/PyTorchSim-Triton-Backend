@@ -28,6 +28,7 @@ QUEUE_KEY, LATENCY_KEY = "tpu_sfu_queue_registers", "tpu_sfu_latency_cycles"
 PUSH, POP = "pytorchsim_tpu.eup.push", "pytorchsim_tpu.eup.pop"
 MIN_DEPTH = 1
 MXU_PREFIX = "pytorchsim_tpu.mxu."
+LOADS = {"affine.vector_load": 0, "affine.load": 0, "memref.load": 0, "vector.load": 0, "vector.transfer_read": 0}
 DMA_OPS = frozenset((TransferOp.OPERATION_NAME, WaitOp.OPERATION_NAME))
 
 
