@@ -23,7 +23,7 @@ def run(module, timing=False, **_):
         if op.name == RECORD_WAIT and not timing:
             _hold_memory(op)
         op.erase()
-    _erase_globals_nothing_reads(module)
+    _erase_globals_nothing_reads(module.operation.regions[0].blocks[0])
 
 
 def _hold_memory(op):
@@ -51,9 +51,9 @@ def _keep_read(op):
                              "r,~{memory}", has_side_effects=True, asm_dialect=0)
 
 
-def _erase_globals_nothing_reads(module):
+def _erase_globals_nothing_reads(top):
     from mlir.ir import FlatSymbolRefAttr, StringAttr
-    named = [o for o in walk(module.operation) if o.name in ("memref.get_global", "memref.global")]
+    named = [o for o in walk(top.owner) if o.name in ("memref.get_global", "memref.global")]
     read, declared = set(), [o for o in named if o.name == "memref.global"]
     for o in named:
         if o.name == "memref.get_global":
