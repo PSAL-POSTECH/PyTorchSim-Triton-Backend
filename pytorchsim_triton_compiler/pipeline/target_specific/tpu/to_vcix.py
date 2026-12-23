@@ -25,6 +25,9 @@ XLU_REDUCE_FIELD = {"max": 0, "sum": 1, "min": 2}
 # xlu_push_reduce's field: [3] the unit (xlu0 or xlu1), LAST_FOLD the push closes its tile (examples/tpu/xlu.hpp).
 LAST_FOLD = 0x10
 
+# The masked vmatprep of weights (vmatprep.subr.msk) is sf.vc.xv of this opcode by the operand format; its rs1 the
+# rows live (Coprocessor examples/tpu/mxu.hpp PREP_MSK_*).
+PREP_MSK_OPCODE = {3: 2, 1: 3, 2: 1}
 # The Misc unit's unpack of E4M3B11FNUZ bytes to f32 (vunpack.c.0.f8e4m3b11): sf.vc.v.iv opcode 2, this immediate.
 UNPACK_B11_IMM = 10
 
@@ -240,6 +243,19 @@ def _mxu(opcode, imm):
                                                                | _array(op))})
 
 
+def _mxu_prep_msk(op):
+    """The masked vmatprep is sf.vc.xv of PREP_MSK_OPCODE's opcode for its format, rd the array (E5M2_RD for an
+    E5M2), the words in vs2 and the rows live in rs1."""
+    import mlir.ir as ir
+    from mlir.dialects import arith
+    words, vl, live = op.operands
+    fmt = _int(op.attributes["format"])
+    i32 = ir.IntegerType.get_signless(32)
+    rs1 = arith.TruncIOp(i32, live).result
+    _intrinsic(op, "llvm.riscv.sf.vc.xv.se", [_const(_int_attr(64, PREP_MSK_OPCODE[fmt & FORMAT_BITS])),
+                                             _const(_int_attr(64, (fmt & E5M2_RD) | _array(op))), words, rs1, vl])
+
+
 def _mxu_pop(op):
     """vpop is sf.vc.v.i opcode 2, the upper columns' with SECOND, its format (0 singles, 1 int32) beside it, ADD
     with the next array's rows added (vpop.add), the array in rs2."""
@@ -319,6 +335,7 @@ TO_VCIX = {
     "pytorchsim_tpu.mxu.prep": _mxu(2, _prep_imm),
     "pytorchsim_tpu.mxu.push": _mxu(1, _push_imm),
     "pytorchsim_tpu.mxu.push.xpose": _mxu(1, _push_imm),
+    "pytorchsim_tpu.mxu.prep.msk": _mxu_prep_msk,
     "pytorchsim_tpu.mxu.matmul": _mxu(0, _matmul_imm),
     "pytorchsim_tpu.mxu.pop": _mxu_pop,
     "pytorchsim_tpu.xlu.push": _xlu_push,

@@ -2,10 +2,10 @@
 v: v = where(k < n, v, 0) for a run-time n, and for a block that starts 64 rows in, where(k + 64 < n, v, 0); both
 products read the same v. The rows past n hold NaN, so a product that took any of them is NaN.
 
-WHAT IT PINS. On a target whose matrix unit takes weights masked past a run-time row (Target.K_BOUND_WEIGHTS, the
-v6e's masked vmatprep), fold_row_mask_into_dot hands each dot v itself and its bound (n, and n - 64) as the dot's
-k_bound, and lower_matmul zeroes each pushed register's rows at and past it: no select of v is left as a tile of
-its own, and the two dots, one buffer of weights under two bounds, do not take each other's panels.
+WHAT IT PINS. tts_to_pytorchsim hands each dot v itself and its bound (n, and n - 64) as the dot's k_bound, and
+each target's lower_dot zeroes the rows at and past it (the v6e's as it pushes them: a masked vmatprep and a select
+of the pushed register): no select of v is left as a tile of its own, and the two dots, one buffer of weights under
+two bounds, do not take each other's panels.
 
 WHAT WOULD BREAK IT. A bound dropped by a pass that remakes the dot (its rows past n pushed as they are: NaN), the
 offset left out of the second bound, a register's rows counted in words where a word packs two of them, or the
@@ -66,5 +66,5 @@ SPEC = KernelSpec(
     grid=(1,), reference=reference, make_inputs=make_inputs,
     rtol=1e-2, atol=1e-2,
     expect="pass",
-    expect_ir={"08-transformed.mlir": {"arith.select": 0}},
+    expect_ir={"2-target-independent.mlir": {"arith.select": 0}},
 )

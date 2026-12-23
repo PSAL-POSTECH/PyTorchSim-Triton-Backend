@@ -1,5 +1,7 @@
 """pytorchsim-lower-dot: every pytorchsim.dot as loops over its tiles, init += A x B with the products summed from zero
-in f32 (i32 for an integer tile); a unit-stride output dim accumulates a row of products per k as one vector."""
+in f32 (i32 for an integer tile); a unit-stride output dim accumulates a row of products per k as one vector. B's rows
+at and past a dot's k_bound are zeros. Its operands are f32 or integers: host-legalize-float-types made the bf16 and
+8-bit float tiles f32, so the products are exact f32 ones."""
 from mlir.dialects import arith, math, memref, scf, vector
 from mlir.ir import (
     AffineDimExpr, AffineMapAttr, ArrayAttr, DenseElementsAttr, F32Type, FloatAttr, FloatType, InsertionPoint,
@@ -29,11 +31,36 @@ def _acc_type(elem):
     return IntegerType.get_signless(32) if isinstance(elem, IntegerType) else F32Type.get()
 
 
+def _bounded(v, k, bound):
+    """`v` where the K index `k` is below the dot's `bound` (None: `v`), zero past it."""
+    if bound is None:
+        return v
+    below = arith.CmpIOp(arith.CmpIPredicate.slt, k, arith.IndexCastOp(k.type, bound).result).result
+    zero = arith.ConstantOp(v.type, DenseElementsAttr.get_splat(v.type, _zero(_scalar(v.type)))
+                            if isinstance(v.type, VectorType) else _zero(v.type)).result
+    if isinstance(v.type, VectorType):
+        below = vector.BroadcastOp(VectorType.get(VectorType(v.type).shape, below.type), below).result
+    return arith.SelectOp(below, v, zero).result
+
+
+def _scalar(ty):
+    return VectorType(ty).element_type if isinstance(ty, VectorType) else ty
+
+
+def _zero(ty):
+    return FloatAttr.get(ty, 0.0) if isinstance(ty, FloatType) else IntegerAttr.get(ty, 0)
+
+
+def _k_bound(op):
+    """The dot's k_bound, or None."""
+    return op.operands[3] if len(op.operands) > 3 else None
+
+
 def _dot_rows(lanes, op):
     """init += A x B over the tiles' indexing maps, f32 (i32 for an integer tile) accumulation, the products summed
     from zero and then added to init. Inputs are widened once; a unit-stride output dim accumulates `width` products per
     k as one vector."""
-    a, b, p = op.operands
+    a, b, p = op.operands[:3]
     shapes = [list(MemRefType(v.type).shape) for v in (a, b, p)]
     maps = ([AffineMapAttr(m).value for m in ArrayAttr(op.attributes["indexing_maps"])]
             if "indexing_maps" in op.attributes else _default_maps([len(x) for x in shapes]))
@@ -73,6 +100,7 @@ def _dot_rows(lanes, op):
                     else:
                         x = memref.LoadOp(t.value, at).result
                         row.append(vector.BroadcastOp(ty, x).result if got else x)
+                row[1] = _bounded(row[1], idx[red[0]], _k_bound(op)) if len(red) == 1 else row[1]
                 prod = (arith.MulFOp if isf else arith.MulIOp)(row[0], row[1]).result
                 return [(arith.AddFOp if isf else arith.AddIOp)(carried[0], prod).result]
 
@@ -103,7 +131,7 @@ MARKERS = (DOT,)
 
 def _plan(op, lanes):
     """(maps, size per dim, batch dims, m, n, k) of a dot with one row dim, one column dim and one reduction dim, else None."""
-    a, b, p = op.operands
+    a, b, p = op.operands[:3]
     shapes = [list(MemRefType(v.type).shape) for v in (a, b, p)]
     maps = ([AffineMapAttr(m).value for m in ArrayAttr(op.attributes["indexing_maps"])]
             if "indexing_maps" in op.attributes else _default_maps([len(x) for x in shapes]))
@@ -142,7 +170,7 @@ def _dot(lanes, op):
     -fp-contract says; an f32-operand dot (24-bit, left unrounded when its accumulator is not f32) and an integer dot
     multiply and then add."""
     plan = _plan(op, lanes)
-    a, b, p = op.operands
+    a, b, p = op.operands[:3]
     if plan is None:
         return _dot_rows(lanes, op)
     maps, extent, batch, m_d, n_d, k_d = plan
@@ -166,7 +194,7 @@ def _dot(lanes, op):
     rr, nv, vl = _block(acc_ty)
     fused = isf and all(getattr(MemRefType(v.type).element_type, "width", 32) < 32 for v in (x, y))
     with InsertionPoint(op), op.location:
-        def pack(v, m, dims):
+        def pack(v, m, dims, bound):
             buf = memref.AllocOp(MemRefType.get([nb * extent[dims[-2]] * extent[dims[-1]]], acc_ty), [], []).result
 
             def put(ivs, _):
@@ -175,11 +203,13 @@ def _dot(lanes, op):
                 for d, i in zip(batch + dims[-2:], ivs):
                     idx[d] = i
                     lin = arith.AddIOp(arith.MulIOp(lin, tl.cst(extent[d])).result, i).result
-                memref.StoreOp(tl.cast(memref.LoadOp(v, tl.map_dims(m, idx)).result, acc_ty), buf, [lin])
+                got = tl.cast(memref.LoadOp(v, tl.map_dims(m, idx)).result, acc_ty)
+                memref.StoreOp(_bounded(got, idx[k_d], bound), buf, [lin])
                 return []
             tl.loops([extent[d] for d in batch + dims[-2:]], put)
             return buf
-        a_buf, b_buf = pack(x, maps[x_at], [m_d, k_d]), pack(y, maps[y_at], [k_d, n_d])
+        a_buf = pack(x, maps[x_at], [m_d, k_d], _k_bound(op) if x_at == 1 else None)
+        b_buf = pack(y, maps[y_at], [k_d, n_d], _k_bound(op) if y_at == 1 else None)
         zero = FloatAttr.get(acc_ty, 0.0) if isf else IntegerAttr.get(acc_ty, 0)
 
         def block(bi, m0, r, n0, w):

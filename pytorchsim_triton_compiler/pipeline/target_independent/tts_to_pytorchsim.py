@@ -9,7 +9,8 @@ from ...dialect.pytorchsim import (
     delinearized_offset, direction_attr, direction_in, is_load, is_load_kind, operand_number)
 from .resolve_masks import SUBVIEW_FLOOR, WRAPS_PAST_THE_MASK
 from ...support.ir_utils import (
-    const_int, elem_bits, elem_bytes, elementwise_generic, funcs, holds_type, int_array, is_shaped, is_type, name_of,
+    const_int, elem_bits, elem_bytes, elementwise_generic, funcs, holds_type, indexing_maps, int_array, is_shaped,
+    is_type, name_of,
     op_of, operand_segments, parallel_iterator, producer, rank_of, splat, walk)
 from ...support.tts_access import (
     GATHER_PTR_OP, KDYN, MAX_WRAP_CHUNKS, Fatal, build_select, get_base_offset, get_descriptor, get_dram_arg,
@@ -49,6 +50,8 @@ def run(module, arg_numels=None, **opts):
     loc = Location.unknown()
     with loc:
         for func in funcs(module):
+            for dot in [o for o in walk(func.operation) if o.name == _DOT and len(o.results) == 1]:
+                _take_dot_operands(dot)
             cx = _Ctx(func, arg_numels)
             _rewrite_pointer_tiles(cx, func, loc)
             for op in _get_ordered_accesses(func):
@@ -1328,3 +1331,155 @@ def _get_access_encoding(access_op):
     from mlir.ir import RankedTensorType
     tile = access_op.results[0] if len(access_op.results) else access_op.operands[1]
     return RankedTensorType(tile.type).encoding if isinstance(tile.type, RankedTensorType) else None
+
+
+_DOT = "pytorchsim.dot"
+_SLT, _SGT = 2, 4
+
+
+def _take_dot_operands(dot):
+    """The dot's B as the tile it is made of: a tile selected by k + offset < bound along K, zeros elsewhere, as that
+    tile with the dot's k_bound (bound - offset); the ops left erased when nothing else reads them."""
+    from mlir.dialects import arith
+    from mlir.ir import InsertionPoint, Operation
+    from ...support.indexing_maps import MATMUL_K, matmul_axis
+    if len(dot.operands) != 3:
+        return
+    try:
+        k_axis = matmul_axis(dot, 1, MATMUL_K)
+    except ValueError:
+        return
+    select = _producer(dot.operands[1])
+    got = _rows_selected(select, k_axis)
+    if got is None or _k_on_lanes(dot.operands[1].type, k_axis):
+        return
+    tile, bound, offset, broadcast = got
+    d = op_of(dot)
+    with InsertionPoint(d), d.location:
+        if offset is not None:
+            bound = arith.SubIOp(bound, offset).result
+        new = Operation.create(_DOT, results=[r.type for r in d.results],
+                               operands=[d.operands[0], tile, d.operands[2], bound],
+                               attributes={a.name: a.attr for a in d.attributes})
+    d.results[0].replace_all_uses_with(new.results[0])
+    d.erase()
+    for o in (select, broadcast):
+        if all(not list(r.uses) for r in o.results):
+            o.erase()
+
+
+def _rows_selected(op, k_axis):
+    """(tile, bound, offset or None, broadcast) when `op` is a linalg.generic selecting a rank-2 tile by a mask
+    broadcast from a 1-D k + offset < bound along `k_axis` against a zero fill; else None."""
+    from mlir.ir import AffineMap
+    if not _generic(op, 3, ["arith.select"]):
+        return None
+    args = list(op.regions[0].blocks[0].arguments)
+    if [args.index(v) if v in args else None for v in _body(op)[0].operands] != [0, 1, 2]:
+        return None
+    rank = len(op.results[0].type.shape)
+    if rank != 2 or any(m != AffineMap.get_identity(rank) for m in indexing_maps(op)):
+        return None
+    mask, tile, zero = op.operands[0], op.operands[1], op.operands[2]
+    if not _zero_fill(zero):
+        return None
+    broadcast = _producer(mask)
+    rows = _broadcast_rows(broadcast, k_axis)
+    got = None if rows is None else _below_bound(_producer(rows))
+    return None if got is None else (tile, got[0], got[1], broadcast)
+
+
+def _broadcast_rows(op, k_axis):
+    """The 1-D mask `op` (a generic of one input that yields it) broadcasts along every axis but `k_axis`; else None."""
+    from mlir.ir import AffineDimExpr
+    if not _generic(op, 1, []):
+        return None
+    maps = indexing_maps(op)
+    if len(maps[0].results) != 1 or not isinstance(maps[0].results[0], AffineDimExpr):
+        return None
+    return op.operands[0] if AffineDimExpr(maps[0].results[0]).position == k_axis else None
+
+
+def _below_bound(op):
+    """(bound, offset or None) of a generic comparing a row index (_row_index) below a fill (slt, or sgt the other
+    way round); else None."""
+    from mlir.ir import IntegerAttr
+    if not _generic(op, 2, ["arith.cmpi"]):
+        return None
+    cmp = _body(op)[0]
+    args = list(op.regions[0].blocks[0].arguments)
+    order = [args.index(v) if v in args else None for v in cmp.operands]
+    pred = IntegerAttr(cmp.attributes["predicate"]).value
+    if sorted(order, key=lambda x: -1 if x is None else x) != [0, 1]:
+        return None
+    lo, hi = (order[0], order[1]) if pred == _SLT else (order[1], order[0]) if pred == _SGT else (None, None)
+    if lo is None:
+        return None
+    offset = _row_index(_producer(op.operands[lo]))
+    bound = _fill_value(op.operands[hi])
+    return None if offset is False or bound is None else (bound, offset)
+
+
+def _row_index(op):
+    """None for a 1-D index tile (linalg.index of dim 0, cast), the scalar it adds for that tile plus a fill, False
+    for anything else."""
+    from mlir.ir import IntegerAttr
+    if _generic(op, 0, ["linalg.index", "arith.index_cast"]):
+        return None if IntegerAttr(_body(op)[0].attributes["dim"]).value == 0 else False
+    if not _generic(op, 2, ["arith.addi"]):
+        return False
+    args = list(op.regions[0].blocks[0].arguments)
+    order = [args.index(v) if v in args else None for v in _body(op)[0].operands]
+    if sorted(order, key=lambda x: -1 if x is None else x) != [0, 1]:
+        return False
+    for idx, c in ((0, 1), (1, 0)):
+        if _row_index(_producer(op.operands[idx])) is None:
+            value = _fill_value(op.operands[c])
+            return False if value is None else value
+    return False
+
+
+def _generic(op, n_in, body):
+    """Whether `op` is a linalg.generic of `n_in` inputs, one output, whose body is the ops `body` and a yield."""
+    if op is None or name_of(op) != "linalg.generic" or len(op.results) != 1 or operand_segments(op)[0] != n_in:
+        return False
+    return [o.operation.name for o in op.regions[0].blocks[0].operations] == list(body) + ["linalg.yield"]
+
+
+def _body(op):
+    return [o.operation for o in op.regions[0].blocks[0].operations][:-1]
+
+
+def _producer(v):
+    return op_of(v.owner) if hasattr(v, "owner") else None
+
+
+def _fill_value(v):
+    """The scalar a linalg.fill fills `v` with, or None."""
+    op = _producer(v)
+    return op.operands[0] if op is not None and name_of(op) == "linalg.fill" else None
+
+
+def _zero_fill(v):
+    """Whether `v` is a linalg.fill of a constant whose bits are all zero."""
+    from mlir.ir import FloatAttr, IntegerAttr
+    value = _fill_value(v)
+    c = _producer(value) if value is not None else None
+    if c is None or name_of(c) != "arith.constant":
+        return False
+    for cls in (FloatAttr, IntegerAttr):
+        try:
+            x = cls(c.attributes["value"]).value
+        except (TypeError, ValueError):
+            continue
+        return x == 0 and str(x)[0] != "-"
+    return False
+
+
+def _k_on_lanes(ty, k_axis):
+    """Whether the tile type `ty` lays any lane bit on `k_axis` (its K then rides the lanes: the select stays)."""
+    from mlir.ir import RankedTensorType
+    from ...support.linear_layout import get_bases
+    enc = RankedTensorType(ty).encoding
+    bases = get_bases(enc) if enc is not None else None
+    return bases is None or any(b[k_axis] for b in bases[1])

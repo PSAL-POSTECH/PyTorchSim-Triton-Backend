@@ -89,6 +89,12 @@ def PyTorchSimTpu_MxuPushOp : PyTorchSimTpu_Op<"mxu.push"> {
                        BoolAttr:$second_half, OptionalAttr<I64Attr>:$array);
 }
 
+def PyTorchSimTpu_MxuPrepMskOp : PyTorchSimTpu_Op<"mxu.prep.msk"> {
+  let summary = "Holds the weights' half of a register pair as mxu.prep does, its rows at and past `live` zeros (vmatprep.subr.msk); of `array`, else 0.";
+  let arguments = (ins AnyVectorOfAnyRank:$words, AnyTypeOf<[I32, I64]>:$vl, I64:$live, I64Attr:$format,
+                       OptionalAttr<I64Attr>:$array);
+}
+
 def PyTorchSimTpu_MxuPushXposeOp : PyTorchSimTpu_Op<"mxu.push.xpose"> {
   let summary = "Stages transposed weights from the held half and `words` (vmatpush.xpose): a lane a depth, a register's rows columns, into one half of the columns; of `array`, else 0.";
   let arguments = (ins AnyVectorOfAnyRank:$words, AnyTypeOf<[I32, I64]>:$vl, I64Attr:$format,
