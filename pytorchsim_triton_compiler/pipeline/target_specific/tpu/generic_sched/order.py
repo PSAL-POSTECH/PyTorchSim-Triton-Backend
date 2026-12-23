@@ -56,6 +56,15 @@ class Touch:
     def stated(self, family):
         return any(k[0] == family for k in self.keyed)
 
+    def whole(self):
+        """This Touch with its buffers whole."""
+        def all_of(mem):
+            return [a if a.span is None else a._replace(span=None) for a in mem]
+        t = Touch()
+        t.unknown, t.life, t.quiet, t.keyed, t.waits = self.unknown, self.life, self.quiet, self.keyed, self.waits
+        t.mem, t.signals = all_of(self.mem), [(k, all_of(mem)) for k, mem in self.signals]
+        return t
+
 
 def apart(a, b):
     """Whether two spans of one buffer share no byte: both known, counted from one value with one variable part."""
@@ -92,6 +101,8 @@ class Effects:
         """The Touch of `op`; a region op's is its own effects and those of every op under it, the buffers whole,
         those allocated under it left out. `memo`: the linear forms read so far (ir_view._linear)."""
         own = self.own(op, {} if memo is None else memo)
+        if self.kept is not None and op not in self.kept:
+            self.kept[op] = own.whole()
         if not len(op.regions):
             return own
         inner = [(x, self.whole(x)) for x in self.s.u.walk(op)]
@@ -117,6 +128,9 @@ class Effects:
         t = Touch()
         stated = effects_list(op)
         declared = self.s.declared(op)
+        if declared is None and stated == []:       # a value of its operands
+            t.quiet = not len(op.regions) and all(is_buffer(r.type) for r in op.results)
+            return t
         if declared is None:
             if stated is None:
                 t.unknown = "it states no effects"

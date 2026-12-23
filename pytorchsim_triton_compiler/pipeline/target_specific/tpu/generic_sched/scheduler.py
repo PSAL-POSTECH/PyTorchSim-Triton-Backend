@@ -36,6 +36,7 @@ once, for the fullest and the emptiest its unit can be over all its trips (Sched
 result -- capacity, faults, binds and what is left at each function's exit -- and a problem is a compile error.
 """
 
+import functools
 import logging
 import os
 
@@ -544,6 +545,7 @@ class Ctx:
     def __init__(self, ir, const_int, vlen, subtarget):
         self._ir, self._const, self._vlen = ir, const_int, vlen     # vlen: a call, the run's CORE vlen_bits
         self._subtarget = subtarget
+        self._once, self._read = {}, None
         self.on_chip = frozenset()      # (argument, 'in' | 'out') of the transfers kept_on_chip names
 
     @property
@@ -557,6 +559,27 @@ class Ctx:
 
     def keys(self):
         return self._subtarget.cp
+
+    def keep_reads(self, kept):
+        """Whether what a declaration reads of an op (read) is kept: only while no op is changed, made or erased."""
+        self._read = {} if kept else None
+
+    def read(self, f, op):
+        """f(op, self): what a declaration reads of an op."""
+        if self._read is None:
+            return f(op, self)
+        got = self._read.get((f, op))
+        if got is None:
+            got = self._read[(f, op)] = f(op, self)
+        return got
+
+    def once(self, f, *args):
+        """f(*args, self), of a function of hashable values and the machine alone: computed once for the same values.
+        The result is shared: it is read, not changed."""
+        got = self._once.get((f, args))
+        if got is None:
+            got = self._once[(f, args)] = f(*args, self)
+        return got
 
     def key(self, name, default=None):
         """The machine's coprocessor-block key `name` as an int. A key the machine does not state is an error unless
@@ -659,7 +682,9 @@ def op_key(op):
 
 
 def _find(table, op):
-    return find(table, op.name, _values(op))
+    name = op.name
+    # only an instruction of the VCIX dialect is told by more than its name
+    return find(table, name, _values(op)) if name.startswith("vcix.") else table.get(name)
 
 
 def role_of(op):
@@ -833,6 +858,21 @@ def _vec(t, ir, vlen):
     return bits, max(1, -(-n * bits // vlen))
 
 
+def _fact(f):
+    """A method f(self, op) that reads a fact of an op: kept per op while Effects.kept says no op is made or erased."""
+    name = f.__name__
+
+    @functools.wraps(f)
+    def fact(self, op):
+        if self.effects.kept is None:
+            return f(self, op)
+        kept = self.facts.setdefault(name, {})
+        if op not in kept:
+            kept[op] = f(self, op)
+        return kept[op]
+    return fact
+
+
 class Sched:
     # Fixed limits of the search (implementation limits, not timing values): the most ops a loop's unrolled body
     # may hold, the most a pop-first loop's lag is of its trips (trips // KEEP_DIV).
@@ -884,6 +924,7 @@ class Sched:
         self.serial = frozenset()                       # the units of the block being ordered that keep program order
         self.noalias = frozenset()                      # tensor arguments the kernel declares apart (run's noalias_args)
         self.effects = Effects(self)                    # what an op touches (order.py)
+        self.facts, self._vecs = {}, {}                 # fact -> {op: it} (_fact); type -> vec(type)
         self.graphs = []                                # per block placed: (block, its ops in program order, its Graph)
         # the placement: "critical" (critical.py, place_critical), or "program" (PROGRAM_ENV: the order as written)
         self.policy = "program" if os.environ.get(PROGRAM_ENV) else "critical"
@@ -913,6 +954,7 @@ class Sched:
         cells = UNITS[unit]["cells"]
         return (STATE_CELL,) if cells is None or unit in self.serial else cells[role]
 
+    @_fact
     def no_instruction(self, op):
         """Whether `op` is no instruction of the core: it moves no data (NO_INSTRUCTION), or all it does is begin or
         end buffers' lives, name a buffer, or act on semaphores, transfers in flight and runtime records."""
@@ -936,7 +978,7 @@ class Sched:
         makes its value again at a reader instead of keeping it."""
         from .....support.ir_utils import producer
         return (len(op.operands) > 0 and not len(op.regions) and not role_of(op) and not pure_role(op)
-                and self.effects.own(op, None).nothing
+                and self.effects.whole(op).nothing
                 and all(p is not None and (p.name == "arith.constant" or p.name in UNDEFINED)
                         for p in (producer(v) for v in op.operands)))
 
@@ -963,7 +1005,9 @@ class Sched:
         return g
 
     def vec(self, t):
-        return _vec(t, self.ir, self.vlen)
+        if t not in self._vecs:
+            self._vecs[t] = _vec(t, self.ir, self.vlen)
+        return self._vecs[t]
 
     def resolve_core(self):
         """CORE as this run reads it: the table, and the machine description where it states a value."""
@@ -986,6 +1030,7 @@ class Sched:
             self.valu = self.issue.get("valu_slots")
             self.vset_cycles = self.issue.get("vset_cycles")
 
+    @_fact
     def vtype(self, op):
         if op.name in NO_INSTRUCTION:
             return None         # it moves no data: it asks no vector configuration
@@ -2219,9 +2264,11 @@ class Sched:
                     continue
                 u_ = r[0]
                 stp = self.step(o, r, states[u_] if u_ in states else self.start_state(u_))
-                where = "%s (op %d of %d in %s)" % (op_key(o), i, len(ops), " > ".join(path) or "the function body")
+
+                def where():
+                    return "%s (op %d of %d in %s)" % (op_key(o), i, len(ops), " > ".join(path) or "the function body")
                 if stp["fault"] and not any(b_.kind == Problem.FAULT for b_ in bad):
-                    bad.append(Problem(Problem.FAULT, "unit %s cannot take %s: %s" % (u_, where, stp["fault"])))
+                    bad.append(Problem(Problem.FAULT, "unit %s cannot take %s: %s" % (u_, where(), stp["fault"])))
                 states[u_] = stp["state"]
                 if binds is not None:
                     self._runs_add(binds.setdefault(o, []), stp["bind"], 1)
@@ -2235,7 +2282,7 @@ class Sched:
                     if d_ > 0 and held[k] > self.budget(u_, h_) + 1e-9 and not bad:
                         bad.append(Problem(Problem.OVER_BUDGET, "%s would hold %s of %s at %s; held before this "
                                            "block's first op: see path" % (self.label(u_, h_), held[k],
-                                                                           self.budget(u_, h_), where)))
+                                                                           self.budget(u_, h_), where())))
 
         for f in [o for o in u.walk(module.operation) if o.name == "func.func"]:
             for block in f.regions[0].blocks:
@@ -3072,6 +3119,7 @@ class Sched:
         self.resolve_pressure()
         self.blocks, self.done_blocks, self.text_orders = [], set(), []
         self.graphs, self.unknown_met, self.serial, self.effects.kept = [], {}, frozenset(), None
+        self.ctx.keep_reads(False)
         tick = time.perf_counter()
         self.opaque_met = self.check_declared(module)
         self._resources, self._queues, self._res_keys = {}, {}, {}
@@ -3089,9 +3137,10 @@ class Sched:
         st = State()
         self.unit_now, self.ustate, self.bind_seen, self.entry_sm = {}, {}, None, {}
         tick = time.perf_counter()
+        self.effects.kept, self.facts = {}, {}      # from here on ops move and none is made or erased
+        self.ctx.keep_reads(True)
         self.entries = self.entry_states(module)
         tick = self.clock("entry states", tick)
-        self.effects.kept = {}      # from here on ops move and none is made or erased
         for f in [o for o in self.u.walk(module.operation) if o.name == "func.func"]:
             if not any(self.drives_unit(o) for o in self.u.walk(f)):
                 continue            # nothing of it is placed, so its clock ranks nothing

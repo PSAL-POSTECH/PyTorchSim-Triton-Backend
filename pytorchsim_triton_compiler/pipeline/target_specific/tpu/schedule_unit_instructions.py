@@ -327,7 +327,7 @@ def _rebase(block):
 def _uses_in(op, index):
     """The ops of the block (by position in `index`) whose values `op` reads, its regions' too."""
     out = set()
-    for o in [op] + walk(op):
+    for o in [op] + walk(op) if len(op.regions) else (op,):
         for v in o.operands:
             owner = v.owner if not isinstance(v, ir.BlockArgument) else None
             if isinstance(owner, (ir.Operation, ir.OpView)) and owner.operation in index:

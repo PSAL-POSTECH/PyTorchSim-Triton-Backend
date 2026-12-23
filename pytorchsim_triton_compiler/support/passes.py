@@ -42,17 +42,16 @@ def _split_attr(pattern):
     return pattern, None
 
 
-def _forbid_matches(op_name, patterns, attrs=()):
+def _forbid_matches(op_name, patterns):
+    """Whether `patterns` match an op of this name: True, False, or the attributes one of which it then has."""
+    asked = set()
     for p in patterns:
         head, attr = _split_attr(p)
-        if attr is not None and attr not in attrs:
-            continue
-        if head.endswith(".*"):
-            if op_name.startswith(head[:-1]):
+        if op_name.startswith(head[:-1]) if head.endswith(".*") else op_name == head:
+            if attr is None:
                 return True
-        elif op_name == head:
-            return True
-    return False
+            asked.add(attr)
+    return asked or False
 
 
 def forbids(mod):
@@ -72,18 +71,15 @@ def forbidden_ops(patterns, module, ops=None):
     """[(op name, count, the first one, IN FULL)] of the ops under `module` (or `ops`, its ops already walked)
     that `patterns` match."""
     from .ir_utils import walk
-    found = {}
+    found, matches = {}, {}         # op name -> its _forbid_matches: a module holds few names and many ops
     for op in (walk(module.operation) if ops is None else ops):
         n = getattr(op, "name", None)
         if n is None:
             continue
-        names = ()
-        if any("[" in p for p in patterns):
-            try:
-                names = {op.attributes[i].name for i in range(len(op.attributes))}
-            except (TypeError, ValueError, IndexError):
-                names = ()
-        if not _forbid_matches(n, patterns, names):
+        got = matches.get(n)
+        if got is None:
+            got = matches[n] = _forbid_matches(n, patterns)
+        if not got or (got is not True and not any(a in op.attributes for a in got)):
             continue
         if n not in found:
             head = " ".join(str(op).strip().splitlines()[0].split())
