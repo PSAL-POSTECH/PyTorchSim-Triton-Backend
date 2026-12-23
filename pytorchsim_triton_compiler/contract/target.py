@@ -37,7 +37,9 @@ XLEN = 64
 
 _CANONICAL = "imafdgqlcbkjtpvh"
 
-# The machine file's mapping of the keys the compiler reads and TOGSim does not.
+# The machine file's mapping of the keys the compiler reads and TOGSim does not. compiler.critical_scheduler is a
+# mapping of the unit scheduler's settings (generic_sched/critical.py SETTINGS, which names each and its value
+# when the file states none).
 COMPILER_KEY = "compiler"
 
 # The cp key of the registers a matrix-unit operand spans (lower_dot builds its stream for it).
@@ -164,6 +166,9 @@ class Subtarget:
                 isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)
                 for k, v in self.gem5.items()):
             bad.append(f"gem5={self.gem5!r} is not a mapping of the gem5 machine's keys to numbers")
+        if self.critical_scheduler is not None and not isinstance(self.critical_scheduler, dict):
+            bad.append(f"compiler.critical_scheduler={self.critical_scheduler!r} is not a mapping of the unit "
+                       f"scheduler's settings (pipeline/target_specific/tpu/generic_sched/critical.py SETTINGS)")
         if not isinstance(self.isa, list) or not all(isinstance(e, str) for e in self.isa):
             return bad + [f"isa={self.isa!r} is not a list of extension names"]
         isa_bad = _isa_problems(self.isa)
@@ -324,6 +329,7 @@ KEYS = (
     Key(("vpu_spad_size_kb_per_lane",), "spad_size", REQUIRED, scale=1024),
     Key(("vpu_spad_buffers",), "spad_buffers", 2),
     Key((COMPILER_KEY, "spad_scoped_kb_per_lane"), "spad_scoped", 0, scale=1024),
+    Key((COMPILER_KEY, "critical_scheduler"), "critical_scheduler", None, number=False),
     Key(("vpu_max_lmul",), "max_lmul", 8),
     Key(("vpu_vector_registers",), "vector_registers", 32),
     Key(("isa",), "isa", REQUIRED, number=False),
@@ -333,6 +339,8 @@ KEYS = (
     Key(("systolic_array_unit",), "togsim_unit", None, number=False),
     Key(("target",), "target_said", None, number=False),
     Key(("dma_load_latency_cycles",), "dma_load_latency_cycles", None),
+    Key(("dma_load_ready_cycles",), "dma_load_ready_cycles", None),
+    Key(("dma_store_latency_cycles",), "dma_store_latency_cycles", None),
 ) + tuple(Key(("address_map", k), k, REQUIRED) for k in ADDRESS_MAP)
 
 

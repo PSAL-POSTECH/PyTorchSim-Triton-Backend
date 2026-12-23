@@ -28,6 +28,7 @@ class Reason(enum.Enum):
     MASKED_BOX_BEFORE_TENSOR = "masked-box-before-tensor"
     DIGIT_REFUSED = "digit-refused"
     EXTERN_OP_NOT_ON_HOST = "extern-op-not-on-host"
+    UNIT_SCHEDULE = "unit-schedule"    # the unit scheduler refuses the kernel (tpu generic_sched.scheduler.Refused)
 
 
 class Refusal(Exception):
