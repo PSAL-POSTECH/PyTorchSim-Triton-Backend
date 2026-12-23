@@ -1,9 +1,8 @@
 """E5M2 round trip, f32 -> f8E5M2 -> f32: tt.fp_to_fp both ways, as vfncvt.f.f.q (one rounding) and
-vfwcvt.f.f.v at e8alt. Breaks if the narrowing goes through f16 (double rounding), if _SEW loses
-f8E5M2, or if a machine without zvfp8 in its isa stops refusing fp8 at transform."""
+vfwcvtbf16.f.f.v at e8alt (to bf16, then extended). Breaks if the narrowing goes through f16 (double rounding), if _SEW loses
+f8E5M2. Run by tests/passes/fp8_zvfofp8min_cases.py on a machine whose isa names zvfofp8min."""
 import sys, os
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
-    os.path.dirname(os.path.abspath(__file__))))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 N = 128

@@ -39,10 +39,13 @@ FORMAT_E5M2 = FORMAT_E4M3 | E5M2_RD
 # The model's keys the lowering reads from the subtarget's coprocessor block: each array's queue size, which
 # the subtarget must state, and its delay in cycles, which it may.
 QUEUE_KEY, DELAY_KEY = "tpu_mxu_queue_entries", "tpu_mxu_delay_cycles"
-# The matrix unit's shape the subtarget must state (the model reads the same keys); the int8 rate only for an
-# int8 dot; the 8-bit floats' rate under word_a_cycle, a word's (4) unless stated.
-REGISTERS_KEY, WORD_KEY, INT8_KEY = MXU_REGISTERS_KEY, "tpu_mxu_word_a_cycle", "tpu_mxu_int8_macs_per_pe"
-FP8_KEY = "tpu_mxu_fp8_rows_a_cycle"
+# The matrix unit's shape the subtarget must state (the model reads the same keys): the registers an operand
+# spans, and a mapping of each operand format to the multiply-accumulates a processing element does a cycle on
+# it. The member a format's rate is read from (the model's MACS_KEYS); a format with none the machine has not.
+REGISTERS_KEY, MACS_KEY = MXU_REGISTERS_KEY, "tpu_mxu_macs_per_pe"
+MACS_MEMBER = {FORMAT_INT8: "int8", FORMAT_E4M3: "fp8", FORMAT_E5M2: "fp8", FORMAT_BF16: "bf16"}
+# The rows that enter an array's line together at most (the model's LINE_ROWS).
+LINE_ROWS = 4
 # Arrays of the unit: with two, a dot's K pairs go to them by twos and one pop takes both sums, or its N pairs by
 # twos where that leaves each array less of the dot (_spread), as the v6e gives each array half the panels.
 UNITS_KEY = "tpu_mxu_units"
@@ -51,7 +54,8 @@ UNITS_KEY = "tpu_mxu_units"
 PUSH_ROWS = 64
 # The array a unit op is for (rd[3:0], a vpop's rs2) and a vpop that adds the next array's rows ([3]).
 ARRAY_ATTR, ADD_ATTR = "array", "add"
-Shape = namedtuple("Shape", "registers word_a_cycle int8_macs fp8_rows", defaults=(4,))
+# The registers of an operand, and {format member: multiply-accumulates a cycle} as the machine states them.
+Shape = namedtuple("Shape", "registers macs")
 
 
 def _stated(subtarget):
@@ -66,41 +70,39 @@ def _stated(subtarget):
 
 
 def _shape(subtarget):
-    """The subtarget's Shape, int8_macs None and fp8_rows 4 when unstated; refused, by key, when the registers or
-    the word are unstated, R is not 1 or 2, an int8 rate not 1 or 2, an 8-bit float's not 2 or 4."""
+    """The subtarget's Shape, its macs the members of MACS_KEY the formats read; refused, by key, when the
+    registers or the mapping are unstated, R is not 1 or 2, the key is no mapping, or R times a member is not 1 to
+    LINE_ROWS rows a cycle (the model's check)."""
     from ...contract.target import TargetError
-    missing = [k for k in (REGISTERS_KEY, WORD_KEY) if k not in subtarget.cp]
+    missing = [k for k in (REGISTERS_KEY, MACS_KEY) if k not in subtarget.cp]
     if missing:
         raise TargetError(f"{subtarget.name}: the coprocessor block does not state {', '.join(missing)}, the "
                           f"matrix unit's shape {NAME} builds the stream for")
-    int8 = int(subtarget.cp[INT8_KEY]) if INT8_KEY in subtarget.cp else None
-    fp8 = int(subtarget.cp.get(FP8_KEY, 4))
-    shape = Shape(int(subtarget.cp[REGISTERS_KEY]), bool(int(subtarget.cp[WORD_KEY])), int8, fp8)
+    stated = subtarget.cp[MACS_KEY]
+    if not isinstance(stated, dict):
+        raise TargetError(f"{subtarget.name}: {MACS_KEY} is {stated!r}, not a mapping of the operand formats "
+                          f"({', '.join(sorted(set(MACS_MEMBER.values())))}) to multiply-accumulates a cycle")
+    shape = Shape(int(subtarget.cp[REGISTERS_KEY]),
+                  {m: int(stated[m]) for m in sorted(set(MACS_MEMBER.values())) if m in stated})
     if shape.registers not in (1, 2):
         raise TargetError(f"{subtarget.name}: {REGISTERS_KEY} is {shape.registers}; an operand is one "
                           f"register or two")
-    if int8 not in (None, 1, 2):
-        raise TargetError(f"{subtarget.name}: {INT8_KEY} is {int8}; an int8 row a cycle is the work of one "
-                          f"or two 16-bit rows")
-    if fp8 not in (2, 4):
-        raise TargetError(f"{subtarget.name}: {FP8_KEY} is {fp8}; 8-bit floats enter at a 16-bit word's rate or a "
-                          f"word of four a cycle")
+    for member, macs in shape.macs.items():
+        if macs < 1 or shape.registers * macs > LINE_ROWS:
+            raise TargetError(f"{subtarget.name}: {MACS_KEY}.{member} is {macs}; {REGISTERS_KEY} "
+                              f"({shape.registers}) times it is 1 to {LINE_ROWS} rows a cycle")
     return shape
 
 
-def _rows_a_cycle(subtarget, shape, fmt, pack):
-    """Rows of `fmt`, `pack` a word, that enter the array a cycle, as the model's rows_a_cycle: a word under
-    word_a_cycle, else a row; int8's tpu_mxu_int8_macs_per_pe times a 16-bit format's, refused unstated; 8-bit
-    floats' tpu_mxu_fp8_rows_a_cycle under word_a_cycle."""
+def _rows_a_cycle(subtarget, shape, fmt):
+    """Rows of `fmt` that enter the array a cycle, as the model's rows_a_cycle: the registers times the format's
+    member of MACS_KEY; refused, by the key and the member, for a format the mapping has no member for."""
     from ...contract.target import TargetError
-    if fmt in (FORMAT_E4M3, FORMAT_E5M2):
-        return shape.fp8_rows if shape.word_a_cycle else 1
-    if fmt != FORMAT_INT8:
-        return pack if shape.word_a_cycle else 1
-    if shape.int8_macs is None:
-        raise TargetError(f"{subtarget.name}: the coprocessor block does not state {INT8_KEY}, the int8 rows a "
-                          f"cycle {NAME} builds an int8 dot's stream for")
-    return (2 if shape.word_a_cycle else 1) * shape.int8_macs
+    member = MACS_MEMBER[fmt]
+    if member not in shape.macs:
+        raise TargetError(f"{subtarget.name}: {MACS_KEY} has no {member}, so the machine's matrix unit takes no "
+                          f"operand of that format, which {NAME} builds a dot's stream for")
+    return shape.registers * shape.macs[member]
 
 
 def run(module, *, subtarget, grid=(), lmul=None, dot_lmul=None, dot_widths=None, **_):
@@ -149,12 +151,13 @@ def run(module, *, subtarget, grid=(), lmul=None, dot_lmul=None, dot_widths=None
         at = dots[group[-1]].operation
         block = [o.operation for o in at.block.operations]
         before = block[block.index(at) - 1] if block.index(at) else None
+        # The inputs' rate; the weights' format, where it is another, is the machine's as well or refused.
+        rates = {fmt: _rows_a_cycle(subtarget, shape, fmt) for fmt in (u.fmt, u.wt.fmt)}
         # At the last dot, where everything the run reads is defined, and at its place (DOT_FILE).
         with places[group[-1]]:
             held = _build_dot([units[i] for i in group], ir.InsertionPoint(at),
                               u.n_parts, u.k_parts, u.inputs,
-                              _lag(vectorlane, u.rows, queue_entries, delay, shape, u.inputs,
-                                   _rows_a_cycle(subtarget, shape, u.fmt, u.pack)),
+                              _lag(vectorlane, u.rows, queue_entries, delay, shape, u.inputs, rates[u.fmt]),
                               held if facts[group[0]].follows else None)
         if group[0] in why:
             _stamp_apart(before, at, why[group[0]])
@@ -592,7 +595,8 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
             if _tail_free(op, B) and _zero_tail(u.wt, n_tiles):
                 u.wt.k_bound = None
 
-    # Lane tiles go to the array in pairs; an odd last N tile goes with zeros for its upper columns,
+    # Lane tiles go to the array in pairs; an odd last N tile goes alone, its pushes with no vmatprep, so the
+    # weights hold no upper columns and the unit leaves none of its outputs in the upper half's queue;
     # an odd last K tile stages the first half of the depth alone. The dot's inputs are one stream
     # over every (N pair, K pair) in turn: the input `lag` behind the one pushed is popped before
     # the push, weights change while results are on their way, and what is left is popped at the
@@ -1069,7 +1073,9 @@ def _build_pair(us, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, targ
     """A panel (unless `weights` is False, the unit holding it from the dot before or the pair
     before; with `staged_rest`, the pairs the pair before did not stage), then the pair's inputs
     segment by segment behind their pops; `target(back)` is a pop's N tile, whether it has an
-    upper one and whether it is dual, `tile_at(back)` the same as numbers. The first input latches the panel; a
+    upper one and whether it is dual, `tile_at(back)` the same as numbers. The first input latches the panel it
+    or the pair before staged (one the unit holds active from the dot before is computed with as it is: a latch
+    with no push since the last would take weights of no upper columns, tpu/mxu.hpp); a
     segment that ends a dot's N pair is followed by `finished(ip, back, dot)`. `ahead`, the stream's next
     panel (_Staging's) or None, is staged under these inputs, as the v6e
     pushes the next tile between the vmatmuls of the one in use (_Staging). `looped`: the pair is a
@@ -1137,7 +1143,7 @@ def _build_pair(us, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, targ
             with at:
                 for k, arrays, upper, rows in feeds:
                     _build_input(us[g_in], k, const_index(mv) if isinstance(mv, int) else mv,
-                                 upper, rows, v == 0, u.rows_of(m), arrays, u.regs > 1 and not n_upper)
+                                 upper, rows, v == 0 and (weights or staged_rest), u.rows_of(m), arrays)
                 if staging:
                     st.build(v, None if hi - v == 1 else (mv, m))
             close()
@@ -1449,15 +1455,16 @@ def _build_weights(u, n_tile, k_tile, n_upper, k_upper, k_rows, array=0):
 
 def _push_pair(u, n_tile, k_at, n_upper, half, at, live, array=0, depth=None):
     """One register of a panel's rows at offset `at` into the depth's first or (`half`) second half: a
-    vmatprep of the upper N tile (R 2 only), then the vmatpush; `live` rows are B's, the rest zeros.
-    Transposed weights (u.bt) go by _push_pair_transposed."""
+    vmatprep of the upper N tile where the pair has one (R 2 only), then the vmatpush; `live` rows are B's, the
+    rest zeros. A pair with no upper N tile takes no vmatprep: the push then stages zero upper columns, and the
+    unit sends the outputs of weights that hold none to the lower half's queue alone (tpu/mxu.hpp), which is all
+    _build_pops takes of such a pair. Transposed weights (u.bt) go by _push_pair_transposed."""
     if u.bt:
         return _push_pair_transposed(u.wt, n_tile, k_at, half, at, live, array, depth)
     w = u.wt
     extent = w.K // w.pack
-    if w.regs > 1:
-        upper = (_bounded(w, _words(w, w.b, _at(n_tile, True, extent, k_at, 1, at), live), k_at, at, live)
-                 if n_upper else w.zero)
+    if w.regs > 1 and n_upper:
+        upper = _bounded(w, _words(w, w.b, _at(n_tile, True, extent, k_at, 1, at), live), k_at, at, live)
         _on(MxuPrepOp(upper, w.rvl, w.fmt, False), array)
     lower = _bounded(w, _words(w, w.b, _at(n_tile, False, extent, k_at, 1, at), live), k_at, at, live)
     _on(MxuPushOp(lower, w.rvl, w.fmt, half), array)
@@ -1573,7 +1580,8 @@ def _tail_free(op, buf):
 def _push_pair_transposed(u, n_tile, k_at, half, at, live, array, depth):
     """_push_pair of transposed weights, B a [K, N] buffer with K on the lanes: `live` columns of the N pair from
     `at` (words) at every depth, the K tile from the lanes and the next (`depth`'s upper) under the vmatprep;
-    lanes past the last K tile's rows read zeros."""
+    lanes past the last K tile's rows read zeros. The unit sends outputs to the upper half's queue only once a
+    push of the columns' second half (`half`) came since the last latch, which a pair with an upper N tile has."""
     from mlir.dialects import arith
     k_upper, k_rows = depth
     if u.N < u.lanes:
@@ -1603,10 +1611,9 @@ def _transposed_weights(op):
     return matmul_axis(op, 1, MATMUL_K) == 0
 
 
-def _build_input(u, k_tile, m_idx, k_upper, k_rows, latch, m_rows, arrays=(0,), lower=False):
+def _build_input(u, k_tile, m_idx, k_upper, k_rows, latch, m_rows, arrays=(0,)):
     """One register of `m_rows` rows of A: a vmatprep of the upper K tile (R 2 only), then the vmatmul, to each
-    of `arrays`, read once; zero past `k_rows`; `latch` makes the staged weights active; `lower`: an N pair with
-    no upper tile, whose outputs go to the lower half's queue alone."""
+    of `arrays`, read once; zero past `k_rows`; `latch` makes the staged weights active."""
     from mlir.dialects import arith
     extent, span = u.M // u.pack, u.rows // u.pack
 
@@ -1623,12 +1630,13 @@ def _build_input(u, k_tile, m_idx, k_upper, k_rows, latch, m_rows, arrays=(0,), 
     for array in arrays:
         if upper is not None:
             _on(MxuPrepOp(upper, u.rvl, u.fmt, True), array)
-        _on(MxuMatmulOp(words, u.rvl, u.fmt, bool(latch), lower=lower or None), array)
+        _on(MxuMatmulOp(words, u.rvl, u.fmt, bool(latch)), array)
 
 
 def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False, array=0):
     """One vmatmul's rows of `array`, a register of f32 (of an int8 dot, int32) at a time (the lower N tile, then
-    the upper at R 2 when the pair has one: else its vmatmul left none), added into C, the epilogue at the last;
+    the upper at R 2 when the pair has one: else its weights held no upper columns and the unit left none), added
+    into C, the epilogue at the last;
     rows past `m_rows` are dropped. `dual`: arrays 0 and 1 hold the two K pairs' sums, which an int32 vpop adds
     as it takes them (vpop.add) and singles are popped from each and added (the v6e's vpop.f32 of each,
     vadd.f32)."""

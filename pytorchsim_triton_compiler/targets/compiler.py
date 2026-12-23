@@ -76,6 +76,12 @@ class Target(abc.ABC):
     """Whether the matrix unit's weights may be masked past a run-time row as they are pushed: fold_row_mask_into_dot
     then hands a dot the tile a select by k < bound made zero past the bound, and its bound (the dot's k_bound)."""
 
+    def converts_fp8(self, subtarget):
+        """Whether the target's own units convert 8-bit floats on `subtarget`, whose isa need not then name the
+        convert extension (contract.target.FP8_EXTENSION); a convert they leave is fp8_to_zvfp8's, which refuses it
+        on a machine without the extension. No here."""
+        return False
+
     @property
     @abc.abstractmethod
     def DIALECT(self):

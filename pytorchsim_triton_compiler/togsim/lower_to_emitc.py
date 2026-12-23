@@ -1,5 +1,5 @@
 """lower_to_emitc pass (C4): skeleton+API MLIR -> EmitC -> the TOG's C++, written against TOGSim's
-togsim.hpp (TOGSim 2.0.0) with the same types and calls a hand-written TOG uses.
+togsim.hpp (TOGSim 2.1.0) with the same types and calls a hand-written TOG uses.
 
 A work-item's calls issue in the order the body makes them, which is the order of the skeleton's ops: every
 load signals a semaphore, every barrier is the full wait on it (togsim::Wait(sem): it waits for and consumes
@@ -48,14 +48,6 @@ def _opaque(ctx, text):
 
 def _type(ctx, cxx):
     return ir.Type.parse('!emitc.opaque<"%s">' % cxx, ctx)
-
-
-def _buf(i):
-    return f"BUF{int(i)}"
-
-
-def _bufs(ids):
-    return "{%s}" % ", ".join(_buf(b) for b in ids)
 
 
 def _node(t):
@@ -155,14 +147,6 @@ def _strip_aux(module, keep=None):
         op.operation.erase()
 
 
-def _buffer_count(kernel):
-    """How many buffer ids the kernel names (build_skeleton's count), taken off the kernel."""
-    attrs = kernel.operation.attributes
-    n = ir.IntegerAttr(attrs[ts.ATTR_BUFFER_COUNT]).value
-    del attrs[ts.ATTR_BUFFER_COUNT]
-    return n
-
-
 def _node_count(kernel):
     """How many compute nodes the kernel has; their tile ids must be 0 .. count-1."""
     ids = sorted(attr_int(op, ts.ATTR_TILE_ID) for op in walk_ops(kernel.regions[0].blocks[0])
@@ -186,10 +170,10 @@ def _runtime_attribute_ranks(kernel):
     return ranks
 
 
-def _emit_globals(module, n_bufs, spad, n_nodes, args_fields, ranks=()):
-    """The TOG's constants before its functions: a togsim::Buf per buffer id, SPAD (what every dispatch
-    states), a togsim::Attribute per runtime attribute, a togsim::Node per compute node and the work-item's
-    argument struct; after them, the one register_tog."""
+def _emit_globals(module, spad, n_nodes, args_fields, ranks=()):
+    """The TOG's constants before its functions: SPAD (what every dispatch states), a togsim::Attribute per
+    runtime attribute, a togsim::Node per compute node and the work-item's argument struct; after them, the
+    one register_tog."""
     ctx = module.context
 
     def const(name, cxx, value):
@@ -199,8 +183,6 @@ def _emit_globals(module, n_bufs, spad, n_nodes, args_fields, ranks=()):
             "const_specifier": ir.UnitAttr.get()})
 
     with ir.InsertionPoint.at_block_begin(module.body), ir.Location.unknown(ctx):
-        for i in range(n_bufs):
-            const(_buf(i), "togsim::Buf", f"{{.id = {i}}}")
         const(SPAD, "int64_t", str(int(spad)))
         for i, r in enumerate(ranks):
             const(_attr(i), "togsim::Attribute", f"{{.id = {i}, .rank = {int(r)}}}")
@@ -211,8 +193,8 @@ def _emit_globals(module, n_bufs, spad, n_nodes, args_fields, ranks=()):
                 "emitc.class @%s {\n%s}" % (ARGS, "".join(f"  emitc.field @{f} : i64\n"
                                                           for f in args_fields)), context=ctx))
     with ir.InsertionPoint(module.body), ir.Location.unknown(ctx):
-        attrs = (", {%s}" % ", ".join(_attr(i) for i in range(len(ranks)))) if ranks else ""
-        const("tog", "bool", f"togsim::register_tog<{ENTRY}>({_bufs(range(n_bufs))}{attrs})")
+        attrs = ("{%s}" % ", ".join(_attr(i) for i in range(len(ranks)))) if ranks else ""
+        const("tog", "bool", f"togsim::register_tog<{ENTRY}>({attrs})")
 
 
 class WorkItem:
@@ -656,8 +638,8 @@ def _rewrite_attribute_reads(ctx, tile, item):
 def _desc(ctx, op):
     """togsim::Desc of a skeleton DMA: its argument, element type, offset and dims (its dyn_dims sized at run
     time), then where its elements sit: its strides, or for a gather or scatter no strides and the
-    togsim::Offsets of its positions -- the index buffer it reads, the runtime attribute the host writes the
-    positions into (kernel_object.GATHER_POSITIONS) and the trip it reads them at."""
+    togsim::Offsets of its positions -- the runtime attribute the host writes the positions into
+    (kernel_object.GATHER_POSITIONS) and the trip it reads them at."""
     i64t = ir.IntegerType.get_signless(64)
     dram, _sem, *extents = op.operation.operands
     n_dyn = len(attr_i64_array(op, ts.ATTR_DYN_DIMS, []))
@@ -676,7 +658,7 @@ def _desc(ctx, op):
     at = _dims(ctx, [ir.Operation.create("arith.index_cast", results=[i64t], operands=[v]).results[0]
                      for v in extents[n_dyn:n_dyn + n_at]])
     offsets = _call(ctx, "togsim::Offsets", [at], "togsim::Offsets",
-                    [_opaque(ctx, _buf(attr_int(op, ts.ATTR_INDEX_BUF))), _opaque(ctx, _attr(gid)), _idx(0)])
+                    [_opaque(ctx, _attr(gid)), _idx(0)])
     return _call(ctx, "togsim::Desc", [dram, dims_v, _dims(ctx, []), offsets], "togsim::Desc", args + [_idx(3)])
 
 
@@ -702,7 +684,7 @@ def _assign_semaphores(ops, tile):
         is_load = o.name == ts.DMA and attr_int(op, ts.ATTR_DIR) == ts.DIR_LOAD
         if is_load and not _attr_bool(op, ts.ATTR_IS_ASYNC):
             raise ValueError("a load that signals no semaphore: every togsim.hpp load signals one, and a wait "
-                             "on it is what lets its buffer be read")
+                             "on it is what lets its data be read")
         if not is_load and o.name != ts.MEMORY_BAR:
             continue
         slot = _sem_slot(op)
@@ -733,21 +715,11 @@ def _rewrite_togsim_ops(ctx, tile, item):
         if name not in ts.OP_NAMES:
             continue
         with ir.InsertionPoint(op), loc:
-            reads = attr_i64_array(op, ts.ATTR_READ_BUFS, [])
-            writes = attr_i64_array(op, ts.ATTR_WRITE_BUFS, [])
             if name == ts.DMA and attr_int(op, ts.ATTR_DIR) == ts.DIR_LOAD:
-                if len(writes) != 1:
-                    raise ValueError(f"a load writes buffers {writes}, not one")
-                desc = _desc(ctx, op)
-                args = [_idx(0), _opaque(ctx, _buf(writes[0])), _idx(1)]
-                load = _call(ctx, "togsim::Load", [desc, sems[phys[i]]], "togsim::Load", args)
+                load = _call(ctx, "togsim::Load", [_desc(ctx, op), sems[phys[i]]], "togsim::Load")
                 _call(ctx, "togsim::load", [item, load])
             elif name == ts.DMA:
-                if not reads or writes:
-                    raise ValueError(f"a store reads buffers {reads} and writes {writes}")
-                desc = _desc(ctx, op)
-                args = [_opaque(ctx, _buf(reads[0])), _idx(0)]
-                store = _call(ctx, "togsim::Store", [desc], "togsim::Store", args)
+                store = _call(ctx, "togsim::Store", [_desc(ctx, op)], "togsim::Store")
                 _call(ctx, "togsim::store", [item, store])
             elif name == ts.MEMORY_BAR:
                 # The full wait: togsim.hpp passes every byte loaded on the semaphore since its last wait as
@@ -759,8 +731,7 @@ def _rewrite_togsim_ops(ctx, tile, item):
                     raise ValueError("a typed compute: togsim.hpp computes are untyped")
                 t = attr_int(op, ts.ATTR_TILE_ID)
                 _call(ctx, "togsim::compute", [item], args=[_idx(0), _opaque(
-                    ctx, f"{{.node = {_node(t)}, .variant = {VARIANT}, "
-                         f".reads = {_bufs(reads)}, .writes = {_bufs(writes)}}}")])
+                    ctx, f"{{.node = {_node(t)}, .variant = {VARIANT}}}")])
         op.operation.erase()
 
 
@@ -847,7 +818,6 @@ def lower_to_emitc(skeleton_module, spad_bytes_per_lane, work_item=None):
         raise ValueError("no kernel function found in skeleton module")
 
     _strip_aux(skeleton_module, keep=kernel)
-    n_bufs = _buffer_count(kernel)
     ranks = _runtime_attribute_ranks(kernel)
     n_nodes = _node_count(kernel)
     pending = []
@@ -869,7 +839,7 @@ def lower_to_emitc(skeleton_module, spad_bytes_per_lane, work_item=None):
     PassManager.parse(_PIPELINE, ctx).run(skeleton_module.operation)
 
     _retype_for_to_size_t(skeleton_module)
-    _emit_globals(skeleton_module, n_bufs, spad_bytes_per_lane, n_nodes, fields, ranks)
+    _emit_globals(skeleton_module, spad_bytes_per_lane, n_nodes, fields, ranks)
     return skeleton_module
 
 

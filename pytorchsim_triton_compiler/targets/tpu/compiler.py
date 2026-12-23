@@ -4,7 +4,7 @@ from ...contract import copy_node
 from . import pytorchsim_tpu
 from ..compiler import Target
 from . import (
-    convert_pytorchsim_to_pytorchsim_tpu, xlu, lower_convert, lower_dma, lower_vector_functions,
+    convert_pytorchsim_to_pytorchsim_tpu, xlu, lower_convert, lower_dma, lower_fp8_convert, lower_vector_functions,
     round_dot_operands, schedule_mxu_stream, schedule_vpu_loads, schedule_vpu_stream, to_vcix)
 
 
@@ -39,6 +39,9 @@ class TpuTarget(Target):
 
     def max_lmul(self, loop):
         return lower_vector_functions.max_lmul(loop)
+
+    def converts_fp8(self, subtarget):
+        return lower_fp8_convert.converts(subtarget)
 
     def prefetch_order(self, candidates):
         return copy_node.prefetch_order(candidates)

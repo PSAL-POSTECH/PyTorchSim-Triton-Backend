@@ -418,8 +418,8 @@ class _BufferIds:
         self._ids = {}
 
     def of(self, name):
-        """The id of buffer_of's key `name` (a global's symbol, an allocated value, CORE), given in
-        the order asked; -1 for None."""
+        """The id of buffer_of's key `name` (a global's symbol, an allocated value), given in the order
+        asked; -1 for None."""
         if name is None:
             return -1
         return self._ids.setdefault(name, len(self._ids))
@@ -427,6 +427,10 @@ class _BufferIds:
     def names(self):
         """Every name given an id, in id order."""
         return list(self._ids)
+
+    def labels(self):
+        """Each name as text for a message, in id order: a global's symbol, or the op allocating the value."""
+        return [n if isinstance(n, str) else str(n.owner).splitlines()[0][:120] for n in self._ids]
 
 
 def _emit_computes(ctx, builder, bufs, ids):
@@ -708,9 +712,7 @@ def _stamp_positions(module, positions):
 
 
 def _guard_live_extents(block):
-    """A sized DMA runs under `if` its extents are positive, a barrier under `if` one of its loads ran;
-    returns [dir, arg, dims, strides, written buffers] of each DMA so guarded (a skipped load's buffers hold
-    its masked fill)."""
+    """A sized DMA runs under `if` its extents are positive, a barrier under `if` one of its loads ran."""
     from mlir.dialects import arith, scf
     idx = ir.IndexType.get()
     guards = {}
@@ -732,8 +734,6 @@ def _guard_live_extents(block):
             guards[op] = cond
     for b in dict.fromkeys(o.operation.block for o in walk_ops(block)):
         _guard_barriers(b, guards)
-    return [[attr_int(op, ts.ATTR_DIR), attr_int(op, ts.ATTR_ARG_ID), attr_i64_array(op, ts.ATTR_DIMS),
-             attr_i64_array(op, ts.ATTR_STRIDES), attr_i64_array(op, ts.ATTR_WRITE_BUFS, [])] for op in guards]
 
 
 def _guard_barriers(block, guards):
@@ -772,6 +772,7 @@ def build_skeleton(module, stamped=None, on_chip=()):
     names; first, every segment's tile id is stamped on its ops, and the post-vcix IR so stamped written to
     `stamped`."""
     from ..passes.transforms.mark_runtime_attributes import refuse_unrecorded
+    from .verify_reads import refuse_unfilled_reads
     refuse_unrecorded(module)
     builder = TogBuilder()
     _build(module, builder)
@@ -796,14 +797,10 @@ def build_skeleton(module, stamped=None, on_chip=()):
     originals, n_dma, n_wait = _emit_dmas_and_waits(ctx, block, builder, dma_by_op, bufs, gathers, held, on_chip,
                                                     positions)
     _stamp_positions(module, positions)
-    if held:
-        ids = [bufs.of(h.buffer) for h in held]
-        _find_kernel(module).operation.attributes[ts.ATTR_HELD_BUFFERS] = ir.DenseI64ArrayAttr.get(ids)
-    if chip:
-        from . import dep_analysis as dep
-        ids = sorted({bufs.of(dep.buffer_of(o.opview.sram)) for o in chip})
-        _find_kernel(module).operation.attributes[ts.ATTR_ON_CHIP_BUFFERS] = ir.DenseI64ArrayAttr.get(ids)
-    _find_kernel(module).operation.attributes[ts.ATTR_BUFFER_COUNT] = i64(len(bufs.names()))
+    from . import dep_analysis as dep
+    held_ids = [bufs.of(h.buffer) for h in held]
+    chip_ids = sorted({bufs.of(dep.buffer_of(o.opview.sram)) for o in chip})
+    labels = bufs.labels()
 
     for op in originals:
         try:
@@ -815,9 +812,8 @@ def build_skeleton(module, stamped=None, on_chip=()):
         _dce(block)
 
     _refuse_reads_left(block)
-    skippable = _guard_live_extents(block)
-    if skippable:
-        _find_kernel(module).operation.attributes[ts.ATTR_SKIPPABLE] = str_attr(json.dumps(skippable))
+    refuse_unfilled_reads(block, held_ids + chip_ids, labels)
+    _guard_live_extents(block)
     _check_replayed_loops_are_sampled(block, builder)
     return ("skeleton: compute=%d dma=%d wait=%d (store waits not lowered)"
             % (n_compute, n_dma, n_wait))

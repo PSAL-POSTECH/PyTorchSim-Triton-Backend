@@ -13,9 +13,9 @@ def spad_bytes_per_lane(nbytes, lanes):
     return -(-nbytes // lanes)
 
 
-def emit(workdir, arg, element_type, numel, nbytes, held_buffer):
+def emit(workdir, arg, element_type, numel, nbytes):
     """Write copy_node_<arg>/tog.cpp and tog.so in `workdir`; return its kernel_object.COPY_NODES entry.
-    `element_type` is an MLIR type or a spec dtype name; `held_buffer` None for a prefetched input."""
+    `element_type` is an MLIR type or a spec dtype name."""
     from ..contract import kernel_object
     from . import lower_to_emitc as l2e
     from .build_tog import ir
@@ -31,21 +31,19 @@ def emit(workdir, arg, element_type, numel, nbytes, held_buffer):
     with open(cpp_path, "w") as fh:
         fh.write(cpp)
     l2e.compile_so(cpp_path, os.path.join(workdir, d, "tog.so"))
-    return {"arg": arg, "bytes": nbytes, kernel_object.SPAD: spad, "held_buffer": held_buffer,
-            "tog_so": os.path.join(d, "tog.so")}
+    return {"arg": arg, "bytes": nbytes, kernel_object.SPAD: spad, "tog_so": os.path.join(d, "tog.so")}
 
 
 def skeleton(arg, element_type, numel):
-    """The skeleton+API module of the copy node: one load of `numel` elements of `arg` into buffer 0, signaling
-    semaphore 0, and the wait on it."""
+    """The skeleton+API module of the copy node: one load of `numel` elements of `arg`, signaling semaphore 0, and
+    the wait on it."""
     from mlir.dialects import arith, func
     from . import togsim_ops as ts
-    from ._mlir_util import i32, i64, i64_array, str_attr
+    from ._mlir_util import i32, i64_array, str_attr
     from .build_tog import ir
     module = ir.Module.create()
     with ir.InsertionPoint(module.body):
         fn = func.FuncOp("kernel", ir.FunctionType.get([], []))
-        fn.attributes[ts.ATTR_BUFFER_COUNT] = i64(1)
         block = fn.add_entry_block()
     with ir.InsertionPoint(block):
         idx = ir.IndexType.get()
@@ -53,8 +51,7 @@ def skeleton(arg, element_type, numel):
         ir.Operation.create(ts.DMA, results=[], operands=[zero, zero], attributes={
             ts.ATTR_DIR: i32(ts.DIR_LOAD), ts.ATTR_DIMS: i64_array([numel]), ts.ATTR_STRIDES: i64_array([1]),
             ts.ATTR_ELEM: str_attr(_elem(element_type)), ts.ATTR_IS_ASYNC: ir.BoolAttr.get(True),
-            ts.ATTR_ARG_ID: i32(arg), ts.ATTR_INDIRECT: i32(0), "base": str_attr(f"arg{arg}"),
-            ts.ATTR_READ_BUFS: i64_array([]), ts.ATTR_WRITE_BUFS: i64_array([0])})
+            ts.ATTR_ARG_ID: i32(arg), ts.ATTR_INDIRECT: i32(0), "base": str_attr(f"arg{arg}")})
         ir.Operation.create(ts.MEMORY_BAR, results=[], operands=[zero])
         func.ReturnOp([])
     return module

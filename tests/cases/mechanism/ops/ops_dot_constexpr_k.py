@@ -20,7 +20,8 @@ unit is float throughout, so that file is refused for a different reason.
 
 WHAT `expect_ir` PINS, AND WHY IT IS HERE. The array's whole vocabulary, spelt as
 the `vcix.*` DIALECT ops of the matrix unit, each a group of four registers (bf16 rows, two to
-a word): 10 `vcix.iv` (four vmatpush of B, one vmatmul of A, each after its vmatprep),
+a word): 6 `vcix.iv` (four vmatpush of B with no vmatprep, as B has no upper half of the columns to hold, and one
+vmatmul of A after its vmatprep),
 three `vcix.v.i` read a vector back -- the pops of the lower half of the columns (B is no wider
 than the lanes, so its vmatmul leaves no upper half) and the lane index, which is the same
 instruction. Spelt instead as an `llvm.call_intrinsic` naming
@@ -87,6 +88,6 @@ SPEC = KernelSpec(
           Arg("o", OUT, "float32", (M * M,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
     expect_ir={"05-layouts.mlir": {"ttg.dot_op": 0},
-               "09-custom.mlir": {"vcix.iv": 10, "vcix.v.i": 3}},
+               "09-custom.mlir": {"vcix.iv": 6, "vcix.v.i": 3}},
     expect_ir_on={"tpuv3": {"09-custom.mlir": {"vcix.iv": 5, "vcix.v.i": 3}}},
 )
