@@ -43,6 +43,8 @@ def reference(inputs):
     return {"y": inputs["c"] + inputs["a"] @ inputs["b"]}
 
 
+# The dot's loops are unrolled (schedule_unit_instructions), so a count is what runs: C is 64 groups of 32 rows of
+# 128 lanes, each popped once a K pair (two) and added into C at both.
 SPEC = KernelSpec(
     name="tile_gemm_streamed_accumulator", kernel=kernel,
     signature={"a_ptr": "*fp32", "b_ptr": "*fp32", "c_ptr": "*fp32", "y_ptr": "*fp32",
@@ -51,7 +53,7 @@ SPEC = KernelSpec(
     args=[Arg("a", IN, "float32", (M, K)), Arg("b", IN, "float32", (K, N)),
           Arg("c", IN, "float32", (M, N)), Arg("y", OUT, "float32", (M, N))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=2e-2, atol=2e-2,
-    expect_ir={"3-target-specific.mlir": {"arith.addf": 24, "togsim.wait": 5},
-               "4-codegen.mlir": {"vcix.v.i": 24}},
+    expect_ir={"3-target-specific.mlir": {"arith.addf": 128, "togsim.wait": 5},
+               "4-codegen.mlir": {"vcix.v.i": 128}},
     expect_ir_on={"tpuv3": {"3-target-specific.mlir": {"arith.addf": 46}, "4-codegen.mlir": {"vcix.v.i": 46}}},
 )

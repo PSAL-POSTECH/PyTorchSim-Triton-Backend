@@ -92,8 +92,8 @@ def _units_dump(d):
     return os.path.join(d, "passes/3-target-specific", dumps[-1])
 
 
-def _lowered(kernel, subtarget):
-    """_units_dump walked: (the pass dumps' names, every matrix unit op as _unit gives it, each
+def _lowered(kernel, subtarget, dump=None):
+    """_units_dump (or `dump`'s, a pass whose dump is in passes/3-target-specific) walked: (the pass dumps' names, every matrix unit op as _unit gives it, each
     affine.for as a _Loop, every op name in the module, what each op stamped KEPT_APART says, how
     many pops sit in no loop that also stages weights). The kernel's expect_ir is not read."""
     with tempfile.TemporaryDirectory() as d:
@@ -102,7 +102,7 @@ def _lowered(kernel, subtarget):
                        env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=subtarget,
                                 PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
         found, loops, free = [], [], [0]
-        with ir.Context() as ctx, open(_units_dump(d)) as f:
+        with ir.Context() as ctx, open(_units_dump(d) if dump is None else _dump(d, dump)) as f:
             ctx.allow_unregistered_dialects = True
             module = ir.Module.parse(f.read())
             everything = walk(module.operation)
@@ -285,7 +285,7 @@ def a_c_proven_zero_takes_the_first_pair_as_it_is():
     """bf16, K = 512, two K pairs, C filled with zeros before the dot: the first pair's pops are
     written as they are, the second's added. (That the fill goes with its loop is held by the
     epilogue case below; this kernel gathers A in loops of its own.)"""
-    _, _, loops, _, _, _ = _lowered(WIDE, MXU)
+    _, _, loops, _, _, _ = _lowered(WIDE, MXU, mxu_pass)
     popping = [loop.names for loop in loops if POP in loop.names]
     assert any("arith.addf" not in names for names in popping), "every pop is added into C"
     assert any("arith.addf" in names for names in popping), "no pop is added into C"
@@ -299,7 +299,7 @@ def later_pairs_are_added_into_c_and_no_input_tests_its_turn():
 def the_epilogue_after_a_dot_runs_at_the_last_pair_s_pops():
     """bf16 512^3 scaled, relu'd and cast to bf16 after the dot: the cast is in a loop that pops,
     no loop is left that does not drive the unit, and nothing was kept apart."""
-    _, _, loops, _, kept, _ = _lowered(EPI, MXU)
+    _, _, loops, _, kept, _ = _lowered(EPI, MXU, mxu_pass)
     assert not kept, kept
     assert any({"arith.truncf", POP} <= loop.names for loop in loops), "no cast at a pop"
     assert loops and all(any(n in MXU_OPS for n in loop.names) for loop in loops), \
@@ -310,7 +310,7 @@ def the_dot_is_one_stream_across_its_n_pairs():
     """bf16 512^3: two N pairs, two K pairs. Were each N pair a stream of its own, every pop would
     sit in the N pairs' loop beside the weights it stages; in one stream the dot's drain comes
     after the last pair, in loops that stage nothing."""
-    _, _, _, _, _, free_pops = _lowered(EPI, MXU)
+    _, _, _, _, _, free_pops = _lowered(EPI, MXU, mxu_pass)
     assert free_pops > 0, "every pop is inside a loop that also stages weights: a stream per N pair"
 
 

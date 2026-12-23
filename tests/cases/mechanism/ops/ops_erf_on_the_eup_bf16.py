@@ -3,7 +3,8 @@ pops. Breaks if erf goes back to its sf.vc.v.iv (the counts), or the push's fiel
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 N = 32768
-EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 3, '"llvm.riscv.sf.vc.v.x.se"': 3, "pytorchsim.eup_pipeline": 0}
+# The loop is unrolled (schedule_unit_instructions): a push and a pop for each of its four groups of LMUL 8.
+EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 4, '"llvm.riscv.sf.vc.v.x.se"': 4, "pytorchsim.eup_pipeline": 0}
 
 
 def kernel():

@@ -1,10 +1,10 @@
 """exp(x) written as bf16: y has a buffer of its own, so the EUP loop's pushes run ahead of its pops,
-two trips deep, as its latency over a trip asks (schedule_unit_instructions): a prologue's push, the loop's, and the epilogue's pops."""
+as far as the EUP holds them (schedule_unit_instructions places the trips of the unrolled loop together)."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 N = 32768
-# Three pushes and three pops (prologue, loop, epilogue), no loop that keeps its order.
-EUP_COUNTS = {"\"llvm.riscv.sf.vc.vv.se\"": 3, "\"llvm.riscv.sf.vc.v.x.se\"": 3, "pytorchsim.eup_pipeline": 0}
+# The loop is unrolled: a push and a pop for each of its four groups of LMUL 8.
+EUP_COUNTS = {"\"llvm.riscv.sf.vc.vv.se\"": 4, "\"llvm.riscv.sf.vc.v.x.se\"": 4, "pytorchsim.eup_pipeline": 0}
 
 
 def kernel():

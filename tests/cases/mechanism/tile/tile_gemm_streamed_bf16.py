@@ -35,6 +35,9 @@ def reference(inputs):
     return {"c": inputs["a"].float() @ inputs["b"].float()}
 
 
+# The dot's loops are unrolled (schedule_unit_instructions), so a count is what runs: C is 64 groups of 32 rows of
+# 128 lanes, each popped once a K pair (two); four panels (two N pairs, two K pairs) of two pushes a half of the
+# depth, a vmatprep a push.
 SPEC = KernelSpec(
     name="tile_gemm_streamed_bf16", kernel=kernel,
     signature={"a_ptr": "*bf16", "b_ptr": "*bf16", "c_ptr": "*fp32",
@@ -44,8 +47,8 @@ SPEC = KernelSpec(
           Arg("c", OUT, "float32", (M, N))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=1e-3, atol=1e-3,
     expect_ir={"3-target-specific.mlir": {"togsim.wait": 4},
-               "4-codegen.mlir": {"vcix.v.i": 24, "imm = 11 : i64, opcode = 1": 8,
-                                   "imm = -13 : i64, opcode = 1": 6, "imm = 3 : i64, opcode = 2": 14}},
+               "4-codegen.mlir": {"vcix.v.i": 128, "imm = 11 : i64, opcode = 1": 8,
+                                   "imm = -13 : i64, opcode = 1": 8, "imm = 3 : i64, opcode = 2": 16}},
     expect_ir_on={"tpuv3": {"4-codegen.mlir": {"vcix.v.i": 122, "imm = 11 : i64, opcode = 1": 38,
                                                 "imm = -13 : i64, opcode = 1": 0,
                                                 "imm = 3 : i64, opcode = 2": 0}}},

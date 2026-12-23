@@ -1,6 +1,5 @@
-"""vcix_xlu_broadcast_lane0's push and pop on x[64, 128] f32: 64 rows a lane, 8 a register, so one
-vcix.iv and one vcix.v.i, each in an 8-trip loop as the vcix lowering emits it (c24 unrolls the
-loops later). Breaks if the unit's depth does not accumulate across pushes or the pops come back
+"""vcix_xlu_broadcast_lane0's push and pop on x[64, 128] f32: 64 rows a lane, 8 a register, so eight
+vcix.iv and eight vcix.v.i: the vcix lowering's 8-trip loops, unrolled (schedule_unit_instructions). Breaks if the unit's depth does not accumulate across pushes or the pops come back
 out of order. torch: x[:, :1].expand(64, 128)."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
@@ -43,5 +42,5 @@ SPEC = KernelSpec(
                "2-target-independent.mlir": {"pytorchsim.distributed_reduction": 0,
                                        "pytorchsim_extern.vcix": 2},
                "3-target-specific.mlir": {"pytorchsim.distributed_reduction": 0},
-               "4-codegen.mlir": {"vcix.iv": 1, "vcix.v.i": 1}},
+               "4-codegen.mlir": {"vcix.iv": 8, "vcix.v.i": 8}},
 )

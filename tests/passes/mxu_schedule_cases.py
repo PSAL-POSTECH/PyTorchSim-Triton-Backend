@@ -151,9 +151,9 @@ def a_panel_reads_its_weights_from_one_base_a_bank():
                         if getattr(read, "name", None) != "vector.transfer_read":
                             continue
                         at = read.operands[2]
+                        reads += 1
                         if not sched._linear(at, {})[0]:
                             continue
-                        reads += 1
                         steps = getattr(at.owner, "name", None) == "arith.addi" and any(
                             v in seen for v in at.owner.operands)
                         bases += at not in seen and not steps
@@ -167,7 +167,7 @@ def _one_block(src):
     they access (the transfer's last index, a constant)."""
     ctx, m = _parse(src)
     with ctx, ir.Location.unknown():
-        sched.schedule(m, sched.Machine(_target.load(MXU)))
+        sched.schedule(m, _target.load(MXU))
         assert m.operation.verify()
         body = [x.operation for x in m.body.operations[0].regions[0].blocks[0].operations]
         out = []
@@ -181,12 +181,16 @@ def _one_block(src):
 
 
 _TWO_POPS = """
-func.func @f(%c: memref<1x64xf32>) {
+func.func @f(%c: memref<1x64xf32>, %w: vector<8xi32>) {
   %z = arith.constant 0 : index
   %a = arith.constant 0 : index
   %b = arith.constant OFFSET : index
   %pad = arith.constant 0.0 : f32
   %rvl = arith.constant 8 : i64
+  "pytorchsim_tpu.mxu.prep"(%w, %rvl) {format = 0 : i64, input = false} : (vector<8xi32>, i64) -> ()
+  "pytorchsim_tpu.mxu.push"(%w, %rvl) {format = 0 : i64, second_half = false} : (vector<8xi32>, i64) -> ()
+  "pytorchsim_tpu.mxu.prep"(%w, %rvl) {format = 0 : i64, input = true} : (vector<8xi32>, i64) -> ()
+  "pytorchsim_tpu.mxu.matmul"(%w, %rvl) {format = 0 : i64, latch = true} : (vector<8xi32>, i64) -> ()
   %p0 = "pytorchsim_tpu.mxu.pop"(%rvl) {format = 0 : i64, upper = false} : (i64) -> vector<8xi32>
   %f0 = arith.bitcast %p0 : vector<8xi32> to vector<8xf32>
   %r0 = vector.transfer_read %c[%z, %a], %pad {in_bounds = [true]} : memref<1x64xf32>, vector<8xf32>
@@ -219,7 +223,7 @@ def a_read_of_c_stays_behind_a_write_that_overlaps_it():
 
 
 _TWO_MASKS = """
-func.func @f(%c: memref<1x64xf32>) {
+func.func @f(%c: memref<1x64xf32>, %w: vector<8xi32>) {
   %z = arith.constant 0 : index
   %a = arith.constant 0 : index
   %b = arith.constant 8 : index
@@ -227,6 +231,10 @@ func.func @f(%c: memref<1x64xf32>) {
   %rvl = arith.constant 8 : i64
   %row = arith.constant dense<3> : vector<8xi32>
   %no = arith.constant dense<-1.0e30> : vector<8xf32>
+  "pytorchsim_tpu.mxu.prep"(%w, %rvl) {format = 0 : i64, input = false} : (vector<8xi32>, i64) -> ()
+  "pytorchsim_tpu.mxu.push"(%w, %rvl) {format = 0 : i64, second_half = false} : (vector<8xi32>, i64) -> ()
+  "pytorchsim_tpu.mxu.prep"(%w, %rvl) {format = 0 : i64, input = true} : (vector<8xi32>, i64) -> ()
+  "pytorchsim_tpu.mxu.matmul"(%w, %rvl) {format = 0 : i64, latch = true} : (vector<8xi32>, i64) -> ()
   %p0 = "pytorchsim_tpu.mxu.pop"(%rvl) {format = 0 : i64, upper = false} : (i64) -> vector<8xi32>
   %f0 = arith.bitcast %p0 : vector<8xi32> to vector<8xf32>
   %l0 = "pytorchsim.lane_id"() <{lanes = 128 : i64}> : () -> vector<8xindex>
@@ -252,7 +260,7 @@ def each_pops_lane_number_stays_its_own():
     from the first pop that reads it to the last."""
     ctx, m = _parse(_TWO_MASKS)
     with ctx, ir.Location.unknown():
-        sched.schedule(m, sched.Machine(_target.load(MXU)))
+        sched.schedule(m, _target.load(MXU))
         assert m.operation.verify()
         body = list(m.body.operations[0].regions[0].blocks[0].operations)
         lane_ids = [x for x in body if isinstance(x.operation.opview, pytorchsim.LaneIdOp)]
@@ -264,13 +272,15 @@ func.func @f(%c: memref<2x8xf32>, %w: vector<8xi32>, %v: vector<8xi32>, %x: vect
   %z = arith.constant 0 : index
   %one = arith.constant 1 : index
   %rvl = arith.constant 8 : i64
-  "pytorchsim_tpu.mxu.push"(%w, %rvl) {format = 3 : i64, second_half = false} : (vector<8xi32>, i64) -> ()
-  "pytorchsim_tpu.mxu.matmul"(%x, %rvl) {format = 3 : i64, latch = true} : (vector<8xi32>, i64) -> ()
+  "pytorchsim_tpu.mxu.push"(%w, %rvl) {format = 0 : i64, second_half = false} : (vector<8xi32>, i64) -> ()
+  "pytorchsim_tpu.mxu.prep"(%x, %rvl) {format = 0 : i64, input = true} : (vector<8xi32>, i64) -> ()
+  "pytorchsim_tpu.mxu.matmul"(%x, %rvl) {format = 0 : i64, latch = true} : (vector<8xi32>, i64) -> ()
   %p0 = "pytorchsim_tpu.mxu.pop"(%rvl) {format = 0 : i64, upper = false} : (i64) -> vector<8xi32>
   %f0 = arith.bitcast %p0 : vector<8xi32> to vector<8xf32>
   vector.transfer_write %f0, %c[%z, %z] {in_bounds = [true]} : vector<8xf32>, memref<2x8xf32>
-  "pytorchsim_tpu.mxu.push"(%v, %rvl) {format = 3 : i64, second_half = false} : (vector<8xi32>, i64) -> ()
-  "pytorchsim_tpu.mxu.matmul"(%x, %rvl) {format = 3 : i64, latch = true} : (vector<8xi32>, i64) -> ()
+  "pytorchsim_tpu.mxu.push"(%v, %rvl) {format = 0 : i64, second_half = false} : (vector<8xi32>, i64) -> ()
+  "pytorchsim_tpu.mxu.prep"(%x, %rvl) {format = 0 : i64, input = true} : (vector<8xi32>, i64) -> ()
+  "pytorchsim_tpu.mxu.matmul"(%x, %rvl) {format = 0 : i64, latch = true} : (vector<8xi32>, i64) -> ()
   %p1 = "pytorchsim_tpu.mxu.pop"(%rvl) {format = 0 : i64, upper = false} : (i64) -> vector<8xi32>
   %f1 = arith.bitcast %p1 : vector<8xi32> to vector<8xf32>
   vector.transfer_write %f1, %c[%one, %z] {in_bounds = [true]} : vector<8xf32>, memref<2x8xf32>
@@ -284,11 +294,11 @@ def a_matmul_pushes_its_weights_ahead_of_the_pops_of_the_one_before():
     pop, which waits out the unit's delay; the pops keep their order."""
     ctx, m = _parse(_TWO_DOTS)
     with ctx, ir.Location.unknown():
-        sched.schedule(m, sched.Machine(_target.load(MXU)))
+        sched.schedule(m, _target.load(MXU))
         assert m.operation.verify()
         body = [x.operation.name for x in m.body.operations[0].regions[0].blocks[0].operations]
         unit = [n.rsplit(".", 1)[-1] for n in body if n.startswith("pytorchsim_tpu.mxu.")]
-        assert unit == ["push", "matmul", "push", "matmul", "pop", "pop"], unit
+        assert unit == ["push", "prep", "matmul", "push", "prep", "matmul", "pop", "pop"], unit
 
 
 CASES = [the_units_issues_and_pops_each_keep_the_lowerings_order,

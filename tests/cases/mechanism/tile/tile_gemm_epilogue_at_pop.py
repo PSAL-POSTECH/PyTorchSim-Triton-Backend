@@ -42,6 +42,8 @@ def reference(inputs):
     return {"c": torch.clamp(acc * inputs["s"], min=0.0).to(torch.bfloat16)}
 
 
+# The dot's loops are unrolled (schedule_unit_instructions), so a count is what runs: C is 64 groups of 32 rows of
+# 128 lanes, each cast once, at the last K pair's pop (128: at every K pair's).
 SPEC = KernelSpec(
     name="tile_gemm_epilogue_at_pop", kernel=kernel,
     signature={"a_ptr": "*bf16", "b_ptr": "*bf16", "s_ptr": "*fp32", "c_ptr": "*bf16",
@@ -50,6 +52,6 @@ SPEC = KernelSpec(
     args=[Arg("a", IN, "bfloat16", (M, K)), Arg("b", IN, "bfloat16", (K, N)),
           Arg("s", IN, "float32", (M, N)), Arg("c", OUT, "bfloat16", (M, N))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=2e-2, atol=2e-2,
-    expect_ir={"3-target-specific.mlir": {"arith.truncf": 12, "affine.vector_load": 0}},
+    expect_ir={"3-target-specific.mlir": {"arith.truncf": 64, "affine.vector_load": 0}},
     expect_ir_on={"tpuv3": {"3-target-specific.mlir": {"arith.truncf": 22}}},
 )
