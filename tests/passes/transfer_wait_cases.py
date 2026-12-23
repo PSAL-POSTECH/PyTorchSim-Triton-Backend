@@ -254,6 +254,34 @@ def a_load_read_ahead_for_the_next_step_is_not_waited_with_this_one():
     assert ops == [load, load, wait, read, load, wait, read, wait, read], ops
 
 
+_REREAD = """
+module {
+  func.func @f(%x: memref<65536xf32>, %v: vector<16xf32>) -> vector<16xf32> {
+    %c0 = arith.constant 0 : index
+    %z = arith.constant 0.0 : f32
+    %s = memref.alloc() : memref<8x16xf32, 1>
+    affine.vector_store %v, %s[0, 0] : memref<8x16xf32, 1>, vector<16xf32>
+    "pytorchsim.transfer"(%x, %c0, %s, %c0, %c0) <{async = true, direction = #pytorchsim<direction store>, dram_arg = 0 : i64,
+        dram_stride = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
+        : (memref<65536xf32>, index, memref<8x16xf32, 1>, index, index) -> ()
+    %r = vector.transfer_read %s[%c0, %c0], %z {in_bounds = [true]} : memref<8x16xf32, 1>, vector<16xf32>
+    vector.transfer_write %r, %s[%c0, %c0] {in_bounds = [true]} : vector<16xf32>, memref<8x16xf32, 1>
+    memref.dealloc %s : memref<8x16xf32, 1>
+    return %r : vector<16xf32>
+  }
+}
+"""
+
+
+def a_store_is_waited_before_its_tile_is_written_not_read():
+    """Breaks if a vector.transfer_read counts as a write: a prompt's K, read while it is stored into the cache,
+    took a wait before each head's scores and cut the tile into one a head."""
+    module, _ = _names(_REREAD)
+    ops = [o.name for o in ir_utils.walk(module.operation)
+           if o.name in (WaitOp.OPERATION_NAME, "vector.transfer_read", "vector.transfer_write")]
+    assert ops == ["vector.transfer_read", WaitOp.OPERATION_NAME, "vector.transfer_write"], ops
+
+
 _GATHER = """
 module {
   memref.global "private" @i : memref<8xi64, 1>
@@ -412,6 +440,7 @@ CASES = [a_whole_transfer_takes_one_wait_before_the_loop_that_reads_it,
          a_gather_waits_after_it_starts_not_where_its_indices_are_read,
          whole_loads_started_together_are_waited_before_the_first_of_them_is_read,
          a_load_read_ahead_for_the_next_step_is_not_waited_with_this_one,
+         a_store_is_waited_before_its_tile_is_written_not_read,
          a_tile_loaded_for_the_next_trip_is_waited_at_the_end_of_this_one,
          a_subtiled_transfer_takes_its_semaphore_and_one_wait_for_what_it_signals,
          a_subtiled_transfers_wait_lands_in_the_buffer_its_tile_views,
