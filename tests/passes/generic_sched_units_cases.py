@@ -11,7 +11,7 @@ from pytorchsim_triton_compiler.targets.tpu.generic_sched import encoding, sched
 
 V6E, RDU = "pytorchsim_tpuv6e", "pytorchsim_tpurdu"
 KEYS = {"vpu_num_lanes": 128, "tpu_mxu_queue_entries": 512, "tpu_mxu_delay_cycles": 187, "tpu_mxu_registers": 2,
-        "tpu_mxu_units": 1, "tpu_mxu_word_a_cycle": 1, "tpu_mxu_int8_macs_per_pe": 2, "tpu_mxu_fp8_rows_a_cycle": 4,
+        "tpu_mxu_units": 1, "tpu_mxu_macs_per_pe": {"int8": 2, "fp8": 1, "bf16": 1},
         "tpu_misc_issue_width": 2,
         "tpu_sfu_latency_cycles": 10, "tpu_sfu_queue_registers": 16, "tpu_xlu_input_entries": 256,
         "tpu_xlu_fold_latency_cycles": 137, "tpu_xlu_move_latency_cycles": 123,

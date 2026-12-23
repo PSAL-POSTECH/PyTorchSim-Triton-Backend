@@ -53,8 +53,8 @@ def pop(vl, upper):
 def configs():
     # queues of 4 entries and more: the model refuses fewer (mxu.hpp:63, LINE_ROWS: a word of four rows needs 4)
     return [dict(BASE_V6E, tpu_mxu_queue_entries=q, tpu_mxu_delay_cycles=d, tpu_mxu_issue_slots=s,
-                 tpu_mxu_word_a_cycle=w)
-            for q, d, s, w in itertools.product([4, 8, 16, 32, 64, 512], [1, 3, 20, 187], [1, 2], [1, 0])]
+                 tpu_mxu_macs_per_pe={"int8": i, "fp8": 1, "bf16": 1})
+            for q, d, s, i in itertools.product([4, 8, 16, 32, 64, 512], [1, 3, 20, 187], [1, 2], [2, 1])]
 
 
 def _rows(a):
