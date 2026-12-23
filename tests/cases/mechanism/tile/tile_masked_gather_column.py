@@ -129,6 +129,6 @@ SPEC = KernelSpec(
     rtol=0.0, atol=0.0,
     expect_ir={"1-frontend.mlir": {"tts.make_gather_scatter_tptr": 0,
                                     "tts.gather": 0},
-               "passes/2-target-independent/04-tts-to-pytorchsim.mlir":
+               "passes/2-target-independent/03-tts-to-pytorchsim.mlir":
                    {"arith.select": 1}},
 )

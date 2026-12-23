@@ -71,5 +71,5 @@ SPEC = KernelSpec(
     grid=(1,),
     reference=reference,
     make_inputs=make_inputs,
-    expect_ir={"passes/2-target-independent/08-bufferize.mlir": {"linalg.generic": 2}},
+    expect_ir={"passes/2-target-independent/07-bufferize.mlir": {"linalg.generic": 2}},
 )

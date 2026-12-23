@@ -137,6 +137,6 @@ SPEC = KernelSpec(
                # Upstream carries the mask in tts.load's elem_mask; turning it
                # into a select is convert_accesses_to_transfer's first phase, which is
                # where the machine is in view. Both halves are pinned.
-               "passes/2-target-independent/04-tts-to-pytorchsim.mlir":
+               "passes/2-target-independent/03-tts-to-pytorchsim.mlir":
                    {"arith.select": 2}},
 )

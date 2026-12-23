@@ -95,5 +95,5 @@ SPEC = KernelSpec(
           Arg("r", OUT, "float32", (K * V,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
     rtol=1e-5, atol=1e-5,
-    expect_ir={"passes/2-target-independent/05-materialize-layouts.mlir": {"pytorchsim.convert_layout": 9}},
+    expect_ir={"passes/2-target-independent/04-materialize-layouts.mlir": {"pytorchsim.convert_layout": 9}},
 )

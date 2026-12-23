@@ -70,5 +70,5 @@ SPEC = KernelSpec(
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=2e-2, atol=2e-2,
     # THE TURN IS THE CLAIM -- with both dots turned, no value moves between lanes.
     expect_ir={"2-target-independent.mlir": {"pytorchsim.distributed_reduction": 0},
-               "passes/2-target-independent/09-vectorize.mlir": {"pytorchsim.vector_loop": 5}},
+               "passes/2-target-independent/08-vectorize.mlir": {"pytorchsim.vector_loop": 5}},
 )

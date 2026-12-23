@@ -30,7 +30,8 @@ FORBIDS = mm.MATMUL_OPS
 MARKERS = FORBIDS
 
 # The operand formats the unit takes (the mxu ops' `format`): int8, 8-bit floats and bf16; 0 is no operand format
-# (an f32 operand is rounded to bf16 first, round_dot_operands). A pop's is POP_SINGLES (f32) or FORMAT_INT8 (int32).
+# (an f32 operand is pushed and streamed as bf16 words, rounded as they are read, _words). A pop's is POP_SINGLES (f32)
+# or FORMAT_INT8 (int32).
 POP_SINGLES, FORMAT_INT8, FORMAT_E4M3, FORMAT_BF16 = 0, 1, 2, 3
 FORMAT_E5M2 = FORMAT_E4M3 | E5M2_RD
 
@@ -414,12 +415,12 @@ def _zero_init(op, lanes, vlen):
 def _operand(op, i):
     """(format, rows a word, element) of dot operand `i` (0 A, 1 B) as the unit takes it: an 8-bit float by the
     format tpu-legalize-float-types named it (FP8_OPERAND_ATTRS, four a word, E5M2 with its rd bit), int8 four, bf16
-    two; (0, 0, element) for a type the unit has no format for."""
+    two, f32 two (pushed as bf16, _words); (0, 0, element) for a type the unit has no format for."""
     elt = ir.MemRefType(op.operands[i].type).element_type
     if FP8_OPERAND_ATTRS[i] in op.attributes:
         e5m2 = ir.StringAttr(op.attributes[FP8_OPERAND_ATTRS[i]]).value == "e5m2"
         return (FORMAT_E5M2 if e5m2 else FORMAT_E4M3), 4, elt
-    if isinstance(elt, ir.BF16Type):
+    if isinstance(elt, (ir.BF16Type, ir.F32Type)):
         return FORMAT_BF16, 2, elt
     if _is_int8(elt):
         return FORMAT_INT8, 4, elt
@@ -445,7 +446,7 @@ def _refuse(op, M, K, rows, pack, queue, elt, acc_elt):
     ends inside a word, or queues of `queue` rows that hold less than one input."""
     if not pack:
         raise mm.ArrayRefusal(
-            f"the matrix unit takes words of two bf16, or four int8 or 8-bit floats, "
+            f"the matrix unit takes words of two bf16 (of f32 rounded to them), or four int8 or 8-bit floats, "
             f"not {elt}: {op}")
     if elem_bits(acc_elt) != 32:
         raise mm.ArrayRefusal(f"the matrix unit pops f32 or int32, and C is {acc_elt}: {op}")
@@ -469,15 +470,14 @@ def _tail(d, tile):
 
 def _refuse_formats(op, acc_elt):
     """Operands the unit has no format for: its words are four int8, four 8-bit floats or two bf16 (formats 1 to 3),
-    one per push, A's and B's of one format but bf16 inputs under 8-bit float weights (the v6e's vmatpush3); its
-    pops, int32 of an int8 dot and f32 of the rest, are added into C."""
+    one per push, A's and B's of one format but bf16 inputs under 8-bit float weights (the v6e's vmatpush3), f32
+    pushed as bf16; its pops, int32 of an int8 dot and f32 of the rest, are added into C."""
     (fa, _, elt), (fb, _, b_elt) = _operand(op, 0), _operand(op, 1)
     fp8 = (FORMAT_E4M3, FORMAT_E5M2)
     if not fa or not fb:
         raise NoMatrixFormat(
             f"a matmul of {elt} and {b_elt} has no format on the matrix unit: its words are four int8, four fp8 or "
-            f"two bf16 (Coprocessor examples/tpu/mxu.hpp, formats 1 to 3); an f32 dot's operands are rounded to bf16 "
-            f"before it (round_dot_operands): {op}")
+            f"two bf16 (Coprocessor examples/tpu/mxu.hpp, formats 1 to 3), f32 pushed as bf16: {op}")
     if not (elt == b_elt or (fa in fp8 and fb in fp8) or (isinstance(elt, ir.BF16Type) and fb in fp8)):
         raise NotImplementedError(
             f"matmul operands A ({elt}) and B ({b_elt}) have different element types the unit has no push of: only "
@@ -556,8 +556,8 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
         u.zero = arith.ConstantOp(word_ty, ir.DenseElementsAttr.get_splat(
             word_ty, ir.IntegerAttr.get(i32, 0))).result
         u.a, u.b, u.c = (bank_view(x, lanes) for x in (A, B, C))
-        if pack > 1:
-            u.a, u.b = (lib_pack.pack(x, op) for x in (u.a, u.b))
+        u.a, u.b = (x if isinstance(e, ir.F32Type) else lib_pack.pack(x, op)
+                    for x, e in ((u.a, elt), (u.b, b_elt)))
         u.word_pad = zero_of(i32)
         u.acc_pad = zero_of(acc_elt)
         if u.k_rows < lanes:
@@ -1396,13 +1396,23 @@ def _at(tile, upper, size, inner, span, at, base=None):
 def _words(u, bank, at, rows=None):
     """One register of the operand at `at` -- an offset in words -- as the words the unit takes: of `rows` < a
     register's, one read of the register's width from a view that ends where those rows do, so the rest read as
-    zeros."""
+    zeros. An f32 operand's rows are read as f32 and rounded to bf16 (to nearest even), two a word, as the v6e runs an
+    f32 dot at its default precision; the sum stays f32."""
+    from mlir.dialects import arith, vector
     rows = u.rows if rows is None else rows
     if rows == 0:
         return u.zero
-    n = rows // u.pack
-    view = bank if n == u.words else _extent(bank, at, n)
-    return transfer_read(u.word, view, at if n == u.words else [const_index(0)] * 2, u.word_pad, n == u.words)
+    elt = ir.MemRefType(bank.type).element_type
+    if not isinstance(elt, ir.F32Type):
+        n = rows // u.pack
+        view = bank if n == u.words else _extent(bank, at, n)
+        return transfer_read(u.word, view, at if n == u.words else [const_index(0)] * 2, u.word_pad, n == u.words)
+    first = [at[0], arith.MulIOp(at[1], const_index(u.pack)).result]
+    vec = ir.VectorType.get([u.rows], elt)
+    view = bank if rows == u.rows else _extent(bank, first, rows)
+    got = transfer_read(vec, view, first if rows == u.rows else [const_index(0)] * 2, zero_of(elt), rows == u.rows)
+    got = arith.TruncFOp(ir.VectorType.get([u.rows], ir.BF16Type.get()), got).result
+    return vector.BitCastOp(u.word, got).result
 
 
 def _bound_rows(w):

@@ -12,7 +12,7 @@ from ...contract.stage_error import StageError
 from ..stage import Stage, dumps_passes, pass_dir_for, run_passes
 from . import (
     expand_unsupported_ops, materialize_layouts, fuse_elementwise_ops, eliminate_unread_padding, bufferize, vectorize,
-    resolve_masks, round_dot_operands, mark_runtime_attributes)
+    resolve_masks, mark_runtime_attributes)
 from . import tts_to_pytorchsim
 from ...support.passes import names
 from ...support.ir_utils import LANES_ATTR, elem_type, funcs, lanes_of_module, values, walk
@@ -26,7 +26,7 @@ SUPPORTED_DTYPES = frozenset((
 
 
 class TargetIndependent(Stage):
-    PASSES = (round_dot_operands, resolve_masks, expand_unsupported_ops, tts_to_pytorchsim, materialize_layouts,
+    PASSES = (resolve_masks, expand_unsupported_ops, tts_to_pytorchsim, materialize_layouts,
               fuse_elementwise_ops, eliminate_unread_padding, bufferize, vectorize, mark_runtime_attributes)
 
     def run(self, ctx):
