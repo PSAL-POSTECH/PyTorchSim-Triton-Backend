@@ -29,11 +29,11 @@ _TAIL = """    return
 }"""
 
 
-def _run(body):
+def _run(body, head=_HEAD):
     """The globals left, and the global each get_global names, after the pass over `body`."""
     with ir.Context() as ctx, ir.Location.unknown():
         ctx.allow_unregistered_dialects = True
-        m = ir.Module.parse(_HEAD + body + _TAIL)
+        m = ir.Module.parse(head + body + _TAIL)
         share.share_globals(m)
         assert m.operation.verify()
         ops = list(walk(m.operation))
@@ -83,6 +83,58 @@ def a_loop_that_touches_a_buffer_is_its_life_whole():
     }
 """)
     assert left == ["a", "b", "c"], left
+
+
+_TRIP = """
+    affine.for %i = 0 to 4 {{
+      memref.store %x, %a[%c0, %c0] : memref<8x16xf32, 1>
+      %ra = memref.load %a[%c0, %c0] : memref<8x16xf32, 1>
+      memref.store %ra, %b[%c0, %c0] : memref<8x16xf32, 1>
+      %rb = memref.load %b[%c0, %c0] : memref<8x16xf32, 1>
+    }} {{pytorchsim.trip = 7 : i64}}
+{after}"""
+
+
+def _made_in_trip(after=""):
+    head = _HEAD
+    for g in ("@a", "@b"):
+        head = head.replace(f"memref.get_global {g} :", f'"memref.get_global"() <{{name = {g}}}> '
+                            "{pytorchsim.made_in_trip = 7 : i64} : () ->")
+    return _run(_TRIP.format(after=after), head)[0]
+
+
+def two_buffers_a_trip_makes_share_one_global():
+    """a and b are made anew by each trip, one after the other: neither lives into the next trip."""
+    assert _made_in_trip() == ["a", "c"], _made_in_trip()
+
+
+def a_trips_buffer_read_after_the_loop_keeps_its_own():
+    """a is read once the loop is done, so its life is not the trip's."""
+    left = _made_in_trip("    %z = memref.load %a[%c0, %c0] : memref<8x16xf32, 1>\n")
+    assert left == ["a", "b", "c"], left
+
+
+def bufferize_numbers_the_loop_a_buffer_is_made_in():
+    """An alloc in a loop is moved to the function's entry and keeps the loop's number; one outside has none."""
+    from pytorchsim_triton_compiler.passes.transforms import bufferize
+    with ir.Context() as ctx, ir.Location.unknown():
+        ctx.allow_unregistered_dialects = True
+        m = ir.Module.parse("""module { func.func @f(%x: f32) {
+          %c0 = arith.constant 0 : index
+          %o = memref.alloc() : memref<4xf32, 1>
+          affine.for %i = 0 to 4 {
+            %t = memref.alloc() : memref<8xf32, 1>
+            memref.store %x, %t[%c0] : memref<8xf32, 1>
+          }
+          memref.store %x, %o[%c0] : memref<4xf32, 1>
+          return } }""")
+        bufferize._place_allocs_at_entry(m)
+        ops = list(walk(m.operation))
+        loop = [o for o in ops if o.name == "affine.for"][0]
+        made = {str(o.results[0].type): "pytorchsim.made_in_trip" in o.attributes and
+                o.attributes["pytorchsim.made_in_trip"] == loop.attributes["pytorchsim.trip"]
+                for o in ops if o.name == "memref.alloc"}
+        assert made == {"memref<4xf32, 1>": False, "memref<8xf32, 1>": True}, made
 
 
 _TX = ('"pytorchsim.transfer"(%d, %c0, %a, %c0, %s) <{async = true, '
@@ -150,7 +202,8 @@ CASES = [an_allocated_buffer_keeps_its_own_and_lets_the_globals_share,
          two_buffers_one_after_the_other_share_one_global, two_buffers_alive_at_once_keep_their_own,
          a_buffer_of_another_type_shares_with_none, a_loop_that_touches_a_buffer_is_its_life_whole,
          an_async_store_keeps_its_buffer_until_its_wait, an_async_store_with_no_wait_keeps_its_buffer_to_the_end,
-         a_buffer_no_op_touches_takes_anothers_global]
+         a_buffer_no_op_touches_takes_anothers_global, two_buffers_a_trip_makes_share_one_global,
+         a_trips_buffer_read_after_the_loop_keeps_its_own, bufferize_numbers_the_loop_a_buffer_is_made_in]
 
 
 def main():

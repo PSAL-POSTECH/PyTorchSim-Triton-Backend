@@ -158,6 +158,11 @@ def build_a_scratchpad_alloc(func, shape, elem):
     return buf
 
 
+TRIP, MADE_IN_TRIP = "pytorchsim.trip", "pytorchsim.made_in_trip"
+"""A loop's number, and on a scratchpad buffer the number of the loop whose body made it: a buffer each trip
+has anew, whatever block its alloc stands in since."""
+
+
 def scratchpad_lives_left(module):
     """Every op under `module` that allocates or frees a scratchpad buffer (its effects, never its
     name): what finalize-memref-to-llvm would turn into a malloc or a free."""
