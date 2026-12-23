@@ -617,8 +617,10 @@ class _Live:
                                 f"{o.name} walks dim {d} through {v.type}, a view this does not cut")
                     elif a is not None and not isinstance(a, tuple):
                         by_dim.setdefault(d, []).append(((ref[0], a), 1))
+            apart = set(self._reduced(o)) if o.name == _DOT else ()
             for d, keys in by_dim.items():
-                for k, sc in keys[1:]:
+                # a matmul sums over as much of the reduced dim as both inputs hold: each is cut on its own
+                for k, sc in keys[1:] if d not in apart else ():
                     join(k, sc, *keys[0])
                 for w in kept.get(d, []):
                     why.setdefault(keys[0][0], []).append(w)

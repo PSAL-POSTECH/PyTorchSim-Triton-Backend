@@ -55,7 +55,7 @@ def get_mnk(op):
     mtA, mtB = ir.MemRefType(op.operands[0].type), ir.MemRefType(op.operands[1].type)
     return (mtA.shape[matmul_axis(op, 0, MATMUL_M)],
             mtB.shape[matmul_axis(op, 1, MATMUL_N)],
-            mtA.shape[matmul_axis(op, 0, MATMUL_K)])
+            min(mtA.shape[matmul_axis(op, 0, MATMUL_K)], mtB.shape[matmul_axis(op, 1, MATMUL_K)]))
 
 
 KEPT_APART = "pytorchsim.kept_apart"
