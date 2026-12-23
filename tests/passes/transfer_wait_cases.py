@@ -309,11 +309,63 @@ def a_tile_both_arms_of_a_branch_read_is_waited_before_the_branch():
     assert waits[0].parent.name == "func.func" and nxt.name == "scf.if", (waits[0].parent.name, nxt.name)
 
 
+_NEXT_TRIP = """
+module {
+  memref.global "private" @a : memref<8x16xf32, 1>
+  memref.global "private" @b : memref<8x16xf32, 1>
+  func.func @f(%x: memref<65536xf32>, %n: index) -> f32 {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %z = arith.constant 0.0 : f32
+    %a = memref.get_global @a : memref<8x16xf32, 1>
+    %b = memref.get_global @b : memref<8x16xf32, 1>
+    "pytorchsim.transfer"(%x, %c0, %a, %c0, %c0) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : i64,
+        dram_strides = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
+        : (memref<65536xf32>, index, memref<8x16xf32, 1>, index, index) -> ()
+    %r = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %z) -> (f32) {
+      "pytorchsim.transfer"(%x, %c0, %b, %c0, %c0) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : i64,
+          dram_strides = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
+          : (memref<65536xf32>, index, memref<8x16xf32, 1>, index, index) -> ()
+      %u = memref.load %a[%c0, %c0] : memref<8x16xf32, 1>
+      %v = arith.addf %acc, %u : f32
+      "pytorchsim.transfer"(%x, %c0, %a, %c0, %c0) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : i64,
+          dram_strides = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
+          : (memref<65536xf32>, index, memref<8x16xf32, 1>, index, index) -> ()
+      %w = memref.load %b[%c0, %c0] : memref<8x16xf32, 1>
+      %s = arith.addf %v, %w : f32
+      scf.yield %s : f32
+    }
+    %t = memref.load %a[%c0, %c0] : memref<8x16xf32, 1>
+    %o = arith.addf %r, %t : f32
+    return %o : f32
+  }
+}
+"""
+
+
+def a_tile_loaded_for_the_next_trip_is_waited_at_the_end_of_this_one():
+    """Breaks if a tile a loop loads for its next trip is waited past the loop, where only a later reader stands (the
+    next trip reads it in flight), or with this trip's own tile (no compute overlaps the load)."""
+    from mlir.ir import Module
+    module = Module.parse(_NEXT_TRIP)
+    _KEPT.append(module)
+    place_waits.run(module)
+    assert module.operation.verify()
+    loop = [o for o in ir_utils.walk(module.operation) if o.name == "scf.for"][0]
+    names = [o.operation.name for o in loop.regions[0].blocks[0].operations if "constant" not in o.operation.name]
+    want = [TransferOp.OPERATION_NAME, "memref.load", "arith.addf", TransferOp.OPERATION_NAME,
+            WaitOp.OPERATION_NAME, "memref.load", "arith.addf", WaitOp.OPERATION_NAME, "scf.yield"]
+    assert names == want, names
+    entry = [o.operation.name for o in loop.block.operations]
+    assert entry[entry.index("scf.for") - 1] == WaitOp.OPERATION_NAME and entry.count(WaitOp.OPERATION_NAME) == 1, entry
+
+
 CASES = [a_whole_transfer_takes_one_wait_before_the_loop_that_reads_it,
          a_tile_both_arms_of_a_branch_read_is_waited_before_the_branch,
          a_gather_waits_after_it_starts_not_where_its_indices_are_read,
          a_wait_that_leaves_out_a_buffer_of_its_transfer_is_refused,
          whole_loads_started_together_are_waited_before_the_first_of_them_is_read,
+         a_tile_loaded_for_the_next_trip_is_waited_at_the_end_of_this_one,
          a_subtiled_transfer_takes_its_semaphore_and_one_wait_for_what_it_signals,
          a_subtiled_transfers_wait_lands_in_the_buffer_its_tile_views,
          a_looped_store_waits_before_the_next_trips_writer_and_once_more_before_its_free,

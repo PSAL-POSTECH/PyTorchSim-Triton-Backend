@@ -1350,7 +1350,7 @@ def _take_dot_operands(dot):
         k_axis = matmul_axis(dot, 1, MATMUL_K)
     except ValueError:
         return
-    select = _producer(dot.operands[1])
+    select = producer(dot.operands[1])
     got = _rows_selected(select, k_axis)
     if got is None or _k_on_lanes(dot.operands[1].type, k_axis):
         return
@@ -1376,11 +1376,11 @@ def _take_narrow_b(dot):
     from mlir.ir import InsertionPoint, RankedTensorType
     a, b = dot.operands[0], dot.operands[1]
     want = RankedTensorType(a.type).element_type
-    owner = _producer(b)
+    owner = producer(b)
     perm = None
     if owner is not None and owner.name == "linalg.transpose":
         perm = owner.attributes["permutation"]
-        widen = _producer(owner.operands[0])
+        widen = producer(owner.operands[0])
     else:
         widen = owner
     narrow = _widened(widen, want)
@@ -1443,9 +1443,9 @@ def _rows_selected(op, k_axis):
     mask, tile, zero = op.operands[0], op.operands[1], op.operands[2]
     if not _zero_fill(zero):
         return None
-    broadcast = _producer(mask)
+    broadcast = producer(mask)
     rows = _broadcast_rows(broadcast, k_axis)
-    got = None if rows is None else _below_bound(_producer(rows))
+    got = None if rows is None else _below_bound(producer(rows))
     return None if got is None else (tile, got[0], got[1], broadcast)
 
 
@@ -1475,7 +1475,7 @@ def _below_bound(op):
     lo, hi = (order[0], order[1]) if pred == _SLT else (order[1], order[0]) if pred == _SGT else (None, None)
     if lo is None:
         return None
-    offset = _row_index(_producer(op.operands[lo]))
+    offset = _row_index(producer(op.operands[lo]))
     bound = _fill_value(op.operands[hi])
     return None if offset is False or bound is None else (bound, offset)
 
@@ -1493,7 +1493,7 @@ def _row_index(op):
     if sorted(order, key=lambda x: -1 if x is None else x) != [0, 1]:
         return False
     for idx, c in ((0, 1), (1, 0)):
-        if _row_index(_producer(op.operands[idx])) is None:
+        if _row_index(producer(op.operands[idx])) is None:
             value = _fill_value(op.operands[c])
             return False if value is None else value
     return False
@@ -1510,13 +1510,9 @@ def _body(op):
     return [o.operation for o in op.regions[0].blocks[0].operations][:-1]
 
 
-def _producer(v):
-    return op_of(v.owner) if hasattr(v, "owner") else None
-
-
 def _fill_value(v):
     """The scalar a linalg.fill fills `v` with, or None."""
-    op = _producer(v)
+    op = producer(v)
     return op.operands[0] if op is not None and name_of(op) == "linalg.fill" else None
 
 
@@ -1524,7 +1520,7 @@ def _zero_fill(v):
     """Whether `v` is a linalg.fill of a constant whose bits are all zero."""
     from mlir.ir import FloatAttr, IntegerAttr
     value = _fill_value(v)
-    c = _producer(value) if value is not None else None
+    c = producer(value) if value is not None else None
     if c is None or name_of(c) != "arith.constant":
         return False
     for cls in (FloatAttr, IntegerAttr):
