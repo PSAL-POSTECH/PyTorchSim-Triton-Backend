@@ -15,10 +15,11 @@ import mlir.ir as ir  # noqa: E402
 from ....dialect.pytorchsim import LaneIdOp, TransferOp, WaitOp  # noqa: E402
 from ...target_independent.mark_runtime_attributes import RECORDS  # noqa: E402
 from ....support.ir_utils import (  # noqa: E402
-    const_index, const_int, loop_bounds, producer, trip_count, walk)
+    const_index, const_int, loop_bounds, producer, trip_count, view_source, walk)
 from ....support.passes import pass_name  # noqa: E402
 from .pack import PACK_OP  # noqa: E402
 from . import mxu  # noqa: E402
+from .pytorchsim_tpu import MiscLaneIdxOp  # noqa: E402
 
 NAME = pass_name(__name__)
 
@@ -141,17 +142,54 @@ def _defined_inside(op):
     return inside
 
 
+def _allocation(v):
+    """The memref.alloc `v` names, through its views; None for any other buffer (an argument, a global)."""
+    while not isinstance(v, ir.BlockArgument):
+        src = view_source(v.owner)
+        if src is None:
+            return v if v.owner.name == "memref.alloc" else None
+        v = src
+    return None
+
+
+def _written(loop):
+    """The allocations an op under `loop` may write: every one an op other than a read takes."""
+    out = set()
+    for o in walk(loop):
+        if o.name in LOADS or view_source(o) is not None:
+            continue
+        out.update(a for a in (_allocation(v) for v in o.operands if _is_memref(v.type)) if a is not None)
+    return out
+
+
 def _hoist_invariants(loop):
-    """Each value op of `loop`'s body whose operands come from outside it, moved before it; a loop that runs at
-    least once, so nothing is computed that the program would not."""
+    """Each value op of `loop`'s body whose operands come from outside it, moved before it, each read of an
+    allocation nothing under the loop writes, at indices from outside it, and the lane numbers, read once for
+    every read of one width; a loop that runs at least once, so
+    nothing is computed that the program would not."""
     if not (trip_count(loop) or 0):
         return
     inside = _defined_inside(loop)
+    written, lanes = None, {}
     body = loop.regions[0].blocks[0]
     for o in [x.operation for x in body.operations]:
-        if _is_value(o) and not any(v in inside for v in o.operands):
-            o.move_before(loop)
-            inside.difference_update(o.results)
+        if any(v in inside for v in o.operands):
+            continue
+        if o.name == MiscLaneIdxOp.OPERATION_NAME:
+            # the lane numbers: the same every trip and in every read of one width, so one read before the loop
+            first = lanes.setdefault((tuple(o.operands), o.results[0].type), o)
+            if first is not o:
+                o.results[0].replace_all_uses_with(first.results[0])
+                o.erase()
+                continue
+        elif not _is_value(o):
+            if o.name not in LOADS or o.regions:
+                continue
+            written = _written(loop) if written is None else written
+            if _allocation(o.operands[LOADS[o.name]]) in written | {None}:
+                continue
+        o.move_before(loop)
+        inside.difference_update(o.results)
 
 
 def _merge_repeats(block):
