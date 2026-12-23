@@ -88,6 +88,8 @@ LogicalResult verifyTransfer(T op) {
     return op.emitOpError("gather indices and the stride they are read at come together");
   if (!op.getGatherIndices() && (op.getDynOffsetStride() || op.getGatherDim()))
     return op.emitOpError("states how gather indices are read but has none");
+  if (!op.getGatherIndices() && op.getRuntimeAttribute())
+    return op.emitOpError("names the record of its gather indices but has none");
   if (auto delinearize = op.getDelinearizeAttr())
     if (failed(verifyDelinearize(op, delinearize)))
       return failure();
@@ -121,9 +123,10 @@ LogicalResult verifyWait(T op) {
     return op.emitOpError("waits for ") << amount.getSExtValue()
            << " elements; a transfer signalling its semaphore moves at least one";
   for (Value v : op.getInFlightBuffers()) {
-    auto space = dyn_cast_or_null<IntegerAttr>(cast<BaseMemRefType>(v.getType()).getMemorySpace());
-    if (!space || space.getInt() != kScratchpadSpace)
-      return op.emitOpError("lands in ") << v.getType() << ", which is not a scratchpad buffer";
+    Attribute space = cast<BaseMemRefType>(v.getType()).getMemorySpace();
+    auto number = dyn_cast_or_null<IntegerAttr>(space);
+    if (space && (!number || number.getInt() != kScratchpadSpace))
+      return op.emitOpError("names ") << v.getType() << ", which is a buffer of neither DRAM nor the scratchpad";
   }
   return success();
 }
@@ -136,17 +139,22 @@ MutableOperandRange transferDpsInits(T op) {
 }
 
 /// Signals its semaphore in every form. A load reads `dram` and writes a buffer `sram`; a store
-/// reads a buffer `sram` and writes `dram`; a buffer `gather_indices` is read. A tensor `sram` is a value,
-/// not memory, and the scalars are no memory at all.
+/// reads a buffer `sram` and writes `dram`; a buffer `gather_indices` is read. One whose indices are pointers
+/// reaches any DRAM, which no operand names, and one its record states (`runtime_attribute`) reads that record. A
+/// tensor `sram` is a value, not memory, and the scalars are no memory at all.
 template <typename T>
 void transferEffects(T op, EffectList &effects) {
   effects.emplace_back(MemoryEffects::Write::get(), Semaphore::get());
   bool load = op.getDirection() == Direction::load;
   MemoryEffects::Effect *read = MemoryEffects::Read::get(), *write = MemoryEffects::Write::get();
   effects.emplace_back(load ? read : write, &op.getDramMutable(), SideEffects::DefaultResource::get());
+  if ((int64_t)op.getDramArg() == kDramArgPointerTile)
+    effects.emplace_back(load ? read : write, SideEffects::DefaultResource::get());
   addOnBuffer(effects, load ? write : read, op.getSramMutable());
   for (OpOperand &o : op.getGatherIndicesMutable())
     addOnBuffer(effects, read, o);
+  if (op.getRuntimeAttribute())
+    effects.emplace_back(read, RuntimeAttribute::get());
 }
 
 } // namespace pytorchsim

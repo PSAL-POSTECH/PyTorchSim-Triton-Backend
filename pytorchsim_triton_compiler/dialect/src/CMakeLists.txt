@@ -126,21 +126,9 @@ add_custom_command(
           "${CMAKE_CURRENT_SOURCE_DIR}/python/operand_table.py"
   COMMENT "operand table _pytorchsim_operands.py")
 
-set(PY_STAMP "${CMAKE_CURRENT_BINARY_DIR}/_pytorchsim_stamp.py")
-cmake_path(SET DIALECTS_PACKAGE NORMALIZE "${CMAKE_CURRENT_SOURCE_DIR}/..")
-string(REPLACE ";" "|" TARGET_TD_FILES_BARS "${TARGET_TD_FILES}")
-add_custom_command(
-  OUTPUT "${PY_STAMP}"
-  COMMAND "${CMAKE_COMMAND}" "-DTDS=${TD}|${DIALECT_TD}|${TRANSFER_TD}|${TOGSIM_TD}|${EXTERN_TD}"
-          "-DTARGET_TDS=${TARGET_TD_FILES_BARS}" "-DPACKAGE=${DIALECTS_PACKAGE}"
-          -DOUT=${PY_STAMP} -P "${CMAKE_CURRENT_SOURCE_DIR}/stamp.cmake"
-  DEPENDS "${TD}" "${DIALECT_TD}" "${TRANSFER_TD}" "${TOGSIM_TD}" "${EXTERN_TD}" ${TARGET_TD_FILES}
-          "${CMAKE_CURRENT_SOURCE_DIR}/stamp.cmake"
-  COMMENT "stamp _pytorchsim_stamp.py" VERBATIM)
-
 add_custom_target(PyTorchSimPythonOps ALL DEPENDS "${PY_OPS}" "${PY_ENUMS}" "${PY_TOGSIM_OPS}"
   "${PY_EXTERN_OPS}" ${TARGET_GENERATED}
-  "${PY_TABLE}" "${PY_STAMP}")
+  "${PY_TABLE}")
 
 execute_process(COMMAND "${Python3_EXECUTABLE}" -m nanobind --cmake_dir
                 OUTPUT_VARIABLE NB_CMAKE_DIR OUTPUT_STRIP_TRAILING_WHITESPACE
@@ -179,3 +167,23 @@ set_source_files_properties(
   lib/LinearLayouts.cpp ${TRITON_TOOLS}
   PROPERTIES COMPILE_OPTIONS "-fno-rtti")
 add_dependencies(_pytorchsim_ext PyTorchSimPythonOps)
+
+# The sources this build is of, which dialect/pytorchsim.py compares with the checkout's: written once the extension
+# is linked, so a build that failed carries no stamp of the sources it failed on.
+cmake_path(SET DIALECTS_PACKAGE NORMALIZE "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+set(STAMPED "")
+foreach(dir "${DIALECTS_PACKAGE}/dialect/src" "${DIALECTS_PACKAGE}/targets")
+  foreach(ext td h cpp py txt cmake)
+    file(GLOB_RECURSE files CONFIGURE_DEPENDS "${dir}/*.${ext}")
+    list(APPEND STAMPED ${files})
+  endforeach()
+endforeach()
+string(REPLACE ";" "|" STAMPED_BARS "${STAMPED}")
+set(PY_STAMP "${CMAKE_CURRENT_BINARY_DIR}/_pytorchsim_stamp.py")
+add_custom_command(
+  OUTPUT "${PY_STAMP}"
+  COMMAND "${CMAKE_COMMAND}" "-DSOURCES=${STAMPED_BARS}" "-DPACKAGE=${DIALECTS_PACKAGE}"
+          -DOUT=${PY_STAMP} -P "${CMAKE_CURRENT_SOURCE_DIR}/stamp.cmake"
+  DEPENDS ${STAMPED} _pytorchsim_ext
+  COMMENT "stamp _pytorchsim_stamp.py" VERBATIM)
+add_custom_target(PyTorchSimStamp ALL DEPENDS "${PY_STAMP}")

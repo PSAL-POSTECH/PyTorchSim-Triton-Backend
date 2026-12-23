@@ -29,7 +29,8 @@ def PyTorchSim_RetypedView : NativeOpTrait<"RetypedView"> { let cppNamespace = "
 // starts from it and never rematerializes it): a layout the kernel or the machine states.
 def PyTorchSim_LayoutAnchor : NativeOpTrait<"LayoutAnchor"> { let cppNamespace = "::pytorchsim::OpTrait"; }
 
-defvar PyTorchSim_WaitEffects = MemoryEffects<[MemRead, MemWrite, MemRead<PyTorchSim_Semaphore>,
-                                         MemWrite<PyTorchSim_Semaphore>]>;
+// What a TOGSim API call of a DMA or a barrier does: it names no buffer, so its effects are on any memory.
+defvar Togsim_CallEffects = MemoryEffects<[MemRead, MemWrite, MemRead<PyTorchSim_Semaphore>,
+                                                MemWrite<PyTorchSim_Semaphore>]>;
 
 #endif

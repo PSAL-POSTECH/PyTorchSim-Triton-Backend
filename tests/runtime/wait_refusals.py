@@ -1,6 +1,6 @@
 """Every refusal a wait gets before a TOG is emitted, each on the smallest IR that earns it, and one
 wait that earns none: a wait of no elements, a semaphore a load and a store share, a wait whose
-amount is not a constant, a wait landing in a buffer that is not the scratchpad's.
+amount is not a constant, a wait naming a buffer of neither DRAM nor the scratchpad.
     python3 tests/runtime/wait_refusals.py        exit 0 iff every case gets what it names"""
 import os
 import sys
@@ -85,16 +85,20 @@ def one_load_waited():
     def body(a, i):
         semaphore = i(0)
         _transfer(a, i, pytorchsim.Direction.load, semaphore)
-        return togsim.WaitOp(semaphore, i(64), [a[1]])
+        return togsim.WaitOp(semaphore, i(64), [a[1], a[0]])
     return _kernel(body, _verified_then_traced)
 
 
-def wait_on_in_flight_buffers_in_dram():
-    """Breaks if WaitOp::verify stops holding `in_flight_buffers` to scratchpad buffers."""
+def wait_on_a_buffer_of_another_space():
+    """Breaks if WaitOp::verify stops holding `in_flight_buffers` to DRAM's and the scratchpad's buffers."""
     def body(a, i):
         semaphore = i(0)
         _transfer(a, i, pytorchsim.Direction.load, semaphore)
-        return togsim.WaitOp(semaphore, i(64), [a[0]])
+        from mlir.dialects import memref
+        from mlir.ir import F32Type, IntegerAttr, IndexType, MemRefType
+        other = memref.AllocOp(MemRefType.get([8], F32Type.get(), memory_space=IntegerAttr.get(IndexType.get(), 3)),
+                               [], []).result
+        return togsim.WaitOp(semaphore, i(64), [a[1], a[0], other])
     return _kernel(body, _verified_then_traced)
 
 
@@ -103,7 +107,7 @@ CASES = {
     wait_of_no_elements: "waits for 0 elements",
     load_and_store_on_one_semaphore: "signalled by a load and a store at once",
     amount_not_a_constant: "amount is not a constant",
-    wait_on_in_flight_buffers_in_dram: "which is not a scratchpad buffer",
+    wait_on_a_buffer_of_another_space: "a buffer of neither DRAM nor the scratchpad",
 }
 
 

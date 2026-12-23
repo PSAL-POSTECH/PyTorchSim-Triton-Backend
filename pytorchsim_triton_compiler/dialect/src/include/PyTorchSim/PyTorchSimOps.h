@@ -14,6 +14,8 @@
 namespace pytorchsim {
 /// The memref memory space that is the scratchpad.
 constexpr int64_t kScratchpadSpace = 1;
+/// The `dram_arg` of a transfer whose gather indices are pointers: its addresses are in no one argument.
+constexpr int64_t kDramArgPointerTile = -2;
 /// The state a target's unit keeps between instructions: what a push adds and a pop takes. No
 /// buffer is in it, so an effect on it is not an access to any memref.
 struct UnitState : public mlir::SideEffects::Resource::Base<UnitState> {
@@ -25,8 +27,8 @@ struct Semaphore : public mlir::SideEffects::Resource::Base<Semaphore> {
   llvm::StringRef getName() const final { return "pytorchsim::Semaphore"; }
   bool isAddressable() const final { return false; }
 };
-/// The transfers in flight into or out of one buffer, which a wait on them reads and writes: an
-/// effect on it names the buffer and is not an access to any of its elements.
+/// The transfers in flight into or out of one buffer of the scratchpad or of DRAM, which a wait on them reads
+/// and writes: an effect on it names the buffer and is not an access to any of its elements.
 struct InFlight : public mlir::SideEffects::Resource::Base<InFlight> {
   llvm::StringRef getName() const final { return "pytorchsim::InFlight"; }
 };

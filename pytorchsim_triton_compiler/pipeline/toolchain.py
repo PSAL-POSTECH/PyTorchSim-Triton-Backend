@@ -263,7 +263,7 @@ def _report_dialect_build():
         print(f"{'PYTORCHSIM_DIALECT':<20} {'BAD':<8} {e}")
         return False
     print(f"{'PYTORCHSIM_DIALECT':<20} {'ok':<8} {BUILD}")
-    print(f"{'':<29} stamp matches this checkout's .td")
+    print(f"{'':<29} stamp matches this checkout's sources")
     return True
 
 

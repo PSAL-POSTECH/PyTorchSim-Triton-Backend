@@ -17,7 +17,7 @@ def Togsim_Dialect : Dialect {
 class Togsim_Op<string mnemonic, list<Trait> traits = []>
     : Op<Togsim_Dialect, mnemonic, traits>;
 
-def Togsim_DmaOp : Togsim_Op<"dma", [PyTorchSim_WaitEffects]> {
+def Togsim_DmaOp : Togsim_Op<"dma", [Togsim_CallEffects]> {
   let summary = "A DMA of the tile-operation-graph (TOG): one togsim::load or togsim::store call, signaling `semaphore` when it is an async load.";
   let description = [{
     `extents` size the dims its `dyn_dims` attribute names at run time: what a mask leaves live.
@@ -36,7 +36,7 @@ def Togsim_AttributeReadOp : Togsim_Op<"attribute_read",
   let results = (outs AnySignlessIntegerOrIndex:$value);
 }
 
-def Togsim_MemoryBarrierOp : Togsim_Op<"memory_barrier", [PyTorchSim_WaitEffects]> {
+def Togsim_MemoryBarrierOp : Togsim_Op<"memory_barrier", [Togsim_CallEffects]> {
   let summary = "The TOG's barrier: one togsim::wait call, waiting every load that signaled `semaphore` since its last wait.";
   let arguments = (ins Index:$semaphore);
 }
