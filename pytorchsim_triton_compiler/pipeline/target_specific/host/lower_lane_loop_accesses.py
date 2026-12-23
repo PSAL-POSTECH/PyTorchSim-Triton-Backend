@@ -225,6 +225,12 @@ def _rewrite(op):
     if vec and own > 1 and count % own:
         raise NotImplementedError(f"{NAME}: a vector of {count} elements past rows of {own}: {op}")
     chunks = count // own if vec and own > 1 else 1
+    across = chain is not None and not vec and shape and count > shape[-1] and op.name in _PLAIN
+    if across:
+        own = shape[-1]
+        if count % own:
+            raise NotImplementedError(f"{NAME}: a vector of {count} elements past rows of {own}: {op}")
+        chunks = count // own
     with InsertionPoint(op), op.location:
         idx = _indices(op, mem, at + 1)
         if lane is not None:
@@ -240,8 +246,14 @@ def _rewrite(op):
         if not store and chunks > 1:
             zero = 0 if isinstance(VectorType(vt).element_type, IntegerType) else 0.0
             acc = arith.ConstantOp(vt, Attribute.parse(f"dense<{zero}> : {vt}")).result
+        if across:
+            flat = tl.cst(0)
+            for k, i in enumerate(idx):
+                flat = arith.AddIOp(flat, arith.MulIOp(i, tl.cst(prod(shape[k + 1:]))).result).result
         for j in range(chunks):
             at_j = idx if j == 0 else [arith.AddIOp(idx[0], tl.cst(j * lanes)).result] + idx[1:]
+            if across:
+                at_j = tl.delinear(arith.AddIOp(flat, tl.cst(j * own)).result, shape)
             n = own if chunks > 1 else count
             along = (0, lanes) if vec and chunks == 1 else (len(idx) - 1, int(n > 1))
             if chain is not None:

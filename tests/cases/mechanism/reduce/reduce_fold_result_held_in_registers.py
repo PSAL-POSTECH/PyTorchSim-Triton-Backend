@@ -2,7 +2,8 @@
 8 rows, and the fold leaves the 8 maxes in every lane. The subtract walks a lane's 64 elements as one
 vector, the 8 maxes repeated: they are read once and repeated in the register, no buffer is filled
 with them. Breaks if the fold's result is spread through a buffer again (8 copies of a row of 8), or
-if its readers walk a lap at a time.
+if its readers walk a lap at a time. The fold itself reads each lane's 64 elements with one load
+and folds its 8 laps in halves (64 -> 32 -> 16 -> 8), no loop of a lap at a time.
 """
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
@@ -44,5 +45,6 @@ SPEC = KernelSpec(
     # THE REGISTER IS THE CLAIM: one fold, its 8 maxes joined into the 64 the subtract walks, and
     # no transfer writes them anywhere.
     expect_ir={"passes/3-target-specific/03-tpu-lower-convert-layout.mlir": {"pytorchsim.distributed_reduction": 1, "vector.shuffle": 1,
-                                       "vector.transfer_write": 0, "vector<64xf32>": 3}},
+                                       "vector.transfer_write": 0, "vector<64xf32>": 6,
+                                       "vector.extract_strided_slice": 6}},
 )

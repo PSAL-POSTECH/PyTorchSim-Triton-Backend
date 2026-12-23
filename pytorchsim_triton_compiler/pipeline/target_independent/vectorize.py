@@ -8,10 +8,10 @@ from collections import namedtuple
 from ...support.bank_layout import (
     DISTRIBUTED_REDUCTION_OP, bank_strides, in_scratchpad, is_uniform, lane_split)
 from ...support.ir_utils import (
-    attr_is, build_vector_body, const_index, ends_lifetime, funcs, int_array, is_memref, is_view, name_of,
-    op_of, walk)
+    attr_is, build_vector_body, const_index, elem_bits, ends_lifetime, funcs, int_array, is_memref, is_view,
+    name_of, op_of, walk)
 from ...support.math_ops import is_elementwise
-from ...support.vector_loops import REDUCE_KIND, VECTOR_LOOP
+from ...support.vector_loops import REDUCE_KIND, VECTOR_LOOP, build_shuffle, build_slice
 
 LANE_LOOP = "pytorchsim.lane_loop"
 
@@ -25,7 +25,7 @@ FORBIDS = ("linalg.*",)
 _Plan = namedtuple(
     "_Plan",
     "memrefs n_in body lane_dim rows_per_lane active_lanes bounds steps vec_len vec_ty pos vec_dim bcast "
-    "index_of strided reduce")
+    "index_of strided reduce merged")
 
 _Reduce = namedtuple("_Reduce", "dim extent along kinds seeds rows")
 
@@ -230,9 +230,13 @@ def _get_loop_plan(op, lanes, seeds):
         reduce = _Reduce(dim, iter_shape[dim], along, kinds,
                          {k: v for k, v in seeds.items() if k in rows}, rows)
 
+    merged = ()
+    if reduce is not None and not reduce.along:
+        merged = _coalesced_reduce(op, memrefs, maps, n_in, reduce, vec_dim, bounds, lane_dim)
     if reduce is None:
         n = _contiguous_run(op, memrefs, maps, nord, bounds)
         if n > 1:
+            merged = tuple(zip([maps[-1][a] for a in nord[-n:]], bounds[-n:]))
             for a in nord[-n:-1]:
                 del pos[maps[-1][a]]
             bounds = bounds[:-n] + [math.prod(bounds[-n:])]
@@ -258,18 +262,15 @@ def _get_loop_plan(op, lanes, seeds):
         if nm not in ("linalg.index", "linalg.yield") and not is_elementwise(nm):
             raise NotVectorisable(f"{nm} in a linalg body is not known elementwise: {op}")
     return _Plan(memrefs, n_in, body, lane_dim, rows_per_lane, active_lanes, bounds, steps, vec_len,
-                 VectorType.get([vec_len], elem), pos, vec_dim, bcast, index_of, strided, reduce)
+                 VectorType.get([vec_len], elem), pos, vec_dim, bcast, index_of, strided, reduce, merged)
 
 
 def _contiguous_run(op, memrefs, maps, nord, bounds):
     """How many of an elementwise nest's trailing loops walk ONE run of every operand's bank: every
     operand maps the dims alike over one shape, the last steps 1, and each one before steps the
     elements of the loops inside it -- one vector then covers them all, and legalize cuts it to
-    what an instruction issues."""
+    what an instruction issues. A body reading an index coalesces only what fits one register group."""
     from mlir.ir import MemRefType
-    body = None if op.name == "linalg.fill" else op.regions[0].blocks[0]
-    if body is not None and any(o.operation.name == "linalg.index" for o in body.operations):
-        return 1
     shape = list(MemRefType(memrefs[-1].type).shape)
     if nord[-1] is None or any(m != maps[-1] for m in maps) \
             or any(list(MemRefType(v.type).shape) != shape for v in memrefs):
@@ -284,7 +285,39 @@ def _contiguous_run(op, memrefs, maps, nord, bounds):
     # of one trip around it add no element, and merging them only rewrites the nest
     while n > 1 and bounds[-n] == 1:
         n -= 1
+    body = None if op.name == "linalg.fill" else op.regions[0].blocks[0]
+    if body is not None and any(o.operation.name == "linalg.index" for o in body.operations):
+        while n > 1 and not _fits_register_group(math.prod(bounds[-n:]), memrefs):
+            n -= 1
     return n
+
+
+def _fits_register_group(length, memrefs):
+    """Whether a vector of `length` elements of each of `memrefs` fits one register group at the
+    subtarget's widest LMUL."""
+    from mlir.ir import MemRefType
+    from ...contract import machine
+    bits = max(elem_bits(MemRefType(v.type).element_type) for v in memrefs)
+    return length * bits <= machine.VLEN_BITS * machine.ISA_MAX_LMUL
+
+
+def _coalesced_reduce(op, memrefs, maps, n_in, red, vec_dim, bounds, lane_dim):
+    """A reduce over the dim right outside its vector coalesces the two into one vector when every
+    input reads them as one run (stride the vector's length, then 1), the run fits one register group
+    and the dim is a power of two long, so it folds in halves: ((dim, extent), (vec_dim, length))."""
+    n, w = red.extent, bounds[-1]
+    if (red.kinds is None or len(red.rows) != len(maps) - n_in or vec_dim is None or red.dim == lane_dim
+            or n < 2 or n & (n - 1) or not _fits_register_group(n * w, memrefs)):
+        return ()
+    for v, m in zip(memrefs[:n_in], maps[:n_in]):
+        if red.dim in m and vec_dim not in m:
+            return ()           # one element a row: no run to load
+        st = bank_strides(v)
+        if vec_dim in m and st[m.index(vec_dim)] != 1:
+            return ()
+        if red.dim in m and st[m.index(red.dim)] != w:
+            return ()
+    return ((red.dim, n), (vec_dim, w))
 
 
 def _find_maps(op, memrefs):
@@ -501,6 +534,9 @@ def _build_body(op, plan, nest):
              if k in red.seeds else
              _identity_vector(red.kinds[k], plan.vec_len, MemRefType(plan.memrefs[k].type).element_type)
              if k in late else nest.load(k) for k in outs]
+    if plan.merged:
+        _build_folded_reduce(op, plan, nest, outs, seeds)
+        return
     loop = affine.AffineForOp(0, red.extent, red.extent if red.along else 1, iter_args=seeds)
     if red.along:
         loop.operation.attributes[VECTOR_LOOP] = UnitAttr.get()
@@ -522,6 +558,42 @@ def _build_body(op, plan, nest):
             if k in late:
                 got = _combine(red.kinds[k], got, late[k])
         nest.store(got, k)
+
+
+def _build_folded_reduce(op, plan, nest, outs, seeds):
+    """A reduce whose dim is coalesced with its vector: each input loaded as one run, the elements
+    made on it, folded in halves down to the vector's length, then combined with the seed."""
+    from mlir.ir import Operation, VectorType
+    from mlir.dialects import vector
+    red, w = plan.reduce, plan.vec_len
+    width = red.extent * w
+    body = plan.body
+    args, ops_ = list(body.arguments), [i.operation for i in body.operations]
+    combs = [next(o for o in ops_ if body_ret in list(o.results))
+             for body_ret in (ops_[-1].operands[k - plan.n_in] for k in outs)]
+    nest.width = width
+    nest.ivs.append(const_index(0))
+    env = {args[k]: nest.load_run(k) for k in range(plan.n_in)}
+    build_vector_body([o for o in ops_[:-1] if all(o != c for c in combs)], width, env,
+                      index_value=nest.index_value, loc=op.location)
+    nest.ivs.pop()
+    nest.width = w
+    for k, comb, seed in zip(outs, combs, seeds):
+        acc = args[k]
+        elem = next(v for v in comb.operands if v != acc)
+        run = env[elem] if elem in env else vector.BroadcastOp(VectorType.get([width], elem.type), elem).result
+        elt = VectorType(run.type).element_type
+
+        def combine(a, b, n):
+            got = Operation.create(comb.name, results=[VectorType.get([n], elt)], operands=[a, b],
+                                   attributes=dict(comb.attributes.items()), loc=op.location)
+            return got.results[0]
+        while width > w:
+            width //= 2
+            run = combine(build_slice(run, 0, width, elt, op.location),
+                          build_slice(run, width, width, elt, op.location), width)
+        width = red.extent * w
+        nest.store(combine(*[seed if v == acc else run for v in comb.operands], w), k)
 
 
 def _build_combined_reduce(op, plan, nest, vector_body, outs):
@@ -574,6 +646,7 @@ class _Nest:
     def __init__(self, ivs, plan):
         self.ivs = ivs
         self.plan = plan
+        self.width = plan.vec_len
 
     def indices(self, k):
         return [const_index(0) if p is None else self.ivs[p] for p in self.plan.index_of[k]]
@@ -597,6 +670,24 @@ class _Nest:
         if self.plan.bcast[k]:
             return vector.BroadcastOp(vt, self.load_splat(k)).result
         return affine.AffineVectorLoadOp(vt, mem, self.indices(k), self.amap_of(k)).result
+
+    def load_run(self, k):
+        """Input `k` over a coalesced reduce's run: one load where it walks the reduced dim, its row
+        repeated across the run where it walks only the vector, a splat where it walks neither."""
+        from mlir.dialects import affine, vector
+        from mlir.ir import MemRefType, VectorType
+        p = self.plan
+        mem = p.memrefs[k]
+        e = MemRefType(mem.type).element_type
+        here = len(p.bounds)
+        if here in p.index_of[k]:
+            return affine.AffineVectorLoadOp(VectorType.get([self.width], e), mem, self.indices(k),
+                                             self.amap_of(k)).result
+        if p.bcast[k] or not MemRefType(mem.type).shape:
+            return vector.BroadcastOp(VectorType.get([self.width], e), self.load_splat(k)).result
+        row = affine.AffineVectorLoadOp(VectorType.get([p.vec_len], e), mem, self.indices(k),
+                                        self.amap_of(k)).result
+        return build_shuffle(row, e, [i % p.vec_len for i in range(self.width)], None)
 
     def load_splat(self, k):
         """Operand `k` at this trip as a vector<1> marked lane_splat: one register element, which
@@ -639,7 +730,10 @@ class _Nest:
         from ...contract import machine
         from ...dialect.pytorchsim import LaneIdOp
         p = self.plan
-        idx_ty = VectorType.get([p.vec_len], IndexType.get())
+        idx_ty = VectorType.get([self.width], IndexType.get())
+        dims = [d for d, _ in p.merged]
+        if dim in dims and (p.reduce is None or self.width > p.vec_len):
+            return self._delinearized_index(dim, dims, idx_ty)
         if dim == p.vec_dim and dim != p.lane_dim:
             step = vector.StepOp(idx_ty).result
             base = vector.BroadcastOp(idx_ty, self.ivs[-1]).result
@@ -655,6 +749,29 @@ class _Nest:
             span = vector.BroadcastOp(idx_ty, const_index(p.active_lanes)).result
             lane = arith.AddIOp(arith.MulIOp(slot, span).result, lane).result
         return lane
+
+    def _delinearized_index(self, dim, dims, idx_ty):
+        """`dim`'s index where one vector walks the coalesced run: the position delinearized over the
+        run's extents, and on the lane dim that row times the lanes plus the lane."""
+        from mlir.dialects import arith, vector
+        from ...contract import machine
+        from ...dialect.pytorchsim import LaneIdOp
+        p = self.plan
+        k = dims.index(dim)
+        inner, extent = math.prod(e for _, e in p.merged[k + 1:]), p.merged[k][1]
+
+        def splat(n):
+            return vector.BroadcastOp(idx_ty, const_index(n)).result
+        at = arith.AddIOp(vector.BroadcastOp(idx_ty, self.ivs[-1 if p.reduce is None else -2]).result,
+                          vector.StepOp(idx_ty).result).result
+        if inner > 1:
+            at = arith.DivUIOp(at, splat(inner)).result
+        if k > 0:
+            at = arith.RemUIOp(at, splat(extent)).result
+        if dim != p.lane_dim:
+            return at
+        lane = LaneIdOp(idx_ty, machine.VECTORLANE_SIZE).result
+        return arith.AddIOp(arith.MulIOp(at, splat(p.active_lanes)).result, lane).result
 
 
 def _rewrite_scalar_writes_uniform(module):
