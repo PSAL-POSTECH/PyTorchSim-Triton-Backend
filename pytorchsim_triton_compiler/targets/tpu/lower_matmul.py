@@ -1470,13 +1470,13 @@ def _k_bound(op):
 
 def _bound_rows(w):
     """The weights unit `w` of a dot with a k_bound given, once a dot: the row numbers of a register as elements of
-    B's own width (`k_rows`) and their zeros (`k_zero`), which _bounded compares and selects by."""
+    B's own width (`k_row_numbers`) and their zeros (`k_zero`), which _bounded compares and selects by."""
     import numpy as np
     from mlir.dialects import arith
     n = w.words * w.pack
     elems = ir.VectorType.get([n], ir.IntegerType.get_signless(32 // w.pack))
     w.k_elems = elems
-    w.k_rows = arith.ConstantOp(elems, ir.DenseElementsAttr.get(
+    w.k_row_numbers = arith.ConstantOp(elems, ir.DenseElementsAttr.get(
         np.arange(n, dtype=f"int{32 // w.pack}"), type=elems)).result
     w.k_zero = arith.ConstantOp(elems, ir.DenseElementsAttr.get_splat(
         elems, ir.IntegerAttr.get(elems.element_type, 0))).result
@@ -1502,7 +1502,7 @@ def _rows_below(w, words, first):
     left = arith.MaxSIOp(arith.MinSIOp(arith.SubIOp(w.k_bound, first).result, const_index(n)).result,
                          const_index(0)).result
     left = vector.BroadcastOp(w.k_elems, arith.IndexCastOp(w.k_elems.element_type, left).result).result
-    mask = arith.CmpIOp(arith.CmpIPredicate.slt, w.k_rows, left).result
+    mask = arith.CmpIOp(arith.CmpIPredicate.slt, w.k_row_numbers, left).result
     kept = arith.SelectOp(mask, vector.BitCastOp(w.k_elems, words).result, w.k_zero).result
     return vector.BitCastOp(w.word, kept).result
 
