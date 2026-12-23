@@ -1046,9 +1046,11 @@ def _build_pair(us, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, targ
     """A panel (unless `weights` is False, the unit holding it from the dot before or the pair
     before; with `staged_rest`, the pairs the pair before did not stage), then the pair's inputs
     segment by segment behind their pops; `target(back)` is a pop's N tile, whether it has an
-    upper one and whether it is dual, `tile_at(back)` the same as numbers. The first input latches the panel; a
-    segment that ends a dot's N pair is followed by `finished(ip, back, dot)`. `ahead`, the stream's next
-    panel (_Staging's) or None, is staged under these inputs, as the v6e
+    upper one and whether it is dual, `tile_at(back)` the same as numbers. The first input latches the panel it
+    or the pair before staged (one the unit holds active from the dot before is computed with as it is: a latch
+    with no push since the last would take weights of no upper columns, tpu/mxu.hpp); a segment that ends a
+    dot's N pair is followed by `finished(ip, back, dot)`. `ahead`, the stream's next panel (_Staging's) or None,
+    is staged under these inputs, as the v6e
     pushes the next tile between the vmatmuls of the one in use (_Staging). `looped`: the pair is a
     trip of a loop over N pairs, an epilogue row's tile its value (target) rather than a constant. `dual`: the
     pair is two K pairs, the first on array 0 and the next on array 1, popped as one sum; `n_dual`: two N
@@ -1114,7 +1116,7 @@ def _build_pair(us, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, targ
             with at:
                 for k, arrays, upper, rows in feeds:
                     _build_input(us[g_in], k, const_index(mv) if isinstance(mv, int) else mv,
-                                 upper, rows, v == 0, u.rows_of(m), arrays)
+                                 upper, rows, v == 0 and (weights or staged_rest), u.rows_of(m), arrays)
                 if staging:
                     st.build(v, None if hi - v == 1 else (mv, m))
             close()
@@ -1446,17 +1448,18 @@ def _build_weights(u, n_tile, k_tile, n_upper, k_upper, k_rows, array=0):
 
 
 def _push_pair(u, n_tile, k_at, n_upper, half, at, live, array=0, depth=None):
-    """One register of a panel's rows at offset `at` into the depth's first or (`half`) second half: a
-    vmatprep of the upper N tile (R 2 only), then the vmatpush; `live` rows are B's, the rest zeros. Under a
-    k_bound the rows at and past it are zeros: the vmatprep's masked (vmatprep.subr.msk), the vmatpush's
-    register selected (_bounded). Transposed weights go by _push_pair_transposed."""
+    """One register of a panel's rows at offset `at` into the depth's first or (`half`) second half: the
+    vmatprep of the upper N tile (R 2, a pair that has one; none else, so its vmatmuls write the lower columns
+    alone), then the vmatpush; `live` rows are B's, the rest zeros. Under a k_bound the rows at and past it are
+    zeros: the vmatprep's masked (vmatprep.subr.msk), the vmatpush's register selected (_bounded). Transposed
+    weights go by _push_pair_transposed."""
     from mlir.dialects import arith
     if u.bt:
         return _push_pair_transposed(u.wt, n_tile, k_at, half, at, live, array, depth)
     w = u.wt
     bound = _rows_live(w, k_at, at, live) if w.k_bound is not None and live else None
-    if w.regs > 1:
-        upper = _words(w, w.b, _at(n_tile, True, w.b_ext, k_at, 1, at, w.b_base), live) if n_upper else w.zero
+    if w.regs > 1 and n_upper:
+        upper = _words(w, w.b, _at(n_tile, True, w.b_ext, k_at, 1, at, w.b_base), live)
         if bound is None:
             _on(MxuPrepOp(upper, w.rvl, w.fmt, False), array)
         else:
@@ -1526,20 +1529,21 @@ def _build_input(u, k_tile, m_idx, k_upper, k_rows, latch, m_rows, arrays=(0,)):
 
 def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False, array=0):
     """One vmatmul's rows of `array`, a register of f32 (of an int8 dot, int32) at a time (the lower N tile, then
-    the upper at R 2), added into C, the epilogue at the last; an odd N tile's upper half and rows past `m_rows`
-    are dropped. `dual`: arrays 0 and 1 hold the two K pairs' sums, which an int32 vpop adds as it takes them
-    (vpop.add) and singles are popped from each and added (the v6e's vpop.f32 of each, vadd.f32)."""
+    the upper at R 2 when the pair has one: else its weights held no upper columns, so its vmatmul left none),
+    added into C, the epilogue at the last; rows past `m_rows` are dropped. `dual`: arrays 0 and 1 hold the two K
+    pairs' sums, which an int32 vpop adds as it takes them (vpop.add) and singles are popped from each and added
+    (the v6e's vpop.f32 of each, vadd.f32)."""
     from mlir.dialects import arith, vector
     int32 = u.fmt == FORMAT_INT8
     for row in range(0, u.rows, u.words):
         live = max(0, min(u.words, m_rows - row))
-        for upper in (False, True)[:u.regs]:
+        for upper in (False, True)[:u.regs if n_upper else 1]:
             fmt = FORMAT_INT8 if int32 else POP_SINGLES
             got = bitcast(_on(MxuPopOp(u.word, u.rvl, upper, fmt), array, dual and int32).result, u.acc)
             if dual and not int32:
                 more = bitcast(_on(MxuPopOp(u.word, u.rvl, upper, fmt), 1).result, u.acc)
                 got = arith.AddFOp(got, more).result
-            if (upper and not n_upper) or not live:
+            if not live:
                 continue
             if live < u.words:
                 got = vector.ExtractStridedSliceOp(ir.VectorType.get([live], u.acc.element_type), got,

@@ -20,9 +20,10 @@ unit is float throughout, so that file is refused for a different reason.
 
 WHAT `expect_ir` PINS, AND WHY IT IS HERE. The array's whole vocabulary, spelt as
 the `vcix.*` DIALECT ops of the matrix unit, each a group of four registers (bf16 rows, two to
-a word): 10 `vcix.iv` (four vmatpush of B, one vmatmul of A, each after its vmatprep),
-five `vcix.v.i` read a vector back -- the pops and the lane index, which is the same
-instruction. Spelt instead as an `llvm.call_intrinsic` naming
+a word): 6 `vcix.iv` (four vmatpush of B's 32 rows and the zeros under them, with no vmatprep, B having no upper
+N tile; one vmatmul of A after its vmatprep), three `vcix.v.i` read a vector back -- the pops of the lower half of
+the columns (B is no wider than the lanes, so its vmatmul leaves no upper half) and the lane index, which is the
+same instruction. Spelt instead as an `llvm.call_intrinsic` naming
 `llvm.riscv.sf.vc.*.se` -- which is what this backend emitted while the fork's ops
 were unavailable -- both counts are 0. The ASSEMBLY IS IDENTICAL either way,
 so no value and no instruction can witness this; the artifact is the only place
@@ -86,6 +87,6 @@ SPEC = KernelSpec(
           Arg("o", OUT, "float32", (M * M,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
     expect_ir={"passes/1-frontend/05-layouts.mlir": {"ttg.dot_op": 0},
-               "4-codegen.mlir": {"vcix.iv": 10, "vcix.v.i": 5}},
+               "4-codegen.mlir": {"vcix.iv": 6, "vcix.v.i": 3}},
     expect_ir_on={"tpuv3": {"4-codegen.mlir": {"vcix.iv": 5, "vcix.v.i": 3}}},
 )
