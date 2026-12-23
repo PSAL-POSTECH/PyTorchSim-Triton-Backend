@@ -16,6 +16,7 @@
 namespace nb = nanobind;
 
 extern "C" void pytorchsimAttachInterfaces(MlirDialectRegistry registry);
+void bindOrderBlock(nb::module_ &m); // OrderBlock.cpp
 
 namespace {
 
@@ -267,6 +268,7 @@ NB_MODULE(_pytorchsim_ext, m) {
   m.def(
       "view_root", [](MlirValue value) { return pytorchsimViewRoot(value); }, nb::arg("value"),
       "The value `value` is a view of, through every view op in its own memory space.");
+  bindOrderBlock(m);
   m.def(
       "schedule_run",
       [](nb::list run, const std::vector<int> &latency, const std::vector<int> &cycles, int width, int valu,

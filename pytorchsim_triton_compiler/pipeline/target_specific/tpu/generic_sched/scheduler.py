@@ -781,7 +781,7 @@ OPAQUE_DOC = (
     "Reported: each run's model lists the opaque ops by instruction and count (\"opaque\"), and the compile log "
     "names them. It is taken in the order the kernel wrote it: a kernel whose own order cannot finish (a unit "
     "waiting for ever) is not refused at compile time, it hangs as written.")
-# The ops of the reference scheduler's accumulation classes (critical.py accumulation_weights; its
+# The ops of the reference scheduler's accumulation classes (OrderBlock.cpp accumulationWeights; its
 # IsAccumulationNode's opcode set, copied: integer add, float and scalar-integer multiply, and / or / xor, float
 # maximum and minimum -- float add, vector integer multiply and integer maximum are NOT in it). name -> class;
 # SCALAR_ACCUMULATES: only with a scalar result.
@@ -2526,7 +2526,7 @@ class Sched:
           an op that adds to a resource     the unit's ops before it whose Step limits the resource;
           an op that holds a port of its unit (its Step's interval)     the unit's last op of its role that holds it.
                     The cells already order the two, through ops of other ports, which wait for nothing: the wait is
-                    an edge of its own (critical.build_graph gives it the interval)."""
+                    an edge of its own (OrderBlock.cpp buildGraph gives it the interval)."""
         limits, ports = {}, {}
 
         def behind(i):
@@ -2787,7 +2787,7 @@ class Sched:
                 cls = ("load" if o.name in LOADS else "store") if c_ == "vmem" else c_
                 k = self.micro_ops(o)
                 lat = ceil(self.lul or 0) if o.name in LOADS else int(f["rlat"][i] or 0)
-            # a region op is a boundary of the order and gets no virtual cycle (critical.order_block): no duration
+            # a region op is a boundary of the order and gets no virtual cycle (OrderBlock.cpp): no duration
             # is asked of the clock for it
             span = 0
             held = self.held_rates(unit, stp) if stp is not None else []
@@ -2883,8 +2883,8 @@ class Sched:
         return edges
 
     def place_critical(self, block, st, ops, term, f):
-        """The placement generic-critical of one block: critical.order_block's order (stage 1, stage 2), checked
-        (critical.check_order), walked through the declarations and ordered again while the walk asks for an edge
+        """The placement generic-critical of one block: critical.py's order (stage 1, stage 2), checked
+        (OrderBlock.check), walked through the declarations and ordered again while the walk asks for an edge
         (unit_walk_edges), then issued on the clock once -- which carries the units' running state into the next
         block and fills the report and the dump; its estimate decides nothing. A block critical.py cannot order
         keeps program order, with the reason in its report."""
@@ -2908,6 +2908,7 @@ class Sched:
         start_held = {self.label(*k_): holds(k_) for k_ in set(self.unit_now) | set(lift) if holds(k_)}
         sets = critical.settings(self.subtarget.critical_scheduler)
         m = self.critical_model(ops, st, f, holds)
+        b = critical.block(m)
         tick = self.clock("block: setup", tick)
         live_state = dict(self.ustate)
         refs = [(live_state, ref)] + [(s_, self.program_order(ops, s_)[0]) for s_ in (f["starts"] or ())
@@ -2915,8 +2916,8 @@ class Sched:
         extra, rounds, why, res = set(), 0, None, None
         try:
             while True:
-                res = critical.order_block(m, sets, sorted(extra))
-                bad, _ = critical.check_order(m, res["order"])
+                res = b.order(sets, sorted(extra))
+                bad, _ = b.check(res["order"])
                 if bad:
                     raise critical.Unorderable("the order produced is not valid: " + "; ".join(bad))
                 new = self.unit_walk_edges(ops, res["order"], role, refs, m["held0"]) - extra
@@ -2927,15 +2928,15 @@ class Sched:
                     raise critical.Unorderable("the walk of the unit ops still asks for edges after %d rounds"
                                                % self.CRITICAL_ROUNDS)
                 extra |= new
-            over = critical.over_pools(m, res["order"])
+            over = critical.over_pools(b, res["order"])
             if over:
                 raise critical.Unorderable("the order would hold " + over)
             order = res["order"]
         except critical.Unorderable as e:
             why, order, res = str(e), list(range(n)), None
         tick = self.clock("block: placement", tick)
-        live = critical.live_registers(m, order)
-        _, held_peak = critical.check_order(m, order)
+        live = b.live_registers(order)
+        _, held_peak = b.check(order)
         max_out = dict(start_held)
         for k_, v_ in held_peak.items():
             max_out[self.label(*k_)] = max(max_out.get(self.label(*k_), 0), v_)
@@ -3045,7 +3046,7 @@ class Sched:
                             # whose ops keep program order here
                             "unknown_effects": sum(t.unknown is not None for t in f["graph"].touch),
                             "units_in_program_order": sorted(f["serial"]),
-                            "holds": {k_: list(v_) for k_, v_ in critical.holds(m, order).items()},
+                            "holds": {k_: list(v_) for k_, v_ in b.pools(order).items()},
                             "yielded_to_pops": 0, "lift": {self.label(*k_): v_ for k_, v_ in lift.items()},
                             "start": dict(start_held), "critical": report})
 

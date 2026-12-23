@@ -141,11 +141,11 @@ find_package(Python COMPONENTS Interpreter Development REQUIRED)
 find_package(nanobind CONFIG REQUIRED PATHS "${NB_CMAKE_DIR}" NO_DEFAULT_PATH)
 
 nanobind_add_module(_pytorchsim_ext NB_STATIC
-  python/PyTorchSimExtension.cpp
+  python/PyTorchSimExtension.cpp python/OrderBlock.cpp
   lib/CAPI/Dialects.cpp
   lib/PyTorchSimDialect.cpp lib/PyTorchSimOps.cpp lib/PyTorchSimBufferize.cpp lib/TogsimDialect.cpp
   lib/PyTorchSimExternDialect.cpp lib/CrossLaneFolds.cpp ${TARGET_SOURCES} ${TARGET_FOLD_SOURCES}
-  lib/Effects.cpp lib/Loops.cpp lib/LinearLayouts.cpp lib/OrderRun.cpp
+  lib/Effects.cpp lib/Loops.cpp lib/LinearLayouts.cpp lib/OrderRun.cpp lib/OrderBlock.cpp
   ${TRITON_TOOLS}
   "${GEN}/PyTorchSim/PyTorchSimOps.h.inc" "${GEN}/PyTorchSim/PyTorchSimOps.cpp.inc"
   "${GEN}/PyTorchSim/PyTorchSimOpsDialect.h.inc" "${GEN}/PyTorchSim/PyTorchSimOpsDialect.cpp.inc"
