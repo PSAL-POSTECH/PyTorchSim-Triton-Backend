@@ -1,7 +1,7 @@
 """convert-eliminate-togsim-records: every togsim.transfer, togsim.wait and togsim.access erased, the records the TOG
 reads (a pytorchsim transfer or wait never gets here: convert-pytorchsim-extern-to-vcix refuses it). A transfer's code is moved out to
 where it stood; timing=True erases it with the record instead and keeps what its stores read, for the one-tile binary
-gem5 times. A module global nothing reads after them goes too."""
+gem5 times. A wait leaves a barrier to memory accesses. A module global nothing reads after them goes too."""
 from ....dialect.pytorchsim import RECORD_ACCESS, RECORD_TRANSFER, RECORD_WAIT, is_load
 from ....support.descriptor import TransferFacts
 from ....support.ir_utils import walk_ops
@@ -21,8 +21,19 @@ def run(module, timing=False, **_):
             for code in list(op.regions[0].blocks[0].operations):
                 code.operation.move_before(op)
     for op in records:
+        if op.name == RECORD_WAIT and not timing:
+            _hold_memory(op)
         op.erase()
     _erase_globals_nothing_reads(top)
+
+
+def _hold_memory(op):
+    """An empty asm that writes memory where a wait stood: the wait is no instruction, and without it llc may read a
+    transfer's buffer before the place that waits for the transfer. The timed binary has its markers there."""
+    from mlir.dialects import llvm
+    from mlir.ir import InsertionPoint
+    with InsertionPoint(op):
+        llvm.InlineAsmOp(None, [], "", "~{memory}", has_side_effects=True, asm_dialect=0)
 
 
 def _keep_read(op):
