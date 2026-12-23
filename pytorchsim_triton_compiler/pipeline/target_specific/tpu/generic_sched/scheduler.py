@@ -1498,24 +1498,34 @@ class Sched:
 
     # ---- unrolling ----------------------------------------------------------------------------
     def unroll_all(self, module):
-        """Every constant-trip affine.for that holds a unit's instruction -- one that drives a unit, or a pure one
-        (the pack of an output's store): its ops are the block's then, placed with the rest instead of standing as
-        one region after it -- innermost first, replaced by its trips."""
+        """Every constant-trip affine.for of a function that drives a unit, whose ops are the block's then, placed
+        with the rest instead of standing as one region in it -- innermost first, replaced by its trips: one that
+        holds a unit's instruction, and one that holds none when every op under it has declared effects
+        (Sched.effects: a value, an access of the buffers it names) and none is a transfer or a runtime record
+        (their loops are the kernel's transfers, as _open_single_trips leaves them)."""
+        from ....target_independent.mark_runtime_attributes import RECORDS
         ir, u = self.ir, self.u
         n = 0
 
         def unit(x):
             return role_of(x) or pure_of(x)
+
+        def plain(o):
+            return all(len(x.regions) or (x.name not in EFFECTS and x.name not in RECORDS
+                                         and self.effects(x) is not None)
+                       for x in u.walk(o) if x is not o and x != o and x.name != "affine.yield")
+
+        def fits(o):
+            return (u.trip_count(o) or 0) > 0 and u.trip_count(o) * len(u.walk(o)) <= self.UNROLL_MAX
+        driven = [f for f in u.walk(module.operation) if f.name == "func.func" and any(unit(x) for x in u.walk(f))]
         while True:
-            loops = [o for o in u.walk(module.operation) if o.name == "affine.for" and not self.is_kept(o)
-                     and any(unit(x) for x in u.walk(o))
-                     and not any(x.name == "affine.for" and any(unit(y) for y in u.walk(x))
-                                 for x in u.walk(o) if x is not o and x != o)]
-            loops = [o for o in loops if (u.trip_count(o) or 0) > 0
-                     and u.trip_count(o) * len(u.walk(o)) <= self.UNROLL_MAX]
-            if not loops:
+            loops = [o for f in driven for o in u.walk(f) if o.name == "affine.for" and not self.is_kept(o)
+                     and fits(o) and (any(unit(x) for x in u.walk(o)) or plain(o))]
+            inner = [o for o in loops
+                     if not any(x in loops for x in u.walk(o) if x is not o and x != o and x.name == "affine.for")]
+            if not inner:
                 return n
-            for loop in loops:
+            for loop in inner:
                 self.unroll(loop)
                 n += 1
 
