@@ -51,6 +51,9 @@ def run(module, **_):
     from ....support.ir_utils import walk
     index = ir.IndexType.get()
     casts = []
+
+    def maker(v):
+        return getattr(v.owner, "operation", v.owner)
     for o in walk(module.operation):
         if o.name != "arith.index_cast" or not isinstance(o.results[0].type, ir.VectorType):
             continue
@@ -59,19 +62,18 @@ def run(module, **_):
                 and ir.IntegerType(dst.element_type).width < 64 and not isinstance(o.operands[0], ir.BlockArgument) \
                 and o.operands[0].owner.name in _ARITH:
             casts.append(o)
-    dead = []
+    dead = {}               # ops to look at, each once
     for o in casts:
         with ir.InsertionPoint(o), o.location:
             got = _cut(o.operands[0], o.results[0].type, {})
-        dead.append(o.operands[0].owner)
+        dead[maker(o.operands[0])] = None
         o.results[0].replace_all_uses_with(got)
         o.erase()
     while dead:
-        o = dead.pop()
-        o = getattr(o, "operation", o)
+        o = dead.popitem()[0]
         if o.name not in _ARITH + _SOURCES + ("vector.broadcast", "arith.constant") \
                 or any(True for r in o.results for _ in r.uses):
             continue
-        dead.extend(v.owner for v in o.operands if not isinstance(v, ir.BlockArgument))
+        dead.update((maker(v), None) for v in o.operands if not isinstance(v, ir.BlockArgument))
         o.erase()
     return module
