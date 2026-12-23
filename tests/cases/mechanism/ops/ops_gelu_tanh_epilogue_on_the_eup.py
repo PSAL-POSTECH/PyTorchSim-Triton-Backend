@@ -1,11 +1,12 @@
 """gemma's MLP gate, gelu_tanh(g) * (A @ B) in bf16, run as the GEMM's epilogue at its pops: the gelu's tanh pushed
 to the EUP where its sf.vc.v.iv was. Breaks if an epilogue's tanh goes back to its sf.vc.v.iv (the counts), or the
-push's field is lost or the pops of the EUP and the MXU cross (the values)."""
+push's field is lost or the pops of the EUP and the MXU cross (the values). The block order opens the pops' loop by
+two, so each push stands twice."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 M, N, K = 128, 128, 256
 BM, BN, BK = 128, 128, 128
-EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 2, '"llvm.riscv.sf.vc.v.x.se"': 2, '"vcix.v.iv"': 0}
+EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 4, '"llvm.riscv.sf.vc.v.x.se"': 4, '"vcix.v.iv"': 0}
 
 
 def kernel():

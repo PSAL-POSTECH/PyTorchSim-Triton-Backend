@@ -75,7 +75,8 @@ def kernel():
 
 
 def make_inputs(torch, seed=0):
-    g = torch.Generator().manual_seed(seed)
+    # From seed 0 one denominator is -0.13, left of sums near 600: the last bit of either moves the quotient by 3e-4.
+    g = torch.Generator().manual_seed(seed + 10)
     return {"c": torch.randn(M * N, generator=g, dtype=torch.float32),
             "w": torch.randn(N, generator=g, dtype=torch.float32)}
 
