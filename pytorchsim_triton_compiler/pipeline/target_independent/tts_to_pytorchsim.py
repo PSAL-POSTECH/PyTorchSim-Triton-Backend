@@ -1338,11 +1338,13 @@ _SLT, _SGT = 2, 4
 
 
 def _take_dot_operands(dot):
-    """The dot's B as the tile it is made of: a tile selected by k + offset < bound along K, zeros elsewhere, as that
-    tile with the dot's k_bound (bound - offset); the ops left erased when nothing else reads them."""
+    """The dot's B as the tile it is made of: an 8-bit float tile widened to A's element (an extf, through a transpose
+    too) as that tile, and a tile selected by k + offset < bound along K, zeros elsewhere, as that tile with the dot's
+    k_bound (bound - offset); the ops left erased when nothing else reads them."""
     from mlir.dialects import arith
     from mlir.ir import InsertionPoint, Operation
     from ...support.indexing_maps import MATMUL_K, matmul_axis
+    _take_narrow_b(dot)
     if len(dot.operands) != 3:
         return
     try:
@@ -1366,6 +1368,65 @@ def _take_dot_operands(dot):
     for o in (select, broadcast):
         if all(not list(r.uses) for r in o.results):
             o.erase()
+
+
+def _take_narrow_b(dot):
+    """`dot`'s B, when an extf of an 8-bit float tile to A's element type or a linalg.transpose of one, as the 8-bit
+    tile (transposed the same way)."""
+    from mlir.dialects import linalg, tensor
+    from mlir.ir import InsertionPoint, RankedTensorType
+    a, b = dot.operands[0], dot.operands[1]
+    want = RankedTensorType(a.type).element_type
+    owner = _producer(b)
+    perm = None
+    if owner is not None and owner.name == "linalg.transpose":
+        perm = owner.attributes["permutation"]
+        widen = _producer(owner.operands[0])
+    else:
+        widen = owner
+    narrow = _widened(widen, want)
+    if narrow is None:
+        return
+    if perm is not None:
+        init_t = RankedTensorType(owner.operands[1].type)
+        with InsertionPoint(op_of(dot)), op_of(dot).location:
+            elt = RankedTensorType(narrow.type).element_type
+            empty = tensor.EmptyOp(list(init_t.shape), elt, encoding=init_t.encoding).result
+            moved = linalg.transpose(narrow, outs=[empty], permutation=int_array(perm))
+            narrow = moved.results[0] if hasattr(moved, "results") else moved
+    dot.operands[1] = narrow
+    for o in ([owner] if perm is not None else []) + [widen]:
+        if all(not list(r.uses) for r in o.results):
+            o.erase()
+
+
+def _widened(op, want):
+    """The 8-bit float tile `op` widens to `want`, when `op` is a linalg.generic of one input whose body is that extf
+    alone; else None."""
+    from mlir.ir import AffineMap, Float8E4M3FNType, Float8E5M2Type, RankedTensorType
+    if op is None or op.name != "linalg.generic" or len(op.operands) != 2 or len(op.results) != 1:
+        return None
+    if [o.operation.name for o in op.regions[0].blocks[0].operations] != ["arith.extf", "linalg.yield"]:
+        return None
+    rank = RankedTensorType(op.results[0].type).rank
+    if any(m != AffineMap.get_identity(rank) for m in (indexing_maps(op) or [])):
+        return None
+    src = op.operands[0]
+    try:
+        elt = RankedTensorType(src.type).element_type
+    except (TypeError, ValueError):
+        return None
+    if not any(_is(elt, t) for t in (Float8E4M3FNType, Float8E5M2Type)):
+        return None
+    return src if RankedTensorType(op.results[0].type).element_type == want else None
+
+
+def _is(elt, cls):
+    try:
+        cls(elt)
+        return True
+    except (TypeError, ValueError):
+        return False
 
 
 def _rows_selected(op, k_axis):

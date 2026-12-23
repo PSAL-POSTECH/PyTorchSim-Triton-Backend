@@ -372,10 +372,11 @@ def the_rows_past_m_are_popped_and_dropped():
 
 def one_row_is_refused_and_a_one_word_tail_is_taken():
     """M = 1 is a vector op and the unit refuses it, as a row ending inside a word (bf16 M = 1)
-    and a C that is not f32; a last register of one word (bf16 M = 2) is taken; an f32 operand has no format."""
+    and a C that is not f32; a last register of one word (bf16 M = 2) is taken; an f32 operand (no rows a word)
+    has no format."""
     with ir.Context(), ir.Location.unknown():
         bf16, f32, f16 = ir.BF16Type.get(), ir.F32Type.get(), ir.F16Type.get()
-        refused = [(1, 128, 16, 2, bf16, f32), (128, 128, 16, 2, f16, f16), (128, 128, 8, 1, f32, f32)]
+        refused = [(1, 128, 16, 2, bf16, f32), (128, 128, 16, 2, f16, f16), (128, 128, 8, 0, f32, f32)]
         taken = [(8, 32, 16, 2, bf16, f32), (16, 8, 16, 2, bf16, f32), (2, 128, 16, 2, bf16, f32)]
         for M, K, rows, pack, elt, acc in refused:
             try:
@@ -385,12 +386,6 @@ def one_row_is_refused_and_a_one_word_tail_is_taken():
             raise AssertionError(f"M={M} K={K} {elt} -> {acc} was taken")
         for M, K, rows, pack, elt, acc in taken:
             mxu_pass._refuse("<dot>", M, K, rows, pack, 512, elt, acc)
-        for elt in (f32, ir.F64Type.get()):
-            try:
-                mxu_pass._refuse_formats(elt, f32, elt)
-            except mxu_pass.NoMatrixFormat:
-                continue
-            raise AssertionError(f"a {elt} operand was taken")
 
 
 def a_k_whose_last_pair_is_short_has_that_pair_apart():

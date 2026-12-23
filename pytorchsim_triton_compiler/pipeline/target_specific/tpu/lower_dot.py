@@ -16,6 +16,7 @@ from ....support import matmul as mm  # noqa: E402
 from . import pack as lib_pack  # noqa: E402
 from . import mxu  # noqa: E402
 from .to_vcix import E5M2_RD  # noqa: E402
+from .legalize_float_types import FP8_OPERAND_ATTRS  # noqa: E402
 from .pytorchsim_tpu import MxuMatmulOp, MxuPopOp, MxuPrepMskOp, MxuPrepOp, MxuPushOp, MxuPushXposeOp  # noqa: E402
 from ....support.bank_layout import bank_view  # noqa: E402
 from ....support.ir_utils import array_kind, build_trip_loop, const_index, elem_bits, transfer_read, transfer_write, zero_of
@@ -37,8 +38,9 @@ FORMAT_E5M2 = FORMAT_E4M3 | E5M2_RD
 # The model's keys the lowering reads from the subtarget's coprocessor block: each array's queue size, which
 # the subtarget must state, and its delay in cycles, which it may.
 QUEUE_KEY, DELAY_KEY = "tpu_mxu_queue_entries", "tpu_mxu_delay_cycles"
-# The registers an operand spans, which the subtarget must state.
-REGISTERS_KEY = MXU_REGISTERS_KEY
+# The registers an operand spans, which the subtarget must state; the formats the unit has, the members of its
+# multiply-accumulate mapping (an 8-bit float dot needs its fp8).
+REGISTERS_KEY, MACS_KEY = MXU_REGISTERS_KEY, "tpu_mxu_macs_per_pe"
 # Arrays of the unit: with two, a dot's K pairs go to them by twos and one pop takes both sums, or its N pairs by
 # twos where that leaves each array less of the dot (_spread), as the v6e gives each array half the panels.
 UNITS_KEY = "tpu_mxu_units"
@@ -74,6 +76,14 @@ def _shape(subtarget):
     return shape
 
 
+def _refuse_fp8_unstated(subtarget, op):
+    """An 8-bit float dot on a machine whose MACS_KEY has no fp8 member: the unit has no such format."""
+    from ....contract.target import TargetError
+    if any(a in op.attributes for a in FP8_OPERAND_ATTRS) and "fp8" not in (subtarget.cp.get(MACS_KEY) or {}):
+        raise TargetError(f"{subtarget.name}: {MACS_KEY} has no fp8, so its matrix unit takes no 8-bit float "
+                          f"operand: {op}")
+
+
 def run(module, *, subtarget, grid=(), lmul=None, **_):
     """Every matmul in `module` lowered in place, in three steps over the whole function.
 
@@ -104,6 +114,7 @@ def run(module, *, subtarget, grid=(), lmul=None, **_):
     units = []
     arrays = int(subtarget.cp.get(UNITS_KEY, 1))
     for o, w, f, h in zip(dots, widths, facts, hoisted):
+        _refuse_fp8_unstated(subtarget, o)
         units.append(_prepare(o, vectorlane, w, queue_entries, f, shape.registers, arrays, h))
     held = None
     groups, why = _groups(dots, facts, units, dead)
@@ -137,7 +148,7 @@ def _walk_batch(u, ip):
     iv, inner = build_trip_loop(ip, u.batch)
     with inner:
         u.a_base, u.b_base, u.c_base = (arith.MulIOp(iv, const_index(n)).result
-                                        for n in (u.M // u.pack, u.K // u.pack, u.M))
+                                        for n in (u.M // u.pack, u.K // u.wt.pack, u.M))
     u.wt.b_base = u.b_base
     return inner
 
@@ -149,7 +160,7 @@ def _group(op, lanes, vlen, queue, lmul, regs):
     A, C = op.operands[0], op.operands[2]
     elt, acc_elt = ir.MemRefType(A.type).element_type, ir.MemRefType(C.type).element_type
     M, N, K = mm.get_mnk(op)
-    pack = _pack(elt) or 1
+    pack = _operand(op, 0)[1] or 1
     upper = regs - 1
     streams = (1 + upper * (K > lanes)) + (1 + upper * (N > lanes)) + 1
     fits = []
@@ -379,11 +390,11 @@ def _zero_init(op, lanes, vlen):
     if array_kind(op) == "batch_matmul" or (any(mxu.buffer_root(v) == mxu.buffer_root(C) for v in op.operands[:2])
             or not mxu.is_plain(C)):
         return None
-    elt = ir.MemRefType(op.operands[0].type).element_type
-    if not _pack(elt):
+    pack = _operand(op, 0)[1]
+    if not pack:
         return None
     words = vlen // 32
-    rows = words * _pack(elt)
+    rows = words * pack
     M, N, K = mm.get_mnk(op)
     if M % rows:
         return None
@@ -400,37 +411,23 @@ def _zero_init(op, lanes, vlen):
     return mxu.ZeroInit(op.operation, C, runs, (writer, filled))
 
 
-def _format(elt):
+def _operand(op, i):
+    """(format, rows a word, element) of dot operand `i` (0 A, 1 B) as the unit takes it: an 8-bit float by the
+    format tpu-legalize-float-types named it (FP8_OPERAND_ATTRS, four a word, E5M2 with its rd bit), int8 four, bf16
+    two; (0, 0, element) for a type the unit has no format for."""
+    elt = ir.MemRefType(op.operands[i].type).element_type
+    if FP8_OPERAND_ATTRS[i] in op.attributes:
+        e5m2 = ir.StringAttr(op.attributes[FP8_OPERAND_ATTRS[i]]).value == "e5m2"
+        return (FORMAT_E5M2 if e5m2 else FORMAT_E4M3), 4, elt
     if isinstance(elt, ir.BF16Type):
-        return FORMAT_BF16
-    if _get_fp8_format(elt) is not None:
-        return _get_fp8_format(elt)
-    return FORMAT_INT8
-
-
-def _pack(elt):
-    """Rows of `elt` in one of the unit's words: 2 bf16, 4 int8, E4M3 or E5M2; 0 for a type it has no
-    format for, f32 and f16 among them."""
-    if isinstance(elt, ir.BF16Type):
-        return 2
-    if _get_fp8_format(elt) is not None or _is_int8(elt):
-        return 4
-    return 0
+        return FORMAT_BF16, 2, elt
+    if _is_int8(elt):
+        return FORMAT_INT8, 4, elt
+    return 0, 0, elt
 
 
 def _is_int8(elt):
     return isinstance(elt, ir.IntegerType) and elem_bits(elt) == 8
-
-
-def _get_fp8_format(elt):
-    """The unit's format for an 8-bit float element -- E4M3, or E5M2 with its rd bit -- else None."""
-    for cls, fmt in ((ir.Float8E4M3FNType, FORMAT_E4M3), (ir.Float8E5M2Type, FORMAT_E5M2)):
-        try:
-            cls(elt)
-            return fmt
-        except (TypeError, ValueError):
-            pass
-    return None
 
 
 class OneRowRefused(mm.ArrayRefusal, Refusal):
@@ -444,9 +441,9 @@ class NoMatrixFormat(NotImplementedError, Refusal):
 
 
 def _refuse(op, M, K, rows, pack, queue, elt, acc_elt):
-    """A dot the unit cannot take: one row of A (M = 1, a vector op, not a matrix one), a row that
+    """A dot the unit cannot take: one row of A (M = 1, a vector op, not a matrix one), a row of A that
     ends inside a word, or queues of `queue` rows that hold less than one input."""
-    if not _pack(elt):
+    if not pack:
         raise mm.ArrayRefusal(
             f"the matrix unit takes words of two bf16, or four int8 or 8-bit floats, "
             f"not {elt}: {op}")
@@ -470,32 +467,33 @@ def _tail(d, tile):
     return (d - 1) % tile + 1
 
 
-def _refuse_formats(elt, acc_elt, b_elt):
-    """Element types the unit has no format for: its words are four int8, four fp8 or two bf16
-    (formats 1 to 3), one per push, and its pops, int32 of an int8 dot and f32 of the rest, are added into C."""
-    if b_elt != elt:
+def _refuse_formats(op, acc_elt):
+    """Operands the unit has no format for: its words are four int8, four 8-bit floats or two bf16 (formats 1 to 3),
+    one per push, A's and B's of one format but bf16 inputs under 8-bit float weights (the v6e's vmatpush3); its
+    pops, int32 of an int8 dot and f32 of the rest, are added into C."""
+    (fa, _, elt), (fb, _, b_elt) = _operand(op, 0), _operand(op, 1)
+    fp8 = (FORMAT_E4M3, FORMAT_E5M2)
+    if not fa or not fb:
+        raise NoMatrixFormat(
+            f"a matmul of {elt} and {b_elt} has no format on the matrix unit: its words are four int8, four fp8 or "
+            f"two bf16 (Coprocessor examples/tpu/mxu.hpp, formats 1 to 3); an f32 dot's operands are rounded to bf16 "
+            f"before it (round_dot_operands): {op}")
+    if not (elt == b_elt or (fa in fp8 and fb in fp8) or (isinstance(elt, ir.BF16Type) and fb in fp8)):
         raise NotImplementedError(
-            f"matmul operands A ({elt}) and B ({b_elt}) have "
-            f"different element types; every push is typed from A's element type at one sew, "
-            f"so B's elements would be read as A's")
+            f"matmul operands A ({elt}) and B ({b_elt}) have different element types the unit has no push of: only "
+            f"bf16 inputs under 8-bit float weights are: {op}")
     if isinstance(acc_elt, ir.BF16Type):
         raise NotImplementedError(
             f"a bf16 accumulator ({acc_elt}): the pop is added into C, and bf16 arithmetic "
             f"has no instruction on this machine; accumulate in f32")
-    if isinstance(elt, (ir.F16Type, ir.F32Type, ir.F64Type)):
-        raise NoMatrixFormat(
-            f"an {elt} matmul has no format on the matrix unit: its words are four int8, four fp8 or "
-            f"two bf16 (Coprocessor examples/tpu/mxu.hpp, formats 1 to 3); an f32 dot's operands are "
-            f"rounded to bf16 before it (round_dot_operands)")
-    if _is_int8(elt):
+    if fa == FORMAT_INT8:
         if not (isinstance(acc_elt, ir.IntegerType) and elem_bits(acc_elt) == 32):
             raise NoMatrixFormat(f"an int8 matmul sums into the int32 the matrix unit pops, not {acc_elt}")
         return
-    for t in (elt, acc_elt):
-        if isinstance(t, ir.IntegerType):
-            raise NoMatrixFormat(
-                f"integer matmul ({t}) has no path to the matrix unit: its one integer word is four "
-                f"int8 (Coprocessor examples/tpu/mxu.hpp, format 1), summed as int32")
+    if isinstance(acc_elt, ir.IntegerType):
+        raise NoMatrixFormat(
+            f"integer matmul ({acc_elt}) has no path to the matrix unit: its one integer word is four "
+            f"int8 (Coprocessor examples/tpu/mxu.hpp, format 1), summed as int32")
 
 
 def _batch_of(op, M, K, pack):
@@ -521,19 +519,18 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
     from mlir.dialects import arith
 
     A, B, C = op.operands[0], op.operands[1], op.operands[2]
-    mtA, mtB, mtC = (ir.MemRefType(x.type) for x in (A, B, C))
-    elt, acc_elt = mtA.element_type, mtC.element_type
+    acc_elt = ir.MemRefType(C.type).element_type
+    (fmt, pack, elt), (fmt_b, pack_b, b_elt) = _operand(op, 0), _operand(op, 1)
     M, N, K = mm.get_mnk(op)
-    _refuse_formats(elt, acc_elt, mtB.element_type)
+    _refuse_formats(op, acc_elt)
     mm.refuse_accumulator_in_its_loop(op)
     words = vlen // 32
-    pack = _pack(elt)
     rows = words * pack
     _refuse(op, M, K, rows, pack, queue, elt, acc_elt)
     bt = _transposed_weights(op)
-    if bt and N % pack:
-        raise mm.ArrayRefusal(f"matmul N={N} rows of {elt} end inside a word of {pack}, so its tiles start inside "
-                              f"one: {op}")
+    if (N if bt else K) % pack_b:
+        raise mm.ArrayRefusal(f"matmul {'N' if bt else 'K'}={N if bt else K} rows of {b_elt} end inside a word of "
+                              f"{pack_b}, so its tiles start inside one: {op}")
     if bt and (N % lanes and N > lanes or _k_bound(op) is not None or array_kind(op) == "batch_matmul"):
         raise mm.ArrayRefusal(f"transposed weights the transposed push cannot take: N={N} past one tile and no "
                               f"multiple of {lanes} lanes, a k_bound on K riding the lanes, or a batch: {op}")
@@ -547,12 +544,12 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
     n_live, k_live = facts.live
     # The last K tile computed is short only when it is K's own last tile.
     k_rows = _tail(K, lanes) if k_live == k_tiles else lanes
-    u = _Unit(lanes=lanes, regs=regs, words=words, rows=rows, pack=pack, fmt=_format(elt), M=M, K=K, N=N, bt=bt,
-              k_step=(N if bt else lanes) // pack, vec=ir.VectorType.get([rows], elt), word=word_ty,
+    u = _Unit(lanes=lanes, regs=regs, words=words, rows=rows, pack=pack, fmt=fmt, M=M, K=K, N=N, bt=bt,
+              k_step=(N if bt else lanes) // pack_b, word=word_ty,
               acc=ir.VectorType.get([words], acc_elt), inputs=inputs,
               last_rows=_tail(M, rows), k_rows=k_rows, live=None, batch=_batch_of(op, M, K, pack),
               a_base=None, b_base=None, c_base=None, k_bound=None)
-    u.a_ext, u.b_ext, u.c_ext = (u.batch * M // pack, u.batch * K // pack, u.batch * M)
+    u.a_ext, u.b_ext, u.c_ext = (u.batch * M // pack, u.batch * K // pack_b, u.batch * M)
     ip = ir.InsertionPoint(op)
     with ip:
         u.rvl = arith.ConstantOp(ir.IntegerType.get_signless(64), a64(words)).result
@@ -567,7 +564,7 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
             u.live = _live_lanes(word_ty, u.k_rows)
         if _k_bound(op) is not None:
             u.k_bound = arith.IndexCastOp(ir.IndexType.get(), _k_bound(op)).result
-        u.wt = _weights_unit(u, lanes, vlen, N if bt else K)
+        u.wt = _weights_unit(u, fmt_b, pack_b, lanes, vlen, N if bt else K)
         if u.k_bound is not None:
             _bound_rows(u.wt)
 
@@ -606,21 +603,21 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
     return u
 
 
-def _weights_unit(u, lanes, vlen, depth):
+def _weights_unit(u, fmt_b, pack_b, lanes, vlen, depth):
     """`u` as the weights' pushes see it: a push of up to PUSH_ROWS rows (a power of two no more than B's `depth`,
-    the lanes and a group the ISA has)."""
+    the lanes and a group the ISA has) in B's own words -- four a word for 8-bit float weights under bf16 inputs."""
     from mlir.dialects import arith
     from ....contract.machine import ISA_MAX_LMUL
     rows = u.rows
-    cap = min(PUSH_ROWS, lanes, depth, vlen * ISA_MAX_LMUL // 32 * u.pack)
-    if rows < PUSH_ROWS and cap >= u.pack:
+    cap = min(PUSH_ROWS, lanes, depth, vlen * ISA_MAX_LMUL // 32 * pack_b)
+    if rows < PUSH_ROWS and cap >= pack_b:
         rows = max(rows, 1 << (cap.bit_length() - 1))
     i32 = ir.IntegerType.get_signless(32)
-    words = rows // u.pack
+    words = rows // pack_b
     word = ir.VectorType.get([words], i32)
     w = _Unit(**dict(u.__dict__))
-    w.words, w.word, w.rows = words, word, rows
-    if rows != u.rows:
+    w.pack, w.words, w.word, w.fmt, w.rows = pack_b, words, word, fmt_b, rows
+    if (pack_b, rows) != (u.pack, u.rows):
         w.rvl = arith.ConstantOp(ir.IntegerType.get_signless(64), a64(words)).result
         w.zero = arith.ConstantOp(word, ir.DenseElementsAttr.get_splat(word, ir.IntegerAttr.get(i32, 0))).result
     w.live = _live_lanes(word, u.k_rows) if u.bt and u.k_rows < lanes else None
