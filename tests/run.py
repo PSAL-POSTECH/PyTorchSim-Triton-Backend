@@ -34,12 +34,14 @@ one, and the number would sit at red forever and stop being read. So the bar is
 MOVEMENT, not the count:
 
     exit 0   nothing that used to pass stopped passing
-    exit 1   at least one kernel went PASS -> FAIL, or vanished while passing
+    exit 1   at least one kernel went PASS -> FAIL, or vanished while passing; with
+             --all-recorded (CI), also when a line of this run is not in the baseline
 
 A kernel that newly appears failing is news, not a failure: that is what adding a
 reproducer looks like. A kernel that starts passing is news too, and it is the
 only thing here worth celebrating -- update the baseline so the next run holds
-the backend to it.
+the backend to it. News has to be recorded, though: a case the baseline does not
+name can fail for good without an exit code, so CI asks for its line with it.
 
 THE BASELINE IS COMMITTED, at tests/baselines/<subtarget>.txt, which is what makes this
 work off main. A branch scores against the baseline IT inherited, so the diff is
@@ -585,6 +587,8 @@ def main():
                     help="report to score against (default: the committed one)")
     ap.add_argument("--no-baseline", action="store_true",
                     help="run without scoring")
+    ap.add_argument("--all-recorded", action="store_true",
+                    help="exit 1 also when a kernel or case of this run has no line in the baseline")
     ap.add_argument("--update-baseline", action="store_true",
                     help="rewrite the committed baseline from this run")
     # `None` and not the path, so main() can tell "did not say" (claim it, and
@@ -661,7 +665,7 @@ def main():
         if not args.no_baseline:
             print(f"\nno baseline at {os.path.relpath(baseline, ROOT)} -- "
                   f"nothing to score against. --update-baseline writes one.")
-        sys.exit(0)
+        sys.exit(1 if args.all_recorded and not args.no_baseline else 0)
 
     # Verdict and path only. The error column moves for reasons that are not
     # regressions (a kernel that now runs prints numbers it did not before),
@@ -708,7 +712,11 @@ def main():
     elif fixed:
         print(f"\n{len(fixed)} kernel(s) started passing -- "
               f"rerun with --update-baseline to hold the backend to it")
-    sys.exit(1 if lost else 0)
+    unrecorded = added if args.all_recorded else []
+    if unrecorded:
+        print(f"\n{len(unrecorded)} line(s) of this run are not in {os.path.relpath(baseline, ROOT)}: "
+              f"add them from the report (-o)")
+    sys.exit(1 if lost or unrecorded else 0)
 
 
 if __name__ == "__main__":
