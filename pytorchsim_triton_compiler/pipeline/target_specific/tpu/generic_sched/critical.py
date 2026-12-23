@@ -1390,14 +1390,13 @@ def order_block(m, st, extra=()):
     if st["loads_issue_at_their_reader"]:
         order = loads_lead_readers(m, at_first_need(m, order, m["load"]))
     if st["within_registers"]:
-        kept, placed, unseated = registers.within(m, G, registers.few_registers(m, G, real), Calendar(m, st),
-                                                  configuration)
+        kept, placed = registers.within(m, G, registers.few_registers(m, G, real), Calendar(m, st), configuration)
         within = with_non_instructions(m, G, kept)
         # the shorter of the two, each with the cycles its spills take
         now = top + registers.spill_cycles(m, order, Calendar(m, st))
         then = max(placed.values(), default=0) + registers.spill_cycles(m, within, Calendar(m, st))
         if then < now:
-            order, stats["unseated"] = within, unseated
+            order = within
             B.update(placed)
     order = at_first_need(m, order, m["settles"], last=True)
     if st["async_ops_lead"]:
@@ -1500,8 +1499,9 @@ def registers_held(m, order, spilled=None):
     together), when a core of m["registers"] registers keeps what fits and, whenever a result does not fit, gives
     up the value that is read again the latest (it is stored, and read back at its next reader) -- what a register
     allocator does with a value live over more than the registers hold. A value holds its register group from its
-    op (or its read-back) to its last reader, or to the end when it escapes. `spilled`: a list each value given up while it is still to be read, and
-    each read back, is added to as ("store" or "load", value); a value is stored once."""
+    op (or its read-back) to its last reader, or to the end when it escapes. `spilled`: a list each value given up
+    while it is still to be read, and each read back, is added to as ("store" or "load", value); a value is stored
+    once."""
     n, R, regs = m["n"], m["registers"], m["regs"]
     pos = {x: k for k, x in enumerate(order)}
     users = [[] for _ in range(n)]

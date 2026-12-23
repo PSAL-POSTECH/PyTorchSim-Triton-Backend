@@ -72,11 +72,20 @@ def few_registers(m, G, order):
         for p in R[x]:
             left[p] -= 1
 
-    def emit_with_free(x):
-        for p in sorted(E[x], key=pos.get):
-            if not done[p]:
-                emit_with_free(p)
-        emit(x)
+    def emit_with_free(goal):
+        """`goal` behind what it depends on that is not emitted yet, depth first; yields each op emitted."""
+        stack, seen = [(goal, iter(sorted(E[goal], key=pos.get)))], {goal}
+        while stack:
+            x, preds = stack[-1]
+            p = next((p for p in preds if not done[p] and p not in seen), None)
+            if p is not None:
+                seen.add(p)
+                stack.append((p, iter(sorted(E[p], key=pos.get))))
+                continue
+            stack.pop()
+            if not done[x]:
+                emit(x)
+                yield x
 
     def settle(x):
         todo = [x]
@@ -91,24 +100,15 @@ def few_registers(m, G, order):
                 run = settling_run(s)
                 if run:
                     for z in run:
-                        emit_with_free(z)
+                        for _ in emit_with_free(z):
+                            pass
                     todo += run
 
     def pull(goal):
-        """`goal` behind everything it depends on that is not emitted yet, depth first."""
-        stack, seen = [(goal, iter(sorted(E[goal], key=pos.get)))], {goal}
-        while stack:
-            x, preds = stack[-1]
-            p = next((p for p in preds if not done[p] and p not in seen), None)
-            if p is not None:
-                seen.add(p)
-                stack.append((p, iter(sorted(E[p], key=pos.get))))
-                continue
-            stack.pop()
-            if not done[x]:
-                emit(x)
-                if held[x] or R[x]:
-                    settle(x)
+        """`goal` behind everything it depends on, whatever that lets settle right behind it."""
+        for x in emit_with_free(goal):
+            if held[x] or R[x]:
+                settle(x)
 
     def segment(xs):
         for x in xs:
@@ -325,7 +325,6 @@ def within(m, G, order, calendar, configuration):
             opened(x)
     out, head, now, here, config_now = [], 0, 0, False, None
     stuck, waits = (None, 0), []            # the first op of the order when it waits for a group, and for how long
-    unseated = 0
     while head < N:
         waits.clear()
         got = pick(True) or (None if here else pick(False))
@@ -357,7 +356,6 @@ def within(m, G, order, calendar, configuration):
             if not standing[p]:
                 groups.leave(p)
         if held[x]:
-            unseated += not seats
             groups.take(x, seats)
         r = req[x]
         if r is not None:
@@ -379,4 +377,4 @@ def within(m, G, order, calendar, configuration):
             if not wants[s]:
                 opened(s)
         now += span[x] - 1                  # in order: what follows is issued no earlier than its last micro-op
-    return out, cycle, unseated
+    return out, cycle
