@@ -2,7 +2,7 @@
 
 import functools
 
-from ..dialect.pytorchsim import BankViewOp, effects_on, is_bank_view, is_retyped_view, view_root
+from ..dialect.pytorchsim import BankViewOp, effects_on, is_bank_view, ops_that, view_root
 from .ir_utils import int_array, is_get_global, is_global, is_view, name_of, op_of, strides_and_offset, view_source
 
 SPAD_SPACE = 1
@@ -162,13 +162,7 @@ def build_a_scratchpad_alloc(func, shape, elem):
 def scratchpad_lives_left(module):
     """Every op under `module` that allocates or frees a scratchpad buffer (its effects, never its
     name): what finalize-memref-to-llvm would turn into a malloc or a free."""
-    from .ir_utils import walk
-    left = []
-    for op in walk(module.operation):
-        if any(in_scratchpad(r.type) and "allocate" in effects_on(op, r) for r in op.results) or \
-                any(in_scratchpad(v.type) and "free" in effects_on(op, v) for v in op.operands):
-            left.append(op)
-    return left
+    return ops_that(module, "BOUNDS_SCRATCHPAD")
 
 
 def lanes_of_shape(shape):
@@ -293,20 +287,17 @@ def _is_one_run_per_lane(subview, lanes):
     return True
 
 
-def _lower_views(module, is_kind, rebuild):
-    """Every op of `module` that `is_kind` replaced by what `rebuild(op, result)` makes at its place; how many."""
+def _lower_views(module, kind, rebuild):
+    """Every op of `module` of `kind` (ops_that) replaced by what `rebuild(op, result)` makes at its place; how many."""
     from mlir.ir import InsertionPoint
-    from .ir_utils import walk
-    made = 0
-    for op in list(walk(module.operation)):
-        if is_kind(op):
-            res = op.results[0]
-            with InsertionPoint(op):
-                got = rebuild(op, res)
-            res.replace_all_uses_with(got)
-            op.erase()
-            made += 1
-    return made
+    views = ops_that(module, kind)
+    for op in views:
+        res = op.results[0]
+        with InsertionPoint(op):
+            got = rebuild(op, res)
+        res.replace_all_uses_with(got)
+        op.erase()
+    return len(views)
 
 
 def lower_bank_views(module):
@@ -324,7 +315,7 @@ def lower_bank_views(module):
         return memref.ReinterpretCastOp(MemRefType(res.type), op.operands[0], [], [], [], [offset], shape,
                                         strides).result
 
-    return _lower_views(module, is_bank_view, reinterpret)
+    return _lower_views(module, "BANK_VIEW", reinterpret)
 
 
 def lower_retyped_views(module):
@@ -332,5 +323,5 @@ def lower_retyped_views(module):
     lowered, a memref of either element is one descriptor, and the result's offset and strides are
     its type's."""
     from mlir.ir import Operation
-    return _lower_views(module, is_retyped_view, lambda op, res: Operation.create(
+    return _lower_views(module, "RETYPED_VIEW", lambda op, res: Operation.create(
         "builtin.unrealized_conversion_cast", results=[res.type], operands=[op.operands[0]]).results[0])

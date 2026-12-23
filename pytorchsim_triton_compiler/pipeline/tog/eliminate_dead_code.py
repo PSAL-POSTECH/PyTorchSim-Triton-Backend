@@ -1,7 +1,7 @@
 """togsim-eliminate-dead-code: the original transfers, with the DMA each holds, and waits erased, then everything the
 TOG does not run: dead ops, loop iter_args and branch results nothing reads; refuses a memory read left and a loop
 the TOG has no node of."""
-from ...dialect.pytorchsim import branch_controls, terminator_controls
+from ...dialect.pytorchsim import branch_controls, native, terminator_controls
 from ...dialect import togsim as ts
 from ...support.ir_utils import walk_ops
 from .tog_builder import _LOOP_OPS, ir
@@ -12,14 +12,6 @@ _KEEP = {
     "affine.yield", "scf.yield", "scf.condition", "func.return",
     ts.DMA, ts.COMPUTE, ts.MEMORY_BAR, ts.ATTRIBUTE,
 }
-
-
-def _has_nonempty_region(op):
-    for region in op.operation.regions:
-        for b in region.blocks:
-            if len(list(b.operations)) > 0:
-                return True
-    return False
 
 
 def _results_unused(op):
@@ -161,18 +153,9 @@ def _dce(block):
     changed = True
     while changed:
         changed = False
-        victims = []
-        for op in walk_ops(block):
-            name = op.operation.name
-            if name in _KEEP:
-                continue
-            if _has_nonempty_region(op):
-                continue
-            if _results_unused(op):
-                victims.append(op)
-        for op in victims:
+        for op in native().ops_unread(block.owner, list(_KEEP)):
             try:
-                op.operation.erase()
+                op.erase()
                 changed = True
             except Exception:
                 pass
@@ -186,9 +169,8 @@ def _refuse_reads_left(block):
     read standing here is one the marking pass did not see. A loop or branch only carries its operands
     into regions this walk reaches."""
     from ...support.ir_utils import is_memref
-    from ...dialect.pytorchsim import effects_on
-    for op in walk_ops(block):
-        o = op.operation
+    from ...dialect.pytorchsim import effects_on, ops_that
+    for o in ops_that(block.owner, "TAKES_MEMREF"):
         if o.name in ts.OP_NAMES or o.name in _CARRIERS:
             continue
         if any(is_memref(v) and effects_on(o, v) & {"read", "unknown"} for v in o.operands):

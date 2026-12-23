@@ -1,20 +1,37 @@
 #include "PyTorchSim-c/Dialects.h"
+#include "PyTorchSim/Intervals.h"
 #include "PyTorchSim/LinearLayouts.h"
+#include "PyTorchSim/OpsUnder.h"
 #include "PyTorchSim/OrderAllocated.h"
 #include "PyTorchSim/PyTorchSimOps.h"
 #include "mlir/Bindings/Python/Nanobind.h"
 #include "mlir/Bindings/Python/NanobindAdaptors.h"
+#include "mlir/CAPI/IR.h"
 
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/unordered_map.h>
 #include <nanobind/stl/vector.h>
 
 namespace nb = nanobind;
+
+static nb::object pythonInt(pytorchsim::Integer n) {
+  if (n >= INT64_MIN && n <= INT64_MAX)
+    return nb::int_((int64_t)n);
+  return nb::int_((int64_t)(n >> 64)) * nb::int_(uint64_t(1) << 63) * nb::int_(2) + nb::int_((uint64_t)n);
+}
+
+static nb::list listed(const std::vector<mlir::Operation *> &ops) {
+  nb::list out;
+  for (mlir::Operation *op : ops)
+    out.append(nb::cast(wrap(op)));
+  return out;
+}
 
 extern "C" void pytorchsimAttachInterfaces(MlirDialectRegistry registry);
 
@@ -219,6 +236,77 @@ NB_MODULE(_pytorchsim_ext, m) {
   m.def(
       "view_root", [](MlirValue value) { return pytorchsimViewRoot(value); }, nb::arg("value"),
       "The value `value` is a view of, through every view op in its own memory space.");
+  m.def(
+      "ops_named",
+      [](MlirOperation op, const std::vector<std::string> &patterns) {
+        return listed(pytorchsim::opsNamed(unwrap(op), patterns));
+      },
+      nb::arg("op"), nb::arg("patterns"),
+      "The ops under `op` in pre-order that a pattern matches: a name, `<dialect>.*` or `*`, with `[attribute]` or not.");
+  m.def(
+      "op_names", [](MlirOperation op) { return pytorchsim::opNames(unwrap(op)); }, nb::arg("op"),
+      "The name of every op under `op`, each once.");
+  nb::class_<pytorchsim::Known>(m, "Known", "The interval of each value something is known of (Intervals.h).")
+      .def(nb::init<>())
+      .def("copy", [](const pytorchsim::Known &known) { return known; })
+      .def("__setitem__", [](pytorchsim::Known &known, MlirValue v, nb::object bounds) {
+        std::pair<int64_t, int64_t> got;
+        if (nb::try_cast(bounds, got))        // one past 64 bits is not known
+          known.values[unwrap(v)] = got;
+      });
+  m.def(
+      "interval",
+      [](MlirValue v, const pytorchsim::Known &known) -> nb::object {
+        std::optional<pytorchsim::Interval> got = pytorchsim::intervalOf(unwrap(v), known);
+        return got ? nb::object(nb::make_tuple(pythonInt(got->first), pythonInt(got->second))) : nb::none();
+      },
+      nb::arg("value"), nb::arg("known"), "(low, high), inclusive, of the integer `value`, or None.");
+  nb::enum_<pytorchsim::OpKind>(m, "OpKind", "What ops_that asks of an op (OpsUnder.h).")
+      .value("VIEW_LIKE", pytorchsim::OpKind::ViewLike)
+      .value("BANK_VIEW", pytorchsim::OpKind::BankView)
+      .value("RETYPED_VIEW", pytorchsim::OpKind::RetypedView)
+      .value("TAKES_MEMREF", pytorchsim::OpKind::TakesMemRef)
+      .value("TAKES_SCRATCHPAD", pytorchsim::OpKind::TakesScratchpad)
+      .value("BOUNDS_SCRATCHPAD", pytorchsim::OpKind::BoundsScratchpad);
+  m.def(
+      "ops_that",
+      [](MlirOperation op, pytorchsim::OpKind kind) { return listed(pytorchsim::opsThat(unwrap(op), kind)); },
+      nb::arg("op"), nb::arg("kind"), "The ops under `op` in pre-order that are of `kind`.");
+  m.def(
+      "ops_unread",
+      [](MlirOperation op, const std::vector<std::string> &keep) {
+        return listed(pytorchsim::opsUnread(unwrap(op), keep));
+      },
+      nb::arg("op"), nb::arg("keep"),
+      "The ops under `op` in pre-order that hold no op, whose results nothing reads and whose name is not in `keep`.");
+  m.def(
+      "bounds_lives_only", [](MlirOperation op) { return pytorchsim::boundsLivesOnly(unwrap(op)); }, nb::arg("op"),
+      "Whether `op` only begins or ends buffers' lives.");
+  m.def(
+      "uses_memref", [](MlirOperation op) { return pytorchsim::usesMemRef(unwrap(op)); }, nb::arg("op"),
+      "Whether an operand of `op` is a ranked memref and no result is.");
+  m.def(
+      "scratchpad_global",
+      [](MlirValue v) -> nb::object {
+        std::optional<pytorchsim::ScratchpadBuffer> got = pytorchsim::scratchpadBufferOf(unwrap(v));
+        return got && !got->allocated ? nb::object(nb::str(got->global.c_str())) : nb::none();
+      },
+      nb::arg("value"), "The name of the global whose buffer `value` views, or None.");
+  m.def(
+      "scratchpad_lives",
+      [](MlirOperation func, const std::vector<std::string> &asked) {
+        pytorchsim::ScratchpadLives got = pytorchsim::scratchpadLives(unwrap(func), asked);
+        nb::dict lives;
+        for (auto &[global, life] : got.lives)
+          lives[global.c_str()] = nb::make_tuple(life.first, life.second);
+        nb::list places;
+        for (auto &[op, p] : got.places)
+          places.append(nb::make_tuple(wrap(op), p.at, p.first, p.last));
+        return nb::make_tuple(got.untold, lives, places, got.ops);
+      },
+      nb::arg("func"), nb::arg("asked"),
+      "(the first op whose scratchpad buffer cannot be told or \"\", {global: (first, last) position touched}, "
+      "[(op, position, first, last of its life)] of the ops named in `asked`, how many ops).");
   m.def(
       "order_allocated",
       [](const std::string &mir, int vlen, int width, int valu, int loads, int stores, int accesses, int vset, int load,

@@ -127,21 +127,23 @@ def _walk_compute_ops(cn):
 
 
 def _rw_buffers_of_compute(cn):
-    reads, writes = {}, {}
+    reads, writes, named = {}, {}, {}
+    def of(v):
+        if v not in named:
+            named[v] = buffer_of(v)
+        return named[v]
     def rd(v):
-        b = buffer_of(v)
+        b = of(v)
         if b is not None:
             reads.setdefault(b)
     def wr(v):
-        b = buffer_of(v)
+        b = of(v)
         if b is not None:
             writes.setdefault(b)
     for op in _walk_compute_ops(cn):
-        if any(is_memref(r) for r in op.results):
+        if not pytorchsim.native().uses_memref(op.operation):
             continue
         mrefs = [v for v in op.operands if is_memref(v)]
-        if not mrefs:
-            continue
         name = op.name
         if name in _LOAD_OPS:
             for v in mrefs:

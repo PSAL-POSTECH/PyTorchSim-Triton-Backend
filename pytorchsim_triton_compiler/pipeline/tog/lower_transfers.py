@@ -4,12 +4,12 @@ togsim-eliminate-dead-code to erase."""
 import json
 
 from ...contract.stop import Reason, Refused
-from ...dialect.pytorchsim import RECORD_TRANSFER, is_load, moved_shape
+from ...dialect.pytorchsim import RECORD_TRANSFER, is_load, moved_shape, ops_named
 from ...support.descriptor import get_bounded_dims, is_pad_chunk, read_subview, run_time_sized_axes
 from ...support.ir_utils import const_int
 from . import dependence_analysis as dep
 from ...dialect import togsim as ts
-from ...support.ir_utils import attr_int, i32, i64_array, str_attr, walk_ops
+from ...support.ir_utils import attr_int, i32, i64_array, str_attr
 from .tog_builder import _collect_dma_nodes, _find_kernel, _is_block_arg, ir
 
 TRANSFER = RECORD_TRANSFER
@@ -33,9 +33,9 @@ def _build_live_subviews(block, dma_by_op):
     [low, high) held to the tile, which may be empty, and the start moved to its low corner; a fill chunk's
     subview is empty."""
     out = {}
-    for op in list(walk_ops(block)):
-        node = dma_by_op.get(op.operation)
-        if op.operation.name != TRANSFER or node is None:
+    for op in ops_named(block.owner, TRANSFER):
+        node = dma_by_op.get(op)
+        if node is None:
             continue
         if is_pad_chunk(op):
             with ir.InsertionPoint(op), ir.Location.unknown():
@@ -288,8 +288,8 @@ def _build_one_dma(ctx, op, node, bufs, live, gathers=None, positions=None):
 
 def _on_chip_transfers(block, on_chip):
     """The transfers in `block` of an argument `on_chip` names."""
-    return {o.operation for o in walk_ops(block) if o.operation.name == TRANSFER
-            and ir.IntegerAttr(o.operation.attributes["dram_arg"]).value in on_chip}
+    return {o for o in ops_named(block.owner, TRANSFER)
+            if ir.IntegerAttr(o.attributes["dram_arg"]).value in on_chip}
 
 
 def _stamp_positions(module, positions):
@@ -318,12 +318,9 @@ def run(module, state, **_):
     dma_by_op = _collect_dma_nodes(state.builder)
     live = _build_live_subviews(block, dma_by_op)
     left_out = _on_chip_transfers(block, state.on_chip)
-    state.unsignalled = left_out | {o.operation for o in walk_ops(block)
-                                    if o.operation.name == TRANSFER and is_pad_chunk(o)}
+    state.unsignalled = left_out | {o for o in ops_named(block.owner, TRANSFER) if is_pad_chunk(o)}
     positions = []
-    for op in list(walk_ops(block)):
-        if op.operation.name != TRANSFER:
-            continue
+    for op in ops_named(block.owner, TRANSFER):
         node = dma_by_op.get(op.operation)
         if node is None:
             continue

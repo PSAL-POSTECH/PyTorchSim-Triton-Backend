@@ -10,7 +10,7 @@ from ...support.bank_layout import is_uniform_shape
 from ...support.ir_utils import (
     CONDITION_VALUES, FOR_ARGS, FOR_INITS, const_int, funcs, indexing_maps, int_array, lanes_of_module,
     op_of, parallel_iterator, producer, reassoc_groups, walk)
-from ...support.liveness import interval, program_ids
+from ...support.liveness import interval, known_of, program_ids
 from ...support.math_ops import EXTREMES
 from .fuse_elementwise_ops import CASTS, folds_lanes
 from ...support.passes import pass_name
@@ -676,8 +676,8 @@ class _Live:
                 continue
             it = _iter_shape(o, _maps(o))
             steps = [x.operation for x in o.regions[0].blocks[0].operations]
-            known = {**self.known, **{x.results[0]: (0, it[_index_dim(x.results[0])] - 1)
-                                      for x in steps if x.name == "linalg.index"}}
+            known = known_of({x.results[0]: (0, it[_index_dim(x.results[0])] - 1)
+                              for x in steps if x.name == "linalg.index"}, self.known)
             for x in steps:
                 if x.name != "arith.cmpi":
                     continue

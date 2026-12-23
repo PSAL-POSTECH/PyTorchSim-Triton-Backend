@@ -5,17 +5,15 @@ type whose lives do not
 overlap share one."""
 
 from ...dialect import pytorchsim
-from ...dialect.pytorchsim import effects_on, is_view_like
-from ...support.bank_layout import in_scratchpad, is_a_scratchpad_buffer, scratchpad_lives_left
-from ...support.ir_utils import bounds_lives_only, funcs, is_get_global, is_global, op_of, walk
+from ...dialect.pytorchsim import effects_on, native, ops_named, ops_that
+from ...support.bank_layout import in_scratchpad, scratchpad_lives_left
+from ...support.ir_utils import bounds_lives_only, funcs, is_global, op_of
 from ...support.passes import pass_name
 from . import verify_scratchpad_containment
 
 NAME = pass_name(__name__)
 
 SHARED_NOT = "pytorchsim.spad_shared_not"
-
-_LOOPS = ("affine.for", "scf.for", "scf.while", "scf.parallel", "affine.parallel")
 
 
 class ScratchpadAllocRefused(Exception):
@@ -64,7 +62,7 @@ def _allocs_of(func):
     anywhere else, or of a size known only at run time, is refused."""
     entry = func.operation.regions[0].blocks[0]
     got = []
-    for op in walk(func.operation):
+    for op in ops_that(func, "BOUNDS_SCRATCHPAD"):
         if not any(in_scratchpad(r.type) and "allocate" in effects_on(op, r) for r in op.results):
             continue
         if op.operation.block != entry or len(op.results) != 1 or len(op.operands):
@@ -99,90 +97,37 @@ def _materialize(module, op, taken, count):
     return count + 1
 
 
-def _global_of(v):
-    """The scratchpad global `v` views (its name), through every ViewLikeOpInterface op, the value an
-    op allocates it as when it views one of those, or None when its buffer cannot be told."""
-    from mlir.ir import FlatSymbolRefAttr, OpResult
-    while True:
-        if not isinstance(v, OpResult):
-            return None
-        o = v.owner
-        o = o.operation if hasattr(o, "operation") else o
-        if is_get_global(o):
-            return FlatSymbolRefAttr(o.attributes["name"]).value
-        if is_a_scratchpad_buffer(v):
-            return v
-        if not is_view_like(o):
-            return None
-        v = o.operands[0]
-
-
-def _number(func):
-    """(every op under `func` in program order, its position, the position of the last op inside it)."""
-    ops, index, last = [], {}, {}
-
-    def rec(o):
-        index[o] = len(ops)
-        ops.append(o)
-        for region in o.regions:
-            for block in region.blocks:
-                for inner in block.operations:
-                    rec(inner.operation)
-        last[o] = len(ops) - 1
-    rec(func)
-    return ops, index, last
-
-
 def _share(func, top):
-    """Fold `func`'s buffers (_global_of) onto shared globals; why not, or None. A view makes no use:
+    """Fold `func`'s buffers (scratchpad_lives) onto shared globals; why not, or None. A view makes no use:
     what touches the buffer is what reads or writes through it, or the wait of a transfer that touches it. A global
     no op reads or writes (a dot's C whose pops feed the epilogue alone) has no life: any global of its
     type takes it."""
+    from mlir.dialects.memref import GetGlobalOp
     from mlir.ir import BoolAttr, FlatSymbolRefAttr, StringAttr, TypeAttr
-    ops, index, last = _number(func)
-    lives = {}
+    # (position, first, last of its life) of an op: every loop that holds it whole
+    untold, lives, places, count = native().scratchpad_lives(func, [*pytorchsim.TRANSFER_OPS, *pytorchsim.WAIT_OPS])
+    if untold:
+        return f"{untold} holds a scratchpad value whose buffer is not a global's view"
 
     def touch(g, lo, hi):
         old = lives.get(g)
         lives[g] = (lo, hi) if old is None else (min(old[0], lo), max(old[1], hi))
 
-    def life_at(o):
-        lo, hi = index[o], index[o]
-        p = o.parent
-        while p is not None:
-            p = p.operation if hasattr(p, "operation") else p
-            if p == func:
-                break
-            if p.name in _LOOPS:
-                lo, hi = min(lo, index[p]), max(hi, last[p])
-            p = p.parent
-        return lo, hi
-
-    waits = [o for o in ops if o.name in pytorchsim.WAIT_OPS]
-    for o in ops[1:]:
-        for v in list(o.operands) + list(o.results):
-            if not in_scratchpad(v.type):
-                continue
-            g = _global_of(v)
-            if g is None:
-                return f"{o.name} holds a scratchpad value whose buffer is not a global's view"
-            if not is_view_like(o) and not is_get_global(o) and not bounds_lives_only(o):
-                touch(g, *life_at(o))
+    waits = [(o, life) for o, _, *life in places if o.name in pytorchsim.WAIT_OPS]
+    for o, at, *_ in places:
         if o.name in pytorchsim.TRANSFER_OPS and "async" in o.attributes \
                 and BoolAttr(o.attributes["async"]).value:
-            touched = [_global_of(b) for b in pytorchsim.transfer_buffers(o) if in_scratchpad(b.type)]
+            touched = [native().scratchpad_global(b) for b in pytorchsim.transfer_buffers(o) if in_scratchpad(b.type)]
             semaphore = o.operands[pytorchsim.operand_number(o, "semaphore")]
-            mine = [w for w in waits if w.operands[0] == semaphore]
+            mine = [life for w, life in waits if w.operands[0] == semaphore]
             for g in touched:
-                for w in mine:
-                    touch(g, *life_at(w))
-                if not mine:
-                    touch(g, index[o], len(ops) - 1)
+                for life in mine or [(at, count - 1)]:
+                    touch(g, *life)
     globals_ = {StringAttr(o.operation.attributes["sym_name"]).value: o.operation
                 for o in top.operations if is_global(o)}
     by_type = {}
     for g, life in lives.items():
-        if isinstance(g, str) and g in globals_:
+        if g in globals_:
             by_type.setdefault(TypeAttr(globals_[g].attributes["type"]).value, []).append((life, g))
     rename, kept = {}, {}
     for ty, members in by_type.items():
@@ -195,8 +140,9 @@ def _share(func, top):
                 rename[g] = slots[k][1]
                 slots[k] = (hi, slots[k][1])
         kept[ty] = slots[0][1]
-    named = {FlatSymbolRefAttr(o.attributes["name"]).value for o in ops if is_get_global(o)}
-    for g in sorted(named - {g for g in lives if isinstance(g, str)}):
+    reads = ops_named(func, GetGlobalOp.OPERATION_NAME)
+    named = {FlatSymbolRefAttr(o.attributes["name"]).value for o in reads}
+    for g in sorted(named - set(lives)):
         if g in globals_ and in_scratchpad(TypeAttr(globals_[g].attributes["type"]).value):
             ty = TypeAttr(globals_[g].attributes["type"]).value
             if ty in kept:
@@ -205,11 +151,10 @@ def _share(func, top):
                 kept[ty] = g
     if not rename:
         return None
-    for o in ops:
-        if is_get_global(o):
-            g = FlatSymbolRefAttr(o.attributes["name"]).value
-            if g in rename:
-                o.attributes["name"] = FlatSymbolRefAttr.get(rename[g])
+    for o in reads:
+        g = FlatSymbolRefAttr(o.attributes["name"]).value
+        if g in rename:
+            o.attributes["name"] = FlatSymbolRefAttr.get(rename[g])
     for g in rename:
         globals_[g].erase()
     return None

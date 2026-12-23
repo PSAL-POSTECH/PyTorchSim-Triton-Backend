@@ -35,52 +35,25 @@ def dump_name(mod):
     return name
 
 
-def _split_attr(pattern):
-    if pattern.endswith("]") and "[" in pattern:
-        head, _, attr = pattern[:-1].partition("[")
-        return head, attr
-    return pattern, None
-
-
-def _forbid_matches(op_name, patterns):
-    """Whether `patterns` match an op of this name: True, False, or the attributes one of which it then has."""
-    asked = set()
-    for p in patterns:
-        head, attr = _split_attr(p)
-        if op_name.startswith(head[:-1]) if head.endswith(".*") else op_name == head:
-            if attr is None:
-                return True
-            asked.add(attr)
-    return asked or False
-
-
 def forbids(mod):
     """(patterns, source file) declared by pass `mod`: a pass declaring nothing forbids nothing, which is the
     resting state."""
     return tuple(getattr(mod, "FORBIDS", ())), getattr(mod, "__file__", None)
 
 
-def forbidden(mod, module, ops=None):
+def forbidden(mod, module):
     """[(op name, count, the first one, IN FULL)] pass `mod` promised would not survive; empty when it
-    did its job. `ops`, when given, are the module's ops already walked."""
+    did its job."""
     patterns, _ = forbids(mod)
-    return forbidden_ops(patterns, module, ops) if patterns else []
+    return forbidden_ops(patterns, module) if patterns else []
 
 
-def forbidden_ops(patterns, module, ops=None):
-    """[(op name, count, the first one, IN FULL)] of the ops under `module` (or `ops`, its ops already walked)
-    that `patterns` match."""
-    from .ir_utils import walk
-    found, matches = {}, {}         # op name -> its _forbid_matches: a module holds few names and many ops
-    for op in (walk(module.operation) if ops is None else ops):
-        n = getattr(op, "name", None)
-        if n is None:
-            continue
-        got = matches.get(n)
-        if got is None:
-            got = matches[n] = _forbid_matches(n, patterns)
-        if not got or (got is not True and not any(a in op.attributes for a in got)):
-            continue
+def forbidden_ops(patterns, module):
+    """[(op name, count, the first one, IN FULL)] of the ops under `module` that `patterns` (ops_named's) match."""
+    from ..dialect.pytorchsim import ops_named
+    found = {}
+    for op in ops_named(module, *patterns):
+        n = op.name
         if n not in found:
             head = " ".join(str(op).strip().splitlines()[0].split())
             found[n] = [0, f"{head[:180]} at {op.location}"]
