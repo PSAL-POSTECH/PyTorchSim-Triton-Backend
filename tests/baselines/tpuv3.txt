@@ -221,6 +221,7 @@ PASS  tests/cases/mechanism/ops/ops_math_special_values.py           1.19209e-07
 PASS  tests/cases/mechanism/ops/ops_mixed_signature_pad.py           0 0
 PASS  tests/cases/mechanism/ops/ops_one_buffer_two_lane_axes.py      1.19209e-07
 PASS  tests/cases/mechanism/ops/ops_permute_inside_the_bank.py       0
+PASS  tests/cases/mechanism/ops/ops_read_ahead_matmul.py             0.25
 PASS  tests/cases/mechanism/ops/ops_reassoc_into_descriptor.py       0
 PASS  tests/cases/mechanism/ops/ops_reduce.py                        1.96695e-06 0  [2 UNIFORM]
 PASS  tests/cases/mechanism/ops/ops_reduce_broadcast.py              0 4.76837e-07
