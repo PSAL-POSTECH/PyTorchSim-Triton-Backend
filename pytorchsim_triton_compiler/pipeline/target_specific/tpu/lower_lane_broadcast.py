@@ -15,8 +15,8 @@ def is_lane_broadcast(op):
 
 
 def _gather0(src, n, elem, vlen):
-    """`src`'s element 0 in all `n` positions: a vrgather over the register group of next_pow2(n),
-    extracted at that power of two, then narrowed to `n`."""
+    """`src`'s element 0 in all `n` positions: a vrgather within one register, copied into each register of the
+    group of next_pow2(n), extracted at that power of two, then narrowed to `n`."""
     from ....support.register_groups import integer_view, register_group
     from mlir.dialects import arith, llvm
     from mlir.ir import IntegerAttr, IntegerType, Operation, VectorType
@@ -24,13 +24,22 @@ def _gather0(src, n, elem, vlen):
     whole, m = register_group(n, ity.width, vlen)
     i64 = IntegerType.get_signless(64)
     one = there(VectorType.get([1], ity), src).result if there else src
-    sc = VectorType.get([m * 64 // ity.width], ity, scalable=[True])
-    poison = llvm.PoisonOp(sc).result
-    put = Operation.create("llvm.intr.vector.insert", results=[sc], operands=[poison, one],
-                           attributes={"pos": IntegerAttr.get(i64, 0)}).results[0]
-    wide = llvm.call_intrinsic(sc, "llvm.riscv.vrgather.vx",
-                               [poison, put, arith.ConstantOp(i64, 0).result,
-                                arith.ConstantOp(i64, n).result], [], [])
+    insert = lambda t, into, v, at: Operation.create("llvm.intr.vector.insert", results=[t], operands=[into, v],
+                                                     attributes={"pos": IntegerAttr.get(i64, at)}).results[0]
+    # one register filled from its element 0, then copied into the others of the group: a gather over a group of m
+    # registers is m * m micro-ops of the core
+    each = 64 // ity.width
+    reg = VectorType.get([each], ity, scalable=[True])
+    poison = llvm.PoisonOp(reg).result
+    wide = llvm.call_intrinsic(reg, "llvm.riscv.vrgather.vx",
+                               [poison, insert(reg, poison, one, 0), arith.ConstantOp(i64, 0).result,
+                                arith.ConstantOp(i64, min(whole, vlen // ity.width)).result], [], [])
+    if m > 1:
+        sc = VectorType.get([m * each], ity, scalable=[True])
+        group = llvm.PoisonOp(sc).result
+        for k in range(m):
+            group = insert(sc, group, wide, k * each)
+        wide = group
     for k in dict.fromkeys([whole, n]):
         wide = Operation.create("llvm.intr.vector.extract", results=[VectorType.get([k], ity)],
                                 operands=[wide],
