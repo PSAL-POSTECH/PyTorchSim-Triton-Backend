@@ -5,8 +5,8 @@
 #include <utility>
 #include <vector>
 
-// The inner loops of pipeline/codegen/riscv/order_allocated.py, on a run of instructions that may move. Registers and
-// memory objects are numbers here; what they mean, and which instructions a run holds, is order_allocated's.
+// The inner loops of OrderAllocated.cpp, on a run of instructions that may move. Registers and memory objects are
+// numbers here; what they mean, and which instructions a run holds, is OrderAllocated's.
 namespace pytorchsim {
 
 struct RunAccess {

@@ -4,11 +4,11 @@ it in .spad, and an access whose range is not static is counted unknown, never r
 
 from collections import namedtuple
 
-from ...dialect.pytorchsim import StridedLoadOp, StridedStoreOp, effects_on, view_root
+from ...dialect.pytorchsim import StridedLoadOp, StridedStoreOp, effects_on, ops_named, ops_that, view_root
 from ...support.bank_layout import in_scratchpad, is_uniform_shape, lane_size, need_per_lane
-from ...support.ir_utils import elem_bytes, funcs, op_of, producer, strides_and_offset, walk
+from ...support.ir_utils import elem_bytes, funcs, op_of, producer, strides_and_offset
 from ...support.descriptor import sram_footprints
-from ...support.liveness import interval
+from ...support.liveness import interval, known_of
 from ...support.passes import pass_name
 
 NAME = pass_name(__name__)
@@ -44,7 +44,7 @@ def audit(module, vectorlane):
     checked, unknown, outside = 0, [], []
     for func in funcs(module):
         known, slots = _Ranges(func), {}        # buffer -> its slot's bytes, None where it is no allocation
-        for op in walk(func.operation):
+        for op in ops_that(func, "TAKES_SCRATCHPAD"):
             for what, v, span in _accesses(op, known, vectorlane):
                 root = view_root(v)
                 if root not in slots:
@@ -318,15 +318,15 @@ class _Ranges:
     is kept, as nothing a later op states can change it."""
 
     def __init__(self, func):
-        self.known = {}
+        self.known = known_of({})
         self.got = {}
-        for op in walk(func.operation):
+        for op in ops_named(func, *_BOUNDS, "affine.apply"):
             read = _BOUNDS.get(op.name)
             if read is not None:
                 got = read(self, op)
                 if got is not None:
                     self.known[op.regions[0].blocks[0].arguments[0]] = got
-            elif op.name == "affine.apply":
+            else:
                 from mlir.ir import AffineMapAttr
                 m = AffineMapAttr(op.attributes["map"]).value
                 args = [self.of(v) for v in op.operands]

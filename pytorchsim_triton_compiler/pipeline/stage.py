@@ -87,11 +87,11 @@ def run_passes(module, passes, opts, *, stage, artifact=None, dump_dir=None, dum
     from mlir.ir import Location
 
     from ..support.passes import dump_name, forbidden, forbids, pass_name
-    from ..support.ir_utils import walk
+    from ..support.ir_utils import ops_held
 
     lap = lap or lapper()
     marked = any(hasattr(p, "MARKERS") for p in passes)
-    held = {op.name for op in walk(module.operation)} if marked else None
+    held = ops_held(module) if marked else None
     returned, at = {}, 0
     for p in passes:
         check = getattr(p, "CHECK", False)
@@ -116,8 +116,7 @@ def run_passes(module, passes, opts, *, stage, artifact=None, dump_dir=None, dum
         if dump and path:
             _write_dump(path, module)
             written = True
-        ops = walk(module.operation) if marked or forbids(p)[0] else ()
-        left = forbidden(p, module, ops)
+        left = forbidden(p, module)
         try:
             if left:
                 patterns, source = forbids(p)
@@ -135,8 +134,7 @@ def run_passes(module, passes, opts, *, stage, artifact=None, dump_dir=None, dum
             raise
         lap(nm)
         if marked:
-            held = {op.name for op in ops}
-        ops = left = None           # the next pass may erase them
+            held = ops_held(module)
     return returned
 
 
@@ -149,13 +147,15 @@ def _write_dump(path, module):
 class Ctx:
     """One compile: the kernel, its workdir and log."""
 
-    def __init__(self, spec, kernel_path, workdir, verbose=False):
+    def __init__(self, spec, kernel_path, workdir, verbose=False, forks=False):
         self.spec = spec
         self.kernel_path = os.path.abspath(kernel_path)
         self.workdir = os.path.abspath(workdir)
         self.verbose = verbose
+        self.forks = forks      # whether parts of it may be done beside each other (beside.py)
         self.dump_passes = dump_passes_asked()  # each pass's IR to passes/<layer>/
         self.grid_bound = tuple(getattr(spec, "grid", ()))  # the size per axis the compile assumes
+        self.llvm_ir = None     # the LLVM IR file translated from the module in memory (codegen.write_llvm_ir)
         self.module = None  # the module the stage's passes ran over, while its run executes
         os.makedirs(self.workdir, exist_ok=True)
         self.log_path = os.path.join(self.workdir, "stage.log")

@@ -5,8 +5,9 @@ from mlir.dialects import affine, arith, linalg, memref, vector
 from mlir.ir import (
     AffineMap, AffineMapAttr, ArrayAttr, Attribute, BlockArgument, Context, DenseI32ArrayAttr, FloatAttr,
     FloatType, IndexType, InsertionPoint, IntegerAttr, IntegerType, MemRefType, Module, OpaqueAttr,
-    OpaqueType, Operation, RankedTensorType, ShapedType, StringAttr, Type, VectorType, WalkOrder, WalkResult)
-from ..dialect.pytorchsim import TRANSFER_OPS, effects_on, is_load, is_view_like, operand_number, view_root
+    OpaqueType, Operation, RankedTensorType, ShapedType, StringAttr, Type, VectorType)
+from ..dialect.pytorchsim import (
+    TRANSFER_OPS, effects_on, is_load, is_view_like, native, operand_number, ops_named, view_root)
 
 
 def walk_ops(block):
@@ -19,15 +20,8 @@ def walk_ops(block):
 
 
 def walk(op):
-    """Every Operation under `op`, not `op` itself, in pre-order: MLIR's own walk, collected."""
-    out = []
-
-    def take(o):
-        out.append(o)
-        return WalkResult.ADVANCE
-
-    getattr(op, "operation", op).walk(take, walk_order=WalkOrder.PRE_ORDER)
-    return out[1:]
+    """Every Operation under `op`, not `op` itself, in pre-order."""
+    return ops_named(op, "*")
 
 
 def reassoc_groups(op):
@@ -265,11 +259,7 @@ def ends_lifetime(op, value):
 def bounds_lives_only(op):
     """Does `op` only begin or end buffers' lives: no region, and all it states of each memref it
     takes or makes is an allocate, or all of it a free?"""
-    if len(op.regions):
-        return False
-    vals = [v for v in (*op.operands, *op.results) if is_memref(v)]
-    return bool(vals) and all(
-        effects_on(op, v) in (frozenset({"allocate"}), frozenset({"free"})) for v in vals)
+    return native().bounds_lives_only(op_of(op))
 
 
 def touches_data(o, use):
@@ -678,7 +668,7 @@ def trip_count(loop):
 def ops_held(module):
     """The name of every op under `module` -- what a pass's MARKERS, op names all, are read
     against: a pass has work in a module that holds one of them."""
-    return {op.name for op in walk(module.operation)}
+    return set(native().op_names(module.operation))
 
 
 def write_atomic(out_path, text):

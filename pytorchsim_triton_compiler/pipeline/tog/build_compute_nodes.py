@@ -15,4 +15,6 @@ def run(module, state, **_):
     stamp_tile_ids(builder)
     if state.stamped is not None:
         write_atomic(state.stamped, str(module))
+        if state.when_stamped is not None:
+            state.when_stamped()
     state.builder, state.block = builder, func_op.regions[0].blocks[0]

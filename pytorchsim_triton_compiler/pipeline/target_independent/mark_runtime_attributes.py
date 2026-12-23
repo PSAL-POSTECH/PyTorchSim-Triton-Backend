@@ -8,7 +8,7 @@ from collections import namedtuple
 
 from ...contract.stop import Reason, Refused
 from ...dialect.pytorchsim import (
-    TransferOp, branch_controls, effects_on, is_load, is_loop, loop_like, moved_shape, region_inputs,
+    TransferOp, branch_controls, effects_on, is_load, is_loop, loop_like, moved_shape, ops_named, region_inputs,
     terminator_controls, view_root)
 from ...dialect.togsim import (
     RuntimeAttributeArrayOp, RuntimeAttributeElementOp, RuntimeAttributeIndexOp, RuntimeAttributeScalarOp)
@@ -63,9 +63,8 @@ class NoCapacity(Refused):
 def refuse_unrecorded(module):
     """The refusal of the first gather or read of `module` left unrecorded for want of a capacity."""
     import mlir.ir as ir
-    for o in walk(module.operation):
-        if UNRECORDED in o.attributes:
-            raise refuse(ir.StringAttr(o.attributes[UNRECORDED]).value.removeprefix("runtime attribute: "))
+    for o in ops_named(module, f"*[{UNRECORDED}]"):
+        raise refuse(ir.StringAttr(o.attributes[UNRECORDED]).value.removeprefix("runtime attribute: "))
 
 
 def run(module, **_):
@@ -82,7 +81,7 @@ def run(module, **_):
 
 def records(module):
     """Every runtime attribute record of `module`, in program order."""
-    return [o for o in walk(module.operation) if o.name in RECORDS]
+    return ops_named(module, *RECORDS)
 
 
 def erase_records(module):
@@ -90,15 +89,14 @@ def erase_records(module):
     every op it made for them that no other op came to read, and every stamp it left but theirs."""
     if TABLE_STAMP in module.operation.attributes:
         del module.operation.attributes[TABLE_STAMP]
-    for o in walk(module.operation):
-        for name in (UNRECORDED, RECORD_ID):
-            if name in o.attributes:
-                del o.attributes[name]
+    for name in (UNRECORDED, RECORD_ID):
+        for o in ops_named(module, f"*[{name}]"):
+            del o.attributes[name]
     for o in records(module):
         if len(o.results):
             o.results[0].replace_all_uses_with(o.operands[0])
         o.erase()
-    for o in reversed([o for o in walk(module.operation) if PLUMBING in o.attributes]):
+    for o in reversed(ops_named(module, f"*[{PLUMBING}]")):
         if not any(list(r.uses) for r in o.results):
             o.erase()
 

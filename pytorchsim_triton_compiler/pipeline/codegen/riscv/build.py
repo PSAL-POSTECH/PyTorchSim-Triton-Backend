@@ -10,7 +10,7 @@ from ....contract import kernel_object
 from ....contract.stage_error import SpadOverflow, StageError
 from ...stage import lapper, run_tool
 from . import lane_moves, order_allocated
-from .. import c_driver
+from .. import KERNEL_LL, c_driver
 from . import wrapper
 
 
@@ -142,7 +142,8 @@ def _compile(ctx, stage, common, ll, obj):
 
 def build_elf(ctx, stage, tag, lowered, ll, obj, wrap_c, elf, single_program=False):
     """LLVM-dialect MLIR -> `(ELF, .spad bytes/lane)`, with the vector and scratchpad budgets checked."""
-    run_tool(ctx, stage, [toolchain.MLIR_TRANSLATE, "-mlir-to-llvmir", lowered, "-o", ll])
+    if getattr(ctx, "llvm_ir", None) != ll:
+        run_tool(ctx, stage, [toolchain.MLIR_TRANSLATE, "-mlir-to-llvmir", lowered, "-o", ll])
     _verify_vector_budget(ctx, ll, stage)
     t = machine.subtarget()
     toolchain.check_llc_honours(t)
@@ -241,7 +242,7 @@ def _kernel_addr_range(ctx, elf):
 def build_kernel_object(ctx):
     """The ELF a device runs, linked and checked, and the manifest naming it."""
     os.makedirs(ctx.path("codegen"), exist_ok=True)
-    ll = ctx.path("codegen/kernel.ll")
+    ll = ctx.path(KERNEL_LL)
     wrap_c = ctx.path("codegen/wrapper.c")
     obj = ctx.path("codegen/kernel.o")
     elf, usage = build_elf(ctx, "codegen", "stage6",

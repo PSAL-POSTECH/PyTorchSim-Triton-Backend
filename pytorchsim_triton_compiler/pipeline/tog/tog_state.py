@@ -25,10 +25,11 @@ class BufferIds:
 
 class TogState:
     """One run of the T layer: `subtarget` it encodes the units for, `on_chip` the arguments it moves no
-    transfer of, `stamped` the file the IR is written to once its tiles have ids (None: not written)."""
+    transfer of, `stamped` the file the IR is written to once its tiles have ids (None: not written), `when_stamped`
+    what is called then."""
 
-    def __init__(self, subtarget=None, on_chip=(), stamped=None):
-        self.subtarget, self.on_chip, self.stamped = subtarget, on_chip, stamped
+    def __init__(self, subtarget=None, on_chip=(), stamped=None, when_stamped=None):
+        self.subtarget, self.on_chip, self.stamped, self.when_stamped = subtarget, on_chip, stamped, when_stamped
         self.builder = self.block = None
         self.bufs = BufferIds()
         self.gathers = {}

@@ -43,12 +43,12 @@ def program(spec):
                     kernel=spec.name, axes=list(axes), example=[size[a] for a in axes])
 
 
-def emit_tog(spec, workdir, manifest, pending=None, dump_dir=None, dump=False):
-    """Write togsim.mlir, tog.cpp, tog.so and tile_types.json and tog-stamped.mlir (3-target-specific.mlir with the
-    tile ids stamped) into the kernel object, and state them in `manifest` (the caller writes it); with `pending` (a list), tog.so's compile is appended to it running, for finish_so;
-    with `dump` each T-layer pass's IR goes to `dump_dir`."""
+def emit_tog(spec, workdir, manifest, skeleton, pending=None):
+    """Write togsim.mlir, tog.cpp, tog.so and tile_types.json of `skeleton` (skeleton()'s) into the kernel object, and
+    state them and tog-stamped.mlir in `manifest` (the caller writes it); with `pending` (a list), tog.so's compile is
+    appended to it running, for finish_so."""
     from . import emit_cpp as l2e
-    ctx, module, types = _skeleton(workdir, manifest, spec.on_chip, dump_dir, dump)
+    ctx, module, types = skeleton
     with ctx:
         with open(os.path.join(workdir, TOGSIM_MLIR), "w") as fh:
             fh.write(str(module))
@@ -76,9 +76,10 @@ def emit_tog(spec, workdir, manifest, pending=None, dump_dir=None, dump=False):
     return so_path, types_path
 
 
-def _skeleton(workdir, manifest, on_chip=(), dump_dir=None, dump=False):
-    """The kernel object's 3-target-specific IR through the T layer (Tog.PASSES), moving no argument
-    `on_chip` names, the tile ids stamped into tog-stamped.mlir: (context, module, compute types)."""
+def skeleton(workdir, postvcix, on_chip=(), dump_dir=None, dump=False, when_stamped=None):
+    """The 3-target-specific IR in file `postvcix` through the T layer (Tog.PASSES), moving no argument
+    `on_chip` names, the tile ids stamped into tog-stamped.mlir, when_stamped() called once that is written: (context,
+    module, compute types). With `dump` each pass's IR goes to `dump_dir`."""
     import pytorchsim_triton_compiler  # noqa: F401
 
     from ..stage import run_passes
@@ -86,12 +87,11 @@ def _skeleton(workdir, manifest, on_chip=(), dump_dir=None, dump=False):
     from .tog_builder import ir
     from .tog_state import TogState
 
-    postvcix = kernel_object.artifact(workdir, "target_specific_ir", manifest=manifest)
     ctx = ir.Context()
     ctx.allow_unregistered_dialects = True
     with ctx:
         module = ir.Module.parse(open(postvcix).read(), ctx)
-        state = TogState(machine.subtarget(), on_chip, os.path.join(workdir, STAMPED_MLIR))
+        state = TogState(machine.subtarget(), on_chip, os.path.join(workdir, STAMPED_MLIR), when_stamped)
         run_passes(module, Tog.PASSES, dict(state=state, subtarget=state.subtarget), stage="tog",
                    artifact=postvcix, dump_dir=dump_dir, dump=dump)
         types = _compute_types(module)
@@ -144,7 +144,8 @@ def main(argv):
     try:
         with timer.PROF.stage("tog"):
             manifest = kernel_object.read(args.workdir)
-            so, types = emit_tog(spec, args.workdir, manifest)
+            so, types = emit_tog(spec, args.workdir, manifest, skeleton(
+                args.workdir, kernel_object.artifact(args.workdir, "target_specific_ir", manifest=manifest), spec.on_chip))
             kernel_object.save(args.workdir, manifest)
             for p in (so, types):
                 print(p)

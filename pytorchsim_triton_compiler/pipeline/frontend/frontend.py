@@ -15,6 +15,8 @@ import os
 import sys
 
 if __name__ == "__main__":
+    import gc
+    gc.disable()        # the worker ends in seconds, and most of them make the modules of torch, which all live on
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
 
 from pytorchsim_triton_compiler.pipeline.stage import Stage  # noqa: E402

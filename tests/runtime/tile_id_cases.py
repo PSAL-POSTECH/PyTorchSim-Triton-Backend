@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 import pytorchsim_triton_compiler  # noqa: E402,F401
 from pytorchsim_triton_compiler.contract.gem5_samples import SAMPLE_OPEN  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim, togsim  # noqa: E402
-from pytorchsim_triton_compiler.support.ir_utils import trip_count  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import trip_count, walk  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.tog import tog_builder as bt  # noqa: E402
 from mlir.dialects import affine, arith, llvm, scf  # noqa: E402
 
@@ -71,7 +71,7 @@ def _loop_trips(kind, lb, ub, step, width=None):
     with ctx:
         bt.stamp_tile_ids(_built(m))
         bt.build_tog_and_mutate(m)
-        loop = [o for o in bt._all_ops(bt._find_kernel(m)) if isinstance(o.operation.opview, kind)][0]
+        loop = [o for o in walk(bt._find_kernel(m)) if isinstance(o.operation.opview, kind)][0]
         return trip_count(loop)
 
 
@@ -95,7 +95,7 @@ def _two_compute_nodes(tamper=None):
     with ctx:
         if tamper != "unstamped":
             bt.stamp_tile_ids(_built(m))
-        ops = list(bt._all_ops(bt._find_kernel(m)))
+        ops = list(walk(bt._find_kernel(m)))
         adds = [o for o in ops if isinstance(o.operation.opview, arith.AddFOp)]
         i64 = IntegerType.get_signless(64)
         if tamper == "dropped":
@@ -111,7 +111,7 @@ def _two_compute_nodes(tamper=None):
         except RuntimeError as e:
             return str(e)
         return [IntegerAttr(o.operation.attributes[bt.TILE_ID]).value
-                for o in bt._all_ops(bt._find_kernel(m)) if isinstance(o.operation.opview, llvm.InlineAsmOp)
+                for o in walk(bt._find_kernel(m)) if isinstance(o.operation.opview, llvm.InlineAsmOp)
                 and bt.TILE_ID in o.operation.attributes]
 
 
@@ -132,7 +132,7 @@ def _start_markers():
         return [(IntegerAttr(o.operation.attributes[bt.TILE_ID]).value,
                  StringAttr(o.operation.attributes["asm_string"]).value,
                  StringAttr(o.operation.attributes["constraints"]).value)
-                for o in bt._all_ops(bt._find_kernel(m)) if isinstance(o.operation.opview, llvm.InlineAsmOp)
+                for o in walk(bt._find_kernel(m)) if isinstance(o.operation.opview, llvm.InlineAsmOp)
                 and bt.TILE_ID in o.operation.attributes]
 
 
@@ -155,7 +155,7 @@ def _carried_empty_affine_for():
 
     m, ctx = _kernel(body)
     with ctx:
-        loop = [o for o in bt._all_ops(bt._find_kernel(m))
+        loop = [o for o in walk(bt._find_kernel(m))
                 if isinstance(o.operation.opview, affine.AffineForOp)][0]
         return bt._is_empty_affine_for(loop)
 

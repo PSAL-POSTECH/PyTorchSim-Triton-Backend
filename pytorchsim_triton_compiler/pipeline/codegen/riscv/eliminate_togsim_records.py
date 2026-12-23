@@ -2,17 +2,15 @@
 reads (a pytorchsim transfer or wait never gets here: convert-pytorchsim-extern-to-vcix refuses it). A transfer's code is moved out to
 where it stood; timing=True erases it with the record instead and keeps what its stores read, for the one-tile binary
 gem5 times. A wait leaves a barrier to memory accesses. A module global nothing reads after them goes too."""
-from ....dialect.pytorchsim import RECORD_ACCESS, RECORD_TRANSFER, RECORD_WAIT, is_load
+from ....dialect.pytorchsim import RECORD_ACCESS, RECORD_TRANSFER, RECORD_WAIT, is_load, ops_named
 from ....support.descriptor import TransferFacts
-from ....support.ir_utils import walk
 
 
 def run(module, timing=False, **_):
     """Each record erased; the code of a transfer first moved out in order, or, timed, each buffer it reads kept
     alive where it stood."""
-    ops = walk(module.operation)
-    transfers = [o for o in ops if o.name == RECORD_TRANSFER]
-    records = transfers + [o for o in ops if o.name in (RECORD_WAIT, RECORD_ACCESS)]
+    transfers = ops_named(module, RECORD_TRANSFER)
+    records = transfers + ops_named(module, RECORD_WAIT, RECORD_ACCESS)
     for op in transfers:
         if timing:
             _keep_read(op)
@@ -53,7 +51,7 @@ def _keep_read(op):
 
 def _erase_globals_nothing_reads(top):
     from mlir.ir import FlatSymbolRefAttr, StringAttr
-    named = [o for o in walk(top.owner) if o.name in ("memref.get_global", "memref.global")]
+    named = ops_named(top.owner, "memref.get_global", "memref.global")
     read, declared = set(), [o for o in named if o.name == "memref.global"]
     for o in named:
         if o.name == "memref.get_global":

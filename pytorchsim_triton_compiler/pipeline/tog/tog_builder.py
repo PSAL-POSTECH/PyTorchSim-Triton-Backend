@@ -3,7 +3,8 @@
 import mlir.ir as ir
 
 from ...dialect.pytorchsim import (
-    RECORD_TRANSFER, RECORD_WAIT, branch_controls, is_load, is_loop, loop_like, terminator_controls)
+    RECORD_TRANSFER, RECORD_WAIT, branch_controls, is_load, is_loop, loop_like, ops_named,
+    terminator_controls)
 from ..target_independent.mark_runtime_attributes import PLUMBING, RECORDS, erase_records, rests_on_data
 from ...support.ir_utils import bounds_lives_only, is_view, loop_bounds
 from ...contract.gem5_samples import SAMPLE_CLOSE, SAMPLE_OPEN
@@ -137,6 +138,11 @@ class TogBuilder:
         name = _op_name(op)
         if (name in SKIP_OPS or is_view(op) or bounds_lives_only(op.operation)
                 or name in RECORDS or PLUMBING in op.operation.attributes):
+            return
+
+        if not len(op.operation.regions) and not cuts(op, self.func):
+            if node is not None:
+                self.segments.append(op, node)
             return
 
         if name in _LOOP_OPS:
@@ -467,20 +473,11 @@ def tile_ids(builder, func_op):
         held.update(o.operation for o in cn.operations)
     if ids != list(range(len(ids))):
         raise RuntimeError(f"segments carry tile ids {ids} in program order, not 0..{len(ids) - 1}")
-    stray = [o for o in _all_ops(func_op) if TILE_ID in o.operation.attributes
-             and o.operation not in held]
+    stray = [o for o in ops_named(func_op, f"*[{TILE_ID}]") if o not in held]
     if stray:
         raise RuntimeError(f"{len(stray)} op(s) carry a tile id outside every segment this walk "
-                           f"cut: {stray[0].operation.name}")
+                           f"cut: {stray[0].name}")
     return ids
-
-
-def _all_ops(op):
-    for region in op.operation.regions:
-        for block in region.blocks:
-            for inner in block.operations:
-                yield inner
-                yield from _all_ops(inner)
 
 
 def _verify_compute_nodes_are_contiguous(builder):
@@ -526,6 +523,8 @@ def _find_kernel(module):
 def cuts(op, func):
     """Whether `op` of `func` ends the compute node before it: a DMA, a wait, a branch, a loop whose control
     rests on data (rests_on_data), or an op whose regions hold one. The one test of a compute node's end."""
+    if not len(op.operation.regions):       # neither a loop nor a branch, and it holds nothing
+        return _op_name(op) in (TRANSFER, WAIT)
     return _is_boundary(op, func) or _holds(op, lambda o: _is_boundary(o, func))
 
 
