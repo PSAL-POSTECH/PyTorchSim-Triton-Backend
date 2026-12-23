@@ -2,7 +2,7 @@
 transpose of one) takes the 8-bit tile itself, on a target whose matrix unit pushes 8-bit float weights under wider
 inputs (Target.FP8_WEIGHTS, the v6e's vmatpush3.f8e4m3b11.bf16): the widening is the unit's, not the vector unit's."""
 
-from ..utils.ir_utils import funcs, indexing_maps, int_array, op_of, walk
+from ..utils.ir_utils import funcs, indexing_maps, int_array, op_of, producer, walk
 
 DOT = "pytorchsim.dot"
 
@@ -26,12 +26,11 @@ def _fold(dot):
     from mlir.ir import InsertionPoint, RankedTensorType
     a, b = dot.operands[0], dot.operands[1]
     want = RankedTensorType(a.type).element_type
-    owner = op_of(b.owner) if hasattr(b, "owner") else None
+    owner = producer(b)
     perm = None
     if owner is not None and owner.name == "linalg.transpose":
         perm = owner.attributes["permutation"]
-        inner = owner.operands[0]
-        widen = op_of(inner.owner) if hasattr(inner, "owner") else None
+        widen = producer(owner.operands[0])
     else:
         widen = owner
     narrow = _widened(widen, want)
