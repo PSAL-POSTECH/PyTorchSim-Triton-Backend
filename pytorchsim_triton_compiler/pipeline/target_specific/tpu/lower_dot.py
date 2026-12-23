@@ -42,6 +42,9 @@ REGISTERS_KEY = MXU_REGISTERS_KEY
 # Arrays of the unit: with two, a dot's K pairs go to them by twos and one pop takes both sums, or its N pairs by
 # twos where that leaves each array less of the dot (_spread), as the v6e gives each array half the panels.
 UNITS_KEY = "tpu_mxu_units"
+# The fewest rows a vmatpush stages: the v6e's is a 64 x 128 tile (its LLO of the vLLM decode attention pushes 512
+# a unit for 4 Mi elements of K or V, bf16 and E4M3 alike), whatever the rows of the inputs under it.
+PUSH_ROWS = 64
 # The array a unit op is for (rd[3:0], a vpop's rs2) and a vpop that adds the next array's rows ([3]).
 ARRAY_ATTR, ADD_ATTR = "array", "add"
 Shape = namedtuple("Shape", "registers")
@@ -135,6 +138,7 @@ def _walk_batch(u, ip):
     with inner:
         u.a_base, u.b_base, u.c_base = (arith.MulIOp(iv, const_index(n)).result
                                         for n in (u.M // u.pack, u.K // u.pack, u.M))
+    u.wt.b_base = u.b_base
     return inner
 
 
@@ -552,6 +556,7 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
         u.acc_pad = zero_of(acc_elt)
         if u.k_rows < lanes:
             u.live = _live_lanes(word_ty, u.k_rows)
+        u.wt = _weights_unit(u, lanes, vlen, K)
 
     # Lane tiles go to the array in pairs; an odd last N tile goes with zeros for its upper columns,
     # an odd last K tile stages the first half of the depth alone. The dot's inputs are one stream
@@ -586,6 +591,26 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
     # last pops, closed after its last.
     u.open = {}
     return u
+
+
+def _weights_unit(u, lanes, vlen, depth):
+    """`u` as the weights' pushes see it: a push of up to PUSH_ROWS rows (a power of two no more than B's `depth`,
+    the lanes and a group the ISA has)."""
+    from mlir.dialects import arith
+    from ....contract.machine import ISA_MAX_LMUL
+    rows = u.rows
+    cap = min(PUSH_ROWS, lanes, depth, vlen * ISA_MAX_LMUL // 32 * u.pack)
+    if rows < PUSH_ROWS and cap >= u.pack:
+        rows = max(rows, 1 << (cap.bit_length() - 1))
+    i32 = ir.IntegerType.get_signless(32)
+    words = rows // u.pack
+    word = ir.VectorType.get([words], i32)
+    w = _Unit(**dict(u.__dict__))
+    w.words, w.word, w.rows = words, word, rows
+    if rows != u.rows:
+        w.rvl = arith.ConstantOp(ir.IntegerType.get_signless(64), a64(words)).result
+        w.zero = arith.ConstantOp(word, ir.DenseElementsAttr.get_splat(word, ir.IntegerAttr.get(i32, 0))).result
+    return w
 
 
 def _finish(op, u):
@@ -1085,7 +1110,7 @@ class _Staging:
     def __init__(self, u, ahead, inputs):
         self.u = u
         self.n_tile, self.n_upper, self.n_dual, self.k_tile, self.k_upper, self.k_rows, self.dual = ahead
-        self.half = u.lanes // u.rows
+        self.half = u.lanes // u.wt.rows
         self.depths = [(upper, rows) for _, _, _, upper, rows in
                        _panels(u, 0, 0, self.n_dual, self.dual, self.k_upper, self.k_rows)]
         self.P = max((2 if upper else 1) * self.half for upper, _ in self.depths)
@@ -1094,7 +1119,7 @@ class _Staging:
     def _pair(self, j, depth):
         """(whether it stages the depth's second half, the row, of its rows how many are B's) of pair j of an
         array whose panel is `depth` (upper, rows) deep, or None past its pairs."""
-        u = self.u
+        u = self.u.wt
         upper, rows = depth
         if j >= (2 if upper else 1) * self.half:
             return None
@@ -1122,9 +1147,9 @@ class _Staging:
         u = self.u
         k_ats = [(array, n_tile, k_at, p) for array, n_tile, k_at, depth in self._k_at()
                  for p in [self._pair(m, depth)] if p is not None]
-        off = k_ats[0][3][1] // u.pack
+        off = k_ats[0][3][1] // u.wt.pack
         if at is not None:
-            step = u.rows // u.pack
+            step = u.wt.rows // u.wt.pack
             off = arith.SubIOp(const_index(off + step * at[1]),
                                arith.MulIOp(at[0], const_index(step)).result).result
         for array, n_tile, k_at, (half, _, live) in k_ats:
@@ -1137,7 +1162,7 @@ class _Staging:
             for array, n_tile, k_at, depth in k_ats:
                 p = self._pair(j, depth)
                 if p is not None:
-                    _push_pair(self.u, n_tile, k_at, self.n_upper, p[0], p[1] // self.u.pack, p[2], array)
+                    _push_pair(self.u, n_tile, k_at, self.n_upper, p[0], p[1] // self.u.wt.pack, p[2], array)
 
 
 class _Unit:
@@ -1355,8 +1380,8 @@ def _words(u, bank, at, rows=None):
 
 def _build_weights(u, n_tile, k_tile, n_upper, k_upper, k_rows, array=0):
     """A panel staged as the v6e stages it: the first half of the depth, then the second (none with
-    no upper K tile, XLA's K = 128), a register of rows at a time, deepest first; the vmatprep has
-    the upper N tile's columns. Rows past the last tile's `k_rows`, or of no tile, are zeros."""
+    no upper K tile, XLA's K = 128), a push of rows at a time, deepest first; the vmatprep has the upper N tile's
+    columns. Rows past the last tile's `k_rows`, or of no tile, are zeros."""
     from mlir.dialects import arith
     # Offsets are in the bank's elements, words where a word is `pack` of B's.
     k_at = arith.MulIOp(k_tile, const_index(u.lanes // u.pack)).result
@@ -1364,21 +1389,20 @@ def _build_weights(u, n_tile, k_tile, n_upper, k_upper, k_rows, array=0):
     for half, base in ((False, 0), (True, u.lanes)):
         if base and not k_upper:
             continue
-        for row in range(base + u.lanes - u.rows, base - 1, -u.rows):
-            _push_pair(u, n_tile, k_at, n_upper, half, row // u.pack,
-                       max(0, min(u.rows, held - row)), array)
+        for row in range(base + u.lanes - u.wt.rows, base - 1, -u.wt.rows):
+            _push_pair(u, n_tile, k_at, n_upper, half, row // u.wt.pack,
+                       max(0, min(u.wt.rows, held - row)), array)
 
 
 def _push_pair(u, n_tile, k_at, n_upper, half, at, live, array=0):
     """One register of a panel's rows at offset `at` into the depth's first or (`half`) second half: a
     vmatprep of the upper N tile (R 2 only), then the vmatpush; `live` rows are B's, the rest zeros."""
-    size = u.b_ext
-    if u.regs > 1:
-        upper = (_words(u, u.b, _at(n_tile, True, size, k_at, 1, at, u.b_base), live) if n_upper
-                 else u.zero)
-        _on(MxuPrepOp(upper, u.rvl, u.fmt, False), array)
-    lower = _words(u, u.b, _at(n_tile, False, size, k_at, 1, at, u.b_base), live)
-    _on(MxuPushOp(lower, u.rvl, u.fmt, half), array)
+    w = u.wt
+    if w.regs > 1:
+        upper = _words(w, w.b, _at(n_tile, True, w.b_ext, k_at, 1, at, w.b_base), live) if n_upper else w.zero
+        _on(MxuPrepOp(upper, w.rvl, w.fmt, False), array)
+    lower = _words(w, w.b, _at(n_tile, False, w.b_ext, k_at, 1, at, w.b_base), live)
+    _on(MxuPushOp(lower, w.rvl, w.fmt, half), array)
 
 
 def _build_input(u, k_tile, m_idx, k_upper, k_rows, latch, m_rows, arrays=(0,)):
