@@ -267,6 +267,8 @@ def within(m, G, order, calendar, configuration):
         change)], or None when one of them would then hold more than the file."""
         frees = [(after(p, k), held[p]) for p in R[x] if held[p] and last[p] == k]
         change = []
+        if not frees and not held[x]:
+            return change
         for j in range(head, k):
             if not issued[j]:
                 c = held[x] - sum(g for end, g in frees if j > end)

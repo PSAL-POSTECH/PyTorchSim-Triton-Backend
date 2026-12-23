@@ -599,7 +599,7 @@ def clone_ops(ops, mapping, ip):
     (its regions too); each clone's results join `mapping` for the ops after it."""
     for o in ops:
         new = o.clone(ip).operation
-        for x in [new] + walk(new):
+        for x in [new] + walk(new) if len(new.regions) else (new,):
             for k, v in enumerate(list(x.operands)):
                 if v in mapping:
                     x.operands[k] = mapping[v]
