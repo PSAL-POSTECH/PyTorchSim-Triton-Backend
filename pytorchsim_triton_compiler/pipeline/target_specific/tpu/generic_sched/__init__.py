@@ -40,25 +40,24 @@ its unit's declaration.
 Scope. Units whose model is a set of FIFOs and a state that decides faults: the tpu model's MXU (several arrays,
 vpop.add), the SFU (its EUP's pushes and pops, and its special functions as sync ops), the XLU and the misc unit's
 compute instructions (pure) (units/mxu.py, eup.py, xlu.py, misc.py: machines pytorchsim_tpuv6e), and a unit a kernel
-drives through the generic call (units/rdu.py, an example reduce unit of a machine pytorchsim_tpurdu whose model is
-kept under tools/sched_oracle/rdu_model/; the MXU, the XLU, the special functions and the misc unit's vlane_idx /
+drives through the generic call (the MXU, the XLU, the special functions and the misc unit's vlane_idx /
 unpacks can be driven through it too). A unit op no declaration of the run names is not refused: it touches what it
 states it touches. One whose effects are not known is opaque, not guessed (scheduler.OPAQUE_DOC): it keeps program
 order against every op that touches anything, its cost is unknown (the clock charges it an ordinary op's, a block that
-holds one has no lower bound in tools/sched_oracle), a loop that holds one is not pipelined or carried, and the
+holds one has no lower bound), a loop that holds one is not pipelined or carried, and the
 compile log lists them. One that clashes with a declaration -- its instruction (its own, or the one to_vcix writes a
 dialect op as: to_vcix.INSTRUCTIONS) within what a loaded unit occupies, with no role there -- is refused
 (scheduler.clash).
 
 Limits.
   - Its clock (scheduler.CORE) is an uncalibrated table: it ranks orders, it is not measured. A sync op's result
-    delay and a unit's interval are the declarations' (read from the C++ model, checked by declcheck's timing.tsv),
+    delay and a unit's interval are the declarations' (read from the C++ model),
     but the clock does not model what a special function and the EUP's pushes do to each other's timing in the
     shared line (a special's registers enter only when the input queue is empty), and loops that hold a sync op
     are unrolled, never pipelined or carried.
-  - The declarations are checked against the C++ models offline (tools/sched_oracle/declcheck), not at compile time;
-    a model that changes needs its declaration checked again. declcheck's MXU spec drives one array with no
-    vpop.add: the declaration's several arrays and vpop.add are not checked by it.
+  - The declarations are checked against the C++ models offline, not at compile time; a model that changes needs its
+    declaration checked again. That check drove one MXU array with no vpop.add: the declaration's several arrays
+    and vpop.add are not covered by it.
   - verify() walks the units' states, not the values: an order that leaves every state, fault and bind as program
     order's is taken as the same program. A declaration whose bind misses what an order changes in a unit's data
     compiles a wrong value with no error (the XLU's forgotten slots were such a miss: units/xlu.py binds their count).

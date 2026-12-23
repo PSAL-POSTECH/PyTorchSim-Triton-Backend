@@ -54,8 +54,7 @@ STRICT_ENV = "PYTORCHSIM_UNIT_SCHED_STRICT"
 # verify and the spill feedback run as usual. Decides nothing otherwise.
 PROGRAM_ENV = "PYTORCHSIM_UNIT_SCHED_PROGRAM_ORDER"
 """A directory: every block the scheduler places is written there as JSON (its dependency graph, op costs, unit
-amounts, registers and the order placed), for the offline oracle and bounds of tools/sched_oracle. Diagnostic
-only: it decides nothing."""
+amounts, registers and the order placed), to be read offline. Diagnostic only: it decides nothing."""
 
 # ---- the core's timing model ---------------------------------------------------------------------------------
 # One table for every constant of the clock the scheduler keeps. "value": the literal the scheduler uses. These
@@ -324,8 +323,8 @@ UNIT_OPTIONAL["forgotten"] = (
     "f(state, c) -> {resource: amount}: of what the unit holds in `state`, the part its model throws away before "
     "any later op can read it (results that the next op of the unit discards unread). The exit check asks each "
     "resource to be back to that amount instead of nothing: a function may end holding only what is forgotten. "
-    "It rests on two facts, both the declaration's and both checked against the C++ model by declcheck's exit "
-    "test (a state whose holdings are all forgotten behaves as `start` for every op sequence the declaration "
+    "It rests on two facts, both the declaration's and both checked offline against the C++ model "
+    "(a state whose holdings are all forgotten behaves as `start` for every op sequence the declaration "
     "accepts from `start`): every function's walk starts from `start`, and the forgotten part is unobservable "
     "from there on. Absent: nothing is forgotten (every holding must be taken by a pop). Unlike results_may_stay "
     "it excuses only what the state says is forgotten, not any holding")
@@ -750,8 +749,7 @@ OPAQUE_DOC = (
     "Cost: unknown. No latency is made up for it: the clock, which only ranks orders, charges it what it charges "
     "any ordinary op (Sched.cost: CORE vector_op with a vector result, else scalar_op -- the same convention, no "
     "constant of its own), and waits for no result of it; the dump marks it, and a region op that holds one "
-    "(\"opaque\"), the block report counts them (blocks[].opaque_ops) and a block that holds one has no lower bound "
-    "(tools/sched_oracle bounds.py / cpsolve.py). "
+    "(\"opaque\"), the block report counts them (blocks[].opaque_ops) and a block that holds one has no lower bound. "
     "Loops: one that holds it is neither pipelined nor carried (Sched.transform, before any plan: retiming moves "
     "pops and pushes across trips, which an op of unknown unit state forbids); unrolling keeps program order and is "
     "allowed. "
@@ -859,7 +857,7 @@ class Sched:
         self.ctx = Ctx(ir, ir_utils.const_int, lambda: self.vlen, subtarget)
         # Register pressure: a value occupies its register group (the LMUL group that holds it, RVV: a power of two
         # up to the machine's widest group, beyond that whole widest groups); the live groups are capped at the
-        # machine's vector registers (vpu_vector_registers), lowered only by the spill feedback (pressure.py, the
+        # machine's vector registers (vpu_vector_registers), lowered only by the spill feedback (the
         # cap in `report`), and no op the scheduler chooses to place early takes the live groups over the cap.
         self.limit = None
         self.max_group = None
@@ -1493,8 +1491,7 @@ class Sched:
             self.result_ready = self.take_rates(ar[0], stp, st, st.last) + stp["delay"]
 
     def clk_facts(self, unit, stp, waits=True):
-        """What the in-order issue clock reads of a unit, pure or async op's Step (dumped, for
-        tools/sched_oracle/clock.py): its delay, the rates it waits for (room: none for an async op) and those it takes
+        """What the in-order issue clock reads of a unit, pure or async op's Step (dumped): its delay, the rates it waits for (room: none for an async op) and those it takes
         (held: key, capacity, amount, a `use` or not)."""
         held = self.held_rates(unit, stp)
         room = [(k, c) for k, c, _ in held] + [((unit, ("port", None)), 1.0)] if waits else []
@@ -2962,8 +2959,8 @@ class Sched:
     # ---- entry --------------------------------------------------------------------------------
     def dump_block(self, ops, n, kind, role, amt, regs, escapes, preds, reads, order, init, unit, region, est, wait,
                    nvset, peak, critical=None):
-        """One placed block's model as JSON in dump_dir (DUMP_ENV), for the offline oracle and bounds
-        (tools/sched_oracle: cpsolve.py, bounds.py, clock.py). Decides nothing."""
+        """One placed block's model as JSON in dump_dir (DUMP_ENV), to be read offline. Decides
+        nothing."""
         import hashlib
         import json
         os.makedirs(self.dump_dir, exist_ok=True)
@@ -3013,7 +3010,7 @@ class Sched:
 
     def resolve_pressure(self):
         """The widest register group and the cap for this run: the machine's vector registers, or the lower cap the
-        spill feedback set (pressure.py, report["cap"]). Read at every run: a rebuild after a spill runs again."""
+        spill feedback set (report["cap"]). Read at every run: a rebuild after a spill runs again."""
         t = self.subtarget
         regs, most = getattr(t, "vector_registers", None), getattr(t, "max_lmul", None)
         if not regs or not most:

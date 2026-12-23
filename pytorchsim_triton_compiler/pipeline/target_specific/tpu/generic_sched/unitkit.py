@@ -60,8 +60,8 @@ def stalling_line(queue, stages, sizes):
     pushes and pops of unequal sizes included, no deadlock within the bound; the smallest outstanding that can wait
     forever is queues + 2g (L >= g) or queues + g (L < g), so the bound is tight on that model):
       (a) one unit enters per moving cycle and a unit that entered k moving cycles after H is in when H finishes
-          for every k <= L-1 (cp::Model::tick, src/cp.cc: each Unit::cycle(), then each Block::cycle(); the
-          transcription with the aging moved first, sfu_model_ageorder.py, gives the same bound);
+          for every k <= L-1 (cp::Model::tick, src/cp.cc: each Unit::cycle(), then each Block::cycle(); a
+          transcription with the aging moved first gives the same bound);
       (b) the unit moves its input queue into the line before its head instruction acts (Sfu::cycle: output,
           input -> line, head), so nothing else enters the line between the units of one push while that push
           waits in the input queue;

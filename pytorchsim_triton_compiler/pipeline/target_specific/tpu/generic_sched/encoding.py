@@ -1,6 +1,6 @@
 """Which instruction an op is: the form of the encodings a unit declaration occupies and names the ops it is driven by
 through the generic call. Data only (no MLIR, no scheduler code): the body (scheduler.py), the declarations
-(units/<name>.py) and the offline check (tools/sched_oracle/declcheck) read the same values.
+(units/<name>.py) and an offline check of them against the C++ models read the same values.
 
 An instruction of the VCIX dialect is an op `vcix.<form>` with an `opcode` attribute and, by its form, some of the
 instruction's fields as attributes (FIELDS). A unit model tells its instructions apart by a mask over the word

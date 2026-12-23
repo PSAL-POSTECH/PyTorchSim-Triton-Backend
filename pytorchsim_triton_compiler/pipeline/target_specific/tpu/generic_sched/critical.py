@@ -21,8 +21,8 @@ only so that the first prototype's numbers can be reproduced offline.
 
 Pure functions of a block MODEL (a dict of lists, one entry an op in program order; FIELDS below): no IR, no unit
 name, no machine value of its own. The compiler builds the model from its dependences and the units' declarations
-(scheduler.Sched.place_critical) and the offline check builds it from a dumped block
-(tools/sched_oracle/critical_check.py): the same code orders both.
+(scheduler.Sched.place_critical) and an offline check from a dumped block
+(model_from_json): the same code orders both.
 
 What differs from the reference, and why (each also where it is implemented):
   - an op is its micro-ops: a vector op issues one micro-op a register of its group, so a requirement may span
@@ -1847,7 +1847,7 @@ def live_registers(m, order, regs=None):
             "over": sum(1 for h in hist if h > m["registers"]), "held": held}
 
 
-# ---- the model as JSON (the block dump; tools/sched_oracle/critical_check.py) ------------------------------------
+# ---- the model as JSON (the block dump) ---------------------------------------------------------------
 def model_json(m):
     """The model as JSON values (rate keys and resource keys by their repr; tuples as lists)."""
     out = {k: v for k, v in m.items() if k not in ("holds", "room", "held0", "budget", "on_demand", "role", "vt",

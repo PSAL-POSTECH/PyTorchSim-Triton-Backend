@@ -1,5 +1,4 @@
-"""The rate, the capacity the scheduler's clock accounts for every unit alike (scheduler.Sched.advance; also the
-differential checker's clock, tools/sched_oracle/declcheck/declsim.py). Pure arithmetic: no IR, no unit, no machine.
+"""The rate, the capacity the scheduler's clock accounts for every unit alike (scheduler.Sched.advance). Pure arithmetic: no IR, no unit, no machine.
 
 A RATE is a capacity a cycle (a port, a bus, an issue width, the bytes an output gives a cycle), in any measure (bytes,
 elements, instructions). An op states the amount it uses. The ops of one cycle share the cycle's capacity in the
