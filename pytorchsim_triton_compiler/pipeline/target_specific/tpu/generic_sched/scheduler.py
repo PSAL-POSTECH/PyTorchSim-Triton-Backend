@@ -1529,6 +1529,7 @@ class Sched:
         """Innermost constant-trip loops that drive one unit and change vtype in their body:
         retimed in place -- the pop side of iteration i runs in iteration i + L -- and kept as loops."""
         u = self.u
+        self.module, self.held_at = module, None        # what the units hold at each loop: read when first asked
         done = 0
         for o in list(u.walk(module.operation)):
             if o.name != "affine.for" or self.is_kept(o):
@@ -1761,6 +1762,45 @@ class Sched:
                     op_key(ops[k_[1]]), k_[0], got[k_], b_)
         return None
 
+    def entered(self, module):
+        """What the units hold and the states they are in where each block is entered, in the code as it stands:
+        ({block: (least, most)}, {block: [states]}), read by the walk verify() makes (entry_states keeps the same
+        for the blocks it places)."""
+        kept, self.entry_sm = getattr(self, "entry_sm", {}), {}
+        entries = {}
+        self.verify(module, entries)
+        states, self.entry_sm = self.entry_sm, kept
+        return entries, states
+
+    def retime_overfills(self, loop, ops, unit, order):
+        """Why the retimed `order` ([(trip, op index)], as retime_breaks takes it) asks `unit` to hold more than its
+        budget, or None. It starts from the most the unit holds where the loop is entered, not from an empty unit: a
+        lowering that pops its stream some inputs behind (lower_dot's lag) enters a loop with the unit already
+        full, and a pop moved to a later trip has no room to leave its results in."""
+        if self.held_at is None:
+            self.held_at = self.entered(self.module)
+        entries, states = self.held_at
+        body = loop.regions[0].blocks[0]
+        if body not in entries:
+            return None                 # a block the walk never enters
+        most = entries[body][1]
+        for start in states[body]:
+            held = {res: v for (u_, res), v in most.items() if u_ == unit}
+            state = start[unit] if unit in start else self.start_state(unit)
+            for t_, i in order:
+                r = role_of(ops[i])
+                if not r:
+                    continue
+                stp = self.step(ops[i], r, state)
+                state = stp["state"]
+                for _, res, d in self.deltas(r, stp):
+                    held[res] = held.get(res, 0) + d
+                    if d > 0 and held[res] > self.budget(unit, res) + 1e-9:
+                        return "%s of trip %d would find %s holding %s of %s (entered holding %s)" % (
+                            op_key(ops[i]), t_, self.label(unit, res), held[res], self.budget(unit, res),
+                            most.get((unit, res), 0))
+        return None
+
     def pipeline_plan(self, loop):
         """Reads only. A string: why this loop is left alone. A dict: everything pipeline_apply needs."""
         ir, u = self.ir, self.u
@@ -1865,6 +1905,9 @@ class Sched:
         why = self.retime_breaks(ops, unit, sim, order)
         if why:
             return "skip: retiming changes what the unit does: " + why
+        why = self.retime_overfills(loop, ops, unit, order)
+        if why:
+            return "skip: the unit has no room for the retimed trips: " + why
         return {"loop": loop, "body": body, "ops": ops, "term": term, "iv": iv, "carried": carried, "inb": inb,
                 "needed": sorted(needed), "lag": lag, "first": first, "step": step, "trips": trips, "nxt": nxt,
                 "note": "ok: unit %s lag %d trips %d need %d t_it %.1f %s" % (
@@ -1934,6 +1977,7 @@ class Sched:
         the pops of the trip's last groups, and all that follows from them, run at the start of the next
         trip, so the next trip's pushes fill their wait."""
         u = self.u
+        self.module, self.held_at = module, None        # unrolling made new blocks: read again
         for o in list(u.walk(module.operation)):
             if o.name != "affine.for" or self.is_kept(o) or "pytorchsim.unit_carried" in o.attributes:
                 continue
@@ -2032,6 +2076,9 @@ class Sched:
         why = self.retime_breaks(ops, unit, sim, order)
         if why:
             return "carry skip: retiming changes what the unit does: " + why
+        why = self.retime_overfills(loop, ops, unit, order)
+        if why:
+            return "carry skip: the unit has no room for the retimed trips: " + why
         return {"loop": loop, "body": body, "ops": ops, "iv": iv, "late": late, "needed": sorted(needed), "k": k,
                 "first": first, "step": step, "trips": trips, "nxt": nxt,
                 "note": "carry ok: unit %s %d groups late (want %d cap %d of %d, %d already) %d ops" % (
