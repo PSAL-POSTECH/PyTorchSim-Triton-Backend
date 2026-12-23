@@ -1,8 +1,7 @@
-"""schedule_unit_instructions pipelines an EUP loop whose pops write the buffer its pushes read when every trip
-reads and writes only its own elements (the same affine access, the step apart, no wider than the step),
-and keeps the order, saying why, when a trip may write what a later trip's push reads, when the EUP does
-not hold the groups in flight, or when the machine does not say what it holds. The tpu target's max_lmul
-bounds an exp's loop to the widest LMUL whose groups the EUP holds, and leaves it alone when every LMUL fits.
+"""schedule_unit_instructions unrolls an EUP loop and runs a trip's push ahead of earlier trips' pops where the trips
+touch their own elements, the EUP never holding more registers than its two queues; a read or a copy of what a trip
+writes stays after the write, and the pushes and the pops each keep their order. The tpu target's max_lmul bounds an
+exp's loop to the widest LMUL whose groups the EUP holds, and leaves it alone when every LMUL fits.
     python3 tests/passes/eup_pipeline_cases.py        exit 0 iff every case holds"""
 import os
 import sys
@@ -12,6 +11,7 @@ from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
+from pytorchsim_triton_compiler.contract import target as _target  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_math as lvf  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import schedule_unit_instructions as svs  # noqa: E402
@@ -38,62 +38,61 @@ def _loop(load, store):
 
 
 VLEN = 256
-# A group here is 32 f32 elements, 4 registers of VLEN bits; an EUP of HOLDS holds MIN_DEPTH + 1 groups, so a
-# loop is pipelined that deep.
-GROUP = 32 * 32 // VLEN
-HOLDS = (svs.MIN_DEPTH + 1) * GROUP
-DEPTH = svs.MIN_DEPTH
-
-
-class _Sub:
-    """A subtarget whose EUP holds `holds` registers (its queue; a pipeline of no stages), or says nothing (None)."""
-    def __init__(self, holds):
-        self.vlen_bits, self.vector_registers, self.gem5 = VLEN, 32, {}
-        self.cp = {} if holds is None else {svs.QUEUE_KEY: holds, svs.LATENCY_KEY: 0}
-
-
-def _sched(m, holds):
-    svs.schedule(m, svs.Machine(_Sub(holds)))
-
-
-def _schedule(body, holds=HOLDS):
-    with ir.Context() as ctx, ir.Location.unknown():
-        ctx.allow_unregistered_dialects = True
-        m = ir.Module.parse("module {\n" + body + "\n}\n")
-        _sched(m, holds)
-        ops = list(walk(m.operation))
-        pushes = sum(o.name == svs.PUSH for o in ops)
-        why = [ir.StringAttr(o.attributes[svs.EUP_PIPELINE]).value for o in ops
-               if o.name == "affine.for" and svs.EUP_PIPELINE in o.attributes]
-        return pushes, why
-
-
 IN_PLACE_LOAD = "affine.vector_load %m[%i] : memref<256xf32>, vector<32xf32>"
 IN_PLACE_STORE = "affine.vector_store %y, %m[%i] : memref<256xf32>, vector<32xf32>"
+TRIPS = 256 // 32
+READS = ("affine.vector_load", "vector.transfer_read")
+WRITES = ("affine.vector_store", "vector.transfer_write")
 
 
-def an_in_place_loop_whose_trips_touch_their_own_elements_is_pipelined():
-    pushes, why = _schedule(_loop(IN_PLACE_LOAD, IN_PLACE_STORE))
-    assert why == [] and pushes == 1 + DEPTH, (pushes, why)
-
-
-def _count(body, name, holds=HOLDS):
+def _scheduled(body, queue=None):
+    """The ops of `body`'s function in the order the pass leaves them on the v6e, or on one whose EUP queues are of
+    `queue` registers, as (name, ordinal among the ops of that name)."""
+    sub = _target.load("tpuv6e")
+    if queue is not None:
+        sub.cp[svs.QUEUE_KEY] = queue
     with ir.Context() as ctx, ir.Location.unknown():
         ctx.allow_unregistered_dialects = True
         m = ir.Module.parse("module {\n" + body + "\n}\n")
-        _sched(m, holds)
-        return sum(o.name == name for o in walk(m.operation))
+        svs.schedule(m, sub)
+        assert m.operation.verify()
+        assert not any(o.name == "affine.for" for o in walk(m.operation)), "a loop is left"
+        seen, out = {}, []
+        for o in walk(m.operation):
+            out.append((o.name, seen.setdefault(o.name, 0)))
+            seen[o.name] += 1
+        return out
 
 
-def a_stage0_value_read_after_the_pop_is_read_again_in_stage1():
-    # silu: x feeds the push and is divided by what the pop returns. Stage 1 reads x of its own trip again,
-    # so every trip's load runs twice -- once DEPTH trips ahead for the push, once beside its pop.
-    body = _loop(IN_PLACE_LOAD, "%z = arith.divf %x, %y : vector<32xf32>\n    "
-                 + IN_PLACE_STORE.replace("%y,", "%z,"))
-    pushes, why = _schedule(body)
-    assert why == [] and pushes == 1 + DEPTH, (pushes, why)
-    loads = _count(body, "affine.vector_load")
-    assert loads == 2 * (1 + DEPTH), loads
+def _in_flight(ops):
+    """The most pushes any pop finds not yet popped."""
+    most = now = 0
+    for name, _ in ops:
+        now += (name == svs.PUSH) - (name == svs.POP)
+        assert now >= 0, "a pop ahead of its push"
+        most = max(most, now)
+    return most
+
+
+def _each_read_follows_the_write_of_the_trip_before(ops):
+    reads = [k for k, (name, _) in enumerate(ops) if name in READS]
+    writes = [k for k, (name, _) in enumerate(ops) if name in WRITES]
+    assert len(reads) == len(writes) > 1, (len(reads), len(writes))
+    assert all(w < r for w, r in zip(writes, reads[1:])), ops
+
+
+def trips_that_touch_their_own_elements_overlap_in_the_eup():
+    ops = _scheduled(_loop(IN_PLACE_LOAD, IN_PLACE_STORE))
+    assert sum(name == svs.PUSH for name, _ in ops) == TRIPS, ops
+    assert _in_flight(ops) > 1, ops
+
+
+def the_eup_never_holds_more_than_its_two_queues():
+    # A push past the input and the output queue waits for a pop that comes after it (units/eup.py).
+    group = 32 * 32 // VLEN
+    for queue in (4, 8, 12):
+        most = _in_flight(_scheduled(_loop(IN_PLACE_LOAD, IN_PLACE_STORE), queue))
+        assert 1 < most * group <= 2 * queue, (most, group, queue)
 
 
 def _transfer_loop(shift):
@@ -119,52 +118,24 @@ def _transfer_loop(shift):
 }}'''
 
 
-def an_in_place_transfer_loop_whose_trips_touch_their_own_elements_is_pipelined():
-    # 64 a trip shifted by one is 32 elements a trip, the vector's width: no trip meets another's.
-    pushes, why = _schedule(_transfer_loop(1))
-    assert why == [] and pushes == 1 + DEPTH, (pushes, why)
+def a_transfer_loop_narrower_than_its_vector_keeps_each_read_after_the_write_before():
+    # Shifted by two a trip moves 16 elements and reads 32: a push ahead would read what a pop has yet to write.
+    _each_read_follows_the_write_of_the_trip_before(_scheduled(_transfer_loop(2)))
 
 
-def an_in_place_transfer_loop_narrower_than_its_vector_keeps_the_order():
-    # Shifted by two a trip moves 16 elements and reads 32: a push ahead would read what a pop writes.
-    pushes, why = _schedule(_transfer_loop(2))
-    assert pushes == 1 and why == ["a stage-1 write may share a buffer with a stage-0 read"], (pushes, why)
+def a_write_into_a_later_trips_elements_keeps_each_read_after_the_write_before():
+    _each_read_follows_the_write_of_the_trip_before(_scheduled(
+        _loop(IN_PLACE_LOAD, "affine.vector_store %y, %m[%i + 16] : memref<256xf32>, vector<32xf32>")))
 
 
-def a_write_into_a_later_trips_elements_keeps_the_order():
-    pushes, why = _schedule(_loop(IN_PLACE_LOAD,
-                                  "affine.vector_store %y, %m[%i + 16] : memref<256xf32>, vector<32xf32>"))
-    assert pushes == 1 and why == ["a stage-1 write may share a buffer with a stage-0 read"], (pushes, why)
-
-
-def a_read_wider_than_the_step_keeps_the_order():
-    body = _loop("affine.vector_load %m[%i] : memref<256xf32>, vector<64xf32>", IN_PLACE_STORE)
-    body = body.replace("%x = affine.vector_load %m[%i] : memref<256xf32>, vector<64xf32>",
-                        "%w = affine.vector_load %m[%i] : memref<256xf32>, vector<64xf32>\n"
-                        "    %x = vector.extract_strided_slice %w {offsets = [0], sizes = [32], strides = [1]}"
-                        " : vector<64xf32> to vector<32xf32>")
-    pushes, why = _schedule(body)
-    assert pushes == 1 and why == ["a stage-1 write may share a buffer with a stage-0 read"], (pushes, why)
-
-
-def a_push_that_reads_its_own_trips_pop_keeps_the_order():
-    """exp of a log (lrn's pow): run ahead, the second push's pop would take the first push of a later trip."""
-    body = _loop(IN_PLACE_LOAD, '''"pytorchsim_tpu.eup.push"(%y) : (vector<32xf32>) -> ()
+def a_push_that_reads_its_own_trips_pop_follows_it():
+    """exp of a log (lrn's pow): a trip's second push takes its first pop, which run in the order the EUP answers."""
+    ops = _scheduled(_loop(IN_PLACE_LOAD, '''"pytorchsim_tpu.eup.push"(%y) : (vector<32xf32>) -> ()
     %z = "pytorchsim_tpu.eup.pop"() : () -> vector<32xf32>
-    ''' + IN_PLACE_STORE.replace("%y,", "%z,"))
-    pushes, why = _schedule(body, holds=2 * HOLDS)
-    assert pushes == 2 and len(why) == 1 and "its own trip" in why[0], (pushes, why)
-
-
-def an_eup_that_holds_one_register_less_keeps_the_order():
-    pushes, why = _schedule(_loop(IN_PLACE_LOAD, IN_PLACE_STORE), holds=HOLDS - 1)
-    assert pushes == 1 and why == [f"the EUP would hold {HOLDS} registers at a pop, more than the "
-                                   f"{HOLDS - 1} it holds"], (pushes, why)
-
-
-def a_machine_that_does_not_say_what_the_eup_holds_keeps_the_order():
-    pushes, why = _schedule(_loop(IN_PLACE_LOAD, IN_PLACE_STORE), holds=None)
-    assert pushes == 1 and len(why) == 1 and svs.QUEUE_KEY in why[0] and svs.LATENCY_KEY in why[0], why
+    ''' + IN_PLACE_STORE.replace("%y,", "%z,")))
+    assert sum(name == svs.PUSH for name, _ in ops) == 2 * TRIPS, ops
+    for trip in range(TRIPS):
+        assert ops.index((svs.POP, 2 * trip)) < ops.index((svs.PUSH, 2 * trip + 1)) < ops.index((svs.POP, 2 * trip + 1))
 
 
 def _bound(holds):
@@ -262,7 +233,7 @@ def an_exp_of_a_difference_the_loop_makes_keeps_the_subtraction_and_the_product(
 
 def a_copy_out_of_what_a_trip_stored_stays_after_the_store():
     # Each trip stores its pop into a staging buffer and copies that out, as a template's epilogue transfers its
-    # output: the pipelined body must keep the copy after the store, or it sends what the store has not written.
+    # output: the schedule must keep the copy after the store, or it sends what the store has not written.
     body = """func.func @f(%d: memref<256xf32>) {
   %m = memref.alloc() : memref<256xf32>
   %s = memref.alloc() : memref<32xf32>
@@ -276,19 +247,17 @@ def a_copy_out_of_what_a_trip_stored_stays_after_the_store():
   }
   return
 }"""
-    with ir.Context() as ctx, ir.Location.unknown():
-        ctx.allow_unregistered_dialects = True
-        m = ir.Module.parse("module {\n" + body + "\n}\n")
-        _sched(m, HOLDS)
-        loops = [o for o in walk(m.operation) if o.name == "affine.for"]
-        assert len(loops) == 1 and svs.EUP_PIPELINE not in loops[0].attributes, [str(o) for o in loops]
-        names = [o.operation.name for o in loops[0].regions[0].blocks[0].operations]
-        assert names.index("memref.copy") > names.index("affine.vector_store"), names
+    ops = _scheduled(body)
+    stores = [k for k, (name, _) in enumerate(ops) if name == "affine.vector_store"]
+    copies = [k for k, (name, _) in enumerate(ops) if name == "memref.copy"]
+    assert len(stores) == len(copies) == TRIPS, ops
+    # one staging buffer: store, copy, store, copy
+    assert sorted(stores + copies) == [x for pair in zip(stores, copies) for x in pair], ops
 
 
 def a_read_of_what_a_trip_stored_stays_after_the_store():
     # Each trip stores a partial into a staging buffer and reads it back to add the next, as a template's
-    # epilogue sums the K chunks of two MXUs: the pipelined body must keep that read after the store.
+    # epilogue sums the K chunks of two MXUs: the schedule must keep that read after the store.
     body = """func.func @f() {
   %m = memref.alloc() : memref<256xf32>
   %s = memref.alloc() : memref<32xf32>
@@ -308,28 +277,20 @@ def a_read_of_what_a_trip_stored_stays_after_the_store():
         ctx.allow_unregistered_dialects = True
         m = ir.Module.parse("module {\n" + body + "\n}\n")
         staging = [o for o in walk(m.operation) if o.name == "memref.alloc"][1].results[0]
-        _sched(m, HOLDS)
-        loops = [o for o in walk(m.operation) if o.name == "affine.for"]
-        assert len(loops) == 1 and svs.EUP_PIPELINE not in loops[0].attributes, [str(o) for o in loops]
-        body_ops = [o.operation for o in loops[0].regions[0].blocks[0].operations]
-        on = [i for i, o in enumerate(body_ops) if staging in list(o.operands)]
-        kinds = [body_ops[i].name for i in on]
-        assert kinds == ["affine.vector_store", "affine.vector_load"], kinds
+        svs.schedule(m, _target.load("tpuv6e"))
+        kinds = [o.name for o in walk(m.operation) if staging in list(o.operands)]
+        assert kinds == ["affine.vector_store", "affine.vector_load"] * TRIPS, kinds
 
 
 CASES = [an_exp_goes_to_the_eup_on_a_machine_that_states_it,
          an_exp_of_a_difference_the_loop_does_not_make_is_one_fma_and_no_subtraction,
          an_exp_of_a_difference_the_loop_makes_keeps_the_subtraction_and_the_product,
          an_exp_stays_on_vcix_v_iv_on_a_machine_that_does_not_and_says_why,
-         an_in_place_loop_whose_trips_touch_their_own_elements_is_pipelined,
-         a_stage0_value_read_after_the_pop_is_read_again_in_stage1,
-         an_in_place_transfer_loop_whose_trips_touch_their_own_elements_is_pipelined,
-         an_in_place_transfer_loop_narrower_than_its_vector_keeps_the_order,
-         a_write_into_a_later_trips_elements_keeps_the_order,
-         a_read_wider_than_the_step_keeps_the_order,
-         a_push_that_reads_its_own_trips_pop_keeps_the_order,
-         an_eup_that_holds_one_register_less_keeps_the_order,
-         a_machine_that_does_not_say_what_the_eup_holds_keeps_the_order,
+         trips_that_touch_their_own_elements_overlap_in_the_eup,
+         the_eup_never_holds_more_than_its_two_queues,
+         a_transfer_loop_narrower_than_its_vector_keeps_each_read_after_the_write_before,
+         a_write_into_a_later_trips_elements_keeps_each_read_after_the_write_before,
+         a_push_that_reads_its_own_trips_pop_follows_it,
          the_widest_lmul_the_eup_holds_bounds_an_exp_loop,
          an_eup_that_holds_every_lmul_or_says_nothing_leaves_the_loop_alone,
          a_copy_out_of_what_a_trip_stored_stays_after_the_store,
