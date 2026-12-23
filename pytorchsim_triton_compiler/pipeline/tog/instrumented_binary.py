@@ -16,8 +16,8 @@ CYCLE_BIN = "cycle_bin"
 FILENAME = "timing-cycle.json"
 
 
-def build_cycle_binary(ctx, manifest, out=CYCLE_BIN):
-    """Lower the marker-annotated sample IR to a gem5-runnable binary: the post-vcix IR cut to one
+def build_cycle_binary(ctx, stamped, out=CYCLE_BIN):
+    """Lower the marker-annotated sample IR, in file `stamped`, to a gem5-runnable binary: the post-vcix IR cut to one
     sample tile, then the codegen's PASSES with the DMA erased (both in memory, each IR written to
     passes/tog/ with pass dumps on), then the codegen step's build_elf."""
     from mlir.ir import Context, Location, Module
@@ -40,7 +40,7 @@ def build_cycle_binary(ctx, manifest, out=CYCLE_BIN):
     mlir_ctx.allow_unregistered_dialects = True
     with mlir_ctx, Location.unknown():
         with timer.PROF.step("sample-ir"):
-            with open(kernel_object.artifact(ctx.workdir, "stamped_ir", manifest=manifest)) as fh:
+            with open(stamped) as fh:
                 module = Module.parse(fh.read())
             build_tog_and_mutate(module)
             dump(SAMPLE_DUMP, module)
@@ -56,7 +56,6 @@ def build_cycle_binary(ctx, manifest, out=CYCLE_BIN):
         wrap_c=ctx.path("codegen/cycle-wrapper.c"),
         elf=ctx.path(out),
         single_program=True)
-    kernel_object.add_artifact(manifest, "cycle_elf", os.path.basename(elf))
     return elf
 
 
@@ -77,8 +76,10 @@ def main(argv):
     try:
         with timer.PROF.stage("cycle-binary"):
             manifest = kernel_object.read(args.workdir)
-            print(build_cycle_binary(Ctx(spec, args.spec, args.workdir), manifest,
-                                     out=args.out))
+            elf = build_cycle_binary(Ctx(spec, args.spec, args.workdir),
+                                     kernel_object.artifact(args.workdir, "stamped_ir", manifest=manifest), out=args.out)
+            print(elf)
+            kernel_object.add_artifact(manifest, "cycle_elf", os.path.basename(elf))
             kernel_object.save(args.workdir, manifest)
     finally:
         timer.PROF.write(os.path.join(os.path.abspath(args.workdir), FILENAME))

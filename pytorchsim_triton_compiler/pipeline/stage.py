@@ -149,11 +149,12 @@ def _write_dump(path, module):
 class Ctx:
     """One compile: the kernel, its workdir and log."""
 
-    def __init__(self, spec, kernel_path, workdir, verbose=False):
+    def __init__(self, spec, kernel_path, workdir, verbose=False, forks=False):
         self.spec = spec
         self.kernel_path = os.path.abspath(kernel_path)
         self.workdir = os.path.abspath(workdir)
         self.verbose = verbose
+        self.forks = forks      # whether parts of it may be done beside each other (beside.py)
         self.dump_passes = dump_passes_asked()  # each pass's IR to passes/<layer>/
         self.grid_bound = tuple(getattr(spec, "grid", ()))  # the size per axis the compile assumes
         self.module = None  # the module the stage's passes ran over, while its run executes

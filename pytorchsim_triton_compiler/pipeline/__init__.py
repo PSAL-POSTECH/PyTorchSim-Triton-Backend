@@ -15,6 +15,7 @@ module loads no MLIR -- `doctor` must work on a toolchain that cannot.
 A run a stage stops leaves contract/failure's FILE in the workdir, saying why by the type of what it
 raised; any other run leaves none."""
 import contextlib
+import fnmatch
 import gc
 import glob
 import importlib
@@ -25,6 +26,7 @@ import time
 
 from ..contract import failure, machine
 from . import stats, timer
+from .beside import take_or_do
 from ..contract.stage_error import ExpectIrMismatch, SpadOverflow, StageError
 from ..contract.stop import Reason, Refusal
 from .stage import Ctx
@@ -247,13 +249,13 @@ def _spell(op):
     return " or ".join(op) if isinstance(op, tuple) else op
 
 
-def _check_expect_ir(ctx, stage, done):
+def _check_expect_ir(ctx, stage, done, unfinished=()):
     """The spec's expect_ir counts of the IR written so far, on every target; the keys `_unchecked_keys` names are
-    in `done` from the start."""
+    in `done` from the start. `unfinished`: globs of what a step beside this one is still writing."""
     if os.environ.get("PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR"):
         return
     for fname, counts in _expect_ir(ctx.spec).items():
-        if fname in done:
+        if fname in done or any(fnmatch.fnmatch(fname, glob_) for glob_ in unfinished):
             continue
         path = _the_artifact_named(ctx.workdir, fname)
         if path is None:
@@ -320,12 +322,13 @@ def _rare_gc():
 
 @_rare_gc()
 def run(spec, kernel_path, workdir, from_stage="triton-compile", to_stage=None,
-        verbose=False, breakdown=False, tog=False):
-    """Drive the stages, then leave `timing.json` in the workdir either way."""
+        verbose=False, breakdown=False, tog=False, forks=False):
+    """Drive the stages, then leave `timing.json` in the workdir either way. `forks`: this process is the compile's own
+    and may fork (beside.py)."""
     timer.PROF.label = spec.name
     try:
         return _run_stages(spec, kernel_path, workdir, from_stage=from_stage,
-                           to_stage=to_stage, verbose=verbose, tog=tog)
+                           to_stage=to_stage, verbose=verbose, tog=tog, forks=forks)
     finally:
         timer.PROF.write(os.path.join(os.path.abspath(workdir), timer.FILENAME))
         if breakdown or timer.want_report():
@@ -348,13 +351,13 @@ def _plan(from_stage, to_stage, tog):
 
 
 def _run_stages(spec, kernel_path, workdir, from_stage="triton-compile", to_stage=None,
-                verbose=False, tog=False):
+                verbose=False, tog=False, forks=False):
     """The subtarget's target, loaded and made before any stage: one without what every kernel needs (Target's
     abstract members) refuses the run here, naming what it lacks, not in the kernel that first needs it."""
     from .target_specific import target
     _check_expect_stop(spec)
     target(machine.subtarget())
-    ctx = Ctx(spec, kernel_path, workdir, verbose=verbose)
+    ctx = Ctx(spec, kernel_path, workdir, verbose=verbose, forks=forks)
     if any(f.startswith("passes/") and not f.startswith("passes/1-") for f in _expect_ir(spec)):
         ctx.dump_passes = True
     open(ctx.log_path, "w").close()
@@ -374,35 +377,47 @@ def _run_stages(spec, kernel_path, workdir, from_stage="triton-compile", to_stag
     checked_ir = set(unchecked)
     for fname, why in sorted(unchecked.items()):
         ctx.log(f"[expect_ir] {fname}: {why}, not checked on this run")
-    for name in todo:
-        st = stage_of(name)
-        shown_name = name if st in (None, name) else f"{st}:{name}"
-        label = (f"[{STAGES.index(st) + 1}/{len(STAGES)}] {shown_name:<23}"
-                 if st else f"[  extra  ] {shown_name:<23}")
-        t0 = time.time()
-        try:
-            with timer.PROF.stage(name):
-                artifact = STAGE_FN[name](ctx)
-                _check_expect_ir(ctx, name, checked_ir)
-        except StageError as e:
-            dt = time.time() - t0
-            _write_failure(ctx, name, e)
-            if _stops_as_declared(spec, name, e):
-                return _report_stopped(spec, label, name, dt, str(e))
-            _report_failure(ctx, spec, kernel_path, label, name, dt, e)
-            return False
-        except Exception as e:  # noqa: BLE001
-            dt = time.time() - t0
-            _write_failure(ctx, name, e)
-            if _stops_as_declared(spec, name, e):
-                return _report_stopped(spec, label, name, dt,
-                                       f"{type(e).__name__}: {str(e).splitlines()[0][:200]}")
-            _report_failure(ctx, spec, kernel_path, label, name, dt, None)
-            return False
+    ahead = None        # the tog step, begun beside codegen
+    try:
+        for name in todo:
+            st = stage_of(name)
+            shown_name = name if st in (None, name) else f"{st}:{name}"
+            label = (f"[{STAGES.index(st) + 1}/{len(STAGES)}] {shown_name:<23}"
+                     if st else f"[  extra  ] {shown_name:<23}")
+            t0 = time.time()
+            if ctx.forks and name == "codegen" and todo[todo.index(name) + 1:][:1] == ["tog"]:
+                ahead = stage_module("tog").start_beside(ctx)
+            try:
+                with timer.PROF.stage(name):
+                    if name == "tog":
+                        artifact = take_or_do(ahead, ctx, lambda: STAGE_FN[name](ctx))
+                    else:
+                        artifact = STAGE_FN[name](ctx)
+                    _check_expect_ir(ctx, name, checked_ir, ahead.writes if ahead and name == "codegen" else ())
+            except StageError as e:
+                dt = time.time() - t0
+                _write_failure(ctx, name, e)
+                if _stops_as_declared(spec, name, e):
+                    return _report_stopped(spec, label, name, dt, str(e))
+                _report_failure(ctx, spec, kernel_path, label, name, dt, e)
+                return False
+            except Exception as e:  # noqa: BLE001
+                dt = time.time() - t0
+                _write_failure(ctx, name, e)
+                if _stops_as_declared(spec, name, e):
+                    return _report_stopped(spec, label, name, dt,
+                                           f"{type(e).__name__}: {str(e).splitlines()[0][:200]}")
+                _report_failure(ctx, spec, kernel_path, label, name, dt, None)
+                return False
 
-        dt = time.time() - t0
-        shown = os.path.relpath(str(artifact), ctx.workdir) if artifact else ""
-        print(f"{label} ok    ({dt:.1f}s)  {STAGE_DESC[name]:<45} {shown}")
+            if ahead and name == "codegen":
+                ahead.go()
+            dt = time.time() - t0
+            shown = os.path.relpath(str(artifact), ctx.workdir) if artifact else ""
+            print(f"{label} ok    ({dt:.1f}s)  {STAGE_DESC[name]:<45} {shown}")
+    finally:
+        if ahead:
+            ahead.stop()
 
     return _report_finished(ctx, spec, todo, whole, checked_ir)
 
