@@ -8,8 +8,8 @@ from ....contract import machine
 from ... import toolchain
 from ....contract import kernel_object
 from ....contract.stage_error import SpadOverflow, StageError
-from ...stage import run_tool
-from . import lane_moves
+from ...stage import lapper, run_tool
+from . import lane_moves, order_allocated
 from .. import c_driver
 from . import wrapper
 
@@ -122,7 +122,22 @@ wrapper and its runtime put before it in the link, whatever the instruction cach
 
 LLC_SCHEDULE_FLAGS = ("-enable-misched=false", "-enable-post-misched=false", "-pre-RA-sched=source")
 """llc keeps the instructions in the order the IR gives them: the target's schedule passes order them for the core,
-which llc's own schedulers, knowing nothing of it, would undo."""
+which llc's own schedulers, knowing nothing of it, would undo. What llc adds with the registers, order_allocated
+places."""
+
+
+def _compile(ctx, stage, common, ll, obj):
+    """LLVM IR -> object: llc up to its last scheduler, the allocated instructions ordered for the core, llc's rest."""
+    allocated, ordered = f"{obj}.allocated.mir", f"{obj}.ordered.mir"
+    run_tool(ctx, stage, [toolchain.LLC, *common, f"-stop-before={order_allocated.PASS}", ll, "-o", allocated])
+    lap = lapper()
+    with open(allocated) as f:
+        mir = order_allocated.order(f.read(), machine.subtarget())
+    with open(ordered, "w") as f:
+        f.write(mir)
+    lap("order-allocated-instructions")
+    run_tool(ctx, stage, [toolchain.LLC, *common, f"-start-before={order_allocated.PASS}", ordered,
+                          "-filetype=obj", "-o", obj])
 
 
 def build_elf(ctx, stage, tag, lowered, ll, obj, wrap_c, elf, single_program=False):
@@ -133,8 +148,8 @@ def build_elf(ctx, stage, tag, lowered, ll, obj, wrap_c, elf, single_program=Fal
     toolchain.check_llc_honours(t)
     common = ["-relocation-model=pic", f"-march={t.llc_march()}", "-O3", "--stack-size-section",
               f"-align-all-functions={KERNEL_ALIGNMENT_LOG2}",
-              f"-mattr={t.llc_mattr()}", f"--riscv-v-vector-bits-max={t.vlen_bits}", *LLC_SCHEDULE_FLAGS, ll]
-    run_tool(ctx, stage, [toolchain.LLC, *common, "-filetype=obj", "-o", obj])
+              f"-mattr={t.llc_mattr()}", f"--riscv-v-vector-bits-max={t.vlen_bits}", *LLC_SCHEDULE_FLAGS]
+    _compile(ctx, stage, common, ll, obj)
     lane_moves.refuse_lane_moves(obj, stage)
 
     records = _write_wrapper(ctx, stage, tag, lowered, wrap_c, single_program)
