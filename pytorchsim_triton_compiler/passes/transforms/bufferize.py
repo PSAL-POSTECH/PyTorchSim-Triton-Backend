@@ -6,7 +6,7 @@ in front of it included) are stamped PREFETCH_OPERAND for pytorchsim-plan-copy-n
 that changes no op."""
 
 from ...dialect.pytorchsim import effects_on
-from ..utils.bank_layout import SPAD_SPACE, in_scratchpad
+from ..utils.bank_layout import MADE_IN_TRIP, SPAD_SPACE, TRIP, in_scratchpad
 from ..utils.ir_utils import (
     CONDITION_VALUES, DOT_OP, FOR_ARGS, FOR_INITS, elem_type, funcs, get_condition_forwarded, indexing_maps,
     is_memref, is_view, iterator_types, view_source, name_of, op_of, operand_segments, parallel_iterator,
@@ -779,15 +779,34 @@ def _apply_spad_encoding(module):
 
 def _place_allocs_at_entry(module):
     """Every buffer bufferize allocated at the top of its function's entry block, each one moved ahead of the
-    last: the one storage each had as a global, in the order those had; every alias of one a view."""
+    last: the one storage each had as a global, in the order those had; every alias of one a view. One made in
+    a loop keeps the number of that loop (MADE_IN_TRIP)."""
+    trips = 0
     for func in funcs(module):
         entry = func.operation.regions[0].blocks[0]
         for op in _get_allocs(func):
             _refuse_a_hoist(op)
+            trips = _mark_trip(op, func, trips)
             first = entry.operations[0].operation
             if first != op:
                 op.move_before(first)
             _check_aliases_are_views(op.results[0])
+
+
+def _mark_trip(op, func, trips):
+    """MADE_IN_TRIP on `op`, an alloc that stands in a loop of `func`, and the innermost such loop's number on the
+    loop (TRIP); the numbers given so far."""
+    from mlir.ir import IntegerAttr, IntegerType
+    loop = op_of(op.operation.parent)
+    while loop != func.operation and loop.name not in _LOOPS:
+        loop = op_of(loop.parent)
+    if loop == func.operation:
+        return trips
+    if TRIP not in loop.attributes:
+        loop.attributes[TRIP] = IntegerAttr.get(IntegerType.get_signless(64), trips)
+        trips += 1
+    op.attributes[MADE_IN_TRIP] = loop.attributes[TRIP]
+    return trips
 
 
 def _get_allocs(func):
