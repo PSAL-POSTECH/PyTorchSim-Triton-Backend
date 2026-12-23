@@ -86,6 +86,28 @@ def a_block_argument_carrying_a_distributed_row_is_variant_inside_its_loop():
     assert len(got) == 1 and "lane-variant" in got[0], got
 
 
+def a_row_carried_beside_them_leaves_a_loops_count_and_its_other_values_uniform():
+    """Breaks if one VARIANT value carried by an scf.for makes its induction variable, or a value carried
+    beside it, VARIANT: a trip's page numbers could not be read into a one-bank buffer."""
+    got = _whys(_func(f"%d: {D}, %u: {U}, %w: {U}, %n: index", """
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %z = arith.constant dense<0.0> : vector<16xf32>
+  %r:2 = scf.for %i = %c0 to %n step %c1 iter_args(%a = %z, %b = %z) -> (vector<16xf32>, vector<16xf32>) {
+    %v = affine.vector_load %d[0, 0] : memref<128x16xf32, 1>, vector<16xf32>
+    %x = arith.addf %a, %v : vector<16xf32>
+    %k = arith.index_cast %i : index to i32
+    %f = arith.sitofp %k : i32 to f32
+    %g = vector.broadcast %f : f32 to vector<16xf32>
+    %y = arith.addf %b, %g : vector<16xf32>
+    affine.vector_store %g, %u[0, 0] : memref<1x16xf32, 1>, vector<16xf32>
+    scf.yield %x, %y : vector<16xf32>, vector<16xf32>
+  }
+  affine.vector_store %r#1, %w[%c0, %c0] : memref<1x16xf32, 1>, vector<16xf32>
+  affine.vector_store %r#0, %w[%c0, %c0] : memref<1x16xf32, 1>, vector<16xf32>"""))
+    assert len(got) == 1 and "lane-variant vector<16xf32>" in got[0], got
+
+
 def the_lane_index_is_variant_and_a_register_position_is_not():
     """Breaks if an op of no operands and no effects is proven UNIFORM whatever it is: lane_id is
     one, and its value is the lane that runs it."""
@@ -205,6 +227,7 @@ CASES = [a_row_of_a_distributed_buffer_stored_into_a_uniform_one_is_refused,
          what_a_uniform_buffer_holds_computes_a_uniform_value_through_a_loop,
          a_loop_carrying_a_distributed_row_hands_back_a_variant_value,
          a_block_argument_carrying_a_distributed_row_is_variant_inside_its_loop,
+         a_row_carried_beside_them_leaves_a_loops_count_and_its_other_values_uniform,
          the_lane_index_is_variant_and_a_register_position_is_not,
          a_value_out_of_a_unit_state_is_variant,
          a_buffer_copy_from_a_distributed_row_into_a_uniform_buffer_is_refused,

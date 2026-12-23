@@ -5,7 +5,7 @@ reads such a bank."""
 
 from ...dialect.pytorchsim import effects_on, is_lane_variant, is_memory_effect_free
 from ..utils.bank_layout import EVERY_LANE, DISTRIBUTED_REDUCTION_OP, in_scratchpad, is_uniform
-from ..utils.ir_utils import funcs, is_memref, op_of, values, walk
+from ..utils.ir_utils import FOR_ARGS, FOR_INITS, funcs, is_memref, op_of, values, walk
 from .. import pass_name
 
 NAME = pass_name(__name__)
@@ -61,8 +61,13 @@ def _is_uniform_value(v, uniform):
 def _proven(v, uniform):
     from mlir.ir import BlockArgument
     if isinstance(v, BlockArgument):
-        return _region_inputs_uniform(op_of(v.owner.owner), uniform)
+        o = op_of(v.owner.owner)
+        if o.name == "scf.for":
+            return _for_value_uniform(o, v.arg_number - FOR_ARGS, uniform)
+        return _region_inputs_uniform(o, uniform)
     o = op_of(v.owner)
+    if o.name == "scf.for":
+        return _for_value_uniform(o, v.result_number, uniform)
     if len(o.regions):
         return _region_inputs_uniform(o, uniform)
     if not all(_is_uniform_value(x, uniform) for x in o.operands):
@@ -78,6 +83,15 @@ def _proven(v, uniform):
         return False
     return all(not e or (e == frozenset({"read"}) and is_memref(x) and _reads_the_same(x))
                for x, e in effects.items())
+
+
+def _for_value_uniform(loop, n, uniform):
+    """What decides an scf.for's trips, its bounds and step, is UNIFORM, and so are carried value `n`'s init and
+    yield (n < 0: the induction variable, which nothing carried reaches)."""
+    given = list(loop.operands)[:FOR_INITS]
+    if n >= 0:
+        given += [loop.operands[FOR_INITS + n], list(loop.regions[0].blocks[0].operations)[-1].operands[n]]
+    return all(_is_uniform_value(x, uniform) for x in given)
 
 
 def _region_inputs_uniform(o, uniform):
