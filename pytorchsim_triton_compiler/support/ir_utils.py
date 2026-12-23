@@ -130,8 +130,8 @@ def int_array(a):
 def view_source(o):
     """The buffer `o` is a view of in its own memory space (its ViewLikeOpInterface source), or None:
     `o` is no view, casts into another space, or is None or a block."""
-    o = getattr(op_of(o), "opview", None) if o is not None else None
-    if o is None or not is_view_like(o):
+    o = op_of(o) if o is not None else None
+    if not isinstance(o, Operation) or not is_view_like(o):
         return None
     dests = [r for r in o.results if view_root(r) != r]
     if not dests:
@@ -149,12 +149,12 @@ def is_view(o):
 
 def is_get_global(o):
     """Is `o` a memref.get_global, the name a function gives a module's memref.global? None is none."""
-    return o is not None and isinstance(op_of(o).opview, memref.GetGlobalOp)
+    return o is not None and op_of(o).name == memref.GetGlobalOp.OPERATION_NAME
 
 
 def is_global(o):
     """Is `o` a memref.global, a buffer the module declares? None is none."""
-    return o is not None and isinstance(op_of(o).opview, memref.GlobalOp)
+    return o is not None and op_of(o).name == memref.GlobalOp.OPERATION_NAME
 
 
 def name_of(x):

@@ -43,15 +43,18 @@ def audit(module, vectorlane):
     proven to leave its slot."""
     checked, unknown, outside = 0, [], []
     for func in funcs(module):
-        known = _Ranges(func)
+        known, slots = _Ranges(func), {}        # buffer -> its slot's bytes, None where it is no allocation
         for op in walk(func.operation):
             for what, v, span in _accesses(op, known, vectorlane):
                 root = view_root(v)
-                if span is None or not _is_allocated(root):
+                if root not in slots:
+                    slots[root] = _slot_bytes(root, vectorlane) if _is_allocated(root) else None
+                slot = slots[root]
+                if span is None or slot is None:
                     unknown.append((op, what))
                     continue
-                slot = _slot_bytes(root, vectorlane)
-                lo, hi = span[0] * elem_bytes(_elem(v)), span[1] * elem_bytes(_elem(v))
+                width = elem_bytes(_elem(v))
+                lo, hi = span[0] * width, span[1] * width
                 if lo < 0 or hi > slot:
                     outside.append((op, what, lo, hi, slot))
                 else:
