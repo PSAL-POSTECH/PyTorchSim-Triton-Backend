@@ -2765,7 +2765,8 @@ class Sched:
         for i, o in enumerate(ops):
             r = role.get(i)
             pr = pure_role(o) if not r else None
-            ar = async_role(o)
+            ar = f["asyn"][i]
+            types = [x.type for x in o.results]
             region = len(o.regions) > 0
             t = g.touch[i]
             noinst = self.no_instruction(o)
@@ -2785,7 +2786,7 @@ class Sched:
                 c_ = self.slot_class(o)
                 cls = ("load" if o.name in LOADS else "store") if c_ == "vmem" else c_
                 k = self.micro_ops(o)
-                lat = ceil(self.lul or 0) if o.name in LOADS else int(self.result_latency(o) or 0)
+                lat = ceil(self.lul or 0) if o.name in LOADS else int(f["rlat"][i] or 0)
             # a region op is a boundary of the order and gets no virtual cycle (critical.order_block): no duration
             # is asked of the clock for it
             span = 0
@@ -2801,14 +2802,14 @@ class Sched:
             # again at each use
             m["noinst"][i] = noinst and not settles
             m["const"][i] = (noinst and not len(o.operands) and t.nothing and t.life is None
-                             and not any(is_buffer(x.type) for x in o.results))
+                             and not any(map(is_buffer, types)))
             m["cls"][i], m["mops"][i], m["lat"][i] = cls, k, lat
             # A transfer of an argument the graph keeps on chip at no charge (Ctx.kept_on_chip) is no async op of
             # the order: no engine works for it and the TOG holds no transfer there, so nothing waits for it. It stays
             # an op of one slot with its dependences as they are -- what writes the buffer it reads comes before it,
             # what writes that buffer again after it -- as edges of order.
-            free = ar is not None and self.ctx.kept_on_chip(o)
-            m["role"][i], m["asyn"][i] = (r[0], r[1]) if r else None, ar is not None and not free
+            free = ar and self.ctx.kept_on_chip(o)
+            m["role"][i], m["asyn"][i] = (r[0], r[1]) if r else None, ar and not free
             m["async_lat"][i] = ceil(self.async_latency(o)) if (ar and not free) else 0
             m["push_delay"][i] = max(ceil(stp["delay"]), use_cycles(unit, stp)) if (r and r[1] == "push") else 0
             m["holds"][i] = [(k_, c_, a_) for k_, c_, a_ in held]
@@ -2824,9 +2825,9 @@ class Sched:
             m["vt"][i] = tuple(vt) if vt else None
             m["load"][i] = o.name in LOADS
             m["store"][i] = o.name in self.VMEM and o.name not in LOADS
-            m["mask"][i] = any((self.vec(x.type) or (0,))[0] == 1 for x in o.results)
+            m["mask"][i] = any((self.vec(x) or (0,))[0] == 1 for x in types)
             m["vector"][i] = bool(vt) or f["regs"][i] > 0 or cls == "unit"
-            m["result"][i] = len(o.results) > 0
+            m["result"][i] = len(types) > 0
             m["assoc"][i] = ACCUMULATES.get(o.name) or (SCALAR_ACCUMULATES.get(o.name) if not vt else None)
         keys = sorted({(a[0], a[1]) for i in amt for a in amt[i]})
         m.update(f["holdings"])

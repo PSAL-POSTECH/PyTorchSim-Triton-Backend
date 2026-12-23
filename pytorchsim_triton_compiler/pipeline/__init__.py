@@ -14,6 +14,8 @@ module loads no MLIR -- `doctor` must work on a toolchain that cannot.
 
 A run a stage stops leaves contract/failure's FILE in the workdir, saying why by the type of what it
 raised; any other run leaves none."""
+import contextlib
+import gc
 import glob
 import importlib
 import os
@@ -301,6 +303,22 @@ def _write_failure(ctx, name, e):
 # --------------------------------------------------------------------------
 # Driving the stages
 # --------------------------------------------------------------------------
+GC_AFTER = 100_000
+
+
+@contextlib.contextmanager
+def _rare_gc():
+    """The cycle collector runs once GC_AFTER objects are made instead of Python's 700: a compile makes millions that
+    live as long as their stage and few cycles, and each run walks those that live."""
+    first, *rest = gc.get_threshold()
+    gc.set_threshold(max(first, GC_AFTER) if first else 0, *rest)
+    try:
+        yield
+    finally:
+        gc.set_threshold(first, *rest)
+
+
+@_rare_gc()
 def run(spec, kernel_path, workdir, from_stage="triton-compile", to_stage=None,
         verbose=False, breakdown=False, tog=False):
     """Drive the stages, then leave `timing.json` in the workdir either way."""

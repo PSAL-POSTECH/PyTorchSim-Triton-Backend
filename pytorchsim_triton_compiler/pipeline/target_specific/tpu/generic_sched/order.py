@@ -92,7 +92,9 @@ class Effects:
     """The effect query. `sched`: the scheduler.Sched whose declarations and alias facts it reads."""
 
     def __init__(self, sched):
-        self.s = sched
+        from .....dialect.pytorchsim import effects_list
+        from .....support.tts_access import is_buffer
+        self.s, self.effects_list, self.is_buffer = sched, effects_list, is_buffer
         self.kept = None        # op -> whole(op); None: not kept, as ops are made and erased and a new one may be
                                 # taken for one gone
 
@@ -123,8 +125,7 @@ class Effects:
 
     def own(self, op, memo):
         """touches() of `op` without its regions. memo None: no range is read."""
-        from .....dialect.pytorchsim import effects_list
-        from .....support.tts_access import is_buffer
+        effects_list, is_buffer = self.effects_list, self.is_buffer
         t = Touch()
         stated = effects_list(op)
         declared = self.s.declared(op)

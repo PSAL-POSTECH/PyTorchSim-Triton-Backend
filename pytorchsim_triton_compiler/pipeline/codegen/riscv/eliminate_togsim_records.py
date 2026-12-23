@@ -4,14 +4,13 @@ where it stood; timing=True erases it with the record instead and keeps what its
 gem5 times. A wait leaves a barrier to memory accesses. A module global nothing reads after them goes too."""
 from ....dialect.pytorchsim import RECORD_ACCESS, RECORD_TRANSFER, RECORD_WAIT, is_load
 from ....support.descriptor import TransferFacts
-from ....support.ir_utils import walk_ops
+from ....support.ir_utils import walk
 
 
 def run(module, timing=False, **_):
     """Each record erased; the code of a transfer first moved out in order, or, timed, each buffer it reads kept
     alive where it stood."""
-    top = module.operation.regions[0].blocks[0]
-    ops = [o.operation for o in walk_ops(top)]
+    ops = walk(module.operation)
     transfers = [o for o in ops if o.name == RECORD_TRANSFER]
     records = transfers + [o for o in ops if o.name in (RECORD_WAIT, RECORD_ACCESS)]
     for op in transfers:
@@ -24,7 +23,7 @@ def run(module, timing=False, **_):
         if op.name == RECORD_WAIT and not timing:
             _hold_memory(op)
         op.erase()
-    _erase_globals_nothing_reads(top)
+    _erase_globals_nothing_reads(module)
 
 
 def _hold_memory(op):
@@ -52,15 +51,16 @@ def _keep_read(op):
                              "r,~{memory}", has_side_effects=True, asm_dialect=0)
 
 
-def _erase_globals_nothing_reads(top):
+def _erase_globals_nothing_reads(module):
     from mlir.ir import FlatSymbolRefAttr, StringAttr
-    for g in [o for o in walk_ops(top)
-              if o.operation.name == "memref.get_global"
-              and not list(o.operation.results[0].uses)]:
-        g.operation.erase()
-    read = {FlatSymbolRefAttr(o.operation.attributes["name"]).value for o in walk_ops(top)
-            if o.operation.name == "memref.get_global"}
-    for g in [o for o in walk_ops(top)
-              if o.operation.name == "memref.global"
-              and StringAttr(o.operation.attributes["sym_name"]).value not in read]:
-        g.operation.erase()
+    named = [o for o in walk(module.operation) if o.name in ("memref.get_global", "memref.global")]
+    read, declared = set(), [o for o in named if o.name == "memref.global"]
+    for o in named:
+        if o.name == "memref.get_global":
+            if next(iter(o.results[0].uses), None) is None:
+                o.erase()
+            else:
+                read.add(FlatSymbolRefAttr(o.attributes["name"]).value)
+    for g in declared:
+        if StringAttr(g.attributes["sym_name"]).value not in read:
+            g.erase()

@@ -188,12 +188,8 @@ def _masked(op, k):
     lanes it moves is then the mask's run-time value, not every lane its vector has."""
     from mlir.ir import DenseIntElementsAttr, IntegerType, VectorType
     for j, w in enumerate(op.operands):
-        try:
-            ety = VectorType(w.type).element_type
-            bits = IntegerType(ety).width
-        except (TypeError, ValueError):
-            continue
-        if j == k or bits != 1:
+        ety = VectorType(w.type).element_type if isinstance(w.type, VectorType) else None
+        if j == k or not isinstance(ety, IntegerType) or IntegerType(ety).width != 1:
             continue
         p = producer(w)
         if p is None or p.name != "arith.constant":

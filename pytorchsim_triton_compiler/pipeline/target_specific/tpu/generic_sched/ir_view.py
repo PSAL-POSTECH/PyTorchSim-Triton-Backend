@@ -35,7 +35,10 @@ def _span(acc, memo):
     v, idx, n, _ = acc
     if n is None:
         return None
-    base, shift = _byte_base(v)
+    at = memo.get((_byte_base, v))
+    if at is None:
+        at = memo[(_byte_base, v)] = _byte_base(v)
+    base, shift = at
     got = _layout_bytes(v.type)
     if got is None:
         return None

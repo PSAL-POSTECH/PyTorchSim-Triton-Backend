@@ -24,28 +24,29 @@ def interval(v, known, depth=0):
     c = const_int(v)
     if c is not None:
         return c, c
-    if isinstance(o.opview, _CASTS):
+    view = o.opview
+    if isinstance(view, _CASTS):
         return interval(o.operands[0], known, depth + 1)
-    if not isinstance(o.opview, _RANGED):
+    if not isinstance(view, _RANGED):
         return None
     a = interval(o.operands[0], known, depth + 1)
     b = interval(o.operands[1], known, depth + 1)
     if a is None or b is None:
         return None
-    if isinstance(o.opview, arith.AddIOp):
+    if isinstance(view, arith.AddIOp):
         return a[0] + b[0], a[1] + b[1]
-    if isinstance(o.opview, arith.SubIOp):
+    if isinstance(view, arith.SubIOp):
         return a[0] - b[1], a[1] - b[0]
-    if isinstance(o.opview, arith.MulIOp):
+    if isinstance(view, arith.MulIOp):
         corners = [x * y for x in a for y in b]
         return min(corners), max(corners)
-    if isinstance(o.opview, arith.MinSIOp):
+    if isinstance(view, arith.MinSIOp):
         return min(a[0], b[0]), min(a[1], b[1])
-    if isinstance(o.opview, arith.MaxSIOp):
+    if isinstance(view, arith.MaxSIOp):
         return max(a[0], b[0]), max(a[1], b[1])
     if a[0] < 0 or b[0] <= 0:
         return None
-    if isinstance(o.opview, arith.DivSIOp):
+    if isinstance(view, arith.DivSIOp):
         return a[0] // b[1], a[1] // b[0]
     return 0, min(a[1], b[1] - 1)
 

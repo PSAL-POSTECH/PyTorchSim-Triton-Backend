@@ -265,8 +265,10 @@ def ends_lifetime(op, value):
 def bounds_lives_only(op):
     """Does `op` only begin or end buffers' lives: no region, and all it states of each memref it
     takes or makes is an allocate, or all of it a free?"""
-    vals = [v for v in list(op.operands) + list(op.results) if is_memref(v)]
-    return not len(op.regions) and bool(vals) and all(
+    if len(op.regions):
+        return False
+    vals = [v for v in (*op.operands, *op.results) if is_memref(v)]
+    return bool(vals) and all(
         effects_on(op, v) in (frozenset({"allocate"}), frozenset({"free"})) for v in vals)
 
 

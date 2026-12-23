@@ -116,7 +116,8 @@ def run_passes(module, passes, opts, *, stage, artifact=None, dump_dir=None, dum
         if dump and path:
             _write_dump(path, module)
             written = True
-        left = forbidden(p, module)
+        ops = walk(module.operation) if marked or forbids(p)[0] else ()
+        left = forbidden(p, module, ops)
         try:
             if left:
                 patterns, source = forbids(p)
@@ -134,7 +135,8 @@ def run_passes(module, passes, opts, *, stage, artifact=None, dump_dir=None, dum
             raise
         lap(nm)
         if marked:
-            held = {op.name for op in walk(module.operation)}
+            held = {op.name for op in ops}
+        ops = left = None           # the next pass may erase them
     return returned
 
 
