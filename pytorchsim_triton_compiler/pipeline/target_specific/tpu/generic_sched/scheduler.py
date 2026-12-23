@@ -2767,12 +2767,25 @@ class Sched:
     # order mixed otherwise, not one an op. A block that needs more keeps program order and says so.
     CRITICAL_ROUNDS = 64
 
+    @_fact
+    def modelled(self, o):
+        """What critical_model takes from an op's form alone: whether it has regions, is no instruction, is a constant if
+        it touches nothing and is none; its class, micro-ops and load-to-use as an ordinary op; and the fields of
+        critical.FIELDS that are the form's."""
+        from .....support.tts_access import is_buffer
+        types = [x.type for x in o.results]
+        vt, load, c_ = self.vtype(o), o.name in LOADS, self.slot_class(o)
+        return (len(o.regions) > 0, self.no_instruction(o), not len(o.operands) and not any(map(is_buffer, types)),
+                (("load" if load else "store") if c_ == "vmem" else c_), self.micro_ops(o), load,
+                {"vt": tuple(vt) if vt else None, "load": load, "store": o.name in self.VMEM and not load,
+                 "mask": any((self.vec(x) or (0,))[0] == 1 for x in types), "result": len(types) > 0,
+                 "assoc": ACCUMULATES.get(o.name) or (SCALAR_ACCUMULATES.get(o.name) if not vt else None)})
+
     def critical_model(self, ops, st, f, holds):
         """The block as critical.py reads it (critical.FIELDS): every fact from the dependences schedule() made
         (`f`), the issue model and the units' declarations -- their Steps in program order (`f["ref"]`), their rates,
         their `ordering`. No unit is named here."""
         import math
-        from .....support.tts_access import is_buffer
         n = len(ops)
         role, ref, amt, g = f["role"], f["ref"], f["amt"], f["graph"]
 
@@ -2791,10 +2804,8 @@ class Sched:
             r = role.get(i)
             pr = self.pure(o) if not r else None
             ar = f["asyn"][i]
-            types = [x.type for x in o.results]
-            region = len(o.regions) > 0
+            region, noinst, bare, ordinary, micro_ops, load, fields = self.modelled(o)
             t = g.touch[i]
-            noinst = self.no_instruction(o)
             # a wait issues nothing, but what it waits for has a time: it is a node of the order, of no slot
             settles = noinst and any(f_ == SEMAPHORE for f_, _, _ in t.keyed)
             stp = ref[i] if r else self.alone(o, pr) if pr else None
@@ -2808,10 +2819,8 @@ class Sched:
             elif ar:
                 cls = "op"
             else:
-                c_ = self.slot_class(o)
-                cls = ("load" if o.name in LOADS else "store") if c_ == "vmem" else c_
-                k = self.micro_ops(o)
-                lat = ceil(self.lul or 0) if o.name in LOADS else int(f["rlat"][i] or 0)
+                cls, k = ordinary, micro_ops
+                lat = ceil(self.lul or 0) if load else int(f["rlat"][i] or 0)
             # a region op is a boundary of the order and gets no virtual cycle (OrderBlock.cpp): no duration
             # is asked of the clock for it
             span = 0
@@ -2826,8 +2835,7 @@ class Sched:
             # an op that is no instruction, has no operand, touches nothing and makes no buffer is a constant: made
             # again at each use
             m["noinst"][i] = noinst and not settles
-            m["const"][i] = (noinst and not len(o.operands) and t.nothing and t.life is None
-                             and not any(map(is_buffer, types)))
+            m["const"][i] = noinst and bare and t.nothing and t.life is None
             m["cls"][i], m["mops"][i], m["lat"][i] = cls, k, lat
             # A transfer of an argument the graph keeps on chip at no charge (Ctx.kept_on_chip) is no async op of
             # the order: no engine works for it and the TOG holds no transfer there, so nothing waits for it. It stays
@@ -2846,14 +2854,9 @@ class Sched:
             m["regs"][i], m["escapes"][i] = f["regs"][i], f["escapes"][i]
             m["stands"][i] = self.constant_readers(o, f["users"][i], ops)
             m["regs_as_operand"][i] = (self.group_regs(self.vec(o.results[0].type)[1]) if m["stands"][i] else 0)
-            vt = self.vtype(o)
-            m["vt"][i] = tuple(vt) if vt else None
-            m["load"][i] = o.name in LOADS
-            m["store"][i] = o.name in self.VMEM and o.name not in LOADS
-            m["mask"][i] = any((self.vec(x) or (0,))[0] == 1 for x in types)
-            m["vector"][i] = bool(vt) or f["regs"][i] > 0 or cls == "unit"
-            m["result"][i] = len(types) > 0
-            m["assoc"][i] = ACCUMULATES.get(o.name) or (SCALAR_ACCUMULATES.get(o.name) if not vt else None)
+            m["vector"][i] = bool(fields["vt"]) or f["regs"][i] > 0 or cls == "unit"
+            for k_, v_ in fields.items():
+                m[k_][i] = v_
         keys = sorted({(a[0], a[1]) for i in amt for a in amt[i]})
         m.update(f["holdings"])
         m.update(n=n, held0={k_: holds(k_) for k_ in keys}, budget={k_: self.budget(*k_) for k_ in keys},
