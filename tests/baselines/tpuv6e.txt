@@ -804,6 +804,7 @@ PASS  tests/passes/mvin_replicate_cases.py                           pass cases
 PASS  tests/passes/mxu_matmul_cases.py                               pass cases
 PASS  tests/passes/mxu_schedule_cases.py                             pass cases
 PASS  tests/passes/op_verifier_cases.py                              pass cases
+PASS  tests/passes/order_allocated_cases.py                          pass cases
 PASS  tests/passes/pass_gate_cases.py                                pass cases
 PASS  tests/passes/pytorchsim_alias_cases.py                         pass cases
 PASS  tests/passes/pytorchsim_memory_effects_cases.py                pass cases
@@ -820,6 +821,7 @@ PASS  tests/passes/strided_spad_pointer_cases.py                     pass cases
 PASS  tests/passes/target_cases.py                                   pass cases
 PASS  tests/passes/transfer_wait_cases.py                            pass cases
 PASS  tests/passes/uniform_root_cases.py                             pass cases
+PASS  tests/passes/unit_order_cases.py                               pass cases
 PASS  tests/passes/verify_reads_cases.py                             pass cases
 PASS  tests/passes/xlu_gather_consumer_pop_cases.py                  pass cases
 PASS  tests/passes/xlu_permute_emission_cases.py                     pass cases
