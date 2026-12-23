@@ -41,12 +41,13 @@ vpop.add), the SFU (its EUP's pushes and pops, and its special functions as sync
 compute instructions (pure) (units/mxu.py, eup.py, xlu.py, misc.py: machines pytorchsim_tpuv6e), and a unit a kernel
 drives through the generic call (units/rdu.py, an example reduce unit of a machine pytorchsim_tpurdu whose model is
 kept under tools/sched_oracle/rdu_model/; the MXU, the XLU, the special functions and the misc unit's vlane_idx /
-unpacks can be driven through it too). A unit op no declaration of the run names is opaque, not refused and not guessed
-(scheduler.OPAQUE_DOC): it keeps program order against every op that touches anything, its cost is unknown (the clock
-charges it an ordinary op's, a block that holds one has no lower bound in tools/sched_oracle), a loop that holds one is
-not pipelined or carried, and the compile log lists them. One that clashes with a declaration -- its instruction (its
-own, or the one to_vcix writes a dialect op as: to_vcix.INSTRUCTIONS) within what a loaded unit occupies, with no role
-there -- is refused (scheduler.clash).
+unpacks can be driven through it too). A unit op no declaration of the run names is not refused: it touches what it
+states it touches. One whose effects are not known is opaque, not guessed (scheduler.OPAQUE_DOC): it keeps program
+order against every op that touches anything, its cost is unknown (the clock charges it an ordinary op's, a block that
+holds one has no lower bound in tools/sched_oracle), a loop that holds one is not pipelined or carried, and the
+compile log lists them. One that clashes with a declaration -- its instruction (its own, or the one to_vcix writes a
+dialect op as: to_vcix.INSTRUCTIONS) within what a loaded unit occupies, with no role there -- is refused
+(scheduler.clash).
 
 Limits.
   - Its clock (scheduler.CORE) is an uncalibrated table: it ranks orders, it is not measured. A sync op's result

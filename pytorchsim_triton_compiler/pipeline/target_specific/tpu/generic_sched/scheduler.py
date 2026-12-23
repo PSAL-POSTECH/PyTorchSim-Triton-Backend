@@ -15,9 +15,9 @@ What it knows about the hardware:
           the vector registers): one table, read from the machine description where it has the key.
   LOADS, NO_INSTRUCTION, ACCUMULATES   what an ordinary op costs, by its name. What an op touches is read from its
           stated effects and its unit's declaration alone (order.py), never from its name.
-  OPAQUE  a unit op no declaration of the run names is not refused: it is opaque (Sched.opaque, OPAQUE_DOC) --
-          its unit state and memory effects unknown, so it keeps program order against every op that touches
-          anything (order.py). Refused instead: an op that clashes with a
+  OPAQUE  a unit op no declaration of the run names is not refused. By the effects it states it is an ordinary op
+          that touches what it says, or, its effects unknown, opaque (Sched.opaque, OPAQUE_DOC): it keeps program
+          order against every op that touches anything (order.py). Refused instead: an op that clashes with a
           declaration -- its instruction (its own, or the one to_vcix writes a dialect op as:
           to_vcix.INSTRUCTIONS) within what a loaded unit occupies, with no role there (scheduler.clash).
 
@@ -244,7 +244,8 @@ UNITS = {}
 # op -> (unit, role, producing) for the roles that have state (push, pop, sync): the index declare_unit builds from
 # the units' "ops". A key is an op name, or an Encoding (encoding.py) for the instructions a kernel states through the
 # generic call (matched by form, opcode and the fields the unit tells them apart by: role_of). A unit op with no
-# entry here or in PURE is opaque (OPAQUE_DOC), unless it clashes with a declaration (Sched.check_declared).
+# entry here or in PURE is undeclared: refused when it clashes with a declaration (Sched.check_declared), else ordered
+# by the effects it states, or opaque (OPAQUE_DOC) when they are not known.
 ROLES = {}
 # op -> unit, for the ops a unit declares "pure" (no state: a function of its operands). Filled by declare_unit.
 PURE = {}
@@ -508,8 +509,8 @@ def machine_units(accel):
 
 def load_units(names):
     """The registry: declare the units of this run -- `names`, a list (machine_units) -- by calling
-    units/<name>.py's declare(this module). The ops of a unit file that is NOT loaded are opaque in this run unless
-    they clash with a loaded unit (Sched.check_declared). The registry is rebuilt when the names differ from the
+    units/<name>.py's declare(this module). The ops of a unit file that is NOT loaded are undeclared in this run
+    (Sched.undeclared). The registry is rebuilt when the names differ from the
     loaded ones. Returns the loaded names."""
     import sys
     g = sys.modules[__name__]
@@ -715,8 +716,8 @@ def check_tables():
 
 
 def clash(op):
-    """Why an undeclared unit op `op` may not be opaque -- it clashes with a declaration of this run -- else
-    None. Opaque means the op may do anything to state the scheduler does not model; it cannot mean that a
+    """Why an undeclared unit op `op` may not be taken -- it clashes with a declaration of this run -- else
+    None. Undeclared means the op may do anything to state the scheduler does not model; it cannot mean that a
     modelled unit takes it unseen, or its declaration's walk (capacity, faults, binds, the exit) would be of
     another program. So: its instruction (instructions_of: its own, or those to_vcix writes a dialect op
     as) within the encodings a loaded unit occupies, for which that unit declares no role -- the machine runs it
@@ -737,8 +738,9 @@ def clash(op):
 
 OPAQUE_DOC = (
     "A unit op (Sched.sms._is_vcix: an instruction of the VCIX dialect, or a unit op of the target's dialect) that no "
-    "unit of this run declares, and that clashes with no declaration (Sched.check_declared): the scheduler does not "
-    "know which unit's state or which memory it touches, so it guesses neither. "
+    "unit of this run declares, that clashes with no declaration (Sched.check_declared) and whose effects are not "
+    "known (order.py): the scheduler does not know which unit's state or which memory it touches, so it guesses "
+    "neither. An undeclared one that states it touches nothing is not opaque: it is an ordinary value. "
     "Order: it keeps its program order against every op that touches anything -- a unit's state, memory, a "
     "semaphore, a runtime record -- and nothing crosses it in the placement (order.py: unknown effects). A unit's pure "
     "op touches nothing, so no op can change what it computes but through its operands, and the clash check keeps an "
@@ -884,7 +886,6 @@ class Sched:
         self.noalias = frozenset()                      # tensor arguments the kernel declares apart (run's noalias_args)
         self.effects = Effects(self)                    # what an op touches (order.py)
         self.graphs = []                                # per block placed: (block, its ops in program order, its Graph)
-        self._quiet = {}                                # op of the block being placed -> whether it is no instruction
         # the placement: "critical" (critical.py, place_critical), or "program" (PROGRAM_ENV: the order as written)
         self.policy = "program" if os.environ.get(PROGRAM_ENV) else "critical"
 
@@ -918,9 +919,7 @@ class Sched:
         end buffers' lives, name a buffer, or act on semaphores, transfers in flight and runtime records."""
         if op.name in NO_INSTRUCTION:
             return True
-        if op not in self._quiet:
-            return not len(op.regions) and self.effects.own(op, None).quiet
-        return self._quiet[op]
+        return not len(op.regions) and self.effects.whole(op).quiet
 
     def function_of(self, op):
         """The func.func `op` is in."""
@@ -1531,13 +1530,19 @@ class Sched:
             return (u.trip_count(o) or 0) > 0 and u.trip_count(o) * len(u.walk(o)) <= self.UNROLL_MAX
         driven = [f for f in u.walk(module.operation) if f.name == "func.func" and any(unit(x) for x in u.walk(f))]
         while True:
-            loops = [o for f in driven for o in u.walk(f) if o.name == "affine.for" and not self.is_kept(o)
-                     and fits(o) and (any(unit(x) for x in u.walk(o)) or plain(o))]
-            inner = [o for o in loops
-                     if not any(x in loops for x in u.walk(o) if x is not o and x != o and x.name == "affine.for")]
+            inner, around = [], set()       # around: the ops a loop of `inner` is under
+            for o in reversed([o for f in driven for o in u.walk(f) if o.name == "affine.for"]):
+                if (o in around or self.is_kept(o) or not fits(o)
+                        or not (any(unit(x) for x in u.walk(o)) or plain(o))):
+                    continue
+                inner.append(o)
+                up = o.parent
+                while up.name != "func.func":
+                    around.add(getattr(up, "operation", up))
+                    up = up.parent
             if not inner:
                 return n
-            for loop in inner:
+            for loop in reversed(inner):
                 self.unroll(loop)
                 n += 1
 
@@ -2263,31 +2268,37 @@ class Sched:
                     % (r[0] if r else "?", op_key(o), k, sum(n for _, n in g), expand_at(g, k), expand_at(w, k)))
         return None
 
-    def opaque(self, op):
-        """Whether `op` is opaque (OPAQUE_DOC): a unit op no unit of this run declares. check_declared has refused
-        every one that clashes with a declaration before any placement, so the rest are opaque."""
+    def undeclared(self, op):
+        """Whether `op` is a unit op no unit of this run declares. check_declared has refused every one that clashes
+        with a declaration before any placement."""
         return self.sms._is_vcix(op) and self.declared(op) is None
+
+    def opaque(self, op):
+        """Whether `op` is opaque (OPAQUE_DOC): undeclared, and its effects not known."""
+        return self.undeclared(op) and self.effects.whole(op).unknown is not None
 
     def holds_opaque(self, op):
         """Whether `op` is opaque or a region op that holds one."""
         return self.opaque(op) or (len(op.regions) > 0 and any(self.opaque(x) for x in self.u.walk(op)))
 
     def check_declared(self, module):
-        """Every unit op is declared -- with state (ROLES: a push / pop / sync) or pure (PURE) -- or opaque
-        (OPAQUE_DOC), unless it clashes with a declaration (clash: refused, Reason.UNIT_SCHEDULE). A pure op's Step
-        (in the unit's starting state) must not fault, nor change the state. Returns the opaque ops met, by name
-        (op_key) -> {"encoding": its instructions (instructions_of),
+        """Every unit op is declared -- with state (ROLES: a push / pop / sync) or pure (PURE) -- or undeclared (an
+        ordinary op by the effects it states, or opaque: OPAQUE_DOC), unless it clashes with a declaration (clash:
+        refused, Reason.UNIT_SCHEDULE). A pure op's Step (in the unit's starting state) must not fault, nor change the
+        state. Returns the opaque ops met, by name (op_key) -> {"encoding": its instructions (instructions_of),
         "count": how many in the module as it stands (before unrolling)}."""
         accel = self.subtarget.accel
         opaque = {}
         for o in self.u.walk(module.operation):
             r = role_of(o) or pure_role(o)
-            if not r and not self.opaque(o):
+            if not r and not self.undeclared(o):
                 continue
             if not r:
                 why = clash(o)
                 if why:
-                    raise Refused("generic_sched: a declaration clash, not an opaque op: " + why)
+                    raise Refused("generic_sched: a declaration clash, not an undeclared op: " + why)
+                if not self.opaque(o):
+                    continue
                 k = op_key(o)
                 if k not in opaque:
                     opaque[k] = {"encoding": ", ".join(str(i_) for i_ in instructions_of(o)) or "None", "count": 0}
@@ -2383,6 +2394,8 @@ class Sched:
             dims, syms = vals[:amap.n_dims], vals[amap.n_dims:]
             idx = [self.affine_eval(e, dims, syms) for e in amap.results]
             shape = ir.VectorType(vec).shape if isinstance(vec, ir.VectorType) else [1]
+            if isinstance(vec, ir.VectorType) and ir.VectorType(vec).scalable:
+                return None     # its length is its registers'
         except (KeyError, IndexError, ValueError, TypeError):
             return None         # not an access this reads
         if any(i is None for i in idx) or len(shape) != 1:
@@ -2540,7 +2553,6 @@ class Sched:
         self.serial = frozenset(u_ for o in ops if len(o.regions) for u_ in self.unknown_trips(o))
         g = graph(self.effects, ops, self.is_entry(block), self.unit_edges(role, ref, producer_of))
         self.graphs.append((block, ops, g))
-        self._quiet = {o: t.quiet for o, t in zip(ops, g.touch)}
         preds, reads = g.preds, g.reads
         for t in g.touch:
             if t.unknown is not None:
@@ -2996,7 +3008,7 @@ class Sched:
         self.resolve_core()
         self.resolve_pressure()
         self.blocks, self.done_blocks, self.text_orders = [], set(), []
-        self.graphs, self.unknown_met, self.serial, self._quiet = [], {}, frozenset(), {}
+        self.graphs, self.unknown_met, self.serial, self.effects.kept = [], {}, frozenset(), None
         tick = time.perf_counter()
         self.opaque_met = self.check_declared(module)
         self._resources, self._queues, self._res_keys = {}, {}, {}
@@ -3016,7 +3028,10 @@ class Sched:
         tick = time.perf_counter()
         self.entries = self.entry_states(module)
         tick = self.clock("entry states", tick)
+        self.effects.kept = {}      # from here on ops move and none is made or erased
         for f in [o for o in self.u.walk(module.operation) if o.name == "func.func"]:
+            if not any(self.drives_unit(o) for o in self.u.walk(f)):
+                continue            # nothing of it is placed, so its clock ranks nothing
             for block in f.regions[0].blocks:
                 self.block(block, st)
         tick = self.clock("blocks (all)", tick)

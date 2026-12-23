@@ -72,12 +72,24 @@ static bool isIntrinsicWithoutEffects(LLVM::CallIntrinsicOp call) {
          llvm::Intrinsic::getFnAttributes(context, id).getMemoryEffects().doesNotAccessMemory();
 }
 
+/// Whether the inline asm `op` touches memory it does not state. MLIR reads an asm's effects off has_side_effects
+/// alone, so one without it states none, whatever its constraints say: that it clobbers memory, or takes an operand by
+/// its address. One that takes a pointer may follow it.
+static bool isAsmOfUnstatedMemory(LLVM::InlineAsmOp op) {
+  StringRef constraints = op.getConstraints();
+  return !op.getHasSideEffects() &&
+         (constraints.contains("{memory}") || constraints.contains('*') ||
+          llvm::any_of(op->getOperandTypes(), [](Type t) { return isa<LLVM::LLVMPointerType>(t); }));
+}
+
 /// Each effect `op` itself states, not its regions' ops: how many, the first `cap` of them as a
 /// PYTORCHSIM_EFFECT_* bit, the name of the resource (empty for the default one) and the value it is on (null
 /// for none). -1 when `op` states nothing. An op that only passes on its regions' effects has none of its own.
 extern "C" int pytorchsimEffectsList(MlirOperation c_op, int *modes, MlirStringRef *resources,
                                      MlirValue *values, int cap) {
   Operation *op = unwrap(c_op);
+  if (auto code = dyn_cast<LLVM::InlineAsmOp>(op); code && isAsmOfUnstatedMemory(code))
+    return PYTORCHSIM_EFFECT_UNKNOWN;
   auto iface = dyn_cast<MemoryEffectOpInterface>(op);
   if (!iface) {
     auto call = dyn_cast<LLVM::CallIntrinsicOp>(op);

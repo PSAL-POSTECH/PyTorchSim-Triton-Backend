@@ -264,7 +264,8 @@ def _linear(v, memo):
 
 def _access(op):
     """(buffer, indices, length, writes) of a one-dimensional vector transfer, length None where the access is not
-    one run of the buffer's last dimension; None for any other op."""
+    one run of the buffer's last dimension of a length the type says (a scalable vector's is its registers'); None for
+    any other op."""
     from mlir.dialects import vector
     view = op.opview
     if isinstance(view, vector.TransferReadOp):
@@ -274,9 +275,9 @@ def _access(op):
     else:
         return None
     rank = len(ir.MemRefType(base.type).shape)
-    shape = ir.VectorType(vec).shape
+    shape, scalable = ir.VectorType(vec).shape, ir.VectorType(vec).scalable
     perm = ir.AffineMapAttr(op.attributes["permutation_map"]).value
-    run = len(shape) == 1 and perm == ir.AffineMap.get_minor_identity(rank, 1)
+    run = len(shape) == 1 and not scalable and perm == ir.AffineMap.get_minor_identity(rank, 1)
     return base, list(op.operands[at:at + rank]), shape[0] if run else None, writes
 
 

@@ -11,7 +11,9 @@ effects_list) and, for a unit's op, the cells its unit's declaration names -- ne
   a semaphore         by its constant. An op that writes it and does not read it signals: signals commute (a wait
                       takes them in any completion order); an op that does both waits: alone
   a runtime record    by its id; reads commute
-  everything          an op of unknown effects
+  everything          an op of unknown effects: one that states nothing, or an effect on what the scheduler does not
+                      know. That no declaration of the run names a unit's op is no reason: one that states it touches
+                      nothing touches nothing
 
 A wait touches no memory of its own: it is the completion of the transfers signalled on its semaphore since the wait
 before it, so it takes their accesses, with their ranges (Order.graph).
@@ -82,6 +84,8 @@ class Effects:
 
     def __init__(self, sched):
         self.s = sched
+        self.kept = None        # op -> whole(op); None: not kept, as ops are made and erased and a new one may be
+                                # taken for one gone
 
     # ---- what an op touches --------------------------------------------------------------------
     def touches(self, op, memo=None):
@@ -90,11 +94,20 @@ class Effects:
         own = self.own(op, {} if memo is None else memo)
         if not len(op.regions):
             return own
-        inner = [(x, self.own(x, None)) for x in self.s.u.walk(op)]
+        inner = [(x, self.whole(x)) for x in self.s.u.walk(op)]
         got = merged([own] + [t for _, t in inner])
         made = {r for x, t in inner if t.life == "first" for r in x.results}
         got.mem = [a for a in got.mem if a.root not in made]
         got.keyed = list(dict.fromkeys((f, None if f[0] == UNIT else k, m) for f, k, m in got.keyed))
+        return got
+
+    def whole(self, op):
+        """own() of `op` with its buffers whole. It is shared: read it, do not change it."""
+        got = None if self.kept is None else self.kept.get(op)
+        if got is None:
+            got = self.own(op, None)
+            if self.kept is not None:
+                self.kept[op] = got
         return got
 
     def own(self, op, memo):
@@ -105,9 +118,7 @@ class Effects:
         stated = effects_list(op)
         declared = self.s.declared(op)
         if declared is None:
-            if self.s.opaque(op):
-                t.unknown = "a unit op no declaration of the run names"
-            elif stated is None:
+            if stated is None:
                 t.unknown = "it states no effects"
         else:
             on = [v for _, _, v in stated or () if v is not None]
@@ -203,8 +214,8 @@ class Effects:
         n = 1
         if isinstance(value.type, self.s.ir.VectorType):
             shape = self.s.ir.VectorType(value.type).shape
-            if len(shape) != 1:
-                return None, None
+            if len(shape) != 1 or self.s.ir.VectorType(value.type).scalable:
+                return None, None               # a scalable vector's length is its registers'
             n = shape[0]
         return self._run((op.operands[at], list(op.operands)[at + 1:], n, bool(at)), memo)
 
@@ -254,7 +265,7 @@ class Effects:
         """{semaphore (None: not a constant): the accesses, whole, of every transfer on it in `func`}."""
         out = {}
         for x in self.s.u.walk(func):
-            for key, mem in self.own(x, None).signals:
+            for key, mem in self.whole(x).signals:
                 out.setdefault(key, []).extend(mem)
         return {k: list(dict.fromkeys(mem)) for k, mem in out.items()}
 

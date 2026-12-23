@@ -19,7 +19,7 @@ pytorchsim.register()
 
 DRAM, BUF = "memref<4096xf32>", "memref<64xf32, 1>"
 FREE = f"memref.dealloc %a : {BUF}"
-HEAD = "".join(f"  %c{k} = arith.constant {k} : index\n" for k in (0, 1, 64, 128)) + f"""\
+HEAD = "".join(f"  %c{k} = arith.constant {k} : index\n" for k in (0, 1, 16, 64, 128)) + f"""\
   %z = arith.constant 0.0 : f32
   %v = arith.constant dense<1.0> : vector<16xf32>
   %a = memref.alloc() : {BUF}
@@ -48,16 +48,16 @@ def _write(buffer, at="%c0", type_=BUF):
 
 class _Order:
     """The order graph of `lines` ({label: op}) behind HEAD in a function's first block, or, `inside`, of the body of
-    the first loop among them, whose ops `inside` labels."""
+    the first loop among them, whose ops `inside` labels. `without`: units the machine has and no declaration names."""
 
-    def __init__(self, inside=(), **lines):
+    def __init__(self, inside=(), without=(), **lines):
         self.module = ir.Module.parse(f"func.func @k(%d: {DRAM}, %e: {DRAM}, %n: index) {{\n{HEAD}"
                                       + "\n".join(lines.values()) + "\n  return\n}")
         ops = list(walk(self.module.operation))
         owner = next(o for o in ops if o.name == ("affine.for" if inside else "func.func"))
         ops = [o.operation for o in owner.regions[0].blocks[0].operations][:-1]
         subtarget = machine.subtarget()
-        scheduler.load_units(scheduler.machine_units(subtarget.accel))
+        scheduler.load_units([u for u in scheduler.machine_units(subtarget.accel) if u not in without])
         self.sched = scheduler.Sched(subtarget, {"models": []})
         self.graph = order.graph(self.sched.effects, ops, not inside, lambda i: ())
         labels = list(inside or lines)
@@ -137,11 +137,43 @@ def an_op_of_unknown_effects_is_passed_by_values_alone():
     assert g.keeps("first", "x") and g.keeps("x", "then") and not g.keeps("x", "value")
 
 
+def an_undeclared_unit_op_that_states_it_touches_nothing_is_a_value():
+    """Breaks if a unit's op is a barrier because no declaration names its unit, or if one that states nothing is
+    none."""
+    g = _Order(without=("misc", "eup"), first=_write("%a"),
+               n="%n64 = arith.constant 16 : i64",
+               x='%k = "pytorchsim_tpu.misc.lane_idx"(%n64) : (i64) -> vector<16xi32>', then=_write("%b"))
+    assert not g.keeps("first", "x") and not g.keeps("x", "then")
+    g = _Order(without=("misc", "eup"), first=_write("%a"),
+               x='"pytorchsim_tpu.eup.push"(%v) {fn = "exp"} : (vector<16xf32>) -> ()', then=_write("%b"))
+    assert g.keeps("first", "x") and g.keeps("x", "then")
+
+
+def an_asm_s_constraints_are_read_beside_its_flag():
+    """Breaks if a memory access passes inline asm that clobbers memory or takes a pointer without has_side_effects, or
+    if one over registers alone is a barrier."""
+    for constraints, operand, kept in (("r,~{memory}", "%i : (i64)", True), ("r", "%p : (!llvm.ptr)", True),
+                                       ("r", "%i : (i64)", False)):
+        g = _Order(i="%i = arith.constant 1 : i64", p="%p = llvm.inttoptr %i : i64 to !llvm.ptr", first=_write("%a"),
+                   x=f'llvm.inline_asm "nop", "{constraints}" {operand} -> ()', then=_write("%b"))
+        assert (g.keeps("first", "x"), g.keeps("x", "then")) == (kept, kept), constraints
+
+
+def a_scalable_vector_reaches_past_its_least_length():
+    """Breaks if the bytes of a scalable vector's access are read off its type's count, the least it holds."""
+    g = _Order(s="%s = vector.broadcast %z : f32 to vector<[4]xf32>",
+               store="vector.store %s, %b[%c0] : memref<64xf32, 1>, vector<[4]xf32>", past=_read("p", "%b", "%c16"),
+               other=_read("o", "%a", "%c16"))
+    assert g.keeps("store", "past") and not g.keeps("store", "other")
+
+
 CASES = [a_load_s_wait_holds_what_the_load_touches_and_nothing_else, a_store_in_flight_is_read_from_and_not_written,
          a_wait_takes_every_transfer_since_the_wait_before_it,
          a_loop_s_last_transfer_is_in_flight_behind_it_and_at_its_next_trip,
          a_negative_stride_reaches_below_the_offset, a_semaphore_of_no_constant_may_be_any,
-         an_op_of_unknown_effects_is_passed_by_values_alone]
+         an_op_of_unknown_effects_is_passed_by_values_alone,
+         an_undeclared_unit_op_that_states_it_touches_nothing_is_a_value, an_asm_s_constraints_are_read_beside_its_flag,
+         a_scalable_vector_reaches_past_its_least_length]
 
 
 def main():

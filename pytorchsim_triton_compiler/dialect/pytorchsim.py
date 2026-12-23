@@ -121,7 +121,8 @@ def effects_list(op):
     "write", "allocate" and "free"; resource the C++ resource's name, "" for the default one (memory); value the
     Value it is on, None for an effect on no named one. [] says it touches nothing. Its regions' ops are not
     asked: an op that only passes on their effects answers []. An llvm.call_intrinsic answers [] where LLVM states the
-    intrinsic accesses no memory."""
+    intrinsic accesses no memory; an llvm.inline_asm that takes a pointer or clobbers memory without has_side_effects
+    states nothing."""
     got = _ext[0].effects_list(getattr(op, "operation", op))
     return None if got is None else [(EFFECTS[bit.bit_length() - 1], resource, v) for bit, resource, v in got]
 
