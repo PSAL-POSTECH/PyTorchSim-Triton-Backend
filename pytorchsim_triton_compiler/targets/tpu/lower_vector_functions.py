@@ -31,12 +31,16 @@ NATIVE_FUNCTIONS = frozenset(SFU_FUNCTIONS)
 # The function each math op's eup.push names on its EUP_FUNCTION (to_vcix.EUP_ENCODINGS encodes it): exp pushes
 # x * log2(e) to 2^x. An eup.push without the attribute computes 2^x, as the op's summary says.
 EUP_FUNCTION = "pytorchsim_tpu.eup_function"
+# On an eup.push whose registers are popped in more than one pop: how many (_parts).
+EUP_POPS = "pytorchsim_tpu.eup_pops"
 EUP_FUNCTIONS = {"math.exp": "exp2", "math.erf": "erf", "math.tanh": "tanh", "math.sin": "sin", "math.cos": "cos",
                  "math.log": "log", "math.atan": "atan"}
 
 FORBIDS = (LaneIdOp.OPERATION_NAME,) + tuple(SFU_FUNCTIONS)
 
-MARKERS = FORBIDS
+# The rule also runs where a cast to a narrower float is left: a bf16 store of one goes through the unit's
+# pack (_rewrite_bf16_store, _pack_bf16_transfer) whether or not the kernel holds a function of the SFU.
+MARKERS = FORBIDS + ("arith.truncf",)
 
 
 def run(module, *, subtarget, **_):
@@ -50,7 +54,8 @@ def run(module, *, subtarget, **_):
     from .schedule_vpu_stream import EUP_PIPELINE, LATENCY_KEY, QUEUE_KEY, eup_registers
     vlen = subtarget.vlen_bits
     has_eup = eup_registers(subtarget) is not None
-    for lp in [o for o in walk(module.operation) if o.name == "affine.for"]:
+    # innermost first: a loop is cut by its own counter before a loop around it is (which replaces it)
+    for lp in reversed([o for o in walk(module.operation) if o.name == "affine.for"]):
         _split_by_selects(lp, subtarget.vector_lanes)
     for lp in [o for o in walk(module.operation) if o.name == "affine.for"]:
         _hoist_idempotent_folds(lp)
@@ -76,6 +81,8 @@ def run(module, *, subtarget, **_):
         _rewrite_transcendental(op, vlen, SFU_FUNCTIONS[op.name])
     for st in [o for o in walk(module.operation) if o.name == "affine.vector_store"]:
         _rewrite_bf16_store(st)
+    for st in [o for o in walk(module.operation) if o.name == "vector.transfer_write"]:
+        _pack_bf16_transfer(st)
     for ld in [o for o in walk(module.operation) if o.name == "affine.vector_load"]:
         _rewrite_bf16_load(ld)
     return module
@@ -167,15 +174,17 @@ def _rewrite_bf16_load(ld):
 
 def _rewrite_bf16_store(st):
     """An f32 vector cast to bf16 and stored becomes the two halves through the pack, stored as
-    32-bit words: no 16-bit vtype for the cast and the store, so no e32/e16 vsetvli each trip."""
+    32-bit words: no 16-bit vtype for the cast and the store, so no e32/e16 vsetvli each trip. Not a
+    cast marked KEEP_CONVERT (commute_rounding dropped its other reader): it stays the vector convert."""
     from mlir.dialects import vector
+    from ...passes.transforms.commute_rounding import KEEP_CONVERT
     from mlir.ir import (AffineMap, AffineMapAttr, BF16Type, F32Type, InsertionPoint, IntegerType,
                          MemRefType, Operation, ShapedType, StridedLayoutAttr, VectorType)
     from ...passes.utils.ir_utils import strides_and_offset
     from .pack import PACK_OP
     val, mem = st.operands[0], st.operands[1]
     cast = getattr(val.owner, "name", None) == "arith.truncf" and val.owner
-    if not cast or len(list(val.uses)) != 1:
+    if not cast or len(list(val.uses)) != 1 or KEEP_CONVERT in cast.attributes:
         return
     vt, src = VectorType(val.type), VectorType(cast.operands[0].type)
     mt = MemRefType(mem.type)
@@ -213,6 +222,48 @@ def _rewrite_bf16_store(st):
         idx[-1] = arith.ShRUIOp(idx[-1], const_index(1)).result
         transfer_write(got, view, idx, True)
     st.erase()
+    cast.erase()
+
+
+def _pack_bf16_transfer(st):
+    """An f32 vector narrowed to bf16 only to be written (a vector.transfer_write of all of it, in bounds, no
+    mask) goes through the unit's pack at the f32's own configuration: pack(x, x) at x's vl rounds x's n elements
+    into the first n / 2 words of its result (misc.hpp pack: word w is elements 2w and 2w + 1 of vs2 while 2w is
+    below vl), which are the n bf16 as they lie in memory. Those words, the low half of the result's register
+    group, are written as the bf16 vector they are: no convert at a 16-bit vtype, so no vsetvli each way between
+    the f32 arithmetic and the narrowing (the store of whole registers asks no configuration). The rounding is the
+    convert's but for a NaN, whose payload the pack keeps (as _rewrite_bf16_store's); not a cast marked
+    KEEP_CONVERT. A length that is no power of two keeps the convert (the unit's vector would be widened)."""
+    from mlir.dialects import vector
+    from mlir.ir import (AffineMap, AffineMapAttr, ArrayAttr, BF16Type, BoolAttr, F32Type, InsertionPoint,
+                         IntegerType, MemRefType, VectorType)
+    from ...passes.transforms.commute_rounding import KEEP_CONVERT
+    val = st.operands[0]
+    cast = getattr(val.owner, "name", None) == "arith.truncf" and val.owner
+    if not cast or len(list(val.uses)) != 1 or KEEP_CONVERT in cast.attributes:
+        return
+    if not isinstance(st.operands[1].type, MemRefType):
+        return
+    vt, src = VectorType(val.type), VectorType(cast.operands[0].type)
+    n = vt.shape[0] if len(vt.shape) == 1 else 0
+    if not (isinstance(vt.element_type, BF16Type) and isinstance(src.element_type, F32Type)
+            and n >= 2 and not n & (n - 1)):
+        return
+    if "in_bounds" not in st.attributes or not all(BoolAttr(b).value for b in ArrayAttr(st.attributes["in_bounds"])):
+        return
+    rank = len(MemRefType(st.operands[1].type).shape)
+    if len(st.operands) != 2 + rank:
+        return      # a mask
+    if AffineMapAttr(st.attributes["permutation_map"]).value != AffineMap.get_minor_identity(rank, 1):
+        return
+    i32 = IntegerType.get_signless(32)
+    word, half = VectorType.get([n], i32), VectorType.get([n // 2], i32)
+    with InsertionPoint(st):
+        w = bitcast(cast.operands[0], word)
+        got = MiscPackOp(word, w, w).result
+        lo = vector.ExtractStridedSliceOp(half, got, [0], [n // 2], [1]).result
+        packed = vector.BitCastOp(vt, lo).result
+    st.operands[0] = packed
     cast.erase()
 
 
@@ -328,6 +379,25 @@ def _times_log2e(v, scale, vt):
     return Operation.create("math.fma", results=[vt], operands=[a, scale, nbc]).results[0]
 
 
+def _parts(value, vlen):
+    """The vector.extract_strided_slice ops that are `value`'s only uses and take it apart in order, each as many
+    whole registers, all of one size; else None. The unit hands registers back in push order (sfu.hpp), so each
+    part is a pop of its own."""
+    from mlir.ir import ArrayAttr, IntegerAttr, VectorType
+    uses = [u.owner for u in value.uses]
+    n = VectorType(value.type).shape[0]
+    if len(uses) < 2 or any(o.name != "vector.extract_strided_slice" for o in uses):
+        return None
+    ints = lambda o, k: [IntegerAttr(a).value for a in ArrayAttr(o.attributes[k])]
+    uses.sort(key=lambda o: ints(o, "offsets")[0])
+    size = n // len(uses)
+    if size * len(uses) != n or size * 32 % vlen or any(
+            ints(o, "offsets") != [i * size] or ints(o, "sizes") != [size] or ints(o, "strides") != [1]
+            for i, o in enumerate(uses)):
+        return None
+    return uses
+
+
 def _rewrite_eup(op, vlen):
     """`op`, an f32 function of SFU_FUNCTIONS, as the push of its operand (exp's times log2(e)) and its pop."""
     from mlir.ir import DenseElementsAttr, F32Type, FloatAttr, InsertionPoint, Operation, StringAttr, VectorType
@@ -349,12 +419,22 @@ def _rewrite_eup(op, vlen):
         wide_ty = vt if not w & (w - 1) else VectorType.get([1 << (w - 1).bit_length()], vt.element_type)
         if wide_ty != vt:
             x = _shuffle(x, wide_ty, [i if i < w else 0 for i in range(wide_ty.shape[0])])
-        EupPushOp(x).operation.attributes[EUP_FUNCTION] = StringAttr.get(EUP_FUNCTIONS[op.name])
-        got = EupPopOp(wide_ty).result
-        if wide_ty != vt:
-            got = _shuffle(got, vt, list(range(w)))
+        push = EupPushOp(x).operation
+        push.attributes[EUP_FUNCTION] = StringAttr.get(EUP_FUNCTIONS[op.name])
+        parts = _parts(op.results[0], vlen) if wide_ty == vt else None
+        if parts:
+            from mlir.ir import IntegerAttr, IntegerType
+            push.attributes[EUP_POPS] = IntegerAttr.get(IntegerType.get_signless(64), len(parts))
+            for part in parts:
+                part.results[0].replace_all_uses_with(EupPopOp(part.results[0].type).result)
+                part.erase()
+        else:
+            got = EupPopOp(wide_ty).result
+            if wide_ty != vt:
+                got = _shuffle(got, vt, list(range(w)))
     arg = op.operands[0]
-    op.results[0].replace_all_uses_with(got)
+    if not parts:
+        op.results[0].replace_all_uses_with(got)
     op.erase()
     from ...passes.utils.ir_utils import producer
     made = producer(arg)
@@ -431,19 +511,66 @@ def _select_by_sign(op, lanes):
     op.erase()
 
 
+# arith.cmpi predicates as the order they state between their operands, and each one's negation.
+_ORDER = {"eq": "eq", "ne": "ne", "slt": "lt", "ult": "lt", "sle": "le", "ule": "le", "sgt": "gt", "ugt": "gt",
+          "sge": "ge", "uge": "ge"}
+_NOT = {"eq": "ne", "ne": "eq", "lt": "ge", "ge": "lt", "le": "gt", "gt": "le"}
+
+
+def _where_read(op, lanes, fixed):
+    """`fixed` and what holds of every element in which the arith.select `op`'s result is read: where a select is
+    read only as the value another select takes when its compare of a value with a constant answers one way, that
+    value's range (_int_range) without what answers the other way -- up the chain of such selects. A chain
+    `x == 3 ? a : (x == 2 ? b : c)` of an x within 2..3 reads its inner select only where x is 2, so never c."""
+    from mlir.ir import IntegerAttr, VectorType
+    from ...passes.utils.ir_utils import op_of, producer
+    held = dict(fixed or {})
+    for _ in range(32):
+        uses = list(op.results[0].uses)
+        if len(uses) != 1:
+            break
+        outer, k = op_of(uses[0].owner), uses[0].operand_number
+        if outer.name != "arith.select" or k == 0:
+            break
+        cmp = producer(outer.operands[0])
+        if cmp is not None and cmp.name == "arith.cmpi" and isinstance(cmp.operands[0].type, VectorType):
+            pred = _PREDICATES[IntegerAttr(cmp.attributes["predicate"]).value]
+            x, c = cmp.operands
+            rx, rc = _int_range(x, lanes, fixed=held), _int_range(c, lanes, fixed=held)
+            if rx is not None and rc is not None and rc[0] == rc[1] and not (pred[0] == "u" and min(rx[0], rc[0]) < 0):
+                order = _ORDER[pred] if k == 1 else _NOT[_ORDER[pred]]
+                lo, hi, n = rx[0], rx[1], rc[0]
+                if order == "eq":
+                    lo, hi = max(lo, n), min(hi, n)
+                elif order == "ne":
+                    lo, hi = lo + (lo == n), hi - (hi == n)
+                elif order in ("lt", "le"):
+                    hi = min(hi, n - (order == "lt"))
+                else:
+                    lo = max(lo, n + (order == "gt"))
+                if lo <= hi:
+                    held[x] = (lo, hi)
+        op = outer
+    return held
+
+
 def _truth(op, lanes, fixed):
     """True or False when the arith.select `op`'s condition, an arith.cmpi of integer vectors, has
-    that answer in every element whatever _int_range lets its operands hold (`fixed`: values held
-    to a range); None otherwise."""
+    that answer in every element that is read (_where_read) whatever _int_range lets its operands hold (`fixed`:
+    values held to a range); None otherwise."""
     from mlir.ir import IntegerAttr, VectorType
     from ...passes.utils.ir_utils import producer
     cmp = producer(op.operands[0])
     if cmp is None or cmp.name != "arith.cmpi" or not isinstance(cmp.operands[0].type, VectorType):
         return None
     pred = _PREDICATES[IntegerAttr(cmp.attributes["predicate"]).value]
+    fixed = _where_read(op, lanes, fixed)
     a, b = (_int_range(v, lanes, fixed=fixed) for v in cmp.operands)
     if a is None or b is None or (pred[0] == "u" and min(a[0], b[0]) < 0):
         return None
+    if pred in ("eq", "ne"):
+        eq = True if a[0] == a[1] == b[0] == b[1] else False if a[1] < b[0] or a[0] > b[1] else None
+        return eq if pred == "eq" or eq is None else not eq
     if pred in ("slt", "ult", "sge", "uge"):
         lt = True if a[1] < b[0] else False if a[0] >= b[1] else None
         return lt if pred in ("slt", "ult") or lt is None else not lt
@@ -465,11 +592,11 @@ def _fold_select(op, lanes, fixed):
 
 
 def _split_by_selects(lp, lanes):
-    """An innermost loop of constant bounds whose body selects by a compare _truth settles in each
-    trip -- a mask's compare of a loop counter against lane rows, all of whose elements one trip
-    answers alike at most rows -- cut into one loop per run of trips that settle every such select
-    the same way, each select there folded to what it picks (or kept, where a trip leaves it
-    open): a causal mask then masks only the trips on the diagonal."""
+    """A loop of constant bounds that holds, in its body or in a loop inside it, selects by a compare _truth
+    settles in each of its trips -- a mask's compare of a loop counter against lane rows, all of whose elements
+    one trip answers alike at most rows; a lane's owner among values a loop around lays out by tile -- cut into
+    one loop per run of trips that settle every such select the same way, each select there folded to what it
+    picks (or kept, where a trip leaves it open): a causal mask then masks only the trips on the diagonal."""
     from mlir.dialects import affine
     from mlir.ir import (AffineAddExpr, AffineConstantExpr, AffineDimExpr, AffineMap, AffineMapAttr,
                          InsertionPoint, Operation)
@@ -478,9 +605,9 @@ def _split_by_selects(lp, lanes):
     ops = [o.operation for o in body.operations]
     term, ops = ops[-1], ops[:-1]
     trips, bounds = trip_count(lp), loop_bounds(lp)
-    if not trips or trips < 2 or any(o.regions for o in ops):
+    if not trips or trips < 2:
         return
-    sels = [o for o in ops if o.name == "arith.select"]
+    sels = [o for o in walk(lp) if o.name == "arith.select"]
     if not sels:
         return
     iv, carried = body.arguments[0], list(body.arguments[1:])
@@ -515,22 +642,63 @@ def _split_by_selects(lp, lanes):
                         AffineDimExpr.get(0), AffineConstantExpr.get(lb + t0 * step))]))}).results[0]
         m = {iv: at, **dict(zip(carried, list(new.inner_iter_args)))}
         folded = {o: c for o, c in zip(sels, cls) if c is not None}
+        unread = []     # what the folded selects of this run do not read: their conditions, the values not picked
         for o in ops:
             if o in folded:
                 m[o.results[0]] = m.get(o.operands[1 if folded[o] else 2],
                                         o.operands[1 if folded[o] else 2])
+                unread += [m[v] for v in (o.operands[0], o.operands[2 if folded[o] else 1]) if v in m]
                 continue
             c = o.clone(inside).operation
-            for n, v in enumerate(list(c.operands)):
-                if v in m:
-                    c.operands[n] = m[v]
+            # the ops of the loops inside come with their loop: each reads the copy's values, and a select a trip
+            # of this loop settles there is what it picks
+            within = list(zip(walk(o), walk(c))) if o.regions else []
+            for _, x in [(o, c)] + within:
+                for n, v in enumerate(list(x.operands)):
+                    if v in m:
+                        x.operands[n] = m[v]
+            for was, x in within:
+                if was in folded:
+                    x.results[0].replace_all_uses_with(x.operands[1 if folded[was] else 2])
+                    unread += [x.operands[0], x.operands[2 if folded[was] else 1]]
+                    x.erase()
             m.update(zip(o.results, c.results))
         with inside, lp.location:
             affine.AffineYieldOp([m.get(v, v) for v in term.operands])
+        _drop_unread(unread, new.operation)
         inits = list(new.results)
     for old, v in zip(lp.results, inits):
         old.replace_all_uses_with(v)
     lp.operation.erase()
+
+
+def _drop_unread(values, loop):
+    """Each op inside `loop` that makes one of `values`, erased when nothing reads it and it only computes its
+    result (a load, an arith op), and then what it alone read: a value only a folded select took is not loaded
+    for it."""
+    from ...passes.utils.ir_utils import producer
+    todo = []
+    for v in values:
+        if v not in todo:
+            todo.append(v)
+    while todo:
+        p = producer(todo.pop())
+        if p is None or len(p.regions) or any(len(list(r.uses)) for r in p.results):
+            continue
+        if p.name not in ("affine.vector_load", "affine.load", "vector.transfer_read") \
+                and not p.name.startswith("arith."):
+            continue
+        up = p.parent
+        while up is not None and up != loop:
+            up = up.parent
+        if up is None:
+            continue
+        made = list(p.results)
+        todo = [t for t in todo if t not in made]
+        for a in p.operands:
+            if a not in todo:
+                todo.append(a)
+        p.erase()
 
 
 # Folds whose answer does not change when the same operand is folded in again.
@@ -583,8 +751,8 @@ def _hoist_idempotent_folds(lp):
 def _int_range(v, lanes, depth=0, fixed=None):
     """(least, most) that the integer or index value `v`, or every element of the vector `v`,
     can hold, by what makes it: constants, loop counters of constant bounds, the lane number and
-    vector.step, and index casts, additions, subtractions and products by constants of those;
-    None for anything else."""
+    vector.step, and index casts, additions, subtractions and products by constants of those, and the
+    quotient of one that is not negative by a positive constant; None for anything else."""
     from mlir.ir import (BlockArgument, DenseElementsAttr, IntegerAttr, VectorType)
     from ...passes.utils.ir_utils import loop_bounds, op_of, producer
     if fixed and v in fixed:
@@ -632,6 +800,11 @@ def _int_range(v, lanes, depth=0, fixed=None):
             return (x[0] - y[1], x[1] - y[0])
         c = [x[0] * y[0], x[0] * y[1], x[1] * y[0], x[1] * y[1]]
         return (min(c), max(c))
+    if p.name in ("arith.divsi", "arith.divui", "arith.floordivsi"):
+        x, y = r(p.operands[0]), r(p.operands[1])
+        if x is None or y is None or x[0] < 0 or y[0] != y[1] or y[0] <= 0:
+            return None
+        return (x[0] // y[0], x[1] // y[0])
     return None
 
 

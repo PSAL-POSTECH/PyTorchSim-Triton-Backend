@@ -28,10 +28,16 @@ MXU_OPS = frozenset((MxuPrepOp.OPERATION_NAME, MxuPushOp.OPERATION_NAME, MxuMatm
                      MxuPopOp.OPERATION_NAME))
 
 
-def run(module, *, mxu_order=INTERLEAVED, mxu_moved=None, **_):
+def run(module, *, subtarget=None, unit_schedule=None, mxu_order=INTERLEAVED, mxu_moved=None, **kw):
     """Every block that holds a vcix op with its repeats merged and its accesses rebased, every loop that
     drives a unit with what it does not vary moved out, and every such block's ops placed in `mxu_order`;
-    the blocks whose unit ops the interleaving moved go to `mxu_moved`."""
+    the blocks whose unit ops the interleaving moved go to `mxu_moved`. Under the generic unit scheduler (the
+    machine's compiler.unit_scheduler) the blocks are left unplaced here (`mxu_moved` stays empty: there is one
+    order) and that scheduler places every unit op of the module (generic_sched.run; `unit_schedule` is the
+    compile's record it reads its register cap from and reports into)."""
+    from . import generic_sched
+    machine = subtarget or _machine_or_none()
+    generic = generic_sched.enabled(machine)
     _open_single_trips(module)
     for block in _driving_blocks(module):
         _merge_repeats(block)
@@ -41,10 +47,25 @@ def run(module, *, mxu_order=INTERLEAVED, mxu_moved=None, **_):
         _hoist_invariants(loop)
     for k, block in enumerate(_driving_blocks(module)):
         _merge_repeats(block)
-        _schedule(block, mxu_order, k, mxu_moved)
+        if not generic:
+            _schedule(block, mxu_order, k, mxu_moved)
+    if generic:
+        generic_sched.run(module, machine,
+                          unit_schedule if unit_schedule is not None else {"cap": None, "models": []}, **kw)
     return module
 
 
+def _machine_or_none():
+    """The compile's machine, or None where none is named (a pass run on its own)."""
+    from ...driver import machine
+    from ...contract.target import TargetError
+    try:
+        return machine.subtarget()
+    except TargetError:
+        return None
+
+
+# _is_vcix, _is_value, _root, _access, _linear and _uses_in are read by targets/tpu/generic_sched/scheduler.py too
 def _is_vcix(op):
     """Whether `op` is a unit instruction: a vcix op, or a unit op convert-to-vcix writes as one."""
     return op.name.split(".", 1)[0] == "vcix" or op.name in _unit_ops()
@@ -206,18 +227,106 @@ def _root(v):
 
 
 def _apart(a, b, memo):
-    """Do accesses `a` and `b` of one root touch no element in common? (Accesses of two roots are
-    apart when both roots are fresh; _depends decides that from the roots alone.)"""
-    if a[0] != b[0] or a[2] is None or b[2] is None:
+    """Do accesses `a` and `b` of one root touch no byte in common? Both are runs (`_span`) counted from one value,
+    with the same variable terms, and their byte intervals do not meet. Anything _span cannot read may meet.
+    (Accesses of two roots are apart when both roots are fresh; _depends decides that from the roots alone.)"""
+    sa, sb = _span(a, memo), _span(b, memo)
+    if sa is None or sb is None or sa[:2] != sb[:2]:
         return False
-    diffs = []
-    for x, y in zip(a[1], b[1]):
-        (tx, cx), (ty, cy) = _linear(x, memo), _linear(y, memo)
-        if tx != ty:
-            return False
-        diffs.append(cx - cy)
-    last = diffs.pop()
-    return not any(diffs) and (last >= b[2] or -last >= a[2])
+    return sa[2] + sa[3] <= sb[2] or sb[2] + sb[3] <= sa[2]
+
+
+def _span(acc, memo):
+    """The bytes an access (`_access`'s (buffer, indices, length, writes); an index may be an int) touches, as one
+    interval: (base, terms, start, length) -- base the value they are counted from (`_byte_base`: its views that
+    are its own bytes from the first looked through), terms the variable part of the first byte's offset
+    ({leaf: bytes per unit} as frozenset; a stride or an offset the type leaves dynamic is a leaf of its own),
+    start its constant part, length the bytes from the first element of the run to past its last. From the
+    memref type alone: its element width, its strided layout. None when the access is no run of known length,
+    the type states no strided layout or an element of no whole byte, or a variable index meets a dynamic stride."""
+    v, idx, n, _ = acc
+    if n is None:
+        return None
+    base, shift = _byte_base(v)
+    got = _layout_bytes(v.type)
+    if got is None:
+        return None
+    strides, offset, width = got
+    terms, start = {}, shift
+    for d, (x, st) in enumerate(zip(idx, strides)):
+        t, c = ({}, x) if isinstance(x, int) else _linear(x, memo)
+        if isinstance(st, int):
+            for leaf, k in t.items():
+                terms[leaf] = terms.get(leaf, 0) + k * st * width
+            start += c * st * width
+        elif t:
+            return None
+        elif c:
+            key = (st, v, d)
+            terms[key] = terms.get(key, 0) + c
+    if isinstance(offset, int):
+        start += offset * width
+    else:
+        terms[(offset, v, None)] = terms.get((offset, v, None), 0) + 1
+    last = strides[-1] if strides else 1
+    if not isinstance(last, int):
+        return None
+    length = ((n - 1) * abs(last) + 1) * width
+    if last < 0:
+        start -= (n - 1) * -last * width
+    return base, frozenset((k, c) for k, c in terms.items() if c), start, length
+
+
+_DYNAMIC = "dynamic"
+
+
+def _layout_bytes(t):
+    """(strides, offset, element bytes) of a memref type: a stride or the offset the type leaves dynamic is the
+    string _DYNAMIC; None when it states no strided layout or its element is no whole number of bytes."""
+    from ...passes.utils.ir_utils import strides_and_offset
+    try:
+        mt = ir.MemRefType(t)
+    except (TypeError, ValueError):
+        return None
+    got = strides_and_offset(mt)
+    width = getattr(mt.element_type, "width", None)
+    if got is None or not width or width % 8:
+        return None
+    dyn = ir.ShapedType.get_dynamic_stride_or_offset()
+    strides, offset = got
+    return ([_DYNAMIC if x == dyn else x for x in strides], _DYNAMIC if offset == dyn else offset, width // 8)
+
+
+def _byte_base(v):
+    """(value, byte shift) an access through `v` counts its bytes from: `v`, or the source of a view (is_view) that
+    is that source's own bytes from its first -- both types of static shape and a dense row-major layout of offset
+    0, and as many bytes -- looked through as far as such views go. Nothing more is read into a view: one of
+    another size or layout is a base of its own (its bytes are not known against its source's)."""
+    from ...passes.utils.ir_utils import view_source
+    while True:
+        p = producer(v)
+        src = view_source(p) if p is not None else None
+        if src is None or not (_dense_bytes(v.type) is not None and _dense_bytes(v.type) == _dense_bytes(src.type)):
+            return v, 0
+        v = src
+
+
+def _dense_bytes(t):
+    """The bytes of a memref type of static shape and a dense row-major layout of offset 0, else None."""
+    got = _layout_bytes(t)
+    if got is None:
+        return None
+    strides, offset, width = got
+    shape = list(ir.MemRefType(t).shape)
+    if offset != 0 or any(not isinstance(x, int) or x < 0 for x in shape):
+        return None
+    want, size = [], 1
+    for dim in reversed(shape):
+        want.append(size)
+        size *= dim
+    if strides != list(reversed(want)):
+        return None
+    return size * width
 
 
 def _rebase(block):

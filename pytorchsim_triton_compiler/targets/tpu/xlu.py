@@ -455,16 +455,22 @@ def rows_fit(bank, at, step, rows, nr):
     return 0 <= at and at + (rows // nr - 1) * nr * step + nr <= depth
 
 
-def build_push_rows(bank, at, step, rows, in_ty, rvl, h, bits, emit, pad):
+def build_push_rows(bank, at, step, rows, in_ty, rvl, h, bits, emit, pad, emit_last=None):
     """`rows` rows of `bank` from row `at`, `step` apart, pushed `in_ty` at a time: word `h`, each by
-    `emit(word, rvl)`."""
+    `emit(word, rvl)`; the last by `emit_last(word, rvl)` when given (out of the loop, the tile's closing push)."""
     nr = ir.VectorType(in_ty).shape[0]
     fits = rows_fit(bank, at, step, rows, nr)
 
-    def push(i):
+    def push(i, how=emit):
         v = transfer_read(in_ty, bank, [const_index(0), row_at(at, i, nr * step)], pad, fits)
-        emit(crossing_words(as_type(v, word_vector(in_ty)), bits)[h], rvl)
-    build_row_loop(rows // nr, push)
+        how(crossing_words(as_type(v, word_vector(in_ty)), bits)[h], rvl)
+    n = rows // nr
+    if emit_last is None:
+        build_row_loop(n, push)
+        return
+    if n > 1:
+        build_row_loop(n - 1, push)
+    push(const_index(n - 1) if n > 1 else None, emit_last)
 
 
 def build_pop_rows(bank, at, step, rows, out_ty, rvl, h, bits, crossings, emit, pad):

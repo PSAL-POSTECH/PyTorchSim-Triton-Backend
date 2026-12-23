@@ -11,12 +11,13 @@ toolchain.activate_bindings(sys.path)
 import mlir.ir as ir  # noqa: E402
 
 from ...dialect.pytorchsim import TransferOp, effects_on, is_bank_view, is_retyped_view, is_load
-from ...passes.utils.bank_layout import bank_layout, bank_view, lane_extent  # noqa: E402
+from ...passes.utils.bank_layout import bank_depth, bank_layout, bank_view, lane_extent  # noqa: E402
 from ...passes.utils.ir_utils import (
-    const_int, eval_affine, int_array, is_get_global, is_view, loop_bounds, op_of, producer, touches_data,
+    const_int, eval_affine, int_array, is_get_global, is_view, loop_bounds, never_together, op_of, producer,
+    touches_data,
     transfer_read, transfer_write, view_source, writes_through_this_operand, zero_of)
 from ...passes.utils.liveness import interval, program_ids  # noqa: E402,F401
-from ...passes.utils.matmul import KEPT_APART  # noqa: E402
+from ...passes.utils.matmul import KEPT_APART, MATMUL_OPS  # noqa: E402
 from ...passes.utils.vector_loops import REDUCE_KIND  # noqa: E402
 
 Pops = namedtuple("Pops", "rows words reach")
@@ -25,24 +26,38 @@ Pops = namedtuple("Pops", "rows words reach")
 GemmOperand = namedtuple("GemmOperand", "value vec pad")
 
 
+# fill: the zero-splat store nests (nest, the runs it writes) that are C's last writers before the dot
 ZeroInit = namedtuple("ZeroInit", "dot acc runs fill")
 
 
 def dead_initializers(inits):
-    """The zero fills nothing reads any more before a first-K dot overwrites them."""
-    dead, fills = [], []
+    """The zero fills nothing reads any more before a first-K dot overwrites them: a fill nest whose first
+    user after it, the other nests of the same fill aside, is the dot, which overwrites every run it writes."""
+    dead = []
     for i in inits:
-        if not any(i.fill[0] == f for f, _ in fills):
-            fills.append(i.fill)
-    for fill, runs in fills:
-        users = _block_users(_access_buffer(_nest(fill)[1][0]), fill.block)
-        for o in _ops_after(fill):
-            if not _among(o, users):
+        nests = [f for f, _ in i.fill]
+        for fill, runs in i.fill:
+            if _among(fill, dead):
                 continue
-            if any(o == i.dot and i.fill[0] == fill and covers(i.runs, runs) for i in inits):
-                dead.append(fill)
-            break
+            users = _block_users(_access_buffer(_nest(fill)[1][0]), fill.block)
+            for o in _ops_after(fill):
+                if not _among(o, users) or _among(o, nests):
+                    continue
+                if o == i.dot and covers(i.runs, runs):
+                    dead.append(fill)
+                break
     return dead
+
+
+def merged_runs(runs):
+    """[lo, hi) runs sorted, those that overlap or touch joined."""
+    out = []
+    for lo, hi in sorted(runs):
+        if out and lo <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], hi)
+        else:
+            out.append([lo, hi])
+    return out
 
 
 def buffer_root(v):
@@ -487,8 +502,9 @@ def _match_epilogue(op, loop, g, c, ip):
     if stores and stored not in defined:
         raise _KeptApart("what it stores is not computed in it")
     cons = _consumer_starts(access, bounds, ivs, strides)
+    # A short last input's registers past M are popped and dropped: they write nothing.
     pops = [n * M + m * rows + i for n in range(gr[0]) for m in range(gr[2])
-            for i in range(0, g.rows, g.words)]
+            for i in range(0, g.rows, g.words) if m * rows + i < M]
     if runs_of(cons, width_cons) is None or runs_of(cons, width_cons) != runs_of(pops, width):
         raise _KeptApart("the elements it reads are not the ones the pops write")
     if ip is None:
@@ -786,12 +802,29 @@ def build_epilogue(epi, total, at, row, column):
         row.acc = vals[epi.reduce.combined]
 
 
-def data_reach(op, buf, axis, known):
-    """How far the data of `buf` reaches along its `axis` when `op` runs, or None for all of it:
-    its last writer in the block is a load of the whole tile, `buf` itself, that clamps the axis
-    and fills what is past the clamp with zeros -- the high end of that clamp."""
-    w = last_writer(op.operation, buf)
-    if w is None or w.name != TransferOp.OPERATION_NAME or not is_load(w):
+def data_reach(op, buf, axis, known, lanes=None, depth=0):
+    """How far the data of `buf` reaches along its `axis` when `op` runs -- past it every element is zero -- or
+    None for all of it. Its last writer in the block is a load of the whole tile, `buf` itself, that clamps the
+    axis and fills what is past the clamp with zeros: the high end of that clamp. Or, `lanes` given, a dot that
+    sums into all of it from zero, whose sums reach along M as far as its A and along N as far as its B; or a
+    loop that casts such a buffer to all of it, element for element (_cast_from)."""
+    from ...passes.utils.indexing_maps import MATMUL_M, MATMUL_N, matmul_axis
+    w = last_writer(getattr(op, "operation", op), buf)
+    if w is None:
+        return None
+    if lanes is not None and depth < 4 and is_plain(buf):
+        if w.name in MATMUL_OPS:
+            if w.operands[2] != buf or not _zero_before(w, buf, lanes):
+                return None
+            for slot, dim in ((0, MATMUL_M), (1, MATMUL_N)):
+                if matmul_axis(w, 2, dim) == axis:
+                    return data_reach(w, w.operands[slot], matmul_axis(w, slot, dim), known, lanes,
+                                      depth + 1)
+            return None
+        src = _cast_from(w, buf, lanes)
+        if src is not None:
+            return data_reach(w, src, axis, known, lanes, depth + 1)
+    if w.name != TransferOp.OPERATION_NAME or not is_load(w):
         return None
     tx = w.opview
     if (tx.index is not None or tx.dyn_fill is not None or tx.masked_axes is None
@@ -804,8 +837,68 @@ def data_reach(op, buf, axis, known):
     axes = list(int_array(tx.masked_axes))
     if axis not in axes:
         return None
-    high = interval(list(tx.clamp)[2 * axes.index(axis) + 1], known)
+    high = interval(list(tx.clamp)[2 * axes.index(axis) + 1], known, choices=True)
     return None if high is None else high[1]
+
+
+def _whole(buf, lanes):
+    """The one run that is all of a lane's bank of `buf`."""
+    depth = bank_depth(buf, lanes)
+    return None if depth is None else [[0, depth]]
+
+
+def _zero_before(op, C, lanes):
+    """Whether all of `C` is zero when `op` runs: its last writers in the block are zero-splat store nests
+    (store_nest) that together cover it."""
+    whole, filled = _whole(C, lanes), []
+    writer = last_writer(op, C)
+    while whole is not None and writer is not None:
+        got = store_nest(writer, C)
+        if got is None:
+            return False
+        filled = merged_runs(filled + [list(r) for r in got])
+        if covers(filled, whole):
+            return True
+        writer = last_writer(writer, C)
+    return False
+
+
+# The casts that make a zero of a zero.
+_KEEP_ZERO = ("arith.truncf", "arith.extf")
+
+
+def _cast_from(loop, buf, lanes):
+    """The buffer the nest at `loop` casts to all of `buf`, or None: its body is one load of that buffer, casts
+    that keep a zero (_KEEP_ZERO) and one store of the result where it was read, in `buf` -- banked as that
+    buffer is, so an element of one is the same element of the other -- and its trips cover `buf`."""
+    if loop.name != "affine.for":
+        return None
+    nest, inner = _nest(loop)
+    loads = [o for o in inner if o.name in _LOADS]
+    stores = [o for o in inner if o.name in _STORES]
+    casts = [o for o in inner if o.name in _KEEP_ZERO]
+    if len(loads) != 1 or len(stores) != 1 or len(casts) != len(inner) - 2:
+        return None
+    load, store = loads[0], stores[0]
+    v = store.operands[0]
+    for o in reversed(casts):
+        if o.results[0] != v:
+            return None
+        v = o.operands[0]
+    src, whole = load.operands[0], _whole(buf, lanes)
+    if (v != load.results[0] or store.operands[1] != buf or buffer_root(src) == buffer_root(buf)
+            or _access(load) != _access(store) or not _banked_alike(src, buf) or whole is None):
+        return None
+    bounds = [loop_bounds(lp) for lp in nest]
+    if any(b is None or None in b or b[2] <= 0 for b in bounds):
+        return None
+    ivs = [lp.regions[0].blocks[0].arguments[0] for lp in nest]
+    try:
+        starts = _consumer_starts(_access(store), bounds, ivs, bank_layout(buf)[0])
+    except _KeptApart:
+        return None
+    runs = starts and runs_of(starts, ir.VectorType(store.operands[0].type).shape[0])
+    return src if runs and covers(runs, whole) else None
 
 
 _NEST_OPS = ("affine.for", "affine.yield", "affine.apply", "scf.for", "scf.yield",
@@ -858,24 +951,285 @@ def _carried_to(load, buf, op):
     return to
 
 
-def read_only_within(op, buf, axis, columns, known, depth=0):
+def read_only_within(op, buf, axis, columns, known, depth=0, carriers=None):
     """Whether nothing reads `buf` past its first `columns` along `axis` but what cannot tell:
-    every user is the dot `op`, a write, a store to memory that clamps the axis within the
-    columns, or a loop that moves the buffer element for element to another of which the same
-    holds (_carried_to: the same indices, so the same axis)."""
+    every user is the dot `op`, a write, an op no run of the program runs with it (never_together), a
+    store to memory that clamps the axis within the columns, or a loop that moves the buffer
+    element for element to another of which the same holds (_carried_to: the same indices, so the
+    same axis); each load of such a loop joins `carriers`."""
     for o, k in _users(buf):
-        if o == op.operation or writes_through_this_operand(o, _Use(k)):
+        if o == op.operation or writes_through_this_operand(o, _Use(k)) or never_together(o, op.operation):
             continue
         if o.name == TransferOp.OPERATION_NAME and not is_load(o):
             tx = o.opview
             axes = [] if tx.masked_axes is None else list(int_array(tx.masked_axes))
-            high = (interval(list(tx.clamp)[2 * axes.index(axis) + 1], known) if axis in axes
+            high = (interval(list(tx.clamp)[2 * axes.index(axis) + 1], known, choices=True) if axis in axes
                     else None)
             if high is None or high[1] > columns:
                 return False
             continue
         to = _carried_to(o, buf, op)
         if (to is None or depth > 2 or ir.MemRefType(to.type).rank != ir.MemRefType(buf.type).rank
-                or not read_only_within(op, to, axis, columns, known, depth + 1)):
+                or not read_only_within(op, to, axis, columns, known, depth + 1, carriers)):
             return False
+        if carriers is not None:
+            carriers.append(o)
     return True
+
+
+# The folds a column leaves as it was when it gives the fold's identity, by that identity: max(-inf, a) and
+# min(+inf, a) are a for every a (maxnumf/minnumf for every a but NaN, which their seed rules out: they make NaN
+# only of two NaNs, so a fold seeded with a number never holds one).
+_FOLD_IDENTITY = {"arith.maxnumf": float("-inf"), "arith.maximumf": float("-inf"),
+                  "arith.minnumf": float("inf"), "arith.minimumf": float("inf")}
+_NAN_SKIPPING = ("arith.maxnumf", "arith.minnumf")
+_CMPI = {0: lambda a, b: a == b, 1: lambda a, b: a != b, 2: lambda a, b: a < b, 3: lambda a, b: a <= b,
+         4: lambda a, b: a > b, 5: lambda a, b: a >= b, 6: lambda a, b: a < b, 7: lambda a, b: a <= b,
+         8: lambda a, b: a > b, 9: lambda a, b: a >= b}
+_INT_CASTS = ("arith.index_cast", "arith.index_castui", "arith.extsi", "arith.extui")
+
+
+def _float_splat(v):
+    """The float every element of the vector constant `v` is, or None."""
+    s = _splat_of(v) if isinstance(v.type, ir.VectorType) else None
+    if s is None:
+        return None
+    try:
+        return ir.FloatAttr(s).value
+    except (TypeError, ValueError):
+        return None
+
+
+# _eval_int's key for the lane a pytorchsim.lane_id is read in.
+LANE = "lane"
+
+
+def tiles_read(op, buf, axis, lanes, tiles):
+    """The lane tiles along `axis` (the lanes' axis of the banked buffer `buf`, `tiles` of them) in which anything
+    reads `buf` to an effect, sorted; None when that is not shown (every tile is then read). A reader is past the
+    dot `op`, a write, or an op no run runs with it; shown of loads only: a vector load whose index along the axis
+    lies within one tile of a lane's bank (its start by the bank's strides, the indices loop counters' or
+    constants), and whose value goes only to arith.select ops as the picked or the other value. In a tile and a lane the mask's value is computed (_eval_int, the lane a pytorchsim.lane_id
+    reads): the load is read there when a chain of selects hands it on to anything else."""
+    import itertools
+    from ...passes.utils.bank_layout import bank_strides
+    read = set()
+    for o, k in _users(buf):
+        if o == op.operation or writes_through_this_operand(o, _Use(k)) or never_together(o, op.operation):
+            continue
+        if o.name != "affine.vector_load" or not _one_vector(o.results[0].type) or axis != 0:
+            return None
+        strides = list(bank_strides(o.operands[0]))
+        if len(strides) != 2 or strides[1] != 1:
+            return None
+        m, idx = _access(o)
+        loops, at = [], o.parent
+        while at is not None and at.name != "func.func":
+            if at.name == "affine.for":
+                loops.append(at)
+            at = at.parent
+        ivs = [lp.regions[0].blocks[0].arguments[0] for lp in loops]
+        used = [i for i, iv in enumerate(ivs) if iv in idx]
+        bounds = [loop_bounds(loops[i]) for i in used]
+        if any(b is None or None in b or b[2] <= 0 for b in bounds):
+            return None
+        points = list(itertools.product(*[range(lo, hi, st) for lo, hi, st in bounds]))
+        if len(points) > _MAX_POINTS:
+            return None
+        for point in points:
+            env = [(ivs[i], x) for i, x in zip(used, point)]
+            vals = [_index_value(v, env) for v in idx]
+            if None in vals:
+                return None
+            if m is not None:
+                vals = [eval_affine(e, vals[:m.n_dims], vals[m.n_dims:]) for e in m.results]
+            # where in a lane's bank the vector starts and ends: a tile of the lanes' axis is that axis' stride
+            if len(vals) != len(strides) or min(vals) < 0:
+                return None
+            start = sum(v * st for v, st in zip(vals, strides))
+            first, last = start // strides[axis], (start + ir.VectorType(o.results[0].type).shape[0] - 1) // strides[axis]
+            if first != last or last >= tiles:
+                return None
+            if first in read:
+                continue
+            for lane in range(lanes):
+                at_lane = dict(env)
+                at_lane[LANE] = lane
+                taken = _taken(o.results[0], at_lane, {})
+                if taken is None:
+                    return None
+                if taken:
+                    read.add(first)
+                    break
+    return sorted(read)
+
+
+def _taken(v, env, memo, depth=0):
+    """Whether the value `v` reaches anything but an arith.select that drops it, the masks as _eval_int reads
+    them in `env`; None when a mask is not read."""
+    for use in v.uses:
+        o = op_of(use.owner)
+        if o.name != "arith.select" or use.operand_number == 0 or depth > 16:
+            return True
+        c = _eval_int(o.operands[0], env, memo)
+        if c is None:
+            return None
+        c = set(c) if isinstance(c, tuple) else {c}
+        if (1 if use.operand_number == 1 else 0) not in {int(bool(x)) for x in c}:
+            continue
+        on = _taken(o.results[0], env, memo, depth + 1)
+        if on is None or on:
+            return on
+    return False
+
+
+def _int_bits(ty):
+    t = ir.VectorType(ty).element_type if isinstance(ty, ir.VectorType) else ty
+    if isinstance(t, ir.IndexType):
+        return 64
+    return ir.IntegerType(t).width if isinstance(t, ir.IntegerType) else None
+
+
+def _eval_int(v, env, memo):
+    """The value of the integer (or i1) scalar or 1-D vector `v` when the loop counters are `env`'s: an int, or a
+    tuple of one a lane; None where an op on the way is not one this reads exactly (constants, vector.step,
+    broadcasts, integer casts that keep the value, addi/subi/muli without overflow, cmpi, andi/ori/xori)."""
+    if v in env:
+        return env[v]
+    if v in memo:
+        return memo[v]
+    memo[v] = None
+    o = producer(v)
+    bits = _int_bits(v.type)
+    if o is None or bits is None:
+        return None
+    n = ir.VectorType(v.type).shape[0] if _one_vector(v.type) else None
+    got = None
+    if o.name == "arith.constant":
+        if n is None:
+            got = const_int(v)
+        else:
+            attr = ir.DenseElementsAttr(o.attributes["value"])
+            if attr.is_splat:
+                got = (ir.IntegerAttr(attr.get_splat_value()).value,) * n
+            else:
+                got = tuple(int(x) for x in ir.DenseIntElementsAttr(attr))
+    elif o.name == "vector.step" and n is not None:
+        got = tuple(range(n))
+    elif o.name == "pytorchsim.lane_id" and LANE in env:
+        got = env[LANE] if n is None else (env[LANE],) * n
+    elif o.name == "arith.divsi":
+        a, b = (_eval_int(x, env, memo) for x in o.operands)
+        if a is None or b is None or isinstance(a, tuple) != isinstance(b, tuple):
+            return None
+        pairs = list(zip(a, b)) if isinstance(a, tuple) else [(a, b)]
+        if any(x < 0 or y <= 0 for x, y in pairs):
+            return None
+        got = tuple(x // y for x, y in pairs) if isinstance(a, tuple) else a // b
+    elif o.name in ("vector.broadcast", "vector.splat") and n is not None:
+        x = _eval_int(o.operands[0], env, memo)
+        got = None if x is None or isinstance(x, tuple) else (x,) * n
+    elif o.name in _INT_CASTS:
+        x = _eval_int(o.operands[0], env, memo)
+        neg = x is not None and min(x if isinstance(x, tuple) else (x,)) < 0
+        got = None if x is None or (neg and o.name in ("arith.index_castui", "arith.extui")) else x
+    elif o.name in ("arith.addi", "arith.subi", "arith.muli", "arith.andi", "arith.ori", "arith.xori",
+                    "arith.cmpi"):
+        a, b = (_eval_int(x, env, memo) for x in o.operands)
+        if a is None or b is None or isinstance(a, tuple) != isinstance(b, tuple):
+            return None
+        if o.name == "arith.cmpi":
+            pred = ir.IntegerAttr(o.attributes["predicate"]).value
+            sides = list(a) + list(b) if isinstance(a, tuple) else [a, b]
+            if pred not in _CMPI or (pred >= 6 and min(sides) < 0):
+                return None
+            f = lambda x, y: int(_CMPI[pred](x, y))  # noqa: E731
+        else:
+            f = {"arith.addi": lambda x, y: x + y, "arith.subi": lambda x, y: x - y,
+                 "arith.muli": lambda x, y: x * y, "arith.andi": lambda x, y: x & y,
+                 "arith.ori": lambda x, y: x | y, "arith.xori": lambda x, y: x ^ y}[o.name]
+        got = tuple(f(x, y) for x, y in zip(a, b)) if isinstance(a, tuple) else f(a, b)
+        if o.name != "arith.cmpi" and bits > 1:
+            lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+            if any(not lo <= x <= hi for x in (got if isinstance(got, tuple) else (got,))):
+                return None
+    memo[v] = got
+    return got
+
+
+def _fold_reach(epi, M):
+    """How many first columns along M the epilogue's fold takes something of: past them each column it folds
+    is a select of the fold's identity (_FOLD_IDENTITY) whose mask is false at every lane, at every trip of
+    the walk. M when that is not shown."""
+    red = epi.reduce
+    if red is None:
+        return 0
+    comb = producer(red.combined)
+    if comb is None or comb.name not in _FOLD_IDENTITY:
+        return M
+    other = [x for x in comb.operands if x != red.carried]
+    sel = producer(other[0]) if len(other) == 1 else None
+    if sel is None or sel.name != "arith.select" or _float_splat(sel.operands[2]) != _FOLD_IDENTITY[comb.name]:
+        return M
+    if comb.name in _NAN_SKIPPING:
+        seed = _float_splat(red.init)
+        if seed is None or seed != seed:
+            return M
+    nest, _, _, _ = _levels(epi.nest)
+    ivs = [lp.regions[0].blocks[0].arguments[0] for lp in nest]
+    bounds = [loop_bounds(lp) for lp in nest]
+    if any(b is None or None in b or b[2] <= 0 for b in bounds):
+        return M
+    points = 1
+    for lo, hi, step in bounds:
+        points *= max(0, -(-(hi - lo) // step))
+    if points > _MAX_POINTS:
+        return M
+    reach = 0
+
+    def walk(k, env):
+        nonlocal reach
+        if k < len(ivs):
+            lo, hi, step = bounds[k]
+            for x in range(lo, hi, step):
+                env[ivs[k]] = x
+                if not walk(k + 1, env):
+                    return False
+            return True
+        got = _eval_int(sel.operands[0], env, {})
+        if got is None:
+            return False
+        lanes = got if isinstance(got, tuple) else (got,) * ir.VectorType(sel.operands[0].type).shape[0]
+        live = [i for i, x in enumerate(lanes) if x]
+        if live:
+            reach = max(reach, env[ivs[-1]] + live[-1] + 1)
+        return True
+    return reach if walk(0, {}) else M
+
+
+def _store_reach(op, epi, known, M):
+    """How many first columns along M of the epilogue's buffer anything reads: the highest clamp along that
+    axis of the stores that move it to memory, when nothing else reads it past that (read_only_within). M
+    when that is not shown; 0 with no buffer."""
+    if epi.d is None:
+        return 0
+    D, axis = epi.outputs[0], 1 - epi.n_axis
+    high = 0
+    for o, k in _users(D):
+        if o.name == TransferOp.OPERATION_NAME and not is_load(o):
+            tx = o.opview
+            axes = [] if tx.masked_axes is None else list(int_array(tx.masked_axes))
+            got = interval(list(tx.clamp)[2 * axes.index(axis) + 1], known) if axis in axes else None
+            if got is None:
+                return M
+            high = max(high, got[1])
+    if high >= M or not read_only_within(op, D, axis, high, known):
+        return M
+    return max(0, high)
+
+
+def epilogue_reach(op, epi, known, M):
+    """How many of C's first columns along M (the inputs' rows) the epilogue `epi` of the dot `op` has an
+    effect of: past them what it stores of a column nobody reads (_store_reach) and what it folds of one is its
+    fold's identity (_fold_reach). A pop of columns all past them is still popped, its epilogue not run."""
+    return min(M, max(_store_reach(op, epi, known, M), _fold_reach(epi, M)))
