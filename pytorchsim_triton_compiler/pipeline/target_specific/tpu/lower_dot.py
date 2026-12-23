@@ -1394,17 +1394,15 @@ def _at(tile, upper, size, inner, span, at, base=None):
 
 
 def _words(u, bank, at, rows=None):
-    """One register of the operand at `at` -- an offset in words where the bank is packed -- as the words the unit
-    takes: of `rows` < a register's, the rest zero words and never read."""
-    from mlir.dialects import vector
+    """One register of the operand at `at` -- an offset in words -- as the words the unit takes: of `rows` < a
+    register's, one read of the register's width from a view that ends where those rows do, so the rest read as
+    zeros."""
     rows = u.rows if rows is None else rows
     if rows == 0:
         return u.zero
     n = rows // u.pack
-    got = transfer_read(ir.VectorType.get([n], u.word.element_type), bank, at, u.word_pad, True)
-    if n == u.words:
-        return got
-    return vector.InsertStridedSliceOp(got, u.zero, [0], [1]).result
+    view = bank if n == u.words else _extent(bank, at, n)
+    return transfer_read(u.word, view, at if n == u.words else [const_index(0)] * 2, u.word_pad, n == u.words)
 
 
 def _bound_rows(w):
@@ -1428,6 +1426,20 @@ def _bounded(w, words, bound):
     past = arith.CmpIOp(arith.CmpIPredicate.uge, w.k_rows, left).result
     kept = arith.SelectOp(past, w.k_zero, vector.BitCastOp(w.k_elems, words).result).result
     return vector.BitCastOp(w.word, kept).result
+
+
+def _extent(bank, at, count):
+    """The `[1, count]` view of the bank `bank` from `at` ([0, offset]): what reads past it reads as padding."""
+    from mlir.ir import DenseI32ArrayAttr, DenseI64ArrayAttr, Operation, ShapedType, StridedLayoutAttr
+    mt = ir.MemRefType(bank.type)
+    layout = StridedLayoutAttr(mt.layout) if isinstance(mt.layout, StridedLayoutAttr) else None
+    strides = list(layout.strides) if layout is not None else [mt.shape[-1], 1]
+    dyn = ShapedType.get_dynamic_stride_or_offset()
+    ty = ir.MemRefType.get([1, count], mt.element_type, StridedLayoutAttr.get(dyn, strides), mt.memory_space)
+    return Operation.create("memref.subview", results=[ty], operands=[bank, at[1]], attributes={
+        "static_offsets": DenseI64ArrayAttr.get([0, dyn]), "static_sizes": DenseI64ArrayAttr.get([1, count]),
+        "static_strides": DenseI64ArrayAttr.get([1, 1]), "operandSegmentSizes": DenseI32ArrayAttr.get([1, 1, 0, 0])}
+    ).results[0]
 
 
 def _build_weights(u, n_tile, k_tile, n_upper, k_upper, k_rows, array=0):
