@@ -36,8 +36,8 @@ def the_tpu_target_is_the_v6e_s_and_its_passes_are_the_stage_s():
     assert [m.__name__.rsplit('.', 1)[-1] for m in t.PASSES] == [
         "legalize_float_types", "legalize_vectors", "lower_convert_layout", "lower_dot", "lower_reduction",
         "lower_lane_id", "lower_lane_broadcast", "lower_step", "lower_distributed_reduction", "lower_gather",
-        "lower_math", "lower_bank_view", "lower_program_id", "legalize_transfers", "schedule_mxu_stream",
-        "schedule_vpu_stream", "verify_scratchpad_containment", "lower_strided_load",
+        "lower_math", "lower_bank_view", "lower_program_id", "legalize_transfers", "schedule_unit_instructions",
+        "verify_scratchpad_containment", "lower_strided_load",
         "lower_strided_store", "lower_transfer", "lower_wait", "to_vcix", "verify_lowered_ops"], t.PASSES
 
 
@@ -136,8 +136,7 @@ def the_stage_list_and_the_log_name_the_passes_that_ask_the_target():
             "pytorchsim-lower-lane-broadcast -> pytorchsim-lower-step -> "
             "pytorchsim-lower-distributed-reduction -> pytorchsim-lower-gather -> "
             "pytorchsim-lower-math -> pytorchsim-lower-bank-view -> "
-            "pytorchsim-lower-program-id -> pytorchsim-legalize-transfers -> pytorchsim-schedule-mxu-stream -> "
-            "pytorchsim-schedule-vpu-stream -> "
+            "pytorchsim-lower-program-id -> pytorchsim-legalize-transfers -> pytorchsim-schedule-unit-instructions -> "
             "pytorchsim-verify-scratchpad-containment -> pytorchsim-lower-strided-load -> pytorchsim-lower-strided-store -> "
             "pytorchsim-lower-transfer -> pytorchsim-lower-wait -> pytorchsim-to-vcix -> "
             "pytorchsim-verify-lowered-ops") in out, out

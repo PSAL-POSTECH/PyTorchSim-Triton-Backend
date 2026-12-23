@@ -1,5 +1,5 @@
 """exp(x) written as bf16: y has a buffer of its own, so the EUP loop's pushes run ahead of its pops,
-two groups deep (schedule_vpu_stream): a prologue's push, the loop's, and the epilogue's pops."""
+two trips deep, as its latency over a trip asks (schedule_unit_instructions): a prologue's push, the loop's, and the epilogue's pops."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 N = 32768

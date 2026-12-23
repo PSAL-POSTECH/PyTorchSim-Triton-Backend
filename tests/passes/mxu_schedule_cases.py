@@ -1,6 +1,6 @@
-"""schedule_mxu_stream issues the matrix unit's stream as the lowering gave it and
-places the rest around it: a steady loop reads C ahead of an input's pops and adds each pop's result
-after the next pop; a block's accesses of one bank step from one base.   python3 tests/passes/mxu_schedule_cases.py"""
+"""schedule_unit_instructions keeps the matrix unit's issues and its pops each in the order the lowering gave them
+and places the rest around them, a read of C ahead of a write it cannot alias; a block's accesses of one bank step
+from one base.   python3 tests/passes/mxu_schedule_cases.py"""
 import os
 import subprocess
 import sys
@@ -16,7 +16,7 @@ from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu.pytorchsim_tpu import (
     MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp)
-from pytorchsim_triton_compiler.pipeline.target_specific.tpu import schedule_mxu_stream as sched  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import schedule_unit_instructions as sched  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_dot  # noqa: E402
 from pytorchsim_triton_compiler.support.passes import dump_name  # noqa: E402
 from pytorchsim_triton_compiler.support.ir_utils import trip_count  # noqa: E402
@@ -54,7 +54,7 @@ def _lowered(kernel):
             subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
                             "--workdir", d, "--to", "target-specific"], check=True, capture_output=True,
                            env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=MXU,
-                                    PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
+                                    PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1", PYTORCHSIM_COMPILE_DUMP_PASSES="1"))
             dumps = {n.split("-", 1)[1]: n for n in os.listdir(os.path.join(d, "passes/3-target-specific"))}
             got = [os.path.join(d, "passes/3-target-specific", dumps.get(LOWER_DUMP, LOWER_DUMP)),
                    os.path.join(d, "passes/3-target-specific", dumps.get(SCHED_DUMP, SCHED_DUMP)),
@@ -110,52 +110,10 @@ def _all(op):
     return out
 
 
-def _steady_bodies(module):
-    """The block of every innermost loop that both pushes and pops."""
-    out = []
-    for o in _all(module.operation):
-        if o.name != "affine.for":
-            continue
-        body = [x.operation for x in o.regions[0].blocks[0].operations]
-        if any(x.regions for x in body):
-            continue
-        units = [x for x in body if x.name in UNIT]
-        if any(len(x.results) for x in units) and any(not len(x.results) for x in units):
-            out.append(body)
-    return out
-
-
-def _runs(body):
-    """Each run of pops of `body`, from its first pop up to the next push, as (its pops, the other
-    ops among and after them)."""
-    out, i = [], 0
-    while i < len(body):
-        if body[i].name in UNIT and len(body[i].results):
-            k = i
-            while k < len(body) and not (body[k].name in UNIT and not len(body[k].results)):
-                k += 1
-            span = body[i:k]
-            out.append(([o for o in span if o.name in UNIT], [o for o in span if o.name not in UNIT]))
-            i = k
-        else:
-            i += 1
-    return out
-
-
-def _pop_of(add):
-    """The pop whose result `add` takes, through the bitcast that makes it a float, or None."""
-    for v in add.operands:
-        o = v.owner
-        if getattr(o, "name", None) == "arith.bitcast":
-            o = o.operands[0].owner
-        if getattr(o, "name", None) == MxuPopOp.OPERATION_NAME:
-            return o
-    return None
-
-
-def the_unit_runs_the_same_stream_the_lowering_emitted():
-    """Every unit op in the order the program issues it, loops expanded: the same sequence before
-    and after the pass (bf16 with an epilogue, f32 wider than the lag), so the lowering's bound holds."""
+def the_units_issues_and_pops_each_keep_the_lowerings_order():
+    """Every unit op in the order the program issues it, loops expanded: the issues the same sequence before and
+    after the pass, and the pops (bf16 with an epilogue, f32 wider than the lag), so the lowering's bound holds."""
+    pop = lambda u: u[0] == MxuPopOp.OPERATION_NAME
     for kernel in (EPI, WIDE):
         before, after, _ = _lowered(kernel)
         assert after is not None, f"no {SCHED_DUMP}: the compile did not run the pass"
@@ -165,58 +123,8 @@ def the_unit_runs_the_same_stream_the_lowering_emitted():
         ctx_b, m_b = _parse(after)
         with ctx_b:
             got = _stream(m_b.operation, [])
-        assert want and got == want, (kernel, len(want), len(got))
-
-
-def a_steady_loop_reads_c_before_its_pops_and_adds_each_after_the_next_pop():
-    """bf16 512^3 past the lag: before each run of pops of a steady loop every read of C its adds
-    take, and each pop's add after the pop that follows it -- used while the next pop is under way."""
-    _, after, _ = _lowered(EPI)
-    ctx, m = _parse(after)
-    with ctx:
-        bodies = _steady_bodies(m)
-        assert bodies, "no steady loop"
-        checked = 0
-        for body in bodies:
-            at = {o: i for i, o in enumerate(body)}
-            for pops, rest in _runs(body):
-                assert len(pops) >= 2, f"a run of {len(pops)} pop: its C chain comes before the next pop"
-                adds = [o for o in rest if o.name == "arith.addf"]
-                if not adds:
-                    continue
-                checked += 1
-                reads = [v.owner for a in adds for v in a.operands
-                         if getattr(v.owner, "name", None) == "vector.transfer_read"]
-                assert len(reads) == len(adds), "an add of C reads no C"
-                assert all(at[r] < at[pops[0]] for r in reads), "a read of C after the pops"
-                for a in adds:
-                    pop = _pop_of(a)
-                    assert pop in pops, "an add takes no pop of its run"
-                    k = pops.index(pop)
-                    if k + 1 < len(pops):
-                        assert at[a] > at[pops[k + 1]], f"pop {k}'s add before pop {k + 1}"
-                interleaved = [a for a in adds if at[a] < at[pops[-1]]]
-                assert len(pops) < 3 or interleaved, "every add after the whole run"
-        assert checked, "no steady loop adds into C"
-
-
-def a_steady_loop_reads_each_input_ahead_of_the_pops_before_its_push():
-    """bf16 512^3: a steady loop's body issues one vmatmul, and the A registers each pushes are
-    read before the run of pops that precedes the push, so the read is under way while they pop."""
-    _, after, _ = _lowered(EPI)
-    ctx, m = _parse(after)
-    with ctx:
-        bodies = _steady_bodies(m)
-        assert bodies, "no steady loop"
-        for body in bodies:
-            vmatmuls = [o for o in body if o.name == MxuMatmulOp.OPERATION_NAME]
-            assert len(vmatmuls) == 1, f"{len(vmatmuls)} vmatmul(s) a body, not 1"
-            at = {o: i for i, o in enumerate(body)}
-            for pops, rest in _runs(body):
-                push = body[max(at[o] for o in pops + rest) + 1]
-                read = push.operands[0].owner
-                assert read.name == "vector.transfer_read", read.name
-                assert at[read] < at[pops[0]], "an operand is read after the pops before its push"
+        assert want and [u for u in got if not pop(u)] == [u for u in want if not pop(u)], (kernel, len(want))
+        assert [u for u in got if pop(u)] == [u for u in want if pop(u)], (kernel, len(want))
 
 
 def a_panel_reads_its_weights_from_one_base_a_bank():
@@ -259,7 +167,7 @@ def _one_block(src):
     they access (the transfer's last index, a constant)."""
     ctx, m = _parse(src)
     with ctx, ir.Location.unknown():
-        sched.run(m)
+        sched.schedule(m, sched.Machine(_target.load(MXU)))
         assert m.operation.verify()
         body = [x.operation for x in m.body.operations[0].regions[0].blocks[0].operations]
         out = []
@@ -295,11 +203,12 @@ func.func @f(%c: memref<1x64xf32>) {
 
 
 def a_read_of_c_moves_ahead_of_a_write_it_cannot_alias():
-    """Two pops into C at offsets 0 and 8, eight f32 each: both reads ahead of both pops, both
-    writes after."""
+    """Two pops into C at offsets 0 and 8, eight f32 each: the second read ahead of the first write, both reads
+    ahead of the second pop."""
     got = _one_block(_TWO_POPS.replace("OFFSET", "8"))
-    assert got == [("transfer_read", 0), ("transfer_read", 8), ("pop", None), ("pop", None),
-                   ("transfer_write", 0), ("transfer_write", 8)], got
+    pops = [k for k, g in enumerate(got) if g[0] == "pop"]
+    assert got.index(("transfer_read", 8)) < got.index(("transfer_write", 0)), got
+    assert max(got.index(("transfer_read", 0)), got.index(("transfer_read", 8))) < pops[1], got
 
 
 def a_read_of_c_stays_behind_a_write_that_overlaps_it():
@@ -343,16 +252,47 @@ def each_pops_lane_number_stays_its_own():
     from the first pop that reads it to the last."""
     ctx, m = _parse(_TWO_MASKS)
     with ctx, ir.Location.unknown():
-        sched.run(m)
+        sched.schedule(m, sched.Machine(_target.load(MXU)))
         assert m.operation.verify()
         body = list(m.body.operations[0].regions[0].blocks[0].operations)
         lane_ids = [x for x in body if isinstance(x.operation.opview, pytorchsim.LaneIdOp)]
         assert len(lane_ids) == 2, body
 
 
-CASES = [the_unit_runs_the_same_stream_the_lowering_emitted,
-         a_steady_loop_reads_c_before_its_pops_and_adds_each_after_the_next_pop,
-         a_steady_loop_reads_each_input_ahead_of_the_pops_before_its_push,
+_TWO_DOTS = """
+func.func @f(%c: memref<2x8xf32>, %w: vector<8xi32>, %v: vector<8xi32>, %x: vector<8xi32>) {
+  %z = arith.constant 0 : index
+  %one = arith.constant 1 : index
+  %rvl = arith.constant 8 : i64
+  "pytorchsim_tpu.mxu.push"(%w, %rvl) {format = 3 : i64, second_half = false} : (vector<8xi32>, i64) -> ()
+  "pytorchsim_tpu.mxu.matmul"(%x, %rvl) {format = 3 : i64, latch = true} : (vector<8xi32>, i64) -> ()
+  %p0 = "pytorchsim_tpu.mxu.pop"(%rvl) {format = 0 : i64, upper = false} : (i64) -> vector<8xi32>
+  %f0 = arith.bitcast %p0 : vector<8xi32> to vector<8xf32>
+  vector.transfer_write %f0, %c[%z, %z] {in_bounds = [true]} : vector<8xf32>, memref<2x8xf32>
+  "pytorchsim_tpu.mxu.push"(%v, %rvl) {format = 3 : i64, second_half = false} : (vector<8xi32>, i64) -> ()
+  "pytorchsim_tpu.mxu.matmul"(%x, %rvl) {format = 3 : i64, latch = true} : (vector<8xi32>, i64) -> ()
+  %p1 = "pytorchsim_tpu.mxu.pop"(%rvl) {format = 0 : i64, upper = false} : (i64) -> vector<8xi32>
+  %f1 = arith.bitcast %p1 : vector<8xi32> to vector<8xf32>
+  vector.transfer_write %f1, %c[%one, %z] {in_bounds = [true]} : vector<8xf32>, memref<2x8xf32>
+  return
+}
+"""
+
+
+def a_matmul_pushes_its_weights_ahead_of_the_pops_of_the_one_before():
+    """Two matmuls of their own weights, each popped once: the second's push and matmul go ahead of the first's
+    pop, which waits out the unit's delay; the pops keep their order."""
+    ctx, m = _parse(_TWO_DOTS)
+    with ctx, ir.Location.unknown():
+        sched.schedule(m, sched.Machine(_target.load(MXU)))
+        assert m.operation.verify()
+        body = [x.operation.name for x in m.body.operations[0].regions[0].blocks[0].operations]
+        unit = [n.rsplit(".", 1)[-1] for n in body if n.startswith("pytorchsim_tpu.mxu.")]
+        assert unit == ["push", "matmul", "push", "matmul", "pop", "pop"], unit
+
+
+CASES = [the_units_issues_and_pops_each_keep_the_lowerings_order,
+         a_matmul_pushes_its_weights_ahead_of_the_pops_of_the_one_before,
          a_panel_reads_its_weights_from_one_base_a_bank,
          a_read_of_c_moves_ahead_of_a_write_it_cannot_alias,
          a_read_of_c_stays_behind_a_write_that_overlaps_it,

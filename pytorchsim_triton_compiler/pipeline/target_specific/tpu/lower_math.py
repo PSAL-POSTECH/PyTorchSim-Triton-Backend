@@ -35,12 +35,12 @@ FORBIDS = tuple(STANDARD)
 
 def run(module, *, subtarget, **_):
     """Every pytorchsim.math op onto its unit where it stands. An f32 function
-    goes to the EUP when the machine states what the EUP holds (schedule_vpu_stream.eup_registers), else to its
+    goes to the EUP when the machine states what the EUP holds (schedule_unit_instructions.eup_registers), else to its
     vcix.v.iv, and the function says why on EUP_PIPELINE. A standard math op left that the base ISA has no
     instruction for is refused."""
     from mlir.ir import StringAttr
     from ....contract.machine import ISA_MAX_LMUL
-    from .schedule_vpu_stream import EUP_PIPELINE, LATENCY_KEY, QUEUE_KEY, eup_registers
+    from .schedule_unit_instructions import EUP_PIPELINE, LATENCY_KEY, QUEUE_KEY, eup_registers
     vlen = subtarget.vlen_bits
     has_eup = eup_registers(subtarget) is not None
     for op in [o for o in walk(module.operation) if o.name in STANDARD]:
@@ -225,10 +225,10 @@ def _shuffle(v, ty, mask):
 
 def max_lmul(loop):
     """The widest LMUL a vector loop whose own body holds an f32 function of SFU_FUNCTIONS may take: the widest
-    whose DEPTH + 1 groups the EUP holds while schedule_vpu_stream pipelines it (eup_registers), or None when
+    whose MIN_DEPTH + 1 groups the EUP holds while schedule_unit_instructions pipelines it (eup_registers), or None when
     every LMUL fits, the machine does not say what the EUP holds, or the loop holds no such function."""
     from ....contract import machine
-    from .schedule_vpu_stream import eup_registers
+    from .schedule_unit_instructions import eup_registers
     return eup_lmul(eup_registers(machine.subtarget())) if is_eup_loop(loop) else None
 
 
@@ -243,9 +243,9 @@ def is_eup_loop(loop):
 
 
 def eup_lmul(holds):
-    """The widest LMUL whose DEPTH + 1 groups an EUP holding `holds` registers takes, or None when every LMUL
+    """The widest LMUL whose MIN_DEPTH + 1 groups an EUP holding `holds` registers takes, or None when every LMUL
     fits or `holds` is unsaid (None)."""
     from ....contract.machine import ISA_MAX_LMUL
-    from .schedule_vpu_stream import DEPTH, UNROLL
-    fits = [1 << k for k in range(ISA_MAX_LMUL.bit_length()) if (DEPTH + 1) * UNROLL * (1 << k) <= (holds or 0)]
+    from .schedule_unit_instructions import MIN_DEPTH
+    fits = [1 << k for k in range(ISA_MAX_LMUL.bit_length()) if (MIN_DEPTH + 1) * (1 << k) <= (holds or 0)]
     return fits[-1] if fits and fits[-1] != ISA_MAX_LMUL else None

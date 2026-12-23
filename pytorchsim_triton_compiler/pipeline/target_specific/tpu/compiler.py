@@ -9,22 +9,22 @@ from . import (
     xlu, legalize_float_types, legalize_transfers, legalize_vectors, lower_bank_view, lower_convert_layout,
     lower_distributed_reduction, lower_gather, lower_dot, lower_lane_broadcast, lower_lane_id, lower_math, lower_step,
     lower_program_id, lower_reduction, lower_strided_load, lower_strided_store, lower_transfer, lower_wait,
-    schedule_mxu_stream, schedule_vpu_stream, to_vcix)
+    schedule_unit_instructions, to_vcix)
 
 
 class TpuTarget(Stage):
     """The TPU: the 20-slot descriptor DMA, the XLU's moves, the MXU, SFU, lane-index unit and XLU rules, the
-    MXU's and EUP's schedules. PASSES: the 8-bit floats' converts as the machine has them and their storage as i8
+    units' instruction schedule. PASSES: the 8-bit floats' converts as the machine has them and their storage as i8
     first, then the vector widths, then one rule per op family of the units, the layout converts onto the
     XLU first, the reductions folded after the dots (which read the ones they take to the pops), the lane index, a lane value's
-    broadcast (vrgather) and vector.step (vid.v), the math functions (refusing the math the base ISA has no instruction for) and the program ids last, then the transfers' waits and their cut to the descriptor's axes, then the MXU's and EUP's schedules, then every access bounded in its buffer's slot and each strided access, still an op for the check, as the
+    broadcast (vrgather) and vector.step (vid.v), the math functions (refusing the math the base ISA has no instruction for) and the program ids last, then the transfers' waits and their cut to the descriptor's axes, then every block's instructions scheduled on the units, then every access bounded in its buffer's slot and each strided access, still an op for the check, as the
     togsim.access record of its buffer and the vector unit's strided intrinsic, then each transfer left as the TOG's record holding the DMA written for it and each wait as its record, then the unit
     ops written as VCIX."""
 
     PASSES = (legalize_float_types, legalize_vectors, lower_convert_layout, lower_dot, lower_reduction, lower_lane_id,
               lower_lane_broadcast, lower_step, lower_distributed_reduction, lower_gather, lower_math,
-              lower_bank_view, lower_program_id, legalize_transfers, schedule_mxu_stream,
-              schedule_vpu_stream, verify_scratchpad_containment, lower_strided_load,
+              lower_bank_view, lower_program_id, legalize_transfers, schedule_unit_instructions,
+              verify_scratchpad_containment, lower_strided_load,
               lower_strided_store, lower_transfer, lower_wait, to_vcix, verify_lowered_ops)
 
     CODEGEN = "riscv"

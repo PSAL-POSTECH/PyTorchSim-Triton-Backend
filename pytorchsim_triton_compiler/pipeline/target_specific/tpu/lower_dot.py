@@ -34,6 +34,8 @@ MARKERS = FORBIDS
 # or FORMAT_INT8 (int32).
 POP_SINGLES, FORMAT_INT8, FORMAT_E4M3, FORMAT_BF16 = 0, 1, 2, 3
 FORMAT_E5M2 = FORMAT_E4M3 | E5M2_RD
+ROWS_A_WORD = {FORMAT_INT8: 4, FORMAT_E4M3: 4, FORMAT_BF16: 2}
+MACS_MEMBER = {FORMAT_INT8: "int8", FORMAT_E4M3: "fp8", FORMAT_BF16: "bf16"}
 
 
 # The model's keys the lowering reads from the subtarget's coprocessor block: each array's queue size, which
@@ -419,11 +421,11 @@ def _operand(op, i):
     elt = ir.MemRefType(op.operands[i].type).element_type
     if FP8_OPERAND_ATTRS[i] in op.attributes:
         e5m2 = ir.StringAttr(op.attributes[FP8_OPERAND_ATTRS[i]]).value == "e5m2"
-        return (FORMAT_E5M2 if e5m2 else FORMAT_E4M3), 4, elt
+        return (FORMAT_E5M2 if e5m2 else FORMAT_E4M3), ROWS_A_WORD[FORMAT_E4M3], elt
     if isinstance(elt, (ir.BF16Type, ir.F32Type)):
-        return FORMAT_BF16, 2, elt
+        return FORMAT_BF16, ROWS_A_WORD[FORMAT_BF16], elt
     if _is_int8(elt):
-        return FORMAT_INT8, 4, elt
+        return FORMAT_INT8, ROWS_A_WORD[FORMAT_INT8], elt
     return 0, 0, elt
 
 
