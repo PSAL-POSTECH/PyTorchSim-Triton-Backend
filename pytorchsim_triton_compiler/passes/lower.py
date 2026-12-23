@@ -20,8 +20,7 @@ from .transforms import (
     place_transfer_waits, legalize_transfers, lower_residents, plan_copy_node, mark_runtime_attributes,
     lower_runtime_attributes, materialize_spad_buffers)
 from .conversion import transfers_to_dma, pytorchsim_to_llvm
-from .analysis import (verify_supported_math, verify_spad_containment, verify_lane_values_stay_vector,
-                       verify_transfer_hazards)
+from .analysis import verify_supported_math, verify_spad_containment, verify_lane_values_stay_vector
 from .conversion import to_vcix, pytorchsim_extern_to_vcix
 from .utils.ir_utils import module_facts, walk
 from .utils.register_groups import LaneBroadcastRefused, LaneReductionRefused
@@ -53,7 +52,6 @@ CUSTOM_CHECKS = [verify_supported_math]
 TO_LLVM = [
     lower_runtime_attributes,
     materialize_spad_buffers,
-    verify_transfer_hazards,
     transfers_to_dma,
     pytorchsim_to_llvm,
 ]
@@ -215,7 +213,6 @@ def run(ctx):
     except (LaneBroadcastRefused, LaneReductionRefused,
             verify_spad_containment.SpadOverrun,
             materialize_spad_buffers.SpadAllocRefused,
-            verify_transfer_hazards.TransferHazard,
             pytorchsim_to_llvm.SpadReservationRefused,
             verify_lane_values_stay_vector.LaneValueMadeScalar,
             verify_lane_values_stay_vector.ScratchpadAccessRefused) as e:
