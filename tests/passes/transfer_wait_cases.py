@@ -254,6 +254,19 @@ def a_load_read_ahead_for_the_next_step_is_not_waited_with_this_one():
     assert ops == [load, load, wait, read, load, wait, read, wait, read], ops
 
 
+def loads_read_ahead_together_are_waited_once():
+    """Breaks if two loads read ahead for one later step take a wait each: a prompt's queries, started with the
+    first K and V, were waited head by head and cut the tile into one a head."""
+    load, wait, read = TransferOp.OPERATION_NAME, WaitOp.OPERATION_NAME, "affine.load"
+    head, start, rest = _READ_AHEAD.partition('    "pytorchsim.transfer"(%x, %c0, %c')
+    first = head[head.index('    "pytorchsim.transfer"'):head.index('    "pytorchsim.transfer"(%x, %c0, %b')]
+    more = '    %d = memref.alloc() : memref<8x16xf32, 1>\n' + first.replace("%a,", "%d,")
+    text = head.replace("    %u = affine.load", more + "    %u = affine.load") + start + rest
+    text = text.replace("    %w = affine.load %c", "    %y = affine.load %d[0, 0] : memref<8x16xf32, 1>\n    %w = affine.load %c")
+    _m, ops = _names(text)
+    assert ops == [load, load, load, wait, read, load, wait, wait, read, read, wait, read], ops
+
+
 _REREAD = """
 module {
   func.func @f(%x: memref<65536xf32>, %v: vector<16xf32>) -> vector<16xf32> {
@@ -440,6 +453,7 @@ CASES = [a_whole_transfer_takes_one_wait_before_the_loop_that_reads_it,
          a_gather_waits_after_it_starts_not_where_its_indices_are_read,
          whole_loads_started_together_are_waited_before_the_first_of_them_is_read,
          a_load_read_ahead_for_the_next_step_is_not_waited_with_this_one,
+         loads_read_ahead_together_are_waited_once,
          a_store_is_waited_before_its_tile_is_written_not_read,
          a_tile_loaded_for_the_next_trip_is_waited_at_the_end_of_this_one,
          a_subtiled_transfer_takes_its_semaphore_and_one_wait_for_what_it_signals,

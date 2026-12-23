@@ -106,8 +106,8 @@ def _join_whole_loads(transfers, anchors, order, on_chip=()):
     operands: each is waited where the first of them is needed, so compute never overlaps a step's own loads;
     only a subtiled load overlaps the compute, as a pipeline does. A load that is itself that first read (a
     gather reading another's indices) starts after it, so it is no operand of that step. The step ends at the
-    next load the program starts: a load first read after that was read ahead for a later step, and is waited
-    at its own first read. A load of an argument `on_chip` moves nothing: it is no step's."""
+    next load the program starts: the loads first read after that were read ahead for a later step, and are
+    joined by the same rule among themselves. A load of an argument `on_chip` moves nothing: it is no step's."""
     from mlir.ir import IntegerAttr
     out, group = list(anchors), []
 
@@ -116,13 +116,13 @@ def _join_whole_loads(transfers, anchors, order, on_chip=()):
         return pytorchsim.is_load(op.operation.opview) and (arg is None or IntegerAttr(arg).value not in on_chip)
 
     def close():
-        if group:
+        while group:
             first = min((anchors[i] for i in group), key=lambda a: order[a])
             end = min((at for at, op in transfers if at > order[first] and moves(op)), default=None)
-            for i in group:
-                if end is None or order[anchors[i]] < end:
-                    out[i] = first
-        group.clear()
+            step = [i for i in group if end is None or order[anchors[i]] < end]
+            for i in step:
+                out[i] = first
+            group[:] = [i for i in group if i not in step]
 
     for i, (at, op) in enumerate(transfers):
         tx = op.operation.opview
