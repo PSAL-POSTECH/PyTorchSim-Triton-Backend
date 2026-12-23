@@ -79,8 +79,9 @@ def _move_cost(chosen, src, dst, lanes, moved, per_cycle):
 
 def _absorbed_into_its_load(op, move_cost):
     """The copy done by the one plain DMA load that fills its source, restated into its destination
-    (renumbered_per_axis), when that load's extra pieces at dma_load_latency_cycles each cost less
-    than the move; True when it was. The source buffer and its load go."""
+    (renumbered_per_axis), when that load's extra pieces cost less than the move; True when it was. A
+    piece costs the cycles it holds the engine (dma_load_latency_cycles), and at least the one it issues
+    in: a core issues one instruction a cycle (TOGSim docs/tog-abi.md). The source buffer and its load go."""
     from mlir.ir import InsertionPoint, Operation
     from ...driver import machine
     from ...passes.utils.descriptor import read_cut, runs_of
@@ -104,7 +105,7 @@ def _absorbed_into_its_load(op, move_cost):
     cut, shape = read_cut(new) or {}, list(dst.type.shape)
     stride = list(int_array(new.attributes["dram_stride"]))
     pieces = math.prod(len(runs_of(digits, shape[d], stride[d])) for d, digits in cut.items())
-    if (pieces - 1) * latency >= move_cost:
+    if (pieces - 1) * max(latency, 1) >= move_cost:
         new.erase()
         return False
     alloc = producer(src)
