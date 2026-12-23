@@ -672,10 +672,25 @@ def _cost(op, lat, nested=False):
     return 0 if _scalar(op) and op.name not in MEMORY else 1
 
 
-def _unit_order(ops, kind, chain, preds, succs):
+def _pops_to_come(ops, kind, units):
+    """{cross-lane op: (its XLU, the pops of its result after it; None for a push)}; two merged tiles are one result."""
+    tiles, out = _fold_tiles(ops, kind, units)[0], {}
+    for tile in tiles:
+        for i in tile["pushes"]:
+            out[i] = _xlu_unit(ops[i]), None
+        for k, i in enumerate(tile["pops"], 1):
+            out[i] = _xlu_unit(ops[i]), len(tile["pops"]) - k
+        if tile["how"] == "merged":
+            for i in tiles[tile["link"]]["pops"]:
+                out[i] = out[i][0], out[i][1] + len(tile["pops"])
+    return out
+
+
+def _unit_order(ops, kind, units, chain, preds, succs):
     """The unit ops (and loops holding one) in the order an in-order core issues them soonest: every op
     list-scheduled on one issue, a pop due its unit's latency after its unit's op before it, the ready op on the
-    longest path to the block's end first."""
+    longest path to the block's end first. A push on an XLU whose result is popped in part waits for the last pop
+    of it: the unit drops what a result has left when a push comes (examples/tpu/xlu.hpp)."""
     lat = _latencies()
     n = len(ops)
     cost = [_cost(o, lat) for o in ops]
@@ -689,6 +704,8 @@ def _unit_order(ops, kind, chain, preds, succs):
         height[i] = cost[i] + max((height[s] + (wait[s] if chain[s] == i else 0) for s in succs[i]), default=0)
     left = [len(p) for p in preds]
     due = [0] * n
+    more = _pops_to_come(ops, kind, units)
+    popping, held = {}, {}
     now, later, order, t = [], [], [], 0
     for i in range(n):
         if not left[i]:
@@ -700,7 +717,16 @@ def _unit_order(ops, kind, chain, preds, succs):
         if not now:
             t = later[0][0]
             continue
-        _, i = heapq.heappop(now)
+        h, i = heapq.heappop(now)
+        if i in more:
+            xu, rest = more[i]
+            if rest is None and popping.get(xu):
+                held.setdefault(xu, []).append((h, i))
+                continue
+            popping[xu] = rest
+            if not rest:
+                for waiting in held.pop(xu, ()):
+                    heapq.heappush(now, waiting)
         t += cost[i]
         order.append(i)
         for s in succs[i]:
@@ -734,7 +760,7 @@ def _schedule(block, order=INTERLEAVED, at=0, moved=None):
     then breadth-first. `at` goes to `moved` when the stream is not the lowering's."""
     ops = [o.operation for o in block.operations]
     term = ops.pop() if ops and ops[-1].has_trait(ir.IsTerminatorTrait) else None
-    kind, preds, reads, _, chain = _depends(ops)
+    kind, preds, reads, units, chain = _depends(ops)
     n = len(ops)
     succs, users = [[] for _ in range(n)], [[] for _ in range(n)]
     for i in range(n):
@@ -743,7 +769,7 @@ def _schedule(block, order=INTERLEAVED, at=0, moved=None):
         for p in reads[i]:
             users[p].append(i)
     lowered = [i for i in range(n) if kind[i] == "vcix"]
-    unit = lowered if order == LOWERING else _unit_order(ops, kind, chain, preds, succs)
+    unit = lowered if order == LOWERING else _unit_order(ops, kind, units, chain, preds, succs)
     if moved is not None and unit != lowered:
         moved.add(at)
     for a, b in zip(unit, unit[1:]):
