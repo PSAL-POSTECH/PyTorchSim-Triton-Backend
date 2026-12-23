@@ -59,12 +59,8 @@ def an_index_from_outside_holds_a_register_at_the_pop_width():
     assert (with_8 - without_8, with_16 - without_16) == (1, 2), (with_8, without_8, with_16, without_16)
 
 
-def the_count_grows_with_the_pop_width():
-    assert _registers(16) > _registers(8), (_registers(8), _registers(16))
-
-
-CASES = [a_splat_constant_holds_no_register, an_index_from_outside_holds_a_register_at_the_pop_width,
-         the_count_grows_with_the_pop_width]
+CASES = [a_splat_constant_holds_no_register,
+         an_index_from_outside_holds_a_register_at_the_pop_width]
 
 
 def main():

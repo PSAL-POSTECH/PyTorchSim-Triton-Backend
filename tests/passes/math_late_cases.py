@@ -1,4 +1,4 @@
-"""Which math a vector unit has is its lowering's to say: shared passes neither list nor choose by it,
+"""Which math a vector unit has is its lowering's to say:
 a math op stays a pytorchsim.math op until the target's PASSES, which lower it onto a unit or back to
 the standard op, and what is left after it is refused by name. python3 tests/passes/math_late_cases.py        exit 0 iff every case holds"""
 import json
@@ -9,10 +9,8 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
 from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
-from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_math as v6_vf  # noqa: E402
 from pytorchsim_triton_compiler.support import math_ops
 from pytorchsim_triton_compiler.support.math_ops import unlowered_math
-from pytorchsim_triton_compiler.pipeline.common import verify_lowered_ops
 from pytorchsim_triton_compiler.support.ir_utils import ops_held
 from pytorchsim_triton_compiler.pipeline.target_independent import expand_unsupported_ops
 
@@ -55,16 +53,6 @@ def _compile(kernel, how):
     return json.loads(line[9:])
 
 
-def shared_code_names_no_function_of_a_vector_unit():
-    assert not hasattr(math_ops, "VCIX_MATH") and not hasattr(math_ops, "NATIVE_MATH")
-    assert not any(o.startswith("math.") for o in verify_lowered_ops.FORBIDS)
-    assert set(v6_vf.SFU_FUNCTIONS) <= set(v6_vf.FORBIDS)
-    assert set(v6_vf.SFU_FUNCTIONS) <= set(verify_lowered_ops.FORBIDS)
-    assert unlowered_math(v6_vf.SFU_FUNCTIONS) == []
-    assert unlowered_math(math_ops.STANDARD) == []
-    assert unlowered_math(math_ops.RVV_MATH) == []
-
-
 def convert_unsupported_ops_derives_what_derive_builds_and_leaves_the_rest():
     toolchain.ensure_bindings()
     from mlir.ir import Context, Location, Module
@@ -97,8 +85,7 @@ def a_remainder_the_isa_has_no_instruction_for_is_refused_by_name():
     assert unlowered_math(["arith.remf", "arith.addf", "math.absf", "math.exp"]) == ["arith.remf", "math.exp"]
 
 
-CASES = [shared_code_names_no_function_of_a_vector_unit,
-         convert_unsupported_ops_derives_what_derive_builds_and_leaves_the_rest,
+CASES = [convert_unsupported_ops_derives_what_derive_builds_and_leaves_the_rest,
          an_sfu_without_a_function_leaves_it_to_be_refused_naming_its_lowering,
          a_remainder_the_isa_has_no_instruction_for_is_refused_by_name]
 

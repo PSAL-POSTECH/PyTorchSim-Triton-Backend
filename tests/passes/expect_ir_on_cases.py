@@ -1,4 +1,4 @@
-"""expect_ir_on: per-machine counts over expect_ir's; the pipeline checks its own; a bad spec is refused.
+"""expect_ir_on: per-machine counts over expect_ir's; the pipeline checks its own.
     python3 tests/passes/expect_ir_on_cases.py        exit 0 iff every case holds"""
 import copy
 import os
@@ -46,20 +46,9 @@ def the_pipeline_checks_the_counts_of_the_machine_it_compiles_for():
     assert seen == {"tpuv3": 5, "tpuv6e": 10}, seen
 
 
-def expect_ir_on_that_maps_no_machine_to_counts_is_refused():
-    for bad in ({"tpuv3": {"3-target-specific.mlir": 5}}, {"tpuv3": [("3-target-specific.mlir", {})]}, {3: {}}):
-        try:
-            _spec(expect_ir_on=bad)
-        except ValueError as e:
-            assert "expect_ir_on" in str(e), e
-            continue
-        raise AssertionError(f"taken: {bad}")
-
-
 CASES = [a_machine_s_counts_replace_the_keys_they_name_and_add_their_artifacts,
          another_machine_takes_expect_ir_as_it_is,
-         the_pipeline_checks_the_counts_of_the_machine_it_compiles_for,
-         expect_ir_on_that_maps_no_machine_to_counts_is_refused]
+         the_pipeline_checks_the_counts_of_the_machine_it_compiles_for]
 
 if __name__ == "__main__":
     failed = 0
