@@ -1073,7 +1073,9 @@ def _build_pair(us, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, targ
     """A panel (unless `weights` is False, the unit holding it from the dot before or the pair
     before; with `staged_rest`, the pairs the pair before did not stage), then the pair's inputs
     segment by segment behind their pops; `target(back)` is a pop's N tile, whether it has an
-    upper one and whether it is dual, `tile_at(back)` the same as numbers. The first input latches the panel; a
+    upper one and whether it is dual, `tile_at(back)` the same as numbers. The first input latches the panel it
+    or the pair before staged (one the unit holds active from the dot before is computed with as it is: a latch
+    with no push since the last would take weights of no upper columns, tpu/mxu.hpp); a
     segment that ends a dot's N pair is followed by `finished(ip, back, dot)`. `ahead`, the stream's next
     panel (_Staging's) or None, is staged under these inputs, as the v6e
     pushes the next tile between the vmatmuls of the one in use (_Staging). `looped`: the pair is a
@@ -1141,7 +1143,7 @@ def _build_pair(us, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, targ
             with at:
                 for k, arrays, upper, rows in feeds:
                     _build_input(us[g_in], k, const_index(mv) if isinstance(mv, int) else mv,
-                                 upper, rows, v == 0, u.rows_of(m), arrays)
+                                 upper, rows, v == 0 and (weights or staged_rest), u.rows_of(m), arrays)
                 if staging:
                     st.build(v, None if hi - v == 1 else (mv, m))
             close()

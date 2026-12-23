@@ -499,11 +499,12 @@ def a_dot_that_follows_one_with_the_same_weights_stages_none_again():
 
 
 def a_dot_on_the_same_weights_kept_apart_says_why():
-    """Two dots on one B of 128 and 64 rows: their plans differ, so each is its own stream (two
-    latches) and the second's is stamped KEPT_APART with that reason; two on one plan, none."""
+    """Two dots on one B of 128 and 64 rows: their plans differ, so each is its own stream and the second's is
+    stamped KEPT_APART with that reason; two on one plan, none. The second stages no panel and latches none: it
+    computes with the one the unit holds active from the first, so the one latch is the first's."""
     _, ops, _, _, kept, _ = _lowered(SHARED_B_UNEQUAL, MXU)
     latched = [fmt for name, fmt, latch in ops if name == MATMUL and latch]
-    assert len(latched) == 2, latched
+    assert len(latched) == 1, latched
     assert kept == ["not one stream with the dot before: a different plan"], kept
     assert _lowered(SHARED_B, MXU)[4] == [], "two dots on one plan were kept apart"
 
