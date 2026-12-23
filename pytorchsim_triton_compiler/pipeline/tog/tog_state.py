@@ -1,22 +1,26 @@
 """What the T layer's passes (pipeline.py) share beyond the module: the TogBuilder togsim-build-compute-nodes
-builds, the buffer ids in the order the passes ask them, the gathers' records and the originals the dead code elimination erases."""
+builds, the buffer ids in the order the passes ask them (what togsim-verify-reads judges the reads by), the gathers'
+records and the originals the dead code elimination erases."""
 
 
 class BufferIds:
 
     def __init__(self):
-        self._ids = {}
+        self._ids, self._labels = {}, []
 
     def of(self, name):
-        """The id of buffer_of's key `name` (a global's symbol, an allocated value, CORE), given in
-        the order asked; -1 for None."""
+        """The id of buffer_of's key `name` (a global's symbol, an allocated value), given in the order
+        asked, its label taken then (the op allocating it may be erased later); -1 for None."""
         if name is None:
             return -1
-        return self._ids.setdefault(name, len(self._ids))
+        if name not in self._ids:
+            self._ids[name] = len(self._ids)
+            self._labels.append(name if isinstance(name, str) else str(name.owner).splitlines()[0][:120])
+        return self._ids[name]
 
-    def names(self):
-        """Every name given an id, in id order."""
-        return list(self._ids)
+    def labels(self):
+        """Each name as text for a message, in id order: a global's symbol, or the op allocating the value."""
+        return list(self._labels)
 
 
 class TogState:
@@ -29,4 +33,5 @@ class TogState:
         self.bufs = BufferIds()
         self.gathers = {}
         self.unsignalled = set()
+        self.on_chip_buffers = []
         self.originals = []

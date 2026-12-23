@@ -7,7 +7,7 @@ from . import cp_model
 
 MANIFEST = "kernel.json"
 
-FORMAT = 16
+FORMAT = 17
 """The kernel.json format this compiler reads and writes: a manifest of another format is refused."""
 
 GATHER_POSITIONS = "gather_positions"
@@ -20,8 +20,8 @@ its value the launch's (scalar_value), each through apply_casts. Not in the hash
 ELF writes the raw snapshot, and the TOGSim input step writes the positions (runtime/togsim_input.py)."""
 
 ON_CHIP = "on_chip"
-"""What the TOG takes the graph to keep in the scratchpad, {args, buffers}: KernelSpec.on_chip's arguments, which
-the TOG moves none of, and the buffers their loads fill, which its computes read with no writer."""
+"""What the TOG takes the graph to keep in the scratchpad, {args}: KernelSpec.on_chip's arguments, which the TOG
+moves none of."""
 
 HOST_CPU = "host_cpu"
 """The CPU a host binary was built for, {model, features}: it is native code and runs only where the features are."""
@@ -171,7 +171,7 @@ RUNTIME_ATTRIBUTE_PROGRAM_ID = 0xFFFFFFFF
 RECORD_FILE_MAGIC = b"TSRA"
 
 PROGRAMS_FILE = "programs.bin"
-TOGSIM_VERSION = (2, 0, 0)
+TOGSIM_VERSION = (2, 1, 0)
 """The TOGSim version this compiler writes TOGs and runtime attribute records for. TOGSim takes a TOG or
 a record file of its own major version and no newer than itself."""
 TOGSIM_VERSION_NUMBER = TOGSIM_VERSION[0] << 16 | TOGSIM_VERSION[1] << 8 | TOGSIM_VERSION[2]
@@ -308,7 +308,7 @@ def run_options(subtarget, workdir, cp_build, manifest=None, keys=None, **instea
 
 def _model(subtarget, cp_build):
     """`subtarget`'s model in `cp_build`, refused unless its units include systolic_array_unit's rows where the
-    machine file names one (the unit the power model counts the array's rows from; TOGSim 2.0.0 reads neither
+    machine file names one (the unit the power model counts the array's rows from; TOGSim reads neither
     systolic_array_unit nor num_systolic_array_per_core, and a machine that names no array unit needs none)."""
     path = cp_model.find(cp_build, subtarget.accel)
     have = cp_model.units(path, subtarget.model_settings())
@@ -417,12 +417,12 @@ def gather_positions(entry, extents, rows, offset_stride):
 
 def on_chip(manifest):
     """The manifest's ON_CHIP, nothing kept when it states none."""
-    return manifest.get(ON_CHIP) or {"args": [], "buffers": []}
+    return manifest.get(ON_CHIP) or {"args": []}
 
 
-def set_on_chip(manifest, args, buffers):
-    """State `args` and `buffers` as `manifest`'s ON_CHIP, replacing what a previous TOG stage stated."""
-    manifest[ON_CHIP] = {"args": list(args), "buffers": list(buffers)}
+def set_on_chip(manifest, args):
+    """State `args` as `manifest`'s ON_CHIP, replacing what a previous TOG stage stated."""
+    manifest[ON_CHIP] = {"args": list(args)}
 
 
 def add_artifact(manifest, kind, relpath):

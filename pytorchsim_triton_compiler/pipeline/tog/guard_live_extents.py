@@ -1,18 +1,14 @@
 """togsim-guard-live-extents: a sized DMA runs under `if` its sizes are positive, a barrier under `if` one of
-its loads ran; the DMAs so guarded are stamped on the kernel for tile_types.json (skippable_dmas)."""
-import json
-
+its loads ran."""
 from ...support.descriptor import block_within
 from ...support.ir_utils import const_int
 from ...dialect import togsim as ts
-from ...support.ir_utils import attr_i64_array, attr_int, str_attr, walk_ops
-from .tog_builder import _find_kernel, ir
+from ...support.ir_utils import attr_i64_array, attr_int, walk_ops
+from .tog_builder import ir
 
 
 def _guard_live_sizes(block):
-    """A sized DMA runs under `if` its sizes are positive, a barrier under `if` one of its loads ran;
-    returns [dir, arg, dims, strides, written buffers] of each DMA so guarded (a skipped load's buffers hold
-    its masked fill)."""
+    """A sized DMA runs under `if` its sizes are positive, a barrier under `if` one of its loads ran."""
     from mlir.dialects import arith, scf
     idx = ir.IndexType.get()
     guards = {}
@@ -34,8 +30,6 @@ def _guard_live_sizes(block):
             guards[op] = cond
     for b in dict.fromkeys(o.operation.block for o in walk_ops(block)):
         _guard_barriers(b, guards)
-    return [[attr_int(op, ts.ATTR_DIR), attr_int(op, ts.ATTR_ARG_ID), attr_i64_array(op, ts.ATTR_DIMS),
-             attr_i64_array(op, ts.ATTR_STRIDES), attr_i64_array(op, ts.ATTR_WRITE_BUFS, [])] for op in guards]
 
 
 def _nested_ops(op):
@@ -104,6 +98,4 @@ def _guard_barriers(block, guards):
 
 
 def run(module, state, **_):
-    skippable = _guard_live_sizes(state.block)
-    if skippable:
-        _find_kernel(module).operation.attributes[ts.ATTR_SKIPPABLE] = str_attr(json.dumps(skippable))
+    _guard_live_sizes(state.block)

@@ -52,8 +52,6 @@ def emit_tog(spec, workdir, manifest, pending=None, dump_dir=None, dump=False):
     with ctx:
         with open(os.path.join(workdir, TOGSIM_MLIR), "w") as fh:
             fh.write(str(module))
-        chip = _pop_on_chip_ids(module)
-        skippable = _pop_skippable(module)
         positions = _name_scalar_strides(spec, _pop_positions(module))
         item = program(spec)
         scratchpad = manifest[kernel_object.SCRATCHPAD]
@@ -68,13 +66,13 @@ def emit_tog(spec, workdir, manifest, pending=None, dump_dir=None, dump=False):
     else:
         pending.append(started)
     so_path = started[2]
-    types_path = _write_tile_types(spec, workdir, types, item, skippable)
+    types_path = _write_tile_types(spec, workdir, types, item)
 
     kernel_object.add_artifact(manifest, "stamped_ir", STAMPED_MLIR)
     kernel_object.add_artifact(manifest, "tog_so", TOG_SO)
     kernel_object.add_artifact(manifest, "tile_types", TILE_TYPES)
     kernel_object.set_gather_positions(manifest, positions)
-    kernel_object.set_on_chip(manifest, spec.on_chip, chip)
+    kernel_object.set_on_chip(manifest, spec.on_chip)
     return so_path, types_path
 
 
@@ -116,16 +114,14 @@ def _compute_types(skeleton_module):
     return [t for _, t in items]
 
 
-def _write_tile_types(spec, workdir, types, item, skippable):
+def _write_tile_types(spec, workdir, types, item):
     """tile_types.json: `dispatch_extents` names the axes whose sizes a program is handed after its
-    program ids, `dispatch_scalars` the scalar parameters it is handed after those, and `skippable_dmas`
-    [dir, arg, dims, strides, written buffers] of each DMA the TOG runs only when it moves something."""
+    program ids, and `dispatch_scalars` the scalar parameters it is handed after those."""
     types_path = os.path.join(workdir, TILE_TYPES)
     with open(types_path, "w") as fh:
         json.dump({"compute_types": types,
                    "dispatch_extents": [spec.parallel_axes[i] for i in item.sizes_handed],
-                   "dispatch_scalars": list(item.scalars_handed),
-                   "skippable_dmas": skippable},
+                   "dispatch_scalars": list(item.scalars_handed)},
                   fh, indent=2)
         fh.write("\n")
     return types_path
@@ -157,33 +153,6 @@ def main(argv):
         if timer.want_report():
             print(timer.PROF.report())
     return 0
-
-
-def _pop_on_chip_ids(module):
-    """The on-chip buffer ids the T layer stamped on the kernel, removed from it; none when it stamped
-    none."""
-    from ...dialect import togsim as ts
-    from .tog_builder import _find_kernel, ir
-    attr = ts.ATTR_ON_CHIP_BUFFERS
-    attrs = _find_kernel(module).operation.attributes
-    if attr not in attrs:
-        return []
-    got = list(ir.DenseI64ArrayAttr(attrs[attr]))
-    del attrs[attr]
-    return got
-
-
-def _pop_skippable(module):
-    """What the T layer stamped of the DMAs it runs only when non-empty (_guard_live_sizes), removed
-    from the kernel; [] when it stamped nothing."""
-    from ...dialect import togsim as ts
-    from .tog_builder import _find_kernel, ir
-    attrs = _find_kernel(module).operation.attributes
-    if ts.ATTR_SKIPPABLE not in attrs:
-        return []
-    got = json.loads(ir.StringAttr(attrs[ts.ATTR_SKIPPABLE]).value)
-    del attrs[ts.ATTR_SKIPPABLE]
-    return got
 
 
 def _pop_positions(module):

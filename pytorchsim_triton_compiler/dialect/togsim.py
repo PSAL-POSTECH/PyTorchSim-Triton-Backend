@@ -33,11 +33,7 @@ ATTR_WRITE_BUFS = "write_bufs"
 ATTR_ARG_ID    = "arg_id"
 ATTR_INDIRECT  = "indirect"
 ATTR_GATHER    = "gather"
-ATTR_INDEX_BUF = "index_buf"
-ATTR_BUFFER_COUNT = "togsim.buffer_count"
 ATTR_RUNTIME_ATTRIBUTES = "togsim.runtime_attribute_ranks"
-ATTR_ON_CHIP_BUFFERS = "togsim.on_chip_buffers"
-ATTR_SKIPPABLE = "togsim.skippable"
 ATTR_GATHER_POSITIONS = "togsim.gather_positions"
 
 DIR_LOAD  = 0

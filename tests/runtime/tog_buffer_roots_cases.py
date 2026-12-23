@@ -44,7 +44,7 @@ def _kernel(body, args=""):
 
 _CARRIED = _kernel(f"""    {_MVIN.format(buf="%a")}
     %c64 = arith.constant 64 : index
-    "pytorchsim.wait"(%c0, %c64) : (index, index) -> ()
+    "togsim.wait"(%c0, %c64) : (index, index) -> ()
     %r = scf.for %i = %c0 to %c8 step %c1 iter_args(%v = %b) -> ({_T}) {{
       %x = memref.load %a[%i, %c0] : {_T}
       %w = memref.subview %v[0, 0] [8, 8] [1, 1] : {_T} to {_T}

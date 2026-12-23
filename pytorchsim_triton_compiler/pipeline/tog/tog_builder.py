@@ -19,9 +19,6 @@ COMPUTE_NODE_TYPE = 0
 COMPUTE_TYPE_NAME = {COMPUTE_NODE_TYPE: "VectorCompute"}
 """Every compute type the TOG emits, by the name its marker carries."""
 
-CORE = "__CORE__"
-"""The buffer every compute node reads and writes: one core runs its compute nodes in program order."""
-
 TILE_ID = "pytorchsim.tile_id"
 """The tile a post-vcix op's compute node is: stamped once by the skeleton (stamp_tile_ids), read back by
 the TOG and the cycle binary (tile_ids), so the two walks name each compute node the same tile."""
@@ -101,7 +98,7 @@ SKIP_OPS = {
 
 class Segments:
     """Compute grouped by boundaries alone: a compute node is what one core runs between two ops that cut
-    (cuts). Every compute node is COMPUTE_NODE_TYPE and reads and writes CORE."""
+    (cuts). Every compute node is COMPUTE_NODE_TYPE."""
 
     def __init__(self, builder):
         self.builder = builder

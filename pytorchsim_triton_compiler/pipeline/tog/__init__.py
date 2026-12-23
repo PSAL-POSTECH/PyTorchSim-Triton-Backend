@@ -9,7 +9,7 @@ from ..common import pytorchsim_extern_to_vcix
 from . import llvm_version  # noqa: F401 -- refuses an LLVM the passes are not written against
 from . import (
     build_compute_nodes, eliminate_dead_code, guard_live_extents, lower_computes, lower_runtime_attributes,
-    lower_transfers, lower_waits)
+    lower_transfers, lower_waits, verify_reads)
 
 
 LAYER_DIR = "passes/tog"
@@ -28,7 +28,7 @@ def has_stage():
 
 class Tog(Stage):
     PASSES = (pytorchsim_extern_to_vcix, build_compute_nodes, lower_runtime_attributes, lower_computes,
-              lower_transfers, lower_waits, eliminate_dead_code, guard_live_extents)
+              lower_transfers, lower_waits, eliminate_dead_code, verify_reads, guard_live_extents)
 
     def run(self, ctx):
         """3-target-specific.mlir -> togsim.mlir -> tog.cpp -> tog.so, tile_types.json, tog-stamped.mlir; the sample tile's cut ->

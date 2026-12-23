@@ -10,7 +10,6 @@ from ...support.ir_utils import const_int
 from . import dependence_analysis as dep
 from ...dialect import togsim as ts
 from ...support.ir_utils import attr_int, i32, i64_array, str_attr, walk_ops
-from ...support.vcix import i64
 from .tog_builder import _collect_dma_nodes, _find_kernel, _is_block_arg, ir
 
 TRANSFER = RECORD_TRANSFER
@@ -174,10 +173,9 @@ def _build_dma(ctx, dma_node, dram_index, semaphore, read_bufs, write_bufs, exte
         attrs[ts.ATTR_DYN_DIMS] = i64_array([a for a, _ in extents])
     tail = []
     if gather is not None:
-        gid, at, gather_indices, first = gather
+        gid, at, first = gather
         first = list(first or ())
         attrs[ts.ATTR_GATHER] = i64_array([gid, len(at), len(first)])
-        attrs[ts.ATTR_INDEX_BUF] = i64(gather_indices)
         tail = list(at) + first
     elif dma_node.indirect_mode:
         raise RuntimeError(f"an indirect transfer reaches the TOG with no index snapshot: {op}")
@@ -278,7 +276,7 @@ def _build_one_dma(ctx, op, node, bufs, live, gathers=None, positions=None):
         gid, at, rank = gathers[op.operation]
         axis = _gather_axis(op, node, rank - len(at))
         subview = live.get(op.operation)
-        gather = (gid, at, off_id, None if subview is None else subview.first)
+        gather = (gid, at, None if subview is None else subview.first)
         if positions is not None:
             positions.append({"id": gid, "trips": len(at), "dims": list(node.tile_size),
                               "strides": list(node.tile_stride), "axis": axis,
@@ -314,8 +312,8 @@ def _stamp_positions(module, positions):
 
 def run(module, state, **_):
     """Each transfer of `state.block` the TOG moves as its DMA (buffer ids numbered in walk order, after the
-    computes'), the on-chip ones left out; the gathers' positions, the on-chip buffer ids and the buffer count
-    stamped on the kernel."""
+    computes'), the on-chip ones left out, the buffers their loads fill kept in `state.on_chip_buffers`; the
+    gathers' positions stamped on the kernel."""
     block, ctx = state.block, module.context
     dma_by_op = _collect_dma_nodes(state.builder)
     live = _build_live_subviews(block, dma_by_op)
@@ -333,8 +331,4 @@ def run(module, state, **_):
             _build_one_dma(ctx, op, node, state.bufs, live, state.gathers, positions)
         state.originals.append(op)
     _stamp_positions(module, positions)
-    chip = [o for o in left_out if is_load(o)]
-    if chip:
-        ids = sorted({state.bufs.of(dep.buffer_of(o.opview.sram)) for o in chip})
-        _find_kernel(module).operation.attributes[ts.ATTR_ON_CHIP_BUFFERS] = ir.DenseI64ArrayAttr.get(ids)
-    _find_kernel(module).operation.attributes[ts.ATTR_BUFFER_COUNT] = i64(len(state.bufs.names()))
+    state.on_chip_buffers = sorted({state.bufs.of(dep.buffer_of(o.opview.sram)) for o in left_out if is_load(o)})

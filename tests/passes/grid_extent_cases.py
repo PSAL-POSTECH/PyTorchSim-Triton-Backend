@@ -23,13 +23,12 @@ SPAD = 4
 _MOD = """
 module {{
   func.func @kernel(%x: memref<*xf32>, %gx: i32, %gy: i32, %gz: i32, %px: i32, %py: i32,
-                    %pz: i32) attributes {{togsim.buffer_count = 1 : i64}} {{
+                    %pz: i32) {{
     %row = arith.muli %py, {size} : i32
     %o = arith.index_cast %row : i32 to index
     %sem = arith.constant 0 : index
     "togsim.dma"(%o, %sem) {{dir = 0 : i32, arg_id = 0 : i32, dims = array<i64: 128>,
-        strides = array<i64: 1>, elem = "f32", is_async = true, read_bufs = array<i64>,
-        write_bufs = array<i64: 0>, indirect = 0 : i32}} : (index, index) -> ()
+        strides = array<i64: 1>, elem = "f32", is_async = true, indirect = 0 : i32}} : (index, index) -> ()
     "togsim.memory_barrier"(%sem) : (index) -> ()
     return
   }}
@@ -102,13 +101,12 @@ def an_axis_with_no_loop_reads_the_value_the_wrapper_passes():
 _SCALAR_MOD = """
 module {
   func.func @kernel(%x: memref<*xf32>, %a: f32, %m: i32, %n: i32, %gx: i32, %gy: i32, %gz: i32,
-                    %px: i32, %py: i32, %pz: i32) attributes {togsim.buffer_count = 1 : i64} {
+                    %px: i32, %py: i32, %pz: i32) {
     %row = arith.muli %py, %n : i32
     %o = arith.index_cast %row : i32 to index
     %sem = arith.constant 0 : index
     "togsim.dma"(%o, %sem) {dir = 0 : i32, arg_id = 0 : i32, dims = array<i64: 128>,
-        strides = array<i64: 1>, elem = "f32", is_async = true, read_bufs = array<i64>,
-        write_bufs = array<i64: 0>, indirect = 0 : i32} : (index, index) -> ()
+        strides = array<i64: 1>, elem = "f32", is_async = true, indirect = 0 : i32} : (index, index) -> ()
     "togsim.memory_barrier"(%sem) : (index) -> ()
     return
   }

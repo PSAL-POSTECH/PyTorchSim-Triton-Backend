@@ -18,28 +18,25 @@ from pytorchsim_triton_compiler.pipeline.tog.tog_builder import ir  # noqa: E402
 from runtime import tog_record  # noqa: E402
 
 LOAD = """"togsim.dma"(%i, {semaphore}) {{dir = 0 : i32, arg_id = 0 : i32, dims = array<i64: {n}>,
-          strides = array<i64: 1>, elem = "f32", is_async = true, read_bufs = array<i64>,
-          write_bufs = array<i64: {buf}>, indirect = 0 : i32}} : (index, index) -> ()"""
+          strides = array<i64: 1>, elem = "f32", is_async = true, indirect = 0 : i32}} : (index, index) -> ()"""
 SKELETON = """
 module {
   func.func @kernel(%x: memref<*xf32>, %gx: i32, %gy: i32, %gz: i32, %px: i32, %py: i32,
-                    %pz: i32) attributes {togsim.buffer_count = 3 : i64} {
+                    %pz: i32) {
     %c0 = arith.constant 0 : index
     %c1 = arith.constant 1 : index
     %c4 = arith.constant 4 : index
     %s0 = arith.constant 0 : index
     %s1 = arith.constant 1 : index
     scf.for %i = %c0 to %c4 step %c1 {
-      """ + LOAD.format(semaphore="%s0", n=128, buf=0) + """
-      """ + LOAD.format(semaphore="%s1", n=64, buf=1) + """
+      """ + LOAD.format(semaphore="%s0", n=128) + """
+      """ + LOAD.format(semaphore="%s1", n=64) + """
       "togsim.memory_barrier"(%s1) : (index) -> ()
     }
     "togsim.memory_barrier"(%s0) : (index) -> ()
-    "togsim.compute"() {tile_id = 0 : i64, compute_type = 0 : i32, read_bufs = array<i64: 0, 1>,
-        write_bufs = array<i64: 2>} : () -> ()
+    "togsim.compute"() {tile_id = 0 : i64, compute_type = 0 : i32} : () -> ()
     "togsim.dma"(%c0, %s0) {dir = 1 : i32, arg_id = 0 : i32, dims = array<i64: 256>,
-        strides = array<i64: 1>, elem = "f32", is_async = false, read_bufs = array<i64: 2>,
-        write_bufs = array<i64>, indirect = 0 : i32} : (index, index) -> ()
+        strides = array<i64: 1>, elem = "f32", is_async = false, indirect = 0 : i32} : (index, index) -> ()
     return
   }
 }
