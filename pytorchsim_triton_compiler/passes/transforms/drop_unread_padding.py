@@ -47,8 +47,25 @@ _VECTOR_GRAIN = 8
 def run(module, grid=(), **_opts):
     lanes = lanes_of_module(module)
     for func in funcs(module):
+        _own_fills(func)
         _Live(func, grid, lanes).fit()
     return module
+
+
+def _own_fills(func):
+    """A filled fresh tensor several ops write in place is a buffer for each of them (bufferize copies it):
+    every such op but the first gets a fill of a fresh tensor of its own, so each is a tile cut to its own
+    readers' extents."""
+    from mlir.ir import InsertionPoint
+    for o in [o for o in walk(func.operation) if o.name == "linalg.fill"]:
+        if not len(o.results) or not _is_fresh(producer(o.operands[1])):
+            continue
+        writers = [(op_of(u.owner), u.operand_number) for u in o.results[0].uses]
+        for w, k in [(w, k) for w, k in writers if _carries(w, k)][1:]:
+            fresh = producer(o.operands[1]).clone(ip=InsertionPoint(o))
+            fill = o.clone(ip=InsertionPoint(o))
+            fill.operands[1] = fresh.results[0]
+            w.operands[k] = fill.results[0]
 
 
 class _Live:
@@ -503,8 +520,24 @@ class _Live:
             if value is None:
                 return None
             return min(hi[1], self.shape[b][axis]), value
+        if w.name == "linalg.fill":
+            value = _float_const(w.operands[0])
+            return None if value is None else (0, value)
+        if w.name == _DOT:
+            # init + a product: 0 past where the init holds 0 and an input that walks the axis holds 0
+            d = _maps(w)[_tied_operand(w, 0)][j]
+            init = self._operand_padding(w, _tied_operand(w, 0), d)
+            ins = [p for p in (self._operand_padding(w, k, d) for k in range(_n_ins(w)))
+                   if p is not None and p[1] == 0]
+            if init is None or init[1] != 0 or not ins:
+                return None
+            return min(max(init[0], min(p[0] for p in ins)), self.shape[b][axis]), 0.0
         if w.name == "linalg.generic":
             d = _maps(w)[_n_ins(w) + v.result_number][j]
+            if _only_casts(w):
+                # a cast leaves 0 as 0
+                pad = self._operand_padding(w, 0, d)
+                return pad if pad is not None and pad[1] == 0 else None
             ys = [x.operation for x in w.regions[0].blocks[0].operations][-1]
             sel = producer(ys.operands[v.result_number])
             if d is None or sel is None or sel.name != "arith.select":
@@ -515,6 +548,18 @@ class _Live:
                 return None
             return min(cut, self.shape[b][axis]), value
         return None
+
+    def _operand_padding(self, o, k, d):
+        """_padding of the tile `o` takes at operand `k`, along its axis that walks dim `d`; None when it
+        has none, or the axis is a view's."""
+        ref = self.ref_at(o, k)
+        m = _maps(o)[k]
+        if ref is None or d is None or d not in m:
+            return None
+        a = ref[1][m.index(d)]
+        if a is None or isinstance(a, tuple):
+            return None
+        return self._padding(o.operands[k], ref[0], a)
 
     # ---- cutting -----------------------------------------------------------------------------
 
@@ -768,6 +813,20 @@ class _Union:
 def _is_tensor(v):
     from mlir.ir import RankedTensorType
     return v is not None and isinstance(v.type, RankedTensorType)
+
+
+def _only_casts(gen):
+    """A generic of one input whose body is casts of it, one after another, yielded."""
+    block = gen.regions[0].blocks[0]
+    body = [x.operation for x in block.operations]
+    if _n_ins(gen) != 1 or len(gen.results) != 1 or len(body) < 2 or body[-1].name != "linalg.yield":
+        return False
+    at = block.arguments[0]
+    for x in body[:-1]:
+        if x.name not in CASTS or x.operands[0] != at:
+            return False
+        at = x.results[0]
+    return body[-1].operands[0] == at
 
 
 def _is_fresh(o):
