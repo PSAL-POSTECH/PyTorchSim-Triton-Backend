@@ -127,36 +127,57 @@ def _access(operand, vlen):
     return writes, None, 0, None
 
 
+@functools.lru_cache(1 << 16)
+def _operands(body):
+    """(operation, what it defines, what it uses, whether one operand is several scalar registers, whether it is the
+    frame's own) of an instruction's text without its memory operands."""
+    left, eq, right = body.partition(" = ")
+    if not (eq and _DEFS.match(left)):
+        left, right = "", body
+    head = _OPCODE.match(right)
+    defs, uses, wide = [], [], False
+    for side in (left, right):
+        for flags, name in REG.findall(side):
+            regs = registers(name)
+            wide |= len(regs) > 1 and regs[0][0] == "x"
+            if side is left or "implicit-def" in flags or re.search(r"\bdef\b", flags):
+                defs += regs
+            elif "undef" not in flags and name != "noreg":
+                uses += regs
+    return head.group(2) if head else "", tuple(defs), tuple(uses), wide, bool(head) and "frame-" in head.group(1)
+
+
+@functools.lru_cache(1 << 16)
+def _accesses(memory, vlen):
+    """The _access of each memory operand of `memory`, the text behind an instruction's ` :: `."""
+    return tuple(_access(o[1:-1], vlen) for o in MEMORY_OPERAND.findall(memory))
+
+
 class Instruction:
     """A line of MIR: its operation, what it defines, uses and accesses, the kind of slot it issues on, its micro-ops and latency class
     (_operation); `pops` when its result comes from a unit; `stays` when it may not move."""
     __slots__ = ("text", "op", "defs", "uses", "memory", "kind", "micro_ops", "late", "latency_class", "pops", "stays")
 
     def __init__(self, line, vlen):
-        self.text = re.sub(r"\bkilled ", "", line)
+        self.text = re.sub(r"\bkilled ", "", line) if "killed " in line else line
         body, _, memory = self.text.strip().partition(" :: ")
-        left, eq, right = body.partition(" = ")
-        if not (eq and _DEFS.match(left)):
-            left, right = "", body
-        head = _OPCODE.match(right)
-        self.op = op = head.group(2) if head else ""
-        self.defs, self.uses, wide = [], [], False
-        for side in (left, right):
-            for flags, name in REG.findall(side):
-                regs = registers(name)
-                wide |= len(regs) > 1 and regs[0][0] == "x"
-                if side is left or "implicit-def" in flags or re.search(r"\bdef\b", flags):
-                    self.defs += regs
-                elif "undef" not in flags and name != "noreg":
-                    self.uses += regs
-        self.memory = [_access(o[1:-1], vlen) for o in MEMORY_OPERAND.findall(memory)] if memory else []
-        self.kind, self.micro_ops, self.late, self.latency_class, known = _operation(op)
-        self.pops = op.startswith("PseudoSF_VC_V_")
+        self.op, self.defs, self.uses, wide, frame = _operands(body)
+        self.memory = _accesses(memory, vlen) if memory else ()
+        self.kind, self.micro_ops, self.late, self.latency_class, known = _operation(self.op)
+        self.pops = self.op.startswith("PseudoSF_VC_V_")
         accesses = self.kind == "load"
         if accesses and self.memory and self.memory[0] and self.memory[0][0]:
             self.kind = "store"
         self.stays = (not known or wide or None in self.memory or not bool(memory) == bool(self.memory) == accesses
-                      or "frame-" in head.group(1) or "x2" in self.defs)
+                      or frame or "x2" in self.defs)
+
+    @classmethod
+    def scalar(cls, text, op, defs, uses):
+        """The instruction `text`, a known scalar operation `op` that accesses no memory, of what it defines and uses."""
+        new = object.__new__(cls)
+        new.text, new.op, new.defs, new.uses, new.memory, new.pops, new.stays = text, op, defs, uses, (), False, False
+        new.kind, new.micro_ops, new.late, new.latency_class, _ = _operation(op)
+        return new
 
     def works(self):
         """Whether it is vector work of the program's: not a spill, a reload or an address llc added."""
@@ -165,12 +186,15 @@ class Instruction:
 
     def copy(self):
         new = object.__new__(Instruction)
-        for name in Instruction.__slots__:
-            setattr(new, name, getattr(self, name))
+        new.text, new.op, new.defs, new.uses, new.memory = self.text, self.op, self.defs, self.uses, self.memory
+        new.kind, new.micro_ops, new.late = self.kind, self.micro_ops, self.late
+        new.latency_class, new.pops, new.stays = self.latency_class, self.pops, self.stays
         return new
 
     def rename(self, defs, uses):
         """Its scalar registers by other names: {register: its new name}, of what it defines and of what it uses."""
+        if all(r == to for names in (defs, uses) for r, to in names.items()):
+            return
         body, sep, memory = self.text.partition(" :: ")
         left = body.find(" = ")
 
@@ -180,4 +204,4 @@ class Instruction:
             regs = registers(name)
             return f"{flags}${to[regs[0]]}{name[len(regs[0]):]}" if len(regs) == 1 and regs[0] in to else m.group(0)
         self.text = REG.sub(other, body) + sep + memory
-        self.defs, self.uses = [defs.get(r, r) for r in self.defs], [uses.get(r, r) for r in self.uses]
+        self.defs, self.uses = tuple(defs.get(r, r) for r in self.defs), tuple(uses.get(r, r) for r in self.uses)

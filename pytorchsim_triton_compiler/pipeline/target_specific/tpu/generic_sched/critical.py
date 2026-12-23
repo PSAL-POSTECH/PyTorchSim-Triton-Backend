@@ -359,6 +359,7 @@ class Calendar:
         self.use = {}           # cycle -> {pool or rate key: used}
         self.top = -1           # the latest cycle anything was ever added to (find_after's end)
         self.cfg = {}           # cycle -> [{configuration: ops}, {vector length: load and store ops}]
+        self.reqs = {}          # what an op needs -> its requirement (req): a block has few that differ
 
     def limits(self, cls):
         """[(pool, a cycle)] the micro-ops of class `cls` are counted against."""
@@ -399,13 +400,18 @@ class Calendar:
             return None
         k = int(m["mops"][i])
         vt = tuple(m["vt"][i]) if self.asks_vt(m, i) else None
-        holds = [] if m["asyn"][i] else [(k_, float(c_), float(a_)) for k_, c_, a_ in m["holds"][i] if a_ > 0]
-        room = [] if m["asyn"][i] else [(k_, float(c_)) for k_, c_ in m["room"][i]]
         # a unit's instruction with a result: the commit waits for the result, and the issue with it (the class
         # text: `waits`)
         waits = max(0, int(m["lat"][i]) - 1) if (cls == "unit" and m["result"][i] and not m["asyn"][i]) else 0
-        return (cls, k, self.limits(cls), self.span(cls, k, vt is not None), tuple(holds), tuple(room), vt,
-                cls in ("load", "store"), waits)
+        key = (cls, k, vt, waits, () if m["asyn"][i] else tuple(m["holds"][i]),
+               () if m["asyn"][i] else tuple(m["room"][i]))
+        got = self.reqs.get(key)
+        if got is None:
+            holds = tuple((k_, float(c_), float(a_)) for k_, c_, a_ in key[4] if a_ > 0)
+            room = tuple((k_, float(c_)) for k_, c_ in key[5])
+            got = self.reqs[key] = (cls, k, self.limits(cls), self.span(cls, k, vt is not None), holds, room, vt,
+                                    cls in ("load", "store"), waits)
+        return got
 
     # -- vector configuration of a cycle
     def _vt_fits(self, c, vt, memonly):
@@ -447,7 +453,11 @@ class Calendar:
         u = self.use.get(c) or {}
         if u.get("waits"):
             return 0
-        free = min(lim - u.get(pool, 0) for pool, lim in limits)
+        free = self.width
+        for pool, lim in limits:
+            left_ = lim - u.get(pool, 0)
+            if left_ < free:
+                free = left_
         if vt is not None and self.reserve and c not in self.cfg:
             free = min(free, self.width - u.get("w", 0) - 1)        # the vsetvli's slot would go with it
         return max(0, int(free + EPS))

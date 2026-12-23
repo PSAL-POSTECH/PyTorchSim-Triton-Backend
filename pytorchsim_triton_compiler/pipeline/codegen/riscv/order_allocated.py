@@ -32,7 +32,8 @@ class _Core:
         self.stated = None not in (self.width, self.valu, self.ports, self.vset)
 
     def room(self, kind, used):
-        left = self.width - sum(used.values())
+        """The micro-ops of `kind` a cycle still takes: `used`, those it has, by kind and in "all"."""
+        left = self.width - used["all"]
         if kind == "valu":
             return min(left, self.valu - used["valu"])
         if kind in ("load", "store"):
@@ -58,29 +59,32 @@ def _dependences(run, core):
     """For each instruction of `run`, {an earlier one it may not pass: the cycles it issues after that one's first}.
     When a unit has a pop's result ready is known to the unit scheduler, not here: a pop stays behind the vector work
     that one put before it, for an earlier place would only hold the core up."""
-    before, work = [{} for _ in run], []
+    before, work = [], []
     writer, readers, stores, loads = {}, {}, {}, {}
-
-    def after(k, j, cycles):
-        if j != k and before[k].get(j, -1) < cycles:
-            before[k][j] = cycles
-
+    latency = [core.latency(i) for i in run]
     for k, i in enumerate(run):
+        mine = {}                       # an earlier one -> cycles, the most of what applies
+        before.append(mine)
         if i.pops:                      # behind the work since the last pop, which is behind the rest
-            for j in work:
-                after(k, j, 0)
+            mine.update(dict.fromkeys(work, 0))
             work = []
         elif i.works():
             work.append(k)
         for r in i.uses:
-            if r in writer:
-                after(k, writer[r], core.latency(run[writer[r]]))
-            readers.setdefault(r, []).append(k)
+            j = writer.get(r)
+            if j is not None and mine.get(j, -1) < latency[j]:
+                mine[j] = latency[j]
+            if r in readers:
+                readers[r].append(k)
+            else:
+                readers[r] = [k]
         for r in i.defs:
-            if r in writer:
-                after(k, writer[r], 1)
+            j = writer.get(r)
+            if j is not None and j != k and mine.get(j, -1) < 1:
+                mine[j] = 1
             for j in readers.get(r, ()):
-                after(k, j, 0)
+                if j != k and j not in mine:
+                    mine[j] = 0
             writer[r], readers[r] = k, [k] if r in i.uses else []
         for writes, obj, at, size in i.memory:
             for earlier in (stores, loads) if writes else (stores,):
@@ -88,7 +92,8 @@ def _dependences(run, core):
                     for j, start, n in earlier[other]:
                         if obj is None or other is None or n is None or size is None or (
                                 at < start + n and start < at + size):
-                            after(k, j, 1)
+                            if j != k and mine.get(j, -1) < 1:
+                                mine[j] = 1
         for writes, obj, at, size in i.memory:
             (stores if writes else loads).setdefault(obj, []).append((k, at, size))
     return before
@@ -102,23 +107,30 @@ def _schedule(run, core):
     for k, js in enumerate(before):
         for j, cycles in js.items():
             behind[j].append((k, cycles))
-    path = [0] * len(run)
+    path = [core.cycles(i) for i in run]
     for j in range(len(run) - 1, -1, -1):
-        path[j] = max([core.cycles(run[j])] + [path[k] + cycles for k, cycles in behind[j]])
+        for k, cycles in behind[j]:
+            if path[k] + cycles > path[j]:
+                path[j] = path[k] + cycles
     waits, ready_at = [len(js) for js in before], [0] * len(run)
     pending = [(0, k) for k in range(len(run)) if not waits[k]]
     ready = {"valu": [], "load": [], "store": [], "other": []}
-    slot = lambda k: run[k].kind if run[k].kind in ready else "other"
-    cycle, used, order = 0, dict.fromkeys(ready, 0), []
+    slot = [i.kind if i.kind in ready else "other" for i in run]
+    none = {"all": 0, **dict.fromkeys(ready, 0)}
+    cycle, used, order = 0, dict(none), []
     while len(order) < len(run):
         while pending and pending[0][0] <= cycle:
             k = heapq.heappop(pending)[1]
-            heapq.heappush(ready[slot(k)], (-path[k], k))
-        best = min(((run[q[0][1]].micro_ops > core.room(kind, used), *q[0], kind)
-                    for kind, q in ready.items() if q and core.room(kind, used) > 0), default=None)
+            heapq.heappush(ready[slot[k]], (-path[k], k))
+        best = None
+        for kind, q in ready.items():
+            left = core.room(kind, used) if q else 0
+            if left > 0:
+                this = (run[q[0][1]].micro_ops > left, *q[0], kind)
+                best = this if best is None or this < best else best
         if best is None:
             cycle = cycle + 1 if any(ready.values()) else max(cycle + 1, pending[0][0])
-            used = dict.fromkeys(ready, 0)
+            used = dict(none)
             continue
         _, _, k, kind = best
         heapq.heappop(ready[kind])
@@ -127,10 +139,11 @@ def _schedule(run, core):
         while True:
             n = min(left, core.room(kind, used))
             used[kind] += n
+            used["all"] += n
             left -= n
             if not left:
                 break
-            cycle, used = cycle + 1, dict.fromkeys(ready, 0)
+            cycle, used = cycle + 1, dict(none)
         for s, cycles in behind[k]:
             waits[s] -= 1
             ready_at[s] = max(ready_at[s], first + cycles if cycles else cycle)
@@ -178,12 +191,14 @@ def _give_registers_again(run, live_after, pool):
         if g.bound:
             continue
         best = None
-        for r in held:
+        for r, free in held.items():
+            if free > g.first or (best is not None and (free, r) > best):
+                continue                                # taken still, or free for less long than the best
             k = bisect.bisect_right(bound[r], (g.first, len(run) + 1))
-            until = max(held[r], bound[r][k - 1][1] if k else -1)
+            until = max(free, bound[r][k - 1][1] if k else -1)
             begun = k and bound[r][k - 1][0] == g.first
             if until <= g.first and not begun and not (k < len(bound[r]) and bound[r][k][0] < g.last):
-                best = min(best or (until, r), (until, r))
+                best = (until, r) if best is None else min(best, (until, r))
         if best is None:
             return given == pool
         g.reg = best[1]
@@ -230,14 +245,14 @@ def _function(lines, vlen):
     """({block: (its live-ins, its successors, its instructions)}, [(block or None, the lines before them)])."""
     blocks, layout, b = {}, [], None
     for line in lines:
-        label = re.match(r"^  bb\.(\d+)", line)
+        label = line.startswith("  bb.") and re.match(r"^  bb\.(\d+)", line)
         if label:
             b = int(label.group(1))
             blocks[b] = (set(), [], [])
             layout.append((b, [line]))
         elif b is None:
             layout.append((None, [line]))
-        elif re.match(r"^    (liveins|successors):", line):
+        elif line.startswith(("    liveins:", "    successors:")):
             layout[-1][1].append(line)
             for r in re.findall(r"\$(\w+)", line):
                 blocks[b][0].update(registers(r))

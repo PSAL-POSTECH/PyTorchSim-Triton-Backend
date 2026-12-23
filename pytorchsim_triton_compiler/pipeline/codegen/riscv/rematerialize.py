@@ -9,6 +9,7 @@ In llc's MIR after its registers are given (allocated_mir), whether llc spilled 
 A store to a slot nothing reads any more goes, and so does an instruction whose result nothing reads any more. What the
 registers and the slots hold is followed through one block from its start, where nothing is known. A value made again
 costs instructions of its own: order_allocated takes a block so changed only where its order is then the shorter."""
+import functools
 import re
 
 from .allocated_mir import MEMORY_OPERAND, REG, Instruction, registers, split
@@ -32,8 +33,16 @@ def _meet(a, b):
     return a[0] == b[0] and (a[2] is None or b[2] is None or (a[1] < b[1] + b[2] and b[1] < a[1] + a[2]))
 
 
+@functools.lru_cache(1 << 16)
 def _vectors(regs):
     return tuple(dict.fromkeys(r for r in regs if re.match(r"^v\d+$", r)))
+
+
+@functools.lru_cache(None)
+def _whole_group(op):
+    """(registers a load, a store of whole registers moves, else 0; whether `op` copies such a group)."""
+    load, store = _LOAD_GROUP.match(op), _STORE_GROUP.match(op)
+    return int(load.group(1)) if load else 0, int(store.group(1)) if store else 0, bool(_MOVE_GROUP.match(op))
 
 
 class _Reading:
@@ -50,12 +59,12 @@ class _Reading:
         self.slot = self.place if self.place and self.place[0].startswith("%stack.") and self.op in ("LD", "SD") and (
             not i.stays) else None
         self.drops = not i.stays and (self.op in _MAKES_SCALAR or (self.op == "LD" and self.slot is not None))
-        whole = self.place and not i.stays and (_LOAD_GROUP.match(self.op) or _STORE_GROUP.match(self.op))
-        whole = bool(whole) and self.place[2] == int(whole.group(1)) * vlen // 8
-        if self.drops or self.slot or whole or _MOVE_GROUP.match(self.op):
+        load, store, self.moves = _whole_group(self.op)
+        whole = bool(self.place and not i.stays and (load or store)) and self.place[2] == (load or store) * vlen // 8
+        if self.drops or self.slot or whole or self.moves:
             body = i.text.partition(" :: ")[0]
             self.operands = split(body[body.index(self.op, body.find(" = ") + 1) + len(self.op):])
-        self.loads, self.stores = whole and self.op.startswith("VL"), whole and self.op.startswith("VS")
+        self.loads, self.stores = whole and load > 0, whole and store > 0
 
     def memory_operand(self):
         """Its memory operand, as a load's."""
@@ -118,20 +127,22 @@ class _Known:
 
     def after(self, r, made):
         """What is held once the instruction read as `r`, whose scalar result is `made`, is done."""
-        i, group, to = r.i, None, _vectors(r.i.defs)
+        i, group = r.i, None
+        to = given = _vectors(i.defs)
         if r.loads:         # the group the instruction names, whatever wider one it also states it touches
             to = _vectors(registers(REG.search(i.text).group(2)))
             group = self.value(self.memory, r.place)
         elif r.stores:
             group = self.value(self.group, _vectors(registers(REG.search(r.operands[0]).group(2))))
-        elif _MOVE_GROUP.match(r.op):
+        elif r.moves:
             to = _vectors(registers(REG.search(i.text).group(2)))
             group = self.group.get(_vectors(registers(REG.search(r.operands[0]).group(2))))
         stored = self.of(r.operands[0]) if r.op == "SD" and r.slot else None
         for d in i.defs:
             self.scalar.pop(d, None)
-        if _vectors(i.defs):
-            self.group = {regs: v for regs, v in self.group.items() if not set(regs) & set(i.defs)}
+        if given:
+            for regs in [regs for regs in self.group if not set(given).isdisjoint(regs)]:
+                del self.group[regs]
         if i.stays and re.search(r"CALL|TAIL", r.op):
             self.scalar, self.group = {}, {}
         for access in i.memory:
@@ -175,14 +186,14 @@ class _Maker:
             self.labels += 1
             label = f"<mcsymbol .L{self.function}_remade{self.labels}>"
             at = f" {'+' if byte > 0 else '-'} {abs(byte)}" if byte else ""
-            lines = [f"${reg} = AUIPC target-flags(riscv-pcrel-hi) {symbol}{at}, pre-instr-symbol {label}",
-                     f"${reg} = ADDI ${reg}, target-flags(riscv-pcrel-lo) {label}"]
+            code = [("AUIPC", f"target-flags(riscv-pcrel-hi) {symbol}{at}, pre-instr-symbol {label}", ()),
+                    ("ADDI", f"${reg}, target-flags(riscv-pcrel-lo) {label}", (reg,))]
         elif low == byte:
-            lines = [f"${reg} = ADDI $x0, {byte}"]
+            code = [("ADDI", f"$x0, {byte}", ())]
         else:
-            lines = [f"${reg} = LUI {(byte - low >> 12) & 0xfffff}"]
-            lines += [f"${reg} = ADDIW ${reg}, {low}"] if low else []
-        return [Instruction("    " + line, self.vlen) for line in lines], reg
+            code = [("LUI", f"{(byte - low >> 12) & 0xfffff}", ())]
+            code += [("ADDIW", f"${reg}, {low}", (reg,))] if low else []
+        return [Instruction.scalar(f"    ${reg} = {op} {of}", op, (reg,), uses) for op, of, uses in code], reg
 
     def load(self, r, place, operand):
         """The register group `r` loads, loaded from `place` instead."""
@@ -205,7 +216,10 @@ def _made_at_readers(instructions, maker, spill):
         r.reads_spill = r.place is None and not r.drops and any(
             now.scalar.get(u, ("",))[0] == spill for u in r.i.uses)
         now.after(r, made)
-        recent = set() if r.i.stays else recent.union(r.i.defs)
+        if r.i.stays:
+            recent = set()
+        else:
+            recent.update(r.i.defs)
         if (r.loads or r.stores) and r.place[0] != spill:
             operand[r.place] = r.memory_operand()
         if place is not None:
@@ -248,7 +262,8 @@ def _stores_read(readings, spill, after):
         elif r.slot:
             live.add(r.slot)
         else:
-            live.update((o, 0, None) for o in re.findall(r"%stack\.\d+", r.i.text))
+            if "%stack." in r.i.text:
+                live.update((o, 0, None) for o in re.findall(r"%stack\.\d+", r.i.text))
             if r.reads_spill or (spill in r.i.text and r.op != "AUIPC"):
                 live.add(r.place or (spill, 0, None))
         out.append(r)
