@@ -43,7 +43,8 @@ def run(module, *, subtarget):
 
 def _rewrite_converts(module, vlen, has_extension):
     """Every truncf/extf across an fp8 -> one Zvfp8 convert: f32 -> fp8 in one rounding
-    (vfncvt.f.f.q), f16 -> fp8 (vfncvt.f.f.w), fp8 -> f16 (vfwcvt.f.f.v) then extf to the rest;
+    (vfncvt.f.f.q), bf16 -> fp8 (vfncvtbf16.f.f.w), fp8 -> bf16 (vfwcvtbf16.f.f.v) then on to the rest, the
+    three converts Zvfofp8min holds;
     a run of alike converts (_get_runs) is one inline asm under one vsetvli, at the run's last. Without
     `has_extension` (the machine's isa names FP8_EXTENSION) the first of them is refused."""
     import mlir.ir as ir
@@ -71,19 +72,19 @@ def _rewrite_converts(module, vlen, has_extension):
 
 
 def _get_convert(op):
-    """(instruction, elements, vsetvli element, wide bits over 8, f16 for a widening else None) of
+    """(instruction, elements, vsetvli element, wide bits over 8, bf16 for a widening else None) of
     an fp8 truncf/extf, the key under which converts share one vsetvli."""
     import mlir.ir as ir
     res, src = op.results[0], op.operands[0]
     if not _get_fp8_vector(res):
         n, sew = _get_fp8_vector(src)
-        return "vfwcvt.f.f.v", n, sew, 2, ir.F16Type.get()
+        return "vfwcvtbf16.f.f.v", n, sew, 2, ir.BF16Type.get()
     n, sew = _get_fp8_vector(res)
     wide = ir.VectorType(src.type).element_type
     if _is_a(wide, ir.F32Type):
         return "vfncvt.f.f.q", n, sew, 4, None
-    if _is_a(wide, ir.F16Type):
-        return "vfncvt.f.f.w", n, sew, 2, None
+    if _is_a(wide, ir.BF16Type):
+        return "vfncvtbf16.f.f.w", n, sew, 2, None
     raise Fp8Refused(f"{wide} -> fp8 has no one-rounding Zvfp8 convert: {op}")
 
 
@@ -128,10 +129,10 @@ def _is_read_after(op, last):
 
 
 def _widen_half(half, to):
-    """f16 `half` as type `to`: extf, or for bf16 extf to f32 then truncf, exact for any fp8 value."""
+    """bf16 `half` as type `to`: extf, or for f16 extf to f32 then truncf, exact for any fp8 value."""
     import mlir.ir as ir
     from mlir.dialects import arith
-    if not _is_a(ir.VectorType(to).element_type, ir.BF16Type):
+    if not _is_a(ir.VectorType(to).element_type, ir.F16Type):
         return arith.ExtFOp(to, half).result
     wide = arith.ExtFOp(ir.VectorType.get(ir.VectorType(to).shape, ir.F32Type.get()), half).result
     return arith.TruncFOp(to, wide).result
