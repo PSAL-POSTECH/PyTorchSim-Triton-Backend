@@ -1,5 +1,6 @@
 #include "PyTorchSim-c/Dialects.h"
 #include "PyTorchSim/LinearLayouts.h"
+#include "PyTorchSim/OpLists.h"
 #include "PyTorchSim/OrderRun.h"
 #include "PyTorchSim/PyTorchSimOps.h"
 #include "mlir/Bindings/Python/Nanobind.h"
@@ -268,6 +269,26 @@ NB_MODULE(_pytorchsim_ext, m) {
   m.def(
       "view_root", [](MlirValue value) { return pytorchsimViewRoot(value); }, nb::arg("value"),
       "The value `value` is a view of, through every view op in its own memory space.");
+  m.def(
+      "op_forms",
+      [](const std::vector<MlirOperation> &ops) {
+        std::vector<int> forms(ops.size());
+        pytorchsimOpForms(ops.data(), ops.size(), forms.data());
+        return forms;
+      },
+      nb::arg("ops"),
+      "Per op a number, the same for ops alike: name, attributes, operand and result types, and the names of the ops that "
+      "make the operands. An op with regions is like no other.");
+  m.def(
+      "positions",
+      [](const std::vector<MlirOperation> &ops) {
+        std::vector<int> positions(ops.size());
+        pytorchsimPositions(ops.data(), ops.size(), positions.data());
+        return positions;
+      },
+      nb::arg("ops"), "Where each of `ops`, all of one block, stands in it.");
+  m.def("reads_within", &pytorchsim::readsWithin, nb::arg("ops"),
+        "Per op the others of `ops` (by position, ascending) whose results it, or an op in its regions, reads.");
   bindOrderBlock(m);
   m.def(
       "schedule_run",

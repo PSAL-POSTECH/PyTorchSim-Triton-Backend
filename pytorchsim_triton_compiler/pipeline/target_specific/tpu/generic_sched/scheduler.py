@@ -41,6 +41,7 @@ import logging
 import os
 
 from .....contract.stop import Reason, Refusal
+from .....dialect.pytorchsim import native
 from .encoding import FIELDS, Encoding, decoded, encoding, find, name_of, values_of
 from .order import SEMAPHORE, STATE_CELL, UNIT, Effects, graph, in_flight_conflicts, merged
 
@@ -859,17 +860,18 @@ def _vec(t, ir, vlen):
 
 
 def _fact(f):
-    """A method f(self, op) that reads a fact of an op: kept per op while Effects.kept says no op is made or erased."""
+    """A method f(self, op) that reads what an op's form alone says of it: read once a form (Sched.forms)."""
     name = f.__name__
 
     @functools.wraps(f)
     def fact(self, op):
-        if self.effects.kept is None:
+        form = self.forms.get(op)
+        if form is None:
             return f(self, op)
         kept = self.facts.setdefault(name, {})
-        if op not in kept:
-            kept[op] = f(self, op)
-        return kept[op]
+        if form not in kept:
+            kept[form] = f(self, op)
+        return kept[form]
     return fact
 
 
@@ -882,7 +884,7 @@ class Sched:
     def __init__(self, subtarget, report):
         import mlir.ir as ir
         from .....support import ir_utils
-        # how schedule_unit_instructions reads the IR (_root, _access, _linear, _uses_in): the one reading both use
+        # how schedule_unit_instructions reads the IR (_root, _access, _linear): the one reading both use
         from . import ir_view as sms
         self.ir, self.sms, self.u = ir, sms, ir_utils
         self.subtarget = subtarget
@@ -924,7 +926,9 @@ class Sched:
         self.serial = frozenset()                       # the units of the block being ordered that keep program order
         self.noalias = frozenset()                      # tensor arguments the kernel declares apart (run's noalias_args)
         self.effects = Effects(self)                    # what an op touches (order.py)
-        self.facts, self._vecs = {}, {}                 # fact -> {op: it} (_fact); type -> vec(type)
+        self.forms = {}                                 # op -> the number of its form (native op_forms: ops alike share it)
+                                                        # while no op is made or erased, else empty
+        self.facts, self._vecs = {}, {}                 # fact -> {form: it} (_fact); type -> vec(type)
         self.graphs = []                                # per block placed: (block, its ops in program order, its Graph)
         # the placement: "critical" (critical.py, place_critical), or "program" (PROGRAM_ENV: the order as written)
         self.policy = "program" if os.environ.get(PROGRAM_ENV) else "critical"
@@ -937,11 +941,26 @@ class Sched:
         return now
 
     # ---- per-op facts -------------------------------------------------------------------------
+    @_fact
+    def role(self, op):
+        return role_of(op)
+
+    @_fact
+    def pure(self, op):
+        return pure_role(op)
+
+    @_fact
+    def scalar(self, op):
+        """Whether `op` gives values, every one a scalar."""
+        return len(op.results) > 0 and self.sms._scalar(op)
+
+    @_fact
     def declared(self, op):
         """(unit, role) of an op a declaration of the run names, with state, pure or async; else None."""
         r = role_of(op) or pure_role(op) or async_role(op)
         return r[:2] if r else None
 
+    @_fact
     def drives_unit(self, op):
         """Whether `op` is an instruction of a unit: a declared one (not an async op, which the core only issues), or
         an opaque one."""
@@ -968,6 +987,7 @@ class Sched:
             op = getattr(op.parent, "operation", op.parent)
         return op
 
+    @_fact
     def regs(self, op):
         if op.name == "arith.constant" or op.name in UNDEFINED or self.made_of_constants(op):
             return 0        # rematerialized where used; holds no register across the block
@@ -1100,6 +1120,7 @@ class Sched:
         states them, else lsq_request_entries."""
         return (self.ports[0] if load else self.ports[1]) if self.ports else self.vmem
 
+    @_fact
     def micro_ops(self, op):
         """The micro-ops an ordinary vector op issues as (gem5's cracking): the registers of its value, or of the
         value a store writes (vtype's); 1 for any other op."""
@@ -1110,7 +1131,7 @@ class Sched:
         """In-order issue: the vsetvli an ordinary op needs (its vtype differs from the clock's), issued before the
         op: one instruction, and its stall (issue_model) -- the op issues vset_cycles after it at the earliest, the op's
         own operand wait counted from there on (the vsetvli waits for none of them)."""
-        if role_of(op) or len(op.regions):
+        if self.role(op) or len(op.regions):
             return
         vt = self.vtype(op)
         if vt and not self.vt_holds(op, vt, st.vt):
@@ -1134,6 +1155,7 @@ class Sched:
             st.wait += t - st.t
             st.t = t
 
+    @_fact
     def result_latency(self, op):
         """On the in-order issue clock: the cycles after an ordinary op's issue at which its result is ready (its
         class's latency, LATENCY_KEYS), else None -- a unit op, a pure op or a load (their own delays), an op with no
@@ -1146,6 +1168,7 @@ class Sched:
         c_ = op_class(op.name, any(self.vec(r.type) for r in op.results))
         return self.latency.get(c_, (None, None))[0] if c_ else None
 
+    @_fact
     def slot_class(self, op):
         """An ordinary op's issue class: a vector load or store, a vector ALU op (a vector result), or another."""
         if op.name in self.VMEM:
@@ -1386,7 +1409,7 @@ class Sched:
                     if before == (states, held):
                         break
                 continue
-            r = role_of(o)
+            r = self.role(o)
             if not r:
                 continue
             u_ = r[0]
@@ -1412,7 +1435,7 @@ class Sched:
         over, and states when its result register is ready (result_ready: issue + its Step's delay).
         A unit op takes the rates its Step uses (an interval: its port, a rate of capacity one: capacity.py,
         State.rate)."""
-        role = role_of(op)
+        role = self.role(op)
         if role:
             unit, kind, _ = role
             stp = self.step(op, role, self.ustate[unit] if unit in self.ustate else self.start_state(unit))
@@ -1500,7 +1523,7 @@ class Sched:
                 st.t += self.vset_loop if st.loop else self.vset
                 st.nvset += 1
             st.vt = vt
-        pr = pure_role(op)
+        pr = self.pure(op)
         stp = self.alone(op, pr) if pr else None
         if pr:
             if self._dumping is not None:
@@ -2259,7 +2282,7 @@ class Sched:
                             break
                         last_state = state
                     continue
-                r = role_of(o)
+                r = self.role(o)
                 if not r:
                     continue
                 u_ = r[0]
@@ -2301,10 +2324,10 @@ class Sched:
     def out_of_order(self):
         """[the first Problem] of the placed blocks against their order graphs: an op ahead of one it depends on."""
         for block, ops, g in self.graphs:
-            at = {o.operation: k for k, o in enumerate(block.operations)}
+            at = native().positions(ops)
             for i, preds in enumerate(g.preds):
                 for j in preds:
-                    if at[ops[j]] > at[ops[i]]:
+                    if at[j] > at[i]:
                         return [Problem(Problem.ORDER, "%s (op %d) stands ahead of %s (op %d), which it depends on" % (
                             op_key(ops[i]), i, op_key(ops[j]), j))]
         return []
@@ -2314,10 +2337,10 @@ class Sched:
         (order.in_flight_conflicts). Reported, not refused: a program may arrive with one."""
         out = []
         for block, ops, g in self.graphs:
-            at = {o.operation: k for k, o in enumerate(block.operations)}
+            at = native().positions(ops)
             out += ["%s (op %d) between %s (op %d) and its wait (op %d)" % (
                 op_key(ops[x]), x, op_key(ops[j]), j, g.taken[j])
-                for j, x in in_flight_conflicts(self.effects, g, sorted(range(len(ops)), key=lambda i: at[ops[i]]))]
+                for j, x in in_flight_conflicts(self.effects, g, sorted(range(len(ops)), key=at.__getitem__))]
         return out
 
     def left_at_exit(self, held, f, states=None):
@@ -2563,9 +2586,9 @@ class Sched:
         self.run_unit_ops(ops, states, tok=lambda i, o: i, on_step=seen)
         return steps, states
 
-    def pair(self, ops, role, starts, exact):
+    def pair(self, ops, role, walks, exact):
         """Push/pop pairing of one block from the units' state machines: the block's unit ops issued in
-        program order, from each state the block is entered with (`starts`, a list of {unit: state}); the Steps of
+        program order, from each state the block is entered with (`walks`: program_order's Steps of each); the Steps of
         the pops say whose data they take (src). Loops of the block are walked by their trips: what their pops
         take of the block's pushes is no pop of the block's. Returns
           producer_of  pop -> the LAST of the block's pushes it takes from (over every entry state): with the
@@ -2578,8 +2601,7 @@ class Sched:
         less than it asks is an error of the declarations (or of the code), not something to guess around."""
         eps = 1e-9
         producer_of, unpopped = {}, None
-        for start in starts:
-            steps, _ = self.program_order(ops, start)
+        for steps in walks:
             taken, parts = {}, {}
             for i in sorted(steps):
                 stp = steps[i]
@@ -2624,6 +2646,7 @@ class Sched:
         # op's Step -- what it adds / takes (amt), the results it makes, its bind (kept by every order below).
         live = dict(self.ustate)
         ref, _ = self.program_order(ops, live)
+        refs = [(live, ref)]        # program order's Steps from each state the block is entered in, the live one first
         amt = {i: self.deltas(role[i], ref[i]) for i in ref}
         made = {i: ref[i]["made"] for i in ref}
         bind = {i: ref[i]["bind"] for i in ref if ref[i]["bind"] is not None}
@@ -2634,8 +2657,9 @@ class Sched:
         starts = self.entry_sm.get(block) if entry_min is not None else None
         if starts:
             for st_ in starts:
-                if st_ != live and bind:
+                if st_ != live:
                     other, _ = self.program_order(ops, st_)
+                    refs.append((st_, other))
                     diff = [i for i in bind if other[i]["bind"] != bind[i]]
                     if diff:
                         raise Refused("generic_sched: the block is entered in unit states that give %s (op %d) "
@@ -2654,7 +2678,8 @@ class Sched:
             starts = [live]
         # Which push a pop's results come from, from the state machines over EVERY state the block is
         # entered with (entry_states walked the function), not from where ops stand.
-        producer_of, pops_of, unpopped = self.pair(ops, role, starts, exact=entry_min is not None)
+        walks = [next(steps for s_, steps in refs if s_ == st_) for st_ in starts]
+        producer_of, pops_of, unpopped = self.pair(ops, role, walks, exact=entry_min is not None)
         tick = self.clock("block: units in program order", tick)
         # A unit one of the block's region ops drives an unknown number of times: its state behind that op is not
         # known, so its ops keep program order in the whole block.
@@ -2694,7 +2719,7 @@ class Sched:
         return self.place_critical(block, st, ops, term, dict(
             graph=g, serial=self.serial, holdings=self.holdings(block, ops, g), preds=preds, reads=reads,
             role=role, ref=ref, amt=amt, made=made, producer_of=producer_of,
-            unpopped=unpopped, starts=starts, entry_max=entry_max, regs=regs, escapes=escapes, users=users,
+            unpopped=unpopped, refs=refs, entry_max=entry_max, regs=regs, escapes=escapes, users=users,
             asyn=asyn, needs=needs, rlat=rlat, prog_peak=prog_peak, unit_ops=unit_ops, tick=tick))
 
     def is_entry(self, block):
@@ -2764,7 +2789,7 @@ class Sched:
                                      "result", "assoc")}
         for i, o in enumerate(ops):
             r = role.get(i)
-            pr = pure_role(o) if not r else None
+            pr = self.pure(o) if not r else None
             ar = f["asyn"][i]
             types = [x.type for x in o.results]
             region = len(o.regions) > 0
@@ -2910,9 +2935,6 @@ class Sched:
         m = self.critical_model(ops, st, f, holds)
         b = critical.block(m)
         tick = self.clock("block: setup", tick)
-        live_state = dict(self.ustate)
-        refs = [(live_state, ref)] + [(s_, self.program_order(ops, s_)[0]) for s_ in (f["starts"] or ())
-                                      if s_ != live_state]
         extra, rounds, why, res = set(), 0, None, None
         try:
             while True:
@@ -2920,7 +2942,7 @@ class Sched:
                 bad, _ = b.check(res["order"])
                 if bad:
                     raise critical.Unorderable("the order produced is not valid: " + "; ".join(bad))
-                new = self.unit_walk_edges(ops, res["order"], role, refs, m["held0"]) - extra
+                new = self.unit_walk_edges(ops, res["order"], role, f["refs"], m["held0"]) - extra
                 if not new:
                     break
                 rounds += 1
@@ -3121,6 +3143,7 @@ class Sched:
         self.resolve_pressure()
         self.blocks, self.done_blocks, self.text_orders = [], set(), []
         self.graphs, self.unknown_met, self.serial, self.effects.kept = [], {}, frozenset(), None
+        self.forms = {}
         self.ctx.keep_reads(False)
         tick = time.perf_counter()
         self.opaque_met = self.check_declared(module)
@@ -3139,7 +3162,10 @@ class Sched:
         st = State()
         self.unit_now, self.ustate, self.bind_seen, self.entry_sm = {}, {}, None, {}
         tick = time.perf_counter()
-        self.effects.kept, self.facts = {}, {}      # from here on ops move and none is made or erased
+        # from here on ops move and none is made or erased
+        self.effects.kept, self.effects.still, self.effects.roots, self.facts = {}, {}, {}, {}
+        all_ops = self.u.walk(module.operation)
+        self.forms = dict(zip(all_ops, native().op_forms(all_ops)))
         self.ctx.keep_reads(True)
         self.entries = self.entry_states(module)
         tick = self.clock("entry states", tick)

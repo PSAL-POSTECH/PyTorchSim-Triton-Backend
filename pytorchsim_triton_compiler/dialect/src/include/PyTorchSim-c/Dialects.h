@@ -27,6 +27,11 @@ int pytorchsimEffectsOf(MlirOperation op);
    PYTORCHSIM_EFFECT_UNKNOWN when it states nothing. */
 int pytorchsimEffectsList(MlirOperation op, int *modes, MlirStringRef *resources, MlirValue *values, int cap);
 MlirValue pytorchsimViewRoot(MlirValue value);
+/* Per op a number, the same for ops alike: name, attributes, operand and result types, and the names of the ops that make
+   the operands. An op with regions is like no other. */
+void pytorchsimOpForms(const MlirOperation *ops, int n, int *forms);
+/* Where each of `ops`, all of one block, stands in it. */
+void pytorchsimPositions(const MlirOperation *ops, int n, int *positions);
 bool pytorchsimIsViewLike(MlirOperation op);
 bool pytorchsimIsBankView(MlirOperation op);
 bool pytorchsimIsRetypedView(MlirOperation op);

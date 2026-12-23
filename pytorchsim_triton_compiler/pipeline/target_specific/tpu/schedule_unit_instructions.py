@@ -1,7 +1,7 @@
 """schedule_unit_instructions: the order of every block's instructions, which llc keeps. The blocks that drive a unit
 are cleaned (repeats merged, accesses rebased, loop invariants hoisted) and the unit scheduler (generic_sched: each
 unit a declaration, one placement for all of them) unrolls the loops that drive a unit and places every block that
-holds a unit op. The reading of the IR here (_root, _access, _linear, _uses_in) is the scheduler's too
+holds a unit op. The reading of the IR here (_root, _access, _linear) is the scheduler's too
 (generic_sched.ir_view)."""
 import functools
 import sys
@@ -283,19 +283,34 @@ def _access(op):
     """(buffer, indices, length, writes) of a one-dimensional vector transfer, length None where the access is not
     one run of the buffer's last dimension of a length the type says (a scalable vector's is its registers'); None for
     any other op."""
+    return _access_as(op, _access_form(op))
+
+
+def _access_as(op, form):
+    """_access(op), whose _access_form is `form`."""
+    if form is None:
+        return None
+    base, rank, run, writes = form
+    operands = op.operands
+    return operands[base], [operands[base + 1 + d] for d in range(rank)], run, writes
+
+
+def _access_form(op):
+    """What the name, attributes and types of `op` say of its _access: (the buffer's operand, the indices behind it, length,
+    writes), or None."""
     from mlir.dialects import vector
     view = op.opview
     if isinstance(view, vector.TransferReadOp):
-        base, vec, writes, at = op.operands[0], op.results[0].type, False, 1
+        base, vec, writes = 0, op.results[0].type, False
     elif isinstance(view, vector.TransferWriteOp):
-        base, vec, writes, at = op.operands[1], op.operands[0].type, True, 2
+        base, vec, writes = 1, op.operands[0].type, True
     else:
         return None
-    rank = len(ir.MemRefType(base.type).shape)
+    rank = len(ir.MemRefType(op.operands[base].type).shape)
     shape, scalable = ir.VectorType(vec).shape, ir.VectorType(vec).scalable
     perm = ir.AffineMapAttr(op.attributes["permutation_map"]).value
     run = len(shape) == 1 and not scalable and perm == ir.AffineMap.get_minor_identity(rank, 1)
-    return base, list(op.operands[at:at + rank]), shape[0] if run else None, writes
+    return base, rank, shape[0] if run else None, writes
 
 
 def _rebase(block):
@@ -322,17 +337,6 @@ def _rebase(block):
     for o in reversed([x.operation for x in block.operations]):
         if _is_value(o) and not any(len(list(r.uses)) for r in o.results):
             o.erase()
-
-
-def _uses_in(op, index):
-    """The ops of the block (by position in `index`) whose values `op` reads, its regions' too."""
-    out = set()
-    for o in [op] + walk(op) if len(op.regions) else (op,):
-        for v in o.operands:
-            owner = v.owner if not isinstance(v, ir.BlockArgument) else None
-            if isinstance(owner, (ir.Operation, ir.OpView)) and owner.operation in index:
-                out.add(index[owner.operation])
-    return out
 
 
 def _root(v):
