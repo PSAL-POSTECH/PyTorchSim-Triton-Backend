@@ -2,8 +2,8 @@
 before's pops where the lowering's order is kept for each, and places the rest around it: a steady loop reads C
 ahead of an input's pops and adds each pop's result after the next pop; a block's accesses of one bank step from one
 base; two heads' matrix and cross-lane work interleave, a loop of one matmul's pushes moved as that matmul; two folds
-take one tile; an exp is pushed ahead of the pop before, and of a store's DMA between them; in the lowering's order
-the stream is the lowering's.
+take one tile, no push between the pops of a result; an exp is pushed ahead of the pop before, and of a store's DMA
+between them; in the lowering's order the stream is the lowering's.
 python3 tests/passes/mxu_schedule_cases.py"""
 import os
 import subprocess
@@ -249,6 +249,26 @@ def a_closed_fold_lets_the_next_on_its_xlu_go_ahead():
         xlu(before)
     on0 = [k for k, _, _ in (x for x in xlu(after) if x[1] == "0")]
     assert on0 == [push, push, pop, pop], xlu(after)
+
+
+def no_push_comes_between_the_pops_of_a_result():
+    """A fold of 128 rows popped in two turns, the next fold on its XLU pushing what the first turn gave: ready
+    between the pops, the push still waits for the second, or the unit drops the rows it has left."""
+    push = '"pytorchsim_tpu.xlu.push_reduce"(%{}, %n) <{{kind = "{}"{}}}> : (vector<64xi32>, i64) -> ()'
+    pop = '%{} = "pytorchsim_tpu.xlu.pop"(%n) <{{mode = "reduce"}}> : (i64) -> vector<64xi32>'
+    write = 'vector.transfer_write %{}, %m[%{}] {{in_bounds = [true]}} : vector<64xi32>, memref<256xi32, 1>'
+    body = [push.format("v", "max", ""), push.format("v", "max", ", last"), pop.format("a"), pop.format("b"),
+            push.format("a", "sum", ", last"), pop.format("c"),
+            write.format("b", "c0"), write.format("c", "c64")]
+    ctx, m = _parse("""func.func @f(%v: vector<64xi32>, %m: memref<256xi32, 1>) {
+      %n = arith.constant 64 : i64
+      %c0 = arith.constant 0 : index
+      %c64 = arith.constant 64 : index
+      """ + "\n      ".join(body) + "\n      return\n    }")
+    with ctx, ir.Location.unknown():
+        sched.run(m)
+        got = [o.name.split(".")[-1] for o in _all(m.operation) if ".xlu." in o.name]
+    assert got == ["push_reduce", "push_reduce", "pop", "pop", "push_reduce", "pop"], got
 
 
 TWO_EXPS = os.path.join(ROOT, "tests", "cases", "mechanism", "ops", "ops_two_exps_one_queue.py")
@@ -543,6 +563,7 @@ CASES = [the_unit_runs_the_same_stream_the_lowering_emitted,
          a_head_pushed_in_a_loop_goes_before_the_other_heads_pops,
          two_folds_are_pushed_ahead_of_their_pops,
          a_closed_fold_lets_the_next_on_its_xlu_go_ahead,
+         no_push_comes_between_the_pops_of_a_result,
          an_exp_is_pushed_ahead_of_the_pop_before,
          an_exp_is_pushed_ahead_of_a_store_between]
 
