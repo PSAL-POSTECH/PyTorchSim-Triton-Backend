@@ -124,12 +124,12 @@ def a_bf16_dot_of_k_128_stages_the_first_half_and_latches_once():
     two blocks, peeled into two dots (_peel_k_loops); M = 128 is one input a dot, which latches.
 
     Its 128 rows are two pops of 64 of the lower half of the columns: N is no wider than the lanes, so its
-    vmatmul leaves no upper half and none is popped."""
+    push takes no vmatprep, the weights hold no upper columns, the unit leaves no upper half and none is popped."""
     dumps, ops, _, names, _, _ = _lowered(BF16, MXU)
     assert "01-convert-pytorchsim-to-pytorchsim-tpu.mlir" in dumps, dumps
     count = collections.Counter(ops)
     dots, bf16 = 2, mxu_pass.FORMAT_BF16
-    assert count[(PREP, bf16, False)] == dots and count[(PUSH, bf16, False)] == dots, count
+    assert count[(PREP, bf16, False)] == 0 and count[(PUSH, bf16, False)] == dots, count
     assert not any(name == PUSH and second for name, _, second in ops), count
     assert count[(PREP, bf16, True)] == dots, count
     assert count[(MATMUL, bf16, True)] == dots and count[(MATMUL, bf16, False)] == 0, count
@@ -154,7 +154,8 @@ def an_operand_of_one_register_takes_no_vmatprep_and_no_upper_half():
 def an_int8_dot_is_format_1_throughout_and_pops_int32():
     """An int8 dot (i8 x i8 -> i32): every vmatprep, vmatpush, vmatmul and vpop of format 1, four int8 rows a
     word in and int32 out, added into C as integers; K walks two blocks, one latch a dot; N no wider than the
-    lanes, so no upper half is popped; on pytorchsim_tpuv3 the same with no vmatprep."""
+    lanes, so the weights take no vmatprep and no upper half is popped; on pytorchsim_tpuv3 the same with no
+    vmatprep of the inputs either."""
     int8 = mxu_pass.FORMAT_INT8
     for machine, regs in ((MXU, 2), (V3, 1)):
         _, ops, _, names, _, _ = _lowered(INT8, machine)
@@ -162,7 +163,7 @@ def an_int8_dot_is_format_1_throughout_and_pops_int32():
         assert ops and all(fmt == int8 for _, fmt, _ in ops), count
         assert count[(MATMUL, int8, True)] == 2 and count[(MATMUL, int8, False)] == 0, count
         assert count[(POP, int8, False)] > 0 and count[(POP, int8, True)] == 0, count
-        assert (count[(PREP, int8, False)] > 0) == (regs > 1), count
+        assert count[(PREP, int8, False)] == 0 and (count[(PREP, int8, True)] > 0) == (regs > 1), count
         assert "arith.addf" not in names and "arith.addi" in names, sorted(names)
 
 
@@ -564,7 +565,8 @@ def a_k_loop_s_fill_goes_and_its_cast_runs_at_the_last_pops():
     """No loop casts f32 to bf16 apart from the pops: every loop that casts (truncf or misc.pack) pops.
 
     Three dots, each two panels of two pushes (K one lane tile, first half of the depth; M = 64): N tiles
-    0 and 1 a pair, 2 alone with the zero register for the upper columns where tile 3 (past N) would be."""
+    0 and 1 a pair, each push under a vmatprep of tile 1; 2 alone with no vmatprep, tile 3 being past N, so
+    its weights hold no upper columns."""
     _, _, loops, names, _, _ = _lowered(K_LOOP, MXU)
     casts = {"arith.truncf", MiscPackOp.OPERATION_NAME}
     assert casts & names, names
@@ -573,9 +575,8 @@ def a_k_loop_s_fill_goes_and_its_cast_runs_at_the_last_pops():
     ran = _ran(K_LOOP, "01-convert-pytorchsim-to-pytorchsim-tpu.mlir")
     pushes = sum(1 for name, _, _, _ in ran if name == PUSH)
     assert pushes == 3 * 2 * 2, pushes
-    zero = sum(1 for name, _, of_input, src in ran
-               if name == PREP and not of_input and src == "arith.constant")
-    assert zero == 3 * 2, zero
+    held = [src for name, _, of_input, src in ran if name == PREP and not of_input]
+    assert len(held) == 3 * 2 and "arith.constant" not in held, held
 
 
 def _push_rows(group, pack):

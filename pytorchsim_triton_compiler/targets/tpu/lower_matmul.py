@@ -595,7 +595,8 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
             if _tail_free(op, B) and _zero_tail(u.wt, n_tiles):
                 u.wt.k_bound = None
 
-    # Lane tiles go to the array in pairs; an odd last N tile goes with zeros for its upper columns,
+    # Lane tiles go to the array in pairs; an odd last N tile goes alone, its pushes with no vmatprep, so the
+    # weights hold no upper columns and the unit leaves none of its outputs in the upper half's queue;
     # an odd last K tile stages the first half of the depth alone. The dot's inputs are one stream
     # over every (N pair, K pair) in turn: the input `lag` behind the one pushed is popped before
     # the push, weights change while results are on their way, and what is left is popped at the
@@ -1140,7 +1141,7 @@ def _build_pair(us, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, targ
             with at:
                 for k, arrays, upper, rows in feeds:
                     _build_input(us[g_in], k, const_index(mv) if isinstance(mv, int) else mv,
-                                 upper, rows, v == 0, u.rows_of(m), arrays, u.regs > 1 and not n_upper)
+                                 upper, rows, v == 0, u.rows_of(m), arrays)
                 if staging:
                     st.build(v, None if hi - v == 1 else (mv, m))
             close()
@@ -1452,15 +1453,16 @@ def _build_weights(u, n_tile, k_tile, n_upper, k_upper, k_rows, array=0):
 
 def _push_pair(u, n_tile, k_at, n_upper, half, at, live, array=0, depth=None):
     """One register of a panel's rows at offset `at` into the depth's first or (`half`) second half: a
-    vmatprep of the upper N tile (R 2 only), then the vmatpush; `live` rows are B's, the rest zeros.
-    Transposed weights (u.bt) go by _push_pair_transposed."""
+    vmatprep of the upper N tile where the pair has one (R 2 only), then the vmatpush; `live` rows are B's, the
+    rest zeros. A pair with no upper N tile takes no vmatprep: the push then stages zero upper columns, and the
+    unit sends the outputs of weights that hold none to the lower half's queue alone (tpu/mxu.hpp), which is all
+    _build_pops takes of such a pair. Transposed weights (u.bt) go by _push_pair_transposed."""
     if u.bt:
         return _push_pair_transposed(u.wt, n_tile, k_at, half, at, live, array, depth)
     w = u.wt
     extent = w.K // w.pack
-    if w.regs > 1:
-        upper = (_bounded(w, _words(w, w.b, _at(n_tile, True, extent, k_at, 1, at), live), k_at, at, live)
-                 if n_upper else w.zero)
+    if w.regs > 1 and n_upper:
+        upper = _bounded(w, _words(w, w.b, _at(n_tile, True, extent, k_at, 1, at), live), k_at, at, live)
         _on(MxuPrepOp(upper, w.rvl, w.fmt, False), array)
     lower = _bounded(w, _words(w, w.b, _at(n_tile, False, extent, k_at, 1, at), live), k_at, at, live)
     _on(MxuPushOp(lower, w.rvl, w.fmt, half), array)
@@ -1576,7 +1578,8 @@ def _tail_free(op, buf):
 def _push_pair_transposed(u, n_tile, k_at, half, at, live, array, depth):
     """_push_pair of transposed weights, B a [K, N] buffer with K on the lanes: `live` columns of the N pair from
     `at` (words) at every depth, the K tile from the lanes and the next (`depth`'s upper) under the vmatprep;
-    lanes past the last K tile's rows read zeros."""
+    lanes past the last K tile's rows read zeros. The unit sends outputs to the upper half's queue only once a
+    push of the columns' second half (`half`) came since the last latch, which a pair with an upper N tile has."""
     from mlir.dialects import arith
     k_upper, k_rows = depth
     if u.N < u.lanes:
@@ -1606,10 +1609,9 @@ def _transposed_weights(op):
     return matmul_axis(op, 1, MATMUL_K) == 0
 
 
-def _build_input(u, k_tile, m_idx, k_upper, k_rows, latch, m_rows, arrays=(0,), lower=False):
+def _build_input(u, k_tile, m_idx, k_upper, k_rows, latch, m_rows, arrays=(0,)):
     """One register of `m_rows` rows of A: a vmatprep of the upper K tile (R 2 only), then the vmatmul, to each
-    of `arrays`, read once; zero past `k_rows`; `latch` makes the staged weights active; `lower`: an N pair with
-    no upper tile, whose outputs go to the lower half's queue alone."""
+    of `arrays`, read once; zero past `k_rows`; `latch` makes the staged weights active."""
     from mlir.dialects import arith
     extent, span = u.M // u.pack, u.rows // u.pack
 
@@ -1626,12 +1628,13 @@ def _build_input(u, k_tile, m_idx, k_upper, k_rows, latch, m_rows, arrays=(0,), 
     for array in arrays:
         if upper is not None:
             _on(MxuPrepOp(upper, u.rvl, u.fmt, True), array)
-        _on(MxuMatmulOp(words, u.rvl, u.fmt, bool(latch), lower=lower or None), array)
+        _on(MxuMatmulOp(words, u.rvl, u.fmt, bool(latch)), array)
 
 
 def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False, array=0):
     """One vmatmul's rows of `array`, a register of f32 (of an int8 dot, int32) at a time (the lower N tile, then
-    the upper at R 2 when the pair has one: else its vmatmul left none), added into C, the epilogue at the last;
+    the upper at R 2 when the pair has one: else its weights held no upper columns and the unit left none), added
+    into C, the epilogue at the last;
     rows past `m_rows` are dropped. `dual`: arrays 0 and 1 hold the two K pairs' sums, which an int32 vpop adds
     as it takes them (vpop.add) and singles are popped from each and added (the v6e's vpop.f32 of each,
     vadd.f32)."""
