@@ -6,7 +6,7 @@ include "mlir/Interfaces/SideEffectInterfaces.td"
 include "mlir/Interfaces/ViewLikeInterface.td"
 
 // The tpu target's own ops: what its passes make (convert-pytorchsim-to-pytorchsim-tpu),
-// written as VCIX by convert-to-vcix. No common pass makes or reads one.
+// written as VCIX by tpu-to-vcix. No common pass makes or reads one.
 def PyTorchSimTpu_Dialect : Dialect {
   let name = "pytorchsim_tpu";
   let summary = "The tpu target's units' own ops.";
@@ -16,21 +16,7 @@ def PyTorchSimTpu_Dialect : Dialect {
 class PyTorchSimTpu_Op<string mnemonic, list<Trait> traits = []>
     : Op<PyTorchSimTpu_Dialect, mnemonic, traits>;
 
-def PyTorchSimTpu_XluMoveOp : PyTorchSimTpu_Op<"xlu_move"> {
-  let summary = "One tile carried into another's lanes by the cross-lane unit (XLU).";
-  let description = [{
-    `mode` is the move (permute, gather or transpose: the xlu.push / xlu.pop mode it lowers to) and
-    `rounds` the plan it was priced at. Buffers only: lower-convert makes it from a
-    pytorchsim.convert_layout once every buffer is placed, so it never meets a tensor.
-
-    `pytorchsim.every_lane`: every lane takes each destination element from the same source
-    element, so a UNIFORM destination stays uniform (verify-lane-uniformity reads it).
-  }];
-  let arguments = (ins Arg<AnyMemRef, "", [MemRead]>:$src, Arg<AnyMemRef, "", [MemWrite]>:$dst,
-                       StrAttr:$mode, OptionalAttr<ArrayAttr>:$rounds);
-}
-
-def PyTorchSimTpu_VpuPackedViewOp : PyTorchSimTpu_Op<"vpu.packed_view",
+def PyTorchSimTpu_PackedViewOp : PyTorchSimTpu_Op<"packed_view",
     [Pure, PyTorchSim_RetypedView, DeclareOpInterfaceMethods<ViewLikeOpInterface>]> {
   let summary = "A lane's bank read packed, as words of 32 bits, as many of its elements to a word as fit.";
   let arguments = (ins AnyMemRef:$bank);
@@ -43,28 +29,16 @@ def PyTorchSimTpu_MiscLaneIdxOp : PyTorchSimTpu_Op<"misc.lane_idx"> {
   let results = (outs AnyVectorOfAnyRank:$idx);
 }
 
-def PyTorchSimTpu_MiscPackOp : PyTorchSimTpu_Op<"misc.pack"> {
-  let summary = "bf16 of `lo`'s f32 then `hi`'s, rounded to nearest even, two to a word (vpack).";
-  let arguments = (ins AnyVectorOfAnyRank:$lo, AnyVectorOfAnyRank:$hi, Optional<AnyTypeOf<[I32, I64]>>:$vl);
-  let results = (outs AnyVectorOfAnyRank:$words);
-}
-
-def PyTorchSimTpu_MiscUnpackLoOp : PyTorchSimTpu_Op<"misc.unpack_lo"> {
-  let summary = "The first `vl` bf16 of `words`' 2 * vl, widened to f32.";
-  let arguments = (ins AnyVectorOfAnyRank:$words, AnyTypeOf<[I32, I64]>:$vl);
-  let results = (outs AnyVectorOfAnyRank:$wide);
-}
-
-def PyTorchSimTpu_MiscUnpackHiOp : PyTorchSimTpu_Op<"misc.unpack_hi"> {
-  let summary = "The last `vl` bf16 of `words`' 2 * vl, widened to f32.";
-  let arguments = (ins AnyVectorOfAnyRank:$words, AnyTypeOf<[I32, I64]>:$vl);
-  let results = (outs AnyVectorOfAnyRank:$wide);
-}
-
 def PyTorchSimTpu_MiscUnpackB11Op : PyTorchSimTpu_Op<"misc.unpack_b11"> {
-  let summary = "The first `vl` bytes of `words`, each an E4M3B11FNUZ, widened to f32 (vunpack.c.0.f8e4m3b11).";
-  let arguments = (ins AnyVectorOfAnyRank:$words, AnyTypeOf<[I32, I64]>:$vl);
+  let summary = "Each byte of `bytes` read as an E4M3B11FNUZ and widened to f32, element by element (vunpack.c.0.f8e4m3b11).";
+  let arguments = (ins AnyVectorOfAnyRank:$bytes);
   let results = (outs AnyVectorOfAnyRank:$wide);
+}
+
+def PyTorchSimTpu_Fp8ConvertOp : PyTorchSimTpu_Op<"fp8.convert"> {
+  let summary = "Zvfofp8min's convert of `x`, element by element: 8-bit floats (as i8) to bf16 (vfwcvtbf16.f.f.v), bf16 to them (vfncvtbf16.f.f.w) or f32 to them (vfncvt.f.f.q); `e5m2` names E5M2 (vtype.altfmt), else E4M3.";
+  let arguments = (ins AnyVectorOfAnyRank:$x, UnitAttr:$e5m2);
+  let results = (outs AnyVectorOfAnyRank:$y);
 }
 
 def PyTorchSimTpu_MiscMinimumOp : PyTorchSimTpu_Op<"misc.minimum"> {
@@ -115,8 +89,20 @@ def PyTorchSimTpu_MxuPushOp : PyTorchSimTpu_Op<"mxu.push"> {
                        BoolAttr:$second_half, OptionalAttr<I64Attr>:$array);
 }
 
+def PyTorchSimTpu_MxuPrepMskOp : PyTorchSimTpu_Op<"mxu.prep.msk"> {
+  let summary = "Holds the weights' half of a register pair as mxu.prep does, its rows at and past `live` zeros (vmatprep.subr.msk); of `array`, else 0.";
+  let arguments = (ins AnyVectorOfAnyRank:$words, AnyTypeOf<[I32, I64]>:$vl, I64:$live, I64Attr:$format,
+                       OptionalAttr<I64Attr>:$array);
+}
+
+def PyTorchSimTpu_MxuPushXposeOp : PyTorchSimTpu_Op<"mxu.push.xpose"> {
+  let summary = "Stages transposed weights from the held half and `words` (vmatpush.xpose): a lane a depth, a register's rows columns, into one half of the columns; of `array`, else 0.";
+  let arguments = (ins AnyVectorOfAnyRank:$words, AnyTypeOf<[I32, I64]>:$vl, I64Attr:$format,
+                       BoolAttr:$second_half, OptionalAttr<I64Attr>:$array);
+}
+
 def PyTorchSimTpu_MxuMatmulOp : PyTorchSimTpu_Op<"mxu.matmul"> {
-  let summary = "Streams one register of input rows (vmatmul) into `array`, else 0; `latch` first makes staged weights active. Its outputs reach the upper half's queue only if the active weights hold upper columns.";
+  let summary = "Streams one register of input rows (vmatmul) into `array`, else 0; `latch` first makes staged weights active.";
   let arguments = (ins AnyVectorOfAnyRank:$rows, AnyTypeOf<[I32, I64]>:$vl, I64Attr:$format, BoolAttr:$latch,
                        OptionalAttr<I64Attr>:$array);
 }

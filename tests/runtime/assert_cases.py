@@ -34,6 +34,12 @@ def _run(replace=None, workdir=None, flags=()):
     return done.returncode, done.stdout + done.stderr + said
 
 
+def _qemu_failed(out):
+    """The stage line of qemu says FAIL, whatever its number among the registered stages."""
+    return any(line.split("]", 1)[1].split()[:2] == ["qemu", "FAIL"] for line in out.splitlines()
+               if line.startswith("[") and "]" in line)
+
+
 def _holding_asserts_run_to_the_end():
     code, out = _run()
     return code == 0 and "ALL STAGES PASSED" in out, out[-300:]
@@ -41,12 +47,12 @@ def _holding_asserts_run_to_the_end():
 
 def _a_false_scalar_assert_stops_with_its_message():
     code, out = _run(('tl.device_assert(n > 0, "n must be positive")', 'tl.device_assert(n < 0, "n must be positive")'))
-    return code != 0 and "Assertion `n must be positive` failed" in out and "[3/4] qemu                    FAIL" in out, out[-400:]
+    return code != 0 and "Assertion `n must be positive` failed" in out and _qemu_failed(out), out[-400:]
 
 
 def _a_false_tensor_assert_stops_with_its_message():
     code, out = _run(('tl.device_assert(x == x, "no nans")', 'tl.device_assert(x > 1000.0, "no nans")'))
-    return code != 0 and "Assertion `no nans` failed" in out and "[3/4] qemu                    FAIL" in out, out[-400:]
+    return code != 0 and "Assertion `no nans` failed" in out and _qemu_failed(out), out[-400:]
 
 
 def _several_tensor_asserts_of_two_axes_run_to_the_end():
@@ -64,8 +70,8 @@ def _several_tensor_asserts_of_two_axes_run_to_the_end():
 def _the_timed_binary_holds_no_assert():
     with tempfile.TemporaryDirectory() as w:
         code, out = _run(workdir=w, flags=("--tog",))
-        text = {n: open(os.path.join(w, n)).read() for n in ("10-lowered.mlir", "10-sample-lowered.mlir")}
-    return code == 0 and "assert_msg" in text["10-lowered.mlir"] and "assert_msg" not in text["10-sample-lowered.mlir"], out[-300:]
+        text = {n: open(os.path.join(w, n)).read() for n in ("4-codegen.mlir", "codegen/cycle.mlir")}
+    return code == 0 and "assert_msg" in text["4-codegen.mlir"] and "assert_msg" not in text["codegen/cycle.mlir"], out[-300:]
 
 
 def main():

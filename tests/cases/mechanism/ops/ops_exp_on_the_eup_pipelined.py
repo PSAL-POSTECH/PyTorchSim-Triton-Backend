@@ -1,5 +1,5 @@
 """exp(x) written as bf16: y has a buffer of its own, so the EUP loop's pushes run ahead of its pops,
-two groups deep (schedule_vpu_stream): a prologue's push, the loop's, and the epilogue's pops."""
+two trips deep, as its latency over a trip asks (schedule_unit_instructions): a prologue's push, the loop's, and the epilogue's pops."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 N = 32768
@@ -35,5 +35,6 @@ SPEC = KernelSpec(
     constexprs={"N": N},
     args=[Arg("x", IN, "float32", (N,)), Arg("y", OUT, "bfloat16", (N,))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=2e-2, atol=2e-2,
-    expect_ir={"09-custom.mlir": EUP_COUNTS},
+    expect_ir={"3-target-specific.mlir": {k: v for k, v in EUP_COUNTS.items() if "riscv" not in k and "vcix" not in k},
+               "4-codegen.mlir": {k: v for k, v in EUP_COUNTS.items() if "riscv" in k or "vcix" in k}},
 )

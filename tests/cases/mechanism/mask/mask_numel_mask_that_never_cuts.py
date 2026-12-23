@@ -44,5 +44,5 @@ SPEC = KernelSpec(
     constexprs={"BLOCK": BLOCK, "N": N},
     args=[Arg("a", IN, "float32", (N,)), Arg("b", IN, "float32", (N,)), Arg("o", OUT, "float32", (N,))],
     grid=(GRID,), reference=reference, make_inputs=make_inputs,
-    expect_ir={"08-transformed.mlir": {"masked_axes": 0}},
+    expect_ir={"2-target-independent.mlir": {"bounded_dims": 0}},
 )

@@ -9,15 +9,18 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import pytorchsim_triton_compiler  # noqa: E402,F401
-from pytorchsim_triton_compiler.togsim import build_skeleton as bs  # noqa: E402
-from pytorchsim_triton_compiler.togsim import togsim_ops as ts  # noqa: E402
-from pytorchsim_triton_compiler.togsim.build_tog import _find_kernel, ir  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.stage import run_passes  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.tog import Tog  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.tog.tog_state import TogState  # noqa: E402
+from pytorchsim_triton_compiler.dialect import togsim as ts  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.tog.tog_builder import _find_kernel, ir  # noqa: E402
 from alloc_twin import to_allocs  # noqa: E402
 
 _T = "memref<8x8xf32, 1>"
-_MVIN = ('"pytorchsim.transfer"(%d, %c0, {buf}, %c0, %c0) <{{direction = #pytorchsim<direction load>, '
+_MVIN = ('"togsim.transfer"(%d, %c0, {buf}, %c0, %c0) <{{direction = #pytorchsim<direction load>, '
          'dram_arg = 0 : i64, '
-         'dram_stride = [8, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}> '
+         'dram_strides = [8, 1], dims = [8, 8], strides = [8, 1], lead = 0 : i64, '
+         'operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}> ({{\n^bb0:\n}}) '
          ': (memref<64xf32>, index, ' + _T + ', index, index) -> ()')
 _MVOUT = (_MVIN.replace('direction = #pytorchsim<direction load>', 'direction = #pytorchsim<direction store>')
           .replace("dram_arg = 0", "dram_arg = 1").replace("%d,", "%e,").replace("%c0, %c0)", "%c0, %c1)"))
@@ -41,7 +44,7 @@ def _kernel(body, args=""):
 
 _CARRIED = _kernel(f"""    {_MVIN.format(buf="%a")}
     %c64 = arith.constant 64 : index
-    "pytorchsim.wait"(%c0, %c64) : (index, index) -> ()
+    "togsim.wait"(%c0, %c64) : (index, index) -> ()
     %r = scf.for %i = %c0 to %c8 step %c1 iter_args(%v = %b) -> ({_T}) {{
       %x = memref.load %a[%i, %c0] : {_T}
       %w = memref.subview %v[0, 0] [8, 8] [1, 1] : {_T} to {_T}
@@ -61,7 +64,7 @@ def _skeleton(text, as_allocs=False):
         if as_allocs:
             to_allocs(m)
         try:
-            bs.build_skeleton(m)
+            run_passes(m, Tog.PASSES[1:], dict(state=TogState()), stage="tog")
         except RuntimeError as e:
             return str(e)
         k = _find_kernel(m).operation

@@ -1,6 +1,6 @@
-"""convert-pytorchsim-to-llvm's lane patterns, applied before the standard lowering: a vector<1>'s broadcast
-hoisted out of the loop that uses it reaches llc as a vrgather, and a lane's own row folded by
-pytorchsim-legalize-vectors as one vfred*/vred* whose answer stays in a register -- never vfmv.f.s /
+"""tpu-lower-lane-broadcast, run before the standard lowering: a vector<1>'s broadcast
+hoisted out of the loop that uses it reaches llc as a vrgather; and tpu-lower-reduction's, a lane's own row folded by
+tpu-legalize-vectors as one vfred*/vred* whose answer stays in a register -- never vfmv.f.s /
 vmv.x.s, no vslidedown ladder; what has no register group or no RVV reduction is refused. Read off llc's
 object, decoded (elf/lane_moves).
     python3 tests/passes/lane_patterns_cases.py        exit 0 iff every case holds"""
@@ -10,18 +10,22 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler.driver import machine  # noqa: E402
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.codegen import codegen  # noqa: E402
+from pytorchsim_triton_compiler.contract import machine  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from mlir.dialects import affine, arith, vector  # noqa: E402
-from pytorchsim_triton_compiler.passes.analysis import lane_moves  # noqa: E402
-from pytorchsim_triton_compiler.passes.transforms import legalize_vectors
-from pytorchsim_triton_compiler.passes.conversion import pytorchsim_to_llvm
-from pytorchsim_triton_compiler.passes import lower
-from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.register_groups import LaneBroadcastRefused, LaneReductionRefused
+from pytorchsim_triton_compiler.pipeline.codegen.riscv import lane_moves  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import legalize_vectors
+from pytorchsim_triton_compiler.pipeline.target_specific import target
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_lane_broadcast
+from pytorchsim_triton_compiler.pipeline.codegen import lower_file
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_reduction
+from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.support.math_ops import EXTREMES  # noqa: E402
+from pytorchsim_triton_compiler.support.register_groups import LaneBroadcastRefused, LaneReductionRefused
 
 T = machine.subtarget()
 OPIVI, OPFVV, OPMVV, OPIVX = 3, 1, 2, 4
@@ -35,16 +39,21 @@ COMBINE = {"add": ("arith.addf", "arith.addi"), "maxnumf": ("arith.maxnumf", Non
            "minnumf": ("arith.minnumf", None), "maximumf": ("arith.maximumf", None),
            "maxsi": (None, "arith.maxsi"), "minui": (None, "arith.minui"),
            "xor": (None, "arith.xori"), "mul": ("arith.mulf", "arith.muli")}
-COMBINER = {"arith.mulf": arith.MulFOp, "arith.muli": arith.MulIOp, "arith.maximumf": arith.MaximumFOp,
-            "arith.addf": arith.AddFOp}
+COMBINER = {"arith.mulf": "arith.mulf", "arith.muli": "arith.muli", "arith.maximumf": EXTREMES["arith.maximumf"],
+            "arith.addf": "arith.addf"}
 
 
 def _object(text, d):
     """`text` through TO_LLVM, mlir-translate and llc: the object's path."""
     src, out, ll, obj = (os.path.join(d, f) for f in ("k.mlir", "l.mlir", "k.ll", "k.o"))
+    m = _parsed(text)
+    with m.context, ir.Location.unknown():
+        lower_reduction.run(m, subtarget=T)
+        lower_lane_broadcast.run(m, subtarget=T)
+        text = str(m)
     with open(src, "w") as f:
         f.write(text)
-    lower.to_llvm(src, out, subtarget=T)
+    lower_file(src, out, subtarget=T)
     subprocess.run([toolchain.MLIR_TRANSLATE, "-mlir-to-llvmir", out, "-o", ll], check=True)
     subprocess.run([toolchain.LLC, "-relocation-model=pic", "-march=" + T.llc_march(), "-O3",
                     "-mattr=" + T.llc_mattr(), "-filetype=obj", ll, "-o", obj], check=True)
@@ -97,7 +106,8 @@ def _refused(text, refusal, *said):
     m = _parsed(text)
     with m.context, ir.Location.unknown():
         try:
-            pytorchsim_to_llvm.lower_lane_values(m, T)
+            lower_reduction.run(m, subtarget=T)
+            lower_lane_broadcast.run(m, subtarget=T)
         except refusal as e:
             assert all(w in str(e) for w in said), (said, str(e))
             return
@@ -141,7 +151,7 @@ def an_unused_lane_broadcast_is_erased_whatever_its_width():
                 "  %b = vector.broadcast %s : vector<1xf32> to vector<4096xf32>\n"
                 "  return\n}\n")
     with m.context, ir.Location.unknown():
-        pytorchsim_to_llvm.lower_lane_values(m, T)
+        lower_lane_broadcast.run(m, subtarget=T)
     assert _count(m, vector.BroadcastOp) == 0, m
 
 
@@ -169,7 +179,7 @@ def a_scalar_broadcast_is_uniform_and_left_alone():
                 "  %b = vector.broadcast %s : f32 to vector<64xf32>\n"
                 "  return %b : vector<64xf32>\n}\n")
     with m.context, ir.Location.unknown():
-        pytorchsim_to_llvm.lower_lane_values(m, T)
+        lower_lane_broadcast.run(m, subtarget=T)
     assert _count(m, vector.BroadcastOp) == 1, m
 
 
@@ -197,7 +207,7 @@ def _row(kind, elem="f32", n=128):
             f"        %w = vector.broadcast %v : {elem} to vector<1x{elem}>\n"
             f"        affine.vector_store %w, %r[%i] : {r}, vector<1x{elem}>\n"
             "      }\n"
-            "    } {pytorchsim.vlane_loop = true}\n"
+            "    } {pytorchsim.lane_loop = true}\n"
             "    return\n  }\n}\n")
 
 
@@ -208,7 +218,7 @@ def _legalized(text):
         m = ir.Module.parse(text)
         legalize_vectors.run(m, lanes=T.vector_lanes, vlen=T.vlen_bits, lmul=8)
         assert m.operation.verify()
-        return str(m), _count(m, vector.MultiDimReductionOp)
+        return str(m), _count(m, vector.ReductionOp)
 
 
 def _one_reduction(kind, elem, insn, n=128):
@@ -248,48 +258,39 @@ def a_row_that_is_no_power_of_two_is_one_reduction_of_its_own_length():
 
 def a_kind_with_no_rvv_reduction_keeps_the_halving_tree():
     """The tree halves down to vector<1> and its last combiner is what is stored: no
-    multi_reduction, and no shuffle widening the answer to a pair."""
+    vector.reduction left, and no shuffle widening the answer to a pair."""
     for kind, elem in (("mul", "f32"), ("mul", "i32"), ("maximumf", "f32"), ("add", "f16")):
         comb = COMBINER[COMBINE[kind][0 if elem[0] in "fb" else 1]]
         m = _parsed(_row(kind, elem))
         with m.context, ir.Location.unknown():
             legalize_vectors.run(m, lanes=T.vector_lanes, vlen=T.vlen_bits, lmul=8)
+            lower_reduction.run(m, subtarget=T)
             assert m.operation.verify()
-            assert _count(m, vector.MultiDimReductionOp) == 0, (kind, elem, m)
+            assert _count(m, vector.ReductionOp) == 0, (kind, elem, m)
             assert _count(m, vector.ShuffleOp) == 0, (kind, elem, m)
             st = [o for o in walk(m.operation) if isinstance(o.opview, affine.AffineVectorStoreOp)]
             v = st[-1].operands[0]
-            assert ir.VectorType(v.type).shape == [1] and isinstance(v.owner.opview, comb), (kind, elem, v)
-
-
-def a_lane_reduction_with_no_rvv_instruction_is_refused():
-    for kind, elem in (("mul", "f32"), ("maximumf", "f32"), ("add", "f16")):
-        _refused(f"func.func @f(%x: vector<1x8x{elem}>, %a: vector<1x{elem}>) -> vector<1x{elem}> {{\n"
-                 f"  %r = vector.multi_reduction <{kind}>, %x, %a [1] : vector<1x8x{elem}> "
-                 f"to vector<1x{elem}>\n  return %r : vector<1x{elem}>\n}}\n",
-                 LaneReductionRefused, kind)
+            assert ir.VectorType(v.type).shape == [1] and v.owner.name == comb, (kind, elem, v)
 
 
 # Where they live.
 
-def legalize_vectors_reads_the_patterns_table():
-    """Breaks if pytorchsim-legalize-vectors's choice of a lane reduction over a halving tree and the pattern
-    that lowers it read two tables: pytorchsim-legalize-vectors asks
-    convert_pytorchsim_to_llvm.lane_reduction_instruction,
-    the table the pattern lowers by."""
+def the_choice_of_a_lane_reduction_over_a_halving_tree_reads_the_table_it_lowers_by():
+    """Breaks if tpu-lower-reduction's choice of a lane reduction over a halving tree and the instruction
+    it emits read two tables: both ask lane_reduction_instruction."""
     m = _parsed("func.func @f() { return }")
     with m.context:
-        names = legalize_vectors._build_lane_reduction.__code__.co_varnames
+        names = lower_reduction.lane_reduction_kind.__code__.co_names
         assert "lane_reduction_instruction" in names, \
-            "pytorchsim-legalize-vectors no longer reads convert-pytorchsim-to-llvm's table"
+            "tpu-lower-reduction's choice no longer reads the table it lowers by"
         for e in (ir.F32Type.get(), ir.F16Type.get(), ir.IntegerType.get_signless(1)):
-            assert pytorchsim_to_llvm.lane_reduction_instruction("mul", e) is None, e
-        assert pytorchsim_to_llvm.lane_reduction_instruction("add", ir.F32Type.get()) == "vfredusum"
+            assert lower_reduction.lane_reduction_instruction("mul", e) is None, e
+        assert lower_reduction.lane_reduction_instruction("add", ir.F32Type.get()) == "vfredusum"
 
 
-def the_patterns_outrank_upstream_and_no_pass_of_to_llvm_is_theirs():
-    assert pytorchsim_to_llvm.LANE_BENEFIT > 1, pytorchsim_to_llvm.LANE_BENEFIT
-    names = [p.__name__.rsplit(".", 1)[-1] for p in lower.TO_LLVM]
+def the_lane_pass_is_a_pass_of_layer_3_and_no_pass_of_to_llvm_is_theirs():
+    assert lower_lane_broadcast in target().PASSES, target().PASSES
+    names = [p.__name__.rsplit(".", 1)[-1] for p in codegen().PASSES]
     assert not [n for n in names if "lane" in n], names
 
 
@@ -308,9 +309,8 @@ CASES = [a_hoisted_lane_broadcast_is_a_vrgather_for_every_element_type,
          a_row_of_one_register_to_an_lmul_8_group_is_one_reduction,
          a_row_that_is_no_power_of_two_is_one_reduction_of_its_own_length,
          a_kind_with_no_rvv_reduction_keeps_the_halving_tree,
-         a_lane_reduction_with_no_rvv_instruction_is_refused,
-         legalize_vectors_reads_the_patterns_table,
-         the_patterns_outrank_upstream_and_no_pass_of_to_llvm_is_theirs]
+         the_choice_of_a_lane_reduction_over_a_halving_tree_reads_the_table_it_lowers_by,
+         the_lane_pass_is_a_pass_of_layer_3_and_no_pass_of_to_llvm_is_theirs]
 
 if __name__ == "__main__":
     bad = 0

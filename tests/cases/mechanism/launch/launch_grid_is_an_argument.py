@@ -38,5 +38,5 @@ SPEC = KernelSpec(
     constexprs={"N": N, "BLOCK": BLOCK},
     args=[Arg("x", IN, "float32", (N,)), Arg("o", OUT, "float32", (N,))],
     grid=(-(-N // BLOCK),), reference=reference, make_inputs=make_inputs,
-    expect_ir={"kernel.json": {"grid_bound": 1}, "11-wrapper.c": {"atoi": 3}},
+    expect_ir={"kernel.json": {"grid_bound": 1}, "codegen/wrapper.c": {"atoi": 3}},
 )

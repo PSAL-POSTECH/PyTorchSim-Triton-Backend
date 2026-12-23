@@ -25,7 +25,7 @@ def _compile(path, device_type="cpu", derive=False, with_spec=True, attrs=None, 
     from pytorchsim_triton_compiler.contract.kernel_spec import load_spec
     spec = load_spec(os.path.join(ROOT, path))
     text = json.dumps({f: ([vars(a) for a in spec.args] if f == "args" else getattr(spec, f))
-                       for f in ("name", "signature", "args", "grid", "grid_rule", "graph_prefetch",
+                       for f in ("name", "signature", "args", "grid", "grid_rule",
                                  "parallel_axes", "extra")})
     if derive:
         got = json.loads(text)
@@ -144,7 +144,7 @@ def _worker_keep_option_leaves_the_workdir():
     gone = _compile(ADD)
     kept = _compile(ADD, pytorchsim_keep_workdir=True)
     work = kept.metadata.workdir
-    ok = os.path.isdir(work) and any(n.startswith("05-") for n in os.listdir(work)) and "workdir" not in gone.metadata._asdict()
+    ok = os.path.isdir(work) and "1-frontend.mlir" in os.listdir(work) and "workdir" not in gone.metadata._asdict()
     shutil.rmtree(work, ignore_errors=True)
     return ok, work
 
@@ -157,7 +157,7 @@ def _worker_launch_hands_over_the_artifacts():
     set_launcher(lambda binary, kobj, grid, args, artifacts=None: seen.append(sorted(json.loads(artifacts))))
     _compile(ADD)[(1, 1, 1)]("a", "b", "c", 8)
     _compile(ADD, pytorchsim_tog=True)[(1, 1, 1)]("a", "b", "c", 8)
-    return seen == [["machine_config"], ["cycle_elf", "machine_config", "tile_types", "tog_cpp", "tog_so"]], seen
+    return seen == [["machine_config"], ["cycle_elf", "machine_config", "tile_types", "tog_so"]], seen
 
 
 def _worker_npu_target_compiles():
@@ -186,17 +186,6 @@ def _worker_launch_names_its_constexpr_values():
     want = {n: v for (i,), v in got.src.constants.items() for n in [list(got.src.signature)[i]]}
     got[(1, 1, 1)]("a", "b", "c", 8)
     return bool(want) and seen == [want], [seen, want]
-
-
-def _worker_elf_is_the_one_the_object_names():
-    import shutil
-    got = _compile("tests/cases/mechanism/rtattr/rtattr_embedding_gather_tog.py", pytorchsim_keep_workdir=True)
-    work, kobj = got.metadata.workdir, json.loads(got.metadata.kernel_object)
-    with open(os.path.join(work, kobj["artifacts"]["elf"]), "rb") as f:
-        named = f.read()
-    others = [n for n in os.listdir(work) if n.endswith(".elf") and n != kobj["artifacts"]["elf"]]
-    shutil.rmtree(work, ignore_errors=True)
-    return got.asm["obj"] == named and bool(others), others
 
 
 def _worker_spec_without_signature_reads_it_off_the_ir():
@@ -230,7 +219,7 @@ def _worker_alignment_hints_are_dropped():
     return "tt.divisibility" not in text, kernel.name
 
 
-def _worker_launch_over_other_extents_gets_a_build_for_them():
+def _worker_launch_over_other_sizes_gets_a_build_for_them():
     import torch
     from triton.runtime import driver
     from triton.backends.pytorchsim.driver import CPUDriver, set_launcher
@@ -246,18 +235,17 @@ def _worker_launch_over_other_extents_gets_a_build_for_them():
     return seen == [[[1024]] * 3, [[512]] * 3, [[512]] * 3] and len(got.run.builds) == 1, seen
 
 
-def _worker_timing_compile_returns_the_copy_nodes_tog():
+def _worker_timing_compile_returns_the_tog():
     timed = _compile("tests/cases/mechanism/ops/ops_resident_matmul.py", pytorchsim_tog=True)
-    named = [n["tog_so"] for n in json.loads(timed.metadata.kernel_object)["copy_nodes"]]
     got = json.loads(timed.metadata.artifacts)
-    return bool(named) and all(n in got for n in named), [named, sorted(got)]
+    return {"tog_so", "tile_types", "cycle_elf"} <= set(got), sorted(got)
 
 
 CASES = {name[len("_worker_"):]: fn for name, fn in globals().items() if name.startswith("_worker_")}
 
 
 def _run(name):
-    from pytorchsim_triton_compiler import toolchain
+    from pytorchsim_triton_compiler.pipeline import toolchain
     with tempfile.TemporaryDirectory() as cache:
         env = dict(toolchain.triton_env(), TRITON_CACHE_DIR=cache)
         r = subprocess.run([sys.executable, os.path.abspath(__file__), "--worker", name], env=env,

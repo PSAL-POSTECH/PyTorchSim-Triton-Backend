@@ -38,8 +38,7 @@ stopped reaching. The op is one the pass mints and turns, not a tl.trans.
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))))
-from pytorchsim_triton_compiler.contract.kernel_spec import (KernelSpec, Arg, IN,
-                                                        OUT, INOUT)
+from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT, INOUT
 
 D, W, WM1 = 64, 4, 3
 

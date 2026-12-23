@@ -46,5 +46,5 @@ SPEC = KernelSpec(
     constexprs={"X": X, "K": K, "R": R},
     args=[Arg("x", IN, "int8", (K,)), Arg("w", IN, "int8", (X, K)), Arg("o", OUT, "int32", (X, 1))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=0, atol=0,
-    expect_ir={"08-transformed.mlir": {"256x1024xi32": 0}},
+    expect_ir={"2-target-independent.mlir": {"256x1024xi32": 0}},
 )

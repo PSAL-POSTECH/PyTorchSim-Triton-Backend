@@ -22,8 +22,8 @@ EXTENSIONS = {
     "v": ("+v", "v", "v"),
     "zvfh": ("+zvfh", "zfh", "zfh,zvfh"),
     "zvfbfmin": ("+zvfbfmin", None, "zvfbfmin"),
-    # QEMU's fp8 at SEW=8 (format from vtype.altfmt); llc only assembles it, through Zvfofp8min's
-    # vfncvt.f.f.q and e8alt, so the C wrapper's gcc takes none.
+    # The official fp8 conversions (vfwcvtbf16.f.f.v, vfncvtbf16.f.f.w, vfncvt.f.f.q, the format from
+    # vtype.altfmt); llc only assembles them, so the C wrapper's gcc takes none.
     "zvfofp8min": ("+experimental-zvfofp8min", None, "zvfofp8min"),
     "spad-vector-memory": ("+spad-vector-memory", None, None),
 }
@@ -40,10 +40,7 @@ _CANONICAL = "imafdgqlcbkjtpvh"
 # The machine file's mapping of the keys the compiler reads and TOGSim does not.
 COMPILER_KEY = "compiler"
 
-# The isa extension of the 8-bit float converts (fp8_to_zvfp8 emits its instructions).
-FP8_EXTENSION = "zvfofp8min"
-
-# The cp key of the registers a matrix-unit operand spans (lower_matmul builds its stream for it).
+# The cp key of the registers a matrix-unit operand spans (lower_dot builds its stream for it).
 MXU_REGISTERS_KEY = "tpu_mxu_registers"
 
 
@@ -72,6 +69,10 @@ def spelling(ext):
 
 class TargetError(RuntimeError):
     pass
+
+
+class PassGateError(TargetError):
+    """The subtarget's target or codegen cannot run the pipeline as declared."""
 
 
 def _number(value, field, where):
@@ -110,18 +111,10 @@ class Subtarget:
 
     @property
     def resident_lane_bytes(self):
-        """The bytes of a lane's scratchpad a graph may hold an operand resident in across its kernels:
-        the scratchpad but the share it keeps for its kernels' own buffers (compiler.spad_scoped_kb_per_lane,
+        """The bytes of a lane's scratchpad a graph may keep a buffer on chip in across its kernels: the
+        scratchpad but the share it keeps for its kernels' own buffers (compiler.spad_scoped_kb_per_lane,
         0 when unsaid; v6e XLA keeps 32 of its 128 MiB, its default scoped VMEM limit)."""
         return self.spad_size - self.spad_scoped
-
-    @property
-    def matmul_width(self):
-        """The columns one push of the matrix unit covers, MXU_REGISTERS_KEY registers of vector_lanes: a dot
-        tile narrower than that costs it as much. Refused when the coprocessor block does not state the key."""
-        if MXU_REGISTERS_KEY not in self.cp:
-            raise TargetError(f"{self.name}: the coprocessor block does not state {MXU_REGISTERS_KEY}")
-        return int(self.cp[MXU_REGISTERS_KEY]) * self.vector_lanes
 
     @property
     def accel(self):
@@ -134,12 +127,12 @@ class Subtarget:
         its accelerator (targets.subtargets()); none for an isa without an accelerator."""
         if self.target_said is not None:
             return self.target_said
-        from .. import targets
+        from ..pipeline import target_specific as targets
         return targets.subtargets().get(next((e for e in self.isa if is_accel(e)), None))
 
     def check(self):
         """Problems with this description, as a list."""
-        from .. import targets
+        from ..pipeline import target_specific as targets
         bad = []
         n = self.vector_lanes
         if n <= 0 or n & (n - 1):
@@ -155,18 +148,18 @@ class Subtarget:
         if not 0 <= self.spad_scoped < self.spad_size:
             bad.append(f"compiler.spad_scoped_kb_per_lane={self.spad_scoped // 1024} is not at least 0 and "
                        f"under the lane's scratchpad")
-        if self.resident_operands < 0:
-            bad.append(f"compiler.resident_operands={self.resident_operands} is negative")
         if self.max_lmul not in (1, 2, 4, 8):
             bad.append(f"vpu_max_lmul={self.max_lmul} is none of RVV's register groupings 1, 2, 4, 8")
         if self.vector_registers <= 0:
             bad.append(f"vpu_vector_registers={self.vector_registers} is not positive")
+        def scalar(v):
+            return isinstance(v, (int, float, str)) and not isinstance(v, bool)
         if not isinstance(self.cp, dict) or not all(
-                isinstance(k, str) and (_scalar(v) or isinstance(v, dict) and all(
-                    isinstance(name, str) and _scalar(member) for name, member in v.items()))
+                isinstance(k, str) and (scalar(v) or isinstance(v, dict) and all(
+                    isinstance(m, str) and scalar(x) for m, x in v.items()))
                 for k, v in self.cp.items()):
-            bad.append(f"coprocessor={self.cp!r} is not a mapping of the model's keys to numbers or "
-                       f"strings, or to a mapping of them one level deep")
+            bad.append(f"coprocessor={self.cp!r} is not a mapping of the model's keys to numbers, strings or "
+                       f"one level of named numbers or strings")
         if not isinstance(self.gem5, dict) or not all(
                 isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)
                 for k, v in self.gem5.items()):
@@ -244,13 +237,16 @@ class Subtarget:
             scope = said
             for part in outer:
                 scope = scope.setdefault(part, {})
-            scope[last] = copy.deepcopy(value)
+            scope[last] = list(value) if isinstance(value, list) else \
+                dict(value) if isinstance(value, dict) else value
         return said
 
-    def _model_description(self):
-        """This same machine as a machine description states it to QEMU and gem5, {key: text, or {member: text}
-        for a key of the coprocessor block whose value is a mapping}: the isa and the core's keys, the core clock
-        and the gem5 block's keys (gem5's machine reads them), then the coprocessor block as it is."""
+    def model_settings(self):
+        """This same machine as the accelerator model reads it: the flat {key: text} a machine description
+        is to QEMU and gem5 (each scalar's text; gem5's machine hands the model these): the isa and the
+        core's keys, the core clock and the gem5 block's keys (gem5's machine reads them), then the
+        coprocessor block, a one-level mapping in it as `key.member` entries. write_model_yaml writes it;
+        cp_model.units creates the model with it."""
         said = {"isa": self.isa_string(),
                 "vpu_num_lanes": str(self.vector_lanes),
                 "vpu_spad_size_kb_per_lane": str(self.spad_size // 1024),
@@ -258,49 +254,22 @@ class Subtarget:
                 "vpu_vector_length_bits": str(self.vlen_bits)}
         if self.core_freq_mhz is not None:
             said["core_freq_mhz"] = str(self.core_freq_mhz)
-        for key, value in list(self.gem5.items()) + list(self.cp.items()):
+        cp = []
+        for key, value in self.cp.items():
+            cp += [(f"{key}.{m}", v) for m, v in value.items()] if isinstance(value, dict) else [(key, value)]
+        for key, value in list(self.gem5.items()) + cp:
             if key in said:
                 raise TargetError(f"{self.name}: {key} is stated twice in the model's machine description")
-            said[key] = {name: _text(member) for name, member in value.items()} if isinstance(value, dict) \
-                else _text(value)
-        return said
-
-    def model_settings(self):
-        """This same machine as the accelerator model reads it: the flat {key: text} QEMU and gem5 hand the model
-        of a machine description (each scalar's text, and a mapping's as one entry `key.member` a member:
-        Coprocessor examples/machine_description.py). cp_model.units creates the model with it."""
-        said = {}
-        for key, value in self._model_description().items():
-            for name, text in ({f"{key}.{m}": t for m, t in value.items()} if isinstance(value, dict)
-                               else {key: value}).items():
-                if name in said:
-                    raise TargetError(f"{self.name}: {name} is stated twice in the model's machine description")
-                said[name] = text
+            said[key] = value if isinstance(value, str) else json.dumps(value)
         return said
 
     def write_model_yaml(self, path):
-        """The machine description as a YAML file, for QEMU's and gem5's --machine-config, which hand the model
-        model_settings() of it: each text plain where YAML reads it back as itself, else quoted; a mapping as a
-        block of its members."""
-        def written(text):
-            return text if _plain(text) else json.dumps(text)
+        """model_settings() as a YAML file, for QEMU's and gem5's --machine-config: each text plain where
+        YAML reads it back as itself, else quoted."""
         with open(path, "w") as f:
-            for key, value in self._model_description().items():
-                if isinstance(value, dict):
-                    f.write(f"{key}:\n" + "".join(f"  {name}: {written(text)}\n" for name, text in value.items()))
-                else:
-                    f.write(f"{key}: {written(value)}\n")
+            for key, text in self.model_settings().items():
+                f.write(f"{key}: {text if _plain(text) else json.dumps(text)}\n")
         return path
-
-
-def _scalar(value):
-    """Whether `value` is one the model is handed as text: a number or a string."""
-    return isinstance(value, (int, float, str)) and not isinstance(value, bool)
-
-
-def _text(value):
-    """The text the model is handed of a machine file's scalar: a string as it is, a number as it is written."""
-    return value if isinstance(value, str) else json.dumps(value)
 
 
 def _plain(text):
@@ -349,14 +318,12 @@ class Key:
 REQUIRED = object()
 
 # Every key parse() reads and as_dict() records, so a kernel object's subtarget names all that decides
-# its build. Unsaid, max_lmul and vector_registers are RVV's widest register group and register file,
-# and a graph holds one argument resident (resident_operands, a copy node each).
+# its build. Unsaid, max_lmul and vector_registers are RVV's widest register group and register file.
 KEYS = (
     Key(("vpu_num_lanes",), "vector_lanes", REQUIRED),
     Key(("vpu_spad_size_kb_per_lane",), "spad_size", REQUIRED, scale=1024),
     Key(("vpu_spad_buffers",), "spad_buffers", 2),
     Key((COMPILER_KEY, "spad_scoped_kb_per_lane"), "spad_scoped", 0, scale=1024),
-    Key((COMPILER_KEY, "resident_operands"), "resident_operands", 1),
     Key(("vpu_max_lmul",), "max_lmul", 8),
     Key(("vpu_vector_registers",), "vector_registers", 32),
     Key(("isa",), "isa", REQUIRED, number=False),
@@ -409,7 +376,7 @@ def parse(raw, origin):
 
 def configs_dir():
     """Where a bare name is looked up: the TOGSim checkout's configs/."""
-    from .. import toolchain
+    from ..pipeline import toolchain
     return os.path.join(toolchain.TOGSIM_DIR, "configs")
 
 

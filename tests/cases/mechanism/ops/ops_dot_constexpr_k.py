@@ -20,11 +20,10 @@ unit is float throughout, so that file is refused for a different reason.
 
 WHAT `expect_ir` PINS, AND WHY IT IS HERE. The array's whole vocabulary, spelt as
 the `vcix.*` DIALECT ops of the matrix unit, each a group of four registers (bf16 rows, two to
-a word): 6 `vcix.iv` (four vmatpush of B with no vmatprep, as B has no upper half of the columns to hold, and one
-vmatmul of A after its vmatprep),
-three `vcix.v.i` read a vector back -- the pops of the lower half of the columns (B is no wider
-than the lanes, so its vmatmul leaves no upper half) and the lane index, which is the same
-instruction. Spelt instead as an `llvm.call_intrinsic` naming
+a word): 6 `vcix.iv` (four vmatpush of B's 32 rows and the zeros under them, with no vmatprep, B having no upper
+N tile; one vmatmul of A after its vmatprep), three `vcix.v.i` read a vector back -- the pops of the lower half of
+the columns (B is no wider than the lanes, so its vmatmul leaves no upper half) and the lane index, which is the
+same instruction. Spelt instead as an `llvm.call_intrinsic` naming
 `llvm.riscv.sf.vc.*.se` -- which is what this backend emitted while the fork's ops
 were unavailable -- both counts are 0. The ASSEMBLY IS IDENTICAL either way,
 so no value and no instruction can witness this; the artifact is the only place
@@ -32,7 +31,7 @@ the claim lives. The counts do not move under PYTORCHSIM_COMPILE_BANK_VIEW.
 
 one constexpr-K float dot, no enclosing loop
 
-LAYOUT PIN. `expect_ir` holds `ttg.dot_op` in 05-layouts.mlir at 0; what that pins is the dot anchor
+LAYOUT PIN. `expect_ir` holds `ttg.dot_op` in passes/1-frontend/05-layouts.mlir at 0; what that pins is the dot anchor
 (tritongpu-pytorchsim-anchor-layouts) giving A, B and C each a lane layout of its own shape; the conversion's
 dot_op (A replicated in every lane) is not this machine's.
 """
@@ -87,7 +86,7 @@ SPEC = KernelSpec(
     args=[Arg("a", IN, "float32", (M * K,)), Arg("b", IN, "float32", (K * M,)),
           Arg("o", OUT, "float32", (M * M,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    expect_ir={"05-layouts.mlir": {"ttg.dot_op": 0},
-               "09-custom.mlir": {"vcix.iv": 6, "vcix.v.i": 3}},
-    expect_ir_on={"tpuv3": {"09-custom.mlir": {"vcix.iv": 5, "vcix.v.i": 3}}},
+    expect_ir={"passes/1-frontend/05-layouts.mlir": {"ttg.dot_op": 0},
+               "4-codegen.mlir": {"vcix.iv": 6, "vcix.v.i": 3}},
+    expect_ir_on={"tpuv3": {"4-codegen.mlir": {"vcix.iv": 5, "vcix.v.i": 3}}},
 )

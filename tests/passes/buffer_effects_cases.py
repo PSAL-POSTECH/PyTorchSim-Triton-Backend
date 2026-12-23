@@ -7,15 +7,15 @@ import sys
 from collections import namedtuple
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from mlir.passmanager import PassManager  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils import ir_utils  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import mxu  # noqa: E402
+from pytorchsim_triton_compiler.support import ir_utils  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import mxu  # noqa: E402
 
 pytorchsim.register()
 
@@ -48,13 +48,13 @@ def a_dealloc_ends_a_life_and_neither_reads_nor_writes():
     assert pytorchsim.effects_on(alloc, alloc.results[0]) == {"allocate"}
 
 
-def a_wait_landing_is_neither_read_nor_written():
-    """Breaks if pytorchsim.wait loses `landing`, or its effect on it moves onto the buffer's data."""
+def a_waits_in_flight_buffers_are_neither_read_nor_written():
+    """Breaks if pytorchsim.wait loses `in_flight_buffers`, or its effect on it moves onto the buffer's data."""
     m = _module(f"func.func @f(%s: {BUF}) {{\n  %c0 = arith.constant 0 : index\n"
                 f"  %c8 = arith.constant 8 : index\n"
                 f'  "pytorchsim.wait"(%c0, %c8, %s) : (index, index, {BUF}) -> ()\n  return\n}}')
     w = _op(m, pytorchsim.WaitOp.OPERATION_NAME)
-    assert list(w.opview.landing) == [w.operands[2]]
+    assert list(w.opview.in_flight_buffers) == [w.operands[2]]
     assert pytorchsim.effects_on(w, w.operands[2]) == {"sync"}
     assert not ir_utils.ends_lifetime(w, w.operands[2])
     assert _neither(w, 2)
@@ -82,14 +82,14 @@ def a_view_root_is_the_buffer_in_the_same_space():
     assert pytorchsim.view_root(cast.results[0]) == cast.results[0]
 
 
-def a_dealloc_stays_after_the_wait_landing_in_its_buffer():
+def a_dealloc_stays_after_the_wait_on_its_in_flight_buffer():
     """Breaks if a wait stops naming its buffer: optimize-allocation-liveness then pulls the free
     up to the last read, ahead of the DMA it still waits on."""
     m = _module(f"func.func @f(%d: memref<128xf32>) -> f32 {{\n  %c0 = arith.constant 0 : index\n"
                 f"  %c64 = arith.constant 64 : index\n  %a = memref.alloc() : {BUF}\n"
                 f'  "pytorchsim.transfer"(%d, %c0, %a, %c0, %c0) <{{async = true, '
                 f'direction = #pytorchsim<direction store>, '
-                f"dram_arg = 0 : i64, dram_stride = [16, 1], "
+                f"dram_arg = 0 : i64, dram_strides = [16, 1], "
                 f"operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}> "
                 f": (memref<128xf32>, index, {BUF}, index, index) -> ()\n"
                 f"  %x = memref.load %a[%c0, %c0] : {BUF}\n"
@@ -122,10 +122,10 @@ def a_wait_between_the_writer_and_the_dot_is_not_its_last_writer():
 
 
 CASES = [a_dealloc_ends_a_life_and_neither_reads_nor_writes,
-         a_wait_landing_is_neither_read_nor_written,
+         a_waits_in_flight_buffers_are_neither_read_nor_written,
          an_op_stating_no_effects_is_unknown_and_keeps_its_old_answer,
          a_view_root_is_the_buffer_in_the_same_space,
-         a_dealloc_stays_after_the_wait_landing_in_its_buffer,
+         a_dealloc_stays_after_the_wait_on_its_in_flight_buffer,
          a_wait_between_the_writer_and_the_dot_is_not_its_last_writer]
 
 

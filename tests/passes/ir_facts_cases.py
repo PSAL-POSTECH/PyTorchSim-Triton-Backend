@@ -8,12 +8,12 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler.driver import compiler  # noqa: E402
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils import indexing_maps, ir_utils, linear_layout
-from pytorchsim_triton_compiler.passes import lower, transform
-from pytorchsim_triton_compiler.passes.conversion import pytorchsim_to_llvm
-from pytorchsim_triton_compiler.driver.stage import StageError  # noqa: E402
+from pytorchsim_triton_compiler import pipeline as compiler  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.support import indexing_maps, ir_utils, linear_layout
+from pytorchsim_triton_compiler.pipeline import target_independent as transform
+from pytorchsim_triton_compiler.pipeline.codegen.riscv import reserve_scratchpad
+from pytorchsim_triton_compiler.contract.stage_error import StageError  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
@@ -29,8 +29,14 @@ def _module(body):
     return ir.Module.parse("module {\n" + body + "\n}\n")
 
 
+def _held(path):
+    with _ctx(), open(path) as f:
+        return ir_utils.ops_held(ir.Module.parse(f.read()))
+
+
 def _file(d, name, text):
     path = os.path.join(d, name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
         f.write(text)
     return path
@@ -43,7 +49,7 @@ def a_string_spelling_a_zero_stride_is_not_a_memref_type():
   "test.op"(%a) {note = "strided<[0, 1]>"} : (memref<4xf32, strided<[1]>>) -> ()
   return
 }''')
-        transform._check_no_zero_stride("probe", m, "probe.mlir")
+        transform._verify_no_zero_stride("probe", m, "probe.mlir")
 
 
 def a_memref_type_with_a_zero_stride_is_refused():
@@ -52,7 +58,7 @@ def a_memref_type_with_a_zero_stride_is_refused():
   return
 }''')
         try:
-            transform._check_no_zero_stride("probe", m, "probe.mlir")
+            transform._verify_no_zero_stride("probe", m, "probe.mlir")
         except StageError as e:
             assert "zero stride" in str(e)
         else:
@@ -115,7 +121,7 @@ def a_triton_artifact_is_counted_by_the_triton_frontend():
 }
 '''
     with tempfile.TemporaryDirectory() as d:
-        path = _file(d, "01-ttir.mlir", ttir)
+        path = _file(d, "passes/1-frontend/01-ttir.mlir", ttir)
         ops, attrs = compiler._op_counts_of(path, "probe")
     assert ops.get("tt.load") == 1 and ops.get("tt.store", 0) == 0 and attrs == {}, (ops, attrs)
 
@@ -123,27 +129,27 @@ def a_triton_artifact_is_counted_by_the_triton_frontend():
 # lower: the dialects left after lowering ------------------------------------------------------
 def a_dialect_named_in_a_string_is_not_residue():
     with tempfile.TemporaryDirectory() as d:
-        path = _file(d, "10-lowered.mlir", '''module {
+        path = _file(d, "4-codegen.mlir", '''module {
   llvm.func @f() {
     %0 = llvm.mlir.constant(1 : i32) {note = "pytorchsim.transfer arith.addi"} : i32
     llvm.return
   }
 }
 ''')
-        held = lower.ops_in_file(path)
+        held = _held(path)
     assert {n.split(".")[0] for n in held} == {"llvm"}, held
 
 
 def an_op_of_another_dialect_is_residue():
     with tempfile.TemporaryDirectory() as d:
-        path = _file(d, "10-lowered.mlir", '''module {
+        path = _file(d, "4-codegen.mlir", '''module {
   llvm.func @f() {
     %0 = arith.constant 1 : i32
     llvm.return
   }
 }
 ''')
-        held = lower.ops_in_file(path)
+        held = _held(path)
     assert "arith.constant" in held
 
 
@@ -159,23 +165,23 @@ def a_type_named_like_a_pointer_is_not_one():
         assert not ir_utils.holds_type(ir.Type.parse("tensor<4xf32>"), "tt", "ptr")
 
 
-# convert-pytorchsim-to-llvm._flatten: an llvm.array by its dims
+# riscv-reserve-scratchpad._flatten: an llvm.array by its dims
 # ----------------------------------------------------------
 def an_llvm_array_is_read_by_its_dims():
     from mlir.dialects import llvm
     with _ctx(), ir.Location.unknown():
-        numel, elem, lanes = pytorchsim_to_llvm._flatten(
+        numel, elem, lanes = reserve_scratchpad._flatten(
             ir.Type.parse("!llvm.array<4 x array<8 x f32>>"))
         assert (numel, lanes) == (32, 4) and isinstance(elem, ir.F32Type), (numel, elem, lanes)
-        numel, elem, lanes = pytorchsim_to_llvm._flatten(
+        numel, elem, lanes = reserve_scratchpad._flatten(
             ir.Type.parse('!llvm.array<2 x struct<"array<3 x f32>", (f32)>>'))
         assert (numel, lanes) == (2, 2) and isinstance(elem, llvm.StructType), (numel, elem, lanes)
-        numel, elem, lanes = pytorchsim_to_llvm._flatten(ir.Type.parse("i32"))
+        numel, elem, lanes = reserve_scratchpad._flatten(ir.Type.parse("i32"))
         assert (numel, lanes) == (1, 1) and isinstance(elem, ir.IntegerType)
 
 
-def a_spad_global_reserves_exactly_its_need():
-    """reserve_spad_storage sizes each lane's share at need_per_lane: one and three elements stay
+def a_scratchpad_global_reserves_exactly_its_need():
+    """reserve_scratchpad_storage sizes each lane's share at need_per_lane: one and three elements stay
     one and three (they were rounded up to MIN_VEC = 2 while a vector<2> could be stored there)."""
     with _ctx(), ir.Location.unknown():
         m = ir.Module.parse(
@@ -183,7 +189,7 @@ def a_spad_global_reserves_exactly_its_need():
             "!llvm.array<128 x array<1 x f32>>\n"
             "llvm.mlir.global internal @b_spad_128lane() {addr_space = 1 : i32} : "
             "!llvm.array<128 x array<3 x i32>>\n")
-        got = pytorchsim_to_llvm.reserve_spad_storage(m, 128, 256)
+        got = reserve_scratchpad.reserve_scratchpad_storage(m, 128, 256)
         assert [(n, c) for n, c, _ in got] == [("a_spad_128lane", 1), ("b_spad_128lane", 3)], got
 
 
@@ -256,7 +262,7 @@ def a_map_result_is_an_iteration_dim_by_its_affine_expr():
         assert indexing_maps._stated_maps(other) == [[None, None, None, 1]]
 
 
-# convert-transfers-to-dma's _erase_globals_nothing_reads, dep_analysis.buffer_of: a symbol is its attribute
+# convert-eliminate-togsim-records's _erase_globals_nothing_reads, dep_analysis.buffer_of: a symbol is its attribute
 _SYMBOLS = '''memref.global "private" @"spad@" : memref<8xf32, 1>
 memref.global "private" @dead : memref<8xf32, 1>
 func.func @f() -> f32 {
@@ -268,12 +274,12 @@ func.func @f() -> f32 {
 
 
 def a_read_global_is_kept_whatever_its_name_spells():
-    """Breaks if convert-transfers-to-dma tells a global's name from its printed text, which `@"spad@"`
+    """Breaks if convert-eliminate-togsim-records tells a global's name from its printed text, which `@"spad@"`
     loses."""
-    from pytorchsim_triton_compiler.passes.conversion import transfers_to_dma
+    from pytorchsim_triton_compiler.pipeline.codegen.riscv import eliminate_togsim_records
     with _ctx(), ir.Location.unknown():
         m = _module(_SYMBOLS)
-        transfers_to_dma._erase_globals_nothing_reads(m.operation.regions[0].blocks[0])
+        eliminate_togsim_records._erase_globals_nothing_reads(m.operation.regions[0].blocks[0])
         kept = [ir.StringAttr(o.attributes["sym_name"]).value for o in ir_utils.walk(m.operation)
                 if o.name == "memref.global"]
         assert kept == ["spad@"], kept
@@ -282,7 +288,7 @@ def a_read_global_is_kept_whatever_its_name_spells():
 
 def the_tog_names_a_buffer_by_its_symbol():
     """Breaks if the TOG's dep_analysis names a buffer by the printed text of its symbol."""
-    from pytorchsim_triton_compiler.togsim import dep_analysis
+    from pytorchsim_triton_compiler.pipeline.tog import dependence_analysis as dep_analysis
     with _ctx(), ir.Location.unknown():
         m = _module(_SYMBOLS)
         g = [o for o in ir_utils.walk(m.operation) if o.name == "memref.get_global"][0]
@@ -301,7 +307,7 @@ def a_noop_named_elsewhere_is_not_erased_and_the_op_is():
 '''
     probe = '''
 import sys
-from pytorchsim_triton_compiler import frontend as triton_compile
+from pytorchsim_triton_compiler.pipeline.frontend import frontend as triton_compile
 from triton._C.libtriton import ir
 from triton.backends.compiler import GPUTarget
 from triton.compiler.compiler import make_backend
@@ -315,7 +321,7 @@ print(n, " ".join(sorted(left)))
 '''
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     with tempfile.TemporaryDirectory() as d:
-        path = _file(d, "01-ttir.mlir", ttir)
+        path = _file(d, "passes/1-frontend/01-ttir.mlir", ttir)
         env = toolchain.triton_env()
         env["PYTHONPATH"] = root + os.pathsep + env["PYTHONPATH"]
         got = subprocess.run([sys.executable, "-c", probe, path], env=env, capture_output=True,
@@ -333,7 +339,7 @@ CASES = [a_string_spelling_a_zero_stride_is_not_a_memref_type, a_memref_type_wit
          a_triton_artifact_is_counted_by_the_triton_frontend,
          a_dialect_named_in_a_string_is_not_residue, an_op_of_another_dialect_is_residue,
          a_type_named_like_a_pointer_is_not_one, an_llvm_array_is_read_by_its_dims,
-         a_spad_global_reserves_exactly_its_need,
+         a_scratchpad_global_reserves_exactly_its_need,
          a_reduction_kind_is_the_attribute_not_its_spelling,
          an_iterator_type_is_the_attribute_not_its_spelling,
          a_linear_encoding_is_read_however_it_is_spaced,

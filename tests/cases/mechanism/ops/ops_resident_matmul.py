@@ -1,6 +1,5 @@
 """C = A @ B with B loaded whole once at the top and A streamed by 128-row tiles in a loop, K whole: the shape
-of the resident mm. The compiler makes B's load a copy node and the kernel's TOG reads B held
-(tests/runtime/copy_node_cases.py); here Spike checks the values."""
+of the resident mm. B's load is an ordinary load of the kernel's TOG; the run checks the values."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))))

@@ -32,8 +32,7 @@ _UNIT = re.compile(r"(Core \[(\d+)\]|Total) : (\S+) utilization\(%\): ([\d.]+), 
 def _runs_per_row(workdir, manifest, tiles, attributes=None, grid=None):
     """How many times each row (call c of tile t at t + tiles * c) runs over the grid, from a
     recording of the TOG; a compute of a row gem5 did not sample, or of a call other than the last,
-    raises, and so does a tile gem5 sampled whose last call the TOG never runs outside a branch arm
-    or a loop of a trip count that is no constant."""
+    raises, and so does a tile gem5 sampled whose last call the TOG never runs outside a branch arm."""
     rows, last = tiles * ko.CYCLE_CALLS, tiles * (ko.CYCLE_CALLS - 1)
     runs = [0] * rows
     for e in tog_record.record(workdir, ko.shape_args(manifest, grid=ko.launch_shape(manifest, grid)),
@@ -44,8 +43,8 @@ def _runs_per_row(workdir, manifest, tiles, attributes=None, grid=None):
             raise ValueError(f"the TOG computes on row {e['tile']}; gem5's last call is rows "
                              f"{last}..{rows - 1}")
         runs[e["tile"]] += 1
-    conditional = tog_record.ir_conditional_tiles(workdir)
-    idle = [k for k in range(tiles) if runs[last + k] == 0 and k not in conditional]
+    armed = tog_record.ir_branch_tiles(workdir)
+    idle = [k for k in range(tiles) if runs[last + k] == 0 and k not in armed]
     if idle:
         raise ValueError(f"gem5 sampled tile(s) {idle}; the TOG never runs them")
     return runs
@@ -124,17 +123,14 @@ class TOGSimDevice(Device):
     def simulate(self, req, machine, tile_cycles, windows=None):
         """TOGSim's totals on the config `machine`, given gem5's `tile_cycles` of every row; given
         its windows, also each unit's utilization and each tile's admitted work."""
-        offsets = json.load(open(req.artifact("tile_types")))["overlap_offset"]
-        tiles = len(offsets)
+        tiles = len(json.load(open(req.artifact("tile_types")))["compute_types"])
         if len(tile_cycles) != tiles * ko.CYCLE_CALLS:
             raise req.error(f"gem5 gave {len(tile_cycles)} row cycle(s) for {tiles} compute "
                             f"tile(s) of {ko.CYCLE_CALLS} call(s); the table would key the wrong "
                             f"samples")
-        table = [(c, 0 if offsets[r % tiles] is None else max(int(c) - offsets[r % tiles], 0))
-                 for r, c in enumerate(tile_cycles)]
         d = req.obj_dir
         with open(os.path.join(d, CYCLE_TSV), "w") as fh:
-            fh.write("".join("%d\t%d\n" % (int(c), int(o)) for c, o in table))
+            fh.write("".join("%d\t0\n" % int(c) for c in tile_cycles))
         ko.refuse_grid_past_bound(req.manifest, req.manifest["grid"] if req.grid is None else req.grid)
         _write_launch(d, req.manifest, ko.shape_args(req.manifest, grid=ko.launch_shape(req.manifest, req.grid)))
         attributes = tog_record.attributes_of(req.runtime_dir)
@@ -159,7 +155,7 @@ class TOGSimDevice(Device):
         text = _togsim(req, cmd, d)
         result = {k: int(m.group(1)) for k, rx in _STATS.items() if (m := re.search(rx, text))}
         result["config"] = machine
-        result["tile_cycles"] = [c for c, _ in table]
+        result["tile_cycles"] = list(tile_cycles)
         if runs is not None:
             try:
                 result["units"] = _units(text, rows, runs)
@@ -171,17 +167,3 @@ class TOGSimDevice(Device):
                  "admitted": {unit: u["admitted"] for unit, u in windows[last + k]["units"].items()}}
                 for k in range(tiles)]
         return result
-
-    def simulate_copy_node(self, req, machine, node):
-        """TOGSim's total cycles of one copy node (kernel_object.COPY_NODES) on the config `machine`: a TOG
-        that only loads, so its cycle and unit tables are empty and gem5 has nothing to time."""
-        so = os.path.join(req.obj_dir, node["tog_so"])
-        d = os.path.dirname(so)
-        _write_launch(d, req.manifest, [])
-        for name in (CYCLE_TSV, UNITS_TSV):
-            open(os.path.join(d, name), "w").close()
-        text = _togsim(req, [config.TOGSIM, "--config", machine, "--tog_so", so,
-                             "--cycle_table", os.path.join(d, CYCLE_TSV),
-                             "--unit_table", os.path.join(d, UNITS_TSV)], d)
-        return {"arg": node["arg"], "bytes": node["bytes"],
-                "total_cycles": int(re.search(_STATS["total_cycles"], text).group(1))}

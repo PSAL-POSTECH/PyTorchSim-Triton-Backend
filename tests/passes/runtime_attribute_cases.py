@@ -5,15 +5,16 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.contract.stop import Reason, Refused  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.passes.transforms import (
-    mark_runtime_attributes as mark, lower_runtime_attributes as lower)
-from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_independent import mark_runtime_attributes as mark
+from pytorchsim_triton_compiler.pipeline.common import runtime_attribute_lowering as lowering
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_runtime_attributes as lower
+from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
 pytorchsim.register()
 
@@ -22,7 +23,7 @@ SEG = "operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>"
 
 def _mvin(dram, dram_ty, idx, buf, buf_ty, arg):
     return (f'"pytorchsim.transfer"({dram}, {idx}, {buf}, %c0, %c0) <{{direction = #pytorchsim<direction load>, dram_arg = {arg} : '
-            f'i64, dram_stride = [1], {SEG}}}> : ({dram_ty}, index, {buf_ty}, index, index) -> ()')
+            f'i64, dram_strides = [1], {SEG}}}> : ({dram_ty}, index, {buf_ty}, index, index) -> ()')
 
 
 def _module(body, args="%ids: memref<32xi32>, %x: memref<4096xf32>, %pid: i32"):
@@ -51,8 +52,11 @@ def _loop_body(ub="%c4"):
             f"    {_mvin('%x', 'memref<4096xf32>', '%oi', '%t', 'memref<16xf32, 1>', 1)}\n  }}")
 
 
+FORM = dict(zip(mark.RECORDS, "SARG"))
+
+
 def _recs(m):
-    return [(o.opview.form.value, o.opview.id.value, o.opview.rank.value) for o in mark.records(m)]
+    return [(FORM[o.name], o.opview.id.value, o.opview.rank.value) for o in mark.records(m)]
 
 
 def _refused(body, args=None):
@@ -76,7 +80,7 @@ def a_read_reaching_an_address_outside_loops_is_one_scalar_record():
 
 
 def a_function_no_read_reaches_is_left_as_it_was():
-    """Breaks if marking touches a kernel whose TOG reads no data: its 09-custom.mlir would move."""
+    """Breaks if marking touches a kernel whose TOG reads no data: its 3-target-specific.mlir would move."""
     m = _module(_scalar_body(feeds=False))
     before = str(m)
     mark.run(m, grid=(4,))
@@ -174,14 +178,14 @@ def a_float_offset_is_refused():
 
 
 def _cut(m):
-    from pytorchsim_triton_compiler.togsim import build_tog as bt
+    from pytorchsim_triton_compiler.pipeline.tog import tog_builder as bt
     builder = bt.TogBuilder()
     bt._build(m, builder)
     return builder
 
 
 def a_compute_loop_whose_trip_count_is_data_is_replayed():
-    """Breaks if a loop holding no DMA, whose trip count is data, is refused or left inside a segment:
+    """Breaks if a loop holding no DMA, whose trip count is data, is refused or left inside a compute node:
     its bound is recorded (S) and the TOG replays it around its compute, the sample timing one trip."""
     m = _module(f"  {_mvin('%ids', 'memref<32xi32>', '%p', '%buf', 'memref<i32, 1>', 0)}\n"
                 "  %n = memref.load %buf[] : memref<i32, 1>\n  %ni = arith.index_cast %n : i32 to index\n"
@@ -213,9 +217,9 @@ def a_branch_on_a_float_read_records_its_condition():
     assert any(u.owner.name == "scf.if" for u in rec.results[0].uses)
 
 
-def a_compute_only_branch_cuts_a_segment_per_arm():
-    """Breaks if a branch whose arms only compute is folded into the segment around it: the TOG must
-    hold it, each arm its own segment, so that it picks the arm a program runs (here by its id)."""
+def a_compute_only_branch_cuts_a_compute_node_per_arm():
+    """Breaks if a branch whose arms only compute is folded into the compute node around it: the TOG must
+    hold it, each arm its own compute node, so that it picks the arm a program runs (here by its id)."""
     m = _module(_branch("  %c = arith.cmpi eq, %pid, %c16 : i32"))
     mark.run(m, grid=(4,))
     b = _cut(m)
@@ -235,7 +239,7 @@ def a_record_names_the_arguments_it_is_read_from():
                                         "  %e = memref.load %cp[]")):
         m = _module(body)
         mark.run(m, grid=(4,))
-        got.append([(o.opview.form.value, list(ir.DenseI64ArrayAttr(o.attributes[mark.SOURCES])))
+        got.append([(FORM[o.name], list(ir.DenseI64ArrayAttr(o.attributes[mark.SOURCES])))
                     for o in mark.records(m)])
     assert got == [[("S", [0])], [("A", [0]), ("R", [0])], [("S", [0])]], got
 
@@ -259,14 +263,14 @@ def a_scalar_record_lowers_to_one_write_from_a_stack_temporary():
     alloca = [o for o in walk(m.operation) if o.name == "memref.alloca"]
     assert len(alloca) == 1 and alloca[0].parent.name == "func.func", alloca
     import json
-    table = json.loads(ir.StringAttr(m.operation.attributes[lower.TABLE]).value)
+    table = json.loads(ir.StringAttr(m.operation.attributes[lowering.TABLE]).value)
     attributes = [{"id": 0, "rank": 0, "capacity": [], "fill": None, "elem_bits": 64, "sources": [0]}]
-    assert table == {"table_hash": lower.table_hash(attributes), "attributes": attributes}, table
+    assert table == {"table_hash": mark.table_hash(attributes), "attributes": attributes}, table
 
 
-def an_array_record_writes_its_extents_and_values_from_the_staging_buffer():
+def an_array_record_writes_its_sizes_and_values_from_the_staging_buffer():
     """Breaks if A stops writing from the one staging buffer, sized for its rank and capacity of i64,
-    or writes a byte count that does not follow its extents."""
+    or writes a byte count that does not follow its sizes."""
     m = _module(_loop_body())
     mark.run(m, grid=(4,))
     with ir.Location.unknown():
@@ -274,17 +278,17 @@ def an_array_record_writes_its_extents_and_values_from_the_staging_buffer():
     calls = _calls(m)
     assert len(calls) == 1 and calls[0].parent.name == "func.func", calls
     g = [o for o in walk(m.operation) if o.name == "memref.global"]
-    assert len(g) == 1 and ir.StringAttr(g[0].attributes["sym_name"]).value == lower.STAGING
+    assert len(g) == 1 and ir.StringAttr(g[0].attributes["sym_name"]).value == lowering.STAGING
     assert ir.MemRefType(ir.TypeAttr(g[0].attributes["type"]).value).shape == [8 * (1 + 4)]
     assert calls[0].operands[2].owner.name == "arith.index_cast", calls[0].operands[2].owner
 
 
 def a_snapshot_record_is_one_trip_row():
-    """Breaks if a G record is sized for more than its extents and one trip's row of its element width:
-    a 2-trip snapshot of 8 i32 entries writes 2 extents and 32 bytes."""
-    assert lower.record_bytes({"rank": 2, "capacity": [2, 8], "fill": 1, "elem_bits": 32}) == 16 + 32
-    assert lower.record_bytes({"rank": 1, "capacity": [3], "fill": None, "elem_bits": 64}) == 8 + 24
-    assert lower.record_bytes({"rank": 0, "capacity": [], "fill": None, "elem_bits": 64}) == 8
+    """Breaks if a G record is sized for more than its sizes and one trip's row of its element width:
+    a 2-trip snapshot of 8 i32 entries writes 2 sizes and 32 bytes."""
+    assert lowering.record_bytes({"rank": 2, "capacity": [2, 8], "fill": 1, "elem_bits": 32}) == 16 + 32
+    assert lowering.record_bytes({"rank": 1, "capacity": [3], "fill": None, "elem_bits": 64}) == 8 + 24
+    assert lowering.record_bytes({"rank": 0, "capacity": [], "fill": None, "elem_bits": 64}) == 8
 
 
 def the_timed_binary_erases_every_record():
@@ -299,15 +303,20 @@ def the_timed_binary_erases_every_record():
 
 
 def the_skeleton_keeps_an_iter_arg_a_dma_address_runs_by():
-    """Breaks if build_skeleton reads an accumulated DMA offset as its init: a prefix sum the TOG must
+    """Breaks if the T layer reads an accumulated DMA offset as its init: a prefix sum the TOG must
     recompute would place every trip at the first trip's address."""
-    from pytorchsim_triton_compiler.togsim import build_skeleton as bs
-    from pytorchsim_triton_compiler.togsim import togsim_ops as ts
+    from pytorchsim_triton_compiler.pipeline.stage import run_passes
+    from pytorchsim_triton_compiler.pipeline.tog import Tog
+    from pytorchsim_triton_compiler.pipeline.tog.tog_state import TogState
+    from pytorchsim_triton_compiler.dialect import togsim as ts
     m = _module(
         "  %r = scf.for %j = %c0 to %c4 step %c1 iter_args(%off = %c0) -> (index) {\n"
         f"    {_mvin('%x', 'memref<4096xf32>', '%off', '%t', 'memref<16xf32, 1>', 1)}\n"
         "    %n = arith.addi %off, %j : index\n    scf.yield %n : index\n  }")
-    bs.build_skeleton(m)
+    m = ir.Module.parse("\n".join(
+        l.replace("pytorchsim.transfer", "togsim.transfer").replace("dram_arg", "dims = [16], strides = [1], lead = 0 : i64, dram_arg")
+        .replace("}> : (", "}> ({\n^bb0:\n}) : (") if "pytorchsim.transfer" in l else l for l in str(m).splitlines()))
+    run_passes(m, Tog.PASSES[1:], dict(state=TogState()), stage="tog")
     loop = next(o for o in walk(m.operation) if o.name == "scf.for")
     dma = next(o for o in walk(m.operation) if o.name == ts.DMA)
     assert len(loop.results) == 1, str(loop)
@@ -365,8 +374,8 @@ CASES = [a_read_reaching_an_address_outside_loops_is_one_scalar_record,
          a_large_launch_of_records_is_not_refused,
          an_array_with_no_static_capacity_is_left_unrecorded, a_chased_pointer_is_refused, a_two_level_read_in_one_trip_is_refused, a_float_offset_is_refused,
          a_compute_loop_whose_trip_count_is_data_is_replayed, a_branch_on_a_float_read_records_its_condition,
-         a_compute_only_branch_cuts_a_segment_per_arm, a_scalar_record_lowers_to_one_write_from_a_stack_temporary,
-         an_array_record_writes_its_extents_and_values_from_the_staging_buffer, a_snapshot_record_is_one_trip_row,
+         a_compute_only_branch_cuts_a_compute_node_per_arm, a_scalar_record_lowers_to_one_write_from_a_stack_temporary,
+         an_array_record_writes_its_sizes_and_values_from_the_staging_buffer, a_snapshot_record_is_one_trip_row,
          a_record_names_the_arguments_it_is_read_from, the_timed_binary_erases_every_record, the_skeleton_keeps_an_iter_arg_a_dma_address_runs_by,
          loops_and_branches_are_read_off_their_interfaces, a_while_is_read_off_its_interfaces,
          a_branch_that_forwards_nothing_is_asked_without_reading_past_its_operands]

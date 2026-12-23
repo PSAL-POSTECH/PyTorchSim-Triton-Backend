@@ -1,6 +1,6 @@
 """atan2 keeps ~12 vectors live; at 128 f32 a lane (LMUL 8) llc spills them. A narrower LMUL in
-the loop relieves the spills, so stage 6 retries narrower; the spill slots live in the function's
-.spad area, so the c.addi frame the kernel opens with plays no part."""
+the loop would relieve the spills, but the build is made once at the width legalize chose and the spills stay;
+the spill slots live in the function's .spad area, so the c.addi frame the kernel opens with plays no part."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 N = 32768

@@ -1,11 +1,12 @@
-"""The skeleton reads a buffer only once it is filled (togsim/verify_reads.py): a buffer a load fills is read
+"""The TOG reads a buffer only once it is filled (pipeline/tog/verify_reads.py): a buffer a load fills is read
 after a wait on that load's semaphore on every path, and no op reads a buffer nothing fills.
     python3 tests/passes/verify_reads_cases.py        exit 0 iff every case holds"""
 import os
 import sys
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler.togsim.verify_reads import refuse_unfilled_reads  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.tog import verify_reads  # noqa: E402
 
 LOAD = """"togsim.dma"(%c0, {sem}{extent}) {{dir = 0 : i32, arg_id = 0 : i32, dims = array<i64: 64>,
           strides = array<i64: 1>, elem = "f32", is_async = true, read_bufs = array<i64>,
@@ -43,7 +44,8 @@ def _refusal(body, filled_outside=()):
     assert module.operation.verify()
     kernel = list(module.body.operations)[0]
     try:
-        refuse_unfilled_reads(kernel.regions[0].blocks[0], filled_outside, LABELS)
+        verify_reads.run(module, SimpleNamespace(block=kernel.regions[0].blocks[0], on_chip_buffers=filled_outside,
+                                                 bufs=SimpleNamespace(labels=lambda: LABELS)))
     except RuntimeError as e:
         return str(e)
     return None
@@ -77,16 +79,16 @@ def a_read_each_trip_of_a_buffer_reloaded_for_the_next_is_refused():
     assert why and "spad0" in why, why
 
 
-def a_fill_piece_no_barrier_waits_leaves_its_buffer_readable():
-    """Breaks if a load whose sized dim is the constant 0 counts as in flight: build_skeleton emits no
-    barrier for a semaphore only fill pieces signal, and the DMA never runs."""
+def a_fill_chunk_no_wait_covers_leaves_its_buffer_readable():
+    """Breaks if a load whose sized dim is the constant 0 counts as in flight: togsim-lower-waits lowers no
+    wait on a semaphore only fill chunks signal, and the DMA never runs."""
     assert _refusal(_load("%s0", 0, extent="%c0") + "\n" + READ.format(bufs="0")) is None
     why = _refusal(_load("%s0", 0, extent="%c4") + "\n" + READ.format(bufs="0"))
     assert why and "spad0" in why, why
 
 
 def a_buffer_nothing_fills_is_read_only_when_the_graph_fills_it():
-    """Breaks if a read of a buffer no load or compute fills passes, or a copy node's held buffer is taken
+    """Breaks if a read of a buffer no load or compute fills passes, or an on-chip argument's buffer is not taken
     for one."""
     why = _refusal(READ.format(bufs="3"))
     assert why and "spad3" in why and "fills" in why, why
@@ -96,7 +98,7 @@ def a_buffer_nothing_fills_is_read_only_when_the_graph_fills_it():
 CASES = [loads_of_a_loop_waited_once_after_it_are_read_and_a_read_ahead_of_that_wait_is_refused,
          a_wait_in_one_arm_of_a_branch_does_not_cover_the_read_after_it,
          a_read_each_trip_of_a_buffer_reloaded_for_the_next_is_refused,
-         a_fill_piece_no_barrier_waits_leaves_its_buffer_readable,
+         a_fill_chunk_no_wait_covers_leaves_its_buffer_readable,
          a_buffer_nothing_fills_is_read_only_when_the_graph_fills_it]
 
 

@@ -1,5 +1,5 @@
 """gemma's softcap 30 * tanh(x / 30), bf16 in and out, its tanh pushed to the EUP two groups ahead of its pops where
-its sf.vc.v.iv was (the unpacks stay sf.vc.v.iv). Breaks if tanh goes back to its sf.vc.v.iv (the counts), or the
+its sf.vc.v.iv was. Breaks if tanh goes back to its sf.vc.v.iv (the counts), or the
 push's field is lost (the model then pushes 2^x: the values)."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
@@ -38,5 +38,6 @@ SPEC = KernelSpec(
     constexprs={"N": N},
     args=[Arg("x", IN, "bfloat16", (N,)), Arg("y", OUT, "bfloat16", (N,))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=2e-2, atol=2e-2,
-    expect_ir={"09-custom.mlir": EUP_COUNTS},
+    expect_ir={"3-target-specific.mlir": {k: v for k, v in EUP_COUNTS.items() if "riscv" not in k and "vcix" not in k},
+               "4-codegen.mlir": {k: v for k, v in EUP_COUNTS.items() if "riscv" in k or "vcix" in k}},
 )

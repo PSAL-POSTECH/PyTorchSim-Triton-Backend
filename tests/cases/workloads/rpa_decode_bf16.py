@@ -95,8 +95,8 @@ def kernel():
                     ahead = ahead + (pair_kv(c_ptr, pages_ptr, b, i * NP + hp + AHEAD + 1, HKV, D, PS, PPS, BKV),)
                 kva, kvb = ahead[0]
                 ahead = rest(ahead)
-                ka, va = tl.split(layout_constraint(tl.permute(kva, (0, 2, 1)), lane_layout(1, 3, (0, 2))))
-                kb, vb = tl.split(layout_constraint(tl.permute(kvb, (0, 2, 1)), lane_layout(1, 3, (0, 2))))
+                ka, va = tl.split(layout_constraint(tl.permute(kva, (0, 2, 1)), lane_layout((1, 0, 2))))
+                kb, vb = tl.split(layout_constraint(tl.permute(kvb, (0, 2, 1)), lane_layout((1, 0, 2))))
                 sa = scores(qs[2 * hp], ka, live, SCALE)
                 sb = scores(qs[2 * hp + 1], kb, live, SCALE)
                 ma, mb = ms[2 * hp], ms[2 * hp + 1]
@@ -158,7 +158,7 @@ def spec(kv, token, k_scale, v_scale):
               Arg("v", IN, kv, (B, HKV, D)), Arg("c", INOUT, kv, (B * PPS, PS, 2 * HKV, D)),
               Arg("lens", IN, "int32", (B,)), Arg("pages", IN, "int32", (B * PPS,)),
               Arg("o", OUT, "bfloat16", (B, HKV * G, D))],
-        grid=(B,), reference=reference, make_inputs=make_inputs, prefetch=(4, 5),
+        grid=(B,), reference=reference, make_inputs=make_inputs,
         rtol=2e-2, atol=2e-2, expect="pass")
 
 

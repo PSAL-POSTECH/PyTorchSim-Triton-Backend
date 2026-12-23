@@ -1,5 +1,5 @@
-"""togcheck takes a skipped sized DMA only where it computes the clamp empty: mask_negative_offset passes, and
-its TOG with the load guarded off in every item (a skeleton mis-sizing the extent to <= 0) fails.
+"""togcheck takes a skipped sized DMA only where it computes the bounds empty: mask_negative_offset passes, and
+its TOG with the load guarded off in every item (a skeleton mis-sizing the size to <= 0) fails.
     python3 tests/runtime/togcheck_skip_cases.py        exit 0 iff every case holds"""
 import os
 import subprocess
@@ -23,15 +23,15 @@ def _built(wd):
 
 
 def the_load_skipped_in_program_0_alone_passes(wd):
-    """Breaks if togcheck rejects the fill program 0 reads (its clamp is empty there) or the skip itself."""
+    """Breaks if togcheck rejects the fill program 0 reads (its bounds are empty there) or the skip itself."""
     problems, _ = tog_record.check(wd)
     assert problems == [], problems
 
 
-def a_load_skipped_where_its_clamp_moves_elements_fails(wd):
-    """Breaks if togcheck trusts the guard: program 1's clamp moves 128 elements, and a TOG that runs no load
+def a_load_skipped_where_its_bounds_move_elements_fails(wd):
+    """Breaks if togcheck trusts the guard: program 1's bounds move 128 elements, and a TOG that runs no load
     there (the guard made false) must be a problem, not a note and an excused read."""
-    from pytorchsim_triton_compiler.togsim import lower_to_emitc as l2e
+    from pytorchsim_triton_compiler.pipeline.tog import emit_cpp as l2e
     cpp = os.path.join(wd, "tog.cpp")
     text = open(cpp).read()
     at = text.rfind("if (", 0, text.index("togsim::Load"))
@@ -43,7 +43,7 @@ def a_load_skipped_where_its_clamp_moves_elements_fails(wd):
     assert any("runs no dma of dir=0 arg=0" in p for p in problems), problems
 
 
-CASES = [the_load_skipped_in_program_0_alone_passes, a_load_skipped_where_its_clamp_moves_elements_fails]
+CASES = [the_load_skipped_in_program_0_alone_passes, a_load_skipped_where_its_bounds_move_elements_fails]
 
 
 def main():

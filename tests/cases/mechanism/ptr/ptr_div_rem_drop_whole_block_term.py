@@ -43,5 +43,6 @@ SPEC = KernelSpec(
     constexprs={"M": M, "H": H, "D": D, "BM": BM},
     args=[Arg("x", IN, "float32", (H * M * D,)), Arg("o", OUT, "float32", (M * H * D,))],
     grid=(M // BM,), reference=reference, make_inputs=make_inputs,
-    expect_ir={"07-regularized.mlir": {"tts.gather": 0}, "09-custom.mlir": {"pytorchsim.runtime_attribute": 0}},
+    expect_ir={"1-frontend.mlir": {"tts.gather": 0}, "3-target-specific.mlir": {"togsim.runtime_attribute.scalar": 0, "togsim.runtime_attribute.array": 0,
+                                 "togsim.runtime_attribute.element": 0, "togsim.runtime_attribute.index": 0}},
 )

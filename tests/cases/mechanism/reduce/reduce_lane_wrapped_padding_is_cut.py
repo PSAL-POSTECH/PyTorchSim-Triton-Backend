@@ -1,6 +1,6 @@
 """A softmax of 8 rows of 384 in a 512 block: the columns ride the lanes, 4 laps a lane, and the last lap
 is all mask (the form Inductor writes: a [1, B] mask, -inf and 0 selected in, the input loaded twice).
-drop-unread-padding cuts every buffer to the 3 laps the 384 columns need, so no walk runs the
+eliminate-unread-padding cuts every buffer to the 3 laps the 384 columns need, so no walk runs the
 pad. Breaks if a lane axis viewed as [lanes, laps], a broadcast copy or a reduce over a buffer written
 twice keeps the whole block.
 """
@@ -48,5 +48,5 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "float32", (R, C)), Arg("o", OUT, "float32", (R, C))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=1e-4, atol=1e-4,
     # THE CUT IS THE CLAIM: no buffer keeps the 512-column block, the lane tiles hold 3 laps.
-    expect_ir={"08-transformed.mlir": {"memref<512x": 0, "memref<128x1x3x8xf32": 4}},
+    expect_ir={"2-target-independent.mlir": {"memref<512x": 0, "memref<128x1x3x8xf32": 4}},
 )

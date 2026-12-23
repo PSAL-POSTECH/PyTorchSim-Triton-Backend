@@ -1,6 +1,6 @@
 """The stages that run what the compiler built: qemu runs the kernel object and verify checks
-what it computed; togcheck records the TOG and checks it (--tog); timing runs gem5 and TOGSim
-(--timing).
+what it computed; prepare-togsim makes the records TOGSim reads from the raw ones; togcheck records the TOG
+and checks it (--tog); timing runs gem5 and TOGSim (--timing).
 
 Registered onto the compiler's pipeline by this package's __init__. They live
 here and not in it because this repository's suite is the only caller that runs
@@ -8,10 +8,12 @@ a compiled program -- the compiler produces one.
 """
 import os
 
+from pytorchsim_triton_compiler.pipeline.codegen import codegen
 from pytorchsim_triton_compiler.contract import kernel_object
 from pytorchsim_triton_compiler.contract.kernel_spec import is_read
-from pytorchsim_triton_compiler.driver import timer
-from pytorchsim_triton_compiler.driver.stage import StageError, run_tool
+from pytorchsim_triton_compiler.pipeline import timer
+from pytorchsim_triton_compiler.contract.stage_error import StageError
+from pytorchsim_triton_compiler.pipeline.stage import run_tool
 
 from . import device, verify
 from .device import as_compiled
@@ -45,7 +47,7 @@ def stage_qemu(ctx):
     """
     run = _run(ctx)
     runtime = run.runtime_dir
-    os.makedirs(os.path.join(runtime, "dma_access"), exist_ok=True)
+    os.makedirs(runtime, exist_ok=True)
 
     with timer.PROF.step("materialise_inputs"):
         _materialise_inputs(ctx, run)
@@ -63,7 +65,7 @@ def stage_qemu(ctx):
         step=timer.PROF.step,
         error=lambda message, **kw: StageError("qemu", message, **kw))
 
-    device.get(ctx.spec.extra.get("device", "qemu")).launch(req)
+    device.get(ctx.spec.extra.get("device", codegen().LAUNCHER.rsplit(".", 1)[-1])).launch(req)
     ctx.log("[qemu] qemu finished")
     return runtime
 
@@ -114,6 +116,33 @@ FP8_DTYPES = ("float8_e5m2", "float8_e4m3fn")
 def _np_dtype(name):
     from .verify import NP_DTYPE
     return NP_DTYPE[name]
+
+
+# --------------------------------------------------------------------------
+# prepare-togsim -- the raw runtime-attribute records as TOGSim reads them
+# --------------------------------------------------------------------------
+def stage_prepare_togsim(ctx):
+    """Convert the raw records the run left under runtime/runtime_attribute/ (one <worker>.rec each, found by
+    listing the directory) into attr_<key>_<id>.bin and programs.bin, expanding a gather's index with this
+    workdir's own kernel.json, and remove them, since TOGSim refuses other files there; a kernel with no
+    runtime attributes has nothing to convert."""
+    from pytorchsim_triton_compiler.runtime import togsim_input
+    runtime = _run(ctx).runtime_dir
+    manifest = kernel_object.read(ctx.workdir)
+    if not manifest.get("runtime_attributes"):
+        return runtime
+    out = os.path.join(runtime, kernel_object.RUNTIME_ATTRIBUTE_DIR)
+    workers = sorted(int(n[:-4]) for n in os.listdir(out) if n.endswith(".rec"))
+    try:
+        records = togsim_input.collect_records(manifest, runtime, workers)
+        records = togsim_input.expand_gather_positions(records, manifest)
+    except kernel_object.ObjectError as e:
+        raise StageError("prepare-togsim", str(e)) from None
+    keys, nbytes = togsim_input.write_togsim_files(records, out)
+    for w in workers:
+        os.remove(os.path.join(runtime, kernel_object.record_file(w)))
+    ctx.log(f"[qemu] runtime attributes of {len(keys)} program(s), {nbytes} record bytes, in {out}")
+    return runtime
 
 
 # --------------------------------------------------------------------------
@@ -184,15 +213,13 @@ def stage_togcheck(ctx):
 
 
 def time_launch(req):
-    """The kernel object's copy nodes on TOGSim, then gem5's tile cycles and TOGSim's grid on the machine file
-    (read before gem5 runs); total_cycles is the launch's, kernel_cycles the kernel's alone."""
+    """gem5's tile cycles and TOGSim's grid on the machine file (read before gem5 runs); total_cycles is the
+    launch's, kernel_cycles the same."""
     machine = as_compiled.machine_file(req)
     togsim = device.get("togsim")
-    copies = [togsim.simulate_copy_node(req, machine, c) for c in kernel_object.copy_nodes(req.manifest)]
     cycles, windows = device.get("gem5").measure(req, ports=True)
     result = togsim.simulate(req, machine, cycles, windows)
-    result.update(copy_nodes=copies, kernel_cycles=result["total_cycles"],
-                  total_cycles=result["total_cycles"] + sum(c["total_cycles"] for c in copies))
+    result.update(kernel_cycles=result["total_cycles"])
     return result
 
 
@@ -216,8 +243,6 @@ def stage_timing(ctx):
         json.dump(result, fh, indent=2)
         fh.write("\n")
     print(f"TOGSIM CYCLES: {result['total_cycles']}  (rows {result['tile_cycles']})")
-    for c in result["copy_nodes"]:
-        print(f"COPY NODE arg {c['arg']}: {c['total_cycles']} cycles; kernel {result['kernel_cycles']} cycles")
     for unit, u in result.get("units", {}).items():
         print(f"UNIT {unit}: utilization {u['utilization']:.4f}, active_cycles {u['active_cycles']}, "
               f"idle_cycles {u['idle_cycles']} (from TOGSim)")

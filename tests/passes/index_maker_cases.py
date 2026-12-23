@@ -1,5 +1,5 @@
 """pytorchsim-fuse-elementwise-ops makes a mask that several walks read in each walk's body, so no tile holds
-it and pytorchsim-drop-unread-padding cuts every scratchpad buffer to the 48 columns the mask lets through.
+it and pytorchsim-eliminate-unread-padding cuts every scratchpad buffer to the 48 columns the mask lets through.
     python3 tests/passes/index_maker_cases.py   exit 0 iff all hold"""
 import os
 import subprocess
@@ -11,23 +11,23 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import suite_target  # noqa: E402
 os.environ.setdefault("PYTORCHSIM_COMPILE_TARGET", suite_target.NAME)
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from mlir.dialects import linalg  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.bank_layout import is_a_scratchpad_buffer
-from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.support.bank_layout import is_a_scratchpad_buffer
+from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
 SHARED = os.path.join(ROOT, "tests", "cases", "mechanism", "mask", "mask_shared_by_two_reduces.py")
 
 
 def _transform(d):
     subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), SHARED,
-                    "--workdir", d, "--to", "transform"], check=False, capture_output=True)
+                    "--workdir", d, "--to", "target-independent"], check=False, capture_output=True)
     def after(name):
         """The dump of the pass `name`, whatever its place in the run."""
-        dumps = os.path.join(d, "08-passes")
+        dumps = os.path.join(d, "passes/2-target-independent")
         got = next(f for f in sorted(os.listdir(dumps)) if f.split("-", 1)[1] == name + ".mlir")
         return ir.Module.parse(open(os.path.join(dumps, got)).read())
     return after
@@ -36,7 +36,7 @@ def _transform(d):
 def no_tile_holds_the_mask():
     with tempfile.TemporaryDirectory() as d, ir.Context() as ctx, ir.Location.unknown():
         ctx.allow_unregistered_dialects = True
-        m = _transform(d)("pytorchsim-fuse-elementwise-ops")
+        m = _transform(d)("fuse-elementwise-ops")
         makers = [o for o in walk(m.operation) if isinstance(o.opview, linalg.GenericOp)
                   and len(o.operands) == len(o.results)]
         assert not makers, f"{len(makers)} generic(s) still make a tile from indices alone"
@@ -45,7 +45,7 @@ def no_tile_holds_the_mask():
 def every_buffer_is_cut_to_the_mask():
     with tempfile.TemporaryDirectory() as d, ir.Context() as ctx, ir.Location.unknown():
         ctx.allow_unregistered_dialects = True
-        m = _transform(d)("pytorchsim-bufferize")
+        m = _transform(d)("bufferize")
         shapes = [list(ir.MemRefType(o.results[0].type).shape) for o in walk(m.operation)
                   if len(o.results) == 1 and is_a_scratchpad_buffer(o.results[0])]
         tiles = [s for s in shapes if len(s) == 2]

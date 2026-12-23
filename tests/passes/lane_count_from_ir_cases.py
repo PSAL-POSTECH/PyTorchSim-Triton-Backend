@@ -9,20 +9,20 @@ import types
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler.driver import machine  # noqa: E402
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.contract import machine  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from mlir.dialects import linalg, tensor  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils import linear_layout as L  # noqa: E402
-from pytorchsim_triton_compiler.passes.transforms import expand_unsupported_ops
-from pytorchsim_triton_compiler.passes.transforms import drop_unread_padding  # noqa: E402
-from pytorchsim_triton_compiler.passes.transforms import materialize_layouts  # noqa: E402
-from pytorchsim_triton_compiler.passes import transform  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.ir_utils import LANES_ATTR as TPW, walk  # noqa: E402
-from pytorchsim_triton_compiler.driver.stage import StageError  # noqa: E402
+from pytorchsim_triton_compiler.support import linear_layout as L  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_independent import expand_unsupported_ops
+from pytorchsim_triton_compiler.pipeline.target_independent import eliminate_unread_padding  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_independent import materialize_layouts  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import target_independent as transform  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import LANES_ATTR as TPW, walk  # noqa: E402
+from pytorchsim_triton_compiler.contract.stage_error import StageError  # noqa: E402
 
 pytorchsim.register()
 
@@ -30,17 +30,17 @@ _GRID = "%gx: i32, %gy: i32, %gz: i32, %px: i32, %py: i32, %pz: i32"
 
 
 def _transform(attrs, body=""):
-    """transform.run on a kernel holding `body`, with the grid parameters every kernel ends with, whose
+    """transform.step on a kernel holding `body`, with the grid parameters every kernel ends with, whose
     module says `attrs`: None, or the StageError."""
     with tempfile.TemporaryDirectory() as d:
-        with open(os.path.join(d, "07-regularized.mlir"), "w") as f:
+        with open(os.path.join(d, "1-frontend.mlir"), "w") as f:
             f.write("module attributes {%s} {\n  func.func @k(%s) {\n%s    return\n  }\n}\n"
                     % (attrs, _GRID, body))
-        ctx = types.SimpleNamespace(workdir=d, path=lambda n: os.path.join(d, n), lmul=1, loop_lmul={},
+        ctx = types.SimpleNamespace(workdir=d, path=lambda n: os.path.join(d, n), lmul=1,
                                     spec=types.SimpleNamespace(args=[], grid=(1, 1, 1), grid_rule=True, extra=()),
                                     log=lambda *_: None)
         try:
-            transform.run(ctx)
+            transform.step(ctx)
         except StageError as e:
             return e
     return None
@@ -70,7 +70,7 @@ def a_module_made_for_the_machines_lanes_passes_the_check():
 def a_tile_of_other_lanes_than_its_module_says_is_refused_at_transform():
     """Breaks if transform checks only the module's attr: a 64-lane encoding in a module that says
     128 then reaches pytorchsim-materialize-layouts (which reads encodings) and
-    pytorchsim-expand-unsupported-ops/pytorchsim-drop-unread-padding (which read the attr) disagreeing."""
+    pytorchsim-expand-unsupported-ops/pytorchsim-eliminate-unread-padding (which read the attr) disagreeing."""
     l64 = "#ttg.linear<{register = [[64]], lane = [[1], [2], [4], [8], [16], [32]], warp = [], block = []}>"
     e = _transform('"%s" = %d : i32' % (TPW, machine.VECTORLANE_SIZE),
                    "    %%e = tensor.empty() : tensor<128xf32, %s>\n" % l64)
@@ -89,7 +89,7 @@ FILL64 = """module attributes {"ttg.threads-per-warp" = 64 : i32} {
     %e = tensor.empty() : tensor<128xf32, L64>
     %f = linalg.fill ins(%x : f32) outs(%e : tensor<128xf32, L64>) -> tensor<128xf32, L64>
     "pytorchsim.transfer"(%d, %c0, %f, %c0, %c0) <{direction = #pytorchsim<direction store>,
-        dram_arg = 0 : i64, dram_stride = [1],
+        dram_arg = 0 : i64, dram_strides = [1],
         operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
         : (memref<128xf32>, index, tensor<128xf32, L64>, index, index) -> ()
     return
@@ -126,10 +126,10 @@ def _parsed(text):
         return ctx, ir.Module.parse(text)
 
 
-def a_dim_on_the_irs_lanes_wrapped_into_registers_lays_out_as_it_is():
-    """Breaks if physical_perm asks whether a dim fills the lanes of the MACHINE (128) instead of
-    its encoding's (64): pytorchsim-materialize-layouts then cuts a [128] tile on 64 lanes, two laps a lane,
-    into [64, 2]."""
+def a_dim_on_the_irs_lanes_wrapped_into_registers_is_laid_out_lane_major_on_them():
+    """Breaks if the lane-major layout of a one-dimensional tile counts the lanes of the MACHINE (128)
+    instead of its encoding's (64): pytorchsim-materialize-layouts then leaves the [128] tile whole,
+    where on 64 lanes it is [64, 2], a lane's two elements one after the other."""
     assert machine.VECTORLANE_SIZE == 128, machine.VECTORLANE_SIZE
     ctx, m = _parsed(FILL64)
     with ctx, ir.Location.unknown():
@@ -139,7 +139,7 @@ def a_dim_on_the_irs_lanes_wrapped_into_registers_lays_out_as_it_is():
         assert m.operation.verify()
         shapes = [list(ir.RankedTensorType(r.type).shape) for o in walk(m.operation)
                   for r in o.results if isinstance(r.type, ir.RankedTensorType)]
-        assert shapes and all(s == [128] for s in shapes), shapes
+        assert shapes and all(s == [64, 2] for s in shapes), shapes
 
 
 def a_rank0_replica_takes_the_lanes_of_the_tile_it_folds():
@@ -149,7 +149,7 @@ def a_rank0_replica_takes_the_lanes_of_the_tile_it_folds():
     with ctx, ir.Location.unknown():
         red = next(o for o in walk(m.operation) if isinstance(o.opview, linalg.ReduceOp))
         with ir.InsertionPoint(red):
-            materialize_layouts._cut_reduce(red)
+            materialize_layouts._delinearize_reduce(red)
         inits = [o for o in walk(m.operation) if isinstance(o.opview, tensor.ExpandShapeOp)
                  and not ir.RankedTensorType(o.operands[0].type).shape]
         assert inits, "no rank-0 init was cut"
@@ -165,22 +165,22 @@ def tiles_of_two_lane_counts_meeting_are_refused_by_name():
         cv = next(o for o in walk(m.operation) if o.name == "ttg.convert_layout")
         try:
             with ir.InsertionPoint(cv):
-                materialize_layouts._cut_convert(cv)
-        except materialize_layouts.DigitRefused as e:
+                materialize_layouts._delinearize_convert(cv)
+        except materialize_layouts.DelinearizeRefused as e:
             assert "lane bases" in str(e), e
             return
         raise AssertionError("cut without refusal")
 
 
-def _cut_refused(text, cls, cut):
-    """`cut` of the first op of class `cls` in `text`: the DigitRefused message, or None."""
+def _delinearize_refused(text, cls, cut):
+    """`delinearize` of the first op of class `cls` in `text`: the DelinearizeRefused message, or None."""
     ctx, m = _parsed(text)
     with ctx, ir.Location.unknown():
         op = next(o for o in walk(m.operation) if isinstance(o.opview, cls))
         try:
             with ir.InsertionPoint(op):
                 cut(op)
-        except materialize_layouts.DigitRefused as e:
+        except materialize_layouts.DelinearizeRefused as e:
             return str(e)
     return None
 
@@ -201,15 +201,15 @@ def a_lead_replica_meeting_an_init_of_other_lanes_is_refused_by_name():
     """Breaks if pytorchsim-materialize-layouts compares lane bases only when a reduce PROMOTES its input to
     lead: an input already lead (a 64-lane replica) with a 128-lane rank-0 init is then cut, the init's lanes
     lost."""
-    got = _cut_refused(REDUCE64.replace("tensor<f32>", "tensor<f32, R0>").replace("R0", R0_7),
-                       linalg.ReduceOp, materialize_layouts._cut_reduce)
+    got = _delinearize_refused(REDUCE64.replace("tensor<f32>", "tensor<f32, R0>").replace("R0", R0_7),
+                       linalg.ReduceOp, materialize_layouts._delinearize_reduce)
     assert got is not None and "lane bases" in got, got
 
 
 def a_lead_broadcast_of_a_replica_of_other_lanes_is_refused_by_name():
     """Breaks if pytorchsim-materialize-layouts compares lane bases only when a broadcast PROMOTES its result
     to lead: a 128-lane replica result of a 64-lane replica source is then cut as if the lanes agreed."""
-    got = _cut_refused(BROADCAST, linalg.BroadcastOp, materialize_layouts._cut_broadcast)
+    got = _delinearize_refused(BROADCAST, linalg.BroadcastOp, materialize_layouts._delinearize_broadcast)
     assert got is not None and "lane bases" in got, got
 
 
@@ -261,53 +261,46 @@ def a_scan_in_a_module_that_does_not_say_its_lanes_is_refused_by_name():
 
 
 def fit_to_numel_cuts_a_lane_axis_by_the_modules_lanes():
-    """Breaks if pytorchsim-drop-unread-padding takes the lane count it is handed (the machine's 128) instead
+    """Breaks if pytorchsim-eliminate-unread-padding takes the lane count it is handed (the machine's 128) instead
     of the module's: 384 rows of a 512-row lane axis are whole rows a lane on 128 lanes (cut), not on 256
     (kept). The 256-lane module is hypothetical; only the tpw differs between the two runs."""
-    from drop_unread_padding_cases import _REDUCE
+    from eliminate_unread_padding_cases import _REDUCE
 
     def cut(tpw):
         ctx, m = _parsed(_REDUCE.replace('"ttg.threads-per-warp" = 128', '"ttg.threads-per-warp" = %d' % tpw))
         with ctx, ir.Location.unknown():
-            drop_unread_padding.run(m, grid=(), lanes=machine.VECTORLANE_SIZE)
+            eliminate_unread_padding.run(m, grid=(), lanes=machine.VECTORLANE_SIZE)
             return [ir.RankedTensorType(o.results[0].type).shape[0] for o in walk(m.operation)
-                    if drop_unread_padding._is_fresh(o)]
+                    if eliminate_unread_padding._is_fresh(o)]
     at128, at256 = cut(128), cut(256)
     assert 384 in at128 and 384 not in at256, (at128, at256)
 
 
-MACHINE_FACTS = {"lanes", "vlen", "lmul", "loop_lmul"}
+def the_passes_are_handed_the_lanes_and_never_the_widths():
+    """Breaks if transform hands the widths of a vector register to a pass (rule 7): a recorder put first sees what
+    every pass of the stage is handed."""
+    seen = []
 
-
-def machine_facts_reach_only_the_passes_that_know_the_machine():
-    """Breaks if transform hands lanes/vlen/lmul/loop_lmul to a pass before MACHINE_KNOWN (rule 7):
-    a recorder put first in every phase sees what each phase's passes are handed."""
-    seen = {}
-
-    def recorder(title):
-        def run(module, **opts):
-            seen[title] = set(opts)
-            return module
-        return types.SimpleNamespace(run=run, NAME="tritonpytorchsim-record",
-                                     __name__="record")
-    saved = transform.PHASES
-    transform.PHASES = [(t, [recorder(t)] + ps) for t, ps in saved]
+    def recorder():
+        mod = types.ModuleType("record")
+        mod.run = lambda module, **opts: seen.append(set(opts)) or module
+        return mod
+    saved = transform.TargetIndependent.PASSES
+    transform.TargetIndependent.PASSES = (recorder(),) + saved
     try:
         e = _transform('"%s" = %d : i32' % (TPW, machine.VECTORLANE_SIZE))
     finally:
-        transform.PHASES = saved
+        transform.TargetIndependent.PASSES = saved
     assert e is None, e
-    first = [t for t, _ in saved].index(transform.MACHINE_KNOWN)
-    for i, (t, _) in enumerate(saved):
-        want = MACHINE_FACTS if i >= first else set()
-        assert seen[t] & MACHINE_FACTS == want, (t, sorted(seen[t]))
+    assert seen and "lanes" in seen[0], seen
+    assert not seen[0] & {"vlen", "lmul"}, sorted(seen[0])
 
 
 CASES = [a_module_made_for_other_lanes_is_refused_at_transform,
          a_module_that_does_not_say_its_lanes_is_refused_by_name,
          a_module_made_for_the_machines_lanes_passes_the_check,
          a_tile_of_other_lanes_than_its_module_says_is_refused_at_transform,
-         a_dim_on_the_irs_lanes_wrapped_into_registers_lays_out_as_it_is,
+         a_dim_on_the_irs_lanes_wrapped_into_registers_is_laid_out_lane_major_on_them,
          a_rank0_replica_takes_the_lanes_of_the_tile_it_folds,
          tiles_of_two_lane_counts_meeting_are_refused_by_name,
          a_lead_replica_meeting_an_init_of_other_lanes_is_refused_by_name,
@@ -315,7 +308,7 @@ CASES = [a_module_made_for_other_lanes_is_refused_at_transform,
          a_scan_longer_than_the_irs_lanes_is_blocked_on_them,
          a_scan_in_a_module_that_does_not_say_its_lanes_is_refused_by_name,
          fit_to_numel_cuts_a_lane_axis_by_the_modules_lanes,
-         machine_facts_reach_only_the_passes_that_know_the_machine]
+         the_passes_are_handed_the_lanes_and_never_the_widths]
 
 
 def main():

@@ -41,13 +41,13 @@ RAN_ON = ("target", "accel", "model", "togsim_config")
 #: The ELF and its manifest, without the TOG: togcheck records a TOG with the records of a Spike run, so whether one
 #: runs is the manifest's to say. Then the TOG and its timing alone, or, for a kernel with runtime attributes, the TOG,
 #: Spike (whose records togcheck and TOGSim read) and timing.
-BINARY = ("binary", ["--to", "binary"])
-STEPS = (("tog", ["--from", "binary", "--to", "binary", "--tog"]),
+BINARY = ("codegen", ["--to", "codegen"])
+STEPS = (("tog", ["--from", "codegen", "--to", "codegen", "--tog"]),
          ("timing", ["--from", "timing", "--to", "timing", "--timing"]))
-SPIKE_THEN_TIMING = (("timing", ["--from", "binary", "--to", "timing", "--timing"]),)
+SPIKE_THEN_TIMING = (("timing", ["--from", "codegen", "--to", "timing", "--timing"]),)
 BUNDLE = os.path.join(os.path.dirname(HERE), "pytorchsim")
 #: Kept per kernel in OUT/ir/<workload>/<dir>/ for the error loop's diagnosis.
-IR_KEPT = ("08-transformed.mlir", "togsim.json")
+IR_KEPT = ("2-target-independent.mlir", "togsim.json")
 KEYS = ("M", "K", "N")
 SHAPE_COLS = ("kernel", "kernels", "launches", "cost", "ci", "picked")
 #: What times a kernel besides its own object: the harness that runs the timing step (tests/runtime, the driver,
@@ -106,14 +106,12 @@ def digest(paths):
 
 def timing_key(wd, machine):
     """What the timing step of the kernel built in `wd` reads: its manifest, the artifacts of TIMING_READS it
-    names, the TOG of each copy node it lists and the machine's timing tools. Two kernels with one key time
-    alike."""
+    names and the machine's timing tools. Two kernels with one key time alike."""
     path = os.path.join(wd, "kernel.json")
     with open(path) as fh:
         manifest = json.load(fh)
     arts = manifest.get("artifacts", {})
-    files = digest([path] + [os.path.join(wd, arts[k]) for k in TIMING_READS if k in arts]
-                   + [os.path.join(wd, c["tog_so"]) for c in manifest.get("copy_nodes", ())])
+    files = digest([path] + [os.path.join(wd, arts[k]) for k in TIMING_READS if k in arts])
     return hashlib.sha256(f"{machine['timing_tools']} {files}".encode()).hexdigest()
 
 
@@ -149,8 +147,7 @@ def read_togsim(got, wd, machine):
     accel = next((e for e in target.get("isa", ()) if _target.is_accel(e)), None)
     got.update(target=target.get("name"), accel=accel,
                model=tog.get("model"), togsim_config=tog["config"], total_cycles=tog["total_cycles"],
-               kernel_cycles=tog.get("kernel_cycles", tog["total_cycles"]),
-               copy_cycles=sum(c["total_cycles"] for c in tog.get("copy_nodes", ())))
+               kernel_cycles=tog.get("kernel_cycles", tog["total_cycles"]))
     off = [f"{k} {got[k]} (planned {machine[k]})" for k in RAN_ON if got[k] != machine[k]]
     if off:
         got.update(rc="ran on another machine: " + "; ".join(off), failed_step="machine")
@@ -247,8 +244,7 @@ def read_reused(got, wd, earlier, machine):
         target = json.load(fh)["target"]
     got.update(target=target.get("name"), accel=next((e for e in target.get("isa", ()) if _target.is_accel(e)), None),
                model=ran["model"], togsim_config=ran["togsim_config"], total_cycles=kernel["total_cycles"],
-               kernel_cycles=kernel.get("kernel_cycles", kernel["total_cycles"]),
-               copy_cycles=kernel.get("copy_cycles", 0))
+               kernel_cycles=kernel.get("kernel_cycles", kernel["total_cycles"]))
     off = [f"{k} {got[k]} (planned {machine[k]})" for k in RAN_ON if got[k] != machine[k]]
     if off:
         got.update(rc="ran on another machine: " + "; ".join(off), failed_step="machine")
@@ -309,7 +305,7 @@ def simulate_shape(shape, work, logs, timeout, machine, keys=KEYS, reuse=None, o
     got.update(rc=0, failed_step=None, workdir=os.path.join(work, kernel),
                log=os.path.relpath(log, os.path.dirname(logs)), kernels=[])
     t0 = time.monotonic()
-    step = "binary"
+    step = "codegen"
     try:
         with open(log, "w") as fh:
             for launch in shape["dirs"]:
@@ -343,7 +339,7 @@ def simulate_shape(shape, work, logs, timeout, machine, keys=KEYS, reuse=None, o
                     break
                 got["kernels"].append({"dir": launch["dir"], "launches": launch["launches"],
                                        "total_cycles": one["total_cycles"], "kernel_cycles": one["kernel_cycles"],
-                                       "copy_cycles": one["copy_cycles"], "spike": out["spike"],
+                                       "spike": out["spike"],
                                        "timing_key": out["key"], "reused": bool(out["earlier"]),
                                        "same_as": None if mine else owner})
                 got.update({k: one[k] for k in RAN_ON})

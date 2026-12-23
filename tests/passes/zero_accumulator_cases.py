@@ -8,14 +8,15 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
-from pytorchsim_triton_compiler.driver import machine  # noqa: E402
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.contract import machine  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu.pytorchsim_tpu import MxuPopOp  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import lower_matmul  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu.pytorchsim_tpu import MxuPopOp  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_dot  # noqa: E402
+from pytorchsim_triton_compiler.support.passes import dump_name  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
 CASES_DIR = os.path.join(ROOT, "tests", "cases")
 STAGING = os.path.join(CASES_DIR, "mechanism", "tile", "tile_gemm_epilogue_shared_staging.py")
@@ -26,10 +27,15 @@ KEY_LOOP = os.path.join(CASES_DIR, "workloads", "attention.py")
 
 
 def _transformed(kernel, d):
-    """The kernel's 08-transformed.mlir, parsed; its expect_ir verdict is not what is read."""
+    """The IR tpu-lower-dot starts from, parsed: the last pass dump of the target's layer below its dump; the
+    kernel's expect_ir verdict is not what is read."""
+    env = dict(os.environ, PYTORCHSIM_COMPILE_DUMP_PASSES="1")
     subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
-                    "--workdir", d, "--to", "transform"], check=False, capture_output=True)
-    return ir.Module.parse(open(os.path.join(d, "08-transformed.mlir")).read())
+                    "--workdir", d, "--to", "target-specific"], check=False, capture_output=True, env=env)
+    folder = os.path.join(d, "passes", "3-target-specific")
+    dumps = sorted(os.listdir(folder))
+    at = next(i for i, n in enumerate(dumps) if n.endswith(f"-{dump_name(lower_dot)}.mlir"))
+    return ir.Module.parse(open(os.path.join(folder, dumps[at - 1])).read())
 
 
 def _root(v):
@@ -49,7 +55,7 @@ def _lower(m):
     """(accumulator roots, every loop store into one of them after the matmul lowering) for module `m`."""
     roots = {_root(o.operands[2]) for o in walk(m.operation) if o.name == "pytorchsim.dot"}
     assert roots, "no dot"
-    lower_matmul.run(m, subtarget=machine.subtarget())
+    lower_dot.run(m, subtarget=machine.subtarget())
     assert m.operation.verify()
     inits = [o for o in walk(m.operation)
              if o.name == "affine.vector_store" and _root(o.operands[1]) in roots]
@@ -120,7 +126,7 @@ def a_loaded_accumulator_adds_every_pop():
 
 
 def a_k_loop_s_first_trip_writes_its_pops_and_the_fill_goes():
-    """K = 2 * BK: the loop's two trips come out of it (lower_matmul's _peel_k_loops), the first a
+    """K = 2 * BK: the loop's two trips come out of it (lower_dot's _peel_k_loops), the first a
     dot whose C its fill proves zero, so its pops are written and the fill goes; the second's pops
     are added. (A loop that carries its C kept its fill and added every pop before the peel.)"""
     with tempfile.TemporaryDirectory() as d, ir.Context() as ctx, ir.Location.unknown():
@@ -175,15 +181,17 @@ def _pop_users(m):
 
 def a_key_loop_s_zero_fill_of_c_is_not_added_to():
     """The zero tile is filled in the loop over key blocks, before the dot: no copy brings it in,
-    so QK^T's pops are not added into C -- they go to its walk, which runs at them -- and only
-    PV's are."""
+    so QK^T's pops (the first half of the pops) are not added into C -- they go to its walk, which runs at
+    them -- and only PV's (the second half) are."""
     with tempfile.TemporaryDirectory() as d, ir.Context() as ctx, ir.Location.unknown():
         ctx.allow_unregistered_dialects = True
         m = _transformed(KEY_LOOP, d)
         _zero_fill_in_loop(m)
         _lower(m)
         names = _pop_users(m)
-        assert 0 < names.count("arith.addf") < len(names), names
+        half = len(names) // 2
+        assert half and len(names) == 2 * half, names
+        assert "arith.addf" not in names[:half] and set(names[half:]) == {"arith.addf"}, names
 
 
 def a_key_loop_s_non_zero_fill_of_c_adds_every_pop():

@@ -20,10 +20,8 @@ def PyTorchSim_Semaphore : Resource<"::pytorchsim::Semaphore">;
 def PyTorchSim_InFlight : Resource<"::pytorchsim::InFlight">;
 def PyTorchSim_RuntimeAttribute : Resource<"::pytorchsim::RuntimeAttribute">;
 
-// An op whose result differs between lanes with no operand or bank to say so: the lane number.
-def PyTorchSim_LaneVariant : NativeOpTrait<"LaneVariant"> { let cppNamespace = "::pytorchsim::OpTrait"; }
 // A view of its source as one lane's bank: its result type's strided layout, in the bank's own
-// coordinates, is all it states; convert-pytorchsim-to-llvm lowers it as a memref.reinterpret_cast.
+// coordinates, is all it states; convert-to-llvm lowers it as a memref.reinterpret_cast.
 def PyTorchSim_BankView : NativeOpTrait<"BankView"> { let cppNamespace = "::pytorchsim::OpTrait"; }
 // A bank view read as elements of another type in the same descriptor: lowered as a change of type.
 def PyTorchSim_RetypedView : NativeOpTrait<"RetypedView"> { let cppNamespace = "::pytorchsim::OpTrait"; }
@@ -31,7 +29,7 @@ def PyTorchSim_RetypedView : NativeOpTrait<"RetypedView"> { let cppNamespace = "
 // starts from it and never rematerializes it): a layout the kernel or the machine states.
 def PyTorchSim_LayoutAnchor : NativeOpTrait<"LayoutAnchor"> { let cppNamespace = "::pytorchsim::OpTrait"; }
 
-defvar PyTorchSim_Landing = MemoryEffects<[MemRead, MemWrite, MemRead<PyTorchSim_Semaphore>,
+defvar PyTorchSim_WaitEffects = MemoryEffects<[MemRead, MemWrite, MemRead<PyTorchSim_Semaphore>,
                                          MemWrite<PyTorchSim_Semaphore>]>;
 
 #endif

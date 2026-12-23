@@ -1,36 +1,37 @@
-"""lower_dma: an MVIN into a one-bank tile spreads its copies over every lane
-through a free extent-1 descriptor dim (DRAM stride 0, the largest spad stride), or is refused by name.
+"""lower_dma: an MVIN into a uniform tile spreads its copies over every lane
+through a free size-1 descriptor dim (DRAM stride 0, the largest scratchpad stride), or is refused by name.
     python3 tests/passes/mvin_replicate_cases.py        exit 0 iff every case holds"""
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import lower_dma  # noqa: E402
-from pytorchsim_triton_compiler.passes.conversion import transfers_to_dma  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_dma  # noqa: E402
+from pytorchsim_triton_compiler.support.descriptor import sram_footprints  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_transfer  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
 pytorchsim.register()
 LANES = 128
 DRAM = "memref<65536xf32>"
 
 
-def _module(kind, sram_t, dram_stride, masked=None, gather=None):
-    n_clamp = 2 * len(masked or ())
+def _module(kind, sram_t, dram_strides, masked=None, gather=None):
+    n_bounds = 2 * len(masked or ())
     operands = "%d, %c0, %s, %c0, %c0" + (", %ix" if gather is not None else "") + ", %lo, %hi" * len(masked or ())
     types = f"{DRAM}, index, {sram_t}, index, index" + (", memref<16xi32, 1>" if gather is not None else "") \
         + ", index, index" * len(masked or ())
     attrs = (f'direction = #pytorchsim<direction {kind}>, dram_arg = 0 : i64, '
-             f'dram_stride = {list(dram_stride)}')
+             f'dram_strides = {list(dram_strides)}')
     if masked:
-        attrs += f", masked_axes = {list(masked)}, masked_fill = 0 : i64"
+        attrs += f", bounded_dims = {list(masked)}, pad = 0 : i64"
     if gather is not None:
-        attrs += f", indirect_dim = {gather} : i64, offset_stride = 1 : i64"
-    seg = f"1, 1, 1, 1, 1, {int(gather is not None)}, {n_clamp}, 0, 0, 0"
+        attrs += f", gather_dim = {gather} : i64, offset_stride = 1 : i64"
+    seg = f"1, 1, 1, 1, 1, {int(gather is not None)}, {n_bounds}, 0, 0, 0"
     return (f"module {{\n  memref.global \"private\" @spad : {sram_t}\n"
             f"  memref.global \"private\" @ix : memref<16xi32, 1>\n"
             f"  func.func @f(%d: {DRAM}, %lo: index, %hi: index) {{\n"
@@ -44,7 +45,7 @@ def _module(kind, sram_t, dram_stride, masked=None, gather=None):
 def _lowered(text):
     m = ir.Module.parse(text)
     assert m.operation.verify()
-    transfers_to_dma.run(m, vectorlane=LANES)
+    lower_transfer.run(m, vectorlane=LANES)
     return m
 
 
@@ -70,25 +71,25 @@ def _refusal(text):
     raise AssertionError("not refused")
 
 
-def a_one_bank_row_is_copied_into_every_lane():
-    shape4, dram4, spad4, vsa = _descriptor(_lowered(_module("load", "memref<1x16xf32, 1>", [0, 1])))
-    assert shape4[vsa] == LANES and dram4[vsa] == 0 and spad4[vsa] == max(spad4), (shape4, dram4, spad4, vsa)
+def a_uniform_row_is_copied_into_every_lane():
+    shape4, dram4, scratchpad4, vsa = _descriptor(_lowered(_module("load", "memref<1x16xf32, 1>", [0, 1])))
+    assert shape4[vsa] == LANES and dram4[vsa] == 0 and scratchpad4[vsa] == max(scratchpad4), (shape4, dram4, scratchpad4, vsa)
     assert [e for d, e in enumerate(shape4) if d != vsa] == [1, 1, 16], shape4
 
 
 def a_scalar_is_copied_into_every_lane():
-    shape4, dram4, spad4, vsa = _descriptor(_lowered(_module("load", "memref<f32, 1>", [1])))
-    assert shape4[vsa] == LANES and dram4[vsa] == 0 and spad4[vsa] == max(spad4), (shape4, dram4, spad4, vsa)
+    shape4, dram4, scratchpad4, vsa = _descriptor(_lowered(_module("load", "memref<f32, 1>", [1])))
+    assert shape4[vsa] == LANES and dram4[vsa] == 0 and scratchpad4[vsa] == max(scratchpad4), (shape4, dram4, scratchpad4, vsa)
 
 
-def a_clamped_extent_1_dim_is_not_the_one_the_copies_ride():
-    shape4, dram4, spad4, vsa = _descriptor(_lowered(
+def a_bounded_size_1_dim_is_not_the_one_the_copies_ride():
+    shape4, dram4, scratchpad4, vsa = _descriptor(_lowered(
         _module("load", "memref<1x1x4x16xf32, 1>", [0, 0, 16, 1], masked=[0])))
     assert vsa == 1 and shape4[vsa] == LANES and dram4[vsa] == 0, (shape4, dram4, vsa)
     assert shape4[0] == 1, shape4
 
 
-def a_one_bank_tile_with_no_free_extent_1_dim_is_refused_by_name():
+def a_uniform_tile_with_no_free_size_1_dim_is_refused_by_name():
     got = _refusal(_module("load", "memref<1x2x4x16xf32, 1>", [0, 64, 16, 1], masked=[0]))
     assert "no extent-1 dim" in got and "named: [0]" in got, got
 
@@ -98,20 +99,20 @@ def a_gather_whose_gathered_dim_is_the_only_free_one_is_refused():
     assert "no extent-1 dim" in got and "named: [0]" in got, got
 
 
-def an_mvout_from_one_bank_still_reads_lane_0_alone():
-    shape4, dram4, spad4, vsa = _descriptor(_lowered(_module("store", "memref<1x16xf32, 1>", [0, 1])))
+def an_mvout_from_a_uniform_tile_still_reads_lane_0_alone():
+    shape4, dram4, scratchpad4, vsa = _descriptor(_lowered(_module("store", "memref<1x16xf32, 1>", [0, 1])))
     assert shape4[vsa] == 1 and shape4 == [1, 1, 1, 16], (shape4, vsa)
 
 
 def a_spread_tile_rides_its_axis_0_untouched():
-    shape4, dram4, spad4, vsa = _descriptor(_lowered(_module("load", "memref<128x16xf32, 1>", [16, 1])))
+    shape4, dram4, scratchpad4, vsa = _descriptor(_lowered(_module("load", "memref<128x16xf32, 1>", [16, 1])))
     assert vsa == 2 and shape4 == [1, 1, 128, 16] and dram4[2:] == [16, 1], (shape4, dram4, vsa)
 
 
 def the_footprint_of_a_copied_row_is_one_lanes_row():
     m = ir.Module.parse(_module("load", "memref<1x16xf32, 1>", [0, 1]))
     (tx,) = [o for o in walk(m.operation) if o.name == "pytorchsim.transfer"]
-    (got,) = lower_dma.sram_footprints(tx, LANES, lambda v: (0, 0))
+    (got,) = sram_footprints(tx, LANES, lambda v: (0, 0))
     assert got[1] == (0, 16), got
 
 
@@ -126,17 +127,17 @@ def the_walk_a_tog_states_is_the_descriptors_lane_copies_included():
         m = ir.Module.parse(text)
         (tx,) = [o for o in walk(m.operation) if o.name == "pytorchsim.transfer"]
         dims, strides, lead = lower_dma.walk(tx, LANES)
-        shape4, dram4, _spad4, _vsa = _descriptor(_lowered(text))
+        shape4, dram4, _scratchpad4, _vsa = _descriptor(_lowered(text))
         cut = len(shape4) - len(dims)
         assert dims == want == shape4[cut:] and strides == dram4[cut:], (kind, t, dims, strides, shape4, dram4)
         assert lead == len(dims) - len(stride), (kind, t, lead)
 
 
-CASES = [a_one_bank_row_is_copied_into_every_lane, a_scalar_is_copied_into_every_lane,
-         a_clamped_extent_1_dim_is_not_the_one_the_copies_ride,
-         a_one_bank_tile_with_no_free_extent_1_dim_is_refused_by_name,
+CASES = [a_uniform_row_is_copied_into_every_lane, a_scalar_is_copied_into_every_lane,
+         a_bounded_size_1_dim_is_not_the_one_the_copies_ride,
+         a_uniform_tile_with_no_free_size_1_dim_is_refused_by_name,
          a_gather_whose_gathered_dim_is_the_only_free_one_is_refused,
-         an_mvout_from_one_bank_still_reads_lane_0_alone, a_spread_tile_rides_its_axis_0_untouched,
+         an_mvout_from_a_uniform_tile_still_reads_lane_0_alone, a_spread_tile_rides_its_axis_0_untouched,
          the_footprint_of_a_copied_row_is_one_lanes_row,
          the_walk_a_tog_states_is_the_descriptors_lane_copies_included]
 

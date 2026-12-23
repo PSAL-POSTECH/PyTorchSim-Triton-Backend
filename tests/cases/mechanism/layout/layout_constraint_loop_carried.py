@@ -1,4 +1,4 @@
-"""A loop-carried 128x128 accumulator pinned inside an scf.for (layout_constraint, lane_layout(1), on
+"""A loop-carried 128x128 accumulator pinned inside an scf.for (layout_constraint, lane_layout((1, 0)), on
 acc + load): the pin's layout reaches the yield, iter_arg and result, so the loop body, its load and the
 store after the loop take it, with no convert left. Breaks if propagation stops at the loop boundary."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
@@ -17,7 +17,7 @@ def kernel():
         offs = tl.arange(0, M)[:, None] * N + tl.arange(0, N)[None, :]
         acc = tl.zeros((M, N), dtype=tl.float32)
         for k in range(K):
-            acc = pytorchsim.layout_constraint(acc + tl.load(x_ptr + k * M * N + offs), pytorchsim.lane_layout(1))
+            acc = pytorchsim.layout_constraint(acc + tl.load(x_ptr + k * M * N + offs), pytorchsim.lane_layout((1, 0)))
         tl.store(o_ptr + offs, acc)
 
     return layout_constraint_loop_carried_kernel
@@ -38,7 +38,7 @@ SPEC = KernelSpec(
     constexprs={"K": K, "M": M, "N": N},
     args=[Arg("x", IN, "float32", (K, M, N)), Arg("o", OUT, "float32", (M, N))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    expect_ir={"04-anchored.mlir": {"pytorchsim_extern.layout_constraint": 1},
-               "05-layouts.mlir": {"pytorchsim_extern.layout_constraint": 0, "ttg.convert_layout": 0,
+    expect_ir={"passes/1-frontend/04-anchored.mlir": {"pytorchsim_extern.layout_constraint": 1},
+               "passes/1-frontend/05-layouts.mlir": {"pytorchsim_extern.layout_constraint": 0, "ttg.convert_layout": 0,
                                    "threadsPerWarp = [128, 1]": 0}},
 )

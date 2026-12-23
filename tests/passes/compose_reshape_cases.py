@@ -1,14 +1,14 @@
-"""compose_reshape: a dim a reshape keeps whole goes through at its power-of-two extent, and a dim not a
+"""compose_reshape: a dim a reshape keeps whole goes through at its power-of-two size, and a dim not a
 power of two that the reshape merges or splits is still refused. The bases are yolov5s's maxpool tile.
     python3 tests/passes/compose_reshape_cases.py        exit 0 iff every case holds"""
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
-from pytorchsim_triton_compiler.passes.utils.linear_layout import compose_reshape  # noqa: E402
+from pytorchsim_triton_compiler.support.linear_layout import compose_reshape  # noqa: E402
 
 #: tensor<16384x31> sliced from the 16384x32 tile Inductor's maxpool with indices reduces: its 16384
 #: rows on 7 lane bits and 7 register bits, its 32 columns on the 5 register bits after them.

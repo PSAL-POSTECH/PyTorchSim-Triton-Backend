@@ -12,7 +12,6 @@
 namespace nb = nanobind;
 
 extern "C" void pytorchsimAttachInterfaces(MlirDialectRegistry registry);
-extern "C" void pytorchsimRegisterPasses();
 
 NB_MODULE(_pytorchsim_ext, m) {
   m.doc() = "the pytorchsim, pytorchsim_extern and togsim dialects and every target's, "
@@ -30,8 +29,6 @@ NB_MODULE(_pytorchsim_ext, m) {
       nb::arg("registry"),
       "Insert `pytorchsim`, `pytorchsim_extern`, `togsim` and every target's dialect into this "
       "registry -- every Context built from it then knows their ops.");
-  m.def("register_passes", &pytorchsimRegisterPasses,
-        "Register this extension's passes by name, so a textual pipeline can run them.");
   m.def(
       "effects_on",
       [](MlirOperation op, MlirValue value) { return pytorchsimEffectsOn(op, value); },
@@ -41,9 +38,6 @@ NB_MODULE(_pytorchsim_ext, m) {
       "effects_of", [](MlirOperation op) { return pytorchsimEffectsOf(op); }, nb::arg("op"),
       "PYTORCHSIM_EFFECT_* bits of every effect `op` states, its regions' included; -1 when it or an "
       "op in it states nothing.");
-  m.def(
-      "is_lane_variant", [](MlirOperation op) { return pytorchsimIsLaneVariant(op); },
-      nb::arg("op"), "Whether `op` declares LaneVariant: its result differs between lanes.");
   m.def(
       "is_view_like", [](MlirOperation op) { return pytorchsimIsViewLike(op); }, nb::arg("op"),
       "Whether `op` is a ViewLikeOpInterface op: its result is a view of its source.");
@@ -198,28 +192,6 @@ NB_MODULE(_pytorchsim_ext, m) {
       nb::arg("bases"), nb::arg("src_shape"), nb::arg("dst_shape"),
       "[(in-dim, bases)] of a layout over `src_shape` after a row-major reshape to `dst_shape`: Triton's "
       "reshapeLayout. Refuses shapes not of powers of two.");
-  m.def(
-      "signed_ranges",
-      [](MlirOperation scope, std::vector<MlirValue> values) -> nb::object {
-        int n = (int)values.size();
-        std::vector<int64_t> lo(n), hi(n);
-        std::unique_ptr<bool[]> known(new bool[n]);
-        if (pytorchsimSignedRanges(scope, values.data(), n, lo.data(), hi.data(), known.get()) < 0)
-          return nb::none();
-        nb::list out;
-        for (int i = 0; i < n; ++i)
-          out.append(known[i] ? nb::object(nb::make_tuple(lo[i], hi[i])) : nb::none());
-        return out;
-      },
-      nb::arg("scope"), nb::arg("values"),
-      "(smin, smax) of each value as upstream's integer range analysis over `scope` proves it, None "
-      "where it proves nothing; None when the analysis fails.");
-  m.def(
-      "has_no_signed_wrap", [](MlirOperation op) { return pytorchsimHasNoSignedWrap(op); },
-      nb::arg("op"), "1 or 0 by `op`'s overflow flags, -1 when it states none.");
-  m.def(
-      "mark_no_signed_wrap", [](MlirOperation op) { return pytorchsimMarkNoSignedWrap(op); },
-      nb::arg("op"), "nsw added to `op`'s overflow flags: 0, or -1 when it states none.");
   m.def(
       "view_root", [](MlirValue value) { return pytorchsimViewRoot(value); }, nb::arg("value"),
       "The value `value` is a view of, through every view op in its own memory space.");

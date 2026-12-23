@@ -1,10 +1,9 @@
-"""The exact GELU x / 2 * (1 + erf(x / sqrt 2)), bf16 in and out, its erf pushed to the EUP and popped, unpipelined:
-the x after the pop is the bf16 unpack's, which schedule_vpu_stream cannot make again (misc.unpack_* state no effects).
-Breaks if erf goes back to its sf.vc.v.iv, or the push's field is lost; pipelining it moves the counts to 3."""
+"""The exact GELU x / 2 * (1 + erf(x / sqrt 2)), bf16 in and out, its erf pushed to the EUP two groups ahead of its
+pops. Breaks if erf goes back to its sf.vc.v.iv (the counts), or the push's field is lost."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 N = 32768
-EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 1, '"llvm.riscv.sf.vc.v.x.se"': 1, "pytorchsim.eup_pipeline": 1}
+EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 3, '"llvm.riscv.sf.vc.v.x.se"': 3, "pytorchsim.eup_pipeline": 0}
 
 
 def kernel():
@@ -37,5 +36,6 @@ SPEC = KernelSpec(
     constexprs={"N": N},
     args=[Arg("x", IN, "bfloat16", (N,)), Arg("y", OUT, "bfloat16", (N,))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=2e-2, atol=2e-2,
-    expect_ir={"09-custom.mlir": EUP_COUNTS},
+    expect_ir={"3-target-specific.mlir": {k: v for k, v in EUP_COUNTS.items() if "riscv" not in k and "vcix" not in k},
+               "4-codegen.mlir": {k: v for k, v in EUP_COUNTS.items() if "riscv" in k or "vcix" in k}},
 )

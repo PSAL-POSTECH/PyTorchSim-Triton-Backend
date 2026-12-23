@@ -22,6 +22,7 @@ find_library(MLIR_PY_CAPI NAMES MLIRPythonCAPI HINTS "${MLIR_PY_LIBS}" REQUIRED)
 set(GEN "${CMAKE_CURRENT_BINARY_DIR}/include")
 file(MAKE_DIRECTORY "${GEN}/PyTorchSim")
 set(DIALECT_TD "${CMAKE_CURRENT_SOURCE_DIR}/include/PyTorchSim/PyTorchSimDialect.td")
+set(TRANSFER_TD "${CMAKE_CURRENT_SOURCE_DIR}/include/PyTorchSim/PyTorchSimTransferOps.td")
 set(TD "${CMAKE_CURRENT_SOURCE_DIR}/include/PyTorchSim/PyTorchSimOps.td")
 set(TOGSIM_TD "${CMAKE_CURRENT_SOURCE_DIR}/include/PyTorchSim/TogsimOps.td")
 set(EXTERN_TD "${CMAKE_CURRENT_SOURCE_DIR}/include/PyTorchSim/PyTorchSimExternOps.td")
@@ -34,7 +35,7 @@ function(tblgen td dialect out args)
     COMMAND "${MLIR_TBLGEN}" ${args} -dialect=${dialect} "${td}"
             -I "${CMAKE_CURRENT_SOURCE_DIR}/include" -I "${MLIR_INSTALL}/include"
             -o "${GEN}/PyTorchSim/${out}"
-    DEPENDS "${td}" "${DIALECT_TD}"
+    DEPENDS "${td}" "${DIALECT_TD}" "${TRANSFER_TD}"
     COMMENT "tblgen ${out}")
 endfunction()
 
@@ -61,7 +62,7 @@ function(python_ops td dialect out)
     COMMAND "${MLIR_TBLGEN}" -gen-python-op-bindings -bind-dialect=${dialect} "${td}"
             -I "${CMAKE_CURRENT_SOURCE_DIR}/include" -I "${MLIR_INSTALL}/include"
             -o "${out}"
-    DEPENDS "${td}" "${DIALECT_TD}"
+    DEPENDS "${td}" "${DIALECT_TD}" "${TRANSFER_TD}"
     COMMENT "tblgen ${out}")
 endfunction()
 
@@ -72,7 +73,7 @@ add_custom_command(
   OUTPUT "${PY_ENUMS}"
   COMMAND "${MLIR_TBLGEN}" -gen-python-enum-bindings -bind-dialect=pytorchsim "${TD}"
           -I "${CMAKE_CURRENT_SOURCE_DIR}/include" -I "${MLIR_INSTALL}/include" -o "${PY_ENUMS}"
-  DEPENDS "${TD}" "${DIALECT_TD}"
+  DEPENDS "${TD}" "${DIALECT_TD}" "${TRANSFER_TD}"
   COMMENT "tblgen ${PY_ENUMS}")
 set(PY_TOGSIM_OPS "${CMAKE_CURRENT_BINARY_DIR}/_togsim_ops_gen.py")
 python_ops("${TOGSIM_TD}" togsim "${PY_TOGSIM_OPS}")
@@ -108,8 +109,8 @@ find_package(Python3 COMPONENTS Interpreter Development REQUIRED)
 set(PY_TABLE "${CMAKE_CURRENT_BINARY_DIR}/_pytorchsim_operands.py")
 set(TABLE_DUMPS "")
 set(TABLE_ARGS "")
-set(TABLE_NAMES pytorchsim ${TARGET_NAMES})
-set(TABLE_TDS "${TD}" ${TARGET_TD_FILES})
+set(TABLE_NAMES pytorchsim togsim ${TARGET_NAMES})
+set(TABLE_TDS "${TD}" "${TOGSIM_TD}" ${TARGET_TD_FILES})
 foreach(dialect path IN ZIP_LISTS TABLE_NAMES TABLE_TDS)
   set(json "${CMAKE_CURRENT_BINARY_DIR}/${dialect}.ops.json")
   list(APPEND TABLE_DUMPS COMMAND "${LLVM_TBLGEN}" --dump-json "${path}"
@@ -121,7 +122,7 @@ add_custom_command(
   ${TABLE_DUMPS}
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/python/operand_table.py" "${PY_TABLE}"
           ${TABLE_ARGS}
-  DEPENDS "${TD}" ${TARGET_TD_FILES} "${CMAKE_CURRENT_SOURCE_DIR}/include/PyTorchSim/PyTorchSimDialect.td"
+  DEPENDS "${TD}" "${TOGSIM_TD}" "${TRANSFER_TD}" ${TARGET_TD_FILES} "${CMAKE_CURRENT_SOURCE_DIR}/include/PyTorchSim/PyTorchSimDialect.td"
           "${CMAKE_CURRENT_SOURCE_DIR}/python/operand_table.py"
   COMMENT "operand table _pytorchsim_operands.py")
 
@@ -130,10 +131,10 @@ cmake_path(SET DIALECTS_PACKAGE NORMALIZE "${CMAKE_CURRENT_SOURCE_DIR}/..")
 string(REPLACE ";" "|" TARGET_TD_FILES_BARS "${TARGET_TD_FILES}")
 add_custom_command(
   OUTPUT "${PY_STAMP}"
-  COMMAND "${CMAKE_COMMAND}" "-DTDS=${TD}|${DIALECT_TD}|${TOGSIM_TD}|${EXTERN_TD}"
+  COMMAND "${CMAKE_COMMAND}" "-DTDS=${TD}|${DIALECT_TD}|${TRANSFER_TD}|${TOGSIM_TD}|${EXTERN_TD}"
           "-DTARGET_TDS=${TARGET_TD_FILES_BARS}" "-DPACKAGE=${DIALECTS_PACKAGE}"
           -DOUT=${PY_STAMP} -P "${CMAKE_CURRENT_SOURCE_DIR}/stamp.cmake"
-  DEPENDS "${TD}" "${DIALECT_TD}" "${TOGSIM_TD}" "${EXTERN_TD}" ${TARGET_TD_FILES}
+  DEPENDS "${TD}" "${DIALECT_TD}" "${TRANSFER_TD}" "${TOGSIM_TD}" "${EXTERN_TD}" ${TARGET_TD_FILES}
           "${CMAKE_CURRENT_SOURCE_DIR}/stamp.cmake"
   COMMENT "stamp _pytorchsim_stamp.py" VERBATIM)
 
@@ -156,7 +157,7 @@ nanobind_add_module(_pytorchsim_ext NB_STATIC
   lib/CAPI/Dialects.cpp
   lib/PyTorchSimDialect.cpp lib/PyTorchSimOps.cpp lib/PyTorchSimBufferize.cpp lib/TogsimDialect.cpp
   lib/PyTorchSimExternDialect.cpp lib/CrossLaneFolds.cpp ${TARGET_SOURCES} ${TARGET_FOLD_SOURCES}
-  lib/HoistLoopInvariants.cpp lib/Effects.cpp lib/Loops.cpp lib/Ranges.cpp lib/LinearLayouts.cpp
+  lib/Effects.cpp lib/Loops.cpp lib/LinearLayouts.cpp
   ${TRITON_TOOLS}
   "${GEN}/PyTorchSim/PyTorchSimOps.h.inc" "${GEN}/PyTorchSim/PyTorchSimOps.cpp.inc"
   "${GEN}/PyTorchSim/PyTorchSimOpsDialect.h.inc" "${GEN}/PyTorchSim/PyTorchSimOpsDialect.cpp.inc"
@@ -174,7 +175,7 @@ target_link_libraries(_pytorchsim_ext PRIVATE "${MLIR_PY_CAPI}")
 set_source_files_properties(
   lib/CAPI/Dialects.cpp lib/PyTorchSimDialect.cpp lib/PyTorchSimOps.cpp lib/TogsimDialect.cpp
   lib/PyTorchSimExternDialect.cpp lib/CrossLaneFolds.cpp ${TARGET_SOURCES} ${TARGET_FOLD_SOURCES}
-  lib/PyTorchSimBufferize.cpp lib/HoistLoopInvariants.cpp lib/Effects.cpp lib/Loops.cpp lib/Ranges.cpp
+  lib/PyTorchSimBufferize.cpp lib/Effects.cpp lib/Loops.cpp
   lib/LinearLayouts.cpp ${TRITON_TOOLS}
   PROPERTIES COMPILE_OPTIONS "-fno-rtti")
 add_dependencies(_pytorchsim_ext PyTorchSimPythonOps)

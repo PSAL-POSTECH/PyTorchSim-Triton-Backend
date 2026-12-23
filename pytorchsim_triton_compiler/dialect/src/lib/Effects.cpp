@@ -66,11 +66,6 @@ extern "C" MlirValue pytorchsimViewRoot(MlirValue c_v) {
   return wrap(v);
 }
 
-/// Whether `op` declares pytorchsim::OpTrait::LaneVariant: its result differs between lanes.
-extern "C" bool pytorchsimIsLaneVariant(MlirOperation c_op) {
-  return unwrap(c_op)->hasTrait<pytorchsim::OpTrait::LaneVariant>();
-}
-
 /// Whether `op` is a ViewLikeOpInterface op: its result is a view of its source buffer.
 extern "C" bool pytorchsimIsViewLike(MlirOperation c_op) {
   return isa<ViewLikeOpInterface>(unwrap(c_op));

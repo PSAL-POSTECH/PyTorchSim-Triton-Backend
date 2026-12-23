@@ -54,5 +54,5 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "float32", (BM * BN,)), Arg("f", IN, "int32", (BM,)),
           Arg("m", IN, "int32", (BN,)), Arg("o", INOUT, "float32", (BM * BN,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    expect_ir={"07-regularized.mlir": {"tts.gather": 0, "tts.scatter": 0}},
+    expect_ir={"1-frontend.mlir": {"tts.gather": 0, "tts.scatter": 0}},
 )

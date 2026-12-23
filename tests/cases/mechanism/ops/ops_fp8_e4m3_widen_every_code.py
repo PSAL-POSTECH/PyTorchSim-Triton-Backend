@@ -1,5 +1,5 @@
-"""Every E4M3FN code widened to f32, bit-exact with torch, the sign of each non-NaN result too. On tpuv6e
-(tpu_vpu_fp8_b11) the widening is the v6e's: misc.unpack_b11 of the bits, times 16, selects for -0 (0x80, a NaN
+"""Every E4M3FN code widened to f32, bit-exact with torch, the sign of each non-NaN result too. On tpuv6e (no
+zvfofp8min in its isa) the widening is the v6e's: misc.unpack_b11 of the bits, times 16, selects for -0 (0x80, a NaN
 read as B11) and NaN (0x7F, 0xFF, 30 read as B11); a wrong select shows as a sign or NaN mismatch."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
@@ -43,5 +43,5 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "float8_e4m3fn", (N,)), Arg("o", OUT, "float32", (N,)), Arg("s", OUT, "int32", (N,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
     rtol=0, atol=0,
-    expect_ir_on={"tpuv6e": {"11-kernel.s": {"vfwcvt.f.f.v": 0}}},
+    expect_ir_on={"tpuv6e": {"3-target-specific.mlir": {"vfwcvt": 0}}},
 )

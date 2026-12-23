@@ -9,17 +9,21 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.contract.machine import ISA_MAX_LMUL  # noqa: E402
 from pytorchsim_triton_compiler.contract import target as _target  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu.pytorchsim_tpu import (
-    MiscPackOp, MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp)
-from pytorchsim_triton_compiler.passes.utils import matmul  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import lower_matmul as mxu_pass  # noqa: E402
-from pytorchsim_triton_compiler.passes.conversion import to_vcix  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu.pytorchsim_tpu import (
+    MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp)
+from pytorchsim_triton_compiler.support.passes import dump_name  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import legalize_vectors  # noqa: E402
+from pytorchsim_triton_compiler.support import matmul  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_dot as mxu_pass  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import to_vcix  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_lane_id  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
 CASES_DIR = os.path.join(ROOT, "tests", "cases", "mechanism")
 BF16 = os.path.join(CASES_DIR, "ops", "ops_bf16_matmul.py")          # 128 x 128 tile, K 128 a dot
@@ -42,8 +46,7 @@ def _one_array(name):
 
 MXU = _one_array("tpuv6e")
 V3 = _target.resolve("tpuv3")
-V6E_SHAPE = mxu_pass.Shape(2, {"bf16": 1, "fp8": 1, "int8": 2})
-V3_SHAPE = mxu_pass.Shape(1, {"bf16": 1, "int8": 1})
+V6E_SHAPE, V3_SHAPE = mxu_pass.Shape(2), mxu_pass.Shape(1)
 SHORT_BF16 = os.path.join(CASES_DIR, "ops", "ops_bf16_matmul_short_tiles.py")  # M 8, N 64, K 64 in two dots of BK 32
 # bf16, two dots of 128 rows a window of B (K = 256, N = 128): one panel each, the same one
 SHARED_B = os.path.join(CASES_DIR, "tile", "tile_gemm_two_dots_one_b.py")
@@ -74,12 +77,19 @@ def _stages(o):
     return o.name == PUSH
 
 
+def _dump(d, rule):
+    """The passes/3-target-specific dump of `rule` (a pass module), whatever its number."""
+    got = [n for n in os.listdir(os.path.join(d, "passes/3-target-specific")) if n.split("-", 1)[1] == f"{dump_name(rule)}.mlir"]
+    assert len(got) == 1, (rule, sorted(os.listdir(os.path.join(d, "passes/3-target-specific"))))
+    return os.path.join(d, "passes/3-target-specific", got[0])
+
+
 def _units_dump(d):
-    """The 09-passes dump convert-to-vcix reads: the last that holds the unit ops, not yet VCIX."""
-    dumps = sorted(os.listdir(os.path.join(d, "09-passes")))
-    at = [n.split("-", 1)[1] for n in dumps].index(f"{to_vcix.NAME}.mlir")
-    assert at, dumps
-    return os.path.join(d, "09-passes", dumps[at - 1])
+    """The passes/3-target-specific dump tpu-to-vcix reads: the last before it, holding the unit ops."""
+    dumps = sorted(n for n in os.listdir(os.path.join(d, "passes/3-target-specific"))
+                   if not n.endswith(f"-{dump_name(to_vcix)}.mlir"))
+    assert dumps, dumps
+    return os.path.join(d, "passes/3-target-specific", dumps[-1])
 
 
 def _lowered(kernel, subtarget):
@@ -88,7 +98,7 @@ def _lowered(kernel, subtarget):
     many pops sit in no loop that also stages weights). The kernel's expect_ir is not read."""
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
-                        "--workdir", d, "--to", "lower"], check=True, capture_output=True,
+                        "--workdir", d, "--to", "target-specific"], check=True, capture_output=True,
                        env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=subtarget,
                                 PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
         found, loops, free = [], [], [0]
@@ -116,17 +126,18 @@ def _lowered(kernel, subtarget):
             names = {o.name for o in everything}
             kept = [ir.StringAttr(o.attributes[matmul.KEPT_APART]).value
                     for o in everything if matmul.KEPT_APART in o.attributes]
-        return sorted(os.listdir(os.path.join(d, "09-passes"))), found, loops, names, kept, free[0]
+        return sorted(os.listdir(os.path.join(d, "passes/3-target-specific"))), found, loops, names, kept, free[0]
 
 
 def a_bf16_dot_of_k_128_stages_the_first_half_and_latches_once():
-    """K = 128 a block, eight registers a group: one pair into the first half of the depth (format 3). K walks
-    two blocks, peeled into two dots (_peel_k_loops); M = 128 is one input a dot, which latches.
+    """K = 128 a block, eight registers a group: one push into the first half of the depth (format 3), with no
+    vmatprep, N having no upper tile. K walks two blocks, peeled into two dots (_peel_k_loops); M = 128 is one
+    input a dot, which latches.
 
     Its 128 rows are two pops of 64 of the lower half of the columns: N is no wider than the lanes, so its
-    push takes no vmatprep, the weights hold no upper columns, the unit leaves no upper half and none is popped."""
+    vmatmul leaves no upper half and none is popped."""
     dumps, ops, _, names, _, _ = _lowered(BF16, MXU)
-    assert "01-convert-pytorchsim-to-pytorchsim-tpu.mlir" in dumps, dumps
+    assert any(n.endswith(f"{dump_name(mxu_pass)}.mlir") for n in dumps), dumps
     count = collections.Counter(ops)
     dots, bf16 = 2, mxu_pass.FORMAT_BF16
     assert count[(PREP, bf16, False)] == 0 and count[(PUSH, bf16, False)] == dots, count
@@ -179,7 +190,7 @@ def every_half_follows_its_vmatprep():
 def _run_order(op, out):
     """The ops under `op` in the order they run: a loop of constant trips its body that many
     times; any other op with regions its regions once."""
-    from pytorchsim_triton_compiler.passes.utils.ir_utils import trip_count
+    from pytorchsim_triton_compiler.support.ir_utils import trip_count
     for region in op.regions:
         for block in region.blocks:
             for o in [x.operation for x in block.operations]:
@@ -195,14 +206,14 @@ def _run_order(op, out):
 
 
 def _ran(kernel, dump=None):
-    """Every matrix unit op of `kernel`'s `dump` (one of 09-passes; _units_dump's if None) in the order
+    """Every matrix unit op of `kernel`'s `dump` (a pass whose dump is in passes/3-target-specific; _units_dump's if None) in the order
     the program issues it, as _unit gives it with the name of the op defining its first operand."""
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
-                        "--workdir", d, "--to", "lower"], check=True, capture_output=True,
+                        "--workdir", d, "--to", "target-specific"], check=True, capture_output=True,
                        env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=MXU,
                                 PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
-        path = _units_dump(d) if dump is None else os.path.join(d, "09-passes", dump)
+        path = _units_dump(d) if dump is None else _dump(d, dump)
         with ir.Context() as ctx, open(path) as f:
             ctx.allow_unregistered_dialects = True
             module = ir.Module.parse(f.read())
@@ -305,13 +316,13 @@ def the_dot_is_one_stream_across_its_n_pairs():
 
 def _after_mxu(kernel):
     """Each matrix unit op as (name, the op defining its first operand's name), and every
-    vector.transfer_write's vector type, walked from the dump right after the matrix unit's lowering."""
+    vector.transfer_write's vector type, walked from the dump of lower_lane_id, the pass that lowers the lane index."""
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
-                        "--workdir", d, "--to", "lower"], check=True, capture_output=True,
+                        "--workdir", d, "--to", "target-specific"], check=True, capture_output=True,
                        env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=MXU,
                                 PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
-        path = os.path.join(d, "09-passes", "01-convert-pytorchsim-to-pytorchsim-tpu.mlir")
+        path = _dump(d, lower_lane_id)
         with ir.Context() as ctx, open(path) as f:
             ctx.allow_unregistered_dialects = True
             module = ir.Module.parse(f.read())
@@ -345,10 +356,10 @@ def a_k_short_of_a_lane_tile_pushes_zero_weights_and_zeroes_a_s_lanes_past_it():
 
 
 def an_m_short_of_a_register_pushes_zero_words_and_writes_only_its_rows():
-    """bf16 M = 8 of a register's 16: the input is one read of a register's width that takes its four
-    words under a mask, the rest zero, and every write of a pop into C is the eight rows."""
+    """bf16 M = 8 of a register's 16: the input is one read of a register's width from a view of its four
+    words, so the rest read as zeros, and every write of a pop into C is the eight rows."""
     _, writes, names = _after_mxu(SHORT_BF16)
-    assert names["vector.constant_mask"] >= 1 and not names["vector.insert_strided_slice"], names
+    assert names["memref.subview"] >= 1 and not names["vector.insert_strided_slice"], names
     assert writes and all(w == ((8,), True) for w in writes), writes
 
 
@@ -363,11 +374,13 @@ def the_rows_past_m_are_popped_and_dropped():
 
 def one_row_is_refused_and_a_one_word_tail_is_taken():
     """M = 1 is a vector op and the unit refuses it, as a row ending inside a word (bf16 M = 1)
-    and a C that is not f32; a last register of one word (bf16 M = 2) is taken; an f32 operand has no format."""
+    and a C that is not f32; a last register of one word (bf16 M = 2) is taken; an f32 operand is taken as two
+    bf16 rows a word, an f64 one (no rows a word) refused."""
     with ir.Context(), ir.Location.unknown():
-        bf16, f32, f16 = ir.BF16Type.get(), ir.F32Type.get(), ir.F16Type.get()
-        refused = [(1, 128, 16, 2, bf16, f32), (128, 128, 16, 2, f16, f16), (128, 128, 8, 1, f32, f32)]
-        taken = [(8, 32, 16, 2, bf16, f32), (16, 8, 16, 2, bf16, f32), (2, 128, 16, 2, bf16, f32)]
+        bf16, f32, f16, f64 = ir.BF16Type.get(), ir.F32Type.get(), ir.F16Type.get(), ir.F64Type.get()
+        refused = [(1, 128, 16, 2, bf16, f32), (128, 128, 16, 2, f16, f16), (128, 128, 8, 0, f64, f32)]
+        taken = [(8, 32, 16, 2, bf16, f32), (16, 8, 16, 2, bf16, f32), (2, 128, 16, 2, bf16, f32),
+                 (128, 128, 16, 2, f32, f32)]
         for M, K, rows, pack, elt, acc in refused:
             try:
                 mxu_pass._refuse("<dot>", M, K, rows, pack, 512, elt, acc)
@@ -376,12 +389,6 @@ def one_row_is_refused_and_a_one_word_tail_is_taken():
             raise AssertionError(f"M={M} K={K} {elt} -> {acc} was taken")
         for M, K, rows, pack, elt, acc in taken:
             mxu_pass._refuse("<dot>", M, K, rows, pack, 512, elt, acc)
-        for elt in (f32, ir.F64Type.get()):
-            try:
-                mxu_pass._refuse_formats(elt, f32, elt)
-            except mxu_pass.NoMatrixFormat:
-                continue
-            raise AssertionError(f"a {elt} operand was taken")
 
 
 def a_k_whose_last_pair_is_short_has_that_pair_apart():
@@ -437,39 +444,14 @@ def a_stated_delay_is_the_target_s_and_an_unstated_queue_is_refused():
     assert refused and "tpu_mxu_queue_entries" in refused, refused
 
 
-def an_int8_input_enters_at_the_machine_file_s_int8_rate():
-    """An input's rows enter at the model's rows_a_cycle, tpu_mxu_registers times its format's member of
-    tpu_mxu_macs_per_pe: four int8 a cycle on the v6e (2 registers x 2), two bf16 and two 8-bit floats (x 1),
-    one int8 on the v3. An int8 dot on a machine whose mapping has no int8 is refused by the key's and the
-    member's name, and an int8 of 3 on two registers."""
-    v6e, v3 = _target.load(MXU), _target.load(V3)
-    rate = mxu_pass._rows_a_cycle
-    assert [rate(v6e, V6E_SHAPE, f) for f in (mxu_pass.FORMAT_INT8, mxu_pass.FORMAT_BF16,
-                                              mxu_pass.FORMAT_E4M3)] == [4, 2, 2]
-    assert rate(v3, V3_SHAPE, mxu_pass.FORMAT_INT8) == 1
+def an_input_enters_at_its_format_s_packing():
+    """An input's rows enter the line at its format's packing, the rows of a 32-bit word: four int8 or 8-bit
+    floats, two bf16; the lag of an int8 input of 32 rows is a bf16 one's of 16."""
     assert mxu_pass._lag(128, 32, 512, 187, V6E_SHAPE, 1, 4) == mxu_pass._lag(128, 16, 512, 187, V6E_SHAPE, 1, 2)
-    macs = v6e.cp[mxu_pass.MACS_KEY]
-
-    def with_macs(said, name):
-        return _target.parse(dict(v6e.as_dict(), coprocessor=dict(v6e.cp, **{mxu_pass.MACS_KEY: said})), name)
-    unstated = with_macs({k: v for k, v in macs.items() if k != "int8"}, "<no int8>")
-    said = []
-    for sub, shape in ((unstated, mxu_pass._shape(unstated)), (None, None)):
-        try:
-            if sub is not None:
-                rate(sub, shape, mxu_pass.FORMAT_INT8)
-            else:
-                mxu_pass._shape(with_macs(dict(macs, int8=3), "<int8 3>"))
-            said.append(None)
-        except _target.TargetError as e:
-            said.append(str(e))
-    assert "int8" not in mxu_pass._shape(unstated).macs and rate(unstated, mxu_pass._shape(unstated),
-                                                                 mxu_pass.FORMAT_BF16) == 2
-    assert all(s and mxu_pass.MACS_KEY in s and "int8" in s for s in said), said
 
 
 def the_shape_is_the_machine_file_s_and_an_unstated_one_is_refused():
-    """The stream follows the machine file's tpu_mxu_registers/tpu_mxu_macs_per_pe; none, or R 3, is refused."""
+    """The stream follows the machine file's tpu_mxu_registers; none, or R 3, is refused."""
     assert mxu_pass._shape(_target.load(MXU)) == V6E_SHAPE and mxu_pass._shape(_target.load(V3)) == V3_SHAPE
     v6e = _target.load(MXU)
     said = {}
@@ -480,7 +462,7 @@ def the_shape_is_the_machine_file_s_and_an_unstated_one_is_refused():
             said[name] = None
         except _target.TargetError as e:
             said[name] = str(e)
-    assert said["none"] and "tpu_mxu_registers" in said["none"] and mxu_pass.MACS_KEY in said["none"], said
+    assert said["none"] and "tpu_mxu_registers" in said["none"], said
     assert said["R 3"] and "tpu_mxu_registers is 3" in said["R 3"], said
 
 
@@ -515,11 +497,11 @@ def the_second_dot_of_a_window_follows_the_first_and_a_lone_dot_none():
     for kernel, want in ((SHARED_B, [False, True]), (EPI, [False])):
         with tempfile.TemporaryDirectory() as d:
             subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
-                            "--workdir", d, "--to", "transform"], check=True, capture_output=True,
+                            "--workdir", d, "--to", "target-specific"], check=True, capture_output=True,
                            env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=MXU,
                                     PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
             with ir.Context() as ctx, ir.Location.unknown(), \
-                    open(os.path.join(d, "08-transformed.mlir")) as f:
+                    open(_dump(d, legalize_vectors)) as f:
                 ctx.allow_unregistered_dialects = True
                 module = ir.Module.parse(f.read())
                 dots = [o for o in walk(module.operation) if o.name in matmul.MATMUL_OPS]
@@ -528,17 +510,17 @@ def the_second_dot_of_a_window_follows_the_first_and_a_lone_dot_none():
 
 
 def _facts_of(kernel):
-    """The pass's step 2 on `kernel`'s 08-transformed.mlir, after step 1: each dot's _Facts, and
+    """The pass's step 2 on `kernel`'s 2-target-independent.mlir, after step 1: each dot's _Facts, and
     every scf.for left, as (lower bound, upper bound) of constants."""
-    from pytorchsim_triton_compiler.passes.utils.ir_utils import loop_bounds
+    from pytorchsim_triton_compiler.support.ir_utils import loop_bounds
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
-                        "--workdir", d, "--to", "transform"], check=True, capture_output=True,
+                        "--workdir", d, "--to", "target-specific"], check=True, capture_output=True,
                        env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=MXU,
                                 PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
         t = _target.load(MXU)
         with ir.Context() as ctx, ir.Location.unknown(), \
-                open(os.path.join(d, "08-transformed.mlir")) as f:
+                open(_dump(d, legalize_vectors)) as f:
             ctx.allow_unregistered_dialects = True
             module = ir.Module.parse(f.read())
             mxu_pass._peel_k_loops(module)
@@ -563,21 +545,21 @@ def a_k_loop_gives_its_first_and_last_trips_apart():
 
 
 def a_k_loop_s_fill_goes_and_its_cast_runs_at_the_last_pops():
-    """No loop casts f32 to bf16 apart from the pops: every loop that casts (truncf or misc.pack) pops.
+    """No loop casts f32 to bf16 apart from the pops: every loop that casts (truncf) pops.
 
     Three dots, each two panels of two pushes (K one lane tile, first half of the depth; M = 64): N tiles
-    0 and 1 a pair, each push under a vmatprep of tile 1; 2 alone with no vmatprep, tile 3 being past N, so
-    its weights hold no upper columns."""
+    0 and 1 a pair, 2 alone with no vmatprep where tile 3 (past N) would be, so its vmatmuls write the lower
+    columns alone."""
     _, _, loops, names, _, _ = _lowered(K_LOOP, MXU)
-    casts = {"arith.truncf", MiscPackOp.OPERATION_NAME}
-    assert casts & names, names
-    apart = [lp for lp in loops if casts & lp.names and POP not in lp.names]
+    assert "arith.truncf" in names, names
+    apart = [lp for lp in loops if "arith.truncf" in lp.names and POP not in lp.names]
     assert not apart, [sorted(lp.names) for lp in apart]
-    ran = _ran(K_LOOP, "01-convert-pytorchsim-to-pytorchsim-tpu.mlir")
+    ran = _ran(K_LOOP, mxu_pass)
     pushes = sum(1 for name, _, _, _ in ran if name == PUSH)
     assert pushes == 3 * 2 * 2, pushes
-    held = [src for name, _, of_input, src in ran if name == PREP and not of_input]
-    assert len(held) == 3 * 2 and "arith.constant" not in held, held
+    zero = sum(1 for name, _, of_input, src in ran
+               if name == PREP and not of_input and src == "arith.constant")
+    assert zero == 0, zero
 
 
 def _push_rows(group, pack):
@@ -585,21 +567,24 @@ def _push_rows(group, pack):
     return _target.load(MXU).vlen_bits * group // 32 * pack
 
 
-def _widths(kernel, **opts):
-    """The LMUL each dot of `kernel` is lowered at (the pass's dot_widths), in program order, the
-    pass run over its 08-transformed.mlir with `opts`."""
+def _widths(kernel, lmul=None):
+    """The LMUL each dot of `kernel` is lowered at (the pass's _group), in program order, over its
+    tpu-legalize-vectors output with the kernel's LMUL `lmul`."""
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
-                        "--workdir", d, "--to", "transform"], check=True, capture_output=True,
+                        "--workdir", d, "--to", "target-specific"], check=True, capture_output=True,
                        env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=MXU,
                                 PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
         with ir.Context() as ctx, ir.Location.unknown(), \
-                open(os.path.join(d, "08-transformed.mlir")) as f:
+                open(_dump(d, legalize_vectors)) as f:
             ctx.allow_unregistered_dialects = True
             module = ir.Module.parse(f.read())
-            got = {}
-            mxu_pass.run(module, subtarget=_target.load(MXU), dot_widths=got, **opts)
-            return [got[n] for n in sorted(got)]
+            t = _target.load(MXU)
+            queue, _ = mxu_pass._stated(t)
+            mxu_pass._peel_k_loops(module)
+            return [mxu_pass._group(o, t.vector_lanes, t.vlen_bits, queue,
+                                    ISA_MAX_LMUL if lmul is None else lmul, mxu_pass._shape(t).registers)
+                    for o in walk(module.operation) if o.name in matmul.MATMUL_OPS]
 
 
 def a_dot_s_group_is_the_widest_the_unit_its_m_and_its_epilogue_allow():
@@ -613,14 +598,12 @@ def a_dot_s_group_is_the_widest_the_unit_its_m_and_its_epilogue_allow():
         assert got == want, (os.path.basename(kernel), got, want)
 
 
-def the_retry_narrows_the_dot_it_names_and_the_kernel_s_lmul_every_dot():
-    """The retry's dot_lmul narrows that dot alone; the kernel's LMUL bounds them all."""
-    assert _widths(BF16, dot_lmul={1: 2}) == [2, 8]
+def the_kernel_s_lmul_bounds_every_dot():
     assert _widths(BF16, lmul=4) == [4, 4]
 
 
 CASES = [a_dot_s_group_is_the_widest_the_unit_its_m_and_its_epilogue_allow,
-         the_retry_narrows_the_dot_it_names_and_the_kernel_s_lmul_every_dot,
+         the_kernel_s_lmul_bounds_every_dot,
          a_panel_with_fewer_inputs_than_pairs_is_pushed_once,
          a_bf16_dot_of_k_128_stages_the_first_half_and_latches_once,
          every_half_follows_its_vmatprep,
@@ -638,7 +621,7 @@ CASES = [a_dot_s_group_is_the_widest_the_unit_its_m_and_its_epilogue_allow,
          one_row_is_refused_and_a_one_word_tail_is_taken,
          a_k_whose_last_pair_is_short_has_that_pair_apart,
          the_pops_lag_the_pushes_by_the_delay_but_no_more_than_the_queues_hold,
-         an_int8_input_enters_at_the_machine_file_s_int8_rate,
+         an_input_enters_at_its_format_s_packing,
          the_pops_trail_a_whole_panel_of_inputs_when_the_queues_hold_it,
          a_stated_delay_is_the_target_s_and_an_unstated_queue_is_refused,
          the_shape_is_the_machine_file_s_and_an_unstated_one_is_refused,

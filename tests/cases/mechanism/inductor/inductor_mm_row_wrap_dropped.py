@@ -66,5 +66,5 @@ SPEC = KernelSpec(
     grid=(-(-M // BLOCK_M), N // BLOCK_N), reference=reference, make_inputs=make_inputs,
     rtol=2e-2, atol=2e-2,
     # Both wraps gone: no operand moves through a per-row offset table.
-    expect_ir={"08-transformed.mlir": {"offset_stride": 0}},
+    expect_ir={"2-target-independent.mlir": {"offset_stride": 0}},
 )

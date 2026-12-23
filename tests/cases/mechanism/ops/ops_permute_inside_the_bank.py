@@ -37,8 +37,8 @@ what decides it either. Both ends of the permutation are transfer tiles, and
 DRAM is most contiguous along, which is axis 2 for the source (dram_stride
 [128, 16, 1]) and axis 2 for the destination ([128, 8, 1]). Under perm
 [0, 2, 1] the destination's lane axis holds the source's axis 1, so the ends do
-not correspond and `_rewrite_transpose_to_xlu_move`'s `perm[a_dst] == a_src`
-cannot divert it to an in-bank copy. Axis 1 on the source would have been free.
+not correspond and the transpose's rewrite cannot divert it to an
+in-bank copy. Axis 1 on the source would have been free.
 
 A TRANSPOSE IS THE OP FOR WHICH "BOTH ENDS CONTIGUOUS" MEANS "THE ENDS
 DISAGREE". By the time the walk reaches it `_apply_dim_order` holds both
@@ -109,6 +109,6 @@ SPEC = KernelSpec(
     # THE VALUES CANNOT SAY IT. A round trip here would be correct and wasteful,
     # so `reference` scores the good answer and the bad one alike; the claim is
     # that the permutation is ABSORBED, and only the artifact can carry it.
-    expect_ir={"08-transformed.mlir": {"pytorchsim_tpu.xlu_move": 0, "pytorchsim.distributed_reduction": 0,
+    expect_ir={"2-target-independent.mlir": {"pytorchsim.distributed_reduction": 0,
                                    "linalg.transpose": 0, "relayout": 0}},
 )

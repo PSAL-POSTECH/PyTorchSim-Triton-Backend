@@ -1,20 +1,20 @@
 """A scratchpad buffer is a space-1 memref.alloc from bufferize to LLVM lowering, freed at its function's
-end; pytorchsim-materialize-spad-buffers makes each a .spad global.
+end; pytorchsim-materialize-scratchpad-buffers makes each a .spad global.
     python3 tests/passes/spad_alloc_lifetimes_cases.py        exit 0 iff every case holds"""
 import os
 import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler.driver import machine  # noqa: E402
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.contract import machine  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.passes import lower  # noqa: E402
-from pytorchsim_triton_compiler.passes.transforms import bufferize  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.codegen import lower_file  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_independent import bufferize  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
 pytorchsim.register()
 T = machine.subtarget()
@@ -44,14 +44,14 @@ def _ctx():
     return ctx
 
 
-def a_scratchpad_alloc_reaching_llvm_lowering_is_a_spad_global_not_a_malloc():
+def a_scratchpad_alloc_reaching_llvm_lowering_is_a_scratchpad_global_not_a_malloc():
     """Two allocs left to TO_LLVM: finalize-memref-to-llvm alone would make each a malloc on the heap.
     Each must instead be a global in .spad, and no malloc or free be declared."""
     with tempfile.TemporaryDirectory() as d:
         src, out = os.path.join(d, "in.mlir"), os.path.join(d, "out.mlir")
         with open(src, "w") as f:
             f.write(_TWO)
-        lower.to_llvm(src, out, subtarget=T)
+        lower_file(src, out, subtarget=T)
         with _ctx(), open(out) as f:
             m = ir.Module.parse(f.read())
             tops = [o.operation for o in m.body.operations]
@@ -66,7 +66,7 @@ def materialize_keeps_the_order_p04_once_gave_the_globals():
     """pytorchsim-bufferize moves each alloc ahead of the last, so the entry holds the last made first, and
     its globals were inserted at the module's top: the module order is the entry order, the first made
     spad0."""
-    from pytorchsim_triton_compiler.passes.transforms import materialize_spad_buffers as mat
+    from pytorchsim_triton_compiler.pipeline.common import materialize_scratchpad_buffers as mat
     with _ctx(), ir.Location.unknown():
         m = ir.Module.parse(_TWO)
         mat.run(m, vectorlane=128)
@@ -164,11 +164,11 @@ def the_static_life_check_refuses_a_conditional_dealloc_and_takes_an_uncondition
 """
     with _ctx(), ir.Location.unknown():
         ok = ir.Module.parse(head + "    memref.dealloc %a : memref<4xf32, 1>\n    return\n  }\n}")
-        bufferize._check_static_lifetimes(ok, bufferize._get_symbols(ok))
+        bufferize._verify_static_lifetimes(ok, bufferize._get_symbols(ok))
         bad = ir.Module.parse(head + "    scf.if %c {\n      memref.dealloc %a : memref<4xf32, 1>\n"
                                      "    }\n    return\n  }\n}")
         try:
-            bufferize._check_static_lifetimes(bad, bufferize._get_symbols(bad))
+            bufferize._verify_static_lifetimes(bad, bufferize._get_symbols(bad))
         except bufferize._Fatal as e:
             assert "scf.if" in str(e), str(e)
         else:
@@ -176,14 +176,14 @@ def the_static_life_check_refuses_a_conditional_dealloc_and_takes_an_uncondition
         helper = ir.Module.parse(head + "    memref.dealloc %a : memref<4xf32, 1>\n    return\n  }\n"
                                         "  func.func private @dealloc_helper()\n}")
         try:
-            bufferize._check_static_lifetimes(helper, {"f"})
+            bufferize._verify_static_lifetimes(helper, {"f"})
         except bufferize._Fatal as e:
             assert "@dealloc_helper" in str(e), str(e)
         else:
             raise AssertionError("a runtime dealloc helper passed the static life check")
 
 
-CASES = [a_scratchpad_alloc_reaching_llvm_lowering_is_a_spad_global_not_a_malloc,
+CASES = [a_scratchpad_alloc_reaching_llvm_lowering_is_a_scratchpad_global_not_a_malloc,
          materialize_keeps_the_order_p04_once_gave_the_globals,
          an_alloc_in_a_loop_moves_to_the_entry_and_is_freed_once_before_the_return,
          an_alloc_bufferize_did_not_make_from_a_tensor_is_refused_not_retyped,

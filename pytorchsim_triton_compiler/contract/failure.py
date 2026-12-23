@@ -1,5 +1,6 @@
-"""Why a compile stopped, for the caller that chose what it compiled: the file a run a stage stops
-leaves in its workdir, written from the type of what the stage raised, never from what it printed."""
+"""Why a compile stopped, for the caller that chose what it compiled: the file a run that a stage stops, or
+that an accelerator's declared refusal does not bind, leaves in its workdir, written from the type of what
+the stage raised, never from what it printed."""
 import json
 import os
 
@@ -12,15 +13,13 @@ the stage had them."""
 SPAD_OVERFLOW = "spad-overflow"
 """The tiles take "usage" bytes of each lane's scratchpad, over "budget": shrink by usage / budget."""
 
-NOT_A_PREFETCH_CANDIDATE = "not-a-prefetch-candidate"
-"""KernelSpec.graph_prefetch holds an argument no copy node can hold in the kernel: state () for it."""
-
-SPILL_NOT_ALLOWED = "spill-not-allowed"
-"""llc spilled at LMUL 1, where there is no narrower LMUL left to retry at."""
-
 REFUSED = "refuse"
 """A Refusal the compiler made on purpose, its Reason in "reason": this config of the kernel is not
 built, and another config of it may be. Never a crash, a tool fault or a verifier failure."""
+
+ACCELERATOR_REFUSED = "accelerator-refused"
+"""The run finished on a target that is not the machine's accelerator's, for a kernel whose `expect` says
+that accelerator does not take it: "accelerator" is its target's name, "message" the declared reason."""
 
 ERROR = "error"
 """Anything no kind above names. A run that exits nonzero and leaves no FILE stopped outside every

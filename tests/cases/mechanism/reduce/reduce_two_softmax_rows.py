@@ -2,11 +2,10 @@
 max, an exp of each element less it, a sum.
 
 WHAT IT PINS. On the v6e's two XLUs the reduces take xlu0 and xlu1 in turn (both maxes on xlu0, both sums on xlu1),
-each push closing its tile, and the second max is pushed ahead of the first max's pop although the first row's exp and
-sum stand between them (tests/passes/mxu_schedule_cases.py checks the order); each row's result is unchanged.
+each push closing its tile; each row's result is unchanged.
 
 WHAT WOULD BREAK IT. A fold left open, so the next push joins its tile (folds of different kinds, which the unit
-refuses); a pop taken from the other unit; or the cross-lane ops held in the lowering's order.
+refuses); or a pop taken from the other unit.
 
 torch equivalent: x.softmax denominator, exp(x - x.max(1)).sum(1), the same of y.
 """
@@ -53,5 +52,5 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "float32", (R, C)), Arg("y", IN, "float32", (R, C)),
           Arg("ox", OUT, "float32", (R,)), Arg("oy", OUT, "float32", (R,))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=1e-3, atol=1e-3,
-    expect_ir={"08-transformed.mlir": {"pytorchsim.distributed_reduction": 4}},
+    expect_ir={"2-target-independent.mlir": {"pytorchsim.distributed_reduction": 4}},
 )

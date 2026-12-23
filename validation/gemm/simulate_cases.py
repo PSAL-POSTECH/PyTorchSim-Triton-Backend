@@ -28,7 +28,7 @@ with open(os.path.join(wd, "steps.jsonl"), "a") as fh:
     fh.write(json.dumps(a[a.index("--from") + 1] if "--from" in a else None) + "\\n")
 import time
 time.sleep(float(os.environ.get("STUB_SLEEP", 0)))
-if a[a.index("--to") + 1] == "binary":
+if a[a.index("--to") + 1] == "codegen":
     if os.environ.get("STUB_FAIL"):
         sys.exit(3)
     path = os.environ["PYTORCHSIM_COMPILE_TARGET"]
@@ -150,7 +150,7 @@ def _spike_only_before_runtime_attributes():
     for k in got["kernels"]:
         with open(os.path.join(got["workdir"], k["dir"], "steps.jsonl")) as fh:
             steps[k["dir"]] = ([json.loads(line) for line in fh], k["spike"])
-    want = {"01_red": ([None, "binary"], True), "00_add": ([None, "binary", "timing"], False)}
+    want = {"01_red": ([None, "codegen"], True), "00_add": ([None, "codegen", "timing"], False)}
     return got["rc"] == 0 and steps == want, steps
 
 
@@ -396,7 +396,7 @@ def _reuse_takes_an_unchanged_kernels_cycles():
         os.environ.pop("STUB_CYCLES")
     ok = (got["rc"] == 0 and got["total_cycles"] == 3 * CYCLES and all(k["reused"] for k in got["kernels"])
           and all(k["timing_key"] in reuse for k in got["kernels"])
-          and all(s == [None, "binary"] for s in _steps(got).values()))
+          and all(s == [None, "codegen"] for s in _steps(got).values()))
     return ok, (got["rc"], got.get("total_cycles"), _steps(got))
 
 
@@ -483,7 +483,7 @@ def _a_failed_kernel_fails_every_workload_waiting_on_it():
         os.environ.pop("STUB_FAIL")
     got = [(g["rc"], g["failed_step"]) for g in (first, second)]
     ran = os.path.isfile(os.path.join(second["workdir"], "00_mm_a", "steps.jsonl"))
-    return got == [(3, "binary"), (3, "binary")] and not ran, (got, ran)
+    return got == [(3, "codegen"), (3, "codegen")] and not ran, (got, ran)
 
 
 CASES = {

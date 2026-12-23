@@ -1,23 +1,25 @@
 """A copy from a UNIFORM buffer is each lane's copy from its own bank; a copy into one lists every
-lane (lower_convert); a vector broadcast along the lanes is gathered into one UNIFORM row
+lane (lower_convert_layout); a vector broadcast along the lanes is gathered into one UNIFORM row
 (materialize_layouts).
     python3 tests/passes/xlu_uniform_ends_cases.py        exit 0 iff every case holds"""
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import suite_target  # noqa: E402
+os.environ.setdefault("PYTORCHSIM_COMPILE_TARGET", suite_target.NAME)
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from mlir.dialects import linalg, tensor, vector  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import lower_convert  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu.xlu import XLU_TRANSPOSE, plan_of
-from pytorchsim_triton_compiler.targets.tpu.xlu_move import MODE_ATTR, ROUNDS_ATTR, XLU_MOVE_OP
-from pytorchsim_triton_compiler.passes.utils.bank_layout import EVERY_LANE  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.ir_utils import indexing_maps, walk  # noqa: E402
-from pytorchsim_triton_compiler.passes.transforms import materialize_layouts  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_convert_layout  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu.xlu import XLU_TRANSPOSE, plan_of
+from pytorchsim_triton_compiler.contract import machine  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import indexing_maps, walk  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_independent import materialize_layouts  # noqa: E402
 
 pytorchsim.register()
 
@@ -35,21 +37,23 @@ BROADCAST = f"""
 
 
 def _lowered(args, body):
-    """`(move mode, whether it says EVERY_LANE, rounds)` of every move and the view class of every op,
-    after lower_convert ran on a function of `args` and `body`."""
+    """`(move mode, rounds)` of every move lowered and the view class of every op,
+    after lower_convert_layout ran on a function of `args` and `body`."""
     with ir.Context() as ctx, ir.Location.unknown():
         ctx.allow_unregistered_dialects = True
         m = ir.Module.parse(f"func.func @f({args}) {{\n{body}\n  return\n}}\n")
-        lower_convert.run(m, lanes=LANES)
+        moves, lower_one = [], lower_convert_layout._lower_one_xlu_move
+
+        def record(move, mode, plan, *rest):
+            moves.append((mode, plan))
+            return lower_one(move, mode, plan, *rest)
+        lower_convert_layout._lower_one_xlu_move = record
+        try:
+            lower_convert_layout.run(m, subtarget=machine.subtarget())
+        finally:
+            lower_convert_layout._lower_one_xlu_move = lower_one
         assert m.operation.verify()
-        ops = [o for o in walk(m.operation)]
-        none = ir.ArrayAttr.get([])
-        moves = [(ir.StringAttr(o.attributes[MODE_ATTR]).value,
-                  EVERY_LANE in o.attributes,
-                  [tuple(ir.DenseI64ArrayAttr(r))
-                   for r in ir.ArrayAttr(o.attributes.get(ROUNDS_ATTR, none))])
-                 for o in ops if o.name == XLU_MOVE_OP]
-        return moves, [type(o.opview) for o in ops]
+        return moves, [type(o.opview) for o in walk(m.operation)]
 
 
 def a_column_into_a_uniform_row_is_no_crossing():
@@ -58,7 +62,7 @@ def a_column_into_a_uniform_row_is_no_crossing():
     moves, _ = _lowered(f"%c: memref<16xf32, 1>, %u: {U}", f"""
   "pytorchsim.convert_layout"(%c, %u) <{{dst_perm = array<i64: 0, 1>, src_perm = array<i64: 0>}}>
       : (memref<16xf32, 1>, {U}) -> ()""")
-    assert [(k, e, len(r)) for k, e, r in moves] == [("gather", True, 1)], moves
+    assert [(k, len(r)) for k, r in moves] == [("gather", 1)], moves
 
 
 def a_row_picked_into_a_uniform_buffer_is_one_lane_sent_to_every_lane():
@@ -66,8 +70,8 @@ def a_row_picked_into_a_uniform_buffer_is_one_lane_sent_to_every_lane():
   "pytorchsim.convert_layout"(%d, %u) <{src_perm = array<i64: 0, 1>, dst_perm = array<i64: 0, 1>,
       static_offsets = array<i64: 3, 0>, static_sizes = array<i64: 1, 4>,
       static_strides = array<i64: 1, 1>}> : (memref<8x4xf32, 1>, memref<1x4xf32, 1>) -> ()""")
-    assert len(moves) == 1 and moves[0][1], moves
-    assert {(r[1], r[2], r[4], r[5]) for r in moves[0][2]} == {(0, 3, 0, LANES)}, moves
+    assert len(moves) == 1, moves
+    assert {(r[1], r[2], r[4], r[5]) for r in moves[0][1]} == {(0, 3, 0, LANES)}, moves
 
 
 def a_broadcast_of_a_uniform_row_is_copied_in_lane():
@@ -78,11 +82,15 @@ def a_broadcast_of_a_uniform_row_is_copied_in_lane():
 def a_fold_result_also_stored_is_copied_in_lane():
     moves, views = _lowered(f"%d: memref<2x16xf32, 1>, %u: {U}, %b: {B}, %o: memref<16xf32>", f"""
   %c0 = arith.constant 0 : index
-  "pytorchsim.distributed_reduction"(%d, %u) <{{by = "arith.maximumf"}}>
+  "pytorchsim.distributed_reduction"(%d, %u) ({{
+    ^bb0(%ca: f32, %cb: f32):
+      %cc = arith.maximumf %ca, %cb : f32
+      "pytorchsim.yield"(%cc) : (f32) -> ()
+  }})
       : (memref<2x16xf32, 1>, {U}) -> ()
   "pytorchsim.transfer"(%o, %c0, %u, %c0, %c0) <{{direction = #pytorchsim<direction store>,
       dram_arg = 3 : i64,
-      dram_stride = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}>
+      dram_strides = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}>
       : (memref<16xf32>, index, {U}, index, index) -> (){BROADCAST}""")
     assert moves == [] and _any(views, pytorchsim.DistributedReductionOp), (moves, views)
     assert _any(views, vector.TransferWriteOp), views
@@ -95,8 +103,8 @@ def a_uniform_row_into_one_row_of_a_spread_buffer_stays_a_move():
   "pytorchsim.convert_layout"(%u, %d) <{{src_perm = array<i64: 0, 1>, dst_perm = array<i64: 0, 1>,
       static_offsets = array<i64: 5, 0>, static_sizes = array<i64: 1, 16>,
       static_strides = array<i64: 1, 1>, into_window}}> : ({U}, memref<128x16xf32, 1>) -> ()""")
-    assert len(moves) == 1 and not moves[0][1], moves
-    assert {(r[4], r[5]) for r in moves[0][2]} == {(5, 6)}, moves
+    assert len(moves) == 1, moves
+    assert {(r[4], r[5]) for r in moves[0][1]} == {(5, 6)}, moves
 
 
 GATHER = """
@@ -190,11 +198,11 @@ def a_fold_over_the_lanes_of_the_broadcast_takes_the_row_copied_in_lane():
       linalg.yield %c : f32 }""", check)
 
 
-def a_gather_into_a_uniform_row_is_one_lap():
+def a_gather_into_a_uniform_row_is_one_lane_round():
     moves, _ = _lowered(f"%c: memref<64xf32, 1>, %u: memref<1x64xf32, 1>", """
   "pytorchsim.convert_layout"(%c, %u) <{added_dims = array<i64: 0>, dst_perm = array<i64: 0, 1>,
       src_perm = array<i64: 0>}> : (memref<64xf32, 1>, memref<1x64xf32, 1>) -> ()""")
-    assert [(k, e, len(r)) for k, e, r in moves] == [("gather", True, 1)], moves
+    assert [(k, len(r)) for k, r in moves] == [("gather", 1)], moves
 
 
 CASES = [a_column_into_a_uniform_row_is_no_crossing,
@@ -206,7 +214,7 @@ CASES = [a_column_into_a_uniform_row_is_no_crossing,
          a_reader_that_states_no_map_takes_the_row_copied_in_lane,
          a_named_reader_reads_the_row_as_the_generic_of_its_maps,
          a_fold_over_the_lanes_of_the_broadcast_takes_the_row_copied_in_lane,
-         a_gather_into_a_uniform_row_is_one_lap]
+         a_gather_into_a_uniform_row_is_one_lane_round]
 
 if __name__ == "__main__":
     bad = 0

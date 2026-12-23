@@ -1,13 +1,12 @@
 """Decode attention's two products over an 8-bit KV tile: q @ k.T with k widened, and p @ v with v masked in its
 own 8-bit type and widened.
 
-WHAT IT PINS. On a target whose matrix unit takes 8-bit float weights under bf16 inputs (Target.FP8_WEIGHTS, the
-v6e's vmatpush3.f8e4m3b11.bf16), fold_widen_into_dot hands each dot the 8-bit tile its extf widened -- through
-the transpose for k, past nothing for v, whose select stays in the 8-bit type -- and lower_matmul pushes it in
-E4M3 words while the inputs stream as bf16. No 8-bit float is widened on the vector unit.
+WHAT IT PINS. tts_to_pytorchsim hands each dot the 8-bit tile its extf widened -- through the transpose for k,
+past nothing for v, whose select stays in the 8-bit type -- and the v6e's lower_dot pushes it in E4M3 words while
+the inputs stream as bf16 (its vmatpush3.f8e4m3b11.bf16). No 8-bit float is widened on the vector unit.
 
 WHAT WOULD BREAK IT. Weights pushed in the inputs' format read four E4M3 bytes as two bf16; a select's zero in the
-8-bit type refused as a constant the compiler would round (fp8_to_zvfp8's _is_zero, which reads a dense 8-bit
+8-bit type refused as a constant the compiler would round (support/fp8.is_zero, which reads a dense 8-bit
 splat by its splat value).
 
 torch equivalent: q @ k.float().t(), and p @ torch.where(live, v, 0).float().
@@ -69,5 +68,5 @@ SPEC = KernelSpec(
     rtol=1e-3, atol=1e-3,
     expect="pass",
     # Neither widening of an 8-bit float on the vector unit: misc.unpack_b11 (vcix.v.iv opcode 2, 10), vfwcvt.
-    expect_ir_on={"tpuv6e": {"09-custom.mlir": {"imm = 10 : i32, opcode = 2": 0}, "11-kernel.s": {"vfwcvt.f.f.v": 0}}},
+    expect_ir_on={"tpuv6e": {"3-target-specific.mlir": {"imm = 10 : i32, opcode = 2": 0, "vfwcvt": 0}}},
 )

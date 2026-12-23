@@ -1,8 +1,8 @@
 """Inductor's resident mm template with an exp epilogue: the epilogue's EUP loop stores each trip's output into a
 staging buffer and transfers it out, and the transfer used to run before the store.
 
-WHAT IT PINS. schedule_vpu_stream pipelines an EUP loop (the pushes DEPTH groups ahead of their pops) and then
-orders the body by phase, keeping the stores in their order. The transfer out of the staging buffer is no store
+WHAT IT PINS. schedule_unit_instructions pipelines an EUP loop (the pushes trips ahead of their pops) and then
+list-schedules the body. The transfer out of the staging buffer is no store
 and shares no value with them, only the buffer, so it was ordered with the loads, ahead of the store it sends.
 
     before   max_abs_err 963.0 -- columns 256..767 of every row are 0: the trips the pipelined loop ran sent
@@ -87,7 +87,6 @@ SPEC = KernelSpec(
         Arg("out", OUT, "float32", (M * N,)),
     ],
     grid=(1,),
-    graph_prefetch=(1,),
     reference=reference,
     make_inputs=make_inputs,
     rtol=2e-2, atol=0.5,

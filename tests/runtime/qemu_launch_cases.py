@@ -70,9 +70,9 @@ def _a_clash_runs_the_grid_whole():
 
 def _launch_records(grid, want_jobs, offset):
     """_launch's recorded QEMU over a kernel recording one scalar attribute: each program marks its key
-    and records 10 * its key in the record file its argv names, which the launch converts."""
+    and records 10 * its key in the record file its argv names; the launch leaves them, togsim_input converts them."""
     import struct
-    from pytorchsim_triton_compiler.runtime import qemu
+    from pytorchsim_triton_compiler.runtime import qemu, togsim_input
     m = dict(_manifest(grid), runtime_attributes={"table_hash": 5, "attributes": [
         {"id": 0, "rank": 0, "capacity": [], "fill": None, "elem_bits": 64}]})
     ran = []
@@ -97,14 +97,20 @@ def _launch_records(grid, want_jobs, offset):
         qemu.launch("k.elf", m, d, {"o": raw}, OPTIONS, qemu="qemu",
                     log=lambda *_: None, run=run, want_jobs=want_jobs)
         out = os.path.join(d, ko.RUNTIME_ATTRIBUTE_DIR)
+        recs = sorted(os.listdir(out))
+        assert not any(n.startswith("attr_") for n in recs), recs
+        found = togsim_input.collect_records(m, d, range(len(recs)))
+        togsim_input.write_togsim_files(togsim_input.expand_gather_positions(found, m), out)
+        for n in recs:
+            os.remove(os.path.join(out, n))
         vals = {n: int.from_bytes(open(os.path.join(out, n), "rb").read()[-8:], "little")
                 for n in os.listdir(out) if n.startswith("attr_")}
         return vals, sorted(os.listdir(out)), ran
 
 
 def _every_worker_record_file_is_converted():
-    """Each worker writes its own record file, the launch converts them all and leaves only what a TOG
-    reads; a clash reruns the grid whole into one record file."""
+    """Each worker writes its own record file, the launch leaves them and togsim_input converts them all;
+    a clash reruns the grid whole into one record file."""
     split, left, ran = _launch_records(8, "4", lambda p: p)
     whole, left1, ran1 = _launch_records(8, "4", lambda p: 0)
     want = {f"attr_{p}_0.bin": 10 * p for p in range(8)}

@@ -1,5 +1,5 @@
 """E4M3 round trip, f32 -> f8E4M3FN -> f32: the fp8 vtype does NOT mark (e8, where E5M2 is e8alt).
-Breaks if fp8_to_zvfp8's _SEW swaps or drops f8E4M3FN (E5M2 rounding is off by up to 0.25 here),
+Breaks if tpu-legalize-float-types's e8 spelling swaps or drops f8E4M3FN (E5M2 rounding is off by up to 0.25 here),
 if transform's FP8_DTYPES drops it, or if Spike reads altfmt the other way round."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(

@@ -1,5 +1,5 @@
 """convert-pytorchsim-extern-to-vcix writes a kernel's vcix on tiles as VCIX, once per register of each lane's
-rows: bank_view reads the cast beside a buffer from the IR, so a cast of another buffer is never its; a form
+rows: the view it reads is made from the buffer itself, so a cast of another buffer is never its; a form
 the VCIX dialect has no op for is refused.
     python3 tests/passes/kernel_vcix_cases.py        exit 0 iff every case holds"""
 import os
@@ -8,8 +8,8 @@ import types
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.passes.conversion import pytorchsim_extern_to_vcix  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils import ir_utils  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.common import pytorchsim_extern_to_vcix  # noqa: E402
+from pytorchsim_triton_compiler.support import ir_utils  # noqa: E402
 
 _MOD = """
 module {
@@ -41,8 +41,10 @@ def a_cast_of_another_buffer_is_not_read():
     _dst, src = [o.results[0] for o in ops if o.name == "memref.get_global"]
     pytorchsim_extern_to_vcix.run(module, subtarget=_SUBTARGET)
     assert module.operation.verify()
-    views = [o for o in ir_utils.walk(module.operation) if o.name == pytorchsim.BankViewOp.OPERATION_NAME]
-    assert any(v.operands[0] == src for v in views), "the push read the stale cast of @dst"
+    reads = [o for o in ir_utils.walk(module.operation) if o.name == "vector.transfer_read"]
+    assert reads and all(r.operands[0].owner.name == "memref.reinterpret_cast"
+                         and r.operands[0].owner.operands[0] == src for r in reads), \
+        "the push read the stale cast of @dst"
     pushes = [o for o in ir_utils.walk(module.operation) if o.name == "vcix.iv"]
     assert pushes and not any(o.name.startswith("pytorchsim_extern.vcix")
                               for o in ir_utils.walk(module.operation))

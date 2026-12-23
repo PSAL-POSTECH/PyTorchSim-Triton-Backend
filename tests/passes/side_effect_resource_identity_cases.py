@@ -5,13 +5,13 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from mlir.passmanager import PassManager  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
 pytorchsim.register()
 
@@ -50,7 +50,7 @@ def a_wait_keeps_two_loads_apart():
 def an_mvin_into_the_buffer_keeps_two_loads_apart():
     mvin = (f'"pytorchsim.transfer"(%d, %i, %m, %c0, %c0) <{{direction = #pytorchsim<direction load>, '
             f'dram_arg = 0 : i64, '
-            f"dram_stride = [1], {SEG5}}}> : ({DRAM}, index, {BUF}, index, index) -> ()")
+            f"dram_strides = [1], {SEG5}}}> : ({DRAM}, index, {BUF}, index, index) -> ()")
     assert _reads_left(LOAD, mvin) == 2
 
 
@@ -61,13 +61,10 @@ def a_copy_into_the_buffer_keeps_two_loads_apart():
 
 
 def a_fold_into_the_buffer_keeps_two_loads_apart():
-    assert _reads_left(LOAD, f'"pytorchsim.distributed_reduction"(%s, %m) <{{by = "arith.addf"}}> '
+    assert _reads_left(LOAD, f'"pytorchsim.distributed_reduction"(%s, %m) ({{\n'
+                             f'      ^bb0(%ca: f32, %cb: f32):\n        %cc = arith.addf %ca, %cb : f32\n'
+                             f'        "pytorchsim.yield"(%cc) : (f32) -> ()\n    }}) '
                              f': ({BUF}, {BUF}) -> ()') == 2
-
-
-def an_xlu_move_into_the_buffer_keeps_two_loads_apart():
-    assert _reads_left(LOAD, f'"pytorchsim_tpu.xlu_move"(%s, %m) <{{mode = "permute"}}>'
-                       f' : ({BUF}, {BUF}) -> ()') == 2
 
 
 def a_dot_into_init_keeps_two_loads_apart():
@@ -84,7 +81,6 @@ CASES = [an_upstream_store_keeps_two_loads_apart,
          an_mvin_into_the_buffer_keeps_two_loads_apart,
          a_copy_into_the_buffer_keeps_two_loads_apart,
          a_fold_into_the_buffer_keeps_two_loads_apart,
-         an_xlu_move_into_the_buffer_keeps_two_loads_apart,
          a_dot_into_init_keeps_two_loads_apart,
          an_upstream_store_keeps_two_strided_loads_apart]
 

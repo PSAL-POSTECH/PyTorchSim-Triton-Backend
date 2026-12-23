@@ -1,6 +1,6 @@
 """A kernel writes the Misc unit's unpack_lo by its encoding (v.iv 2, imm 8); the compiler enforces the
 layout it names, lanes on axis 1 of an 8x128 tile, and passes the encoding through. Pins the
-#ttg.blocked layout in 01-ttir, its two pins in 04-anchored and one vcix.v.iv in 10-lowered, no
+#ttg.blocked layout in 01-ttir, its two pins in 04-anchored and one vcix.v.iv in 4-codegen, no
 crossing. Row i of the result is the low (even i) or high (odd i) bf16 of row i // 2, as an f32's bits."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
@@ -16,7 +16,7 @@ def kernel():
     def vcix_lane_layout_kernel(x_ptr, o_ptr, M: tl.constexpr, N: tl.constexpr):
         offs = tl.arange(0, M)[:, None] * N + tl.arange(0, N)[None, :]
         x = tl.load(x_ptr + offs)
-        y = pytorchsim.vcix("v.iv", opcode=2, imm=8, args=[x], layout=pytorchsim.lane_layout(1))
+        y = pytorchsim.vcix("v.iv", opcode=2, imm=8, args=[x], layout=pytorchsim.lane_layout((1, 0)))
         tl.store(o_ptr + offs, y)
 
     return vcix_lane_layout_kernel
@@ -41,8 +41,8 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "int32", (M, N)), Arg("o", OUT, "int32", (M, N))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
     rtol=0, atol=0,
-    expect_ir={"01-ttir.mlir": {"pytorchsim_extern.vcix": 1, "threadsPerWarp = [1, 128]": 1},
-               "04-anchored.mlir": {"pytorchsim_extern.vcix": 1, "pytorchsim_extern.layout_constraint": 2},
-               "08-transformed.mlir": {"pytorchsim_tpu.xlu_move": 0, "pytorchsim.distributed_reduction": 0},
-               "10-lowered.mlir": {"vcix.v.iv": 1}},
+    expect_ir={"passes/1-frontend/01-ttir.mlir": {"pytorchsim_extern.vcix": 1, "threadsPerWarp = [1, 128]": 1},
+               "passes/1-frontend/04-anchored.mlir": {"pytorchsim_extern.vcix": 1, "pytorchsim_extern.layout_constraint": 2},
+               "2-target-independent.mlir": {"pytorchsim.distributed_reduction": 0},
+               "4-codegen.mlir": {"vcix.v.iv": 1}},
 )

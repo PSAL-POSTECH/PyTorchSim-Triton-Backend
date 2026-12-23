@@ -1,4 +1,4 @@
-"""A JSON spec, as the Triton backend's pytorchsim_spec option carries it: the graph's on_chip and prefetch reach
+"""A JSON spec, as the Triton backend's pytorchsim_spec option carries it: the graph's on_chip reaches
 the KernelSpec as the file form states them; a field JSON_FIELDS does not name, or a bad index, is refused.
     python3 tests/passes/json_spec_cases.py        exit 0 iff every case holds"""
 import json
@@ -16,14 +16,14 @@ def _json(**kw):
     return json.dumps(dict(name="probe", signature=SIGNATURE, args=ARGS, grid=[1], **kw))
 
 
-def on_chip_and_prefetch_reach_the_spec_as_tuples():
-    spec = spec_from_json(_json(on_chip=[0, 2], prefetch=[1]))
-    assert spec.on_chip == (0, 2) and spec.prefetch == (1,), (spec.on_chip, spec.prefetch)
+def on_chip_reaches_the_spec_as_a_tuple():
+    spec = spec_from_json(_json(on_chip=[0, 2]))
+    assert spec.on_chip == (0, 2), spec.on_chip
 
 
-def a_spec_that_states_neither_keeps_nothing_on_chip_and_copies_nothing_ahead():
+def a_spec_that_states_none_keeps_nothing_on_chip():
     spec = spec_from_json(_json())
-    assert spec.on_chip == () and spec.prefetch == (), (spec.on_chip, spec.prefetch)
+    assert spec.on_chip == (), spec.on_chip
 
 
 def a_field_json_fields_does_not_name_is_refused():
@@ -35,21 +35,19 @@ def a_field_json_fields_does_not_name_is_refused():
     raise AssertionError("taken: on_chip_args")
 
 
-def an_index_past_the_arguments_or_a_prefetched_output_is_refused():
-    for bad, field in (({"on_chip": [3]}, "on_chip"), ({"prefetch": [2]}, "prefetch"),
-                       ({"on_chip": [1], "prefetch": [1]}, "prefetch")):
-        try:
-            spec_from_json(_json(**bad))
-        except ValueError as e:
-            assert f"KernelSpec.{field}" in str(e), e
-            continue
-        raise AssertionError(f"taken: {bad}")
+def an_index_past_the_arguments_is_refused():
+    try:
+        spec_from_json(_json(on_chip=[3]))
+    except ValueError as e:
+        assert "KernelSpec.on_chip" in str(e), e
+        return
+    raise AssertionError("taken: on_chip=[3]")
 
 
-CASES = [on_chip_and_prefetch_reach_the_spec_as_tuples,
-         a_spec_that_states_neither_keeps_nothing_on_chip_and_copies_nothing_ahead,
+CASES = [on_chip_reaches_the_spec_as_a_tuple,
+         a_spec_that_states_none_keeps_nothing_on_chip,
          a_field_json_fields_does_not_name_is_refused,
-         an_index_past_the_arguments_or_a_prefetched_output_is_refused]
+         an_index_past_the_arguments_is_refused]
 
 if __name__ == "__main__":
     failed = 0

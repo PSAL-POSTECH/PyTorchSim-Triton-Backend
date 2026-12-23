@@ -49,7 +49,7 @@ this file keeps its own index math to a bare `tl.arange` so the only two
 
 MEASURED
 --------
-01-ttir.mlir, the whole assert population:
+passes/1-frontend/01-ttir.mlir, the whole assert population:
     tt.assert %0, "n must be positive" : i1
     tt.assert %1, "no nans" : tensor<128xi1>
 
@@ -76,7 +76,7 @@ composite pipeline leaves it at): 01-structured and 02-unstructured carry
 2 cf.assert -- the converter ran, and its output survives to the end. Forced
 off:
     triton-shared-opt --triton-arith-to-linalg='tensor-ptr-to-linalg=true \\
-        assert-to-cf=false' work/assert_ops_kernel/01-ttir.mlir
+        assert-to-cf=false' work/assert_ops_kernel/passes/1-frontend/01-ttir.mlir
 exits 0 with both `tt.assert` verbatim and zero cf.assert -- the pass simply
 declared them legal, TritonArithToLinalgPass.cpp:185-187
 `if (!assertToCf) { target.addLegalOp<triton::AssertOp>(); }`.

@@ -89,7 +89,7 @@ SPEC = KernelSpec(
     reference=reference,
     make_inputs=make_inputs,
     expect="refuse",
-    expect_stop=Stop("transform", Reason.FILL_VARIES),
+    expect_stop=Stop("target-independent", Reason.FILL_VARIES),
     expect_why="the gather's `other` is a single value that _empty_read_mask_carriers "
                "splats; a per-element fill has no correct scalar to reduce to, "
                "and choosing one would be silently wrong.",

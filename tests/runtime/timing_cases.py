@@ -1,6 +1,6 @@
-"""What the timing devices hand TOGSim: no compute tile overlaps the next, each gem5 dump's committed
+"""What the timing devices hand TOGSim: each gem5 dump's committed
 micro-ops as an Issue row, every call's dump of each tile by the (tile, call) it names at row
-tile + tiles * call less its call's empty sample, the grid in the order of the parallel axes.
+tile + tiles * call, the grid in the order of the parallel axes.
     python3 tests/runtime/timing_cases.py        exit 0 iff every case holds"""
 import json
 import os
@@ -22,13 +22,6 @@ system.cpu.commitStats0.numInsts                 1                       # Numbe
 system.cpu.commitStats0.numOps                   {ops}                       # Number of ops (including micro ops) committed (thread level) (Count)
 ---------- End Simulation Statistics   ----------
 """
-
-
-def _overlap_none():
-    from pytorchsim_triton_compiler.togsim import build_tog as bt
-    from pytorchsim_triton_compiler.togsim import cycle_table as ct
-    got = {t: ct.overlap_offset(t, 256) for t in bt.COMPUTE_TYPE_NAME}
-    return all(v is None for v in got.values()), got
 
 
 def _issue_rows():
@@ -96,13 +89,6 @@ def _keyed_not_positional():
     return cycles == [1055, 2210, 483, 1999], cycles
 
 
-def _empty_sample_taken_off():
-    """A call's empty sample (tile EDGE_TILE) is taken off every tile of that call, and is no row itself."""
-    e = gs.EDGE_TILE
-    cycles, windows = _measure_on([(e, 0, 6), (0, 0, 1055), (1, 0, 2210), (e, 1, 7), (0, 1, 483), (1, 1, 1999)])
-    return cycles == windows == [1049, 2204, 476, 1992], (cycles, windows)
-
-
 def _partial_call_refused():
     """Three dumps cannot be two whole calls of two tiles: refused, naming what is missing."""
     return _refused([(0, 0, 1055), (1, 0, 2210), (0, 1, 483)], "missing (tile, call) [(1, 1)]")
@@ -143,10 +129,9 @@ def _shape_args_carry_the_integer_scalars():
     return got == [[3, 4, 7, 9], [5, 6, 2, 1]], got
 
 
-CASES = {"overlap_offset_none_for_every_type": _overlap_none, "issue_row_per_dump": _issue_rows,
+CASES = {"issue_row_per_dump": _issue_rows,
          "gem5_hands_on_every_call_in_row_order": _every_call_in_row_order,
          "gem5_keys_dumps_by_tile_and_call": _keyed_not_positional,
-         "gem5_takes_the_empty_sample_off": _empty_sample_taken_off,
          "gem5_refuses_a_partial_call": _partial_call_refused,
          "gem5_refuses_a_duplicate_dump": _duplicate_refused,
          "gem5_refuses_an_unexpected_tile": _unexpected_tile_refused,

@@ -1,4 +1,4 @@
-"""pytorchsim-verify-spad-containment: an access past its own buffer's slot (need_per_lane, one
+"""pytorchsim-verify-scratchpad-containment: an access past its own buffer's slot (need_per_lane, one
 lane's share) is refused whatever sits beside it; one whose range is not static is counted unknown.
     python3 tests/passes/spad_containment_cases.py        exit 0 iff every case holds"""
 import os
@@ -6,13 +6,15 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler.driver import machine  # noqa: E402
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.codegen import codegen  # noqa: E402
+from pytorchsim_triton_compiler.contract import machine  # noqa: E402
+from pytorchsim_triton_compiler.contract.stage_error import StageError  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.passes import lower  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.codegen import lower_file  # noqa: E402
 
 pytorchsim.register()
 T = machine.subtarget()
@@ -33,24 +35,25 @@ def _func(args, body, allocs, extra=""):
 
 def _lowered(text, **kw):
     """`text` through TO_LLVM; the refusal's message, or None when it lowered."""
-    from pytorchsim_triton_compiler.passes.analysis import verify_spad_containment as chk
+    from pytorchsim_triton_compiler.pipeline.common import verify_scratchpad_containment as chk
     with tempfile.TemporaryDirectory() as d:
         src, out = os.path.join(d, "in.mlir"), os.path.join(d, "out.mlir")
         with open(src, "w") as f:
             f.write(text)
         try:
-            lower.to_llvm(src, out, subtarget=T, **kw)
-        except chk.SpadOverrun as e:
+            lower_file(src, out, subtarget=T, **kw)
+        except StageError as e:
+            assert isinstance(e.__cause__, chk.ScratchpadOverrun), e
             return str(e)
     return None
 
 
 def _audit(text):
-    from pytorchsim_triton_compiler.passes.analysis import verify_spad_containment as chk
+    from pytorchsim_triton_compiler.pipeline.common import verify_scratchpad_containment as chk
     with _ctx(), ir.Location.unknown():
         m = ir.Module.parse(text)
         assert m.operation.verify()
-        a = chk.audit(m, T.vector_lanes, T)
+        a = chk.audit(m, T.vector_lanes)
         return a.checked, len(a.unknown), [(w, lo, hi, s) for _, w, lo, hi, s in a.outside]
 
 
@@ -66,8 +69,27 @@ def a_vector_past_its_lanes_share_is_refused_whatever_follows_it():
         assert got is not None and "[0, 128)" in got and "slot of 64" in got, (allocs, got)
 
 
+def a_strided_access_past_its_slot_is_refused_before_the_tpu_layer_lowers_it():
+    """The tpu layer runs the check just before its strided passes; lowered, the access is no range the check reads,
+    and the togsim.access record they leave is none to bound."""
+    from pytorchsim_triton_compiler.pipeline.common import verify_scratchpad_containment as chk
+    from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_strided_load, lower_strided_store
+    from pytorchsim_triton_compiler.pipeline.target_specific.tpu.compiler import TpuTarget
+    order = TpuTarget.PASSES
+    assert order.index(chk) + 1 == order.index(lower_strided_load) == order.index(lower_strided_store) - 1, order
+    load = (f'    %v = "pytorchsim.strided_load"(%a, %c0, %c0) <{{count = 32 : i64, stride = 16 : i64}}> : '
+            f"({_TILE}, index, index) -> vector<32xf32>")
+    text = _func("", load, [("a", _TILE)])
+    assert _audit(text)[2], _audit(text)
+    with _ctx(), ir.Location.unknown():
+        m = ir.Module.parse(text)
+        lower_strided_load.run(m)
+        assert "togsim.access" in str(m) and "pytorchsim.strided" not in str(m)
+        assert not chk.audit(m, T.vector_lanes).outside
+
+
 def a_cut_of_a_checked_kernel_is_lowered_unchecked():
-    """Breaks if the cycle binary's or the no-records build's lower (checked=False) runs the check its
+    """Breaks if the cycle binary's lower (checked=False) runs the check its
     kernel's own lower already ran: the same overrun lowers there."""
     store = f"    vector.store %v, %a[%c0, %c0] : {_TILE}, vector<32xf32>"
     assert _lowered(_func("%v: vector<32xf32>", store, [("a", _TILE)]), checked=False) is None
@@ -123,7 +145,7 @@ def a_transfers_footprint_is_the_dmas_own_walk_of_its_descriptor():
     tx = ('    %at = arith.constant {at} : index\n'
           '    "pytorchsim.transfer"(%d, %c0, %a, %at, %c0) <{{direction = #pytorchsim<direction load>, '
           'dram_arg = 0 : i64, '
-          'dram_stride = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}> : '
+          'dram_strides = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}> : '
           f'(memref<4096xf32>, index, {deep}, index, index) -> ()')
     assert _audit(_func("%d: memref<4096xf32>", tx.format(at=0), [("a", deep)])) == (1, 0, [])
     got = _audit(_func("%d: memref<4096xf32>", tx.format(at=16), [("a", deep)]))[2]
@@ -167,38 +189,40 @@ def a_masked_access_moves_what_its_mask_says_so_it_is_unknown_not_refused():
 
 
 def the_footprint_walks_the_descriptor_the_encoder_packs():
-    """sram_footprints and _emit_direct take a transfer's descriptor and sram indices from one helper,
-    lower_dma._direct: a change there reaches the packed slots and the footprint alike. Before, the
+    """sram_footprints and _build_direct take a transfer's descriptor and sram indices from one helper,
+    descriptor.direct: a change there reaches the packed slots and the footprint alike. Before, the
     footprint re-spelled _four_dims' arguments and the address beside the encoder's."""
-    from pytorchsim_triton_compiler.targets.tpu import lower_dma as L
-    from pytorchsim_triton_compiler.passes.conversion import transfers_to_dma
-    from pytorchsim_triton_compiler.passes.analysis import verify_spad_containment as chk
+    from pytorchsim_triton_compiler.support import descriptor as D
+    from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_dma as L
+    from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_transfer
+    from pytorchsim_triton_compiler.pipeline.common import verify_scratchpad_containment as chk
     deep = "memref<256x16xf32, 1>"
     text = _func("%d: memref<4096xf32>",
                  '    "pytorchsim.transfer"(%d, %c0, %a, %c0, '
                  '%c0) <{direction = #pytorchsim<direction load>, dram_arg = 0 : '
-                 'i64, dram_stride = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, '
+                 'i64, dram_strides = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, '
                  f'0, 0>}}> : (memref<4096xf32>, index, {deep}, index, index) -> ()', [("a", deep)])
-    direct, pack = L._direct, L._pack_desc
+    direct, pack = D.direct, L._pack_desc
     packed, seen = [], []
 
     def wide(tx):
         d4, sidx = direct(tx)
         return d4._replace(spad=[2 * x for x in d4.spad]), sidx
 
-    def record(shape4, dram4, spad4, *a, **k):
-        packed.append(list(spad4))
-        return pack(shape4, dram4, spad4, *a, **k)
+    def record(shape4, dram4, scratchpad4, *a, **k):
+        packed.append(list(scratchpad4))
+        return pack(shape4, dram4, scratchpad4, *a, **k)
     try:
         L._pack_desc = record
         for use in (direct, wide):
-            L._direct = use
+            D.direct = L.direct = use
             with _ctx(), ir.Location.unknown():
                 m = ir.Module.parse(text)
-                seen.append([w[1:] for w in chk.audit(m, T.vector_lanes, T).outside])
-                transfers_to_dma.run(m, vectorlane=T.vector_lanes, subtarget=T)
+                seen.append([w[1:] for w in chk.audit(m, T.vector_lanes).outside])
+                lower_transfer.run(m, vectorlane=T.vector_lanes, subtarget=T)
     finally:
-        L._direct, L._pack_desc = direct, pack
+        D.direct = L.direct = direct
+        L._pack_desc = pack
     assert packed[1] == [2 * x for x in packed[0]] and packed[0] != packed[1], packed
     assert seen[0] == [] and seen[1] and seen[1][0][3] == 128 < seen[1][0][2], seen
 
@@ -213,23 +237,24 @@ def the_counts_reach_the_stage_log():
         with open(src, "w") as f:
             f.write(_func("%v: vector<16xf32>, %i: index", known + late, [("a", _TILE)]))
         lines = []
-        lower.to_llvm(src, out, subtarget=T, log=lines.append)
-    said = [x for x in lines if "verify-spad-containment" in x]
-    assert said == ["[lower] pytorchsim-verify-spad-containment: 1 access(es) inside their "
+        lower_file(src, out, subtarget=T, log=lines.append)
+    said = [x for x in lines if "verify-scratchpad-containment" in x]
+    assert said == ["[target-specific] pytorchsim-verify-scratchpad-containment: 1 access(es) inside their "
                     "slot, 1 unknown, 0 outside"], lines
 
 
 def the_check_runs_in_to_llvm_after_the_last_access_is_made_and_before_buffers_are_placed():
-    """It is materialize-spad-buffers' precondition; that pass follows the last one that makes an access."""
-    from pytorchsim_triton_compiler.passes.transforms import (
-        lower_runtime_attributes, materialize_spad_buffers)
-    from pytorchsim_triton_compiler.passes.analysis import verify_spad_containment
-    assert verify_spad_containment not in lower.TO_LLVM, lower.TO_LLVM
-    assert (lower.TO_LLVM.index(lower_runtime_attributes)
-            < lower.TO_LLVM.index(materialize_spad_buffers))
+    """It is materialize-scratchpad-buffers' precondition; that pass follows the last one that makes an access."""
+    from pytorchsim_triton_compiler.pipeline.common import materialize_scratchpad_buffers
+    from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_runtime_attributes
+    from pytorchsim_triton_compiler.pipeline.common import verify_scratchpad_containment
+    assert verify_scratchpad_containment not in codegen().PASSES, codegen().PASSES
+    assert (codegen().PASSES.index(lower_runtime_attributes)
+            < codegen().PASSES.index(materialize_scratchpad_buffers))
 
 
 CASES = [a_vector_past_its_lanes_share_is_refused_whatever_follows_it,
+         a_strided_access_past_its_slot_is_refused_before_the_tpu_layer_lowers_it,
          a_cut_of_a_checked_kernel_is_lowered_unchecked,
          a_vector_inside_its_lanes_share_lowers,
          a_one_element_buffer_holds_a_vector_of_one_and_not_two,

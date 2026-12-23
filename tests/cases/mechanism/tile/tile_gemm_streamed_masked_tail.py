@@ -1,6 +1,6 @@
 """A dot whose block is wider than its matrix (N = 768 in a block of 1024), B masked to zeros past N.
 The matrix unit walks all 4 N pairs at fixed trip counts, so values are right and the dead pair is
-paid for; a run-time trip count from the load's clamp would make 09-custom's scf.for count 1."""
+paid for; a run-time trip count from the load's clamp would make 3-target-specific's scf.for count 1."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))))
@@ -51,5 +51,5 @@ SPEC = KernelSpec(
     args=[Arg("a", IN, "float32", (M, K)), Arg("b", IN, "float32", (K, N)),
           Arg("c", OUT, "float32", (M, N))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=2e-2, atol=2e-2,
-    expect_ir={"09-custom.mlir": {"scf.for": 0}},
+    expect_ir={"3-target-specific.mlir": {"scf.for": 0}},
 )

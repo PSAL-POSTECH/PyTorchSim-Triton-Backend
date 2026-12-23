@@ -45,5 +45,5 @@ SPEC = KernelSpec(
     constexprs={"K": K, "S": S, "BM": BM, "BC": BC},
     args=[Arg("x", IN, "float32", ((BM - 1) * S + BC,)), Arg("o", OUT, "float32", (BM * BC,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    expect_ir={"07-regularized.mlir": {"tts.gather": 0, "tts.load": 1}},
+    expect_ir={"1-frontend.mlir": {"tts.gather": 0, "tts.load": 1}},
 )

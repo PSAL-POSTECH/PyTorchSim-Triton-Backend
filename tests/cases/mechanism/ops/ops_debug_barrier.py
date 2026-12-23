@@ -4,7 +4,7 @@ WHAT IT PINS. `pipeline._drop_noops`, its `ttg.barrier` half. Without it stage 3
 not run at all -- the linalg lowering has never heard of the `ttg` dialect, so the
 parse dies:
 
-    02-ttclean.mlir:78:5: error: Dialect `ttg' not found for custom op
+    passes/1-frontend/02-ttclean.mlir:78:5: error: Dialect `ttg' not found for custom op
     'ttg.barrier'
 
 WHERE IT CAME FROM. Not written for this file -- found running PyTorchSim's

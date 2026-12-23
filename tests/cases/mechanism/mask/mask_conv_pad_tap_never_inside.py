@@ -77,5 +77,5 @@ SPEC = KernelSpec(
           Arg("k", IN, "float32", (C * TAPS * TAPS,)),
           Arg("o", OUT, "float32", (N * H * W * C,))],
     grid=(N * H * W // XBLOCK,), reference=reference, make_inputs=make_inputs,
-    expect_ir={"07-regularized.mlir": {"tts.gather": 0}},
+    expect_ir={"1-frontend.mlir": {"tts.gather": 0}},
 )

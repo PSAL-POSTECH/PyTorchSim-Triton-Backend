@@ -15,9 +15,6 @@ def TritonGPUPyTorchSimAnchorLayouts : Pass<"tritongpu-pytorchsim-anchor-layouts
     Option<"targetDialect", "target", "std::string", "\"\"",
            "the target's dialect, whose cross-lane folds (dialect/src/targets.cmake FOLDS) say which "
            "reduces stay on the lanes">,
-    Option<"transposedWeights", "transposed-weights", "bool", "false",
-           "the matrix unit pushes weights transposed (vmatpush.xpose): a dot's B that is a transposed tile "
-           "keeps its K on the lanes, the layout it had before the transpose">,
   ];
 }
 

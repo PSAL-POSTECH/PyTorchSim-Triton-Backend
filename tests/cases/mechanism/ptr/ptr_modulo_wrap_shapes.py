@@ -68,7 +68,7 @@ tts.load ops -- `shape:` is the wrap list)
   scalar had been parked on dim 0 with nowhere else to go.
       $PYTORCHSIM_COMPILE_TRITON_SHARED_OPT --triton-to-structured \
           --debug-only=triton-ptr-analysis \
-          work/ptr_modulo_wrap_shapes_kernel/01-ttir.mlir -o /dev/null
+          work/ptr_modulo_wrap_shapes_kernel/passes/1-frontend/01-ttir.mlir -o /dev/null
       ptr_modulo_wrap_shapes.py:102:21: warning: PtrAnalysis: allowing adding
       pointer state with modulo in dim 0 to another pointer state with offset
       in dim 0. ... it WILL LEAD TO WRONG COMPILATION RESULTS.

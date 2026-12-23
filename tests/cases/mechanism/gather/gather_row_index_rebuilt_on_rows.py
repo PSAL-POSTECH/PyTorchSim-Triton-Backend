@@ -50,5 +50,5 @@ SPEC = KernelSpec(
     reference=reference,
     make_inputs=make_inputs,
     rtol=0, atol=0,
-    expect_ir={"06-linalg.mlir": {"sizes = array<i64: 4, 128>": 1, "sizes = array<i64: 512>": 1}},
+    expect_ir={"passes/1-frontend/06-linalg.mlir": {"sizes = array<i64: 4, 128>": 1, "sizes = array<i64: 512>": 1}},
 )

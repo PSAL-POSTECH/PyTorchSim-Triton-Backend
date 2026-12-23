@@ -7,31 +7,30 @@ from . import cp_model
 
 MANIFEST = "kernel.json"
 
-FORMAT = 14
-"""14: no buffer ids (no copy node's `held_buffer`, no `on_chip.buffers`), and no `skippable_dmas` in tile_types.json; 12: the driver is a static Linux program (musl), no longer newlib for pk; 11: `on_chip`; 10: `spad_bytes_per_lane`, and each copy node's; 9: `copy_nodes`; 8: runtime attributes streamed as record files, their `table_hash`, the build's `widths`;
-7: `runtime_attributes`; 6: no `run`; 5 made `subtarget` the machine file's keys and `file`, 4 named the
-accelerator in `run`, 3 added `run`."""
-
-COPY_NODES = "copy_nodes"
-"""The TOGs a launch runs before the kernel's, in order, each {arg, bytes, spad_bytes_per_lane, tog_so}: a copy
-node loads argument `arg` whole, and the kernel's TOG loads none of it (an operand the kernel holds, or a
-prefetched input, KernelSpec.prefetch)."""
+FORMAT = 17
+"""The kernel.json format this compiler reads and writes: a manifest of another format is refused."""
 
 GATHER_POSITIONS = "gather_positions"
 """What turns each gather's (or scatter's) index snapshot into the positions its TOG Desc reads (togsim::Offsets),
-one {id, trips, dims, strides, axis, scale} per G runtime attribute the TOG stage stated: element i of the tile
-(row-major over `dims`) sits at sum_k strides_k * i_k + scale * row[i_axis] past the DMA's offset (`axis` -1:
-row[i], the snapshot one entry per element). `scale` is an int, or {attribute, casts}: the rank-0 runtime
-attribute the run reads it from, or {scalar, casts}: the kernel's scalar argument of that name, its value the
-launch's (scalar_value), each through apply_casts. Not in the hashed runtime_attributes table: the records
-ELF writes the raw snapshot, and the launch writes the positions (gather_positions)."""
+one {id, trips, dims, strides, axis, offset_stride} per G runtime attribute the TOG stage stated: element i of
+the tile (row-major over `dims`) sits at sum_k strides_k * i_k + offset_stride * row[i_axis] past the DMA's offset
+(`axis` -1: row[i], the snapshot one entry per element). `offset_stride` is an int, or {attribute, casts}: the
+rank-0 runtime attribute the run reads it from, or {scalar, casts}: the kernel's scalar argument of that name,
+its value the launch's (scalar_value), each through apply_casts. Not in the hashed runtime_attributes table: the records
+ELF writes the raw snapshot, and the TOGSim input step writes the positions (runtime/togsim_input.py)."""
 
 ON_CHIP = "on_chip"
-"""What the TOG takes the graph to keep in the scratchpad, {args}: KernelSpec.on_chip's and KernelSpec.prefetch's
-arguments, which the TOG moves none of."""
+"""What the TOG takes the graph to keep in the scratchpad, {args}: KernelSpec.on_chip's arguments, which the TOG
+moves none of."""
 
-SPAD = "spad_bytes_per_lane"
-"""The ELF's .spad section, the bytes per lane its work-items hold in the scratchpad at once: what every
+HOST_CPU = "host_cpu"
+"""The CPU a host binary was built for, {model, features}: it is native code and runs only where the features are."""
+
+EXECUTABLES = ("elf", "host_binary")
+"""The artifact a codegen's run makes for a device to launch: the RISC-V ELF, or the host codegen's native binary."""
+
+SCRATCHPAD = "scratchpad_bytes_per_lane"
+"""The ELF's .spad section, the bytes per lane its programs hold in the scratchpad at once: what every
 dispatch of the kernel's TOG states as its `.spad`."""
 
 MACHINE_CONFIG = "machine.yml"
@@ -93,14 +92,14 @@ def grid3(grid):
 
 def launch_shape(manifest, grid=None):
     """The grid (the launch's, else the manifest's default) as a TOG is run with it, the head of
-    shape_args: one extent per parallel axis, in the order of abi.parallel_axes, outermost first -- the
+    shape_args: one size per parallel axis, in the order of abi.parallel_axes, outermost first -- the
     order its grid loops read them in."""
     extent = dict(zip("xyz", grid3(manifest["grid"] if grid is None else grid)))
     return [extent[a] for a in manifest["abi"]["parallel_axes"]]
 
 
 def refuse_grid_past_bound(manifest, grid):
-    """Refuse a launch `grid` the compile did not assume: an axis past the extent kernel.json's
+    """Refuse a launch `grid` the compile did not assume: an axis past the size kernel.json's
     grid_bound says its program ids were bounded by, an axis the TOG has no loop over that is not 1,
     or a program id the dma_index_key cannot name. Returns `grid` padded to three axes."""
     got = grid3(grid)
@@ -117,13 +116,13 @@ def refuse_grid_past_bound(manifest, grid):
 
 
 def launch_scalars(scalars):
-    """The entries of a manifest's `scalars` a TOG is handed after the grid extents: every integer
-    parameter, in signature order. A float is never an extent, offset or bound."""
+    """The entries of a manifest's `scalars` a TOG is handed after the grid sizes: every integer
+    parameter, in signature order. A float is never a size, offset or bound."""
     return [s for s in scalars if s["ctype"] not in FLOAT_CTYPES]
 
 
 def shape_args(manifest, values=None, grid=None):
-    """What a TOG is run with (shape_args, tog_shape_args.txt): launch_shape (or `grid`, one extent per
+    """What a TOG is run with (shape_args, tog_shape_args.txt): launch_shape (or `grid`, one size per
     parallel axis), then the value of every launch_scalars parameter -- `values` by name, else the
     manifest's defaults. A launch refuses its grid first (refuse_grid_past_bound); this does not."""
     ext = launch_shape(manifest) if grid is None else [int(g) for g in grid]
@@ -161,7 +160,7 @@ TOG's attributes read."""
 
 RUNTIME_ATTRIBUTE_WRITE = "pytorchsim_runtime_attribute_write"
 """The wrapper's function a record is written by: (uint32 id, data, uint64 nbytes), data the record's
-extents (rank i64) then its values row-major."""
+sizes (rank i64) then its values row-major."""
 
 RUNTIME_ATTRIBUTE_TABLE_HASH = "pytorchsim_runtime_attribute_table_hash"
 """The wrapper's uint64 the record file's header states: the hash of the lowered module's attribute table."""
@@ -264,12 +263,6 @@ def splittable(manifest):
     return not any(a["role"] == "inout" for a in manifest["args"])
 
 
-def _prefetch_list(graph_prefetch):
-    """KernelSpec.graph_prefetch as the manifest states it: a list, or None (a manifest without it too)
-    for the compiler's own choice."""
-    return None if graph_prefetch is None else list(graph_prefetch)
-
-
 def disagreements(manifest, spec):
     """Every question BOTH sides answer, asked of both."""
     return [what for what, mine, theirs in (
@@ -281,7 +274,6 @@ def disagreements(manifest, spec):
                   [a.numel for a in spec.args]),
         ("writable", [a["name"] for a in writable(manifest)],
                      [a.name for a in spec.outputs()]),
-        ("graph_prefetch", [manifest.get("graph_prefetch")], [_prefetch_list(spec.graph_prefetch)]),
     ) if list(mine) != list(theirs)]
 
 
@@ -337,16 +329,16 @@ def source_names(spec, numbers):
     return [spec.args[params[n][1]].name for n in numbers]
 
 
-def describe(spec, subtarget, kernel_addr, artifacts, spad_bytes_per_lane, runtime_attributes=None,
-             widths=None, grid_bound=None):
-    """The manifest for one compiled kernel, as a dict: `spad_bytes_per_lane` its ELF's .spad (SPAD);
+def describe(spec, subtarget, kernel_addr, artifacts, scratchpad_bytes_per_lane, runtime_attributes=None,
+             grid_bound=None):
+    """The manifest for one compiled kernel, as a dict: `scratchpad_bytes_per_lane` its ELF's .spad (Scratchpad);
     `runtime_attributes` the lowered module's attribute table, its hash and each attribute's `sources` (tensor
-    args); `widths` the spill decision the ELF was built at, which the cycle binary is held to; `grid_bound` the extent per
+    args); `grid_bound` the size per
     axis (None: unbounded) the compile assumed of a launch, whose default is `spec.grid`."""
     out = {
         "format": FORMAT,
         "name": spec.name,
-        SPAD: int(spad_bytes_per_lane),
+        SCRATCHPAD: int(scratchpad_bytes_per_lane),
         "grid": list(spec.grid),
         "grid_bound": None if grid_bound is None else list(grid_bound),
         "target": dict(subtarget.as_dict(), name=subtarget.name, file=subtarget.file),
@@ -356,43 +348,38 @@ def describe(spec, subtarget, kernel_addr, artifacts, spad_bytes_per_lane, runti
         "abi": {"parallel_axes": list(spec.parallel_axes),
                 "kernel_addr": list(kernel_addr)},
         "artifacts": {k: v for k, v in artifacts.items() if v},
-        "graph_prefetch": _prefetch_list(spec.graph_prefetch),
     }
-    if widths is not None:
-        out["widths"] = widths
     if runtime_attributes:
         attributes = [dict(a, sources=source_names(spec, a["sources"])) for a in runtime_attributes["attributes"]]
         out["runtime_attributes"] = dict(runtime_attributes, attributes=attributes)
     return out
 
 
-def write(workdir, spec, subtarget, kernel_addr, artifacts, spad_bytes_per_lane, runtime_attributes=None,
-          widths=None, grid_bound=None):
-    """Write the manifest and the model's machine.yml into `workdir`; return the manifest's path."""
+def write(workdir, spec, subtarget, kernel_addr, artifacts, scratchpad_bytes_per_lane, runtime_attributes=None,
+          grid_bound=None, host_cpu=None):
+    """Write the manifest and the model's machine.yml into `workdir`; return the manifest's path. `host_cpu`
+    ({model, features}, contract/host_cpu.py) states the CPU a host binary was built for."""
     subtarget.write_model_yaml(os.path.join(workdir, MACHINE_CONFIG))
     artifacts = dict(artifacts, machine_config=MACHINE_CONFIG)
     path = os.path.join(workdir, MANIFEST)
-    with open(path, "w") as fh:
-        json.dump(describe(spec, subtarget, kernel_addr, artifacts, spad_bytes_per_lane, runtime_attributes,
-                           widths, grid_bound), fh, indent=2)
-        fh.write("\n")
+    manifest = describe(spec, subtarget, kernel_addr, artifacts, scratchpad_bytes_per_lane, runtime_attributes,
+                        grid_bound)
+    if host_cpu is not None:
+        manifest[HOST_CPU] = host_cpu
+    save(workdir, manifest)
     return path
 
 
-def copy_nodes(manifest):
-    """The manifest's COPY_NODES, none when it states none (a build without the TOG stage)."""
-    return list(manifest.get(COPY_NODES, ()))
+def save(workdir, manifest):
+    """Write `manifest` as the manifest of `workdir`."""
+    with open(os.path.join(workdir, MANIFEST), "w") as fh:
+        json.dump(manifest, fh, indent=2)
+        fh.write("\n")
 
 
-def set_copy_nodes(workdir, nodes):
-    """State `nodes` as the existing manifest's COPY_NODES, replacing what a previous TOG stage stated."""
-    _restate(workdir, COPY_NODES, list(nodes))
-
-
-def set_gather_positions(workdir, positions):
-    """State `positions` as the existing manifest's GATHER_POSITIONS, replacing what a previous TOG stage
-    stated."""
-    _restate(workdir, GATHER_POSITIONS, list(positions))
+def set_gather_positions(manifest, positions):
+    """State `positions` as `manifest`'s GATHER_POSITIONS, replacing what a previous TOG stage stated."""
+    manifest[GATHER_POSITIONS] = list(positions)
 
 
 def apply_casts(value, casts):
@@ -409,8 +396,8 @@ def apply_casts(value, casts):
     return value
 
 
-def gather_positions(entry, extents, rows, scale):
-    """(extents, values) of the positions attribute for one key: the snapshot's trip `extents` (its leading
+def gather_positions(entry, extents, rows, offset_stride):
+    """(sizes, values) of the positions attribute for one key: the snapshot's trip `extents` (its leading
     `trips`) then the tile's dims, and per trip row of `rows` (the raw snapshot, one row a trip, stacked) the
     position of each tile element, row-major (GATHER_POSITIONS); ObjectError where the snapshot's row is not
     the one `entry` states."""
@@ -425,7 +412,7 @@ def gather_positions(entry, extents, rows, scale):
     base = (np.array(strides, dtype=np.int64)[:, None] * coords).sum(axis=0)
     rows = np.asarray(rows, dtype=np.int64).reshape(math.prod(extents[:trips]), math.prod(row_shape))
     taken = rows[:, coords[axis]] if axis >= 0 else rows
-    return list(extents[:trips]) + list(dims), (base[None, :] + scale * taken).ravel()
+    return list(extents[:trips]) + list(dims), (base[None, :] + offset_stride * taken).ravel()
 
 
 def on_chip(manifest):
@@ -433,29 +420,14 @@ def on_chip(manifest):
     return manifest.get(ON_CHIP) or {"args": []}
 
 
-def set_on_chip(workdir, args):
-    """State `args` as the existing manifest's ON_CHIP, replacing what a previous TOG stage stated."""
-    _restate(workdir, ON_CHIP, {"args": list(args)})
+def set_on_chip(manifest, args):
+    """State `args` as `manifest`'s ON_CHIP, replacing what a previous TOG stage stated."""
+    manifest[ON_CHIP] = {"args": list(args)}
 
 
-def _restate(workdir, key, value):
-    """The existing manifest with `key` set to `value`, written back."""
-    got = read(workdir)
-    got[key] = value
-    with open(os.path.join(workdir, MANIFEST), "w") as fh:
-        json.dump(got, fh, indent=2)
-        fh.write("\n")
-
-
-def add_artifact(workdir, kind, relpath):
-    """Name one more output in an existing manifest, and return its path."""
-    got = read(workdir)
-    got.setdefault("artifacts", {})[kind] = relpath
-    path = os.path.join(workdir, MANIFEST)
-    with open(path, "w") as fh:
-        json.dump(got, fh, indent=2)
-        fh.write("\n")
-    return path
+def add_artifact(manifest, kind, relpath):
+    """Name one more output in `manifest`."""
+    manifest.setdefault("artifacts", {})[kind] = relpath
 
 
 def read(workdir):
@@ -468,7 +440,7 @@ def read(workdir):
         raise ObjectError(
             f"{path}: {e.strerror}. A kernel object carries its own manifest -- "
             f"a directory without one was not produced by a compile that "
-            f"reached the binary stage.")
+            f"reached the codegen step.")
     except json.JSONDecodeError as e:
         raise ObjectError(f"{path}: not valid JSON ({e})")
     if got.get("format") != FORMAT:
@@ -477,6 +449,14 @@ def read(workdir):
             f"{got.get('format')!r} and this compiler reads and writes format {FORMAT}. "
             f"Rebuild it: compile the kernel again, into an empty workdir or cache entry.")
     return got
+
+
+def executable(manifest):
+    """The kind of the one executable artifact (EXECUTABLES) `manifest` names, whichever codegen built it."""
+    got = [k for k in EXECUTABLES if k in manifest.get("artifacts", {})]
+    if len(got) != 1:
+        raise ObjectError(f"{manifest.get('name')}: names {len(got)} executable artifacts of {', '.join(EXECUTABLES)}")
+    return got[0]
 
 
 def artifact(workdir, kind, required=True, manifest=None):

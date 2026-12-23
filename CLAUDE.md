@@ -40,7 +40,7 @@ One iteration:
    on that issue if it is open, and stop; the next run takes the next group.
 2. **Explain before changing anything.** Set the simulated time's parts (TOGSim units' busy cycles, DMA, gem5 tile
    cycles, launches: the report's results.json, logs/ and each kernel's `ir/<workload>/<dir>/` — `togsim.json` for
-   every unit's active and idle cycles, `08-transformed.mlir` for its ops — in the run's `<suite>-validation-<sha>`
+   every unit's active and idle cycles, `2-target-independent.mlir` for its ops — in the run's `<suite>-validation-<sha>`
    artifact) beside the
    measured ones (the table's columns: kernel_us, compute_us, dma, lead_in_ns, ...). Name which part disagrees and
    why, citing a log line, a number from an artifact, or `file:line`. If the artifacts cannot answer it, say what

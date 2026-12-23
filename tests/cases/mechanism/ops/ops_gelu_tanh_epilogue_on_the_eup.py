@@ -1,11 +1,12 @@
 """gemma's MLP gate, gelu_tanh(g) * (A @ B) in bf16, run as the GEMM's epilogue at its pops: the gelu's tanh pushed
-to the EUP where its sf.vc.v.iv was. Breaks if an epilogue's tanh goes back to its sf.vc.v.iv (the counts), or the
-push's field is lost or the pops of the EUP and the MXU cross (the values)."""
+to the EUP where its sf.vc.v.iv was, its loop of two trips pipelined one deep (each push and pop twice). Breaks if an
+epilogue's tanh goes back to its sf.vc.v.iv (the counts), or the push's field is lost or the pops of the EUP and the
+MXU cross (the values)."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 M, N, K = 128, 128, 256
 BM, BN, BK = 128, 128, 128
-EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 2, '"llvm.riscv.sf.vc.v.x.se"': 2, '"vcix.v.iv"': 0}
+EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 4, '"llvm.riscv.sf.vc.v.x.se"': 4, '"vcix.v.iv"': 0}
 
 
 def kernel():
@@ -57,5 +58,6 @@ SPEC = KernelSpec(
     args=[Arg("a", IN, "bfloat16", (M, K)), Arg("b", IN, "bfloat16", (K, N)), Arg("g", IN, "bfloat16", (M, N)),
           Arg("c", OUT, "bfloat16", (M, N))],
     grid=(M // BM, N // BN), reference=reference, make_inputs=make_inputs, rtol=2e-2, atol=2e-2,
-    expect_ir={"09-custom.mlir": EUP_COUNTS},
+    expect_ir={"3-target-specific.mlir": {k: v for k, v in EUP_COUNTS.items() if "riscv" not in k and "vcix" not in k},
+               "4-codegen.mlir": {k: v for k, v in EUP_COUNTS.items() if "riscv" in k or "vcix" in k}},
 )

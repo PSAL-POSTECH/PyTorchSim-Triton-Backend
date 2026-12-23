@@ -5,13 +5,13 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from mlir.passmanager import PassManager  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
 pytorchsim.register()
 
@@ -30,7 +30,7 @@ def _transfer(kind, sram, sram_t, extra="", index=None):
         extra += ", offset_stride = 1 : i64"
     res = " -> tensor<64xf32>" if sram_t.startswith("tensor") else " -> ()"
     return (f'"pytorchsim.transfer"({operands}) <{{direction = #pytorchsim<direction {kind}>, '
-            f"dram_arg = 0 : i64, dram_stride = [1]{extra}, {seg}}}> : ({types}){res}")
+            f"dram_arg = 0 : i64, dram_strides = [1]{extra}, {seg}}}> : ({types}){res}")
 
 
 def _loop(body):
@@ -95,14 +95,10 @@ def dot_accumulates_into_init_keeps_the_store_inside():
 
 
 def a_fold_into_a_buffer_keeps_the_load_inside():
-    m = _licm(_loop(f'    "pytorchsim.distributed_reduction"(%s, %m) <{{by = "arith.addf"}}> '
+    m = _licm(_loop(f'    "pytorchsim.distributed_reduction"(%s, %m) ({{\n'
+                    f'      ^bb0(%ca: f32, %cb: f32):\n        %cc = arith.addf %ca, %cb : f32\n'
+                    f'        "pytorchsim.yield"(%cc) : (f32) -> ()\n    }}) '
                     f': ({BUF}, {BUF}) -> ()\n' + LOAD_M))
-    assert _in_loop(m, "affine.vector_load"), m
-
-
-def an_xlu_move_into_a_buffer_keeps_the_load_inside():
-    m = _licm(_loop(f'    "pytorchsim_tpu.xlu_move"(%s, %m) <{{mode = "permute"}}>'
-                    f' : ({BUF}, {BUF}) -> ()\n' + LOAD_M))
     assert _in_loop(m, "affine.vector_load"), m
 
 
@@ -185,7 +181,6 @@ CASES = [a_direction_is_the_enum_load_or_store_and_nothing_else,
          copy_reading_a_buffer_lets_its_load_leave,
          dot_accumulates_into_init_keeps_the_store_inside,
          a_fold_into_a_buffer_keeps_the_load_inside,
-         an_xlu_move_into_a_buffer_keeps_the_load_inside,
          unused_tensor_mvin_survives_canonicalize,
          twin_tensor_mvins_are_not_merged,
          unused_tensor_dot_and_copy_survive,

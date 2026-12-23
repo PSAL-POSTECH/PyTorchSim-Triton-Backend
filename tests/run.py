@@ -71,19 +71,23 @@ sys.path.insert(0, HERE)
 # compiler supplying half of it was a second place the machine was stated.
 import suite_target  # noqa: E402
 os.environ.setdefault("PYTORCHSIM_COMPILE_TARGET", suite_target.NAME)
-from pytorchsim_triton_compiler.driver.stage import ExpectIrMismatch  # noqa: E402
+from pytorchsim_triton_compiler.contract.stage_error import ExpectIrMismatch  # noqa: E402
+from pytorchsim_triton_compiler.contract import failure  # noqa: E402
+from pytorchsim_triton_compiler.contract.stop import Reason  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import target_specific  # noqa: E402
 #: The bar, tracked in git so every branch inherits one. See the module
 #: docstring for why this is committed rather than kept per-machine.
-def baseline_path():
-    """The record for the machine being compiled for, by that subtarget's name.
+def baseline_path(target=None):
+    """The record for the machine being compiled for, by that subtarget's name; a run that chose a target (--target)
+    has the one named for it, which is not committed for a target that has none.
 
     KEYED BY TARGET because the answer depends on it: two coverage kernels give
     different results at 128 lanes and at 256, so one committed file cannot be
     the bar for both.
     """
-    from pytorchsim_triton_compiler.driver import machine
-    from pytorchsim_triton_compiler import toolchain
-    return os.path.join(HERE, "baselines", machine.subtarget().name + ".txt")
+    from pytorchsim_triton_compiler.contract import machine
+    from pytorchsim_triton_compiler.pipeline import toolchain
+    return os.path.join(HERE, "baselines", (target or machine.subtarget().name) + ".txt")
 #: RECURSIVE, and it has to be: the suite is two layers deep now
 #: (mechanism/ptr/, mechanism/unstructured/) and a fixed depth silently reached
 #: 130 of 384 the moment workloads/ and mechanism/ appeared.
@@ -93,10 +97,10 @@ ERR = re.compile(r"max_abs_err = (\S+)")
 def _dma(workdir):
     """(loads, stores) this compile recorded, (0, 0) if it did not get that far.
 
-    READ, NOT RECOMPUTED. This used to parse 08-transformed.mlir here, and the torchsim-compile
+    READ, NOT RECOMPUTED. This used to parse 2-target-independent.mlir here, and the torchsim-compile
     rename broke that regex while the sweep still reported "no change".
     """
-    from pytorchsim_triton_compiler.driver import stats
+    from pytorchsim_triton_compiler.pipeline import stats
     return stats.read(workdir)
 
 
@@ -104,7 +108,7 @@ def _uniform(workdir):
     """(UNIFORM buffers, those with an axis that could spread) this compile recorded:
     tiles in one bank, the same in every lane -- information, not a cost; a rank-0
     buffer has no axis to spread."""
-    from pytorchsim_triton_compiler.driver import stats
+    from pytorchsim_triton_compiler.pipeline import stats
     return stats.read_uniform(workdir)
 
 # pytorchsim-triton-compiler's failure report has exactly two shapes and these read them, rather
@@ -373,7 +377,7 @@ def workdir_for(workroot, path):
     THE STAGE-3 ARTIFACT IS DELETED, and it is the round-trip count that needs
     it. The workdir is REUSED across sweeps -- that is what makes a rerun cheap
     -- so a kernel that dies inside stage 4 leaves the PREVIOUS sweep's
-    `08-transformed.mlir` sitting there, and the counter reads it and reports
+    `2-target-independent.mlir` sitting there, and the counter reads it and reports
     numbers for a compiler that is no longer in the tree.
 
         measured   dl/flux_dual_stream_attn and dl/mel_logspec were refused by
@@ -398,7 +402,7 @@ def workdir_for(workroot, path):
     unrepresentable rather than merely absent today.
     """
     wd = _recorded_in(workroot, path)
-    stale = os.path.join(wd, "08-transformed.mlir")
+    stale = os.path.join(wd, "2-target-independent.mlir")
     # UNLINK, DO NOT check-then-remove. What is wanted is the state "that file is
     # not there", so someone else having got there first IS the goal met, not an
     # error. `if exists: remove` reads the same but is two steps, and another
@@ -416,7 +420,7 @@ def workdir_for(workroot, path):
 def _moves_between_lanes(workroot, files):
     """One line: the sweep's moves on the target's units and its lane reduces, by op, summed off
     each compile's record."""
-    from pytorchsim_triton_compiler.driver import stats
+    from pytorchsim_triton_compiler.pipeline import stats
     moves = {}
     for path in files:
         got = stats.read_all(_recorded_in(workroot, path))
@@ -450,7 +454,7 @@ def pass_cases(path):
     return f"FAIL  {rel:<62} {(bad or [r.stderr.strip()[-WHY_WIDTH:]])[0][:WHY_WIDTH]}"
 
 
-def one(path, workroot, timeout, tog=False, timing=False):
+def one(path, workroot, timeout, tog=False, timing=False, target=None):
     """Run one kernel to completion and reduce it to a single line.
 
     NOTHING RAISES OUT OF HERE. This runs inside pool.map, and pool.map re-raises
@@ -469,7 +473,7 @@ def one(path, workroot, timeout, tog=False, timing=False):
     try:
         r = subprocess.run([sys.executable, os.path.join(HERE, "pytorchsim-compile"),
                             rel, "--workdir", wd] + (["--tog"] if tog else [])
-                           + (["--timing"] if timing else []),
+                           + (["--timing"] if timing else []) + (["--target", target] if target else []),
                            cwd=ROOT, capture_output=True, text=True,
                            timeout=timeout)
         out = r.stdout + r.stderr
@@ -497,6 +501,11 @@ def one(path, workroot, timeout, tog=False, timing=False):
             # a tracked number -- dropping it hid 12 of them the day `open`
             # moved 22 kernels onto this branch.
             return f"PASS  {rel:<62} {how} -- {why[:80]}{trip_note}"
+    stopped = failure.read(wd)
+    if stopped and stopped.get("reason") == Reason.EXTERN_OP_NOT_ON_HOST.value:
+        return f"HOST-UNSUPPORTED  {rel:<62} {stopped['message'][:80]}{trip_note}"
+    if stopped and stopped.get("kind") == failure.ACCELERATOR_REFUSED:
+        return f"{stopped['accelerator'].upper()}-REFUSED  {rel:<62} {stopped['message'][:80]}{trip_note}"
     if "NOT EXERCISED:" in out:
         why = out.split("NOT EXERCISED:", 1)[1].strip().splitlines()[0]
         return f"PASS  {rel:<62} not exercised -- {why[:80]}{trip_note}"
@@ -519,7 +528,7 @@ def one(path, workroot, timeout, tog=False, timing=False):
     # off meant the suite total measured only the kernels that already work.
     #
     #     measured   the sweep reported 15 trips, 2 pointless. Counting every
-    #                kernel that reached 08-transformed.mlir: 51 and 12. The worst
+    #                kernel that reached 2-target-independent.mlir: 51 and 12. The worst
     #                offender in the suite, gated_delta_rule at 24 trips and 8
     #                pointless, was invisible because it dies at `lower`.
     #
@@ -535,7 +544,7 @@ def sweep_breakdown(workroot, files):
     prof's, where the format is -- a kernel that died in `adapt` still
     contributes the time it spent there, because the record is written either way.
     """
-    from pytorchsim_triton_compiler.driver import timer
+    from pytorchsim_triton_compiler.pipeline import timer
 
     entries = []
     for path in files:
@@ -550,7 +559,7 @@ def sweep_breakdown(workroot, files):
 
 #: Checked once per --tog sweep before any kernel: the IR refusals of a wait or a barrier, the
 #: loop bounds a wait's size and the TOG's loops read, and what the timing devices hand TOGSim
-#: (overlap 0, the Issue row).
+#: (the Issue row).
 SEMAPHORE_CHECKS = ("runtime/wait_refusals.py", "runtime/loop_bounds_cases.py",
                     "runtime/timing_cases.py")
 
@@ -592,6 +601,9 @@ def main():
                     help="also emit the tile-operation-graph (TOG) for every kernel")
     ap.add_argument("--timing", action="store_true",
                     help="--tog, then gem5 tile cycles and a TOGSim run per kernel")
+    ap.add_argument("--target", default=None, choices=target_specific.names(),
+                    help="the target every kernel lowers with (pytorchsim-compile --target); the baseline is then "
+                         "tests/baselines/<target>.txt, and the pass cases, which state the machine's own, do not run")
     ap.add_argument("--breakdown", action="store_true",
                     help="also print where the sweep's wall clock went, summed "
                          "over every kernel (stage, pass, tool)")
@@ -614,15 +626,19 @@ def main():
 
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         lines = list(pool.map(
-            lambda p: one(p, workroot, args.timeout, args.tog, args.timing), files))
-    if not args.globs:
+            lambda p: one(p, workroot, args.timeout, args.tog, args.timing, args.target), files))
+    if not args.globs and not args.target:
         lines += [pass_cases(p) for d, pat in (("passes", "*.py"), ("runtime", "*_cases.py"))
                   for p in sorted(glob.glob(os.path.join(HERE, d, pat)))]
     for line in lines:
         print(line, flush=True)
 
     npass = sum(l.startswith("PASS") for l in lines)
-    print(f"\n{npass} of {len(lines)} passing")
+    nunsupported = sum(l.startswith("HOST-UNSUPPORTED") for l in lines)
+    ntpu = sum(l.startswith(f"{target_specific.accelerator_target_name().upper()}-REFUSED") for l in lines)
+    print(f"\n{npass} of {len(lines)} passing"
+          + (f", {nunsupported} host-unsupported" if nunsupported else "")
+          + (f", {ntpu} {target_specific.accelerator_target_name()}-refused" if ntpu else ""))
     print(f"{_uniform_tiles(workroot, files)} UNIFORM tiles (one bank, the same in every lane) that "
           f"have an axis that could spread -- information, not a cost")
     print(_moves_between_lanes(workroot, files))
@@ -633,7 +649,7 @@ def main():
         with open(args.out, "w") as f:
             f.write("\n".join(lines) + "\n")
 
-    baseline = args.baseline or baseline_path()
+    baseline = args.baseline or baseline_path(args.target)
     if args.update_baseline:
         os.makedirs(os.path.dirname(baseline), exist_ok=True)
         with open(baseline, "w") as f:

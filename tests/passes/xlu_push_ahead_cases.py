@@ -1,4 +1,4 @@
-"""lower_xlu_moves pushes every round of a permute before its first pop when the machine states the
+"""lower_convert_layout pushes every round of a permute before its first pop when the machine states the
 cross-lane unit's queue; without it, each pop follows its push and says why.
     python3 tests/passes/xlu_push_ahead_cases.py   exit 0 iff all hold"""
 import os
@@ -11,15 +11,15 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import suite_target  # noqa: E402
 os.environ.setdefault("PYTORCHSIM_COMPILE_TARGET", suite_target.NAME)
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 from pytorchsim_triton_compiler.contract import target as _target  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu.pytorchsim_tpu import XluPopOp, XluPushOp  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu.xlu_move import QUEUE_KEY  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu.lower_xlu_moves import XLU_PIPELINE  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu.pytorchsim_tpu import XluPopOp, XluPushOp  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu.xlu import QUEUE_KEY  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu.lower_convert_layout import XLU_PIPELINE  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
 KERNEL = os.path.join(ROOT, "tests", "cases", "mechanism", "ops", "ops_cumsum_bool_promoted.py")
 
@@ -54,13 +54,13 @@ def _lowered(queue):
         env = dict(os.environ, PYTORCHSIM_COMPILE_TARGET=_machine(d, queue))
         w = os.path.join(d, "w")
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), KERNEL,
-                        "--workdir", w, "--to", "lower"], env=env, check=False,
+                        "--workdir", w, "--to", "target-specific"], env=env, check=False,
                        capture_output=True)
-        out = [f for f in sorted(os.listdir(os.path.join(w, "09-passes")))
-               if "convert-pytorchsim-to-pytorchsim-tpu" in f]
+        out = [f for f in sorted(os.listdir(os.path.join(w, "passes/3-target-specific")))
+               if f.endswith("-tpu-lower-convert-layout.mlir")]
         with ir.Context() as ctx, ir.Location.unknown():
             ctx.allow_unregistered_dialects = True
-            m = ir.Module.parse(open(os.path.join(w, "09-passes", out[0])).read())
+            m = ir.Module.parse(open(os.path.join(w, "passes/3-target-specific", out[0])).read())
             why, pushes, waiting, deepest = None, 0, {}, 0
             for o in walk(m.operation):
                 if o.name == "func.func" and XLU_PIPELINE in o.attributes:

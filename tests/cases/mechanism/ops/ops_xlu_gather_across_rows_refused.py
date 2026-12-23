@@ -44,6 +44,6 @@ SPEC = KernelSpec(
     constexprs={"N": N},
     args=[Arg("x", IN, "float32", (N,)), Arg("y", OUT, "float32", (N,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    expect="refuse", expect_stop=Stop("lower", "builtins.NotImplementedError"),
+    expect="refuse", expect_stop=Stop("target-specific", "builtins.NotImplementedError"),
     expect_why="a lane gather whose axis is longer than the lanes: the pattern names a lane, not a register",
 )

@@ -20,7 +20,7 @@ def _spec():
     return types.SimpleNamespace(name="k", grid=(2,), extra={}, signature={"x": "*fp32"},
                                  args=[types.SimpleNamespace(name="x", role="out", dtype="float32",
                                                              shape=(4,))],
-                                 parallel_axes=("x",), graph_prefetch=None)
+                                 parallel_axes=("x",))
 
 
 class _Linked(Exception):
@@ -28,45 +28,37 @@ class _Linked(Exception):
 
 
 def _build_argv(t, links=None):
-    """The llc and gcc argv build.build_elf spells for `t`, the tools recorded instead of run, the ones it
-    starts beside another (start_tool) among them; the gcc argv whole into `links`."""
-    from pytorchsim_triton_compiler.driver import machine
-    from pytorchsim_triton_compiler import toolchain
-    from pytorchsim_triton_compiler.codegen import build
+    """The llc and gcc argv build.build_elf spells for `t`, the tools recorded instead of run; the gcc argv whole into `links`."""
+    from pytorchsim_triton_compiler.contract import machine
+    from pytorchsim_triton_compiler.pipeline import toolchain
+    from pytorchsim_triton_compiler.pipeline.codegen.riscv import build
     ran = []
 
     def record(ctx, stage, cmd, **kw):
         ran.append(cmd)
-        for a in cmd:
-            if a.startswith("-pass-remarks-output="):
-                open(a.split("=", 1)[1], "w").close()
         if cmd[0] == toolchain.RISCV_GCC:
             raise _Linked()
     saved = (build.run_tool, build.wrapper.find_override, build.wrapper.generate, dict(machine._LAZY),
-             build.lane_moves.refuse_lane_moves, build.start_tool, build.finish_tool)
+             build.lane_moves.refuse_lane_moves)
     build.run_tool, build.wrapper.find_override = record, lambda path: None
-    build.start_tool = lambda ctx, cmd, **kw: types.SimpleNamespace(wait=lambda: record(ctx, "binary", cmd))
-    build.finish_tool = lambda ctx, stage, running: running.wait()
-    build.lane_moves.refuse_lane_moves = lambda obj, stage="binary": None
+    build.lane_moves.refuse_lane_moves = lambda obj, stage="codegen": None
     build.wrapper.generate = lambda spec, subtarget, single_program=False, poisoned=False, **_: ""
     machine._LAZY.clear()
     machine._LAZY["SUBTARGET"] = t
     ctx = types.SimpleNamespace(kernel_path="k.py", spec=None, log=lambda *_: None)
     try:
         with tempfile.TemporaryDirectory() as d:
-            f = {k: os.path.join(d, k) for k in ("k.mlir", "k.ll", "k.s", "k.o", "w.c", "k.elf")}
+            f = {k: os.path.join(d, k) for k in ("k.mlir", "k.ll", "k.o", "w.c", "k.elf")}
             with open(f["k.mlir"], "w") as m:
                 m.write("module {\n}\n")
             open(f["k.ll"], "w").close()
-            open(f["k.s"], "w").close()
             try:
-                build.build_elf(ctx, "binary", "t", f["k.mlir"], f["k.ll"], f["k.o"], f["k.s"],
-                                f["w.c"], f["k.elf"])
+                build.build_elf(ctx, "codegen", "t", f["k.mlir"], f["k.ll"], f["k.o"], f["w.c"], f["k.elf"])
             except _Linked:
                 pass
     finally:
         build.run_tool, build.wrapper.find_override, build.wrapper.generate, _, \
-            build.lane_moves.refuse_lane_moves, build.start_tool, build.finish_tool = saved
+            build.lane_moves.refuse_lane_moves = saved
         machine._LAZY.clear()
         machine._LAZY.update(saved[3])
     llc = [c for c in ran if c[0] == toolchain.LLC]
@@ -82,8 +74,8 @@ def _build_takes_isa():
     raw = dict(v6e.as_dict(), isa=[e for e in v6e.isa if e not in ("zvfbfmin", "zvfh")])
     lean = _target.parse(raw, "<no zvfbfmin, no zvfh>")
     (mattr, march), (lean_mattr, lean_march) = _build_argv(v6e), _build_argv(lean)
-    ok = (mattr == [f"-mattr={v6e.llc_mattr()}"] * 2 and march == [f"-march={v6e.gcc_march()}"]
-          and lean_mattr == [f"-mattr={lean.llc_mattr()}"] * 2
+    ok = (mattr == [f"-mattr={v6e.llc_mattr()}"] and march == [f"-march={v6e.gcc_march()}"]
+          and lean_mattr == [f"-mattr={lean.llc_mattr()}"]
           and lean_march == ["-march=rv64gcv"] and "zvfbfmin" not in lean_mattr[0])
     return ok, {"tpuv6e": [mattr[:1], march], "lean": [lean_mattr[:1], lean_march]}
 
@@ -91,7 +83,7 @@ def _build_takes_isa():
 def _linux_driver_links_musl_static():
     """The driver links through musl's specs, static and not position-independent: a Linux program, which QEMU
     linux-user and gem5 SE both run."""
-    from pytorchsim_triton_compiler import toolchain
+    from pytorchsim_triton_compiler.pipeline import toolchain
     v6e, saved = _target.load(V6E), toolchain.RISCV_MUSL_SPECS
     with tempfile.NamedTemporaryFile() as specs:
         toolchain.RISCV_MUSL_SPECS = specs.name
@@ -111,13 +103,13 @@ def _manifest_states_the_machine_once():
     from runtime.device import config
     t = _target.load(V6E)
     with tempfile.TemporaryDirectory() as d:
-        ko.write(d, _spec(), t, [0x100, 0x200], {"elf": "k.elf"}, spad_bytes_per_lane=0)
+        ko.write(d, _spec(), t, [0x100, 0x200], {"elf": "k.elf"}, scratchpad_bytes_per_lane=0)
         got = ko.read(d)
         back = _target.as_compiled(got["target"], "<case>")
         run = ko.run_options(back, d, config.COPROCESSOR_BUILD, got)
         yml = open(run["machine_config"]).read()
         machine_config = run["machine_config"].replace(d, "<d>")
-    ok = (got["format"] == ko.FORMAT == 14 and "run" not in got and back.file == t.file
+    ok = (got["format"] == ko.FORMAT == 17 and "run" not in got and back.file == t.file
           and "qemu_cpu" not in run
           and yml.splitlines()[0] == "isa: rv64gcv_zfh_zvfh_zvfbfmin"
           and f"vpu_vector_length_bits: {t.vlen_bits}" in yml.splitlines()
@@ -169,14 +161,15 @@ def _isa_states_one_vector_length_and_one_accelerator():
 
 
 def _dma_load_latency_is_togsims_key():
-    """The cycles a DMA load holds its issue, read under TOGSim's own key, and None where the file
-    does not state it. Breaks if the subtarget drops the key or reads it under another name."""
+    """The cycles a DMA load holds its issue, read under TOGSim's own key as the machine file states it, and None
+    where the file does not state it. Breaks if the subtarget drops the key or reads it under another name."""
+    import yaml
     v6e = _target.load(V6E)
+    stated = yaml.safe_load(open(v6e.file))["dma_load_latency_cycles"]
     said = {k: v for k, v in v6e.as_dict().items() if k != "dma_load_latency_cycles"}
     bare = _target.parse(said, "<case>").dma_load_latency_cycles
-    held = _target.parse(dict(said, dma_load_latency_cycles=27), "<case>")
-    got = (held.dma_load_latency_cycles, bare, held.as_dict().get("dma_load_latency_cycles"))
-    return got == (27, None, 27), got
+    got = (v6e.dma_load_latency_cycles, bare, v6e.as_dict().get("dma_load_latency_cycles"))
+    return got == (stated, None, stated), got
 
 
 # The paths parse() reads a value at (target.KEYS): a mapping at one of them (the coprocessor and gem5
@@ -377,21 +370,6 @@ def _manifest_file_must_state_its_snapshot():
     return ok, {"same": took, **{k: v[2] for k, v in got.items()}}
 
 
-def _retired_togsim_dir_refused():
-    """Breaks if the toolchain stops refusing TORCHSIM_COMPILE_TOGSIM_DIR, the retired name of the
-    PyTorchSim checkout, or refuses a name that was never one."""
-    import subprocess
-
-    def imported(**env):
-        return subprocess.run([sys.executable, "-c", "import pytorchsim_triton_compiler.toolchain"],
-                              capture_output=True, text=True, cwd=ROOT, env=dict(os.environ, **env))
-    retired = imported(TORCHSIM_COMPILE_TOGSIM_DIR="/x")
-    other = imported(PYTORCHSIM_COMPILE_TOGSIM_DIR="/x")
-    ok = (retired.returncode != 0 and "TORCHSIM_COMPILE_TOGSIM_DIR is retired" in retired.stderr
-          and other.returncode == 0)
-    return ok, {"retired": retired.stderr[-160:], "other": other.returncode}
-
-
 def _bare_name():
     got, v3 = _target.load("tpuv6e"), _target.load("tpuv3")
     try:
@@ -456,7 +434,6 @@ CASES = {"build_takes_isa_from_target": _build_takes_isa,
          "togsim_given_compiled_file": _togsim_given_the_compiled_file,
          "manifest_file_states_its_snapshot": _manifest_file_must_state_its_snapshot,
          "bare_name_is_a_togsim_config": _bare_name,
-         "retired_togsim_dir_refused": _retired_togsim_dir_refused,
          "target_subcommand_in_both_drivers": _target_subcommand_in_both_drivers,
          "default_target_is_one_statement": _default_target_is_one_statement,
          "dma_load_latency_is_togsims_key": _dma_load_latency_is_togsims_key,

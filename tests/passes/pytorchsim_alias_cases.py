@@ -5,14 +5,14 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from mlir.dialects import affine  # noqa: E402
 from mlir.passmanager import PassManager  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.ir_utils import view_source, walk  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import view_source, walk  # noqa: E402
 
 pytorchsim.register()
 
@@ -52,7 +52,7 @@ def a_store_through_another_buffers_bank_view_lets_the_load_forward():
 
 def a_store_through_another_buffers_pack_lets_the_load_forward():
     """Breaks if pack stops being a view of the bank it reads as words."""
-    write = (f'  %p = "pytorchsim_tpu.vpu.packed_view"(%h) : ({HALF}) -> {WORDS}\n'
+    write = (f'  %p = "pytorchsim_tpu.packed_view"(%h) : ({HALF}) -> {WORDS}\n'
              f"  affine.store %k, %p[0, 0] : {WORDS}\n")
     assert _loads_left(_forward(write), SCALREP) == 0
 
@@ -82,7 +82,7 @@ def a_bank_view_and_a_packed_view_are_views_of_their_source():
     got = _sources(f'  %a = memref.alloc() : {TILE}\n'
                    f'  %bv = "pytorchsim.bank_view"(%a) : ({TILE}) -> {BANK}\n'
                    f'  %h = memref.alloc() : {HALF}\n'
-                   f'  %p = "pytorchsim_tpu.vpu.packed_view"(%h) : ({HALF}) -> {WORDS}\n')
+                   f'  %p = "pytorchsim_tpu.packed_view"(%h) : ({HALF}) -> {WORDS}\n')
     assert got == {"%alloc": None, "%0": "%alloc", "%alloc_0": None, "%1": "%alloc_0"}, got
 
 

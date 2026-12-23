@@ -43,6 +43,6 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "int32", (L, D)), Arg("i", IN, "int8", (L, D)),
           Arg("y", OUT, "int8", (L, D))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    expect="refuse", expect_stop=Stop("lower", "builtins.NotImplementedError"),
+    expect="refuse", expect_stop=Stop("target-specific", "builtins.NotImplementedError"),
     expect_why="an i8 index windowed at i8 over a 512 row cannot name the windows past 127; refused rather than wrong",
 )

@@ -2,9 +2,9 @@
 vLLM's ragged paged attention masks an E4M3 block: where(k < n, v, 0) widened to bf16, for a run-time n that ends
 inside a word of four E4M3 rows. The rows past n hold NaN.
 
-WHAT IT PINS. fold_widen_into_dot hands the dot the 8-bit select and fold_row_mask_into_dot the 8-bit tile and n
-as its k_bound; lower_matmul keeps, of the word n falls inside, only its rows below n (one of four here), in the
-words the unit takes four E4M3 rows a word.
+WHAT IT PINS. tts_to_pytorchsim hands the dot the 8-bit select, then the 8-bit tile and n as its k_bound; the
+v6e's lower_dot keeps, of the word n falls inside, only its rows below n (one of four here), in the words the unit
+takes four E4M3 rows a word: a masked vmatprep's (vmatprep.subr.msk) and a select of the pushed register.
 
 WHAT WOULD BREAK IT. The word n falls inside kept whole (its three rows past n are NaN) or dropped whole (its row
 before n lost), a row's place in the word counted from the wrong end, or the bound left on a dot whose widen was
@@ -61,5 +61,5 @@ SPEC = KernelSpec(
     grid=(1,), reference=reference, make_inputs=make_inputs,
     rtol=1e-2, atol=1e-2,
     expect="pass",
-    expect_ir={"08-transformed.mlir": {"arith.select": 0, "arith.extf": 0}},
+    expect_ir={"2-target-independent.mlir": {"arith.select": 0, "arith.extf": 0}},
 )

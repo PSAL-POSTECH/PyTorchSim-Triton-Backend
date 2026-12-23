@@ -1,5 +1,5 @@
 """A dot's C stored at columns (n + 40) % 256: the store's tile is [n, m], so its cut is on axis 0,
-the one pytorchsim-lower-matmul splits a store along. That store stays whole (2 pieces after the dot): a split
+the one pytorchsim-lower-dot splits a store along. That store stays whole (2 pieces after the dot): a split
 needs the phase rebased by each subtile's start and c18 to box a subtile. Breaks if the guard goes."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
@@ -66,5 +66,5 @@ SPEC = KernelSpec(
     reference=reference,
     make_inputs=make_inputs,
     rtol=1e-2, atol=1e-2,
-    expect_ir={"09-custom.mlir": {"pytorchsim.transfer": 6, "subtile_size": 0}},
+    expect_ir={"3-target-specific.mlir": {"togsim.transfer": 6, "chunk_sizes": 0}},
 )

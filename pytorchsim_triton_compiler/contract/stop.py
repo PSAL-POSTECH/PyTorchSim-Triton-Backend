@@ -6,7 +6,7 @@ import enum
 import json
 import os
 
-RECORD = "00-stop.json"
+RECORD = "stop.json"
 
 
 class Reason(enum.Enum):
@@ -22,12 +22,12 @@ class Reason(enum.Enum):
     MATRIX_UNIT_ONE_ROW = "matrix-unit-one-row"
     MATRIX_UNIT_NO_FORMAT = "matrix-unit-no-format"
     SPAD_OVERFLOW = "spad-overflow"
-    NOT_A_PREFETCH_CANDIDATE = "not-a-prefetch-candidate"
     RUNTIME_ATTRIBUTE = "runtime-attribute"
     TOG_MASK_START = "tog-mask-start"
     MASKED_STORE_NOT_A_BOX = "masked-store-not-a-box"
     MASKED_BOX_BEFORE_TENSOR = "masked-box-before-tensor"
     DIGIT_REFUSED = "digit-refused"
+    EXTERN_OP_NOT_ON_HOST = "extern-op-not-on-host"
 
 
 class Refusal(Exception):

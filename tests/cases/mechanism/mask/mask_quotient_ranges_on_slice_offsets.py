@@ -3,9 +3,8 @@ offset that is negative where its mask is off (x - 96, x - 224). triton_poi_fuse
 PyTorchSim's test_grouped_mm, at a smaller shape.
 
 WHAT BREAKS IT: MaskAnalysis not reading `q >= c`, `q < c` through `divsi` and the `extsi` after it. The
-masks stay whole-tile element masks, the loads become full-extent boxes starting before their tensor, and
-simplify-index-arithmetic seeded each box's DRAM offset as inside its argument: [-96, -96] met [0, 127] in
-no value and its worklist narrowed forever (the compile never ended).
+masks stay whole-tile element masks and the loads become full-extent boxes starting before their tensor, each
+box's DRAM offset outside its argument: [-96, -96] against [0, 127].
 """
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
@@ -59,5 +58,5 @@ SPEC = KernelSpec(
     reference=reference,
     make_inputs=make_inputs,
     rtol=0, atol=0,
-    expect_ir={"07-regularized.mlir": {"tts.gather": 0, "static_mask_lows": 2}},
+    expect_ir={"1-frontend.mlir": {"tts.gather": 0, "static_mask_lows": 2}},
 )

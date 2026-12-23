@@ -12,12 +12,12 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import suite_target  # noqa: E402
 os.environ.setdefault("PYTORCHSIM_COMPILE_TARGET", suite_target.NAME)
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu.pytorchsim_tpu import XluPopOp, XluPushOp  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils.ir_utils import trip_count, walk  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu.pytorchsim_tpu import XluPopOp, XluPushOp  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import trip_count, walk  # noqa: E402
 
 KERNEL = os.path.join(ROOT, "tests", "cases", "mechanism", "ops", "ops_xlu_gather_rows_consumed.py")
 
@@ -35,12 +35,12 @@ def _placed():
     with tempfile.TemporaryDirectory() as d:
         w = os.path.join(d, "w")
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), KERNEL,
-                        "--workdir", w, "--to", "lower"], check=False, capture_output=True)
-        out = [f for f in sorted(os.listdir(os.path.join(w, "09-passes")))
-               if "convert-pytorchsim-to-pytorchsim-tpu" in f]
+                        "--workdir", w, "--to", "target-specific"], check=False, capture_output=True)
+        out = [f for f in sorted(os.listdir(os.path.join(w, "passes/3-target-specific")))
+               if f.endswith("-tpu-lower-gather.mlir")]
         with ir.Context() as ctx, ir.Location.unknown():
             ctx.allow_unregistered_dialects = True
-            m = ir.Module.parse(open(os.path.join(w, "09-passes", out[0])).read())
+            m = ir.Module.parse(open(os.path.join(w, "passes/3-target-specific", out[0])).read())
             pops, pushes = [], []
             for o in walk(m.operation):
                 if o.name == XluPushOp.OPERATION_NAME:

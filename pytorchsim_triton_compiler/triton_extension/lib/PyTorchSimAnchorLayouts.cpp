@@ -221,9 +221,9 @@ bool isTransposedTile(Value v) {
 
 // The array takes A with K on the lanes, B and the product with N. A turned dot is computed as
 // C^T = B^T A^T: B is the array's A, A its B, and every operand has its first axis on the lanes,
-// the rows the reduce keeps there. With `transposed` weights a B that is a transposed tile keeps K on
-// the lanes, as its tile had them before the transpose, and the unit pushes it transposed.
-void anchorDot(DotOp dot, unsigned lanes, bool turned, bool transposed) {
+// the rows the reduce keeps there. A B that is a transposed tile keeps K on the lanes, as its tile had
+// them before the transpose; the target's lowering pushes it so.
+void anchorDot(DotOp dot, unsigned lanes, bool turned) {
   OpBuilder b(dot);
   Location loc = dot.getLoc();
   auto ct = cast<RankedTensorType>(dot.getC().getType());
@@ -232,7 +232,7 @@ void anchorDot(DotOp dot, unsigned lanes, bool turned, bool transposed) {
     return convertTo(b, loc, v, laneLayoutOf(cast<RankedTensorType>(v.getType()), axis, lanes));
   };
   Value a = laid(dot.getA());
-  Value bv = !turned && transposed && isTransposedTile(dot.getB())
+  Value bv = !turned && isTransposedTile(dot.getB())
                  ? convertTo(b, loc, dot.getB(),
                              laneLayoutOf(cast<RankedTensorType>(dot.getB().getType()), 0, lanes))
                  : laid(dot.getB());
@@ -779,7 +779,7 @@ public:
         return signalPassFailure();
     DenseSet<Operation *> turned = turnedDots(dots, lanes);
     for (DotOp d : dots)
-      anchorDot(d, lanes, turned.contains(d), transposedWeights);
+      anchorDot(d, lanes, turned.contains(d));
     for (ReshapeOp s : reshapes)
       anchorReorderReshape(s);
     for (CatOp c : cats)

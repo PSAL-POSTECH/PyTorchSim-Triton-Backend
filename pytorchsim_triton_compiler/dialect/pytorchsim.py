@@ -1,7 +1,8 @@
 """The `pytorchsim` dialect: the python extension it lives in (shared with dialect/togsim.py,
 dialect/pytorchsim_extern.py and every target's dialect module), the op
 classes ODS generates from the same .td, and what ODS cannot state -- which of a transfer's attributes
-speak per axis, and the `dram_arg` values that name no argument."""
+speak per axis, and the `dram_arg` values that name no argument. RECORD_TRANSFER and RECORD_WAIT name the togsim
+records the target-specific step leaves for them, TRANSFER_OPS and WAIT_OPS both."""
 import glob
 import hashlib
 import importlib.util
@@ -36,7 +37,8 @@ def _refuse_a_stale_build():
     here = os.path.dirname(os.path.abspath(__file__))
     src = os.path.join(here, "src", "include", "PyTorchSim")
     want = {}
-    for name in ("PyTorchSimOps.td", "PyTorchSimDialect.td", "TogsimOps.td", "PyTorchSimExternOps.td"):
+    for name in ("PyTorchSimOps.td", "PyTorchSimDialect.td", "PyTorchSimTransferOps.td", "TogsimOps.td",
+                 "PyTorchSimExternOps.td"):
         path = os.path.join(src, name)
         if not os.path.exists(path):
             return
@@ -63,8 +65,12 @@ def _refuse_a_stale_build():
 _refuse_a_stale_build()
 _load_generated("_pytorchsim_ops_gen")
 from ._pytorchsim_ops_gen import *  # noqa: E402,F401,F403
-from ._pytorchsim_ops_gen import (  # noqa: E402,F401
-    BankViewOp, RuntimeAttributeOp, TransferOp, WaitOp)
+from ._pytorchsim_ops_gen import BankViewOp, TransferOp, WaitOp  # noqa: E402,F401
+RECORD_TRANSFER, RECORD_WAIT, RECORD_ACCESS = "togsim.transfer", "togsim.wait", "togsim.access"
+"""What tpu-lower-transfer, tpu-lower-wait and the tpu strided passes leave of a transfer, a wait and a strided access: the
+records the TOG reads."""
+TRANSFER_OPS = (TransferOp.OPERATION_NAME, RECORD_TRANSFER)
+WAIT_OPS = (WaitOp.OPERATION_NAME, RECORD_WAIT)
 _TABLE = _load_generated("_pytorchsim_operands")
 # The enum bindings import `..ir` as upstream's dialect modules do, so they load beside those.
 Direction = _load_from_build("_pytorchsim_enum_gen", "_pytorchsim_enum_gen.py", "mlir.dialects").Direction
@@ -72,14 +78,13 @@ Direction = _load_from_build("_pytorchsim_enum_gen", "_pytorchsim_enum_gen.py", 
 
 def register():
     """Put `pytorchsim`, `pytorchsim_extern`, `togsim` and every target's dialect in the
-    bindings' GLOBAL registry, once, the passes in the pass registry, and let `.opview` find the
+    bindings' GLOBAL registry, once, and let `.opview` find the
     classes above and the sibling modules'."""
     if _done[0]:
         return
     from mlir._mlir_libs import _mlir, get_dialect_registry
     ext = _load_from_build("_pytorchsim_ext", "_pytorchsim_ext*.so")
     ext.insert_into_registry(get_dialect_registry())
-    ext.register_passes()
     _ext[0] = ext
     _mlir.globals.append_dialect_search_prefix(__package__)
     _done[0] = True
@@ -131,12 +136,6 @@ def is_target_op(op):
     """Is `op` of a target's dialect (the build's registration list of targets)?"""
     register()
     return _ext[0].is_target_op(getattr(op, "operation", op))
-
-
-def is_lane_variant(op):
-    """Whether `op` declares the dialect's LaneVariant trait: its result differs between lanes
-    though no operand of it and no bank it reads says so."""
-    return _ext[0].is_lane_variant(getattr(op, "operation", op))
 
 
 def is_view_like(op):
@@ -202,29 +201,6 @@ def terminator_controls(op):
     return None if got is None else list(got)
 
 
-def signed_ranges(scope, values):
-    """(smin, smax) of each of `values` as upstream's integer range analysis over `scope` proves it,
-    None where it proves nothing; the ops of this dialect state theirs (program_id, lane_id)."""
-    got = _ext[0].signed_ranges(getattr(scope, "operation", scope), list(values))
-    if got is None:
-        raise RuntimeError(f"the integer range analysis failed over {getattr(scope, 'name', scope)}")
-    return list(got)
-
-
-def has_no_signed_wrap(op):
-    """Whether `op` states nsw in its overflow flags (arith's ArithIntegerOverflowFlagsInterface)."""
-    got = _ext[0].has_no_signed_wrap(getattr(op, "operation", op))
-    if got < 0:
-        raise TypeError(f"{op.name} states no overflow flags")
-    return bool(got)
-
-
-def mark_no_signed_wrap(op):
-    """Add nsw to `op`'s overflow flags (arith's ArithIntegerOverflowFlagsInterface)."""
-    if _ext[0].mark_no_signed_wrap(getattr(op, "operation", op)) < 0:
-        raise TypeError(f"{op.name} states no overflow flags")
-
-
 def view_root(value):
     """The buffer `value` is a view of, through every ViewLikeOpInterface in its memory space."""
     return _ext[0].view_root(value)
@@ -281,23 +257,23 @@ def tile_shape(sram_type):
 
 
 def walked_shape(transfer):
-    """The shape one transfer's descriptor walks: its `subtile_size` if it has one, else its
-    scratchpad tile -- a `piece_box` narrows what it moves, not what it walks."""
+    """The shape one transfer's descriptor walks: its `chunk_sizes` if it has one, else its
+    scratchpad tile -- a `subview` narrows what it moves, not what it walks."""
     from mlir.ir import ArrayAttr, IntegerAttr
     op = getattr(transfer, "operation", transfer)
-    if "subtile_size" in op.attributes:
-        return [IntegerAttr(a).value for a in ArrayAttr(op.attributes["subtile_size"])]
+    if "chunk_sizes" in op.attributes:
+        return [IntegerAttr(a).value for a in ArrayAttr(op.attributes["chunk_sizes"])]
     return tile_shape(op.opview.sram.type)
 
 
 def moved_shape(transfer):
-    """The shape one transfer moves: what it walks, narrowed to its `piece_box`.
+    """The shape one transfer moves: what it walks, narrowed to its `subview`.
     prod(moved_shape) is what it signals its semaphore with -- the one definition of that."""
     from mlir.ir import ArrayAttr, DenseI64ArrayAttr
     op = getattr(transfer, "operation", transfer)
     shape = walked_shape(op)
-    if "piece_box" in op.attributes:
-        for d, entry in enumerate(ArrayAttr(op.attributes["piece_box"])):
+    if "subview" in op.attributes:
+        for d, entry in enumerate(ArrayAttr(op.attributes["subview"])):
             lohi = list(DenseI64ArrayAttr(entry))
             if lohi:
                 shape[d] = lohi[1] - lohi[0]
@@ -354,43 +330,43 @@ def stated_attributes(op_name):
 AXIS_NUMBERS = "a list of axis numbers"
 AXIS_NUMBER = "one axis number"
 PER_TILE_AXIS = "one entry per tile axis"
-DIGITS_PER_TILE_AXIS = "one digit list per tile axis"
+BASIS_PER_TILE_AXIS = "one digit list per tile axis"
 
-Digit = namedtuple("Digit", "radix stride modulus phase")
-"""One digit of a `cut` axis: its radix (0 for the outermost, the rest of the axis), the DRAM
+BasisElement = namedtuple("BasisElement", "radix stride modulus phase")
+"""One basis element of a `delinearize` axis: its radix (0 for the outermost, the rest of the axis), the DRAM
 stride a unit of it steps, and a modulus W > 0 with the phase it starts at when it wraps."""
-CUT_DIGIT_FIELDS = len(Digit._fields)
+BASIS_ELEMENT_FIELDS = len(BasisElement._fields)
 
 
-def cut_digits(entry):
-    """One `cut` entry -- a flat list of digit records, outer to inner -- as its Digits."""
+def delinearization_basis(entry):
+    """One `delinearize` entry -- a flat list of basis element records, outer to inner -- as its Digits."""
     vals = list(entry)
-    return tuple(Digit(*vals[k:k + CUT_DIGIT_FIELDS]) for k in range(0, len(vals), CUT_DIGIT_FIELDS))
+    return tuple(BasisElement(*vals[k:k + BASIS_ELEMENT_FIELDS]) for k in range(0, len(vals), BASIS_ELEMENT_FIELDS))
 
 
-def cut_entry(digits):
-    """The `cut` entry stating `digits`: their records flattened, outer to inner."""
-    return [x for d in digits for x in d]
+def delinearization_entry(basis):
+    """The `delinearize` entry stating `basis`: their records flattened, outer to inner."""
+    return [x for d in basis for x in d]
 
 
-def cut_offset(digits, i):
-    """The DRAM offset, from dram_idx, of coordinate `i` of an axis cut into `digits`: `i` split
-    mixed-radix, a digit j adding j*stride, or (phase + j*stride) mod W - phase when it wraps."""
+def delinearized_offset(basis, i):
+    """The DRAM offset, from dram_offset, of coordinate `i` of an axis cut into `basis`: `i` split
+    mixed-radix, a basis element j adding j*stride, or (phase + j*stride) mod W - phase when it wraps."""
     total = 0
-    for d in reversed(digits):
+    for d in reversed(basis):
         j, i = (i % d.radix, i // d.radix) if d.radix else (i, 0)
         total += ((d.phase + j * d.stride) % d.modulus - d.phase if d.modulus
                   else j * d.stride)
     return total
 
 PER_AXIS = {
-    "dram_stride": PER_TILE_AXIS,
-    "masked_axes": AXIS_NUMBERS,
+    "dram_strides": PER_TILE_AXIS,
+    "bounded_dims": AXIS_NUMBERS,
     "dyn_stride_axes": AXIS_NUMBERS,
-    "indirect_dim": AXIS_NUMBER,
-    "subtile_size": PER_TILE_AXIS,
-    "cut": DIGITS_PER_TILE_AXIS,
-    "piece_box": PER_TILE_AXIS,
+    "gather_dim": AXIS_NUMBER,
+    "chunk_sizes": PER_TILE_AXIS,
+    "delinearize": BASIS_PER_TILE_AXIS,
+    "subview": PER_TILE_AXIS,
 }
 _unknown = set(PER_AXIS) - set(_TABLE.ATTRIBUTES[TransferOp.OPERATION_NAME])
 if _unknown:
@@ -401,8 +377,8 @@ if _unknown:
 
 def renumbered_per_axis(op, groups, shape):
     """`op`'s per-axis attributes restated, without touching `op`, for new axes each a group of old
-    ones: a per-tile entry is the group's last axis of extent > 1 (its first if none), as collapse_shape
-    strides it, a cut its movers' digits joined; an axis named by number must be its group's only mover."""
+    ones: a per-tile entry is the group's last axis of size > 1 (its first if none), as collapse_shape
+    strides it, a cut its movers' basis elements joined; an axis named by number must be its group's only mover."""
     from mlir.ir import ArrayAttr, DenseI64ArrayAttr, IntegerAttr, IntegerType
     i64 = IntegerType.get_signless(64)
     rep = [next((d for d in reversed(g) if shape[d] != 1), g[0]) for g in groups]
@@ -426,7 +402,7 @@ def renumbered_per_axis(op, groups, shape):
                 [IntegerAttr.get(i64, axis(name, IntegerAttr(a).value)) for a in ArrayAttr(got)])
         elif kind == AXIS_NUMBER:
             out[name] = IntegerAttr.get(i64, axis(name, IntegerAttr(got).value))
-        elif kind == DIGITS_PER_TILE_AXIS:
+        elif kind == BASIS_PER_TILE_AXIS:
             continue
         elif kind == PER_TILE_AXIS:
             try:
@@ -437,40 +413,40 @@ def renumbered_per_axis(op, groups, shape):
                 out[name] = ArrayAttr.get([items[r] for r in rep])
         else:
             raise RuntimeError(f"a per-axis kind nothing renumbers: {name}: {kind}")
-    _renumber_cut(op, groups, shape, out)
+    _renumber_delinearization(op, groups, shape, out)
     return out
 
 
-def _renumber_cut(op, groups, shape, out):
-    """The `cut` of the new axes into `out`, None when no new axis is cut: each new axis's digits
-    are its old movers' concatenated (_collapsed_digits), a plain stride being one affine digit."""
+def _renumber_delinearization(op, groups, shape, out):
+    """The `delinearize` of the new axes into `out`, None when no new axis is cut: each new axis's basis elements
+    are its old movers' concatenated (_collapsed_basis), a plain stride being one affine basis element."""
     from mlir.ir import ArrayAttr, DenseI64ArrayAttr, IntegerAttr
     rank = max(len(shape), 1)
-    cut = ([cut_digits(DenseI64ArrayAttr(a)) for a in ArrayAttr(op.attributes["cut"])]
-           if "cut" in op.attributes else [()] * rank)
-    stride = [IntegerAttr(a).value for a in ArrayAttr(op.attributes["dram_stride"])]
-    entries = [_collapsed_digits(op, g, shape, stride, cut) for g in groups]
+    delinearize = ([delinearization_basis(DenseI64ArrayAttr(a)) for a in ArrayAttr(op.attributes["delinearize"])]
+           if "delinearize" in op.attributes else [()] * rank)
+    stride = [IntegerAttr(a).value for a in ArrayAttr(op.attributes["dram_strides"])]
+    entries = [_collapsed_basis(op, g, shape, stride, delinearize) for g in groups]
     if any(entries):
-        out["cut"] = ArrayAttr.get([DenseI64ArrayAttr.get(cut_entry(e)) for e in entries])
-    elif "cut" in op.attributes:
-        out["cut"] = None
+        out["delinearize"] = ArrayAttr.get([DenseI64ArrayAttr.get(delinearization_entry(e)) for e in entries])
+    elif "delinearize" in op.attributes:
+        out["delinearize"] = None
 
 
-def _collapsed_digits(op, g, shape, stride, cut):
-    """The digits of one new axis standing for old axes `g`: each mover's (its outermost radix
-    made its share of its extent), outer to inner, DRAM-contiguous neighbours merged; () when
-    that leaves one affine digit. A cut unit axis folded with another must add 0 at its coordinate."""
+def _collapsed_basis(op, g, shape, stride, delinearize):
+    """The basis elements of one new axis standing for old axes `g`: each mover's (its outermost radix
+    made its share of its size), outer to inner, DRAM-contiguous neighbours merged; () when
+    that leaves one affine basis element. A cut unit axis folded with another must add 0 at its coordinate."""
     import math
     movers = [d for d in g if shape[d] != 1]
-    if len(g) > 1 and any(cut[d] and cut_offset(cut[d], 0) for d in g if d not in movers):
+    if len(g) > 1 and any(delinearize[d] and delinearized_offset(delinearize[d], 0) for d in g if d not in movers):
         raise NotImplementedError(
             f"a unit axis whose cut offsets its only coordinate is folded with another, and the "
             f"new axis's digits cannot state that offset: {op}")
     if not movers:
-        return cut[g[0]]
+        return delinearize[g[0]]
     out = []
     for k, d in enumerate(movers):
-        ds = list(cut[d]) or [Digit(0, stride[d], 0, 0)]
+        ds = list(delinearize[d]) or [BasisElement(0, stride[d], 0, 0)]
         if k:
             inner = math.prod(x.radix for x in ds[1:])
             if shape[d] % inner:
@@ -483,7 +459,7 @@ def _collapsed_digits(op, g, shape, stride, cut):
     for x in out[1:]:
         p = merged[-1]
         if not p.modulus and not x.modulus and p.stride == x.radix * x.stride:
-            merged[-1] = Digit(p.radix * x.radix, x.stride, 0, 0)
+            merged[-1] = BasisElement(p.radix * x.radix, x.stride, 0, 0)
         else:
             merged.append(x)
     return () if len(merged) == 1 and not merged[0].modulus else tuple(merged)
@@ -502,7 +478,7 @@ DRAM_ARG_POINTER_TILE = -2
 
 POINTER_TILE_BASE = 8
 """Where a DRAM_ARG_POINTER_TILE transfer counts its indices from. NOT 0: the DMA reads a
-DRAM address of 0 as "outside the box, fill"; 8 is past it and a multiple of every width."""
+DRAM address of 0 as "outside the subview, fill"; 8 is past it and a multiple of every width."""
 
 
 register()

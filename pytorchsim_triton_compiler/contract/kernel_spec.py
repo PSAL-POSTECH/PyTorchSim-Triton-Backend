@@ -64,18 +64,9 @@ class KernelSpec:
     ttir: str = ""
     """A path to the Triton IR the frontend starts from, when the kernel was already traced by a Triton
     that called this backend (triton_extension); "" runs `kernel` through the Triton frontend."""
-    graph_prefetch: object = None
-    """The arguments (spec.args indices) this kernel's copy node holds, its graph prefetching them: () none,
-    the prefetch being elsewhere in the graph; None, the compiler's own choice in the kernel."""
     on_chip: tuple = ()
     """The arguments (spec.args indices) the graph keeps in the scratchpad across kernels: an input a kernel
     before this one left there, an output left for a later one. The TOG moves none of them; the binary does."""
-    prefetch: tuple = ()
-    """The inputs (spec.args indices) the graph copies into the scratchpad ahead of this kernel, beside the
-    kernels before it: each a copy node, which the TOG reads instead of moving it. The binary still moves it."""
-    fp_fusion: bool = True
-    """Whether a float multiply and an add of its product may be one fused multiply-add, as Triton's
-    enable_fp_fusion allows by default; a machine whose vector unit has none (build.FMA_KEY) fuses nothing."""
 
     def __post_init__(self):
         if not self.parallel_axes:
@@ -85,23 +76,10 @@ class KernelSpec:
             raise ValueError(
                 f"KernelSpec.parallel_axes is a set of distinct 'x'/'y'/'z', "
                 f"outermost first; got {self.parallel_axes!r}")
-        if self.graph_prefetch is not None:
-            got = tuple(self.graph_prefetch)
-            ok = all(isinstance(a, int) and 0 <= a < len(self.args) for a in got)
-            if not ok or len(set(got)) != len(got):
-                raise ValueError(f"KernelSpec.graph_prefetch is None or distinct indices into args, not "
-                                 f"{self.graph_prefetch!r}: {self.name}")
-            self.graph_prefetch = got
         got = tuple(self.on_chip)
         if not all(isinstance(a, int) and 0 <= a < len(self.args) for a in got) or len(set(got)) != len(got):
             raise ValueError(f"KernelSpec.on_chip is distinct indices into args, not {self.on_chip!r}: {self.name}")
         self.on_chip = got
-        got = tuple(self.prefetch)
-        if (not all(isinstance(a, int) and 0 <= a < len(self.args) and self.args[a].role == IN for a in got)
-                or len(set(got)) != len(got) or set(got) & (set(self.on_chip) | set(self.graph_prefetch or ()))):
-            raise ValueError(f"KernelSpec.prefetch is distinct indices of inputs, none on_chip, not "
-                             f"{self.prefetch!r}: {self.name}")
-        self.prefetch = got
         if self.expect not in ("pass", "refuse", "blocked", "open"):
             raise ValueError(
                 "KernelSpec.expect is 'pass', 'refuse', 'blocked' or 'open', "
@@ -141,11 +119,10 @@ class KernelSpec:
         return [a for a in self.args if is_written(a)]
 
 
-JSON_FIELDS = ("name", "signature", "args", "grid", "grid_rule", "graph_prefetch", "on_chip", "prefetch",
-               "parallel_axes", "extra")
+JSON_FIELDS = ("name", "signature", "args", "grid", "grid_rule", "on_chip", "parallel_axes", "extra")
 """What a JSON spec carries: what the pipeline reads of a kernel that the Triton IR does not hold --
-the signature's names and types, each tensor's role, dtype and shape, the grid, the rule, the
-prefetch, and the arguments the graph keeps on chip or copies ahead. No kernel, reference or inputs:
+the signature's names and types, each tensor's role, dtype and shape, the grid, the rule,
+and the arguments the graph keeps on chip. No kernel, reference or inputs:
 a JSON spec is compiled, not checked."""
 
 

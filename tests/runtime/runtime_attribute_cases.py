@@ -1,4 +1,4 @@
-"""What a launch makes of a kernel's record files: the attribute files a TOG reads, and every record that
+"""What togsim_input makes of a kernel's record files: the attribute files a TOG reads, and every record that
 cannot be one refused by name; the C runtime's file read back, and a manifest of another format.
     python3 tests/runtime/runtime_attribute_cases.py        exit 0 iff every case gets what it names"""
 import os
@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 import numpy as np  # noqa: E402
 
 from pytorchsim_triton_compiler.contract import kernel_object as ko  # noqa: E402
-from pytorchsim_triton_compiler.runtime import qemu  # noqa: E402
+from pytorchsim_triton_compiler.runtime import togsim_input as ti  # noqa: E402
 
 HASH = 0x0123456789ABCDEF
 PROGRAM = ko.RUNTIME_ATTRIBUTE_PROGRAM_ID
@@ -43,7 +43,17 @@ def _convert(out, *files, manifest=MANIFEST):
     for w, data in enumerate(files):
         if data is not None:
             open(os.path.join(out, ko.record_file(w)), "wb").write(data)
-    return qemu.write_runtime_attributes(manifest, out, list(range(len(files))))[0]
+    return _prepared(manifest, out, list(range(len(files))))
+
+
+def _prepared(manifest, out, workers):
+    """The sorted program keys of `workers`' records written as the files TOGSim reads, under `out`, which has
+    no record file left."""
+    records = ti.expand_gather_positions(ti.collect_records(manifest, out, workers), manifest)
+    keys = ti.write_togsim_files(records, os.path.join(out, ko.RUNTIME_ATTRIBUTE_DIR))[0]
+    for w in workers:
+        os.remove(os.path.join(out, ko.record_file(w)))
+    return keys
 
 
 def _refused(out, *files, manifest=MANIFEST):
@@ -64,7 +74,7 @@ G7 = [(2, _body([2, 3], [1, 2, 3], 32)), (2, _body([2, 3], [4, 5, 6], 32))]
 
 
 def records_are_one_file_per_key_and_id(out):
-    """Breaks if a record moves out of attr_<key>_<id>.bin, its header, its extents or its values, a G
+    """Breaks if a record moves out of attr_<key>_<id>.bin, its header, its sizes or its values, a G
     record's trips stop stacking in file order, programs.bin stops naming the marked keys, or a worker's
     record file is left beside them (TOGSim refuses any other file there)."""
     keys = _convert(out, _file(_program(7, S7, A7, *G7)), _file(_program(9, (1, _body([0], [])))))
@@ -81,7 +91,7 @@ def records_are_one_file_per_key_and_id(out):
 
 
 def an_array_of_no_trips_is_present_and_empty(out):
-    """Breaks if a record of extent 0 is dropped: 0 trips is not a missing record."""
+    """Breaks if a record of size 0 is dropped: 0 trips is not a missing record."""
     _convert(out, _file(_program(0, (1, _body([0], [])))))
     assert _attr(out, "attr_0_1.bin")[1] == [0, 0]
 
@@ -96,9 +106,9 @@ def an_unknown_id_is_refused(out):
     assert "attribute 5, which the manifest does not declare" in _refused(out, _file(_program(0, (5, b""))))
 
 
-def bytes_that_do_not_follow_the_extents_are_refused(out):
-    """Breaks if a record whose byte count is not its rank's extents and the values they hold, at the
-    attribute's element width, is read: S of 16 bytes, A of 3 extents holding 2, G of a short row."""
+def bytes_that_do_not_follow_the_sizes_are_refused(out):
+    """Breaks if a record whose byte count is not its rank's sizes and the values they hold, at the
+    attribute's element width, is read: S of 16 bytes, A of 3 sizes holding 2, G of a short row."""
     got = [_refused(out, _file(_program(0, rec))) for rec in (
         (0, bytes(16)), (1, _body([3], [5, 6])), (2, _body([1, 3], [1, 2], 32)), (1, b""))]
     assert "16 bytes, its extents [] of 64-bit values need 8" in got[0], got[0]
@@ -112,11 +122,11 @@ def two_records_of_one_s_or_a_id_are_refused(out):
     assert "recorded attribute 1 2 times" in _refused(out, _file(_program(3, A7, A7)))
 
 
-def extents_past_capacity_are_refused(out):
+def sizes_past_capacity_are_refused(out):
     assert "exceed its static capacity [4]" in _refused(out, _file(_program(0, (1, _body([5], range(5))))))
 
 
-def snapshot_records_of_other_extents_are_refused(out):
+def snapshot_records_of_other_sizes_are_refused(out):
     got = _refused(out, _file(_program(0, G7[0], (2, _body([1, 3], [4, 5, 6], 32)))))
     assert "its records' extents differ" in got, got
 
@@ -177,7 +187,7 @@ int main(int argc, char **argv) {
 def _host_runtime(work, main):
     """`main` linked with the C runtime for this host, as the wrapper links it for QEMU."""
     import subprocess
-    from pytorchsim_triton_compiler.codegen import wrapper
+    from pytorchsim_triton_compiler.pipeline.codegen.riscv import wrapper
     src, exe = os.path.join(work, "main.c"), os.path.join(work, "rec")
     open(src, "w").write(main)
     subprocess.run(["gcc", "-O2", *wrapper.runtime_flags(), src, wrapper.RUNTIME_SOURCE, "-o", exe], check=True)
@@ -193,7 +203,7 @@ def the_c_runtime_writes_what_the_conversion_reads(out):
     path = os.path.join(out, ko.record_file(0))
     subprocess.run([exe, path], check=True)
     assert open(path, "rb").read() == _file(_program(7, S7, A7, *G7))
-    assert qemu.write_runtime_attributes(MANIFEST, out, [0])[0] == [7]
+    assert _prepared(MANIFEST, out, [0]) == [7]
     assert _attr(out, "attr_7_2.bin")[1] == [7, 2, 3, 1, 2, 3, 4, 5, 6]
 
 
@@ -240,11 +250,11 @@ struct TwoKeys : Tog<TwoKeys> {
 """
 
 
-def a_missing_record_names_the_work_item_as_togsim_does(out):
-    """Breaks if tog_record's E11 stops naming the work-item by its dispatch index, TOGSim's
+def a_missing_record_names_the_program_as_togsim_does(out):
+    """Breaks if tog_record's E11 stops naming the program by its dispatch index, TOGSim's
     `work-item <n> (key <k>)`: the two readers of one directory would say different things."""
     import subprocess
-    from pytorchsim_triton_compiler import toolchain
+    from pytorchsim_triton_compiler.pipeline import toolchain
     from tests.runtime import tog_record
     _convert(out, _file(_program(0, (0, _body([], [5]))) + _program(1)))
     d = os.path.join(out, ko.RUNTIME_ATTRIBUTE_DIR)
@@ -259,13 +269,13 @@ def a_missing_record_names_the_work_item_as_togsim_does(out):
 
 CASES = [records_are_one_file_per_key_and_id, an_array_of_no_trips_is_present_and_empty,
          a_header_of_another_magic_version_or_table_is_refused, an_unknown_id_is_refused,
-         bytes_that_do_not_follow_the_extents_are_refused, two_records_of_one_s_or_a_id_are_refused,
-         extents_past_capacity_are_refused, snapshot_records_of_other_extents_are_refused,
+         bytes_that_do_not_follow_the_sizes_are_refused, two_records_of_one_s_or_a_id_are_refused,
+         sizes_past_capacity_are_refused, snapshot_records_of_other_sizes_are_refused,
          an_unfilled_snapshot_is_refused, a_record_with_no_program_marker_is_refused,
          a_second_program_marker_is_refused, a_missing_or_unopened_worker_file_is_refused,
          a_cut_record_is_refused, no_program_ran_is_refused, the_c_runtime_writes_what_the_conversion_reads,
          the_c_runtime_names_a_write_before_open, a_manifest_of_format_7_is_refused,
-         a_missing_record_names_the_work_item_as_togsim_does]
+         a_missing_record_names_the_program_as_togsim_does]
 
 
 def main():

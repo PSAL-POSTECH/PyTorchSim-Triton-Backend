@@ -50,5 +50,5 @@ SPEC = KernelSpec(
     reference=reference,
     make_inputs=make_inputs,
     rtol=2e-2, atol=2e-2,
-    expect_ir={"05-layouts.mlir": {"ttg.convert_layout": 0}},
+    expect_ir={"passes/1-frontend/05-layouts.mlir": {"ttg.convert_layout": 0}},
 )

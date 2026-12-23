@@ -4,7 +4,7 @@ model predates feat/eup-push-fn (it then pushes 2^x: the values)."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 N = 32768
-EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 3, '"llvm.riscv.sf.vc.v.x.se"': 3, "vcix.v.iv": 0, "math.atan": 0,
+EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 3, '"llvm.riscv.sf.vc.v.x.se"': 3, "vcix.v.iv": 0, "pytorchsim.math.atan": 0,
               "pytorchsim.eup_pipeline": 0}
 
 
@@ -38,5 +38,6 @@ SPEC = KernelSpec(
     constexprs={"N": N},
     args=[Arg("x", IN, "float32", (N,)), Arg("y", OUT, "float32", (N,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    expect_ir={"08-transformed.mlir": {"math.atan": 1}, "09-custom.mlir": EUP_COUNTS},
+    expect_ir={"2-target-independent.mlir": {"pytorchsim.math.atan": 1}, "3-target-specific.mlir": {k: v for k, v in EUP_COUNTS.items() if "riscv" not in k and "vcix" not in k},
+               "4-codegen.mlir": {k: v for k, v in EUP_COUNTS.items() if "riscv" in k or "vcix" in k}},
 )

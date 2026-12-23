@@ -11,8 +11,9 @@ sys.stdout.reconfigure(line_buffering=True)
 faulthandler.enable()
 os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
 
-from . import toolchain
-from .driver import compiler
+from .pipeline import target_specific as targets, toolchain
+from .contract import machine
+from . import pipeline as compiler
 from .contract import failure
 from .contract import target as _target
 from .contract.kernel_spec import load_spec
@@ -42,9 +43,12 @@ def parser():
     ap.add_argument("--breakdown", action="store_true",
                     help="print where the wall clock went: stage, pass, tool")
     ap.add_argument("--dump-passes", action="store_true",
-                    help="write each pass's IR to 08-passes/ and 09-passes/ (also "
+                    help="write each pass's IR to passes/<layer>/ (also "
                          "$PYTORCHSIM_COMPILE_DUMP_PASSES=1); off, only a spec whose expect_ir reads "
                          "one writes them")
+    ap.add_argument("--target", default=None, choices=targets.names(),
+                    help="the target to lower with, over the machine file's `target`; its codegen builds the "
+                         "result (tpu: riscv, the default)")
     ap.add_argument("--tog", action="store_true",
                     help="also emit the tile-operation-graph (TOG) TOGSim simulates, C++ and .so")
     ap.add_argument("--list-stages", action="store_true",
@@ -56,6 +60,11 @@ def run(ap, args):
     """Act on parsed arguments: list the stages, run doctor or target, or compile. Every subcommand is
     decided here, so a driver that extends parser() and calls run() has them all."""
     if args.list_stages:
+        if getattr(args, "target", None):
+            try:
+                machine.choose(args.target)
+            except _target.TargetError:
+                pass
         _list_stages()
         return 0
 
@@ -80,8 +89,11 @@ def run(ap, args):
         print(f"no such kernel file: {args.kernel}", file=sys.stderr)
         return 2
 
+    if getattr(args, "target", None):
+        machine.choose(args.target)
+
     if getattr(args, "dump_passes", False):
-        from .driver.stage import DUMP_PASSES_ENV
+        from .pipeline.stage import DUMP_PASSES_ENV
         os.environ[DUMP_PASSES_ENV] = "1"
 
     if args.workdir:
@@ -100,15 +112,26 @@ def _list_stages():
     def show(name, indent):
         print(f"{indent}{name:<17} {compiler.STAGE_DESC[name]}")
         if name in compiler.STAGE_MODULE:
-            for line in compiler.stage_module(name).recipe():
-                print(f"{' ' * len(indent)}{'':<17}   {line}")
+            stage = compiler.stage_class(name)
+            pad = f"{' ' * len(indent)}{'':<17}   "
+            if stage is None:
+                print(f"{pad}<the passes of the machine's stage>   (no machine named)")
+                return
+            from .support.passes import names
+            if stage.PASSES:
+                print(f"{pad}{' -> '.join(names(stage.PASSES))}")
+            if stage.run.__doc__:
+                print(f"{pad}{' '.join(stage.run.__doc__.split())}")
 
     for i, s in enumerate(compiler.STAGES, 1):
         show(s, f"  {i}. ")
         for step in compiler.STEPS_OF.get(s, []):
             show(step, "       ")
-    print("  with --tog, after binary:")
-    for s in compiler.TOG_STAGES:
+    from .pipeline import tog as togsim
+    shown = [s for s in compiler.TOG_STAGES if s != "tog" or togsim.has_stage()]
+    if shown:
+        print("  with --tog, after binary:")
+    for s in shown:
         show(s, "       ")
 
 

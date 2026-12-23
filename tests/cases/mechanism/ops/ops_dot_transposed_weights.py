@@ -1,8 +1,8 @@
 """A dot whose B is a transposed tile: q @ k.T, the scores of a decode attention over a run of tokens.
 
-WHAT IT PINS. On a target whose matrix unit pushes weights transposed (Target.TRANSPOSED_WEIGHTS, the v6e's
-vmatpush.xpose), the anchor keeps the transposed tile's K on the lanes -- k as it was loaded, a token's row of
-D across the lanes -- and lower_matmul pushes it transposed: a lane a depth, a register's rows the columns.
+WHAT IT PINS. The anchor keeps the transposed tile's K on the lanes -- k as it was loaded, a token's row of D
+across the lanes -- and the v6e's lower_dot pushes it transposed (pytorchsim_tpu.mxu.push.xpose, its
+vmatpush.xpose): a lane a depth, a register's rows the columns; the host reads the same layout.
 Two shapes: K 128 with N 512, two N pairs (the upper depth under each vmatprep zeros), and K 256 with N 256,
 the upper K tile under the vmatprep. No push of either is a plain one (PLAIN_PUSH).
 
@@ -74,5 +74,5 @@ SPEC = KernelSpec(
     grid=(1,), reference=reference, make_inputs=make_inputs,
     rtol=1e-3, atol=1e-3,
     expect="pass",
-    expect_ir_on={"tpuv6e": {"09-custom.mlir": {PLAIN_PUSH: 0}}},
+    expect_ir_on={"tpuv6e": {"3-target-specific.mlir": {PLAIN_PUSH: 0}}},
 )

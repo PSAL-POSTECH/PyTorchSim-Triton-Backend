@@ -43,5 +43,5 @@ SPEC = KernelSpec(
     constexprs={"M": M, "R": R},
     args=[Arg("x", IN, "float32", (R,)), Arg("w", IN, "float32", (M * R,)), Arg("o", OUT, "float32", (M,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    expect_ir={"05-layouts.mlir": {"ttg.convert_layout": 1}},
+    expect_ir={"passes/1-frontend/05-layouts.mlir": {"ttg.convert_layout": 1}},
 )

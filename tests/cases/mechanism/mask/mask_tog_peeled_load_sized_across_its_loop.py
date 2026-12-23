@@ -57,6 +57,6 @@ SPEC = KernelSpec(
     constexprs={"A": A, "B": B, "C": C, "D": D, "E": E, "EL": EL, "SA": SA, "SB": SB, "SC": SC, "SD": SD},
     args=[Arg("x", IN, "float32", (NX,)), Arg("y", OUT, "float32", (A * B * C * D * E,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    expect_ir={"09-custom.mlir": {"affine.for": 1}, "tog.cpp": {"togsim::Dims(2, 2, 4, 32)": 0}},
+    expect_ir={"3-target-specific.mlir": {"affine.for": 1}, "tog.cpp": {"togsim::Dims(2, 2, 4, 32)": 0}},
     expect_stage="togcheck",
 )

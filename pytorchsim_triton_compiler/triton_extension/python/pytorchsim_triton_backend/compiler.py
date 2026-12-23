@@ -51,9 +51,10 @@ def _collect(work, spec, ttir, stopped, done, metadata):
     return ttir.encode()
 
 
-def build(ttir, spec_text, tog, target, keep, metadata):
-    """The ELF of `ttir` under `spec_text` from PTB's pipeline in a process of its own; its kernel object and
-    artifacts go to `metadata`. Only capacity drops a config: a scratchpad or register overflow is OutOfResources.
+def build(ttir, spec_text, tog, target, keep, metadata, lowering=""):
+    """The executable of `ttir` under `spec_text` from PTB's pipeline in a process of its own (the ELF, or the host
+    binary when `lowering` is host: the one the kernel object names, kernel_object.executable); its kernel object and
+    artifacts go to `metadata`. Only capacity drops a config: a scratchpad overflow is OutOfResources.
     A named refusal is a compiler gap and, like any other stop, a RuntimeError: autotune must not hide it."""
     from pytorchsim_triton_compiler.contract import failure
     spec = json.loads(spec_text)
@@ -67,15 +68,12 @@ def build(ttir, spec_text, tog, target, keep, metadata):
         env["PYTORCHSIM_COMPILE_TARGET"] = target
     done = subprocess.run([sys.executable, "-m", "pytorchsim_triton_compiler.cli",
                            os.path.join(work, "spec.json"), "--workdir", work]
-                          + (["--tog"] if tog else []),
+                          + (["--tog"] if tog else []) + (["--target", lowering] if lowering else []),
                           capture_output=True, text=True, env=env)
     stopped = failure.read(work) if done.returncode else None
     if stopped and stopped["kind"] == failure.SPAD_OVERFLOW:
         shutil.rmtree(work, ignore_errors=True)
         raise OutOfResources(stopped["usage"], stopped["budget"], "scratchpad")
-    if stopped and stopped["kind"] == failure.SPILL_NOT_ALLOWED:
-        shutil.rmtree(work, ignore_errors=True)
-        raise OutOfResources("a vector register spill", "none allowed", "vector registers")
     if done.returncode and os.environ.get(COLLECT):
         return _collect(work, spec, ttir, stopped, done, metadata)
     if stopped and stopped["kind"] == failure.REFUSED:
@@ -88,16 +86,14 @@ def build(ttir, spec_text, tog, target, keep, metadata):
         metadata["kernel_object"] = f.read()
     metadata["name"] = json.loads(metadata["kernel_object"])["name"]
     kinds = json.loads(metadata["kernel_object"])["artifacts"]
-    wanted = ("machine_config",) + (("tog_so", "tog_cpp", "tile_types", "cycle_elf") if tog else ())
+    wanted = ("machine_config",) + (("tog_so", "tile_types", "cycle_elf") if tog else ())
     files = {}
     for kind in wanted:
         with open(os.path.join(work, kinds[kind]), "rb") as f:
             files[kind] = {"name": kinds[kind], "data": base64.b64encode(f.read()).decode()}
-    for node in json.loads(metadata["kernel_object"]).get("copy_nodes", ()) if tog else ():
-        with open(os.path.join(work, node["tog_so"]), "rb") as f:
-            files[node["tog_so"]] = {"name": node["tog_so"], "data": base64.b64encode(f.read()).decode()}
     metadata["artifacts"] = json.dumps(files)
-    with open(os.path.join(work, kinds["elf"]), "rb") as f:
+    from pytorchsim_triton_compiler.contract import kernel_object
+    with open(os.path.join(work, kinds[kernel_object.executable(json.loads(metadata["kernel_object"]))]), "rb") as f:
         elf = f.read()
     if keep:
         metadata["workdir"] = work
@@ -119,13 +115,13 @@ class CPUOptions:
     extern_libs = None
     cluster_dims: tuple = (1, 1, 1)
     shared: bool = False
-    supported_fp8_dtypes: Tuple[str] = ("fp8e5", "fp8e4nv", "fp8e4b8", "fp8e4b15", "fp8e5b16")
+    supported_fp8_dtypes: Tuple[str] = ("fp8e4nv", "fp8e5")
     allow_fp8e4nv: bool = True
     allowed_dot_input_precisions: Tuple[str] = ("ieee", )
     """Triton's own spelling of an unset f32 precision here, and of allow_tf32=False (Inductor's mm): its
     tl.dot resolves both to "ieee" when "tf32" is not offered. It is not what the TPU computes: its matrix
     unit has no f32 operand format, and an f32 dot runs at the v6e's default precision, its operands rounded
-    to bf16 and summed in f32 (targets/tpu/round_dot_operands), whatever precision the kernel states."""
+    to bf16 and summed in f32 (tpu lower_dot rounds them as it pushes them), whatever precision the kernel states."""
     max_num_imprecise_acc_default: int = 0
     sanitize_overflow: bool = True
     pytorchsim_spec: str = ""
@@ -138,6 +134,8 @@ class CPUOptions:
     """Keep the stage's workdir for its dumps (also PYTORCHSIM_KEEP_WORKDIR=1); metadata["workdir"] names it."""
     pytorchsim_target: str = ""
     """The machine, a name under $TOGSIM_DIR/configs or a path; empty: PYTORCHSIM_COMPILE_TARGET."""
+    pytorchsim_lowering: str = ""
+    """The target to lower with (--target), whose codegen builds the ELF; empty: the machine file's own. Part of the hash."""
 
     def __post_init__(self):
         pass
@@ -196,9 +194,11 @@ class CPUBackend(BaseBackend):
         ttir = re.sub(r" \{tt\.divisibility = \d+ : i32\}", "", str(mod))
         target = options.pytorchsim_target or os.environ.get("PYTORCHSIM_COMPILE_TARGET", "")
         keep = options.pytorchsim_keep_workdir or os.environ.get("PYTORCHSIM_KEEP_WORKDIR") == "1"
-        elf = build(ttir, options.pytorchsim_spec, options.pytorchsim_tog, target, keep, metadata)
+        elf = build(ttir, options.pytorchsim_spec, options.pytorchsim_tog, target, keep, metadata,
+                    options.pytorchsim_lowering)
         metadata["rebuild"] = json.dumps({"ttir": ttir, "spec": options.pytorchsim_spec,
-                                          "tog": options.pytorchsim_tog, "target": target})
+                                          "tog": options.pytorchsim_tog, "target": target,
+                                          "lowering": options.pytorchsim_lowering})
         return elf
 
     @staticmethod
@@ -210,7 +210,8 @@ class CPUBackend(BaseBackend):
             arg["shape"] = [span]
         spec["extra"]["scalar_values"] = {**spec["extra"].get("scalar_values", {}), **scalars}
         got = {}
-        elf = build(rebuild["ttir"], json.dumps(spec), rebuild["tog"], rebuild["target"], False, got)
+        elf = build(rebuild["ttir"], json.dumps(spec), rebuild["tog"], rebuild["target"], False, got,
+                    rebuild.get("lowering", ""))
         return elf, got["kernel_object"], got["artifacts"]
 
     @staticmethod

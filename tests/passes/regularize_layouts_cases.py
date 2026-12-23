@@ -8,8 +8,8 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils import ir_utils, linear_layout  # noqa: E402
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.support import ir_utils, linear_layout  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
@@ -22,7 +22,7 @@ _LINEAR2 = "#ttg.linear<{register = [[1, 0], [2, 0]], lane = [], warp = [], bloc
 # The frontend's context knows func and tensor once a pipeline that makes them has run, as in emit_linalg.
 _PROBE = '''
 import os, sys, tempfile
-from pytorchsim_triton_compiler import frontend as triton_compile
+from pytorchsim_triton_compiler.pipeline.frontend import frontend as triton_compile
 from triton._C.libtriton import ir, passes
 from triton.backends.compiler import GPUTarget
 from triton.compiler.compiler import make_backend

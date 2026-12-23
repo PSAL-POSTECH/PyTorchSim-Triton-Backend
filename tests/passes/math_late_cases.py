@@ -1,6 +1,6 @@
 """Which math a vector unit has is its lowering's to say: shared passes neither list nor choose by it,
-a math op stays as it is until the target's LOWER_PASSES, and what is left after it is refused by
-name. python3 tests/passes/math_late_cases.py        exit 0 iff every case holds"""
+a math op stays a pytorchsim.math op until the target's PASSES, which lower it onto a unit or back to
+the standard op, and what is left after it is refused by name. python3 tests/passes/math_late_cases.py        exit 0 iff every case holds"""
 import json
 import os
 import subprocess
@@ -8,12 +8,13 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
-from pytorchsim_triton_compiler import toolchain  # noqa: E402
-from pytorchsim_triton_compiler.targets.tpu import lower_vector_functions as v6_vf  # noqa: E402
-from pytorchsim_triton_compiler.passes.utils import math_ops
-from pytorchsim_triton_compiler.passes import lower
-from pytorchsim_triton_compiler.passes.transforms import expand_unsupported_ops
-from pytorchsim_triton_compiler.passes.analysis import verify_supported_math
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_math as v6_vf  # noqa: E402
+from pytorchsim_triton_compiler.support import math_ops
+from pytorchsim_triton_compiler.support.math_ops import unlowered_math
+from pytorchsim_triton_compiler.pipeline.common import verify_lowered_ops
+from pytorchsim_triton_compiler.support.ir_utils import ops_held
+from pytorchsim_triton_compiler.pipeline.target_independent import expand_unsupported_ops
 
 _EXP = "mechanism/ops/ops_exp_on_the_eup.py"
 
@@ -21,27 +22,24 @@ _COMPILE = r"""
 import copy, json, os, sys, tempfile
 sys.path.insert(0, sys.argv[1])
 from pytorchsim_triton_compiler import cli
-from pytorchsim_triton_compiler.driver import machine
-from pytorchsim_triton_compiler.targets.tpu import lower_dma, lower_vector_functions
-from pytorchsim_triton_compiler.passes import lower
-from pytorchsim_triton_compiler.dialect.pytorchsim import LaneIdOp
+from pytorchsim_triton_compiler.contract import machine
+from pytorchsim_triton_compiler.contract import failure
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_math
+from pytorchsim_triton_compiler.support.ir_utils import ops_held
+from mlir.ir import Context, Module
 t = copy.copy(machine.subtarget())
-vf = lower_vector_functions
-vf.SFU_FUNCTIONS.pop(sys.argv[3])
-vf.NATIVE_FUNCTIONS = frozenset(vf.SFU_FUNCTIONS)
-vf.FORBIDS = vf.MARKERS = (LaneIdOp.OPERATION_NAME,) + tuple(vf.SFU_FUNCTIONS)
+lower_math.SFU_FUNCTIONS.pop(sys.argv[3])
 machine._LAZY["SUBTARGET"] = t
 d = tempfile.mkdtemp()
-got = {"transform": cli.main([sys.argv[2], "--workdir", d, "--to", "transform"])}
-got["math"] = sorted(n for n in lower.ops_in_file(os.path.join(d, "08-transformed.mlir"))
-                     if n.startswith("math."))
-try:
-    lower.run_module_passes(os.path.join(d, "08-transformed.mlir"),
-                            os.path.join(d, "09-custom.mlir"), lower.TO_CUSTOM, subtarget=t,
-                            checks=lower.CUSTOM_CHECKS,
-                            descriptor_dims=lower_dma.DMA_DIMS)
-except Exception as e:
-    got["refused"] = str(e)
+got = {"target-independent": cli.main([sys.argv[2], "--workdir", d, "--to", "target-independent"])}
+ctx = Context()
+ctx.allow_unregistered_dialects = True
+with ctx, open(os.path.join(d, "2-target-independent.mlir")) as f:
+    got["math"] = sorted(n for n in ops_held(Module.parse(f.read())) if "math." in n)
+cli.main([sys.argv[2], "--workdir", d, "--from", "target-specific", "--to", "target-specific"])
+failed = failure.read(d)
+if failed:
+    got["refused"] = failed["message"]
 print("COMPILED " + json.dumps(got))
 """
 
@@ -59,11 +57,12 @@ def _compile(kernel, how):
 
 def shared_code_names_no_function_of_a_vector_unit():
     assert not hasattr(math_ops, "VCIX_MATH") and not hasattr(math_ops, "NATIVE_MATH")
-    assert not any(o.startswith("math.") for o in lower.TARGET_LOWER.FORBIDS)
-    assert not set(v6_vf.SFU_FUNCTIONS) & set(expand_unsupported_ops.FORBIDS), expand_unsupported_ops.FORBIDS
-    assert set(v6_vf.SFU_FUNCTIONS) <= set(v6_vf.FORBIDS) <= set(v6_vf.MARKERS)
-    markers = set(verify_supported_math.MARKERS)
-    assert set(v6_vf.SFU_FUNCTIONS) <= markers and not set(math_ops.RVV_MATH) & markers
+    assert not any(o.startswith("math.") for o in verify_lowered_ops.FORBIDS)
+    assert set(v6_vf.SFU_FUNCTIONS) <= set(v6_vf.FORBIDS)
+    assert set(v6_vf.SFU_FUNCTIONS) <= set(verify_lowered_ops.FORBIDS)
+    assert unlowered_math(v6_vf.SFU_FUNCTIONS) == []
+    assert unlowered_math(math_ops.STANDARD) == []
+    assert unlowered_math(math_ops.RVV_MATH) == []
 
 
 def convert_unsupported_ops_derives_what_derive_builds_and_leaves_the_rest():
@@ -79,35 +78,23 @@ def convert_unsupported_ops_derives_what_derive_builds_and_leaves_the_rest():
         ctx.allow_unregistered_dialects = True
         m = Module.parse(src)
         expand_unsupported_ops.run(m)
-        names = lower.ops_held(m)
-    assert "math.isfinite" in names and "math.exp" in names, names
-    assert "math.log2" not in names and "math.log" in names, names
+        names = ops_held(m)
+    assert "math.isfinite" in names and "pytorchsim.math.exp" in names and "math.exp" not in names, names
+    assert "math.log2" not in names and "pytorchsim.math.log" in names, names
 
 
 def an_sfu_without_a_function_leaves_it_to_be_refused_naming_its_lowering():
-    got = _compile(_EXP, "math.exp")
-    assert got["transform"] == 0 and got["math"] == ["math.exp"], got
+    got = _compile(_EXP, math_ops.FUNCTIONS["math.exp"])
+    assert got["target-independent"] == 0 and got["math"] == ["pytorchsim.math.exp"], got
     said = got.get("refused", "")
-    assert verify_supported_math.NAME in said and "math.exp" in said and "LOWER_PASSES" in said, got
+    assert "math.exp" in said and "lower-math" in said, got
     assert "do not lower it" in said, said
 
 
 def a_remainder_the_isa_has_no_instruction_for_is_refused_by_name():
-    """Breaks if arith.remf leaves convert-pytorchsim-extern-to-vcix's MARKERS: llc then makes each element a
-    fmodf call and the compile dies in ld, naming nothing."""
-    from mlir import ir
-    from pytorchsim_triton_compiler.driver import machine
-    with ir.Context(), ir.Location.unknown():
-        m = ir.Module.parse("func.func @f(%a: vector<16xf32>, %b: f32) -> (vector<16xf32>, f32) {\n"
-                            "  %r = arith.remf %a, %a : vector<16xf32>\n"
-                            "  %s = arith.remf %b, %b : f32\n"
-                            "  return %r, %s : vector<16xf32>, f32\n}")
-        try:
-            verify_supported_math.run(m, subtarget=machine.subtarget())
-        except NotImplementedError as e:
-            assert "arith.remf" in str(e), e
-            return
-    raise AssertionError("arith.remf reached the end of convert-pytorchsim-extern-to-vcix unrefused")
+    """Breaks if arith.remf leaves RVV_NO_INSTRUCTION: llc then makes each element a fmodf call and the
+    compile dies in ld, naming nothing."""
+    assert unlowered_math(["arith.remf", "arith.addf", "math.absf", "math.exp"]) == ["arith.remf", "math.exp"]
 
 
 CASES = [shared_code_names_no_function_of_a_vector_unit,

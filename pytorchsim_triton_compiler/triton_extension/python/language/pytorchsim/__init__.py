@@ -7,20 +7,18 @@ from triton.runtime.jit import constexpr_function
 
 
 @constexpr_function
-def lane_layout(axis, rank=2, inner=None):
-    """The machine's lanes along `axis`, one element each; the lane count is the target's. `inner` orders the other
-    dims inside a lane, the fastest first (default: the last first), so a dim given last is each lane's outermost."""
-    from pytorchsim_triton_compiler.driver import machine
+def lane_layout(order):
+    """The machine's lanes along order[0], one element each, the lane count the target's; `order` is a Triton
+    BlockedLayout order, the fastest dim first, so the rank is len(order) and a dim given last is each lane's
+    outermost."""
+    from pytorchsim_triton_compiler.contract import machine
     from triton.experimental.gluon.language._layouts import BlockedLayout
-    axis = getattr(axis, "value", axis)
-    rank = getattr(rank, "value", rank)
-    inner = getattr(inner, "value", inner)
+    order = [int(getattr(d, "value", d)) for d in getattr(order, "value", order)]
+    rank = len(order)
+    if sorted(order) != list(range(rank)):
+        raise ValueError(f"lane_layout: {order} is no order of {rank} dims")
     tpw = [1] * rank
-    tpw[axis] = machine.VECTORLANE_SIZE
-    rest = [d for d in reversed(range(rank)) if d != axis] if inner is None else [int(d) for d in inner]
-    if sorted(rest + [axis]) != list(range(rank)):
-        raise ValueError(f"lane_layout: inner {rest} with lane axis {axis} is no order of {rank} dims")
-    order = [axis] + rest
+    tpw[order[0]] = machine.VECTORLANE_SIZE
     return BlockedLayout(size_per_thread=[1] * rank, threads_per_warp=tpw,
                          warps_per_cta=[1] * rank, order=order)
 

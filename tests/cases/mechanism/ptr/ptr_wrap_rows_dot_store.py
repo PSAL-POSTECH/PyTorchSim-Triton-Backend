@@ -1,6 +1,6 @@
 """A dot's C stored at rows (m + 40) % 128: the cut is on tile axis 1, which a split leaves, but c18
-cannot box a sub-tiled transfer ("a cut tile that is also sub-tiled"), so pytorchsim-lower-matmul keeps the
-store whole (2 pieces after the dot). Breaks if pytorchsim-lower-matmul splits a cut store."""
+cannot box a sub-tiled transfer ("a cut tile that is also sub-tiled"), so pytorchsim-lower-dot keeps the
+store whole (2 pieces after the dot). Breaks if pytorchsim-lower-dot splits a cut store."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))))
@@ -66,5 +66,5 @@ SPEC = KernelSpec(
     reference=reference,
     make_inputs=make_inputs,
     rtol=1e-2, atol=1e-2,
-    expect_ir={"09-custom.mlir": {"pytorchsim.transfer": 6, "subtile_size": 0}},
+    expect_ir={"3-target-specific.mlir": {"togsim.transfer": 6, "chunk_sizes": 0}},
 )

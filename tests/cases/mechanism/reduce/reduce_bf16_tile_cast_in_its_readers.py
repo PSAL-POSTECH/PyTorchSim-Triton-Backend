@@ -47,5 +47,5 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "bfloat16", (R, C)), Arg("o", OUT, "bfloat16", (R, C))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=1e-2, atol=1e-2,
     # THE CAST IS THE CLAIM: two widenings, each in the walk that reads the bf16 tile, and six stores.
-    expect_ir={"08-transformed.mlir": {"arith.extf": 2, "affine.vector_store": 6}},
+    expect_ir={"2-target-independent.mlir": {"arith.extf": 2, "affine.vector_store": 6}},
 )

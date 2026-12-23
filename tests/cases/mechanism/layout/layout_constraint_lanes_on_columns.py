@@ -1,4 +1,4 @@
-"""A kernel keeps a 128x128 tile with its lanes on axis 1 (layout_constraint, lane_layout(1)) where the
+"""A kernel keeps a 128x128 tile with its lanes on axis 1 (layout_constraint, lane_layout((1, 0))) where the
 compiler alone puts them on axis 0: the load, the arithmetic after it and the store all take the kernel's
 layout, no convert is left, and the pin is gone. Breaks if the constraint is dropped or does not propagate."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
@@ -14,7 +14,7 @@ def kernel():
     @triton.jit
     def layout_constraint_columns_kernel(x_ptr, o_ptr, M: tl.constexpr, N: tl.constexpr):
         offs = tl.arange(0, M)[:, None] * N + tl.arange(0, N)[None, :]
-        x = pytorchsim.layout_constraint(tl.load(x_ptr + offs), pytorchsim.lane_layout(1))
+        x = pytorchsim.layout_constraint(tl.load(x_ptr + offs), pytorchsim.lane_layout((1, 0)))
         tl.store(o_ptr + offs, x * 2.0 + 1.0)
 
     return layout_constraint_columns_kernel
@@ -35,7 +35,7 @@ SPEC = KernelSpec(
     constexprs={"M": M, "N": N},
     args=[Arg("x", IN, "float32", (M, N)), Arg("o", OUT, "float32", (M, N))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    expect_ir={"04-anchored.mlir": {"pytorchsim_extern.layout_constraint": 1},
-               "05-layouts.mlir": {"pytorchsim_extern.layout_constraint": 0, "ttg.convert_layout": 0,
+    expect_ir={"passes/1-frontend/04-anchored.mlir": {"pytorchsim_extern.layout_constraint": 1},
+               "passes/1-frontend/05-layouts.mlir": {"pytorchsim_extern.layout_constraint": 0, "ttg.convert_layout": 0,
                                    "threadsPerWarp = [128, 1]": 0}},
 )
