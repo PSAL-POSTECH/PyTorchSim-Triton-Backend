@@ -21,8 +21,6 @@ _OPS = {"iv": ("rd", True), "v.i": ("rs2", True), "v.iv": (None, False)}
 
 def run(module, *, subtarget, **_):
     """Every kernel's vcix on tiles written where it stands, the bank views it made written as casts."""
-    from mlir.ir import MemRefType
-    from ...support.bank_layout import lower_bank_views
     from ...support.ir_utils import walk
     views = {o.name for o in walk(module.operation) if is_view_like(o)}
     left = [f for f in forbidden_ops(("pytorchsim.*", "pytorchsim_tpu.*"), module)
@@ -30,11 +28,19 @@ def run(module, *, subtarget, **_):
     if left:
         raise RuntimeError(f"{NAME}: the target left {', '.join(f'{n} x{c}' for n, c, _ in left)}, which the codegen "
                            f"does not lower. First one: {left[0][2]}")
+    convert_calls(module, subtarget)
+    return module
+
+
+def convert_calls(module, subtarget):
+    """The conversion alone, for a target pass that runs while pytorchsim ops still stand (the unit scheduler)."""
+    from mlir.ir import MemRefType
+    from ...support.bank_layout import lower_bank_views
+    from ...support.ir_utils import walk
     for op in [o for o in walk(module.operation) if isinstance(o.opview, VcixOp)]:
         if any(isinstance(v.type, MemRefType) for v in op.operands):
             _convert(op, subtarget.vector_lanes, subtarget.vlen_bits)
     lower_bank_views(module)
-    return module
 
 
 def _convert(op, lanes, vlen):
