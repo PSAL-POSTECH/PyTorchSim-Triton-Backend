@@ -10,7 +10,8 @@ NAME = pass_name(__name__)
 SECOND = 4      # a vmatprep of an input, not of weights; a vpop of the upper columns
 ADD = 8         # a vpop that adds the next array's rows (vpop.add of mxu0 and mxu1)
 LATCH = 4       # a vmatmul that first makes the staged weights the active
-FIRST_HALF, SECOND_HALF = 0x08, 0x10    # which half of the depth a vmatpush stages, at [4:3]
+XPOSE = 4       # a vmatpush of transposed weights (vmatpush.xpose): a lane a depth, a register's rows columns
+FIRST_HALF, SECOND_HALF = 0x08, 0x10    # which half of the depth (of the columns, transposed) a vmatpush stages
 # An mxu op's `format` is the immediate's [1:0], with E5M2_RD set for the E5M2 of format 2: that bit is the
 # instruction's rd[4] (rd[3:0] the array), the immediate having no bit left for it.
 FORMAT_BITS, E5M2_RD = 0x3, 0x10
@@ -297,7 +298,8 @@ def _prep_imm(op):
 
 def _push_imm(op):
     half = SECOND_HALF if _bool(op.attributes["second_half"]) else FIRST_HALF
-    return _simm5((_int(op.attributes["format"]) & FORMAT_BITS) | half)
+    xpose = XPOSE if op.name == "pytorchsim_tpu.mxu.push.xpose" else 0
+    return _simm5((_int(op.attributes["format"]) & FORMAT_BITS) | half | xpose)
 
 
 def _matmul_imm(op):
@@ -316,6 +318,7 @@ TO_VCIX = {
     "pytorchsim_tpu.eup.pop": _eup_pop,
     "pytorchsim_tpu.mxu.prep": _mxu(2, _prep_imm),
     "pytorchsim_tpu.mxu.push": _mxu(1, _push_imm),
+    "pytorchsim_tpu.mxu.push.xpose": _mxu(1, _push_imm),
     "pytorchsim_tpu.mxu.matmul": _mxu(0, _matmul_imm),
     "pytorchsim_tpu.mxu.pop": _mxu_pop,
     "pytorchsim_tpu.xlu.push": _xlu_push,
