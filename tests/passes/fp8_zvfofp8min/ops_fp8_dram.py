@@ -2,8 +2,7 @@
 storage retype (fp8 -> i8 in every type) is all that carries it. Breaks if the retype misses a
 memref, if the runtime writes the input as a float cast instead of its bits, or extf loses the format."""
 import sys, os
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
-    os.path.dirname(os.path.abspath(__file__))))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 N = 128

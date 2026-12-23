@@ -2,8 +2,7 @@
 rd[4] = to_vcix.E5M2_RD), f32 popped. Breaks if lower_matmul's _get_fp8_format loses E5M2 (the dot refuses),
 or if the rd bit is dropped: the model then reads the bytes as E4M3 and every product is wrong."""
 import sys, os
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
-    os.path.dirname(os.path.abspath(__file__))))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 M, N, K = 128, 128, 256
