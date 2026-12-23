@@ -1,7 +1,7 @@
 """lower_fp8_convert: an E4M3FN vector widened to f32, or narrowed from it, as the v6e converts on a machine that
 states FP8_B11_KEY (it has no E4M3FN convert): widened by the Misc unit's E4M3B11FNUZ unpack of its bits
 (misc.unpack_b11), a multiply by 16 and selects for its -0 and NaN; narrowed by integer arithmetic to nearest even.
-Every other convert stays as it is, for fp8_to_zvfp8."""
+Every other convert stays as it is, for fp8_to_zvfp8, which refuses it on a machine whose isa has no Zvfofp8min."""
 
 from ...passes.utils.ir_utils import walk
 from ...passes.utils.vcix import bitcast, from_unit, unit_vector
@@ -15,10 +15,15 @@ FP8_B11_KEY = "tpu_vpu_fp8_b11"
 MARKERS = ("arith.extf", "arith.truncf")
 
 
+def converts(subtarget):
+    """Whether `subtarget` states FP8_B11_KEY: its 8-bit float converts are this rule's."""
+    return bool(int(subtarget.cp.get(FP8_B11_KEY, 0)))
+
+
 def run(module, *, subtarget, **_):
     """Each rank-1 E4M3FN -> f32 extf and f32 -> E4M3FN truncf, replaced where it stands, when the machine
     states FP8_B11_KEY."""
-    if not int(subtarget.cp.get(FP8_B11_KEY, 0)):
+    if not converts(subtarget):
         return module
     for op in [o for o in walk(module.operation) if o.name in MARKERS]:
         if _is_e4m3fn_f32(op.operands[0].type, op.results[0].type):

@@ -339,11 +339,10 @@ def check(workdir):
     events = record(workdir, kernel_object.shape_args(manifest))
     copies = kernel_object.copy_nodes(manifest)
     held_args = {c["arg"] for c in copies}
-    held_buffers = {c["held_buffer"] for c in copies}
     bad += [p for c in copies for p in copy_node_problems(workdir, c, args)]
     every = ir_transfers(workdir) or []
     chip = kernel_object.on_chip(manifest)
-    chip_args, chip_buffers = set(chip["args"]), set(chip["buffers"])
+    chip_args = set(chip["args"])
     bad += [f"the copy node holds arg {a}, and the IR moves it by {n} transfers, not one load"
             for a in held_args - chip_args for n in [sum(t["arg"] == a for t in every)]
             if n != 1 or any(t["arg"] == a and t["dir"] != 0 for t in every)]
@@ -516,11 +515,6 @@ def check(workdir):
         elif call != CYCLE_CALLS - 1:
             bad.append(f"a compute names row {e['tile']}, call {call} of tile {t}; the TOG "
                        f"computes on call {CYCLE_CALLS - 1}")
-        elif table[t] != e["type"]:
-            bad.append(f"tile {t} is type {e['type']} in the TOG and "
-                       f"{table[t]} in tile_types.json")
-        if not e["read"] and not e["write"]:
-            notes.append(f"tile {t} reads nothing and writes nothing")
     conditional = ir_conditional_tiles(workdir)
     for t in range(len(table)):
         if t not in seen and t in conditional:
@@ -528,24 +522,7 @@ def check(workdir):
         elif t not in seen:
             bad.append(f"tile {t} is in tile_types.json and never emitted")
 
-    # 6. dataflow inside a work item. A NODE'S OWN WRITE SATISFIES ITS OWN READ:
-    # the TOG fuses a zero-init with the accumulate that follows, so one tile
-    # both reads and writes the accumulator and that is not a dangling read.
-    skippable = types.get("skippable_dmas", [])
-    for n, item in enumerate(items):
-        filled = {b for t in transfers if t["dir"] == 0 and skipped[id(t)][n]
-                  for d in skippable if d[:4] == [t["dir"], t["arg"], list(t["dims"]), list(t["strides"])]
-                  for b in d[4]}
-        written = set()
-        for e in item:
-            written |= set(writes(e))
-        for e in item:
-            for b in reads(e):
-                if b not in written and b not in held_buffers | chip_buffers and b not in filled:
-                    bad.append(f"tile {e.get('tile', e.get('arg'))} reads buffer "
-                               f"{b}, which nothing in the work item writes")
-
-    # 7. what TOGSim refuses as it builds a work item: a DMA with a dim of 0 or less, and the semaphores'
+    # 6. what TOGSim refuses as it builds a work item: a DMA with a dim of 0 or less, and the semaphores'
     # rules (every wait the compiler emits is the full wait)
     bad += list(dict.fromkeys(f"a dma of dir={e['dir']} arg={e['arg']} has dims {e['dims']}: TOGSim refuses a DMA "
                               f"with a dim of 0 or less" for e in events
@@ -556,34 +533,16 @@ def check(workdir):
     return bad, sorted(set(notes))
 
 
-def reads(e):
-    """The buffers a recorded call reads: a compute's reads, the buffer a store drains (none for a dma without
-    one, as a test's hand-made event may be), and the index buffer a gather or scatter reads its positions by."""
-    if e["op"] == "compute":
-        return e["read"]
-    if e["op"] != "dma":
-        return []
-    return ([e["buf"]] if e["dir"] == 1 and "buf" in e else []) + ([e["index"]] if e.get("index", -1) >= 0 else [])
-
-
-def writes(e):
-    """The buffers a recorded call writes: a compute's writes, the buffer a load fills."""
-    if e["op"] == "compute":
-        return e["write"]
-    return [e["buf"]] if e["op"] == "dma" and e["dir"] == 0 and "buf" in e else []
-
-
 def semaphore_problems(item):
-    """What TOGSim 2.0.0 refuses in the calls of one work item, in its words, and a wait that is not the full
+    """What TOGSim 2.1.0 refuses in the calls of one work item, in its words, and a wait that is not the full
     wait (the compiler emits only full waits): a load adds its "bytes" (togsim_bytes of its elements) to its
-    semaphore, a wait holds until it counts `bytes` and takes `consume`; a buffer a load fills is read only after
-    a full wait on that load's semaphore; a semaphore waited at least once holds nothing at the end."""
-    held, waited, pending, bad = {}, set(), {}, []
+    semaphore, a wait holds until it counts `bytes` and takes `consume`; a semaphore waited at least once holds
+    nothing at the end. What a call reads is not in the record: that a read follows the wait on its load is
+    judged on the skeleton (togsim/verify_reads.py)."""
+    held, waited, bad = {}, set(), []
     for e in item:
         if e["op"] == "dma" and e["dir"] == 0:
             held[e["sem"]] = held.get(e["sem"], 0) + e["bytes"]
-            for b in writes(e):
-                pending.setdefault(b, set()).add(e["sem"])
         elif e["op"] == "barrier":
             s, n, c = e["sem"], e["bytes"], e["consume"]
             have = held.get(s, 0)
@@ -595,14 +554,8 @@ def semaphore_problems(item):
             elif n != have or c != n:
                 bad.append(f"sem {s} waits for {n} bytes and consumes {c}, not the full wait on the {have} its "
                            f"loads add")
-            else:
-                pending = {b: t - {s} for b, t in pending.items() if t - {s}}
             held[s] = have - c
             waited.add(s)
-        for b in reads(e):
-            for s in sorted(pending.get(b, ())):
-                bad.append(f"read before its wait: a {e['op']} reads buffer {b}, which a load on sem {s} fills, "
-                           f"before a full wait on sem {s}")
     bad += [f"semaphore not 0 at the end: sem {s} holds {held[s]} bytes its waits did not consume"
             for s in sorted(waited) if held.get(s)]
     return bad

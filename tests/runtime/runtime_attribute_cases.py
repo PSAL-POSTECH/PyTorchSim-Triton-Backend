@@ -73,11 +73,11 @@ def records_are_one_file_per_key_and_id(out):
     assert sorted(os.listdir(d)) == ["attr_7_0.bin", "attr_7_1.bin", "attr_7_2.bin", "attr_9_1.bin",
                                      "programs.bin"], os.listdir(d)
     b = open(os.path.join(d, "programs.bin"), "rb").read()
-    assert list(np.frombuffer(b[:8], np.uint32)) == [0x50415354, 0x20000]
+    assert list(np.frombuffer(b[:8], np.uint32)) == [0x50415354, 0x20100]
     assert list(np.frombuffer(b[8:], np.uint64)) == [2, 7, 9]
-    assert _attr(out, "attr_7_0.bin") == ([0x41525354, 0x20000, 0, 0], [7, 42])
-    assert _attr(out, "attr_7_1.bin") == ([0x41525354, 0x20000, 1, 1], [7, 3, 5, 6, 7])
-    assert _attr(out, "attr_7_2.bin") == ([0x41525354, 0x20000, 2, 2], [7, 2, 3, 1, 2, 3, 4, 5, 6])
+    assert _attr(out, "attr_7_0.bin") == ([0x41525354, 0x20100, 0, 0], [7, 42])
+    assert _attr(out, "attr_7_1.bin") == ([0x41525354, 0x20100, 1, 1], [7, 3, 5, 6, 7])
+    assert _attr(out, "attr_7_2.bin") == ([0x41525354, 0x20100, 2, 2], [7, 2, 3, 1, 2, 3, 4, 5, 6])
 
 
 def an_array_of_no_trips_is_present_and_empty(out):
@@ -225,8 +225,6 @@ TWO_KEYS_TOG = r"""
 #include "togsim.hpp"
 using namespace togsim;
 struct TwoKeys : Tog<TwoKeys> {
-  static constexpr Buf IN{.id = 1};
-  static constexpr std::array buffers{IN};
   static constexpr Attribute OFF{.id = 0, .rank = 0};
   static constexpr std::array attributes{OFF};
   struct At { int64_t i; };
@@ -235,8 +233,7 @@ struct TwoKeys : Tog<TwoKeys> {
   }
   void tile(Item& w, const At&) const {
     Semaphore ready = semaphore(w);
-    load(w, {.src = {.ptr = 0, .type = f32, .offset = scalar(w, OFF), .dims = {16}, .strides = {1}}, .dst = IN,
-             .sem = ready});
+    load(w, {.src = {.ptr = 0, .type = f32, .offset = scalar(w, OFF), .dims = {16}, .strides = {1}}, .sem = ready});
     wait(w, {.sem = ready});
   }
 };

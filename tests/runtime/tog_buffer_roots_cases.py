@@ -1,5 +1,5 @@
 """The TOG keys a scratchpad buffer an op allocates (a space-1 memref.alloc, #230) as it keys its global
-twin -- the same ids on every DMA and segment, the same buffer count -- through views and a loop's carried
+twin -- the same ids on every DMA and segment -- through views and a loop's carried
 init; a scratchpad value whose buffer it cannot find, or a loop yielding back another buffer than it
 took, is refused, never keyed -1; a scratchpad function argument still has no buffer.
     python3 tests/runtime/tog_buffer_roots_cases.py        exit 0 iff every case gets what it names"""
@@ -19,7 +19,8 @@ _MVIN = ('"pytorchsim.transfer"(%d, %c0, {buf}, %c0, %c0) <{{direction = #pytorc
          'dram_arg = 0 : i64, '
          'dram_stride = [8, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}> '
          ': (memref<64xf32>, index, ' + _T + ', index, index) -> ()')
-_MVOUT = _MVIN.replace('direction = #pytorchsim<direction load>', 'direction = #pytorchsim<direction store>').replace("dram_arg = 0", "dram_arg = 1").replace("%d,", "%e,")
+_MVOUT = (_MVIN.replace('direction = #pytorchsim<direction load>', 'direction = #pytorchsim<direction store>')
+          .replace("dram_arg = 0", "dram_arg = 1").replace("%d,", "%e,").replace("%c0, %c0)", "%c0, %c1)"))
 
 
 def _kernel(body, args=""):
@@ -39,6 +40,8 @@ def _kernel(body, args=""):
 
 
 _CARRIED = _kernel(f"""    {_MVIN.format(buf="%a")}
+    %c64 = arith.constant 64 : index
+    "pytorchsim.wait"(%c0, %c64) : (index, index) -> ()
     %r = scf.for %i = %c0 to %c8 step %c1 iter_args(%v = %b) -> ({_T}) {{
       %x = memref.load %a[%i, %c0] : {_T}
       %w = memref.subview %v[0, 0] [8, 8] [1, 1] : {_T} to {_T}
@@ -49,8 +52,8 @@ _CARRIED = _kernel(f"""    {_MVIN.format(buf="%a")}
 
 
 def _skeleton(text, as_allocs=False):
-    """(each DMA's and segment's (read ids, write ids), the buffer count) the skeleton states, or
-    the RuntimeError it refuses with."""
+    """Each DMA's and segment's (read ids, write ids) the skeleton states, or the RuntimeError it refuses
+    with."""
     ctx = ir.Context()
     ctx.allow_unregistered_dialects = True
     with ctx, ir.Location.unknown():
@@ -66,9 +69,8 @@ def _skeleton(text, as_allocs=False):
         def ids(o, name):
             a = ir.ArrayAttr(o.attributes[name])
             return [ir.IntegerAttr(a[i]).value for i in range(len(a))]
-        got = [(ids(o, ts.ATTR_READ_BUFS), ids(o, ts.ATTR_WRITE_BUFS)) for o in _walk(k)
-               if o.name in (ts.DMA, ts.COMPUTE)]
-        return got, ir.IntegerAttr(k.attributes[ts.ATTR_BUFFER_COUNT]).value
+        return [(ids(o, ts.ATTR_READ_BUFS), ids(o, ts.ATTR_WRITE_BUFS)) for o in _walk(k)
+                if o.name in (ts.DMA, ts.COMPUTE)]
 
 
 def _walk(op):
@@ -81,7 +83,7 @@ def _walk(op):
 
 def allocated_buffers_get_their_globals_ids():
     want = _skeleton(_CARRIED)
-    assert not isinstance(want, str) and -1 not in sum((r + w for r, w in want[0]), []), want
+    assert not isinstance(want, str) and -1 not in sum((r + w for r, w in want), []), want
     return _skeleton(_CARRIED, as_allocs=True) == want or _skeleton(_CARRIED, as_allocs=True)
 
 
@@ -95,8 +97,7 @@ def a_loop_yielding_back_another_buffer_is_refused():
 
 
 def a_scratchpad_argument_has_no_buffer():
-    got = _skeleton(_kernel(f"    {_MVIN.format(buf='%s')}", args=f", %s: {_T}"))
-    return got if isinstance(got, str) else got[0]
+    return _skeleton(_kernel(f"    {_MVIN.format(buf='%s')}", args=f", %s: {_T}"))
 
 
 CASES = {

@@ -5,7 +5,6 @@ TO_VCIX, which convert-to-vcix applies; opcodes and immediates are the Coprocess
 SECOND = 4      # a vmatprep of an input, not of weights; a vpop of the upper columns
 ADD = 8         # a vpop that adds the next array's rows (vpop.add of mxu0 and mxu1)
 LATCH = 4       # a vmatmul that first makes the staged weights the active
-LOWER = 8       # a vmatmul whose outputs go to the lower half's queue alone (no upper half to pop)
 XPOSE = 4       # a vmatpush whose weights are transposed (vmatpush.xpose): a lane a depth, a register's rows columns
 FIRST_HALF, SECOND_HALF = 0x08, 0x10    # which half of the depth (of the columns, transposed) a vmatpush stages
 # The discardable unit attribute lower_matmul sets on a transposed mxu.push.
@@ -239,8 +238,7 @@ def _push_imm(op):
 
 
 def _matmul_imm(op):
-    return ((_int(op.attributes["format"]) & FORMAT_BITS) | (LATCH if _bool(op.attributes["latch"]) else 0)
-            | (LOWER if "lower" in op.attributes else 0))
+    return (_int(op.attributes["format"]) & FORMAT_BITS) | (LATCH if _bool(op.attributes["latch"]) else 0)
 
 
 #: unit op name -> its encoder, which replaces the op where it stands.

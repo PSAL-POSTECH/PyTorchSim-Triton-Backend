@@ -116,9 +116,9 @@ def PyTorchSimTpu_MxuPushOp : PyTorchSimTpu_Op<"mxu.push"> {
 }
 
 def PyTorchSimTpu_MxuMatmulOp : PyTorchSimTpu_Op<"mxu.matmul"> {
-  let summary = "Streams one register of input rows (vmatmul) into `array`, else 0; `latch` first makes staged weights active; `lower`: its outputs go to the lower half's queue alone.";
+  let summary = "Streams one register of input rows (vmatmul) into `array`, else 0; `latch` first makes staged weights active. Its outputs reach the upper half's queue only if the active weights hold upper columns.";
   let arguments = (ins AnyVectorOfAnyRank:$rows, AnyTypeOf<[I32, I64]>:$vl, I64Attr:$format, BoolAttr:$latch,
-                       OptionalAttr<I64Attr>:$array, UnitAttr:$lower);
+                       OptionalAttr<I64Attr>:$array);
 }
 
 def PyTorchSimTpu_MxuPopOp : PyTorchSimTpu_Op<"mxu.pop"> {

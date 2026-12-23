@@ -7,7 +7,7 @@ import time
 from ..driver import machine
 from .. import toolchain
 from ..contract.stop import Reason, Refusal
-from ..contract.target import TargetError
+from ..contract.target import FP8_EXTENSION, TargetError
 from ..driver import stats, timer
 from ..driver.stage import StageError, dumps_passes
 from .transforms import (
@@ -52,9 +52,9 @@ SUPPORTED_DTYPES = frozenset((
     "i1", "i8", "i16", "i32", "i64",
     "f16", "f32", "f64", "bf16",
 ))
-# The 8-bit floats, run on a machine whose isa names zvfp8 (fp8_to_zvfp8 lowers them).
+# The 8-bit floats, run on a machine whose isa names FP8_EXTENSION (fp8_to_zvfp8 lowers them) or whose target's own
+# units convert them (Target.converts_fp8).
 FP8_DTYPES = frozenset(("f8E5M2", "f8E4M3FN"))
-FP8_EXTENSION = "zvfp8"
 
 
 def recipe():
@@ -204,9 +204,11 @@ class DtypeNotRun(NotImplementedError, Refusal):
 
 def _refuse_unsupported_dtypes(module):
     from mlir.ir import FloatType, IntegerType, Type
+    from ..targets import target
     try:
-        fp8 = FP8_EXTENSION in machine.subtarget().isa
-    except TargetError:
+        sub = machine.subtarget()
+        fp8 = FP8_EXTENSION in sub.isa or target(sub).converts_fp8(sub)
+    except (TargetError, PassGateError):
         fp8 = False
     names = SUPPORTED_DTYPES | (FP8_DTYPES if fp8 else frozenset())
     allowed = {Type.parse(name, context=module.context) for name in names}
@@ -220,8 +222,8 @@ def _refuse_unsupported_dtypes(module):
                     except (TypeError, ValueError):
                         continue
                     if t not in allowed:
-                        why = (f"8-bit float runs only on a machine whose isa names {FP8_EXTENSION}, "
-                               f"and this one does not"
+                        why = (f"8-bit float runs only on a machine whose isa names {FP8_EXTENSION} or whose "
+                               f"target converts it on its own units, and this one does neither"
                                if cls is FloatType and FloatType(t).width == 8 else
                                "SUPPORTED_DTYPES lists what was measured, and nothing lowers "
                                "the rest")

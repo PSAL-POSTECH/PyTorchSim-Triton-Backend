@@ -1,7 +1,10 @@
 """fp8 -> Zvfp8: every convert to or from an 8-bit float as Zvfofp8min's instruction (format in
 vtype.altfmt, e8 = E4M3, e8alt = E5M2), then every fp8 left in a type retyped to i8, as LLVM IR has no
-fp8. fp8 is storage, convert and matrix-unit input only: arithmetic on it is refused."""
+fp8. fp8 is storage, convert and matrix-unit input only: arithmetic on it is refused. On a machine whose isa
+does not name Zvfofp8min (contract.target.FP8_EXTENSION) a convert that reaches here is refused: the machine
+has no instruction for it."""
 from ...contract.stop import Reason, Refusal
+from ...contract.target import FP8_EXTENSION
 
 _LMUL = {1: "mf8", 2: "mf4", 4: "mf2", 8: "m1", 16: "m2", 32: "m4", 64: "m8"}
 
@@ -19,27 +22,41 @@ class Fp8ArithmeticRefused(NotImplementedError, Refusal):
     reason = Reason.DTYPE_NOT_RUN
 
 
+class Fp8ConvertNotRun(NotImplementedError, Refusal):
+    """An 8-bit float convert on a machine with no instruction for it: its isa has no Zvfofp8min, and none of its
+    target's rules took the convert."""
+    reason = Reason.DTYPE_NOT_RUN
+
+
 def run(module, *, subtarget):
     """Lower every fp8 op in `module` in place; a module without fp8 is left as it is."""
     from ..utils.ir_utils import walk
     if not any(_has_fp8(o) for o in walk(module.operation)):
         return module
     vlen = subtarget.vlen_bits
-    _rewrite_converts(module, vlen)
+    _rewrite_converts(module, vlen, FP8_EXTENSION in subtarget.isa)
     _rewrite_constants(module)
     _check_no_fp8_arithmetic(module)
     _rewrite_storage(module)
     return module
 
 
-def _rewrite_converts(module, vlen):
+def _rewrite_converts(module, vlen, has_extension):
     """Every truncf/extf across an fp8 -> one Zvfp8 convert: f32 -> fp8 in one rounding
-    (vfncvt.f.f.q), f16 -> fp8 (vfncvt.f.f.w), fp8 -> f16 (vfwcvt.f.f.v) then extf to the rest;
-    a run of alike converts (_get_runs) is one inline asm under one vsetvli, at the run's last."""
+    (vfncvt.f.f.q), bf16 -> fp8 (vfncvtbf16.f.f.w), fp8 -> bf16 (vfwcvtbf16.f.f.v) then on to the rest, the
+    three converts Zvfofp8min holds;
+    a run of alike converts (_get_runs) is one inline asm under one vsetvli, at the run's last. Without
+    `has_extension` (the machine's isa names FP8_EXTENSION) the first of them is refused."""
     import mlir.ir as ir
     from ..utils.ir_utils import walk
     todo = [o for o in walk(module.operation) if o.name in ("arith.truncf", "arith.extf")
             and (_get_fp8_vector(o.results[0]) or _get_fp8_vector(o.operands[0]))]
+    if todo and not has_extension:
+        op = todo[0]
+        raise Fp8ConvertNotRun(
+            f"{op.operands[0].type} -> {op.results[0].type} is an 8-bit float convert this machine has no "
+            f"instruction for -- its isa does not name {FP8_EXTENSION}, and none of its target's rules "
+            f"converts it on the target's own units: {op}")
     for run in _get_runs(todo, vlen):
         op, n, sew, ratio, to = _get_convert(run[0])
         last = run[-1]
@@ -55,19 +72,19 @@ def _rewrite_converts(module, vlen):
 
 
 def _get_convert(op):
-    """(instruction, elements, vsetvli element, wide bits over 8, f16 for a widening else None) of
+    """(instruction, elements, vsetvli element, wide bits over 8, bf16 for a widening else None) of
     an fp8 truncf/extf, the key under which converts share one vsetvli."""
     import mlir.ir as ir
     res, src = op.results[0], op.operands[0]
     if not _get_fp8_vector(res):
         n, sew = _get_fp8_vector(src)
-        return "vfwcvt.f.f.v", n, sew, 2, ir.F16Type.get()
+        return "vfwcvtbf16.f.f.v", n, sew, 2, ir.BF16Type.get()
     n, sew = _get_fp8_vector(res)
     wide = ir.VectorType(src.type).element_type
     if _is_a(wide, ir.F32Type):
         return "vfncvt.f.f.q", n, sew, 4, None
-    if _is_a(wide, ir.F16Type):
-        return "vfncvt.f.f.w", n, sew, 2, None
+    if _is_a(wide, ir.BF16Type):
+        return "vfncvtbf16.f.f.w", n, sew, 2, None
     raise Fp8Refused(f"{wide} -> fp8 has no one-rounding Zvfp8 convert: {op}")
 
 
@@ -112,10 +129,10 @@ def _is_read_after(op, last):
 
 
 def _widen_half(half, to):
-    """f16 `half` as type `to`: extf, or for bf16 extf to f32 then truncf, exact for any fp8 value."""
+    """bf16 `half` as type `to`: extf, or for f16 extf to f32 then truncf, exact for any fp8 value."""
     import mlir.ir as ir
     from mlir.dialects import arith
-    if not _is_a(ir.VectorType(to).element_type, ir.BF16Type):
+    if not _is_a(ir.VectorType(to).element_type, ir.F16Type):
         return arith.ExtFOp(to, half).result
     wide = arith.ExtFOp(ir.VectorType.get(ir.VectorType(to).shape, ir.F32Type.get()), half).result
     return arith.TruncFOp(to, wide).result
