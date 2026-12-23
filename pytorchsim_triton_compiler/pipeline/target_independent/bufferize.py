@@ -712,9 +712,8 @@ def _rewrite_i1_edges_to_i8(func, i1, i8):
 
 def _rewrite_trunc_ext_chain_to_i8(func, i1, i8):
     from mlir.ir import InsertionPoint, Operation
-    for op in list(walk(func.operation)):
-        if not op.name.startswith("linalg.") or not op.regions:
-            continue
+    # Picked before the first rewrite: it erases ops of a body, which walk gives too.
+    for op in [o for o in walk(func.operation) if o.name.startswith("linalg.") and o.regions]:
         block = op.regions[0].blocks[0]
         for ext in [o for o in list(block.operations)
                     if name_of(o) == "arith.extui"]:
