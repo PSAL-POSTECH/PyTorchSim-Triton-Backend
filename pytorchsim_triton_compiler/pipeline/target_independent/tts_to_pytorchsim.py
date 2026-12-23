@@ -224,11 +224,10 @@ def _rewrite_pointer_tiles(cx, func, loc):
     i64 = IntegerType.get_signless(64)
     ops = walk(func.operation)
     _refuse_other_carriers(ops)
-    for op in ops:
-        if op.name == "linalg.fill":
+    # Named before the first rewrite: erasing a generic frees the ops of its body, which `ops` holds too.
+    for name, op in [(op.name, op) for op in ops if op.name in ("linalg.fill", "linalg.generic")]:
+        if name == "linalg.fill":
             _rewrite_ptr_fill(op, i64, loc)
-            continue
-        if op.name != "linalg.generic":
             continue
         access = _get_pointer_access(op)
         body = _get_generic_body_op(op)
