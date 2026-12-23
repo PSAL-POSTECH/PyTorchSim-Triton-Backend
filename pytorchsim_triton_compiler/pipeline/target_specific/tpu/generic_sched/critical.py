@@ -1,5 +1,6 @@
 """The ordering policy `generic-critical` (compiler.unit_scheduler): a block's order chosen in two stages, as the
-reference compiler's instruction scheduler chooses it -- no ready list, no clock, no register count.
+reference compiler's instruction scheduler chooses it -- no ready list, no clock, no register count -- and then placed
+once more within the vector register file.
 
   stage 1  only the CRITICAL ops (a unit's pushes, pops and sync ops, and the async ops) are sorted, by their
            latency-weighted longest path to the end of their segment; every other op is emitted when a critical op
@@ -7,6 +8,7 @@ reference compiler's instruction scheduler chooses it -- no ready list, no clock
   stage 2  that order is placed as soon as possible, in the order given, on a calendar of the core's per-cycle
            limits (Calendar); the ops whose result is a register are then moved toward their users; the order is
            the ops sorted by (virtual cycle, stage-1 position).
+  last     that order is placed once more, now with the vector registers as a resource (registers.py).
 
 The reference is the scheduler described in the two reverse-engineering notes this module cites as
   [N x.y]  llo_scheduler.md, section x.y    [P x.y]  bundle_packer.md, section x.y
@@ -103,6 +105,8 @@ FIELDS = {
     "producer": "per op: a pop's last push of the block it takes data from, else None",
     "amt": "per op: [(unit, resource, change)] of what its unit holds, in program order's state",
     "regs": "per op: the registers its result holds (its register group); 0 for a scalar",
+    "regs_as_operand": "per op: the registers a vector constant takes for the readers in `stands`; 0 for any other",
+    "stands": "per op: a vector constant's readers that need it in registers (the others' instructions hold it)",
     "escapes": "per op: its result is live past the block",
     "vt": "per op: its vector configuration (element bits, registers, elements) or None",
     "load": "per op: a vector load", "store": "per op: a vector store",
@@ -120,7 +124,7 @@ FIELDS = {
     "store_buffer": "store micro-ops the store buffer holds (None: not stated)",
     "vset_cycles": "cycles from a vsetvli's issue to the next vector instruction's (None or 1: the next cycle)",
     "on_demand": "the units whose ops are no seeds of the critical order (their declaration's `ordering`)",
-    "registers": "vector registers of the core (reported against; decides nothing)",
+    "registers": "vector registers of the core (what registers.py places within)",
     "widest_group": "the registers of the widest register group (LMUL)",
     "lives": "[(pool, kind, [ops])]: something held of a finite pool from the first of the ops to the last; things of "
              "one kind that are not held at once share a place",
@@ -252,7 +256,8 @@ SETTINGS = {
     "within_registers": (
         True, "the order is placed once more with the core's vector registers a resource (registers.py): what makes no "
               "register keeps the order stage 2 gave it, a value is made when it is needed, or earlier as far as "
-              "registers are free. The reference allocates registers after this scheduler and orders again with the "
+              "registers are free; the order stage 2 gave stays when, its spills counted, it is "
+              "the shorter. The reference allocates registers after this scheduler and orders again with the "
               "spills in; the register allocator behind this one orders nothing. False: stage 2's order, its loads "
               "at their readers (loads_issue_at_their_reader)"),
     "one_vector_configuration_a_cycle": (
@@ -1381,13 +1386,19 @@ def order_block(m, st, extra=()):
         info.append(inf)
         real += o2
         top = inf["last_cycle"]
-    if st["within_registers"]:
-        real, placed, stats["unseated"] = registers.within(m, G, registers.few_registers(m, G, real), Calendar(m, st),
-                                                           configuration)
-        B.update(placed)
     order = with_non_instructions(m, G, real)
-    if st["loads_issue_at_their_reader"] and not st["within_registers"]:
+    if st["loads_issue_at_their_reader"]:
         order = loads_lead_readers(m, at_first_need(m, order, m["load"]))
+    if st["within_registers"]:
+        kept, placed, unseated = registers.within(m, G, registers.few_registers(m, G, real), Calendar(m, st),
+                                                  configuration)
+        within = with_non_instructions(m, G, kept)
+        # the shorter of the two, each with the cycles its spills take
+        now = top + registers.spill_cycles(m, order, Calendar(m, st))
+        then = max(placed.values(), default=0) + registers.spill_cycles(m, within, Calendar(m, st))
+        if then < now:
+            order, stats["unseated"] = within, unseated
+            B.update(placed)
     order = at_first_need(m, order, m["settles"], last=True)
     if st["async_ops_lead"]:
         order = async_ops_lead(m, G, order)
@@ -1484,12 +1495,13 @@ def at_first_need(m, order, which, last=False):
     return sorted(order, key=lambda x: (lands[x], 0, pos[x]) if x in lands else (pos[x], 1, 0))
 
 
-def registers_held(m, order):
+def registers_held(m, order, spilled=None):
     """Per position of `order`, the registers the core holds while that op is issued (its operands and its result
     together), when a core of m["registers"] registers keeps what fits and, whenever a result does not fit, gives
     up the value that is read again the latest (it is stored, and read back at its next reader) -- what a register
     allocator does with a value live over more than the registers hold. A value holds its register group from its
-    op (or its read-back) to its last reader, or to the end when it escapes."""
+    op (or its read-back) to its last reader, or to the end when it escapes. `spilled`: a list each value given up while it is still to be read, and
+    each read back, is added to as ("store" or "load", value); a value is stored once."""
     n, R, regs = m["n"], m["registers"], m["regs"]
     pos = {x: k for k, x in enumerate(order)}
     users = [[] for _ in range(n)]
@@ -1506,11 +1518,13 @@ def registers_held(m, order):
         while nxt[v] < len(u) and u[nxt[v]] <= k:
             nxt[v] += 1
         return u[nxt[v]] if nxt[v] < len(u) else (math.inf if m["escapes"][v] else -1)
-    here, total, held = {}, 0, []
+    here, total, held, stored = {}, 0, [], set()
     for k, i in enumerate(order):
         pinned = {p for p in m["reads"][i] if regs[p]}
         for p in pinned:
             if p not in here:                                       # read back
+                if spilled is not None:
+                    spilled.append(("load", p))
                 here[p] = regs[p]
                 total += regs[p]
         if regs[i] and (users[i] or m["escapes"][i]):
@@ -1521,8 +1535,11 @@ def registers_held(m, order):
             far = [(next_use(v, k), v) for v in here if v not in pinned]
             if not far:
                 break
-            v = max(far)[1]
+            end, v = max(far)
             total -= here.pop(v)
+            if spilled is not None and end >= 0 and ("store", v) not in stored:
+                stored.add(("store", v))
+                spilled.append(("store", v))
         held.append(total)
         for p in list(pinned):
             if p in here and next_use(p, k) == -1:

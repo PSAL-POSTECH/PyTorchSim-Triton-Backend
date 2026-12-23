@@ -942,6 +942,15 @@ class Sched:
                 and all(p is not None and (p.name == "arith.constant" or p.name in UNDEFINED)
                         for p in (producer(v) for v in op.operands)))
 
+    def constant_readers(self, op, users, ops):
+        """Of the ops `users` that read `op`, those whose instruction takes it from registers, when it is a vector
+        constant: all of them, but for one value in every element only those that choose between two values -- the
+        arithmetic has forms that take a scalar."""
+        if op.name != "arith.constant" or not self.vec(op.results[0].type):
+            return []
+        one = getattr(op.attributes["value"], "is_splat", False)
+        return [u for u in users if not one or ops[u].name == "arith.select"]
+
     def group_regs(self, regs):
         """The registers a value of `regs` registers holds in the allocator: its register group (the smallest
         power of two that holds it, at most the machine's widest group); wider than that, whole widest groups."""
@@ -2661,7 +2670,7 @@ class Sched:
             return max([ceil(a / self.rates(unit)[k]) for k, a in stp["use"].items() if a] + [0])
         m = {k: [None] * n for k in ("kind", "region", "span_cycles", "preds", "reads", "noinst", "const", "cls",
                                      "mops", "lat", "role", "asyn", "async_lat", "push_delay", "holds", "room",
-                                     "ahead", "boundary", "completes", "cells", "life", "settles",
+                                     "ahead", "boundary", "completes", "cells", "life", "settles", "regs_as_operand", "stands",
                                      "producer", "amt", "regs", "escapes", "vt", "load", "store", "mask", "vector",
                                      "result", "assoc")}
         for i, o in enumerate(ops):
@@ -2720,6 +2729,8 @@ class Sched:
             m["producer"][i] = f["producer_of"].get(i)
             m["amt"][i] = [tuple(a) for a in amt.get(i, ())]
             m["regs"][i], m["escapes"][i] = f["regs"][i], f["escapes"][i]
+            m["stands"][i] = self.constant_readers(o, f["users"][i], ops)
+            m["regs_as_operand"][i] = (self.group_regs(self.vec(o.results[0].type)[1]) if m["stands"][i] else 0)
             vt = self.vtype(o)
             m["vt"][i] = tuple(vt) if vt else None
             m["load"][i] = o.name in LOADS

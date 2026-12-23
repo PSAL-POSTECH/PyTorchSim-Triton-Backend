@@ -13,6 +13,7 @@ placed. Here the registers are a resource of the order, in two steps over the wh
                   leave room for what it makes (less what it is the last to read). So a value is made early exactly as
                   far as registers are free for it, and no op passed holds more than the file unless it did already.
 
+critical.order_block keeps the calendar's order when that, with the cycles its spills take, is the shorter.
 Both read only the graph's edges (critical.build_graph: the dependences of order.py, the units' order and their room),
 so a pop delayed for its registers is never behind a push that needs its room."""
 import bisect
@@ -22,6 +23,16 @@ def groups_held(m, G):
     """Per op the registers its result holds while something is still to read it (0: nothing does)."""
     U, esc = G["U"], G["esc"]
     return [m["regs"][x] if (U[x] or esc[x]) else 0 for x in range(m["n"])]
+
+
+def spill_cycles(m, order, calendar):
+    """The cycles `order` pays for the values the file does not hold: each stored once and read back at its next reader
+    (critical.registers_held), on the core's memory ports, a reader waiting for its value."""
+    from .critical import registers_held
+    spilled = []
+    registers_held(m, order, spilled)
+    wait = max([m["lat"][x] for x in order if m["load"][x]] + [0])
+    return sum(calendar.span(what, m["regs"][v]) + (wait if what == "load" else 0) for what, v in spilled)
 
 
 def few_registers(m, G, order):
@@ -209,6 +220,15 @@ def within(m, G, order, calendar, configuration):
         count[min(last[x], N - 1) + 1] -= held[x]
     for k in range(1, N):
         count[k] += count[k - 1]
+    # A vector constant some op needs in registers stands in them from its first such reader to its last.
+    stands, standing = m["stands"], {}      # constant -> the positions of those readers still to come
+    for x in order:
+        for p in m["reads"][x]:
+            if m["regs_as_operand"][p] and x in stands[p]:
+                standing.setdefault(p, []).append(at[x])
+    for p, ks in standing.items():
+        for k in range(min(ks), max(ks) + 1):
+            count[k] += m["regs_as_operand"][p]
     issued = [False] * N
     cycle, taken = {}, {}                   # op -> the cycle it is issued in; the later one its unit takes it in
     wants, when, open_ = {x: len(E[x]) for x in order}, {}, []
@@ -237,6 +257,11 @@ def within(m, G, order, calendar, configuration):
         """The position of p's last reader when the op at k is issued now (-1: that one is it)."""
         return N if esc[p] else max((u for u in readers[p] if not issued[u] and u != k), default=-1)
 
+    def merged(x):
+        """Whether x becomes one instruction with its only reader, an op under a mask: it writes where a mask lets it
+        over a copy of the reader's other value, so its result is that copy and not one of its operands."""
+        return len(U[x]) == 1 and not esc[x] and any(mask[p] and held[p] for p in R[U[x][0]])
+
     def room(k, x):
         """What issuing x, from position k, now changes in the registers held at the positions it passes: [(position,
         change)], or None when one of them would then hold more than the file."""
@@ -258,8 +283,8 @@ def within(m, G, order, calendar, configuration):
         if not held[x]:
             return ()
         ends = [p for p in R[x] if held[p] and last[p] <= k and after(p, k) < 0]
-        if any(held[p] != held[x] for p in R[x] if held[p]):
-            ends = []                       # an op between two widths: its result is apart from its operands
+        if any(held[p] != held[x] for p in R[x] if held[p]) or merged(x):
+            ends = []                       # an op between two widths, or merged: its result is apart from its operands
         i = bisect.bisect_left(masked, head)
         crosses = not mask[x] and i < len(masked) and masked[i] <= last[x]
         return groups.seat(held[x], ends, 1 if crosses or mask[x] else 0)
@@ -325,6 +350,12 @@ def within(m, G, order, calendar, configuration):
                 last[p] = after(p, k)
                 if last[p] < 0:
                     groups.leave(p)
+        for p in [p for p in m["reads"][x] if p in standing and k in standing[p]]:
+            if p not in groups.at:
+                groups.take(p, groups.seat(m["regs_as_operand"][p], (), 1) or ())
+            standing[p].remove(k)
+            if not standing[p]:
+                groups.leave(p)
         if held[x]:
             unseated += not seats
             groups.take(x, seats)
