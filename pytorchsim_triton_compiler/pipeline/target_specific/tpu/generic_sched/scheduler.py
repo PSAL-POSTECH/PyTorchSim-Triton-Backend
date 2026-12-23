@@ -1573,6 +1573,7 @@ class Sched:
         retimed in place -- the pop side of iteration i runs in iteration i + L -- and kept as loops."""
         u = self.u
         done = 0
+        self._retimed, self._entered = module, None
         for o in list(u.walk(module.operation)):
             if o.name != "affine.for" or self.is_kept(o):
                 continue
@@ -1758,6 +1759,35 @@ class Sched:
                     op_key(ops[k_[1]]), k_[0], got[k_], b_)
         return None
 
+    def entered_with(self, body):
+        """({(unit, resource): the most held}, the units' states) as the loop of `body` is entered, from the walk of the
+        module's program order. Read once a stage, when a plan first asks: a retimed loop leaves the units as it did,
+        so what the other loops are entered with stays."""
+        if self._entered is None:
+            entries, self.entry_sm, self.bind_seen = {}, {}, None
+            self.verify(self._retimed, entries)
+            self._entered = {b: (most, self.entry_sm[b][0]) for b, (_, most) in entries.items()}
+        return self._entered[body]
+
+    def fits(self, body, ops, order):
+        """Whether the units hold what `order` ([(trip, op index)], as retime_breaks takes it) puts in them, from what
+        they hold as the loop is entered: the code ahead of a loop may have filled them already (a matrix product's
+        first inputs go in before its loop)."""
+        most, states = self.entered_with(body)
+        held, states = dict(most), dict(states)
+        for _, i in order:
+            r = role_of(ops[i])
+            if not r:
+                continue
+            u_ = r[0]
+            stp = self.step(ops[i], r, states[u_] if u_ in states else self.start_state(u_))
+            states[u_] = stp["state"]
+            for _, h_, d_ in self.deltas(r, stp):
+                held[(u_, h_)] = held.get((u_, h_), 0) + d_
+                if d_ > 0 and held[(u_, h_)] > self.budget(u_, h_) + 1e-9:
+                    return False
+        return True
+
     def pipeline_plan(self, loop):
         """Reads only. A string: why this loop is left alone. A dict: everything pipeline_apply needs."""
         ir, u = self.ir, self.u
@@ -1854,11 +1884,18 @@ class Sched:
         nxt = self.op_after(loop)
         if nxt is None:
             return "skip: nothing follows the loop in its block (no place for the epilogue)"
-        # the unit ops as the pipelined code issues them: prologue, steady trips (the pop side lag behind), epilogue
-        sim = min(trips, lag + 4)
-        order = [(t_, i) for t_ in range(lag) for i in range(len(ops)) if not inb[i]]
-        order += [(t_ - lag if inb[i] else t_, i) for t_ in range(lag, sim) for i in range(len(ops))]
-        order += [(t_, i) for t_ in range(sim - lag, sim) for i in range(len(ops)) if inb[i]]
+        # the unit ops as the pipelined code issues them: prologue, steady trips (the pop side lag behind), epilogue;
+        # the lag as far as the unit holds them beside what is in it already
+        while True:
+            sim = min(trips, lag + 4)
+            order = [(t_, i) for t_ in range(lag) for i in range(len(ops)) if not inb[i]]
+            order += [(t_ - lag if inb[i] else t_, i) for t_ in range(lag, sim) for i in range(len(ops))]
+            order += [(t_, i) for t_ in range(sim - lag, sim) for i in range(len(ops)) if inb[i]]
+            if self.fits(body, ops, order):
+                break
+            lag -= 1
+            if lag < 1:
+                return "skip: the unit cannot hold another iteration beside what it holds as the loop is entered"
         why = self.retime_breaks(ops, unit, sim, order)
         if why:
             return "skip: retiming changes what the unit does: " + why
@@ -1931,6 +1968,7 @@ class Sched:
         the pops of the trip's last groups, and all that follows from them, run at the start of the next
         trip, so the next trip's pushes fill their wait."""
         u = self.u
+        self._retimed, self._entered = module, None
         for o in list(u.walk(module.operation)):
             if o.name != "affine.for" or self.is_kept(o) or "pytorchsim.unit_carried" in o.attributes:
                 continue
@@ -1986,12 +2024,26 @@ class Sched:
         for i in range(n):
             for p_ in preds[i]:
                 succs[p_].append(i)
-        late, stack = set(), list(pops[-k * q:])
-        while stack:
-            x = stack.pop()
-            if x not in late:
-                late.add(x)
-                stack.extend(succs[x])
+        # the unit ops as the carried code issues them: the first trip's early part, then per trip the late part of
+        # the trip before and its own early part, then the last trip's late part; as many groups late as the unit
+        # holds beside what is in it already
+        sim = min(trips, 4)
+        while True:
+            late, stack = set(), list(pops[-k * q:])
+            while stack:
+                x = stack.pop()
+                if x not in late:
+                    late.add(x)
+                    stack.extend(succs[x])
+            order = [(0, i) for i in range(n) if i not in late]
+            for t_ in range(1, sim):
+                order += [(t_ - 1, i) for i in sorted(late)] + [(t_, i) for i in range(n) if i not in late]
+            order += [(sim - 1, i) for i in sorted(late)]
+            if self.fits(body, ops, order):
+                break
+            k -= 1
+            if k < 1:
+                return "carry skip: the unit cannot hold a late group beside what it holds as the loop is entered"
         if any(roles.get(i) and roles[i][1] == "push" for i in late):
             return "carry skip: a push follows from the late pops"
         defs = {}
@@ -2014,13 +2066,6 @@ class Sched:
         nxt = self.op_after(loop)
         if nxt is None:
             return "carry skip: nothing follows the loop in its block (no place for the last trip's late part)"
-        # the unit ops as the carried code issues them: the first trip's early part, then per trip the late part of
-        # the trip before and its own early part, then the last trip's late part
-        sim = min(trips, 4)
-        order = [(0, i) for i in range(n) if i not in late]
-        for t_ in range(1, sim):
-            order += [(t_ - 1, i) for i in sorted(late)] + [(t_, i) for i in range(n) if i not in late]
-        order += [(sim - 1, i) for i in sorted(late)]
         why = self.retime_breaks(ops, unit, sim, order)
         if why:
             return "carry skip: retiming changes what the unit does: " + why
