@@ -101,6 +101,12 @@ def register():
     _done[0] = True
 
 
+def native():
+    """The compiled module: the dialects, and the inner loops of passes that are too slow in Python (OrderRun.h)."""
+    register()
+    return _ext[0]
+
+
 EFFECTS = ("read", "write", "allocate", "free", "sync")
 """What effects_on and effects_of answer, in the bit order _pytorchsim_ext states them; "sync" is an effect on
 the transfers in flight into or out of a buffer (pytorchsim::InFlight), not on its data."""

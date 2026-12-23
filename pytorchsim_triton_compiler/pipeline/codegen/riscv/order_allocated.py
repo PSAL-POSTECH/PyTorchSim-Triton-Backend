@@ -7,10 +7,10 @@ It reads and writes llc's MIR as it stands before llc's last scheduler (PASS). A
 it touches is known: its registers (the units' state is one, $sf_vcix_state, so their instructions keep their order;
 the vector configuration is two) and the bytes of its memory operands. Any other -- a DMA, a wait, a marker, a call, a
 branch, a CSR access, the frame's own -- stays, and nothing passes it."""
-import bisect
-import heapq
+import math
 import re
 
+from ....dialect.pytorchsim import native
 from .allocated_mir import Instruction, registers
 from .rematerialize import FIRST_NEW, rematerialize
 
@@ -27,20 +27,9 @@ class _Core:
         from ...target_specific.tpu.generic_sched.scheduler import core_model, issue_model, latency_model
         core, issue, latency = core_model(machine)[0], issue_model(machine), latency_model(machine)
         self.width, self.valu, self.ports = core["issue_width"], issue["valu_slots"], issue["spad_ports"]
-        self.vset, self.load = issue["vset_cycles"], core["load_to_use"]
+        self.vset, self.load = issue["vset_cycles"], math.ceil(core["load_to_use"] or 0)
         self.classes = {c: cycles or 0 for c, (cycles, _) in latency.items()}       # one not stated: ready at once
         self.stated = None not in (self.width, self.valu, self.ports, self.vset)
-
-    def room(self, kind, used):
-        """The micro-ops of `kind` a cycle still takes: `used`, those it has, by kind and in "all"."""
-        left = self.width - used["all"]
-        if kind == "valu":
-            return min(left, self.valu - used["valu"])
-        if kind in ("load", "store"):
-            loads, stores, both = self.ports
-            return min(left, both - used["load"] - used["store"],
-                       loads - used["load"] if kind == "load" else stores - used["store"])
-        return left
 
     def cycles(self, i):
         """The cycles its micro-ops take to issue."""
@@ -55,158 +44,21 @@ class _Core:
         return {"load": self.load, "vset": self.vset}.get(i.kind, 1)
 
 
-def _dependences(run, core):
-    """For each instruction of `run`, {an earlier one it may not pass: the cycles it issues after that one's first}.
-    When a unit has a pop's result ready is known to the unit scheduler, not here: a pop stays behind the vector work
-    that one put before it, for an earlier place would only hold the core up."""
-    before, work = [], []
-    writer, readers, stores, loads = {}, {}, {}, {}
-    latency = [core.latency(i) for i in run]
-    for k, i in enumerate(run):
-        mine = {}                       # an earlier one -> cycles, the most of what applies
-        before.append(mine)
-        if i.pops:                      # behind the work since the last pop, which is behind the rest
-            mine.update(dict.fromkeys(work, 0))
-            work = []
-        elif i.works():
-            work.append(k)
-        for r in i.uses:
-            j = writer.get(r)
-            if j is not None and mine.get(j, -1) < latency[j]:
-                mine[j] = latency[j]
-            if r in readers:
-                readers[r].append(k)
-            else:
-                readers[r] = [k]
-        for r in i.defs:
-            j = writer.get(r)
-            if j is not None and j != k and mine.get(j, -1) < 1:
-                mine[j] = 1
-            for j in readers.get(r, ()):
-                if j != k and j not in mine:
-                    mine[j] = 0
-            writer[r], readers[r] = k, [k] if r in i.uses else []
-        for writes, obj, at, size in i.memory:
-            for earlier in (stores, loads) if writes else (stores,):
-                for other in (earlier if obj is None else {obj, None} & earlier.keys()):
-                    for j, start, n in earlier[other]:
-                        if obj is None or other is None or n is None or size is None or (
-                                at < start + n and start < at + size):
-                            if j != k and mine.get(j, -1) < 1:
-                                mine[j] = 1
-        for writes, obj, at, size in i.memory:
-            (stores if writes else loads).setdefault(obj, []).append((k, at, size))
-    return before
-
-
 def _schedule(run, core):
     """(`run` in the order an in-order issue takes it soonest: of the instructions ready, the one the longest path
-    leaves from first; the cycles it takes to issue)."""
-    before = _dependences(run, core)
-    behind = [[] for _ in run]
-    for k, js in enumerate(before):
-        for j, cycles in js.items():
-            behind[j].append((k, cycles))
-    path = [core.cycles(i) for i in run]
-    for j in range(len(run) - 1, -1, -1):
-        for k, cycles in behind[j]:
-            if path[k] + cycles > path[j]:
-                path[j] = path[k] + cycles
-    waits, ready_at = [len(js) for js in before], [0] * len(run)
-    pending = [(0, k) for k in range(len(run)) if not waits[k]]
-    ready = {"valu": [], "load": [], "store": [], "other": []}
-    slot = [i.kind if i.kind in ready else "other" for i in run]
-    none = {"all": 0, **dict.fromkeys(ready, 0)}
-    cycle, used, order = 0, dict(none), []
-    while len(order) < len(run):
-        while pending and pending[0][0] <= cycle:
-            k = heapq.heappop(pending)[1]
-            heapq.heappush(ready[slot[k]], (-path[k], k))
-        best = None
-        for kind, q in ready.items():
-            left = core.room(kind, used) if q else 0
-            if left > 0:
-                this = (run[q[0][1]].micro_ops > left, *q[0], kind)
-                best = this if best is None or this < best else best
-        if best is None:
-            cycle = cycle + 1 if any(ready.values()) else max(cycle + 1, pending[0][0])
-            used = dict(none)
-            continue
-        _, _, k, kind = best
-        heapq.heappop(ready[kind])
-        order.append(run[k])
-        first, left = cycle, run[k].micro_ops
-        while True:
-            n = min(left, core.room(kind, used))
-            used[kind] += n
-            used["all"] += n
-            left -= n
-            if not left:
-                break
-            cycle, used = cycle + 1, dict(none)
-        for s, cycles in behind[k]:
-            waits[s] -= 1
-            ready_at[s] = max(ready_at[s], first + cycles if cycles else cycle)
-            if not waits[s]:
-                heapq.heappush(pending, (ready_at[s], s))
-    return order, cycle + 1
-
-
-class _Range:
-    """A value in a scalar register, from the instruction that defines it to its last use; `bound` to that register
-    when it comes from before the run or goes on after it."""
-    __slots__ = ("reg", "first", "last", "bound")
-
-    def __init__(self, reg, first, last, bound):
-        self.reg, self.first, self.last, self.bound = reg, first, last, bound
+    leaves from first; the cycles it takes to issue). OrderRun.cpp's scheduleRun."""
+    return native().schedule_run(run, [core.latency(i) for i in run], [core.cycles(i) for i in run],
+                                 core.width, core.valu, *core.ports)
 
 
 def _give_registers_again(run, live_after, pool):
     """Each value of `run` in a scalar register of `pool` put in the one of them free for all of its range that has
-    been free the longest. Whether each has one: when a value finds none, `run` is as it was."""
-    ranges, now = [], {}
-    given = pool.union(r for i in run for r in i.defs if r[0] == "x" and int(r[1:]) >= FIRST_NEW)
-    defines, reads = [{} for _ in run], [{} for _ in run]
-
-    def begin(r, first, last, bound):
-        now[r] = _Range(r, first, last, bound)
-        ranges.append(now[r])
-
-    for k, i in enumerate(run):
-        for r in filter(given.__contains__, i.uses):
-            if r not in now:
-                begin(r, -1, k, True)
-            now[r].last = k
-            reads[k][r] = now[r]
-        for r in filter(given.__contains__, dict.fromkeys(i.defs)):
-            begin(r, k, k, False)
-            defines[k][r] = now[r]
-    for r in pool & live_after:
-        if r not in now:
-            begin(r, -1, len(run), True)
-        now[r].last, now[r].bound = len(run), True
-    bound = {r: sorted((g.first, g.last) for g in ranges if g.bound and g.reg == r) for r in pool}
-    held = dict.fromkeys(sorted(pool), -1)              # register -> where the last range given it ends
-    for g in ranges:
-        if g.bound:
-            continue
-        best = None
-        for r, free in held.items():
-            if free > g.first or (best is not None and (free, r) > best):
-                continue                                # taken still, or free for less long than the best
-            k = bisect.bisect_right(bound[r], (g.first, len(run) + 1))
-            until = max(free, bound[r][k - 1][1] if k else -1)
-            begun = k and bound[r][k - 1][0] == g.first
-            if until <= g.first and not begun and not (k < len(bound[r]) and bound[r][k][0] < g.last):
-                best = (until, r) if best is None else min(best, (until, r))
-        if best is None:
-            return given == pool
-        g.reg = best[1]
-        held[g.reg] = max(g.last, g.first + 0.5)        # a value nothing reads still takes it where it is defined
-    for i, d, u in zip(run, defines, reads):
-        if d or u:
-            i.rename({r: g.reg for r, g in d.items()}, {r: g.reg for r, g in u.items()})
-    return True
+    been free the longest (OrderRun.cpp's giveRegistersAgain). False when a value rematerialize made finds none; when
+    another does, `run` is as it was."""
+    changes = native().give_registers_again(run, sorted(pool), live_after, FIRST_NEW)
+    for i, defs, uses in changes or ():
+        i.rename(defs, uses)
+    return changes is not None
 
 
 def _live_out(blocks, saved):
