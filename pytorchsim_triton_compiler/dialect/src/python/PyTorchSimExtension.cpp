@@ -1,6 +1,6 @@
 #include "PyTorchSim-c/Dialects.h"
 #include "PyTorchSim/LinearLayouts.h"
-#include "PyTorchSim/OrderRun.h"
+#include "PyTorchSim/OrderAllocated.h"
 #include "PyTorchSim/PyTorchSimOps.h"
 #include "mlir/Bindings/Python/Nanobind.h"
 #include "mlir/Bindings/Python/NanobindAdaptors.h"
@@ -11,60 +11,12 @@
 #include <vector>
 
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/unordered_map.h>
 #include <nanobind/stl/vector.h>
 
 namespace nb = nanobind;
 
 extern "C" void pytorchsimAttachInterfaces(MlirDialectRegistry registry);
-
-namespace {
-
-// The names of a run's registers, or of the objects it accesses, as numbers.
-struct Numbers {
-  std::unordered_map<std::string, int> of;
-  std::vector<std::string> names;
-
-  int operator()(nb::handle name) {
-    auto got = of.try_emplace(nb::cast<std::string>(name), (int)names.size());
-    if (got.second)
-      names.push_back(got.first->first);
-    return got.first->second;
-  }
-};
-
-// The allocated_mir.Instructions of `run`. `latency`, `cycles`: order_allocated's of each.
-std::vector<pytorchsim::RunInstruction> readRun(nb::list run, const std::vector<int> &latency,
-                                                const std::vector<int> &cycles, Numbers &registers) {
-  Numbers objects;
-  std::vector<pytorchsim::RunInstruction> out;
-  out.reserve(nb::len(run));
-  for (nb::handle i : run) {
-    pytorchsim::RunInstruction got;
-    for (nb::handle r : i.attr("defs"))
-      got.defs.push_back(registers(r));
-    for (nb::handle r : i.attr("uses"))
-      got.uses.push_back(registers(r));
-    for (nb::handle access : i.attr("memory")) {
-      nb::handle object = access[1], bytes = access[3];
-      got.memory.push_back({nb::cast<bool>(access[0]), object.is_none() ? -1 : objects(object),
-                            nb::cast<int64_t>(access[2]), bytes.is_none() ? -1 : nb::cast<int64_t>(bytes)});
-    }
-    std::string kind = nb::cast<std::string>(i.attr("kind"));
-    got.slot = kind == "valu"    ? pytorchsim::kValu
-               : kind == "load"  ? pytorchsim::kLoad
-               : kind == "store" ? pytorchsim::kStore
-                                 : pytorchsim::kOther;
-    got.microOps = nb::cast<int>(i.attr("micro_ops"));
-    got.pops = nb::cast<bool>(i.attr("pops"));
-    got.works = nb::cast<bool>(i.attr("works")());
-    got.latency = latency.at(out.size());
-    got.cycles = cycles.at(out.size());
-    out.push_back(std::move(got));
-  }
-  return out;
-}
-
-} // namespace
 
 NB_MODULE(_pytorchsim_ext, m) {
   m.doc() = "the pytorchsim, pytorchsim_extern and togsim dialects and every target's, "
@@ -268,62 +220,13 @@ NB_MODULE(_pytorchsim_ext, m) {
       "view_root", [](MlirValue value) { return pytorchsimViewRoot(value); }, nb::arg("value"),
       "The value `value` is a view of, through every view op in its own memory space.");
   m.def(
-      "schedule_run",
-      [](nb::list run, const std::vector<int> &latency, const std::vector<int> &cycles, int width, int valu,
-         int loads, int stores, int accesses) {
-        Numbers registers;
-        std::vector<pytorchsim::RunInstruction> read = readRun(run, latency, cycles, registers);
-        std::vector<int> order;
-        int64_t took = pytorchsim::scheduleRun(read, registers.names.size(), {width, valu, loads, stores, accesses},
-                                               order);
-        nb::list out;
-        for (int k : order)
-          out.append(run[k]);
-        return nb::make_tuple(out, took);
+      "order_allocated",
+      [](const std::string &mir, int vlen, int width, int valu, int loads, int stores, int accesses, int vset, int load,
+         const std::unordered_map<std::string, int> &classes) {
+        return pytorchsim::orderAllocated(mir, vlen, {{width, valu, loads, stores, accesses}, vset, load, classes});
       },
-      nb::arg("run"), nb::arg("latency"), nb::arg("cycles"), nb::arg("width"), nb::arg("valu"), nb::arg("loads"),
-      nb::arg("stores"), nb::arg("accesses"),
-      "(the instructions of `run` in the order an in-order issue takes them soonest, the cycles that takes).");
-  m.def(
-      "give_registers_again",
-      [](nb::list run, const std::vector<std::string> &pool, nb::handle live_after, int first_made) -> nb::object {
-        Numbers registers;
-        std::vector<int> none(nb::len(run), 0), those;
-        for (const std::string &r : pool)
-          those.push_back(registers(nb::cast(r)));
-        std::vector<pytorchsim::RunInstruction> read = readRun(run, none, none, registers);
-        std::vector<char> made(registers.names.size()), live(registers.names.size());
-        for (nb::handle r : live_after) {
-          auto got = registers.of.find(nb::cast<std::string>(r));
-          if (got != registers.of.end())
-            live[got->second] = true;
-        }
-        bool any = false;
-        for (const pytorchsim::RunInstruction &i : read)
-          for (int r : i.defs) {
-            const std::string &name = registers.names[r];
-            made[r] = name[0] == 'x' && std::stoi(name.substr(1)) >= first_made;
-            any |= made[r];
-          }
-        pytorchsim::RunNames names;
-        if (!pytorchsim::giveRegistersAgain(read, those, made, live, names))
-          return any ? nb::none() : nb::object(nb::list());
-        nb::list out;
-        auto changed = [&](const std::vector<std::pair<int, int>> &from) {
-          nb::dict to;
-          for (auto [r, other] : from)
-            if (r != other)
-              to[registers.names[r].c_str()] = registers.names[other];
-          return to;
-        };
-        for (size_t k = 0; k < read.size(); ++k) {
-          nb::dict defs = changed(names.defs[k]), uses = changed(names.uses[k]);
-          if (nb::len(defs) || nb::len(uses))
-            out.append(nb::make_tuple(run[k], defs, uses));
-        }
-        return out;
-      },
-      nb::arg("run"), nb::arg("pool"), nb::arg("live_after"), nb::arg("first_made"),
-      "[(instruction, {a register it defines: its new name}, {one it uses: its new name})] of those that change; None "
-      "when a value of a register from `first_made` on finds no other.");
+      nb::arg("mir"), nb::arg("vlen"), nb::arg("width"), nb::arg("valu"), nb::arg("loads"), nb::arg("stores"),
+      nb::arg("accesses"), nb::arg("vset"), nb::arg("load"), nb::arg("classes"),
+      nb::call_guard<nb::gil_scoped_release>(),
+      "The MIR text `mir` with every function's instructions ordered (OrderAllocated.h).");
 }
