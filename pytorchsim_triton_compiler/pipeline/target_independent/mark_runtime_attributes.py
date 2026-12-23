@@ -32,6 +32,9 @@ SOURCES = "togsim.runtime_attribute_sources"
 """Stamped on every record: the function arguments its value is read from, by argument number -- what a
 run must hold as the launch did for its records to be the launch's."""
 
+RECORD_ID = "runtime_attribute"
+"""A gather transfer's own attribute: the id of the index record its indices are snapshotted in."""
+
 UNRECORDED = "togsim.runtime_attribute_unrecorded"
 """Stamped on a gather or a read whose record has no static capacity, with the refusal: the ELF runs
 without it, and the TOG, which would read it, is refused there."""
@@ -88,8 +91,9 @@ def erase_records(module):
     if TABLE_STAMP in module.operation.attributes:
         del module.operation.attributes[TABLE_STAMP]
     for o in walk(module.operation):
-        if UNRECORDED in o.attributes:
-            del o.attributes[UNRECORDED]
+        for name in (UNRECORDED, RECORD_ID):
+            if name in o.attributes:
+                del o.attributes[name]
     for o in records(module):
         if len(o.results):
             o.results[0].replace_all_uses_with(o.operands[0])
@@ -151,36 +155,34 @@ def attribute_table(recs):
     return by_id
 
 
-def gather_pairs(recs):
-    """{gather transfer: index record} over the index records among `recs`: each gather transfer after one, in its block
-    or inside a later op of it, whose index buffer is the record's source, up to the next write of that buffer;
-    the nearest one wins, so a gather a pass peeled into a loop keeps the record it had."""
+def gather_pairs(module):
+    """{gather transfer: index record} of `module`: each gather that states the id of its record with the record of
+    that id last written before it -- the trips of an unrolled loop each write the one id, their gather after it, so
+    the two effects on the record (written, then read) keep the pairs. A RuntimeError where none stands before a
+    gather, in its block or one around it."""
+    import mlir.ir as ir
     from ...dialect.pytorchsim import TRANSFER_OPS
-    out = {}
-    for g in [o for o in recs if o.name == INDEX]:
-        root = view_root(g.opview.source)
-        for x in _following(g):
-            if _writes(x, root):
-                break
-            if x.name in TRANSFER_OPS and x.opview.gather_indices is not None and view_root(x.opview.gather_indices) == root:
-                out[x] = g
+    out, last = {}, {}
+    for o in walk(module.operation):
+        if o.name == INDEX:
+            last[ir.IntegerAttr(o.attributes["id"]).value] = o
+        elif o.name in TRANSFER_OPS and RECORD_ID in o.attributes:
+            i = ir.IntegerAttr(o.attributes[RECORD_ID]).value
+            if i not in last or not _in_or_under(o, last[i].block):
+                raise RuntimeError(f"a gather reads runtime attribute {i}, which no record before it writes: {o}")
+            out[o] = last[i]
     return out
 
 
-def _following(op):
-    """Every op after `op` in its block, in program order, those inside them too."""
-    out, seen = [], False
-    for x in op.block.operations:
-        if seen:
-            out += [x.operation] + walk(x.operation)
-        seen = seen or x.operation == op
-    return out
-
-
-def _writes(op, root):
-    """Whether `op` may write a view of the buffer `root`."""
-    return any(is_memref(v) and view_root(v) == root and effects_on(op, v) & {"write", "unknown"}
-               for v in op.operands)
+def _in_or_under(op, block):
+    """Whether `op` stands in `block` or in a region of an op of it."""
+    while op is not None:
+        if op.block == block:
+            return True
+        op = _parent_op(op)
+        if op is None or op.name == "func.func":
+            return False
+    return False
 
 
 def _same(a, b):
@@ -470,7 +472,8 @@ class _Marker:
         return loops, shape, caps
 
     def record_snapshot(self, op, plan, i):
-        """G just before the indirect transfer: its index tile at the trips of the loops around it."""
+        """G just before the indirect transfer, which takes its id: its index tile at the trips of the loops around it,
+        with the transfer's bounds, which mask it."""
         from mlir.dialects import arith
         ir = self.ir
         loops, shape, caps = plan
@@ -499,8 +502,12 @@ class _Marker:
                 span = keep(arith.SubIOp(index(got.ubs[0]), index(got.lbs[0])).result)
                 extents.append(keep(arith.MaxSIOp(keep(arith.CeilDivSIOp(span, cst(step)).result),
                                                   cst(0)).result))
-            rec = ir.Operation.create(INDEX, results=[], operands=[op.opview.gather_indices] + trips + extents,
-                                      attributes=self.attrs(i, len(loops) + len(shape), capacity=caps + shape))
+            bounds = list(op.opview.bounds)
+            attrs = self.attrs(i, len(loops) + len(shape), capacity=caps + shape)
+            op.attributes[RECORD_ID] = attrs["id"]
+            attrs["operandSegmentSizes"] = ir.DenseI32ArrayAttr.get([1, len(trips), len(extents), len(bounds)])
+            rec = ir.Operation.create(INDEX, results=[], attributes=attrs,
+                                      operands=[op.opview.gather_indices] + trips + extents + bounds)
         for o in made:
             o.attributes[PLUMBING] = ir.UnitAttr.get()
         return [rec]

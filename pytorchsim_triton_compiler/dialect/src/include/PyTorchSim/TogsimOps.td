@@ -99,15 +99,16 @@ def Togsim_RuntimeAttributeElementOp : Togsim_RuntimeAttributeOp<"element",
 }
 
 def Togsim_RuntimeAttributeIndexOp : Togsim_RuntimeAttributeOp<"index",
-    [MemoryEffects<[MemWrite<PyTorchSim_RuntimeAttribute>]>, SameVariadicOperandSize]> {
+    [MemoryEffects<[MemWrite<PyTorchSim_RuntimeAttribute>]>, AttrSizedOperandSegments]> {
   let summary = "An index tile the program reads from data, recorded at each trip before the indirect transfer it addresses.";
   let description = [{
     Records the index tile `source` as record `id` (of `rank` dims) at trip `indices` of the
-    `extents` leading trips, just before the indirect transfer it addresses; each dim of the
-    record is bounded by `capacity`.
+    `extents` leading trips, just before the indirect transfer it addresses, the one whose
+    `runtime_attribute` is `id`; each dim of the record is bounded by `capacity`. `bounds` are that
+    transfer's, a [low, high] per bounded dim: an entry they mask is recorded as 0.
   }];
   let arguments = (ins Arg<AnyMemRef, "", [MemRead]>:$source, Variadic<Index>:$indices, Variadic<Index>:$extents,
-                       I32Attr:$id, I32Attr:$rank, DenseI64ArrayAttr:$capacity);
+                       Variadic<Index>:$bounds, I32Attr:$id, I32Attr:$rank, DenseI64ArrayAttr:$capacity);
 }
 
 #endif

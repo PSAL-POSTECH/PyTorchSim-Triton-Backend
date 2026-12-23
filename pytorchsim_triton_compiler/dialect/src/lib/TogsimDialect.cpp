@@ -69,13 +69,15 @@ LogicalResult RuntimeAttributeElementOp::verify() {
   return success();
 }
 
-/// One trip index per leading extent, at most one per dim, and a positive capacity per dim.
+/// One trip index per leading extent, at most one per dim, bounds in pairs, and a positive capacity per dim.
 LogicalResult RuntimeAttributeIndexOp::verify() {
   int64_t rank = getRank();
   if (failed(checkRecord(*this, getId(), rank)))
     return failure();
-  if ((int64_t)getExtents().size() > rank)
+  if (getIndices().size() != getExtents().size() || (int64_t)getExtents().size() > rank)
     return emitOpError("an index record snapshots `source` at one trip index per leading extent");
+  if (getBounds().size() % 2)
+    return emitOpError("a bounded dim of its gather takes a low and a high");
   return checkCapacity(*this, getCapacityAttr(), rank);
 }
 

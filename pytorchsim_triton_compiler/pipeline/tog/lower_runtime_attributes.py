@@ -1,13 +1,13 @@
 """togsim-lower-runtime-attributes: every runtime attribute record as the TOG has it -- a scalar or element a
-togsim.attribute_read, an array or index nothing -- and the gathers paired with the index record before them."""
+togsim.attribute_read, an array or index nothing -- and each gather with the index record whose id it states."""
 from ...dialect import togsim as ts
 from .tog_builder import _find_kernel, ir
 
 
 def _pop_records(module):
     """Every runtime attribute record as the TOG has it -- a scalar or element a togsim.attribute_read, an array
-    or index nothing; returns {transfer: (id, trips, rank)} for each gather the nearest index record before it
-    names, by the gather's index buffer, not written between them."""
+    or index nothing; returns {transfer: (id, trips, rank)} for each gather that states an index record
+    (gather_pairs)."""
     from ..target_independent.mark_runtime_attributes import (
         ELEMENT, INDEX, SCALAR, TABLE_STAMP, attribute_table, verify_table, gather_pairs, records)
     recs = records(module)
@@ -29,7 +29,7 @@ def _pop_records(module):
             o.results[0].replace_all_uses_with(read.results[0])
         if o.name == INDEX:
             entries[o] = (i, list(rec.indices), rank)
-    gathers = {x: entries[g] for x, g in gather_pairs(recs).items()}
+    gathers = {x: entries[g] for x, g in gather_pairs(module).items()}
     for o in records(module):
         o.erase()
     if sorted(ranks) != list(range(len(ranks))):
