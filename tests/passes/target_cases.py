@@ -159,7 +159,7 @@ def the_stage_list_and_the_log_name_the_passes_that_ask_the_target():
 def a_target_s_dialect_is_registered_from_its_own_directory():
     """Breaks if the tpu target's dialect is not the one the build registers from targets/tpu/CMakeLists.txt
     (an op of it unregistered, or not told a target's op), if a common op counts as a target's, if discovery
-    misses targets/tpu, or if the operand table and the .td stamp leave the target's ops out."""
+    misses targets/tpu, or if the operand table and the build's stamp leave the target's ops out."""
     from pytorchsim_triton_compiler.pipeline import toolchain
     toolchain.ensure_bindings()
     from mlir import ir
@@ -183,7 +183,8 @@ def a_target_s_dialect_is_registered_from_its_own_directory():
         assert pytorchsim.operand_number(ops[0], "bank") == 0
         assert pytorchsim.operand_number(ops[1], "source") == 0
     stamp = pytorchsim._load_generated("_pytorchsim_stamp")
-    assert "PyTorchSimTpuOps.td" in stamp.TARGET_TD_SOURCES, stamp.TARGET_TD_SOURCES
+    td = "targets/tpu/include/Dialect/PyTorchSimTpu/IR/PyTorchSimTpuOps.td"
+    assert td in stamp.SOURCE_SHA256 and "dialect/src/lib/Effects.cpp" in stamp.SOURCE_SHA256, stamp.SOURCE_SHA256
 
 
 _ANCHOR = r"""

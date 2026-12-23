@@ -60,6 +60,83 @@ def a_waits_in_flight_buffers_are_neither_read_nor_written():
     assert _neither(w, 2)
 
 
+_MEMORY = ""
+_SEMAPHORE, _IN_FLIGHT = "pytorchsim::Semaphore", "pytorchsim::InFlight"
+_DRAM = "memref<128xf32>"
+
+
+def a_wait_touches_the_transfers_of_its_buffers_and_no_memory():
+    """Breaks if a wait states an effect on memory no operand names (it is then a barrier to everything), or loses one
+    of its buffers, a DRAM one among them."""
+    for name in ("pytorchsim.wait", "togsim.wait"):
+        m = _module(f"func.func @f(%s: {BUF}, %d: memref<*xf32>) {{\n  %c0 = arith.constant 0 : index\n"
+                    f"  %c8 = arith.constant 8 : index\n"
+                    f'  "{name}"(%c0, %c8, %s, %d) : (index, index, {BUF}, memref<*xf32>) -> ()\n  return\n}}')
+        w = _op(m, name)
+        got = pytorchsim.effects_list(w)
+        want = [(mode, _SEMAPHORE, None) for mode in ("read", "write")] + [
+            (mode, _IN_FLIGHT, v) for v in list(w.operands)[2:] for mode in ("read", "write")]
+        assert len(got) == len(want) and all(_states(got, *e) for e in want), got
+
+
+def _states(effects, mode, resource, value):
+    return any(m == mode and r == resource and (v is None if value is None else v is not None and v == value)
+               for m, r, v in effects)
+
+
+def _gather(dram_arg):
+    m = _module(f"func.func @f(%s: {BUF}, %d: {_DRAM}, %x: memref<8xi64, 1>) {{\n"
+                f"  %c0 = arith.constant 0 : index\n"
+                f'  "pytorchsim.transfer"(%d, %c0, %s, %c0, %c0, %x) <{{async = true, '
+                f"direction = #pytorchsim<direction load>, dram_arg = {dram_arg} : i64, dram_strides = [0, 1], "
+                f"gather_dim = 0 : i64, offset_stride = 16 : i64, runtime_attribute = 3 : i32, "
+                f"operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 1, 0, 0, 0, 0>}}> "
+                f": ({_DRAM}, index, {BUF}, index, index, memref<8xi64, 1>) -> ()\n  return\n}}")
+    t = _op(m, "pytorchsim.transfer")
+    return m, t, pytorchsim.effects_list(t)
+
+
+def a_gather_states_its_record_and_a_pointer_one_any_dram():
+    """Breaks if a gather does not read the record it names (nothing then keeps the next trip's record behind it), or
+    if one whose indices are pointers states only the argument it carries for the op's sake."""
+    m, t, got = _gather(0)
+    for want in (("read", "pytorchsim::RuntimeAttribute", None), ("read", _MEMORY, t.opview.dram),
+                 ("write", _MEMORY, t.opview.sram), ("read", _MEMORY, t.opview.gather_indices)):
+        assert _states(got, *want), (want, got)
+    assert not _states(got, "read", _MEMORY, None), got
+    m, t, got = _gather(pytorchsim.DRAM_ARG_POINTER_TILE)
+    assert _states(got, "read", _MEMORY, None), got
+
+
+def what_an_op_does_not_state_is_none_and_not_nothing():
+    """Breaks if an op without the effects interface, a unit's push, or an intrinsic of side effects or hidden state
+    reads as one that touches nothing, or if an intrinsic LLVM states pure, a loop or a view reads as unknown."""
+    v = "vector<[2]xi32>"
+
+    def call(name, types, res=""):
+        args = {"i64": "%n", v: "%v", "i1": "%b"}
+        return (f'  llvm.call_intrinsic "{name}"({", ".join(args[t] for t in types)}) : ({", ".join(types)}) -> '
+                f'{res or "()"}')
+    body = [("llvm.riscv.vid", [v, "i64"], v, []), ("llvm.riscv.vrgather.vx", [v, v, "i64", "i64"], v, []),
+            ("llvm.assume", ["i1"], "", None), ("llvm.riscv.pause", [], "", None),
+            ("llvm.riscv.sf.vc.v.x.se", ["i64", "i64", "i64", "i64"], v, None),
+            ("llvm.riscv.no_such", ["i64"], "", None)]
+    lines = [("%r{0} = " if res else "").format(k) + call(name, types, res).strip()
+             for k, (name, types, res, _) in enumerate(body)]
+    m = _module(f"func.func @f(%s: {BUF}, %v: {v}, %n: i64, %b: i1, %w: vector<4xi32>) {{\n"
+                + "\n".join(lines) +
+                '\n  "test.op"(%s) : (' + BUF + ") -> ()\n"
+                '  "pytorchsim_tpu.xlu.push"(%w, %n) <{mode = "permute"}> : (vector<4xi32>, i64) -> ()\n'
+                '  %l = "pytorchsim_tpu.misc.lane_idx"(%n) : (i64) -> vector<4xi32>\n'
+                f"  affine.for %i = 0 to 4 {{\n    %x = affine.load %s[%i, 0] : {BUF}\n  }}\n  return\n}}")
+    calls = [o for o in walk(m.operation) if o.name == "llvm.call_intrinsic"]
+    for (name, *_, want), o in zip(body, calls):
+        assert pytorchsim.effects_list(o) == want, (name, pytorchsim.effects_list(o))
+    for name, want in (("test.op", None), ("pytorchsim_tpu.xlu.push", None), ("affine.for", []),
+                       ("pytorchsim_tpu.misc.lane_idx", [])):
+        assert pytorchsim.effects_list(_op(m, name)) == want, (name, pytorchsim.effects_list(_op(m, name)))
+
+
 def an_op_stating_no_effects_is_unknown_and_keeps_its_old_answer():
     """Breaks if effects_on guesses for an op without MemoryEffectOpInterface."""
     m = _module(f"func.func @f(%s: {BUF}) {{\n"
@@ -123,6 +200,9 @@ def a_wait_between_the_writer_and_the_dot_is_not_its_last_writer():
 
 CASES = [a_dealloc_ends_a_life_and_neither_reads_nor_writes,
          a_waits_in_flight_buffers_are_neither_read_nor_written,
+         a_wait_touches_the_transfers_of_its_buffers_and_no_memory,
+         a_gather_states_its_record_and_a_pointer_one_any_dram,
+         what_an_op_does_not_state_is_none_and_not_nothing,
          an_op_stating_no_effects_is_unknown_and_keeps_its_old_answer,
          a_view_root_is_the_buffer_in_the_same_space,
          a_dealloc_stays_after_the_wait_on_its_in_flight_buffer,
