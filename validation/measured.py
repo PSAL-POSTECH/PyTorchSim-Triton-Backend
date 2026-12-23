@@ -14,35 +14,36 @@ LOAD_PROGRAMS = ("max", "sum", "add1", "slice")
 
 #: (the archive's table, the copy here, which of its rows are compared).
 PICKS = (
-    ("data/v6e/softmax/torchxla.csv", "vector/tpu_v6e_softmax_torchxla.csv",
+    ("data/v6e/op/softmax/torchxla.csv", "vector/tpu_v6e_softmax_torchxla.csv",
      lambda r: "grid" in r["source"].split(";")),
     # The same softmax shapes as one fused Pallas kernel at each workload's block: what the vector report compares
     # softmax with (the torch_xla table stays the workload list).
-    ("data/v6e/softmax/pallas.csv", "vector/tpu_v6e_softmax_pallas.csv", lambda r: r["source"] == "grid"),
-    ("data/v6e/load/torchxla.csv", "vector/tpu_v6e_load_torchxla.csv",
+    ("data/v6e/op/softmax/pallas.csv", "vector/tpu_v6e_softmax_pallas.csv", lambda r: r["source"] == "grid"),
+    ("data/v6e/hw/load/torchxla.csv", "vector/tpu_v6e_load_torchxla.csv",
      lambda r: r["source"] == "series" and r["program"] in LOAD_PROGRAMS),
-    ("data/v6e/attention/torchxla.csv", "attention/tpu_v6e_attention_torchxla.csv", lambda r: True),
+    ("data/v6e/kernel/attention/torchxla.csv", "attention/tpu_v6e_attention_torchxla.csv", lambda r: True),
     # The MoE router's top-8 of 128 under torch_xla (a full sort): the workload list, and a column of the report.
-    ("data/v6e/topk/torchxla.csv", "vector/tpu_v6e_topk_torchxla.csv", lambda r: True),
+    ("data/v6e/op/topk/torchxla.csv", "vector/tpu_v6e_topk_torchxla.csv", lambda r: True),
     # PyTorchSim's topk rounds as one Pallas kernel at the bundle's block, a row on each lane as PyTorchSim lays
     # it out (what the report compares topk with) and a row across the lanes as the TPU would (a column beside).
-    ("data/v6e/topk_block/pallas.csv", "vector/tpu_v6e_topk_pallas.csv",
+    ("data/v6e/op/topk_block/pallas.csv", "vector/tpu_v6e_topk_pallas.csv",
      lambda r: r["variant"] in ("pallas_t_lanes", "pallas_e_lanes")),
     # Qwen3-30B-A3B's GEMMs (router, attention projections, an expert's two), gemm workloads beside the older table:
     # the error targets group them by their source.
-    ("data/v6e/gemm/torchxla.csv", "gemm/tpu_v6e_qwen3moe_torchxla.csv",
-     lambda r: r["run_id"] == "v6e/gemm/2026-10-20_torchxla_qwen3moe"),
+    ("data/v6e/op/gemm/torchxla.csv", "gemm/tpu_v6e_qwen3moe_torchxla.csv",
+     lambda r: r["run_id"] == "v6e/op/gemm/2026-10-20_torchxla_qwen3moe"),
     # Qwen3-30B-A3B's decoder layer as one program and each of its ops alone: the layer report's workloads.
-    ("data/v6e/qwen3moe_layer/torchxla.csv", "layer/tpu_v6e_qwen3moe_layer_torchxla.csv",
+    ("data/v6e/layer/qwen3moe_layer/torchxla.csv", "layer/tpu_v6e_qwen3moe_layer_torchxla.csv",
      lambda r: r["section"] in ("layer", "op")),
     # Qwen3-8B's decoder layer as one program and each of its ops alone: the qwen3_8b report's workloads.
-    ("data/v6e/qwen3_8b_layer/torchxla.csv", "qwen3_8b/tpu_v6e_qwen3_8b_layer_torchxla.csv",
+    ("data/v6e/layer/qwen3_8b_layer/torchxla.csv", "qwen3_8b/tpu_v6e_qwen3_8b_layer_torchxla.csv",
      lambda r: r["section"] in ("layer", "op")),
 )
 
 
 #: vLLM TPU's ragged paged attention v3, one decode step over a paged KV cache: the archive's run and the copy here.
-RPA3 = ("runs/v6e/rpa3_kv/rpa3/rows.jsonl", "attention/tpu_v6e_rpa3_kv.csv")
+RPA3_RUN = "v6e/kernel/rpa_v3/2026-12-17_pallas_kv"
+RPA3 = (f"runs/{RPA3_RUN}/rpa3/rows.jsonl", "attention/tpu_v6e_rpa3_kv.csv")
 #: The most cached tokens a step reads, over its sequences, that is compared: 8 x 32768 takes a CI step past its limit.
 RPA3_TOKENS = 128 * 1024
 
@@ -59,7 +60,7 @@ def rpa3_rows(path):
             continue
         op, us = next((o, v[1]) for o, v in got["ops_us"].items() if o.startswith("RPAd"))
         kv_bytes = {"bf16": 2, "e4m3": 1}[p["kv"]]
-        rows.append({"device": "v6e", "framework": "pallas", "op": "attention", "run_id": "v6e/rpa3_kv",
+        rows.append({"device": "v6e", "framework": "pallas", "op": "attention", "run_id": RPA3_RUN,
                      "dtype_in": "bf16", "dtype_out": "bf16", "kind": f"rpa3_{p['kv']}_{B}seq", "Hq": hq, "Hkv": hkv,
                      "S": S, "latency_ns": round(us * 1000), "kernel": op, "kernel_us": us,
                      "step_us": got["median_us"], "flops": 4 * hq * d * S * B,
