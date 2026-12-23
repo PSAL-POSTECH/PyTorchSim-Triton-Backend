@@ -65,6 +65,8 @@ def run(module, **_opts):
         _place_allocs_at_entry(module)
     PassManager.parse(
         "builtin.module(func.func(canonicalize,cse))").run(module.operation)
+    for func in funcs(module):
+        _read_past_casts(func)
     symbols = _get_symbols(module)
     PassManager.parse(DEALLOC_PIPELINE, module.context).run(module.operation)
     _check_static_lifetimes(module, symbols)
@@ -308,11 +310,21 @@ def _rewrite_loop_yield_to_carried_buffer(func):
             if first_w is None or not _is_used_from(barg, first_w, order):
                 if _rewrite_the_body_to_write_the_carried_buffer(lp, yld, v, barg, init):
                     yld.operands[n] = barg
-                continue
+                    continue
+                if not _is_made_inside(v, lp):
+                    continue
             with InsertionPoint(yld):
                 Operation.create("memref.copy", results=[],
                                  operands=[v, barg])
             yld.operands[n] = barg
+
+
+def _is_made_inside(v, lp):
+    """`v`, or the buffer it is a part of, is allocated in the body of `lp`."""
+    while is_view(op_of(getattr(v, "owner", None))):
+        v = view_source(op_of(v.owner))
+    o = op_of(getattr(v, "owner", None))
+    return o is not None and "allocate" in effects_on(o, v) and _is_inside(o, lp)
 
 
 def _is_used_from(barg, first_w, order):
@@ -792,6 +804,24 @@ def _place_allocs_at_entry(module):
             if first != op:
                 op.move_before(first)
             _check_aliases_are_views(op.results[0])
+
+
+def _read_past_casts(func):
+    """An op takes a buffer by the type that states its strides, not by a memref.cast that forgets them: a loop's
+    carried value has such a type when its first buffer is whole and the ones after are parts of another."""
+    from mlir.ir import MemRefType, ShapedType
+    unknown = ShapedType.get_dynamic_stride_or_offset()
+    for cast in [o for o in walk(func.operation) if o.name == "memref.cast"]:
+        src = cast.operands[0]
+        strides, offset = MemRefType(src.type).get_strides_and_offset()
+        if offset == unknown or unknown in strides:
+            continue
+        for u in list(cast.results[0].uses):
+            o = op_of(u.owner)
+            if not len(o.regions) and not len(o.results):
+                o.operands[u.operand_number] = src
+        if not len(list(cast.results[0].uses)):
+            cast.erase()
 
 
 def _mark_trip(op, func, trips):
