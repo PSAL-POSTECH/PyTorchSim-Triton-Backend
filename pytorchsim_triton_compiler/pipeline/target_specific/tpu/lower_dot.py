@@ -37,15 +37,14 @@ FORMAT_E5M2 = FORMAT_E4M3 | E5M2_RD
 # The model's keys the lowering reads from the subtarget's coprocessor block: each array's queue size, which
 # the subtarget must state, and its delay in cycles, which it may.
 QUEUE_KEY, DELAY_KEY = "tpu_mxu_queue_entries", "tpu_mxu_delay_cycles"
-# The matrix unit's shape the subtarget must state (the model reads the same keys); the int8 rate only for an
-# int8 dot.
-REGISTERS_KEY, WORD_KEY, INT8_KEY = MXU_REGISTERS_KEY, "tpu_mxu_word_a_cycle", "tpu_mxu_int8_macs_per_pe"
+# The registers an operand spans, which the subtarget must state.
+REGISTERS_KEY = MXU_REGISTERS_KEY
 # Arrays of the unit: with two, a dot's K pairs go to them by twos and one pop takes both sums, or its N pairs by
 # twos where that leaves each array less of the dot (_spread), as the v6e gives each array half the panels.
 UNITS_KEY = "tpu_mxu_units"
 # The array a unit op is for (rd[3:0], a vpop's rs2) and a vpop that adds the next array's rows ([3]).
 ARRAY_ATTR, ADD_ATTR = "array", "add"
-Shape = namedtuple("Shape", "registers word_a_cycle int8_macs")
+Shape = namedtuple("Shape", "registers")
 
 
 def _stated(subtarget):
@@ -60,34 +59,16 @@ def _stated(subtarget):
 
 
 def _shape(subtarget):
-    """The subtarget's Shape, int8_macs None when unstated; refused, by key, when the registers or the word
-    are unstated, when R is not 1 or 2, or when a stated int8 rate is not 1 or 2."""
+    """The subtarget's Shape; refused, by key, when the registers are unstated or R is not 1 or 2."""
     from ....contract.target import TargetError
-    missing = [k for k in (REGISTERS_KEY, WORD_KEY) if k not in subtarget.cp]
-    if missing:
-        raise TargetError(f"{subtarget.name}: the coprocessor block does not state {', '.join(missing)}, the "
+    if REGISTERS_KEY not in subtarget.cp:
+        raise TargetError(f"{subtarget.name}: the coprocessor block does not state {REGISTERS_KEY}, the "
                           f"matrix unit's shape {NAME} builds the stream for")
-    int8 = int(subtarget.cp[INT8_KEY]) if INT8_KEY in subtarget.cp else None
-    shape = Shape(int(subtarget.cp[REGISTERS_KEY]), bool(int(subtarget.cp[WORD_KEY])), int8)
+    shape = Shape(int(subtarget.cp[REGISTERS_KEY]))
     if shape.registers not in (1, 2):
         raise TargetError(f"{subtarget.name}: {REGISTERS_KEY} is {shape.registers}; an operand is one "
                           f"register or two")
-    if int8 not in (None, 1, 2):
-        raise TargetError(f"{subtarget.name}: {INT8_KEY} is {int8}; an int8 row a cycle is the work of one "
-                          f"or two 16-bit rows")
     return shape
-
-
-def _rows_a_cycle(subtarget, shape, fmt, pack):
-    """Rows of `fmt`, `pack` a word, that enter the array a cycle, as the model's rows_a_cycle: a word under
-    word_a_cycle, else a row; int8's tpu_mxu_int8_macs_per_pe times a 16-bit format's, refused unstated."""
-    from ....contract.target import TargetError
-    if fmt != FORMAT_INT8:
-        return pack if shape.word_a_cycle else 1
-    if shape.int8_macs is None:
-        raise TargetError(f"{subtarget.name}: the coprocessor block does not state {INT8_KEY}, the int8 rows a "
-                          f"cycle {NAME} builds an int8 dot's stream for")
-    return (2 if shape.word_a_cycle else 1) * shape.int8_macs
 
 
 def run(module, *, subtarget, grid=(), lmul=None, **_):
@@ -131,8 +112,7 @@ def run(module, *, subtarget, grid=(), lmul=None, **_):
         # At the last dot, where everything the run reads is defined.
         held = _build_dot([units[i] for i in group], _walk_batch(u, ir.InsertionPoint(at)),
                           u.n_parts, u.k_parts, u.inputs,
-                          _lag(vectorlane, u.rows, queue_entries, delay, shape, u.inputs,
-                               _rows_a_cycle(subtarget, shape, u.fmt, u.pack)),
+                          _lag(vectorlane, u.rows, queue_entries, delay, shape, u.inputs, u.pack),
                           held if facts[group[0]].follows else None)
         if u.batch > 1:
             held = None

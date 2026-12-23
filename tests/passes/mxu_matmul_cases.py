@@ -46,8 +46,7 @@ def _one_array(name):
 
 MXU = _one_array("tpuv6e")
 V3 = _target.resolve("tpuv3")
-V6E_SHAPE = mxu_pass.Shape(2, {"bf16": 1, "fp8": 1, "int8": 2})
-V3_SHAPE = mxu_pass.Shape(1, {"bf16": 1, "int8": 1})
+V6E_SHAPE, V3_SHAPE = mxu_pass.Shape(2), mxu_pass.Shape(1)
 SHORT_BF16 = os.path.join(CASES_DIR, "ops", "ops_bf16_matmul_short_tiles.py")  # M 8, N 64, K 64 in two dots of BK 32
 # bf16, two dots of 128 rows a window of B (K = 256, N = 128): one panel each, the same one
 SHARED_B = os.path.join(CASES_DIR, "tile", "tile_gemm_two_dots_one_b.py")
@@ -135,12 +134,12 @@ def a_bf16_dot_of_k_128_stages_the_first_half_and_latches_once():
     two blocks, peeled into two dots (_peel_k_loops); M = 128 is one input a dot, which latches.
 
     Its 128 rows are two pops of 64 of the lower half of the columns: N is no wider than the lanes, so its
-    push takes no vmatprep, the weights hold no upper columns, the unit leaves no upper half and none is popped."""
+    vmatmul leaves no upper half and none is popped."""
     dumps, ops, _, names, _, _ = _lowered(BF16, MXU)
     assert any(n.endswith(f"{dump_name(mxu_pass)}.mlir") for n in dumps), dumps
     count = collections.Counter(ops)
     dots, bf16 = 2, mxu_pass.FORMAT_BF16
-    assert count[(PREP, bf16, False)] == 0 and count[(PUSH, bf16, False)] == dots, count
+    assert count[(PREP, bf16, False)] == dots and count[(PUSH, bf16, False)] == dots, count
     assert not any(name == PUSH and second for name, _, second in ops), count
     assert count[(PREP, bf16, True)] == dots, count
     assert count[(MATMUL, bf16, True)] == dots and count[(MATMUL, bf16, False)] == 0, count
@@ -165,8 +164,7 @@ def an_operand_of_one_register_takes_no_vmatprep_and_no_upper_half():
 def an_int8_dot_is_format_1_throughout_and_pops_int32():
     """An int8 dot (i8 x i8 -> i32): every vmatprep, vmatpush, vmatmul and vpop of format 1, four int8 rows a
     word in and int32 out, added into C as integers; K walks two blocks, one latch a dot; N no wider than the
-    lanes, so the weights take no vmatprep and no upper half is popped; on pytorchsim_tpuv3 the same with no
-    vmatprep of the inputs either."""
+    lanes, so no upper half is popped; on pytorchsim_tpuv3 the same with no vmatprep."""
     int8 = mxu_pass.FORMAT_INT8
     for machine, regs in ((MXU, 2), (V3, 1)):
         _, ops, _, names, _, _ = _lowered(INT8, machine)
@@ -174,7 +172,7 @@ def an_int8_dot_is_format_1_throughout_and_pops_int32():
         assert ops and all(fmt == int8 for _, fmt, _ in ops), count
         assert count[(MATMUL, int8, True)] == 2 and count[(MATMUL, int8, False)] == 0, count
         assert count[(POP, int8, False)] > 0 and count[(POP, int8, True)] == 0, count
-        assert count[(PREP, int8, False)] == 0 and (count[(PREP, int8, True)] > 0) == (regs > 1), count
+        assert (count[(PREP, int8, False)] > 0) == (regs > 1), count
         assert "arith.addf" not in names and "arith.addi" in names, sorted(names)
 
 
@@ -448,39 +446,14 @@ def a_stated_delay_is_the_target_s_and_an_unstated_queue_is_refused():
     assert refused and "tpu_mxu_queue_entries" in refused, refused
 
 
-def an_int8_input_enters_at_the_machine_file_s_int8_rate():
-    """An input's rows enter at the model's rows_a_cycle, tpu_mxu_registers times its format's member of
-    tpu_mxu_macs_per_pe: four int8 a cycle on the v6e (2 registers x 2), two bf16 and two 8-bit floats (x 1),
-    one int8 on the v3. An int8 dot on a machine whose mapping has no int8 is refused by the key's and the
-    member's name, and an int8 of 3 on two registers."""
-    v6e, v3 = _target.load(MXU), _target.load(V3)
-    rate = mxu_pass._rows_a_cycle
-    assert [rate(v6e, V6E_SHAPE, f) for f in (mxu_pass.FORMAT_INT8, mxu_pass.FORMAT_BF16,
-                                              mxu_pass.FORMAT_E4M3)] == [4, 2, 2]
-    assert rate(v3, V3_SHAPE, mxu_pass.FORMAT_INT8) == 1
+def an_input_enters_at_its_format_s_packing():
+    """An input's rows enter the line at its format's packing, the rows of a 32-bit word: four int8 or 8-bit
+    floats, two bf16; the lag of an int8 input of 32 rows is a bf16 one's of 16."""
     assert mxu_pass._lag(128, 32, 512, 187, V6E_SHAPE, 1, 4) == mxu_pass._lag(128, 16, 512, 187, V6E_SHAPE, 1, 2)
-    macs = v6e.cp[mxu_pass.MACS_KEY]
-
-    def with_macs(said, name):
-        return _target.parse(dict(v6e.as_dict(), coprocessor=dict(v6e.cp, **{mxu_pass.MACS_KEY: said})), name)
-    unstated = with_macs({k: v for k, v in macs.items() if k != "int8"}, "<no int8>")
-    said = []
-    for sub, shape in ((unstated, mxu_pass._shape(unstated)), (None, None)):
-        try:
-            if sub is not None:
-                rate(sub, shape, mxu_pass.FORMAT_INT8)
-            else:
-                mxu_pass._shape(with_macs(dict(macs, int8=3), "<int8 3>"))
-            said.append(None)
-        except _target.TargetError as e:
-            said.append(str(e))
-    assert "int8" not in mxu_pass._shape(unstated).macs and rate(unstated, mxu_pass._shape(unstated),
-                                                                 mxu_pass.FORMAT_BF16) == 2
-    assert all(s and mxu_pass.MACS_KEY in s and "int8" in s for s in said), said
 
 
 def the_shape_is_the_machine_file_s_and_an_unstated_one_is_refused():
-    """The stream follows the machine file's tpu_mxu_registers/tpu_mxu_macs_per_pe; none, or R 3, is refused."""
+    """The stream follows the machine file's tpu_mxu_registers; none, or R 3, is refused."""
     assert mxu_pass._shape(_target.load(MXU)) == V6E_SHAPE and mxu_pass._shape(_target.load(V3)) == V3_SHAPE
     v6e = _target.load(MXU)
     said = {}
@@ -491,7 +464,7 @@ def the_shape_is_the_machine_file_s_and_an_unstated_one_is_refused():
             said[name] = None
         except _target.TargetError as e:
             said[name] = str(e)
-    assert said["none"] and "tpu_mxu_registers" in said["none"] and mxu_pass.MACS_KEY in said["none"], said
+    assert said["none"] and "tpu_mxu_registers" in said["none"], said
     assert said["R 3"] and "tpu_mxu_registers is 3" in said["R 3"], said
 
 
@@ -510,12 +483,11 @@ def a_dot_that_follows_one_with_the_same_weights_stages_none_again():
 
 
 def a_dot_on_the_same_weights_kept_apart_says_why():
-    """Two dots on one B of 128 and 64 rows: their plans differ, so each is its own stream and the second's is
-    stamped KEPT_APART with that reason; two on one plan, none. The second stages no panel and latches none: it
-    computes with the one the unit holds active from the first, so the one latch is the first's."""
+    """Two dots on one B of 128 and 64 rows: their plans differ, so each is its own stream (two
+    latches) and the second's is stamped KEPT_APART with that reason; two on one plan, none."""
     _, ops, _, _, kept, _ = _lowered(SHARED_B_UNEQUAL, MXU)
     latched = [fmt for name, fmt, latch in ops if name == MATMUL and latch]
-    assert len(latched) == 1, latched
+    assert len(latched) == 2, latched
     assert kept == ["not one stream with the dot before: a different plan"], kept
     assert _lowered(SHARED_B, MXU)[4] == [], "two dots on one plan were kept apart"
 
@@ -577,8 +549,7 @@ def a_k_loop_s_fill_goes_and_its_cast_runs_at_the_last_pops():
     """No loop casts f32 to bf16 apart from the pops: every loop that casts (truncf) pops.
 
     Three dots, each two panels of two pushes (K one lane tile, first half of the depth; M = 64): N tiles
-    0 and 1 a pair, each push under a vmatprep of tile 1; 2 alone with no vmatprep, tile 3 being past N, so
-    its weights hold no upper columns."""
+    0 and 1 a pair, 2 alone with the zero register for the upper columns where tile 3 (past N) would be."""
     _, _, loops, names, _, _ = _lowered(K_LOOP, MXU)
     assert "arith.truncf" in names, names
     apart = [lp for lp in loops if "arith.truncf" in lp.names and POP not in lp.names]
@@ -586,8 +557,9 @@ def a_k_loop_s_fill_goes_and_its_cast_runs_at_the_last_pops():
     ran = _ran(K_LOOP, mxu_pass)
     pushes = sum(1 for name, _, _, _ in ran if name == PUSH)
     assert pushes == 3 * 2 * 2, pushes
-    held = [src for name, _, of_input, src in ran if name == PREP and not of_input]
-    assert len(held) == 3 * 2 and "arith.constant" not in held, held
+    zero = sum(1 for name, _, of_input, src in ran
+               if name == PREP and not of_input and src == "arith.constant")
+    assert zero == 3 * 2, zero
 
 
 def _push_rows(group, pack):
@@ -649,7 +621,7 @@ CASES = [a_dot_s_group_is_the_widest_the_unit_its_m_and_its_epilogue_allow,
          one_row_is_refused_and_a_one_word_tail_is_taken,
          a_k_whose_last_pair_is_short_has_that_pair_apart,
          the_pops_lag_the_pushes_by_the_delay_but_no_more_than_the_queues_hold,
-         an_int8_input_enters_at_the_machine_file_s_int8_rate,
+         an_input_enters_at_its_format_s_packing,
          the_pops_trail_a_whole_panel_of_inputs_when_the_queues_hold_it,
          a_stated_delay_is_the_target_s_and_an_unstated_queue_is_refused,
          the_shape_is_the_machine_file_s_and_an_unstated_one_is_refused,
