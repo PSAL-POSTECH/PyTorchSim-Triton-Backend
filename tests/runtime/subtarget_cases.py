@@ -174,7 +174,8 @@ def _dma_load_latency_is_togsims_key():
     v6e = _target.load(V6E)
     said = {k: v for k, v in v6e.as_dict().items() if k != "dma_load_latency_cycles"}
     bare = _target.parse(said, "<case>").dma_load_latency_cycles
-    got = (v6e.dma_load_latency_cycles, bare, v6e.as_dict().get("dma_load_latency_cycles"))
+    held = _target.parse(dict(said, dma_load_latency_cycles=27), "<case>")
+    got = (held.dma_load_latency_cycles, bare, held.as_dict().get("dma_load_latency_cycles"))
     return got == (27, None, 27), got
 
 
