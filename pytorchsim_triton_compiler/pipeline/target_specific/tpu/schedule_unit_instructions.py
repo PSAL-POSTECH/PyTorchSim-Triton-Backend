@@ -45,18 +45,21 @@ def run(module, subtarget=None, **opts):
 
 
 def schedule(module, subtarget, report=None, **opts):
-    """run's work on the machine `subtarget`: in a module that drives the matrix unit, the blocks that drive a unit
-    with their repeats merged, accesses rebased and invariants hoisted; then the unit scheduler over the module
-    (generic_sched.run: the loops that drive a unit unrolled, every block that holds a unit op placed by its
-    critical path on the machine's declared units). `report`: a dict the scheduler's model of the run is appended
-    to under "models" (None: not kept)."""
+    """run's work on the machine `subtarget`: in a module that drives the matrix unit, the blocks that drive a unit with
+    their repeats merged and accesses rebased, and the invariants of their functions' loops hoisted; then the unit
+    scheduler over the module (generic_sched.run: the loops that drive a unit unrolled, every block that holds a unit op
+    placed by its critical path on the machine's declared units). `report`: a dict the scheduler's model of the run is
+    appended to under "models" (None: not kept)."""
     from . import generic_sched
     _open_single_trips(module)
     matmul = any(o.name.startswith(MXU_PREFIX) for o in walk(module.operation))
     for block in _driving_blocks(module) if matmul else ():
         _merge_repeats(block)
         _rebase(block)
-    for loop in reversed([o for o in walk(module.operation) if matmul and o.name == "affine.for" and _drives(o)]):
+    # every loop of a function that drives a unit, as the scheduler unrolls those that hold no unit op too: what a loop
+    # does not change is then read once, not once a trip
+    driven = [f for f in walk(module.operation) if matmul and f.name == "func.func" and _drives(f)]
+    for loop in reversed([o for f in driven for o in walk(f) if o.name == "affine.for"]):
         _hoist_invariants(loop)
     for block in _driving_blocks(module) if matmul else ():
         _merge_repeats(block)
