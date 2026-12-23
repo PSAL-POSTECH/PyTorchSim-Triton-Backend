@@ -4,6 +4,7 @@ place."""
 import json
 import math
 
+from ..contract.kernel_spec import IN, OUT
 from ..contract.stop import Reason, Refused
 from ..dialect.pytorchsim import (
     TransferOp, WaitOp, branch_controls, is_load, moved_shape, terminator_controls)
@@ -607,9 +608,16 @@ def _emit_dmas_and_waits(ctx, block, builder, dma_by_op, bufs, gathers=None, hel
 
 
 def _on_chip_transfers(block, on_chip):
-    """The transfers in `block` of an argument `on_chip` names."""
+    """The transfers in `block` whose (argument, direction) `on_chip` names."""
     return {o.operation for o in walk_ops(block) if o.operation.name == TRANSFER
-            and ir.IntegerAttr(o.operation.attributes["dram_arg"]).value in on_chip}
+            and (ir.IntegerAttr(o.operation.attributes["dram_arg"]).value, IN if is_load(o) else OUT) in on_chip}
+
+
+def _residents_copied(module):
+    """The buffers (dep_analysis.buffer_of's keys) of the residents the IR copies from, which the launch fills."""
+    from ..passes.transforms.lower_residents import RESIDENT_READ
+    return [ir.StringAttr(o.operation.attributes["sym_name"]).value for o in module.body.operations
+            if RESIDENT_READ in o.operation.attributes]
 
 
 class Held:
@@ -768,8 +776,8 @@ def _guard_barriers(block, guards):
 
 
 def build_skeleton(module, stamped=None, on_chip=()):
-    """Reduce `func.func @kernel` in `module` to the skeleton+API form, in place, moving no argument `on_chip`
-    names; first, every segment's tile id is stamped on its ops, and the post-vcix IR so stamped written to
+    """Reduce `func.func @kernel` in `module` to the skeleton+API form, in place, leaving out the transfers
+    `on_chip` names by (argument, direction); first, every segment's tile id is stamped on its ops, and the post-vcix IR so stamped written to
     `stamped`."""
     from ..passes.transforms.mark_runtime_attributes import refuse_unrecorded
     from .verify_reads import refuse_unfilled_reads
@@ -799,7 +807,8 @@ def build_skeleton(module, stamped=None, on_chip=()):
     _stamp_positions(module, positions)
     from . import dep_analysis as dep
     held_ids = [bufs.of(h.buffer) for h in held]
-    chip_ids = sorted({bufs.of(dep.buffer_of(o.opview.sram)) for o in chip})
+    # the launch fills the buffers of the residents the IR copies from
+    chip_ids = sorted({bufs.of(b) for b in [dep.buffer_of(o.opview.sram) for o in chip] + _residents_copied(module)})
     labels = bufs.labels()
 
     for op in originals:

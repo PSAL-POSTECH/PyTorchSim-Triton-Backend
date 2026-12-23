@@ -4,6 +4,8 @@ import math
 import os
 
 from . import cp_model
+from . import placement as placements
+from .stop import Reason, Refused
 
 MANIFEST = "kernel.json"
 
@@ -29,6 +31,14 @@ ELF writes the raw snapshot, and the launch writes the positions (gather_positio
 ON_CHIP = "on_chip"
 """What the TOG takes the graph to keep in the scratchpad, {args}: KernelSpec.on_chip's and KernelSpec.prefetch's
 arguments, which the TOG moves none of."""
+
+RESIDENTS = "residents"
+"""KernelSpec.residents as the ELF and its TOG were built for them, each {arg, dir, cost, placement}, and for a
+copy `bytes_per_lane`, its region of every bank; no key when it has none. Never an address: that is the launch's
+(RESIDENT_ADDRS_FILE)."""
+
+STACK = "stack_bytes_per_lane"
+"""The stack the ELF needs on the top of each bank, stated beside residents, which it must stay clear of."""
 
 SPAD = "spad_bytes_per_lane"
 """The ELF's .spad section, the bytes per lane its work-items hold in the scratchpad at once: what every
@@ -155,6 +165,76 @@ def tensor_addr_line(name, addr, nbytes, align, role):
     return f"{name} {addr} {nbytes} {align} {role}\n"
 
 
+RESIDENT_ADDRS_FILE = "resident_addrs.txt"
+"""Where a launch's resident tensors sit in the banks, in its working directory: write_resident_addrs' lines
+`name lane_offset lane_bytes image`, one per resident_regions, which the wrapper reads."""
+
+
+def left_out(manifest):
+    """The (argument, direction) pairs whose transfers the kernel's TOG leaves out: both directions of ON_CHIP's
+    arguments and each resident use charged nothing."""
+    return ({(a, d) for a in on_chip(manifest)["args"] for d in ("in", "out")}
+            | {(r["arg"], r["dir"]) for r in manifest.get(RESIDENTS, ()) if r["cost"] == "free"})
+
+
+def resident_regions(residents):
+    """The regions of the banks `residents` (a manifest's RESIDENTS) copy from or to, one per argument in
+    argument order: {arg, placement, bytes_per_lane, read, written}."""
+    out = {}
+    for r in sorted((r for r in residents if r["cost"] == "copy"), key=lambda r: r["arg"]):
+        got = out.setdefault(r["arg"], {k: r[k] for k in ("arg", "placement", "bytes_per_lane")}
+                             | {"read": False, "written": False})
+        got["read" if r["dir"] == "in" else "written"] = True
+    return list(out.values())
+
+
+def refuse_residents(manifest, at, live=()):
+    """Refuse (Refused) a launch whose residents, `at` {argument name: lane offset}, with `live` [(name, lane
+    offset, bytes a lane)] the others the graph holds meanwhile, do not each sit apart from the others and
+    between the kernel's own buffers -- `.spad` once per copy of it in flight -- and its stack on the bank top."""
+    regions = resident_regions(manifest.get(RESIDENTS, ()))
+    names = [manifest["args"][r["arg"]]["name"] for r in regions]
+    who = manifest["name"]
+    if sorted(names) != sorted(at):
+        raise Refused(Reason.RESIDENT_LAUNCH, f"{who}: the launch places {sorted(at)}; its residents are {names}")
+    if manifest.get(COPY_NODES) and (regions or live):
+        raise Refused(Reason.RESIDENT_WINDOW, f"{who}: a copy node holds an operand of it, so its budget is the "
+                                              f"whole bank, and residents are live")
+    held = sorted([(at[n], r["bytes_per_lane"], n) for n, r in zip(names, regions)]
+                  + [(a, b, n) for n, a, b in live])
+    target = manifest["target"]
+    own = manifest[SPAD] * target["vpu_spad_buffers"]
+    top = target["vpu_spad_size_kb_per_lane"] * 1024 - manifest.get(STACK, 0)
+    for a, size, n in held:
+        if a % placements.BANK_ROW:
+            raise Refused(Reason.RESIDENT_WINDOW, f"{who}: resident {n} at {a} is on no {placements.BANK_ROW}-byte row")
+        if a < own:
+            raise Refused(Reason.RESIDENT_WINDOW,
+                          f"{who}: resident {n} at {a} overlaps the kernel's own buffers, {manifest[SPAD]} bytes a "
+                          f"lane x {target['vpu_spad_buffers']} in flight")
+        if a + size > top:
+            raise Refused(Reason.RESIDENT_WINDOW, f"{who}: resident {n} at {a}, {size} bytes, passes {top}, its bank "
+                                                  f"less the kernel's stack")
+    for (a, size, n), (b, _, m) in zip(held, held[1:]):
+        if a + size > b:
+            raise Refused(Reason.RESIDENTS_OVERLAP, f"{who}: residents {n} at {a}, {size} bytes, and {m} at {b} overlap")
+
+
+def write_resident_addrs(runtime, manifest, at, images, live=()):
+    """The launch's RESIDENT_ADDRS_FILE in `runtime`, refused first by refuse_residents: `at` as there, `images`
+    {argument name: path from `runtime`} the flat storage of each resident the kernel reads."""
+    refuse_residents(manifest, at, live)
+    lines = []
+    for r in resident_regions(manifest.get(RESIDENTS, ())):
+        name = manifest["args"][r["arg"]]["name"]
+        if r["read"] != (name in images):
+            raise Refused(Reason.RESIDENT_LAUNCH, f"{manifest['name']}: resident {name} is "
+                          + ("read and the launch gives it no contents" if r["read"] else "not read, and given contents"))
+        lines.append(f"{name} {at[name]} {r['bytes_per_lane']} {images.get(name, '-')}\n")
+    with open(os.path.join(runtime, RESIDENT_ADDRS_FILE), "w") as fh:
+        fh.write("".join(lines))
+
+
 RUNTIME_ATTRIBUTE_DIR = "runtime_attribute"
 """Where, under a launch's runtime dir, the records go as files: each worker's record file, then what a
 TOG's attributes read."""
@@ -270,6 +350,21 @@ def _prefetch_list(graph_prefetch):
     return None if graph_prefetch is None else list(graph_prefetch)
 
 
+def _lists(placement):
+    return None if placement is None else [list(a) for a in placement]
+
+
+def resident_entries(spec, subtarget):
+    """The manifest's RESIDENTS for `spec` on `subtarget`; a spec that states no residents has none."""
+    out = []
+    for r in getattr(spec, "residents", ()):
+        out.append({"arg": r.arg, "dir": r.dir, "cost": r.cost, "placement": _lists(r.placement)})
+        if r.cost == "copy":
+            out[-1]["bytes_per_lane"] = placements.lane_bytes(r.placement, ITEMSIZE[spec.args[r.arg].dtype],
+                                                              subtarget.vector_lanes)
+    return out
+
+
 def disagreements(manifest, spec):
     """Every question BOTH sides answer, asked of both."""
     return [what for what, mine, theirs in (
@@ -282,6 +377,8 @@ def disagreements(manifest, spec):
         ("writable", [a["name"] for a in writable(manifest)],
                      [a.name for a in spec.outputs()]),
         ("graph_prefetch", [manifest.get("graph_prefetch")], [_prefetch_list(spec.graph_prefetch)]),
+        ("residents", [[r[k] for k in ("arg", "dir", "cost", "placement")] for r in manifest.get(RESIDENTS, ())],
+                      [[r.arg, r.dir, r.cost, _lists(r.placement)] for r in spec.residents]),
     ) if list(mine) != list(theirs)]
 
 
@@ -305,7 +402,9 @@ def run_options(subtarget, workdir, cp_build, manifest=None, keys=None, **instea
     answers = {
         "model": lambda: _model(subtarget, cp_build),
         "machine_config": lambda: artifact(workdir, "machine_config", manifest=manifest),
-        "gem5_script": lambda: cp_model.gem5_script(subtarget.accel),
+        # a build a unit scheduler of the compiler placed (compiler.unit_scheduler) runs under the watchdog
+        "gem5_script": lambda: cp_model.gem5_script(subtarget.accel,
+                                                   watched=getattr(subtarget, "unit_scheduler", None) is not None),
     }
     wanted = list(answers) if keys is None else list(keys)
     unknown = sorted((set(instead) | set(wanted)) - set(answers))
@@ -338,11 +437,12 @@ def source_names(spec, numbers):
 
 
 def describe(spec, subtarget, kernel_addr, artifacts, spad_bytes_per_lane, runtime_attributes=None,
-             widths=None, grid_bound=None):
-    """The manifest for one compiled kernel, as a dict: `spad_bytes_per_lane` its ELF's .spad (SPAD);
-    `runtime_attributes` the lowered module's attribute table, its hash and each attribute's `sources` (tensor
+             widths=None, grid_bound=None, stack=0):
+    """The manifest for one compiled kernel, as a dict: `spad_bytes_per_lane` its ELF's .spad (SPAD), `stack` its
+    STACK; `runtime_attributes` the lowered module's attribute table, its hash and each attribute's `sources` (tensor
     args); `widths` the spill decision the ELF was built at, which the cycle binary is held to; `grid_bound` the extent per
     axis (None: unbounded) the compile assumed of a launch, whose default is `spec.grid`."""
+    residents = resident_entries(spec, subtarget)
     out = {
         "format": FORMAT,
         "name": spec.name,
@@ -357,6 +457,7 @@ def describe(spec, subtarget, kernel_addr, artifacts, spad_bytes_per_lane, runti
                 "kernel_addr": list(kernel_addr)},
         "artifacts": {k: v for k, v in artifacts.items() if v},
         "graph_prefetch": _prefetch_list(spec.graph_prefetch),
+        **({RESIDENTS: residents, STACK: int(stack)} if residents else {}),
     }
     if widths is not None:
         out["widths"] = widths
@@ -367,14 +468,14 @@ def describe(spec, subtarget, kernel_addr, artifacts, spad_bytes_per_lane, runti
 
 
 def write(workdir, spec, subtarget, kernel_addr, artifacts, spad_bytes_per_lane, runtime_attributes=None,
-          widths=None, grid_bound=None):
+          widths=None, grid_bound=None, stack=0):
     """Write the manifest and the model's machine.yml into `workdir`; return the manifest's path."""
     subtarget.write_model_yaml(os.path.join(workdir, MACHINE_CONFIG))
     artifacts = dict(artifacts, machine_config=MACHINE_CONFIG)
     path = os.path.join(workdir, MANIFEST)
     with open(path, "w") as fh:
         json.dump(describe(spec, subtarget, kernel_addr, artifacts, spad_bytes_per_lane, runtime_attributes,
-                           widths, grid_bound), fh, indent=2)
+                           widths, grid_bound, stack), fh, indent=2)
         fh.write("\n")
     return path
 

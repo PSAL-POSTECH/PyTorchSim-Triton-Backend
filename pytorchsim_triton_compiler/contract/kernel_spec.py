@@ -1,6 +1,7 @@
 """What a kernel file must declare."""
 import math
 
+from . import placement as placements
 from .kernel_object import ITEMSIZE
 from dataclasses import dataclass, field
 from typing import Callable
@@ -38,6 +39,52 @@ class Arg:
         return self.numel * ITEMSIZE[self.dtype]
 
 
+DMA, COPY, FREE = "dma", "copy", "free"
+"""How a resident's use is charged: moved from or to DRAM as if it were not resident; copied inside each lane
+between the resident and the kernel's tile, no DMA; the DMA left out of the TOG and nothing charged (a bound:
+the binary still moves it)."""
+
+
+@dataclass(frozen=True)
+class Resident:
+    """One use of a tensor the graph keeps in the scratchpad across kernels: argument `arg` (its spec.args
+    index) read (IN) or written (OUT), charged by `cost`, held by `placement` (contract/placement: [[extent,
+    stride], ...] over the flat storage, lane axis first), which a COPY needs. Its address is the launch's."""
+    arg: int
+    dir: str
+    cost: str
+    placement: tuple = None
+
+
+def _residents(spec):
+    """`spec.residents` as Residents, each (argument, direction) once, then FREE for each direction of each
+    `on_chip` argument; ValueError by name for what states no resident."""
+    def refuse(why):
+        raise ValueError(f"KernelSpec.residents: {why}: {spec.name}")
+    out, regions = [], {}
+    for r in spec.residents:
+        r = Resident(**r) if isinstance(r, dict) else r
+        if not isinstance(r, Resident) or not isinstance(r.arg, int) or not 0 <= r.arg < len(spec.args):
+            refuse(f"{r!r} names no argument by its index into args")
+        a = spec.args[r.arg]
+        if r.cost not in (DMA, COPY, FREE) or not {IN: is_read, OUT: is_written}.get(r.dir, lambda _: False)(a):
+            refuse(f"argument {r.arg} ({a.role}) has no use dir={r.dir!r} cost={r.cost!r}")
+        if r.placement is None and r.cost == COPY:
+            refuse(f"the copy of argument {r.arg} has no placement")
+        placement = None if r.placement is None else placements.check(r.placement, a.numel)
+        if r.cost == COPY and regions.setdefault(r.arg, placement) != placement:
+            refuse(f"argument {r.arg} is one region of each bank, stated at two placements")
+        out.append(Resident(r.arg, r.dir, r.cost, placement))
+    out += [r for i in spec.on_chip for d, has in ((IN, is_read), (OUT, is_written)) if has(spec.args[i])
+            for r in [Resident(i, d, FREE)] if r not in out]
+    if len({(r.arg, r.dir) for r in out}) != len(out):
+        refuse("an (argument, direction) is stated twice (on_chip states every direction of its arguments)")
+    held = {r.arg for r in out if r.cost != DMA} & (set(spec.prefetch) | set(spec.graph_prefetch or ()))
+    if held:
+        refuse(f"arguments {sorted(held)} are resident and prefetched")
+    return tuple(out)
+
+
 @dataclass
 class KernelSpec:
     name: str
@@ -70,9 +117,21 @@ class KernelSpec:
     on_chip: tuple = ()
     """The arguments (spec.args indices) the graph keeps in the scratchpad across kernels: an input a kernel
     before this one left there, an output left for a later one. The TOG moves none of them; the binary does."""
+    num_stages: object = None
+    """Triton's num_stages of the kernel: how many trips ahead a loop's loads run (passes/transforms/
+    pipeline_loads); a loop's own tl.range(..., num_stages=) stands over it. None: unsaid, the pass's DEFAULT."""
     prefetch: tuple = ()
     """The inputs (spec.args indices) the graph copies into the scratchpad ahead of this kernel, beside the
     kernels before it: each a copy node, which the TOG reads instead of moving it. The binary still moves it."""
+    residents: tuple = ()
+    """The uses of tensors the graph keeps in the scratchpad, a Resident (or its fields as a dict) per argument and
+    direction. `on_chip` is the shorthand for FREE in every direction, and joins them here."""
+    noalias: tuple = ()
+    """The arguments (spec.args indices) whose memory no other argument's meets, as LLVM's noalias argument or C's
+    restrict say it: what goes through one is touched through no other. The compiler may order the accesses of two
+    arguments one of which is listed as apart (the generic unit scheduler's may_alias); the launch refuses a
+    placement that lays such an argument over another (codegen/wrapper.py). () -- the default -- promises
+    nothing: any two arguments may be the same memory."""
     fp_fusion: bool = True
     """Whether a float multiply and an add of its product may be one fused multiply-add, as Triton's
     enable_fp_fusion allows by default; a machine whose vector unit has none (build.FMA_KEY) fuses nothing."""
@@ -102,6 +161,11 @@ class KernelSpec:
             raise ValueError(f"KernelSpec.prefetch is distinct indices of inputs, none on_chip, not "
                              f"{self.prefetch!r}: {self.name}")
         self.prefetch = got
+        self.residents = _residents(self)
+        got = tuple(self.noalias)
+        if not all(isinstance(a, int) and 0 <= a < len(self.args) for a in got) or len(set(got)) != len(got):
+            raise ValueError(f"KernelSpec.noalias is distinct indices into args, not {self.noalias!r}: {self.name}")
+        self.noalias = got
         if self.expect not in ("pass", "refuse", "blocked", "open"):
             raise ValueError(
                 "KernelSpec.expect is 'pass', 'refuse', 'blocked' or 'open', "
@@ -140,12 +204,19 @@ class KernelSpec:
     def outputs(self):
         return [a for a in self.args if is_written(a)]
 
+    def left_out(self):
+        """The (argument, direction) pairs whose transfers the TOG leaves out: the FREE residents', and both
+        directions of what on_chip and prefetch name."""
+        return ({(a, d) for a in self.on_chip + self.prefetch for d in (IN, OUT)}
+                | {(r.arg, r.dir) for r in self.residents if r.cost == FREE})
 
-JSON_FIELDS = ("name", "signature", "args", "grid", "grid_rule", "graph_prefetch", "on_chip", "prefetch",
-               "parallel_axes", "extra")
+
+JSON_FIELDS = ("name", "signature", "args", "grid", "grid_rule", "graph_prefetch", "on_chip", "prefetch", "residents",
+               "parallel_axes", "extra", "noalias", "num_stages")
 """What a JSON spec carries: what the pipeline reads of a kernel that the Triton IR does not hold --
 the signature's names and types, each tensor's role, dtype and shape, the grid, the rule, the
-prefetch, and the arguments the graph keeps on chip or copies ahead. No kernel, reference or inputs:
+prefetch, the arguments the graph keeps on chip, copies ahead or holds resident, those declared apart (noalias), and the Triton num_stages.
+No kernel, reference or inputs:
 a JSON spec is compiled, not checked."""
 
 

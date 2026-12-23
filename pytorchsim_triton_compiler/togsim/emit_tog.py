@@ -46,7 +46,7 @@ def emit_tog(spec, workdir, pending=None):
     """Write tog.cpp, tog.so and tile_types.json into the kernel object, and the tile ids into its
     post-vcix IR; with `pending` (a list), tog.so's compile is appended to it running, for finish_so."""
     from . import lower_to_emitc as l2e
-    ctx, module, types, held, why = _skeleton(workdir, spec.on_chip + spec.prefetch)
+    ctx, module, types, held, why = _skeleton(workdir, spec.left_out())
     with ctx:
         positions = _name_scalar_scales(spec, _take_positions(module))
         item = work_item(spec)
@@ -79,7 +79,7 @@ def emit_tog(spec, workdir, pending=None):
 def emit_tile_types(spec, workdir):
     """The tile ids into the post-vcix IR and tile_types.json, without the TOG: what the cycle binary and
     the rows of its gem5 run need (the spill retry's timing)."""
-    ctx, module, types, _, _ = _skeleton(workdir, spec.on_chip + spec.prefetch)
+    ctx, module, types, _, _ = _skeleton(workdir, spec.left_out())
     with ctx:
         _take_positions(module)
     _write_tile_types(spec, workdir, types, work_item(spec))
@@ -87,8 +87,8 @@ def emit_tile_types(spec, workdir):
 
 
 def _skeleton(workdir, on_chip=()):
-    """The kernel object's post-vcix IR with its program ids lowered and its skeleton built, moving no argument
-    `on_chip` names, the tile ids stamped into the file: (context, module, compute types, held loads, what the
+    """The kernel object's post-vcix IR with its program ids lowered and its skeleton built, without the transfers
+    `on_chip` names (KernelSpec.left_out), the tile ids stamped into the file: (context, module, compute types, held loads, what the
     copy-node plan said)."""
     import pytorchsim_triton_compiler  # noqa: F401
 

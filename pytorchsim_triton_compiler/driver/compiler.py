@@ -363,8 +363,27 @@ def _run_stages(spec, kernel_path, workdir, from_stage="triton-compile", to_stag
         dt = time.time() - t0
         shown = os.path.relpath(str(artifact), ctx.workdir) if artifact else ""
         print(f"{label} ok    ({dt:.1f}s)  {STAGE_DESC[name]:<45} {shown}")
+        if name == "binary":
+            _log_widths(ctx)
         if name == "binary" and held is not None:
             return _report_held(ctx, spec, kernel_path, held)
+        if name == "binary" and _unit_pressure(ctx):
+            try:
+                with timer.PROF.stage("unit-pressure"):   # gem5 timing the build, when its cap steps
+                    again = _unit_pressure(ctx).after_build(ctx, may_step=ctx.retries < max_retries())
+            except StageError as e:
+                _write_failure(ctx, name, e)
+                _report_failure(ctx, spec, kernel_path, label, name, time.time() - t0, e)
+                return False
+            if again:
+                ctx.spills = None   # this build's spills were answered by the cap, not by a narrower width
+                print(f"{label} AGAIN  {again}; again from lower")
+                ctx.log(f"[unit pressure] {again}; again from lower")
+                todo, i = _rewind_to(todo, i, "lower")
+                _clear_expect_ir(ctx, todo[i:])
+                checked_ir.clear()
+                held = None
+                continue
         if name == "binary" and not ctx.loops_settled:
             try:
                 with timer.PROF.stage("retry-judge"):   # gem5 timing the build, when it spills
@@ -396,6 +415,28 @@ def _report_held(ctx, spec, kernel_path, held, later=None):
     return False
 
 
+def _log_widths(ctx):
+    """One line a kernel build in the stage log: the widths it was built at and the builds so far. The last such
+    line of a compile is its final build's, so two compiles of one kernel (two machines, two unit schedulers) can
+    be checked for equal widths before their cycles are compared: a spill the retry answers with a narrower loop
+    or matmul stream changes what is measured."""
+    ctx.binary_builds = getattr(ctx, "binary_builds", 0) + 1
+    ctx.log("[widths] kernel=%s lmul=%s loop_lmul=%s dot_lmul=%s dot_widths=%s mxu_order=%s retries=%d builds=%d "
+            "settled=%s" % (os.path.basename(ctx.kernel_path), ctx.lmul, dict(sorted(ctx.loop_lmul.items())),
+                            dict(sorted(ctx.dot_lmul.items())), dict(sorted(ctx.dot_widths.items())),
+                            ctx.mxu_order, ctx.retries, ctx.binary_builds, ctx.loops_settled))
+
+
+def _unit_pressure(ctx):
+    """The generic unit scheduler's spill feedback (targets/tpu/generic_sched/pressure.py) when the machine asks for
+    that scheduler (compiler.unit_scheduler), else None."""
+    from ..targets.tpu import generic_sched
+    if not generic_sched.caps_registers(machine.subtarget()):
+        return None     # no generic scheduler, or its placement that keeps no register cap (generic-critical)
+    from ..targets.tpu.generic_sched import pressure
+    return pressure
+
+
 def _judge_spills(ctx):
     """The retry's step after a build: (the stage to build again from, why). The widths are judged
     (_judge_widths), then, once they settle, the order of the matrix unit's stream (_judge_order)."""
@@ -413,8 +454,11 @@ def _judge_widths(ctx):
     one that spills nothing and is fewer settles; one that spills has the places llc names narrowed
     (_narrow_for) and built again, at most max_retries() times. Settled, lower promotes the one-trip
     loops and builds once more. A kernel no TOG replays (a stop the tog stage declares) is narrowed on
-    its spills alone. While the lowering's order is judged (ctx.order_kept), a first build is timed too."""
+    its spills alone. Under the generic unit scheduler a narrowing is judged by its spill feedback's rule
+    (pressure.better: within gem5's resolution, fewer spills and reloads). While the lowering's order is judged
+    (ctx.order_kept), a first build is timed too."""
     from ..togsim.measure import tile_cycles
+    unit_pressure = _unit_pressure(ctx)
     e, ctx.spills = ctx.spills, None
     best = ctx.retry_best
     narrowed_from = best is not None and best[1] is not None
@@ -422,12 +466,13 @@ def _judge_widths(ctx):
         ctx.loops_settled = True
         return "lower", "the widths stand: lower promotes the one-trip loops", None
     try:
-        cycles = tile_cycles(ctx)
+        cycles = unit_pressure.measure(ctx)[0] if unit_pressure else tile_cycles(ctx)
     except Refusal as why:
         cycles = None
         ctx.log(f"[retry] the build cannot be timed ({type(why).__name__}: {why}); "
                 + ("narrowed on its spills alone" if e is not None else "its widths stand"))
-    if cycles is not None and narrowed_from and cycles >= best[1]:
+    if cycles is not None and narrowed_from and (not unit_pressure.narrowing_kept(ctx) if unit_pressure
+                                                 else cycles >= best[1]):
         (ctx.lmul, loops, dots), ctx.loops_settled = best[0], True
         ctx.loop_lmul, ctx.dot_lmul = dict(loops), dict(dots)
         return "transform", (f"narrower took {cycles} cycles, not fewer than {best[1]}: the widths "
@@ -438,6 +483,8 @@ def _judge_widths(ctx):
                 if narrowed_from else f"{cycles} cycles, spilling nothing: ")
         return "lower", f"{took}the widths stand: lower promotes the one-trip loops", cycles
     ctx.retry_best = ((ctx.lmul, dict(ctx.loop_lmul), dict(ctx.dot_lmul)), cycles)
+    if unit_pressure:
+        unit_pressure.remember(ctx)
     timed = cycles if cycles is not None else "untimed"
     if ctx.retries >= max_retries():
         ctx.loops_settled = True

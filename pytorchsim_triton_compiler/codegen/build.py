@@ -70,6 +70,20 @@ def _refuse_overlap(elf, t, stage):
                                         f"which the driver maps for itself", artifact=elf)
 
 
+def _check_spad_image(elf, t, stage):
+    """The scratchpad slots' global (pytorchsim_to_llvm.SPAD_IMAGE_SYMBOL), where the module has one, at the
+    machine's scratchpad address: the address every slot's constant was made from."""
+    from ..passes.conversion import pytorchsim_to_llvm
+    r = subprocess.run([toolchain.RISCV_READELF, "-sW", elf], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise StageError(stage, f"readelf failed on {elf}: {r.stderr.strip()}", artifact=elf)
+    for line in r.stdout.splitlines():
+        f = line.split()
+        if len(f) >= 8 and f[7] == pytorchsim_to_llvm.SPAD_IMAGE_SYMBOL and int(f[1], 16) != t.spad_vaddr:
+            raise StageError(stage, f"{f[7]} is linked at 0x{int(f[1], 16):x}, not at the scratchpad's "
+                                    f"0x{t.spad_vaddr:x} its slots' addresses were made from", artifact=elf)
+
+
 def _check_spad_budget(ctx, elf, stage, tag):
     """The ELF's .spad bytes per lane, held to its budget (contract/copy_node.budget): the whole bank for a
     kernel a copy node holds an operand of, else the double-buffer budget. What every dispatch of its TOG states."""
@@ -103,11 +117,26 @@ def _check_spad_budget(ctx, elf, stage, tag):
             f"(PyTorchSim's Inductor route reads usage and budget from failure.json "
             f"and retries with a smaller R0_BLOCK). Raise PYTORCHSIM_COMPILE_SPAD_SIZE only if "
             f"the tile is genuinely that big.")
+    else:
+        budget, said = _residents_window(ctx.spec, t, usage, holds)
     if said is not None:
         raise SpadOverflow(stage, said, usage=usage, budget=budget, artifact=elf)
     if usage:
         ctx.log(f"[{tag}] scratchpad: {usage} bytes/lane of {spad_size}")
     return usage
+
+
+def _residents_window(spec, t, usage, holds):
+    """(budget, why) when no address leaves the kernel's `usage` bytes a lane clear of the residents it copies,
+    however the launch packs them -- kernel_object.refuse_residents checks the launch's own; else (None, None)."""
+    regions = kernel_object.resident_regions(kernel_object.resident_entries(spec, t))
+    held = sum(r["bytes_per_lane"] for r in regions)
+    budget = 0 if holds else (t.spad_size - held) // t.spad_buffers
+    if not regions or usage <= budget:
+        return None, None
+    why = ("a copy node holds an operand of it, which takes the whole bank" if holds else
+           f"{t.spad_buffers} in flight do not fit under them in a bank of {t.spad_size}")
+    return budget, f"scratchpad usage {usage} bytes/lane beside residents of {held} bytes/lane: {why}"
 
 
 def _check_vector_budget(ctx, ll, stage="binary"):
@@ -280,6 +309,99 @@ def _check_stack_is_allowed(ctx, asm, obj, usage):
             f"INVALID_SPAD_ACCESS (exit code 200).", artifact=asm)
 
 
+FIXED_ORDER = "pytorchsim.fixed_order"
+"""A module attribute: the order of the module's ops is a scheduler's (targets/tpu/generic_sched), so llc builds
+it with its own instruction schedulers off (FIXED_ORDER_LLC) rather than reordering what was placed."""
+
+SPAD_ADDRESS_LLC = ("-riscv-use-rematerializable-movimm=true",)
+"""A scratchpad address is a constant (pytorchsim_to_llvm.reserve_spad_storage) of two instructions: as llc's
+rematerializable pseudo, the register allocator makes it again at each use rather than spilling it."""
+
+FIXED_ORDER_LLC = ("-enable-misched=false", "-enable-post-misched=false")
+
+
+
+def _order_tokens(text, asm):
+    """The instructions of an LLVM module (`asm` False) or of llc's assembly (True) whose order the check below
+    compares, in the order of the text: a unit's instruction as ("unit", its VCIX form, its opcode), and the vector
+    float arithmetic that is one instruction either side -- add and subtract (one class: llc writes a subtract of a
+    constant as an add), multiply, divide, maximum, minimum. Loads, stores and moves are not compared: llc's
+    spills, reloads and copies are among them."""
+    import re
+    out = []
+    if asm:
+        unit = re.compile(r"^\s*sf\.vc\.([a-z.]+)\s+(-?\d+)")
+        arith = (("vfadd.", "addsub"), ("vfsub.", "addsub"), ("vfrsub.", "addsub"), ("vfmul.", "mul"),
+                 ("vfdiv.", "div"), ("vfrdiv.", "div"), ("vfmax.", "max"), ("vfmin.", "min"))
+        fused = ("vfmacc.", "vfnmacc.", "vfmsac.", "vfnmsac.", "vfmadd.", "vfnmadd.", "vfmsub.", "vfnmsub.")
+        for line in text.splitlines():
+            got = unit.match(line)
+            if got:
+                out.append(("unit", got.group(1), int(got.group(2))))
+                continue
+            word = line.split(None, 1)[0] if line.strip() else ""
+            if word.startswith(fused):
+                out += ["mul", "addsub"]        # a fused multiply-add stands for the two (-fp-contract)
+                continue
+            for prefix, cls in arith:
+                if word.startswith(prefix):
+                    out.append(cls)
+                    break
+        return out
+    unit = re.compile(r"@llvm\.riscv\.sf\.vc\.([a-z.]+?)\.se\.[^(]*\(i64 (-?\d+)")
+    arith = re.compile(r"= (fadd|fsub|fmul|fdiv)\b[^<=]*<")
+    call = re.compile(r"@llvm\.(maxnum|maximum|maximumnum|minnum|minimum|minimumnum|fmuladd|fma)\.v")
+    for line in text.splitlines():
+        got = unit.search(line)
+        if got:
+            out.append(("unit", got.group(1), int(got.group(2))))
+            continue
+        got = arith.search(line)
+        if got:
+            out.append({"fadd": "addsub", "fsub": "addsub", "fmul": "mul", "fdiv": "div"}[got.group(1)])
+            continue
+        got = call.search(line)
+        if got:
+            name = got.group(1)
+            out += ["mul", "addsub"] if name in ("fmuladd", "fma") else ["max" if name.startswith("max") else "min"]
+    return out
+
+
+def _common_in_order(a, b):
+    """The length of the longest common subsequence of two token lists (bit-parallel: Hyyro's recurrence)."""
+    where = {}
+    for i, x in enumerate(a):
+        where[x] = where.get(x, 0) | (1 << i)
+    full = (1 << len(a)) - 1
+    v = full
+    for y in b:
+        u = v & where.get(y, 0)
+        v = ((v + u) | (v - u)) & full
+    return len(a) - bin(v).count("1")
+
+
+def check_fixed_order(ctx, ll, asm):
+    """Whether llc kept the order a scheduler placed (FIXED_ORDER): the unit instructions and the vector float
+    arithmetic of the module llc was given (`ll`, whose order is the scheduler's) against those of its assembly
+    (`asm`), in the order of the two texts. Logs how many are not where the order has them -- the longer of the two
+    sequences less their longest common subsequence -- and returns {"placed", "built", "unit", "mismatch",
+    "unit_mismatch"}. It reports; it refuses nothing: llc lays the blocks of a function out in its own order, so a
+    count above zero is a difference to look at, not a proof of a reordering inside a block."""
+    with open(ll) as f:
+        want = _order_tokens(f.read(), asm=False)
+    with open(asm) as f:
+        got = _order_tokens(f.read(), asm=True)
+    unit_want = [t for t in want if isinstance(t, tuple)]
+    unit_got = [t for t in got if isinstance(t, tuple)]
+    out = {"placed": len(want), "built": len(got), "unit": len(unit_want),
+           "mismatch": max(len(want), len(got)) - _common_in_order(want, got),
+           "unit_mismatch": max(len(unit_want), len(unit_got)) - _common_in_order(unit_want, unit_got)}
+    ctx.log(f"[binary] fixed order: {out['unit']} unit instructions placed, {len(unit_got)} in the assembly, "
+            f"{out['unit_mismatch']} not in the placed order; with the vector float arithmetic {out['placed']} "
+            f"placed, {out['built']} in the assembly, {out['mismatch']} not in the placed order")
+    return out
+
+
 KERNEL_ALIGNMENT_LOG2 = 12
 """Every function of the kernel module starts on a page: gem5's tile cycles then do not move with the code the
 wrapper and its runtime put before it in the link, whatever the instruction cache's line."""
@@ -329,7 +451,14 @@ def build_elf(ctx, stage, tag, lowered, ll, obj, asm, wrap_c, elf,
               f"-align-all-functions={KERNEL_ALIGNMENT_LOG2}",
               *(["-fp-contract=fast"] if _fuses_fp(ctx.spec, t) else []),
               *_source_order(lowered),
-              f"-mattr={t.llc_mattr()}", f"--riscv-v-vector-bits-max={t.vlen_bits}", ll]
+              f"-mattr={t.llc_mattr()}", f"--riscv-v-vector-bits-max={t.vlen_bits}", *SPAD_ADDRESS_LLC, ll]
+    from ..targets.tpu import generic_sched
+    fixed = False
+    if generic_sched.enabled(t):    # only that scheduler sets FIXED_ORDER: the default build reads nothing more
+        from ..passes.lower import module_states
+        if module_states(lowered, FIXED_ORDER):
+            fixed = True
+            common += [f for f in FIXED_ORDER_LLC if f not in common]    # llc takes an option once
     remarks = asm + ".regalloc.yaml"
     regalloc = [f"-pass-remarks-output={remarks}", "-pass-remarks-filter=regalloc"]
     if rotated is False:
@@ -366,6 +495,11 @@ def build_elf(ctx, stage, tag, lowered, ll, obj, asm, wrap_c, elf,
                 os.remove(k)
     if chose is not None:
         chose["rotated"] = keep_rotated
+    if fixed:
+        # the module is in the order its scheduler placed: did llc keep it (ll is the one asm was built from,
+        # rotated or not, by now)
+        ctx.unit_schedule.setdefault("order_checks", []).append(
+            dict(check_fixed_order(ctx, ll, asm), build=os.path.basename(asm)))
     if keep_rotated == (rotated is not False):
         finish_tool(ctx, stage, objected)
     else:
@@ -380,6 +514,8 @@ def build_elf(ctx, stage, tag, lowered, ll, obj, asm, wrap_c, elf,
     if not os.path.isfile(toolchain.RISCV_MUSL_SPECS):
         raise StageError(stage, f"the driver links against musl, and there is none at {toolchain.RISCV_MUSL}: "
                                 f"run third_party/Coprocessor/setup/setup.sh musl")
+    if pytorchsim_to_llvm.copies_residents(lowered):
+        runtime += [*wrapper.resident_flags(t), wrapper.RESIDENT_SOURCE]
     link = [toolchain.RISCV_GCC, *wrapper.libc_flags(toolchain.RISCV_MUSL_SPECS), "-O3",
             f"-march={t.gcc_march()}", f"-mabi={t.gcc_mabi()}",
             wrap_c, *wrapper.placement_flags(t), wrapper.PLACEMENT_SOURCE, *runtime, obj, "-o", elf,
@@ -389,6 +525,7 @@ def build_elf(ctx, stage, tag, lowered, ll, obj, asm, wrap_c, elf,
             f"=0x{t.spad_vaddr + t.banked_bytes():x}"]
     run_tool(ctx, stage, link)
     _refuse_overlap(elf, t, stage)
+    _check_spad_image(elf, t, stage)
 
     usage = _check_spad_budget(ctx, elf, stage, tag)
     return elf, usage
@@ -404,6 +541,11 @@ def _write_wrapper(ctx, stage, tag, lowered, wrap_c, single_program):
     poisoned = pytorchsim_to_llvm.poisoned(lowered)
     table = None if single_program else runtime_attribute_table(lowered)
     override = wrapper.find_override(ctx.kernel_path)
+    if override and pytorchsim_to_llvm.copies_residents(lowered):
+        raise StageError(
+            stage,
+            f"{os.path.basename(override)} is a hand-written wrapper, and the kernel copies residents whose "
+            f"addresses it does not set.", artifact=override)
     if override and single_program:
         raise StageError(
             stage,
@@ -541,8 +683,10 @@ def build_kernel_object(ctx):
         _check_record_spills(ctx, asm, usage, decided[1])
     built_at = _one_decision(ctx, NO_RECORDS)
 
+    with open(asm) as f:
+        stack = _get_stack_depth(f.read())
     manifest = kernel_object.write(
-        ctx.workdir, ctx.spec, machine.subtarget(),
+        ctx.workdir, ctx.spec, machine.subtarget(), stack=stack,
         kernel_addr=_kernel_addr_range(ctx, elf),
         spad_bytes_per_lane=usage,
         runtime_attributes=runtime_attribute_table(ctx.path("10-lowered.mlir")),

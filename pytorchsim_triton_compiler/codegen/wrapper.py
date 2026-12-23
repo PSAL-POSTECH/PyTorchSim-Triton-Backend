@@ -3,14 +3,15 @@ argv: the tensors' .raw paths, the record file's path (if any), the scalars (all
 [lo, hi) slice of the flattened grid."""
 import os
 
+from ..contract import placement as placements
 from ..contract.kernel_object import (
     CYCLE_CALL_GLOBAL, CYCLE_CALLS, FROM_ZERO_ALIGNMENT, PROGRAM_KEY_SHIFT, RUNTIME_ATTRIBUTE_PROGRAM_ID,
-    RUNTIME_ATTRIBUTE_TABLE_HASH, RUNTIME_ATTRIBUTE_WRITE, TENSOR_ADDRS_FILE, TOGSIM_VERSION_NUMBER,
-    TRAILING_GRID_PARAMS, parameters, runtime_scalars)
+    ITEMSIZE, RESIDENT_ADDRS_FILE, RUNTIME_ATTRIBUTE_TABLE_HASH, RUNTIME_ATTRIBUTE_WRITE, TENSOR_ADDRS_FILE,
+    TOGSIM_VERSION_NUMBER, TRAILING_GRID_PARAMS, parameters, resident_entries, resident_regions, runtime_scalars)
 from ..contract.gem5_samples import EDGE_TILE, SAMPLE_CLOSE, SAMPLE_OPEN
 from ..contract.kernel_spec import is_read, is_written
 from ..passes.conversion.pytorchsim_to_llvm import (
-    KERNEL_SECTION, SPAD_POISON_BYTES_SYMBOL, SPAD_POISON_WORD_SYMBOL)
+    KERNEL_SECTION, RESIDENT_AT_SYMBOL, SPAD_POISON_BYTES_SYMBOL, SPAD_POISON_WORD_SYMBOL)
 
 C_TYPE = {
     "float64": "double",
@@ -111,6 +112,63 @@ def _placement_decl(spec):
             + ", ".join("1" if is_read(a) else "0" for a in spec.args) + "};"]
 
 
+RESIDENT_SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "resident_placement.c")
+"""The C a kernel's residents are filled and gathered by, linked with the wrapper when it copies any."""
+
+
+def resident_flags(subtarget):
+    """What RESIDENT_SOURCE and the wrapper beside it are compiled with: `subtarget`'s banks and the file's name."""
+    return [f"-I{os.path.dirname(RESIDENT_SOURCE)}", f"-DPYTORCHSIM_SPAD_BASE=0x{subtarget.spad_vaddr:x}ULL",
+            f"-DPYTORCHSIM_SPAD_LANE_BYTES={subtarget.spad_size}ULL", f"-DPYTORCHSIM_LANES={subtarget.vector_lanes}",
+            f'-DPYTORCHSIM_RESIDENT_FILE="{RESIDENT_ADDRS_FILE}"']
+
+
+def _resident_lines(spec, subtarget, single_program):
+    """(declarations, what main() runs before its grid, what after) for the residents `spec` copies; none of each
+    when it copies none. The timed binary maps them packed down from the bank's top, wherever a launch puts them."""
+    regions = resident_regions(resident_entries(spec, subtarget))
+    if not regions:
+        return [], [], []
+    n, decl, rows = len(regions), ['#include "resident_placement.h"'], []
+    for r in regions:
+        a, at = spec.args[r["arg"]], RESIDENT_AT_SYMBOL.format(arg=r["arg"])
+        pad = [1] * (8 - len(r["placement"]))
+        decl.append(f"uint64_t {at};   /* where {a.name}'s resident starts in lane 0's bank */")
+        rows.append(f'    {{"{a.name}", &{at}, (char *)c_{a.name}, {a.nbytes}ULL, {r["bytes_per_lane"]}ULL, '
+                    f"{ITEMSIZE[a.dtype]}, {int(r['read'])}, {int(r['written'])}, "
+                    f"{int(r['written'] and not r['read'] and is_read(a))}, {len(r['placement'])}, "
+                    f"{{{', '.join(str(e) for e in [e for e, _ in r['placement']] + pad)}}}, "
+                    f"{{{', '.join(str(s) for s in [s for _, s in r['placement']] + pad)}}}, \"\"}},")
+    table = ["", f"  pytorchsim_resident residents[{n}] = {{", *rows, "  };"]
+    if single_program:
+        packed = placements.pack({r["arg"]: r["bytes_per_lane"] for r in regions}, subtarget.spad_size)
+        offsets = ", ".join(f"{packed[r['arg']]}ULL" for r in regions)
+        return decl, [*table, f"  static const uint64_t resident_offsets[] = {{{offsets}}};",
+                      f"  pytorchsim_map_residents({n}, residents, resident_offsets);"], []
+    return decl, [*table, f"  pytorchsim_read_residents({n}, residents);",
+                  f"  pytorchsim_fill_residents({n}, residents);"], [f"  pytorchsim_gather_residents({n}, residents);"]
+
+
+def _noalias_check(spec):
+    """The launch's check of KernelSpec.noalias: an argument declared apart whose bytes meet another argument's
+    (as placed: the placement file's addresses, or back to back) is refused, exit 3, before the kernel runs -- the
+    compiler ordered its accesses on the promise. In the values binary only (Spike, the run whose results are
+    checked): the cycle binary is timed by gem5, and a line more in its wrapper moves its code. No lines for a
+    kernel that declares none."""
+    out = []
+    for i in spec.noalias:
+        if not spec.args[i].nbytes:
+            continue
+        for j, b in enumerate(spec.args):
+            if j == i or not b.nbytes or (j in spec.noalias and j < i):
+                continue
+            msg = f"torchsim wrapper: {spec.args[i].name} is declared noalias and meets {b.name}\\n"
+            out.append(f"  if ((char *)at[{i}] < (char *)at[{j}] + {b.nbytes}ULL && "
+                       f"(char *)at[{j}] < (char *)at[{i}] + {spec.args[i].nbytes}ULL) "
+                       f"{{ write(2, \"{msg}\", {len(msg) - 1}); exit(3); }}")
+    return out
+
+
 RUNTIME_SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "runtime_attribute.c")
 """The C runtime a kernel's records are written by, linked with the wrapper when it records any."""
 
@@ -132,6 +190,7 @@ def generate(spec, subtarget, single_program=False, poisoned=False, runtime_attr
     """The C source for the driver QEMU runs: `poisoned` (convert-pytorchsim-to-llvm.poisoned) refills every
     lane's slots before each program; `runtime_attributes` (the attribute table) opens the record file whose
     path follows the tensors', marks each program in it and closes it at the end."""
+    resident_decl, fill_residents, gather_residents = _resident_lines(spec, subtarget, single_program)
     lines = [
         "/* generated by pytorchsim_triton_compiler/codegen/wrapper.py -- do not edit.",
         "   See the module docstring for the two ABI facts this encodes. */",
@@ -164,6 +223,7 @@ def generate(spec, subtarget, single_program=False, poisoned=False, runtime_attr
           if single_program else []),
         *(_record_decl(runtime_attributes) if runtime_attributes else []),
         *(_placement_decl(spec) if spec.args else []),
+        *resident_decl,
         "",
         *([
             "/* An inout argument's bytes live in a private mapping of this very file (pytorchsim_place_tensors), so the",
@@ -189,6 +249,8 @@ def generate(spec, subtarget, single_program=False, poisoned=False, runtime_attr
         lines.append(f"  void *at[{n}];")
         lines.append(f"  pytorchsim_place_tensors({n}, pytorchsim_names, pytorchsim_nbytes, "
                      f"pytorchsim_is_read, argc > {n} ? argv + 1 : 0, at);")
+        if not single_program:   # the values binary (Spike); the cycle binary gem5 times is left as it was
+            lines += _noalias_check(spec)
     for i, a in enumerate(spec.args):
         c = C_TYPE[a.dtype]
         lines.append(f"  {c}* c_{a.name} = ({c}*)at[{i}];")
@@ -197,6 +259,8 @@ def generate(spec, subtarget, single_program=False, poisoned=False, runtime_attr
     for a in spec.args:
         lines.append(f"  pytorchsim_memref_1d d_{a.name} = "
                      f"{{ c_{a.name}, c_{a.name}, 0, {a.numel}, 1 }};")
+
+    lines += fill_residents
 
     nargs = len(spec.args)
     records = bool(runtime_attributes)
@@ -263,6 +327,7 @@ def generate(spec, subtarget, single_program=False, poisoned=False, runtime_attr
     if records:
         lines.append("  pytorchsim_runtime_attribute_close();")
 
+    lines += gather_residents
     for i, a in enumerate(spec.args, start=1):
         if is_written(a):
             lines.append(

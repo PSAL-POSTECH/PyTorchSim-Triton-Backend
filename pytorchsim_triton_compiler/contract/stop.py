@@ -28,6 +28,12 @@ class Reason(enum.Enum):
     MASKED_STORE_NOT_A_BOX = "masked-store-not-a-box"
     MASKED_BOX_BEFORE_TENSOR = "masked-box-before-tensor"
     DIGIT_REFUSED = "digit-refused"
+    RESIDENT_CROSS_LANE = "resident-cross-lane"
+    RESIDENT_NOT_A_COPY = "resident-not-a-copy"
+    RESIDENT_WINDOW = "resident-window"
+    RESIDENTS_OVERLAP = "residents-overlap"
+    RESIDENT_LAUNCH = "resident-launch"
+    UNIT_SCHEDULE = "unit-schedule"    # compiler.unit_scheduler: generic (targets/tpu/generic_sched.scheduler.Refused)
 
 
 class Refusal(Exception):

@@ -47,6 +47,8 @@ def parser():
                          "one writes them")
     ap.add_argument("--tog", action="store_true",
                     help="also emit the tile-operation-graph (TOG) TOGSim simulates, C++ and .so")
+    ap.add_argument("--num-stages", type=int, default=None,
+                    help="the kernel's Triton num_stages, over its spec's (passes/transforms/pipeline_loads)")
     ap.add_argument("--list-stages", action="store_true",
                     help="print the stages and steps this build has, then exit")
     return ap
@@ -87,6 +89,8 @@ def run(ap, args):
     if args.workdir:
         failure.clear(args.workdir)
     spec = load_spec(args.kernel)
+    if args.num_stages is not None:
+        spec.num_stages = args.num_stages
     workdir = args.workdir or os.path.join(os.getcwd(), "work", spec.name)
 
     ok = compiler.run(spec, args.kernel, workdir,

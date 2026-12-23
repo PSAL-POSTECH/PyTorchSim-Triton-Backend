@@ -4,6 +4,7 @@ import mlir.ir as ir
 
 from ..dialect.pytorchsim import (
     TransferOp, WaitOp, branch_controls, is_load, is_loop, loop_like, terminator_controls)
+from ..passes.transforms.lower_residents import RESIDENT_COPY
 from ..passes.transforms.mark_runtime_attributes import PLUMBING, RECORD, erase_records, rests_on_data
 from ..passes.utils.ir_utils import bounds_lives_only, is_view, loop_bounds
 from ..contract.gem5_samples import SAMPLE_CLOSE, SAMPLE_OPEN
@@ -115,11 +116,13 @@ class Segments:
 
     def append(self, op, node):
         """`op` joins the segment its parent left open in its own block, or opens one: what closes a
-        segment is an op that cuts becoming the parent's last child."""
+        segment is an op that cuts becoming the parent's last child, or either op being a resident's copy
+        (RESIDENT_COPY), timed alone."""
         if cuts(op, self.builder.func):
             raise RuntimeError(f"{_op_name(op)} cuts a segment, yet no TOG node takes it")
         last = node.get_last_child()
-        if isinstance(last, TOGComputeNode) and last.operations[-1].operation.block == op.operation.block:
+        if (isinstance(last, TOGComputeNode) and last.operations[-1].operation.block == op.operation.block
+                and not any(RESIDENT_COPY in o.operation.attributes for o in (op, last.operations[-1]))):
             last.operations.append(op)
             return
         cn = TOGComputeNode(SEGMENT_COMPUTE)
