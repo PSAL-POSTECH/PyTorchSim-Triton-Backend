@@ -17,9 +17,6 @@ SEGMENT_COMPUTE = 0
 COMPUTE_TYPE_NAME = {SEGMENT_COMPUTE: "VectorCompute"}
 """Every compute type the TOG emits, by the name its marker carries."""
 
-CORE = "__CORE__"
-"""The buffer every segment reads and writes: one core runs its segments in program order."""
-
 TILE_ID = "pytorchsim.tile_id"
 """The tile a post-vcix op's segment is: stamped once by the skeleton (stamp_tile_ids), read back by
 the TOG and the cycle binary (tile_ids), so the two walks name each segment the same tile."""
@@ -107,7 +104,7 @@ SKIP_OPS = {
 
 class Segments:
     """Compute grouped by boundaries alone: a segment is what one core runs between two ops that cut
-    (cuts). Every segment is SEGMENT_COMPUTE and reads and writes CORE."""
+    (cuts). Every segment is SEGMENT_COMPUTE."""
 
     def __init__(self, builder):
         self.builder = builder

@@ -7,15 +7,15 @@ from . import cp_model
 
 MANIFEST = "kernel.json"
 
-FORMAT = 13
-"""12: the driver is a static Linux program (musl), no longer newlib for pk; 11: `on_chip`; 10: `spad_bytes_per_lane`, and each copy node's; 9: `copy_nodes`; 8: runtime attributes streamed as record files, their `table_hash`, the build's `widths`;
+FORMAT = 14
+"""14: no buffer ids (no copy node's `held_buffer`, no `on_chip.buffers`), and no `skippable_dmas` in tile_types.json; 12: the driver is a static Linux program (musl), no longer newlib for pk; 11: `on_chip`; 10: `spad_bytes_per_lane`, and each copy node's; 9: `copy_nodes`; 8: runtime attributes streamed as record files, their `table_hash`, the build's `widths`;
 7: `runtime_attributes`; 6: no `run`; 5 made `subtarget` the machine file's keys and `file`, 4 named the
 accelerator in `run`, 3 added `run`."""
 
 COPY_NODES = "copy_nodes"
-"""The TOGs a launch runs before the kernel's, in order, each {arg, bytes, spad_bytes_per_lane, held_buffer,
-tog_so}: a copy node loads argument `arg` whole, and the kernel's TOG reads it as its buffer `held_buffer` (None:
-a prefetched input, KernelSpec.prefetch, which the TOG reads where its loads would have filled)."""
+"""The TOGs a launch runs before the kernel's, in order, each {arg, bytes, spad_bytes_per_lane, tog_so}: a copy
+node loads argument `arg` whole, and the kernel's TOG loads none of it (an operand the kernel holds, or a
+prefetched input, KernelSpec.prefetch)."""
 
 GATHER_POSITIONS = "gather_positions"
 """What turns each gather's (or scatter's) index snapshot into the positions its TOG Desc reads (togsim::Offsets),
@@ -27,8 +27,8 @@ launch's (scalar_value), each through apply_casts. Not in the hashed runtime_att
 ELF writes the raw snapshot, and the launch writes the positions (gather_positions)."""
 
 ON_CHIP = "on_chip"
-"""What the TOG takes the graph to keep in the scratchpad, {args, buffers}: KernelSpec.on_chip's arguments, which
-the TOG moves none of, and the buffers their loads fill, which its computes read with no writer."""
+"""What the TOG takes the graph to keep in the scratchpad, {args}: KernelSpec.on_chip's and KernelSpec.prefetch's
+arguments, which the TOG moves none of."""
 
 SPAD = "spad_bytes_per_lane"
 """The ELF's .spad section, the bytes per lane its work-items hold in the scratchpad at once: what every
@@ -172,7 +172,7 @@ RUNTIME_ATTRIBUTE_PROGRAM_ID = 0xFFFFFFFF
 RECORD_FILE_MAGIC = b"TSRA"
 
 PROGRAMS_FILE = "programs.bin"
-TOGSIM_VERSION = (2, 0, 0)
+TOGSIM_VERSION = (2, 1, 0)
 """The TOGSim version this compiler writes TOGs and runtime attribute records for. TOGSim takes a TOG or
 a record file of its own major version and no newer than itself."""
 TOGSIM_VERSION_NUMBER = TOGSIM_VERSION[0] << 16 | TOGSIM_VERSION[1] << 8 | TOGSIM_VERSION[2]
@@ -316,7 +316,7 @@ def run_options(subtarget, workdir, cp_build, manifest=None, keys=None, **instea
 
 def _model(subtarget, cp_build):
     """`subtarget`'s model in `cp_build`, refused unless its units include systolic_array_unit's rows where the
-    machine file names one (the unit the power model counts the array's rows from; TOGSim 2.0.0 reads neither
+    machine file names one (the unit the power model counts the array's rows from; TOGSim reads neither
     systolic_array_unit nor num_systolic_array_per_core, and a machine that names no array unit needs none)."""
     path = cp_model.find(cp_build, subtarget.accel)
     have = cp_model.units(path, subtarget.model_settings())
@@ -430,13 +430,12 @@ def gather_positions(entry, extents, rows, scale):
 
 def on_chip(manifest):
     """The manifest's ON_CHIP, nothing kept when it states none."""
-    return manifest.get(ON_CHIP) or {"args": [], "buffers": []}
+    return manifest.get(ON_CHIP) or {"args": []}
 
 
-def set_on_chip(workdir, args, buffers):
-    """State `args` and `buffers` as the existing manifest's ON_CHIP, replacing what a previous TOG stage
-    stated."""
-    _restate(workdir, ON_CHIP, {"args": list(args), "buffers": list(buffers)})
+def set_on_chip(workdir, args):
+    """State `args` as the existing manifest's ON_CHIP, replacing what a previous TOG stage stated."""
+    _restate(workdir, ON_CHIP, {"args": list(args)})
 
 
 def _restate(workdir, key, value):
