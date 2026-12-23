@@ -23,11 +23,7 @@ def run(module, **_):
     buffer's free), landing in the buffer the transfer's tile is a view of."""
     from mlir.dialects import arith
     from mlir.ir import IndexType, InsertionPoint, IntegerAttr
-    order, transfers = {}, []
-    for i, op in enumerate(walk(module.operation)):
-        order[op] = i
-        if name_of(op) == pytorchsim.TransferOp.OPERATION_NAME:
-            transfers.append((i, op))
+    order, transfers, _, anchors, carried = first_needs(module)
     slots, per_func = [], {}
     for _i, op in transfers:
         key = str(_get_func(op).attributes["sym_name"])
@@ -38,10 +34,6 @@ def run(module, **_):
         with InsertionPoint.at_block_begin(entry):
             return arith.ConstantOp(IndexType.get(), IntegerAttr.get(IndexType.get(), n)).result
 
-    users = {}
-    anchors = [_first_need(op.operation.opview, at, order, users) for at, op in transfers]
-    carried = [_next_trip_need(op, at, order, users, anchor) for (at, op), anchor in zip(transfers, anchors)]
-    anchors = _join_whole_loads(transfers, [None if c else a for a, c in zip(anchors, carried)], order)
     anchors = [c or a for a, c in zip(anchors, carried)]
     for (at, op), slot, anchor in zip(transfers, slots, anchors):
         tx = op.operation.opview
@@ -55,6 +47,33 @@ def run(module, **_):
         if anchor is None:
             continue
         _wait_at(op, anchor, slot_v, moved, index, tx)
+
+
+def first_needs(module):
+    """({op: its place in program order}, [(place, transfer)], {tile: its users}, and for each transfer the op its
+    wait goes before, the loads of one step joined, and the loop body's end where only the next trip needs it)."""
+    order, transfers, users = {}, [], {}
+    for i, op in enumerate(walk(module.operation)):
+        order[op] = i
+        if name_of(op) == pytorchsim.TransferOp.OPERATION_NAME:
+            transfers.append((i, op))
+    anchors = [_first_need(op.operation.opview, at, order, users) for at, op in transfers]
+    carried = [_next_trip_need(op, at, order, users, anchor) for (at, op), anchor in zip(transfers, anchors)]
+    anchors = _join_whole_loads(transfers, [None if c else a for a, c in zip(anchors, carried)], order)
+    return order, transfers, users, anchors, carried
+
+
+def awaited(module):
+    """{the op a wait goes before: the ops from there on that touch a tile it is for}."""
+    order, transfers, users, anchors, _ = first_needs(module)
+    out = {}
+    for (_, op), anchor in zip(transfers, anchors):
+        if anchor is not None:
+            tx = op.operation.opview
+            touches = reads_through_this_operand if pytorchsim.is_load(tx) else writes_through_this_operand
+            out.setdefault(anchor, []).extend(
+                o for i, o, use in users[tx.sram] if i >= order[anchor] and touches(o, use))
+    return out
 
 
 def _first_need(tx, at, order, users):

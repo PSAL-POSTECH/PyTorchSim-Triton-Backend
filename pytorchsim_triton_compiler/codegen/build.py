@@ -299,13 +299,20 @@ SOURCE_ORDER_FLAGS = ("-enable-misched=false", "-pre-RA-sched=source")
 """llc's flags for a module that states schedule_vpu_loads.SOURCE_ORDER: its instructions in the order the IR
 gives them, which llc's own scheduler, knowing nothing of the core, would undo."""
 
+PLACED_FLAGS = ("-disable-cgp", "-disable-machine-cse")
+"""And for one that states place_spad_addresses.PLACED: its blocks not joined, its addresses not united."""
+
 
 def _source_order(lowered):
     """llc's scheduling flags for the module at `lowered`; none when there is no such file."""
+    from ..passes.conversion.place_spad_addresses import PLACED
     from ..passes.utils.ir_utils import module_facts
     from ..targets.tpu.schedule_vpu_loads import SOURCE_ORDER
-    stated = os.path.exists(lowered) and module_facts(lowered)[0].get(SOURCE_ORDER)
-    return list(SOURCE_ORDER_FLAGS) if stated else []
+    if not os.path.exists(lowered):
+        return []
+    stated = module_facts(lowered)[0]
+    return [f for fact, flags in ((SOURCE_ORDER, SOURCE_ORDER_FLAGS), (PLACED, PLACED_FLAGS))
+            if stated.get(fact) for f in flags]
 
 
 def build_elf(ctx, stage, tag, lowered, ll, obj, asm, wrap_c, elf,

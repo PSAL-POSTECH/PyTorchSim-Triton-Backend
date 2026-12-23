@@ -12,10 +12,18 @@ RULES = (lower_matmul, lower_vector_functions, lower_distributed_reduction, lowe
          lower_round_convert, lower_fp8_convert, lower_extremes)
 
 
+SHARED_GROUP = 4
+"""The registers one push or pop takes at most in a module whose dots and cross-lane moves are in flight at once
+(schedule_vpu_blocks): of the 32, a group of eight is seldom free together, and the result it is for waits."""
+
+
 def run(module, **opts):
     """Each rule in RULES, in order, that has one of its MARKERS in the module when its turn comes; the
     ops held are read again only after a rule ran."""
     held = ops_held(module)
+    if not (held.isdisjoint(lower_matmul.MARKERS) or
+            held.isdisjoint((*lower_xlu_moves.MARKERS, *lower_gather.MARKERS))):
+        opts["lmul"] = min(opts.get("lmul") or SHARED_GROUP, SHARED_GROUP)
     for rule in RULES:
         if not held.isdisjoint(rule.MARKERS):
             rule.run(module, **opts)

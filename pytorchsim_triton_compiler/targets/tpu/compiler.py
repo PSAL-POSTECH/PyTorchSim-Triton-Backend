@@ -5,7 +5,8 @@ from . import pytorchsim_tpu
 from ..compiler import Target
 from . import (
     convert_pytorchsim_to_pytorchsim_tpu, xlu, lower_convert, lower_dma, lower_vector_functions,
-    round_dot_operands, schedule_mxu_stream, schedule_vpu_loads, schedule_vpu_stream, to_vcix)
+    round_dot_operands, schedule_mxu_stream, schedule_vpu_blocks, schedule_vpu_loads, schedule_vpu_stream,
+    to_vcix)
 
 
 class TpuTarget(Target):
@@ -15,7 +16,7 @@ class TpuTarget(Target):
     TENSOR_PASSES = (round_dot_operands,)
     TRANSFORM_PASSES = (lower_convert,)
     LOWER_PASSES = (convert_pytorchsim_to_pytorchsim_tpu, schedule_mxu_stream, schedule_vpu_stream,
-                    schedule_vpu_loads)
+                    schedule_vpu_loads, schedule_vpu_blocks)
 
     DMA_DIMS = lower_dma.DMA_DIMS
     INDEX_KEY = lower_dma.INDEX_KEY

@@ -362,6 +362,10 @@ def _escaped_globals(module, access):
     return out
 
 
+READ_AGAIN = "pytorchsim.read_again"
+"""On a read of a place whose value a block has: it stays a read, the value's register is wanted for others."""
+
+
 def forward_spad_values(module):
     """A read of a scratchpad place written or read before it in the same block, with nothing between that
     may touch that global, takes that value; a write a later one replaces unread, and every write of a global
@@ -401,7 +405,7 @@ def forward_spad_values(module):
                 if g in pending:
                     pending[g].take_overlapping(place)
                 hit = known[g].get(place) if g in known else None
-                if hit is not None:
+                if hit is not None and READ_AGAIN not in o.attributes:
                     o.results[0].replace_all_uses_with(hit)
                     o.erase()
                     continue

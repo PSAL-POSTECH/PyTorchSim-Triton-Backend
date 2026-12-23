@@ -18,7 +18,7 @@ from .utils import matmul
 from .transforms import (
     place_transfer_waits, legalize_transfers, plan_copy_node, mark_runtime_attributes,
     lower_runtime_attributes, materialize_spad_buffers)
-from .conversion import transfers_to_dma, pytorchsim_to_llvm
+from .conversion import transfers_to_dma, pytorchsim_to_llvm, place_spad_addresses
 from .analysis import verify_supported_math, verify_spad_containment, verify_lane_values_stay_vector
 from .conversion import to_vcix, pytorchsim_extern_to_vcix
 from .utils.ir_utils import module_facts, walk
@@ -52,6 +52,7 @@ TO_LLVM = [
     materialize_spad_buffers,
     transfers_to_dma,
     pytorchsim_to_llvm,
+    place_spad_addresses,
 ]
 
 
