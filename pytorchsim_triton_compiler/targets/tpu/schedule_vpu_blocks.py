@@ -51,7 +51,7 @@ FOLDED = {"arith.addi": lambda a, b: a + b, "arith.subi": lambda a, b: a - b, "a
           "arith.shrui": lambda a, b: a >> b if a >= 0 else None, "arith.shli": lambda a, b: a << b}
 
 
-def run(module, **_):
+def run(module, on_chip=(), **_):
     """Every run of ops between barriers but ORDERED's, its short loops opened, in _order's order, in a module
     where one of them drives a unit: vector work alone is schedule_vpu_loads'."""
     from ...driver import machine
@@ -64,7 +64,7 @@ def run(module, **_):
         _hold_masks(block, core.lanes)
         _split_masks(block)
         _split_wide(block, core)
-    waits = awaited(module) if blocks else {}
+    waits = awaited(module, on_chip) if blocks else {}
     for block in blocks:
         for stretch in _runs(block.operations, _hides_unit_ops):
             queues = _Queues(stretch, core, streamed)

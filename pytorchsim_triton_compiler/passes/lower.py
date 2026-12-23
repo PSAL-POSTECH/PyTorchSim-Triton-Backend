@@ -72,7 +72,8 @@ def _to_custom(ctx, src, custom, passes, dump, subtarget, dims):
                           lmul=ctx.lmul, dot_lmul=dict(ctx.dot_lmul), dot_widths=ctx.dot_widths,
                           mxu_order=ctx.mxu_order, mxu_moved=ctx.mxu_moved,
                           arg_tensors=[(tuple(a.shape), ITEMSIZE[a.dtype]) for a in ctx.spec.args],
-                          graph_prefetch=ctx.spec.graph_prefetch)
+                          graph_prefetch=ctx.spec.graph_prefetch,
+                          on_chip=ctx.spec.on_chip + ctx.spec.prefetch)
     except (SpadOverflow, NotAPrefetchCandidate) as e:
         e.artifact = e.artifact or src
         raise

@@ -378,6 +378,35 @@ def a_tile_loaded_for_the_next_trip_is_waited_at_the_end_of_this_one():
     assert entry[entry.index("scf.for") - 1] == WaitOp.OPERATION_NAME and entry.count(WaitOp.OPERATION_NAME) == 1, entry
 
 
+def _names(text, on_chip=()):
+    from mlir.ir import Module
+    module = Module.parse(text)
+    _KEPT.append(module)
+    place_transfer_waits.run(module, on_chip=on_chip)
+    return module, [o.name for o in ir_utils.walk(module.operation)
+                    if o.name in (WaitOp.OPERATION_NAME, TransferOp.OPERATION_NAME, "affine.load")]
+
+
+def an_argument_in_the_scratchpad_already_is_no_operand_the_steps_loads_wait_with():
+    """Breaks if the load of an argument the graph put in the scratchpad before the kernel, which moves nothing, has
+    the loads beside it waited where it is read: what a loop reads ahead would then stop the compute it runs beside."""
+    text = _STEP.replace("(%x: memref<65536xf32>)", "(%x: memref<65536xf32>, %y: memref<65536xf32>)")
+    text = text.replace('(%x, %c0, %a', '(%y, %c0, %a').replace("dram_arg = 0", "dram_arg = 1", 1)
+    load, wait, read = TransferOp.OPERATION_NAME, WaitOp.OPERATION_NAME, "affine.load"
+    assert _names(text)[1] == [load, load, wait, wait, read, read], _names(text)[1]
+    assert _names(text, (1,))[1] == [load, load, wait, read, wait, read], _names(text, (1,))[1]
+
+
+def what_a_wait_holds_up_starts_where_the_wait_stands():
+    """Breaks if awaited() names the first read of a tile loaded before the loop that reads it: the wait stands before
+    the loop, and a scheduler would hold that read, in every trip, behind all the work in front of it."""
+    from mlir.ir import Module
+    module = Module.parse(_MOD.format(subtile=""))
+    _KEPT.append(module)
+    found = place_transfer_waits.awaited(module)
+    assert [(o.name, [r.name for r in reads]) for o, reads in found.items()] == [("affine.for", ["affine.load"])], found
+
+
 CASES = [a_whole_transfer_takes_one_wait_before_the_loop_that_reads_it,
          a_tile_both_arms_of_a_branch_read_is_waited_before_the_branch,
          a_gather_waits_after_it_starts_not_where_its_indices_are_read,
@@ -388,7 +417,9 @@ CASES = [a_whole_transfer_takes_one_wait_before_the_loop_that_reads_it,
          a_subtiled_transfers_wait_lands_in_the_buffer_its_tile_views,
          a_looped_store_waits_before_the_next_trips_writer_and_once_more_before_its_free,
          a_store_no_writer_follows_waits_before_its_buffers_free,
-         a_store_in_an_uncounted_loop_waits_at_the_end_of_each_trip]
+         a_store_in_an_uncounted_loop_waits_at_the_end_of_each_trip,
+         an_argument_in_the_scratchpad_already_is_no_operand_the_steps_loads_wait_with,
+         what_a_wait_holds_up_starts_where_the_wait_stands]
 
 
 def main():

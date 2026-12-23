@@ -18,12 +18,13 @@ _LOOP_OPS = ("scf.for", "affine.for", "scf.while")
 _BRANCH_OPS = ("scf.if", "scf.index_switch")
 
 
-def run(module, **_):
+def run(module, on_chip=(), **_):
     """Each transfer's semaphore, and its wait where the tile is first needed (or, for a store, before its
-    buffer's free), landing in the buffer the transfer's tile is a view of."""
+    buffer's free), landing in the buffer the transfer's tile is a view of. The arguments `on_chip` numbers are in
+    the scratchpad before the kernel starts."""
     from mlir.dialects import arith
     from mlir.ir import IndexType, InsertionPoint, IntegerAttr
-    order, transfers, _, anchors, carried = first_needs(module)
+    order, transfers, _, anchors, carried = first_needs(module, on_chip)
     slots, per_func = [], {}
     for _i, op in transfers:
         key = str(_get_func(op).attributes["sym_name"])
@@ -49,7 +50,7 @@ def run(module, **_):
         _wait_at(op, anchor, slot_v, moved, index, tx)
 
 
-def first_needs(module):
+def first_needs(module, on_chip=()):
     """({op: its place in program order}, [(place, transfer)], {tile: its users}, and for each transfer the op its
     wait goes before, the loads of one step joined, and the loop body's end where only the next trip needs it)."""
     order, transfers, users = {}, [], {}
@@ -59,20 +60,20 @@ def first_needs(module):
             transfers.append((i, op))
     anchors = [_first_need(op.operation.opview, at, order, users) for at, op in transfers]
     carried = [_next_trip_need(op, at, order, users, anchor) for (at, op), anchor in zip(transfers, anchors)]
-    anchors = _join_whole_loads(transfers, [None if c else a for a, c in zip(anchors, carried)], order)
+    anchors = _join_whole_loads(transfers, [None if c else a for a, c in zip(anchors, carried)], order, on_chip)
     return order, transfers, users, anchors, carried
 
 
-def awaited(module):
+def awaited(module, on_chip=()):
     """{the op a wait goes before: the ops from there on that touch a tile it is for}."""
-    order, transfers, users, anchors, _ = first_needs(module)
+    order, transfers, users, anchors, _ = first_needs(module, on_chip)
     out = {}
     for (_, op), anchor in zip(transfers, anchors):
         if anchor is not None:
-            tx = op.operation.opview
+            tx, (where, _) = op.operation.opview, _place_wait(op, anchor)
             touches = reads_through_this_operand if pytorchsim.is_load(tx) else writes_through_this_operand
-            out.setdefault(anchor, []).extend(
-                o for i, o, use in users[tx.sram] if i >= order[anchor] and touches(o, use))
+            out.setdefault(where, []).extend(
+                o for i, o, use in users[tx.sram] if i >= order[where] and touches(o, use))
     return out
 
 
@@ -100,20 +101,24 @@ def _next_trip_need(op, at, order, users, anchor):
     return _get_body_end(loop, op)
 
 
-def _join_whole_loads(transfers, anchors, order):
+def _join_whole_loads(transfers, anchors, order, on_chip=()):
     """Loads of whole tiles (no subtile_size) started in one block before any of them is read are one step's
     operands: each is waited where the first of them is needed, so compute never overlaps a step's own loads;
     only a subtiled load overlaps the compute, as a pipeline does. A load that is itself that first read (a
     gather reading another's indices) starts after it, so it is no operand of that step. The step ends at the
     next load the program starts: a load first read after that was read ahead for a later step, and is waited
-    at its own first read."""
+    at its own first read. A load of an argument `on_chip` moves nothing: it is no step's."""
+    from mlir.ir import IntegerAttr
     out, group = list(anchors), []
+
+    def moves(op):
+        arg = op.operation.attributes["dram_arg"] if "dram_arg" in op.operation.attributes else None
+        return pytorchsim.is_load(op.operation.opview) and (arg is None or IntegerAttr(arg).value not in on_chip)
 
     def close():
         if group:
             first = min((anchors[i] for i in group), key=lambda a: order[a])
-            end = min((at for at, op in transfers if at > order[first] and pytorchsim.is_load(op.operation.opview)),
-                      default=None)
+            end = min((at for at, op in transfers if at > order[first] and moves(op)), default=None)
             for i in group:
                 if end is None or order[anchors[i]] < end:
                     out[i] = first
@@ -121,7 +126,7 @@ def _join_whole_loads(transfers, anchors, order):
 
     for i, (at, op) in enumerate(transfers):
         tx = op.operation.opview
-        if not pytorchsim.is_load(tx) or tx.subtile_size is not None or anchors[i] is None:
+        if not moves(op) or tx.subtile_size is not None or anchors[i] is None:
             continue
         if group and (op.operation.parent != transfers[group[0]][1].operation.parent
                       or at >= min(order[anchors[j]] for j in group)):
