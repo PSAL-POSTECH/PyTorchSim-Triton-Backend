@@ -82,6 +82,7 @@ PASS  tests/cases/mechanism/loops/loop_27_dma_in_while_tog.py        0
 PASS  tests/cases/mechanism/loops/loop_28_step_from_scalar_tog.py    0
 PASS  tests/cases/mechanism/loops/loop_assert_bare_arg.py            open, ours to fix -- a C++ assert in PtrAnalysis: a crash, not a refusal, so ours to fix (#260)
 PASS  tests/cases/mechanism/loops/loop_carried_max_bf16.py           1.14441e-05 9.53674e-07
+PASS  tests/cases/mechanism/loops/loop_carried_part_read_ahead.py    1.52588e-05 0
 PASS  tests/cases/mechanism/loops/loop_carried_tile_written_where_it_is_read.py 0 0
 PASS  tests/cases/mechanism/loops/loop_compute_trip_from_data_tog.py 1.90735e-06
 FAIL  tests/cases/mechanism/loops/loop_if_compute_arms_by_data_tog.py failed with no diagnostic
