@@ -83,7 +83,7 @@ def _lower(said, d, timing=False):
 
 
 def _check(said, byte, timing=False):
-    """TO_LLVM over _KINDS with the knob at `said`: every slot holds `byte` throughout (0, the zero
+    """TO_LLVM over _KINDS with the knob at `said`: the slots' image holds `byte` in every byte (0, the zero
     _zero_tile writes, when off); the poisoned extent's value, or None when none is stated."""
     from mlir.dialects.llvm import ArrayType
     with tempfile.TemporaryDirectory() as d:
@@ -109,10 +109,11 @@ def _check(said, byte, timing=False):
                 if "section" not in o.attributes or ir.StringAttr(o.attributes["section"]).value != section:
                     continue
                 ty = ArrayType(ir.TypeAttr(o.attributes["global_type"]).value)
-                slots.append(ty.element_type)
+                slots.append((name, ty.num_elements))
                 want = _filled(ty.element_type, ty.num_elements, byte)
                 assert o.attributes["value"] == want, (name, str(o.attributes["value"]), str(want))
-            assert len(slots) == 4, slots
+            # the four slots (f32, bf16, i32, i1) are one image, each slot on a register boundary
+            assert slots == [(pytorchsim_to_llvm.SPAD_IMAGE_SYMBOL, 4 * (T.vlen_bits // 8))], slots
             return reach
 
 

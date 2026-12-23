@@ -1,5 +1,5 @@
 """A dot whose accumulator holds zero writes its first K subtile's pops and drops the zero fill; one loaded
-or filled non-zero keeps its fill and adds every pop.
+or filled non-zero keeps its fill and adds every pop. Each kernel compiles at --num-stages 1, its loops as written.
     python3 tests/passes/zero_accumulator_cases.py   exit 0 iff all hold"""
 import os
 import subprocess
@@ -28,7 +28,7 @@ KEY_LOOP = os.path.join(CASES_DIR, "workloads", "attention.py")
 def _transformed(kernel, d):
     """The kernel's 08-transformed.mlir, parsed; its expect_ir verdict is not what is read."""
     subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
-                    "--workdir", d, "--to", "transform"], check=False, capture_output=True)
+                    "--workdir", d, "--to", "transform", "--num-stages", "1"], check=False, capture_output=True)
     return ir.Module.parse(open(os.path.join(d, "08-transformed.mlir")).read())
 
 

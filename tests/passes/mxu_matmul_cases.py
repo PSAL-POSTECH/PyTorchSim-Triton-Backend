@@ -1,4 +1,5 @@
 """A dot lowers at the matrix unit's shape: an operand of two registers on the v6e, one on the v3.
+Each kernel compiles at --num-stages 1, its loops as written.
     python3 tests/passes/mxu_matmul_cases.py        exit 0 iff every case holds"""
 import collections
 import os
@@ -88,7 +89,7 @@ def _lowered(kernel, subtarget):
     many pops sit in no loop that also stages weights). The kernel's expect_ir is not read."""
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
-                        "--workdir", d, "--to", "lower"], check=True, capture_output=True,
+                        "--workdir", d, "--to", "lower", "--num-stages", "1"], check=True, capture_output=True,
                        env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=subtarget,
                                 PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
         found, loops, free = [], [], [0]
@@ -199,7 +200,7 @@ def _ran(kernel, dump=None):
     the program issues it, as _unit gives it with the name of the op defining its first operand."""
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
-                        "--workdir", d, "--to", "lower"], check=True, capture_output=True,
+                        "--workdir", d, "--to", "lower", "--num-stages", "1"], check=True, capture_output=True,
                        env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=MXU,
                                 PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
         path = _units_dump(d) if dump is None else os.path.join(d, "09-passes", dump)
@@ -308,7 +309,7 @@ def _after_mxu(kernel):
     vector.transfer_write's vector type, walked from the dump right after the matrix unit's lowering."""
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
-                        "--workdir", d, "--to", "lower"], check=True, capture_output=True,
+                        "--workdir", d, "--to", "lower", "--num-stages", "1"], check=True, capture_output=True,
                        env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=MXU,
                                 PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
         path = os.path.join(d, "09-passes", "01-convert-pytorchsim-to-pytorchsim-tpu.mlir")
@@ -515,7 +516,7 @@ def the_second_dot_of_a_window_follows_the_first_and_a_lone_dot_none():
     for kernel, want in ((SHARED_B, [False, True]), (EPI, [False])):
         with tempfile.TemporaryDirectory() as d:
             subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
-                            "--workdir", d, "--to", "transform"], check=True, capture_output=True,
+                            "--workdir", d, "--to", "transform", "--num-stages", "1"], check=True, capture_output=True,
                            env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=MXU,
                                     PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
             with ir.Context() as ctx, ir.Location.unknown(), \
@@ -533,7 +534,7 @@ def _facts_of(kernel):
     from pytorchsim_triton_compiler.passes.utils.ir_utils import loop_bounds
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
-                        "--workdir", d, "--to", "transform"], check=True, capture_output=True,
+                        "--workdir", d, "--to", "transform", "--num-stages", "1"], check=True, capture_output=True,
                        env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=MXU,
                                 PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
         t = _target.load(MXU)
@@ -590,7 +591,7 @@ def _widths(kernel, **opts):
     pass run over its 08-transformed.mlir with `opts`."""
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
-                        "--workdir", d, "--to", "transform"], check=True, capture_output=True,
+                        "--workdir", d, "--to", "transform", "--num-stages", "1"], check=True, capture_output=True,
                        env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=MXU,
                                 PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
         with ir.Context() as ctx, ir.Location.unknown(), \

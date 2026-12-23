@@ -342,17 +342,20 @@ def check(workdir):
     bad += [p for c in copies for p in copy_node_problems(workdir, c, args)]
     every = ir_transfers(workdir) or []
     chip = kernel_object.on_chip(manifest)
-    chip_args = set(chip["args"])
+    left = kernel_object.left_out(manifest)
+    way = {0: "in", 1: "out"}
+    chip_args = {i for i, a in enumerate(args)
+                 if all((i, d) in left for d in (("in", "out") if a["role"] == "inout" else (a["role"],)))}
     bad += [f"the copy node holds arg {a}, and the IR moves it by {n} transfers, not one load"
             for a in held_args - chip_args for n in [sum(t["arg"] == a for t in every)]
             if n != 1 or any(t["arg"] == a and t["dir"] != 0 for t in every)]
     bad += [f"the graph prefetches arg {a}, and the IR stores to it" for a in held_args & chip_args
             if any(t["arg"] == a and t["dir"] != 0 for t in every)]
-    transfers = [t for t in every if t["arg"] not in held_args | chip_args]
+    transfers = [t for t in every if t["arg"] not in held_args and (t["arg"], way[t["dir"]]) not in left]
     bad += [f"the TOG loads arg {e['arg']}, which its copy node holds" for e in events
             if e["op"] == "dma" and e["dir"] == 0 and e["arg"] in held_args]
     bad += [f"the TOG moves arg {e['arg']}, which the graph keeps on chip" for e in events
-            if e["op"] == "dma" and e["arg"] in chip_args]
+            if e["op"] == "dma" and (e["arg"], way[e["dir"]]) in left]
 
     bad += spad_problems(manifest, events, manifest[kernel_object.SPAD], "the TOG")
 

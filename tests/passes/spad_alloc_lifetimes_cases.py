@@ -13,6 +13,7 @@ toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
 from pytorchsim_triton_compiler.passes import lower  # noqa: E402
+from pytorchsim_triton_compiler.passes.conversion import pytorchsim_to_llvm  # noqa: E402
 from pytorchsim_triton_compiler.passes.transforms import bufferize  # noqa: E402
 from pytorchsim_triton_compiler.passes.utils.ir_utils import walk  # noqa: E402
 
@@ -46,7 +47,8 @@ def _ctx():
 
 def a_scratchpad_alloc_reaching_llvm_lowering_is_a_spad_global_not_a_malloc():
     """Two allocs left to TO_LLVM: finalize-memref-to-llvm alone would make each a malloc on the heap.
-    Each must instead be a global in .spad, and no malloc or free be declared."""
+    Each must instead be a slot of the one global in .spad (reserve_spad_storage's image), and no malloc or
+    free be declared."""
     with tempfile.TemporaryDirectory() as d:
         src, out = os.path.join(d, "in.mlir"), os.path.join(d, "out.mlir")
         with open(src, "w") as f:
@@ -59,7 +61,8 @@ def a_scratchpad_alloc_reaching_llvm_lowering_is_a_spad_global_not_a_malloc():
             spad = [o for o in tops if o.name == "llvm.mlir.global" and "section" in o.attributes
                     and ir.StringAttr(o.attributes["section"]).value == ".spad"]
     assert not {"malloc", "free"} & set(funcs), funcs
-    assert len(spad) == 2, [str(o) for o in tops]
+    assert [ir.StringAttr(o.attributes["sym_name"]).value for o in spad] == [
+        pytorchsim_to_llvm.SPAD_IMAGE_SYMBOL], [str(o) for o in tops]
 
 
 def materialize_keeps_the_order_p04_once_gave_the_globals():
