@@ -131,7 +131,8 @@ for _stem, _names in {
         _OP_STEM[_n] = _stem
 # ops that move no data (a register reinterpreted, a shape renamed): no instruction, so no latency, no issue slot and
 # no vector configuration of their own
-NO_INSTRUCTION = {"arith.bitcast", "vector.shape_cast", "arith.constant"}
+UNDEFINED = {"llvm.mlir.poison", "llvm.mlir.undef", "ub.poison"}     # a value of no content: it holds no register
+NO_INSTRUCTION = {"arith.bitcast", "vector.shape_cast", "arith.constant"} | UNDEFINED
 
 
 # ---- the in-order issue clock beyond the width: gem5's micro-ops and the vsetvli's stall -----------------------
@@ -928,9 +929,18 @@ class Sched:
         return op
 
     def regs(self, op):
-        if op.name == "arith.constant":
+        if op.name == "arith.constant" or op.name in UNDEFINED or self.made_of_constants(op):
             return 0        # rematerialized where used; holds no register across the block
         return sum(self.group_regs((self.vec(r.type) or (0, 0))[1]) for r in op.results)
+
+    def made_of_constants(self, op):
+        """Whether `op` is one instruction that touches nothing and reads constants alone: the register allocator
+        makes its value again at a reader instead of keeping it."""
+        from .....support.ir_utils import producer
+        return (len(op.operands) > 0 and not len(op.regions) and not role_of(op) and not pure_role(op)
+                and self.effects.own(op, None).nothing
+                and all(p is not None and (p.name == "arith.constant" or p.name in UNDEFINED)
+                        for p in (producer(v) for v in op.operands)))
 
     def group_regs(self, regs):
         """The registers a value of `regs` registers holds in the allocator: its register group (the smallest
@@ -2725,7 +2735,7 @@ class Sched:
                  mem=self.vmem, vset_cycles=self.vset_cycles, mem_issue=self.issue.get("mem_issue"),
                  store_buffer=self.issue.get("store_buffer"),
                  on_demand={u_ for u_, d_ in UNITS.items() if d_["ordering"] == "on_demand"},
-                 registers=int(self.core["vector_registers"]))
+                 registers=int(self.core["vector_registers"]), widest_group=self.max_group)
         return m
 
     def unit_walk_edges(self, ops, order, role, refs, held0):

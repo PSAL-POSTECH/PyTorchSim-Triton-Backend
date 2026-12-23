@@ -69,6 +69,8 @@ pass runs at the reference's defaults is inferred, not read (its gate, [N 3.3] I
 import heapq
 import math
 
+from . import registers
+
 EPS = 1e-9
 
 FIELDS = {
@@ -119,6 +121,7 @@ FIELDS = {
     "vset_cycles": "cycles from a vsetvli's issue to the next vector instruction's (None or 1: the next cycle)",
     "on_demand": "the units whose ops are no seeds of the critical order (their declaration's `ordering`)",
     "registers": "vector registers of the core (reported against; decides nothing)",
+    "widest_group": "the registers of the widest register group (LMUL)",
     "lives": "[(pool, kind, [ops])]: something held of a finite pool from the first of the ops to the last; things of "
              "one kind that are not held at once share a place",
     "amounts": "{(pool, kind): what one place takes of the pool}",
@@ -246,6 +249,12 @@ SETTINGS = {
                                     "far as registers are free for it (loads_lead_readers; the reference's "
                                     "loads stand some bundles ahead of their readers). Off: the load keeps "
                                     "the place of its cycle"),
+    "within_registers": (
+        True, "the order is placed once more with the core's vector registers a resource (registers.py): what makes no "
+              "register keeps the order stage 2 gave it, a value is made when it is needed, or earlier as far as "
+              "registers are free. The reference allocates registers after this scheduler and orders again with the "
+              "spills in; the register allocator behind this one orders nothing. False: stage 2's order, its loads "
+              "at their readers (loads_issue_at_their_reader)"),
     "one_vector_configuration_a_cycle": (
         False, "stage 2's calendar lets a cycle hold vector ops of one vector configuration only (a vsetvli "
                "between two takes the next cycle at the earliest). False, the reference: its slot tracker has "
@@ -1372,8 +1381,12 @@ def order_block(m, st, extra=()):
         info.append(inf)
         real += o2
         top = inf["last_cycle"]
+    if st["within_registers"]:
+        real, placed, stats["unseated"] = registers.within(m, G, registers.few_registers(m, G, real), Calendar(m, st),
+                                                           configuration)
+        B.update(placed)
     order = with_non_instructions(m, G, real)
-    if st["loads_issue_at_their_reader"]:
+    if st["loads_issue_at_their_reader"] and not st["within_registers"]:
         order = loads_lead_readers(m, at_first_need(m, order, m["load"]))
     order = at_first_need(m, order, m["settles"], last=True)
     if st["async_ops_lead"]:
