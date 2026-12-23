@@ -17,6 +17,8 @@ step(op, role, state, tok, c) returns a dict (Step); unset keys take these defau
   src    a pop: [(tok, part, share)] -- the pushes whose data it takes, and how much of each
          ([]: what it takes is out of the unit already, it waits for no push)            []
   takes  a pop: entries of the ready FIFO it waits for, for that unpaired clock          0
+  limit  {resource: the most the unit may hold of it when the op issues}: an op that adds to it does not pass
+         ahead of this one                                                               {}
   short  a pop: how much it asked that the state does not hold                            0
   bind   None, or what this op does with the unit's data that a different order of the unit ops could change
          (the scheduler keeps every op's bind what program order gives it)                None
@@ -26,6 +28,11 @@ step(op, role, state, tok, c) returns a dict (Step); unset keys take these defau
 import math
 
 EPS = 1e-9
+
+# The cells (scheduler.UNIT_OPTIONAL "cells") of a unit whose pushes and pops meet in its FIFOs alone (fifo): a push
+# adds at the tails, a pop takes at the heads, so what either reads of the other is the data it takes, which its
+# Step's `src` names, and the room, which is the budget's.
+FIFO_CELLS = {"push": ("in",), "pop": ("out",)}
 
 
 def stalling_line(queue, stages, sizes):

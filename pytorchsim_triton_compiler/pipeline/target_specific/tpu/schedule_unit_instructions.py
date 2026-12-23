@@ -1,7 +1,7 @@
 """schedule_unit_instructions: the order of every block's instructions, which llc keeps. The blocks that drive a unit
 are cleaned (repeats merged, accesses rebased, loop invariants hoisted) and the unit scheduler (generic_sched: each
 unit a declaration, one placement for all of them) unrolls the loops that drive a unit and places every block that
-holds a unit op. The reading of the IR here (_is_value, _root, _access, _linear, _uses_in) is the scheduler's too
+holds a unit op. The reading of the IR here (_root, _access, _linear, _uses_in) is the scheduler's too
 (generic_sched.ir_view)."""
 import functools
 import sys
@@ -12,8 +12,7 @@ toolchain.activate_bindings(sys.path)
 
 import mlir.ir as ir  # noqa: E402
 
-from ....dialect.pytorchsim import LaneIdOp, TransferOp, WaitOp  # noqa: E402
-from ...target_independent.mark_runtime_attributes import RECORDS  # noqa: E402
+from ....dialect.pytorchsim import LaneIdOp, effects_list  # noqa: E402
 from ....support.ir_utils import (  # noqa: E402
     const_index, const_int, loop_bounds, producer, trip_count, view_source, walk)
 from ....support.passes import pass_name  # noqa: E402
@@ -28,8 +27,6 @@ QUEUE_KEY, LATENCY_KEY = "tpu_sfu_queue_registers", "tpu_sfu_latency_cycles"
 PUSH, POP = "pytorchsim_tpu.eup.push", "pytorchsim_tpu.eup.pop"
 MIN_DEPTH = 1
 MXU_PREFIX = "pytorchsim_tpu.mxu."
-LOADS = {"affine.vector_load": 0, "affine.load": 0, "memref.load": 0, "vector.load": 0, "vector.transfer_read": 0}
-DMA_OPS = frozenset((TransferOp.OPERATION_NAME, WaitOp.OPERATION_NAME))
 
 
 def eup_registers(subtarget):
@@ -97,9 +94,9 @@ def _is_memref(t):
 
 
 def _is_value(op):
-    """An op that takes no buffer and gives a value, outside the units: it moves wherever its operands are
-    defined."""
-    return (not _is_vcix(op) and not op.regions and len(op.results) > 0
+    """An op outside the units that takes no buffer, gives a value and states it touches nothing else: it moves
+    wherever its operands are defined."""
+    return (not _is_vcix(op) and not op.regions and len(op.results) > 0 and effects_list(op) == []
             and not any(_is_memref(v.type) for v in op.operands)
             and not any(_is_memref(r.type) for r in op.results))
 
@@ -108,11 +105,18 @@ def _scalar(op):
     return all(not isinstance(r.type, (ir.VectorType, ir.ShapedType)) for r in op.results)
 
 
+def _in_the_graph(op):
+    """Whether `op` acts on what the graph of the kernel's transfers is made of: a semaphore, a runtime record."""
+    from .generic_sched.order import RECORD, SEMAPHORE
+    return any(resource in (SEMAPHORE, RECORD) for _, resource, _ in effects_list(op) or ())
+
+
 def _open_single_trips(module):
-    """Every affine.for of one trip that holds no DMA op replaced by its body at its lower bound, its results the
-    values it yields, innermost first: a loop of one trip is its body, whose work then interleaves with the block's."""
+    """Every affine.for of one trip that holds no op of the transfers' graph (_in_the_graph: its loops are the
+    graph's) replaced by its body at its lower bound, its results the values it yields, innermost first: a loop of one
+    trip is its body, whose work then interleaves with the block's."""
     for loop in reversed([o for o in walk(module.operation) if o.name == "affine.for"]):
-        if trip_count(loop) != 1 or any(o.name in DMA_OPS or o.name in RECORDS for o in walk(loop)):
+        if trip_count(loop) != 1 or any(_in_the_graph(o) for o in walk(loop)):
             continue
         body = loop.regions[0].blocks[0]
         with ir.InsertionPoint(loop):
@@ -154,13 +158,31 @@ def _allocation(v):
 
 
 def _written(loop):
-    """The allocations an op under `loop` may write: every one an op other than a read takes."""
+    """The allocations an op under `loop` may write, by the effects it states; a unit op that states none writes the
+    buffers it takes. None: any -- an op of unknown effects, or one that writes memory it does not name."""
     out = set()
     for o in walk(loop):
-        if o.name in LOADS or view_source(o) is not None:
-            continue
-        out.update(a for a in (_allocation(v) for v in o.operands if _is_memref(v.type)) if a is not None)
+        stated = effects_list(o)
+        if stated is None:
+            if o.name not in _unit_ops():
+                return None
+            stated = [("write", "", v) for v in o.operands if _is_memref(v.type)]
+        for mode, resource, v in stated:
+            if mode == "read":
+                continue
+            if v is not None and _is_memref(v.type):
+                out.add(_allocation(v))
+            elif resource == "":
+                return None
     return out
+
+
+def _reads(op):
+    """The allocations (None: another buffer) `op` reads when that is all it does, else ()."""
+    stated = effects_list(op) or ()
+    if op.regions or not all(mode == "read" and resource == "" and v is not None for mode, resource, v in stated):
+        return ()
+    return {_allocation(v) for _, _, v in stated}
 
 
 def _hoist_invariants(loop):
@@ -184,10 +206,11 @@ def _hoist_invariants(loop):
                 o.erase()
                 continue
         elif not _is_value(o):
-            if o.name not in LOADS or o.regions:
+            read = _reads(o)
+            if not read or None in read:
                 continue
-            written = _written(loop) if written is None else written
-            if _allocation(o.operands[LOADS[o.name]]) in written | {None}:
+            written = [_written(loop)] if written is None else written
+            if written[0] is None or read & written[0]:
                 continue
         o.move_before(loop)
         inside.difference_update(o.results)

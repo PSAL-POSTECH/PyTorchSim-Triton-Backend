@@ -107,6 +107,7 @@ def _special(op, state, c):
                (whether the special's registers got in first is a matter of timing) and the pop that would free it
                is behind the special in the in-order queue. Refused, not timed: a declaration states what holds
                whatever the timing;
+      limit  - that number, so no push passes ahead of the special and takes the unit past it;
       delay  - its last register enters the line `group` cycles after its first and leaves it tpu_sfu_latency_cycles
                later (one a cycle: configure, eup_.configure(latency, 1)), then it completes (66-71);
       interval - the unit's head takes its registers one a cycle and takes no other instruction until the last is
@@ -122,7 +123,7 @@ def _special(op, state, c):
         why = ("the special function %s with %g registers pushed and not popped: more than the output queue holds "
                "(%s = %d), so the line may stop with a pushed register at its head and the special's registers "
                "behind it, waiting for a pop that comes after it (sfu.hpp:66-77, 125)" % (fn, _held(state), QUEUE, q))
-    return {"state": state, "delay": c.key(LATENCY) + group, "interval": group, "fault": why}
+    return {"state": state, "delay": c.key(LATENCY) + group, "interval": group, "limit": {"registers": q}, "fault": why}
 
 
 def _encodings():
@@ -166,6 +167,9 @@ def declare(g):
         "resources": _resources,
         "start": start,
         "step": step2,
+        # a special function takes nothing from the FIFO and leaves it as it was: what it needs of it is its Step's
+        # limit
+        "cells": {**unitkit.FIFO_CELLS, "sync": ("special",)},
         # The reference scheduler's critical set leaves out its EUP pushes and EupResult by opcode
         # (llo_scheduler.md section 3, IsCriticalNode: opcodes 0x12c..0x13e and 0x152); every special function there
         # is such a push. Why it does is not known (scheduler.UNIT_OPTIONAL "ordering").

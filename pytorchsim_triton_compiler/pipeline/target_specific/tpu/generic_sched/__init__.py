@@ -20,30 +20,33 @@ Design. The body (scheduler.py) names no unit. A unit is a declaration (units/<n
                         it holds the unit's issue: scheduler.STEP_KEYS);
   resources             what it is guaranteed to hold whatever the timing (a budget, or queues and the share a
                         stalled pipeline holds, unitkit.stalling_line);
+  cells                 the parts of its state each role uses, one op at a time (a FIFO's two ends:
+                        unitkit.FIFO_CELLS); a unit that declares none is one cell, its ops in program order;
   optional: results_may_stay, state_faults, forgotten, and the unit's rates (a capacity a cycle the ops of a
                         cycle share, by the amount each uses: capacity.py) -- scheduler.UNIT_OPTIONAL.
-Principle: the units' order is the push/pop rule alone (pushes keep their order, pops keep theirs, a pop follows the
-pushes whose data it takes, as the Steps pair them), and no unit is asked to hold more than its budget. The ordinary
-ops and the unit ops are placed together by critical.py's two stages (critical path first on the core's in-order
-issue clock, a vtype change charged its vsetvli, then values moved toward their users), within each unit's room.
-Before any placement the program order is walked through the declarations: a
-fault, a budget passed or a unit left holding results at a function's exit (less what `forgotten` says the model
-throws away) is a compile error; the placed order is walked again (verify) under the same rules.
+Principle: two ops keep their order when one reads the other's result or both touch one resource -- a buffer, a cell of
+a unit, a semaphore, a runtime record -- in ways that do not commute (order.py); a pop also follows the pushes whose
+data it takes, as the Steps pair them. So work that shares nothing with a load passes its wait. No unit is asked to
+hold more than its budget. The ordinary ops and the unit ops are placed together by critical.py's two stages (critical
+path first on the core's in-order issue clock, a vtype change charged its vsetvli, then values moved toward their
+users), within each unit's room. Before any placement the program order is walked through the declarations: a fault, a
+budget passed or a unit left holding results at a function's exit (less what `forgotten` says the model throws away) is
+a compile error; the placed order is walked again (verify) under the same rules.
 
-The body names no op of a unit and no unit: which unit ops have no state is the declarations' (role pure), which ops
-are views the dialect's (Sched.is_view: ViewLikeOpInterface with no memory effect).
+The body names no op of a unit and no unit: what an op touches is what it states through MLIR's memory effects, and
+its unit's declaration.
 
 Scope. Units whose model is a set of FIFOs and a state that decides faults: the tpu model's MXU (several arrays,
 vpop.add), the SFU (its EUP's pushes and pops, and its special functions as sync ops), the XLU and the misc unit's
 compute instructions (pure) (units/mxu.py, eup.py, xlu.py, misc.py: machines pytorchsim_tpuv6e), and a unit a kernel
 drives through the generic call (units/rdu.py, an example reduce unit of a machine pytorchsim_tpurdu whose model is
 kept under tools/sched_oracle/rdu_model/; the MXU, the XLU, the special functions and the misc unit's vlane_idx /
-unpacks can be driven through it too). A unit op no declaration of the run names is opaque, not refused and not
-guessed (scheduler.OPAQUE_DOC): it keeps program order against every unit op with state, every op that touches memory
-and every other opaque op, its cost is unknown (the clock charges it an ordinary op's, a block that holds one has no
-lower bound in tools/sched_oracle), a loop that holds one is not pipelined or carried, and the compile log lists
-them. One that clashes with a declaration -- its instruction (its own, or the one to_vcix writes a dialect op
-as: to_vcix.INSTRUCTIONS) within what a loaded unit occupies, with no role there -- is refused (scheduler.clash).
+unpacks can be driven through it too). A unit op no declaration of the run names is opaque, not refused and not guessed
+(scheduler.OPAQUE_DOC): it keeps program order against every op that touches anything, its cost is unknown (the clock
+charges it an ordinary op's, a block that holds one has no lower bound in tools/sched_oracle), a loop that holds one is
+not pipelined or carried, and the compile log lists them. One that clashes with a declaration -- its instruction (its
+own, or the one to_vcix writes a dialect op as: to_vcix.INSTRUCTIONS) within what a loaded unit occupies, with no role
+there -- is refused (scheduler.clash).
 
 Limits.
   - Its clock (scheduler.CORE) is an uncalibrated table: it ranks orders, it is not measured. A sync op's result

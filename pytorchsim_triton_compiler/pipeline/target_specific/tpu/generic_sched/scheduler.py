@@ -13,34 +13,37 @@ What it knows about the hardware:
           "machines" names the machine description's accelerator extension, its isa entry pytorchsim_<model>).
   CORE    the core's clock (the cost of an op, of a push / pop, of a vtype change, the load-to-use distance, VLEN,
           the vector registers): one table, read from the machine description where it has the key.
-  VIEWS, READS, WRITES, EFFECTS, ALSO, LOADS   what ops do to memory. Which unit ops have no state (PURE) is the
-          declarations' (role "pure"): the body names none.
+  LOADS, NO_INSTRUCTION, ACCUMULATES   what an ordinary op costs, by its name. What an op touches is read from its
+          stated effects and its unit's declaration alone (order.py), never from its name.
   OPAQUE  a unit op no declaration of the run names is not refused: it is opaque (Sched.opaque, OPAQUE_DOC) --
-          its unit state and memory effects unknown, so it keeps program order against every unit op with state,
-          every op that touches memory and every other opaque op. Refused instead: an op that clashes with a
+          its unit state and memory effects unknown, so it keeps program order against every op that touches
+          anything (order.py). Refused instead: an op that clashes with a
           declaration -- its instruction (its own, or the one to_vcix writes a dialect op as:
           to_vcix.INSTRUCTIONS) within what a loaded unit occupies, with no role there (scheduler.clash).
 
-The placement loop (schedule) works on the dependency graph (the compiler's own `_depends` of
-schedule_unit_instructions, read with three more facts the unrolled code makes available and a kept loop read through its
-body: Sched.depends), a clock, each unit's FIFO of
-result-ready times, the live vector registers and the current vtype.
+The placement (schedule) works on the block's order graph (order.graph: the values each op reads, and the resources
+it touches -- buffers, units' cells, semaphores, runtime records), a clock, each unit's FIFO of result-ready times, the
+live vector registers and the current vtype.
 
 The code it takes is lowered mechanically (each push popped right behind it: lower_dot's lag 1,
 schedule_vpu_stream and lower_xlu_moves told so by the machine's compiler.unit_scheduler). Loops of constant trip
-count that drive a unit are pipelined (kept, retimed) or unrolled, and the unit ops' order is the push/pop rule
-alone: pushes keep their order, pops keep theirs, a pop follows the pushes whose results it takes (the unit is a FIFO
-of the declared amounts: Sched.pair), and a unit is never asked to hold more than its declared budget.
+count that drive a unit are pipelined (kept, retimed) or unrolled, and the unit ops' order is their unit's declared
+cells (of a FIFO unit: pushes keep their order, pops keep theirs) and pairing (a pop follows the pushes whose results it
+takes: Sched.pair), and a unit is never asked to hold more than its declared budget.
 
 Policy: critical.py's two stages (Sched.place_critical) order each block that drives a unit. A loop body is placed
 once, for the fullest and the emptiest its unit can be over all its trips (Sched.entry_states); verify() checks the
 result -- capacity, faults, binds and what is left at each function's exit -- and a problem is a compile error.
 """
 
+import logging
 import os
 
 from .....contract.stop import Reason, Refusal
 from .encoding import FIELDS, Encoding, decoded, encoding, find, name_of, values_of
+from .order import SEMAPHORE, STATE_CELL, UNIT, Effects, graph, in_flight_conflicts, merged
+
+LOG = logging.getLogger(__name__)
 
 DUMP_ENV = "PYTORCHSIM_UNIT_SCHED_DUMP"
 # Set (to anything): a placed order that fails the final check stops the compile (tests), instead of program order
@@ -259,11 +262,10 @@ ROLE_DOC = {
             "`delay` after its issue: the placement keeps its users from right behind it while other work can go, "
             "as a load's (the clock ranks orders; it does not stall a user); the unit takes no other op for the "
             "Step's `interval` (the clock waits for that). "
-            "Sync ops of a unit keep their order among themselves, and the unit's pushes that follow one stay "
-            "behind it (a push moved ahead could fill the unit past what the sync op can take, with no pop of the "
-            "block to free it); otherwise they keep nothing against the unit's pushes and pops but their Step: one "
-            "whose Step faults, or binds otherwise than in program order, in the state the placement reaches waits "
-            "for the unit's next pop (one of program order's before it, which the placement put later)",
+            "Against the unit's other ops it keeps the order of its cells (UNIT_OPTIONAL cells) and of its Step's "
+            "`limit`; otherwise only its Step: one whose Step faults, or binds otherwise than in program order, in the "
+            "state the placement reaches waits for the unit's next pop (one of program order's before it, which the "
+            "placement put later)",
     "pure": "one instruction whose result is a function of its operands alone: the unit holds nothing between its "
             "instructions, so it has no order of its own (it moves wherever its operands are defined, may be "
             "cloned or run twice) and no state. Its Step is asked in the unit's starting state, for its faults "
@@ -340,8 +342,14 @@ UNIT_OPTIONAL["ordering"] = (
     "other fields and is stated by the declaration of the unit that corresponds. The other placements do not read "
     "it")
 ORDERINGS = (None, "on_demand")
+UNIT_OPTIONAL["cells"] = (
+    "{role: (cell, ...)} for push, pop and sync: the parts of the unit's state an op of the role uses, each by one op "
+    "at a time (order.py): two ops of the unit that share a cell keep their order, two that share none do not. That "
+    "a pop stays behind the push whose data it takes is its Step's `src`, whatever the cells. A split is a claim of "
+    "the declaration: any order that keeps the cells' orders, the pairs, the limits and every op's bind, with no "
+    "fault, gives every pop the same data. Absent: one cell for every role, so the unit's ops keep program order")
 _OPTIONAL_DEFAULT = {"results_may_stay": False, "state_faults": False, "forgotten": None, "rates": None,
-                     "ordering": None}
+                     "ordering": None, "cells": None}
 
 # What a Step (the value of a unit's "step") may state; a key it leaves out takes the default here.
 STEP_KEYS = {
@@ -370,6 +378,9 @@ STEP_KEYS = {
     "src":   "a pop: [(tok, part, share)] -- the pushes whose data it takes and the share of each; [] when what it "
              "takes is out of the unit already (it waits for no push). Its producer is the latest such push",
     "takes": "a pop: entries of the unpaired clock's ready FIFO it waits for",
+    "limit": "{resource: the most the unit may hold of it when the op is issued}: an op behind it that adds to the "
+             "resource stays behind it (one moved ahead could take the unit past the limit, with no pop of the block "
+             "to free it)",
     "short": "a pop: how much it asks that the state does not hold (pairing: an error where the account is exact)",
     "bind":  "None, or what the op does with the unit's data that another order of the unit ops could change. The "
              "body keeps every op's bind the one program order gives it: an op whose bind would differ waits",
@@ -378,7 +389,7 @@ STEP_KEYS = {
 }
 _STEP_DEFAULT = {"delta": {}, "made": 0, "delay": 0, "interval": 0, "ahead": 0, "port": None, "use": {}, "parts": (),
                  "src": (),
-                 "takes": 0,
+                 "takes": 0, "limit": {},
                  "short": 0,
                  "bind": None, "fault": None}
 
@@ -396,6 +407,11 @@ def declare_unit(unit):
         raise ValueError("generic_sched: unit %r is declared twice" % name)
     if unit.get("ordering") not in ORDERINGS:
         raise ValueError("generic_sched: unit %r: ordering %r is none of %s" % (name, unit.get("ordering"), ORDERINGS))
+    cells = unit.get("cells")
+    stateful = {x for x in unit["ops"].values() if x not in ("pure", "async")}
+    if cells is not None and not (stateful <= set(cells) and all(isinstance(c_, tuple) for c_ in cells.values())):
+        raise ValueError("generic_sched: unit %r: cells %r: a tuple of cells for each role of %s"
+                         % (name, cells, sorted(stateful)))
     bad = [e for e in unit["encodings"] if not isinstance(e, Encoding)]
     if bad:
         raise ValueError("generic_sched: unit %r: an encoding is an Encoding (encoding.encoding), not %r"
@@ -424,9 +440,11 @@ def declare_unit(unit):
                 raise ValueError("generic_sched: unit %r: the async op %s is an instruction of the coprocessor"
                                  % (name, key))
         else:
-            # the instruction to_vcix writes the op as is the unit's: what clash reads of it
+            # the instruction to_vcix writes the op as is the unit's: what clash reads of it. A unit that occupies no
+            # instruction has ops that are none
             insts = _dialect_instructions(key)
-            if not insts or not all(any(i_.within(e) for e in unit["encodings"]) for i_ in insts):
+            if (not insts and unit["encodings"]) or not all(any(i_.within(e) for e in unit["encodings"])
+                                                            for i_ in insts):
                 raise ValueError("generic_sched: unit %r declares the op %s, which to_vcix writes as %s: not "
                                  "within its encodings (to_vcix.INSTRUCTIONS)"
                                  % (name, key, ", ".join(str(i_) for i_ in insts) or "no instruction"))
@@ -721,15 +739,11 @@ OPAQUE_DOC = (
     "A unit op (Sched.sms._is_vcix: an instruction of the VCIX dialect, or a unit op of the target's dialect) that no "
     "unit of this run declares, and that clashes with no declaration (Sched.check_declared): the scheduler does not "
     "know which unit's state or which memory it touches, so it guesses neither. "
-    "Order: it keeps its program order against every unit op with state (push, pop, sync), every op that touches "
-    "memory or whose effects are unknown (loads, stores, transfers, barriers) and every other opaque op: the block "
-    "scheduler's `_depends` puts it as a barrier (every access since the last barrier before it, every later op "
-    "behind it), and schedule() also puts it behind the last push / pop / sync of every unit -- as it puts any "
-    "barrier, and a loop that holds an opaque op is one. A unit's pure op is ordered against it only as against "
-    "any barrier (one after it stays after it): its declaration says it has no state, so no op can change what "
-    "it computes but through its operands, and the clash check keeps an opaque op off every loaded unit's "
-    "instructions. Its registers are an ordinary op's: its users read its results, it reads its operands; an "
-    "ordinary op with no memory effect and no unit role (a value op) moves across it as its operands allow. "
+    "Order: it keeps its program order against every op that touches anything -- a unit's state, memory, a "
+    "semaphore, a runtime record -- and nothing crosses it in the placement (order.py: unknown effects). A unit's pure "
+    "op touches nothing, so no op can change what it computes but through its operands, and the clash check keeps an "
+    "opaque op off every loaded unit's instructions. Its registers are an ordinary op's: its users read its results, "
+    "it reads its operands. "
     "Cost: unknown. No latency is made up for it: the clock, which only ranks orders, charges it what it charges "
     "any ordinary op (Sched.cost: CORE vector_op with a vector result, else scalar_op -- the same convention, no "
     "constant of its own), and waits for no result of it; the dump marks it, and a region op that holds one "
@@ -741,39 +755,6 @@ OPAQUE_DOC = (
     "Reported: each run's model lists the opaque ops by instruction and count (\"opaque\"), and the compile log "
     "names them. It is taken in the order the kernel wrote it: a kernel whose own order cannot finish (a unit "
     "waiting for ever) is not refused at compile time, it hangs as written.")
-# Ops that only name a part of a buffer: values, ordered by nothing but their operands. A view the dialects declare
-# (ViewLikeOpInterface in one memory space: support.ir_utils.is_view -- memref.subview, expand_shape, collapse_shape,
-# reinterpret_cast, reshape, cast) is one as the target's own packed view is: it touches no memory, and an access
-# through it is an access to the buffer it names (the dependence analysis reads the root).
-VIEWS = {"pytorchsim_tpu.packed_view"}
-
-
-def is_view(op):
-    """Whether `op` only names (a part of) a buffer: a VIEWS op or a view of the dialects, with no region."""
-    if op.name in VIEWS:
-        return True
-    if len(op.regions):
-        return False
-    from .....support.ir_utils import is_view as names_a_buffer
-    return names_a_buffer(op)
-# Ordinary ops that read / write memory, and nothing else: op name -> the operand that is the buffer. Any op that
-# is in none of the tables and is not a value op (no buffer operand or result, no region) has UNKNOWN effects:
-# a barrier in a block (the compiler's `_depends`) and a reason not to transform a loop (Sched.effects).
-READS = {"vector.transfer_read": 0, "affine.vector_load": 0, "affine.load": 0, "memref.load": 0, "vector.load": 0}
-WRITES = {"vector.transfer_write": 1, "affine.vector_store": 1, "affine.store": 1, "memref.store": 1,
-          "vector.store": 1}
-# Ops whose effect is on one buffer operand (its position), its ALSO accesses and its other buffer operands (each
-# whole, as the op states it touches them: Sched.also): they order only those buffers' accesses.
-EFFECTS = {"pytorchsim.transfer": 2}
-# Every other buffer such an op touches. An op orders against any op that touches a buffer that may be the same
-# memory (Sched.may_alias) when one of the two writes it, unless both are of one buffer, state a range, and the
-# ranges are apart. Per op name, a list of accesses:
-#   buffer / offset: operand positions; like: the operand whose shape is what moves; strides: the attribute
-#   with the buffer's stride per dimension of that shape; plain: the operand count at which the range is the
-#   whole story.
-# Whether an access (this one, and the EFFECTS operand) reads or writes is NOT declared here: it is what the op
-# itself states of that operand through the compiler's memory-effects interface (Sched.writes).
-ALSO = {"pytorchsim.transfer": [{"buffer": 0, "offset": 1, "like": 2, "strides": "dram_strides", "plain": 5}]}
 # The ops of the reference scheduler's accumulation classes (critical.py accumulation_weights; its
 # IsAccumulationNode's opcode set, copied: integer add, float and scalar-integer multiply, and / or / xor, float
 # maximum and minimum -- float add, vector integer multiply and integer maximum are NOT in it). name -> class;
@@ -797,7 +778,7 @@ class Refused(RuntimeError, Refusal):
 
 class Problem(str):
     """One problem verify() found: its words (for the report), and its kind, which the callers decide by."""
-    FAULT, OVER_BUDGET, LEFT_AT_EXIT, BIND = "fault", "over budget", "left at exit", "bind"
+    FAULT, OVER_BUDGET, LEFT_AT_EXIT, BIND, ORDER = "fault", "over budget", "left at exit", "bind", "order"
 
     def __new__(cls, kind, text):
         p = super().__new__(cls, text)
@@ -860,8 +841,7 @@ class Sched:
     def __init__(self, subtarget, report):
         import mlir.ir as ir
         from .....support import ir_utils
-        # the block scheduler this one stands in for: its reading of the IR (_is_vcix, _is_value, _root, _access,
-        # _linear, _uses_in) is the one both use, so the dependences are the same
+        # how schedule_unit_instructions reads the IR (_root, _access, _linear, _uses_in): the one reading both use
         from . import ir_view as sms
         self.ir, self.sms, self.u = ir, sms, ir_utils
         self.subtarget = subtarget
@@ -900,9 +880,11 @@ class Sched:
         self.dump_dir = os.environ.get(DUMP_ENV) or None  # each placed block's model as JSON (decides nothing)
         self._dumping = None
         self.opaque_met = {}                            # the opaque ops check_declared met (reported)
+        self.serial = frozenset()                       # the units of the block being ordered that keep program order
         self.noalias = frozenset()                      # tensor arguments the kernel declares apart (run's noalias_args)
-        self._region_acc = {}                           # region op -> its leaves' accesses [(root, None, None, writes)]
-        self._region_units = {}                         # kept loop read through (region_access) -> the units it drives
+        self.effects = Effects(self)                    # what an op touches (order.py)
+        self.graphs = []                                # per block placed: (block, its ops in program order, its Graph)
+        self._quiet = {}                                # op of the block being placed -> whether it is no instruction
         # the placement: "critical" (critical.py, place_critical), or "program" (PROGRAM_ENV: the order as written)
         self.policy = "program" if os.environ.get(PROGRAM_ENV) else "critical"
 
@@ -914,6 +896,38 @@ class Sched:
         return now
 
     # ---- per-op facts -------------------------------------------------------------------------
+    def declared(self, op):
+        """(unit, role) of an op a declaration of the run names, with state, pure or async; else None."""
+        r = role_of(op) or pure_role(op) or async_role(op)
+        return r[:2] if r else None
+
+    def drives_unit(self, op):
+        """Whether `op` is an instruction of a unit: a declared one (not an async op, which the core only issues), or
+        an opaque one."""
+        return bool(role_of(op) or pure_of(op)) or self.opaque(op)
+
+    def cells(self, unit, role):
+        """The cells of `unit` an op of `role` uses (declared "cells")."""
+        if role in ("pure", "async"):
+            return ()
+        cells = UNITS[unit]["cells"]
+        return (STATE_CELL,) if cells is None or unit in self.serial else cells[role]
+
+    def no_instruction(self, op):
+        """Whether `op` is no instruction of the core: it moves no data (NO_INSTRUCTION), or all it does is begin or
+        end buffers' lives, name a buffer, or act on semaphores, transfers in flight and runtime records."""
+        if op.name in NO_INSTRUCTION:
+            return True
+        if op not in self._quiet:
+            return not len(op.regions) and self.effects.own(op, None).quiet
+        return self._quiet[op]
+
+    def function_of(self, op):
+        """The func.func `op` is in."""
+        while op.name != "func.func":
+            op = getattr(op.parent, "operation", op.parent)
+        return op
+
     def regs(self, op):
         if op.name == "arith.constant":
             return 0        # rematerialized where used; holds no register across the block
@@ -958,7 +972,7 @@ class Sched:
 
     def vtype(self, op):
         if op.name in NO_INSTRUCTION:
-            return None         # no instruction: it asks no vector configuration
+            return None         # it moves no data: it asks no vector configuration
         vals = [r.type for r in op.results]
         if op.name == "vector.transfer_write":
             vals.append(op.operands[0].type)
@@ -1062,9 +1076,9 @@ class Sched:
     def result_latency(self, op):
         """On the in-order issue clock: the cycles after an ordinary op's issue at which its result is ready (its
         class's latency, LATENCY_KEYS), else None -- a unit op, a pure op or a load (their own delays), an op with no
-        result, a view (VIEWS) or an op that moves no data, a class the machine states no latency of, and the
-        fixed-cost clock."""
-        if not self.width or not len(op.results) or len(op.regions) or op.name in LOADS or is_view(op):
+        result, a class the machine states no latency of (an op that moves no data has none), and the fixed-cost
+        clock."""
+        if not self.width or not len(op.results) or len(op.regions) or op.name in LOADS:
             return None
         if role_of(op) or pure_role(op):
             return None
@@ -1080,7 +1094,7 @@ class Sched:
     def cost(self, op):
         if self.width:
             # its issue alone: its micro-ops at the rate its class issues them (take_slot)
-            if op.name in NO_INSTRUCTION:
+            if self.no_instruction(op):
                 return 0.0
             if role_of(op) or pure_role(op) or len(op.regions):
                 return 1.0 / self.width
@@ -1128,9 +1142,9 @@ class Sched:
         out.update(got)
         known = self._resources.get(r[0])
         if known is not None:
-            for res in out["delta"]:
+            for res in (*out["delta"], *out["limit"]):
                 if res not in known:
-                    raise ValueError("generic_sched: unit %r: the step of %s changes the resource %r, which the unit "
+                    raise ValueError("generic_sched: unit %r: the step of %s names the resource %r, which the unit "
                                      "does not declare on this machine (%s)" % (r[0], op.name, res, sorted(known)))
         have = self.rates(r[0])
         bad = [k for k in out["use"] if k not in have]
@@ -1432,7 +1446,7 @@ class Sched:
                 self._dumping["clk"] = self.clk_facts(pr[0], stp)
             self.unit_free(pr[0], st, stp)
         if self.width:
-            if op.name in NO_INSTRUCTION:
+            if self.no_instruction(op):
                 st.last = st.t
             elif pr:
                 st.last = self.take_slot(st, "unit")     # a unit's instruction: one, on no VALU slot
@@ -1488,7 +1502,7 @@ class Sched:
 
     def block(self, block, st):
         ops = [o.operation for o in block.operations]
-        if self.policy != "program" and block not in self.done_blocks and any(self.sms._is_vcix(o) for o in ops):
+        if self.policy != "program" and block not in self.done_blocks and any(self.drives_unit(o) for o in ops):
             self.done_blocks.add(block)
             self.text_orders.append((block, list(ops)))
             self.schedule(block, st)
@@ -1500,20 +1514,18 @@ class Sched:
     def unroll_all(self, module):
         """Every constant-trip affine.for of a function that drives a unit, whose ops are the block's then, placed
         with the rest instead of standing as one region in it -- innermost first, replaced by its trips: one that
-        holds a unit's instruction, and one that holds none when every op under it has declared effects
-        (Sched.effects: a value, an access of the buffers it names) and none is a transfer or a runtime record
-        (their loops are the kernel's transfers, as _open_single_trips leaves them)."""
-        from ....target_independent.mark_runtime_attributes import RECORDS
-        ir, u = self.ir, self.u
+        holds a unit's instruction, and one that holds none when all its ops touch is buffers they name (order.py):
+        one that signals or waits on a semaphore or records a runtime attribute stays, as the loops of the kernel's
+        transfers do (schedule_unit_instructions._open_single_trips)."""
+        u = self.u
         n = 0
 
         def unit(x):
             return role_of(x) or pure_of(x)
 
         def plain(o):
-            return all(len(x.regions) or (x.name not in EFFECTS and x.name not in RECORDS
-                                         and self.effects(x) is not None)
-                       for x in u.walk(o) if x is not o and x != o and x.name != "affine.yield")
+            t = self.effects.touches(o)
+            return t.unknown is None and not t.keyed
 
         def fits(o):
             return (u.trip_count(o) or 0) > 0 and u.trip_count(o) * len(u.walk(o)) <= self.UNROLL_MAX
@@ -1576,41 +1588,14 @@ class Sched:
             raise Transformed("generic_sched: %s failed after it started to change the loop (%s: %s)"
                               % (what, type(e).__name__, e)) from e
 
-    # ---- what a loop transformation may assume of an op: the declarations, nothing else ---------------------
-    def effects(self, op):
-        """What `op` does besides computing its results, read from the declared tables:
-          ("value", [], [])       nothing: it may move anywhere its operands are defined, and run twice
-          ("mem", reads, writes)  the buffers (by root) it reads and writes, and nothing else
-          ("unit", [], [])        a declared push / pop / sync op: unit state only
-        None: not known. The polarity is the block scheduler's (`_depends`): an op in no table that is not a
-        value op is a barrier. That includes a unit op that is opaque (OPAQUE_DOC). An EFFECTS op is
-        an access to the one buffer it declares (and its ALSO operands). A unit's pure op and a VIEWS op are
-        values."""
-        name, root = op.name, self.sms._root
-        if len(op.regions):
-            return None
-        if name in EFFECTS:
-            b = [root(op.operands[EFFECTS[name]])] + [a[0] for a in self.also(op)]
-            return ("mem", b, b)
-        if name in READS:
-            return ("mem", [root(op.operands[READS[name]])], [])
-        if name in WRITES:
-            return ("mem", [], [root(op.operands[WRITES[name]])])
-        if role_of(op):
-            return ("unit", [], [])
-        if self.sms._is_vcix(op):
-            return ("value", [], []) if pure_of(op) else None
-        if is_view(op) or self.sms._is_value(op):
-            return ("value", [], [])
-        return None
-
-    def body_effects(self, ops):
-        """(effects of every op of a loop body, None) or (None, the reason the loop cannot be transformed)."""
-        eff = [self.effects(o) for o in ops]
-        unknown = sorted({op_key(o) for o, e in zip(ops, eff) if e is None})
+    # ---- what a loop transformation may assume of an op: what it touches (order.py), nothing else ------------
+    def body_touches(self, ops):
+        """(the Touch of every op of a loop body, None) or (None, the reason the loop cannot be transformed)."""
+        touch = self.effects.settled(ops)
+        unknown = sorted({"%s (%s)" % (op_key(o), t.unknown) for o, t in zip(ops, touch) if t.unknown is not None})
         if unknown:
-            return None, "the body holds op(s) whose effects are not declared: %s" % ", ".join(unknown[:6])
-        return eff, None
+            return None, "the body holds op(s) whose effects are not known: %s" % ", ".join(unknown[:6])
+        return touch, None
 
     def is_fresh(self, root):
         if root not in self._fresh:
@@ -1638,8 +1623,7 @@ class Sched:
     def may_alias(self, a, b):
         """Whether two buffer roots may name the same memory. Two different roots are APART only when that is
         proven:
-          both fresh (a global, or an allocation the op making it states): the block scheduler's own rule
-            (`_depends`: "accesses of two roots are apart when both roots are fresh");
+          both fresh (a global, or an allocation the op making it states);
           one allocation made by this function (`is_allocation`, never a global) and one argument of the
             function: the argument's memory existed before the allocation was made, and a root is never a view
             of another root;
@@ -1667,62 +1651,44 @@ class Sched:
         args = list(root.owner.arguments)
         return [a for a in args if is_buffer(a.type)].index(root)
 
-    def writes(self, op, at):
-        """Whether `op` writes the buffer that is its operand `at`: what the op states through the compiler's
-        memory-effects interface (dialect effects_on), read structurally. An op that states no effects is taken
-        to write."""
-        e = _effects_on(op, op.operands[at])
-        return "write" in e or "unknown" in e or not e
-
-    def retime_refusal(self, ops, eff, late, needed, dep=None):
+    def retime_refusal(self, ops, touch, late, needed, carried=False):
         """Why a loop body split into an early (push) side and a late (pop) side may not be retimed; None when it
-        may. The one buffer-level check of pipelining and carrying, on the declared effects (`eff`).
+        may. The one check of pipelining and carrying of what the ops touch besides their units (`touch`: the units'
+        part is retime_breaks').
         `needed`: the early ops the late side reads, which run AGAIN (as copies) when the late side runs.
-        dep None (pipelining): the late side of a trip runs after the early side of LATER trips. How accesses
+        Pipelining: the late side of a trip runs after the early side of LATER trips. How accesses
           of different trips lie is not analysed, so buffers are compared whole (by root).
-        dep (kind, preds) of self.depends(ops) (carrying): the late side only moves behind the rest of its own
-          trip's early side. That order is the dependency graph's (the late side is closed under it); what is
-          left to check is a copy: it reads again after the early ops that followed the original in the trip,
-          so none of those may write what it reads. Whether a write can reach the read is the graph's answer
-          (an edge unless the two are known to be apart), never weaker than a block's own scheduling."""
-        def nm(x):
-            return str(x)[:60].replace("\n", " ")
-
-        def hit(xs, ys):
-            return any(self.may_alias(x, y) for x in xs for y in ys)
-        n = len(ops)
-        early = [i for i in range(n) if i not in late]
-        ar = [x for i in early for x in eff[i][1]]
-        aw = [x for i in early for x in eff[i][2]]
-        br = [x for i in sorted(late) for x in eff[i][1]]
-        bw = [x for i in sorted(late) for x in eff[i][2]]
-        if dep is None and (hit(aw, br + bw) or hit(bw, ar)):
-            return "the push side and the pop side share a buffer one of them writes [push reads %s | pop writes %s | pop reads %s]" % (
-                sorted({nm(x) for x in ar})[:3], sorted({nm(x) for x in bw})[:3], sorted({nm(x) for x in br})[:3])
-        if dep is not None:
-            kind, preds = dep
-            barriers = [0]
-            for i in range(n):
-                barriers.append(barriers[-1] + (kind[i] == "barrier"))
+        Carrying (`carried`): the late side only moves behind the rest of its own trip's early side. That order is
+          the block's graph's (the late side is closed under it); what is left to check is a copy: it reads again
+          after the early ops that followed the original in the trip, so none of those may conflict with it, asked of
+          the two ops themselves (order.Effects.conflict) -- a write the graph orders behind the read through a third
+          op has no edge of its own."""
+        def names(t, writes):
+            return sorted({str(a.root)[:60].replace("\n", " ") for a in t.mem if a.writes == writes})
+        early = [i for i in range(len(ops)) if i not in late]
+        conflict = self.effects.conflict
+        first, second = merged([touch[i] for i in early]), merged([touch[i] for i in sorted(late)])
+        if not carried and conflict(first, second, ranges=False):
+            return ("the push side and the pop side share a buffer one of them writes, or a semaphore or record "
+                    "[push reads %s | pop writes %s | pop reads %s]" % (
+                        names(first, False)[:3], names(second, True)[:3], names(second, False)[:3]))
         for i in sorted(needed):
-            cls, r_, w_ = eff[i]
-            if cls == "unit" or w_:
-                return "the pop side reads %s of the push side, which cannot run twice (unit state or a write)" % op_key(ops[i])
-            if not r_:
+            t = touch[i]
+            if t.keyed or any(a.writes for a in t.mem):
+                return ("the pop side reads %s of the push side, which cannot run twice (it writes, or changes a "
+                        "unit's state, a semaphore or a record)" % op_key(ops[i]))
+            if not t.mem:
                 continue
-            if dep is None:
-                if hit(r_, aw):
-                    return "the pop side reads %s of the push side again in a later trip, from a buffer the push side writes (%s)" % (
-                        op_key(ops[i]), sorted({nm(x) for x in r_})[:2])
+            if not carried:
+                if conflict(t, first, ranges=False):
+                    return ("the pop side reads %s of the push side again in a later trip, from a buffer the push side "
+                            "writes (%s)" % (op_key(ops[i]), names(t, False)[:2]))
                 continue
             for j in early:
-                if j <= i or not hit(r_, eff[j][2]):
-                    continue
-                known = isinstance(kind[i], tuple) and isinstance(kind[j], tuple) and barriers[j] == barriers[i + 1]
-                if not known or i in preds[j]:
+                if j > i and conflict(t, touch[j]):
                     return ("the pop side reads %s (op %d) of the push side again at the next trip's start, after %s (op %d) "
                             "of its own trip, which may write what it reads (%s)" % (
-                                op_key(ops[i]), i, op_key(ops[j]), j, sorted({nm(x) for x in r_})[:2]))
+                                op_key(ops[i]), i, op_key(ops[j]), j, names(t, False)[:2]))
         return None
 
     def op_after(self, loop):
@@ -1811,7 +1777,7 @@ class Sched:
         # paid in full) and it runs long enough for the steady trips to outweigh the unrolled head and tail
         if not push_first and not too_big:
             return "skip: pop-first and small (unrolled instead)"
-        eff, why = self.body_effects(ops)
+        touch, why = self.body_touches(ops)
         if why:
             return "skip: " + why
         # B: the pops and all that follows from them or from the carried values. A: the rest.
@@ -1826,9 +1792,9 @@ class Sched:
                     inb[i] = True
             # a read of a buffer the pop side writes (the running sum it adds to) belongs to the pop side:
             # it must see the write of the trip before
-            written = [w for i in range(len(ops)) if inb[i] for w in eff[i][2]]
-            more = [i for i in range(len(ops)) if not inb[i] and eff[i][0] == "mem" and not eff[i][2]
-                    and any(x == w for x in eff[i][1] for w in written)]
+            written = {a.root for i in range(len(ops)) if inb[i] for a in touch[i].mem if a.writes}
+            more = [i for i in range(len(ops)) if not inb[i] and touch[i].mem
+                    and all(not a.writes for a in touch[i].mem) and any(a.root in written for a in touch[i].mem)]
             if not more:
                 break
             for i in more:
@@ -1846,7 +1812,7 @@ class Sched:
                 stack.extend(ops[defs[v]].operands)
         # The pop side of iteration i will run after the push side of i+1 .. i+lag: neither may write a
         # buffer the other touches, and nothing the pop side re-reads may have changed meanwhile.
-        why = self.retime_refusal(ops, eff, late, needed)
+        why = self.retime_refusal(ops, touch, late, needed)
         if why:
             return "skip: " + why
         # The lag, from the declarations: enough iterations to cover the unit's latency, within its capacity.
@@ -1988,18 +1954,13 @@ class Sched:
         k = min(want, cap - 1, len(prod) - 1) - already
         if k < 1:
             return "carry skip: nothing to gain (want %d cap %d groups %d already %d)" % (want, cap, len(prod), already)
-        eff, why = self.body_effects(ops)
+        touch, why = self.body_touches(ops)
         if why:
             return "carry skip: " + why
         # B_late: the last k groups' pops and every op that must stay after one of them.
-        kind, preds, reads = self.depends(ops)
-        n = len(ops)
-        # as the scheduler reads it: unit ops are ordered by the push/pop rule, not by their place in the text
-        # (every unit op here has a role or is pure: body_effects refused anything else)
-        uo = [i for i in range(n) if kind[i] == "vcix"]
-        for a_, b_ in zip(uo, uo[1:]):
-            if a_ not in reads[b_] and (roles.get(a_) or pure_of(ops[a_])) and (roles.get(b_) or pure_of(ops[b_])):
-                preds[b_].discard(a_)
+        # The units' own order is retime_breaks', on their state machines: the graph leaves it out.
+        g = graph(self.effects, ops, entry=False)
+        n, preds = len(ops), g.preds
         succs = [[] for _ in range(n)]
         for i in range(n):
             for p_ in preds[i]:
@@ -2026,7 +1987,7 @@ class Sched:
             if v in defs and defs[v] not in late and defs[v] not in needed:
                 needed.add(defs[v])
                 stack.extend(ops[defs[v]].operands)
-        why = self.retime_refusal(ops, eff, late, needed, dep=(kind, preds))
+        why = self.retime_refusal(ops, touch, late, needed, carried=True)
         if why:
             return "carry skip: " + why
         nxt = self.op_after(loop)
@@ -2224,6 +2185,28 @@ class Sched:
                 bad.append(Problem(Problem.BIND, why))
         return {self.label(*k): v for k, v in peak.items()}, bad
 
+    def out_of_order(self):
+        """[the first Problem] of the placed blocks against their order graphs: an op ahead of one it depends on."""
+        for block, ops, g in self.graphs:
+            at = {o.operation: k for k, o in enumerate(block.operations)}
+            for i, preds in enumerate(g.preds):
+                for j in preds:
+                    if at[ops[j]] > at[ops[i]]:
+                        return [Problem(Problem.ORDER, "%s (op %d) stands ahead of %s (op %d), which it depends on" % (
+                            op_key(ops[i]), i, op_key(ops[j]), j))]
+        return []
+
+    def conflicts_in_flight(self):
+        """In words, each op the placed code puts between a transfer and its wait that conflicts with the transfer
+        (order.in_flight_conflicts). Reported, not refused: a program may arrive with one."""
+        out = []
+        for block, ops, g in self.graphs:
+            at = {o.operation: k for k, o in enumerate(block.operations)}
+            out += ["%s (op %d) between %s (op %d) and its wait (op %d)" % (
+                op_key(ops[x]), x, op_key(ops[j]), j, g.taken[j])
+                for j, x in in_flight_conflicts(self.effects, g, sorted(range(len(ops)), key=lambda i: at[ops[i]]))]
+        return out
+
     def left_at_exit(self, held, f, states=None):
         """Why the walk leaves a unit holding something at the exit of function `f`, or None: what each unit holds
         (`held`, the sum of every Step's delta over the walk) must be back to nothing, unless the unit's declaration
@@ -2283,7 +2266,7 @@ class Sched:
     def opaque(self, op):
         """Whether `op` is opaque (OPAQUE_DOC): a unit op no unit of this run declares. check_declared has refused
         every one that clashes with a declaration before any placement, so the rest are opaque."""
-        return self.sms._is_vcix(op) and not role_of(op) and not pure_of(op)
+        return self.sms._is_vcix(op) and self.declared(op) is None
 
     def holds_opaque(self, op):
         """Whether `op` is opaque or a region op that holds one."""
@@ -2298,9 +2281,9 @@ class Sched:
         accel = self.subtarget.accel
         opaque = {}
         for o in self.u.walk(module.operation):
-            if not self.sms._is_vcix(o):
-                continue
             r = role_of(o) or pure_role(o)
+            if not r and not self.opaque(o):
+                continue
             if not r:
                 why = clash(o)
                 if why:
@@ -2383,12 +2366,12 @@ class Sched:
         return None
 
     def affine_access(self, op):
-        """(buffer, constant indices, length, writes) of an affine.vector_load/store whose indices are all
-        constants (as they are once its loops are unrolled); None otherwise."""
+        """(buffer, constant indices, length, writes) of an affine load or store, of an element or a vector, whose
+        indices are all constants (as they are once its loops are unrolled); None otherwise."""
         ir = self.ir
-        if op.name == "affine.vector_load":
+        if op.name in ("affine.vector_load", "affine.load"):
             base, rest, vec, writes = op.operands[0], list(op.operands)[1:], op.results[0].type, False
-        elif op.name == "affine.vector_store":
+        elif op.name in ("affine.vector_store", "affine.store"):
             base, rest, vec, writes = op.operands[1], list(op.operands)[2:], op.operands[0].type, True
         else:
             return None
@@ -2399,309 +2382,53 @@ class Sched:
                 return None
             dims, syms = vals[:amap.n_dims], vals[amap.n_dims:]
             idx = [self.affine_eval(e, dims, syms) for e in amap.results]
-            shape = ir.VectorType(vec).shape
+            shape = ir.VectorType(vec).shape if isinstance(vec, ir.VectorType) else [1]
         except (KeyError, IndexError, ValueError, TypeError):
-            return None         # not an access this reads: the op stays what `_depends` makes of it (a barrier)
+            return None         # not an access this reads
         if any(i is None for i in idx) or len(shape) != 1:
             return None
         return base, idx, shape[0], writes
 
-    def depends(self, ops):
-        """The compiler's dependency graph, read with three more facts the unrolled code
-        makes available: an affine vector access at constant indices is an access (not a barrier), a
-        constant index is itself, and a view of a buffer is a value; and a region op whose leaves' effects are all
-        declared is the access of what they touch (region_access), not a barrier."""
-        sms = self.sms
-        access, linear, is_value = sms._access, sms._linear, sms._is_value
-
-        def access_(op):
-            if len(op.regions):
-                return self.region_access(op)
-            if op.name in EFFECTS:
-                # A declared effect: the op touches one buffer (all of it) and nothing else.
-                at = EFFECTS[op.name]
-                return op.operands[at], [], None, self.writes(op, at)
-            return access(op) or self.affine_access(op)
-
-        def linear_(v, memo):
-            return ({}, v) if isinstance(v, int) else linear(v, memo)
-
-        def is_value_(op):
-            return is_view(op) or is_value(op)
-        kind, preds, reads = self.fast_depends(ops, access_, linear_, is_value_)
-        self.also_edges(ops, kind, preds)
-        return kind, preds, reads
-
-    def region_access(self, op):
-        """A region op kept in a block (a loop the unrolling left: one that drives no unit, or a kept pipelined loop,
-        is_kept) read through its body, as MLIR's recursive memory effects read it: when every leaf op of its regions
-        has declared effects (Sched.effects: a value op, an access of the buffers it names, or -- in a kept loop -- a
-        declared unit op, push / pop / sync or pure) and none is opaque, the op is one access -- (a buffer it touches,
-        [], None, whether it writes that buffer), the whole buffer -- and every buffer its leaves touch is recorded as
-        a declared access of it (also), the whole buffer, written when a leaf writes it. The units whose stateful ops
-        it holds are recorded as the units it drives (_region_units): schedule() keeps it in the push / pop / sync
-        chains of those units, and of no other unit.
-        None otherwise (a leaf of unknown effects -- a wait, say --, an opaque unit op, a unit op in a loop that is not
-        kept, or no buffer touched at all): the op stays a barrier, as `_depends` makes every region op. What the op
-        reads of values defined before it is `_uses_in`'s (its regions' operands); a loop that runs no trip touches
-        less than this says, never more."""
-        ir, sms = self.ir, self.sms
-        acc, first, units = {}, None, set()
-        kept = self.is_kept(op)
-        for x in self.u.walk(op):
-            if len(x.regions) or x.has_trait(ir.IsTerminatorTrait):
-                continue
-            if sms._is_vcix(x) or role_of(x):
-                r = role_of(x)
-                if not kept or not (r or pure_of(x)):
-                    return None
-                if r:
-                    units.add(r[0])
-                continue
-            if async_role(x):
-                return None     # an async leaf (a DMA) ends after the region; only a barrier keeps its readers behind
-            e = self.effects(x)
-            if e is None or e[0] != "value" and e[0] != "mem":
-                return None
-            if e[0] == "value":
-                continue
-            vals = []
-            if x.name in EFFECTS:
-                vals = [x.operands[EFFECTS[x.name]]]
-            elif x.name in READS:
-                vals = [x.operands[READS[x.name]]]
-            elif x.name in WRITES:
-                vals = [x.operands[WRITES[x.name]]]
-            for r in e[1]:
-                acc.setdefault(r, [None, False])
-            for r in e[2]:
-                acc.setdefault(r, [None, False])[1] = True
-            for v in vals:
-                r = sms._root(v)
-                if acc[r][0] is None:
-                    acc[r][0] = v
-                if first is None:
-                    first = r
-        if first is None:
-            return None
-        self._region_acc[op] = [(r, None, None, w) for r, (_, w) in acc.items()]
-        if units:
-            self._region_units[op] = frozenset(units)
-        v, w = acc[first]
-        return (v, [], None, w)
-
-    def fast_depends(self, ops, access, linear, is_value):
-        """The compiler's block scheduler's `_depends` (self.sms), edge for edge, without its comparison of every pair of
-        accesses of a buffer (compile time only).
-
-        `_apart(a, b)` is true only when both accesses are runs whose bytes `_span` reads, counted from the same
-        value with the same variable terms, and their byte intervals do not meet. So the accesses with one such
-        signature (base, terms) are intervals on one line, and an access
-        depends on (1) every earlier access of its root with another signature, and (2) the earlier ones of its
-        own signature whose interval meets its own -- found by position, not by trying each."""
-        import bisect
-        sms = self.sms
-        index = {o: i for i, o in enumerate(ops)}
-        kind = []
-        for o in ops:
-            acc = access(o)
-            # an opaque op (OPAQUE_DOC) is a barrier here: no access may cross it either way
-            kind.append(("opaque" if self.opaque(o) else "vcix") if sms._is_vcix(o)
-                        else acc if acc else "value" if is_value(o) else "barrier")
-        reads = [sms._uses_in(o, index) - {i} for i, o in enumerate(ops)]
-        preds = [set(r) for r in reads]
-        # an op with regions and a runtime attribute record stay behind every scalar made before them: a later pass
-        # reads one there (schedule_unit_instructions._depends, the same edge)
-        from ....target_independent.mark_runtime_attributes import RECORDS
-        made = []
-        for i, o in enumerate(ops):
-            if len(o.regions) or o.name in RECORDS:
-                preds[i].update(made)
-            elif kind[i] == "value" and sms._scalar(o):
-                made.append(i)
-        memo, last_vcix, last_barrier, since = {}, None, None, []
-        root_of, fresh_of = {}, {}
-
-        def root(v):
-            if v not in root_of:
-                root_of[v] = sms._root(v)
-            return root_of[v]
-
-        def fresh(r):
-            if r not in fresh_of:
-                fresh_of[r] = _is_fresh(r)
-            return fresh_of[r]
-
-        def signature(k):
-            """(signature, start, length) of an access `_apart` can tell from another: its bytes as `_span` reads
-            them, the signature what two runs must share to be compared by their intervals; (None, None, None) of
-            one it cannot read."""
-            if k[2] is None or not k[1]:
-                return None, None, None
-            got = sms._span(k, memo)
-            if got is None:
-                return None, None, None
-            base, terms, start, length = got
-            return (base, terms), start, length
-
-        # by root: [reads, writes] as lists of positions, and per signature per kind the sorted (start, position,
-        # length) triples with the longest length seen.  all_[w]: every access since the barrier, for the
-        # not-fresh rule; shared[w]: those of roots that are not fresh.
-        by_root, shared, all_ = {}, ([], []), ([], [])
-        for i, k in enumerate(kind):
-            if k == "value":
-                continue
-            if last_barrier is not None:
-                preds[i].add(last_barrier)
-            if k in ("barrier", "opaque"):
-                preds[i].update(since)
-                if last_vcix is not None:
-                    preds[i].add(last_vcix)
-                last_barrier, since = i, []
-                by_root, shared, all_ = {}, ([], []), ([], [])
-                continue
-            if k == "vcix":
-                if last_vcix is not None:
-                    preds[i].add(last_vcix)
-                last_vcix = i
-                continue
-            r, w = root(k[0]), k[3]
-            entry = by_root.get(r)
-            if entry is None:
-                entry = by_root[r] = {"all": ([], []), "sig": {}, "nosig": ([], [])}
-            sig, start, length = signature(k)
-            mine = preds[i]
-            for other in ((0, 1) if w else (1,)):
-                if sig is None:
-                    mine.update(entry["all"][other])
-                    continue
-                mine.update(entry["nosig"][other])
-                for s2, per in entry["sig"].items():
-                    if s2 != sig:
-                        mine.update(per[other][1])
-                per = entry["sig"].get(sig)
-                if per is not None:
-                    line, _, longest = per[other]
-                    # earlier runs [c, c+n) that meet [start, start+length): c < start + length and c + n > start
-                    lo = bisect.bisect_right(line, (start - longest[0], float("inf"), 0))
-                    hi = bisect.bisect_left(line, (start + length, -1, 0))
-                    for c, j, n in line[lo:hi]:
-                        if c + n > start:
-                            mine.add(j)
-            if fresh(r):
-                mine.update(shared[1])
-                if w:
-                    mine.update(shared[0])
-            else:
-                for other in ((0, 1) if w else (1,)):
-                    if len(all_[other]) != len(entry["all"][other]):
-                        there = set(all_[other])
-                        there.difference_update(entry["all"][other])
-                        mine.update(there)
-            entry["all"][w].append(i)
-            if sig is None:
-                entry["nosig"][w].append(i)
-            else:
-                per = entry["sig"].get(sig)
-                if per is None:
-                    per = entry["sig"][sig] = (([], [], [0]), ([], [], [0]))
-                line, members, longest = per[w]
-                bisect.insort(line, (start, i, length))
-                members.append(i)
-                longest[0] = max(longest[0], length)
-            if not fresh(r):
-                shared[w].append(i)
-            all_[w].append(i)
-            since.append(i)
-        return kind, preds, reads
-
-    def also(self, op):
-        """The accesses ALSO declares for `op`: (buffer root, low, high or None when unknown, writes); and, for an
-        EFFECTS op, every other buffer operand it has (a gather's offset buffer, say), the whole buffer, read or
-        written as the op states it of that operand (Sched.writes; an operand it states nothing of: written)."""
-        if op in self._region_acc:
-            return list(self._region_acc[op])
-        out = []
-        if op.name in EFFECTS:
-            from .....support.tts_access import is_buffer
-            named = {EFFECTS[op.name]} | {a["buffer"] for a in ALSO.get(op.name, ())}
-            for k, v in enumerate(op.operands):
-                if k not in named and is_buffer(v.type):
-                    out.append((self.sms._root(v), None, None, self.writes(op, k)))
-        for a in ALSO.get(op.name, ()):
-            root = self.sms._root(op.operands[a["buffer"]])
-            writes = self.writes(op, a["buffer"])
-            lo = hi = None
-            try:
-                terms, c = self.sms._linear(op.operands[a["offset"]], {})
-                shape = list(self.ir.ShapedType(op.operands[a["like"]].type).shape)
-                strides = [int(x) for x in self.ir.ArrayAttr(op.attributes[a["strides"]])]
-                if not terms and len(op.operands) == a["plain"] and len(strides) == len(shape) and all(s > 0 for s in shape):
-                    lo, hi = c, c + 1 + sum((n - 1) * abs(s) for n, s in zip(shape, strides))
-            except (KeyError, IndexError, ValueError, TypeError):
-                lo = hi = None      # the range is not known: the access is the whole buffer
-            out.append((root, lo, hi, writes))
+    def unknown_trips(self, op):
+        """The units `op`, a region op, drives in a loop whose trips are not a constant (or under any region op that is
+        no affine.for): the walk of the unit's state (run_unit_ops) takes such a loop as one trip."""
+        out = set()
+        for x in [op] + self.u.walk(op):
+            if len(x.regions) and not (x.name == "affine.for" and self.u.trip_count(x) is not None):
+                out.update(role_of(y)[0] for y in self.u.walk(x) if role_of(y))
         return out
 
-    def also_edges(self, ops, kind, preds):
-        """Order every declared extra access (ALSO) against the earlier accesses of memory it may share, and every
-        ordinary access against the earlier declared ones, when one of the two writes -- unless both are of ONE
-        buffer, state their ranges, and the ranges are apart. Which buffers may share memory is may_alias: the
-        same root, or two roots not proven apart.
-        (Ordinary against ordinary is `_depends`' own work and is not repeated here.)
-        Cost: accesses are kept per root, declared and ordinary apart, and a root's list of the roots it may
-        alias is built once when the root is first met -- an access is compared only with accesses it can
-        depend on, never with a buffer's whole history of ordinary accesses (the old quadratic walk)."""
-        declared, plain_of, alias, roots = {}, {}, {}, []
-        root_of = {}
-        n = 0
+    def unit_edges(self, role, steps, producer_of):
+        """f(i): the ops of the block that op i stays behind by what its unit's Steps (`steps`, program order's) say
+        beyond the cells; asked for each op in program order (order.graph):
+          a pop     the last push it takes from (`producer_of`: with the cells' order it is behind every one);
+          an op that adds to a resource     the unit's ops before it whose Step limits the resource;
+          an op that holds a port of its unit (its Step's interval)     the unit's last op of its role that holds it.
+                    The cells already order the two, through ops of other ports, which wait for nothing: the wait is
+                    an edge of its own (critical.build_graph gives it the interval)."""
+        limits, ports = {}, {}
 
-        def meet(root):
-            if root not in alias:
-                alias[root] = [root]
-                for other in roots:
-                    if self.may_alias(root, other):
-                        alias[root].append(other)
-                        alias[other].append(root)
-                roots.append(root)
-                declared[root], plain_of[root] = [], []
-
-        for i, op in enumerate(ops):
-            mine = self.also(op) if (op.name in ALSO or op.name in EFFECTS or op in self._region_acc) else []
-            k = kind[i]
-            for root, lo, hi, w in mine:
-                meet(root)
-                for other in alias[root]:
-                    for j, lo2, hi2, w2 in declared[other]:
-                        if not (w or w2):
-                            continue
-                        if other == root and lo is not None and lo2 is not None and (hi <= lo2 or hi2 <= lo):
-                            continue
-                        if j not in preds[i]:
-                            preds[i].add(j)
-                            n += 1
-                    for j, w2 in plain_of[other]:
-                        if (w or w2) and j not in preds[i]:
-                            preds[i].add(j)
-                            n += 1
-            # the op's own access as `_depends` reads it (for an EFFECTS op: its declared operand)
-            plain = None
-            if isinstance(k, tuple):
-                v = k[0]
-                if v not in root_of:
-                    root_of[v] = self.sms._root(v)
-                plain = (root_of[v], bool(k[3]))
-                meet(plain[0])
-                for other in alias[plain[0]]:
-                    for j, lo2, hi2, w2 in declared[other]:
-                        if (plain[1] or w2) and j not in preds[i]:
-                            preds[i].add(j)
-                            n += 1
-            for root, lo, hi, w in mine:
-                declared[root].append((i, lo, hi, w))
-            if plain is not None:
-                plain_of[plain[0]].append((i, plain[1]))
-        self.also_added = getattr(self, "also_added", 0) + n
+        def behind(i):
+            r = role.get(i)
+            if not r:
+                return ()
+            out, step, mine = [], steps[i], set(self.cells(r[0], r[1]))
+            for res, d in step["delta"].items():
+                if d > 0:
+                    out += [j for j, _ in limits.get((r[0], res), ())]
+            for res in step["limit"]:
+                # those that share a cell with this one are ordered before it: it stands for them
+                before = limits.get((r[0], res), [])
+                limits[(r[0], res)] = [(j, c_) for j, c_ in before if not c_ & mine] + [(i, mine)]
+            if i in producer_of:
+                out.append(producer_of[i])
+            if step["interval"]:
+                key = (r[0], r[1], step["port"])
+                if key in ports:
+                    out.append(ports[key])
+                ports[key] = i
+            return out
+        return behind
 
     def program_order(self, ops, start):
         """The block's unit ops issued in program order on the unit states `start` ({unit: state}; loops of the
@@ -2769,10 +2496,8 @@ class Sched:
         term = ops.pop() if ops and ops[-1].has_trait(ir.IsTerminatorTrait) else None
         import time
         tick = time.perf_counter()
-        kind, preds, reads = self.depends(ops)
-        tick = self.clock("block: dependencies", tick)
         n = len(ops)
-        unit_ops = [i for i in range(n) if kind[i] == "vcix"]
+        unit_ops = [i for i in range(n) if not len(ops[i].regions) and self.drives_unit(ops[i])]
         role = {i: role_of(ops[i]) for i in unit_ops}
         # Program order from the state the units are in now (the live state the ops are placed from): each unit
         # op's Step -- what it adds / takes (amt), the results it makes, its bind (kept by every order below).
@@ -2809,71 +2534,23 @@ class Sched:
         # Which push a pop's results come from, from the state machines over EVERY state the block is
         # entered with (entry_states walked the function), not from where ops stand.
         producer_of, pops_of, unpopped = self.pair(ops, role, starts, exact=entry_min is not None)
-        pops_by = {}              # (unit, resource) -> its pops in order: what frees room for a blocked push
-        for i in unit_ops:
-            if role[i] and role[i][1] == "pop":
-                for u_, h_, d_ in amt[i]:
-                    if d_ < 0:
-                        pops_by.setdefault((u_, h_), []).append(i)
-                pops_by.setdefault((role[i][0], None), []).append(i)
-        # The unit ops' order is the push/pop rule alone.
-        pure = {i for i in unit_ops if pure_of(ops[i])}
-        for a, b in zip(unit_ops, unit_ops[1:]):
-            if a not in reads[b] and (role[a] or a in pure) and (role[b] or b in pure):
-                preds[b].discard(a)
-        for i in pure:
-            kind[i] = "value"
-        # An op of unknown effects (a "barrier": a loop region_access cannot read, an op in no table) and an opaque op (OPAQUE_DOC) keep their
-        # program order against every unit op that has state -- they may drive a unit themselves. `_depends` puts
-        # every later op behind them, and them behind the unit op right before them; with the unit ops' text order
-        # gone that one edge no longer stands for all of them, so each is put behind the last push, pop and sync of
-        # every unit so far. A pure op has no state (its declaration): it is held by nothing more.
-        # A kept loop read through its body (region_access) is a member of every chain (push, pop, sync) of the units
-        # it drives, and of no other unit's: behind the last push, pop and sync of each before it, and every later
-        # push, pop and sync of each behind it -- those units see their ops in program order, the rest move across it.
-        chains = {}
-        for i in range(n):
-            if kind[i] in ("barrier", "opaque"):
-                preds[i].update(chains.values())
-                continue
-            drives = self._region_units.get(ops[i]) if len(ops[i].regions) else None
-            if drives:
-                preds[i].update(j for k_, j in chains.items() if k_[0] in drives)
-                for u_ in drives:
-                    for r_ in ("push", "pop", "sync"):
-                        chains[(u_, r_)] = i
-                continue
-            if kind[i] != "vcix" or i in pure:
-                continue
-            r = role[i]
-            key = (r[0], r[1])
-            if key in chains:
-                preds[i].add(chains[key])
-            chains[key] = i
-            if r[1] == "push" and (r[0], "sync") in chains:
-                # a push stays behind the unit's sync ops before it (ROLE_DOC): one moved ahead of a sync op could
-                # make the unit refuse it with no pop of this block to free it
-                preds[i].add(chains[(r[0], "sync")])
-            if i in producer_of:
-                preds[i].add(producer_of[i])
-            if i in ref and ref[i]["interval"]:
-                # an op that holds a port of its unit (its Step's interval) is followed on that port by the unit's
-                # next op of its role that holds it. The unit's chain already orders the two; it reaches the later
-                # one through the unit's ops of other ports, which wait for nothing, so the wait is stated as an
-                # edge of its own (critical.build_graph gives it the interval).
-                pk = (r[0], r[1], "port", ref[i]["port"])
-                if pk in chains:
-                    preds[i].add(chains[pk])
-                chains[pk] = i
-        # an async op's dependents wait for it (ROLE_DOC async), whatever the dependence
+        tick = self.clock("block: units in program order", tick)
+        # A unit one of the block's region ops drives an unknown number of times: its state behind that op is not
+        # known, so its ops keep program order in the whole block.
+        self.serial = frozenset(u_ for o in ops if len(o.regions) for u_ in self.unknown_trips(o))
+        g = graph(self.effects, ops, self.is_entry(block), self.unit_edges(role, ref, producer_of))
+        self.graphs.append((block, ops, g))
+        self._quiet = {o: t.quiet for o, t in zip(ops, g.touch)}
+        preds, reads = g.preds, g.reads
+        for t in g.touch:
+            if t.unknown is not None:
+                self.unknown_met[t.unknown] = self.unknown_met.get(t.unknown, 0) + 1
+        # what an op waits for: the results it reads and the transfers it completes (order.py)
         asyn = [async_role(o) is not None for o in ops]
-        needs = [list(reads[i]) + [p for p in preds[i] if asyn[p] and p not in reads[i]] for i in range(n)]
-        dropped = 0
-        self.dropped = dropped
-        succs, users = [[] for _ in range(n)], [[] for _ in range(n)]
+        needs = [list(reads[i]) + sorted(j for j in g.completes[i] if j not in reads[i]) for i in range(n)]
+        tick = self.clock("block: dependencies", tick)
+        users = [[] for _ in range(n)]
         for i in range(n):
-            for p in preds[i]:
-                succs[p].append(i)
             for p in reads[i]:
                 users[p].append(i)
         term_vals = set(term.operands) if term is not None else set()
@@ -2895,9 +2572,48 @@ class Sched:
         # the order is critical.py's two stages: no cycle-by-cycle placement, no register cap, no comparison of
         # the order with program order on the clock.
         return self.place_critical(block, st, ops, term, dict(
-            kind=kind, preds=preds, reads=reads, role=role, ref=ref, amt=amt, made=made, producer_of=producer_of,
+            graph=g, serial=self.serial, holdings=self.holdings(block, ops, g), preds=preds, reads=reads,
+            role=role, ref=ref, amt=amt, made=made, producer_of=producer_of,
             unpopped=unpopped, starts=starts, entry_max=entry_max, regs=regs, escapes=escapes, users=users,
             asyn=asyn, needs=needs, rlat=rlat, prog_peak=prog_peak, unit_ops=unit_ops, tick=tick))
+
+    def is_entry(self, block):
+        """Whether `block` is the first of its function: it runs once, before every other."""
+        f = getattr(block.owner, "operation", block.owner)
+        return f.name == "func.func" and f.regions[0].blocks[0] == block
+
+    # togsim.hpp's cap on the semaphores a program holds (tog/emit_cpp.py _assign_semaphores: a wait frees one)
+    SEMAPHORES = 64
+
+    def holdings(self, block, ops, g):
+        """What the block's order holds of two finite pools (critical.FIELDS lives, pools, amounts): the scratchpad, a
+        buffer from the first op that touches it to the last, as materialize_scratchpad_buffers shares globals --
+        among the buffers of one type -- against the bytes a kernel may claim (Subtarget.spad_budget); and the
+        semaphores, a load's from its issue to its wait (a store signals none in the TOG). Of a function's entry
+        block; in any other, a buffer lives through the loop around it and the order changes neither."""
+        if not self.is_entry(block):
+            return {"lives": [], "pools": {}, "amounts": {}}
+        from .....support.bank_layout import in_scratchpad, lanes_of_shape
+        spans, lives, amounts = {}, [], {("semaphores", ""): 1}
+        for i, mem in enumerate(g.mem):
+            if g.touch[i].life is None:
+                for root in {a.root for a in mem}:
+                    spans.setdefault(root, []).append(i)
+        spad = {root for root in spans if isinstance(root, self.ir.Value) and in_scratchpad(root.type)}
+        for root, at in spans.items():
+            if root in spad and self.is_allocation(root):
+                t = self.ir.MemRefType(root.type)
+                size = self.u.elem_bytes(t.element_type)
+                for d in t.shape:
+                    size *= d
+                kind = str(root.type)
+                amounts[("scratchpad", kind)] = size // max(1, lanes_of_shape(list(t.shape)))
+                lives.append(("scratchpad", kind, at))
+        for i, t in enumerate(g.touch):
+            if t.signals and not len(ops[i].regions) and any(a.writes and a.root in spad for a in t.mem):
+                lives.append(("semaphores", "", [i, g.taken.get(i, len(ops) - 1)]))
+        return {"lives": lives, "amounts": amounts,
+                "pools": {"scratchpad": self.subtarget.spad_budget, "semaphores": self.SEMAPHORES}}
 
     # ---- the placement generic-critical (critical.py) -----------------------------------------------------------
     # The most times a block is ordered again for what the walk of its unit ops found (unit_walk_edges): an
@@ -2911,8 +2627,9 @@ class Sched:
         (`f`), the issue model and the units' declarations -- their Steps in program order (`f["ref"]`), their rates,
         their `ordering`. No unit is named here."""
         import math
+        from .....support.tts_access import is_buffer
         n = len(ops)
-        role, ref, amt, kind = f["role"], f["ref"], f["amt"], f["kind"]
+        role, ref, amt, g = f["role"], f["ref"], f["amt"], f["graph"]
 
         def ceil(x):
             return int(math.ceil(float(x) - 1e-9))
@@ -2922,7 +2639,7 @@ class Sched:
             return max([ceil(a / self.rates(unit)[k]) for k, a in stp["use"].items() if a] + [0])
         m = {k: [None] * n for k in ("kind", "region", "span_cycles", "preds", "reads", "noinst", "const", "cls",
                                      "mops", "lat", "role", "asyn", "async_lat", "push_delay", "holds", "room",
-                                     "ahead",
+                                     "ahead", "boundary", "completes", "cells", "life", "settles",
                                      "producer", "amt", "regs", "escapes", "vt", "load", "store", "mask", "vector",
                                      "result", "assoc")}
         for i, o in enumerate(ops):
@@ -2930,7 +2647,10 @@ class Sched:
             pr = pure_role(o) if not r else None
             ar = async_role(o)
             region = len(o.regions) > 0
-            noinst = o.name in NO_INSTRUCTION
+            t = g.touch[i]
+            noinst = self.no_instruction(o)
+            # a wait issues nothing, but what it waits for has a time: it is a node of the order, of no slot
+            settles = noinst and any(f_ == SEMAPHORE for f_, _, _ in t.keyed)
             stp = ref[i] if r else self.alone(o, pr) if pr else None
             unit = r[0] if r else pr[0] if pr else None
             cls, lat, k = None, 0, 1
@@ -2950,17 +2670,23 @@ class Sched:
             # is asked of the clock for it
             span = 0
             held = self.held_rates(unit, stp) if stp is not None else []
-            m["kind"][i] = kind[i] if isinstance(kind[i], str) else "access"
+            m["kind"][i], m["boundary"][i] = g.kind(i), region or t.unknown is not None
+            m["settles"][i], m["life"][i] = settles, t.life
+            m["completes"][i] = sorted(g.completes[i])
+            m["cells"][i] = [(u_, c_) for (_, u_), c_, _ in (k_ for k_ in t.keyed if k_[0][0] == UNIT)
+                             if c_ is not None]
             m["region"][i], m["span_cycles"][i] = region, span
             m["preds"][i], m["reads"][i] = sorted(f["preds"][i]), sorted(set(f["reads"][i]))
-            # an op that is no instruction and has no operand is a constant: made again at each use
-            m["noinst"][i], m["const"][i] = noinst, noinst and not len(o.operands)
+            # an op that is no instruction, has no operand, touches nothing and makes no buffer is a constant: made
+            # again at each use
+            m["noinst"][i] = noinst and not settles
+            m["const"][i] = (noinst and not len(o.operands) and t.nothing and t.life is None
+                             and not any(is_buffer(x.type) for x in o.results))
             m["cls"][i], m["mops"][i], m["lat"][i] = cls, k, lat
             # A transfer of an argument the graph keeps on chip at no charge (Ctx.kept_on_chip) is no async op of
-            # the order: no engine works for it and the TOG holds no transfer there, so nothing waits for it and
-            # it closes no segment (critical.segments: the reference's block for the same work holds no transfer
-            # and no wait). It stays an op of one slot with its dependences as they are -- what writes the buffer
-            # it reads comes before it, what writes that buffer again after it -- as edges of order.
+            # the order: no engine works for it and the TOG holds no transfer there, so nothing waits for it. It stays
+            # an op of one slot with its dependences as they are -- what writes the buffer it reads comes before it,
+            # what writes that buffer again after it -- as edges of order.
             free = ar is not None and self.ctx.kept_on_chip(o)
             m["role"][i], m["asyn"][i] = (r[0], r[1]) if r else None, ar is not None and not free
             m["async_lat"][i] = ceil(self.async_latency(o)) if (ar and not free) else 0
@@ -2981,6 +2707,7 @@ class Sched:
             m["result"][i] = len(o.results) > 0
             m["assoc"][i] = ACCUMULATES.get(o.name) or (SCALAR_ACCUMULATES.get(o.name) if not vt else None)
         keys = sorted({(a[0], a[1]) for i in amt for a in amt[i]})
+        m.update(f["holdings"])
         m.update(n=n, held0={k_: holds(k_) for k_ in keys}, budget={k_: self.budget(*k_) for k_ in keys},
                  width=int(self.width), valu=self.valu, ports=tuple(self.ports) if self.ports else None,
                  mem=self.vmem, vset_cycles=self.vset_cycles, mem_issue=self.issue.get("mem_issue"),
@@ -3077,6 +2804,9 @@ class Sched:
                     raise critical.Unorderable("the walk of the unit ops still asks for edges after %d rounds"
                                                % self.CRITICAL_ROUNDS)
                 extra |= new
+            over = critical.over_pools(m, res["order"])
+            if over:
+                raise critical.Unorderable("the order would hold " + over)
             order = res["order"]
         except critical.Unorderable as e:
             why, order, res = str(e), list(range(n)), None
@@ -3106,7 +2836,7 @@ class Sched:
             self._dumping = {} if self.dump_dir else None
             self.result_ready = None
             self.vset_before(o, st)
-            w_ = 0.0 if o.name in NO_INSTRUCTION else max([ready_at.get(p, 0.0) - st.t for p in needs[i]] + [0.0])
+            w_ = 0.0 if m["noinst"][i] else max([ready_at.get(p, 0.0) - st.t for p in needs[i]] + [0.0])
             if w_ > 0:
                 st.wait += w_
                 st.t += w_
@@ -3141,9 +2871,9 @@ class Sched:
                                   "exit_vt": list(st.vt) if st.vt else None, "wait": st.wait - before[3],
                                   "nvset": st.nvset - before[2]}
             self._dumping = None
-            if o.name in NO_INSTRUCTION:
-                if any(p in ready_at for p in reads[i]):
-                    ready_at[i] = max(ready_at.get(p, 0.0) for p in reads[i])
+            if m["noinst"][i]:
+                if any(p in ready_at for p in needs[i]):
+                    ready_at[i] = max(ready_at.get(p, 0.0) for p in needs[i])
             elif asyn[i]:
                 ready_at[i] = self.result_ready
             elif self.lul and regs[i] and o.name in LOADS:
@@ -3167,7 +2897,7 @@ class Sched:
                   "median_live": live["median"], "p90_live": live["p90"]}
         report.update((res or {}).get("graph", {}))
         if self.dump_dir:
-            self.dump_block(ops, n, f["kind"], role, amt, regs, escapes, f["preds"], reads, order, dump_init,
+            self.dump_block(ops, n, m["kind"], role, amt, regs, escapes, f["preds"], reads, order, dump_init,
                             dump_unit, dump_region, st.t - t0, st.wait - w0, st.nvset - v0, live["peak"],
                             critical=dict(report, model=critical.model_json(m), stage1=(res or {}).get("stage1"),
                                           B=(res or {}).get("B"), forced_ops=(res or {}).get("forced", []),
@@ -3188,6 +2918,11 @@ class Sched:
                             "vset": st.nvset - v0, "max_outstanding": max_out, "alias_edges_dropped": 0,
                             "peak": peak_here, "prog_peak": f["prog_peak"], "cap": None,
                             "opaque_ops": sum(1 for o in ops if self.holds_opaque(o)),
+                            # ops of unknown effects: nothing crosses them; units a loop of unknown trips drives,
+                            # whose ops keep program order here
+                            "unknown_effects": sum(t.unknown is not None for t in f["graph"].touch),
+                            "units_in_program_order": sorted(f["serial"]),
+                            "holds": {k_: list(v_) for k_, v_ in critical.holds(m, order).items()},
                             "yielded_to_pops": 0, "lift": {self.label(*k_): v_ for k_, v_ in lift.items()},
                             "start": dict(start_held), "critical": report})
 
@@ -3207,7 +2942,7 @@ class Sched:
         dump = {"sig": sig, "n": n, "init": init, "core": dict(self.core),
                 "vset": self.vset, "vset_loop": self.vset_loop, "limit": self.limit,
                 "vector_registers": self.core["vector_registers"],
-                "ops": [{"name": ops[i].name, "kind": kind[i] if isinstance(kind[i], str) else "access",
+                "ops": [{"name": ops[i].name, "kind": kind[i],
                          "cost": self.cost(ops[i]),
                          "vt": vt(i), "role": list(role[i][:2]) if role.get(i) else None,
                          "amt": [list(a) for a in amt.get(i, [])], "regs": regs[i], "escapes": escapes[i],
@@ -3220,7 +2955,7 @@ class Sched:
                          "opaque": self.holds_opaque(ops[i]),
                          # the in-order issue clock: the op's slot class (None: a constant, which takes none) and an
                          # ordinary op's result latency (Sched.result_latency)
-                         "slot": (None if ops[i].name in NO_INSTRUCTION or len(ops[i].regions) else
+                         "slot": (None if self.no_instruction(ops[i]) or len(ops[i].regions) else
                                   "unit" if role.get(i) or pure_role(ops[i]) else self.slot_class(ops[i])),
                          # its micro-ops (Sched.micro_ops; a unit's instruction is one)
                          "mops": (1 if role.get(i) or pure_role(ops[i]) or len(ops[i].regions)
@@ -3261,6 +2996,7 @@ class Sched:
         self.resolve_core()
         self.resolve_pressure()
         self.blocks, self.done_blocks, self.text_orders = [], set(), []
+        self.graphs, self.unknown_met, self.serial, self._quiet = [], {}, frozenset(), {}
         tick = time.perf_counter()
         self.opaque_met = self.check_declared(module)
         self._resources, self._queues, self._res_keys = {}, {}, {}
@@ -3285,6 +3021,7 @@ class Sched:
                 self.block(block, st)
         tick = self.clock("blocks (all)", tick)
         peak, bad = self.verify(module)
+        bad += self.out_of_order()
         tick = self.clock("capacity check", tick)
         check = {"peak": peak, "over": bad}
         fell_back = None
@@ -3304,7 +3041,10 @@ class Sched:
                                "push would wait for a pop that comes after it; a fault; or another bind than "
                                "program order's; or leave it holding results at the function's exit): " + bad[0])
         self.report.setdefault("models", []).append({
-            "capacity_check": check, "also_edges": getattr(self, "also_added", 0),
+            "capacity_check": check,
+            # reasons an op's effects were not known -> ops, and ops the code puts between a transfer and its wait that
+            # conflict with the transfer
+            "unknown_effects": dict(self.unknown_met), "in_flight_conflicts": self.conflicts_in_flight(),
             # the placed order failed the check and program order was put back (why), or None
             "fell_back": fell_back, "policy": self.policy,
             "est_cycles": round(st.t, 1), "est_wait": round(st.wait, 1), "est_vset": st.nvset,
@@ -3331,6 +3071,24 @@ class Sched:
             "issue": dict(self.issue),
             "static_vtype_changes": self.static_vtype_changes,
             "blocks": self.blocks})
+        self.tell(self.report["models"][-1])
+
+    def tell(self, model):
+        """What of a run's report its reader has to know without asking, on the log: an order given up for program
+        order, and why; ops nothing crosses, as their effects are not known; ops that race a transfer."""
+        kept = ([model["fell_back"]] if model["fell_back"] else []) + [
+            b["critical"]["program_order_kept"] for b in model["blocks"] if b["kept_program"]]
+        for why in kept:
+            LOG.warning("generic_sched: program order kept: %s", why)
+        for why, n in sorted(model["unknown_effects"].items()):
+            LOG.warning("generic_sched: %d op(s) keep their place: %s", n, why)
+        units = sorted({u for b in model["blocks"] for u in b["units_in_program_order"]})
+        if units:
+            LOG.warning("generic_sched: unit(s) %s keep program order: a loop of unknown trips drives them",
+                        ", ".join(units))
+        race = model["in_flight_conflicts"]
+        if race:
+            LOG.warning("generic_sched: %d op(s) may touch what a transfer in flight does: %s", len(race), race[0])
 
 
 def run(module, subtarget, report, **kw):

@@ -366,6 +366,7 @@ def _forgotten(state, c):
 
 
 def declare(g):
+    from .. import unitkit
     from ..encoding import encoding
     push, pop = encoding("vcix.iv", 3), encoding("vcix.v.i", 1)
     g.declare_unit({
@@ -382,6 +383,8 @@ def declare(g):
         "rates": lambda c: {("out", u): c.key(BYTES) for u in range(c.key(UNITS_KEY))},
         "start": _start,
         "step": _step,
+        # the pushes share the open tile and the pattern, the pops the output queues' heads
+        "cells": unitkit.FIFO_CELLS,
         "forgotten": _forgotten,
         # a closing push faults or not by the state it meets: an ARBITRARY before-shuffle closing a tile is a fault
         # in start (no pattern set) and taken after a set_pattern (_close -> _pattern_fault)

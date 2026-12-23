@@ -8,7 +8,7 @@ import functools
 import mlir.ir as ir
 
 from .....support.ir_utils import producer
-from ..schedule_unit_instructions import _access, _is_memref, _linear, _root, _scalar, _uses_in  # noqa: F401
+from ..schedule_unit_instructions import _access, _linear, _root, _scalar, _uses_in  # noqa: F401
 
 _DYNAMIC = "dynamic"
 
@@ -22,13 +22,6 @@ def _unit_ops():
 def _is_vcix(op):
     """Whether `op` is a unit instruction: a vcix op, or a unit op to_vcix writes as one (to_vcix.INSTRUCTIONS)."""
     return op.name.split(".", 1)[0] == "vcix" or op.name in _unit_ops()
-
-
-def _is_value(op):
-    """An op that takes no buffer and gives a value, outside the units: it moves wherever its operands are defined."""
-    return (not _is_vcix(op) and not op.regions and len(op.results) > 0
-            and not any(_is_memref(v.type) for v in op.operands)
-            and not any(_is_memref(r.type) for r in op.results))
 
 
 def _span(acc, memo):

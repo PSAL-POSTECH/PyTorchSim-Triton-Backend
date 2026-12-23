@@ -64,9 +64,9 @@ def _first_need(tx, at, order, users):
 
 def _join_whole_loads(transfers, anchors, order):
     """Loads of whole tiles (no chunk_sizes) started in one block before any of them is read are one step's
-    operands: each is waited where the first of them is needed, so compute never overlaps a step's own loads;
-    only a subtiled load overlaps the compute, as a pipeline does. A load that is itself that first read (a
-    gather reading another's indices) starts after it, so it is no operand of that step."""
+    operands: each is waited where the first of them is needed. A load that is itself that first read (a gather
+    reading another's indices) starts after it, so it is no operand of that step. In a block that drives a unit
+    schedule_unit_instructions moves each wait on to what first needs its own load."""
     out, group = list(anchors), []
 
     def close():

@@ -28,13 +28,13 @@ What differs from the reference, and why (each also where it is implemented):
     instruction, one slot);
   - ops that are no instruction (model "noinst": a constant, a register renamed) are not nodes: an edge passes
     through them (switch `no_instruction_nodes`);
-  - a segment is the reference's basic block [N 1 Scope]: ops never cross an op of unknown effects, a region op
-    or the first dependent of an async op (the reference's wait for a transfer, a barrier, may be implicit here),
+  - a segment is the reference's basic block [N 1 Scope]: ops never cross an op of unknown effects or a region op,
     the stages read no edge that leaves the segment, and stage 2 places each on a calendar of its own from cycle
     0. (The reference's other cut, a kSchedulingBarrier INSIDE a block -- one graph for stage 1, stage 2's ranges
     reading each other's cycles [Q 7] -- has no counterpart: no op here is one.) An op of unknown effects is a
-    segment of its own; in the reference the wait that closes a block is the first node of the next one (a
-    source, not critical): here it keeps its place at the head;
+    segment of its own. In the reference the wait for a transfer closes a block too and is the first node of the
+    next; here it is a node like another, of no slot, behind its transfer by the transfer's latency: what shares
+    nothing with the transfer passes it;
   - an op whose unit queues it in front of the port it holds (model "ahead": a matmul's rows in its array's input
     queue) has two cycles: the one it is issued in and the later one its amount is taken from. The op before it on
     that port bounds the second; the first only by the unit's order, and by the queue's depth behind the second.
@@ -73,20 +73,25 @@ EPS = 1e-9
 
 FIELDS = {
     "n": "ops of the block (without its terminator), in program order: index = program position",
-    "kind": "per op: 'value' | 'vcix' | 'barrier' | 'opaque' | 'access' (the dependence analysis' reading)",
+    "kind": "per op: 'value' (it touches nothing) | 'unit' | 'access' | 'unknown' (its effects): order.Graph.kind",
+    "boundary": "per op: it keeps its place and no op crosses it (unknown effects, a region op)",
     "region": "per op: whether it is a region op (a loop kept in the block)",
     "span_cycles": "per op: for a region op, the cycles it takes (0: not known); 0 for any other",
     "preds": "per op: every op it depends on (all earlier in program order)",
     "reads": "per op: the ops whose result it reads (a subset of preds)",
+    "completes": "per op: the async ops it waits for (a subset of preds): the edges that carry their latency",
     "noinst": "per op: it is no instruction (it moves no data): no slot, no latency, no vector configuration",
+    "settles": "per op: it is a wait: no slot of the core, but a node, as what it waits for takes time",
+    "life": "per op: 'first' / 'last' when it only begins / ends buffers' lives, else None",
     "const": "per op: its result is made again at each use (a constant): it holds no register",
     "cls": "per op: its issue class -- None (no instruction, a region op), 'op', 'valu', 'load', 'store', 'unit'",
     "mops": "per op: its micro-ops (a vector op: one a register of its group; a unit's instruction: one)",
     "lat": "per op: cycles from its last micro-op's issue to its result (a load: load-to-use; an ordinary op: its "
            "class's latency; a pop, sync or pure op: its Step's delay and its time on the rates it uses)",
     "role": "per op: None or (unit, 'push' | 'pop' | 'sync')",
+    "cells": "per op: [(unit, cell)] of its unit's state it uses alone: the ops of one cell keep program order",
     "asyn": "per op: an async op (the core issues it and goes on)",
-    "async_lat": "per op: an async op's cycles from its issue to its dependents",
+    "async_lat": "per op: an async op's cycles from its issue to the ops it completes at",
     "push_delay": "per op: a push's cycles from its issue to the readiness of what it gives its pops",
     "holds": "per op: [(rate key, capacity a cycle, amount)] it takes of its unit's rates (an interval: its port)",
     "room": "per op: [(rate key, capacity a cycle)] it waits for room on (those it takes, and its unit's own port)",
@@ -114,6 +119,10 @@ FIELDS = {
     "vset_cycles": "cycles from a vsetvli's issue to the next vector instruction's (None or 1: the next cycle)",
     "on_demand": "the units whose ops are no seeds of the critical order (their declaration's `ordering`)",
     "registers": "vector registers of the core (reported against; decides nothing)",
+    "lives": "[(pool, kind, [ops])]: something held of a finite pool from the first of the ops to the last; things of "
+             "one kind that are not held at once share a place",
+    "amounts": "{(pool, kind): what one place takes of the pool}",
+    "pools": "{pool: the most an order may hold of it, unless program order holds more}",
 }
 
 # name -> (default, what it is). The five distances are the reference's flag defaults [N 6, 7]; they are compiler
@@ -180,20 +189,14 @@ SETTINGS = {
         True, "RESOLVED [A 5, Q 12]: phase D searches the cycle to move an op to with the op's own requirement "
               "still counted where it stands, and removes it only when the op moves. False: taken out first (the "
               "first prototype)"),
-    "async_dependents_close_segment": (
-        True, "a segment ends before the first op that depends on an async op of it. True, the reference's form: "
-              "the wait for a transfer is a barrier that closes the basic block [N 1], so a transfer's latency to "
-              "its dependents is no edge of a block's graph and a transfer is placed by the hoist alone, behind "
-              "the latest start of what it follows [N 3.5]. Here that wait may be implicit (the dependent waits "
-              "on the transfer's buffer); False reads it as an edge inside one segment: the transfer is then as "
-              "urgent as its latency is long and takes every earlier reader of its buffer ahead with it"),
     "async_ops_lead": (
         True, "an async op (the core issues it and goes on: its time runs outside the core) is ordered ahead of the "
               "ops placed since the async op or boundary before it that it does not depend on, the scalars it reads "
-              "with it. Issuing it sooner never delays it, and what stands between two async ops is a piece of "
-              "work of its own to whatever reads the order by them (the tile-operation graph makes a compute node "
-              "of it): an async op the calendar gave a later cycle only for a scalar operand would cut the work it "
-              "is placed in. False: it stays where its virtual cycle put it"),
+              "with it, as far as the finite pools allow (model lives). Issuing it sooner never delays it, and what "
+              "stands between two async ops is a piece of work of its own to whatever reads the order by them (the "
+              "tile-operation graph makes a compute node of it): an async op the calendar gave a later cycle only "
+              "for a scalar operand would cut the work it is placed in. False: it stays where its virtual cycle put "
+              "it"),
     "one_time_line": (
         False, "False, the reference: a segment is a basic block [N 1 Scope] -- every segment of more than two ops "
                "is placed on a calendar of its own from cycle 0, and no cycle of another segment is read (the "
@@ -656,14 +659,14 @@ def build_graph(m, st, extra=()):
     unit's ops; an edge that is also a data edge keeps the flag only when the op reads nothing of the other.
 
     Edge latencies (cycles, whole; one edge a pair, the largest of what applies [N 2 UpdateEdge]):
-      every edge that leaves an async op            its latency (model async_lat)
+      an async op -> an op it completes at          its latency (model async_lat, completes)
       p's result read by i                          span(p) - 1 + lat(p): the cycles its micro-ops take beyond the
                                                     first, then its result's latency [N 2 edge 2, adapted]
       a pop's producer -> the pop                   the push's delay (push_delay) [N 2 edge 3]
-      two ops of a unit (its chains)                the first one's whole cycles on a rate the second waits for
+      two ops of a unit (its cells)                 the first one's whole cycles on a rate the second waits for
                                                     (floor(amount / capacity): ops that share a cycle's capacity
                                                     may issue together)
-      any other (a memory dependence, an op of      setting order_edge_latency: 1, the reference's memory, barrier
+      any other (a shared resource, an op of         setting order_edge_latency: 1, the reference's memory, barrier
       unknown effects)                              and event edges [N 2 edges 1, 5, 6, 7]. (With 0 an op every
                                                     load depends on is at distance 0 of all of them, and the dense
                                                     anchoring of stage 1 spreads through it.)
@@ -680,7 +683,7 @@ def build_graph(m, st, extra=()):
     rset = [set(r) for r in m["reads"]]
     roomk = [set(k for k, _ in m["room"][i]) for i in range(n)]
 
-    kind = m["kind"]
+    kind, completes = m["kind"], [set(c) for c in m["completes"]]
 
     def memory(p, i):
         return (kind[p] == "access" and kind[i] == "access" and p not in rset[i] and prod[i] != p
@@ -689,7 +692,7 @@ def build_graph(m, st, extra=()):
     def lat(p, i, port=None):
         """The edge's latency; `port` (a dict) takes {p: the latency without the rate term} when i waits for
         room on a rate p holds."""
-        if asyn[p]:
+        if asyn[p] and p in completes[i]:
             return int(m["async_lat"][p])
         if p in rset[i]:
             l_ = out[p]
@@ -820,28 +823,16 @@ def capacity_edges(m, E):
     return new
 
 
-def segments(m, G, st):
-    """The block cut into the reference's basic blocks [N 1 Scope], [(is a boundary, [ops])] in program order: an
-    op of unknown effects (kind 'barrier' / 'opaque') and a region op are each a segment of their own and keep
-    their place; the nodes between two are a segment the stages order. Ops that are no nodes are in none.
-
-    With the switch async_dependents_close_segment a segment also ends before the first op, in program order,
-    that depends on an async op of it: that op waits for the async op (the edge of its latency), and the
-    reference's wait for a transfer is a barrier that closes the block (kDmaDone, kDmaDoneWait [N 1 barrier
-    opcodes]) -- what reads a transfer's data, or writes what it still reads, is never in the transfer's block."""
-    cut = set()
-    if st["async_dependents_close_segment"]:
-        for i in range(m["n"]):
-            if G["node"][i] and m["asyn"][i] and G["S"][i]:
-                cut.add(min(G["S"][i]))
+def segments(m, G):
+    """The block cut into the reference's basic blocks [N 1 Scope], [(is a boundary, [ops])] in program order: a
+    boundary op is a segment of its own and keeps its place; the nodes between two are a segment the stages order. Ops
+    that are no nodes are in none. (The reference's wait for a transfer closes its block [N 1 barrier opcodes]; here it
+    is a node like another, behind its transfer by the transfer's latency.)"""
     out, cur = [], []
     for i in range(m["n"]):
         if not G["node"][i]:
             continue
-        if i in cut and cur:
-            out.append((False, cur))
-            cur = []
-        if m["kind"][i] in ("barrier", "opaque") or m["region"][i]:
+        if m["boundary"][i]:
             if cur:
                 out.append((False, cur))
                 cur = []
@@ -1341,7 +1332,7 @@ def order_block(m, st, extra=()):
     from collections import defaultdict
     n = m["n"]
     G = build_graph(m, st, extra)
-    segs = segments(m, G, st)
+    segs = segments(m, G)
     seg = [-1] * n
     for sid, (_, xs) in enumerate(segs):
         for x in xs:
@@ -1353,7 +1344,7 @@ def order_block(m, st, extra=()):
     for sid, (boundary, xs) in enumerate(segs):
         one = st["one_time_line"]
         if boundary:
-            # an op of unknown effects or a region op keeps its place. The reference gives it no cycle [Q 16]; on
+            # a boundary keeps its place. The reference gives it no cycle [Q 16]; on
             # the first prototype's one time line it stands behind everything placed and what it waits for
             x = xs[0]
             if one:
@@ -1383,7 +1374,8 @@ def order_block(m, st, extra=()):
         top = inf["last_cycle"]
     order = with_non_instructions(m, G, real)
     if st["loads_issue_at_their_reader"]:
-        order = loads_lead_readers(m, loads_at_readers(m, G, order))
+        order = loads_lead_readers(m, at_first_need(m, order, m["load"]))
+    order = at_first_need(m, order, m["settles"], last=True)
     if st["async_ops_lead"]:
         order = async_ops_lead(m, G, order)
     if sorted(order) != list(range(n)):
@@ -1460,30 +1452,23 @@ def configurations_adjacent(m, G, order, B):
     return out
 
 
-def loads_at_readers(m, G, order):
-    """`order` with each load that something waits for moved to right before the first op that waits for it
-    (loads_issue_at_their_reader). It only moves later, and no later than that op, so it stays behind
-    everything it depends on; loads moved before the same op keep their order."""
+def at_first_need(m, order, which, last=False):
+    """`order` with each op of `which` that something depends on moved to right before the first op that does: a load
+    (loads_issue_at_their_reader), a wait -- the core stands at it until its transfers have landed, so it stands where
+    their data, or their buffers, are needed. It only moves later, and no later than that op, so it stays behind
+    everything it depends on; those moved before the same op keep their order. `last`: one nothing of the block
+    depends on goes behind every op."""
+    n = len(order)
     pos = {x: k for k, x in enumerate(order)}
-    waits = {}
-    for i in order:
+    lands = {}                  # op that moves -> position of the op it lands before
+    for i in reversed(order):   # its dependents have landed when it is read
+        if which[i] and last:
+            lands.setdefault(i, n)
+        at = lands.get(i, pos[i])
         for p in m["preds"][i]:
-            if m["load"][p]:
-                waits[p] = min(waits.get(p, pos[i]), pos[i])
-    def at(x, seen=()):                                             # the op it lands before: one that stays
-        t = order[waits[x]]
-        return at(t, seen + (x,)) if t in waits and t not in seen else t
-    before = {}
-    for x in order:
-        if x in waits:
-            before.setdefault(at(x), []).append(x)
-    out = []
-    for x in order:
-        if x in waits:
-            continue
-        out += before.get(x, ())
-        out.append(x)
-    return out
+            if which[p]:
+                lands[p] = min(lands.get(p, n), at)
+    return sorted(order, key=lambda x: (lands[x], 0, pos[x]) if x in lands else (pos[x], 1, 0))
 
 
 def registers_held(m, order):
@@ -1534,21 +1519,25 @@ def registers_held(m, order):
 
 def async_ops_lead(m, G, order):
     """`order` with each async op moved up to just behind the last op before it that it must follow: the async op
-    or boundary (an op of unknown effects, a region op) before it -- async ops keep their order -- or the last op
-    it depends on that is work of the core (an instruction with a vector operand or result, a memory access, a
-    unit's op). The scalar ops it depends on that stand behind that point move with it, in their order (switch
-    `async_ops_lead`). An op moves only over ops it has no edge from."""
-    E, n = G["E"], m["n"]
+    or boundary before it -- async ops keep their order -- or the last op it depends on that is work of the core (an
+    instruction with a vector operand or result, a memory access, a unit's op) or a wait. The scalar ops and those
+    that are no instruction it depends on that stand behind that point move with it, in their order (switch
+    `async_ops_lead`). An op moves only over ops it has no edge from.
+    One that begins something held of a finite pool (model lives: a load's buffer, its semaphore) holds it over every
+    op it passes: it passes only as many as leave each pool within what it allows (_Held)."""
+    E = G["E"]
+    held = _Held(m, order)
 
     def before(x):
         return set(m["preds"][x]) | set(E[x])
 
-    def carried(x):      # a scalar value op: it holds no register group and is no access, unit op or boundary
-        return m["kind"][x] == "value" and not m["regs"][x] and not m["role"][x] and not m["asyn"][x]
+    def carried(x):      # a scalar value op or no instruction: it holds no register group and is no wait or boundary
+        return m["noinst"][x] or (m["kind"][x] == "value" and not m["regs"][x] and not m["role"][x]
+                                  and not m["asyn"][x])
 
     out, floor = [], 0   # floor: the position behind the last async op or boundary of `out`
     for x in order:
-        if m["kind"][x] in ("barrier", "opaque") or m["region"][x]:
+        if m["boundary"][x]:
             out.append(x)
             floor = len(out)
             continue
@@ -1557,7 +1546,7 @@ def async_ops_lead(m, G, order):
             continue
         need, at, todo = set(), floor, list(before(x))
         seen = set(todo)
-        where = {y: k for k, y in enumerate(out) if k >= floor}
+        where = {y: k for k, y in enumerate(out[floor:], floor)}
         while todo:
             y = todo.pop()
             if y not in where:
@@ -1570,18 +1559,99 @@ def async_ops_lead(m, G, order):
                         todo.append(z)
             else:
                 at = max(at, where[y] + 1)
+        at = held.lead(x, out, at)
         moved = [y for y in out[at:] if y in need]
         out[at:] = moved + [x] + [y for y in out[at:] if y not in need]
         floor = at + len(moved) + 1
     return out
 
 
+def held_at(m, order):
+    """({(pool, kind): [things held at each position of `order`]}): a thing (model lives) is held from the first of its
+    ops to the last."""
+    pos = {x: k for k, x in enumerate(order)}
+    out = {}
+    for pool, kind, ops in m["lives"]:
+        d = out.setdefault((pool, kind), [0] * (len(order) + 1))
+        d[min(pos[x] for x in ops)] += 1
+        d[max(pos[x] for x in ops) + 1] -= 1
+    for d in out.values():
+        for k in range(1, len(d)):
+            d[k] += d[k - 1]
+        d.pop()
+    return out
+
+
+def holds(m, order):
+    """{pool: (the most `order` holds of it, the most it may)}: the places of every kind -- as many as things of the
+    kind are held at once -- against the pool's size, or program order's when that is more."""
+    def total(o):
+        out = dict.fromkeys(m["pools"], 0)
+        for key, d in held_at(m, o).items():
+            out[key[0]] += max(d) * m["amounts"][key]
+        return out
+    here, program = total(order), total(range(m["n"]))
+    return {p: (here[p], max(size, program[p])) for p, size in m["pools"].items()}
+
+
+def over_pools(m, order):
+    """What `order` holds past a finite pool, in words, or None."""
+    return "; ".join("%d of the %s, which allow %d" % (h, p, most) for p, (h, most) in holds(m, order).items()
+                     if h > most) or None
+
+
+class _Held:
+    """The pools as async_ops_lead moves ops up: per kind the things held at each op, and the most held at once."""
+
+    def __init__(self, m, order):
+        self.m = m
+        self.room = {p: most - h for p, (h, most) in holds(m, order).items()}      # negative: over already
+        at = held_at(m, order)
+        self.at = {key: dict(zip(order, d)) for key, d in at.items()}
+        self.most = {key: max(d) for key, d in at.items()}
+        pos = {x: k for k, x in enumerate(order)}
+        self.begins = {}                                            # op -> {(pool, kind): the things it begins}
+        for pool, kind, ops in m["lives"]:
+            b = self.begins.setdefault(min(ops, key=lambda x: pos[x]), {})
+            b[(pool, kind)] = b.get((pool, kind), 0) + 1
+
+    def lead(self, x, out, at):
+        """The first position from `at` op x may stand at, ahead of out[position:], within the pools; counted as
+        placed there."""
+        begins = self.begins.get(x)
+        if begins:
+            k = len(out)
+            while k > at:
+                y, need = out[k - 1], {}
+                for key, c in begins.items():
+                    more = self.at[key][y] + c - self.most[key]
+                    if more > 0:
+                        need[key] = more
+                ask = {}
+                for (pool, kind), more in need.items():
+                    ask[pool] = ask.get(pool, 0) + more * self.m["amounts"][(pool, kind)]
+                if any(a > self.room[p] for p, a in ask.items()):
+                    break
+                for p, a in ask.items():
+                    self.room[p] -= a
+                for key, more in need.items():
+                    self.most[key] += more
+                for key, c in begins.items():
+                    self.at[key][y] += c
+                k -= 1
+            at = k
+        if at < len(out):
+            for d in self.at.values():
+                d[x] = d[out[at]]
+        return at
+
+
 def loads_lead_readers(m, order):
-    """`order` (its loads right before their first readers: loads_at_readers) with each such load moved ahead of
+    """`order` (its loads right before their first readers: at_first_need) with each such load moved ahead of
     the ops before it, one op at a time, until the ops it passed take as long to issue as the load takes from its
     first micro-op to its value (its micro-ops on the load ports, then its latency): issued in order, the reader
     then finds the value there instead of holding the core for it. A load passes no op it depends on and no op
-    that is a boundary of the order (a region op, an op of unknown effects, a barrier), and none while whose issue
+    that is a boundary of the order, and none while whose issue
     the core's registers (registers_held, with the loads already led over it) have no room for the load's group:
     there it would be stored and read back, which load-at-the-reader exists to avoid. An op's time to issue is the
     least its class allows: its micro-ops over the slots of its class a cycle. Loads led before the same op keep
@@ -1609,7 +1679,7 @@ def loads_lead_readers(m, order):
         deps, g, took, j, at = set(m["preds"][x]), regs[x], 0.0, k - 1, None
         while j >= 0 and took < need - EPS:
             y = order[j]
-            if (y in deps or m["region"][y] or m["kind"][y] in ("barrier", "opaque") or m["asyn"][y]
+            if (y in deps or m["boundary"][y] or m["asyn"][y]
                     or held[j] + more[j] + g > R):
                 break
             if not m["load"][y]:
@@ -1635,7 +1705,9 @@ def loads_lead_readers(m, order):
 def with_non_instructions(m, G, real):
     """`real` (the nodes in their order) with the ops that are no nodes put back: each right before the first op
     that depends on it (so behind everything it depends on: its predecessors' edges were handed to that op); one
-    that no node depends on, right behind the last thing it depends on."""
+    that no node depends on, right behind the last thing it depends on. One that only begins buffers' lives and needs
+    nothing goes to the block's beginning, one that only ends them and that nothing follows to its end, each in program
+    order."""
     n = m["n"]
     if len(real) == n:
         return list(real)
@@ -1656,13 +1728,18 @@ def with_non_instructions(m, G, real):
             dead.append(x)
     for x in reversed(dead):
         slot[x] = max([(-1, 2)] + [(slot[p][0], 2) if G["node"][p] else slot[p] for p in m["preds"][x]])
+    for x in range(n):
+        if m["life"][x] == "first" and not m["preds"][x]:
+            slot[x] = (-1, 0)
+        elif m["life"][x] == "last" and not succs[x]:
+            slot[x] = (len(real), 0)
     return sorted(range(n), key=lambda x: (slot[x], x))
 
 
 # ---- checks and counts (also the offline check's) -------------------------------------------------------------
 def check_order(m, order):
     """Whether `order` is a valid order of the block: a permutation; every op behind each op it depends on and a
-    pop behind its producer; a unit's pushes, pops and sync ops each in program order among themselves; no unit
+    pop behind its producer; the ops of each cell of a unit in program order among themselves; no unit
     resource above its budget at any point (the amounts of program order's Steps). Returns (problems, the most
     each unit resource held)."""
     n = m["n"]
@@ -1680,9 +1757,7 @@ def check_order(m, order):
         bad.append("%d pops are ahead of the push they take from" % pair)
     lastc, chain = {}, 0
     for x in order:
-        r = m["role"][x]
-        if r:
-            key = (r[0], r[1])
+        for key in m["cells"][x]:
             chain += lastc.get(key, -1) > x
             lastc[key] = x
     if chain:
@@ -1745,7 +1820,10 @@ def live_registers(m, order, regs=None):
 # ---- the model as JSON (the block dump; tools/sched_oracle/critical_check.py) ------------------------------------
 def model_json(m):
     """The model as JSON values (rate keys and resource keys by their repr; tuples as lists)."""
-    out = {k: v for k, v in m.items() if k not in ("holds", "room", "held0", "budget", "on_demand", "role", "vt")}
+    out = {k: v for k, v in m.items() if k not in ("holds", "room", "held0", "budget", "on_demand", "role", "vt",
+                                                   "cells", "amounts")}
+    out["cells"] = [[[u, repr(c)] for u, c in x] for x in m["cells"]]
+    out["amounts"] = [[p, k, v] for (p, k), v in sorted(m["amounts"].items())]
     out["holds"] = [[[repr(k), c, a] for k, c, a in h] for h in m["holds"]]
     out["room"] = [[[repr(k), c] for k, c in h] for h in m["room"]]
     out["held0"] = [[u, r, v] for (u, r), v in sorted(m["held0"].items(), key=repr)]
@@ -1764,6 +1842,8 @@ def model_from_json(j):
     m["held0"] = {(u, r): v for u, r, v in j["held0"]}
     m["budget"] = {(u, r): v for u, r, v in j["budget"]}
     m["on_demand"] = set(j["on_demand"])
+    m["cells"] = [[(u, c) for u, c in x] for x in j["cells"]]
+    m["amounts"] = {(p, k): v for p, k, v in j["amounts"]}
     m["role"] = [tuple(r) if r else None for r in j["role"]]
     m["vt"] = [tuple(v) if v else None for v in j["vt"]]
     m["ports"] = tuple(j["ports"]) if j.get("ports") else None
