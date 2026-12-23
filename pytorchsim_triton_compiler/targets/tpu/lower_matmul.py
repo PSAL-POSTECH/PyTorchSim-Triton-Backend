@@ -39,10 +39,13 @@ FORMAT_E5M2 = FORMAT_E4M3 | E5M2_RD
 # The model's keys the lowering reads from the subtarget's coprocessor block: each array's queue size, which
 # the subtarget must state, and its delay in cycles, which it may.
 QUEUE_KEY, DELAY_KEY = "tpu_mxu_queue_entries", "tpu_mxu_delay_cycles"
-# The matrix unit's shape the subtarget must state (the model reads the same keys); the int8 rate only for an
-# int8 dot; the 8-bit floats' rate under word_a_cycle, a word's (4) unless stated.
-REGISTERS_KEY, WORD_KEY, INT8_KEY = MXU_REGISTERS_KEY, "tpu_mxu_word_a_cycle", "tpu_mxu_int8_macs_per_pe"
-FP8_KEY = "tpu_mxu_fp8_rows_a_cycle"
+# The matrix unit's shape the subtarget must state (the model reads the same keys): the registers an operand
+# spans, and a mapping of each operand format to the multiply-accumulates a processing element does a cycle on
+# it. The member a format's rate is read from (the model's MACS_KEYS); a format with none the machine has not.
+REGISTERS_KEY, MACS_KEY = MXU_REGISTERS_KEY, "tpu_mxu_macs_per_pe"
+MACS_MEMBER = {FORMAT_INT8: "int8", FORMAT_E4M3: "fp8", FORMAT_E5M2: "fp8", FORMAT_BF16: "bf16"}
+# The rows that enter an array's line together at most (the model's LINE_ROWS).
+LINE_ROWS = 4
 # Arrays of the unit: with two, a dot's K pairs go to them by twos and one pop takes both sums, or its N pairs by
 # twos where that leaves each array less of the dot (_spread), as the v6e gives each array half the panels.
 UNITS_KEY = "tpu_mxu_units"
@@ -51,7 +54,8 @@ UNITS_KEY = "tpu_mxu_units"
 PUSH_ROWS = 64
 # The array a unit op is for (rd[3:0], a vpop's rs2) and a vpop that adds the next array's rows ([3]).
 ARRAY_ATTR, ADD_ATTR = "array", "add"
-Shape = namedtuple("Shape", "registers word_a_cycle int8_macs fp8_rows", defaults=(4,))
+# The registers of an operand, and {format member: multiply-accumulates a cycle} as the machine states them.
+Shape = namedtuple("Shape", "registers macs")
 
 
 def _stated(subtarget):
@@ -66,41 +70,39 @@ def _stated(subtarget):
 
 
 def _shape(subtarget):
-    """The subtarget's Shape, int8_macs None and fp8_rows 4 when unstated; refused, by key, when the registers or
-    the word are unstated, R is not 1 or 2, an int8 rate not 1 or 2, an 8-bit float's not 2 or 4."""
+    """The subtarget's Shape, its macs the members of MACS_KEY the formats read; refused, by key, when the
+    registers or the mapping are unstated, R is not 1 or 2, the key is no mapping, or R times a member is not 1 to
+    LINE_ROWS rows a cycle (the model's check)."""
     from ...contract.target import TargetError
-    missing = [k for k in (REGISTERS_KEY, WORD_KEY) if k not in subtarget.cp]
+    missing = [k for k in (REGISTERS_KEY, MACS_KEY) if k not in subtarget.cp]
     if missing:
         raise TargetError(f"{subtarget.name}: the coprocessor block does not state {', '.join(missing)}, the "
                           f"matrix unit's shape {NAME} builds the stream for")
-    int8 = int(subtarget.cp[INT8_KEY]) if INT8_KEY in subtarget.cp else None
-    fp8 = int(subtarget.cp.get(FP8_KEY, 4))
-    shape = Shape(int(subtarget.cp[REGISTERS_KEY]), bool(int(subtarget.cp[WORD_KEY])), int8, fp8)
+    stated = subtarget.cp[MACS_KEY]
+    if not isinstance(stated, dict):
+        raise TargetError(f"{subtarget.name}: {MACS_KEY} is {stated!r}, not a mapping of the operand formats "
+                          f"({', '.join(sorted(set(MACS_MEMBER.values())))}) to multiply-accumulates a cycle")
+    shape = Shape(int(subtarget.cp[REGISTERS_KEY]),
+                  {m: int(stated[m]) for m in sorted(set(MACS_MEMBER.values())) if m in stated})
     if shape.registers not in (1, 2):
         raise TargetError(f"{subtarget.name}: {REGISTERS_KEY} is {shape.registers}; an operand is one "
                           f"register or two")
-    if int8 not in (None, 1, 2):
-        raise TargetError(f"{subtarget.name}: {INT8_KEY} is {int8}; an int8 row a cycle is the work of one "
-                          f"or two 16-bit rows")
-    if fp8 not in (2, 4):
-        raise TargetError(f"{subtarget.name}: {FP8_KEY} is {fp8}; 8-bit floats enter at a 16-bit word's rate or a "
-                          f"word of four a cycle")
+    for member, macs in shape.macs.items():
+        if macs < 1 or shape.registers * macs > LINE_ROWS:
+            raise TargetError(f"{subtarget.name}: {MACS_KEY}.{member} is {macs}; {REGISTERS_KEY} "
+                              f"({shape.registers}) times it is 1 to {LINE_ROWS} rows a cycle")
     return shape
 
 
-def _rows_a_cycle(subtarget, shape, fmt, pack):
-    """Rows of `fmt`, `pack` a word, that enter the array a cycle, as the model's rows_a_cycle: a word under
-    word_a_cycle, else a row; int8's tpu_mxu_int8_macs_per_pe times a 16-bit format's, refused unstated; 8-bit
-    floats' tpu_mxu_fp8_rows_a_cycle under word_a_cycle."""
+def _rows_a_cycle(subtarget, shape, fmt):
+    """Rows of `fmt` that enter the array a cycle, as the model's rows_a_cycle: the registers times the format's
+    member of MACS_KEY; refused, by the key and the member, for a format the mapping has no member for."""
     from ...contract.target import TargetError
-    if fmt in (FORMAT_E4M3, FORMAT_E5M2):
-        return shape.fp8_rows if shape.word_a_cycle else 1
-    if fmt != FORMAT_INT8:
-        return pack if shape.word_a_cycle else 1
-    if shape.int8_macs is None:
-        raise TargetError(f"{subtarget.name}: the coprocessor block does not state {INT8_KEY}, the int8 rows a "
-                          f"cycle {NAME} builds an int8 dot's stream for")
-    return (2 if shape.word_a_cycle else 1) * shape.int8_macs
+    member = MACS_MEMBER[fmt]
+    if member not in shape.macs:
+        raise TargetError(f"{subtarget.name}: {MACS_KEY} has no {member}, so the machine's matrix unit takes no "
+                          f"operand of that format, which {NAME} builds a dot's stream for")
+    return shape.registers * shape.macs[member]
 
 
 def run(module, *, subtarget, grid=(), lmul=None, dot_lmul=None, dot_widths=None, **_):
@@ -149,12 +151,13 @@ def run(module, *, subtarget, grid=(), lmul=None, dot_lmul=None, dot_widths=None
         at = dots[group[-1]].operation
         block = [o.operation for o in at.block.operations]
         before = block[block.index(at) - 1] if block.index(at) else None
+        # The inputs' rate; the weights' format, where it is another, is the machine's as well or refused.
+        rates = {fmt: _rows_a_cycle(subtarget, shape, fmt) for fmt in (u.fmt, u.wt.fmt)}
         # At the last dot, where everything the run reads is defined, and at its place (DOT_FILE).
         with places[group[-1]]:
             held = _build_dot([units[i] for i in group], ir.InsertionPoint(at),
                               u.n_parts, u.k_parts, u.inputs,
-                              _lag(vectorlane, u.rows, queue_entries, delay, shape, u.inputs,
-                                   _rows_a_cycle(subtarget, shape, u.fmt, u.pack)),
+                              _lag(vectorlane, u.rows, queue_entries, delay, shape, u.inputs, rates[u.fmt]),
                               held if facts[group[0]].follows else None)
         if group[0] in why:
             _stamp_apart(before, at, why[group[0]])

@@ -42,7 +42,8 @@ def _one_array(name):
 
 MXU = _one_array("tpuv6e")
 V3 = _target.resolve("tpuv3")
-V6E_SHAPE, V3_SHAPE = mxu_pass.Shape(2, True, 2), mxu_pass.Shape(1, False, 1)
+V6E_SHAPE = mxu_pass.Shape(2, {"bf16": 1, "fp8": 1, "int8": 2})
+V3_SHAPE = mxu_pass.Shape(1, {"bf16": 1, "int8": 1})
 SHORT_BF16 = os.path.join(CASES_DIR, "ops", "ops_bf16_matmul_short_tiles.py")  # M 8, N 64, K 64 in two dots of BK 32
 # bf16, two dots of 128 rows a window of B (K = 256, N = 128): one panel each, the same one
 SHARED_B = os.path.join(CASES_DIR, "tile", "tile_gemm_two_dots_one_b.py")
@@ -436,35 +437,38 @@ def a_stated_delay_is_the_target_s_and_an_unstated_queue_is_refused():
 
 
 def an_int8_input_enters_at_the_machine_file_s_int8_rate():
-    """An int8 input's rows enter at the model's rows_a_cycle: four a cycle on the v6e (a 16-bit word's two
-    times tpu_mxu_int8_macs_per_pe 2), one on the v3; other formats a word or a row a cycle as before. An
-    int8 dot on a machine that does not state the rate is refused by the key's name, and a rate of 3."""
+    """An input's rows enter at the model's rows_a_cycle, tpu_mxu_registers times its format's member of
+    tpu_mxu_macs_per_pe: four int8 a cycle on the v6e (2 registers x 2), two bf16 and two 8-bit floats (x 1),
+    one int8 on the v3. An int8 dot on a machine whose mapping has no int8 is refused by the key's and the
+    member's name, and an int8 of 3 on two registers."""
     v6e, v3 = _target.load(MXU), _target.load(V3)
     rate = mxu_pass._rows_a_cycle
-    assert [rate(v6e, V6E_SHAPE, f, p) for f, p in ((mxu_pass.FORMAT_INT8, 4), (mxu_pass.FORMAT_BF16, 2),
-                                                    (mxu_pass.FORMAT_E4M3, 4))] == [4, 2, 4]
-    assert rate(v3, V3_SHAPE, mxu_pass.FORMAT_INT8, 4) == 1
+    assert [rate(v6e, V6E_SHAPE, f) for f in (mxu_pass.FORMAT_INT8, mxu_pass.FORMAT_BF16,
+                                              mxu_pass.FORMAT_E4M3)] == [4, 2, 2]
+    assert rate(v3, V3_SHAPE, mxu_pass.FORMAT_INT8) == 1
     assert mxu_pass._lag(128, 32, 512, 187, V6E_SHAPE, 1, 4) == mxu_pass._lag(128, 16, 512, 187, V6E_SHAPE, 1, 2)
-    unstated = _target.parse(dict(v6e.as_dict(), coprocessor={k: v for k, v in v6e.cp.items()
-                                                       if k != mxu_pass.INT8_KEY}), "<no int8>")
+    macs = v6e.cp[mxu_pass.MACS_KEY]
+
+    def with_macs(said, name):
+        return _target.parse(dict(v6e.as_dict(), coprocessor=dict(v6e.cp, **{mxu_pass.MACS_KEY: said})), name)
+    unstated = with_macs({k: v for k, v in macs.items() if k != "int8"}, "<no int8>")
     said = []
     for sub, shape in ((unstated, mxu_pass._shape(unstated)), (None, None)):
         try:
             if sub is not None:
-                rate(sub, shape, mxu_pass.FORMAT_INT8, 4)
+                rate(sub, shape, mxu_pass.FORMAT_INT8)
             else:
-                mxu_pass._shape(_target.parse(dict(v6e.as_dict(), coprocessor=dict(v6e.cp, **{mxu_pass.INT8_KEY: 3})),
-                                              "<int8 3>"))
+                mxu_pass._shape(with_macs(dict(macs, int8=3), "<int8 3>"))
             said.append(None)
         except _target.TargetError as e:
             said.append(str(e))
-    assert mxu_pass._shape(unstated).int8_macs is None and rate(unstated, mxu_pass._shape(unstated),
-                                                                 mxu_pass.FORMAT_BF16, 2) == 2
-    assert all(s and mxu_pass.INT8_KEY in s for s in said), said
+    assert "int8" not in mxu_pass._shape(unstated).macs and rate(unstated, mxu_pass._shape(unstated),
+                                                                 mxu_pass.FORMAT_BF16) == 2
+    assert all(s and mxu_pass.MACS_KEY in s and "int8" in s for s in said), said
 
 
 def the_shape_is_the_machine_file_s_and_an_unstated_one_is_refused():
-    """The stream follows the machine file's tpu_mxu_registers/word_a_cycle; none, or R 3, is refused."""
+    """The stream follows the machine file's tpu_mxu_registers/tpu_mxu_macs_per_pe; none, or R 3, is refused."""
     assert mxu_pass._shape(_target.load(MXU)) == V6E_SHAPE and mxu_pass._shape(_target.load(V3)) == V3_SHAPE
     v6e = _target.load(MXU)
     said = {}
@@ -475,7 +479,7 @@ def the_shape_is_the_machine_file_s_and_an_unstated_one_is_refused():
             said[name] = None
         except _target.TargetError as e:
             said[name] = str(e)
-    assert said["none"] and "tpu_mxu_registers" in said["none"] and "tpu_mxu_word_a_cycle" in said["none"], said
+    assert said["none"] and "tpu_mxu_registers" in said["none"] and mxu_pass.MACS_KEY in said["none"], said
     assert said["R 3"] and "tpu_mxu_registers is 3" in said["R 3"], said
 
 
