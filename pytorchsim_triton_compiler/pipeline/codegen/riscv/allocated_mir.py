@@ -21,6 +21,39 @@ _SCALAR = re.compile(r"^(ADDI?W?|SUBW?|MUL(H|HU|HSU|W)?|(DIV|REM)U?W?|ANDI?|ORI?
                      r"INIT_UNDEF)$")
 """The operations that touch nothing their operands do not name. One of no kind here stays in place."""
 
+_TWO_WIDTHS = re.compile(r"^PseudoV(W|FW|NSR[AL]|NCLIP|FNCVT)")     # one side is a group twice as wide as the other
+_COMPARE = re.compile(r"^PseudoVMF?(S|EQ|NE|LT|LE|GT|GE)")
+_VECTOR_CLASS = (("vector_div", re.compile(r"^PseudoV(F?R?DIV|REM)")),
+                 ("vector_mul", re.compile(r"^PseudoV(F?W?N?M(UL|ACC|ADD|SAC|SUB)|SMUL|FSQRT)")),
+                 ("vector_reduce", re.compile(r"^PseudoVF?W?RED")),
+                 ("vector_misc", re.compile(r"^(VMV\d|PseudoV(F?[WN]?CVT|[SZ]EXT|F?MV_|F?SLIDE|RGATHER|COMPRESS|ID_))")))
+_SCALAR_CLASS = (("scalar_fp", re.compile(r"^F")), ("scalar_div", re.compile(r"^(DIV|REM)")),
+                 ("scalar_mul", re.compile(r"^MUL")))
+
+
+@functools.lru_cache(None)
+def _operation(op):
+    """(kind of slot, micro-ops, whether its result is its last micro-op's, latency class (scheduler.LATENCY_KEYS), known)
+    of the machine operation `op`. The micro-ops are gem5's: one a register of its group; twice that between two
+    widths, one more for a compare, one a pair of registers for a gather. The scheduler before llc counts one a
+    register for each (Sched.micro_ops): it sees ops, not yet the instructions they become."""
+    lmul = int((re.search(r"_M(\d)(?:_|$)", op) or [0, 1])[1])
+    if _LOAD_STORE.match(op):
+        whole = re.match(r"^V[LS](\d)R", op)
+        return "load", int(whole.group(1)) if whole else lmul, False, None, True
+    if _VSET.match(op):
+        return "vset", 1, False, None, True
+    if _VECTOR.match(op) and not _UNIT.match(op):
+        whole, compare = re.match(r"^VMV(\d)R", op), _COMPARE.match(op)
+        gather = "VRGATHER" in op
+        n = (int(whole.group(1)) if whole else lmul * lmul if gather else 2 * lmul if _TWO_WIDTHS.match(op) else
+             lmul + 1 if compare else lmul)
+        cls = next((c for c, names in _VECTOR_CLASS if names.match(op)), "vector_add")
+        return "valu", n, bool(compare or gather or cls == "vector_reduce"), cls, True
+    scalar = _SCALAR.match(op)
+    cls = next((c for c, names in _SCALAR_CLASS if scalar and names.match(op)), "scalar_int")
+    return "other", 0 if op == "INIT_UNDEF" else 1, False, cls, bool(scalar or _UNIT.match(op))
+
 
 @functools.lru_cache(None)
 def registers(name):
@@ -55,6 +88,7 @@ def _type_bytes(t):
     return {"half": 2, "bfloat": 2, "float": 4, "double": 8, "ptr": 8}.get(t) or int(t[1:]) // 8
 
 
+@functools.lru_cache(None)
 def _constant_address(e):
     """(object, byte) of a global, or of a getelementptr of constants by one index or to a packed struct's field."""
     if re.match(r"^@[\w.$]+$", e):
@@ -69,6 +103,7 @@ def _constant_address(e):
     raise ValueError(e)
 
 
+@functools.lru_cache(None)
 def _access(operand, vlen):
     """(writes, object or None, first byte, bytes or None) of a memory operand, None where it does not say; None for
     one that is no plain access."""
@@ -93,9 +128,9 @@ def _access(operand, vlen):
 
 
 class Instruction:
-    """A line of MIR: what it defines, uses and accesses, the kind of slot it issues on and how many micro-ops it is
-    (gem5's: one a register of its group); `stays` when it may not move."""
-    __slots__ = ("text", "defs", "uses", "memory", "kind", "micro_ops", "late", "stays")
+    """A line of MIR: its operation, what it defines, uses and accesses, the kind of slot it issues on, its micro-ops and latency class
+    (_operation); `pops` when its result comes from a unit; `stays` when it may not move."""
+    __slots__ = ("text", "op", "defs", "uses", "memory", "kind", "micro_ops", "late", "latency_class", "pops", "stays")
 
     def __init__(self, line, vlen):
         self.text = re.sub(r"\bkilled ", "", line)
@@ -104,7 +139,7 @@ class Instruction:
         if not (eq and _DEFS.match(left)):
             left, right = "", body
         head = _OPCODE.match(right)
-        op = head.group(2) if head else ""
+        self.op = op = head.group(2) if head else ""
         self.defs, self.uses, wide = [], [], False
         for side in (left, right):
             for flags, name in REG.findall(side):
@@ -114,30 +149,25 @@ class Instruction:
                     self.defs += regs
                 elif "undef" not in flags and name != "noreg":
                     self.uses += regs
-        self.memory = [_access(o[1:-1], vlen) for o in MEMORY_OPERAND.findall(memory)]
-        lmul = int((re.search(r"_M(\d)(?:_|$)", op) or [0, 1])[1])
-        self.kind, self.micro_ops, self.late = "other", 1, False
-        known = True
-        if _LOAD_STORE.match(op):
-            known = bool(self.memory)
-            whole = re.match(r"^V[LS](\d)R", op)
-            self.kind = "store" if known and self.memory[0] and self.memory[0][0] else "load"
-            self.micro_ops = int(whole.group(1)) if whole else lmul
-        elif _VSET.match(op):
-            self.kind = "vset"
-        elif _VECTOR.match(op) and not _UNIT.match(op):
-            self.kind = "valu"
-            whole = re.match(r"^VMV(\d)R", op)
-            compare = re.match(r"^PseudoVMF?(S|EQ|NE|LT|LE|GT|GE)", op)
-            self.micro_ops = (int(whole.group(1)) if whole else lmul * lmul if "VRGATHER" in op else
-                              2 * lmul if re.match(r"^PseudoV(N|FN|FW|W)", op) else lmul + 1 if compare else lmul)
-            self.late = bool(compare or "VRGATHER" in op or "RED" in op)    # its result is its last micro-op's
-        else:
-            known = bool(_UNIT.match(op) or _SCALAR.match(op))
-        if op == "INIT_UNDEF":
-            self.micro_ops = 0
-        self.stays = (not known or wide or None in self.memory or bool(memory) != bool(_LOAD_STORE.match(op))
+        self.memory = [_access(o[1:-1], vlen) for o in MEMORY_OPERAND.findall(memory)] if memory else []
+        self.kind, self.micro_ops, self.late, self.latency_class, known = _operation(op)
+        self.pops = op.startswith("PseudoSF_VC_V_")
+        accesses = self.kind == "load"
+        if accesses and self.memory and self.memory[0] and self.memory[0][0]:
+            self.kind = "store"
+        self.stays = (not known or wide or None in self.memory or not bool(memory) == bool(self.memory) == accesses
                       or "frame-" in head.group(1) or "x2" in self.defs)
+
+    def works(self):
+        """Whether it is vector work of the program's: not a spill, a reload or an address llc added."""
+        return self.kind in ("valu", "load", "store") and not any(
+            obj and (obj.startswith("%stack.") or obj.endswith(".vspill")) for _, obj, _, _ in filter(None, self.memory))
+
+    def copy(self):
+        new = object.__new__(Instruction)
+        for name in Instruction.__slots__:
+            setattr(new, name, getattr(self, name))
+        return new
 
     def rename(self, defs, uses):
         """Its scalar registers by other names: {register: its new name}, of what it defines and of what it uses."""

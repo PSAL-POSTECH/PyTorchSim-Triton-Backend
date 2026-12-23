@@ -1,5 +1,5 @@
-"""Values llc spilled that need no spill: made again at their readers, as the reference compiler does before it stores
-one. In llc's MIR after its registers are given (allocated_mir):
+"""Values made again at their readers instead of kept or spilled, as the reference compiler does before it stores one.
+In llc's MIR after its registers are given (allocated_mir), whether llc spilled them or not:
 
   a scalar known to be a constant, or the address of a global plus a constant, is made at its readers by one or two
   instructions that read nothing. An unrolled block has an address an access, more than there are registers;
@@ -7,7 +7,8 @@ one. In llc's MIR after its registers are given (allocated_mir):
   stored there, and nothing wrote those bytes since), is loaded from the buffer.
 
 A store to a slot nothing reads any more goes, and so does an instruction whose result nothing reads any more. What the
-registers and the slots hold is followed through one block from its start, where nothing is known."""
+registers and the slots hold is followed through one block from its start, where nothing is known. A value made again
+costs instructions of its own: order_allocated takes a block so changed only where its order is then the shorter."""
 import re
 
 from .allocated_mir import MEMORY_OPERAND, REG, Instruction, registers, split
@@ -15,7 +16,7 @@ from .allocated_mir import MEMORY_OPERAND, REG, Instruction, registers, split
 FIRST_NEW = 32
 """Registers numbered from here on are none of the core's: values made here, still to be given a register."""
 
-_LOAD_GROUP, _STORE_GROUP = re.compile(r"^VL([1248])RE\d+_V$"), re.compile(r"^VS[1248]R_V$")
+_LOAD_GROUP, _STORE_GROUP = re.compile(r"^VL([1248])RE\d+_V$"), re.compile(r"^VS([1248])R_V$")
 _MOVE_GROUP = re.compile(r"^VMV[1248]R_V$")
 _MAKES_SCALAR = ("LUI", "AUIPC", "ADDI", "ADDIW", "ADD", "SLLI")
 _HIGH = re.compile(r"^target-flags\(riscv-pcrel-hi\) (@[\w.$]+)(?: ([+-]) (\d+))?$")
@@ -26,28 +27,35 @@ def _signed(x, bits):
     return (x + (1 << bits - 1)) % (1 << bits) - (1 << bits - 1)
 
 
+def _meet(a, b):
+    """Whether the bytes `a` and `b`, (object, first, how many or None: all), have one in common."""
+    return a[0] == b[0] and (a[2] is None or b[2] is None or (a[1] < b[1] + b[2] and b[1] < a[1] + a[2]))
+
+
 def _vectors(regs):
     return tuple(dict.fromkeys(r for r in regs if re.match(r"^v\d+$", r)))
 
 
 class _Reading:
-    """An instruction, its operation and operands, the frame slot it loads or stores and the bytes it accesses:
-    (object, first byte, bytes), when they are all it accesses and known. `before`: the instructions that make what it
+    """An instruction, its operation and operands, the bytes it accesses (object, first byte, bytes) when they are all it
+    accesses and known, and those bytes again as `slot` when it loads or stores a scalar of the frame. `before`: the instructions that make what it
     reads; `drops`: it only makes a scalar, and goes when nothing reads that; `reads_spill`: it takes an address in the
     spill area, and which bytes it reads is not known."""
 
-    def __init__(self, i):
+    def __init__(self, i, vlen):
         self.i, self.before, self.reads_spill = i, [], False
-        body, _, memory = i.text.strip().partition(" :: ")
-        m = re.match(r"^(?:[a-z][a-z-]* )*([A-Z]\w*)(?: (.*))?$", body.partition(" = ")[2] or body)
-        self.op, self.operands = (m.group(1), split(m.group(2) or "")) if m else ("", [])
-        slot = re.search(r"%stack\.\d+", memory)
-        self.slot = slot.group(0) if slot and self.op in ("LD", "SD") and not i.stays else None
-        self.drops = not i.stays and (self.op in _MAKES_SCALAR or (self.op == "LD" and self.slot is not None))
+        self.op, self.operands = i.op, []
         one = i.memory[0] if len(i.memory) == 1 else None
         self.place = one[1:] if one and one[1] is not None and one[3] is not None else None
-        self.loads = bool(self.place and not i.stays and _LOAD_GROUP.match(self.op))
-        self.stores = bool(self.place and not i.stays and _STORE_GROUP.match(self.op))
+        self.slot = self.place if self.place and self.place[0].startswith("%stack.") and self.op in ("LD", "SD") and (
+            not i.stays) else None
+        self.drops = not i.stays and (self.op in _MAKES_SCALAR or (self.op == "LD" and self.slot is not None))
+        whole = self.place and not i.stays and (_LOAD_GROUP.match(self.op) or _STORE_GROUP.match(self.op))
+        whole = bool(whole) and self.place[2] == int(whole.group(1)) * vlen // 8
+        if self.drops or self.slot or whole or _MOVE_GROUP.match(self.op):
+            body = i.text.partition(" :: ")[0]
+            self.operands = split(body[body.index(self.op, body.find(" = ") + 1) + len(self.op):])
+        self.loads, self.stores = whole and self.op.startswith("VL"), whole and self.op.startswith("VS")
 
     def memory_operand(self):
         """Its memory operand, as a load's."""
@@ -57,7 +65,7 @@ class _Reading:
 
 class _Known:
     """What is held at a point of a block. A scalar: (global or "", byte). A register group, and the bytes of a buffer:
-    the number of the value they hold."""
+    the number of the value they hold. A frame slot, by its bytes: the scalar in it."""
 
     def __init__(self, spill):
         self.spill, self.scalar, self.slot, self.high = spill, {}, {}, {}
@@ -111,17 +119,18 @@ class _Known:
     def after(self, r, made):
         """What is held once the instruction read as `r`, whose scalar result is `made`, is done."""
         i, group, to = r.i, None, _vectors(r.i.defs)
-        if r.loads:
+        if r.loads:         # the group the instruction names, whatever wider one it also states it touches
+            to = _vectors(registers(REG.search(i.text).group(2)))
             group = self.value(self.memory, r.place)
         elif r.stores:
-            group = self.value(self.group, _vectors(i.uses))
+            group = self.value(self.group, _vectors(registers(REG.search(r.operands[0]).group(2))))
         elif _MOVE_GROUP.match(r.op):
             to = _vectors(registers(REG.search(i.text).group(2)))
             group = self.group.get(_vectors(registers(REG.search(r.operands[0]).group(2))))
         stored = self.of(r.operands[0]) if r.op == "SD" and r.slot else None
         for d in i.defs:
             self.scalar.pop(d, None)
-        if to:
+        if _vectors(i.defs):
             self.group = {regs: v for regs, v in self.group.items() if not set(regs) & set(i.defs)}
         if i.stays and re.search(r"CALL|TAIL", r.op):
             self.scalar, self.group = {}, {}
@@ -135,8 +144,9 @@ class _Known:
         elif group is not None:
             self.group[to] = group
         if "%stack." in i.text and r.op != "LD":
-            for slot in re.findall(r"%stack\.\d+", i.text):
-                self.slot.pop(slot, None)
+            touched = re.findall(r"%stack\.\d+", i.text)
+            self.slot = {s: v for s, v in self.slot.items() if s[0] not in touched or (
+                r.slot and not _meet(s, r.slot))}
             if stored is not None:
                 self.slot[r.slot] = stored
         if made is not None:
@@ -178,16 +188,17 @@ class _Maker:
         """The register group `r` loads, loaded from `place` instead."""
         code, reg = self.scalar(place[:2])
         left, wide = r.i.text.partition(" = ")[0], _LOAD_GROUP.match(r.op).group(1)
-        new = _Reading(Instruction(f"{left} = VL{wide}RE8_V ${reg} :: {operand}", self.vlen))
+        new = _Reading(Instruction(f"{left} = VL{wide}RE8_V ${reg} :: {operand}", self.vlen), self.vlen)
         new.before = code
         return new
 
 
 def _made_at_readers(instructions, maker, spill):
-    """The instructions of a block (_Reading), what is known made again before each that reads it: but for a scalar in
-    its register since before the last instruction that stays, which is there to read at once."""
-    now, out, operand, recent = _Known(spill), [], {}, set()
-    for r in map(_Reading, instructions):
+    """(the instructions of a block (_Reading) as they are; they again, what is known made before each that reads it: but
+    for a scalar in its register since before the last instruction that stays, which is there to read at once)."""
+    now, given, out, operand, recent = _Known(spill), [], [], {}, set()
+    for r in (_Reading(i.copy(), maker.vlen) for i in instructions):
+        given.append(r)
         made, place = now.made(r), now.elsewhere(r)
         reads = {} if r.i.stays or made is not None else {
             u: now.scalar[u] for u in dict.fromkeys(r.i.uses) if u in now.scalar and u in recent}
@@ -206,16 +217,17 @@ def _made_at_readers(instructions, maker, spill):
                 r.before += code
             r.i.rename({}, to)
         out.append(r)
-    return out
+    return given, out
 
 
 def _read_by_something(readings, live):
     """`readings` less the instructions that only make a scalar nothing reads; `live`: the registers read after them."""
-    out = []
+    out, live = [], set(live)
     for r in reversed(readings):
-        if r.drops and not live & set(r.i.defs):
+        if r.drops and live.isdisjoint(r.i.defs):
             continue
-        live = (live - set(r.i.defs)) | set(r.i.uses)
+        live.difference_update(r.i.defs)
+        live.update(r.i.uses)
         out.append(r)
     return out[::-1]
 
@@ -228,12 +240,13 @@ def _stores_read(readings, spill, after):
     for r in reversed(readings):
         slot = r.op == "SD" and r.slot
         if slot or (r.stores and r.place[0] == spill):
-            obj, at, size = (r.slot, 0, None) if slot else r.place
-            if not any(o == obj and (size is None or n is None or (start < at + size and at < start + n))
-                       for o, start, n in live):
+            obj, at, size = r.place
+            if not any(_meet(r.place, other) for other in live):
                 continue
-            live = {(o, start, n) for o, start, n in live if not (o == obj and (
-                size is None or (n is not None and at <= start and start + n <= at + size)))}
+            live = {(o, start, n) for o, start, n in live if not (
+                o == obj and n is not None and at <= start and start + n <= at + size)}
+        elif r.slot:
+            live.add(r.slot)
         else:
             live.update((o, 0, None) for o in re.findall(r"%stack\.\d+", r.i.text))
             if r.reads_spill or (spill in r.i.text and r.op != "AUIPC"):
@@ -243,13 +256,17 @@ def _stores_read(readings, spill, after):
 
 
 def rematerialize(blocks, function, vlen):
-    """`blocks` ({number: (live-ins, successors, instructions)}) of `function` with what need not be spilled made again;
-    the scalars made are in registers from FIRST_NEW on. The instructions given are changed."""
+    """{block: its instructions with what need not be kept made again}, of the `blocks` ({number: (live-ins, successors,
+    instructions)}) of `function` this changes; the scalars made are in registers from FIRST_NEW on. The instructions
+    given are as they were, and either form of a block may stand beside either form of another."""
     spill, maker = f"@{function}.vspill", _Maker(function, vlen)        # llc's spill area of vector registers
-    read = {b: _read_by_something(_made_at_readers(ins, maker, spill), set().union(*(blocks[s][0] for s in successors)))
-            for b, (_, successors, ins) in blocks.items()}
-    # behind a block that has a successor, whatever any block reads that it has not written may be read
-    entering = set().union(*(_stores_read(readings, spill, ())[1] for readings in read.values()))
-    kept = {b: _stores_read(readings, spill, entering if blocks[b][1] else ())[0] for b, readings in read.items()}
-    return {b: (live, successors, [i for r in kept[b] for i in (*r.before, r.i)])
-            for b, (live, successors, _) in blocks.items()}
+    both = {b: _made_at_readers(ins, maker, spill) for b, (_, _, ins) in blocks.items()}
+    # behind a block that has a successor, whatever any block as given reads that it has not written may be read
+    entering = set().union(*(_stores_read(given, spill, ())[1] for given, _ in both.values()))
+    out = {}
+    for b, (_, successors, ins) in blocks.items():
+        made = _read_by_something(both[b][1], set().union(*(blocks[s][0] for s in successors)))
+        made = _stores_read(made, spill, entering if successors else ())[0]
+        if len(made) < len(ins) or any(r.before for r in made):
+            out[b] = [i for r in made for i in (*r.before, r.i)]
+    return out
