@@ -264,8 +264,9 @@ void anchorDot(DotOp dot, unsigned lanes, bool turned) {
 }
 
 // The layout an anchor already fixed for v: the product of a pytorchsim.dot that reaches v through
-// elementwise ops of v's shape, when exactly one such layout does.
-Attribute anchoredLayout(Value v) {
+// elementwise ops of v's shape, when exactly one such layout does. With `reshapes`, through a tt.reshape
+// too, in the layout the reshape carries the product's to.
+Attribute anchoredLayout(Value v, bool reshapes = false) {
   auto shape = cast<RankedTensorType>(v.getType()).getShape();
   Attribute found;
   bool clash = false;
@@ -283,6 +284,16 @@ Attribute anchoredLayout(Value v) {
       } else {
         work.push_back(cvt.getSrc());
       }
+      continue;
+    }
+    if (auto view = dyn_cast<ReshapeOp>(def); view && reshapes && !view.getAllowReorder()) {
+      Attribute src = anchoredLayout(view.getSrc(), reshapes), enc;
+      auto *infer = src ? dyn_cast<DialectInferLayoutInterface>(&src.getDialect()) : nullptr;
+      if (!infer || failed(infer->inferReshapeOpEncoding(view.getSrc().getType().getShape(), src, shape, enc,
+                                                         /*allowReorder=*/false, std::nullopt)))
+        continue;
+      clash = found && found != enc;
+      found = enc;
       continue;
     }
     if (!def->hasTrait<OpTrait::Elementwise>())
@@ -498,7 +509,22 @@ void anchorReduce(ReduceOp red, unsigned lanes, unsigned groupBits,
   Attribute enc = t.getEncoding();
   SmallVector<int> on = laneDims(t);
   bool keep = false;
-  if (foldsAcrossLanes(red, unit)) {
+  // A reduce off the dim a dot laid across the lanes reads the product as the dot made it, when that dim
+  // fills as many lanes as the layout the reduce came with: each lane folds what it holds, and nothing moves.
+  if (Attribute product = anchoredLayout(red.getOperand(0), /*reshapes=*/true)) {
+    SmallVector<int> at = laneDims(t.cloneWithEncoding(product));
+    int64_t rows = 1;
+    for (int d : on)
+      if (d != axis)
+        rows *= shape[d];
+    if (at.size() == 1 && at[0] != axis && !(on.size() == 1 && on[0] == at[0]) &&
+        std::min<int64_t>(shape[at[0]], lanes) >= std::min<int64_t>(rows, lanes)) {
+      enc = product;
+      on = at;
+      keep = true;
+    }
+  }
+  if (!keep && foldsAcrossLanes(red, unit)) {
     Attribute made = madeLayout(red.getOperand(0));
     for (Attribute a : {made, enc}) {
       if (!a || keep)
