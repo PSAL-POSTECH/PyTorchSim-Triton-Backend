@@ -77,10 +77,11 @@ def _from_scalars(v):
 
 def _choose_widths(func, vlen, lmul):
     """Each marked loop's width: the fewest trips at most its cap (its LMUL, _loop_lmul, and its
-    register bound, _register_bound), a width dividing its step when one gives them, else the cap and
-    the remainder one tail trip (_apply_width)."""
+    register bound, _register_bound), a width dividing its step when one gives them, else the cap and the remainder
+    one tail trip (_apply_width); one loop at a width dividing its step where it reads whole pops of a dot's result,
+    which the matmul lowering then hands it at its pops."""
     from mlir.ir import IntegerAttr
-    widths = []
+    widths, dots = [], _get_dot_rows(func, vlen)
     for lp in [o for o in walk(func.operation)
                if o.name == "affine.for" and VECTOR_LOOP in o.attributes]:
         body = lp.regions[0].blocks[0]
@@ -92,9 +93,26 @@ def _choose_widths(func, vlen, lmul):
         cap = max(1, (vlen * bound) // widest)
         v = max(d for d in range(1, min(step, cap) + 1) if step % d == 0)
         if -(-step // v) > -(-step // cap):
-            v = cap
+            rows = _get_read_rows(body, dots)
+            whole = min(step & -step, 1 << (cap.bit_length() - 1))
+            v = whole if rows and step % cap and whole % rows == 0 else cap
         widths.append(_Width(lp, step, widest, v, step % v))
     return widths
+
+
+def _get_dot_rows(func, vlen):
+    """{the scratchpad buffer of a dot's result: the rows of it one pop of the matrix unit writes}."""
+    from mlir.ir import MemRefType
+    from ....dialect.pytorchsim import view_root
+    return {view_root(o.operands[2]): vlen // elem_bits(MemRefType(o.operands[0].type).element_type)
+            for o in walk(func.operation) if o.name == "pytorchsim.dot"}
+
+
+def _get_read_rows(body, dots):
+    """The rows a pop writes of the dot's result `body` reads; None when it reads none."""
+    from ....dialect.pytorchsim import view_root
+    return next((dots[r] for o in walk_ops(body) if name_of(o) == "affine.vector_load"
+                 for r in [view_root(op_of(o).operands[0])] if r in dots), None)
 
 
 def _get_widest_bits(body, step):

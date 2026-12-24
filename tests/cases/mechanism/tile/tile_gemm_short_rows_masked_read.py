@@ -47,5 +47,5 @@ SPEC = KernelSpec(
     constexprs={"M": M, "K": K, "N": N},
     args=[Arg("a", IN, "bfloat16", (M, K)), Arg("b", IN, "bfloat16", (K, N)), Arg("c", OUT, "float32", (M, N))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=1e-3, atol=1e-3,
-    expect_ir={"passes/3-target-specific/04-tpu-lower-dot.mlir": {"vector.insert_strided_slice": 0}},
+    expect_ir={"passes/3-target-specific/05-tpu-lower-dot.mlir": {"vector.insert_strided_slice": 0}},
 )

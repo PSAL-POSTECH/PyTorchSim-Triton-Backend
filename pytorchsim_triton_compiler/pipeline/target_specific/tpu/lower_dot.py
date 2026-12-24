@@ -17,8 +17,10 @@ from . import pack as lib_pack  # noqa: E402
 from . import mxu  # noqa: E402
 from .to_vcix import E5M2_RD  # noqa: E402
 from .legalize_float_types import FP8_OPERAND_ATTRS  # noqa: E402
-from .pytorchsim_tpu import MxuMatmulOp, MxuPopOp, MxuPrepMskOp, MxuPrepOp, MxuPushOp, MxuPushXposeOp  # noqa: E402
-from ....support.bank_layout import bank_view  # noqa: E402
+from .pytorchsim_tpu import (  # noqa: E402
+    MiscPackOp, MiscUnpackHiOp, MiscUnpackLoOp, MxuMatmulOp, MxuPopOp, MxuPrepMskOp, MxuPrepOp, MxuPushOp,
+    MxuPushXposeOp)
+from ....support.bank_layout import bank_layout, bank_view  # noqa: E402
 from ....support.ir_utils import array_kind, build_trip_loop, const_index, elem_bits, transfer_read, transfer_write, zero_of
 from ....support.vcix import bitcast, i64 as a64  # noqa: E402
 from ....support.passes import pass_name  # noqa: E402
@@ -114,6 +116,7 @@ def run(module, *, subtarget, grid=(), lmul=None, **_):
     facts = [_facts(o, dots[i - 1] if i else None, vectorlane, w, grid)
              for i, (o, w) in enumerate(zip(dots, widths))]
     dead = mxu.dead_initializers([f.init for f in facts if f.init is not None])
+    dead += [nest for o, f in zip(dots, facts) for nest in _fills_past_live(o, f.live[1], vectorlane)]
     units = []
     arrays = int(subtarget.cp.get(UNITS_KEY, 1))
     for o, w, f, h in zip(dots, widths, facts, hoisted):
@@ -128,8 +131,8 @@ def run(module, *, subtarget, grid=(), lmul=None, **_):
         before = block[block.index(at) - 1] if block.index(at) else None
         # At the last dot, where everything the run reads is defined.
         held = _build_dot([units[i] for i in group], _walk_batch(u, ir.InsertionPoint(at)),
-                          u.n_parts, u.k_parts, u.inputs,
-                          _lag(vectorlane, u.rows, queue_entries, delay, shape, u.inputs, u.pack),
+                          u.n_parts, u.k_parts, u.half or u.inputs,
+                          _lag(vectorlane, u.rows, queue_entries, delay, shape, u.half or u.inputs, u.pack),
                           held if facts[group[0]].follows else None)
         if u.batch > 1:
             held = None
@@ -157,8 +160,8 @@ def _walk_batch(u, ip):
 
 
 def _group(op, lanes, vlen, queue, lmul, regs):
-    """The LMUL of `op`'s push, input and pop groups: the widest up to `lmul` the unit and M take whose
-    stream fits the vector registers."""
+    """The LMUL of `op`'s push, input and pop groups: the widest up to `lmul` the unit and M take whose stream fits the
+    vector registers, of those that run the loop after `op` at the pops when any does (one register too)."""
     from ....contract.machine import ISA_MAX_LMUL, VECTOR_REGISTERS
     A, C = op.operands[0], op.operands[2]
     elt, acc_elt = ir.MemRefType(A.type).element_type, ir.MemRefType(C.type).element_type
@@ -168,7 +171,7 @@ def _group(op, lanes, vlen, queue, lmul, regs):
     streams = (1 + upper * (K > lanes)) + (1 + upper * (N > lanes)) + 1
     fits = []
     got = lmul
-    while got > 1:
+    while got:
         words = vlen * got // 32
         rows = words * pack
         if rows <= lanes and rows <= queue and rows // 2 < M:
@@ -183,9 +186,10 @@ def _group(op, lanes, vlen, queue, lmul, regs):
             except mm.ArrayRefusal:
                 pass
         got //= 2
+    with_walk = [w for w, at_pops in fits if at_pops]
+    fits = [f for f in fits if f[0] > 1]
     if not fits:
         return 1
-    with_walk = [w for w, at_pops in fits if at_pops]
     return with_walk[0] if with_walk and mxu.epilogue_loop(op) is not None else fits[0][0]
 
 
@@ -217,7 +221,7 @@ def _stamp_apart(before, at, reason):
 
 def _plan(u):
     """What a dot's stream is but for its A, C and what follows C."""
-    return (u.M, u.K, u.rows, u.inputs, u.last_rows, u.k_rows, u.fmt, u.n_parts, u.k_parts)
+    return (u.M, u.K, u.rows, u.inputs, u.half, u.last_rows, u.k_rows, u.fmt, u.n_parts, u.k_parts)
 
 
 def _apart(before, op, ub, uo, dead):
@@ -342,6 +346,15 @@ def _live_tiles(op, lanes, reach, known):
     return n_live, k_live
 
 
+def _fills_past_live(op, k_live, lanes):
+    """The fills of A's K tiles past the `k_live` the dot computes (_live_tiles), which nothing reads."""
+    A = op.operands[0]
+    if k_live >= -(-mm.get_mnk(op)[2] // lanes) or mxu.buffer_root(A) == mxu.buffer_root(op.operands[1]):
+        return []
+    strides, offset = bank_layout(A)
+    return mxu.unread_stores(op, A, offset + k_live * strides[0])
+
+
 def _follows(before, op):
     """Whether `op` runs straight after the dot `before` with the same weights: the next matmul of
     its block, B the same buffer, and nothing between that writes it. The unit then still holds
@@ -353,6 +366,16 @@ def _follows(before, op):
     if mxu.buffer_root(a) != mxu.buffer_root(b) or a.type != b.type or _k_bound(before) != _k_bound(op):
         return False
     return mxu.used_between(b, before.operation, op.operation, writes=True) is None
+
+
+def _ends_in_bf16_cast(epi):
+    """Whether what the epilogue stores is an f32 value it makes, rounded to bf16 for the store alone."""
+    if epi.d is None or not len(epi.body):
+        return False
+    o = epi.body[-1]
+    return (o.name == "arith.truncf" and o.results[0] == epi.stored and len(list(epi.stored.uses)) == 1
+            and isinstance(ir.VectorType(o.results[0].type).element_type, ir.BF16Type)
+            and isinstance(ir.VectorType(o.operands[0].type).element_type, ir.F32Type))
 
 
 def _read_after(op, buf, skip):
@@ -595,10 +618,33 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
     # The sum's last write to C is left out when nothing after the dot reads C but its epilogue,
     # which takes the sum at the pops: C would hold what nobody reads.
     u.c_read_after = u.epi is None or _read_after(op, C, u.epi.nest)
-    # The store of what the dot made goes out an N pair at a time, as each pair's last pops land.
+    # An epilogue whose f32 value is rounded to bf16 for its store goes through the unit's pack: two registers of one N
+    # tile, end to end in the buffer, rounded and packed two to a word -- the v6e's vpack -- and stored as
+    # words, so the casts take no 16-bit vtype and a pop run no vsetvli each way (see _build_pops).
+    u.dpack, u.unpacks = None, []
+    if u.epi is not None and rows == 2 * words and _ends_in_bf16_cast(u.epi):
+        with ip:
+            u.dpack = lib_pack.pack(u.epi.d.value, op)
+            u.unpacks = [(loaded, lib_pack.pack(x.value, op)) for loaded, x in mxu.widened_inputs(u.epi)
+                         if lib_pack.whole_words(x.value)]
+    # The store of what the dot made goes out an N pair at a time, as each pair's last pops land; that of a walk
+    # which maps each row goes out whole, for cut into one an N pair it ran slower.
     u.split = _SplitStore.of(op, u.epi.d.value if u.epi is not None and u.epi.d is not None
                              else C, u.epi, lanes)
+    if u.epi is not None and u.epi.reduce is None and u.epi.prelude:
+        u.split = None
     u.n_parts, u.k_parts, u.n_live = n_parts, k_parts, n_live
+    # A dot of one panel leaves an array idle: both take the panel, array 1 the second half of the inputs.
+    u.half = 0
+    if (arrays > 1 and inputs > 1 and pairs_total == 1
+            and sum(part[1] for part in n_parts) == 1 and not n_parts[0][4] and not k_parts[0][4]):
+        u.half = -(-inputs // 2)
+    elif arrays > 1:
+        plain = [p + (False,) for p in _pairs(k_live, u.k_rows, lanes, regs)]
+        panels = sum(p[1] for p in plain)
+        if (len(n_parts) == 1 and n_parts[0][1] == 1 and not n_parts[0][4] and panels % 2
+                and -(-inputs // 2) >= regs * lanes // u.wt.rows and panels * -(-inputs // 2) < pairs_total * inputs):
+            u.k_parts, u.half = plain, -(-inputs // 2)
     # The epilogue's rows the pops are in (mxu.Row), by in-lane row: opened before a pair's first
     # last pops, closed after its last.
     u.open = {}
@@ -832,6 +878,8 @@ def _build_dot(us, ip, n_parts, k_parts, inputs, lag, held=None):
         return n_groups[i][2]
 
     def short(v):
+        if u.half:
+            return tuple(live for _, _, live in _halves(u, v % inputs))
         return u.short(v % inputs)
 
     k_pairs = [(first + u.regs * (2 if dual else 1) * t, upper, rows, dual)
@@ -839,7 +887,7 @@ def _build_dot(us, ip, n_parts, k_parts, inputs, lag, held=None):
 
     def staged(i, q):
         """What K pair `q` of N pair `i` stages: its tiles, their rows and its format."""
-        return (n_tile_of(i), n_upper_of(i), n_dual_of(i)) + k_pairs[q] + (u.fmt, u.K)
+        return (n_tile_of(i), n_upper_of(i), n_dual_of(i)) + k_pairs[q] + (u.fmt, u.K, bool(u.half))
     reuse = held is not None and held == staged(0, 0)
 
     def plan(i, q):
@@ -1019,7 +1067,10 @@ def _build_dot(us, ip, n_parts, k_parts, inputs, lag, held=None):
                 _open_rows(us[d], ip, n_tile_of(n_b) + off, n_upper_of(n_b))
         d_ip, row, close = _pop_loop(ip, b_lo % per - d * inputs, b_hi - b_lo, us[d])
         with d_ip:
-            for array, off in offsets:
+            for array, m_off, live in _halves(u, b_lo % per - d * inputs):
+                _build_pops(us[d], const_index(n_tile_of(n_b)), _plus(row, m_off), n_upper_of(n_b), k_b == 0,
+                            k_b == last_k, live, n_tile_of(n_b), k_pairs[k_b][3], array)
+            for array, off in offsets if not u.half else ():
                 _build_pops(us[d], const_index(n_tile_of(n_b) + off), row, n_upper_of(n_b), k_b == 0,
                             k_b == last_k, u.last_rows if is_short else u.rows, n_tile_of(n_b) + off,
                             k_pairs[k_b][3], array)
@@ -1059,7 +1110,7 @@ def _build_pair(us, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, targ
     pairs, each input pushed to both arrays and each array's rows popped to its own columns."""
     from mlir.dialects import arith
     u = us[0]
-    inputs = u.inputs
+    inputs = u.half or u.inputs
     st = _Staging(u, ahead, inputs * len(us)) if ahead is not None else None
 
     def row_of(m, m_lo, p_row):
@@ -1075,7 +1126,7 @@ def _build_pair(us, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, targ
     if weights:
         with ip:
             for array, n, k, upper, rows in _panels(u, n_tile, k_tile, n_dual, dual, k_upper, k_rows):
-                _build_weights(u, n, k, n_upper, upper, rows, array)
+                _build_weights(u, n, k, n_upper, upper, rows, (0, 1) if u.half else (array,))
     elif staged_rest:
         with ip:
             _Staging(u, (n_tile, n_upper, n_dual, k_tile, k_upper, k_rows, dual), inputs * len(us)).build_rest()
@@ -1112,11 +1163,19 @@ def _build_pair(us, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, targ
                 with at:
                     tile, upper, p_dual = target(pop.back)
                     row = row_of(mv, m_lo, p_row)
-                    for array, off in _n_offsets(u, p_dual):
+                    for array, m_off, live in _halves(u, p_row + m - m_lo):
+                        _build_pops(us[g_pop], tile, _plus(row, m_off), upper, pop.first, pop.last, live,
+                                    tile_at(pop.back)[0], pop.dual, array)
+                    for array, off in _n_offsets(u, p_dual) if not u.half else ():
                         _build_pops(us[g_pop], _plus(tile, off), row, upper, pop.first, pop.last,
                                     u.rows_of(p_row + m - m_lo), tile_at(pop.back)[0] + off, pop.dual, array)
             with at:
-                for k, arrays, upper, rows in feeds:
+                for k, _, upper, rows in feeds if u.half else ():
+                    for array, m_off, live in _halves(u, m):
+                        at_m = const_index(mv + m_off) if isinstance(mv, int) else _plus(mv, m_off)
+                        _build_input(us[g_in], k, at_m, upper, rows, v == 0 and (weights or staged_rest), live,
+                                     (array,))
+                for k, arrays, upper, rows in feeds if not u.half else ():
                     _build_input(us[g_in], k, const_index(mv) if isinstance(mv, int) else mv,
                                  upper, rows, v == 0 and (weights or staged_rest), u.rows_of(m), arrays)
                 if staging:
@@ -1184,7 +1243,7 @@ class _Staging:
             off = arith.SubIOp(const_index(off + step * at[1]),
                                arith.MulIOp(at[0], const_index(step)).result).result
         for array, n_tile, k_at, (half, _, live), depth in k_ats:
-            _push_pair(u, n_tile, k_at, self.n_upper, half, off, live, array, depth)
+            _push_pair(u, n_tile, k_at, self.n_upper, half, off, live, (0, 1) if u.half else (array,), depth)
 
     def build_rest(self):
         """The pairs no input staged."""
@@ -1193,7 +1252,8 @@ class _Staging:
             for array, n_tile, k_at, depth in k_ats:
                 p = self._pair(j, depth)
                 if p is not None:
-                    _push_pair(self.u, n_tile, k_at, self.n_upper, p[0], p[1] // self.u.wt.pack, p[2], array, depth)
+                    _push_pair(self.u, n_tile, k_at, self.n_upper, p[0], p[1] // self.u.wt.pack, p[2],
+                                   (0, 1) if self.u.half else (array,), depth)
 
 
 class _Unit:
@@ -1280,6 +1340,12 @@ def _panels(u, n_tile, k_tile, n_dual, k_dual, k_upper, k_rows):
     if n_dual:
         return [(0, n_tile, k_tile, k_upper, k_rows), (1, _plus(n_tile, u.regs), k_tile, k_upper, k_rows)]
     return [(0, n_tile, k_tile, k_upper, k_rows)]
+
+
+def _halves(u, m):
+    """(array, inputs its half of the dot starts at, rows) of each array's input at position `m` of a dot split
+    over its rows (u.half); none for a dot that is not."""
+    return [(a, a * u.half, u.rows_of(m + a * u.half)) for a in (0, 1) if u.half and m + a * u.half < u.inputs]
 
 
 def _n_offsets(u, n_dual):
@@ -1454,7 +1520,7 @@ def _extent(bank, at, count):
     ).results[0]
 
 
-def _build_weights(u, n_tile, k_tile, n_upper, k_upper, k_rows, array=0):
+def _build_weights(u, n_tile, k_tile, n_upper, k_upper, k_rows, array=(0,)):
     """A panel staged as the v6e stages it: the first half of the depth, then the second (none with
     no upper K tile, XLA's K = 128), a push of rows at a time, deepest first; the vmatprep has the upper N tile's
     columns. Rows past the last tile's `k_rows`, or of no tile, are zeros. Transposed weights walk their columns."""
@@ -1471,7 +1537,7 @@ def _build_weights(u, n_tile, k_tile, n_upper, k_upper, k_rows, array=0):
                        max(0, min(u.wt.rows, held - row)), array, (k_upper, k_rows))
 
 
-def _push_pair(u, n_tile, k_at, n_upper, half, at, live, array=0, depth=None):
+def _push_pair(u, n_tile, k_at, n_upper, half, at, live, arrays=(0,), depth=None):
     """One register of a panel's rows at offset `at` into the depth's first or (`half`) second half: the
     vmatprep of the upper N tile (R 2, a pair that has one; none else, so its vmatmuls write the lower columns
     alone), then the vmatpush; `live` rows are B's, the rest zeros. Under a k_bound the rows at and past it are
@@ -1479,19 +1545,22 @@ def _push_pair(u, n_tile, k_at, n_upper, half, at, live, array=0, depth=None):
     weights go by _push_pair_transposed."""
     from mlir.dialects import arith
     if u.bt:
-        return _push_pair_transposed(u.wt, n_tile, k_at, half, at, live, array, depth)
+        for array in arrays:
+            _push_pair_transposed(u.wt, n_tile, k_at, half, at, live, array, depth)
+        return
     w = u.wt
     bound = _rows_live(w, k_at, at, live) if w.k_bound is not None and live else None
     if w.regs > 1 and n_upper:
         upper = _words(w, w.b, _at(n_tile, True, w.b_ext, k_at, 1, at, w.b_base), live)
-        if bound is None:
-            _on(MxuPrepOp(upper, w.rvl, w.fmt, False), array)
-        else:
-            i64 = ir.IntegerType.get_signless(64)
-            _on(MxuPrepMskOp(upper, w.rvl, arith.IndexCastOp(i64, bound).result, w.fmt), array)
+        if bound is not None:
+            left = arith.IndexCastOp(ir.IntegerType.get_signless(64), bound).result
     lower = _words(w, w.b, _at(n_tile, False, w.b_ext, k_at, 1, at, w.b_base), live)
     lower = lower if bound is None else _bounded(w, lower, bound)
-    _on(MxuPushOp(lower, w.rvl, w.fmt, half), array)
+    for array in arrays:
+        if w.regs > 1 and n_upper:
+            _on(MxuPrepOp(upper, w.rvl, w.fmt, False) if bound is None
+                else MxuPrepMskOp(upper, w.rvl, left, w.fmt), array)
+        _on(MxuPushOp(lower, w.rvl, w.fmt, half), array)
 
 
 def _rows_live(w, k_at, at, live):
@@ -1559,6 +1628,8 @@ def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False
     (the v6e's vpop.f32 of each, vadd.f32)."""
     from mlir.dialects import arith, vector
     int32 = u.fmt == FORMAT_INT8
+    pack = last and u.dpack is not None and m_rows == u.rows
+    held, widened = {}, {}
     for row in range(0, u.rows, u.words):
         live = max(0, min(u.words, m_rows - row))
         for upper in (False, True)[:u.regs if n_upper else 1]:
@@ -1581,7 +1652,26 @@ def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False
             # The sum's last write to C is left out when nobody reads C but the epilogue, which takes it here.
             if not (last and not u.c_read_after):
                 transfer_write(total, u.c, at, True)
-            if last and u.epi is not None:
+            if pack:
+                # An input the epilogue only casts to f32 is read once for both row halves, as words, and unpacked.
+                if not row:
+                    widened[upper] = [(v, transfer_read(u.word, x, _at(n_tile, upper, u.M // 2, m_idx, u.rows // 2, 0),
+                                                        zero_of(u.word.element_type), True)) for v, x in u.unpacks]
+                wide = [(v, bitcast((MiscUnpackHiOp if row else MiscUnpackLoOp)(u.word, w, u.rvl).result, u.acc))
+                        for v, w in widened[upper]]
+                if len(u.epi.body) > 1:
+                    total = mxu.build_epilogue(u.epi, total, at, u.open[n_at + upper],
+                                               lambda: arith.AddIOp(arith.MulIOp(m_idx, const_index(u.rows)).result,
+                                                                    const_index(row)).result, True, wide)
+                # The first row half's sum is kept until the second's; the two go to one pack, written as
+                # words where the first half's elements sit.
+                bits = bitcast(total, u.word)
+                if not row:
+                    held[upper] = bits
+                else:
+                    got = MiscPackOp(u.word, held[upper], bits).result
+                    transfer_write(got, u.dpack, _at(n_tile, upper, u.M // 2, m_idx, u.rows // 2, 0), True)
+            elif last and u.epi is not None:
                 if n_at + upper not in u.open:
                     raise RuntimeError(f"{NAME}: an epilogue's pops of a row not open")
                 mxu.build_epilogue(u.epi, total, at, u.open[n_at + upper],
