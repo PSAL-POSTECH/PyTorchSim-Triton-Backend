@@ -676,13 +676,9 @@ def _semaphore_slot(op):
 
 
 def _assign_semaphores(ops, tile):
-    """Op index -> the togsim::Semaphore each load and barrier uses, and how many are made.
-    In a straight-line block a barrier frees its semaphore for a later slot (togsim.hpp caps a
-    program at 64); a barrier or load under a region keeps one per slot."""
-    sync = [op for op in ops if op.operation.name == ts.MEMORY_BAR
-            or (op.operation.name == ts.DMA and _attr_bool(op, ts.ATTR_IS_ASYNC))]
-    straight = all(op.operation.parent == tile for op in sync)
-    phys, free, live, made = {}, [], {}, 0
+    """Op index -> the togsim::Semaphore each load and barrier uses, and how many are made (togsim.hpp caps a
+    program at 64): slots whose spans (_get_semaphore_span) do not meet share one."""
+    index, uses = {op.operation: i for i, op in enumerate(ops)}, {}
     for i, op in enumerate(ops):
         o = op.operation
         is_load = o.name == ts.DMA and attr_int(op, ts.ATTR_DIR) == ts.DIR_LOAD
@@ -692,15 +688,44 @@ def _assign_semaphores(ops, tile):
         if not is_load and o.name != ts.MEMORY_BAR:
             continue
         slot = _semaphore_slot(op)
-        if is_load and slot not in live:
-            live[slot] = free.pop() if free else made
-            made += 0 if live[slot] < made else 1
-        elif slot not in live:
+        if not is_load and slot not in uses:
             raise ValueError(f"a barrier on semaphore {slot}, which no load signals")
-        phys[i] = live[slot]
-        if straight and o.name == ts.MEMORY_BAR:
-            free.append(live.pop(slot))
+        uses.setdefault(slot, []).append(i)
+    spans = sorted((*_get_semaphore_span(ops, at, index, tile), slot) for slot, at in uses.items())
+    phys, free, live, made = {}, [], [], 0
+    for start, end, slot in spans:
+        free += [s for e, s in live if e < start]
+        live = [(e, s) for e, s in live if e >= start]
+        semaphore = free.pop() if free else made
+        made = max(made, semaphore + 1)
+        live.append((end, semaphore))
+        phys.update((i, semaphore) for i in uses[slot])
     return phys, made
+
+
+def _get_semaphore_span(ops, at, index, tile):
+    """(first, last) index of the ops through which the slot used by the ops `at` holds its semaphore. In the innermost
+    block all of them are under, from the op its first use is or is under, to its last use. A barrier takes all its
+    semaphore counts, so the count is 0 after a last use that is a barrier of that block itself, run whenever the
+    first use is. A slot that ends otherwise may leave bytes to the loop's next trip: it holds its semaphore all
+    through the program."""
+    chains = [_get_ops_around(ops[i].operation, tile) for i in at]
+    depth = 0
+    while (all(len(c) > depth + 1 for c in chains) and len({index[c[depth]] for c in chains}) == 1
+           and all(c[depth + 1].block == chains[0][depth + 1].block for c in chains)):
+        depth += 1
+    if ops[at[-1]].operation.name != ts.MEMORY_BAR or len(chains[-1]) != depth + 1:
+        return 0, len(ops)
+    return index[chains[0][depth]], at[-1]
+
+
+def _get_ops_around(op, tile):
+    """The ops of the program `op` is under, outermost first, then `op`."""
+    out = []
+    while op != tile:
+        out.insert(0, op)
+        op = getattr(op.parent, "operation", op.parent)
+    return out
 
 
 def _rewrite_togsim_ops(ctx, tile, item):
