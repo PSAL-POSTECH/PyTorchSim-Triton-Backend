@@ -360,6 +360,46 @@ def a_tile_loaded_for_the_next_trip_is_waited_at_the_end_of_this_one():
     assert entry[entry.index("scf.for") - 1] == WaitOp.OPERATION_NAME and entry.count(WaitOp.OPERATION_NAME) == 1, entry
 
 
+_MASKED_LOAD = """
+module {
+  memref.global "private" @spad : memref<8x16xf32, 1>
+  memref.global "private" @other : memref<8x16xf32, 1>
+  func.func @f(%x: memref<65536xf32>, %rows: index) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %n = arith.constant 128 : index
+    %s = memref.get_global @spad : memref<8x16xf32, 1>
+    %t = memref.get_global @other : memref<8x16xf32, 1>
+    "pytorchsim.transfer"(%x, %c0, %s, %c0, %c0, %c0, %rows) <{async = true, bounded_dims = [0], direction = #pytorchsim<direction load>,
+        dram_arg = 0 : i64, dram_strides = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>}>
+        : (memref<65536xf32>, index, memref<8x16xf32, 1>, index, index, index, index) -> ()
+    BEFORE
+    affine.for %i = 0 to 8 {
+      INSIDE
+      "pytorchsim.transfer"(%x, %c0, %t, %c0, %c1) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : i64,
+          dram_strides = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
+          : (memref<65536xf32>, index, memref<8x16xf32, 1>, index, index) -> ()
+      "pytorchsim.wait"(%c1, %n, %t) : (index, index, memref<8x16xf32, 1>) -> ()
+    }
+    return
+  }
+}
+"""
+
+
+def a_masked_loads_size_reaches_its_wait_though_other_transfers_read_the_semaphores_constant():
+    """The TOG sizes a masked load by its bounds unless a wait on it sits where they are not defined: a transfer on
+    another semaphore whose offset is the same constant waits for nothing of it."""
+    from mlir.ir import Module
+    from pytorchsim_triton_compiler.support.descriptor import run_time_sized_axes
+    wait = '"pytorchsim.wait"(%c0, %n, %s) : (index, index, memref<8x16xf32, 1>) -> ()'
+    for before, inside, want in ((wait, "", [0]), ("", wait, [])):
+        module = Module.parse(_MASKED_LOAD.replace("BEFORE", before).replace("INSIDE", inside))
+        load = next(o for o in ir_utils.walk(module.operation) if ir_utils.name_of(o) == TransferOp.OPERATION_NAME)
+        got = run_time_sized_axes(load, [8, 16], 0)
+        assert got == want, (before, inside, got)
+
+
 _WINDOWS = """
 module {
   memref.global "private" @a : memref<8x32xf32, 1>
@@ -613,6 +653,7 @@ CASES = [a_whole_transfer_takes_one_wait_before_the_loop_that_reads_it,
          a_wait_that_leaves_out_a_buffer_of_its_transfer_is_refused,
          whole_loads_started_together_are_waited_before_the_first_of_them_is_read,
          a_tile_loaded_for_the_next_trip_is_waited_at_the_end_of_this_one,
+         a_masked_loads_size_reaches_its_wait_though_other_transfers_read_the_semaphores_constant,
          loads_into_two_windows_of_a_buffer_are_waited_before_the_buffer_is_read,
          a_load_into_a_window_nothing_reads_takes_no_wait,
          a_subtiled_transfer_takes_its_semaphore_and_one_wait_for_what_it_signals,
