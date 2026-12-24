@@ -256,6 +256,7 @@ PASS  tests/cases/mechanism/ops/ops_dot_constexpr_k.py               0
 PASS  tests/cases/mechanism/ops/ops_dot_cut_to_numel.py              0.03125
 PASS  tests/cases/mechanism/ops/ops_dot_fp8_weights.py               0 0
 PASS  tests/cases/mechanism/ops/ops_dot_k_bound_fp8_weights.py       0
+PASS  tests/cases/mechanism/ops/ops_dot_k_bound_full_inputs.py       0 0
 PASS  tests/cases/mechanism/ops/ops_dot_k_bound_weights.py           0 0
 PASS  tests/cases/mechanism/ops/ops_dot_transposed_weights.py        0 0
 PASS  tests/cases/mechanism/ops/ops_dot_turned_for_a_row_reduce.py   0.0035063
@@ -516,6 +517,7 @@ PASS  tests/cases/mechanism/reduce/reduce_scalar_tanh_store.py       0
 PASS  tests/cases/mechanism/reduce/reduce_select_expand.py           9.53674e-06
 PASS  tests/cases/mechanism/reduce/reduce_short_axis_across_rows.py  0
 PASS  tests/cases/mechanism/reduce/reduce_sibling_min_max_one_walk.py 0 0
+PASS  tests/cases/mechanism/reduce/reduce_softmax_many_rows_on_lanes.py 1.33514e-05  [8 UNIFORM]
 PASS  tests/cases/mechanism/reduce/reduce_two_blocks_of_unequal_width.py 4.76837e-07
 PASS  tests/cases/mechanism/reduce/reduce_two_softmax_rows.py        1.90735e-06 1.90735e-06  [4 UNIFORM]
 PASS  tests/cases/mechanism/reduce/reduce_unit_axis_then_lanes.py    0  [1 UNIFORM]
@@ -750,6 +752,7 @@ PASS  tests/cases/workloads/rope_interleaved_pairs.py                0
 PASS  tests/cases/workloads/rope_scaled.py                           1.07288e-06
 PASS  tests/cases/workloads/rpa_decode_bf16.py                       0 0.00195312  [56 UNIFORM]
 PASS  tests/cases/workloads/rpa_decode_e4m3.py                       0 0.000976562  [56 UNIFORM]
+PASS  tests/cases/workloads/rpa_prefill_bf16.py                      0 0.015625  [6 UNIFORM]
 PASS  tests/cases/workloads/rvq_nearest_code.py                      0 0  [1 UNIFORM]
 PASS  tests/cases/workloads/rwkv_token_shift.py                      0 0 0 0 0
 PASS  tests/cases/workloads/safe_softmax_masked_tail.py              2.38419e-07
