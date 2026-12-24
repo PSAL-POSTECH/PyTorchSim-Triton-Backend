@@ -24,7 +24,7 @@ PLUMBING = "togsim.runtime_attribute_plumbing"
 """Stamped on every op this pass makes besides the records: what feeds a record alone, which the TOG
 does not compute node and the ELF and the sample erase with the records."""
 
-MAX_ATTRIBUTES, MAX_RANK = 64, 8
+MAX_RANK = 8
 
 _CASTS = ("arith.index_cast", "arith.index_castui", "arith.extsi", "arith.extui", "arith.trunci")
 
@@ -334,9 +334,6 @@ class _Marker:
                 continue
             reached += [r for r in got if not _in(r, reached)]
         gathers = [o for o in self.ops if o.name == TransferOp.OPERATION_NAME and o.opview.gather_indices is not None]
-        if len(reached) + len(conditions) + len(gathers) > MAX_ATTRIBUTES:
-            raise refuse(f"{len(reached) + len(conditions) + len(gathers)} reads, conditions and gathers "
-                         f"reach the TOG; a TOG declares at most {MAX_ATTRIBUTES}")
         reads = [Read(r, self.result_of(r), loops) for r in reached
                  for loops in [self.planned(r, lambda r=r: self.loops_of(r))] if loops is not False]
         reads += [Read(c.owner.operation, c, []) for c in conditions]

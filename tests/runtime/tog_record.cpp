@@ -22,6 +22,9 @@ static const uint32_t PROGRAMS_MAGIC = 0x50415354, RECORD_MAGIC = 0x41525354;
 // A version TOGSim reads, as it decides it: its own MAJOR, no newer than itself.
 static bool accepts_version(uint32_t v) { return v >> 16 == TOGSIM_VERSION_MAJOR && v <= (uint32_t)TOGSIM_VERSION; }
 
+// A version a TOG may be built against, as TOGSim decides it: no older than 2.2.0, whose attribute table is a pointer.
+static bool accepts_tog(uint32_t v) { return accepts_version(v) && v >= 0x20200; }
+
 static std::string version_name(uint32_t v) {
   if (v < 0x10000) return "TOG ABI " + std::to_string(v);
   return "version " + std::to_string(v >> 16) + "." + std::to_string(v >> 8 & 0xff) + "." + std::to_string(v & 0xff);
@@ -251,15 +254,16 @@ int main(int argc, char** argv) {
   if (!fn) { fprintf(stderr, "dlsym togsim_kernel: %s\n", dlerror()); return 2; }
   auto abi = (const int32_t*)dlsym(h, "togsim_abi_version");
   if (!abi) refuse("refusing TOG " + g_so + ": it embeds no togsim_abi_version (built without togsim_runtime.h)");
-  if (!accepts_version((uint32_t)*abi))
+  if (!accepts_tog((uint32_t)*abi))
     refuse("refusing TOG " + g_so + ": it was built against " + version_name((uint32_t)*abi) +
            ", TOGSim is version " TOGSIM_VERSION_STRING);
   auto count = (const int32_t*)dlsym(h, "togsim_runtime_attribute_count");
-  g_rank = (const int32_t*)dlsym(h, "togsim_runtime_attribute_rank");
-  if (!count || !g_rank)
+  auto ranks = (const int32_t* const*)dlsym(h, "togsim_runtime_attribute_rank");
+  if (!count || !ranks || *count < 0 || (*count > 0 && !*ranks))
     refuse("refusing TOG " + g_so +
            ": it states no runtime attribute table (togsim_runtime_attribute_count / togsim_runtime_attribute_rank)");
   g_declared = *count;
+  g_rank = *ranks;
   printf("{\"op\": \"attributes\", \"ranks\": [");
   for (int32_t i = 0; i < g_declared; i++) printf(i ? ",%d" : "%d", g_rank[i]);
   printf("]}\n");
