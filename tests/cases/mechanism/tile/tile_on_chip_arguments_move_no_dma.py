@@ -1,7 +1,7 @@
 """A kernel whose input x and output y the graph keeps in the scratchpad (KernelSpec.on_chip): x is read a block
-per trip beside w, y written once. The TOG moves only w: no load of x, no store of y, and the wait the loads of x
-and w share stays for w. The binary still moves all three, so the values are checked as ever. Breaks if an
-on-chip argument's transfer reaches the TOG, or its wait is dropped with it."""
+per trip beside w, y written once. The TOG moves only w: x and y are kept transfers, which say the lanes and move
+nothing, and the wait the loads of x and w share stays for w. The binary still moves all three, so the values are
+checked as ever. Breaks if an on-chip argument's transfer reaches DRAM in the TOG, or its wait is dropped with it."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 R, C, T = 128, 256, 4
@@ -40,6 +40,7 @@ SPEC = KernelSpec(
     constexprs={"R": R, "C": C, "T": T},
     args=[Arg("x", IN, "float32", (T * R, C)), Arg("w", IN, "float32", (T * R, C)), Arg("y", OUT, "float32", (R, C))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=1e-4, atol=1e-4,
-    on_chip=(0, 2), expect_ir={"tog.cpp": {"togsim::load": 1, "togsim::wait": 1, "togsim::store": 0}},
+    on_chip=(0, 2), expect_ir={"tog.cpp": {"togsim::load": 1, "togsim::wait": 1, "togsim::store": 0,
+                                                "togsim::kept_load": 1, "togsim::kept_store": 1}},
     expect_stage="togcheck",
 )

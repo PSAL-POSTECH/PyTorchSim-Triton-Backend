@@ -182,9 +182,11 @@ extern "C" void togsim_dma(EmitCtx*, int32_t dir, int32_t arg_id, uint64_t offse
   int64_t elements = 1;
   for (int32_t k = 0; k < ndim; k++) elements *= dims[k];
   if (element_offsets) elements = n_offsets;
-  printf("{\"op\": \"dma\", \"dir\": %d, \"arg\": %d, \"offset\": %llu, \"elem_bits\": %d, \"sem\": %llu, "
+  const bool kept = dir >= TOGSIM_KEPT_LOAD;   // the graph keeps the tensor in the scratchpad: no DMA
+  printf("{\"op\": \"%s\", \"dir\": %d, \"arg\": %d, \"offset\": %llu, \"elem_bits\": %d, \"sem\": %llu, "
          "\"bytes\": %lld",
-         dir, arg_id, (unsigned long long)offset, elem_bits, (unsigned long long)sem,
+         kept ? "kept" : "dma", kept ? dir - TOGSIM_KEPT_LOAD : dir, arg_id, (unsigned long long)offset, elem_bits,
+         (unsigned long long)sem,
          (long long)togsim_bytes(elements, elem_bits));
   arr("dims", dims, ndim);
   arr("strides", strides, strides ? ndim : 0);

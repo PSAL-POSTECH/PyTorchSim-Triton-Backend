@@ -1,5 +1,5 @@
 """emit_cpp (C4): skeleton+API MLIR -> EmitC -> the TOG's C++, written against TOGSim's
-togsim.hpp (TOGSim 2.2.0) with the same types and calls a hand-written TOG uses.
+togsim.hpp (TOGSim 2.4.0) with the same types and calls a hand-written TOG uses.
 
 A program's calls issue in the order the body makes them, which is the order of the skeleton's ops: every
 load signals a semaphore, every barrier is the full wait on it (togsim::Wait(semaphore): it waits for and consumes
@@ -728,6 +728,9 @@ def _get_ops_around(op, tile):
     return out
 
 
+KEPT_CALLS = {ts.KEPT_LOAD: "togsim::kept_load", ts.KEPT_STORE: "togsim::kept_store"}
+
+
 def _rewrite_togsim_ops(ctx, tile, item):
     """Every skeleton op of the program as the togsim.hpp call it is: a load, a store, a wait or
     a compute. A togsim::Semaphore is made at entry for each slot in flight at once; a load signals it
@@ -744,7 +747,9 @@ def _rewrite_togsim_ops(ctx, tile, item):
         if name not in ts.OP_NAMES:
             continue
         with ir.InsertionPoint(op), loc:
-            if name == ts.DMA and attr_int(op, ts.ATTR_DIR) == ts.DIR_LOAD:
+            if name == ts.DMA and attr_int(op, ts.ATTR_DIR) in KEPT_CALLS:
+                _call(ctx, KEPT_CALLS[attr_int(op, ts.ATTR_DIR)], [item, _desc(ctx, op)])
+            elif name == ts.DMA and attr_int(op, ts.ATTR_DIR) == ts.DIR_LOAD:
                 load = _call(ctx, "togsim::Load", [_desc(ctx, op), semaphores[phys[i]]], "togsim::Load")
                 _call(ctx, "togsim::load", [item, load])
             elif name == ts.DMA:

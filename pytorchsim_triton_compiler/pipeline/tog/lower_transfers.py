@@ -1,5 +1,6 @@
 """togsim-lower-transfers: each togsim.transfer as a togsim.dma, with its buffers, live subview and gather
-position; a transfer of an on-chip argument is left out. The transfers stay, each with the code it holds, for
+position; a transfer of an on-chip argument is a kept one, which moves nothing and says the lanes of its elements.
+The transfers stay, each with the code it holds, for
 togsim-eliminate-dead-code to erase."""
 import json
 
@@ -155,14 +156,15 @@ def _elem(dma_node):
                        f"which a TOG cannot state")
 
 
-def _build_dma(ctx, dma_node, dram_index, semaphore, read_bufs, write_bufs, extents=(), gather=None):
+def _build_dma(ctx, dma_node, dram_index, semaphore, read_bufs, write_bufs, extents=(), gather=None, kept=False):
     op = dma_node.op
+    load, store = (ts.KEPT_LOAD, ts.KEPT_STORE) if kept else (ts.DIR_LOAD, ts.DIR_STORE)
     attrs = {
-        ts.ATTR_DIR: i32(ts.DIR_STORE if dma_node.is_write else ts.DIR_LOAD),
+        ts.ATTR_DIR: i32(store if dma_node.is_write else load),
         ts.ATTR_DIMS: i64_array(dma_node.tile_size),
         ts.ATTR_STRIDES: i64_array(dma_node.tile_stride),
         ts.ATTR_ELEM: str_attr(_elem(dma_node)),
-        ts.ATTR_IS_ASYNC: ir.BoolAttr.get(bool(dma_node.is_async)),
+        ts.ATTR_IS_ASYNC: ir.BoolAttr.get(bool(dma_node.is_async) and not kept),
         ts.ATTR_ARG_ID: i32(_arg_id_of(dma_node.base_addr)),
         ts.ATTR_INDIRECT: i32(int(dma_node.indirect_mode)),
         "base": str_attr(dma_node.base_addr),
@@ -261,7 +263,7 @@ def _is_kernel_arg(v):
     return owner is not None and owner.operation.name == "func.func"
 
 
-def _build_one_dma(ctx, op, node, bufs, live, gathers=None, positions=None):
+def _build_one_dma(ctx, op, node, bufs, live, gathers=None, positions=None, kept=False):
     f = _transfer_fields(op)
     scratchpad_id = bufs.of(dep.buffer_of(f["sram"]))
     read_bufs = [scratchpad_id] if node.is_write else []
@@ -283,7 +285,7 @@ def _build_one_dma(ctx, op, node, bufs, live, gathers=None, positions=None):
                               "offset_stride": _offset_stride_of(op.operation.opview)})
     subview = live.get(op.operation)
     _build_dma(ctx, node, f["dram_offset"] if subview is None else subview.start, f["semaphore"], read_bufs, write_bufs,
-              () if subview is None else subview.extents, gather)
+              () if subview is None else subview.extents, gather, kept)
 
 
 def _on_chip_transfers(block, on_chip):
@@ -312,20 +314,19 @@ def _stamp_positions(module, positions):
 
 def run(module, state, **_):
     """Each transfer of `state.block` the TOG moves as its DMA (buffer ids numbered in walk order, after the
-    computes'), the on-chip ones left out, the buffers their loads fill kept in `state.on_chip_buffers`; the
+    computes'), an on-chip one as a kept one, the buffers their loads fill kept in `state.on_chip_buffers`; the
     gathers' positions stamped on the kernel."""
     block, ctx = state.block, module.context
     dma_by_op = _collect_dma_nodes(state.builder)
     live = _build_live_subviews(block, dma_by_op)
-    left_out = _on_chip_transfers(block, state.on_chip)
-    state.unsignalled = left_out | {o for o in ops_named(block.owner, TRANSFER) if is_pad_chunk(o)}
+    kept = _on_chip_transfers(block, state.on_chip)
+    state.unsignalled = kept | {o for o in ops_named(block.owner, TRANSFER) if is_pad_chunk(o)}
     positions = []
     for op in ops_named(block.owner, TRANSFER):
         node = dma_by_op.get(op.operation)
         if node is None:
             continue
-        if op.operation not in left_out:
-            _build_one_dma(ctx, op, node, state.bufs, live, state.gathers, positions)
+        _build_one_dma(ctx, op, node, state.bufs, live, state.gathers, positions, op.operation in kept)
         state.originals.append(op)
     _stamp_positions(module, positions)
-    state.on_chip_buffers = sorted({state.bufs.of(dep.buffer_of(o.opview.sram)) for o in left_out if is_load(o)})
+    state.on_chip_buffers = sorted({state.bufs.of(dep.buffer_of(o.opview.sram)) for o in kept if is_load(o)})

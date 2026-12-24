@@ -66,7 +66,8 @@ class KernelSpec:
     that called this backend (triton_extension); "" runs `kernel` through the Triton frontend."""
     on_chip: tuple = ()
     """The arguments (spec.args indices) the graph keeps in the scratchpad across kernels: an input a kernel
-    before this one left there, an output left for a later one. The TOG moves none of them; the binary does."""
+    before this one left there, an output left for a later one. The TOG states their transfers as kept ones,
+    from which TOGSim times the move between lanes; the binary moves them as any other."""
 
     def __post_init__(self):
         if not self.parallel_axes:

@@ -331,9 +331,11 @@ def check(workdir):
     every = ir_transfers(workdir) or []
     chip = kernel_object.on_chip(manifest)
     chip_args = set(chip["args"])
-    transfers = [t for t in every if t["arg"] not in chip_args]
+    transfers = every
     bad += [f"the TOG moves arg {e['arg']}, which the graph keeps on chip" for e in events
             if e["op"] == "dma" and e["arg"] in chip_args]
+    bad += [f"the TOG keeps arg {e['arg']} on chip, and the graph does not" for e in events
+            if e["op"] == "kept" and e["arg"] not in chip_args]
 
     bad += scratchpad_problems(manifest, events, manifest[kernel_object.SCRATCHPAD], "the TOG")
 
@@ -355,8 +357,9 @@ def check(workdir):
             break
     bad += _handed_sizes(workdir, manifest, types, axes, grid, events)
 
-    # 2. the TOG names the same transfers the IR does. A bounded axis may be sized at run
+    # 2. the TOG names the same transfers the IR does, a kept one as a kept one. A bounded axis may be sized at run
     # time, so there a dma matches a transfer whose size is at least its own.
+    calls, events = events, [dict(e, op="dma") if e["op"] == "kept" else e for e in events]
     def matches(t, k):
         d, a, dims, strides, bits, indirect = k
         if ((d, a, strides, bits, indirect) != _key(t)[:2] + _key(t)[3:]
@@ -468,7 +471,7 @@ def check(workdir):
     # by decision, so an arg reached only that way is named, not failed.
     scalar = ir_scalar_dram(workdir)
     for i, a in enumerate(args):
-        if i in approximate or i in unjudged or i in chip_args:
+        if i in approximate or i in unjudged:
             continue
         why = (" -- a scalar DRAM access reaches it, and scalar traffic is not "
                "modelled") if i in scalar else ""
