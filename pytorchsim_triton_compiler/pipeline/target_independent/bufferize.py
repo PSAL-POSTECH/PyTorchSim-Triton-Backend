@@ -297,22 +297,21 @@ def _rewrite_loop_yield_to_carried_buffer(func):
             if not len(list(barg.uses)):
                 continue
             init = list(lp.operands)[FOR_INITS + n]
-            if _rewrite_the_body_to_write_the_carried_buffer(lp, yld, v, barg,
-                                                             init):
-                yld.operands[n] = barg
-                continue
             root, _reshapes = _get_the_reshapes_between(v)
             first_w = min((order.get(op_of(w.owner), 1 << 30)
                            for w in _get_uses_through_views(root)
                            if writes_through_this_operand(op_of(w.owner), w)),
                           default=None)
-            if first_w is None:
+            # the body reads the carried value once the next one is being written: the two need a buffer each
+            both_live = first_w is not None and any(
+                order.get(op_of(u.owner), -1) > first_w
+                or (order.get(op_of(u.owner), -1) == first_w
+                    and not _can_share_operand_buffer_with_user(op_of(u.owner), u))
+                for u in _get_uses_through_views(barg))
+            if not both_live and _rewrite_the_body_to_write_the_carried_buffer(lp, yld, v, barg, init):
+                yld.operands[n] = barg
                 continue
-            if not any(order.get(op_of(u.owner), -1) > first_w
-                       or (order.get(op_of(u.owner), -1) == first_w
-                           and not _can_share_operand_buffer_with_user(
-                               op_of(u.owner), u))
-                       for u in _get_uses_through_views(barg)):
+            if not both_live:
                 continue
             with InsertionPoint(yld):
                 Operation.create("memref.copy", results=[],
