@@ -370,7 +370,11 @@ PASS  tests/cases/mechanism/ops/ops_xlu_permute_lane_xor.py          1.90735e-06
 PASS  tests/cases/mechanism/ops/ops_xlu_permute_narrow.py            0
 PASS  tests/cases/mechanism/ops/ops_xlu_permute_strided_destination.py 0
 PASS  tests/cases/mechanism/ops/ops_xlu_permute_widens_i64.py        0 0
+PASS  tests/cases/mechanism/ops/ops_xlu_transpose_ahead.py           0
+PASS  tests/cases/mechanism/ops/ops_xlu_transpose_ahead_i64.py       0
 PASS  tests/cases/mechanism/ops/ops_xlu_transpose_i64.py             0
+PASS  tests/cases/mechanism/ops/ops_xlu_transpose_part_of_the_lanes.py 0
+PASS  tests/cases/mechanism/ops/ops_xlu_transpose_strided_rows.py    0
 PASS  tests/cases/mechanism/ptr/ptr_affine_1d.py                     0
 PASS  tests/cases/mechanism/ptr/ptr_affine_2d_tile.py                0
 PASS  tests/cases/mechanism/ptr/ptr_base_offset_inside_modulo.py     0

@@ -33,6 +33,9 @@ QUEUE_KEY = "tpu_xlu_input_entries"
 # move's or a fold's pushes into tiles of at most this many elements, each popped before the next is pushed.
 OUTPUT_KEY = "tpu_xlu_output_entries"
 
+# The XLUs the machine has, which a push and a pop name.
+UNITS_KEY = "tpu_xlu_units"
+
 
 def output_entries(subtarget):
     """The subtarget's OUTPUT_KEY; a machine that does not state it is refused."""
@@ -41,6 +44,12 @@ def output_entries(subtarget):
         raise TargetError(f"{subtarget.name}: the coprocessor block does not state {OUTPUT_KEY}, the slots of "
                           f"the cross-lane unit's output queue that bound a tile's result")
     return int(subtarget.cp[OUTPUT_KEY])
+
+
+def exchanges_ahead(subtarget):
+    """The exchanges an XLU may have pushed and not popped: those its output queue holds, a slot a lane each, which is
+    what the unit scheduler counts a push against (generic_sched.units.xlu)."""
+    return max(1, output_entries(subtarget) // subtarget.vector_lanes)
 
 
 def batches(sizes, cap):
@@ -449,44 +458,97 @@ def rows_per_vector(step, n, per_reg):
     return min(per_reg, n) if step == 1 else 1
 
 
-def rows_fit(bank, at, step, rows, nr):
-    """Do the `rows // nr` accesses of `nr` rows from row `at`, `nr * step` apart, stay inside the
-    lane's `[1, depth]` bank? Only a static start and depth prove it; else the access keeps its
-    bounds check."""
-    depth = ir.MemRefType(bank.type).shape[1]
-    if not isinstance(at, int) or ir.ShapedType.is_dynamic_size(depth):
-        return False
-    return 0 <= at and at + (rows // nr - 1) * nr * step + nr <= depth
+def tile_row(i, base, step):
+    """`base + i * step`, `i` a tile's number as build_tiles gives it: an int, or (a loop's index, the tiles a trip,
+    the tile in the trip)."""
+    if isinstance(i, int):
+        return base + i * step
+    trip, tiles, k = i
+    return row_at(base + k * step, trip, tiles * step) if step else base
+
+
+def build_tiles(n, units, ahead, push, pop, loop=True):
+    """`n` tiles, tile i on XLU i mod `units`, pushed by push(i, unit) and popped with the others of its turn by
+    pop([(i, unit), ...]), each pushed ahead of the pops of the `ahead` tiles before it on its XLU: in a loop once
+    those wait, each turn apart where `loop` is False. A tile's number is as tile_row takes it."""
+    turns = n // units
+    lead = min(ahead, turns)
+
+    def turn(t):
+        return [(t * units + k if isinstance(t, int) else (t[0], units, t[1] * units + k), k) for k in range(units)]
+
+    def push_all(tiles):
+        for i, unit in tiles:
+            push(i, unit)
+
+    def steady(t):
+        pop(turn(t))
+        push_all(turn(t + lead if isinstance(t, int) else (t[0], lead)))
+    for t in range(lead):
+        push_all(turn(t))
+    if loop and turns - lead > 1:
+        build_row_loop(turns - lead, lambda i: steady((i, 0)))
+    else:
+        for t in range(turns - lead):
+            steady(t)
+    waits, rest = [turn(t) for t in range(turns - lead, turns)], [(i, i % units) for i in range(turns * units, n)]
+    if rest and waits:
+        pop(waits.pop(0))
+    push_all(rest)
+    for tiles in waits + ([rest] if rest else []):
+        pop(tiles)
+
+
+def read_rows(bank, at, step, ty, pad):
+    """A vector `ty` of `bank`'s rows from row `at`, `step` apart."""
+    if step == 1:
+        return transfer_read(ty, bank, [const_index(0), row_at(at, None, 1)], pad, True)
+    return pytorchsim.StridedLoadOp(ty, bank, [const_index(0), row_at(at, None, 1)], step, ty.shape[0]).result
+
+
+def write_rows(v, bank, at, step):
+    """The vector `v` into `bank`'s rows from row `at`, `step` apart."""
+    if step == 1:
+        return transfer_write(v, bank, [const_index(0), row_at(at, None, 1)], True)
+    return pytorchsim.StridedStoreOp(v, bank, [const_index(0), row_at(at, None, 1)], step,
+                                     ir.VectorType(v.type).shape[0])
 
 
 def build_push_rows(bank, at, step, rows, in_ty, rvl, h, bits, emit, pad):
     """`rows` rows of `bank` from row `at`, `step` apart, pushed `in_ty` at a time: word `h`, each by
-    `emit(word, rvl)`."""
-    nr = ir.VectorType(in_ty).shape[0]
-    fits = rows_fit(bank, at, step, rows, nr)
+    `emit(word, rvl, whether it is the last)`."""
+    nr = in_ty.shape[0]
 
-    def push(i):
-        v = transfer_read(in_ty, bank, [const_index(0), row_at(at, i, nr * step)], pad, fits)
-        emit(crossing_words(as_type(v, word_vector(in_ty)), bits)[h], rvl)
-    build_row_loop(rows // nr, push)
+    def push(row, last):
+        v = read_rows(bank, row, step, in_ty, pad)
+        emit(crossing_words(as_type(v, word_vector(in_ty)), bits)[h], rvl, last)
+    more = rows // nr - 1
+    if more:
+        build_row_loop(more, lambda i: push(row_at(at, i, nr * step), False))
+    push(_past(at, more * nr * step), True)
 
 
-def build_pop_rows(bank, at, step, rows, out_ty, rvl, h, bits, crossings, emit, pad):
-    """`rows` rows popped into `bank` from row `at`, `step` apart, `out_ty` at a time: word `h`,
-    joined to the words before it, each by `emit(type, rvl)`."""
-    nr = ir.VectorType(out_ty).shape[0]
-    cross_ty = crossing_vector(nr, bits)
-    fits = rows_fit(bank, at, step, rows, nr)
+def build_pop_rows(bank, tiles, step, rows, out_ty, rvl, h, bits, crossings, emit, pad):
+    """`rows` rows of each of `tiles`, (its first row, its XLU), popped into `bank` `step` apart, `out_ty` at a time:
+    word `h`, joined to the words before it, by `emit(type, rvl, unit)`. The XLUs' pops stand before the writes, so
+    each keeps a register of its own and they go at once."""
+    nr = out_ty.shape[0]
 
     def pop(i):
-        got = emit(cross_ty, rvl)
-        row = row_at(at, i, nr * step)
-        v = element_from_words(
-            got, h, bits, word_vector(out_ty),
-            None if crossings == 1 or not h else as_type(
-                transfer_read(out_ty, bank, [const_index(0), row], pad, fits), word_vector(out_ty)))
-        transfer_write(as_type(v, out_ty), bank, [const_index(0), row], fits)
+        for (at, _), got in [(t, emit(crossing_vector(nr, bits), rvl, t[1])) for t in tiles]:
+            row = row_at(at, i, nr * step)
+            v = element_from_words(got, h, bits, word_vector(out_ty), None if crossings == 1 or not h else as_type(
+                read_rows(bank, row, step, out_ty, pad), word_vector(out_ty)))
+            write_rows(as_type(v, out_ty), bank, row, step)
     build_row_loop(rows // nr, pop)
+
+
+def _past(at, k):
+    """Row `at + k`, `at` an int or an index value."""
+    from mlir.dialects import arith
+    if isinstance(at, int):
+        return at + k
+    return at if not k else arith.AddIOp(at, const_index(k)).result
 
 
 def as_type(v, ty):

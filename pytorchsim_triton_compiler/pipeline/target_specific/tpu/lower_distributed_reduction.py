@@ -7,15 +7,16 @@ from ....support.bank_layout import DISTRIBUTED_REDUCTION_OP, bank_view, get_row
 from ....support.ir_utils import const_index, transfer_read, transfer_write, walk_ops, zero_of
 from ....support.vcix import bitcast, i64 as a64
 from .units import lane_number
-from .xlu import OUTPUT_KEY, XLU_FOLDS, XLU_FOLDS_DROPPING_NAN, batches, output_entries, refuse, xlu_fold_type
+from .xlu import (
+    OUTPUT_KEY, UNITS_KEY, XLU_FOLDS, XLU_FOLDS_DROPPING_NAN, batches, output_entries, refuse, xlu_fold_type)
 
 import mlir.ir as ir  # noqa: E402
 from ....support.passes import pass_name  # noqa: E402
 
 NAME = pass_name(__name__)
 
-# The XLUs the machine has; a fold names xlu0 or xlu1 (examples/tpu/xlu.hpp), so the reduces take at most two.
-UNITS_KEY, FOLD_UNITS = "tpu_xlu_units", 2
+# A fold names xlu0 or xlu1 (examples/tpu/xlu.hpp), so the reduces take at most two of the machine's XLUs.
+FOLD_UNITS = 2
 
 FORBIDS = (DISTRIBUTED_REDUCTION_OP,)
 
