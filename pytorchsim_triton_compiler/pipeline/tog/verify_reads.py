@@ -73,6 +73,8 @@ def _read_block(block):
                 out.append(_Call(text, reads, writes))
             elif _never_runs(op):
                 out.append(_Call(text, [], writes))
+            elif attr_int(op, ts.ATTR_DIR) == ts.KEPT_LOAD:
+                out.append(_Call(text, [], writes))
             elif attr_int(op, ts.ATTR_DIR) == ts.DIR_LOAD:
                 out.append(_Call(text, reads, writes, _slot(op.operands[1]), writes))
             else:

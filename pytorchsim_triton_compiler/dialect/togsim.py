@@ -38,3 +38,4 @@ ATTR_GATHER_POSITIONS = "togsim.gather_positions"
 
 DIR_LOAD  = 0
 DIR_STORE = 1
+KEPT_LOAD, KEPT_STORE = 2, 3   # of a tensor the graph keeps in the scratchpad: no DRAM access, nothing to wait for
