@@ -1,5 +1,6 @@
 #include "PyTorchSim-c/Dialects.h"
 #include "PyTorchSim/LinearLayouts.h"
+#include "PyTorchSim/PyTorchSimOps.h"
 #include "mlir/Bindings/Python/Nanobind.h"
 #include "mlir/Bindings/Python/NanobindAdaptors.h"
 
@@ -16,6 +17,7 @@ extern "C" void pytorchsimAttachInterfaces(MlirDialectRegistry registry);
 NB_MODULE(_pytorchsim_ext, m) {
   m.doc() = "the pytorchsim, pytorchsim_extern and togsim dialects and every target's, "
             "registered into the bindings that import this";
+  m.attr("DRAM_ARG_POINTER_TILE") = pytorchsim::kDramArgPointerTile;
   m.def(
       "insert_into_registry",
       [](MlirDialectRegistry registry) {
@@ -38,6 +40,24 @@ NB_MODULE(_pytorchsim_ext, m) {
       "effects_of", [](MlirOperation op) { return pytorchsimEffectsOf(op); }, nb::arg("op"),
       "PYTORCHSIM_EFFECT_* bits of every effect `op` states, its regions' included; -1 when it or an "
       "op in it states nothing.");
+  m.def(
+      "effects_list",
+      [](MlirOperation op) -> nb::object {
+        int n = pytorchsimEffectsList(op, nullptr, nullptr, nullptr, 0);
+        if (n < 0)
+          return nb::none();
+        std::vector<int> modes(n);
+        std::vector<MlirStringRef> resources(n);
+        std::vector<MlirValue> values(n);
+        pytorchsimEffectsList(op, modes.data(), resources.data(), values.data(), n);
+        nb::list out;
+        for (int k = 0; k < n; ++k)
+          out.append(nb::make_tuple(modes[k], std::string(resources[k].data, resources[k].length),
+                                    mlirValueIsNull(values[k]) ? nb::none() : nb::cast(values[k])));
+        return out;
+      },
+      nb::arg("op"),
+      "(PYTORCHSIM_EFFECT_* bit, resource name, value or None) of each effect `op` itself states, or None.");
   m.def(
       "is_view_like", [](MlirOperation op) { return pytorchsimIsViewLike(op); }, nb::arg("op"),
       "Whether `op` is a ViewLikeOpInterface op: its result is a view of its source.");

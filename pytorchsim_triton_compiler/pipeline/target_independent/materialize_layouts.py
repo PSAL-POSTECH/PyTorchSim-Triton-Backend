@@ -402,11 +402,13 @@ def _fold_conversions_of_unlaid_reshapes(module):
 def _rewrite_replica_broadcasts(module):
     from mlir.ir import AffineMap, RankedTensorType
     for func in funcs(module):
-        for op in [op_of(r) for r in walk(func.operation)]:
-            if name_of(op) == "linalg.broadcast":
+        # Named before the first rewrite: erasing a broadcast frees the ops of its body, which walk gives too.
+        for name, op in [(name_of(r), op_of(r)) for r in walk(func.operation)
+                         if name_of(r) in ("linalg.broadcast", "linalg.generic")]:
+            if name == "linalg.broadcast":
                 _rewrite_replica_broadcast_op(op)
                 continue
-            if name_of(op) != "linalg.generic" or len(op.results) != 1:
+            if len(op.results) != 1:
                 continue
             maps, n_in = indexing_maps(op), operand_segments(op)[0]
             out_ty = RankedTensorType(op.results[0].type)

@@ -1,10 +1,10 @@
-"""exp(x) written as bf16: y has a buffer of its own, so the EUP loop's pushes run ahead of its pops,
-two trips deep, as its latency over a trip asks (schedule_unit_instructions): a prologue's push, the loop's, and the epilogue's pops."""
+"""exp(x) written as bf16: y has a buffer of its own, so the EUP loop, unrolled, runs its pushes
+ahead of its pops (schedule_unit_instructions)."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 N = 32768
-# Three pushes and three pops (prologue, loop, epilogue), no loop that keeps its order.
-EUP_COUNTS = {"\"llvm.riscv.sf.vc.vv.se\"": 3, "\"llvm.riscv.sf.vc.v.x.se\"": 3, "pytorchsim.eup_pipeline": 0}
+# Four pushes and four pops, the loop's four trips unrolled.
+EUP_COUNTS = {"\"llvm.riscv.sf.vc.vv.se\"": 4, "\"llvm.riscv.sf.vc.v.x.se\"": 4, "pytorchsim.eup_pipeline": 0}
 
 
 def kernel():
@@ -37,4 +37,6 @@ SPEC = KernelSpec(
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=2e-2, atol=2e-2,
     expect_ir={"3-target-specific.mlir": {k: v for k, v in EUP_COUNTS.items() if "riscv" not in k and "vcix" not in k},
                "4-codegen.mlir": {k: v for k, v in EUP_COUNTS.items() if "riscv" in k or "vcix" in k}},
+    # no unit declarations for tpuv3: its loop stays
+    expect_ir_on={"tpuv3": {"4-codegen.mlir": {'"llvm.riscv.sf.vc.vv.se"': 1, '"llvm.riscv.sf.vc.v.x.se"': 1}}},
 )

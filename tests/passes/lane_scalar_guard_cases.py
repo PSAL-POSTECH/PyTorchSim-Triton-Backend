@@ -161,8 +161,9 @@ class _Linked(Exception):
 def _build_with_object_of(made, d):
     """build_elf with llc's object made from the LLVM IR file `made`, the other tools recorded; the link raises _Linked."""
     def run(ctx, stage_name, cmd, **kw):
-        if cmd[0] == toolchain.LLC and "-filetype=obj" in cmd:
-            _llc_obj(made, cmd[cmd.index("-o") + 1])
+        if cmd[0] == toolchain.LLC:
+            subprocess.run([made if a == f["k.ll"] else a for a in cmd], check=True, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE)
         if cmd[0] == toolchain.RISCV_GCC:
             raise _Linked()
     saved = build.run_tool

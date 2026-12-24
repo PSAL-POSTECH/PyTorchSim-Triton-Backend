@@ -11,7 +11,7 @@ MLIR_DECLARE_CAPI_DIALECT_REGISTRATION(PyTorchSim, pytorchsim);
 MLIR_DECLARE_CAPI_DIALECT_REGISTRATION(Togsim, togsim);
 MLIR_DECLARE_CAPI_DIALECT_REGISTRATION(PyTorchSimExtern, pytorchsim_extern);
 
-/* What pytorchsimEffectsOn and pytorchsimEffectsOf answer: bits of the effects one op states. */
+/* What pytorchsimEffectsOn, pytorchsimEffectsOf and pytorchsimEffectsList answer: bits of the effects one op states. */
 enum {
   PYTORCHSIM_EFFECT_UNKNOWN = -1,
   PYTORCHSIM_EFFECT_READ = 1,
@@ -23,6 +23,9 @@ enum {
 
 int pytorchsimEffectsOn(MlirOperation op, MlirValue value);
 int pytorchsimEffectsOf(MlirOperation op);
+/* Each effect `op` states itself: how many, and the first `cap` as (one bit, resource name, value or null);
+   PYTORCHSIM_EFFECT_UNKNOWN when it states nothing. */
+int pytorchsimEffectsList(MlirOperation op, int *modes, MlirStringRef *resources, MlirValue *values, int cap);
 MlirValue pytorchsimViewRoot(MlirValue value);
 bool pytorchsimIsViewLike(MlirOperation op);
 bool pytorchsimIsBankView(MlirOperation op);

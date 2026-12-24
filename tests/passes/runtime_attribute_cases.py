@@ -291,6 +291,46 @@ def a_snapshot_record_is_one_trip_row():
     assert lowering.record_bytes({"rank": 0, "capacity": [], "fill": None, "elem_bits": 64}) == 8
 
 
+def _record(i, bounds=""):
+    n = len(bounds.split(",")) if bounds else 0
+    return (f'  "togsim.runtime_attribute.index"(%ix{", " + bounds if n else ""}) <{{capacity = array<i64: 8>, '
+            f'id = {i} : i32, rank = 1 : i32, operandSegmentSizes = array<i32: 1, 0, 0, {n}>}}> : '
+            f'(memref<8xi32, 1>{", index" * n}) -> ()\n')
+
+
+def _gather(i):
+    return ('  "pytorchsim.transfer"(%x, %c0, %g, %c0, %c0, %ix) <{direction = #pytorchsim<direction load>, '
+            f'dram_arg = 1 : i64, dram_strides = [0, 1], gather_dim = 0 : i64, offset_stride = 16 : i64, '
+            f'runtime_attribute = {i} : i32, '
+            'operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 1, 0, 0, 0, 0>}> : '
+            '(memref<4096xf32>, index, memref<8x16xf32, 1>, index, index, memref<8xi32, 1>) -> ()\n')
+
+
+def _gathers(body):
+    return _module("  %ix = memref.alloc() : memref<8xi32, 1>\n  %g = memref.alloc() : memref<8x16xf32, 1>\n" + body)
+
+
+def a_gather_pairs_with_the_last_record_of_its_id_before_it():
+    """Breaks if a gather is paired by place or by index buffer: two records of one buffer stand before two gathers in
+    the other order, and an unrolled second trip writes the first id again."""
+    m = _gathers(_record(0) + _record(1) + _gather(1) + _gather(0) + _record(0) + _gather(0))
+    recs = mark.records(m)
+    gathers = [o for o in walk(m.operation) if o.name == "pytorchsim.transfer"]
+    pairs = mark.gather_pairs(m)
+    assert [recs.index(pairs[g]) for g in gathers] == [1, 0, 2], pairs
+
+
+def a_gather_whose_record_does_not_precede_it_is_refused():
+    """Breaks if a gather scheduled above its record takes another one, or none, and the TOG replays wrong rows."""
+    m = _gathers(_record(1) + _gather(0) + _record(0))
+    try:
+        mark.gather_pairs(m)
+    except RuntimeError as e:
+        assert "runtime attribute 0" in str(e), e
+        return
+    raise AssertionError("a gather before its record was paired")
+
+
 def the_timed_binary_erases_every_record():
     """Breaks if the cycle binary keeps a record or what was made for one: gem5 would time stores the
     TOG never states."""
@@ -376,7 +416,9 @@ CASES = [a_read_reaching_an_address_outside_loops_is_one_scalar_record,
          a_compute_loop_whose_trip_count_is_data_is_replayed, a_branch_on_a_float_read_records_its_condition,
          a_compute_only_branch_cuts_a_compute_node_per_arm, a_scalar_record_lowers_to_one_write_from_a_stack_temporary,
          an_array_record_writes_its_sizes_and_values_from_the_staging_buffer, a_snapshot_record_is_one_trip_row,
-         a_record_names_the_arguments_it_is_read_from, the_timed_binary_erases_every_record, the_skeleton_keeps_an_iter_arg_a_dma_address_runs_by,
+         a_record_names_the_arguments_it_is_read_from, a_gather_pairs_with_the_last_record_of_its_id_before_it,
+         a_gather_whose_record_does_not_precede_it_is_refused, the_timed_binary_erases_every_record,
+         the_skeleton_keeps_an_iter_arg_a_dma_address_runs_by,
          loops_and_branches_are_read_off_their_interfaces, a_while_is_read_off_its_interfaces,
          a_branch_that_forwards_nothing_is_asked_without_reading_past_its_operands]
 

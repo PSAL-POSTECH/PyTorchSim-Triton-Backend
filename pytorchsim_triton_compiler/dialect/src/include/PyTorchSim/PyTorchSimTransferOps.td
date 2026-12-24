@@ -40,6 +40,7 @@ class PyTorchSim_TransferBase<Dialect dialect, string mnemonic, dag extraArgumen
     legalize-transfers turns into such chunks, so the two never meet.
     A chunk bounded on an axis its subview covers is a pad chunk: the bounds are
     static and miss the subview, so every element of the subview takes the pad.
+    `runtime_attribute` is the id of the togsim.runtime_attribute.index record of its gather indices.
   }], extraDescription);
   let arguments = !con((ins AnyMemRef:$dram, Index:$dram_offset,
                        AnyType:$sram, Index:$sram_offset,
@@ -63,7 +64,8 @@ class PyTorchSim_TransferBase<Dialect dialect, string mnemonic, dag extraArgumen
                        OptionalAttr<TypedArrayAttrBase<DenseI64ArrayAttr,
                            "one [lo, hi] per tile axis, empty where the whole axis moves">>:$subview,
                        UnitAttr:$dram_bound,
-                       OptionalAttr<BoolAttr>:$async), extraArguments);
+                       OptionalAttr<BoolAttr>:$async,
+                       OptionalAttr<I32Attr>:$runtime_attribute), extraArguments);
   let regions = extraRegions;
   let results = (outs Optional<AnyType>:$tile);
   let hasVerifier = 1;
@@ -74,17 +76,18 @@ class PyTorchSim_TransferBase<Dialect dialect, string mnemonic, dag extraArgumen
 }
 
 class PyTorchSim_WaitBase<Dialect dialect, string mnemonic>
-    : Op<dialect, mnemonic, [PyTorchSim_WaitEffects]> {
+    : Op<dialect, mnemonic, [MemoryEffects<[MemRead<PyTorchSim_Semaphore>, MemWrite<PyTorchSim_Semaphore>]>]> {
   let summary = "Block until every transfer signalled on `semaphore` since its last wait has landed.";
   let description = [{
     A transfer signals `semaphore` with the elements it moves; one wait covers every transfer signalled
     on `semaphore` since its previous wait, in any completion order, and `amount` is their sum.
-    `in_flight_buffers` names the scratchpad buffers those transfers move into or out of: what the wait reads
-    and writes of them is the transfers in flight there (InFlight), not one element of their
-    data; it is where their lives must still reach.
+    `in_flight_buffers` names every buffer those transfers touch: the scratchpad's they move into or out of,
+    DRAM's, and their gather indices. What the wait reads and writes of them is the transfers in flight there
+    (InFlight), not one element of their data; it is where their lives must still reach. The wait touches no
+    other memory, so an op on a buffer it does not name is free of it.
   }];
   let arguments = (ins Index:$semaphore, Index:$amount,
-                       Arg<Variadic<AnyMemRef>, "",
+                       Arg<Variadic<AnyRankedOrUnrankedMemRef>, "",
                            [MemRead<PyTorchSim_InFlight>, MemWrite<PyTorchSim_InFlight>]>:$in_flight_buffers);
   let hasVerifier = 1;
 }

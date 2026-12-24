@@ -21,7 +21,7 @@ from pytorchsim_triton_compiler.support.passes import dump_name  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import legalize_vectors  # noqa: E402
 from pytorchsim_triton_compiler.support import matmul  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_dot as mxu_pass  # noqa: E402
-from pytorchsim_triton_compiler.pipeline.target_specific.tpu import to_vcix  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import schedule_unit_instructions  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_lane_id  # noqa: E402
 from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
@@ -85,9 +85,10 @@ def _dump(d, rule):
 
 
 def _units_dump(d):
-    """The passes/3-target-specific dump tpu-to-vcix reads: the last before it, holding the unit ops."""
-    dumps = sorted(n for n in os.listdir(os.path.join(d, "passes/3-target-specific"))
-                   if not n.endswith(f"-{dump_name(to_vcix)}.mlir"))
+    """The passes/3-target-specific dump the unit scheduler reads: the last before it, holding the unit ops in the
+    loops lower_dot built (the scheduler unrolls them)."""
+    at = os.path.basename(_dump(d, schedule_unit_instructions))
+    dumps = sorted(n for n in os.listdir(os.path.join(d, "passes/3-target-specific")) if n < at)
     assert dumps, dumps
     return os.path.join(d, "passes/3-target-specific", dumps[-1])
 

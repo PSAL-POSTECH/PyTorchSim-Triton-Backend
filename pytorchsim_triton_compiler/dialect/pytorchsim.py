@@ -33,31 +33,42 @@ def _load_generated(name):
     return _load_from_build(name, name + ".py")
 
 
+_BUILT_FROM = ("dialect/src", "targets")
+_BUILT_SUFFIXES = (".td", ".h", ".cpp", ".py", ".txt", ".cmake")
+
+
+def _source_hashes(package):
+    """{path under `package`: SHA-256} of every file the dialect build is made from (dialect/src/CMakeLists.txt,
+    STAMPED: the same directories and suffixes)."""
+    out = {}
+    for top in _BUILT_FROM:
+        for here, _, names in os.walk(os.path.join(package, top)):
+            for name in names:
+                if name.endswith(_BUILT_SUFFIXES):
+                    path = os.path.join(here, name)
+                    with open(path, "rb") as f:
+                        out[os.path.relpath(path, package)] = hashlib.sha256(f.read()).hexdigest()
+    return out
+
+
 def _refuse_a_stale_build():
-    here = os.path.dirname(os.path.abspath(__file__))
-    src = os.path.join(here, "src", "include", "PyTorchSim")
-    want = {}
-    for name in ("PyTorchSimOps.td", "PyTorchSimDialect.td", "PyTorchSimTransferOps.td", "TogsimOps.td",
-                 "PyTorchSimExternOps.td"):
-        path = os.path.join(src, name)
-        if not os.path.exists(path):
-            return
-        want[name] = hashlib.sha256(open(path, "rb").read()).hexdigest()
+    """An ImportError when the build is of other sources than this checkout's: the .td its op classes come from,
+    or the C++ that answers for an op (its effects, its verifier). A package without the sources is taken as built."""
+    package = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if not os.path.exists(os.path.join(package, "dialect", "src", "CMakeLists.txt")):
+        return
+    want = _source_hashes(package)
     try:
-        stamp = _load_generated("_pytorchsim_stamp")
-        got = stamp.TD_SHA256
-        for name, rel in stamp.TARGET_TD_SOURCES.items():
-            path = os.path.join(here, rel)
-            want[name] = hashlib.sha256(open(path, "rb").read()).hexdigest() if os.path.exists(path) else None
+        got = _load_generated("_pytorchsim_stamp").SOURCE_SHA256
     except (ImportError, AttributeError):
         raise ImportError(
-            f"the dialect build at {BUILD} carries no .td stamp, so nothing says which "
+            f"the dialect build at {BUILD} carries no stamp of its sources, so nothing says which "
             f"schema its op classes came from. Rebuild it -- `ninja -C {BUILD}`.") from None
-    stale = sorted(n for n in want if want[n] != got.get(n))
+    stale = sorted(n for n in set(want) | set(got) if want.get(n) != got.get(n))
     if stale:
         raise ImportError(
-            f"the dialect build at {BUILD} was generated from a different "
-            f"{', '.join(stale)}: its op classes and operand table are that .td's, not "
+            f"the dialect build at {BUILD} was made from a different "
+            f"{', '.join(stale)}: its op classes, operand table and what it states of an op are not "
             f"this checkout's, and an op built from them can be silently wrong. "
             f"Rebuild it -- `ninja -C {BUILD}`.")
 
@@ -103,6 +114,17 @@ def effects_on(op, value):
     if bits < 0:
         return UNKNOWN
     return frozenset(name for k, name in enumerate(EFFECTS) if bits >> k & 1)
+
+
+def effects_list(op):
+    """Each effect `op` states itself as (mode, resource, value), or None when it states nothing: mode one of "read",
+    "write", "allocate" and "free"; resource the C++ resource's name, "" for the default one (memory); value the
+    Value it is on, None for an effect on no named one. [] says it touches nothing. Its regions' ops are not
+    asked: an op that only passes on their effects answers []. An llvm.call_intrinsic answers [] where LLVM states the
+    intrinsic accesses no memory; an llvm.inline_asm that takes a pointer or clobbers memory without has_side_effects
+    states nothing."""
+    got = _ext[0].effects_list(getattr(op, "operation", op))
+    return None if got is None else [(EFFECTS[bit.bit_length() - 1], resource, v) for bit, resource, v in got]
 
 
 def effects_of(op):
@@ -316,6 +338,24 @@ def is_async(transfer):
         return bool(IntegerAttr(attrs["async"]).value)
 
 
+def transfer_buffers(transfer):
+    """The root of every buffer `transfer` touches, each once: its tile, its DRAM and its gather indices. One whose
+    indices are pointers (DRAM_ARG_POINTER_TILE) may reach every buffer its function was handed."""
+    from mlir.ir import IntegerAttr, MemRefType, UnrankedMemRefType
+    op = getattr(transfer, "operation", transfer)
+    tx = op.opview
+    found = [tx.sram, tx.dram]
+    if IntegerAttr(tx.dram_arg).value == DRAM_ARG_POINTER_TILE:
+        func = op.parent
+        while func.name != "func.func":
+            func = func.parent
+        found += [a for a in func.regions[0].blocks[0].arguments
+                  if isinstance(a.type, (MemRefType, UnrankedMemRefType))]
+    if tx.gather_indices is not None:
+        found.append(tx.gather_indices)
+    return list(dict.fromkeys(view_root(v) for v in found))
+
+
 def is_load_kind(direction):
     """Whether a Direction names a load -- for a transfer not built yet; else is_load."""
     return direction is Direction.load
@@ -474,11 +514,13 @@ def renumber_per_axis(op, groups, shape):
             op.attributes[name] = attr
 
 
-DRAM_ARG_POINTER_TILE = -2
-
 POINTER_TILE_BASE = 8
 """Where a DRAM_ARG_POINTER_TILE transfer counts its indices from. NOT 0: the DMA reads a
 DRAM address of 0 as "outside the subview, fill"; 8 is past it and a multiple of every width."""
 
 
 register()
+
+DRAM_ARG_POINTER_TILE = _ext[0].DRAM_ARG_POINTER_TILE
+"""The `dram_arg` of a transfer whose gather indices are pointers: its `dram` operand is only one of the arguments
+they may point into (transfer_buffers)."""

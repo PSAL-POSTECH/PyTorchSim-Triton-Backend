@@ -1,10 +1,10 @@
-"""gemma's softcap 30 * tanh(x / 30), bf16 in and out, its tanh pushed to the EUP two groups ahead of its pops where
+"""gemma's softcap 30 * tanh(x / 30), bf16 in and out, its tanh pushed to the EUP ahead of its pops where
 its sf.vc.v.iv was. Breaks if tanh goes back to its sf.vc.v.iv (the counts), or the
 push's field is lost (the model then pushes 2^x: the values)."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 N = 32768
-EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 3, '"llvm.riscv.sf.vc.v.x.se"': 3, "pytorchsim.eup_pipeline": 0}
+EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 4, '"llvm.riscv.sf.vc.v.x.se"': 4, "pytorchsim.eup_pipeline": 0}
 
 
 def kernel():
@@ -40,4 +40,6 @@ SPEC = KernelSpec(
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=2e-2, atol=2e-2,
     expect_ir={"3-target-specific.mlir": {k: v for k, v in EUP_COUNTS.items() if "riscv" not in k and "vcix" not in k},
                "4-codegen.mlir": {k: v for k, v in EUP_COUNTS.items() if "riscv" in k or "vcix" in k}},
+    # no unit declarations for tpuv3: its loop stays
+    expect_ir_on={"tpuv3": {"4-codegen.mlir": {'"llvm.riscv.sf.vc.vv.se"': 1, '"llvm.riscv.sf.vc.v.x.se"': 1}}},
 )

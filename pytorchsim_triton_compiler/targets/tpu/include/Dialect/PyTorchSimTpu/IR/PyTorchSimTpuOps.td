@@ -13,6 +13,8 @@ def PyTorchSimTpu_Dialect : Dialect {
   let cppNamespace = "::pytorchsim::tpu";
 }
 
+// An op stated Pure is a function of its operands (tpu::Misc keeps no state, fp8.convert is the core's own). A unit op
+// that states nothing moves its unit's state, which the unit's declaration describes (generic_sched/units).
 class PyTorchSimTpu_Op<string mnemonic, list<Trait> traits = []>
     : Op<PyTorchSimTpu_Dialect, mnemonic, traits>;
 
@@ -23,31 +25,31 @@ def PyTorchSimTpu_PackedViewOp : PyTorchSimTpu_Op<"packed_view",
   let results = (outs AnyMemRef:$words);
 }
 
-def PyTorchSimTpu_MiscLaneIdxOp : PyTorchSimTpu_Op<"misc.lane_idx"> {
+def PyTorchSimTpu_MiscLaneIdxOp : PyTorchSimTpu_Op<"misc.lane_idx", [Pure]> {
   let summary = "Each lane's own number, read from the Misc unit (vlane_idx), `vl` elements of it.";
   let arguments = (ins AnyTypeOf<[I32, I64]>:$vl);
   let results = (outs AnyVectorOfAnyRank:$idx);
 }
 
-def PyTorchSimTpu_MiscUnpackB11Op : PyTorchSimTpu_Op<"misc.unpack_b11"> {
+def PyTorchSimTpu_MiscUnpackB11Op : PyTorchSimTpu_Op<"misc.unpack_b11", [Pure]> {
   let summary = "Each byte of `bytes` read as an E4M3B11FNUZ and widened to f32, element by element (vunpack.c.0.f8e4m3b11).";
   let arguments = (ins AnyVectorOfAnyRank:$bytes);
   let results = (outs AnyVectorOfAnyRank:$wide);
 }
 
-def PyTorchSimTpu_Fp8ConvertOp : PyTorchSimTpu_Op<"fp8.convert"> {
+def PyTorchSimTpu_Fp8ConvertOp : PyTorchSimTpu_Op<"fp8.convert", [Pure]> {
   let summary = "Zvfofp8min's convert of `x`, element by element: 8-bit floats (as i8) to bf16 (vfwcvtbf16.f.f.v), bf16 to them (vfncvtbf16.f.f.w) or f32 to them (vfncvt.f.f.q); `e5m2` names E5M2 (vtype.altfmt), else E4M3.";
   let arguments = (ins AnyVectorOfAnyRank:$x, UnitAttr:$e5m2);
   let results = (outs AnyVectorOfAnyRank:$y);
 }
 
-def PyTorchSimTpu_MiscMinimumOp : PyTorchSimTpu_Op<"misc.minimum"> {
+def PyTorchSimTpu_MiscMinimumOp : PyTorchSimTpu_Op<"misc.minimum", [Pure]> {
   let summary = "The least of `lhs`' and `rhs`' f32 words, element by element over `vl`: a NaN if either is, -0 below +0 (vmin.f32).";
   let arguments = (ins AnyVectorOfAnyRank:$lhs, AnyVectorOfAnyRank:$rhs, AnyTypeOf<[I32, I64]>:$vl);
   let results = (outs AnyVectorOfAnyRank:$y);
 }
 
-def PyTorchSimTpu_MiscMaximumOp : PyTorchSimTpu_Op<"misc.maximum"> {
+def PyTorchSimTpu_MiscMaximumOp : PyTorchSimTpu_Op<"misc.maximum", [Pure]> {
   let summary = "The greatest of `lhs`' and `rhs`' f32 words, element by element over `vl`: a NaN if either is, +0 above -0 (vmax.f32).";
   let arguments = (ins AnyVectorOfAnyRank:$lhs, AnyVectorOfAnyRank:$rhs, AnyTypeOf<[I32, I64]>:$vl);
   let results = (outs AnyVectorOfAnyRank:$y);

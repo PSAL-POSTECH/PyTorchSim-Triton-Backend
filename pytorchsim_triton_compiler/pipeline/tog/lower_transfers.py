@@ -272,7 +272,7 @@ def _build_one_dma(ctx, op, node, bufs, live, gathers=None, positions=None):
         if off_id not in read_bufs:
             read_bufs = read_bufs + [off_id]
         if op.operation not in (gathers or {}):
-            raise RuntimeError(f"a gather has no index snapshot record of its index buffer before it: {op}")
+            raise RuntimeError(f"a gather states no index snapshot record of its indices: {op}")
         gid, at, rank = gathers[op.operation]
         axis = _gather_axis(op, node, rank - len(at))
         subview = live.get(op.operation)

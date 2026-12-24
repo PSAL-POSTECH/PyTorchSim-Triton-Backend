@@ -135,7 +135,7 @@ def _number(func):
 
 def _share(func, top):
     """Fold `func`'s buffers (_global_of) onto shared globals; why not, or None. A view makes no use:
-    what touches the buffer is what reads or writes through it, or the wait of a transfer into it. A global
+    what touches the buffer is what reads or writes through it, or the wait of a transfer that touches it. A global
     no op reads or writes (a dot's C whose pops feed the epilogue alone) has no life: any global of its
     type takes it."""
     from mlir.ir import BoolAttr, FlatSymbolRefAttr, StringAttr, TypeAttr
@@ -170,13 +170,14 @@ def _share(func, top):
                 touch(g, *life_at(o))
         if o.name in pytorchsim.TRANSFER_OPS and "async" in o.attributes \
                 and BoolAttr(o.attributes["async"]).value:
-            g = _global_of(o.operands[pytorchsim.operand_number(o, "sram")])
+            touched = [_global_of(b) for b in pytorchsim.transfer_buffers(o) if in_scratchpad(b.type)]
             semaphore = o.operands[pytorchsim.operand_number(o, "semaphore")]
             mine = [w for w in waits if w.operands[0] == semaphore]
-            for w in mine:
-                touch(g, *life_at(w))
-            if not mine:
-                touch(g, index[o], len(ops) - 1)
+            for g in touched:
+                for w in mine:
+                    touch(g, *life_at(w))
+                if not mine:
+                    touch(g, index[o], len(ops) - 1)
     globals_ = {StringAttr(o.operation.attributes["sym_name"]).value: o.operation
                 for o in top.operations if is_global(o)}
     by_type = {}

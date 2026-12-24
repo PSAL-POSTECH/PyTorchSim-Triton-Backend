@@ -40,6 +40,41 @@ _LMUL = {1: "mf8", 2: "mf4", 4: "mf2", 8: "m1", 16: "m2", 32: "m4", 64: "m8"}
 SFU_ENCODINGS = {"exp": (3, 0), "erf": (0, 0), "tanh": (1, 0), "sin": (2, 0), "cos": (2, 1), "log": (2, 2),
                  "atan": (2, 3)}
 EUP_ENCODINGS = {"exp2": 0, "erf": 1, "tanh": 2, "sin": 3, "cos": 4, "log": 5, "atan": 6}
+SFU_OP = "pytorchsim_tpu.sfu."      # the SFU function fn's dialect op is SFU_OP + fn
+MISC_OP = "pytorchsim_tpu.misc."
+# Each MISC compute op's instruction (examples/tpu/misc.hpp): its VCIX dialect op, opcode, and the field at 19:15 the
+# model tells it apart by (None: none). The op MISC_OP + name.
+MISC_ENCODINGS = {"lane_idx": ("vcix.v.i", 0, None), "unpack_b11": ("vcix.v.iv", 2, UNPACK_B11_IMM),
+                  "minimum": ("vcix.v.sv", 0, None), "maximum": ("vcix.v.sv", 1, None)}
+EUP_PUSH, EUP_POP = "pytorchsim_tpu.eup.push", "pytorchsim_tpu.eup.pop"
+MXU_PREP, MXU_PREP_MSK = "pytorchsim_tpu.mxu.prep", "pytorchsim_tpu.mxu.prep.msk"
+MXU_PUSH, MXU_PUSH_XPOSE = "pytorchsim_tpu.mxu.push", "pytorchsim_tpu.mxu.push.xpose"
+MXU_MATMUL, MXU_POP = "pytorchsim_tpu.mxu.matmul", "pytorchsim_tpu.mxu.pop"
+XLU_PUSH, XLU_POP = "pytorchsim_tpu.xlu.push", "pytorchsim_tpu.xlu.pop"
+XLU_SET_PATTERN, XLU_PUSH_REDUCE = "pytorchsim_tpu.xlu.set_pattern", "pytorchsim_tpu.xlu.push_reduce"
+
+# Each unit op's instruction, as its encoder (TO_VCIX) writes it: the VCIX form ('vcix.<form>', sf.vc.<form>; a form
+# the vcix dialect does not name is written as its llvm intrinsic), its opcode (the opcodes, where the op's format
+# chooses among them: PREP_MSK_OPCODE), and the fields the op's name alone fixes ({}: its attributes set them). The unit scheduler
+# (generic_sched), which runs before this pass, reads here which instruction a unit op becomes; an op of TO_VCIX
+# with no entry is no unit's instruction (fp8.convert is Zvfofp8min's, the core's own).
+INSTRUCTIONS = {
+    **{MISC_OP + name: (form, opcode, {} if imm is None else {"imm": imm})
+       for name, (form, opcode, imm) in MISC_ENCODINGS.items()},
+    **{SFU_OP + fn: ("vcix.v.iv", opcode, {"imm": imm}) for fn, (opcode, imm) in SFU_ENCODINGS.items()},
+    EUP_PUSH: ("vcix.vv", 3, {}),
+    EUP_POP: ("vcix.v.x", 3, {}),
+    MXU_MATMUL: ("vcix.iv", 0, {}),
+    MXU_PUSH: ("vcix.iv", 1, {}),
+    MXU_PUSH_XPOSE: ("vcix.iv", 1, {}),
+    MXU_PREP: ("vcix.iv", 2, {}),
+    MXU_PREP_MSK: ("vcix.xv", tuple(sorted(set(PREP_MSK_OPCODE.values()))), {}),
+    MXU_POP: ("vcix.v.i", 2, {}),
+    XLU_PUSH: ("vcix.iv", 3, {}),
+    XLU_POP: ("vcix.v.i", 1, {}),
+    XLU_SET_PATTERN: ("vcix.ivv", 3, {}),
+    XLU_PUSH_REDUCE: ("vcix.ivv", 2, {}),
+}
 
 
 def _int_attr(bits, value):
@@ -314,7 +349,7 @@ def _prep_imm(op):
 
 def _push_imm(op):
     half = SECOND_HALF if _bool(op.attributes["second_half"]) else FIRST_HALF
-    xpose = XPOSE if op.name == "pytorchsim_tpu.mxu.push.xpose" else 0
+    xpose = XPOSE if op.name == MXU_PUSH_XPOSE else 0
     return _simm5((_int(op.attributes["format"]) & FORMAT_BITS) | half | xpose)
 
 
@@ -327,16 +362,16 @@ TO_VCIX = {
     "pytorchsim_tpu.misc.lane_idx": _lane_idx,
     "pytorchsim_tpu.misc.unpack_b11": _unpack_b11,
     "pytorchsim_tpu.fp8.convert": _fp8_convert,
-    "pytorchsim_tpu.misc.minimum": _extreme(0),
-    "pytorchsim_tpu.misc.maximum": _extreme(1),
+    "pytorchsim_tpu.misc.minimum": _extreme(INSTRUCTIONS[MISC_OP + "minimum"][1]),
+    "pytorchsim_tpu.misc.maximum": _extreme(INSTRUCTIONS[MISC_OP + "maximum"][1]),
     **{f"pytorchsim_tpu.sfu.{fn}": _sfu(*code) for fn, code in SFU_ENCODINGS.items()},
     "pytorchsim_tpu.eup.push": _eup_push,
     "pytorchsim_tpu.eup.pop": _eup_pop,
-    "pytorchsim_tpu.mxu.prep": _mxu(2, _prep_imm),
-    "pytorchsim_tpu.mxu.push": _mxu(1, _push_imm),
-    "pytorchsim_tpu.mxu.push.xpose": _mxu(1, _push_imm),
+    MXU_PREP: _mxu(INSTRUCTIONS[MXU_PREP][1], _prep_imm),
+    MXU_PUSH: _mxu(INSTRUCTIONS[MXU_PUSH][1], _push_imm),
+    MXU_PUSH_XPOSE: _mxu(INSTRUCTIONS[MXU_PUSH_XPOSE][1], _push_imm),
     "pytorchsim_tpu.mxu.prep.msk": _mxu_prep_msk,
-    "pytorchsim_tpu.mxu.matmul": _mxu(0, _matmul_imm),
+    MXU_MATMUL: _mxu(INSTRUCTIONS[MXU_MATMUL][1], _matmul_imm),
     "pytorchsim_tpu.mxu.pop": _mxu_pop,
     "pytorchsim_tpu.xlu.push": _xlu_push,
     "pytorchsim_tpu.xlu.pop": _xlu_pop,

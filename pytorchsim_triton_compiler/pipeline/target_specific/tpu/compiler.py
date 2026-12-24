@@ -3,11 +3,12 @@ package; to_vcix, the last pass, encodes their ops as VCIX instructions."""
 from ...stage import Stage
 from ...common import verify_lowered_ops, verify_scratchpad_containment
 from ....support import matmul
-from mlir.ir import StringAttr  # noqa: E402
+from mlir.ir import ArrayAttr, StringAttr  # noqa: E402
 from ....support.ir_utils import walk
 from . import (
     xlu, legalize_float_types, legalize_transfers, legalize_vectors, lower_bank_view, lower_convert_layout,
     lower_distributed_reduction, lower_gather, lower_dot, lower_lane_broadcast, lower_lane_id, lower_math, lower_step,
+    narrow_index_vectors,
     lower_program_id, lower_reduction, lower_strided_load, lower_strided_store, lower_transfer, lower_wait,
     schedule_unit_instructions, to_vcix)
 
@@ -21,7 +22,8 @@ class TpuTarget(Stage):
     togsim.access record of its buffer and the vector unit's strided intrinsic, then each transfer left as the TOG's record holding the DMA written for it and each wait as its record, then the unit
     ops written as VCIX."""
 
-    PASSES = (legalize_float_types, legalize_vectors, lower_convert_layout, lower_dot, lower_reduction, lower_lane_id,
+    PASSES = (legalize_float_types, legalize_vectors, lower_convert_layout, lower_dot, lower_reduction, narrow_index_vectors,
+              lower_lane_id,
               lower_lane_broadcast, lower_step, lower_distributed_reduction, lower_gather, lower_math,
               lower_bank_view, lower_program_id, legalize_transfers, schedule_unit_instructions,
               verify_scratchpad_containment, lower_strided_load,
@@ -33,4 +35,6 @@ class TpuTarget(Stage):
         """the loops a dot left beside it are logged, each with why (kept_apart)"""
         for o in walk(ctx.module.operation):
             if matmul.KEPT_APART in o.attributes:
-                ctx.log(f"[target-specific] {matmul.KEPT_APART}: {StringAttr(o.attributes[matmul.KEPT_APART]).value}")
+                for why in ArrayAttr(o.attributes[matmul.KEPT_APART]):
+                    ctx.log(f"[target-specific] {matmul.KEPT_APART}: {StringAttr(why).value}")
+                del o.attributes[matmul.KEPT_APART]

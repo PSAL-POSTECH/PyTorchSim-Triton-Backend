@@ -44,7 +44,7 @@ def an_upstream_store_keeps_two_loads_apart():
 
 
 def a_wait_keeps_two_loads_apart():
-    assert _reads_left(LOAD, '"pytorchsim.wait"(%c0, %c64) : (index, index) -> ()') == 2
+    assert _reads_left(LOAD, f'"pytorchsim.wait"(%c0, %c64, %m) : (index, index, {BUF}) -> ()') == 2
 
 
 def an_mvin_into_the_buffer_keeps_two_loads_apart():

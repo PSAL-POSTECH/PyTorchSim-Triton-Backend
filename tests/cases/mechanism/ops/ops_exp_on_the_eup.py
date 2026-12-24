@@ -1,5 +1,5 @@
 """An f32 exp on the EUP: a push of its argument (sf.vc.vv opcode 3) and a pop of its answer (sf.vc.v.x
-opcode 3), the pushes two groups ahead of the pops. tpuv6e's EUP holds 26 registers (tpu_sfu_queue_registers
+opcode 3), the pushes ahead of the pops. tpuv6e's EUP holds 26 registers (tpu_sfu_queue_registers
 16 + tpu_sfu_latency_cycles 10), three groups of LMUL 8, so the loop keeps the kernel's LMUL. Without the
 SFU's exp (math_late_cases pops it) the exp stays math.exp after transform and is refused by name. Here y
 is written over x's buffer: every trip reads and writes only its own elements, so the loop is still
@@ -7,8 +7,8 @@ pipelined (eup_pipeline_cases pins the loops that are not)."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 N = 32768
-# No math.exp left, three pushes and three pops (prologue, loop, epilogue), and no loop that keeps its order.
-EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 3, '"llvm.riscv.sf.vc.v.x.se"': 3, "pytorchsim.math.exp": 0,
+# No math.exp left, four pushes and four pops, the loop's four trips unrolled.
+EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 4, '"llvm.riscv.sf.vc.v.x.se"': 4, "pytorchsim.math.exp": 0,
               "pytorchsim.eup_pipeline": 0}
 
 
@@ -41,4 +41,6 @@ SPEC = KernelSpec(
     grid=(1,), reference=reference, make_inputs=make_inputs,
     expect_ir={"2-target-independent.mlir": {"pytorchsim.math.exp": 1}, "3-target-specific.mlir": {k: v for k, v in EUP_COUNTS.items() if "riscv" not in k and "vcix" not in k},
                "4-codegen.mlir": {k: v for k, v in EUP_COUNTS.items() if "riscv" in k or "vcix" in k}},
+    # no unit declarations for tpuv3: its loop stays
+    expect_ir_on={"tpuv3": {"4-codegen.mlir": {'"llvm.riscv.sf.vc.vv.se"': 1, '"llvm.riscv.sf.vc.v.x.se"': 1}}},
 )

@@ -51,7 +51,7 @@ SPEC = KernelSpec(
     args=[Arg("a", IN, "float32", (M, K)), Arg("b", IN, "float32", (K, N)),
           Arg("c", IN, "float32", (M, N)), Arg("y", OUT, "float32", (M, N))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=2e-2, atol=2e-2,
-    expect_ir={"3-target-specific.mlir": {"arith.addf": 24, "togsim.wait": 5},
-               "4-codegen.mlir": {"vcix.v.i": 24}},
+    expect_ir={"3-target-specific.mlir": {"arith.addf": 128, "togsim.wait": 5},
+               "4-codegen.mlir": {"vcix.v.i": 128}},
     expect_ir_on={"tpuv3": {"3-target-specific.mlir": {"arith.addf": 46}, "4-codegen.mlir": {"vcix.v.i": 46}}},
 )

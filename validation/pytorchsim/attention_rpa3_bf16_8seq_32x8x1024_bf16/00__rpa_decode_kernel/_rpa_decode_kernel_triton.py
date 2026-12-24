@@ -114,7 +114,7 @@ from triton.language.extra.pytorchsim import layout_constraint as layout_constra
 def lane_layout(axis, rank=2, inner=None):
     """The machine's lanes along `axis`, one element each; the lane count is the target's. `inner` orders the other
     dims inside a lane, the fastest first (default: the last first), so a dim given last is each lane's outermost."""
-    from pytorchsim_triton_compiler.driver import machine
+    from pytorchsim_triton_compiler.contract import machine
     from triton.experimental.gluon.language._layouts import BlockedLayout
     axis = getattr(axis, "value", axis)
     rank = getattr(rank, "value", rank)

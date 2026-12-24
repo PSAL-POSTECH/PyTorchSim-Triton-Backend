@@ -88,8 +88,8 @@ module {
 
 
 def a_subtiled_transfers_wait_lands_in_the_buffer_its_tile_views():
-    """Breaks if pytorchsim-legalize-transfers builds a wait that names no buffer, or names the view and not
-    its buffer."""
+    """Breaks if pytorchsim-legalize-transfers builds a wait that leaves out its transfer's tile or DRAM, or names
+    the view and not its buffer."""
     from mlir.ir import Module
     module = Module.parse(_VIEWED)
     place_waits.run(module)
@@ -97,7 +97,8 @@ def a_subtiled_transfers_wait_lands_in_the_buffer_its_tile_views():
     ops = list(ir_utils.walk(module.operation))
     spad = [o for o in ops if o.name == "memref.get_global"][0].results[0]
     waits = [o for o in ops if o.name == WaitOp.OPERATION_NAME]
-    assert len(waits) == 1 and list(waits[0].opview.in_flight_buffers) == [spad], waits
+    dram = [o for o in ops if o.name == TransferOp.OPERATION_NAME][0].opview.dram
+    assert len(waits) == 1 and list(waits[0].opview.in_flight_buffers) == [spad, dram], waits
 
 
 _LOOPED = """
@@ -151,7 +152,8 @@ def a_looped_store_waits_before_the_next_trips_writer_and_once_more_before_its_f
     i = after.index(tail[0])
     assert after[i + 1].name == "memref.dealloc", after[i + 1]
     assert _amount(tail[0]) == 4 * 16 == _amount(inner[0]), (_amount(tail[0]), _amount(inner[0]))
-    assert list(tail[0].opview.in_flight_buffers) == [ops[[o.name for o in ops].index("memref.alloc")].results[0]]
+    store = [o for o in ops if o.name == TransferOp.OPERATION_NAME][0].opview
+    assert list(tail[0].opview.in_flight_buffers) == [store.sram, store.dram]
 
 
 def a_store_no_writer_follows_waits_before_its_buffers_free():
@@ -246,6 +248,29 @@ def a_gather_waits_after_it_starts_not_where_its_indices_are_read():
                    WaitOp.OPERATION_NAME, "affine.load"], ops
 
 
+def a_wait_that_leaves_out_a_buffer_of_its_transfer_is_refused():
+    """Breaks if a gather's wait does not name its indices, or if verify_wait_buffers takes a wait that leaves them
+    out: their buffer could be written with the gather still reading it."""
+    from mlir.ir import Module, Operation
+    module = Module.parse(_GATHER)
+    _KEPT.append(module)
+    place_waits.run(module)
+    place_waits.verify_wait_buffers(module)
+    ops = list(ir_utils.walk(module.operation))
+    gather = [o for o in ops if o.name == TransferOp.OPERATION_NAME][1].opview
+    wait = [o for o in ops if o.name == WaitOp.OPERATION_NAME][1]
+    assert list(wait.opview.in_flight_buffers) == [gather.sram, gather.dram, gather.gather_indices], wait
+    from mlir.ir import InsertionPoint
+    Operation.create(wait.name, operands=list(wait.operands)[:4], ip=InsertionPoint(wait), loc=wait.location)
+    wait.erase()
+    try:
+        place_waits.verify_wait_buffers(module)
+    except RuntimeError as e:
+        assert "does not name" in str(e), e
+        return
+    raise AssertionError("a wait that leaves out its gather's indices was taken")
+
+
 _BRANCHED = """
 module {
   memref.global "private" @spad : memref<8x16xf32, 1>
@@ -287,6 +312,7 @@ def a_tile_both_arms_of_a_branch_read_is_waited_before_the_branch():
 CASES = [a_whole_transfer_takes_one_wait_before_the_loop_that_reads_it,
          a_tile_both_arms_of_a_branch_read_is_waited_before_the_branch,
          a_gather_waits_after_it_starts_not_where_its_indices_are_read,
+         a_wait_that_leaves_out_a_buffer_of_its_transfer_is_refused,
          whole_loads_started_together_are_waited_before_the_first_of_them_is_read,
          a_subtiled_transfer_takes_its_semaphore_and_one_wait_for_what_it_signals,
          a_subtiled_transfers_wait_lands_in_the_buffer_its_tile_views,

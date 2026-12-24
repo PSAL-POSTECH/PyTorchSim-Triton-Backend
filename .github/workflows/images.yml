@@ -547,7 +547,8 @@ jobs:
 
   # tests/run.py on a node of its own from the image the compiler job pushed: every kernel of tests/cases compiled,
   # run on QEMU and its outputs compared with its reference (the qemu and verify stages), then tests/passes and
-  # tests/runtime. The judgement is run.py's exit code, against the committed tests/baselines/<target>.txt. The
+  # tests/runtime. The judgement is run.py's exit code, against the committed tests/baselines/<target>.txt, which has to
+  # hold a line for every kernel and case (--all-recorded). The
   # report is uploaded whatever the verdict. Not a need of manifest: a red sweep does not hold back the image.
   kernels:
     needs: [tags, compiler]
@@ -575,7 +576,7 @@ jobs:
           t0=$SECONDS
           docker run --rm --name "$CONTAINER" --cpus "$(nproc)" -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD/out:/out" \
             -w /workspace/pytorchsim-triton-compiler "$IMAGE:${{ github.sha }}-arm64" \
-            python3 tests/run.py -j "$(nproc)" --workdir /tmp/work -o /out/report.txt | tee out/run.txt
+            python3 tests/run.py -j "$(nproc)" --all-recorded --workdir /tmp/work -o /out/report.txt | tee out/run.txt
           rc=$?
           echo "tests/run.py exit $rc after $((SECONDS - t0)) s on $(hostname)"
           { echo '```'; sed -n '/ passing$/,$p' out/run.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

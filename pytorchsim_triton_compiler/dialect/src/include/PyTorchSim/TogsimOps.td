@@ -17,7 +17,7 @@ def Togsim_Dialect : Dialect {
 class Togsim_Op<string mnemonic, list<Trait> traits = []>
     : Op<Togsim_Dialect, mnemonic, traits>;
 
-def Togsim_DmaOp : Togsim_Op<"dma", [PyTorchSim_WaitEffects]> {
+def Togsim_DmaOp : Togsim_Op<"dma", [Togsim_CallEffects]> {
   let summary = "A DMA of the tile-operation-graph (TOG): one togsim::load or togsim::store call, signaling `semaphore` when it is an async load.";
   let description = [{
     `extents` size the dims its `dyn_dims` attribute names at run time: what a mask leaves live.
@@ -36,7 +36,7 @@ def Togsim_AttributeReadOp : Togsim_Op<"attribute_read",
   let results = (outs AnySignlessIntegerOrIndex:$value);
 }
 
-def Togsim_MemoryBarrierOp : Togsim_Op<"memory_barrier", [PyTorchSim_WaitEffects]> {
+def Togsim_MemoryBarrierOp : Togsim_Op<"memory_barrier", [Togsim_CallEffects]> {
   let summary = "The TOG's barrier: one togsim::wait call, waiting every load that signaled `semaphore` since its last wait.";
   let arguments = (ins Index:$semaphore);
 }
@@ -99,15 +99,16 @@ def Togsim_RuntimeAttributeElementOp : Togsim_RuntimeAttributeOp<"element",
 }
 
 def Togsim_RuntimeAttributeIndexOp : Togsim_RuntimeAttributeOp<"index",
-    [MemoryEffects<[MemWrite<PyTorchSim_RuntimeAttribute>]>, SameVariadicOperandSize]> {
+    [MemoryEffects<[MemWrite<PyTorchSim_RuntimeAttribute>]>, AttrSizedOperandSegments]> {
   let summary = "An index tile the program reads from data, recorded at each trip before the indirect transfer it addresses.";
   let description = [{
     Records the index tile `source` as record `id` (of `rank` dims) at trip `indices` of the
-    `extents` leading trips, just before the indirect transfer it addresses; each dim of the
-    record is bounded by `capacity`.
+    `extents` leading trips, just before the indirect transfer it addresses, the one whose
+    `runtime_attribute` is `id`; each dim of the record is bounded by `capacity`. `bounds` are that
+    transfer's, a [low, high] per bounded dim: an entry they mask is recorded as 0.
   }];
   let arguments = (ins Arg<AnyMemRef, "", [MemRead]>:$source, Variadic<Index>:$indices, Variadic<Index>:$extents,
-                       I32Attr:$id, I32Attr:$rank, DenseI64ArrayAttr:$capacity);
+                       Variadic<Index>:$bounds, I32Attr:$id, I32Attr:$rank, DenseI64ArrayAttr:$capacity);
 }
 
 #endif

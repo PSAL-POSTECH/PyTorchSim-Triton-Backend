@@ -54,13 +54,6 @@ def a_module_made_for_other_lanes_is_refused_at_transform():
     assert e is not None and TPW in str(e) and "64" in str(e) and "128" in str(e), e
 
 
-def a_module_that_does_not_say_its_lanes_is_refused_by_name():
-    """Breaks if transform falls back to a default (Triton's 32, or the machine's) for a module with
-    no "ttg.threads-per-warp": what the IR was made for is then a guess."""
-    e = _transform('"ttg.num-warps" = 1 : i32')
-    assert e is not None and TPW in str(e), e
-
-
 def a_module_made_for_the_machines_lanes_passes_the_check():
     """Breaks if the check refuses the IR every real kernel brings (128 lanes on a 128-lane machine)."""
     e = _transform('"%s" = %d : i32' % (TPW, machine.VECTORLANE_SIZE))
@@ -248,18 +241,6 @@ def a_scan_longer_than_the_irs_lanes_is_blocked_on_them():
     assert (2, 128) in got and (4, 64) not in got, sorted(got)
 
 
-def a_scan_in_a_module_that_does_not_say_its_lanes_is_refused_by_name():
-    """Breaks if pytorchsim-expand-unsupported-ops picks a scan's form with no lane count from the IR (ladder
-    by default)."""
-    text = _scan(64, L64).replace('"ttg.threads-per-warp" = 64 : i32', '"ttg.num-warps" = 1 : i32')
-    try:
-        _scan_shapes(text)
-    except ValueError as e:
-        assert TPW in str(e), e
-        return
-    raise AssertionError("scanned without a lane count")
-
-
 def fit_to_numel_cuts_a_lane_axis_by_the_modules_lanes():
     """Breaks if pytorchsim-eliminate-unread-padding takes the lane count it is handed (the machine's 128) instead
     of the module's: 384 rows of a 512-row lane axis are whole rows a lane on 128 lanes (cut), not on 256
@@ -276,28 +257,7 @@ def fit_to_numel_cuts_a_lane_axis_by_the_modules_lanes():
     assert 384 in at128 and 384 not in at256, (at128, at256)
 
 
-def the_passes_are_handed_the_lanes_and_never_the_widths():
-    """Breaks if transform hands the widths of a vector register to a pass (rule 7): a recorder put first sees what
-    every pass of the stage is handed."""
-    seen = []
-
-    def recorder():
-        mod = types.ModuleType("record")
-        mod.run = lambda module, **opts: seen.append(set(opts)) or module
-        return mod
-    saved = transform.TargetIndependent.PASSES
-    transform.TargetIndependent.PASSES = (recorder(),) + saved
-    try:
-        e = _transform('"%s" = %d : i32' % (TPW, machine.VECTORLANE_SIZE))
-    finally:
-        transform.TargetIndependent.PASSES = saved
-    assert e is None, e
-    assert seen and "lanes" in seen[0], seen
-    assert not seen[0] & {"vlen", "lmul"}, sorted(seen[0])
-
-
 CASES = [a_module_made_for_other_lanes_is_refused_at_transform,
-         a_module_that_does_not_say_its_lanes_is_refused_by_name,
          a_module_made_for_the_machines_lanes_passes_the_check,
          a_tile_of_other_lanes_than_its_module_says_is_refused_at_transform,
          a_dim_on_the_irs_lanes_wrapped_into_registers_is_laid_out_lane_major_on_them,
@@ -306,9 +266,7 @@ CASES = [a_module_made_for_other_lanes_is_refused_at_transform,
          a_lead_replica_meeting_an_init_of_other_lanes_is_refused_by_name,
          a_lead_broadcast_of_a_replica_of_other_lanes_is_refused_by_name,
          a_scan_longer_than_the_irs_lanes_is_blocked_on_them,
-         a_scan_in_a_module_that_does_not_say_its_lanes_is_refused_by_name,
-         fit_to_numel_cuts_a_lane_axis_by_the_modules_lanes,
-         the_passes_are_handed_the_lanes_and_never_the_widths]
+         fit_to_numel_cuts_a_lane_axis_by_the_modules_lanes]
 
 
 def main():

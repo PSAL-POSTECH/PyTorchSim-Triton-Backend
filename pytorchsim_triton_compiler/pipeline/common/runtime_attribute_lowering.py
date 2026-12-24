@@ -71,7 +71,7 @@ class _Lowering:
                 "function_type": ir.TypeAttr.get(ir.FunctionType.get([self.i32, self.i64, self.i64], []))})
 
     def lower(self, recs):
-        for tx, g in gather_pairs(recs).items():
+        for tx, g in gather_pairs(self.module).items():
             self.gathers.setdefault(g, tx)
         for o in recs:
             slot = self.table[self.ir.IntegerAttr(o.attributes["id"]).value]
@@ -214,7 +214,7 @@ class _Lowering:
             head = tail[0]
             big = next((d for d, k in enumerate(shape) if k != 1), len(shape) - 1)
             subview = [head if d == big else k for d, k in enumerate(shape)]
-        masked = self.held_masks(tx, tail)
+        masked = self.held_masks(rec, tx)
         loop = scf.ForOp(self.cst(0), self.cst(math.prod(subview)), self.cst(1))
         with ir.InsertionPoint(loop.body):
             e = loop.induction_variable
@@ -233,17 +233,19 @@ class _Lowering:
         self.write(slot, self.bytes(), 8 * slot["rank"] + n * bits // 8)
 
     def gather_of(self, o):
-        """The first indirect transfer the snapshot `o` is the record of (gather_pairs), whose gather axis
-        bounds are read where `o` sits."""
+        """The first indirect transfer the snapshot `o` is the record of (gather_pairs)."""
         if o not in self.gathers:
-            raise RuntimeError(f"an index snapshot has no gather after it: {o}")
+            raise RuntimeError(f"an index snapshot has no gather that states its id: {o}")
         return self.gathers[o].opview
 
-    def held_masks(self, tx, tail):
+    def held_masks(self, rec, tx):
         """[(dim of the row, low, high)] of each masked axis the snapshot row holds: every one of a whole-tile
-        row (no gather axis); a row per position holds none, the DMA states what a mask cuts."""
+        row (no gather axis), at the bounds the record `rec` takes, one pair per axis its gather `tx` bounds; a row
+        per position holds none, the DMA states what a mask cuts."""
         if tx.gather_dim is not None:
             return []
-        bounds = list(tx.bounds)
-        return [(a, bounds[2 * k], bounds[2 * k + 1])
-                for k, a in enumerate(self.ir.IntegerAttr(x).value for x in tx.bounded_dims or [])]
+        bounds, axes = list(rec.bounds), [self.ir.IntegerAttr(x).value for x in tx.bounded_dims or []]
+        if len(bounds) != 2 * len(axes):
+            raise RuntimeError(f"an index snapshot takes {len(bounds)} bounds and its gather bounds the axes {axes}: "
+                               f"{rec.operation}")
+        return [(a, bounds[2 * k], bounds[2 * k + 1]) for k, a in enumerate(axes)]

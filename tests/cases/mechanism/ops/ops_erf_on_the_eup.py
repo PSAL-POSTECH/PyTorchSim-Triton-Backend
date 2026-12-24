@@ -1,10 +1,10 @@
-"""An f32 erf on the EUP as exp is: a push naming erf (sf.vc.vv 3, field 1 at 11:7), two groups ahead of its pops,
+"""An f32 erf on the EUP as exp is: a push naming erf (sf.vc.vv 3, field 1 at 11:7), ahead of its pops,
 and no sf.vc.v.iv left. Breaks if erf goes back to its sf.vc.v.iv (the counts), or the push's field is lost or the
 model predates feat/eup-push-fn (it then pushes 2^x: the values)."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 N = 32768
-EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 3, '"llvm.riscv.sf.vc.v.x.se"': 3, "vcix.v.iv": 0, "pytorchsim.math.erf": 0,
+EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 4, '"llvm.riscv.sf.vc.v.x.se"': 4, "vcix.v.iv": 0, "pytorchsim.math.erf": 0,
               "pytorchsim.eup_pipeline": 0}
 
 
@@ -39,4 +39,6 @@ SPEC = KernelSpec(
     grid=(1,), reference=reference, make_inputs=make_inputs,
     expect_ir={"2-target-independent.mlir": {"pytorchsim.math.erf": 1}, "3-target-specific.mlir": {k: v for k, v in EUP_COUNTS.items() if "riscv" not in k and "vcix" not in k},
                "4-codegen.mlir": {k: v for k, v in EUP_COUNTS.items() if "riscv" in k or "vcix" in k}},
+    # no unit declarations for tpuv3: its loop stays
+    expect_ir_on={"tpuv3": {"4-codegen.mlir": {'"llvm.riscv.sf.vc.vv.se"': 1, '"llvm.riscv.sf.vc.v.x.se"': 1}}},
 )

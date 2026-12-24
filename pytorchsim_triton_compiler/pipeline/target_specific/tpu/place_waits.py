@@ -1,7 +1,8 @@
 """place_waits: every transfer, async since convert-tts-to-pytorchsim made it, takes its
 semaphore and its wait where the tile is first needed (whole-tile loads started together: where the first is),
 among the final readers (once the target's ops are its unit ops, before the descriptor cuts a transfer);
-a store in flight is waited before its free."""
+a store in flight is waited before a buffer of it is freed. A wait names every buffer its transfers touch
+(verify_wait_buffers)."""
 
 import math
 
@@ -14,8 +15,8 @@ _BRANCH_OPS = ("scf.if", "scf.index_switch")
 
 
 def run(module, **_):
-    """Each transfer's semaphore, and its wait where the tile is first needed (or, for a store, before its
-    buffer's free), landing in the buffer the transfer's tile is a view of."""
+    """Each transfer's semaphore, and its wait where the tile is first needed (or, for a store, before the first
+    free of a buffer it touches), naming the buffers the transfer touches."""
     from mlir.dialects import arith
     from mlir.ir import IndexType, InsertionPoint, IntegerAttr
     order, transfers = {}, []
@@ -63,9 +64,9 @@ def _first_need(tx, at, order, users):
 
 def _join_whole_loads(transfers, anchors, order):
     """Loads of whole tiles (no chunk_sizes) started in one block before any of them is read are one step's
-    operands: each is waited where the first of them is needed, so compute never overlaps a step's own loads;
-    only a subtiled load overlaps the compute, as a pipeline does. A load that is itself that first read (a
-    gather reading another's indices) starts after it, so it is no operand of that step."""
+    operands: each is waited where the first of them is needed. A load that is itself that first read (a gather
+    reading another's indices) starts after it, so it is no operand of that step. In a block that drives a unit
+    schedule_unit_instructions moves each wait on to what first needs its own load."""
     out, group = list(anchors), []
 
     def close():
@@ -93,16 +94,18 @@ def _wait_at(op, anchor, slot_v, moved, index, tx):
     if trips:
         num = index(moved * trips)
         with InsertionPoint(where):
-            pytorchsim.WaitOp(slot_v, num, [pytorchsim.view_root(tx.sram)])
+            pytorchsim.WaitOp(slot_v, num, pytorchsim.transfer_buffers(tx))
 
 
 def _wait_before_the_free(op, tx, at, order, slot_v, moved, index):
     """A store no later writer waits for: the next trip's writer waits for the trip before, and a wait
-    before its buffer's free takes what is left in flight; past a loop of no constant trip count, each
-    trip's store is waited at the end of that loop's body instead, as a load's wait is (_place_wait)."""
+    before the first free of a buffer it touches takes what is left in flight; past a loop of no constant
+    trip count, each trip's store is waited at the end of that loop's body instead, as a load's wait is
+    (_place_wait)."""
     from mlir.ir import InsertionPoint
-    root = pytorchsim.view_root(tx.sram)
-    free = next((op_of(u.owner) for u in root.uses if ends_lifetime(op_of(u.owner), root)), None)
+    buffers = pytorchsim.transfer_buffers(tx)
+    frees = [op_of(u.owner) for b in buffers for u in b.uses if ends_lifetime(op_of(u.owner), b)]
+    free = min(frees, key=lambda o: order[o], default=None)
     if free is not None and _trips_until(op, free) is None:
         _wait_at(op, free, slot_v, moved, index, tx)
         return
@@ -116,7 +119,30 @@ def _wait_before_the_free(op, tx, at, order, slot_v, moved, index):
     if trips:
         num = index(moved if war is not None else moved * trips)
         with InsertionPoint(free):
-            pytorchsim.WaitOp(slot_v, num, [root])
+            pytorchsim.WaitOp(slot_v, num, buffers)
+
+
+def verify_wait_buffers(module):
+    """A RuntimeError for the first wait that leaves out a buffer a transfer on its semaphore touches
+    (transfer_buffers): an op on that buffer would be free to pass the wait with the transfer in flight."""
+    from ....support.ir_utils import const_int
+    signalled, waits = {}, []
+    for op in walk(module.operation):
+        if name_of(op) not in pytorchsim.TRANSFER_OPS + pytorchsim.WAIT_OPS:
+            continue
+        semaphore = op.opview.semaphore
+        slot = const_int(semaphore)
+        key = (_get_func(op), semaphore if slot is None else slot)
+        if name_of(op) in pytorchsim.WAIT_OPS:
+            waits.append((key, op))
+        else:
+            signalled.setdefault(key, {}).update((b, op) for b in pytorchsim.transfer_buffers(op))
+    for key, op in waits:
+        named = {pytorchsim.view_root(b) for b in op.opview.in_flight_buffers}
+        for b, transfer in signalled.get(key, {}).items():
+            if b not in named:
+                raise RuntimeError(f"a wait does not name {b}, which a transfer on its semaphore touches: {op}; "
+                                   f"the transfer: {transfer}")
 
 
 def _trips_until(op, free):
