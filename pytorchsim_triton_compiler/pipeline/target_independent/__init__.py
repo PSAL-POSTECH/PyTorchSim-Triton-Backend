@@ -12,7 +12,7 @@ from ...contract.stage_error import StageError
 from ..stage import Stage, dumps_passes, pass_dir_for, run_passes
 from . import (
     expand_unsupported_ops, materialize_layouts, fuse_elementwise_ops, eliminate_unread_padding, bufferize, vectorize,
-    resolve_masks, mark_runtime_attributes)
+    resolve_masks, mark_runtime_attributes, hoist_above_dots, split_dot_rows, merge_dot_rows)
 from . import tts_to_pytorchsim
 from ...support.passes import names
 from ...support.ir_utils import LANES_ATTR, elem_type, funcs, lanes_of_module, values, walk
@@ -26,8 +26,8 @@ SUPPORTED_DTYPES = frozenset((
 
 
 class TargetIndependent(Stage):
-    PASSES = (resolve_masks, expand_unsupported_ops, tts_to_pytorchsim, materialize_layouts,
-              fuse_elementwise_ops, eliminate_unread_padding, bufferize, vectorize, mark_runtime_attributes)
+    PASSES = (resolve_masks, expand_unsupported_ops, tts_to_pytorchsim, materialize_layouts, hoist_above_dots,
+              fuse_elementwise_ops, split_dot_rows, eliminate_unread_padding, merge_dot_rows, bufferize, vectorize, mark_runtime_attributes)
 
     def run(self, ctx):
         """the DMA and move counts of the module (stats.json), logged"""

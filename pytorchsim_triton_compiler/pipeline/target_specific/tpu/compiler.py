@@ -4,9 +4,9 @@ from ...stage import Stage
 from ...common import verify_lowered_ops, verify_scratchpad_containment
 from ....support import matmul
 from mlir.ir import ArrayAttr, StringAttr  # noqa: E402
-from ....support.ir_utils import walk
+from ....support.ir_utils import elem_bits, walk
 from . import (
-    xlu, legalize_float_types, legalize_transfers, legalize_vectors, lower_bank_view, lower_convert_layout,
+    xlu, hoist_invariant_loads, legalize_float_types, legalize_transfers, legalize_vectors, lower_bank_view, lower_convert_layout,
     lower_distributed_reduction, lower_gather, lower_dot, lower_lane_broadcast, lower_lane_id, lower_math, lower_step,
     narrow_index_vectors,
     lower_program_id, lower_reduction, lower_strided_load, lower_strided_store, lower_transfer, lower_wait,
@@ -22,7 +22,7 @@ class TpuTarget(Stage):
     togsim.access record of its buffer and the vector unit's strided intrinsic, then each transfer left as the TOG's record holding the DMA written for it and each wait as its record, then the unit
     ops written as VCIX."""
 
-    PASSES = (legalize_float_types, legalize_vectors, lower_convert_layout, lower_dot, lower_reduction, narrow_index_vectors,
+    PASSES = (legalize_float_types, legalize_vectors, hoist_invariant_loads, lower_convert_layout, lower_dot, lower_reduction, narrow_index_vectors,
               lower_lane_id,
               lower_lane_broadcast, lower_step, lower_distributed_reduction, lower_gather, lower_math,
               lower_bank_view, lower_program_id, legalize_transfers, schedule_unit_instructions,
@@ -30,6 +30,10 @@ class TpuTarget(Stage):
               lower_strided_store, lower_transfer, lower_wait, to_vcix, verify_lowered_ops)
 
     CODEGEN = "riscv"
+
+    def dot_rows(self, elem):
+        from ....contract import machine
+        return machine.VLEN_BITS // elem_bits(elem)
 
     def run(self, ctx):
         """the loops a dot left beside it are logged, each with why (kept_apart)"""

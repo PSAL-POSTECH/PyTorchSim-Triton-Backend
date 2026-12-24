@@ -4,7 +4,8 @@ reduce's body, and two reduces of one tile are one walk, so no made tile is writ
 back and no tile is read twice for a reduce."""
 
 from ...support.bank_layout import is_uniform_shape
-from ...support.ir_utils import funcs, int_array, name_of, op_of, parallel_iterator, rank_of, walk
+from ...support.ir_utils import (
+    funcs, indexing_maps, int_array, name_of, op_of, parallel_iterator, rank_of, reassoc_groups, walk)
 from ...support.math_ops import EXTREMES
 
 FENCE = "pytorchsim.fusion_fence"
@@ -39,6 +40,87 @@ def run(module, **_opts):
             _rewrite_index_makers_into_readers(f.operation)
     _clean_up(module)
     return module
+
+
+def _rewrite_reshapes_past_readers(func):
+    """An elementwise walk over a dot's result expanded to more axes walks the dot's own axes, and what it makes is
+    expanded instead: the dot's results are then read as the dot leaves them, so the walk can run at its pops."""
+    for g in [o for o in walk(func) if name_of(o) == "linalg.generic"]:
+        for v in list(g.operands)[:-len(g.results)]:
+            x = op_of(getattr(v, "owner", None))
+            if (name_of(x) == "tensor.expand_shape"
+                    and name_of(op_of(getattr(x.operands[0], "owner", None))) in _ARRAY_OPS):
+                if _reshape_past_reader(g, v, reassoc_groups(x)):
+                    break
+
+
+def _reshape_past_reader(g, v, groups):
+    """`g`, which reads the expanded `v` element for element, over `v`'s axes before the expansion (`groups`), its
+    results expanded; False when a map takes part of a group or the body reads an index."""
+    from mlir.dialects import tensor
+    from mlir.ir import AffineDimExpr, AffineMap, ArrayAttr, InsertionPoint, IntegerAttr, IntegerType, RankedTensorType
+    maps, rank = indexing_maps(g), rank_of(v)
+    axes = [e.position if isinstance(e, AffineDimExpr) else None
+            for e in next(m for x, m in zip(g.operands, maps) if x == v).results]
+    if sorted(a for a in axes if a is not None) != list(range(rank)) \
+            or len(list(ArrayAttr(g.attributes["iterator_types"]))) != rank \
+            or any(t != parallel_iterator() for t in ArrayAttr(g.attributes["iterator_types"])) \
+            or any(name_of(o) == "linalg.index" for o in walk(g)) or len(list(v.uses)) != 1:
+        return False
+    taken = [_groups_taken(m, [[axes[a] for a in r] for r in groups]) for m in maps]
+    n_in = len(g.operands) - len(g.results)
+    if None in taken or any(t != list(range(len(groups))) for t in taken[n_in:]):
+        return False
+    i64 = IntegerType.get_signless(64)
+
+    def collapsed(x, t):
+        shape, at, re = RankedTensorType(x.type).shape, 0, []
+        for k in t:
+            re.append(list(range(at, at + len(groups[k]))))
+            at += len(groups[k])
+        if all(len(r) == 1 for r in re):
+            return x
+        dims = []
+        for r in re:
+            n = 1
+            for d in r:
+                n *= shape[d]
+            dims.append(n)
+        ty = RankedTensorType.get(dims, RankedTensorType(x.type).element_type)
+        if name_of(op_of(getattr(x, "owner", None))) == "tensor.empty":
+            return tensor.EmptyOp(dims, ty.element_type).result
+        attr = ArrayAttr.get([ArrayAttr.get([IntegerAttr.get(i64, d) for d in r]) for r in re])
+        return tensor.CollapseShapeOp(ty, x, attr).result
+
+    with InsertionPoint(g):
+        ins = [op_of(v.owner).operands[0] if x == v else collapsed(x, t) for x, t in zip(g.operands[:n_in], taken)]
+        outs = [collapsed(x, t) for x, t in zip(g.operands[n_in:], taken[n_in:])]
+        new_maps = [AffineMap.get(len(groups), 0, [AffineDimExpr.get(k) for k in t]) for t in taken]
+        new, blk = _generic(ins, outs, new_maps, [parallel_iterator()] * len(groups), g.location)
+        old = g.regions[0].blocks[0]
+        with InsertionPoint(blk):
+            from mlir.dialects import linalg
+            linalg.YieldOp(_inline_body(old, dict(zip(old.arguments, blk.arguments))))
+        attr = ArrayAttr.get([ArrayAttr.get([IntegerAttr.get(i64, d) for d in r]) for r in groups])
+        for a, b in zip(g.results, new.results):
+            shape = list(RankedTensorType(a.type).shape)
+            a.replace_all_uses_with(tensor.ExpandShapeOp(a.type, b, attr, [], shape).result)
+    op_of(g).erase()
+    return True
+
+
+def _groups_taken(m, groups):
+    """The groups of axes the map `m` takes, each whole and in order, or None."""
+    from mlir.ir import AffineDimExpr
+    at = [e.position if isinstance(e, AffineDimExpr) else None for e in m.results]
+    out = []
+    while at:
+        k = next((k for k, g in enumerate(groups) if at[:len(g)] == g), None)
+        if k is None:
+            return None
+        out.append(k)
+        at = at[len(groups[k]):]
+    return out
 
 
 def _rewrite_broadcasts_to_generics(func):

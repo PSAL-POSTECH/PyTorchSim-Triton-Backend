@@ -54,14 +54,19 @@ def run(module, **_):
 
 
 def _first_need(tx, at, order, users):
-    """The first op after the transfer at `at` that reads its tile (a load) or writes it (a store); `users`
-    holds each tile's users in program order, walked once for every transfer of that tile."""
-    mvin = pytorchsim.is_load(tx)
-    found = users.get(tx.sram)
+    """The first op after the transfer at `at` that reads its tile (a load) or writes it (a store), the buffer's
+    where the tile is a window of it; `users` holds each tile's users in program order, walked once a tile."""
+    mvin, tile = pytorchsim.is_load(tx), _get_tile(tx)
+    found = users.get(tile)
     if found is None:
-        found = users.setdefault(tx.sram, _find_tile_users(tx.sram, -1, order))
+        found = users.setdefault(tile, _find_tile_users(tile, -1, order))
     return next((user for i, user, use in found if i > at
                  and (reads_through_this_operand if mvin else writes_through_this_operand)(user, use)), None)
+
+
+def _get_tile(tx):
+    """The value `tx`'s tile is read through: the buffer, where its sram is a window cut out of one."""
+    return pytorchsim.view_root(tx.sram) if name_of(op_of(tx.sram.owner)) == "memref.reinterpret_cast" else tx.sram
 
 
 def _next_trip_need(op, at, order, users, anchor):
@@ -71,7 +76,7 @@ def _next_trip_need(op, at, order, users, anchor):
     tx = op.operation.opview
     if loop is None or not pytorchsim.is_load(tx) or (anchor is not None and _is_inside(anchor, loop)):
         return None
-    first = next(((i, user, use) for i, user, use in users[tx.sram] if _is_inside(user, loop)), None)
+    first = next(((i, user, use) for i, user, use in users[_get_tile(tx)] if _is_inside(user, loop)), None)
     if first is None or first[0] >= at or not reads_through_this_operand(*first[1:]):
         return None
     return _get_body_end(loop, op)

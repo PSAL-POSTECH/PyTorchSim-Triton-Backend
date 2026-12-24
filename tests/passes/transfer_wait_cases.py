@@ -360,12 +360,66 @@ def a_tile_loaded_for_the_next_trip_is_waited_at_the_end_of_this_one():
     assert entry[entry.index("scf.for") - 1] == WaitOp.OPERATION_NAME and entry.count(WaitOp.OPERATION_NAME) == 1, entry
 
 
+_WINDOWS = """
+module {
+  memref.global "private" @a : memref<8x32xf32, 1>
+  func.func @f(%x: memref<65536xf32>, %n: index) -> f32 {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %z = arith.constant 0.0 : f32
+    %a = memref.get_global @a : memref<8x32xf32, 1>
+    %r = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %z) -> (f32) {
+      %p = memref.reinterpret_cast %a to offset: [0], sizes: [8, 16], strides: [32, 1]
+          : memref<8x32xf32, 1> to memref<8x16xf32, strided<[32, 1]>, 1>
+      %q = memref.reinterpret_cast %a to offset: [16], sizes: [8, 16], strides: [32, 1]
+          : memref<8x32xf32, 1> to memref<8x16xf32, strided<[32, 1], offset: 16>, 1>
+      "pytorchsim.transfer"(%x, %c0, %p, %c0, %c0) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : i64,
+          dram_strides = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
+          : (memref<65536xf32>, index, memref<8x16xf32, strided<[32, 1]>, 1>, index, index) -> ()
+      "pytorchsim.transfer"(%x, %c0, %q, %c0, %c0) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : i64,
+          dram_strides = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
+          : (memref<65536xf32>, index, memref<8x16xf32, strided<[32, 1], offset: 16>, 1>, index, index) -> ()
+      %READ
+      scf.yield %s : f32
+    }
+    return %r : f32
+  }
+}
+"""
+
+
+def _windows(read):
+    from mlir.ir import Module
+    module = Module.parse(_WINDOWS.replace("%READ", read))
+    _KEPT.append(module)
+    place_waits.run(module)
+    assert module.operation.verify()
+    loop = [o for o in ir_utils.walk(module.operation) if o.name == "scf.for"][0]
+    kinds = (TransferOp.OPERATION_NAME, WaitOp.OPERATION_NAME, "memref.load")
+    return [o.operation.name for o in loop.regions[0].blocks[0].operations if o.operation.name in kinds]
+
+
+def loads_into_two_windows_of_a_buffer_are_waited_before_the_buffer_is_read():
+    """Breaks if a load into a window of a buffer (memref.reinterpret_cast) takes no wait, or one past the read: what
+    reads the buffer itself is a reader of each window."""
+    got = _windows("%u = memref.load %a[%c0, %c0] : memref<8x32xf32, 1>\n      %s = arith.addf %acc, %u : f32")
+    assert got == [TransferOp.OPERATION_NAME] * 2 + [WaitOp.OPERATION_NAME] * 2 + ["memref.load"], got
+
+
+def a_load_into_a_window_nothing_reads_takes_no_wait():
+    """Breaks (KeyError) if the next trip's first use of a window is looked up by the window, not by its buffer."""
+    got = _windows("%s = arith.addf %acc, %acc : f32")
+    assert got == [TransferOp.OPERATION_NAME] * 2, got
+
+
 CASES = [a_whole_transfer_takes_one_wait_before_the_loop_that_reads_it,
          a_tile_both_arms_of_a_branch_read_is_waited_before_the_branch,
          a_gather_waits_after_it_starts_not_where_its_indices_are_read,
          a_wait_that_leaves_out_a_buffer_of_its_transfer_is_refused,
          whole_loads_started_together_are_waited_before_the_first_of_them_is_read,
          a_tile_loaded_for_the_next_trip_is_waited_at_the_end_of_this_one,
+         loads_into_two_windows_of_a_buffer_are_waited_before_the_buffer_is_read,
+         a_load_into_a_window_nothing_reads_takes_no_wait,
          a_subtiled_transfer_takes_its_semaphore_and_one_wait_for_what_it_signals,
          a_subtiled_transfers_wait_lands_in_the_buffer_its_tile_views,
          a_looped_store_waits_before_the_next_trips_writer_and_once_more_before_its_free,

@@ -73,7 +73,7 @@ def the_epilogue_runs_beside_the_pops():
         _compile(AT_POP, d, "target-specific")
         m = _parse(_matmul_dump(d))
         assert "affine.vector_load" not in _names(m), "a loop still reads the accumulator"
-        casts = [o for o in walk(m.operation) if o.name == "arith.truncf"]
+        casts = [o for o in walk(m.operation) if o.name in ("arith.truncf", "pytorchsim_tpu.misc.pack")]
         assert casts, "no cast left"
         for o in casts:
             blk = o.block

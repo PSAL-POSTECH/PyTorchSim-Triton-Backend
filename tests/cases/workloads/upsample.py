@@ -126,5 +126,5 @@ SPEC = KernelSpec(
     # one, it took a layout of its own and passed it on -- four crossings, none needed.
     # The [16,2,16,2] -> [32,32] reshape's permute is its load's pieces: the v6e's machine file charges them nothing
     # past the load's ready cycles (dma_load_latency_cycles 0), so no move is left.
-    expect_ir={"passes/3-target-specific/03-tpu-lower-convert-layout.mlir": {"pytorchsim_tpu.xlu.pop": 0}},
+    expect_ir={"passes/3-target-specific/04-tpu-lower-convert-layout.mlir": {"pytorchsim_tpu.xlu.pop": 0}},
 )

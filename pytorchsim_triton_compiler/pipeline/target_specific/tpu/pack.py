@@ -9,6 +9,15 @@ PACK_OP = PACKED_VIEW
 WORD_BITS = 32
 
 
+def whole_words(bank):
+    """Whether `bank`, a `[1, depth]` bank view, is one run of whole words, which pack takes."""
+    from mlir.ir import MemRefType
+    mt = MemRefType(bank.type)
+    each = WORD_BITS // elem_bits(mt.element_type)
+    strides, offset = strides_and_offset(mt)
+    return list(mt.shape[:-1]) == [1] and strides[-1] == 1 and not offset % each and not mt.shape[-1] % each
+
+
 def pack(bank, why):
     """`bank`, a `[1, depth]` bank view, as `[1, depth / pack]` words; `why` names who asks, for
     the refusal of a bank that is not whole words."""
