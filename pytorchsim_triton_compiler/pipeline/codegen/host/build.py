@@ -7,7 +7,7 @@ from ... import toolchain
 from ....contract import host_cpu, kernel_object
 from ....contract import machine
 from ...stage import run_tool
-from .. import c_driver
+from .. import KERNEL_LL, c_driver
 from ..c_driver import RUNTIME_SOURCE, runtime_flags
 from . import wrapper
 
@@ -29,13 +29,14 @@ def _host_triple():
 def build(ctx, lowered):
     """`lowered` (the LLVM dialect) as codegen/<kernel>.exe and kernel.json; the executable's path."""
     os.makedirs(ctx.path("codegen"), exist_ok=True)
-    ll, opt_ll = ctx.path("codegen/kernel.ll"), ctx.path("codegen/kernel.opt.ll")
+    ll, opt_ll = ctx.path(KERNEL_LL), ctx.path("codegen/kernel.opt.ll")
     obj, bf16_obj = ctx.path("codegen/kernel.o"), ctx.path("codegen/bf16.o")
     wrap_c = ctx.path("codegen/wrapper.c")
     out = ctx.path(f"codegen/{ctx.spec.name}.exe")
     triple = _host_triple()
     mattr, cc = _isa()
-    run_tool(ctx, "codegen", [toolchain.MLIR_TRANSLATE, "-mlir-to-llvmir", lowered, "-o", ll])
+    if ctx.llvm_ir != ll:
+        run_tool(ctx, "codegen", [toolchain.MLIR_TRANSLATE, "-mlir-to-llvmir", lowered, "-o", ll])
     run_tool(ctx, "codegen", [toolchain.OPT, "-S", "-O3", f"-mtriple={triple}", f"-mattr={mattr}", ll, "-o", opt_ll])
     llc = [toolchain.LLC, f"-mtriple={triple}", f"-mattr={mattr}", "-fp-contract=off", "-relocation-model=pic",
            "-filetype=obj"]

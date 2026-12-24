@@ -14,6 +14,7 @@ os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
 from .pipeline import target_specific as targets, toolchain
 from .contract import machine
 from . import pipeline as compiler
+from .pipeline.beside import may_fork
 from .contract import failure
 from .contract import target as _target
 from .contract.kernel_spec import load_spec
@@ -104,7 +105,7 @@ def run(ap, args):
     ok = compiler.run(spec, args.kernel, workdir,
                       from_stage=args.from_stage, to_stage=args.to_stage,
                       verbose=args.verbose, breakdown=args.breakdown,
-                      tog=args.tog)
+                      tog=args.tog, forks=may_fork())
     return 0 if ok else 1
 
 

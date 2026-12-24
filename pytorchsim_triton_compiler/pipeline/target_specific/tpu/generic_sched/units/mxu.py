@@ -36,6 +36,7 @@ latched, whether they are int8 and whether they hold an upper half of the column
 (mxu.hpp carried()) and the halves a vmatmul's rows go to (_lower_only)."""
 
 import functools
+from collections import namedtuple
 
 QUEUE, DELAY, REGISTERS, ARRAYS = "tpu_mxu_queue_entries", "tpu_mxu_delay_cycles", "tpu_mxu_registers", "tpu_mxu_units"
 MACS = "tpu_mxu_macs_per_pe"            # {member: multiply-accumulates a processing element does a cycle}
@@ -49,6 +50,10 @@ _MATMUL, _POP = "pytorchsim_tpu.mxu.matmul", "pytorchsim_tpu.mxu.pop"
 # its XPOSE bit set) and the masked vmatprep of weights (vmatprep.subr.msk: its vl is the operand before the rows live)
 _PUSH_XPOSE, _PREP_MSK = "pytorchsim_tpu.mxu.push.xpose", "pytorchsim_tpu.mxu.prep.msk"
 WEIGHTS, INPUTS = 0, 1
+
+
+_Op = namedtuple("_Op", "op format array input half xpose latch upper add vl name", defaults=(None,) * 8)
+"""What the unit reads of an op (_view): all its Step depends on beside the state."""
 
 
 def _arrays(c):
@@ -69,10 +74,10 @@ def _lower_only(v, gs, c):
     """Whether a vmatmul's outputs go to the lower half's queue alone in operand state `gs`: on an array of two
     registers, when the weights it computes with -- the staged ones where it latches, else the active -- hold no upper
     half of the columns (mxu.hpp matmul())."""
-    a = v["array"]
-    if v["op"] != _MATMUL or c.key(REGISTERS) < 2 or a >= len(gs):
+    a = v.array
+    if v.op != _MATMUL or c.key(REGISTERS) < 2 or a >= len(gs):
         return False
-    return not (gs[a][6] if v["latch"] else gs[a][7])
+    return not (gs[a][6] if v.latch else gs[a][7])
 
 
 def _res(c, array, half):
@@ -81,43 +86,46 @@ def _res(c, array, half):
 
 
 def _view(op, c):
-    """The op as the dialect states it: {"op": its dialect name, "format", "array", and per op "input" (prep),
+    """The op as the dialect states it, an _Op: its dialect name, "format", "array", and per op "input" (prep),
     "half" (push: FIRST_HALF / SECOND_HALF, or another value [4:3] names no half by) and "xpose" (push), "latch" (matmul),
-    "upper" and "add" (pop)}. An instruction of the generic call is read field by field as to_vcix writes the dialect op: the
-    form and opcode its op (to_vcix.INSTRUCTIONS), the field at 19:15 its format bits and its own bits beside them,
-    rd its array (rd[3:0]) and E5M2_RD (a vpop: rs2 its array)."""
+    "upper" and "add" (pop); its vl (None: not a constant) and the name it is written by. An instruction of the generic
+    call is read field by field as to_vcix writes the dialect op: the form and opcode its op (to_vcix.INSTRUCTIONS), the
+    field at 19:15 its format bits and its own bits beside them, rd its array (rd[3:0]) and E5M2_RD (a vpop: rs2 its
+    array)."""
     from ...to_vcix import ADD, E5M2_RD, FIRST_HALF, FORMAT_BITS, LATCH, SECOND, SECOND_HALF, XPOSE
     name = op.name
+    # its vl operand: the last, but the masked vmatprep's, whose last is the rows live (words, vl, live)
+    of = {"name": name, "vl": c.const(op.operands[1] if name == _PREP_MSK else op.operands[-1])}
     if not name.startswith("vcix."):
         xpose, masked = name == _PUSH_XPOSE, name == _PREP_MSK
         name = _PUSH if xpose else _PREP if masked else name
-        v = {"op": name, "format": c.int_attr(op, "format"),
-             "array": c.int_attr(op, ARRAY_ATTR) if c.has_attr(op, ARRAY_ATTR) else 0}
+        of.update(op=name, format=c.int_attr(op, "format"),
+                  array=c.int_attr(op, ARRAY_ATTR) if c.has_attr(op, ARRAY_ATTR) else 0)
         if name == _PREP:
             # the masked vmatprep is of weights (to_vcix._mxu_prep_msk: it carries no `input`)
-            v["input"] = False if masked else c.bool_attr(op, "input")
+            of["input"] = False if masked else c.bool_attr(op, "input")
         elif name == _PUSH:
-            v["half"] = SECOND_HALF if c.bool_attr(op, "second_half") else FIRST_HALF
-            v["xpose"] = xpose
+            of["half"] = SECOND_HALF if c.bool_attr(op, "second_half") else FIRST_HALF
+            of["xpose"] = xpose
         elif name == _MATMUL:
-            v["latch"] = c.bool_attr(op, "latch")
+            of["latch"] = c.bool_attr(op, "latch")
         else:
-            v["upper"], v["add"] = c.bool_attr(op, "upper"), c.has_attr(op, ADD_ATTR)
-        return v
+            of["upper"], of["add"] = c.bool_attr(op, "upper"), c.has_attr(op, ADD_ATTR)
+        return _Op(**of)
     name = _instructions()[(name, c.int_attr(op, "opcode"))]
     imm = c.field(op, "imm")
     if name == _POP:
-        return {"op": name, "format": imm & FORMAT_BITS, "array": c.field(op, "rs2"),
-                "upper": bool(imm & SECOND), "add": bool(imm & ADD)}
+        return _Op(op=name, format=imm & FORMAT_BITS, array=c.field(op, "rs2"),
+                   upper=bool(imm & SECOND), add=bool(imm & ADD), **of)
     rd = c.field(op, "rd")
-    v = {"op": name, "format": (imm & FORMAT_BITS) | (rd & E5M2_RD), "array": rd & (E5M2_RD - 1)}
+    of.update(op=name, format=(imm & FORMAT_BITS) | (rd & E5M2_RD), array=rd & (E5M2_RD - 1))
     if name == _PREP:
-        v["input"] = bool(imm & SECOND)
+        of["input"] = bool(imm & SECOND)
     elif name == _PUSH:
-        v["half"], v["xpose"] = imm & (FIRST_HALF | SECOND_HALF), bool(imm & XPOSE)
+        of["half"], of["xpose"] = imm & (FIRST_HALF | SECOND_HALF), bool(imm & XPOSE)
     else:
-        v["latch"] = bool(imm & LATCH)
-    return v
+        of["latch"] = bool(imm & LATCH)
+    return _Op(**of)
 
 
 @functools.lru_cache(maxsize=None)
@@ -125,10 +133,6 @@ def _instructions():
     """{(VCIX dialect op, opcode): the dialect op it is written from} of the unit's ops (to_vcix.INSTRUCTIONS)."""
     from ...to_vcix import INSTRUCTIONS
     return {INSTRUCTIONS[n][:2]: n for n in (_MATMUL, _PUSH, _PREP, _POP)}
-
-
-def _array(op, c):
-    return _view(op, c)["array"]
 
 
 def _rows_in_word(fmt):
@@ -150,41 +154,40 @@ def _resources(c):
     return {_res(c, a, h): 2 * c.key(QUEUE) for a in range(_arrays(c)) for h in _halves(c)}
 
 
-def _vl(op):
-    """An op's vl operand: its last, but the masked vmatprep's, whose last is the rows live (words, vl, live)."""
-    return op.operands[1] if op.name == _PREP_MSK else op.operands[-1]
+def _vl(v, what):
+    if v.vl is None:
+        raise ValueError("%s is not a constant: what the op holds is not known" % what)
+    return v.vl
 
 
-def _rows(op, c):
+def _rows(v):
     """The rows a vmatmul puts in: mxu.hpp carry_out `rows = vl * rows_in_word(field)`."""
-    return c.need_const(_vl(op), "the vl of %s" % op.name) * _rows_in_word(_view(op, c)["format"])
+    return _vl(v, "the vl of %s" % v.name) * _rows_in_word(v.format)
 
 
-def _amount(lower, op, role, c):
-    v = _view(op, c)
-    a = v["array"]
+def _amount(lower, v, role, c):
+    a = v.array
     if role == "push":
         # a matmul's rows go through its array's input queue and line into EVERY output queue of the array it goes
         # to (a word leaves the line only when each has room for its rows; _halves_of); a prep / a weight push
         # stages an operand and puts nothing in the queues
-        if v["op"] != _MATMUL:
+        if v.op != _MATMUL:
             return {_res(c, a, h): 0 for h in _halves(c)}
-        rows = _rows(op, c)
+        rows = _rows(v)
         return {_res(c, a, h): rows for h in _halves_of(lower, c)}
     # a pop takes its vl rows from one half of its array, and with `add` as many from that half of the next array
-    half = "upper" if v["upper"] else "lower"
-    vl = c.need_const(op.operands[-1], "the vl of a pop")
+    half = "upper" if v.upper else "lower"
+    vl = _vl(v, "the vl of a pop")
     out = {_res(c, a, half): -vl}
-    if v["add"]:
+    if v.add:
         out[_res(c, a + 1, half)] = -vl
     return out
 
 
-def _results(lower, op, c):
+def _results(lower, v, c):
     """Pops a matmul's results feed where the code does not pair them: each half hands its rows out a register
     (vl rows) a pop, as the lowering pops them -- rows / vl pops a half it goes to (_halves_of)."""
-    v = _view(op, c)
-    return len(_halves_of(lower, c)) * _rows_in_word(v["format"])
+    return len(_halves_of(lower, c)) * _rows_in_word(v.format)
 
 
 def _rows_a_cycle(fmt, c):
@@ -200,15 +203,15 @@ def _rows_a_cycle(fmt, c):
     return c.key(REGISTERS) * int(macs[member])
 
 
-def _into(op, c):
+def _into(v, c):
     """The cycles a vmatmul's rows take to enter its array's line: rows / rows_a_cycle, rounded up."""
-    return -(-_rows(op, c) // _rows_a_cycle(_view(op, c)["format"], c))
+    return -(-_rows(v) // _rows_a_cycle(v.format, c))
 
 
-def _delay(op, c):
+def _delay(v, c):
     """A vmatmul's rows into the array's line (_into), then the line: tpu_mxu_delay_cycles, a key the model
     requires (configure)."""
-    return c.key(DELAY) + _into(op, c)
+    return c.key(DELAY) + _into(v, c)
 
 
 def _guard_start(c):
@@ -219,7 +222,7 @@ def _guard_start(c):
     return tuple((None, None, False, False, False, False, False, False) for _ in range(_arrays(c)))
 
 
-def _guard(op, role, gs, c):
+def _guard(v, role, gs, c):
     """Whether the array can take the op in this operand state (mxu.hpp carried(), checked before carry_out looks
     at any room), and the next state (prep(), push(), matmul()). Faults, each a wait that never ends or an exit:
       - an op of an array the machine has not, a vpop that adds an array past the last (tpu_mxu_units);
@@ -240,28 +243,27 @@ def _guard(op, role, gs, c):
     The SEW checks of carried() are not stated (the compiler writes words of 32 bits), nor the pop's format against
     the rows it takes (a value check, not an order one)."""
     from ...to_vcix import FIRST_HALF, SECOND_HALF
-    v = _view(op, c)
-    a = v["array"]
+    a = v.array
     n = _arrays(c)
     if a >= n:
-        return gs, "%s of array %d, and the machine has %d (%s)" % (v["op"], a, n, ARRAYS)
+        return gs, "%s of array %d, and the machine has %d (%s)" % (v.op, a, n, ARRAYS)
     if role != "push":
-        if v["add"] and a + 1 >= n:
+        if v.add and a + 1 >= n:
             return gs, "vpop that adds array %d's rows, and the machine has %d (%s)" % (a + 1, n, ARRAYS)
         return gs, None
     held_w, held_i, pushed, latched, staged8, active8, staged_up, active_up = gs[a]
     two = c.key(REGISTERS) > 1
-    fmt = v["format"]
+    fmt = v.format
     if fmt & E5M2 and fmt & FORMAT != 2:
-        return gs, "%s: rd[4] names E5M2, and format %d is no 8-bit float (mxu.hpp carried)" % (v["op"], fmt & FORMAT)
-    vl = c.const(_vl(op))
+        return gs, "%s: rd[4] names E5M2, and format %d is no 8-bit float (mxu.hpp carried)" % (v.op, fmt & FORMAT)
+    vl = v.vl
     rows = vl * _rows_in_word(fmt) if vl is not None else "?"
     kind = _kind(fmt)
 
     def put(state):
         return gs[:a] + (state,) + gs[a + 1:]
-    if v["op"] == _PREP:
-        which = INPUTS if v["input"] else WEIGHTS
+    if v.op == _PREP:
+        which = INPUTS if v.input else WEIGHTS
         if (held_i if which == INPUTS else held_w) is not None:
             return gs, ("vmatprep of the %s while the vmatprep before it is still held: it waits for a vmatpush / "
                         "vmatmul behind it, for ever (mxu.hpp carried)" % ("inputs" if which else "weights"))
@@ -270,16 +272,16 @@ def _guard(op, role, gs, c):
         got = (rows, kind)
         return put((held_w, got, pushed, latched, staged8, active8, staged_up, active_up) if which == INPUTS
                    else (got, held_i, pushed, latched, staged8, active8, staged_up, active_up)), None
-    which = WEIGHTS if v["op"] == _PUSH else INPUTS
+    which = WEIGHTS if v.op == _PUSH else INPUTS
     held = held_w if which == WEIGHTS else held_i
     what = "vmatpush" if which == WEIGHTS else "vmatmul"
-    if which == WEIGHTS and v["half"] not in (FIRST_HALF, SECOND_HALF):
+    if which == WEIGHTS and v.half not in (FIRST_HALF, SECOND_HALF):
         return gs, "vmatpush whose field [4:3] (%d) names no half of the depth: 1 or 2 (mxu.hpp carried)" % (
-            v["half"] >> 3)
-    if which == WEIGHTS and v["half"] == SECOND_HALF and not two:
+            v.half >> 3)
+    if which == WEIGHTS and v.half == SECOND_HALF and not two:
         return gs, "vmatpush of the second half of the depth on an array of one register (mxu.hpp carried)"
     if two:
-        if held is None and not (which == WEIGHTS and not v["xpose"]):
+        if held is None and not (which == WEIGHTS and not v.xpose):
             return gs, "%s with no vmatprep of its upper half held (mxu.hpp carried)" % what
     if two and held is not None:
         if held[0] != "?" and rows != "?" and held[0] != rows:
@@ -291,9 +293,9 @@ def _guard(op, role, gs, c):
     if which == WEIGHTS:
         # mxu.hpp push(): the staged weights hold upper columns once a push took a held vmatprep, or was a
         # transposed one of the upper columns
-        up = staged_up or (v["half"] == SECOND_HALF if v["xpose"] else held is not None)
+        up = staged_up or (v.half == SECOND_HALF if v.xpose else held is not None)
         return put((None, held_i, True, latched, int8, active8, up, active_up)), None
-    latch = v["latch"]
+    latch = v.latch
     if latch and not pushed:
         return gs, "vmatmul that latches with no vmatpush before it (mxu.hpp carried)"
     if not latch and not latched:
@@ -316,31 +318,35 @@ def declare(g):
     start, step = unitkit.fifo(functools.partial(_amount, False), functools.partial(_results, False), _delay)
     _, step_lower = unitkit.fifo(functools.partial(_amount, True), functools.partial(_results, True), _delay)
 
-    def fifo_step(op, role, state, gs, tok, c):
+    def fifo_step(v, role, state, gs, tok, c):
         # a vpop with `add` takes one result of each of the two arrays it adds (the unpaired clock's FIFO)
-        v = _view(op, c)
-        out = (step_lower if _lower_only(v, gs, c) else step)(op, role, state, tok, c)
-        if role == "pop" and v["add"]:
+        out = (step_lower if _lower_only(v, gs, c) else step)(v, role, state, tok, c)
+        if role == "pop" and v.add:
             out["takes"] = 2
-        if v["op"] == _MATMUL:
+        if v.op == _MATMUL:
             # its rows hold its array's input while they enter the line: the array's next vmatmul waits for them
-            out["port"], out["interval"] = ("in", v["array"]), _into(op, c)
+            out["port"], out["interval"] = ("in", v.array), _into(v, c)
             # the input queue takes it while the rows before it still enter (the module's text)
-            out["ahead"] = max(0, c.key(QUEUE) - _rows(op, c)) // _rows_a_cycle(v["format"], c)
+            out["ahead"] = max(0, c.key(QUEUE) - _rows(v)) // _rows_a_cycle(v.format, c)
         return out
     # the operand state beside the row FIFOs: its faults, and the halves a vmatmul's rows go to (read before the
     # op changes it, as mxu.hpp matmul() reads it before it latches)
     def start2(c):
         return (start(c), _guard_start(c))
 
-    def step2(op, role, state, tok, c):
+    def of_view(v, role, state, tok, c):
         inner, gs = state
-        out = dict(fifo_step(op, role, inner, gs, tok, c))
-        ngs, why = _guard(op, role, gs, c)
+        out = fifo_step(v, role, inner, gs, tok, c)
+        ngs, why = c.once(_guard, v, role, gs)
         out["state"] = (out["state"], ngs)
         if why and not out.get("fault"):
             out["fault"] = why
         return out
+
+    def step2(op, role, state, tok, c):
+        v = c.read(_view, op)
+        # with no push to name, the same op in the same state again: a kernel's trips
+        return c.once(of_view, v, role, state, None) if tok is None else of_view(v, role, state, tok, c)
     # vmatmul, vmatpush, vmatprep: sf.vc.iv 0, 1, 2; vpop: sf.vc.v.i 2 (to_vcix.INSTRUCTIONS)
     from ...to_vcix import INSTRUCTIONS
     encodings = {n: encoding(form, opcode) for (form, opcode), n in _instructions().items()}

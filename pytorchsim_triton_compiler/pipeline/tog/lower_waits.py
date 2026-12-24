@@ -1,9 +1,8 @@
 """togsim-lower-waits: each wait on the loads of a semaphore as a togsim.memory_barrier; a store's wait, and
 the waits only an on-chip transfer or a fill chunk signals, are not lowered."""
-from ...dialect.pytorchsim import RECORD_TRANSFER, RECORD_WAIT, is_load
+from ...dialect.pytorchsim import RECORD_TRANSFER, RECORD_WAIT, is_load, ops_named
 from ...support.ir_utils import const_int
 from ...dialect import togsim as ts
-from ...support.ir_utils import walk_ops
 from .tog_builder import ir
 
 TRANSFER, WAIT = RECORD_TRANSFER, RECORD_WAIT
@@ -47,8 +46,7 @@ def _signalled_only_by(semaphore, loads):
 
 
 def run(module, state, **_):
-    for op in list(walk_ops(state.block)):
-        if op.operation.name == WAIT:
-            if not _signalled_only_by(op.operation.opview.semaphore, state.unsignalled):
-                _build_one_wait(module.context, op)
-            state.originals.append(op)
+    for op in ops_named(state.block.owner, WAIT):
+        if not _signalled_only_by(op.opview.semaphore, state.unsignalled):
+            _build_one_wait(module.context, op)
+        state.originals.append(op)

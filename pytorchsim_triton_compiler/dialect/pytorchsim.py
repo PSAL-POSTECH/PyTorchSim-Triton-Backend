@@ -101,6 +101,24 @@ def register():
     _done[0] = True
 
 
+def native():
+    """The compiled module: the dialects, and the inner loops of passes that are too slow in Python (OrderRun.h)."""
+    register()
+    return _ext[0]
+
+
+def ops_named(op, *patterns):
+    """Every Operation under `op`, not `op` itself, in pre-order, that one of `patterns` matches: an op name,
+    `<dialect>.*` or `*`, each alone or followed by `[<attribute>]`, which the op must then have."""
+    return native().ops_named(getattr(op, "operation", op), list(patterns))
+
+
+def ops_that(op, kind):
+    """Every Operation under `op`, not `op` itself, in pre-order, that is of `kind`, a name of the extension's OpKind."""
+    ext = native()
+    return ext.ops_that(getattr(op, "operation", op), getattr(ext.OpKind, kind))
+
+
 EFFECTS = ("read", "write", "allocate", "free", "sync")
 """What effects_on and effects_of answer, in the bit order _pytorchsim_ext states them; "sync" is an effect on
 the transfers in flight into or out of a buffer (pytorchsim::InFlight), not on its data."""

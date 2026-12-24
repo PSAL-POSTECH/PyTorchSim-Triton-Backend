@@ -59,6 +59,17 @@ class Profile:
             e[0] += 1
             e[1] += seconds
 
+    def add(self, passes, tools):
+        """Take in the passes and the tools another process timed, each under the stage it says."""
+        for stage, timed in passes.items():
+            self.passes.setdefault(stage, []).extend(timed)
+        with self._lock:
+            for stage, used in tools.items():
+                for name, (calls, seconds) in used.items():
+                    e = self.tools.setdefault(stage, {}).setdefault(name, [0, 0.0])
+                    e[0] += calls
+                    e[1] += seconds
+
     @property
     def total(self):
         return sum(dt for _, dt in self.stages)

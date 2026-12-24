@@ -8,7 +8,7 @@ import functools
 import mlir.ir as ir
 
 from .....support.ir_utils import producer
-from ..schedule_unit_instructions import _access, _linear, _root, _scalar, _uses_in  # noqa: F401
+from ..schedule_unit_instructions import _access, _access_as, _access_form, _linear, _root, _scalar  # noqa: F401
 
 _DYNAMIC = "dynamic"
 
@@ -35,8 +35,10 @@ def _span(acc, memo):
     v, idx, n, _ = acc
     if n is None:
         return None
-    base, shift = _byte_base(v)
-    got = _layout_bytes(v.type)
+    at = memo.get((_byte_base, v))
+    if at is None:
+        at = memo[(_byte_base, v)] = (*_byte_base(v), _layout_bytes(v.type))
+    base, shift, got = at
     if got is None:
         return None
     strides, offset, width = got

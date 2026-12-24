@@ -8,6 +8,9 @@ import os
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _CODEGENS = {}
 
+KERNEL_LL = "codegen/kernel.ll"
+"""The kernel module's LLVM IR, under the workdir."""
+
 
 def names():
     """Every codegen: each directory here that is a package."""
@@ -55,6 +58,22 @@ def write_lowered(path, module):
     module_facts(path, module)
 
 
+def write_llvm_ir(ctx, module, path):
+    """`module`, the LLVM-dialect module, as LLVM IR at `path`, said on ctx.llvm_ir; not when LLVM's translation
+    refuses it: the build then runs mlir-translate on its file, for the failure that names."""
+    from mlir.dialects import llvm
+    ctx.llvm_ir = None
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:
+        text = llvm.translate_module_to_llvmir(module.operation)
+    except Exception:  # noqa: BLE001
+        return
+    with open(path, "w") as f:
+        f.write(text)
+    ctx.llvm_ir = path
+    ctx.log(f"[codegen] LLVM IR translated in place: {path}")
+
+
 def lower_file(in_path, out_path, **kw):
     """The codegen's PASSES over the module at `in_path`, written to `out_path`: for a caller with only the files."""
     from mlir.ir import Context, Location, Module
@@ -94,6 +113,8 @@ def lower(ctx):
                      dump_dir=llvm_dir, dump=dumps_passes(ctx))
         residue = sorted({name.split(".")[0] for name in ops_held(module)} - set(cg.DIALECTS))
         write_lowered(out, module)
+        if not residue:
+            write_llvm_ir(ctx, module, ctx.path(KERNEL_LL))
     if dumps_passes(ctx):
         ctx.log(f"[codegen] per-pass IR in {llvm_dir}/")
     ctx.log("[codegen] standard lowering to LLVM dialect done")

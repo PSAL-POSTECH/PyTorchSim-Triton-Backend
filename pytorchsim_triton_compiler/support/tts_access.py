@@ -2,6 +2,8 @@
 the mask subview, the gather's own facts, and the exceptions of the passes that read them. Shared by
 pytorchsim-resolve-masks and convert-tts-to-pytorchsim; each answer is read from the op, never decided here."""
 
+from mlir.ir import MemRefType, UnrankedMemRefType
+
 from ..contract.stop import Reason, Refusal
 from .ir_utils import (
     GS_BASE_SEG, GS_MASK_SEG, GS_SHAPE_SEG, GS_STRIDE_SEG, const_int, elementwise_generic, int_array, is_shaped,
@@ -46,7 +48,6 @@ def get_dram_arg(base, tensor_args):
 
 def is_buffer(ty):
     """Is `ty` a memref, ranked or not: a tensor argument's type, where a scalar's is no memref."""
-    from mlir.ir import MemRefType, UnrankedMemRefType
     return isinstance(ty, (MemRefType, UnrankedMemRefType))
 
 

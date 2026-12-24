@@ -5,8 +5,9 @@ from mlir.dialects import affine, arith, linalg, memref, vector
 from mlir.ir import (
     AffineMap, AffineMapAttr, ArrayAttr, Attribute, BlockArgument, Context, DenseI32ArrayAttr, FloatAttr,
     FloatType, IndexType, InsertionPoint, IntegerAttr, IntegerType, MemRefType, Module, OpaqueAttr,
-    OpaqueType, Operation, RankedTensorType, ShapedType, StringAttr, Type, VectorType, WalkOrder, WalkResult)
-from ..dialect.pytorchsim import TRANSFER_OPS, effects_on, is_load, is_view_like, operand_number, view_root
+    OpaqueType, Operation, RankedTensorType, ShapedType, StringAttr, Type, VectorType)
+from ..dialect.pytorchsim import (
+    TRANSFER_OPS, effects_on, is_load, is_view_like, native, operand_number, ops_named, view_root)
 
 
 def walk_ops(block):
@@ -19,15 +20,8 @@ def walk_ops(block):
 
 
 def walk(op):
-    """Every Operation under `op`, not `op` itself, in pre-order: MLIR's own walk, collected."""
-    out = []
-
-    def take(o):
-        out.append(o)
-        return WalkResult.ADVANCE
-
-    getattr(op, "operation", op).walk(take, walk_order=WalkOrder.PRE_ORDER)
-    return out[1:]
+    """Every Operation under `op`, not `op` itself, in pre-order."""
+    return ops_named(op, "*")
 
 
 def reassoc_groups(op):
@@ -130,8 +124,8 @@ def int_array(a):
 def view_source(o):
     """The buffer `o` is a view of in its own memory space (its ViewLikeOpInterface source), or None:
     `o` is no view, casts into another space, or is None or a block."""
-    o = getattr(op_of(o), "opview", None) if o is not None else None
-    if o is None or not is_view_like(o):
+    o = op_of(o) if o is not None else None
+    if not isinstance(o, Operation) or not is_view_like(o):
         return None
     dests = [r for r in o.results if view_root(r) != r]
     if not dests:
@@ -149,12 +143,12 @@ def is_view(o):
 
 def is_get_global(o):
     """Is `o` a memref.get_global, the name a function gives a module's memref.global? None is none."""
-    return o is not None and isinstance(op_of(o).opview, memref.GetGlobalOp)
+    return o is not None and op_of(o).name == memref.GetGlobalOp.OPERATION_NAME
 
 
 def is_global(o):
     """Is `o` a memref.global, a buffer the module declares? None is none."""
-    return o is not None and isinstance(op_of(o).opview, memref.GlobalOp)
+    return o is not None and op_of(o).name == memref.GlobalOp.OPERATION_NAME
 
 
 def name_of(x):
@@ -265,9 +259,7 @@ def ends_lifetime(op, value):
 def bounds_lives_only(op):
     """Does `op` only begin or end buffers' lives: no region, and all it states of each memref it
     takes or makes is an allocate, or all of it a free?"""
-    vals = [v for v in list(op.operands) + list(op.results) if is_memref(v)]
-    return not len(op.regions) and bool(vals) and all(
-        effects_on(op, v) in (frozenset({"allocate"}), frozenset({"free"})) for v in vals)
+    return native().bounds_lives_only(op_of(op))
 
 
 def touches_data(o, use):
@@ -597,7 +589,7 @@ def clone_ops(ops, mapping, ip):
     (its regions too); each clone's results join `mapping` for the ops after it."""
     for o in ops:
         new = o.clone(ip).operation
-        for x in [new] + walk(new):
+        for x in [new] + walk(new) if len(new.regions) else (new,):
             for k, v in enumerate(list(x.operands)):
                 if v in mapping:
                     x.operands[k] = mapping[v]
@@ -676,7 +668,7 @@ def trip_count(loop):
 def ops_held(module):
     """The name of every op under `module` -- what a pass's MARKERS, op names all, are read
     against: a pass has work in a module that holds one of them."""
-    return {op.name for op in walk(module.operation)}
+    return set(native().op_names(module.operation))
 
 
 def write_atomic(out_path, text):

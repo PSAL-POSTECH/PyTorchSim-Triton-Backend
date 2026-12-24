@@ -4,50 +4,26 @@ masked tile reaches (pytorchsim-eliminate-unread-padding, the matrix unit's lowe
 
 from mlir.dialects import arith
 
+from ..dialect.pytorchsim import native
 from .ir_utils import const_int, op_of, producer
 
 _CASTS = (arith.IndexCastOp, arith.IndexCastUIOp, arith.ExtSIOp, arith.ExtUIOp)
-_RANGED = (arith.AddIOp, arith.SubIOp, arith.MulIOp, arith.MinSIOp, arith.MaxSIOp, arith.DivSIOp,
-           arith.RemSIOp)
 
 
-def interval(v, known, depth=0):
-    """(low, high), inclusive, of the integer `v`, or None: constants, the values `known` maps to theirs
+def interval(v, known):
+    """(low, high), inclusive, of the integer `v`, or None: constants, the values `known` (known_of's) maps to theirs
     (the program ids, each within its axis of the launch grid), and what arith's add, sub, mul,
     min, max, and div and rem of non-negatives by positives make of them. An over-estimate: the
     two sides of an op are taken apart, so `x - x` is not 0."""
-    if v in known:
-        return known[v]
-    o = producer(v)
-    if o is None or depth > 64:
-        return None
-    c = const_int(v)
-    if c is not None:
-        return c, c
-    if isinstance(o.opview, _CASTS):
-        return interval(o.operands[0], known, depth + 1)
-    if not isinstance(o.opview, _RANGED):
-        return None
-    a = interval(o.operands[0], known, depth + 1)
-    b = interval(o.operands[1], known, depth + 1)
-    if a is None or b is None:
-        return None
-    if isinstance(o.opview, arith.AddIOp):
-        return a[0] + b[0], a[1] + b[1]
-    if isinstance(o.opview, arith.SubIOp):
-        return a[0] - b[1], a[1] - b[0]
-    if isinstance(o.opview, arith.MulIOp):
-        corners = [x * y for x in a for y in b]
-        return min(corners), max(corners)
-    if isinstance(o.opview, arith.MinSIOp):
-        return min(a[0], b[0]), min(a[1], b[1])
-    if isinstance(o.opview, arith.MaxSIOp):
-        return max(a[0], b[0]), max(a[1], b[1])
-    if a[0] < 0 or b[0] <= 0:
-        return None
-    if isinstance(o.opview, arith.DivSIOp):
-        return a[0] // b[1], a[1] // b[0]
-    return 0, min(a[1], b[1] - 1)
+    return native().interval(v, known)
+
+
+def known_of(ranges, known=None):
+    """What interval() is told: `ranges`, {value: (low, high)}, over what `known` said before."""
+    got = native().Known() if known is None else known.copy()
+    for v, bounds in ranges.items():
+        got[v] = bounds
+    return got
 
 
 def program_ids(op, grid):
@@ -55,16 +31,15 @@ def program_ids(op, grid):
     function is below its axis of `grid` (grid_bound's answer; an axis it leaves None is unknown);
     with no grid said, nothing is known of them."""
     from mlir.dialects import func as func_d
-    from ..dialect.pytorchsim import ProgramIdOp
-    from .ir_utils import walk
+    from ..dialect.pytorchsim import ProgramIdOp, ops_named
     fn = getattr(op, "operation", op)
     while not isinstance(fn.opview, func_d.FuncOp):
         fn = op_of(fn.parent)
     if not grid:
-        return {}
+        return known_of({})
     g = (list(grid) + [1, 1, 1])[:3]
-    return {o.results[0]: (0, max(1, int(g[o.opview.axis.value])) - 1)
-            for o in walk(fn) if isinstance(o.opview, ProgramIdOp) and g[o.opview.axis.value] is not None}
+    return known_of({o.results[0]: (0, max(1, int(g[o.opview.axis.value])) - 1)
+                     for o in ops_named(fn, ProgramIdOp.OPERATION_NAME) if g[o.opview.axis.value] is not None})
 
 
 def grid_bound(module, grid, rule=True):

@@ -27,6 +27,8 @@ edge is order. A transfer no wait of the block takes completes at each op that d
 import bisect
 from collections import namedtuple
 
+from .....dialect.pytorchsim import native
+
 MEMORY, SEMAPHORE, IN_FLIGHT = "", "pytorchsim::Semaphore", "pytorchsim::InFlight"
 RECORD, UNIT_STATE = "pytorchsim::RuntimeAttribute", "pytorchsim::UnitState"
 UNIT = "unit"                                       # the family (UNIT, unit) of a unit's cells
@@ -56,6 +58,15 @@ class Touch:
     def stated(self, family):
         return any(k[0] == family for k in self.keyed)
 
+    def whole(self):
+        """This Touch with its buffers whole."""
+        def all_of(mem):
+            return [a if a.span is None else a._replace(span=None) for a in mem]
+        t = Touch()
+        t.unknown, t.life, t.quiet, t.keyed, t.waits = self.unknown, self.life, self.quiet, self.keyed, self.waits
+        t.mem, t.signals = all_of(self.mem), [(k, all_of(mem)) for k, mem in self.signals]
+        return t
+
 
 def apart(a, b):
     """Whether two spans of one buffer share no byte: both known, counted from one value with one variable part."""
@@ -83,15 +94,24 @@ class Effects:
     """The effect query. `sched`: the scheduler.Sched whose declarations and alias facts it reads."""
 
     def __init__(self, sched):
-        self.s = sched
+        from .....dialect.pytorchsim import effects_list
+        from .....support.tts_access import is_buffer
+        self.s, self.effects_list, self.is_buffer = sched, effects_list, is_buffer
         self.kept = None        # op -> whole(op); None: not kept, as ops are made and erased and a new one may be
                                 # taken for one gone
+        self.still = {}         # Sched.forms' number -> the Touch of an op of that form, when it states it touches nothing
+        self.roots = {}         # buffer value -> its root, while `kept`
 
     # ---- what an op touches --------------------------------------------------------------------
     def touches(self, op, memo=None):
         """The Touch of `op`; a region op's is its own effects and those of every op under it, the buffers whole,
         those allocated under it left out. `memo`: the linear forms read so far (ir_view._linear)."""
+        still = self.still.get(self.s.forms.get(op))
+        if still is not None:
+            return still
         own = self.own(op, {} if memo is None else memo)
+        if self.kept is not None and op not in self.kept:
+            self.kept[op] = own.whole()
         if not len(op.regions):
             return own
         inner = [(x, self.whole(x)) for x in self.s.u.walk(op)]
@@ -103,7 +123,7 @@ class Effects:
 
     def whole(self, op):
         """own() of `op` with its buffers whole. It is shared: read it, do not change it."""
-        got = None if self.kept is None else self.kept.get(op)
+        got = None if self.kept is None else self.still.get(self.s.forms.get(op)) or self.kept.get(op)
         if got is None:
             got = self.own(op, None)
             if self.kept is not None:
@@ -112,11 +132,16 @@ class Effects:
 
     def own(self, op, memo):
         """touches() of `op` without its regions. memo None: no range is read."""
-        from .....dialect.pytorchsim import effects_list
-        from .....support.tts_access import is_buffer
+        effects_list, is_buffer = self.effects_list, self.is_buffer
         t = Touch()
         stated = effects_list(op)
         declared = self.s.declared(op)
+        if declared is None and stated == []:       # a value of its operands
+            t.quiet = not len(op.regions) and all(is_buffer(r.type) for r in op.results)
+            form = self.s.forms.get(op)
+            if form is not None and not len(op.regions):
+                self.still[form] = t
+            return t
         if declared is None:
             if stated is None:
                 t.unknown = "it states no effects"
@@ -153,7 +178,7 @@ class Effects:
                     if spans is None:
                         spans = {} if memo is None else self.spans(op, memo)
                     whole = mode in ("free", "allocate")
-                    t.mem.append(Access(self.s.sms._root(value), None if whole else spans.get(value), writes))
+                    t.mem.append(Access(self.root(value), None if whole else spans.get(value), writes))
         if SEMAPHORE in modes:
             self._semaphore(op, t, modes[SEMAPHORE] == {"write"}, stated)
         if RECORD in modes:
@@ -165,6 +190,15 @@ class Effects:
         t.quiet = (t.unknown is None and declared is None and not len(op.regions) and not work
                    and all(is_buffer(r.type) for r in op.results))
         return t
+
+    def root(self, value):
+        """The buffer `value` names (ir_view._root)."""
+        if self.kept is None:
+            return self.s.sms._root(value)
+        got = self.roots.get(value)
+        if got is None:
+            got = self.roots[value] = self.s.sms._root(value)
+        return got
 
     def _semaphore(self, op, t, signals, stated):
         """The semaphore part of `op`'s Touch: a signal keeps its accesses in flight; a wait on a semaphore that is no
@@ -202,7 +236,13 @@ class Effects:
         return acc[0], None if got is None else ((got[0], got[1]), got[2], got[3])
 
     def _transfer_run(self, op, memo):
-        return self._run(self.s.sms._access(op), memo)
+        form = self.s.forms.get(op)
+        if form is None:
+            return self._run(self.s.sms._access(op), memo)
+        key = (self.s.sms._access_form, form)
+        if key not in memo:
+            memo[key] = self.s.sms._access_form(op)
+        return self._run(self.s.sms._access_as(op, memo[key]), memo)
 
     def _affine_run(self, op, memo):
         got = self.s.affine_access(op)
@@ -362,7 +402,7 @@ def graph(effects, ops, entry, unit_edges=None):
     s = effects.s
     n = len(ops)
     g = Graph(n)
-    index = {o: i for i, o in enumerate(ops)}
+    uses = native().reads_within(ops)
     memo = {}
     keyed, buffers, partners, loose = {}, {}, {ANY: [ANY]}, [ANY]
     pending = {}            # semaphore -> [(transfer of the block or None, its accesses)] since its last wait
@@ -396,13 +436,13 @@ def graph(effects, ops, entry, unit_edges=None):
     for i, op in enumerate(ops):
         t = effects.touches(op, memo)
         g.touch.append(t)
-        reads = s.sms._uses_in(op, index) - {i}
+        reads = set(uses[i])
         g.reads.append(reads)
         preds = set(reads)
         g.preds.append(preds)
         if len(op.regions):
             preds.update(scalars)       # a later pass may read a scalar of the block where the region op stands
-        elif t.nothing and len(op.results) and s.sms._scalar(op):
+        elif t.nothing and s.scalar(op):
             scalars.append(i)
         mem = g.mem[i] = list(t.mem)
         for key in t.waits:

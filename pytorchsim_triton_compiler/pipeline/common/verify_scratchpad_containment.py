@@ -4,11 +4,11 @@ it in .spad, and an access whose range is not static is counted unknown, never r
 
 from collections import namedtuple
 
-from ...dialect.pytorchsim import StridedLoadOp, StridedStoreOp, effects_on, view_root
+from ...dialect.pytorchsim import StridedLoadOp, StridedStoreOp, effects_on, ops_named, ops_that, view_root
 from ...support.bank_layout import in_scratchpad, is_uniform_shape, lane_size, need_per_lane
-from ...support.ir_utils import elem_bytes, funcs, op_of, producer, strides_and_offset, walk
+from ...support.ir_utils import elem_bytes, funcs, op_of, producer, strides_and_offset
 from ...support.descriptor import sram_footprints
-from ...support.liveness import interval
+from ...support.liveness import interval, known_of
 from ...support.passes import pass_name
 
 NAME = pass_name(__name__)
@@ -43,15 +43,18 @@ def audit(module, vectorlane):
     proven to leave its slot."""
     checked, unknown, outside = 0, [], []
     for func in funcs(module):
-        known = _Ranges(func)
-        for op in walk(func.operation):
+        known, slots = _Ranges(func), {}        # buffer -> its slot's bytes, None where it is no allocation
+        for op in ops_that(func, "TAKES_SCRATCHPAD"):
             for what, v, span in _accesses(op, known, vectorlane):
                 root = view_root(v)
-                if span is None or not _is_allocated(root):
+                if root not in slots:
+                    slots[root] = _slot_bytes(root, vectorlane) if _is_allocated(root) else None
+                slot = slots[root]
+                if span is None or slot is None:
                     unknown.append((op, what))
                     continue
-                slot = _slot_bytes(root, vectorlane)
-                lo, hi = span[0] * elem_bytes(_elem(v)), span[1] * elem_bytes(_elem(v))
+                width = elem_bytes(_elem(v))
+                lo, hi = span[0] * width, span[1] * width
                 if lo < 0 or hi > slot:
                     outside.append((op, what, lo, hi, slot))
                 else:
@@ -188,12 +191,8 @@ def _masked(op, k):
     lanes it moves is then the mask's run-time value, not every lane its vector has."""
     from mlir.ir import DenseIntElementsAttr, IntegerType, VectorType
     for j, w in enumerate(op.operands):
-        try:
-            ety = VectorType(w.type).element_type
-            bits = IntegerType(ety).width
-        except (TypeError, ValueError):
-            continue
-        if j == k or bits != 1:
+        ety = VectorType(w.type).element_type if isinstance(w.type, VectorType) else None
+        if j == k or not isinstance(ety, IntegerType) or IntegerType(ety).width != 1:
             continue
         p = producer(w)
         if p is None or p.name != "arith.constant":
@@ -319,15 +318,15 @@ class _Ranges:
     is kept, as nothing a later op states can change it."""
 
     def __init__(self, func):
-        self.known = {}
+        self.known = known_of({})
         self.got = {}
-        for op in walk(func.operation):
+        for op in ops_named(func, *_BOUNDS, "affine.apply"):
             read = _BOUNDS.get(op.name)
             if read is not None:
                 got = read(self, op)
                 if got is not None:
                     self.known[op.regions[0].blocks[0].arguments[0]] = got
-            elif op.name == "affine.apply":
+            else:
                 from mlir.ir import AffineMapAttr
                 m = AffineMapAttr(op.attributes["map"]).value
                 args = [self.of(v) for v in op.operands]

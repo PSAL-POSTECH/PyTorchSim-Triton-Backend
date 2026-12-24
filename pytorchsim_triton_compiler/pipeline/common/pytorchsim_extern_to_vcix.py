@@ -7,7 +7,7 @@ rows do not cover, is refused. The first pass of the riscv codegen and of the TO
 left a pytorchsim or unit op the passes after it do not lower: past the target only the views remain,
 besides the togsim records and the vcix this converts."""
 from ...contract.vcix_form import FORMS
-from ...dialect.pytorchsim import is_view_like
+from ...dialect.pytorchsim import ops_named, ops_that
 from ...dialect.pytorchsim_extern import VcixOp
 from ...support.passes import forbidden_ops, pass_name
 
@@ -21,8 +21,7 @@ _OPS = {"iv": ("rd", True), "v.i": ("rs2", True), "v.iv": (None, False)}
 
 def run(module, *, subtarget, **_):
     """Every kernel's vcix on tiles written where it stands, the bank views it made written as casts."""
-    from ...support.ir_utils import walk
-    views = {o.name for o in walk(module.operation) if is_view_like(o)}
+    views = {o.name for o in ops_that(module, "VIEW_LIKE")}
     left = [f for f in forbidden_ops(("pytorchsim.*", "pytorchsim_tpu.*"), module)
             if f[0] not in views]
     if left:
@@ -35,9 +34,8 @@ def run(module, *, subtarget, **_):
 def convert(module, *, subtarget):
     """run's conversion alone, for a target that orders these instructions with its own before it is done."""
     from ...support.bank_layout import lower_bank_views
-    from ...support.ir_utils import walk
     from mlir.ir import MemRefType
-    for op in [o for o in walk(module.operation) if isinstance(o.opview, VcixOp)]:
+    for op in ops_named(module, VcixOp.OPERATION_NAME):
         if any(isinstance(v.type, MemRefType) for v in op.operands):
             _convert(op, subtarget.vector_lanes, subtarget.vlen_bits)
     lower_bank_views(module)
