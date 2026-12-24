@@ -1,6 +1,6 @@
-"""A part of a compile done beside the rest, in a forked process. It starts from this process's memory and the workdir's
-files, and what it makes is files. What it logs, prints and times is given when it is taken, where the part would have
-run, so a run's log reads the same either way.
+"""A stage of a compile, or a part of one, run in parallel with the rest in a forked process. It starts from this
+process's memory and the workdir's files, and what it makes is files. What it logs, prints and times is given when it is
+taken, where the part would have run, so a run's log reads the same either way.
 
 One that fails reports nothing: what it wrote goes, and the caller does that part itself, where its error is raised with
 its cause and its command as it is without this. A fork copies the thread that calls it and no other, so only a driver
@@ -18,7 +18,7 @@ import traceback
 from . import timer
 
 _FDS = []
-"""The pipes this process holds to those beside it, and to the one it is beside: a fork closes them, for a pipe ends
+"""The pipes this process holds to those it forked, and to the one that forked it: a fork closes them, for a pipe ends
 when the last process holding it does."""
 
 
@@ -28,14 +28,14 @@ def may_fork():
 
 
 def start(ctx, work, writes=()):
-    """`work` begun in a Beside; None where no process can be made, and the caller does it itself."""
+    """`work` begun in a ParallelStage; None where no process can be made, and the caller does it itself."""
     try:
-        return Beside(ctx, work, writes)
+        return ParallelStage(ctx, work, writes)
     except OSError:
         return None
 
 
-class Beside:
+class ParallelStage:
     """`work(self)` running in a forked process. `writes`: globs, under the workdir, of the files it makes."""
 
     def __init__(self, ctx, work, writes=()):
@@ -46,7 +46,7 @@ class Beside:
         self._result, give = os.pipe()
         sys.stdout.flush()
         sys.stderr.flush()
-        first = not getattr(ctx, "beside", False)       # one it forks in turn stays in its group, and goes with it
+        first = not getattr(ctx, "in_parallel_stage", False)  # one it forks in turn stays in its group
         self._pid = os.fork()
         if not self._pid:
             self._do(work, hear, give, first)
@@ -71,7 +71,7 @@ class Beside:
             os.dup2(self._said.fileno(), 2)
             gc.freeze()             # what the other process made is not looked through, nor its pages copied
             logged = []
-            self.ctx.beside = True
+            self.ctx.in_parallel_stage = True
             self.ctx.log = lambda msg: logged.append(("log", msg))
             self.ctx.warn = lambda msg: logged.append(("warn", msg))
             timer.PROF.stages, timer.PROF.passes, timer.PROF.tools = [], {}, {}
@@ -97,7 +97,7 @@ class Beside:
     def wait_for_go(self):
         """In the work: until go(); an error when it will not come."""
         if not os.read(self._hear, 1):
-            raise RuntimeError("the compile this runs beside has stopped")
+            raise RuntimeError("the compile that forked this has stopped")
 
     def take(self):
         """(what the work returned,) once it is done, what it logged, printed and timed given here; None when it failed."""
@@ -152,12 +152,12 @@ def _own_group(pid):
 
 
 def take_or_do(part, ctx, do):
-    """What `part`, a Beside or None, made; do()'s where there is none or it failed."""
+    """What `part`, a ParallelStage or None, made; do()'s where there is none or it failed."""
     if part is not None:
         got = part.take()
         if got is not None:
             return got[0]
     value = do()
     if part is not None:
-        ctx.log(f"done here after it failed in a process beside this one:\n{part.why}")
+        ctx.log(f"done here after it failed in a forked process:\n{part.why}")
     return value

@@ -14,7 +14,7 @@ os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
 from .pipeline import target_specific as targets, toolchain
 from .contract import machine
 from . import pipeline as compiler
-from .pipeline.beside import may_fork
+from .pipeline.parallel_stage import may_fork
 from .contract import failure
 from .contract import target as _target
 from .contract.kernel_spec import load_spec

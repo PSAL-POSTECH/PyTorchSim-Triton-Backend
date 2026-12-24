@@ -26,7 +26,7 @@ import time
 
 from ..contract import failure, machine
 from . import stats, timer
-from .beside import take_or_do
+from .parallel_stage import take_or_do
 from ..contract.stage_error import ExpectIrMismatch, SpadOverflow, StageError
 from ..contract.stop import Reason, Refusal
 from .stage import Ctx
@@ -251,7 +251,7 @@ def _spell(op):
 
 def _check_expect_ir(ctx, stage, done, unfinished=()):
     """The spec's expect_ir counts of the IR written so far, on every target; the keys `_unchecked_keys` names are
-    in `done` from the start. `unfinished`: globs of what a step beside this one is still writing."""
+    in `done` from the start. `unfinished`: globs of what a stage run in parallel is still writing."""
     if os.environ.get("PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR"):
         return
     for fname, counts in _expect_ir(ctx.spec).items():
@@ -324,7 +324,7 @@ def _rare_gc():
 def run(spec, kernel_path, workdir, from_stage="triton-compile", to_stage=None,
         verbose=False, breakdown=False, tog=False, forks=False):
     """Drive the stages, then leave `timing.json` in the workdir either way. `forks`: this process is the compile's own
-    and may fork (beside.py)."""
+    and may fork (parallel_stage.py)."""
     timer.PROF.label = spec.name
     try:
         return _run_stages(spec, kernel_path, workdir, from_stage=from_stage,
@@ -377,7 +377,7 @@ def _run_stages(spec, kernel_path, workdir, from_stage="triton-compile", to_stag
     checked_ir = set(unchecked)
     for fname, why in sorted(unchecked.items()):
         ctx.log(f"[expect_ir] {fname}: {why}, not checked on this run")
-    ahead = None        # the tog step, begun beside codegen
+    ahead = None        # the tog stage, begun in parallel with codegen
     try:
         for name in todo:
             st = stage_of(name)
@@ -386,7 +386,7 @@ def _run_stages(spec, kernel_path, workdir, from_stage="triton-compile", to_stag
                      if st else f"[  extra  ] {shown_name:<23}")
             t0 = time.time()
             if ctx.forks and name == "codegen" and todo[todo.index(name) + 1:][:1] == ["tog"]:
-                ahead = stage_module("tog").start_beside(ctx)
+                ahead = stage_module("tog").start_in_parallel(ctx)
             try:
                 with timer.PROF.stage(name):
                     if name == "tog":
