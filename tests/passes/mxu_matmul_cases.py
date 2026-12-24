@@ -55,6 +55,8 @@ SHARED_B_UNEQUAL = os.path.join(CASES_DIR, "tile", "tile_gemm_two_dots_one_b_une
 K_LOOP = os.path.join(CASES_DIR, "tile", "tile_gemm_k_loop_masked_n.py")
 FEW = os.path.join(CASES_DIR, "tile", "tile_gemm_streamed_few_inputs.py")  # bf16 M 32, K 2048
 # Causal flash attention: QK^T's mask and row max walk at its pops, then P V
+ONE_PANEL = os.path.join(CASES_DIR, "tile", "tile_gemm_one_panel_on_two_arrays.py")        # bf16 M 512, N 128, K 128
+THREE_PANELS = os.path.join(CASES_DIR, "tile", "tile_gemm_three_panels_on_two_arrays.py")  # bf16 M 1024, N 128, K 768
 ROW_FOLD = os.path.join(CASES_DIR, "loops", "loop_08_trip_from_program_id_tog.py")
 
 
@@ -209,21 +211,43 @@ def _run_order(op, out):
 def _ran(kernel, dump=None):
     """Every matrix unit op of `kernel`'s `dump` (a pass whose dump is in passes/3-target-specific; _units_dump's if None) in the order
     the program issues it, as _unit gives it with the name of the op defining its first operand."""
+    def source(o):
+        owner = o.operands[0].owner
+        return owner.name if isinstance(owner, (ir.Operation, ir.OpView)) else "block-arg"
+    return _each_ran(kernel, lambda o: _unit(o) + (source(o) if len(o.operands) > 1 else None,), dump, MXU)
+
+
+def _ran_by_array(kernel, target):
+    """{(op name, array): times} of the matrix unit ops `kernel` issues on `target`."""
+    def array(o):
+        at = mxu_pass.ARRAY_ATTR
+        return ir.IntegerAttr(o.attributes[at]).value if at in o.attributes else 0
+    return collections.Counter(_each_ran(kernel, lambda o: (o.name, array(o)), None, target))
+
+
+def _each_ran(kernel, of, dump, target):
+    """`of` each matrix unit op of `kernel`'s `dump` on `target`, in the order the program issues it."""
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
                         "--workdir", d, "--to", "target-specific"], check=True, capture_output=True,
-                       env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=MXU,
+                       env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=target,
                                 PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
         path = _units_dump(d) if dump is None else _dump(d, dump)
         with ir.Context() as ctx, open(path) as f:
             ctx.allow_unregistered_dialects = True
             module = ir.Module.parse(f.read())
+            return [of(o) for o in _run_order(module.operation, []) if o.name in MXU_OPS]
 
-            def source(o):
-                owner = o.operands[0].owner
-                return owner.name if isinstance(owner, (ir.Operation, ir.OpView)) else "block-arg"
-            return [_unit(o) + (source(o) if len(o.operands) > 1 else None,)
-                    for o in _run_order(module.operation, []) if o.name in MXU_OPS]
+
+def panels_two_arrays_cannot_share_are_halved_over_their_rows():
+    """One panel, and three: each array holds every panel and takes half of its inputs, so an array computes half of
+    what the one array of the same machine does. Breaks if array 1 idles, or takes a panel alone."""
+    for kernel, panels in ((ONE_PANEL, 1), (THREE_PANELS, 3)):
+        one, two = _ran_by_array(kernel, MXU), _ran_by_array(kernel, _target.resolve("tpuv6e"))
+        for op in (PUSH, MATMUL, POP):
+            assert two[op, 0] == two[op, 1], (op, two)
+        assert 2 * two[MATMUL, 0] == one[MATMUL, 0] and 2 * two[POP, 0] == one[POP, 0], (one, two)
+        assert two[PUSH, 0] == one[PUSH, 0] and one[PUSH, 0] % panels == 0, (one, two)
 
 
 def a_panel_stages_its_first_half_then_its_second_and_the_next_vmatmul_latches():
@@ -302,7 +326,7 @@ def the_epilogue_after_a_dot_runs_at_the_last_pair_s_pops():
     no loop is left that does not drive the unit, and nothing was kept apart."""
     _, _, loops, _, kept, _ = _lowered(EPI, MXU)
     assert not kept, kept
-    assert any({"arith.truncf", POP} <= loop.names for loop in loops), "no cast at a pop"
+    assert any({"pytorchsim_tpu.misc.pack", POP} <= loop.names for loop in loops), "no cast at a pop"
     assert loops and all(any(n in MXU_OPS for n in loop.names) for loop in loops), \
         "the epilogue stays a loop"
 
@@ -552,8 +576,8 @@ def a_k_loop_s_fill_goes_and_its_cast_runs_at_the_last_pops():
     0 and 1 a pair, 2 alone with no vmatprep where tile 3 (past N) would be, so its vmatmuls write the lower
     columns alone."""
     _, _, loops, names, _, _ = _lowered(K_LOOP, MXU)
-    assert "arith.truncf" in names, names
-    apart = [lp for lp in loops if "arith.truncf" in lp.names and POP not in lp.names]
+    assert "pytorchsim_tpu.misc.pack" in names, names
+    apart = [lp for lp in loops if "pytorchsim_tpu.misc.pack" in lp.names and POP not in lp.names]
     assert not apart, [sorted(lp.names) for lp in apart]
     ran = _ran(K_LOOP, mxu_pass)
     pushes = sum(1 for name, _, _, _ in ran if name == PUSH)
@@ -603,7 +627,8 @@ def the_kernel_s_lmul_bounds_every_dot():
     assert _widths(BF16, lmul=4) == [4, 4]
 
 
-CASES = [a_dot_s_group_is_the_widest_the_unit_its_m_and_its_epilogue_allow,
+CASES = [panels_two_arrays_cannot_share_are_halved_over_their_rows,
+         a_dot_s_group_is_the_widest_the_unit_its_m_and_its_epilogue_allow,
          the_kernel_s_lmul_bounds_every_dot,
          a_panel_with_fewer_inputs_than_pairs_is_pushed_once,
          a_bf16_dot_of_k_128_stages_the_first_half_and_latches_once,

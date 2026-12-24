@@ -181,17 +181,16 @@ def _pop_users(m):
 
 def a_key_loop_s_zero_fill_of_c_is_not_added_to():
     """The zero tile is filled in the loop over key blocks, before the dot: no copy brings it in,
-    so QK^T's pops (the first half of the pops) are not added into C -- they go to its walk, which runs at
-    them -- and only PV's (the second half) are."""
+    so QK^T's pops, the first ones, are not added into C -- they go to its walk, which runs at them -- and
+    only PV's are."""
     with tempfile.TemporaryDirectory() as d, ir.Context() as ctx, ir.Location.unknown():
         ctx.allow_unregistered_dialects = True
         m = _transformed(KEY_LOOP, d)
         _zero_fill_in_loop(m)
         _lower(m)
         names = _pop_users(m)
-        half = len(names) // 2
-        assert half and len(names) == 2 * half, names
-        assert "arith.addf" not in names[:half] and set(names[half:]) == {"arith.addf"}, names
+        added = names.index("arith.addf")
+        assert added and set(names[added:]) == {"arith.addf"}, names
 
 
 def a_key_loop_s_non_zero_fill_of_c_adds_every_pop():

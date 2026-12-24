@@ -183,6 +183,16 @@ def _extreme(opcode):
     return lambda op: _replace(op, "vcix.v.sv", {"opcode": _int_attr(64, opcode)})
 
 
+def _pack(op):
+    """MISC: the bf16 pack (examples/tpu/misc.hpp), sf.vc.v.vv opcode 2."""
+    _replace(op, "vcix.v.sv", {"opcode": _int_attr(64, 2)})
+
+
+def _unpack(imm):
+    """MISC: the pack the other way, sf.vc.v.iv opcode 2, `imm` which half."""
+    return lambda op: _replace(op, "vcix.v.iv", {"opcode": _int_attr(64, 2), "imm": _int_attr(32, imm)})
+
+
 def _unpack_b11(op):
     """misc.unpack_b11: the bytes put first in a vector of words, sf.vc.v.iv opcode 2 UNPACK_B11_IMM over `vl` of
     them, the f32 words it writes read back as many."""
@@ -360,6 +370,9 @@ def _matmul_imm(op):
 #: unit op name -> its encoder, which replaces the op where it stands.
 TO_VCIX = {
     "pytorchsim_tpu.misc.lane_idx": _lane_idx,
+    "pytorchsim_tpu.misc.pack": _pack,
+    "pytorchsim_tpu.misc.unpack_lo": _unpack(8),
+    "pytorchsim_tpu.misc.unpack_hi": _unpack(9),
     "pytorchsim_tpu.misc.unpack_b11": _unpack_b11,
     "pytorchsim_tpu.fp8.convert": _fp8_convert,
     "pytorchsim_tpu.misc.minimum": _extreme(INSTRUCTIONS[MISC_OP + "minimum"][1]),

@@ -31,6 +31,24 @@ def PyTorchSimTpu_MiscLaneIdxOp : PyTorchSimTpu_Op<"misc.lane_idx", [Pure]> {
   let results = (outs AnyVectorOfAnyRank:$idx);
 }
 
+def PyTorchSimTpu_MiscPackOp : PyTorchSimTpu_Op<"misc.pack", [Pure]> {
+  let summary = "bf16 of `lo`'s f32 then `hi`'s, rounded to nearest even, two to a word (vpack).";
+  let arguments = (ins AnyVectorOfAnyRank:$lo, AnyVectorOfAnyRank:$hi, Optional<AnyTypeOf<[I32, I64]>>:$vl);
+  let results = (outs AnyVectorOfAnyRank:$words);
+}
+
+def PyTorchSimTpu_MiscUnpackLoOp : PyTorchSimTpu_Op<"misc.unpack_lo", [Pure]> {
+  let summary = "The first `vl` bf16 of `words`' 2 * vl, widened to f32.";
+  let arguments = (ins AnyVectorOfAnyRank:$words, AnyTypeOf<[I32, I64]>:$vl);
+  let results = (outs AnyVectorOfAnyRank:$wide);
+}
+
+def PyTorchSimTpu_MiscUnpackHiOp : PyTorchSimTpu_Op<"misc.unpack_hi", [Pure]> {
+  let summary = "The last `vl` bf16 of `words`' 2 * vl, widened to f32.";
+  let arguments = (ins AnyVectorOfAnyRank:$words, AnyTypeOf<[I32, I64]>:$vl);
+  let results = (outs AnyVectorOfAnyRank:$wide);
+}
+
 def PyTorchSimTpu_MiscUnpackB11Op : PyTorchSimTpu_Op<"misc.unpack_b11", [Pure]> {
   let summary = "Each byte of `bytes` read as an E4M3B11FNUZ and widened to f32, element by element (vunpack.c.0.f8e4m3b11).";
   let arguments = (ins AnyVectorOfAnyRank:$bytes);

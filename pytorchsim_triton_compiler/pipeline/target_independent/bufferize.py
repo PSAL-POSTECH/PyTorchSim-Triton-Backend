@@ -10,6 +10,8 @@ from ...support.ir_utils import (
     iterator_types, view_source, name_of, op_of, operand_segments, parallel_iterator, reassoc_groups,
     unread_destinations, walk, reads_through_this_operand, writes_through_this_operand)
 
+TRANSFER = "pytorchsim.transfer"
+
 FORBIDS = ("tensor.*", "bufferization.*")
 
 BUFFERIZE_OPTIONS = ("bufferize-function-boundaries=true "
@@ -430,6 +432,7 @@ def _rewrite_copies_to_bankable_form(func, entry):
     entry's ops read again for each, so a writer an earlier copy's rewrite made is found."""
     from mlir.ir import InsertionPoint
 
+    _rewrite_joins_to_load_in_place(func, entry)
     for cp, src, dst in _get_copies(func):
         ops = [o.operation for o in entry.operations]
         ci = _get_index(ops, cp)
@@ -459,6 +462,77 @@ def _rewrite_copies_to_bankable_form(func, entry):
         alloc.move_before(writer)
         writer.operands[wuse.operand_number] = dst
         cp.erase()
+
+
+def _rewrite_joins_to_load_in_place(func, entry):
+    """A tile only loads, fills and copies write, copied whole into a window that is one run of each lane of a buffer
+    only such ops write (a join, or a join of joins): each writer made to write that window's part, a bank view, and
+    the copy gone."""
+    from ...dialect.pytorchsim import is_load, view_root
+    from ...support.bank_layout import bank_cast, is_a_scratchpad_buffer, row_major
+    from mlir.ir import MemRefType
+
+    def writes(buffer, copies):
+        """{(op, operand): its (first, past the last) element in a lane} of `buffer`'s writers, the ops of `copies` that
+        read it left out; None when one is not at the top of the body, no such op, or writes no one run."""
+        out = {}
+        for u in _get_uses_through_views(buffer):
+            o, k = op_of(u.owner), u.operand_number
+            if not writes_through_this_operand(o, u):
+                continue
+            known = o in copies or o.name == "linalg.fill" or o.name == TRANSFER and is_load(o)
+            run = _run_per_lane(o.operands[k]) if known and _get_index(ops, o) is not None else None
+            if run is None:
+                return None
+            out[o, k] = run
+        return out
+
+    for cp, src, dst in _get_copies(func):
+        ops, copies = [o.operation for o in entry.operations], [c[0] for c in _get_copies(func)]
+        tile, join = view_root(src), view_root(dst)
+        if tile == join or not all(is_a_scratchpad_buffer(v) and _get_index(ops, op_of(v.owner)) is not None
+                                   for v in (tile, join)):
+            continue
+        into, parts = writes(join, copies), writes(tile, copies)
+        at = _get_index(ops, cp)
+        if into is None or parts is None or at is None or _run_per_lane(src) is None:
+            continue
+        ends = sorted(into.values())
+        first, last = next(r for (o, _), r in into.items() if o == cp)
+        if any(a[1] > b[0] for a, b in zip(ends, ends[1:])) or _run_per_lane(src) != (0, last - first):
+            continue
+        uses = [(op_of(u.owner), u.operand_number) for u in _get_uses_through_views(tile)]
+        if any(o != cp and ((o, k) not in parts or _get_index(ops, o) > at) for o, k in uses):
+            continue
+        if _get_index(ops, op_of(tile.owner)) < _get_index(ops, op_of(join.owner)):
+            op_of(join.owner).move_before(op_of(tile.owner))
+        for (o, k), run in parts.items():
+            shape = list(MemRefType(o.operands[k].type).shape)
+            o.operands[k] = bank_cast(join, first + run[0], shape, row_major(shape))
+        cp.erase()
+
+
+def _run_per_lane(v):
+    """(first, past the last) element a lane holds of the scratchpad view `v`, when they are one run in the
+    order of `v`'s axes, its lane axis whole; None when they are not."""
+    from mlir.ir import MemRefType
+    from ...support.bank_layout import bank_layout
+    from ...dialect.pytorchsim import view_root
+    from ...contract import machine
+    shape = list(MemRefType(v.type).shape)
+    root = list(MemRefType(view_root(v).type).shape)
+    strides, offset = bank_layout(v)
+    lanes = machine.VECTORLANE_SIZE
+    if len(shape) < 2 or shape[0] % lanes or root[0] % lanes:
+        return None
+    run = 1
+    for n, k in reversed(list(zip(shape[1:], strides[1:]))):
+        if n != 1 and k != run:
+            return None
+        run *= n
+    if shape[0] > lanes and strides[0] != run:
+        return None
+    return offset, offset + run * (shape[0] // lanes)
 
 
 def _get_copies(func):

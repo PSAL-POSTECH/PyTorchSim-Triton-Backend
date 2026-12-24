@@ -35,6 +35,11 @@ class Stage:
     def run(self, ctx):
         """"""
 
+    def dot_rows(self, elem):
+        """How many rows of a dot's result, whose inputs hold `elem`, one pop of the matrix unit writes: a tile a dot
+        makes is cut to whole ones, and a loop reading it is walked in one width; None: no matrix unit."""
+        return None
+
 
 def concrete_stage(module):
     """The one Stage subclass `module` defines (Triton's _find_concrete_subclasses)."""

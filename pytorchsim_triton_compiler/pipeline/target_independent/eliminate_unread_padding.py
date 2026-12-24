@@ -232,7 +232,7 @@ class _Live:
         return [self.need.get(self.tied.find((b, a)), 0) for a in range(len(self.shape[b]))]
 
     def _reads(self, o, k):
-        if _is_broadcast_copy(o) or _copy_maps(o) is not None:
+        if _is_broadcast_copy(o) or _copy_maps(o) is not None or window_axes(o) is not None:
             return k == 0
         if o.name in _LINALG:
             return k < _n_ins(o) or (o.name != "linalg.fill" and _reads_init(o, k))
@@ -346,7 +346,7 @@ class _Live:
         out = list(shape)
         for a, (lo, hi) in _bounds(tx).items():
             l, h = interval(lo, self.known), interval(hi, self.known)
-            if l == (0, 0) and h is not None:
+            if l is not None and h is not None:
                 out[a] = max(0, min(shape[a], h[1]))
         return out
 
@@ -376,14 +376,11 @@ class _Live:
         for d in self._reduced(o):
             it[d] = self._reduce_reach(o, d, maps, full[d])
         lane = maps[-1][0] if maps[-1] and not self._uniform(o, len(o.operands) - 1) else None
-        vec = max((d for m in maps for d in m if d is not None), default=None)
         for d in range(len(it)):
             if d == lane:
                 it[d] = self._lane_trim(it[d], full[d])
             elif it[d] <= 0 or it[d] >= full[d]:
                 it[d] = full[d]
-            elif d == vec and it[d] % _VECTOR_GRAIN:
-                it[d] = min(full[d], -(-it[d] // _VECTOR_GRAIN) * _VECTOR_GRAIN)
         return it
 
     def _uniform(self, o, k):
@@ -522,7 +519,7 @@ class _Live:
         the most any needs (a merged view axis joins by its _subview). Kept, and logged: walked with a view not
         followed, pinned (_tie), disagreeing on size or scale, or with no subview; a lane axis: _lane_trim."""
         from fractions import Fraction
-        parent, rel, why, clash = {}, {}, {}, []
+        parent, rel, why, clash, vectors = {}, {}, {}, [], set()
 
         def find(x):
             """(root, f): one element of `x` is f of `root`'s."""
@@ -552,6 +549,7 @@ class _Live:
             if not _walked(o):
                 continue
             by_dim, kept = {}, {}
+            inner = max((d for m in _maps(o) for d in m if d is not None), default=None)
             for k, m in enumerate(_maps(o)):
                 v = o.operands[k]
                 ref = self.ref_at(o, k)
@@ -571,17 +569,18 @@ class _Live:
                                 f"{o.name} walks dim {d} through {v.type}, a view this does not cut")
                     elif a is not None and not isinstance(a, tuple):
                         by_dim.setdefault(d, []).append(((ref[0], a), 1))
+            vectors.update(k for k, _ in by_dim.get(inner, ()))
             for d, keys in by_dim.items():
                 for k, sc in keys[1:]:
                     join(k, sc, *keys[0])
                 for w in kept.get(d, []):
                     why.setdefault(keys[0][0], []).append(w)
-        classes = {}
+        classes, pops = {}, self._pops()
         for key in parent:
             root, f = find(key)
             classes.setdefault(root, []).append((key, f))
         out = {b: list(s) for b, s in self.shape.items()}
-        for root, keys in classes.items():
+        for root, keys in sorted(classes.items(), key=lambda c: any(k in pops for k, _ in c[1])):
             unit = math.lcm(*(f.denominator for _, f in keys))
             members = [(b, a, int(f * unit)) for (b, a), f in keys]
             reasons = [w for k in why if find(k)[0] == root for w in why[k]]
@@ -598,8 +597,12 @@ class _Live:
                 continue
             full = sizes.pop()
             need = max(self._need(b)[a] * sc for b, a, sc in members)
-            step = math.lcm(*(sc * (_VECTOR_GRAIN if a == len(self.shape[b]) - 1 else 1)
-                              for b, a, sc in members))
+            last = [(b, a, sc) for b, a, sc in members if a == len(self.shape[b]) - 1 or (b, a) in vectors]
+            grain = {(b, a): _pop_step(pops[(b, a)], out[b], self._need(b)[a])
+                     for b, a, _ in last if (b, a) in pops}
+            fine = min(grain.values(), default=_VECTOR_GRAIN)
+            step = math.lcm(1, *(sc * grain.get((b, a), min(fine, _VECTOR_GRAIN)) if a == len(self.shape[b]) - 1
+                                 else math.lcm(sc, min(fine, _VECTOR_GRAIN)) for b, a, sc in last))
             want = -(-need // step) * step
             if any(a == 0 and not is_uniform_shape(self.shape[b]) for b, a, _ in members):
                 want = self._lane_trim(want, full)
@@ -610,6 +613,18 @@ class _Live:
                 least = min(self._need(b)[a] * sc for b, a, sc in members)
                 if 0 < least < full:
                     self._keep(members, f"{least} of {full} has no box in steps of {step}")
+        return out
+
+    def _pops(self):
+        """{(a tile a dot makes, its last axis): the rows a pop of the matrix unit brings}."""
+        from mlir.ir import RankedTensorType
+        from ..target_specific import target
+        out = {}
+        for o in self.ops:
+            rows = target().dot_rows(RankedTensorType(o.operands[0].type).element_type) if o.name == _DOT else None
+            ref = self.ref_at(o, 2) if rows else None
+            if ref is not None:
+                out[(ref[0], len(self.shape[ref[0]]) - 1)] = rows
         return out
 
     def _keep(self, members, reason):
@@ -624,6 +639,8 @@ class _Live:
         from mlir.ir import DenseI64ArrayAttr, RankedTensorType
         trim = {b: s for b, s in shapes.items() if s != self.shape[b]}
         if trim:
+            whole = [(o, [d for d in window_axes(o)[0] if d < len(_shape(o.operands[1]))]) for o in self.ops
+                     if window_axes(o) is not None]
             plan = []
             for v in [r for o in walk(self.func.operation) for r in o.results] + [
                     a for o in walk(self.func.operation) if o.name in _REGIONS
@@ -646,6 +663,10 @@ class _Live:
                 o = producer(v)
                 if o is not None and "static_output_shape" in o.attributes:
                     o.attributes["static_output_shape"] = DenseI64ArrayAttr.get(s)
+            for o, axes in whole:
+                sizes, now = list(int_array(o.attributes["static_sizes"])), list(_shape(o.operands[1]))
+                o.attributes["static_sizes"] = DenseI64ArrayAttr.get(
+                    [now[d] if d in axes else n for d, n in enumerate(sizes)])
         self.refs = {}
         self._fold_bodies()
         self.func.operation.verify()
@@ -764,6 +785,15 @@ class _Union:
             self.parent[rx] = ry
 
 
+def _pop_step(rows, shape, need):
+    """The step of a dot's last axis, `need` of it read, that leaves its in-lane axes together, the others cut as
+    in `shape`, whole pops of `rows`; a vector's for a tile of less than a pop."""
+    others = math.prod(shape[1:-1])
+    if others * need < rows:
+        return _VECTOR_GRAIN
+    return rows // math.gcd(rows, others) if others > 1 else max(rows, _VECTOR_GRAIN)
+
+
 def _is_tensor(v):
     from mlir.ir import RankedTensorType
     return v is not None and isinstance(v.type, RankedTensorType)
@@ -848,7 +878,25 @@ def _walked(o):
     if o.name == _DOT:
         maps = indexing_maps(o)
         return maps is not None and all(len(m.results) == len(_shape(v)) for m, v in zip(maps, o.operands))
-    return o.name in _LINALG or _copy_maps(o) is not None
+    return o.name in _LINALG or _copy_maps(o) is not None or window_axes(o) is not None
+
+
+def window_axes(o):
+    """[source dims, destination dims] of a tensor.insert_slice at constant places, its dims the destination's axes:
+    a source axis walks the destination's it fills whole, else a dim of its own; None for any other op."""
+    if o.name != "tensor.insert_slice" or len(o.operands) != 2:
+        return None
+    src, dst = list(_shape(o.operands[0])), list(_shape(o.operands[1]))
+    offs, sizes, steps = (list(int_array(o.attributes[a]))
+                          for a in ("static_offsets", "static_sizes", "static_strides"))
+    spare = len(dst) - len(src)
+    dropped = [d for d, n in enumerate(sizes) if n == 1 and dst[d] != 1]
+    dropped = (dropped + [d for d, n in enumerate(sizes) if n == 1 and dst[d] == 1])[:spare]
+    kept = [d for d in range(len(dst)) if d not in dropped]
+    if [sizes[d] for d in kept] != src or any(s != 1 for s in steps):
+        return None
+    return [[d if offs[d] == 0 and sizes[d] == dst[d] else len(dst) + i for i, d in enumerate(kept)],
+            list(range(len(dst)))]
 
 
 def _copy_maps(o):
@@ -882,7 +930,7 @@ def _copy_maps(o):
 
 
 def _n_ins(o):
-    if o.name == "pytorchsim.convert_layout":
+    if o.name in ("pytorchsim.convert_layout", "tensor.insert_slice"):
         return 1
     if o.name == _DOT:
         return 2
@@ -904,6 +952,8 @@ def _maps(o):
     from mlir.ir import AffineConstantExpr, AffineDimExpr
     if o.name == "pytorchsim.convert_layout":
         return _copy_maps(o)
+    if o.name == "tensor.insert_slice":
+        return window_axes(o)
     if o.name in ("linalg.generic", _DOT):
         out = []
         for m in indexing_maps(o):

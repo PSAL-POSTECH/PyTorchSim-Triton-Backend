@@ -588,6 +588,7 @@ PASS  tests/cases/mechanism/tile/tile_gemm_k_loop_masked_n.py        0.0078125
 PASS  tests/cases/mechanism/tile/tile_gemm_k_pair_and_lone_tile.py   7.15256e-07
 PASS  tests/cases/mechanism/tile/tile_gemm_k_pair_and_short_tile_int8.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_lane_axis_deeper.py       0
+PASS  tests/cases/mechanism/tile/tile_gemm_one_panel_on_two_arrays.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_row_xor_at_pop.py         0
 PASS  tests/cases/mechanism/tile/tile_gemm_short_rows_masked_read.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_streamed_accumulator.py   5.34058e-05
@@ -595,11 +596,13 @@ PASS  tests/cases/mechanism/tile/tile_gemm_streamed_bf16.py          5.34058e-05
 PASS  tests/cases/mechanism/tile/tile_gemm_streamed_few_inputs.py    4.57764e-05
 PASS  tests/cases/mechanism/tile/tile_gemm_streamed_masked_tail.py   4.57764e-05
 PASS  tests/cases/mechanism/tile/tile_gemm_streamed_subtiles.py      5.34058e-05
+PASS  tests/cases/mechanism/tile/tile_gemm_three_panels_on_two_arrays.py 3.05176e-05
 PASS  tests/cases/mechanism/tile/tile_gemm_two_dots_one_b.py         0
 PASS  tests/cases/mechanism/tile/tile_gemm_two_dots_one_b_unequal_m.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_wide_tile_grid.py         5.34058e-05
 PASS  tests/cases/mechanism/tile/tile_gs_store_folded_row.py         0
 PASS  tests/cases/mechanism/tile/tile_index_middle_dim.py            0
+PASS  tests/cases/mechanism/tile/tile_join_loaded_in_place.py        not exercised -- this file pins the togcheck stage, which this run did not reach (--tog)
 PASS  tests/cases/mechanism/tile/tile_lane_axis_longer_than_the_machine.py 7.62939e-06
 PASS  tests/cases/mechanism/tile/tile_lane_axis_row_overrun.py       0
 PASS  tests/cases/mechanism/tile/tile_lane_index_two_rows_per_lane.py 0 0
@@ -789,6 +792,7 @@ PASS  tests/passes/compose_reshape_cases.py                          pass cases
 PASS  tests/passes/cross_lane_cases.py                               pass cases
 PASS  tests/passes/cut_digits_cases.py                               pass cases
 PASS  tests/passes/dot_register_budget_cases.py                      pass cases
+PASS  tests/passes/dot_rows_cases.py                                 pass cases
 PASS  tests/passes/eliminate_unread_padding_cases.py                 pass cases
 PASS  tests/passes/epilogue_at_pop_cases.py                          pass cases
 PASS  tests/passes/eup_pipeline_cases.py                             pass cases
@@ -797,6 +801,8 @@ PASS  tests/passes/fit_transfers_cases.py                            pass cases
 PASS  tests/passes/fuse_readers_cases.py                             pass cases
 PASS  tests/passes/generator_per_write_cases.py                      pass cases
 PASS  tests/passes/grid_extent_cases.py                              pass cases
+PASS  tests/passes/hoist_above_dots_cases.py                         pass cases
+PASS  tests/passes/hoist_invariant_loads_cases.py                    pass cases
 PASS  tests/passes/index_maker_cases.py                              pass cases
 PASS  tests/passes/ir_facts_cases.py                                 pass cases
 PASS  tests/passes/json_spec_cases.py                                pass cases
