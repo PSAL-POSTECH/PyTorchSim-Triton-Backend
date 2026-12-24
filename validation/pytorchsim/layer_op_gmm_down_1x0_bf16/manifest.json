@@ -8,36 +8,20 @@
  "dtype": "bf16",
  "launches": [
   {
-   "kernel": "pytorchsim_triton_compiler_fused_new_zeros_q6uym5lr",
-   "dir": "00_pytorchsim_triton_compiler_fused_new_zeros_q6uym5lr"
+   "kernel": "triton_unk_fused_cumsum_0",
+   "dir": "00_triton_unk_fused_cumsum_0"
   },
   {
-   "kernel": "pytorchsim_triton_compiler_fused_new_zeros_q6uym5lr",
-   "dir": "00_pytorchsim_triton_compiler_fused_new_zeros_q6uym5lr"
+   "kernel": "triton_unk_fused__grouped_mm_1",
+   "dir": "01_triton_unk_fused__grouped_mm_1"
   },
   {
-   "kernel": "pytorchsim_triton_compiler_fused_cumsum_6fi3sv3v",
-   "dir": "01_pytorchsim_triton_compiler_fused_cumsum_6fi3sv3v"
-  },
-  {
-   "kernel": "pytorchsim_triton_compiler_fused__to_copy_cat_cumsum_gt_new_zeros_slice_sub_gnib2ocx",
-   "dir": "02_pytorchsim_triton_compiler_fused__to_copy_cat_cumsum_gt_new_zeros_slice_sub_gnib2ocx"
-  },
-  {
-   "kernel": "pytorchsim_triton_compiler_fused__to_copy_arange_le_sum_unsqueeze_rdduqtjo",
-   "dir": "03_pytorchsim_triton_compiler_fused__to_copy_arange_le_sum_unsqueeze_rdduqtjo"
-  },
-  {
-   "kernel": "pytorchsim_triton_compiler_fused__to_copy_oeoxw6br",
-   "dir": "04_pytorchsim_triton_compiler_fused__to_copy_oeoxw6br"
-  },
-  {
-   "kernel": "pytorchsim_triton_compiler_fused__to_copy_oeoxw6br",
-   "dir": "04_pytorchsim_triton_compiler_fused__to_copy_oeoxw6br"
+   "kernel": "triton_unk_fused__grouped_mm_2",
+   "dir": "02_triton_unk_fused__grouped_mm_2"
   },
   {
    "kernel": "_grouped_mm_kernel",
-   "dir": "05__grouped_mm_kernel"
+   "dir": "03__grouped_mm_kernel"
   }
  ],
  "externs": []
