@@ -3,39 +3,32 @@
     m      = x > 0                               cheap body  -> stays wide
     o      = where(m, a*b + c - a*c, 0)          crowded body -> must narrow
 
-The mask is a real scratchpad buffer between the two -- `memref<R x C x i1, 1>`
--- because the compare and the select end up in separate banked loops. That is
-ordinary. What is not ordinary is that the two loops need not agree on how many
-elements one instruction moves, and for a SUB-BYTE element type they have to.
+The mask is a real scratchpad buffer between the two, because the compare and the select end up in separate loops.
+That is ordinary. What is not is that the two loops need not agree on how many elements one instruction moves, and
+the buffer holds them packed, a bit an element, as the vector unit does.
 
-WHY. An `i1` memref is ADDRESSED one byte per element (element (i, j) is at
-`base + i*C + j`) but a `vector<c x i1>` is MOVED PACKED -- `vsm.v`/`vlm.v`
-transfer ceil(c/8) bytes. So the bits for elements j..j+c-1 land at BYTE OFFSET
-j, and where element k lives depends on c. Measured on alibi's kernel assembly when
-the two widths first came apart:
+WHY. bufferize gives the buffer a byte an element and tpu-pack-masks makes it an eighth as long, so element k is bit
+k % 8 of byte k / 8 whatever the width that moves it. When the elements were addressed a byte each and yet moved
+packed (`vsm.v`/`vlm.v` transfer ceil(c/8) bytes), where element k lived depended on the width c. Measured on alibi's
+kernel assembly when the two widths first came apart:
 
     producer, 64 wide    vmsgt.vi v16, v8, -1 ; vsm.v v16, (a2)
                          64 bits -> bytes 0..7 of the row
     consumer, 32 wide    vlm.v v0, (a0) ; addi a0, a0, 32
                          reads bytes 32..35 -- nothing was ever written there
 
-and 6078 of 16384 outputs came back wrong, with no diagnostic anywhere: the IR
-verifies, the assembly is legal, and the bytes are simply not the ones the other
-loop wrote.
+and 6078 of 16384 outputs came back wrong, with no diagnostic anywhere: the IR verifies, the assembly is legal, and
+the bytes are simply not the ones the other loop wrote.
 
-WHAT BREAKS THIS. legalize picking each loop's element count on its own.
-It has to give every loop over a sub-byte buffer the same count -- the smallest
-of the ones it chose, since those came out of a register-file search and
-lowering one is always still legal. A buffer of i8 or wider needs no such
-coupling: one element is at least one addressable unit, so its address does not
-depend on how many are moved.
+WHAT BREAKS THIS. An access whose index is still in elements after its buffer is packed, or a buffer left as bytes:
+each read then loads eight times the bits and compares them back into a mask (expect_ir's trunci).
 
 The crowded arm exists to make the consumer narrow; without it both loops pick
-the same width by accident and this kernel pins nothing.
+the same width by accident and this kernel pins no width.
 
 TORCH: o = where(x > 0, a*b + c - a*c, 0)
 
-A packed i1 mask buffer whose producer and consumer loops would otherwise pick different vector widths: a sub-byte element's byte address depends on how many are moved at a time.
+A packed i1 mask buffer whose producer and consumer loops pick different vector widths: an element's bit stays where it is whatever the width that moves it.
 """
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
@@ -102,4 +95,5 @@ SPEC = KernelSpec(
     reference=reference,
     make_inputs=make_inputs,
     rtol=1e-4, atol=1e-4,
+    expect_ir={"3-target-specific.mlir": {"vector.bitcast": 3, "arith.trunci": 0, "arith.extui": 0}},
 )
