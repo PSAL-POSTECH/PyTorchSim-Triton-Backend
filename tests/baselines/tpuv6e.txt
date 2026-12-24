@@ -107,6 +107,8 @@ PASS  tests/cases/mechanism/loops/loop_26_dma_in_both_arms_tog.py    0
 PASS  tests/cases/mechanism/loops/loop_27_dma_in_while_tog.py        0
 PASS  tests/cases/mechanism/loops/loop_28_step_from_scalar_tog.py    0
 PASS  tests/cases/mechanism/loops/loop_assert_bare_arg.py            open, ours to fix -- a C++ assert in PtrAnalysis: a crash, not a refusal, so ours to fix (#260)
+PASS  tests/cases/mechanism/loops/loop_carried_max_bf16.py           1.14441e-05 9.53674e-07
+PASS  tests/cases/mechanism/loops/loop_carried_part_read_ahead.py    1.52588e-05 0
 PASS  tests/cases/mechanism/loops/loop_carried_tile_written_where_it_is_read.py 0 0
 PASS  tests/cases/mechanism/loops/loop_compute_trip_from_data_tog.py 1.90735e-06
 PASS  tests/cases/mechanism/loops/loop_if_compute_arms_by_data_tog.py not exercised -- this file pins the togcheck stage, which this run did not reach (--tog)
@@ -254,6 +256,7 @@ PASS  tests/cases/mechanism/ops/ops_dot_constexpr_k.py               0
 PASS  tests/cases/mechanism/ops/ops_dot_cut_to_numel.py              0.03125
 PASS  tests/cases/mechanism/ops/ops_dot_fp8_weights.py               0 0
 PASS  tests/cases/mechanism/ops/ops_dot_k_bound_fp8_weights.py       0
+PASS  tests/cases/mechanism/ops/ops_dot_k_bound_full_inputs.py       0 0
 PASS  tests/cases/mechanism/ops/ops_dot_k_bound_weights.py           0 0
 PASS  tests/cases/mechanism/ops/ops_dot_transposed_weights.py        0 0
 PASS  tests/cases/mechanism/ops/ops_dot_turned_for_a_row_reduce.py   0.0035063
@@ -298,6 +301,7 @@ PASS  tests/cases/mechanism/ops/ops_mixed_signature_pad.py           0 0
 PASS  tests/cases/mechanism/ops/ops_one_buffer_two_lane_axes.py      0
 PASS  tests/cases/mechanism/ops/ops_permute_inside_the_bank.py       0
 PASS  tests/cases/mechanism/ops/ops_quantize_int8_saturates.py       0
+PASS  tests/cases/mechanism/ops/ops_read_ahead_matmul.py             0
 PASS  tests/cases/mechanism/ops/ops_reassoc_into_descriptor.py       0
 PASS  tests/cases/mechanism/ops/ops_reduce.py                        2.98023e-07 2.38419e-07  [2 UNIFORM]
 PASS  tests/cases/mechanism/ops/ops_reduce_broadcast.py              1.90735e-06 9.53674e-07
@@ -513,6 +517,7 @@ PASS  tests/cases/mechanism/reduce/reduce_scalar_tanh_store.py       0
 PASS  tests/cases/mechanism/reduce/reduce_select_expand.py           9.53674e-06
 PASS  tests/cases/mechanism/reduce/reduce_short_axis_across_rows.py  0
 PASS  tests/cases/mechanism/reduce/reduce_sibling_min_max_one_walk.py 0 0
+PASS  tests/cases/mechanism/reduce/reduce_softmax_many_rows_on_lanes.py 1.33514e-05  [8 UNIFORM]
 PASS  tests/cases/mechanism/reduce/reduce_two_blocks_of_unequal_width.py 4.76837e-07
 PASS  tests/cases/mechanism/reduce/reduce_two_softmax_rows.py        1.90735e-06 1.90735e-06  [4 UNIFORM]
 PASS  tests/cases/mechanism/reduce/reduce_unit_axis_then_lanes.py    0  [1 UNIFORM]
@@ -747,6 +752,7 @@ PASS  tests/cases/workloads/rope_interleaved_pairs.py                0
 PASS  tests/cases/workloads/rope_scaled.py                           1.07288e-06
 PASS  tests/cases/workloads/rpa_decode_bf16.py                       0 0.00195312  [56 UNIFORM]
 PASS  tests/cases/workloads/rpa_decode_e4m3.py                       0 0.000976562  [56 UNIFORM]
+PASS  tests/cases/workloads/rpa_prefill_bf16.py                      0 0.015625  [6 UNIFORM]
 PASS  tests/cases/workloads/rvq_nearest_code.py                      0 0  [1 UNIFORM]
 PASS  tests/cases/workloads/rwkv_token_shift.py                      0 0 0 0 0
 PASS  tests/cases/workloads/safe_softmax_masked_tail.py              2.38419e-07

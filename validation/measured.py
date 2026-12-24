@@ -46,6 +46,9 @@ RPA3_RUN = "v6e/kernel/rpa_v3/2026-12-17_pallas_kv"
 RPA3 = (f"runs/{RPA3_RUN}/rpa3/rows.jsonl", "attention/tpu_v6e_rpa3_kv.csv")
 #: The most cached tokens a step reads, over its sequences, that is compared: 8 x 32768 takes a CI step past its limit.
 RPA3_TOKENS = 128 * 1024
+#: The same kernel's prefill step from an empty cache, at Llama-3.1-70B's heads: the archive's run and the copy here.
+RPA3_PREFILL_RUN = "v6e/llama70b_vllm"
+RPA3_PREFILL = (f"runs/{RPA3_PREFILL_RUN}/rows.jsonl", "attention/tpu_v6e_rpa3_prefill.csv")
 
 
 def rpa3_rows(path):
@@ -69,6 +72,25 @@ def rpa3_rows(path):
     return rows
 
 
+def rpa3_prefill_rows(path):
+    """The attention report's rows of the prefill run at `path`: one prompt of S tokens, the time its attention kernel's
+    (the RPAm op, median of the steps), not the module's, which also copies its operands' layouts."""
+    with open(path) as fh:
+        points = [json.loads(line) for line in fh]
+    rows, hq, hkv, d = [], 64, 8, 128
+    for p in points:
+        if not p["point"].startswith("attn:70b:prefill:"):
+            continue
+        S = int(p["point"].split(":")[3])
+        op, us = next((o, v[1]) for o, v in p["ops_us"].items() if o.startswith("RPAm"))
+        rows.append({"device": "v6e", "framework": "pallas", "op": "attention", "run_id": RPA3_PREFILL_RUN,
+                     "dtype_in": "bf16", "dtype_out": "bf16", "kind": "rpa3_bf16_prefill", "Hq": hq, "Hkv": hkv,
+                     "S": S, "latency_ns": round(us * 1000), "kernel": op, "kernel_us": us, "step_us": p["median_us"],
+                     "flops": 4 * hq * d * S * (S + 1) // 2, "bytes": 2 * d * S * (2 * hq + 2 * hkv),
+                     "status": p["status"], "trace": p["trace"]})
+    return sorted(rows, key=lambda r: r["S"])
+
+
 def copy_archive(archive):
     """Copy each table's compared rows out of the checkout at `archive`, naming its commit."""
     commit = subprocess.check_output(["git", "-C", archive, "rev-parse", "--short=7", "HEAD"], text=True).strip()
@@ -78,9 +100,9 @@ def copy_archive(archive):
             rows = [dict(r, archive_repo=ARCHIVE_REPO, archive_commit=commit) for r in rd if keep(r)]
             cols = rd.fieldnames + ["archive_repo", "archive_commit"]
         write(rows, cols, src, commit, dst)
-    src, dst = RPA3
-    rows = [dict(r, archive_repo=ARCHIVE_REPO, archive_commit=commit) for r in rpa3_rows(os.path.join(archive, src))]
-    write(rows, list(rows[0]), src, commit, dst)
+    for (src, dst), read in ((RPA3, rpa3_rows), (RPA3_PREFILL, rpa3_prefill_rows)):
+        rows = [dict(r, archive_repo=ARCHIVE_REPO, archive_commit=commit) for r in read(os.path.join(archive, src))]
+        write(rows, list(rows[0]), src, commit, dst)
 
 
 def write(rows, cols, src, commit, dst):

@@ -12,10 +12,10 @@ KEYS = ("kind", "Hq", "Hkv", "S")
 
 def score_elements(w):
     """The attention scores a workload computes: causal prefill the lower triangle per query head, decode one
-    row, an RPA v3 step (kind rpa3_<KV type>_<n>seq) one row a sequence."""
-    if w["kind"].startswith("rpa3"):
+    row, an RPA v3 decode step (kind rpa3_<KV type>_<n>seq) one row a sequence."""
+    if w["kind"].endswith("seq"):
         return int(w["kind"].split("_")[2].removesuffix("seq")) * w["Hq"] * w["S"]
-    if w["kind"] == "prefill":
+    if w["kind"].endswith("prefill"):
         return w["Hq"] * w["S"] * (w["S"] + 1) // 2
     return w["Hq"] * w["S"]
 
