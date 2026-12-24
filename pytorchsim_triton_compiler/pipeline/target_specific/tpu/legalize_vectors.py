@@ -4,7 +4,7 @@ vectors, and the lane loops gone -- the machine runs them. The reductions are fo
 
 from collections import namedtuple
 
-from ....support.ir_utils import elem_bits, funcs, is_shaped, name_of, op_of, producer, walk, walk_ops
+from ....support.ir_utils import attrs_of, elem_bits, enum_of, funcs, is_shaped, name_of, op_of, producer, walk, walk_ops
 from ....support.math_ops import FUNCTIONS, STANDARD, is_elementwise
 from ....support.register_groups import GROUPS, registers_live
 from ....support.bank_layout import build_a_scratchpad_alloc
@@ -29,6 +29,7 @@ def run(module, *, vlen, lmul, **_opts):
     loc = Location.unknown()
     with loc:
         for func in funcs(module):
+            _mask_folded_values(func)
             for w in _choose_widths(func, vlen, lmul):
                 _apply_width(w)
                 _split_accumulators(w, vlen)
@@ -36,6 +37,164 @@ def run(module, *, vlen, lmul, **_opts):
             _remove_lane_loops(func)
             _remove_consumed_marks(func)
     return module
+
+
+def _mask_folded_values(func):
+    """A reduce loop's `select(mask, x, k)` under a mask all trips and elements share, k its init and k folded with k
+    being k: x folded bare, and the mask applied once, to the loop's folded value; `select(mask, acc op x, acc)` too."""
+    from mlir.ir import InsertionPoint, Operation
+    for lp in [o for o in walk(func.operation) if o.name == "affine.for" and REDUCE_LOOP in o.attributes]:
+        block = lp.regions[0].blocks[0]
+        term = [o.operation for o in block.operations][-1]
+        for i, acc in enumerate(list(block.arguments)[1:]):
+            init = list(lp.operands)[-len(lp.results):][i]
+            sel, bare, comb = _get_masked_fold(term, i, acc, init)
+            made = None if sel is None else _get_shared_ops(sel.operands[0], block)
+            wide = None if made is None else _get_folded(lp.results[i], comb)
+            if wide is None:
+                continue
+            with InsertionPoint(next(o.operation for o in _get_ops_after(wide))):
+                kept = Operation.create(
+                    "arith.select", results=[wide.results[0].type],
+                    operands=[_build_elements(made)[sel.operands[0]], wide.results[0], _build_element(init)],
+                    loc=wide.location)
+            for u in list(wide.results[0].uses):
+                if op_of(u.owner) != kept:
+                    u.owner.operands[u.operand_number] = kept.results[0]
+            sel.results[0].replace_all_uses_with(bare)
+            sel.erase()
+            _erase_unread(made, lp)
+
+
+def _get_masked_fold(term, i, acc, init):
+    """(the select, what it is without its mask, the combiner) of the value `term` yields i-th, where a masked-off row
+    keeps `init`; Nones for any other."""
+    y = producer(term.operands[i])
+    if y is None:
+        return None, None, None
+    if y.name == "arith.select" and y.operands[2] == acc:
+        comb, sel, bare = producer(y.operands[1]), y, y.operands[1]
+    else:
+        comb = y
+        k = next((j for j in (0, 1) if len(comb.operands) == 2 and comb.operands[1 - j] == acc), None)
+        sel = None if k is None else producer(comb.operands[k])
+        if sel is None or sel.name != "arith.select" or not _is_same_splat(sel.operands[2], init):
+            return None, None, None
+        bare = sel.operands[1]
+    if (comb is None or comb.name not in REDUCE_KIND or acc not in list(comb.operands)
+            or len(list(sel.results[0].uses)) != 1 or not _folds_to_itself(comb.name, init)):
+        return None, None, None
+    return sel, bare, comb
+
+
+def _get_folded(result, comb):
+    """The vector<1> broadcast of loop `result` folded by one reduction of `comb`'s kind, else None."""
+    reds = [op_of(u.owner) for u in result.uses]
+    if len(reds) != 1 or reds[0].name != "vector.reduction" or len(reds[0].operands) != 1:
+        return None
+    kinds = sorted({k.lower() for k in REDUCE_KIND.values()})
+    if enum_of(reds[0].attributes["kind"], "#vector.kind<%s>", kinds) != REDUCE_KIND[comb.name].lower():
+        return None
+    users = [op_of(u.owner) for u in reds[0].results[0].uses]
+    if len(users) != 1 or users[0].name != "vector.broadcast" or get_vector(users[0].results[0])[0] != 1:
+        return None
+    return users[0]
+
+
+def _folds_to_itself(combiner, v):
+    """Whether splat constant `v` combined with itself is `v`: any for a max, min, and, or; a zero summed, a one
+    multiplied."""
+    if not _is_same_splat(v, v):
+        return False
+    kind = REDUCE_KIND[combiner].lower()
+    return _idempotent_kind(kind) or _splat_value(v) == {"add": 0, "xor": 0, "mul": 1}.get(kind)
+
+
+def _is_same_splat(a, b):
+    """Whether `a` and `b` are vector constants of one value, the same bits."""
+    p, q = producer(a), producer(b)
+    if any(d is None or d.name != "arith.constant" or get_vector(d.results[0]) is None or not _is_splat(d)
+           for d in (p, q)):
+        return False
+    return p.attributes["value"] == q.attributes["value"]
+
+
+def _splat_value(v):
+    """The one value of the splat constant `v`, as a python number."""
+    from mlir.ir import DenseElementsAttr
+    got = DenseElementsAttr(producer(v).attributes["value"]).get_splat_value()
+    return getattr(got, "value", got)
+
+
+def _build_elements(made):
+    """`made` (_get_shared_ops) computed on one element at the insertion point: {its value: the vector<1> of it}."""
+    from mlir.ir import Operation, VectorType
+    env = {}
+    for o in made:
+        v = o.results[0]
+        env[v] = _build_element(v) if o.name in _SPLATS else Operation.create(
+            o.name, results=[VectorType.get([1], VectorType(v.type).element_type)],
+            operands=[env[x] for x in o.operands], attributes=attrs_of(o)).results[0]
+    return env
+
+
+def _build_element(v):
+    """The splat `v` (_SPLATS) as a vector<1> at the insertion point."""
+    from mlir.ir import DenseElementsAttr, Operation, VectorType
+    from mlir.dialects import arith
+    p, one = producer(v), VectorType.get([1], VectorType(v.type).element_type)
+    if p.name == "arith.constant":
+        return arith.ConstantOp(one, DenseElementsAttr.get_splat(
+            one, DenseElementsAttr(p.attributes["value"]).get_splat_value())).result
+    return Operation.create("vector.broadcast", results=[one], operands=[p.operands[0]]).results[0]
+
+
+def _erase_unread(made, lp):
+    """The ops of `made` in loop `lp` that nothing reads any more, erased."""
+    for o in reversed(made):
+        if op_of(o).parent == lp and not list(o.results[0].uses):
+            o.erase()
+
+
+_SPLATS = ("arith.constant", "vector.broadcast")
+
+
+def _get_ops_after(op):
+    """The operations of `op`'s block after it, in order."""
+    ops = list(op.block.operations)
+    return ops[next(i for i, o in enumerate(ops) if o.operation == op) + 1:]
+
+
+def _get_shared_ops(v, block):
+    """The ops that make the vector `v` of `block`, defs first, when all of its elements and all of the loop's trips
+    are one value: splats of what the loop does not change, lane numbers and elementwise arithmetic on them; else None."""
+    from ....dialect.pytorchsim import LaneIdOp
+    p = producer(v)
+    if p is None or len(p.results) != 1 or get_vector(v) is None:
+        return None
+    if p.name == "arith.constant":
+        return [p] if _is_splat(p) else None
+    if p.name == "vector.broadcast":
+        src = p.operands[0]
+        inside = src in list(block.arguments) or (producer(src) is not None and producer(src).block == block)
+        return None if inside or get_vector(src) else [p]
+    if p.name == LaneIdOp.OPERATION_NAME:
+        return [p]
+    if not p.name.startswith("arith."):
+        return None
+    out = []
+    for x in p.operands:
+        got = _get_shared_ops(x, block)
+        if got is None:
+            return None
+        out += [o for o in got if o not in out]
+    return out + [p]
+
+
+def _is_splat(constant):
+    """Whether a vector constant holds one value."""
+    from mlir.ir import DenseElementsAttr
+    return DenseElementsAttr(constant.attributes["value"]).is_splat
 
 
 def _loop_lmul(lp, lmul):

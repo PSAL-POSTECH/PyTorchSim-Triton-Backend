@@ -123,14 +123,16 @@ def run_time_sized_axes(transfer, dims, lead):
 
 
 def _reaches_waits(value, semaphore, load):
-    """Whether `value` is a constant or sits in a block holding `load`'s every user of `semaphore` outside `load`'s
-    own block, so a barrier there may recompute what `load` ran from it."""
+    """Whether `value` is a constant or sits in a block holding every wait and transfer on `semaphore` outside
+    `load`'s own block, so a barrier there may recompute what `load` ran from it; the semaphore's number is a
+    constant other ops may share."""
     from .ir_utils import const_int
     if const_int(value) is not None:
         return True
     owner = value.owner
     home = owner if hasattr(owner, "operations") else owner.operation.block
-    outside = [u.owner.operation.block for u in semaphore.uses if u.owner.operation.block != load.block]
+    users = [u.owner.operation for u in semaphore.uses]
+    outside = [o.block for o in users if o.block != load.block and o.name.rsplit(".", 1)[-1] in ("transfer", "wait")]
     return not outside or (home != load.block and all(block_within(b, home) for b in outside))
 
 

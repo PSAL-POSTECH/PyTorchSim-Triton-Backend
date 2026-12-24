@@ -50,7 +50,7 @@ def run(module, arg_numels=None, **opts):
     loc = Location.unknown()
     with loc:
         _rewrite_subviews_known_over_the_grid(module, opts.get("grid"))
-        _rewrite_subviews_into_their_tensors(module, arg_numels)
+        _rewrite_subviews_into_their_tensors(module, arg_numels, opts.get("grid"))
         _rewrite_read_masks(module, loc)
         _rewrite_write_masks(module, arg_numels, loc)
         _rewrite_subviews_over_gathered_rows(module)
@@ -115,11 +115,11 @@ def _get_ends_known(static, values, grid, least):
     return out, kept
 
 
-def _rewrite_subviews_into_their_tensors(module, arg_numels):
+def _rewrite_subviews_into_their_tensors(module, arg_numels, grid):
     for func in funcs(module):
         for op in walk(func.operation):
             if name_of(op) == "tts.load" and _has_element_mask(op):
-                _fold_the_argument_into_the_subview(op, arg_numels)
+                _fold_the_argument_into_the_subview(op, arg_numels, grid)
 
 
 def _rewrite_read_masks(module, loc):
@@ -204,51 +204,36 @@ def _has_element_mask(access_op):
     return len(seg) >= 5 and bool(seg[4])
 
 
-def _fold_the_argument_into_the_subview(load_op, arg_numels):
+def _fold_the_argument_into_the_subview(load_op, arg_numels, grid):
+    """End the subview of an element-masked load at its tensor's last element, along its outermost moving axis,
+    where it starts at one address over the grid; a start that moves with the program is left as it is."""
     from mlir.ir import DenseI64ArrayAttr
+    from ...support.liveness import constant_over_grid
     ptr = get_ptr_op(load_op)
     if ptr.name != "tts.make_tptr":
         return False
     sizes, strides, offsets, wrap = get_descriptor(ptr)
-    if any(not isinstance(w, int) for w in wrap):
-        return False
-    if any(get_steps(ptr)):
-        return False
-    if any(not isinstance(x, int) for x in list(sizes) + list(offsets)):
-        return False
-    base = get_base_offset(ptr)
-    if base is not None and not isinstance(base, int):
+    if any(not isinstance(x, int) for x in list(wrap) + list(sizes)) or any(get_steps(ptr)):
         return False
     dstride = get_dram_strides(sizes, strides)
     if any(not isinstance(d, int) or d < 0 for d in dstride):
         return False
-    idx = _get_argument_index(ptr)
-    numel = None if idx is None else arg_numels.get(idx)
-    if numel is None:
-        return False
-    start = sum(offsets) + (base or 0)
-    far = [max((min(n, w) if w else n) - 1, 0) * d
-           for n, d, w in zip(sizes, dstride, wrap)]
-    reach = sum(far)
-    if start < 0 or start + reach < numel:
-        return False
-    cands = [a for a in range(len(sizes))
-             if not wrap[a] and dstride[a] > 0 and sizes[a] > 1]
-    if not cands:
+    numel, window = arg_numels.get(_get_argument_index(ptr)), get_mask_window(load_op, sizes)
+    base = get_base_offset(ptr)
+    starts = [x if isinstance(x, int) else constant_over_grid(x, grid)
+              for x in list(offsets) + ([] if base is None else [base])]
+    cands = [a for a in range(len(sizes)) if not wrap[a] and dstride[a] > 0 and sizes[a] > 1]
+    if numel is None or None in starts or not cands or any(lo == KDYN for lo, _ in window):
         return False
     axis = max(cands, key=lambda a: dstride[a])
-    room = numel - 1 - start
-    if room < 0:
+    first = sum(starts) + sum(lo * d for (lo, _), d, w in zip(window, dstride, wrap) if not w)
+    low, high = window[axis]
+    fits = low + -(-(numel - first) // dstride[axis])
+    if first < 0 or not low < fits < high:
         return False
-    fits = room // dstride[axis] + 1
-    if fits >= sizes[axis]:
-        return False
-    dims = (list(int_array(load_op.attributes["static_mask_dims"]))
-            if "static_mask_dims" in load_op.attributes else list(sizes))
-    if len(dims) != len(sizes) or fits >= dims[axis]:
-        return False
-    dims[axis] = fits
-    load_op.attributes["static_mask_dims"] = DenseI64ArrayAttr.get(dims)
+    ends = list(int_array(load_op.attributes["static_mask_dims"]))
+    ends[axis] = fits
+    load_op.attributes["static_mask_dims"] = DenseI64ArrayAttr.get(ends)
     return True
 
 
