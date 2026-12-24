@@ -22,8 +22,9 @@ RPU_BYPASS, RPU_REPLICATE, RPU_ARBITRARY = 0, 1, 2
 XLU_FIELDS = {"permute": (RPU_ARBITRARY, 0, RPU_BYPASS), "gather": (RPU_BYPASS, 1, RPU_REPLICATE),
               "transpose": (RPU_BYPASS, 1, RPU_BYPASS)}
 XLU_REDUCE_FIELD = {"max": 0, "sum": 1, "min": 2}
-# xlu_push_reduce's field: [3] the unit (xlu0 or xlu1), LAST_FOLD the push closes its tile (examples/tpu/xlu.hpp).
-LAST_FOLD = 0x10
+# xlu_push_reduce's field: [3] the unit (xlu0 or xlu1), LAST the push closes its tile, as xlu_push's rd has the unit
+# at [3:0] and LAST (examples/tpu/xlu.hpp).
+LAST = 0x10
 
 # The masked vmatprep of weights (vmatprep.subr.msk) is sf.vc.xv of this opcode by the operand format; its rs1 the
 # rows live (Coprocessor examples/tpu/mxu.hpp PREP_MSK_*).
@@ -306,9 +307,11 @@ def _array(op):
 
 
 def _xlu_push(op):
-    """XLU (examples/tpu/xlu.hpp): xlu_push is sf.vc.iv opcode 3, carrying the pass's (pre, XU, post) bits."""
+    """XLU (examples/tpu/xlu.hpp): xlu_push is sf.vc.iv opcode 3, carrying the pass's (pre, XU, post) bits, its rd
+    the unit and LAST where the push closes its tile."""
     imm = _xlu_mode_imm(_str(op.attributes["mode"]))
-    _replace(op, "vcix.iv", {"opcode": _int_attr(64, 3), "imm": _int_attr(64, imm), "rd": _int_attr(64, 0)})
+    _replace(op, "vcix.iv", {"opcode": _int_attr(64, 3), "imm": _int_attr(64, imm),
+                             "rd": _int_attr(64, _unit(op) | (LAST if "last" in op.attributes else 0))})
 
 
 def _xlu_pop(op):
@@ -330,14 +333,14 @@ def _unit(op):
 
 
 def _xlu_push_reduce(op):
-    """xlu_push_reduce is sf.vc.ivv opcode 2, its immediate the reduce kind, the unit at [3] and LAST_FOLD where
+    """xlu_push_reduce is sf.vc.ivv opcode 2, its immediate the reduce kind, the unit at [3] and LAST where
     the push closes its tile."""
     import mlir.ir as ir
     w, vl = op.operands
     vt = ir.VectorType(w.type)
     opcode = _const(_int_attr(64, 2))
     zero = _const(ir.DenseElementsAttr.get_splat(vt, ir.IntegerAttr.get(vt.element_type, 0)), w.type)
-    last = LAST_FOLD if "last" in op.attributes else 0
+    last = LAST if "last" in op.attributes else 0
     field = XLU_REDUCE_FIELD[_str(op.attributes["kind"])] | _unit(op) << 3 | last
     kind = _const(_int_attr(64, _simm5(field)))
     _intrinsic(op, "llvm.riscv.sf.vc.ivv.se", [opcode, zero, w, kind, vl])

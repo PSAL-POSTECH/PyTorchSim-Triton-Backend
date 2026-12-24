@@ -122,8 +122,9 @@ def PyTorchSimTpu_XluSetPatternOp : PyTorchSimTpu_Op<"xlu.set_pattern"> {
 }
 
 def PyTorchSimTpu_XluPushOp : PyTorchSimTpu_Op<"xlu.push"> {
-  let summary = "Pushes a register of words into the XLU; `mode` is permute, gather or transpose.";
-  let arguments = (ins AnyVectorOfAnyRank:$words, AnyTypeOf<[I32, I64]>:$vl, StrAttr:$mode);
+  let summary = "Pushes a register of words into the XLU `unit`, else 0; `mode` is permute, gather or transpose; `last` closes its tile.";
+  let arguments = (ins AnyVectorOfAnyRank:$words, AnyTypeOf<[I32, I64]>:$vl, StrAttr:$mode,
+                       OptionalAttr<I64Attr>:$unit, UnitAttr:$last);
 }
 
 def PyTorchSimTpu_XluPushReduceOp : PyTorchSimTpu_Op<"xlu.push_reduce"> {
