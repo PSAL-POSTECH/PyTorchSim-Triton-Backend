@@ -49,8 +49,9 @@ def _rewrite(op, lanes, vlen, per_cycle, cap, queue, lmul):
     """A convert from a UNIFORM buffer, which every lane holds, is each lane's copy from its own bank
     when it writes each destination row it writes in every lane the destination holds there; any
     other convert is one move of the cross-lane unit."""
+    from ....contract.machine import ISA_MAX_LMUL
     from .xlu import XLU_PERMUTE, choose_mode
-    if lower_in_bank(op, lanes):
+    if lower_in_bank(op, lanes, ISA_MAX_LMUL * vlen):
         return
     kind = kind_of(op)
     src, dst = op.operands[0], op.operands[1]
