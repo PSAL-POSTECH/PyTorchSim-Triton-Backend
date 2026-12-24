@@ -1511,7 +1511,9 @@ def _body(op):
 
 
 def _producer(v):
-    return op_of(v.owner) if hasattr(v, "owner") else None
+    """The operation that makes `v`; None for a block argument."""
+    from mlir.ir import BlockArgument
+    return op_of(v.owner) if hasattr(v, "owner") and not isinstance(v, BlockArgument) else None
 
 
 def _fill_value(v):
