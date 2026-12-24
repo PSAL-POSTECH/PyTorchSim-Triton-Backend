@@ -64,7 +64,7 @@ env:
   IMAGE: ghcr.io/psal-postech/pytorchsim-triton-backend
   JOBS: ${{ inputs.jobs || 8 }}
   # How many nodes each suite's report is split over (the simulate matrix); a suite not named takes one.
-  SHARDS: "gemm=3 vector=3 attention=4 layer=1"
+  SHARDS: "gemm=3 vector=3 attention=4 layer=3"
 
 # The med self-hosted runner (8 CPUs, 32 GB): `docker build` wants the host's docker, and the images are ~10 GB each.
 # Each per-architecture job runs on the med runner of its architecture.
@@ -290,11 +290,12 @@ jobs:
           set -uo pipefail
           hostname; uname -m; nproc; free -g
           [ "$REPORT_JOBS" -gt 0 ] || REPORT_JOBS=$(nproc)
-          # Each step of a workload may run 900 s, an attention one 1200 s (its S 8192 prefills).
+          # Each step of a kernel may run 900 s, an attention one 1200 s (its S 8192 prefills), a layer one 1800 s
+          # (its gate/up grouped_mm).
           declare -A cap=([gemm]=--ci [vector]="" [attention]="" [layer]=--ci [qwen3_8b]=--ci
                           [qwen3_8b_ops]="--where section=op"
                           [layer_moe_ops]="--ci --where section=op name=dispatch name=combine name=router_post")
-          declare -A budget=([attention]=1200)
+          declare -A budget=([attention]=1200 [layer]=1800)
           declare -A dir=([qwen3_8b_ops]=qwen3_8b [layer_moe_ops]=layer); d=${dir[$SUITE]:-$SUITE}
           reuse=(); mounts=()
           if [ -f "baseline/$d/results.json" ]; then
