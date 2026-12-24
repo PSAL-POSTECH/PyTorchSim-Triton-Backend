@@ -8,36 +8,40 @@
  "dtype": "bf16",
  "launches": [
   {
-   "kernel": "pytorchsim_triton_compiler_fused__to_copy_mean_pow_3iwn5auz",
-   "dir": "00_pytorchsim_triton_compiler_fused__to_copy_mean_pow_3iwn5auz"
+   "kernel": "triton_unk_fused__to_copy_add_mean_mul_pow_rsqrt_0",
+   "dir": "00_triton_unk_fused__to_copy_add_mean_mul_pow_rsqrt_0"
   },
   {
-   "kernel": "pytorchsim_triton_compiler_fused__to_copy_add_mean_mm_mul_pow_rsqrt_ddfn4f75",
-   "dir": "01_pytorchsim_triton_compiler_fused__to_copy_add_mean_mm_mul_pow_rsqrt_ddfn4f75"
+   "kernel": "triton_tem_fused__to_copy_add_mean_mm_mul_pow_rsqrt_1",
+   "dir": "01_triton_tem_fused__to_copy_add_mean_mm_mul_pow_rsqrt_1"
   },
   {
-   "kernel": "pytorchsim_triton_compiler_fused__to_copy_add_cat_mean_mul_neg_pow_rsqrt_slice_transpose_unsqueeze_view_twgfj5dp",
-   "dir": "02_pytorchsim_triton_compiler_fused__to_copy_add_cat_mean_mul_neg_pow_rsqrt_slice_transpose_unsqueeze_view_twgfj5dp"
+   "kernel": "triton_unk_fused__scaled_dot_product_fused_attention_overrideable__to_copy_add_cat_mean_mul_neg_pow_rsqrt_slice_transpose_unsqueeze_view_2",
+   "dir": "02_triton_unk_fused__scaled_dot_product_fused_attention_overrideable__to_copy_add_cat_mean_mul_neg_pow_rsqrt_slice_transpose_unsqueeze_view_2"
   },
   {
    "kernel": "_decode_kernel",
    "dir": "03__decode_kernel"
   },
   {
-   "kernel": "pytorchsim_triton_compiler_fused_add_select_transpose_view_vumxrjnr",
-   "dir": "04_pytorchsim_triton_compiler_fused_add_select_transpose_view_vumxrjnr"
+   "kernel": "triton_tem_fused_add_select_transpose_view_3",
+   "dir": "04_triton_tem_fused_add_select_transpose_view_3"
   },
   {
-   "kernel": "pytorchsim_triton_compiler_fused__to_copy_add_mean_pow_tcz6sl32",
-   "dir": "05_pytorchsim_triton_compiler_fused__to_copy_add_mean_pow_tcz6sl32"
+   "kernel": "triton_unk_fused__to_copy_add_mean_mul_pow_rsqrt_4",
+   "dir": "05_triton_unk_fused__to_copy_add_mean_mul_pow_rsqrt_4"
   },
   {
-   "kernel": "pytorchsim_triton_compiler_fused__to_copy_add_mean_mm_mul_pow_rsqrt_5gopcdje",
-   "dir": "06_pytorchsim_triton_compiler_fused__to_copy_add_mean_mm_mul_pow_rsqrt_5gopcdje"
+   "kernel": "triton_tem_fused__to_copy_add_mean_mm_mul_pow_rsqrt_5",
+   "dir": "06_triton_tem_fused__to_copy_add_mean_mm_mul_pow_rsqrt_5"
   },
   {
-   "kernel": "pytorchsim_triton_compiler_fused__to_copy_add_mul_silu_slice_3d4ocw7y",
-   "dir": "07_pytorchsim_triton_compiler_fused__to_copy_add_mul_silu_slice_3d4ocw7y"
+   "kernel": "triton_unk_fused__to_copy_mul_silu_slice_6",
+   "dir": "07_triton_unk_fused__to_copy_mul_silu_slice_6"
+  },
+  {
+   "kernel": "triton_tem_fused__to_copy_add_mul_silu_slice_7",
+   "dir": "08_triton_tem_fused__to_copy_add_mul_silu_slice_7"
   }
  ],
  "externs": []

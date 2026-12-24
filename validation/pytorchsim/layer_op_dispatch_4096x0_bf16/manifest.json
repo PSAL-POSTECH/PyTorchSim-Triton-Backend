@@ -8,12 +8,32 @@
  "dtype": "bf16",
  "launches": [
   {
-   "kernel": "_sort_kernel",
-   "dir": "00__sort_kernel"
+   "kernel": "_sort_blocks",
+   "dir": "00__sort_blocks"
   },
   {
-   "kernel": "pytorchsim_triton_compiler_fused_floor_divide_index_select_w2h4wqhw",
-   "dir": "01_pytorchsim_triton_compiler_fused_floor_divide_index_select_w2h4wqhw"
+   "kernel": "_merge_far",
+   "dir": "01__merge_far"
+  },
+  {
+   "kernel": "_merge_near",
+   "dir": "02__merge_near"
+  },
+  {
+   "kernel": "_merge_far",
+   "dir": "03__merge_far"
+  },
+  {
+   "kernel": "_merge_far",
+   "dir": "04__merge_far"
+  },
+  {
+   "kernel": "_merge_near",
+   "dir": "05__merge_near"
+  },
+  {
+   "kernel": "triton_unk_fused_floor_divide_index_select_0",
+   "dir": "06_triton_unk_fused_floor_divide_index_select_0"
   }
  ],
  "externs": []

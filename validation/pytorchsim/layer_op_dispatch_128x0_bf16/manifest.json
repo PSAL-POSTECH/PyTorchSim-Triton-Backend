@@ -12,8 +12,8 @@
    "dir": "00__sort_kernel"
   },
   {
-   "kernel": "pytorchsim_triton_compiler_fused_floor_divide_index_select_7xk6spp7",
-   "dir": "01_pytorchsim_triton_compiler_fused_floor_divide_index_select_7xk6spp7"
+   "kernel": "triton_unk_fused_floor_divide_index_select_0",
+   "dir": "01_triton_unk_fused_floor_divide_index_select_0"
   }
  ],
  "externs": []

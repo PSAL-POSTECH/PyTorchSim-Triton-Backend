@@ -7,8 +7,8 @@
  "dtype": "bf16",
  "launches": [
   {
-   "kernel": "pytorchsim_triton_compiler_fused_mm_nrd3gn4r",
-   "dir": "00_pytorchsim_triton_compiler_fused_mm_nrd3gn4r"
+   "kernel": "triton_tem_fused_mm_0",
+   "dir": "00_triton_tem_fused_mm_0"
   }
  ],
  "externs": []

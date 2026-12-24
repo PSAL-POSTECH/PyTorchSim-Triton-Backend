@@ -7,8 +7,12 @@
  "dtype": "bf16",
  "launches": [
   {
-   "kernel": "pytorchsim_triton_compiler_fused__to_copy_max_njmdx4c7",
-   "dir": "00_pytorchsim_triton_compiler_fused__to_copy_max_njmdx4c7"
+   "kernel": "triton_unk_fused_max_0",
+   "dir": "00_triton_unk_fused_max_0"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_max_1",
+   "dir": "01_triton_unk_fused__to_copy_max_1"
   }
  ],
  "externs": []
