@@ -23,6 +23,10 @@ ON_CHIP = "on_chip"
 """What the TOG takes the graph to keep in the scratchpad, {args}: KernelSpec.on_chip's arguments, which the TOG
 moves none of."""
 
+TOG_MASKED_ROWS = True
+"""A tile graph is built for a transfer whose masked rows start where the program does (stop.TOG_MASK_START): what a
+caller that offers such kernels asks before it does."""
+
 HOST_CPU = "host_cpu"
 """The CPU a host binary was built for, {model, features}: it is native code and runs only where the features are."""
 

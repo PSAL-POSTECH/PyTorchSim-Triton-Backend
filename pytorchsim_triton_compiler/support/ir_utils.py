@@ -116,6 +116,11 @@ def op_of(x):
     return getattr(x, "operation", x)
 
 
+def attrs_of(op):
+    """`{name: attr}` of every attribute `op` carries, as Operation.create takes them."""
+    return dict(op.attributes.items())
+
+
 def int_array(a):
     """A DenseI64ArrayAttr / ArrayAttr read into a python list."""
     return [int(a[i]) for i in range(len(a))]

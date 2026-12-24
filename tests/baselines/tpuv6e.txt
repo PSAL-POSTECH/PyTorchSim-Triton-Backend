@@ -192,6 +192,7 @@ PASS  tests/cases/mechanism/mask/mask_tail_row_address_out_of_range.py 5.72205e-
 PASS  tests/cases/mechanism/mask/mask_tog_dma_empty_in_every_work_item.py 0
 PASS  tests/cases/mechanism/mask/mask_tog_dma_starts_at_the_clamp_low.py not exercised -- this file pins the togcheck stage, which this run did not reach (--tog)
 PASS  tests/cases/mechanism/mask/mask_tog_dma_starts_at_the_corner_of_two_clamps.py not exercised -- this file pins the togcheck stage, which this run did not reach (--tog)
+PASS  tests/cases/mechanism/mask/mask_tog_low_beside_loops_from_zero.py not exercised -- this file pins the togcheck stage, which this run did not reach (--tog)
 PASS  tests/cases/mechanism/mask/mask_tog_peeled_load_sized_across_its_loop.py not exercised -- this file pins the togcheck stage, which this run did not reach (--tog)
 PASS  tests/cases/mechanism/mask/mask_tog_peeled_load_sized_runtime_low.py 0
 PASS  tests/cases/mechanism/mask/mask_tog_piece_starts_at_the_clamp_low.py not exercised -- this file pins the togcheck stage, which this run did not reach (--tog)
@@ -796,6 +797,7 @@ PASS  tests/passes/expect_ir_on_cases.py                             pass cases
 PASS  tests/passes/fit_transfers_cases.py                            pass cases
 PASS  tests/passes/fuse_readers_cases.py                             pass cases
 PASS  tests/passes/generator_per_write_cases.py                      pass cases
+PASS  tests/passes/grid_bound_cases.py                               pass cases
 PASS  tests/passes/grid_extent_cases.py                              pass cases
 PASS  tests/passes/index_maker_cases.py                              pass cases
 PASS  tests/passes/ir_facts_cases.py                                 pass cases
@@ -807,6 +809,8 @@ PASS  tests/passes/lane_scalar_guard_cases.py                        pass cases
 PASS  tests/passes/legalize_dead_ops_cases.py                        pass cases
 PASS  tests/passes/lower_convert_cost_cases.py                       pass cases
 PASS  tests/passes/lower_steps_cases.py                              pass cases
+PASS  tests/passes/mask_past_the_tensor_cases.py                     pass cases
+PASS  tests/passes/masked_sum_cases.py                               pass cases
 PASS  tests/passes/math_late_cases.py                                pass cases
 PASS  tests/passes/mvin_replicate_cases.py                           pass cases
 PASS  tests/passes/mxu_matmul_cases.py                               pass cases

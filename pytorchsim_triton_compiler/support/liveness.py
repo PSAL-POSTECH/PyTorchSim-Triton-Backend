@@ -63,20 +63,33 @@ def grid_bound(module, grid, rule=True):
 
 _ACCESSES = {"tts.load", "tts.store", "tts.gather", "tts.scatter", "memref.load", "memref.store", "tt.load",
              "tt.store", "tt.atomic_rmw", "tt.atomic_cas"}
+_READS = {"tts.load", "tts.gather", "memref.load", "tt.load"}
 _DYNAMIC = -(1 << 63)
 
 
 def _get_dead_from(accesses, axis):
-    """The first program id of `axis` past every access that moves with it, or None when one of them has none."""
-    firsts = []
+    """The first program id of `axis` past every access that moves with it, or None when one of them has none.
+    An element-masked load without one asks none where every write has one: past it nothing uses what is read."""
+    firsts, unasked, writes_always = [], False, False
     for o in accesses:
         if not _is_moved_by(o, axis):
+            writes_always |= o.name not in _READS
             continue
         p = _get_access_dead_from(o, axis)
-        if p is None:
+        if p is None and _is_element_masked_load(o):
+            unasked = True
+        elif p is None:
             return None
-        firsts.append(p)
+        else:
+            firsts.append((o.name in _READS, p))
+    if unasked and (writes_always or all(read for read, _ in firsts)):
+        return None
+    firsts = [p for _, p in firsts]
     return max(firsts) if firsts else None
+
+
+def _is_element_masked_load(o):
+    return o.name == "tts.load" and int(o.attributes["operandSegmentSizes"][4]) == 1
 
 
 def _get_access_dead_from(o, axis):
@@ -125,7 +138,8 @@ def _is_moved_by(o, axis):
 
 def _eval_in_pid(v, axis, depth=0):
     """`v` as a piecewise affine function of the id of `axis`, [(start, a, b)] meaning a*p + b from start
-    to the next start, or None when arith's add, sub, mul by a constant, min, max and casts do not make it."""
+    to the next start, or None when arith's add, sub, mul by a constant, an exact division by one, min, max and
+    casts do not make it."""
     from ..dialect.pytorchsim import ProgramIdOp
     o = producer(v)
     if o is None or depth > 64:
@@ -137,6 +151,10 @@ def _eval_in_pid(v, axis, depth=0):
         return [(0, 0, c)]
     if isinstance(o.opview, _CASTS):
         return _eval_in_pid(o.operands[0], axis, depth + 1)
+    if isinstance(o.opview, arith.DivSIOp):
+        f, k = _eval_in_pid(o.operands[0], axis, depth + 1), const_int(o.operands[1])
+        exact = f and k and not any(a % k or b % k for _, a, b in f)
+        return [(s, a // k, b // k) for s, a, b in f] if exact else None
     if not isinstance(o.opview, (arith.AddIOp, arith.SubIOp, arith.MulIOp, arith.MinSIOp, arith.MaxSIOp)):
         return None
     f, g = (_eval_in_pid(x, axis, depth + 1) for x in o.operands)
