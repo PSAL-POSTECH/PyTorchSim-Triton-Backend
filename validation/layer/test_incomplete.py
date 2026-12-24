@@ -45,7 +45,7 @@ class Incomplete(unittest.TestCase):
         bundle, self.gen = os.path.join(self.tmp.name, "bundle"), os.path.join(self.tmp.name, "generated")
         os.makedirs(bundle)
         write_bundle(bundle)
-        shapes_mod.sim.load_bundle(bundle, "layer", shapes_mod.KEYS, self.gen, shapes_mod.token_pairs,
+        shapes_mod.sim.load_bundle(bundle, "layer", shapes_mod.KEYS, self.gen, shapes_mod.work,
                                    shapes_mod.under_cap)
         self.real = report.measured(os.path.join(HERE, "tpu_v6e_qwen3moe_layer_torchxla.csv"))
         us = {GMM: 2.0, NORM: 1.5}

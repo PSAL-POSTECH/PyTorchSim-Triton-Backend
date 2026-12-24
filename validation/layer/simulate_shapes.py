@@ -23,6 +23,21 @@ def token_pairs(w):
     return w["T"] * w["S"] if w["section"] == "layer" else w["T"]
 
 
+#: Qwen3-30B-A3B's experts, and how many of them a token takes.
+EXPERTS, EXPERTS_PER_TOKEN = 128, 8
+#: The time to simulate one expert's weights in each grouped matmul, in tokens of a prefill (0.2 s): gate_up's 128
+#: experts take 380 s whether 128 tokens meet them or 1024, gmm_down's 200 s.
+EXPERT_COST = {"gmm_gate_up": 15, "gmm_down": 7}
+
+
+def work(w):
+    """What the pool and the shards are planned by, the time a workload takes to simulate: the weights of the experts
+    its tokens reach, which cost the same however many do, and its tokens, an op's a quarter of a layer's."""
+    layer = w["section"] == "layer"
+    expert = sum(EXPERT_COST.values()) if layer else EXPERT_COST.get(w["name"], 0)
+    return min(EXPERTS, EXPERTS_PER_TOKEN * w["T"]) * expert + (w["T"] if layer else w["T"] // 4)
+
+
 #: The ops --ci times beside the layers: the MoE ops, which the dense Qwen3-8B suite has no counterpart of.
 CI_OPS = ("dispatch", "combine", "router_post", "gmm_gate_up", "gmm_down")
 
@@ -44,4 +59,4 @@ def gemm_runner():
 sim = gemm_runner()
 
 if __name__ == "__main__":
-    sys.exit(sim.main(here=HERE, keys=KEYS, doc=__doc__, rank=token_pairs, in_ci=under_cap))
+    sys.exit(sim.main(here=HERE, keys=KEYS, doc=__doc__, rank=work, in_ci=under_cap))
