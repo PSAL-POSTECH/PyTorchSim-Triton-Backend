@@ -2649,22 +2649,13 @@ class Sched:
         refs = [(live, ref)]        # program order's Steps from each state the block is entered in, the live one first
         amt = {i: self.deltas(role[i], ref[i]) for i in ref}
         made = {i: ref[i]["made"] for i in ref}
-        bind = {i: ref[i]["bind"] for i in ref if ref[i]["bind"] is not None}
         for i in unit_ops:
             if role[i] and role[i][1] == "push":
                 role[i] = (role[i][0], "push", bool(ref[i]["parts"]))
         entry_min, entry_max = self.entries.get(block, (None, None))
         starts = self.entry_sm.get(block) if entry_min is not None else None
         if starts:
-            for st_ in starts:
-                if st_ != live:
-                    other, _ = self.program_order(ops, st_)
-                    refs.append((st_, other))
-                    diff = [i for i in bind if other[i]["bind"] != bind[i]]
-                    if diff:
-                        raise Refused("generic_sched: the block is entered in unit states that give %s (op %d) "
-                                           "different binds (%r / %r): one placement cannot serve them all"
-                                           % (op_key(ops[diff[0]]), diff[0], bind[diff[0]], other[diff[0]]["bind"]))
+            refs += [(st_, self.program_order(ops, st_)[0]) for st_ in starts if st_ != live]
         else:
             # not known (no walk of the function): the block needs the units to hold at least what its own pops take
             # beyond its pushes -- the running levels are raised to it -- and pairs from the live state, not exactly

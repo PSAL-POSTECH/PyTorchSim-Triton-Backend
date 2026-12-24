@@ -571,6 +571,7 @@ PASS  tests/cases/mechanism/tile/tile_fill_lane_axis_tail.py         9.53674e-07
 PASS  tests/cases/mechanism/tile/tile_five_dim_collapsed_trace_dims.py not exercised -- this file pins the timing stage, which this run did not reach (--timing)
 PASS  tests/cases/mechanism/tile/tile_five_dim_one_lane_peel.py      2.98023e-07
 PASS  tests/cases/mechanism/tile/tile_five_dim_peel_lane_inner.py    not exercised -- this file pins the timing stage, which this run did not reach (--timing)  [1 UNIFORM]
+PASS  tests/cases/mechanism/tile/tile_gather_leaves_slots_at_each_trip.py  0
 PASS  tests/cases/mechanism/tile/tile_gather_on_lane_axis_deeper.py  0 0
 PASS  tests/cases/mechanism/tile/tile_gathered_vector_read_by_lapping_rows.py 2.86102e-06  [1 UNIFORM]
 PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_at_pop.py        0.0625
