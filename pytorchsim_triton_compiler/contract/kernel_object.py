@@ -171,9 +171,9 @@ RUNTIME_ATTRIBUTE_PROGRAM_ID = 0xFFFFFFFF
 RECORD_FILE_MAGIC = b"TSRA"
 
 PROGRAMS_FILE = "programs.bin"
-TOGSIM_VERSION = (2, 1, 0)
-"""The TOGSim version this compiler writes TOGs and runtime attribute records for. TOGSim takes a TOG or
-a record file of its own major version and no newer than itself."""
+TOGSIM_VERSION = (2, 2, 0)
+"""The TOGSim version this compiler writes TOGs and runtime attribute records for. TOGSim takes a TOG or a
+record file of its own major version and no newer than itself, and no TOG older than 2.2.0."""
 TOGSIM_VERSION_NUMBER = TOGSIM_VERSION[0] << 16 | TOGSIM_VERSION[1] << 8 | TOGSIM_VERSION[2]
 """TOGSIM_VERSION as togsim_runtime.h encodes it (TOGSIM_VERSION), the u32 every record header carries."""
 PROGRAMS_MAGIC, ATTRIBUTE_FILE_MAGIC = 0x50415354, 0x41525354

@@ -1,5 +1,5 @@
 """emit_cpp (C4): skeleton+API MLIR -> EmitC -> the TOG's C++, written against TOGSim's
-togsim.hpp (TOGSim 2.1.0) with the same types and calls a hand-written TOG uses.
+togsim.hpp (TOGSim 2.2.0) with the same types and calls a hand-written TOG uses.
 
 A program's calls issue in the order the body makes them, which is the order of the skeleton's ops: every
 load signals a semaphore, every barrier is the full wait on it (togsim::Wait(semaphore): it waits for and consumes

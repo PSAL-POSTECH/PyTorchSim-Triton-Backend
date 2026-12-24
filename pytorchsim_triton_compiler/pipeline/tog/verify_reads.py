@@ -1,5 +1,5 @@
 """togsim-verify-reads: the TOG reads a buffer a load fills only after a wait on that load's semaphore on every path,
-and no op reads a buffer nothing fills; TOGSim 2.1.0 is told no buffer, so the compiler judges this from the read
+and no op reads a buffer nothing fills; TOGSim is told no buffer, so the compiler judges this from the read
 and written buffers each togsim op states, before a DMA or a barrier is guarded."""
 from ...dialect import togsim as ts
 from ...support.ir_utils import attr_i64_array, attr_int, const_int

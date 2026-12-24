@@ -515,7 +515,7 @@ def check(workdir):
 
 
 def semaphore_problems(item):
-    """What TOGSim 2.1.0 refuses in the calls of one program, in its words, and a wait that is not the full
+    """What TOGSim refuses in the calls of one program, in its words, and a wait that is not the full
     wait (the compiler emits only full waits): a load adds its "bytes" (togsim_bytes of its elements) to its
     semaphore, a wait holds until it counts `bytes` and takes `consume`; a semaphore waited at least once holds
     nothing at the end. What a call reads is not in the record: togsim-verify-reads judges it at compile time."""
