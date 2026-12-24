@@ -42,7 +42,9 @@ One iteration:
    cycles, launches: the report's results.json, logs/ and each kernel's `ir/<workload>/<dir>/` — `togsim.json` for
    every unit's active and idle cycles, `2-target-independent.mlir` for its ops — in the run's `<suite>-validation-<sha>`
    artifact) beside the
-   measured ones (the table's columns: kernel_us, compute_us, dma, lead_in_ns, ...). Name which part disagrees and
+   measured ones (the table's columns: kernel_us, compute_us, dma, lead_in_ns, ...).
+   `validation/cycle_gap.py --run <artifact> --workload <name>` prints the simulated side in one fixed form, with what
+   the files rule out and what they do not record (`docs/cycle_gap.md`). Name which part disagrees and
    why, citing a log line, a number from an artifact, or `file:line`. If the artifacts cannot answer it, say what
    measurement would, and stop there.
    **Probe** when a hypothesis needs CI to confirm it: edit in an experiment (an instrument, or the candidate change),
