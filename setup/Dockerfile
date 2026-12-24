@@ -73,7 +73,7 @@ COPY pytorchsim_triton_compiler/contract/__init__.py pytorchsim_triton_compiler/
      /workspace/pytorchsim-triton-compiler/pytorchsim_triton_compiler/contract/
 COPY pytorchsim_triton_compiler/pipeline/__init__.py pytorchsim_triton_compiler/pipeline/toolchain.py \
      pytorchsim_triton_compiler/pipeline/stage.py pytorchsim_triton_compiler/pipeline/stats.py \
-     pytorchsim_triton_compiler/pipeline/timer.py \
+     pytorchsim_triton_compiler/pipeline/timer.py pytorchsim_triton_compiler/pipeline/beside.py \
      /workspace/pytorchsim-triton-compiler/pytorchsim_triton_compiler/pipeline/
 COPY pytorchsim_triton_compiler/pipeline/target_specific/__init__.py \
      /workspace/pytorchsim-triton-compiler/pytorchsim_triton_compiler/pipeline/target_specific/
