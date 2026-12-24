@@ -152,7 +152,7 @@ class Ctx:
         self.kernel_path = os.path.abspath(kernel_path)
         self.workdir = os.path.abspath(workdir)
         self.verbose = verbose
-        self.forks = forks      # whether parts of it may be done beside each other (beside.py)
+        self.forks = forks      # whether parts of it may run in parallel (parallel_stage.py)
         self.dump_passes = dump_passes_asked()  # each pass's IR to passes/<layer>/
         self.grid_bound = tuple(getattr(spec, "grid", ()))  # the size per axis the compile assumes
         self.llvm_ir = None     # the LLVM IR file translated from the module in memory (codegen.write_llvm_ir)

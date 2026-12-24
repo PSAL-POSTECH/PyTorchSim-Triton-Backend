@@ -18,7 +18,8 @@ P=pytorchsim_triton_compiler
   git -C third_party/Coprocessor rev-parse 'HEAD^{tree}'
   python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["torch"])' validation/pytorchsim/bundle.json
   for path in $P/__init__.py $P/pipeline/__init__.py $P/pipeline/toolchain.py $P/pipeline/stage.py \
-              $P/pipeline/stats.py $P/pipeline/timer.py $P/contract/__init__.py $P/contract/machine.py \
+              $P/pipeline/stats.py $P/pipeline/timer.py $P/pipeline/parallel_stage.py $P/contract/__init__.py \
+              $P/contract/machine.py \
               $P/contract/target.py $P/contract/failure.py $P/contract/stage_error.py $P/contract/stop.py \
               $P/dialect/src $P/targets $P/triton_extension/CMakeLists.txt $P/triton_extension/include $P/triton_extension/lib; do
     git rev-parse "HEAD:$path"
