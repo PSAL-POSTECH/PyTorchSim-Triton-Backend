@@ -7,10 +7,10 @@ from ....support.layout_convert import held_by, in_bank_rows, kind_of, pairs_of
 from ....support.ir_utils import name_of, op_of, walk
 
 
-def lower_in_bank(op, lanes):
+def lower_in_bank(op, lanes, vector_bits):
     """`op` lowered as each bank's copy from its own store, when its source is UNIFORM and every
     destination row takes one source row in every bank that holds it (in_bank_rows): True, the op
-    gone; else False, nothing built."""
+    gone; else False, nothing built. No vector it builds is over `vector_bits`, a register group."""
     src, dst = op.operands[0], op.operands[1]
     if not is_uniform(src):
         return False
@@ -20,7 +20,7 @@ def lower_in_bank(op, lanes):
         return False
     why = _build_register_reads(op, src, dst, rows, lanes)
     if why is not None:
-        _build_in_lane_spread(op, src, dst, rows, lanes, why)
+        _build_in_lane_spread(op, src, dst, rows, lanes, vector_bits, why)
     op.operation.erase()
     return True
 
@@ -216,7 +216,7 @@ def _build_repeated_rows(s_bank, first, period, n):
     return vector.ShuffleOp(v, v, [k % period for k in range(n)]).result
 
 
-def _build_in_lane_spread(op, src, dst, rows, lanes, why):
+def _build_in_lane_spread(op, src, dst, rows, lanes, vector_bits, why):
     """A broadcast of what every lane holds needs no lane to send anything: each lane copies its
     own bank's rows into the destination's: a run of a step of one a vector at a time, one row
     repeated broadcast in a register. Each write carries SPREAD_WHY, why the readers do not hold
@@ -225,8 +225,11 @@ def _build_in_lane_spread(op, src, dst, rows, lanes, why):
     from mlir.ir import StringAttr
     from ....support.bank_layout import bank_view
     from ....support.ir_utils import const_index, transfer_read, transfer_write, zero_of
+    from .xlu import register_bits
     from mlir.dialects import vector
     from mlir.ir import InsertionPoint, MemRefType, VectorType
+    elt = MemRefType(src.type).element_type
+    longest = vector_bits // register_bits(elt)
     runs, at = [], sorted(rows)
     i = 0
     while i < len(at):
@@ -235,12 +238,11 @@ def _build_in_lane_spread(op, src, dst, rows, lanes, why):
             d = rows[at[j]] - rows[at[j - 1]]
             if step is None and d in (0, 1):
                 step = d
-            if d != step or j - i >= 64:
+            if d != step or j - i >= longest:
                 break
             j += 1
         runs.append((at[i], rows[at[i]], j - i, step or 0))
         i = j
-    elt = MemRefType(src.type).element_type
     with InsertionPoint(op):
         s_bank, d_bank = bank_view(src, lanes), bank_view(dst, lanes)
         for td, sd, n, step in runs:
