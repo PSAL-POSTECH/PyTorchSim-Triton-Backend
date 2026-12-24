@@ -302,6 +302,7 @@ PASS  tests/cases/mechanism/ops/ops_one_buffer_two_lane_axes.py      0
 PASS  tests/cases/mechanism/ops/ops_permute_inside_the_bank.py       0
 PASS  tests/cases/mechanism/ops/ops_quantize_int8_saturates.py       0
 PASS  tests/cases/mechanism/ops/ops_read_ahead_matmul.py             0
+PASS  tests/cases/mechanism/ops/ops_read_ahead_matmul_residual.py    0
 PASS  tests/cases/mechanism/ops/ops_reassoc_into_descriptor.py       0
 PASS  tests/cases/mechanism/ops/ops_reduce.py                        2.98023e-07 2.38419e-07  [2 UNIFORM]
 PASS  tests/cases/mechanism/ops/ops_reduce_broadcast.py              1.90735e-06 9.53674e-07

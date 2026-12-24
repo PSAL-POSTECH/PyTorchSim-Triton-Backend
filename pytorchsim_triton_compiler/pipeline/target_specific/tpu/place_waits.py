@@ -1,14 +1,16 @@
 """place_waits: every transfer, async since convert-tts-to-pytorchsim made it, takes its
 semaphore and its wait where the tile is first needed (whole-tile loads started together: where the first is),
 among the final readers (once the target's ops are its unit ops, before the descriptor cuts a transfer);
+of loads started one after another, one needed sooner starts before those no smaller than it;
 a store in flight is waited before a buffer of it is freed. A wait names every buffer its transfers touch
 (verify_wait_buffers)."""
 
 import math
 
 from ....dialect import pytorchsim
-from ....support.ir_utils import ends_lifetime, is_memref, name_of, op_of, reads_through_this_operand, trip_count
-from ....support.ir_utils import walk, writes_through_this_operand
+from ....support.bank_layout import in_scratchpad
+from ....support.ir_utils import elem_bytes, ends_lifetime, is_memref, name_of, op_of, reads_through_this_operand
+from ....support.ir_utils import trip_count, walk, writes_through_this_operand
 
 _LOOP_OPS = ("scf.for", "affine.for", "scf.while")
 _BRANCH_OPS = ("scf.if", "scf.index_switch")
@@ -19,11 +21,9 @@ def run(module, **_):
     free of a buffer it touches), naming the buffers the transfer touches."""
     from mlir.dialects import arith
     from mlir.ir import IndexType, InsertionPoint, IntegerAttr
-    order, transfers = {}, []
-    for i, op in enumerate(walk(module.operation)):
-        order[op] = i
-        if name_of(op) == pytorchsim.TransferOp.OPERATION_NAME:
-            transfers.append((i, op))
+    order, transfers, anchors, carried = _get_needs(module)
+    if _start_in_order_of_need(transfers, [c or a for a, c in zip(anchors, carried)], order):
+        order, transfers, anchors, carried = _get_needs(module)
     slots, per_func = [], {}
     for _i, op in transfers:
         key = str(_get_func(op).attributes["sym_name"])
@@ -34,9 +34,6 @@ def run(module, **_):
         with InsertionPoint.at_block_begin(entry):
             return arith.ConstantOp(IndexType.get(), IntegerAttr.get(IndexType.get(), n)).result
 
-    users = {}
-    anchors = [_first_need(op.operation.opview, at, order, users) for at, op in transfers]
-    carried = [_next_trip_need(op, at, order, users, anchor) for (at, op), anchor in zip(transfers, anchors)]
     anchors = _join_whole_loads(transfers, [None if c else a for a, c in zip(anchors, carried)], order)
     anchors = [c or a for a, c in zip(anchors, carried)]
     for (at, op), slot, anchor in zip(transfers, slots, anchors):
@@ -51,6 +48,75 @@ def run(module, **_):
         if anchor is None:
             continue
         _wait_at(op, anchor, slot_v, moved, index, tx)
+
+
+def _get_needs(module):
+    """Every op's place in program order, the transfers with theirs, and per transfer its _first_need and its
+    _next_trip_need."""
+    order, transfers, users = {}, [], {}
+    for i, op in enumerate(walk(module.operation)):
+        order[op] = i
+        if name_of(op) == pytorchsim.TransferOp.OPERATION_NAME:
+            transfers.append((i, op))
+    anchors = [_first_need(op.operation.opview, at, order, users) for at, op in transfers]
+    carried = [_next_trip_need(op, at, order, users, anchor) for (at, op), anchor in zip(transfers, anchors)]
+    return order, transfers, anchors, carried
+
+
+def _start_in_order_of_need(transfers, needs, order):
+    """Each run of loads with only effect-free ops between them put, where its last one stands, in _by_need's order:
+    the DMA moves them one behind another, so a tile needed later would hold back one needed sooner. A load of a
+    scratchpad buffer the run already touches begins another run. Whether any load moved."""
+    needed = {op: order[_out_of_loops_without(need, op)] for (_, op), need in zip(transfers, needs)
+              if need is not None and pytorchsim.is_load(op)}
+    moved = False
+    for block in dict.fromkeys(op.operation.block for op in needed):
+        ops = [op_of(o) for o in block.operations]
+        for run in _get_load_runs(ops, needed):
+            by_need = _by_need(run, needed)
+            if by_need == run:
+                continue
+            after = ops[ops.index(run[-1]) + 1]
+            for op in by_need:
+                op.move_before(after)
+            moved = True
+    return moved
+
+
+def _by_need(loads, needed):
+    """`loads` with each ahead of those before it that are needed later and no smaller; one ahead of a smaller load
+    would hold that back for longer than it saves itself."""
+    ordered = []
+    for op in loads:
+        at = len(ordered)
+        while at and needed[op] < needed[ordered[at - 1]] and _get_bytes(op) <= _get_bytes(ordered[at - 1]):
+            at -= 1
+        ordered.insert(at, op)
+    return ordered
+
+
+def _get_bytes(load):
+    """The bytes of the whole tile `load` moves."""
+    tx = load.operation.opview
+    return math.prod(pytorchsim.moved_shape(tx)) * elem_bytes(tx.sram.type.element_type)
+
+
+def _get_load_runs(ops, needed):
+    """The runs of _start_in_order_of_need among a block's `ops`, as lists of two loads or more; `needed` holds the
+    loads that may stand in one."""
+    runs, run, touched = [], [], set()
+    for op in ops:
+        if op in needed:
+            buffers = {b for b in pytorchsim.transfer_buffers(op) if in_scratchpad(b.type)}
+            if buffers & touched:
+                runs.append(run)
+                run, touched = [], set()
+            run.append(op)
+            touched |= buffers
+        elif not pytorchsim.is_memory_effect_free(op):
+            runs.append(run)
+            run, touched = [], set()
+    return [r for r in runs + [run] if len(r) > 1]
 
 
 def _first_need(tx, at, order, users):
