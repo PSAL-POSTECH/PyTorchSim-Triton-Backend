@@ -1019,6 +1019,11 @@ class Ordering {
   Ops loadsLeadReaders(const Ops &order) const;
   Ops withNonInstructions(const Ops &real) const;
   int spillCycles(const Ops &order) const;
+  struct When {
+    int operands, port; // when they are there
+  };
+  When whenReady(int x, const std::vector<int> &cycle, const std::vector<int> &taken) const;
+  int inOrderCycles(const Ops &order) const;
   Ops fewRegisters(const Ops &order) const;
   Ops within(const Ops &order, std::vector<int> &cycle) const;
 
@@ -1942,9 +1947,10 @@ Ops Ordering::withNonInstructions(const Ops &real) const {
 //                   makes (less what it is the last to read). So a value is made early exactly as far as registers are free for it,
 //                   and no op passed holds more than the file unless it did already.
 //
-// run() keeps the calendar's order when that, with the cycles its spills take, is the shorter. Both read only the graph's edges (the
-// dependences of order.py, the units' order and their room), so a pop delayed for its registers is never behind a push that needs its
-// room.
+// run() keeps the calendar's order when that is the shorter, both timed alike: issued in order as the core does (inOrderCycles), with
+// the cycles their spills take. Neither's own cycles say it: the calendar's let an op go before the one ahead of it, `within`'s hold
+// waits for registers that the spills stand for. Both read only the graph's edges (the dependences of order.py, the units' order and
+// their room), so a pop delayed for its registers is never behind a push that needs its room.
 
 // The cycles `order` pays for the values the file does not hold: each stored once and read back at its next reader (registersHeld), on
 // the core's memory ports, a reader waiting for its value.
@@ -1959,6 +1965,58 @@ int Ordering::spillCycles(const Ops &order) const {
   for (auto [back, v] : spilled)
     cycles += calendar.span(back ? OpClass::Load : OpClass::Store, ops[v].registers) + (back ? wait : 0);
   return cycles;
+}
+
+// When x's operands are there and when its port is, its predecessors issued in `cycle`; `taken`: the later cycle an op's unit takes it
+// in, -1: that one.
+Ordering::When Ordering::whenReady(int x, const std::vector<int> &cycle, const std::vector<int> &taken) const {
+  int t = 0, port = 0;
+  for (const Edge &e : g.in[x]) {
+    int p = e.op, latency = e.latency;
+    int c = taken[p] >= 0 && (e.unported >= 0 || ops[x].producer == p) ? taken[p] : cycle[p];
+    if (ops[x].ahead && e.unported >= 0) {
+      port = std::max(port, c + latency);
+      latency = e.unported;
+      c = cycle[p];
+    }
+    t = std::max(t, c + latency);
+  }
+  return {t, std::max(t, port)};
+}
+
+// The cycles `order` takes issued as the core issues: no op before the one ahead of it, an op of another vector configuration than the
+// last one's first in its cycle (the vsetvli before it ends the issue group). Values the file does not hold: spillCycles.
+int Ordering::inOrderCycles(const Ops &order) const {
+  Calendar calendar(m, st);
+  std::vector<int> cycle(n, -1), taken(n, -1);
+  int now = 0, configNow = -1;
+  bool here = false; // an op is issued in `now`
+  Taken took;
+  for (int x : order) {
+    if (!g.node[x])
+      continue;
+    auto [t, port] = whenReady(x, cycle, taken);
+    const Need r = calendar.need(x);
+    int config = configuration(x);
+    t = std::max(t, now + (here && config >= 0 && config != configNow));
+    if (r.any && ops[x].ahead && !r.holds->empty()) {
+      auto [b, e] = calendar.findAhead(r, t, std::max(port, t), ops[x].ahead);
+      calendar.addAhead(r, b, e, took);
+      if (e > b)
+        taken[x] = e;
+      t = b;
+    } else if (r.any) {
+      t = calendar.findAfter(r, t, -1);
+      calendar.add(r, t, -1, took);
+    }
+    cycle[x] = t;
+    if (config >= 0)
+      configNow = config;
+    int next = t + (r.any ? r.span - 1 : 0) + ops[x].spanCycles;
+    here = next == now ? here || r.any : r.any && !ops[x].spanCycles;
+    now = next;
+  }
+  return now;
 }
 
 // The nodes of `order` (text above, first step). Boundaries keep their place.
@@ -2158,9 +2216,6 @@ Ops Ordering::within(const Ops &order, std::vector<int> &cycle) const {
       for (int k = standing[p].front(); k <= standing[p].back(); ++k)
         count[k] += ops[p].registersAsOperand;
 
-  struct When {
-    int operands, port; // when they are there
-  };
   std::vector<When> when(n);
   std::vector<char> issued(N, false);
   std::vector<int> taken(n, -1), wants(n, 0), open; // taken: the later cycle its unit takes it in; open: positions, ascending
@@ -2185,18 +2240,7 @@ Ops Ordering::within(const Ops &order, std::vector<int> &cycle) const {
   };
   // x's predecessors are issued: when its operands are there, and when its port is.
   auto opened = [&](int x) {
-    int t = 0, port = 0;
-    for (const Edge &e : g.in[x]) {
-      int p = e.op, latency = e.latency;
-      int c = taken[p] >= 0 && (e.unported >= 0 || ops[x].producer == p) ? taken[p] : cycle[p];
-      if (ops[x].ahead && e.unported >= 0) {
-        port = std::max(port, c + latency);
-        latency = e.unported;
-        c = cycle[p];
-      }
-      t = std::max(t, c + latency);
-    }
-    when[x] = {t, std::max(t, port)};
+    when[x] = whenReady(x, cycle, taken);
     open.insert(std::lower_bound(open.begin(), open.end(), at[x]), at[x]);
   };
   // The position of p's last reader when the op at k is issued now (-1: that one is it).
@@ -2429,23 +2473,21 @@ BlockOrder Ordering::run() {
   Ops order = withNonInstructions(real);
   if (st.loadsIssueAtTheirReader)
     order = loadsLeadReaders(atFirstNeed(order, [](const BlockOp &o) { return o.load; }, false));
+  auto finished = [&](const Ops &placed) {
+    Ops result = atFirstNeed(placed, [](const BlockOp &o) { return o.settles; }, true);
+    return st.asyncOpsLead ? asyncOpsLead(result) : result;
+  };
+  order = finished(order);
   if (st.withinRegisters) {
     std::vector<int> cycle;
-    Ops other = withNonInstructions(within(fewRegisters(real), cycle));
-    // the shorter of the two, each with the cycles its spills take
-    int last = 0;
-    for (int c : cycle)
-      last = std::max(last, c);
-    if (last + spillCycles(other) < top + spillCycles(order)) {
+    Ops other = finished(withNonInstructions(within(fewRegisters(real), cycle)));
+    if (inOrderCycles(other) + spillCycles(other) < inOrderCycles(order) + spillCycles(order)) {
       order = std::move(other);
       for (int x = 0; x < n; ++x)
         if (cycle[x] >= 0)
           B[x] = cycle[x];
     }
   }
-  order = atFirstNeed(order, [](const BlockOp &o) { return o.settles; }, true);
-  if (st.asyncOpsLead)
-    order = asyncOpsLead(order);
   Ops sorted = order;
   std::sort(sorted.begin(), sorted.end());
   for (int x = 0; x < n; ++x)
