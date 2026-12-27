@@ -1,5 +1,5 @@
 """pytorchsim-fuse-elementwise-ops: collapse the elementwise linalg chain into one op after the layouts are
-decided, a broadcast included; a cast is re-made at each reader, an op only a reduce reads goes into the
+decided; a cast, a copy or a broadcast is re-made at each reader, an op only a reduce reads goes into the
 reduce's body, and two reduces of one tile are one walk, so no made tile is written to the scratchpad and read
 back and no tile is read twice for a reduce."""
 
@@ -33,6 +33,7 @@ def run(module, **_opts):
             _rewrite_casts_into_readers(f.operation)
             PassManager.parse("func.func(linalg-fuse-elementwise-ops)").run(f.operation)
             _erase_fences(f.operation)
+            _rewrite_casts_behind_views(f.operation)
             _rewrite_loop_partials_into_rows(module, f.operation)
             _rewrite_producers_into_reduces(module, f.operation)
             _rewrite_sibling_reduces(f.operation)
@@ -878,13 +879,13 @@ def _drop_unread_outputs(g):
 
 
 def _rewrite_casts_into_readers(func):
-    """A cast-only generic leaves no tile of its own: a reduce reading it takes the cast into its
-    body, and every elementwise reader gets a copy of its own, which upstream then fuses."""
+    """A generic that only casts, copies or broadcasts leaves no tile of its own: every elementwise reader gets one of
+    its own, which upstream then fuses, and a reduce takes a cast into its body. Readers first, so a chain follows."""
     from mlir.ir import InsertionPoint
-    for cast in [o for o in walk(func) if _is_cast(o)]:
+    for cast in reversed([o for o in walk(func) if _is_cast(o)]):
         for owner, n in [(op_of(u.owner), u.operand_number) for u in cast.results[0].uses]:
             if name_of(owner) == "linalg.reduce" and len(owner.operands) == 2 and n == 0:
-                if not folds_lanes(owner):
+                if not folds_lanes(owner) and not _is_broadcast(cast):
                     _rewrite_reduce_over_cast(owner, cast)
             elif name_of(owner) == "linalg.generic" and n < len(owner.operands) - len(owner.results):
                 owner.operands[n] = cast.clone(ip=InsertionPoint(owner)).results[0]
@@ -987,12 +988,12 @@ def _index_maker_into(reader, n, mk):
 
 
 def _is_cast(op):
-    """An elementwise generic of one tile whose body is casts of its element and nothing else."""
+    """A parallel generic of one tile, read whole or broadcast, whose body is casts of its element or a bare yield."""
     from mlir.ir import AffineMapAttr, ArrayAttr
     if name_of(op) != "linalg.generic" or len(op.operands) != 2 or len(op.results) != 1:
         return False
     maps = [AffineMapAttr(m).value for m in ArrayAttr(op.attributes["indexing_maps"])]
-    if any(m != maps[0] or not m.is_permutation for m in maps):
+    if not maps[1].is_permutation or maps[0] != maps[1] and not _is_broadcast(op):
         return False
     blk = op.regions[0].blocks[0]
     cur, steps = blk.arguments[0], [i.operation for i in blk.operations]
@@ -1000,13 +1001,39 @@ def _is_cast(op):
         if st.name not in CASTS or st.operands[0] != cur:
             return False
         cur = st.results[0]
-    return len(steps) > 1 and steps[-1].name == "linalg.yield" and steps[-1].operands[0] == cur
+    return steps[-1].name == "linalg.yield" and steps[-1].operands[0] == cur
 
 
-def _rewrite_reduce_over_cast(red, cast):
-    """`red` again, reading the cast's own input and casting each element before it combines."""
+def _is_broadcast(op):
+    """Whether a generic of one tile reads it through fewer dims than it writes, each at most once."""
+    from mlir.ir import AffineMapAttr, ArrayAttr
+    m = AffineMapAttr(ArrayAttr(op.attributes["indexing_maps"])[0]).value
+    return m.is_projected_permutation and len(m.results) < m.n_dims
+
+
+def _rewrite_casts_behind_views(func):
+    """The reduces that read an expand_shape of a cast's tile, and are all that does, read one of the cast's own input
+    and cast each element before it combines, so the cast leaves no tile."""
+    from mlir.ir import InsertionPoint, RankedTensorType
+    for view in [o for o in walk(func) if name_of(o) == "tensor.expand_shape"]:
+        cast, shape = producer_op(view.operands[0]), list(RankedTensorType(view.results[0].type).shape)
+        reds = [op_of(u.owner) for u in view.results[0].uses]
+        if cast is None or not _is_cast(cast) or _is_broadcast(cast) or any(n < 0 for n in shape) or not all(
+                name_of(o) == "linalg.reduce" and len(o.operands) == 2 and not folds_lanes(o) for o in reds):
+            continue
+        with InsertionPoint(view):
+            src = _expanded(cast.operands[0], [[shape[d] for d in g] for g in reassoc_groups(view)])
+        for red in reds:
+            _rewrite_reduce_over_cast(red, cast, src)
+        view.erase()
+        if not list(cast.results[0].uses):
+            cast.erase()
+
+
+def _rewrite_reduce_over_cast(red, cast, src=None):
+    """`red` again, reading the cast's own input, or `src`, a view of it, and casting each element before it combines."""
     from mlir.ir import InsertionPoint, Operation
-    src, init = cast.operands[0], red.operands[1]
+    src, init = src or cast.operands[0], red.operands[1]
     old = red.regions[0].blocks[0]
     with InsertionPoint(red):
         new = Operation.create("linalg.reduce", results=[r.type for r in red.results],
