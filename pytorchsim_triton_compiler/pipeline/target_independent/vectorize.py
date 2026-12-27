@@ -292,12 +292,12 @@ def _contiguous_run(op, memrefs, maps, nord, bounds):
     return n
 
 
-def _fits_register_group(length, memrefs):
-    """Whether a vector of `length` elements of each of `memrefs` fits one register group at the
-    subtarget's widest LMUL."""
+def _fits_register_group(length, memrefs, held=0):
+    """Whether a vector of `length` elements of each of `memrefs`, and of `held` bits, fits one register
+    group at the subtarget's widest LMUL."""
     from mlir.ir import MemRefType
     from ...contract import machine
-    bits = max(elem_bits(MemRefType(v.type).element_type) for v in memrefs)
+    bits = max(held, *(elem_bits(MemRefType(v.type).element_type) for v in memrefs))
     return length * bits <= machine.VLEN_BITS * machine.ISA_MAX_LMUL
 
 
@@ -306,8 +306,9 @@ def _coalesced_reduce(op, memrefs, maps, n_in, red, vec_dim, bounds, lane_dim):
     input reads them as one run (stride the vector's length, then 1), the run fits one register group
     and the dim is a power of two long, so it folds in halves: ((dim, extent), (vec_dim, length))."""
     n, w = red.extent, bounds[-1]
+    held = max((elem_bits(r.type) for o in op.regions[0].blocks[0].operations for r in o.operation.results), default=0)
     if (red.kinds is None or len(red.rows) != len(maps) - n_in or vec_dim is None or red.dim == lane_dim
-            or n < 2 or n & (n - 1) or not _fits_register_group(n * w, memrefs)):
+            or n < 2 or n & (n - 1) or not _fits_register_group(n * w, memrefs, held)):
         return ()
     for v, m in zip(memrefs[:n_in], maps[:n_in]):
         if red.dim in m and vec_dim not in m:
