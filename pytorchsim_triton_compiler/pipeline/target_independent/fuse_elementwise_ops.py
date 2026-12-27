@@ -5,7 +5,8 @@ back and no tile is read twice for a reduce."""
 
 from ...support.bank_layout import is_uniform_shape
 from ...support.ir_utils import (
-    funcs, indexing_maps, int_array, lanes_of_module, name_of, op_of, parallel_iterator, rank_of, reassoc_groups, walk)
+    CASTS, funcs, indexing_maps, int_array, lanes_of_module, name_of, op_of, parallel_iterator, rank_of,
+    reassoc_groups, walk)
 from ...support.math_ops import EXTREMES
 
 FENCE = "pytorchsim.fusion_fence"
@@ -16,9 +17,6 @@ _ARRAY_OPS = ("pytorchsim.dot",)
 
 _RESHAPES = ("tensor.collapse_shape", "tensor.expand_shape", "tensor.reshape")
 
-
-CASTS = ("arith.extf", "arith.truncf", "arith.sitofp", "arith.uitofp", "arith.fptosi",
-          "arith.fptoui", "arith.extsi", "arith.extui", "arith.trunci")
 
 def run(module, **_opts):
     """The table of contents: fence, let upstream fuse, unfence, lower what fusion left."""
