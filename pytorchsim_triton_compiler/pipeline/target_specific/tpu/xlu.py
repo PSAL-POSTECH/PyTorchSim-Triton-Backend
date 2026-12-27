@@ -457,45 +457,48 @@ def rows_per_vector(step, n, per_reg):
     return min(per_reg, n) if step == 1 else 1
 
 
-def tile_row(i, base, step):
-    """`base + i * step`, `i` a tile's number as build_tiles gives it: an int, or (a loop's index, the tiles a trip,
-    the tile in the trip)."""
-    if isinstance(i, int):
-        return base + i * step
-    trip, tiles, k = i
-    return row_at(base + k * step, trip, tiles * step) if step else base
+def build_tiles(tiles, units, depth, push, pop, tiles_per_iteration=None):
+    """`tiles`, (source row, destination row) each, a row an int or a tuple of loop counters, on the `units` XLUs in
+    turn, `depth` pushed ahead of the pops on each: push(row, unit) a tile, pop([(row, unit), ...]) one of every XLU;
+    in a loop where the tiles advance evenly from one of `tiles_per_iteration` (`units` tiles unsaid) to the next."""
+    n, lead = len(tiles), min(len(tiles), units * depth)
+    period = next((p for p in ((units,) if tiles_per_iteration is None else tiles_per_iteration)
+                   if (n - lead) // p > 1 and _has_constant_stride(tiles, p)), n)
+    trips = (n - lead) // period
+
+    def turn(at, iv=None):
+        def row(i, side):
+            return tiles[i][side] if iv is None else _row_at_iteration(tiles[i][side], tiles[i + period][side], iv)
+        pop([(row(i, 1), i % units) for i in at])
+        for i in at:
+            if i + lead < n:
+                push(row(i + lead, 0), i % units)
+    for i in range(lead):
+        push(tiles[i][0], i % units)
+    if trips:
+        build_row_loop(trips, lambda iv: [turn(range(i, i + units), iv) for i in range(0, period, units)])
+    for i in range(trips * period, n, units):
+        turn(range(i, min(i + units, n)))
 
 
-def build_tiles(n, units, ahead, push, pop, loop=True):
-    """`n` tiles, tile i on XLU i mod `units`, pushed by push(i, unit) and popped with the others of its turn by
-    pop([(i, unit), ...]), each pushed ahead of the pops of the `ahead` tiles before it on its XLU: in a loop once
-    those wait, each turn apart where `loop` is False. A tile's number is as tile_row takes it."""
-    turns = n // units
-    lead = min(ahead, turns)
+def _has_constant_stride(tiles, period):
+    """Whether the tiles at one place in every `period` are evenly spaced, for each place."""
+    def steps(i):
+        return [b - a if isinstance(a, int) else [y - x for x, y in zip(a, b)]
+                for a, b in zip(tiles[i], tiles[i + period])]
+    return all(steps(i) == steps(i % period) for i in range(len(tiles) - period))
 
-    def turn(t):
-        return [(t * units + k if isinstance(t, int) else (t[0], units, t[1] * units + k), k) for k in range(units)]
 
-    def push_all(tiles):
-        for i, unit in tiles:
-            push(i, unit)
+def _row_at_iteration(first, second, iv):
+    """The row, or the loop counters, at trip `iv` of a loop whose first two trips have `first` and `second`."""
+    if isinstance(first, int):
+        return row_at(first, iv, second - first)
 
-    def steady(t):
-        pop(turn(t))
-        push_all(turn(t + lead if isinstance(t, int) else (t[0], lead)))
-    for t in range(lead):
-        push_all(turn(t))
-    if loop and turns - lead > 1:
-        build_row_loop(turns - lead, lambda i: steady((i, 0)))
-    else:
-        for t in range(turns - lead):
-            steady(t)
-    waits, rest = [turn(t) for t in range(turns - lead, turns)], [(i, i % units) for i in range(turns * units, n)]
-    if rest and waits:
-        pop(waits.pop(0))
-    push_all(rest)
-    for tiles in waits + ([rest] if rest else []):
-        pop(tiles)
+    def counter(a, step):
+        at = ir.AffineMap.get(1, 0, [ir.AffineExpr.get_dim(0) * step + a])
+        return ir.Operation.create("affine.apply", results=[ir.IndexType.get()], operands=[iv],
+                                   attributes={"map": ir.AffineMapAttr.get(at)}).results[0]
+    return tuple(counter(a, b - a) if b != a else a for a, b in zip(first, second))
 
 
 def read_rows(bank, at, step, ty, pad):

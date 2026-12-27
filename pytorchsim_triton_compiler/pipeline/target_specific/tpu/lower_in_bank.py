@@ -19,7 +19,7 @@ def lower_in_bank(op, lanes, vector_bits):
     if rows is None:
         return False
     why = _build_register_reads(op, src, dst, rows, lanes)
-    if why is not None:
+    if why is not None and not _forward_the_source(op, src, dst, rows, lanes):
         _build_in_lane_spread(op, src, dst, rows, lanes, vector_bits, why)
     op.operation.erase()
     return True
@@ -60,6 +60,35 @@ def _build_register_reads(op, src, dst, rows, lanes):
             ld.results[0].replace_all_uses_with(made[(first, period, n)])
             ld.operation.erase()
     return None
+
+
+def _forward_the_source(op, src, dst, rows, lanes):
+    """A copy of every row of a buffer to the same row of another is no copy where nothing writes either after it: the
+    loads of its destination, all it has, read its source instead. True when so."""
+    from mlir.ir import InsertionPoint, Operation
+    from ....dialect.pytorchsim import BankViewOp, view_root
+    from ....support.bank_layout import bank_offset, get_rows_per_lane
+    from ....support.ir_utils import producer
+    from .lower_convert_layout import _users_of
+    held, copy = view_root(src), view_root(dst)
+    allocs = [producer(held), producer(copy)]
+    depth = get_rows_per_lane(copy, lanes)
+    if any(name_of(a) != "memref.alloc" for a in allocs) or bank_offset(src) or bank_offset(dst) \
+            or get_rows_per_lane(held, lanes) != depth or rows != {r: r for r in range(depth)}:
+        return False
+    loads = _get_loads_of_this_copy(op, dst)
+    before = [_get_ancestor_in(o, op.operation.parent) for o in _users_of(held) if o != op.operation]
+    if isinstance(loads, str) or len(loads) + 1 != len(_users_of(copy)) or any(
+            o is None or not o.is_before_in_block(op.operation) for o in before):
+        return False
+    allocs[0].move_before(allocs[1])
+    with InsertionPoint.after(allocs[0]):
+        view = Operation.create(BankViewOp.OPERATION_NAME, results=[copy.type], operands=[held]).results[0]
+    for free in [op_of(u.owner) for u in copy.uses if name_of(u.owner) == "memref.dealloc"]:
+        free.erase()
+    copy.replace_all_uses_with(view)
+    allocs[1].erase()
+    return True
 
 
 def _get_loads_of_this_copy(op, dst):

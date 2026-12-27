@@ -21,7 +21,7 @@ from ...target_independent.vectorize import LANE_LOOP, REDUCE_LOOP
 from . import legalize_vectors
 from .units import lane_number
 from .xlu import (
-    OUTPUT_KEY, UNITS_KEY, XLU_FOLDS, XLU_FOLDS_DROPPING_NAN, build_tiles, output_entries, refuse, row_at, tile_row,
+    OUTPUT_KEY, UNITS_KEY, XLU_FOLDS, XLU_FOLDS_DROPPING_NAN, build_tiles, output_entries, refuse, row_at,
     xlu_fold_type)
 
 import mlir.ir as ir  # noqa: E402
@@ -427,12 +427,9 @@ def _xlu_lane_reduce(move, lanes, vlen, cap, units, first):
             rvl, pad = const(i64, a64(w)), zero_of(elt)
             identity = const(ty, ir.DenseElementsAttr.get_splat(ty, ir.FloatAttr.get(elt, IDENTITY[XLU_FOLDS[by]])))
 
-            def bank_row(i):
-                return [const_index(0), row_at(tile_row(i, starts[0], step), None, 1)]
-
-            def push(i, unit):
+            def push(at, unit):
                 unit = (first + unit) % units
-                v = transfer_read(ty, src_bank, bank_row(i), pad, True)
+                v = transfer_read(ty, src_bank, [const_index(0), row_at(at, None, 1)], pad, True)
                 if used < lanes:
                     mine = arith.CmpIOp(arith.CmpIPredicate.slt, lane_number(rvl, w),
                                         const(wide, ir.DenseElementsAttr.get_splat(wide, a64(used)))).result
@@ -443,11 +440,11 @@ def _xlu_lane_reduce(move, lanes, vlen, cap, units, first):
 
             def pop(tiles):
                 taken = [XluPopOp(words, rvl, "reduce", unit=(first + unit) % units or None).result for _, unit in tiles]
-                for (i, _), got in zip(tiles, taken):
-                    at = bank_row(i)
+                for (row, _), got in zip(tiles, taken):
+                    at = [const_index(0), row_at(row, None, 1)]
                     there = transfer_read(ty, dst_bank, at, pad, True)
                     combined = ir.Operation.create(by, results=[ty], operands=[bitcast(got, ty), there]).results[0]
                     transfer_write(combined, dst_bank, at, True)
-            build_tiles(len(starts), units, cap // step, push, pop)
+            build_tiles([(at, at) for at in starts], units, cap // step, push, pop)
     move.erase()
     return True
