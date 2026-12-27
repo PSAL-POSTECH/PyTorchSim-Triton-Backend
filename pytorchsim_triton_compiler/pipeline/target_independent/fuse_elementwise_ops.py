@@ -538,7 +538,7 @@ def _collapsed_index(group, shape, on_lanes):
 
 
 def _rewrite_sibling_reduces(func):
-    """Two `linalg.reduce`s of one input over its last dim, each into an init of its own, become one
+    """Two `linalg.reduce`s of one input over one dim, the same, each into an init of its own, become one
     generic with both inits as outputs: the input is walked once for both, as XLA's loop fusion takes a
     row's min and max together."""
     from mlir.dialects import linalg
@@ -554,7 +554,9 @@ def _rewrite_sibling_reduces(func):
         kept = AffineMap.get(rank, 0, [AffineDimExpr.get(d) for d in range(rank) if d not in dims])
         reduction = Attribute.parse("#linalg.iterator_type<reduction>")
         if at == a and not _dominates(b.operands[1], a):
-            op_of(b.operands[1].owner).operation.move_before(a.operation)
+            fill = op_of(b.operands[1].owner)
+            for o in [op_of(v.owner) for v in fill.operands if not _dominates(v, a)] + [fill]:
+                o.operation.move_before(a.operation)
         with InsertionPoint(at):
             new, blk = _generic([src], [a.operands[1], b.operands[1]],
                                 [AffineMap.get_identity(rank), kept, kept],
@@ -573,26 +575,33 @@ def _rewrite_sibling_reduces(func):
 
 
 def _sibling_reduces(func):
-    """(a, b, at): two one-input `linalg.reduce`s of one block reading one value over its last dim, a first,
+    """(a, b, at): two one-input `linalg.reduce`s of one block reading one value over one same dim, a first,
     into different inits, and the one of them the merged walk stands at -- b when nothing reads a's result
     before it, else a when b's init (or the fill making it) and what b's body reads are there; or None."""
     reds = [o for o in walk(func) if name_of(o) == "linalg.reduce" and len(o.operands) == 2
-            and list(int_array(o.attributes["dimensions"])) == [rank_of(o.operands[0]) - 1]
-            and not folds_lanes(o)]
+            and len(int_array(o.attributes["dimensions"])) == 1 and not folds_lanes(o)]
     for i, a in enumerate(reds):
         for b in reds[i + 1:]:
-            if b.operands[0] != a.operands[0] or b.operation.block != a.operation.block \
-                    or b.operands[1] == a.operands[1] or b.operands[1] == a.results[0]:
+            if not _is_one_tile(a.operands[0], b.operands[0]) or b.operation.block != a.operation.block \
+                    or b.operands[1] == a.operands[1] or b.operands[1] == a.results[0] \
+                    or list(int_array(a.attributes["dimensions"])) != list(int_array(b.attributes["dimensions"])):
                 continue
             if all(op_of(u.owner) != b and _after_or_at(op_of(u.owner), b) for u in a.results[0].uses):
                 return a, b, b
             init = b.operands[1]
             fill = op_of(getattr(init, "owner", None))
             movable = name_of(fill) == "linalg.fill" and len(list(init.uses)) == 1 \
-                and all(_dominates(v, a) for v in fill.operands)
+                and all(_dominates(v, a) or _is_empty(v) for v in fill.operands)
             if (_dominates(init, a) or movable) and all(_dominates(v, a) for v in _captured(b)):
                 return a, b, a
     return None
+
+
+def _is_one_tile(a, b):
+    """Whether `a` and `b` are one value, or one expand_shape of one value made twice."""
+    p, q = producer_op(a), producer_op(b)
+    return a == b or name_of(p) == name_of(q) == "tensor.expand_shape" and p.operands[0] == q.operands[0] \
+        and a.type == b.type and reassoc_groups(p) == reassoc_groups(q)
 
 
 def folds_lanes(red):
