@@ -830,6 +830,7 @@ PASS  tests/passes/mxu_matmul_cases.py                               pass cases
 PASS  tests/passes/mxu_schedule_cases.py                             pass cases
 PASS  tests/passes/op_verifier_cases.py                              pass cases
 PASS  tests/passes/order_allocated_cases.py                          pass cases
+PASS  tests/passes/pack_masks_cases.py                               pass cases
 PASS  tests/passes/pass_gate_cases.py                                pass cases
 PASS  tests/passes/pytorchsim_alias_cases.py                         pass cases
 PASS  tests/passes/pytorchsim_memory_effects_cases.py                pass cases
