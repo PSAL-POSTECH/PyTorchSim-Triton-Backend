@@ -1,5 +1,5 @@
 """pytorchsim-eliminate-unread-padding cuts each tile on tensors, before bufferize, so bufferize allocates the cut
-buffers; a copy its mask no longer cuts is forwarded to its readers unless its input is written again.
+buffers; a copy its mask no longer cuts goes into its readers, which read the tile as it was at the copy.
     python3 tests/passes/eliminate_unread_padding_cases.py        exit 0 iff every case holds"""
 import os
 import sys
@@ -13,7 +13,7 @@ from mlir.dialects import linalg, memref  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_independent import eliminate_unread_padding as fit  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_independent import bufferize  # noqa: E402
-from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import view_root, walk  # noqa: E402
 
 # reduce_bf16_tile_cast_in_its_readers at eliminate-unread-padding's input: a 384-row tile on 512-row tiles
 _REDUCE = """#map = affine_map<(d0, d1) -> (d1, d0)>
@@ -125,35 +125,75 @@ def bufferize_allocates_the_cut_tiles():
     assert 512 not in rows and rows.count(384) == 4, rows
 
 
-def _forwarded(write_again):
-    """(generics left, their COPY_KEPT reasons) of _REDUCE after the pass; with `write_again` a fill writes
-    the loaded tile in place right after the cast copy that reads it, ahead of the copy's readers, and the
-    exp reads the fill."""
+# writes over the loaded tile of _REDUCE after the cast copy that reads it: all of it, and its first 4 columns
+_ALL = """    %zero = arith.constant 0.0 : bf16
+    %over = linalg.fill ins(%zero : bf16) outs(%1 : tensor<512x8xbf16>) -> tensor<512x8xbf16>
+"""
+_PART = """    %zero = arith.constant 0.0 : bf16
+    %c4 = arith.constant 4 : index
+    %over = linalg.generic {indexing_maps = [#map], iterator_types = ["parallel", "parallel"]}
+      outs(%1 : tensor<512x8xbf16>) {
+    ^bb0(%old: bf16):
+      %17 = linalg.index 0 : index
+      %18 = arith.cmpi slt, %17, %c4 : index
+      %19 = arith.select %18, %zero, %old : bf16
+      linalg.yield %19 : bf16
+    } -> tensor<512x8xbf16>
+"""
+
+
+def _overwritten(write):
+    """_REDUCE through bufferize, `write` ahead of the reduce of the cast copy and the exp reading what it wrote:
+    (buffer the load fills, the reduce reads, the exp reads; who else writes the load's; tile copies, from and to)."""
+    first = "    %4 = tensor.empty() : tensor<1x8xf32>\n"
+    exp = "ins(%1, %collapsed :"
+    assert _REDUCE.count(first) == _REDUCE.count(exp) == 1
+    ctx, m = _parsed(_REDUCE.replace(first, write + first).replace(exp, "ins(%over, %collapsed :"))
+    with ctx, ir.Location.unknown():
+        fit.run(m, grid=())
+        assert m.operation.verify()
+        bufferize.run(m)
+        ops = [o for o in walk(m.operation) if o.name in ("linalg.generic", "linalg.fill", "linalg.reduce")]
+        allocs = [o.results[0] for o in walk(m.operation) if isinstance(o.opview, memref.AllocOp)]
+
+        def buffer(v):
+            return allocs.index(view_root(v))
+
+        def reads(math):
+            return next(buffer(o.operands[0]) for o in ops if any(i.name == math for i in walk(o)))
+
+        load = next(o for o in walk(m.operation) if o.name == "pytorchsim.transfer")
+        loaded = buffer(load.operands[2])
+        writers = [o.name for o in ops if buffer(o.operands[len(o.operands) - 1]) == loaded]
+        copies = [tuple(buffer(v) for v in o.operands) for o in ops
+                  if o.name == "linalg.generic" and len(list(o.regions[0].blocks[0].operations)) == 1]
+        return loaded, reads("arith.maxnumf"), reads("math.exp"), writers, copies
+
+
+def a_copy_with_one_input_left_alone_goes_into_its_readers():
+    """Breaks if eliminate-unread-padding keeps a cast copy no mask cuts any more, or stamps a reason on none."""
     ctx, m = _parsed(_REDUCE)
     with ctx, ir.Location.unknown():
-        from mlir.dialects import arith
-        if write_again:
-            cp, exp = [o for o in walk(m.operation) if isinstance(o.opview, linalg.GenericOp)][:2]
-            with ir.InsertionPoint(cp):
-                zero = arith.ConstantOp(ir.BF16Type.get(), 0.0).result
-                filled = linalg.fill(zero, outs=[cp.operands[0]])
-            filled.owner.move_after(cp)
-            exp.operands[0] = filled
-            assert m.operation.verify()
         fit.run(m, grid=())
         assert m.operation.verify()
         gens = [o for o in walk(m.operation) if isinstance(o.opview, linalg.GenericOp)]
-        return len(gens), [ir.StringAttr(o.attributes[fit.COPY_KEPT]).value for o in gens
-                           if fit.COPY_KEPT in o.attributes]
+        kept = [str(o.attributes[fit.COPY_KEPT]) for o in gens if fit.COPY_KEPT in o.attributes]
+    assert len(gens) == 2 and not kept, (len(gens), kept)
 
 
-def a_copy_whose_input_is_written_again_before_a_reader_is_kept():
-    """Breaks if eliminate-unread-padding forwards a copy's readers to its input without asking whether the input
-    is written in place before them: bufferize then copies the tile again to keep the value they read."""
-    n, kept = _forwarded(False)
-    assert n == 2 and not kept, (n, kept)
-    n, kept = _forwarded(True)
-    assert any("written again" in k for k in kept), kept
+def a_reduce_reads_the_loaded_tile_a_later_write_goes_beside():
+    """Breaks if the reduce its cast copy is fused into reads the tile written after that copy, or if the tile is
+    copied (a generic that only yields its input) though the write replaces all of it."""
+    loaded, reduced, exp, writers, copies = _overwritten(_ALL)
+    assert reduced == loaded != exp and not writers and not copies, (loaded, reduced, exp, writers, copies)
+
+
+def a_reduce_reads_the_loaded_tile_a_later_write_of_a_part_goes_beside():
+    """As above with a write of 4 of the 8 columns: the tile is copied once, for the write and the exp, and the reduce
+    reads the one loaded."""
+    loaded, reduced, exp, writers, copies = _overwritten(_PART)
+    assert reduced == loaded != exp and not writers and copies == [(loaded, exp)], (
+        loaded, reduced, exp, writers, copies)
 
 
 # ops_dot_cut_to_numel at eliminate-unread-padding's input: a 128x384 @ 384x384 dot on blocks of 512, both loads
@@ -482,7 +522,9 @@ def a_gather_keeps_its_index_tile_with_its_tile():
     assert shapes and all(a == b for a, b in shapes), shapes
 
 
-CASES = [bufferize_allocates_the_cut_tiles, a_copy_whose_input_is_written_again_before_a_reader_is_kept,
+CASES = [bufferize_allocates_the_cut_tiles, a_copy_with_one_input_left_alone_goes_into_its_readers,
+         a_reduce_reads_the_loaded_tile_a_later_write_goes_beside,
+         a_reduce_reads_the_loaded_tile_a_later_write_of_a_part_goes_beside,
          a_dot_is_cut_to_what_its_store_keeps_and_its_product_reaches, a_dot_keeps_k_where_no_padding_is_0,
          a_broadcast_copy_is_cut_through, a_dot_operand_through_a_merging_collapse_keeps_k_with_the_other,
          a_merged_view_is_cut_on_its_outermost_axis_below_the_lanes,

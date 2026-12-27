@@ -1,7 +1,6 @@
-"""pytorchsim-eliminate-unread-padding: every scratchpad tile is trimmed, by its type, to the size its readers need
-(768 of a numel-768 block of 1024), worked backwards from the stores, on tensors, so bufferize allocates the
-trimmed buffers; a mask that only trims past the new size folds to true. It runs after fuse-elementwise-ops,
-whose casts re-made at each reader show who reads a tile; run before it, it trims less."""
+"""pytorchsim-eliminate-unread-padding: every scratchpad tile is trimmed, by its type, to the size its readers need,
+worked backwards from the stores, on tensors, so bufferize allocates the trimmed buffers; a mask that only trims past
+the new size folds to true. Then the reduces that waited on it (fuse-elementwise-ops runs before) are fused."""
 
 import logging
 import math
@@ -12,7 +11,8 @@ from ...support.ir_utils import (
     op_of, parallel_iterator, producer, reassoc_groups, walk)
 from ...support.liveness import interval, known_of, program_ids
 from ...support.math_ops import EXTREMES
-from .fuse_elementwise_ops import CASTS, folds_lanes
+from .fuse_elementwise_ops import (
+    CASTS, folds_lanes, _rewrite_loop_partials_into_rows, _rewrite_producers_into_reduces)
 from ...support.passes import pass_name
 
 NAME = pass_name(__name__)
@@ -46,9 +46,13 @@ _VECTOR_GRAIN = 8
 
 
 def run(module, grid=(), **_opts):
+    from mlir.ir import Location
     lanes = lanes_of_module(module)
     for func in funcs(module):
         _Live(func, grid, lanes).fit()
+        with Location.unknown():
+            _rewrite_loop_partials_into_rows(module, func.operation, trimmed=True)
+            _rewrite_producers_into_reduces(module, func.operation, trimmed=True)
     return module
 
 

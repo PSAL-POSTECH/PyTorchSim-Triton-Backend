@@ -5,7 +5,7 @@ back and no tile is read twice for a reduce."""
 
 from ...support.bank_layout import is_uniform_shape
 from ...support.ir_utils import (
-    funcs, indexing_maps, int_array, name_of, op_of, parallel_iterator, rank_of, reassoc_groups, walk)
+    funcs, indexing_maps, int_array, lanes_of_module, name_of, op_of, parallel_iterator, rank_of, reassoc_groups, walk)
 from ...support.math_ops import EXTREMES
 
 FENCE = "pytorchsim.fusion_fence"
@@ -33,8 +33,8 @@ def run(module, **_opts):
             _rewrite_casts_into_readers(f.operation)
             PassManager.parse("func.func(linalg-fuse-elementwise-ops)").run(f.operation)
             _erase_fences(f.operation)
-            _rewrite_loop_partials_into_rows(f.operation)
-            _rewrite_producers_into_reduces(f.operation)
+            _rewrite_loop_partials_into_rows(module, f.operation)
+            _rewrite_producers_into_reduces(module, f.operation)
             _rewrite_sibling_reduces(f.operation)
             _rewrite_readers_into_producers(f.operation)
             _rewrite_index_makers_into_readers(f.operation)
@@ -154,20 +154,18 @@ _COMBINERS = {"arith.addf": 0.0, "arith.addi": 0, "arith.maxnumf": float("-inf")
               EXTREMES["arith.maximumf"]: float("-inf"), EXTREMES["arith.minimumf"]: float("inf")}
 
 
-def _rewrite_loop_partials_into_rows(func):
-    """Inductor's looped reduction keeps a [rows, R0] tile of partials across the loop
-    (`acc = combine(acc, v)` per element each trip) and reduces it over R0 once after the loop.
-    When the combine and the reduce are the same op and both start from its identity, that is the
-    loop carrying one value a row, each trip reducing its chunk into it: the carried tile becomes a
-    [rows] tensor and the per-element combine a generic that reduces its last dim into the carry."""
+def _rewrite_loop_partials_into_rows(module, func, trimmed=False):
+    """A loop that carries a tile of partials (`acc = combine(acc, v)` an element, each trip) and after it reduces one
+    dim, of the tile or an expand_shape of it, carries the reduce's result instead, each trip reducing its chunk into it,
+    where both ops are one and start from its identity; a mask on the combine combines the identity where it is off."""
     for loop in [o for o in walk(func) if name_of(o) == "scf.for"]:
-        _loop_partials_into_rows(loop)
+        _loop_partials_into_rows(module, loop, trimmed)
 
 
-def _loop_partials_into_rows(loop):
+def _loop_partials_into_rows(module, loop, trimmed):
     from mlir.ir import (
         AffineDimExpr, AffineMap, AffineMapAttr, ArrayAttr, Attribute, DenseI32ArrayAttr, InsertionPoint,
-        Operation, RankedTensorType)
+        IntegerAttr, Operation, RankedTensorType)
     body = loop.regions[0].blocks[0]
     n_iv = 1
     inits = list(loop.operands[3:])
@@ -177,39 +175,55 @@ def _loop_partials_into_rows(loop):
         uses = list(carry.uses)
         if len(uses) != 1 or len(list(res.uses)) != 1:
             continue
-        gen = op_of(uses[0].owner)
-        red = op_of(next(iter(res.uses)).owner)
+        gen = _with_its_masks(lambda: op_of(next(iter(carry.uses)).owner))
+        uses = list(carry.uses)
+        red, view = op_of(next(iter(res.uses)).owner), None
+        if name_of(red) == "tensor.expand_shape" and len(list(red.results[0].uses)) == 1:
+            red, view = op_of(next(iter(red.results[0].uses)).owner), red
         fill = op_of(getattr(init, "owner", None))
         if name_of(gen) != "linalg.generic" or name_of(red) != "linalg.reduce" \
                 or name_of(fill) != "linalg.fill" or yields.operands[i] != gen.results[0]:
             continue
         if len(gen.results) != 1 or len(red.operands) != 2 or len(list(gen.results[0].uses)) != 1:
             continue
-        rank = rank_of(carry)
-        if list(int_array(red.attributes["dimensions"])) != [rank - 1]:
+        rank, wide = rank_of(carry), rank_of(red.operands[0])
+        dims, shape = list(int_array(red.attributes["dimensions"])), list(RankedTensorType(red.operands[0].type).shape)
+        if len(dims) != 1 or folds_lanes(red) or view and any(n < 0 for n in shape):
             continue
         maps = [AffineMapAttr(m).value for m in ArrayAttr(gen.attributes["indexing_maps"])]
-        if any(m != AffineMap.get_identity(rank) for m in maps) or any(
-                t != parallel_iterator() for t in ArrayAttr(gen.attributes["iterator_types"])):
-            continue
         n_in = len(gen.operands) - 1
         k = uses[0].operand_number
-        if k >= n_in:
+        if k >= n_in or maps[k] != maps[n_in] or not maps[k].is_permutation or any(
+                t != parallel_iterator() for t in ArrayAttr(gen.attributes["iterator_types"])):
             continue
+        groups = reassoc_groups(view) if view else [[d] for d in range(rank)]
+        axis_of = {AffineDimExpr(e).position: a for a, e in enumerate(maps[k].results)}
+        by_dim = [groups[axis_of[d]] for d in range(rank)]
         gbody, rbody = gen.regions[0].blocks[0], red.regions[0].blocks[0]
         gsteps = [x.operation for x in gbody.operations]
         rsteps = [x.operation for x in rbody.operations]
-        comb = producer_op(gsteps[-1].operands[0])
+        acc, comb, keep = gbody.arguments[k], producer_op(gsteps[-1].operands[0]), None
+        if name_of(comb) == "arith.select" and comb.operands[2] == acc \
+                and len(list(comb.results[0].uses)) == 1:
+            keep, comb = comb, producer_op(comb.operands[1])
         if comb is None or len(rsteps) != 2 or rsteps[0].name != getattr(comb, "name", None) \
-                or comb.name not in _COMBINERS or gbody.arguments[k] not in list(comb.operands):
+                or comb.name not in _COMBINERS or acc not in list(comb.operands):
             continue
-        if list(gbody.arguments[n_in].uses) or len(list(gbody.arguments[k].uses)) != 1:
+        if list(gbody.arguments[n_in].uses) or len(list(acc.uses)) != (2 if keep else 1) \
+                or len(list(comb.results[0].uses)) != 1:
             continue
         ident = _COMBINERS[comb.name]
         if _const_number(fill.operands[0]) != ident or _const_number(
                 op_of(getattr(red.operands[1], "owner", None)).operands[0]
                 if name_of(op_of(getattr(red.operands[1], "owner", None))) == "linalg.fill"
                 else None) != ident:
+            continue
+        x = comb.operands[1] if comb.operands[0] == acc else comb.operands[0]
+        masked = keep is not None and not (
+            ident == 0.0 and _is_zero_where_off(
+                x, keep.operands[0], gen, loop, next(d for d, g in enumerate(by_dim) if dims[0] in g)))
+        reads = [_read_through(gen.operands[j], maps[j], by_dim, shape) for j in range(n_in) if j != k]
+        if None in reads or view and (masked and not trimmed or _splits_off_the_lanes(module, groups[0], shape)):
             continue
         row_ty = RankedTensorType(red.results[0].type)
         # the carry starts from the reduce's own init, made ahead of the loop
@@ -224,18 +238,17 @@ def _loop_partials_into_rows(loop):
         loop.operands[3 + i] = f.results[0]
         carry.set_type(row_ty)
         res.set_type(row_ty)
-        ins = [v for j, v in enumerate(gen.operands[:n_in]) if j != k]
-        kept = AffineMap.get(rank, 0, [AffineDimExpr.get(d) for d in range(rank - 1)])
+        kept = AffineMap.get(wide, 0, [AffineDimExpr.get(d) for d in range(wide) if d != dims[0]])
         with InsertionPoint(gen):
+            ins = [_expanded(v, sizes) for v, _, sizes in reads]
             new = Operation.create(
                 "linalg.generic", results=[row_ty], operands=ins + [carry],
                 attributes={
                     "indexing_maps": ArrayAttr.get(
-                        [AffineMapAttr.get(AffineMap.get_identity(rank))] * len(ins)
-                        + [AffineMapAttr.get(kept)]),
+                        [AffineMapAttr.get(m) for _, m, _ in reads] + [AffineMapAttr.get(kept)]),
                     "iterator_types": ArrayAttr.get(
-                        [parallel_iterator()] * (rank - 1)
-                        + [Attribute.parse("#linalg.iterator_type<reduction>")]),
+                        [Attribute.parse("#linalg.iterator_type<reduction>") if d == dims[0]
+                         else parallel_iterator() for d in range(wide)]),
                     "operandSegmentSizes": DenseI32ArrayAttr.get([len(ins), 1])},
                 regions=1, loc=gen.location)
         blk = new.regions[0].blocks.append(
@@ -245,10 +258,17 @@ def _loop_partials_into_rows(loop):
         for j in range(n_in):
             if j != k:
                 env[gbody.arguments[j]] = next(it)
-        env[gbody.arguments[k]] = blk.arguments[len(ins)]
+        env[acc] = blk.arguments[len(ins)]
         with InsertionPoint(blk):
-            for inner in gbody.operations:
-                o = inner.operation
+            for o in [s for s in gsteps[:-1] if s not in ([comb, keep] if keep else [comb])] + [comb, gsteps[-1]]:
+                if o == comb and masked:
+                    env[x] = _where_on(env.get(keep.operands[0], keep.operands[0]), env.get(x, x), ident)
+                if o == gsteps[-1]:
+                    env[o.operands[0]] = env[comb.results[0]]
+                if o.name == "linalg.index":
+                    group = by_dim[IntegerAttr(o.attributes["dim"]).value]
+                    env[o.results[0]] = _collapsed_index(group, shape, group == groups[0])
+                    continue
                 got = Operation.create(o.name, results=[r.type for r in o.results],
                                        operands=[env.get(v, v) for v in o.operands],
                                        attributes=dict(o.attributes.items()), loc=o.location)
@@ -257,9 +277,88 @@ def _loop_partials_into_rows(loop):
         gen.erase()
         red.results[0].replace_all_uses_with(res)
         red.erase()
+        if view:
+            view.erase()
         for dead in (rfill, rempty, fill):
             if dead is not None and not any(list(r.uses) for r in dead.results):
                 dead.erase()
+
+
+def _with_its_masks(find):
+    """The op `find` finds, a generic making the masks it reads (_index_maker_into) itself, found again after each."""
+    while True:
+        gen = find()
+        if name_of(gen) != "linalg.generic" or not any(
+                _is_index_maker(mk) and _index_maker_into(gen, n, mk)
+                for n, mk in [(n, producer_op(v)) for n, v in enumerate(gen.operands)]):
+            return gen
+
+
+def _where_on(on, x, ident):
+    from mlir.dialects import arith
+    from mlir.ir import FloatAttr, FloatType, IntegerAttr
+    none = (FloatAttr if isinstance(x.type, FloatType) else IntegerAttr).get(x.type, ident)
+    return arith.SelectOp(on, x, arith.ConstantOp(x.type, none).result).result
+
+
+def _is_zero_where_off(x, on, gen, loop, d):
+    """Whether, on every trip of `loop`, `x` of `gen`'s body is 0 at each index of dim `d` where the mask `on`
+    (index + offset < end) is off: `x` is casts and products of loads that fill 0 past an end no greater."""
+    from mlir.ir import IntegerAttr
+    from ...support.ir_utils import loop_bounds, trip_count
+    from ...support.liveness import interval, known_of
+    ends, cmp, trips = _zero_from(x, gen, d), producer_op(on), trip_count(loop)
+    if not ends or not trips or name_of(cmp) != "arith.cmpi" or IntegerAttr(cmp.attributes["predicate"]).value != 2:
+        return False
+    at = [o.operation for o in gen.regions[0].blocks[0].operations if o.operation.name == "linalg.index"]
+    along = [o.results[0] for o in at if IntegerAttr(o.attributes["dim"]).value == d]
+    (lo, _, step), iv = loop_bounds(loop), loop.regions[0].blocks[0].arguments[0]
+    for v in range(lo, lo + trips * step, step):
+        known = known_of({iv: (v, v)})
+        filled = [interval(e, known) for e in ends]
+        if None in filled:
+            return False
+        reach = max(e[1] for e in filled)
+        a, b = (interval(o, known_of({i: (0, reach - 1) for i in along}, known)) for o in cmp.operands)
+        if reach > 0 and (a is None or b is None or a[1] >= b[0]):
+            return False
+    return True
+
+
+def _zero_from(x, gen, d):
+    """The ends past which, along dim `d` of `gen`, the element `x` of its body is 0 (all of them reached): those of
+    the loads its casts and products are made of; None when one of them is not known to be."""
+    from mlir.ir import AffineDimExpr, AffineMapAttr, ArrayAttr, BlockArgument, IntegerAttr
+    from ...dialect import pytorchsim
+    if not isinstance(x, BlockArgument):
+        o = producer_op(x)
+        if o.name not in CASTS + ("arith.mulf",) or o.block != gen.regions[0].blocks[0]:
+            return None
+        parts = [_zero_from(v, gen, d) for v in o.operands]
+        return None if None in parts else [e for p in parts for e in p]
+    if x.owner != gen.regions[0].blocks[0] or x.arg_number >= len(gen.operands) - len(gen.results):
+        return None
+    maps = [AffineMapAttr(m).value for m in ArrayAttr(gen.attributes["indexing_maps"])]
+    axis = next((i for i, e in enumerate(maps[x.arg_number].results)
+                 if isinstance(e, AffineDimExpr) and e.position == d), None)
+    made = producer_op(gen.operands[x.arg_number])
+    if axis is None or made is None:
+        return None
+    if made.name == "linalg.generic" and len(made.results) == 1:
+        out = AffineMapAttr(ArrayAttr(made.attributes["indexing_maps"])[len(made.operands) - 1]).value
+        if any(t != parallel_iterator() for t in ArrayAttr(made.attributes["iterator_types"])):
+            return None
+        last = [o.operation for o in made.regions[0].blocks[0].operations][-1]
+        return _zero_from(last.operands[0], made, out.results[axis].position) \
+            if out.is_permutation else None
+    if made.name != pytorchsim.TransferOp.OPERATION_NAME or not pytorchsim.is_load(made.opview):
+        return None
+    tx = made.opview
+    bounded = int_array(tx.bounded_dims) if tx.bounded_dims is not None else []
+    if axis not in bounded or tx.dyn_pad is not None or tx.pad is None or IntegerAttr(tx.pad).value:
+        return None
+    low, high = list(tx.bounds)[2 * bounded.index(axis):][:2]
+    return [high] if _const_number(low) == 0 else None
 
 
 def producer_op(v):
@@ -283,78 +382,159 @@ def _const_number(v):
     return None
 
 
-def _rewrite_producers_into_reduces(func):
-    """A `linalg.reduce` over the last dim of one input that an all-parallel generic makes and no
-    one else reads becomes one generic: the producer's inputs and maps, the reduce's init, and a
-    body that runs the producer's then combines into the init."""
+def _rewrite_producers_into_reduces(module, func, trimmed=False):
+    """A `linalg.reduce` over one dim of one input that an all-parallel generic makes, as it is or through a
+    `tensor.expand_shape`, and no one else reads becomes one generic over the reduce's dims: the producer's inputs
+    expanded alike, the reduce's init, and a body that runs the producer's then combines into the init."""
     for red in [o for o in walk(func) if name_of(o) == "linalg.reduce"]:
-        fused = _producer_into_reduce(red)
-        if fused is not None:
-            prod = op_of(red.operands[0].owner)
-            for a, b in zip(red.results, fused.results):
-                a.replace_all_uses_with(b)
-            red.erase()
-            prod.erase()
+        _producer_into_reduce(module, red, trimmed)
 
 
-def _producer_into_reduce(red):
+def _producer_into_reduce(module, red, trimmed):
+    """`red` fused with its producer, or None where it is not. Until the tiles are `trimmed`, a producer behind an
+    expand_shape that reads its indices stays: its masks say how far the tile is read, along the tile's own axes."""
     from mlir.ir import (
         AffineDimExpr, AffineMap, AffineMapAttr, ArrayAttr, Attribute, DenseI32ArrayAttr, InsertionPoint,
-        Operation, RankedTensorType)
+        IntegerAttr, Operation, RankedTensorType)
     if len(red.operands) != 2 or len(red.results) != 1:
         return None
     src, init = red.operands
-    prod = op_of(getattr(src, "owner", None))
+    view = op_of(getattr(src, "owner", None))
+    view = view if name_of(view) == "tensor.expand_shape" else None
+    tile = view.operands[0] if view else src
+    prod = op_of(getattr(tile, "owner", None))
     if name_of(prod) != "linalg.generic" or len(prod.results) != 1 \
-            or len(list(src.uses)) != 1:
+            or len(list(src.uses)) != 1 or len(list(tile.uses)) != 1:
         return None
     rank = rank_of(src)
     dims = list(int_array(red.attributes["dimensions"]))
-    if dims != [rank - 1] or folds_lanes(red):
+    if len(dims) != 1 or folds_lanes(red):
         return None
+    if view:
+        prod = _with_its_masks(lambda: op_of(view.operands[0].owner))
     if any(t != parallel_iterator() for t in ArrayAttr(prod.attributes["iterator_types"])):
         return None
     maps = [AffineMapAttr(m).value for m in ArrayAttr(prod.attributes["indexing_maps"])]
-    if maps[-1] != AffineMap.get_identity(rank):
+    if not maps[-1].is_permutation:
         return None
     n_in = len(prod.operands) - 1
     pbody, rbody = prod.regions[0].blocks[0], red.regions[0].blocks[0]
     if list(pbody.arguments[n_in].uses):
         return None                     # the producer reads its own init
-    kept = AffineMap.get(rank, 0, [AffineDimExpr.get(d) for d in range(rank - 1)])
+    steps = [x.operation for x in pbody.operations]
+    if view and not trimmed and any(o.name == "linalg.index" for o in steps):
+        return None
+    shape = list(RankedTensorType(src.type).shape)
+    groups = reassoc_groups(view) if view else [[i] for i in range(rank)]
+    if view and (any(n < 0 for n in shape) or _splits_off_the_lanes(module, groups[0], shape)):
+        return None
+    axis_of = {AffineDimExpr(e).position: a for a, e in enumerate(maps[-1].results)}
+    by_dim = [groups[axis_of[d]] for d in range(len(groups))]
+    reads = [_read_through(v, m, by_dim, shape) for v, m in zip(prod.operands[:n_in], maps)]
+    if None in reads:
+        return None
+    kept = AffineMap.get(rank, 0, [AffineDimExpr.get(d) for d in range(rank) if d != dims[0]])
     out_ty = RankedTensorType(red.results[0].type)
     with InsertionPoint(red):
+        ins = [_expanded(v, sizes) for v, _, sizes in reads]
         gen = Operation.create(
-            "linalg.generic", results=[out_ty], operands=list(prod.operands[:n_in]) + [init],
+            "linalg.generic", results=[out_ty], operands=ins + [init],
             attributes={
-                "indexing_maps": ArrayAttr.get([AffineMapAttr.get(m) for m in maps[:n_in]]
-                                               + [AffineMapAttr.get(kept)]),
+                "indexing_maps": ArrayAttr.get([AffineMapAttr.get(m) for m in [m for _, m, _ in reads] + [kept]]),
                 "iterator_types": ArrayAttr.get(
-                    [parallel_iterator()] * (rank - 1)
-                    + [Attribute.parse("#linalg.iterator_type<reduction>")]),
+                    [Attribute.parse("#linalg.iterator_type<reduction>") if d == dims[0]
+                     else parallel_iterator() for d in range(rank)]),
                 "operandSegmentSizes": DenseI32ArrayAttr.get([n_in, 1])},
             regions=1, loc=red.location)
     blk = gen.regions[0].blocks.append(*[a.type for a in pbody.arguments[:n_in]],
                                        out_ty.element_type)
     env = dict(zip(list(pbody.arguments[:n_in]), list(blk.arguments[:n_in])))
     with InsertionPoint(blk):
-        for inner in pbody.operations:
-            o = inner.operation
+        for o in steps:
             if o.name == "linalg.yield":
                 env[rbody.arguments[0]] = env.get(o.operands[0], o.operands[0])
                 env[rbody.arguments[1]] = blk.arguments[n_in]
                 break
+            if o.name == "linalg.index":
+                group = by_dim[IntegerAttr(o.attributes["dim"]).value]
+                env[o.results[0]] = _collapsed_index(group, shape, group == groups[0])
+                continue
             new = Operation.create(o.name, results=[r.type for r in o.results],
                                    operands=[env.get(v, v) for v in o.operands],
                                    attributes=dict(o.attributes.items()), loc=o.location)
             env.update(zip(o.results, new.results))
-        for inner in rbody.operations:
-            o = inner.operation
-            new = Operation.create(o.name, results=[r.type for r in o.results],
-                                   operands=[env.get(v, v) for v in o.operands],
-                                   attributes=dict(o.attributes.items()), loc=o.location)
-            env.update(zip(o.results, new.results))
+        Operation.create("linalg.yield", operands=_inline_body(rbody, env))
+    for a, b in zip(red.results, gen.results):
+        a.replace_all_uses_with(b)
+    own = prod.operands[n_in]
+    red.erase()
+    if view:
+        view.erase()
+    prod.erase()
+    if _is_empty(own) and not list(own.uses):
+        op_of(own.owner).erase()
     return gen
+
+
+def _read_through(v, m, groups, shape):
+    """(`v`, its map, the extents each axis of it splits into) once each dim d of the generic that reads `v` through `m`
+    is the dims `groups[d]` of extents `shape`; None where `m` reads an axis by anything but a dim or a constant."""
+    from mlir.ir import AffineConstantExpr, AffineDimExpr, AffineMap, RankedTensorType
+    exprs, sizes = [], []
+    for n, e in zip(RankedTensorType(v.type).shape, m.results):
+        if isinstance(e, AffineDimExpr):
+            exprs += [AffineDimExpr.get(d) for d in groups[e.position]]
+            sizes.append([shape[d] for d in groups[e.position]])
+        elif isinstance(e, AffineConstantExpr):
+            exprs.append(e)
+            sizes.append([n])
+        else:
+            return None
+    return v, AffineMap.get(len(shape), 0, exprs), sizes
+
+
+def _expanded(v, sizes):
+    """`v` with axis i split into the extents sizes[i], by a tensor.expand_shape; `v` itself when none splits."""
+    from mlir.ir import (
+        ArrayAttr, DenseI64ArrayAttr, IntegerAttr, IntegerType, Operation, RankedTensorType)
+    if all(len(g) == 1 for g in sizes):
+        return v
+    t = RankedTensorType(v.type)
+    flat = [n for g in sizes for n in g]
+    i64 = IntegerType.get_signless(64)
+    at, reassoc = 0, []
+    for g in sizes:
+        reassoc.append(ArrayAttr.get([IntegerAttr.get(i64, at + k) for k in range(len(g))]))
+        at += len(g)
+    return Operation.create(
+        "tensor.expand_shape", results=[RankedTensorType.get(flat, t.element_type, t.encoding)], operands=[v],
+        attributes={"reassociation": ArrayAttr.get(reassoc), "static_output_shape": DenseI64ArrayAttr.get(flat)}
+    ).results[0]
+
+
+def _splits_off_the_lanes(module, group, shape):
+    """Whether `group`, the dims a tile's axis 0 is expanded into, splits it at other than the lanes: the index
+    along the axis is then not known."""
+    big = [d for d in group if shape[d] != 1]
+    return len(big) > 1 and shape[big[0]] != lanes_of_module(module)
+
+
+def _collapsed_index(group, shape, on_lanes):
+    """The index along a dim the fused dims `group` of extents `shape` collapse to: their row-major sum, but on a
+    tile's axis 0 (`on_lanes`) the first non-unit one is the lane, the minor one, and the rest the lane round."""
+    from mlir.dialects import arith
+    from mlir.ir import IndexType, IntegerAttr, IntegerType, Operation
+    i64 = IntegerType.get_signless(64)
+    total, stride = None, 1
+    big = [d for d in group if shape[d] != 1]
+    for d in reversed(big[1:] + big[:1] if on_lanes else big):
+        at = Operation.create("linalg.index", results=[IndexType.get()],
+                              attributes={"dim": IntegerAttr.get(i64, d)}).results[0]
+        if stride != 1:
+            at = arith.MulIOp(at, arith.ConstantOp(IndexType.get(), stride).result).result
+        total = at if total is None else arith.AddIOp(total, at).result
+        stride *= shape[d]
+    return arith.ConstantOp(IndexType.get(), 0).result if total is None else total
 
 
 def _rewrite_sibling_reduces(func):
@@ -477,13 +657,16 @@ def _is_parallel_maker(op):
 
 
 def _dominates(v, op):
-    """`v` is available where `op` is: a value of an earlier op of its block, or an argument of a
-    block that holds it."""
+    """`v` is available where `op` is: a value of an earlier op of a block that holds it, or an
+    argument of one."""
     owner = getattr(v, "owner", None)
     blk = op.operation.block
     if hasattr(owner, "name") or hasattr(owner, "operation"):
         o = op_of(owner)
-        return o.operation.block == blk and o.operation.is_before_in_block(op.operation)
+        at = op.operation
+        while at is not None and at.block != o.operation.block:
+            at = at.parent if at.parent is not None and at.parent.name != "builtin.module" else None
+        return at is not None and at != o.operation and o.operation.is_before_in_block(at)
     b = blk
     while b is not None:
         if b == owner:
