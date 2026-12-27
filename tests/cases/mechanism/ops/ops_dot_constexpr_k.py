@@ -21,7 +21,7 @@ unit is float throughout, so that file is refused for a different reason.
 WHAT `expect_ir` PINS, AND WHY IT IS HERE. The array's whole vocabulary, spelt as
 the `vcix.*` DIALECT ops of the matrix unit, each a group of four registers (bf16 rows, two to
 a word): 6 `vcix.iv` (four vmatpush of B's 32 rows and the zeros under them, with no vmatprep, B having no upper
-N tile; one vmatmul of A after its vmatprep), three `vcix.v.i` read a vector back -- the pops of the lower half of
+N tile; one vmatmul of A after its vmatprep), two `vcix.v.i` read a vector back -- the pop of the 32 rows of the lower half of
 the columns (B is no wider than the lanes, so its vmatmul leaves no upper half) and the lane index, which is the
 same instruction. Spelt instead as an `llvm.call_intrinsic` naming
 `llvm.riscv.sf.vc.*.se` -- which is what this backend emitted while the fork's ops
@@ -87,6 +87,6 @@ SPEC = KernelSpec(
           Arg("o", OUT, "float32", (M * M,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
     expect_ir={"passes/1-frontend/05-layouts.mlir": {"ttg.dot_op": 0},
-               "4-codegen.mlir": {"vcix.iv": 6, "vcix.v.i": 3}},
+               "4-codegen.mlir": {"vcix.iv": 6, "vcix.v.i": 2}},
     expect_ir_on={"tpuv3": {"4-codegen.mlir": {"vcix.iv": 5, "vcix.v.i": 3}}},
 )

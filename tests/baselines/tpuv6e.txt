@@ -845,6 +845,7 @@ PASS  tests/passes/side_effect_resource_identity_cases.py            pass cases
 PASS  tests/passes/spad_alloc_lifetimes_cases.py                     pass cases
 PASS  tests/passes/spad_containment_cases.py                         pass cases
 PASS  tests/passes/spad_poison_cases.py                              pass cases
+PASS  tests/passes/split_groups_cases.py                             pass cases
 PASS  tests/passes/strided_spad_pointer_cases.py                     pass cases
 PASS  tests/passes/target_cases.py                                   pass cases
 PASS  tests/passes/transfer_wait_cases.py                            pass cases

@@ -25,6 +25,7 @@ def run(module, *, vlen, lmul, **_opts):
     """Per function: each marked loop's width chosen and applied, scalar
     transcendentals reissued, then the lane loops and the marks taken off."""
     from mlir.ir import Location
+    from .lower_math import trips_overlap
 
     loc = Location.unknown()
     with loc:
@@ -32,7 +33,8 @@ def run(module, *, vlen, lmul, **_opts):
             _mask_folded_values(func)
             for w in _choose_widths(func, vlen, lmul):
                 _apply_width(w)
-                _split_accumulators(w, vlen)
+                if not trips_overlap(w.lp):     # there the scheduler overlaps the trips themselves
+                    _split_accumulators(w, vlen)
             _rewrite_scalar_transcendentals(func, loc)
             _remove_lane_loops(func)
             _remove_consumed_marks(func)
@@ -210,6 +212,14 @@ def _loop_lmul(lp, lmul):
     return got
 
 
+def _carried_elements(lp, vlen, step):
+    """The most elements a trip of `lp` takes for what it carries to be on no more registers than lower_math.carried_lmul, its step
+    when nothing bounds them."""
+    from .lower_math import carried_lmul
+    most, bits = carried_lmul(lp), max((elem_bits(got[1]) for got in map(get_vector, lp.results) if got), default=0)
+    return vlen * most // bits if most and bits else step
+
+
 def _register_bound(lp, vlen, widest, step):
     """The widest LMUL of GROUPS at which what `lp`'s body keeps live at once (registers_live, each
     value as many elements as that LMUL gives the loop's widest, at most its step) fits the register
@@ -235,10 +245,10 @@ def _from_scalars(v):
 
 
 def _choose_widths(func, vlen, lmul):
-    """Each marked loop's width: the fewest trips at most its cap (its LMUL, _loop_lmul, and its
-    register bound, _register_bound), a width dividing its step when one gives them, else the cap and the remainder
-    one tail trip (_apply_width); one loop at a width dividing its step where it reads whole pops of a dot's result,
-    which the matmul lowering then hands it at its pops."""
+    """Each marked loop's width: the fewest trips at most its cap (its LMUL, _loop_lmul, its register
+    bound, _register_bound, and what it carries, _carried_elements), a width dividing its step when one
+    gives them, else the cap and the remainder one tail trip (_apply_width); one loop at a width dividing its step
+    where it reads whole pops of a dot's result, which the matmul lowering then hands it at its pops."""
     from mlir.ir import IntegerAttr
     widths, dots = [], _get_dot_rows(func, vlen)
     for lp in [o for o in walk(func.operation)
@@ -249,7 +259,7 @@ def _choose_widths(func, vlen, lmul):
         if not widest:
             continue
         bound = min(_loop_lmul(lp, lmul), _register_bound(lp, vlen, widest, step))
-        cap = max(1, (vlen * bound) // widest)
+        cap = max(1, min((vlen * bound) // widest, _carried_elements(lp, vlen, step)))
         v = max(d for d in range(1, min(step, cap) + 1) if step % d == 0)
         if -(-step // v) > -(-step // cap):
             rows = _get_read_rows(body, dots)

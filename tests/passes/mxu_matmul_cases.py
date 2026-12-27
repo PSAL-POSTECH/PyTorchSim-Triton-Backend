@@ -23,6 +23,8 @@ from pytorchsim_triton_compiler.support import matmul  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_dot as mxu_pass  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import schedule_unit_instructions  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_lane_id  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu.generic_sched.scheduler import issue_model  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu.generic_sched.split_groups import arithmetic_group  # noqa: E402
 from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
 CASES_DIR = os.path.join(ROOT, "tests", "cases", "mechanism")
@@ -54,6 +56,7 @@ SHARED_B_UNEQUAL = os.path.join(CASES_DIR, "tile", "tile_gemm_two_dots_one_b_une
 # bf16, K = 384 walked in blocks of 128 (acc += dot), N = 384 in a block of 512, cast after the loop
 K_LOOP = os.path.join(CASES_DIR, "tile", "tile_gemm_k_loop_masked_n.py")
 FEW = os.path.join(CASES_DIR, "tile", "tile_gemm_streamed_few_inputs.py")  # bf16 M 32, K 2048
+STREAMED = os.path.join(CASES_DIR, "tile", "tile_gemm_streamed_bf16.py")  # bf16, M = N = K = 512
 # Causal flash attention: QK^T's mask and row max walk at its pops, then P V
 ONE_PANEL = os.path.join(CASES_DIR, "tile", "tile_gemm_one_panel_on_two_arrays.py")        # bf16 M 512, N 128, K 128
 THREE_PANELS = os.path.join(CASES_DIR, "tile", "tile_gemm_three_panels_on_two_arrays.py")  # bf16 M 1024, N 128, K 768
@@ -137,8 +140,8 @@ def a_bf16_dot_of_k_128_stages_the_first_half_and_latches_once():
     vmatprep, N having no upper tile. K walks two blocks, peeled into two dots (_peel_k_loops); M = 128 is one
     input a dot, which latches.
 
-    Its 128 rows are two pops of 64 of the lower half of the columns: N is no wider than the lanes, so its
-    vmatmul leaves no upper half and none is popped."""
+    Its 128 rows are four pops of 32, the registers the vector ALU takes in a cycle, of the lower half of the
+    columns: N is no wider than the lanes, so its vmatmul leaves no upper half and none is popped."""
     dumps, ops, _, names, _, _ = _lowered(BF16, MXU)
     assert any(n.endswith(f"{dump_name(mxu_pass)}.mlir") for n in dumps), dumps
     count = collections.Counter(ops)
@@ -147,7 +150,7 @@ def a_bf16_dot_of_k_128_stages_the_first_half_and_latches_once():
     assert not any(name == PUSH and second for name, _, second in ops), count
     assert count[(PREP, bf16, True)] == dots, count
     assert count[(MATMUL, bf16, True)] == dots and count[(MATMUL, bf16, False)] == 0, count
-    assert count[(POP, 0, False)] == 2 * dots and count[(POP, 0, True)] == 0, count
+    assert count[(POP, 0, False)] == 4 * dots and count[(POP, 0, True)] == 0, count
     assert "vcix.i" not in names, "a compute marker on the matrix unit"
 
 
@@ -157,7 +160,8 @@ def an_operand_of_one_register_takes_no_vmatprep_and_no_upper_half():
     count = collections.Counter(ops)
     dots, bf16 = 2, mxu_pass.FORMAT_BF16
     assert count[(PUSH, bf16, False)] == dots and count[(MATMUL, bf16, True)] == dots, count
-    assert count[(POP, 0, False)] == 2 * dots, count
+    # 128 rows, 16 a pop: the two registers its vector ALU takes in a cycle
+    assert count[(POP, 0, False)] == 8 * dots, count
     for kernel in (BF16, WIDE):
         _, unit, _, _, _, _ = _lowered(kernel, V3)
         assert unit and not any(name == PREP for name, _, _ in unit), unit
@@ -255,7 +259,7 @@ def a_panel_stages_its_first_half_then_its_second_and_the_next_vmatmul_latches()
     pushes as the dot's group holds rows (_push_rows). In the order the
     program runs, the pushes before each latching vmatmul since the one before are a panel whole,
     its first half then its second, and only a panel's first vmatmul latches."""
-    group, = _widths(WIDE)
+    (group, _), = _lmuls(WIDE)
     per = _target.load(MXU).vector_lanes // _push_rows(group, 2)
     pushes, latched, computed = [], 0, 0
     bf16 = mxu_pass.FORMAT_BF16
@@ -389,12 +393,12 @@ def an_m_short_of_a_register_pushes_zero_words_and_writes_only_its_rows():
 
 
 def the_rows_past_m_are_popped_and_dropped():
-    """bf16 M = 8 of a register's 16, N = 64 of a lane tile: each input is two pops (two registers
-    of f32 rows of the lower columns; no upper half, its vmatmul leaving none) and one of them --
-    rows 0..7 -- is written."""
+    """bf16 M = 8 of a register's 16, N = 64 of a lane tile: each input's sixteen rows are popped (of the lower
+    columns; no upper half, its vmatmul leaving none) and rows 0..7 alone are written."""
     units, writes, _ = _after_mxu(SHORT_BF16)
-    pops = sum(1 for name, _ in units if name == POP)
-    assert pops and pops == 2 * len(writes), (pops, writes)
+    inputs = sum(1 for name, _ in units if name == MATMUL)
+    assert inputs and sum(1 for name, _ in units if name == POP) == inputs, units
+    assert writes == [((8,), True)] * inputs, writes
 
 
 def one_row_is_refused_and_a_one_word_tail_is_taken():
@@ -495,7 +499,7 @@ def a_dot_that_follows_one_with_the_same_weights_stages_none_again():
     """Two dots in a block with one B, nothing writing it between, each one panel (K = 256 both
     halves, as many pushes as the dots' group holds rows): they are one stream (_groups), so the
     panel is staged and latched once, by the first dot's first input."""
-    group = set(_widths(SHARED_B))
+    group = {w for w, _ in _lmuls(SHARED_B)}
     assert len(group) == 1, group
     _, ops, _, _, _, _ = _lowered(SHARED_B, MXU)
     count = collections.Counter(name for name, _, _ in ops)
@@ -592,9 +596,9 @@ def _push_rows(group, pack):
     return _target.load(MXU).vlen_bits * group // 32 * pack
 
 
-def _widths(kernel, lmul=None):
-    """The LMUL each dot of `kernel` is lowered at (the pass's _group), in program order, over its
-    tpu-legalize-vectors output with the kernel's LMUL `lmul`."""
+def _lmuls(kernel, lmul=None):
+    """The LMUL each dot of `kernel` is lowered at and that of its pops (the pass's _groups_of), in program order, over
+    its tpu-legalize-vectors output with the kernel's LMUL `lmul`."""
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
                         "--workdir", d, "--to", "target-specific"], check=True, capture_output=True,
@@ -607,24 +611,29 @@ def _widths(kernel, lmul=None):
             t = _target.load(MXU)
             queue, _ = mxu_pass._stated(t)
             mxu_pass._peel_k_loops(module)
-            return [mxu_pass._group(o, t.vector_lanes, t.vlen_bits, queue,
-                                    ISA_MAX_LMUL if lmul is None else lmul, mxu_pass._shape(t).registers)
+            return [mxu_pass._groups_of(o, t.vector_lanes, t.vlen_bits, queue, ISA_MAX_LMUL if lmul is None else lmul,
+                                        arithmetic_group(issue_model(t)), mxu_pass._shape(t).registers)
                     for o in walk(module.operation) if o.name in matmul.MATMUL_OPS]
 
 
 def a_dot_s_group_is_the_widest_the_unit_its_m_and_its_epilogue_allow():
-    """A push, an input and a pop take a group of registers: bf16 M = K = 128 eight (128 rows, half
-    the depth); M = 32 two (a wider group's rows past M are zeros); bf16 M = 8 one. Attention's QK^T
-    two: at four its stream's groups and what the mask walk at its pops holds (a row's lane index,
-    64 bits an element, and its running max) pass the vector registers; its P V, whose epilogue is
-    not run at the pops, eight."""
-    for kernel, want in ((BF16, [8, 8]), (FEW, [2]), (SHORT_BF16, [1, 1]), (ROW_FOLD, [2, 8])):
-        got = _widths(kernel)
+    """A push and an input take a group of registers: bf16 M = K = 128 eight (128 rows, half the depth); M = 32
+    two (a wider group's rows past M are zeros); bf16 M = 8 one. Attention's QK^T two: at four its stream's
+    groups and what the mask walk at its pops holds (a row's lane index, 64 bits an element, and its running
+    max) pass the vector registers; its P V, whose epilogue is not run at the pops, eight.
+    A pop takes the four its arithmetic is done with in a cycle, or the input's rows where they are fewer; two
+    where the mask walk runs at it, which does not fit at four. A K and an N of two lane tiles take eight and four
+    too: two inputs and a push of eight registers beside two pops of four are all there are."""
+    for kernel, want in ((BF16, [(8, 4), (8, 4)]), (FEW, [(2, 4)]), (SHORT_BF16, [(1, 2), (1, 2)]), (ROW_FOLD, [(2, 2), (8, 4)]),
+                         (STREAMED, [(8, 4)])):
+        got = _lmuls(kernel)
         assert got == want, (os.path.basename(kernel), got, want)
 
 
 def the_kernel_s_lmul_bounds_every_dot():
-    assert _widths(BF16, lmul=4) == [4, 4]
+    """Breaks if a pop takes the vector ALU's four registers on a machine whose widest group is two."""
+    for lmul in (4, 2):
+        assert _lmuls(BF16, lmul=lmul) == [(lmul, lmul)] * 2, (lmul, _lmuls(BF16, lmul=lmul))
 
 
 CASES = [panels_two_arrays_cannot_share_are_halved_over_their_rows,

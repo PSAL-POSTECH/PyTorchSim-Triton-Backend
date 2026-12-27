@@ -43,6 +43,7 @@ import os
 from .....contract.stop import Reason, Refusal
 from .....dialect.pytorchsim import native
 from .encoding import FIELDS, Encoding, decoded, encoding, find, name_of, values_of
+from . import split_groups
 from .order import SEMAPHORE, STATE_CELL, UNIT, Effects, graph, in_flight_conflicts, merged
 
 LOG = logging.getLogger(__name__)
@@ -61,7 +62,8 @@ amounts, registers and the order placed), to be read offline. Diagnostic only: i
 # ---- the core's timing model ---------------------------------------------------------------------------------
 # One table for every constant of the clock the scheduler keeps. "value": the literal the scheduler uses. These
 # literals are NOT measured: the clock only ranks orders, it times nothing the simulator reports. "machine": the
-# attribute of the machine description that states the value (no literal: the machine always states it).
+# attribute of the machine description that states the value (no literal: the machine always states it). "gem5": the
+# key of its gem5 block, or the keys whose sum the value is.
 CORE = {
     "vector_op":        {"value": 1.0,  "doc": "clock steps of an op with a vector result, or a vector store"},
     "scalar_op":        {"value": 0.25, "doc": "clock steps of any other ordinary op"},
@@ -74,8 +76,9 @@ CORE = {
     "vtype_change":     {"value": 1.0,  "doc": "clock steps a change of vector configuration costs"},
     "vtype_change_loop": {"value": 1.0, "doc": "clock steps a change of vector configuration costs inside a loop "
                                                "that runs more than one trip"},
-    "load_to_use":      {"value": 3.0,  "doc": "clock steps from a vector load's issue to the earliest issue of its "
-                                               "value's use (not measured)"},
+    "load_to_use":      {"gem5": ("vpu_vector_load_store_latency_cycles", "vpu_spad_latency_cycles"), "optional": True,
+                         "doc": "cycles from a vector load's issue to the earliest issue of its value's use: the "
+                                "load unit's latency and the scratchpad's behind it"},
     "vlen_bits":        {"machine": "vlen_bits", "doc": "bits of a vector register"},
     "issue_width":      {"gem5": "vpu_issue_width", "optional": True,
                          "doc": "instructions the core issues a cycle, in order (gem5.vpu_issue_width): stated, the "
@@ -133,7 +136,7 @@ for _stem, _names in {
 # ops that move no data (a register reinterpreted, a shape renamed): no instruction, so no latency, no issue slot and
 # no vector configuration of their own
 UNDEFINED = {"llvm.mlir.poison", "llvm.mlir.undef", "ub.poison"}     # a value of no content: it holds no register
-NO_INSTRUCTION = {"arith.bitcast", "vector.shape_cast", "arith.constant"} | UNDEFINED
+NO_INSTRUCTION = {"arith.bitcast", "vector.bitcast", "vector.shape_cast", "arith.constant"} | UNDEFINED
 
 
 # ---- the in-order issue clock beyond the width: gem5's micro-ops and the vsetvli's stall -----------------------
@@ -229,7 +232,12 @@ def core_model(machine):
         if m is None and k is None:
             values[name], source[name] = e["value"], "table"
             continue
-        got, where = (getattr(machine, m, None), "machine." + m) if m else (g.get(k), "machine.gem5." + k)
+        if m:
+            got, where = getattr(machine, m, None), "machine." + m
+        else:
+            keys = (k,) if isinstance(k, str) else k
+            got, where = [g.get(x) for x in keys], " + ".join("machine.gem5." + x for x in keys)
+            got = None if None in got else sum(got)
         if got is None and e.get("optional"):
             values[name], source[name] = None, "unsaid"
             continue
@@ -878,7 +886,7 @@ def _fact(f):
 class Sched:
     # Fixed limits of the search (implementation limits, not timing values): the most ops a loop's unrolled body
     # may hold, the most a pop-first loop's lag is of its trips (trips // KEEP_DIV).
-    UNROLL_MAX = 6000
+    UNROLL_MAX = 12000
     KEEP_DIV = 4
 
     def __init__(self, subtarget, report):
@@ -975,9 +983,10 @@ class Sched:
 
     @_fact
     def no_instruction(self, op):
-        """Whether `op` is no instruction of the core: it moves no data (NO_INSTRUCTION), or all it does is begin or
-        end buffers' lives, name a buffer, or act on semaphores, transfers in flight and runtime records."""
-        if op.name in NO_INSTRUCTION:
+        """Whether `op` is no instruction of the core: it moves no data (NO_INSTRUCTION, split_groups.same_registers), or
+        all it does is begin or end buffers' lives, name a buffer, or act on semaphores, transfers in flight and
+        runtime records."""
+        if op.name in NO_INSTRUCTION or split_groups.same_registers(op):
             return True
         return not len(op.regions) and self.effects.whole(op).quiet
 
@@ -1052,7 +1061,7 @@ class Sched:
 
     @_fact
     def vtype(self, op):
-        if op.name in NO_INSTRUCTION:
+        if op.name in NO_INSTRUCTION or split_groups.same_registers(op):
             return None         # it moves no data: it asks no vector configuration
         vals = [r.type for r in op.results]
         if op.name == "vector.transfer_write":
@@ -3168,6 +3177,8 @@ class Sched:
         if self.policy != "program":
             self.carry_all(module)
         tick = self.clock("carrying", tick)
+        split = split_groups.run(module, self.vlen, self.issue)
+        tick = self.clock("splitting", tick)
         self.static_vtype_changes = self.count_vtype_changes(module)     # reported; decides nothing
         st = State()
         self.unit_now, self.ustate, self.bind_seen, self.entry_sm = {}, {}, None, {}
@@ -3213,7 +3224,7 @@ class Sched:
             # the placed order failed the check and program order was put back (why), or None
             "fell_back": fell_back, "policy": self.policy,
             "est_cycles": round(st.t, 1), "est_wait": round(st.wait, 1), "est_vset": st.nvset,
-            "peak_live_regs": st.peak, "unrolled": unrolled, "pipelined": list(self.piped),
+            "peak_live_regs": st.peak, "unrolled": unrolled, "pipelined": list(self.piped), "split": split,
             # the declarations as this run read them: the units it met an op of, and the core's timing model
             "units": {u_: {"budget": {res: self.budget(u_, res) for res in self.resources(u_)},
                            "push_sizes": {k[1]: v for k, v in self.push_sizes.items() if k[0] == u_},

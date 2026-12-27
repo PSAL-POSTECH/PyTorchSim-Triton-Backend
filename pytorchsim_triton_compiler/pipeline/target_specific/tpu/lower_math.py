@@ -232,14 +232,47 @@ def max_lmul(loop):
     return eup_lmul(eup_registers(machine.subtarget())) if is_eup_loop(loop) else None
 
 
+def carried_lmul(loop):
+    """The widest LMUL of what a vector loop whose trips the scheduler can overlap (trips_overlap) carries, a sum: what the vector
+    ALU takes in a cycle (split_groups.arithmetic_group), as it stands in registers through all the trips, and wider trips overlap
+    no more. None for another loop."""
+    from ....contract import machine
+    from .generic_sched.scheduler import issue_model
+    from .generic_sched.split_groups import arithmetic_group
+    return arithmetic_group(issue_model(machine.subtarget())) if len(loop.results) and trips_overlap(loop) else None
+
+
 def is_eup_loop(loop):
     """Is `loop` a vector loop whose own body holds an f32 function this lowering sends to the EUP?"""
     from mlir.dialects import affine
     from ....support.vector_loops import VECTOR_LOOP
     if not isinstance(loop.opview, affine.AffineForOp) or VECTOR_LOOP not in loop.attributes:
         return False
-    return any(o.name in SFU_FUNCTIONS and _is_f32_vector(o.results[0].type)
-               for o in loop.regions[0].blocks[0].operations)
+    return any(_goes_to_the_eup(o) for o in loop.regions[0].blocks[0].operations)
+
+
+def _goes_to_the_eup(op):
+    return op.name in SFU_FUNCTIONS and _is_f32_vector(op.results[0].type)
+
+
+def trips_overlap(loop):
+    """Whether `loop` is one through the EUP (is_eup_loop) whose trips the scheduler can overlap: the machine's EUP is declared
+    to it (scheduler.machine_units), and no function in the loop takes what comes of another's result or of the trip before. The
+    unit takes the pushes in program order, trip by trip: where a trip pushes again once it has its first result, the next
+    trip's first push stands behind that wait."""
+    from ....contract import machine
+    from .generic_sched.scheduler import machine_units
+    if not is_eup_loop(loop) or "eup" not in machine_units(machine.subtarget().accel):
+        return False
+    body = loop.regions[0].blocks[0]
+    behind = set(list(body.arguments)[1:])      # what comes of a function's result or of the trip before
+    for o in body.operations:
+        reads = any(v in behind for x in (o, *walk(o)) for v in x.operands)
+        if reads and _goes_to_the_eup(o):
+            return False
+        if reads or _goes_to_the_eup(o):
+            behind.update(o.results)
+    return True
 
 
 def eup_lmul(holds):

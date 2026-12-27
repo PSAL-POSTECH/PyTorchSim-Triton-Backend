@@ -271,7 +271,7 @@ def a_walk_xoring_the_rows_from_another_seed_stays_a_loop_and_says_why():
         k = [x for x in inner.operands].index(seed)
         inner.operands[k] = one
         one.owner.move_before(inner)
-        # At LMUL 1 the pops are a register of the walk's group: narrower than the walk.
+        # At LMUL 1 a pop takes one register, half an input's 16 rows: narrower than the walk.
         lower_dot.run(m, subtarget=machine.subtarget(), lmul=1)
         assert m.operation.verify()
         assert matmul.KEPT_APART in inner.parent.attributes, "the walk is not marked"

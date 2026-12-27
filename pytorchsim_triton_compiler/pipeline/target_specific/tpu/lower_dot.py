@@ -101,10 +101,12 @@ def run(module, *, subtarget, grid=(), lmul=None, **_):
     3. Each run of dots on the same weights (_groups) rewritten as one stream; the fills step 2
        found dead go.
     `grid` is the launch grid, which bounds the program ids a masked load's bounds are made of. A
-    dot's pushes, inputs and pops each take a group of registers (_group): `lmul` is the kernel's
-    LMUL."""
+    dot's inputs and its pops each take a group of registers (_groups_of): at the most the kernel's LMUL,
+    `lmul`, and of a pop what the arithmetic on it is done with in a cycle (split_groups.arithmetic_group)."""
     from ....contract.machine import ISA_MAX_LMUL
     from ....support.ir_utils import walk
+    from .generic_sched.scheduler import issue_model
+    from .generic_sched.split_groups import arithmetic_group
     vectorlane, vlen = subtarget.vector_lanes, subtarget.vlen_bits
     queue_entries, delay = _stated(subtarget)
     shape = _shape(subtarget)
@@ -112,16 +114,17 @@ def run(module, *, subtarget, grid=(), lmul=None, **_):
     dots = [o for o in walk(module.operation) if o.name in mm.MATMUL_OPS]
     hoisted = [_hoist_epilogue_loads(o) for o in dots]
     lmul = ISA_MAX_LMUL if lmul is None else lmul
-    widths = [vlen * _group(o, vectorlane, vlen, queue_entries, lmul, shape.registers) for o in dots]
-    facts = [_facts(o, dots[i - 1] if i else None, vectorlane, w, grid)
-             for i, (o, w) in enumerate(zip(dots, widths))]
+    pop_lmul = arithmetic_group(issue_model(subtarget)) or ISA_MAX_LMUL
+    lmuls = [_groups_of(o, vectorlane, vlen, queue_entries, lmul, pop_lmul, shape.registers) for o in dots]
+    facts = [_facts(o, dots[i - 1] if i else None, vectorlane, vlen * w, grid)
+             for i, (o, (w, _)) in enumerate(zip(dots, lmuls))]
     dead = mxu.dead_initializers([f.init for f in facts if f.init is not None])
     dead += [nest for o, f in zip(dots, facts) for nest in _fills_past_live(o, f.live[1], vectorlane)]
     units = []
     arrays = int(subtarget.cp.get(UNITS_KEY, 1))
-    for o, w, f, h in zip(dots, widths, facts, hoisted):
+    for o, (w, popped), f, h in zip(dots, lmuls, facts, hoisted):
         _refuse_fp8_unstated(subtarget, o)
-        units.append(_prepare(o, vectorlane, w, queue_entries, f, shape.registers, arrays, h))
+        units.append(_prepare(o, vectorlane, vlen * w, vlen * popped, queue_entries, f, shape.registers, arrays, h))
     held = None
     groups, why = _groups(dots, facts, units, dead)
     for group in groups:
@@ -159,38 +162,48 @@ def _walk_batch(u, ip):
     return inner
 
 
-def _group(op, lanes, vlen, queue, lmul, regs):
-    """The LMUL of `op`'s push, input and pop groups: the widest up to `lmul` the unit and M take whose stream fits the
-    vector registers, of those that run the loop after `op` at the pops when any does (one register too)."""
+def _groups_of(op, lanes, vlen, queue, lmul, pop_lmul, regs):
+    """(The LMUL of `op`'s inputs, that of its pops): the widest up to `lmul` the unit and M take whose stream (a tile's
+    inputs, a push as wide, a tile's pops, what the epilogue holds) fits the vector registers, with the widest pops up to `pop_lmul`
+    that take an input's rows in whole parts; a pair the epilogue runs at the pops of first (the loop after `op` in groups of one
+    register too)."""
     from ....contract.machine import ISA_MAX_LMUL, VECTOR_REGISTERS
     A, C = op.operands[0], op.operands[2]
     elt, acc_elt = ir.MemRefType(A.type).element_type, ir.MemRefType(C.type).element_type
     M, N, K = mm.get_mnk(op)
     pack = _operand(op, 0)[1] or 1
+    pop_lmul = min(pop_lmul, lmul)
     upper = regs - 1
-    streams = (1 + upper * (K > lanes)) + (1 + upper * (N > lanes)) + 1
+    staged, taken = (1 + upper * (K > lanes)) + 1, 1 + upper * (N > lanes)
+
+    def with_pops(got):
+        """(got, the LMUL of the pops, whether the epilogue runs at them) for the pops that fit beside groups of `got`."""
+        rows, popped, fits = vlen * got // 32 * pack, min(pop_lmul, got * pack), []
+        while popped >= min(pop_lmul, got):
+            words = vlen * popped // 32
+            g = mxu.Pops(rows, words, ((-(-N // lanes), None, -(-M // rows)), K, M, rows, lanes))
+            walk = mxu.runs_at_pops(op, g, ir.VectorType.get([words], acc_elt))
+            held = got * staged + popped * taken + (0 if walk is None else mxu.registers_at_pops(walk, words, vlen))
+            if held <= VECTOR_REGISTERS and (
+                    walk is None or words * mxu.widest_element_bits(walk) <= vlen * ISA_MAX_LMUL):
+                fits.append((got, popped, walk is not None))
+            popped //= 2
+        return fits
+
     fits = []
     got = lmul
     while got:
-        words = vlen * got // 32
-        rows = words * pack
+        rows = vlen * got // 32 * pack
         if rows <= lanes and rows <= queue and rows // 2 < M:
             try:
                 _refuse(op, M, K, rows, pack, queue, elt, acc_elt)
-                g = mxu.Pops(rows, words, ((-(-N // lanes), None, -(-M // rows)), K, M, rows, lanes))
-                walk = mxu.runs_at_pops(op, g, ir.VectorType.get([words], acc_elt))
-                held = got * streams + (0 if walk is None else mxu.registers_at_pops(walk, words, vlen))
-                if held <= VECTOR_REGISTERS and (
-                        walk is None or words * mxu.widest_element_bits(walk) <= vlen * ISA_MAX_LMUL):
-                    fits.append((got, walk is not None))
+                fits += with_pops(got)
             except mm.ArrayRefusal:
                 pass
         got //= 2
-    with_walk = [w for w, at_pops in fits if at_pops]
-    fits = [f for f in fits if f[0] > 1]
-    if not fits:
-        return 1
-    return with_walk[0] if with_walk and mxu.epilogue_loop(op) is not None else fits[0][0]
+    fits = fits or with_pops(1)
+    with_walk = [f for f in fits if f[2] and (f[0] > 1 or mxu.epilogue_loop(op) is not None)]
+    return (with_walk or fits or [(1, 1, False)])[0][:2]
 
 
 def _groups(dots, facts, units, dead):
@@ -537,10 +550,11 @@ def _batch_of(op, M, K, pack):
     return nb
 
 
-def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
-    """The _Unit `op`'s stream is built from (_build_dot); the loads `hoisted` in front of it go back before
-    the loop after it when that loop does not run at the pops. Short dimensions take the whole last tile, as
-    the v6e pads; lane tiles past the operands' data (facts.live) are not computed."""
+def _prepare(op, lanes, vlen, popped, queue, facts, regs, arrays=1, hoisted=()):
+    """The _Unit `op`'s stream is built from (_build_dot), an input `vlen` bits wide in a lane and a pop `popped`;
+    the loads `hoisted` in front of it go back before the loop after it when that loop does not run at the
+    pops. Short dimensions take the whole last tile, as the v6e pads; lane tiles past the operands' data
+    (facts.live) are not computed."""
     from mlir.dialects import arith
 
     A, B, C = op.operands[0], op.operands[1], op.operands[2]
@@ -564,6 +578,7 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
 
     i32 = ir.IntegerType.get_signless(32)
     word_ty = ir.VectorType.get([words], i32)
+    pop_rows = popped // 32
     inputs = -(-M // rows)
     n_tiles, k_tiles = -(-N // lanes), -(-K // lanes)
     n_live, k_live = facts.live
@@ -571,13 +586,14 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
     k_rows = _tail(K, lanes) if k_live == k_tiles else lanes
     u = _Unit(lanes=lanes, regs=regs, words=words, rows=rows, pack=pack, fmt=fmt, M=M, K=K, N=N, bt=bt,
               k_step=(N if bt else lanes) // pack_b, word=word_ty,
-              acc=ir.VectorType.get([words], acc_elt), inputs=inputs,
+              pop_rows=pop_rows, pop=ir.VectorType.get([pop_rows], i32), acc=ir.VectorType.get([pop_rows], acc_elt), inputs=inputs,
               last_rows=_tail(M, rows), k_rows=k_rows, live=None, batch=_batch_of(op, M, K, pack),
               a_base=None, b_base=None, c_base=None, k_bound=None)
     u.a_ext, u.b_ext, u.c_ext = (u.batch * M // pack, u.batch * K // pack_b, u.batch * M)
     ip = ir.InsertionPoint(op)
     with ip:
         u.rvl = arith.ConstantOp(ir.IntegerType.get_signless(64), a64(words)).result
+        u.pop_rvl = arith.ConstantOp(ir.IntegerType.get_signless(64), a64(pop_rows)).result
         u.zero = arith.ConstantOp(word_ty, ir.DenseElementsAttr.get_splat(
             word_ty, ir.IntegerAttr.get(i32, 0))).result
         u.a, u.b, u.c = (bank_view(x, lanes) for x in (A, B, C))
@@ -607,7 +623,7 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
     u.zero_c = facts.init is not None
     # The epilogue is matched against all of C: past the live N tiles it reads what only stores
     # that bounds those columns away read on (_live_tiles).
-    g = mxu.Pops(rows, words, ((n_tiles, pairs_total, inputs), K, M, rows, lanes))
+    g = mxu.Pops(rows, pop_rows, ((n_tiles, pairs_total, inputs), K, M, rows, lanes))
     u.epi = None
     if u.last_rows == rows and u.batch == 1:
         u.epi = mxu.find_epilogue(op, g, mxu.GemmOperand(u.c, u.acc, u.acc_pad), ip)
@@ -623,6 +639,9 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
     # words, so the casts take no 16-bit vtype and a pop run no vsetvli each way (see _build_pops).
     u.dpack, u.unpacks = None, []
     if u.epi is not None and rows == 2 * words and _ends_in_bf16_cast(u.epi):
+        if pop_rows != words:       # the pack joins two word groups: each pop is one
+            u.pop_rows, u.pop, u.pop_rvl, u.acc = words, word_ty, u.rvl, ir.VectorType.get([words], acc_elt)
+            u.epi = mxu.find_epilogue(op, g._replace(words=words), mxu.GemmOperand(u.c, u.acc, u.acc_pad), ip)
         with ip:
             u.dpack = lib_pack.pack(u.epi.d.value, op)
             u.unpacks = [(loaded, lib_pack.pack(x.value, op)) for loaded, x in mxu.widened_inputs(u.epi)
@@ -1621,7 +1640,7 @@ def _build_input(u, k_tile, m_idx, k_upper, k_rows, latch, m_rows, arrays=(0,)):
 
 
 def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False, array=0):
-    """One vmatmul's rows of `array`, a register of f32 (of an int8 dot, int32) at a time (the lower N tile, then
+    """One vmatmul's rows of `array`, `u.pop_rows` f32 (of an int8 dot, int32) at a time (the lower N tile, then
     the upper at R 2 when the pair has one: else its weights held no upper columns, so its vmatmul left none),
     added into C, the epilogue at the last; rows past `m_rows` are dropped. `dual`: arrays 0 and 1 hold the two K
     pairs' sums, which an int32 vpop adds as it takes them (vpop.add) and singles are popped from each and added
@@ -1630,17 +1649,17 @@ def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False
     int32 = u.fmt == FORMAT_INT8
     pack = last and u.dpack is not None and m_rows == u.rows
     held, widened = {}, {}
-    for row in range(0, u.rows, u.words):
-        live = max(0, min(u.words, m_rows - row))
+    for row in range(0, u.rows, u.pop_rows):
+        live = max(0, min(u.pop_rows, m_rows - row))
         for upper in (False, True)[:u.regs if n_upper else 1]:
             fmt = FORMAT_INT8 if int32 else POP_SINGLES
-            got = bitcast(_on(MxuPopOp(u.word, u.rvl, upper, fmt), array, dual and int32).result, u.acc)
+            got = bitcast(_on(MxuPopOp(u.pop, u.pop_rvl, upper, fmt), array, dual and int32).result, u.acc)
             if dual and not int32:
-                more = bitcast(_on(MxuPopOp(u.word, u.rvl, upper, fmt), 1).result, u.acc)
+                more = bitcast(_on(MxuPopOp(u.pop, u.pop_rvl, upper, fmt), 1).result, u.acc)
                 got = arith.AddFOp(got, more).result
             if not live:
                 continue
-            if live < u.words:
+            if live < u.pop_rows:
                 got = vector.ExtractStridedSliceOp(ir.VectorType.get([live], u.acc.element_type), got,
                                                  [0], [live], [1]).result
             at = _at(n_tile, upper, u.c_ext, m_idx, u.rows, row, u.c_base)
