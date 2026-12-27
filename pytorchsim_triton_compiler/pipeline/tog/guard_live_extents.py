@@ -1,101 +1,74 @@
 """togsim-guard-live-extents: a sized DMA runs under `if` its sizes are positive, a barrier under `if` one of
-its loads ran."""
-from ...support.descriptor import block_within
+its loads ran since the last barrier, whichever loop trips the two are of."""
 from ...support.ir_utils import const_int
 from ...dialect import togsim as ts
 from ...support.ir_utils import attr_i64_array, attr_int, walk_ops
 from .tog_builder import ir
 
 
+def _guard_with_if(op, condition):
+    """`op` moved under `if condition`, made where `op` was; the scf.if."""
+    from mlir.dialects import scf
+    with ir.InsertionPoint(op), ir.Location.unknown():
+        guard = scf.IfOp(condition)
+    with ir.InsertionPoint(guard.then_block), ir.Location.unknown():
+        end = scf.YieldOp([])
+    op.move_before(end.operation)
+    return guard
+
+
 def _guard_live_sizes(block):
-    """A sized DMA runs under `if` its sizes are positive, a barrier under `if` one of its loads ran."""
-    from mlir.dialects import arith, scf
-    idx = ir.IndexType.get()
-    guards = {}
+    """Each DMA whose sizes may be 0 under `if` they are positive; the semaphores the loads among them signal."""
+    from mlir.dialects import arith
+    idx, semaphores = ir.IndexType.get(), set()
     for op in [o.operation for o in walk_ops(block)]:
-        if op.name == ts.DMA and ts.ATTR_DYN_DIMS in op.attributes:
-            dyn = list(op.operands)[2:2 + len(attr_i64_array(op, ts.ATTR_DYN_DIMS))]
-            if all((const_int(e) or 0) > 0 for e in dyn):
-                continue
-            with ir.InsertionPoint(op), ir.Location.unknown():
-                zero = arith.ConstantOp(idx, ir.IntegerAttr.get(idx, 0)).result
-                cond = None
-                for e in dyn:
-                    c = arith.CmpIOp(arith.CmpIPredicate.sgt, e, zero).result
-                    cond = c if cond is None else arith.AndIOp(cond, c).result
-                guard = scf.IfOp(cond)
-            with ir.InsertionPoint(guard.then_block), ir.Location.unknown():
-                scf.YieldOp([])
-            op.move_before(list(guard.then_block.operations)[0])
-            guards[op] = cond
-    for b in dict.fromkeys(o.operation.block for o in walk_ops(block)):
-        _guard_barriers(b, guards)
+        if op.name != ts.DMA or ts.ATTR_DYN_DIMS not in op.attributes:
+            continue
+        dyn = list(op.operands)[2:2 + len(attr_i64_array(op, ts.ATTR_DYN_DIMS))]
+        if all((const_int(e) or 0) > 0 for e in dyn):
+            continue
+        with ir.InsertionPoint(op), ir.Location.unknown():
+            zero = arith.ConstantOp(idx, ir.IntegerAttr.get(idx, 0)).result
+            cond = None
+            for e in dyn:
+                c = arith.CmpIOp(arith.CmpIPredicate.sgt, e, zero).result
+                cond = c if cond is None else arith.AndIOp(cond, c).result
+        _guard_with_if(op, cond)
+        if attr_int(op, ts.ATTR_DIR) == ts.DIR_LOAD:
+            semaphores.add(const_int(op.operands[1]))
+    return semaphores
 
 
-def _nested_ops(op):
-    """Every op inside `op`'s regions, at any depth."""
-    for region in op.regions:
-        for b in region.blocks:
-            for o in b.operations:
-                yield o.operation
-                yield from _nested_ops(o.operation)
+def _guard_barriers(block, semaphores):
+    """Each barrier on one of `semaphores` under `if` its flag, a variable of the program: false at entry, set by
+    each load that runs, cleared by the barrier."""
+    from mlir.dialects import arith
+    i1 = ir.IntegerType.get_signless(1)
+    lvalue = ir.Type.parse("!emitc.lvalue<i1>", block.owner.context)
+    ops = [o.operation for o in walk_ops(block)]
 
+    def assign(flag, value):
+        ir.Operation.create("emitc.assign", results=[], operands=[
+            flag, arith.ConstantOp(i1, ir.IntegerAttr.get(i1, value)).result])
 
-def _hoisted(value, anchor):
-    """`value` as an operand `anchor` may take: itself where its block encloses `anchor`'s, else a copy of the
-    arith ops it comes from, made before `anchor` (a loop's own values are never copied: descriptor.py sizes
-    an async load waited elsewhere only by bounds defined outside the loop)."""
-    owner = value.owner
-    if isinstance(owner, ir.Block) or not owner.operation.name.startswith("arith."):
-        if block_within(anchor.block, owner if isinstance(owner, ir.Block) else owner.operation.block):
-            return value
-        raise RuntimeError(f"a barrier's guard needs {value}, which sits inside the loop its loads run in")
-    if block_within(anchor.block, owner.operation.block):
-        return value
-    operands = [_hoisted(v, anchor) for v in owner.operation.operands]
-    with ir.InsertionPoint(anchor):
-        clone = owner.operation.clone()
-    for i, v in enumerate(operands):
-        clone.operands[i] = v
-    return clone.results[0]
-
-
-def _guard_barriers(block, guards):
-    """Each barrier of `block` whose async loads since the last on its semaphore all run under an
-    `if`, under the disjunction of theirs."""
-    from mlir.dialects import arith, scf
-    pending = []
-
-    def take(semaphore):
-        got = [c for s, c in pending if s == semaphore]
-        pending[:] = [(s, c) for s, c in pending if s != semaphore]
-        return got
-
-    for op in [o.operation for o in block.operations]:
-        dma = op
-        if op.name == "scf.if" and len(op.regions[0].blocks[0].operations) == 2:
-            dma = list(op.regions[0].blocks[0].operations)[0].operation
-        if (dma.name == ts.DMA and attr_int(dma, ts.ATTR_DIR) == ts.DIR_LOAD
-                and ir.BoolAttr(dma.attributes[ts.ATTR_IS_ASYNC]).value):
-            pending.append((dma.operands[1], guards.get(dma)))
-        elif op.name in ("scf.for", "affine.for", "scf.if", "scf.while"):
-            for inner in _nested_ops(op):
-                if (inner.name == ts.DMA and attr_int(inner, ts.ATTR_DIR) == ts.DIR_LOAD
-                        and ir.BoolAttr(inner.attributes[ts.ATTR_IS_ASYNC]).value):
-                    pending.append((inner.operands[1], guards.get(inner)))
-        elif op.name == ts.MEMORY_BAR:
-            conds = take(op.operands[0])
-            if conds and all(c is not None for c in conds):
+    with ir.InsertionPoint.at_block_begin(block), ir.Location.unknown():
+        flags = {s: ir.Operation.create("emitc.variable", results=[lvalue], attributes={
+            "value": ir.IntegerAttr.get(i1, 0)}).results[0] for s in sorted(semaphores)}
+    for op in ops:
+        if op.name == ts.DMA and attr_int(op, ts.ATTR_DIR) == ts.DIR_LOAD:
+            flag = flags.get(const_int(op.operands[1]))
+            if flag is not None:
                 with ir.InsertionPoint(op), ir.Location.unknown():
-                    cond = None
-                    for c in conds:
-                        c = _hoisted(c, op)
-                        cond = c if cond is None else arith.OrIOp(cond, c).result
-                    guard = scf.IfOp(cond)
-                with ir.InsertionPoint(guard.then_block), ir.Location.unknown():
-                    scf.YieldOp([])
-                op.move_before(list(guard.then_block.operations)[0])
+                    assign(flag, 1)
+        elif op.name == ts.MEMORY_BAR and const_int(op.operands[0]) in flags:
+            flag = flags[const_int(op.operands[0])]
+            with ir.InsertionPoint(op), ir.Location.unknown():
+                ran = ir.Operation.create("emitc.load", results=[i1], operands=[flag]).results[0]
+            with ir.InsertionPoint(_guard_with_if(op, ran).then_block.operations[0]), ir.Location.unknown():
+                assign(flag, 0)
 
 
 def run(module, state, **_):
-    _guard_live_sizes(state.block)
+    semaphores = _guard_live_sizes(state.block)
+    if semaphores:
+        _guard_barriers(state.block, semaphores)
