@@ -1,6 +1,7 @@
 // tritongpu-pytorchsim-anchor-layouts: every layout this lane machine fixes, in one place before the one
-// remove-layout-conversions: a dot's and a vcix's operands and result (turned where a reduce wants rows on
-// lanes), a reduce's input off its axis, a long scan's input in lane rows, a reshape's or cat's result.
+// remove-layout-conversions: a scratchpad argument's accesses, a dot's and a vcix's operands and result (turned where
+// a reduce wants rows on lanes), a reduce's input off its axis, a long scan's input in lane rows, a reshape's or
+// cat's result.
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -12,6 +13,7 @@
 #include "PyTorchSim/PyTorchSimOps.h"
 #include "PyTorchSim/PyTorchSimExternDialect.h"
 #include "PyTorchSim/PyTorchSimExternOps.h"
+#include "PyTorchSimExt/ScratchpadArguments.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -465,7 +467,7 @@ bool splitsKeptDimOffPowerOfTwo(Operation *root, RankedTensorType t, int axis) {
 }
 
 // The elements `v`, an index or a pointer tile, steps by along its dim `d`; none where it is no sum of ranges times
-// constants.
+// constants, or a remainder of one that Triton states not to wrap within the dim (tt.contiguity).
 std::optional<int64_t> strideOf(Value v, int d) {
   Operation *def = v.getDefiningOp();
   auto t = dyn_cast<RankedTensorType>(v.getType());
@@ -485,6 +487,11 @@ std::optional<int64_t> strideOf(Value v, int d) {
     auto a = strideOf(def->getOperand(0), d), b = strideOf(def->getOperand(1), d);
     return a && b ? std::optional<int64_t>(*a + *b) : std::nullopt;
   }
+  if (isa<arith::RemSIOp, arith::RemUIOp>(def)) {
+    auto runs = def->getAttrOfType<DenseIntElementsAttr>("tt.contiguity");
+    if (runs && runs.getNumElements() == t.getRank() && runs.getValues<APInt>()[d].getSExtValue() >= t.getShape()[d])
+      return strideOf(def->getOperand(0), d);
+  }
   if (isa<arith::MulIOp>(def))
     for (int c : {0, 1}) {
       Value by = def->getOperand(c);
@@ -497,6 +504,87 @@ std::optional<int64_t> strideOf(Value v, int d) {
         return *x * k.getSplatValue<APInt>().getSExtValue();
     }
   return std::nullopt;
+}
+
+// The length of the last dimension, in memory order, of the tensor the attributes of scratchpad argument `arg` state.
+int64_t columnsOf(BlockArgument arg) {
+  auto func = cast<FunctionOpInterface>(arg.getOwner()->getParentOp());
+  auto sizes = func.getArgAttrOfType<DenseI64ArrayAttr>(arg.getArgNumber(), kSizesAttr);
+  auto strides = func.getArgAttrOfType<DenseI64ArrayAttr>(arg.getArgNumber(), kStridesAttr);
+  for (auto [size, stride] : llvm::zip(sizes.asArrayRef(), strides.asArrayRef()))
+    if (size != 1 && stride == 1)
+      return size;
+  return 1;
+}
+
+// The layout a tile of type `t` at `ptr` has in a scratchpad argument `columns` long in its last dimension
+// (contract.scratchpad.ScratchpadLayout): the bits that step under a lane count of columns over the lanes, a lane's
+// rows first among its registers, then its lane rounds; null where the tile is no view of that layout.
+Attribute scratchpadLayoutOf(RankedTensorType t, Value ptr, int64_t columns, unsigned lanes) {
+  MLIRContext *ctx = t.getContext();
+  int rank = t.getRank();
+  LinearLayout ll = toLinearLayout(t.getShape(), laneLayout(ctx, rank, 0, lanes));
+  auto bases = ll.getBases();
+  auto &lane = bases[StringAttr::get(ctx, "lane")];
+  lane.assign(lane.size(), {std::vector<int32_t>(rank, 0)});
+  SmallVector<std::pair<int64_t, std::vector<int32_t>>> rows, rounds;
+  bool banked = columns == 1;
+  for (int d = 0; d < rank; ++d) {
+    int64_t n = t.getShape()[d];
+    if (n == 1)
+      continue;
+    std::optional<int64_t> step = strideOf(ptr, d);
+    if (!step || *step <= 0 || !llvm::isPowerOf2_64(n))
+      return {};
+    for (int64_t bit = 1; bit < n; bit *= 2) {
+      int64_t at = *step * bit;
+      std::vector<int32_t> base(rank, 0);
+      base[d] = bit;
+      if (at % columns == 0) {
+        rows.push_back({at, base});
+      } else if (at > columns) {
+        return {};
+      } else if (at % lanes == 0) {
+        rounds.push_back({at, base});
+      } else if (at < int64_t(lanes) && llvm::isPowerOf2_64(at) &&
+                 llvm::all_of(lane[llvm::Log2_64(at)], [](int32_t x) { return x == 0; })) {
+        lane[llvm::Log2_64(at)] = base;
+        banked = true;
+      } else {
+        return {};
+      }
+    }
+  }
+  if (!banked)
+    return {};
+  auto steps = [](auto &a, auto &b) { return a.first < b.first; };
+  llvm::stable_sort(rows, steps);
+  llvm::stable_sort(rounds, steps);
+  auto &regs = bases[StringAttr::get(ctx, "register")];
+  regs.clear();
+  for (auto *held : {&rows, &rounds})
+    for (auto &[at, base] : *held)
+      regs.push_back(base);
+  return LinearEncodingAttr::get(ctx, LinearLayout(std::move(bases), ll.getOutDims(), /*requireSurjective=*/true));
+}
+
+// The accesses of a scratchpad argument in the layout the tensor has there, the values they load and store converted
+// from and to it: remove-layout-conversions takes them for anchors. One of no such layout stays as it is, and
+// tts-to-pytorchsim refuses it by name.
+void anchorScratchpadAccess(Operation *op, unsigned lanes) {
+  BlockArgument arg = scratchpadArgumentOf(op);
+  auto load = dyn_cast<LoadOp>(op);
+  Value ptr = arg ? op->getOperand(0) : Value();
+  auto t = dyn_cast_or_null<RankedTensorType>(!arg ? Type() : load ? load.getType() : cast<StoreOp>(op).getValue().getType());
+  Attribute enc = t ? scratchpadLayoutOf(t, ptr, columnsOf(arg), lanes) : Attribute();
+  if (!enc)
+    return;
+  OpBuilder b(op);
+  for (OpOperand &o : op->getOpOperands())
+    if (isa<RankedTensorType>(o.get().getType()))
+      o.set(convertTo(b, op->getLoc(), o.get(), enc));
+  if (load)
+    retypeResult(op, 0, t.cloneWithEncoding(enc));
 }
 
 // XLA's lane dimension of a reduce's operand: the dim its widest load, through elementwise ops, broadcasts and loops,
@@ -888,6 +976,13 @@ public:
       mod.emitError() << "target " << targetDialect << " is no registered target's dialect";
       return signalPassFailure();
     }
+    SmallVector<Operation *> accesses;
+    mod.walk([&](Operation *op) {
+      if (isa<LoadOp, StoreOp>(op))
+        accesses.push_back(op);
+    });
+    for (Operation *op : accesses)
+      anchorScratchpadAccess(op, lanes);
     SmallVector<DotOp> dots;
     SmallVector<ReduceOp> reduces;
     SmallVector<ReshapeOp> reshapes;

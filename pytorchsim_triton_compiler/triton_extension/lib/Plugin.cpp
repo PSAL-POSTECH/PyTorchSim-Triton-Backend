@@ -19,6 +19,7 @@
 #include "PyTorchSimExt/Dialect/TritonStructured/IR/TritonStructuredDialect.h"
 #include "PyTorchSimExt/Dialect/TritonTilingExt/IR/TritonTilingExtDialect.h"
 #include "triton/Tools/PluginUtils.h"
+#include "mlir/AsmParser/AsmParser.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Matchers.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -75,6 +76,37 @@ struct DropOps : public mlir::PassWrapper<DropOps, mlir::OperationPass<mlir::Mod
 
 void addDropOps(mlir::PassManager *pm, const std::vector<std::string> &args) {
   pm->addPass(std::make_unique<DropOps>(args));
+}
+
+// Gives the function's pointer arguments the attributes `args` state, one string an argument in order: the text of a
+// dictionary attribute, empty for an argument that takes none.
+struct AnnotateArguments : public mlir::PassWrapper<AnnotateArguments, mlir::OperationPass<mlir::ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(AnnotateArguments)
+  explicit AnnotateArguments(std::vector<std::string> args) : args(std::move(args)) {}
+  void runOnOperation() override {
+    for (auto func : getOperation().getOps<FuncOp>()) {
+      size_t k = 0;
+      for (mlir::BlockArgument arg : func.getArguments()) {
+        if (!mlir::isa<PointerType>(arg.getType()) || k >= args.size())
+          continue;
+        const std::string &text = args[k++];
+        if (text.empty())
+          continue;
+        auto attrs = mlir::dyn_cast_or_null<mlir::DictionaryAttr>(mlir::parseAttribute(text, &getContext()));
+        if (!attrs) {
+          func.emitError("pytorchsim annotate_arguments: not a dictionary attribute: ") << text;
+          return signalPassFailure();
+        }
+        for (mlir::NamedAttribute a : attrs)
+          func.setArgAttr(arg.getArgNumber(), a.getName(), a.getValue());
+      }
+    }
+  }
+  std::vector<std::string> args;
+};
+
+void addAnnotateArguments(mlir::PassManager *pm, const std::vector<std::string> &args) {
+  pm->addPass(std::make_unique<AnnotateArguments>(args));
 }
 
 void registerNothing() {}
@@ -228,12 +260,13 @@ TRITON_PLUGIN_API plugin::PluginInfo *tritonGetPluginInfo() {
       {"pipeline", "0.1.0", addPipeline, registerAll},
       {"write_generic", "0.1.0", addWriteGeneric, registerNothing},
       {"drop_ops", "0.1.0", addDropOps, registerNothing},
+      {"annotate_arguments", "0.1.0", addAnnotateArguments, registerNothing},
       {"reduce_tensor_assert", "0.1.0", addOne<createPyTorchSimReduceTensorAssert>, registerAll},
   };
   static plugin::DialectInfo dialects[] = {{"pytorchsim", "0.1.0", registerDialects}};
   static plugin::OpInfo ops[] = {{"pytorchsim_vcix", addVcix},
                                  {"pytorchsim_layout_constraint", addLayoutConstraint}};
   static plugin::PluginInfo info = {TRITON_PLUGIN_API_VERSION, "PyTorchSimTritonExt", "0.1.0",
-                                    passes, 7, dialects, 1, ops, 2, TRITON_VERSION};
+                                    passes, 8, dialects, 1, ops, 2, TRITON_VERSION};
   return &info;
 }

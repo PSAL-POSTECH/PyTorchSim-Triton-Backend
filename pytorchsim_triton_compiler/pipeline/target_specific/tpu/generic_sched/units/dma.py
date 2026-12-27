@@ -7,15 +7,11 @@ behind it. A load's data is usable dma_load_ready_cycles after it has all arrive
 requests are out (its dma_store_ready_cycles only keeps the run going). The keys are TOGSim's, read from the machine
 file as TOGSim reads them (0 unsaid).
 
-A transfer of an argument the graph keeps in the scratchpad at no charge (Ctx.kept_on_chip) is none of the engine's:
-the TOG leaves it out, so it holds the engine for nothing and its data is ready when it issues.
-
 The transfers share the DRAM's bandwidth (Subtarget.dram_bytes_per_cycle): one also holds the engine for its bytes over the
 bytes a core cycle, as v6e's compiler counts one (the first's latency, then bytes over HBM bytes a cycle)."""
 
 import math
 
-TRANSFER = "pytorchsim.transfer"
 LOAD_HOLD, LOAD_READY, STORE_HOLD = "dma_load_latency_cycles", "dma_load_ready_cycles", "dma_store_latency_cycles"
 
 
@@ -28,8 +24,6 @@ def _bytes_time(op, c):
 
 
 def _step(op, role, state, tok, c):
-    if c.kept_on_chip(op):
-        return {"state": state}
     under_way = _bytes_time(op, c)
     if c.is_load(op):
         return {"state": state, "use": {"engine": c.machine_key(LOAD_HOLD) + under_way}, "delay": c.machine_key(LOAD_READY)}

@@ -72,14 +72,13 @@ def emit_tog(spec, workdir, manifest, skeleton, pending=None):
     kernel_object.add_artifact(manifest, "tog_so", TOG_SO)
     kernel_object.add_artifact(manifest, "tile_types", TILE_TYPES)
     kernel_object.set_gather_positions(manifest, positions)
-    kernel_object.set_on_chip(manifest, spec.on_chip)
     return so_path, types_path
 
 
-def skeleton(workdir, postvcix, on_chip=(), dump_dir=None, dump=False, when_stamped=None):
-    """The 3-target-specific IR in file `postvcix` through the T layer (Tog.PASSES), moving no argument
-    `on_chip` names, the tile ids stamped into tog-stamped.mlir, when_stamped() called once that is written: (context,
-    module, compute types). With `dump` each pass's IR goes to `dump_dir`."""
+def skeleton(workdir, postvcix, dump_dir=None, dump=False, when_stamped=None):
+    """The 3-target-specific IR in file `postvcix` through the T layer (Tog.PASSES), the tile ids stamped into
+    tog-stamped.mlir, when_stamped() called once that is written: (context, module, compute types). With `dump` each
+    pass's IR goes to `dump_dir`."""
     import pytorchsim_triton_compiler  # noqa: F401
 
     from ..stage import run_passes
@@ -91,7 +90,7 @@ def skeleton(workdir, postvcix, on_chip=(), dump_dir=None, dump=False, when_stam
     ctx.allow_unregistered_dialects = True
     with ctx:
         module = ir.Module.parse(open(postvcix).read(), ctx)
-        state = TogState(machine.subtarget(), on_chip, os.path.join(workdir, STAMPED_MLIR), when_stamped)
+        state = TogState(machine.subtarget(), os.path.join(workdir, STAMPED_MLIR), when_stamped)
         run_passes(module, Tog.PASSES, dict(state=state, subtarget=state.subtarget), stage="tog",
                    artifact=postvcix, dump_dir=dump_dir, dump=dump)
         types = _compute_types(module)
@@ -145,7 +144,7 @@ def main(argv):
         with timer.PROF.stage("tog"):
             manifest = kernel_object.read(args.workdir)
             so, types = emit_tog(spec, args.workdir, manifest, skeleton(
-                args.workdir, kernel_object.artifact(args.workdir, "target_specific_ir", manifest=manifest), spec.on_chip))
+                args.workdir, kernel_object.artifact(args.workdir, "target_specific_ir", manifest=manifest)))
             kernel_object.save(args.workdir, manifest)
             for p in (so, types):
                 print(p)

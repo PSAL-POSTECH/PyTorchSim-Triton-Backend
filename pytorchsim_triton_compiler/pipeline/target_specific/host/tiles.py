@@ -140,11 +140,11 @@ def strided_view(op, mem, indices, vt):
     from mlir.ir import ShapedType
     so = strides_and_offset(mem)
     dyn = ShapedType.get_dynamic_stride_or_offset()
-    if so is None or dyn in list(so[0]) + [so[1]]:
+    if so is None or dyn in so[0]:
         raise NotImplementedError(f"a strided access through a memref with no static layout: {op}")
     count = min(IntegerAttr(op.attributes["count"]).value, vt.shape[0])
     stride = IntegerAttr(op.attributes["stride"]).value
-    off = cst(so[1])
+    off = memref.ExtractStridedMetadataOp(mem).results[1] if so[1] == dyn else cst(so[1])
     for i, st in zip(indices, so[0]):
         off = arith.AddIOp(off, arith.MulIOp(i, cst(st)).result).result
     view_ty = MemRefType.get([count], vt.element_type, Attribute.parse(f"strided<[{stride}], offset: ?>"))

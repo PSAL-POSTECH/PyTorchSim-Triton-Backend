@@ -7,6 +7,7 @@ import shutil
 from ....contract import machine
 from ... import toolchain
 from ....contract import kernel_object
+from ....contract.kernel_spec import SCRATCHPAD
 from ....contract.stage_error import SpadOverflow, StageError
 from ...stage import lapper, run_tool
 from . import dead_stores, lane_moves, order_allocated, pack_conversions, pack_predicates, split_pops
@@ -24,17 +25,17 @@ _LL_VECTOR = re.compile(r"<(\d+) x ([a-z0-9]+)>")
 
 def _refuse_overlap(elf, t, stage):
     """Refuse an ELF the driver cannot lay its memory under: a position-independent one, which the loader may
-    place anywhere, or one with a segment besides .spad and .spadtop in the scratchpad window or the DRAM the
+    place anywhere, or one with a segment besides .spad, .spadargs and .spadtop in the scratchpad window or the DRAM the
     driver maps fixed (address_map) -- whichever libc's start-up was linked in."""
     if not lane_moves.elf_is_executable(elf):
         raise StageError(stage, "the driver is linked position-independent; it is laid at fixed addresses",
                          artifact=elf)
-    scratchpad = (t.spad_vaddr, t.spad_vaddr + t.banked_bytes())
+    bank, top = range(t.spad_vaddr, t.spad_vaddr + t.spad_size), t.spad_vaddr + t.banked_bytes()
     windows = (("the scratchpad window", t.spad_vaddr, t.spad_vaddr + t.banked_bytes()),
                ("the DRAM", t.dram_base, t.dram_base + t.dram_size))
     for lo, memsz in lane_moves.load_segments(elf):
         hi = lo + memsz
-        if lo in scratchpad or lo == hi:
+        if lo in bank or lo == top or lo == hi:
             continue
         for name, a, b in windows:
             if lo < b and a < hi:
@@ -43,14 +44,23 @@ def _refuse_overlap(elf, t, stage):
 
 
 def _verify_scratchpad_budget(ctx, elf, stage, tag):
-    """The ELF's .spad bytes per lane, held to its budget (Subtarget.spad_budget, the double-buffer budget).
-    What every dispatch of its TOG states."""
+    """The ELF's .spad bytes per lane without its scratchpad arguments, which the graph's budget counts, held to the
+    kernel's own (Subtarget.spad_budget, the double-buffer budget), and with them to the lane's scratchpad.
+    (what every dispatch of its TOG states, the arguments' bytes)."""
     t = machine.subtarget()
     spad_size, spad_budget = machine.SPAD_SIZE, t.spad_budget
     from . import reserve_scratchpad
     usage = lane_moves.section_size(elf, reserve_scratchpad.SCRATCHPAD_SECTION)
+    held = lane_moves.section_size(elf, reserve_scratchpad.ARGUMENT_SECTION)
     said = None
-    if usage > spad_size:
+    if held > t.resident_lane_bytes:
+        raise StageError(stage, f"the scratchpad arguments take {held} bytes/lane, over the {t.resident_lane_bytes} a "
+                                f"graph may keep tensors in (Subtarget.resident_lane_bytes)", artifact=elf)
+    if usage + held > spad_size and usage <= spad_budget:
+        budget, said = spad_size - held, (
+            f"scratchpad overflow: the kernel's own tiles take {usage} bytes/lane beside the {held} of its scratchpad "
+            f"arguments, and the device maps {spad_size}. Shrink the tile.")
+    elif usage > spad_size:
         budget, said = spad_size, (
             f"scratchpad overflow: kernel claims {usage} bytes/lane but the device maps "
             f"only {spad_size} (the machine's vpu_spad_size_kb_per_lane). Shrink the tile.")
@@ -72,7 +82,9 @@ def _verify_scratchpad_budget(ctx, elf, stage, tag):
         raise SpadOverflow(stage, said, usage=usage, budget=budget, artifact=elf)
     if usage:
         ctx.log(f"[{tag}] scratchpad: {usage} bytes/lane of {spad_size}")
-    return usage
+    if held:
+        ctx.log(f"[{tag}] scratchpad arguments: {held} bytes/lane")
+    return usage, held
 
 
 def _verify_vector_budget(ctx, ll, stage="codegen"):
@@ -104,7 +116,8 @@ def _verify_vector_budget(ctx, ll, stage="codegen"):
 
 
 def _check_stack_is_allowed(ctx, obj, usage):
-    """The stack must fit above the tiles; it is the deepest frame of `obj`'s .stack_sizes."""
+    """The stack must fit above the tiles and the scratchpad arguments, `usage` bytes a lane; it is the deepest frame
+    of `obj`'s .stack_sizes."""
     depth = max(lane_moves.stack_sizes(obj), default=0)
     if usage + depth > machine.SPAD_SIZE:
         raise StageError(
@@ -180,14 +193,26 @@ def build_elf(ctx, stage, tag, lowered, ll, obj, wrap_c, elf, single_program=Fal
             f"-march={t.gcc_march()}", f"-mabi={t.gcc_mabi()}",
             wrap_c, *wrapper.placement_flags(t), wrapper.PLACEMENT_SOURCE, *runtime, obj, "-o", elf,
             f"-Wl,--section-start={reserve_scratchpad.SCRATCHPAD_SECTION}"
-            f"=0x{t.spad_vaddr:x}",
+            f"=0x{t.spad_vaddr:x}", *_argument_section(ctx, obj, t),
             f"-Wl,--section-start={reserve_scratchpad.SCRATCHPAD_TOP_SECTION}"
             f"=0x{t.spad_vaddr + t.banked_bytes():x}"]
     run_tool(ctx, stage, link)
     _refuse_overlap(elf, t, stage)
 
-    usage = _verify_scratchpad_budget(ctx, elf, stage, tag)
+    usage, held = _verify_scratchpad_budget(ctx, elf, stage, tag)
+    if not single_program:
+        _check_stack_is_allowed(ctx, obj, usage + held)
     return elf, usage
+
+
+def _argument_section(ctx, obj, t):
+    """The link's option that puts the scratchpad arguments' slots behind the tiles of `obj`, on a vector register's
+    boundary, where every slot starts; none for a kernel without one."""
+    from . import reserve_scratchpad
+    if not any(a.memory == SCRATCHPAD for a in getattr(ctx.spec, "args", ())):
+        return []
+    align, size = t.vlen_bits // 8, lane_moves.section_size(obj, reserve_scratchpad.SCRATCHPAD_SECTION)
+    return [f"-Wl,--section-start={reserve_scratchpad.ARGUMENT_SECTION}=0x{t.spad_vaddr + -(-size // align) * align:x}"]
 
 
 def _write_wrapper(ctx, stage, tag, lowered, wrap_c, single_program):
@@ -265,8 +290,6 @@ def build_kernel_object(ctx):
                            lowered=ctx.path("4-codegen.mlir"),
                            ll=ll, obj=obj, wrap_c=wrap_c,
                            elf=ctx.path(f"codegen/{ctx.spec.name}.elf"))
-    _check_stack_is_allowed(ctx, obj, usage)
-
     manifest = kernel_object.write(
         ctx.workdir, ctx.spec, machine.subtarget(),
         kernel_addr=_kernel_addr_range(ctx, elf),

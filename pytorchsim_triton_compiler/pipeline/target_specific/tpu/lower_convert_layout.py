@@ -7,9 +7,10 @@ import math
 
 from ....dialect import pytorchsim
 from .pytorchsim_tpu import XluPopOp, XluPushOp, XluSetPatternOp
-from ....support.bank_layout import bank_view, get_rows_per_lane, is_uniform, lane_size, view_lanes
+from ....support.bank_layout import (
+    bank_view, build_a_scratchpad_alloc, get_rows_per_lane, is_uniform, lane_size, row_major, view_lanes)
 from ....support.layout_convert import kind_of, pairs_of, physical_groups
-from ....support.ir_utils import const_index, elem_bits, funcs, name_of, op_of, transfer_read
+from ....support.ir_utils import const_index, elem_bits, funcs, name_of, op_of, strides_and_offset, transfer_read
 from ....support.ir_utils import transfer_write, walk, zero_of
 from ....support.vcix import bitcast, i64 as a64, word_vector
 from .lower_in_bank import lower_in_bank
@@ -55,6 +56,8 @@ def _rewrite(op, lanes, vlen, per_cycle, cap, queue, lmul, units=1, ahead=1):
     other convert is one move of the cross-lane unit."""
     from ....contract.machine import ISA_MAX_LMUL
     from .xlu import XLU_PERMUTE, choose_mode
+    if not _is_packed(op.operands[1]):
+        _convert_through_a_buffer(op, lanes, vlen)
     if lower_in_bank(op, lanes, ISA_MAX_LMUL * vlen):
         return
     kind = kind_of(op)
@@ -71,6 +74,43 @@ def _rewrite(op, lanes, vlen, per_cycle, cap, queue, lmul, units=1, ahead=1):
         return
     mode, plan = chosen
     _lower_one_xlu_move(op.operation, mode, [tuple(r) for r in plan], lanes, vlen, cap, queue, lmul, units, ahead)
+
+
+def _is_packed(v):
+    """Whether `v` starts at a row known here and a lane's elements of it lie as a buffer of its shape has them."""
+    shape = list(ir.MemRefType(v.type).shape)
+    strides, offset = strides_and_offset(v)
+    return offset != ir.ShapedType.get_dynamic_stride_or_offset() and all(
+        n == 1 or s == packed for n, s, packed in zip(shape, strides, row_major(shape)))
+
+
+def _convert_through_a_buffer(op, lanes, vlen):
+    """`op`, whose destination is a strided view, converts into a buffer of its shape, and each lane copies its rows of
+    that into the view, a register group at a time."""
+    from mlir.dialects import affine
+    from ....contract.machine import ISA_MAX_LMUL
+    func, dst = op.operation, op.operands[1]
+    while name_of(func) != "func.func":
+        func = op_of(func.parent)
+    ty = ir.MemRefType(dst.type)
+    buffer = build_a_scratchpad_alloc(func, list(ty.shape), ty.element_type)
+    op.operation.operands[1] = buffer
+    trips = [-(-ty.shape[0] // lanes), *ty.shape[1:]]
+    run = trips[-1] if len(trips) > 1 and strides_and_offset(dst)[0][-1] == 1 else 1
+    width = math.gcd(run, ISA_MAX_LMUL * vlen // register_bits(ty.element_type))
+    identity = ir.AffineMapAttr.get(ir.AffineMap.get_identity(len(trips)))
+
+    def copy(at):
+        if len(at) == len(trips):
+            row = affine.AffineVectorLoadOp(ir.VectorType.get([width], ty.element_type), buffer, at, identity).result
+            affine.AffineVectorStoreOp(row, dst, at, identity)
+            return
+        loop = affine.AffineForOp(0, trips[len(at)], width if len(at) == len(trips) - 1 else 1)
+        with ir.InsertionPoint(loop.body):
+            copy([*at, loop.induction_variable])
+            affine.AffineYieldOp([])
+    with ir.InsertionPoint.after(op.operation), op.operation.location:
+        copy([])
 
 
 def _move_cost(chosen, src, dst, lanes, moved, per_cycle):

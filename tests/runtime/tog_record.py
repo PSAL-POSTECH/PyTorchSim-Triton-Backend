@@ -328,12 +328,10 @@ def check(workdir):
     bad, notes = [], []
 
     events = record(workdir, kernel_object.shape_args(manifest))
-    every = ir_transfers(workdir) or []
-    chip = kernel_object.on_chip(manifest)
-    chip_args = set(chip["args"])
-    transfers = [t for t in every if t["arg"] not in chip_args]
-    bad += [f"the TOG moves arg {e['arg']}, which the graph keeps on chip" for e in events
-            if e["op"] == "dma" and e["arg"] in chip_args]
+    transfers = ir_transfers(workdir) or []
+    held = {i for i, a in enumerate(args) if a["memory"] == "scratchpad"}
+    bad += [f"the TOG moves arg {e['arg']}, which is in the scratchpad" for e in events
+            if e["op"] == "dma" and e["arg"] in held]
 
     bad += scratchpad_problems(manifest, events, manifest[kernel_object.SCRATCHPAD], "the TOG")
 
@@ -468,7 +466,7 @@ def check(workdir):
     # by decision, so an arg reached only that way is named, not failed.
     scalar = ir_scalar_dram(workdir)
     for i, a in enumerate(args):
-        if i in approximate or i in unjudged or i in chip_args:
+        if i in approximate or i in unjudged or i in held:
             continue
         why = (" -- a scalar DRAM access reaches it, and scalar traffic is not "
                "modelled") if i in scalar else ""

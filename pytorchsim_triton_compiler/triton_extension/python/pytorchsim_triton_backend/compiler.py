@@ -204,10 +204,17 @@ class CPUBackend(BaseBackend):
     @staticmethod
     def rebuild_for(rebuild, spans, scalars):
         """(ELF, kernel object, artifacts) of the kernel `rebuild` (a binary's metadata) for other extents: each
-        tensor's storage span and the values of the scalars its spec states."""
+        tensor's storage span and the values of the scalars its spec states. A tensor of another span is no more of the
+        sizes its spec states, so one in the scratchpad, laid out by them, is refused."""
         spec = json.loads(rebuild["spec"])
         for arg, span in zip(spec["args"], spans):
+            if arg["shape"] == [span]:
+                continue
+            if arg.get("memory") == "scratchpad":
+                raise ValueError(f"a scratchpad argument compiled for {arg['sizes']} is launched with {span} elements")
             arg["shape"] = [span]
+            arg.pop("sizes", None)
+            arg.pop("strides", None)
         spec["extra"]["scalar_values"] = {**spec["extra"].get("scalar_values", {}), **scalars}
         got = {}
         elf = build(rebuild["ttir"], json.dumps(spec), rebuild["tog"], rebuild["target"], False, got,

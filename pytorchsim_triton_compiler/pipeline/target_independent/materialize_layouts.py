@@ -9,6 +9,7 @@ from ...dialect import pytorchsim
 from ...support.bank_layout import is_uniform_shape
 from ...support.indexing_maps import get_kept_axes, maps_of
 from ...support.math_ops import EXTREMES, is_elementwise
+from ...support.scratchpad_arguments import is_scratchpad_access
 from ...support.ir_utils import (
     array_kind,
     FOR_ARGS, FOR_INITS, funcs, get_condition_forwarded, indexing_maps, int_array, is_reshape_shape,
@@ -84,11 +85,12 @@ def _lane_major(bases, shape):
 
 def _is_delinearizable_transfer(op, tile):
     """Can a transfer on `tile` be cut into lanes and depth, a one-dimensional tile's basis elements: not a wrapping
-    or stepping one, its mask on the dim a subview on them or a bound the depth divides."""
+    or stepping one, nor a scratchpad argument's, whose layout is the tensor's; its mask on the dim a subview on them
+    or a bound the depth divides."""
     from mlir.ir import ArrayAttr, IntegerAttr, RankedTensorType
     if name_of(op) != pytorchsim.TransferOp.OPERATION_NAME or tile not in (op.operands[2], *op.results):
         return True
-    if "delinearize" in op.attributes:
+    if "delinearize" in op.attributes or is_scratchpad_access(op):
         return False
     shape = list(RankedTensorType(tile.type).shape)
     dim = max(range(len(shape)), key=lambda d: shape[d])
@@ -1058,7 +1060,7 @@ def _basis_subview(lo, hi, basis):
 
 
 _DIVISOR_GCD = ("arith.addi", "arith.subi", "arith.minsi", "arith.maxsi", "arith.minui", "arith.maxui",
-                "arith.select")
+                "arith.select", "arith.remsi", "arith.remui")
 _DIVISOR_SAME = ("arith.index_cast", "arith.index_castui", "arith.extsi", "arith.extui")
 #: An exact division by a constant, as PtrAnalysis writes when it cuts a wrap walked in whole lane rounds.
 _DIVISOR_QUOTIENT = {"arith.divsi": None, "arith.divui": None, "arith.shrsi": 2, "arith.shrui": 2}
@@ -1066,13 +1068,17 @@ _DIVISOR_QUOTIENT = {"arith.divsi": None, "arith.divui": None, "arith.shrsi": 2,
 
 def _divides(n, v):
     """Whether every value `v` takes is a multiple of `n`, from its producers: a constant, a product,
-    the sums, differences, min, max and selects of multiples, and an exact division of one; a bound a
+    the sums, differences, remainders, min, max and selects of multiples, and an exact division of one; a bound a
     delinearized dim's inner run divides."""
-    return _divisor(v) % n == 0
+    return divisor(v) % n == 0
 
 
-def _divisor(v, depth=0):
+def divisor(v, depth=0):
     """A number every value of `v` is a multiple of (0 for a constant 0, 1 when nothing is known)."""
+    from mlir.ir import BlockArgument
+    loop = op_of(v.owner.owner) if isinstance(v, BlockArgument) else None
+    if name_of(loop) == "scf.for" and v.arg_number == 0 and depth <= 32:
+        return math.gcd(divisor(loop.operands[0], depth + 1), divisor(loop.operands[2], depth + 1))
     o = producer(v)
     nm = name_of(o) if o is not None else None
     if nm == "arith.constant":
@@ -1081,19 +1087,19 @@ def _divisor(v, depth=0):
     if depth > 32:
         return 1
     if nm == "arith.muli":
-        return _divisor(o.operands[0], depth + 1) * _divisor(o.operands[1], depth + 1)
+        return divisor(o.operands[0], depth + 1) * divisor(o.operands[1], depth + 1)
     if nm in _DIVISOR_SAME:
-        return _divisor(o.operands[0], depth + 1)
+        return divisor(o.operands[0], depth + 1)
     if nm in _DIVISOR_GCD:
         arms = o.operands[1:] if nm == "arith.select" else o.operands
-        return math.gcd(*(_divisor(x, depth + 1) for x in arms))
+        return math.gcd(*(divisor(x, depth + 1) for x in arms))
     if nm in _DIVISOR_QUOTIENT:
         base = _DIVISOR_QUOTIENT[nm]
         c = _const_int(o.operands[1])
         if c is None or c <= 0:
             return 1
         c = c if base is None else base ** c
-        d = _divisor(o.operands[0], depth + 1)
+        d = divisor(o.operands[0], depth + 1)
         return d // c if d % c == 0 else 1
     return 1
 
@@ -1425,13 +1431,17 @@ def _rewrite_replica_broadcast_op(op):
 
 
 def _build_converted_wide(conv, ty, kept, at):
+    """What `conv` converts to a replica, broadcast into `ty`: from the tile it converts, or from the replica itself
+    where that tile holds its dims in another order than a lane of `ty` does."""
     from mlir.dialects import linalg, tensor
     from mlir.ir import Attribute, DenseI64ArrayAttr, InsertionPoint, RankedTensorType
     x = conv.operands[0]
-    xt = RankedTensorType(x.type)
     real = [d for d in kept if d is not None]
     if real != sorted(real):
         return None
+    if _is_linear_replica(conv.results[0].type) and not _holds_in_order(x.type, ty, kept):
+        x = conv.results[0]
+    xt = RankedTensorType(x.type)
     units = [k for k, d in enumerate(kept) if d is None]
     with InsertionPoint(at):
         if units:
@@ -1456,6 +1466,16 @@ def _build_converted_wide(conv, ty, kept, at):
     with InsertionPoint(blk):
         linalg.YieldOp([blk.arguments[0]])
     return wide.results[0]
+
+
+def _holds_in_order(src, ty, kept):
+    """Whether a lane walks the dims of a tile of type `src`, dim k of it dim kept[k] of `ty`, as one of `ty` does."""
+    from mlir.ir import RankedTensorType
+    orders = [physical_perm(get_bases(RankedTensorType(t).encoding), list(t.shape)) for t in (src, ty)]
+    if any(isinstance(o, str) for o in orders):
+        return True
+    walked = [kept[k] for k in orders[0] if kept[k] is not None and src.shape[k] != 1]
+    return walked == [d for d in orders[1] if d in walked]
 
 
 def _build_reduced_wide(red, ty, kept, at, memo):
@@ -1715,7 +1735,7 @@ def _build_replica_through_collapse(o, ty, kept, at, memo):
 def _build_replicated_load(o, ty, kept, at, memo):
     from mlir.ir import ArrayAttr, DenseI64ArrayAttr, InsertionPoint, IntegerAttr, IntegerType, Operation
     seg = operand_segments(o)
-    if len(o.results) != 1 or any(seg[7:]) or any(
+    if is_scratchpad_access(o) or len(o.results) != 1 or any(seg[7:]) or any(
             a in o.attributes for a in ("dyn_stride_axes", "gather_dim", "chunk_sizes")):
         return None
     masked = [IntegerAttr(a).value for a in ArrayAttr(o.attributes["bounded_dims"])] \
