@@ -86,7 +86,8 @@ struct Block {
              holds = field("holds"), room = field("room"), ahead = field("ahead"), producer = field("producer"),
              amt = field("amt"), regs = field("regs"), asOperand = field("regs_as_operand"), stands = field("stands"),
              escapes = field("escapes"), vt = field("vt"), load = field("load"), store = field("store"),
-             mask = field("mask"), vector = field("vector"), result = field("result"), assoc = field("assoc");
+             mask = field("mask"), apart = field("apart"), vector = field("vector"), result = field("result"),
+             assoc = field("assoc");
     int n = whole(model["n"]);
     m.ops.resize(n);
     for (int i = 0; i < n; ++i) {
@@ -120,6 +121,7 @@ struct Block {
       o.load = truth(load[i]);
       o.store = truth(store[i]);
       o.mask = truth(mask[i]);
+      o.apart = truth(apart[i]);
       o.vector = truth(vector[i]);
       o.result = truth(result[i]);
       o.spanCycles = wholeOr0(spanCycles[i]);

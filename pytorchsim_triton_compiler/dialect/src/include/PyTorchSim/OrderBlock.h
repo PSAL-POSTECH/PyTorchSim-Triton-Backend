@@ -55,6 +55,7 @@ struct BlockOp { // critical.FIELDS
   UnitRole role;
   Life life;
   bool boundary, settles, noinst, constant, async, escapes, load, store, mask, vector, result;
+  bool apart;                             // its result shares no register with its operands
   bool onDemand;                          // its unit's ops are no seeds of the critical order
   int unit;                               // -1: no op of a unit with state
   int spanCycles, microOps, latency, asyncLatency, pushDelay, ahead;
@@ -152,8 +153,8 @@ struct LiveRegisters {
   std::vector<std::pair<int, int>> held; // the values live at the peak, in the order they were made: (op, registers)
 };
 
-// The live registers over `order`, counted as the scheduler's report does: a value holds its register group from its op
-// to its last reader, or to the end when it escapes.
+// The live registers over `order`: a value holds its register group from its op to its last reader, or to the end when
+// it escapes; an op's result takes the place of what it reads last, but for one whose result is apart: it holds both.
 LiveRegisters liveRegisters(const BlockModel &m, const std::vector<int> &order);
 
 // Per pool (the most `order` holds of it, the most it may): the places of every kind -- as many as things of the kind

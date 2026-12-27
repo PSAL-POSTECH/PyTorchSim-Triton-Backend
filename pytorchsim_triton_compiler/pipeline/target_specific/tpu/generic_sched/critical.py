@@ -109,6 +109,7 @@ FIELDS = {
     "vt": "per op: its vector configuration (element bits, registers, elements) or None",
     "load": "per op: a vector load", "store": "per op: a vector store",
     "mask": "per op: its result is a vector mask",
+    "apart": "per op: its result shares no register with its operands (a widening, a gather: RVV lets neither overlap)",
     "assoc": "per op: the class of the reference's accumulation opcodes the op is of (any hashable), else None "
              "[Q 3]; absent: no op is of one",
     "vector": "per op: it is of the vector domain (a vector configuration, a vector result, a unit's instruction)",

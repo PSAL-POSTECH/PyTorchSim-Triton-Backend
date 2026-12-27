@@ -1026,6 +1026,16 @@ class Sched:
             return 0        # rematerialized where used; holds no register across the block
         return sum(self.group_regs((self.vec(r.type) or (0, 0))[1]) for r in op.results)
 
+    def result_apart(self, op):
+        """Whether the vector result of `op` shares no register with its operands: a gather, or a widening of the
+        elements (not of a mask, which is register 0)."""
+        got = [self.vec(r.type) for r in op.results if self.vec(r.type)]
+        if not got or op.name in LOADS or self.no_instruction(op):
+            return False
+        gather = op.name == "vector.shuffle" or (op.name == "llvm.call_intrinsic" and self.ir.StringAttr(
+            op.attributes["intrin"]).value.startswith("llvm.riscv.vrgather"))
+        return gather or any(1 < v[0] < got[0][0] for v in map(self.vec, (x.type for x in op.operands)) if v)
+
     def made_of_constants(self, op):
         """Whether `op` is one instruction that touches nothing and reads constants alone: the register allocator
         makes its value again at a reader instead of keeping it."""
@@ -2802,7 +2812,8 @@ class Sched:
         return (len(o.regions) > 0, self.no_instruction(o), not len(o.operands) and not any(map(is_buffer, types)),
                 (("load" if load else "store") if c_ == "vmem" else c_), self.micro_ops(o), load,
                 {"vt": tuple(vt) if vt else None, "load": load, "store": o.name in self.VMEM and not load,
-                 "mask": any((self.vec(x) or (0,))[0] == 1 for x in types), "result": len(types) > 0,
+                 "mask": any((self.vec(x) or (0,))[0] == 1 for x in types), "apart": self.result_apart(o),
+                 "result": len(types) > 0,
                  "assoc": ACCUMULATES.get(o.name) or (SCALAR_ACCUMULATES.get(o.name) if not vt else None)})
 
     def critical_model(self, ops, st, f, holds):
@@ -2822,8 +2833,8 @@ class Sched:
         m = {k: [None] * n for k in ("kind", "region", "span_cycles", "preds", "reads", "noinst", "const", "cls",
                                      "mops", "lat", "role", "asyn", "async_lat", "push_delay", "holds", "room",
                                      "ahead", "boundary", "completes", "cells", "life", "settles", "regs_as_operand", "stands",
-                                     "producer", "amt", "regs", "escapes", "vt", "load", "store", "mask", "vector",
-                                     "result", "assoc")}
+                                     "producer", "amt", "regs", "escapes", "vt", "load", "store", "mask", "apart",
+                                     "vector", "result", "assoc")}
         for i, o in enumerate(ops):
             r = role.get(i)
             pr = self.pure(o) if not r else None

@@ -2354,7 +2354,7 @@ Ops Ordering::within(const Ops &order, std::vector<int> &cycle) const {
     if (!held[x])
       return RegisterFile::Groups();
     ends.clear();
-    bool apart = merged(x); // an op between two widths, or merged: its result is apart from its operands
+    bool apart = ops[x].apart || merged(x); // or an op between two widths: its result is apart from its operands
     for (int p : g.reads[x])
       if (held[p]) {
         apart |= held[p] != held[x];
@@ -2637,19 +2637,22 @@ LiveRegisters liveRegisters(const BlockModel &m, const std::vector<int> &order) 
     int i = order[k];
     if (has[i])
       live += m.ops[i].registers;
+    int issued = live;
     for (int p : m.ops[i].reads)
       if (!--uses[p] && !m.ops[p].escapes) {
         live -= m.ops[p].registers;
         end[p] = k;
       }
-    hist.push_back(live);
-    out.over += live > m.registers;
-    if (live > out.peak)
-      out.peak = live, out.at = k;
+    if (!m.ops[i].apart)
+      issued = live;
+    hist.push_back(issued);
+    out.over += issued > m.registers;
+    if (issued > out.peak)
+      out.peak = issued, out.at = k;
   }
   for (int k = 0; k < (int)order.size() && k <= out.at; ++k) {
     int i = order[k];
-    if (has[i] && m.ops[i].registers && (end[i] < 0 || end[i] > out.at))
+    if (has[i] && m.ops[i].registers && (end[i] < 0 || end[i] >= out.at + !m.ops[order[out.at]].apart))
       out.held.push_back({i, m.ops[i].registers});
   }
   std::sort(hist.begin(), hist.end());
