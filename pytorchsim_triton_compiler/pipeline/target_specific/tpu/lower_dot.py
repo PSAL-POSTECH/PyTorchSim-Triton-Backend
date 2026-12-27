@@ -1014,7 +1014,8 @@ def _build_dot(us, ip, n_parts, k_parts, inputs, lag, held=None):
                             ahead = (arith.AddIOp(n_tile, const_index(step)).result,) + ahead[1:]
                 _build_pair(us, k_ip, n_tile, n_upper, k_tile, k_upper, k_rows, pl, target,
                             tile_at, not kept and not staged_before, finished, ahead,
-                            staged_before and not kept, step is not None, dual, n_dual)
+                            staged_before and not kept,
+                            None if step is None else (n_ip.block.arguments[0], step), dual, n_dual)
                 q = hi
             before += part_pairs
     def code_of(i):
@@ -1101,7 +1102,7 @@ def _plan_drain(total, lag, per, inputs, short):
 
 
 def _build_pair(us, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, target, tile_at,
-                weights=True, finished=None, ahead=None, staged_rest=False, looped=False, dual=False,
+                weights=True, finished=None, ahead=None, staged_rest=False, trip=None, dual=False,
                 n_dual=False):
     """A panel (unless `weights` is False, the unit holding it from the dot before or the pair
     before; with `staged_rest`, the pairs the pair before did not stage), then the pair's inputs
@@ -1111,8 +1112,8 @@ def _build_pair(us, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, targ
     with no push since the last would take weights of no upper columns, tpu/mxu.hpp); a segment that ends a
     dot's N pair is followed by `finished(ip, back, dot)`. `ahead`, the stream's next panel (_Staging's) or None,
     is staged under these inputs, as the v6e
-    pushes the next tile between the vmatmuls of the one in use (_Staging). `looped`: the pair is a
-    trip of a loop over N pairs, an epilogue row's tile its value (target) rather than a constant. `dual`: the
+    pushes the next tile between the vmatmuls of the one in use (_Staging). `trip`: (the variable, the tiles a
+    trip goes on by) of the loop over N pairs the pair is in, None outside one (_open_rows). `dual`: the
     pair is two K pairs, the first on array 0 and the next on array 1, popped as one sum; `n_dual`: two N
     pairs, each input pushed to both arrays and each array's rows popped to its own columns."""
     from mlir.dialects import arith
@@ -1148,8 +1149,7 @@ def _build_pair(us, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, targ
             if pop.last:
                 p_tile, p_upper, p_dual = tile_at(pop.back)
                 for _, off in _n_offsets(u, p_dual):
-                    _open_rows(us[g_pop], ip, p_tile + off, p_upper,
-                               (lambda b=pop.back, off=off: _plus(target(b)[0], off)) if looped else None)
+                    _open_rows(us[g_pop], ip, p_tile + off, p_upper, trip)
         ends = (finished is not None and pop is not None and pop.last
                 and p_row + (v_hi - v_lo) - 1 == inputs - 1)
         v = v_lo
@@ -1391,20 +1391,22 @@ def _live_lanes(word_ty, rows):
                                            arith.ConstantOp(i32, rows).result).result).result
 
 
-def _open_rows(u, ip, n_tile, upper, tile_value=None):
+def _open_rows(u, ip, n_tile, upper, trip=None):
     """The rows of `u`'s epilogue at N tile `n_tile` (and the one above it with `upper`) opened
-    at `ip`, those not open yet. `tile_value()`, inside a loop over N pairs, makes N tile `n_tile`
-    as that trip's index value, which the rows take in place of the constant."""
-    from mlir.dialects import arith
+    at `ip`, those not open yet. With `trip` (the variable of a loop over N pairs, the tiles a trip
+    goes on by) `n_tile` is the first trip's, and a row's index is made of the variable by an affine
+    map, as the row's own accesses take it."""
+    from mlir.dialects import affine
     if u.epi is None:
         return
     for n in range(n_tile, n_tile + 1 + upper):
         if n not in u.open:
             with ip:
                 at = None
-                if tile_value is not None:
-                    at = tile_value()
-                    at = at if n == n_tile else arith.AddIOp(at, const_index(n - n_tile)).result
+                if trip is not None:
+                    iv, step = trip
+                    row = ir.AffineMap.get(1, 0, [ir.AffineExpr.get_dim(0) * step + n])
+                    at = affine.AffineApplyOp(row, [iv]).result
                 u.open[n] = mxu.open_row(u.epi, n, at)
 
 
