@@ -183,6 +183,9 @@ def _rewrite_implicit_broadcasts(func):
             if dims is None or k >= len(values) or not _has_shape(
                     values[k]):
                 continue
+            if dims and _has_a_layout(values[k]) and _is_one_row(values[k].type, dims) \
+                    and not _is_linear_replica(op.results[0].type):
+                continue
             if dims and any(d is None for d in dims):
                 collapsed = _build_collapsed_units(op, values[k], dims)
                 if collapsed is None:
@@ -233,6 +236,10 @@ def _get_iteration_sizes(op, maps):
             if d is not None and a < len(shape):
                 out.setdefault(d, shape[a])
     return out
+
+
+def _has_a_layout(v):
+    return _is_tensor(v) and v.type.encoding is not None
 
 
 def _has_shape(v):
@@ -400,7 +407,11 @@ def _fold_conversions_of_unlaid_reshapes(module):
 
 
 def _rewrite_replica_broadcasts(module):
-    from mlir.ir import AffineMap, RankedTensorType
+    """A replica a generic reads across the lanes is made in the generic's shape, a copy in each row a lane holds; one
+    row longer than a register group is made once a lane, [1, K], or, where a loop carries it, is the carried value
+    itself, and every row reads it."""
+    from mlir.dialects import tensor
+    from mlir.ir import AffineConstantExpr, AffineDimExpr, AffineMap, InsertionPoint, RankedTensorType
     for func in funcs(module):
         # Named before the first rewrite: erasing a broadcast frees the ops of its body, which walk gives too.
         for name, op in [(name_of(r), op_of(r)) for r in walk(func.operation)
@@ -423,10 +434,19 @@ def _rewrite_replica_broadcasts(module):
                 if not _is_tensor(x) or not _is_linear_replica(x.type):
                     continue
                 kept = _get_map_dims(maps[k])
-                if kept is None:
+                if kept is None or _is_one_row(x.type, kept):
                     continue
                 elt = RankedTensorType(x.type).element_type
-                if not lanes <= set(kept):
+                row = _get_one_row(out_ty, out_bases, kept, elt)
+                got = row and _build_replica_in_shape(x, row, kept, op, {})
+                if row and got is None:
+                    with InsertionPoint(op):
+                        got = tensor.ExpandShapeOp(row, x, [[0, 1]], [], list(row.shape)).result
+                if got is not None:
+                    maps[k] = AffineMap.get(rank, 0, [AffineConstantExpr.get(0) if d in lanes else AffineDimExpr.get(d)
+                                                      for d in range(rank)])
+                    _rewrite_readers_of_a_copy(op, got, maps[k])
+                elif not lanes <= set(kept):
                     ty = RankedTensorType.get(list(out_ty.shape), elt, out_ty.encoding)
                     memo = {}
                     got = _build_replica_in_shape(x, ty, kept, op, memo)
@@ -1341,6 +1361,46 @@ _DELINEARIZE_RULES = {
     "linalg.transpose": _delinearize_transpose,
     "ttg.convert_layout": _delinearize_convert, "scf.for": _delinearize_for,
 }
+
+
+def _get_one_row(out_ty, out_bases, kept, elt):
+    """The type of the one row [1, K] each lane holds of a replica K long that a [rows, K] tile, several rows a lane,
+    reads along every row; None for a mask, which its reader makes itself (fuse-elementwise-ops), and where a row is no
+    longer than a register group of 32-bit elements, whose copies merge into one vector."""
+    from mlir.ir import Attribute, IntegerType, RankedTensorType
+    from ...contract import machine
+    lanes = {d for b in out_bases[1] for d, x in enumerate(b) if x}
+    if elt == IntegerType.get_signless(1) or out_ty.rank != 2 or len(lanes) != 1 or list(kept) != [1 - min(lanes)]:
+        return None
+    lane, shape = min(lanes), list(out_ty.shape)
+    if shape[lane] <= 1 << len(out_bases[1]) or \
+            shape[kept[0]] * 32 <= machine.VLEN_BITS * machine.ISA_MAX_LMUL:
+        return None
+    shape[lane] = 1
+    bases = [list(b) for b in out_bases[0] if not b[lane]], [[0, 0] for _ in out_bases[1]]
+    return RankedTensorType.get(shape, elt, Attribute.parse(spell(bases)))
+
+
+def _is_one_row(ty, kept):
+    """Whether a replica read through dims `kept` is _get_one_row's: its unit axis read at 0."""
+    return _is_linear_replica(ty) and len(kept) == 2 and None in kept and ty.shape[kept.index(None)] == 1 \
+        and ty.shape[1 - kept.index(None)] > 1
+
+
+def _rewrite_readers_of_a_copy(op, row, at):
+    """The generics that read `op`, a generic that only copies `row` through map `at`, read `row` themselves."""
+    from mlir.ir import AffineMap
+    blk = op.regions[0].blocks[0]
+    steps = [o.operation for o in blk.operations]
+    if len(steps) != 1 or steps[0].operands[0] not in list(blk.arguments)[:1] or operand_segments(op)[0] != 1:
+        return
+    for user, k in [(op_of(u.owner), u.operand_number) for u in op.results[0].uses]:
+        maps = indexing_maps(user) if name_of(user) == "linalg.generic" else None
+        if maps is None or k >= operand_segments(user)[0] or maps[k] != AffineMap.get_identity(at.n_dims):
+            continue
+        maps[k] = at
+        user.operands[k] = row
+        set_indexing_maps(user, maps)
 
 
 def _rewrite_replica_broadcast_op(op):

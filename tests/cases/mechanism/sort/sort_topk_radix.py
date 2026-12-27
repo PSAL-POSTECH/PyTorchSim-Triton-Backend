@@ -203,4 +203,5 @@ SPEC = KernelSpec(
     reference=reference,
     make_inputs=make_inputs,
     rtol=1e-6, atol=1e-6,
+    expect_ir_on={"tpuv6e": {"2-target-independent.mlir": {"pytorchsim.convert_layout": 0}}},
 )
