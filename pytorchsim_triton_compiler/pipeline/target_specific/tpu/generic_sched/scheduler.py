@@ -2848,6 +2848,7 @@ class Sched:
             m["vector"][i] = bool(fields["vt"]) or f["regs"][i] > 0 or cls == "unit"
             for k_, v_ in fields.items():
                 m[k_][i] = v_
+        self.put_idle_waits_last(m)
         keys = sorted({(a[0], a[1]) for i in amt for a in amt[i]})
         m.update(f["holdings"])
         m.update(n=n, held0={k_: holds(k_) for k_ in keys}, budget={k_: self.budget(*k_) for k_ in keys},
@@ -2857,6 +2858,21 @@ class Sched:
                  on_demand={u_ for u_, d_ in UNITS.items() if d_["ordering"] == "on_demand"},
                  registers=int(self.core["vector_registers"]), widest_group=self.max_group)
         return m
+
+    @staticmethod
+    def put_idle_waits_last(m):
+        """A wait whose data the core's own ops alone need holds up nothing but the core, which issues nothing while it waits: it
+        comes behind every op before it in program order, so that they are done while its transfers run. One no instruction
+        needs (another such wait is none), a last store's, stands behind them as it is, and gets no edge: it would weigh on
+        their order for nothing."""
+        n = len(m["preds"])
+        needed, starts = [False] * n, [role is not None or bool(asyn) for role, asyn in zip(m["role"], m["asyn"])]
+        for i in reversed(range(n)):
+            for p in m["preds"][i]:
+                needed[p] |= needed[i] or not (m["noinst"][i] or m["settles"][i])
+                starts[p] |= starts[i]
+            if m["settles"][i] and needed[i] and not starts[i]:
+                m["preds"][i] = list(range(i))
 
     def unit_walk_edges(self, ops, order, role, refs, held0):
         """What the units' Steps say of `order` that its model does not hold: the block's unit ops issued in that

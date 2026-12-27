@@ -1,5 +1,6 @@
 """The order generic_sched gives a block (critical.py, OrderBlock.cpp): of stage 2's order and the one within the vector
-registers, the one the core, which issues in order, is done with first, the values its registers do not hold stored and read back.
+registers, the one the core, which issues in order, is done with first, the values its registers do not hold stored and read back;
+and where it puts the wait for a transfer (scheduler.py, Sched.put_idle_waits_last).
     python3 tests/passes/block_order_cases.py        exit 0 iff every case holds"""
 import os
 import sys
@@ -10,6 +11,7 @@ from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 toolchain.ensure_bindings()
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu.generic_sched import critical  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu.generic_sched.scheduler import Sched  # noqa: E402
 
 pytorchsim.register()
 
@@ -41,10 +43,23 @@ def _chains(count, latency):
 def _model(ops):
     fields = {k: [o.get(k, v) for o in ops] for k, v in OP.items()}
     reads = [o.get("reads", []) for o in ops]
-    return dict(fields, n=len(ops), reads=reads, preds=reads, **{k: [[] for _ in ops] for k in LISTS}, held0={}, budget={},
+    preds = [sorted({*r, *o.get("behind", [])}) for r, o in zip(reads, ops)]
+    return dict(fields, n=len(ops), reads=reads, preds=preds, **{k: [o.get(k, []) for o in ops] for k in LISTS}, held0={}, budget={},
                 width=WIDTH, valu=SLOTS["valu"], ports=(SLOTS["load"], SLOTS["store"], 4), mem=None, mem_issue=None,
                 store_buffer=None, vset_cycles=None, on_demand=set(), registers=REGISTERS, widest_group=GROUP, lives=[],
                 amounts={}, pools={})
+
+
+def _next_trips_tile(reader):
+    """A transfer the model gives 10 cycles, eight chains that share nothing with it and take longer, its wait, and `reader`,
+    which comes behind the wait: the model, and where the wait stands."""
+    ops = [{"kind": "access", "cls": "op", "asyn": True, "async_lat": 10, "regs": 0, "result": False, "vt": None, "vector": False}]
+    for _ in range(8):
+        ops += [_load(), {"reads": [len(ops)]}, _store(len(ops) + 1)]
+    wait = len(ops)
+    ops += [{"cls": None, "mops": 1, "regs": 0, "result": False, "vt": None, "vector": False, "settles": True, "behind": [0],
+             "completes": [0]}, dict(reader, behind=[wait])]
+    return _model(ops), wait
 
 
 def _in_order(m, order):
@@ -95,8 +110,42 @@ def stage_2_s_order_stays_when_it_holds_no_more_registers_and_is_no_longer():
     assert over <= REGISTERS and order == placed, f"another order taken, {held} registers held for {over}"
 
 
+def a_wait_only_the_core_s_own_ops_come_behind_is_the_last_of_what_stands_before_it():
+    """Breaks if the core waits for a tile the next trip reads while ops of this trip are left: it issues nothing meanwhile, and
+    how long a transfer takes is known when it runs only."""
+    m, wait = _next_trips_tile(_load())
+    early = critical.block(m).order(critical.settings(), [])["order"].index(wait)
+    Sched.put_idle_waits_last(m)
+    late = critical.block(m).order(critical.settings(), [])["order"].index(wait)
+    assert early < wait, "the wait stands last without the rule: nothing to choose"
+    assert late == wait, f"{wait - late} ops of this trip left at the wait"
+
+
+def a_wait_a_transfer_comes_behind_keeps_its_place():
+    """Breaks if a transfer is started later than it may be: it would run while the core works."""
+    m, wait = _next_trips_tile({"kind": "access", "cls": "op", "asyn": True, "async_lat": 10, "regs": 0, "result": False, "vt": None,
+                                "vector": False})
+    before = [list(p) for p in m["preds"]]
+    Sched.put_idle_waits_last(m)
+    assert m["preds"] == before, f"the wait comes behind {m['preds'][wait]}, not {before[wait]}"
+
+
+def a_wait_no_instruction_needs_gets_no_edge():
+    """Breaks if the wait for a kernel's last store, which only its buffer's release or the wait for another store stands behind,
+    weighs on the order of the ops before it: a short matmul took its first product out before the wait for its next inputs."""
+    release = {"cls": None, "mops": 0, "regs": 0, "result": False, "vt": None, "vector": False, "noinst": True}
+    for behind in (release, dict(release, noinst=False, settles=True)):
+        m, wait = _next_trips_tile(behind)
+        before = [list(p) for p in m["preds"]]
+        Sched.put_idle_waits_last(m)
+        assert m["preds"] == before, f"the wait comes behind {m['preds'][wait]}, not {before[wait]}"
+
+
 CASES = [the_order_within_the_registers_is_taken_when_the_core_is_done_with_it_first,
-         stage_2_s_order_stays_when_it_holds_no_more_registers_and_is_no_longer]
+         stage_2_s_order_stays_when_it_holds_no_more_registers_and_is_no_longer,
+         a_wait_only_the_core_s_own_ops_come_behind_is_the_last_of_what_stands_before_it,
+         a_wait_a_transfer_comes_behind_keeps_its_place,
+         a_wait_no_instruction_needs_gets_no_edge]
 
 
 def main():

@@ -79,7 +79,8 @@ FIELDS = {
     "boundary": "per op: it keeps its place and no op crosses it (unknown effects, a region op)",
     "region": "per op: whether it is a region op (a loop kept in the block)",
     "span_cycles": "per op: for a region op, the cycles it takes (0: not known); 0 for any other",
-    "preds": "per op: every op it depends on (all earlier in program order)",
+    "preds": "per op: every op it depends on (all earlier in program order); of a wait that only the core's own ops come "
+             "behind, every op before it (scheduler.Sched.put_idle_waits_last)",
     "reads": "per op: the ops whose result it reads (a subset of preds)",
     "completes": "per op: the async ops it waits for (a subset of preds): the edges that carry their latency",
     "noinst": "per op: it is no instruction (it moves no data): no slot, no latency, no vector configuration",
