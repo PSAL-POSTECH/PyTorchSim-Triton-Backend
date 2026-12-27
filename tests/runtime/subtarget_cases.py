@@ -28,8 +28,8 @@ class _Linked(Exception):
 
 
 def _build_argv(t, links=None):
-    """The llc and gcc argv build.build_elf spells for `t`, the tools recorded instead of run (llc's halves leave the
-    file the next step reads, empty); the gcc argv whole into `links`."""
+    """The llc and gcc argv build.build_elf spells for `t`, the tools recorded instead of run (each run of llc
+    leaves the file the next step reads, empty); the gcc argv whole into `links`."""
     from pytorchsim_triton_compiler.contract import machine
     from pytorchsim_triton_compiler.pipeline import toolchain
     from pytorchsim_triton_compiler.pipeline.codegen.riscv import build
@@ -42,8 +42,8 @@ def _build_argv(t, links=None):
         if cmd[0] == toolchain.LLC:
             open(cmd[cmd.index("-o") + 1], "w").close()
     saved = (build.run_tool, build.wrapper.find_override, build.wrapper.generate, dict(machine._LAZY),
-             build.lane_moves.refuse_lane_moves, build.order_allocated.order)
-    build.order_allocated.order = lambda mir, subtarget: mir
+             build.lane_moves.refuse_lane_moves, build.addresses_at_readers.rewrite, build.order_allocated.order)
+    build.addresses_at_readers.rewrite = build.order_allocated.order = lambda mir, subtarget: mir
     build.run_tool, build.wrapper.find_override = record, lambda path: None
     build.lane_moves.refuse_lane_moves = lambda obj, stage="codegen": None
     build.wrapper.generate = lambda spec, subtarget, single_program=False, poisoned=False, **_: ""
@@ -62,7 +62,7 @@ def _build_argv(t, links=None):
                 pass
     finally:
         build.run_tool, build.wrapper.find_override, build.wrapper.generate, _, \
-            build.lane_moves.refuse_lane_moves, build.order_allocated.order = saved
+            build.lane_moves.refuse_lane_moves, build.addresses_at_readers.rewrite, build.order_allocated.order = saved
         machine._LAZY.clear()
         machine._LAZY.update(saved[3])
     llc = [c for c in ran if c[0] == toolchain.LLC]
@@ -78,9 +78,9 @@ def _build_takes_isa():
     raw = dict(v6e.as_dict(), isa=[e for e in v6e.isa if e not in ("zvfbfmin", "zvfh")])
     lean = _target.parse(raw, "<no zvfbfmin, no zvfh>")
     (mattr, march), (lean_mattr, lean_march) = _build_argv(v6e), _build_argv(lean)
-    # llc runs in two halves, each told the same machine
-    ok = (mattr == [f"-mattr={v6e.llc_mattr()}"] * 2 and march == [f"-march={v6e.gcc_march()}"]
-          and lean_mattr == [f"-mattr={lean.llc_mattr()}"] * 2
+    # llc runs three times, each told the same machine
+    ok = (mattr == [f"-mattr={v6e.llc_mattr()}"] * 3 and march == [f"-march={v6e.gcc_march()}"]
+          and lean_mattr == [f"-mattr={lean.llc_mattr()}"] * 3
           and lean_march == ["-march=rv64gcv"] and "zvfbfmin" not in lean_mattr[0])
     return ok, {"tpuv6e": [mattr[:1], march], "lean": [lean_mattr[:1], lean_march]}
 

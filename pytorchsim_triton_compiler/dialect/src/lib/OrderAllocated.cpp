@@ -4,61 +4,16 @@
 
 #include <algorithm>
 #include <optional>
-#include <stdexcept>
 
 namespace pytorchsim {
 namespace {
 
 using Live = std::vector<char>; // by register
 
-struct Function {
-  std::vector<MirBlock> blocks;
-  std::vector<std::pair<int, std::vector<std::string_view>>> layout; // (a block's place or -1, the lines before it)
-};
-
 // A core register's number, or -1 for another name.
 int coreRegister(const std::string &name) {
   int64_t n;
   return name.size() > 1 && name[0] == 'x' && name[1] != '-' && readInteger(std::string_view(name).substr(1), n) ? n : -1;
-}
-
-Function readFunction(std::string_view body, MirText &text) {
-  Function out;
-  for (size_t at = 0; at <= body.size();) {
-    std::string_view line = body.substr(at, body.find('\n', at) - at);
-    at += line.size() + 1;
-    if (startsWith(line, "  bb.") && line.size() > 5 && isDigit(line[5])) {
-      size_t end = 5;
-      while (end < line.size() && isDigit(line[end]))
-        ++end;
-      out.layout.push_back({(int)out.blocks.size(), {line}});
-      out.blocks.push_back({std::stoi(std::string(line.substr(5, end - 5))), {}, {}, {}});
-    } else if (out.blocks.empty()) {
-      out.layout.push_back({-1, {line}});
-    } else if (startsWith(line, "    liveins:") || startsWith(line, "    successors:")) {
-      MirBlock &b = out.blocks.back();
-      out.layout.back().second.push_back(line);
-      for (size_t k = line.find('$'); k != std::string_view::npos; k = line.find('$', k + 1)) {
-        size_t end = k + 1;
-        while (end < line.size() && isWord(line[end]))
-          ++end;
-        if (end == k + 1)
-          continue;
-        const std::vector<int> &regs = text.covered(line.substr(k + 1, end - k - 1));
-        b.liveIns.insert(b.liveIns.end(), regs.begin(), regs.end());
-      }
-      for (size_t k = line.find("%bb."); k != std::string_view::npos; k = line.find("%bb.", k + 1)) {
-        size_t end = k + 4;
-        while (end < line.size() && isDigit(line[end]))
-          ++end;
-        if (end > k + 4)
-          b.successors.push_back(std::stoi(std::string(line.substr(k + 4, end - k - 4))));
-      }
-    } else if (startsWith(line, "    ")) {
-      out.blocks.back().instructions.push_back(text.read(line));
-    }
-  }
-  return out;
 }
 
 void put(Live &live, const std::vector<int> &regs, char is = 1) {
@@ -73,42 +28,16 @@ void put(Live &live, const std::vector<int> &regs, char is = 1) {
 // saves, those the rest of the function reads. A caller reads them all, so each is live to a return from where it is
 // read back -- or throughout, on a path the prologue is not on (llc saves only where it must).
 std::vector<Live> liveOut(const std::vector<MirBlock> &blocks, const std::set<int> &saved, int registers) {
-  size_t n = blocks.size();
-  std::unordered_map<int, int> at;
-  for (size_t b = 0; b < n; ++b)
-    at[blocks[b].number] = b;
-  std::vector<std::set<int>> reads(n), defs(n);
-  for (size_t b = 0; b < n; ++b)
-    for (size_t k = blocks[b].instructions.size(); k--;) {
-      const MirInstruction &i = blocks[b].instructions[k];
-      for (int d : i.defs) {
-        reads[b].erase(d);
-        defs[b].insert(d);
-      }
-      for (int u : i.uses)
-        if (saved.count(u))
-          reads[b].insert(u);
-    }
-  std::vector<std::set<int>> entering = reads;
-  auto behind = [&](size_t b) {
-    std::set<int> out;
-    for (int s : blocks[b].successors)
-      out.insert(entering[at.at(s)].begin(), entering[at.at(s)].end());
-    return blocks[b].successors.empty() ? saved : out;
-  };
-  for (bool changes = true; changes;) {
-    changes = false;
-    for (size_t b = n; b--;)
-      for (int r : behind(b))
-        if (!defs[b].count(r))
-          changes |= entering[b].insert(r).second;
-  }
-  std::vector<Live> out(n, Live(registers));
-  for (size_t b = 0; b < n; ++b) {
-    std::set<int> live = behind(b);
-    put(out[b], {live.begin(), live.end()});
-    for (int s : blocks[b].successors)
-      put(out[b], blocks[at.at(s)].liveIns);
+  std::unordered_map<int, const MirBlock *> at;
+  for (const MirBlock &b : blocks)
+    at[b.number] = &b;
+  std::vector<Live> out;
+  for (const std::set<int> &live : readBehind(blocks, saved, saved)) {
+    const MirBlock &b = blocks[out.size()];
+    out.emplace_back(registers);
+    put(out.back(), {live.begin(), live.end()});
+    for (int s : b.successors)
+      put(out.back(), at.at(s)->liveIns);
   }
   return out;
 }
@@ -234,7 +163,7 @@ bool saves(const MirInstruction &i) {
 // The lines of one function's body, each block ordered. A block rematerialize changes is ordered both ways, and is as llc
 // allocated it unless that takes longer.
 std::string orderFunction(std::string_view body, const std::string &name, MirText &text, const CoreIssue &core) {
-  Function f = readFunction(body, text);
+  MirFunction f = readFunction(body, text);
   std::set<int> saved, pointers, made;
   int stack = text.registers("x2");
   for (const MirBlock &b : f.blocks)
@@ -259,66 +188,22 @@ std::string orderFunction(std::string_view body, const std::string &name, MirTex
     orderer.pool.push_back(text.registers(r));
   std::map<int, std::vector<MirInstruction>> remade = rematerialize(text, f.blocks, name, made);
   std::vector<Live> live = liveOut(f.blocks, saved, text.registers.size());
-  std::string out;
-  auto line = [&](std::string_view s) { out.append(s).append("\n"); };
-  for (auto &[at, head] : f.layout) {
-    for (std::string_view s : head)
-      line(s);
-    if (at < 0)
-      continue;
+  return writeFunction(f, [&](int at) {
     MirBlock &b = f.blocks[at];
     auto other = remade.find(b.number);
     auto again = other == remade.end() ? std::nullopt : orderer.order(other->second, live[at], made);
     auto given = orderer.order(b.instructions, live[at], {});
-    for (const std::string &s : (again && again->second < given->second ? again : given)->first)
-      line(s);
-    line("");
-  }
-  if (!out.empty())
-    out.pop_back();
-  return out;
-}
-
-// The name of the last function `s` begins.
-std::string lastName(std::string_view s) {
-  static const std::string_view kName = "name:";
-  for (size_t at = s.rfind(kName); at != std::string_view::npos; at = at ? s.rfind(kName, at - 1) : std::string_view::npos) {
-    if (at && s[at - 1] != '\n')
-      continue;
-    std::string_view line = partition(s.substr(at + kName.size()), "\n").first, name = strip(line);
-    if (startsWith(line, " ") && !name.empty())
-      return std::string(name.substr(0, name.find_first_of(" \t")));
-  }
-  throw std::invalid_argument("a function's body with no name before it");
+    return (again && again->second < given->second ? again : given)->first;
+  });
 }
 
 } // namespace
 
 std::string orderAllocated(const std::string &mir, int vlen, const CoreIssue &core) {
-  static const std::string_view kBody = "body:", kEnd = "\n...";
-  std::string out;
-  out.reserve(mir.size() + mir.size() / 8);
-  std::string_view rest = mir;
-  size_t from = 0; // where the next body may start in `rest`
   MirText text(vlen, core.classes);
-  for (;;) {
-    size_t at = rest.find(kBody, from);
-    if (at == std::string_view::npos)
-      break;
-    size_t end = rest.find_first_not_of(' ', at + kBody.size());
-    if ((at && rest[at - 1] != '\n') || end == at + kBody.size() || rest.substr(end, 2) != "|\n") {
-      from = at + 1;
-      continue;
-    }
-    std::string name = lastName(rest.substr(0, at));
-    out.append(rest.substr(0, at)).append("body:             |\n");
-    rest.remove_prefix(end + 2);
-    size_t stop = std::min(rest.find(kEnd), rest.size());
-    out.append(orderFunction(rest.substr(0, stop), name, text, core));
-    rest.remove_prefix(stop);
-    from = 0;
-  }
-  return out.append(rest);
+  return withBodies(mir, [&](std::string_view body, const std::string &name) {
+    return orderFunction(body, name, text, core);
+  });
 }
 
 } // namespace pytorchsim

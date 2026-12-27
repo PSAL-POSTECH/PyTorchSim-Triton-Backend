@@ -1,8 +1,8 @@
 #include "PyTorchSim/AllocatedMir.h"
 
 #include <algorithm>
-#include <optional>
 #include <regex>
+#include <stdexcept>
 
 namespace pytorchsim {
 
@@ -49,6 +49,11 @@ bool readInteger(std::string_view s, int64_t &value) {
   return true;
 }
 
+int64_t signedBits(__int128 x, int bits) {
+  __int128 half = (__int128)1 << (bits - 1), all = (__int128)1 << bits, m = (x + half) % all;
+  return (int64_t)((m < 0 ? m + all : m) - half);
+}
+
 std::vector<std::string_view> splitOperands(std::string_view s) {
   std::vector<std::string_view> out;
   int depth = 0;
@@ -66,6 +71,13 @@ std::vector<std::string_view> splitOperands(std::string_view s) {
   }
   out.push_back(strip(s.substr(start)));
   return out;
+}
+
+std::vector<std::string_view> operandsOf(const MirInstruction &i) {
+  std::string_view body = partition(i.text, " :: ").first;
+  size_t eq = body.find(" = ");
+  return splitOperands(
+      body.substr(body.find(i.op->name, eq == std::string_view::npos ? 0 : eq + 1) + i.op->name.size()));
 }
 
 // Where the memory operand that starts at the bracket `at` ends, or npos: brackets one deep, and names in backquotes.
@@ -97,15 +109,15 @@ std::vector<std::string_view> memoryOperands(std::string_view s) {
 bool nextRegister(std::string_view text, size_t from, MirRegister &got) {
   static const std::string_view kFlags[] = {"implicit-def", "implicit", "dead",          "killed",  "undef",
                                             "renamable",    "def",      "early-clobber", "internal"};
-  size_t at = from;
-  for (;; ++at) {
-    at = text.find('$', at);
-    if (at == std::string_view::npos)
+  size_t start = from; // a physical register's `$`, or the `%` of a virtual one
+  for (;; ++start) {
+    start = text.find_first_of("$%", start);
+    if (start == std::string_view::npos)
       return false;
-    if (at + 1 < text.size() && isWord(text[at + 1]))
+    if (start + 1 < text.size() && (text[start] == '$' ? isWord(text[start + 1]) : isDigit(text[start + 1])))
       break;
   }
-  size_t end = at + 1, start = at;
+  size_t end = start + 1, at = text[start] == '$' ? end : start;
   while (end < text.size() && isWord(text[end]))
     ++end;
   for (bool more = true; more;) {
@@ -123,7 +135,7 @@ bool nextRegister(std::string_view text, size_t from, MirRegister &got) {
         break;
       }
   }
-  got = {start, at, text.substr(start, at - start), text.substr(at + 1, end - at - 1)};
+  got = {start, at, text.substr(start, at - start), text.substr(at, end - at)};
   return true;
 }
 
@@ -133,7 +145,7 @@ static bool onlyRegisters(std::string_view left) {
     MirRegister r;
     if (!nextRegister(left, at, r) || r.start != at)
       return false;
-    at = r.dollar + 1 + r.name.size();
+    at = std::min(left.find(',', r.end()), left.size()); // behind a virtual one its part and its class
     if (at == left.size())
       return true;
     if (left.substr(at, 2) != ", ")
@@ -427,7 +439,7 @@ MirInstruction MirText::read(std::string_view line) {
   bool frame = end > at && holds(right.substr(0, at), "frame-"), wide = false;
   for (std::string_view side : {left, right}) {
     MirRegister r;
-    for (size_t from = 0; nextRegister(side, from, r); from = r.dollar + 1 + r.name.size()) {
+    for (size_t from = 0; nextRegister(side, from, r); from = r.end()) {
       const std::vector<int> &regs = covered(r.name);
       wide |= regs.size() > 1 && registers[regs[0]][0] == 'x';
       if (side.data() == left.data() || defines(r.flags))
@@ -479,7 +491,7 @@ void MirText::rename(MirInstruction &i, const MirRenames &defs, const MirRenames
   std::string out;
   out.reserve(text.size() + 8);
   MirRegister r;
-  for (size_t from = 0; nextRegister(body, from, r); from = r.dollar + 1 + r.name.size()) {
+  for (size_t from = 0; nextRegister(body, from, r); from = r.end()) {
     const std::vector<int> &regs = covered(r.name);
     if (regs.size() != 1)
       continue;
@@ -487,8 +499,8 @@ void MirText::rename(MirInstruction &i, const MirRenames &defs, const MirRenames
     int to = other(defined ? defs : uses, regs[0]);
     if (to == regs[0])
       continue;
-    out.append(text.substr(done, r.dollar + 1 - done)).append(registers[to]);
-    done = r.dollar + 1 + registers[regs[0]].size();
+    out.append(text.substr(done, r.at - done)).append(registers[to]);
+    done = r.at + registers[regs[0]].size();
   }
   out.append(text.substr(done));
   i.text = std::move(out);
@@ -496,6 +508,203 @@ void MirText::rename(MirInstruction &i, const MirRenames &defs, const MirRenames
     d = other(defs, d);
   for (int &u : i.uses)
     u = other(uses, u);
+}
+
+std::pair<std::string, std::string> MirText::addressOperands(const MirScalar &of, const std::string &label) const {
+  std::string at = of.byte ? (of.byte > 0 ? " + " : " - ") + std::to_string(std::abs(of.byte)) : "",
+              name = "<mcsymbol " + label + ">";
+  return {"target-flags(riscv-pcrel-hi) " + objects[of.symbol] + at + ", pre-instr-symbol " + name,
+          "target-flags(riscv-pcrel-lo) " + name};
+}
+
+static std::string_view label(std::string_view s) {
+  size_t at = s.find("<mcsymbol ");
+  return at == std::string_view::npos ? std::string_view() : partition(s.substr(at + 10), ">").first;
+}
+
+std::optional<MirScalar> MirScalars::in(int reg) const {
+  auto got = held.find(reg);
+  return got == held.end() ? std::nullopt : std::make_optional(got->second);
+}
+
+std::optional<MirScalar> MirScalars::of(std::string_view operand) const {
+  int64_t n;
+  if (readInteger(operand, n))
+    return MirScalar{-1, n};
+  MirRegister r;
+  if (!nextRegister(operand, 0, r))
+    return std::nullopt;
+  if (r.name == "x0")
+    return MirScalar{-1, 0};
+  int reg = text.registers.find(r.name);
+  return reg < 0 ? std::nullopt : in(reg);
+}
+
+std::optional<MirScalar> MirScalars::made(const MirInstruction &i) {
+  const std::string &op = i.op->name;
+  std::vector<std::string_view> operands = operandsOf(i);
+  int64_t n;
+  if (op == "LUI")
+    return readInteger(operands[0], n) && n >= 0 ? std::make_optional(MirScalar{-1, signedBits((__int128)n << 12, 32)})
+                                                   : std::nullopt;
+  if (op == "AUIPC") {
+    static const std::string_view kHigh = "target-flags(riscv-pcrel-hi) ";
+    std::string_view of = operands[0];
+    if (!startsWith(of, kHigh) || of.size() <= kHigh.size() + 1 || of[kHigh.size()] != '@')
+      return std::nullopt;
+    auto [symbol, at] = partition(of.substr(kHigh.size()), " ");
+    n = 0;
+    if (!std::all_of(symbol.begin() + 1, symbol.end(), [](char c) { return isWord(c) || c == '.' || c == '$'; }) ||
+        (!at.empty() && ((at[0] != '+' && at[0] != '-') || at.substr(1, 1) != " " || !readInteger(at.substr(2), n))))
+      return std::nullopt;
+    high[std::string(label(i.text))] = {text.objects(symbol), startsWith(at, "-") ? -n : n};
+    return std::nullopt;
+  }
+  if (operands.size() < 2)
+    return std::nullopt;
+  if (holds(operands[1], "riscv-pcrel-lo")) {
+    auto got = high.find(std::string(label(operands[1])));
+    return got == high.end() ? std::nullopt : std::make_optional(got->second);
+  }
+  std::optional<MirScalar> a = of(operands[0]), b = of(operands[1]);
+  if (!a || !b || (a->symbol >= 0 && (b->symbol >= 0 || op == "ADDIW" || op == "SLLI")) ||
+      (b->symbol >= 0 && op != "ADD") || (op == "SLLI" && (b->byte < 0 || b->byte > 63)))
+    return std::nullopt;
+  __int128 byte = op == "SLLI" ? (__int128)a->byte << b->byte : (__int128)a->byte + b->byte;
+  if (op == "ADDIW")
+    byte = signedBits(byte, 32);
+  if (signedBits(byte, 32) != byte)
+    return std::nullopt;
+  return MirScalar{a->symbol >= 0 ? a->symbol : b->symbol, (int64_t)byte};
+}
+
+MirFunction readFunction(std::string_view body, MirText &text) {
+  MirFunction out;
+  for (size_t at = 0; at <= body.size();) {
+    std::string_view line = body.substr(at, body.find('\n', at) - at);
+    at += line.size() + 1;
+    if (startsWith(line, "  bb.") && line.size() > 5 && isDigit(line[5])) {
+      size_t end = 5;
+      while (end < line.size() && isDigit(line[end]))
+        ++end;
+      out.layout.push_back({(int)out.blocks.size(), {line}});
+      out.blocks.push_back({std::stoi(std::string(line.substr(5, end - 5))), {}, {}, {}});
+    } else if (out.blocks.empty()) {
+      out.layout.push_back({-1, {line}});
+    } else if (startsWith(line, "    liveins:") || startsWith(line, "    successors:")) {
+      MirBlock &b = out.blocks.back();
+      out.layout.back().second.push_back(line);
+      for (size_t k = line.find('$'); k != std::string_view::npos; k = line.find('$', k + 1)) {
+        size_t end = k + 1;
+        while (end < line.size() && isWord(line[end]))
+          ++end;
+        if (end == k + 1)
+          continue;
+        const std::vector<int> &regs = text.covered(line.substr(k + 1, end - k - 1));
+        b.liveIns.insert(b.liveIns.end(), regs.begin(), regs.end());
+      }
+      for (size_t k = line.find("%bb."); k != std::string_view::npos; k = line.find("%bb.", k + 1)) {
+        size_t end = k + 4;
+        while (end < line.size() && isDigit(line[end]))
+          ++end;
+        if (end > k + 4)
+          b.successors.push_back(std::stoi(std::string(line.substr(k + 4, end - k - 4))));
+      }
+    } else if (startsWith(line, "    ")) {
+      out.blocks.back().instructions.push_back(text.read(line));
+    }
+  }
+  return out;
+}
+
+std::string writeFunction(const MirFunction &f, const std::function<std::vector<std::string>(int)> &lines) {
+  std::string out;
+  auto line = [&](std::string_view s) { out.append(s).append("\n"); };
+  for (const auto &[at, head] : f.layout) {
+    for (std::string_view s : head)
+      line(s);
+    if (at < 0)
+      continue;
+    for (const std::string &s : lines(at))
+      line(s);
+    line("");
+  }
+  if (!out.empty())
+    out.pop_back();
+  return out;
+}
+
+std::vector<std::set<int>> readBehind(const std::vector<MirBlock> &blocks, const std::set<int> &which,
+                                      const std::set<int> &atReturn) {
+  size_t n = blocks.size();
+  std::unordered_map<int, int> at;
+  for (size_t b = 0; b < n; ++b)
+    at[blocks[b].number] = b;
+  std::vector<std::set<int>> entering(n), defs(n), out(n);
+  for (size_t b = 0; b < n; ++b)
+    for (size_t k = blocks[b].instructions.size(); k--;) {
+      const MirInstruction &i = blocks[b].instructions[k];
+      for (int d : i.defs) {
+        entering[b].erase(d);
+        defs[b].insert(d);
+      }
+      for (int u : i.uses)
+        if (which.count(u))
+          entering[b].insert(u);
+    }
+  for (bool changes = true; changes;) {
+    changes = false;
+    for (size_t b = n; b--;) {
+      if (blocks[b].successors.empty())
+        out[b] = atReturn;
+      for (int s : blocks[b].successors)
+        out[b].insert(entering[at.at(s)].begin(), entering[at.at(s)].end());
+      for (int r : out[b])
+        if (!defs[b].count(r))
+          changes |= entering[b].insert(r).second;
+    }
+  }
+  return out;
+}
+
+// The name of the last function `s` begins.
+static std::string lastName(std::string_view s) {
+  static const std::string_view kName = "name:";
+  for (size_t at = s.rfind(kName); at != std::string_view::npos; at = at ? s.rfind(kName, at - 1) : std::string_view::npos) {
+    if (at && s[at - 1] != '\n')
+      continue;
+    std::string_view line = partition(s.substr(at + kName.size()), "\n").first, name = strip(line);
+    if (startsWith(line, " ") && !name.empty())
+      return std::string(name.substr(0, name.find_first_of(" \t")));
+  }
+  throw std::invalid_argument("a function's body with no name before it");
+}
+
+std::string withBodies(const std::string &mir,
+                       const std::function<std::string(std::string_view, const std::string &)> &of) {
+  static const std::string_view kBody = "body:", kEnd = "\n...";
+  std::string out;
+  out.reserve(mir.size() + mir.size() / 8);
+  std::string_view rest = mir;
+  size_t from = 0; // where the next body may start in `rest`
+  for (;;) {
+    size_t at = rest.find(kBody, from);
+    if (at == std::string_view::npos)
+      break;
+    size_t end = rest.find_first_not_of(' ', at + kBody.size());
+    if ((at && rest[at - 1] != '\n') || end == at + kBody.size() || rest.substr(end, 2) != "|\n") {
+      from = at + 1;
+      continue;
+    }
+    std::string name = lastName(rest.substr(0, at));
+    out.append(rest.substr(0, at)).append("body:             |\n");
+    rest.remove_prefix(end + 2);
+    size_t stop = std::min(rest.find(kEnd), rest.size());
+    out.append(of(rest.substr(0, stop), name));
+    rest.remove_prefix(stop);
+    from = 0;
+  }
+  return out.append(rest);
 }
 
 } // namespace pytorchsim

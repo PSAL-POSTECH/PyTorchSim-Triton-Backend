@@ -9,7 +9,7 @@ from ... import toolchain
 from ....contract import kernel_object
 from ....contract.stage_error import SpadOverflow, StageError
 from ...stage import lapper, run_tool
-from . import lane_moves, order_allocated
+from . import addresses_at_readers, lane_moves, order_allocated
 from .. import KERNEL_LL, c_driver
 from . import wrapper
 
@@ -126,18 +126,26 @@ which llc's own schedulers, knowing nothing of it, would undo. What llc adds wit
 places."""
 
 
-def _compile(ctx, stage, common, ll, obj):
-    """LLVM IR -> object: llc up to its last scheduler, the allocated instructions ordered for the core, llc's rest."""
-    allocated, ordered = f"{obj}.allocated.mir", f"{obj}.ordered.mir"
-    run_tool(ctx, stage, [toolchain.LLC, *common, f"-stop-before={order_allocated.PASS}", ll, "-o", allocated])
+def _rewrite(name, given, by, out):
+    """The file `out`: the MIR of the file `given` as `by` rewrites it for the machine, timed as `name`."""
     lap = lapper()
-    with open(allocated) as f:
-        mir = order_allocated.order(f.read(), machine.subtarget())
-    with open(ordered, "w") as f:
+    with open(given) as f:
+        mir = by(f.read(), machine.subtarget())
+    with open(out, "w") as f:
         f.write(mir)
-    lap("order-allocated-instructions")
-    run_tool(ctx, stage, [toolchain.LLC, *common, f"-start-before={order_allocated.PASS}", ordered,
-                          "-filetype=obj", "-o", obj])
+    lap(name)
+
+
+def _compile(ctx, stage, common, ll, obj):
+    """LLVM IR -> object: llc as far as the registers are virtual, each address made at its readers, llc up to its last
+    scheduler, the allocated instructions ordered for the core, llc's rest."""
+    selected, near, allocated, ordered = (f"{obj}.{at}.mir" for at in ("selected", "near", "allocated", "ordered"))
+    llc, first, last = [toolchain.LLC, *common], addresses_at_readers.PASS, order_allocated.PASS
+    run_tool(ctx, stage, [*llc, f"-stop-before={first}", ll, "-o", selected])
+    _rewrite("addresses-at-readers", selected, addresses_at_readers.rewrite, near)
+    run_tool(ctx, stage, [*llc, f"-start-before={first}", f"-stop-before={last}", near, "-o", allocated])
+    _rewrite("order-allocated-instructions", allocated, order_allocated.order, ordered)
+    run_tool(ctx, stage, [*llc, f"-start-before={last}", ordered, "-filetype=obj", "-o", obj])
 
 
 def build_elf(ctx, stage, tag, lowered, ll, obj, wrap_c, elf, single_program=False):

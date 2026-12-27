@@ -1,4 +1,5 @@
 #include "PyTorchSim-c/Dialects.h"
+#include "PyTorchSim/AddressesAtReaders.h"
 #include "PyTorchSim/Intervals.h"
 #include "PyTorchSim/LinearLayouts.h"
 #include "PyTorchSim/OpLists.h"
@@ -331,6 +332,9 @@ NB_MODULE(_pytorchsim_ext, m) {
       nb::arg("func"), nb::arg("asked"),
       "(the first op whose scratchpad buffer cannot be told or \"\", {global: (first, last) position touched}, "
       "[(op, position, first, last of its life)] of the ops named in `asked`, how many ops).");
+  m.def("addresses_at_readers", &pytorchsim::addressesAtReaders, nb::arg("mir"), nb::arg("vlen"), nb::arg("width"),
+        nb::arg("classes"), nb::call_guard<nb::gil_scoped_release>(),
+        "The MIR text `mir` with every function's addresses made at their readers (AddressesAtReaders.h).");
   m.def(
       "order_allocated",
       [](const std::string &mir, int vlen, int width, int valu, int loads, int stores, int accesses, int vset, int load,

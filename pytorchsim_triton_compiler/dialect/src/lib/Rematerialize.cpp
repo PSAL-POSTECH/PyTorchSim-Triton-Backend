@@ -17,11 +17,6 @@
 namespace pytorchsim {
 namespace {
 
-int64_t signedBits(__int128 x, int bits) {
-  __int128 half = (__int128)1 << (bits - 1), all = (__int128)1 << bits, m = (x + half) % all;
-  return (int64_t)((m < 0 ? m + all : m) - half);
-}
-
 std::vector<int> once(const std::vector<int> &of) {
   std::vector<int> out;
   for (int r : of)
@@ -44,11 +39,6 @@ struct Place {
   }
 };
 
-struct Scalar { // the address of a global, or a constant (symbol -1), and a byte from there
-  int symbol;
-  int64_t byte;
-};
-
 // An instruction and what it does to what is known.
 struct Reading {
   MirInstruction i;
@@ -68,13 +58,9 @@ struct Reading {
     drops = !i.stays && (op.makesScalar || (op.name == "LD" && slot));
     int wide = op.loads + op.stores;
     bool whole = place && !i.stays && wide && place->bytes == wide * text.vlen / 8;
-    if (drops || slot || whole || op.moves) {
-      std::string_view body = partition(i.text, " :: ").first;
-      size_t eq = body.find(" = ");
-      for (std::string_view o :
-           splitOperands(body.substr(body.find(op.name, eq == std::string_view::npos ? 0 : eq + 1) + op.name.size())))
+    if (slot || whole || op.moves)
+      for (std::string_view o : operandsOf(i))
         operands.emplace_back(o);
-    }
     loads = whole && op.loads;
     stores = whole && op.stores;
   }
@@ -91,11 +77,6 @@ struct Reading {
   }
 };
 
-std::string_view label(std::string_view s) {
-  size_t at = s.find("<mcsymbol ");
-  return at == std::string_view::npos ? std::string_view() : partition(s.substr(at + 10), ">").first;
-}
-
 // The objects of the frame `text` names.
 template <class Each> void frameObjects(std::string_view text, Names &objects, Each each) {
   static const std::string_view kStack = "%stack.";
@@ -111,55 +92,16 @@ template <class Each> void frameObjects(std::string_view text, Names &objects, E
 // What is held at a point of a block.
 class Known {
 public:
-  Known(MirText &text, int spill) : text(text), spill(spill) {}
-
-  std::optional<Scalar> inRegister(int r) const {
-    auto got = scalar.find(r);
-    return got == scalar.end() ? std::nullopt : std::make_optional(got->second);
-  }
+  Known(MirText &text, int spill) : scalars(text), text(text), spill(spill) {}
 
   // The scalar the instruction makes.
-  std::optional<Scalar> made(const Reading &r) {
+  std::optional<MirScalar> made(const Reading &r) {
     if (!r.drops)
       return std::nullopt;
-    const std::string &op = r.i.op->name;
-    if (op == "LD") {
-      auto got = slots.find(*r.place);
-      return got == slots.end() ? std::nullopt : std::make_optional(got->second);
-    }
-    int64_t n;
-    if (op == "LUI")
-      return readInteger(r.operands[0], n) && n >= 0 ? std::make_optional(Scalar{-1, signedBits((__int128)n << 12, 32)})
-                                                     : std::nullopt;
-    if (op == "AUIPC") {
-      static const std::string_view kHigh = "target-flags(riscv-pcrel-hi) ";
-      std::string_view of = r.operands[0];
-      if (!startsWith(of, kHigh) || of.size() <= kHigh.size() + 1 || of[kHigh.size()] != '@')
-        return std::nullopt;
-      auto [symbol, at] = partition(of.substr(kHigh.size()), " ");
-      n = 0;
-      if (!std::all_of(symbol.begin() + 1, symbol.end(), [](char c) { return isWord(c) || c == '.' || c == '$'; }) ||
-          (!at.empty() && ((at[0] != '+' && at[0] != '-') || at.substr(1, 1) != " " || !readInteger(at.substr(2), n))))
-        return std::nullopt;
-      high[std::string(label(r.i.text))] = {text.objects(symbol), startsWith(at, "-") ? -n : n};
-      return std::nullopt;
-    }
-    if (r.operands.size() < 2)
-      return std::nullopt;
-    if (holds(r.operands[1], "riscv-pcrel-lo")) {
-      auto got = high.find(std::string(label(r.operands[1])));
-      return got == high.end() ? std::nullopt : std::make_optional(got->second);
-    }
-    std::optional<Scalar> a = of(r.operands[0]), b = of(r.operands[1]);
-    if (!a || !b || (a->symbol >= 0 && (b->symbol >= 0 || op == "ADDIW" || op == "SLLI")) ||
-        (b->symbol >= 0 && op != "ADD") || (op == "SLLI" && (b->byte < 0 || b->byte > 63)))
-      return std::nullopt;
-    __int128 byte = op == "SLLI" ? (__int128)a->byte << b->byte : (__int128)a->byte + b->byte;
-    if (op == "ADDIW")
-      byte = signedBits(byte, 32);
-    if (signedBits(byte, 32) != byte)
-      return std::nullopt;
-    return Scalar{a->symbol >= 0 ? a->symbol : b->symbol, (int64_t)byte};
+    if (r.i.op->makesScalar)
+      return scalars.made(r.i);
+    auto got = slots.find(*r.place);
+    return got == slots.end() ? std::nullopt : std::make_optional(got->second);
   }
 
   // The bytes of a buffer that hold what `r` reads back from the spill area: those known to the longest.
@@ -184,7 +126,7 @@ public:
   }
 
   // What is held once the instruction read as `r`, whose scalar result is `made`, is done.
-  void after(const Reading &r, const std::optional<Scalar> &made) {
+  void after(const Reading &r, const std::optional<MirScalar> &made) {
     const MirInstruction &i = r.i;
     const std::string &op = i.op->name;
     int group = 0; // the value its register group gets, or its bytes
@@ -200,9 +142,9 @@ public:
       auto got = groups.find(named(r.operands[0]));
       group = got == groups.end() ? 0 : got->second;
     }
-    std::optional<Scalar> stored = op == "SD" && r.slot ? of(r.operands[0]) : std::nullopt;
+    std::optional<MirScalar> stored = op == "SD" && r.slot ? scalars.of(r.operands[0]) : std::nullopt;
     for (int d : i.defs)
-      scalar.erase(d);
+      scalars.held.erase(d);
     std::vector<int> given = vectors(i.defs);
     for (auto g = groups.begin(); g != groups.end() && !given.empty();)
       g = std::any_of(g->first.begin(), g->first.end(),
@@ -210,7 +152,7 @@ public:
               ? groups.erase(g)
               : std::next(g);
     if (i.stays && i.op->calls) {
-      scalar.clear();
+      scalars.held.clear();
       groups.clear();
     }
     for (const MirAccess &a : i.memory)
@@ -231,8 +173,10 @@ public:
         slots[*r.place] = *stored;
     }
     if (made)
-      scalar[i.defs[0]] = *made;
+      scalars.held[i.defs[0]] = *made;
   }
+
+  MirScalars scalars;
 
 private:
   struct Held {
@@ -256,19 +200,6 @@ private:
   std::vector<int> named(std::string_view s) const {
     MirRegister r;
     return nextRegister(s, 0, r) ? vectors(text.covered(r.name)) : std::vector<int>();
-  }
-
-  std::optional<Scalar> of(std::string_view operand) const {
-    int64_t n;
-    if (readInteger(operand, n))
-      return Scalar{-1, n};
-    MirRegister r;
-    if (!nextRegister(operand, 0, r))
-      return std::nullopt;
-    if (r.name == "x0")
-      return Scalar{-1, 0};
-    int reg = text.registers.find(r.name);
-    return reg < 0 ? std::nullopt : inRegister(reg);
   }
 
   int valueOf(const Place &p) {
@@ -309,10 +240,8 @@ private:
 
   MirText &text;
   int spill;
-  std::unordered_map<int, Scalar> scalar;       // by its register
-  std::map<Place, Scalar> slots;                // by its bytes of the frame
-  std::unordered_map<std::string, Scalar> high; // by the label of the instruction that makes its high part
-  std::map<std::vector<int>, int> groups;       // a register group -> the number of the value it holds
+  std::map<Place, MirScalar> slots;       // a scalar by its bytes of the frame
+  std::map<std::vector<int>, int> groups; // a register group -> the number of the value it holds
   std::unordered_map<int, std::vector<Held>> memory;
   int values = 0, puts = 0;
 };
@@ -323,7 +252,7 @@ public:
   Maker(MirText &text, const std::string &function, std::set<int> &made) : text(text), function(function), made(made) {}
 
   // The register `value` is made in, by the instructions this appends to `code`.
-  int scalar(const Scalar &value, std::vector<MirInstruction> &code) {
+  int scalar(const MirScalar &value, std::vector<MirInstruction> &code) {
     std::string name = "x" + std::to_string(next++), left = "    $" + name + " = ";
     int reg = text.registers(name);
     made.insert(reg);
@@ -332,10 +261,9 @@ public:
       code.push_back(text.scalar(left + std::string(op) + " " + of, op, reg, std::move(uses)));
     };
     if (value.symbol >= 0) {
-      std::string label = "<mcsymbol .L" + function + "_remade" + std::to_string(++labels) + ">",
-                  at = byte ? (byte > 0 ? " + " : " - ") + std::to_string(std::abs(byte)) : "";
-      add("AUIPC", "target-flags(riscv-pcrel-hi) " + text.objects[value.symbol] + at + ", pre-instr-symbol " + label, {});
-      add("ADDI", "$" + name + ", target-flags(riscv-pcrel-lo) " + label, {reg});
+      auto [high, low] = text.addressOperands(value, ".L" + function + "_remade" + std::to_string(++labels));
+      add("AUIPC", high, {});
+      add("ADDI", "$" + name + ", " + low, {reg});
     } else if (low == byte) {
       add("ADDI", "$x0, " + std::to_string(byte), {});
     } else {
@@ -376,15 +304,15 @@ void madeAtReaders(const MirBlock &block, Maker &maker, MirText &text, int spill
   out.reserve(block.instructions.size());
   for (const MirInstruction &i : block.instructions) {
     Reading r(i, text);
-    std::optional<Scalar> made = now.made(r);
+    std::optional<MirScalar> made = now.made(r);
     std::optional<Place> place = now.elsewhere(r);
-    std::vector<std::pair<int, Scalar>> reads;
+    std::vector<std::pair<int, MirScalar>> reads;
     if (!i.stays && !made)
       for (int u : once(i.uses))
-        if (auto value = now.inRegister(u); value && recent.count(u))
+        if (auto value = now.scalars.in(u); value && recent.count(u))
           reads.push_back({u, *value});
     r.readsSpill = !r.place && !r.drops && std::any_of(i.uses.begin(), i.uses.end(), [&](int u) {
-      auto value = now.inRegister(u);
+      auto value = now.scalars.in(u);
       return value && value->symbol == spill;
     });
     now.after(r, made);

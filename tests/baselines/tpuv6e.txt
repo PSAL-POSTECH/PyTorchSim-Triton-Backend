@@ -792,6 +792,7 @@ PASS  tests/cases/workloads/upsample.py                              0 2.38419e-
 PASS  tests/cases/workloads/varlen_packed_attn.py                    0.00354052  [1 UNIFORM]
 PASS  tests/cases/workloads/vl_window_reorder_attn.py                0.000847012  [4 UNIFORM]
 PASS  tests/cases/workloads/yolo_dfl.py                              4.57764e-05
+PASS  tests/passes/addresses_at_readers_cases.py                     pass cases
 PASS  tests/passes/block_order_cases.py                              pass cases
 PASS  tests/passes/buffer_effects_cases.py                           pass cases
 PASS  tests/passes/buffer_roots_cases.py                             pass cases

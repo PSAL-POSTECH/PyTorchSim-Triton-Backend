@@ -8,12 +8,6 @@
 
 namespace pytorchsim {
 
-struct MirBlock {
-  int number;
-  std::vector<int> liveIns, successors;
-  std::vector<MirInstruction> instructions;
-};
-
 // The values made again at their readers (Rematerialize.cpp): {block: its instructions with what need not be kept made
 // again}, of the blocks of `function` this changes. `made`: the registers it made up, which are none of the core's. The
 // instructions given are as they were, and either form of a block may stand beside either form of another.
