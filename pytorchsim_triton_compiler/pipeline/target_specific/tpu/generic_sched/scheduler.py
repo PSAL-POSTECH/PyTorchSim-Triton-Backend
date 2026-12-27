@@ -43,6 +43,7 @@ import os
 from .....contract.stop import Reason, Refusal
 from .....dialect.pytorchsim import native
 from .encoding import FIELDS, Encoding, decoded, encoding, find, name_of, values_of
+from . import split_groups
 from .order import SEMAPHORE, STATE_CELL, UNIT, Effects, graph, in_flight_conflicts, merged
 
 LOG = logging.getLogger(__name__)
@@ -61,7 +62,8 @@ amounts, registers and the order placed), to be read offline. Diagnostic only: i
 # ---- the core's timing model ---------------------------------------------------------------------------------
 # One table for every constant of the clock the scheduler keeps. "value": the literal the scheduler uses. These
 # literals are NOT measured: the clock only ranks orders, it times nothing the simulator reports. "machine": the
-# attribute of the machine description that states the value (no literal: the machine always states it).
+# attribute of the machine description that states the value (no literal: the machine always states it). "gem5": the
+# key of its gem5 block, or the keys whose sum the value is.
 CORE = {
     "vector_op":        {"value": 1.0,  "doc": "clock steps of an op with a vector result, or a vector store"},
     "scalar_op":        {"value": 0.25, "doc": "clock steps of any other ordinary op"},
@@ -141,7 +143,7 @@ for _stem, _names in {
 # ops that move no data (a register reinterpreted, a shape renamed): no instruction, so no latency, no issue slot and
 # no vector configuration of their own
 UNDEFINED = {"llvm.mlir.poison", "llvm.mlir.undef", "ub.poison"}     # a value of no content: it holds no register
-NO_INSTRUCTION = {"arith.bitcast", "vector.shape_cast", "arith.constant"} | UNDEFINED
+NO_INSTRUCTION = {"arith.bitcast", "vector.bitcast", "vector.shape_cast", "arith.constant"} | UNDEFINED
 
 
 # ---- the in-order issue clock beyond the width: gem5's micro-ops and the vsetvli's stall -----------------------
@@ -996,9 +998,10 @@ class Sched:
 
     @_fact
     def no_instruction(self, op):
-        """Whether `op` is no instruction of the core: it moves no data (NO_INSTRUCTION), or all it does is begin or
-        end buffers' lives, name a buffer, or act on semaphores, transfers in flight and runtime records."""
-        if op.name in NO_INSTRUCTION:
+        """Whether `op` is no instruction of the core: it moves no data (NO_INSTRUCTION, split_groups.same_registers), or
+        all it does is begin or end buffers' lives, name a buffer, or act on semaphores, transfers in flight and
+        runtime records."""
+        if op.name in NO_INSTRUCTION or split_groups.same_registers(op):
             return True
         return not len(op.regions) and self.effects.whole(op).quiet
 
@@ -1073,7 +1076,7 @@ class Sched:
 
     @_fact
     def vtype(self, op):
-        if op.name in NO_INSTRUCTION:
+        if op.name in NO_INSTRUCTION or split_groups.same_registers(op):
             return None         # it moves no data: it asks no vector configuration
         vals = [r.type for r in op.results]
         if op.name == "vector.transfer_write":
@@ -1615,6 +1618,15 @@ class Sched:
             self.advance(o, st)
 
     # ---- unrolling ----------------------------------------------------------------------------
+    def unrolled_ops(self, loop):
+        """The ops `loop` holds unrolled whole (UNROLL_MAX), 0 when its trips are not known. One that carries a sum
+        through a unit counts at the widest group: lower_math.carried_lmul gives it more trips for the same elements,
+        each on what the vector ALU takes in a cycle."""
+        ops, widest = self.u.walk(loop), self.max_group
+        carried = max((self.group_regs((self.vec(r.type) or (0, 0))[1]) for r in loop.results), default=0)
+        narrowed = carried == split_groups.arithmetic_group(self.issue) and any(role_of(o) for o in ops)
+        return (self.u.trip_count(loop) or 0) * len(ops) * (carried if narrowed else widest) // widest
+
     def unroll_all(self, module):
         """Every constant-trip affine.for of a function that drives a unit, whose ops are the block's then, placed
         with the rest instead of standing as one region in it -- innermost first, replaced by its trips: one that
@@ -1632,7 +1644,7 @@ class Sched:
             return t.unknown is None and not t.keyed
 
         def fits(o):
-            return (u.trip_count(o) or 0) > 0 and u.trip_count(o) * len(u.walk(o)) <= self.UNROLL_MAX
+            return 0 < self.unrolled_ops(o) <= self.UNROLL_MAX
         driven = [f for f in u.walk(module.operation) if f.name == "func.func" and any(unit(x) for x in u.walk(f))]
         while True:
             inner, around = [], set()       # around: the ops a loop of `inner` is under
@@ -1906,7 +1918,7 @@ class Sched:
         # iterations, so pushes keep their order and pops keep theirs.
         push_first = max(pushes) < min(pops)
         vts = {self.vtype(o) for o in ops} - {None}
-        too_big = trips * len(u.walk(loop)) > self.UNROLL_MAX
+        too_big = self.unrolled_ops(loop) > self.UNROLL_MAX
         from . import critical
         if (not too_big and self.policy == "critical"
                 and critical.settings(self.subtarget.critical_scheduler)["unit_loops_unrolled"]):
@@ -3161,6 +3173,8 @@ class Sched:
         if self.policy != "program":
             self.carry_all(module)
         tick = self.clock("carrying", tick)
+        split = split_groups.run(module, self.vlen, self.issue)
+        tick = self.clock("splitting", tick)
         self.static_vtype_changes = self.count_vtype_changes(module)     # reported; decides nothing
         st = State()
         self.unit_now, self.ustate, self.bind_seen, self.entry_sm = {}, {}, None, {}
@@ -3206,7 +3220,7 @@ class Sched:
             # the placed order failed the check and program order was put back (why), or None
             "fell_back": fell_back, "policy": self.policy,
             "est_cycles": round(st.t, 1), "est_wait": round(st.wait, 1), "est_vset": st.nvset,
-            "peak_live_regs": st.peak, "unrolled": unrolled, "pipelined": list(self.piped),
+            "peak_live_regs": st.peak, "unrolled": unrolled, "pipelined": list(self.piped), "split": split,
             # the declarations as this run read them: the units it met an op of, and the core's timing model
             "units": {u_: {"budget": {res: self.budget(u_, res) for res in self.resources(u_)},
                            "push_sizes": {k[1]: v for k, v in self.push_sizes.items() if k[0] == u_},

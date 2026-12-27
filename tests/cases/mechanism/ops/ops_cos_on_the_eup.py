@@ -4,7 +4,7 @@ model predates feat/eup-push-fn (it then pushes 2^x: the values)."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 N = 32768
-EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 4, '"llvm.riscv.sf.vc.v.x.se"': 4, "vcix.v.iv": 0, "pytorchsim.math.cos": 0,
+EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 8, '"llvm.riscv.sf.vc.v.x.se"': 8, "vcix.v.iv": 0, "pytorchsim.math.cos": 0,
               "pytorchsim.eup_pipeline": 0}
 
 
@@ -39,6 +39,6 @@ SPEC = KernelSpec(
     grid=(1,), reference=reference, make_inputs=make_inputs,
     expect_ir={"2-target-independent.mlir": {"pytorchsim.math.cos": 1}, "3-target-specific.mlir": {k: v for k, v in EUP_COUNTS.items() if "riscv" not in k and "vcix" not in k},
                "4-codegen.mlir": {k: v for k, v in EUP_COUNTS.items() if "riscv" in k or "vcix" in k}},
-    # no unit declarations for tpuv3: its loop stays
-    expect_ir_on={"tpuv3": {"4-codegen.mlir": {'"llvm.riscv.sf.vc.vv.se"': 1, '"llvm.riscv.sf.vc.v.x.se"': 1}}},
+    # no unit declarations for tpuv3: its loop stays, the eight registers of a trip two a push, as many as its vector ALU takes in a cycle
+    expect_ir_on={"tpuv3": {"4-codegen.mlir": {'"llvm.riscv.sf.vc.vv.se"': 4, '"llvm.riscv.sf.vc.v.x.se"': 4}}},
 )

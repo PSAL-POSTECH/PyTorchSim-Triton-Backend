@@ -289,6 +289,7 @@ PASS  tests/cases/mechanism/ops/ops_dot_fp8_weights.py               0 0
 PASS  tests/cases/mechanism/ops/ops_dot_k_bound_fp8_weights.py       0
 PASS  tests/cases/mechanism/ops/ops_dot_k_bound_full_inputs.py       0 0
 PASS  tests/cases/mechanism/ops/ops_dot_k_bound_weights.py           0 0
+PASS  tests/cases/mechanism/ops/ops_dot_rounded_under_a_value_made_before_it.py 0  [1 UNIFORM]
 PASS  tests/cases/mechanism/ops/ops_dot_transposed_weights.py        0 0
 PASS  tests/cases/mechanism/ops/ops_dot_turned_for_a_row_reduce.py   0.0035063
 PASS  tests/cases/mechanism/ops/ops_erf_on_the_eup.py                4.39584e-07
@@ -626,6 +627,7 @@ PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_into_operand.py  0.015625
 PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_into_operand_static.py 0.015625
 PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_scale_of_the_program.py 3.8147e-06
 PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_shared_staging.py 0.25
+PASS  tests/cases/mechanism/tile/tile_gemm_few_rows_packed_at_pop.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_k_loop_masked_n.py        0.0078125
 PASS  tests/cases/mechanism/tile/tile_gemm_k_pair_and_lone_tile.py   7.15256e-07
 PASS  tests/cases/mechanism/tile/tile_gemm_k_pair_and_short_tile_int8.py 0
@@ -887,6 +889,7 @@ PASS  tests/passes/side_effect_resource_identity_cases.py            pass cases
 PASS  tests/passes/spad_alloc_lifetimes_cases.py                     pass cases
 PASS  tests/passes/spad_containment_cases.py                         pass cases
 PASS  tests/passes/spad_poison_cases.py                              pass cases
+PASS  tests/passes/split_groups_cases.py                             pass cases
 PASS  tests/passes/strided_spad_pointer_cases.py                     pass cases
 PASS  tests/passes/target_cases.py                                   pass cases
 PASS  tests/passes/transfer_wait_cases.py                            pass cases

@@ -60,4 +60,6 @@ SPEC = KernelSpec(
     grid=(M // BM, N // BN), reference=reference, make_inputs=make_inputs, rtol=2e-2, atol=2e-2,
     expect_ir={"3-target-specific.mlir": {k: v for k, v in EUP_COUNTS.items() if "riscv" not in k and "vcix" not in k},
                "4-codegen.mlir": {k: v for k, v in EUP_COUNTS.items() if "riscv" in k or "vcix" in k}},
+    expect_ir_on={"tpuv3": {"4-codegen.mlir": {'"llvm.riscv.sf.vc.vv.se"': 8, '"llvm.riscv.sf.vc.v.x.se"': 8,
+                                               '"vcix.v.iv"': 2}}},
 )

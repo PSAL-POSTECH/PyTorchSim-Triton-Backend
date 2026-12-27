@@ -185,8 +185,9 @@ def _amount(lower, v, role, c):
 
 
 def _results(lower, v, c):
-    """Pops a matmul's results feed where the code does not pair them: each half hands its rows out a register
-    (vl rows) a pop, as the lowering pops them -- rows / vl pops a half it goes to (_halves_of)."""
+    """Pops a matmul's results feed where the code does not pair them, for the clock's report alone: rows / vl for each
+    half they go to (_halves_of), as pops on the input's registers would take them; the lowering's take as many as fit
+    (lower_dot._groups_of)."""
     return len(_halves_of(lower, c)) * _rows_in_word(v.format)
 
 

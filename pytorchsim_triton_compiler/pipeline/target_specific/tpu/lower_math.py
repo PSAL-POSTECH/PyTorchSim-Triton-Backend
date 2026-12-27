@@ -236,10 +236,17 @@ def max_lmul(loop):
     every LMUL fits, the machine does not say what the EUP holds, or the loop holds no such function."""
     from ....contract import machine
     from .schedule_unit_instructions import eup_registers
-    from . import lower_divide
-    t = machine.subtarget()
-    divides = lower_divide.MARKERS if lower_divide.on_the_eup(t) else ()
-    return eup_lmul(eup_registers(t)) if is_eup_loop(loop, divides) else None
+    return eup_lmul(eup_registers(machine.subtarget())) if is_eup_loop(loop, _divides()) else None
+
+
+def carried_lmul(loop):
+    """The widest LMUL of what a vector loop whose trips the scheduler can overlap (trips_overlap) carries, a sum: what
+    the vector ALU takes in a cycle (split_groups.arithmetic_group), as it stands in registers through all the trips,
+    and wider trips overlap no more. None for another loop."""
+    from ....contract import machine
+    from .generic_sched.scheduler import issue_model
+    from .generic_sched.split_groups import arithmetic_group
+    return arithmetic_group(issue_model(machine.subtarget())) if len(loop.results) and trips_overlap(loop) else None
 
 
 def is_eup_loop(loop, divides=()):
@@ -249,8 +256,39 @@ def is_eup_loop(loop, divides=()):
     from ....support.vector_loops import VECTOR_LOOP
     if not isinstance(loop.opview, affine.AffineForOp) or VECTOR_LOOP not in loop.attributes:
         return False
-    return any((o.name in SFU_FUNCTIONS or o.name in divides) and is_f32_vector(o.results[0].type)
-               for o in loop.regions[0].blocks[0].operations)
+    return any(_goes_to_the_eup(o, divides) for o in loop.regions[0].blocks[0].operations)
+
+
+def _goes_to_the_eup(op, divides):
+    return (op.name in SFU_FUNCTIONS or op.name in divides) and is_f32_vector(op.results[0].type)
+
+
+def _divides():
+    """The divides and square roots that go to the EUP of the machine in use (lower_divide)."""
+    from ....contract import machine
+    from . import lower_divide
+    return lower_divide.MARKERS if lower_divide.on_the_eup(machine.subtarget()) else ()
+
+
+def trips_overlap(loop):
+    """Whether `loop` is one through the EUP (is_eup_loop) whose trips the scheduler can overlap: the machine's EUP is
+    declared to it (scheduler.machine_units), and no function in the loop takes what comes of another's result or of the
+    trip before. The unit takes the pushes in program order, trip by trip: where a trip pushes again once it has its
+    first result, the next trip's first push stands behind that wait."""
+    from ....contract import machine
+    from .generic_sched.scheduler import machine_units
+    divides = _divides()
+    if not is_eup_loop(loop, divides) or "eup" not in machine_units(machine.subtarget().accel):
+        return False
+    body = loop.regions[0].blocks[0]
+    behind = set(list(body.arguments)[1:])      # what comes of a function's result or of the trip before
+    for o in body.operations:
+        reads = any(v in behind for x in (o, *walk(o)) for v in x.operands)
+        if reads and _goes_to_the_eup(o, divides):
+            return False
+        if reads or _goes_to_the_eup(o, divides):
+            behind.update(o.results)
+    return True
 
 
 def eup_lmul(holds):

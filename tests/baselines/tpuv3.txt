@@ -226,6 +226,7 @@ PASS  tests/cases/mechanism/ops/ops_debug_barrier.py                 0
 PASS  tests/cases/mechanism/ops/ops_dot.py                           blocked on the target -- the i8 arm: the matrix unit's words are f32, two f16 or two bf16 (Coprocessor ex
 PASS  tests/cases/mechanism/ops/ops_dot_3d.py                        0
 PASS  tests/cases/mechanism/ops/ops_dot_constexpr_k.py               1.90735e-06
+PASS  tests/cases/mechanism/ops/ops_dot_rounded_under_a_value_made_before_it.py 0  [1 UNIFORM]
 PASS  tests/cases/mechanism/ops/ops_dot_turned_for_a_row_reduce.py   0.00350612
 PASS  tests/cases/mechanism/ops/ops_exp_on_the_eup.py                1.14441e-05
 PASS  tests/cases/mechanism/ops/ops_exp_on_the_eup_pipelined.py      0
@@ -519,6 +520,7 @@ PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_at_pop.py        0.00390625
 PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_into_operand.py  0.0078125
 PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_into_operand_static.py 0.0078125
 PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_shared_staging.py 0.25
+PASS  tests/cases/mechanism/tile/tile_gemm_few_rows_packed_at_pop.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_k_loop_masked_n.py        0.015625
 PASS  tests/cases/mechanism/tile/tile_gemm_lane_axis_deeper.py       9.53674e-06
 PASS  tests/cases/mechanism/tile/tile_gemm_row_xor_at_pop.py         0
