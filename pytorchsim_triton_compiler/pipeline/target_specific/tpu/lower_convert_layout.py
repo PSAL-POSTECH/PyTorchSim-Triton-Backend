@@ -754,21 +754,21 @@ def _find_nests_to_fuse(move, passes, lanes):
 
 class Producer:
     """The nest `op` that alone writes a buffer, by one store of `width` rows a trip: `trips` maps each first row it
-    stores to the values of its loops' counters."""
+    stores to the values of the counters of the loops around the store; a loop beside the store makes a value of it."""
 
     def __init__(self, op, store):
         self.op, self.store, self.path, self.ivs = op, store, [], []
         block = store.block
         while True:
-            self.path = [o for o in _ops(block) if o.name != FOR and o != store] + self.path
             loop = op_of(block.owner)
+            self.path = [o for o in _ops(block) if len(o.results)] + self.path
             self.ivs.insert(0, block.arguments[0])
             if loop == op:
                 break
             block = loop.block
         depends = {iv: {k} for k, iv in enumerate(self.ivs)}
         for o in self.path:
-            on = set().union(*(depends.get(v, ()) for v in o.operands))
+            on = set().union(*(depends.get(v, ()) for x in [o, *walk(o)] for v in x.operands))
             depends.update((r, on) for r in o.results)
         self.depends = [depends[o.results[0]] for o in self.path]
         self.width = ir.VectorType(store.operands[0].type).shape[0]
@@ -957,25 +957,25 @@ def _may_fuse(move, before, after):
 
 
 def find_producer(move):
-    """The Producer of `move`'s source, a nest before it in its block with one store and no loop beside another, whose
-    loops have constant bounds, or None."""
+    """The Producer of `move`'s source, a nest before it in its block with one store, whose loops have constant bounds
+    and each hold the store or make a value of it, or None."""
     root = view_root(move.operands[0])
     stores = [o for o in _users_of(root) if o != move]
     if name_of(producer(root)) != "memref.alloc" or len(stores) != 1 or stores[0].name != STORE \
             or view_root(stores[0].operands[1]) != root:
         return None
     nest = _nest_around(stores[0], move.block)
-    if nest is None or not nest.is_before_in_block(move) or any(len(o.results) for o in _loops(nest)):
+    if nest is None or not nest.is_before_in_block(move):
         return None
-    if any(sum(o.name == FOR for o in _ops(loop.regions[0].blocks[0])) != (loop != op_of(stores[0].parent))
-           for loop in _loops(nest)):
+    around = [o for o in _loops(nest) if stores[0] in walk(o)]
+    if any((len(o.results) > 0) == (o in around) for o in _loops(nest)):
         return None
     effects = _effects(nest)
     if any(not o.results or o.regions for o in walk(nest) if o.name not in (FOR, STORE, "affine.yield")) \
             or effects is None or effects[1] != {_key(root)} or _key(root) in effects[0]:
         return None
     made = Producer(nest, stores[0])
-    trips = math.prod(trip_count(o) for o in _loops(nest))
+    trips = math.prod(trip_count(o) for o in around)
     return made if None not in made.trips and len(made.trips) == trips else None
 
 

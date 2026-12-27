@@ -11,18 +11,19 @@ from ....support.bank_layout import (
     DISTRIBUTED_REDUCTION_OP, bank_view, build_a_scratchpad_alloc, get_rows_per_lane, in_scratchpad, reduction_by,
     view_lanes)
 from ....support.ir_utils import (
-    const_index, const_int, elem_bits, ends_lifetime, i64_array, int_array, name_of, op_of, producer, transfer_read,
-    transfer_write, trip_count, walk, walk_ops, zero_of)
+    const_index, const_int, elem_bits, ends_lifetime, i64_array, int_array, is_memref, is_view, name_of, op_of,
+    producer, transfer_read, transfer_write, trip_count, walk, walk_ops, zero_of)
 from ....support.layout_convert import kind_of, perm_of
 from ....support.math_ops import is_elementwise
+from ....support.scratchpad_arguments import slot_of
 from ....support.vcix import bitcast, i64 as a64
 from ....support.vector_loops import REDUCE_KIND, VECTOR_LOOP, get_vector
 from ...target_independent.vectorize import LANE_LOOP, REDUCE_LOOP
 from . import legalize_vectors
 from .units import lane_number
 from .xlu import (
-    OUTPUT_KEY, UNITS_KEY, XLU_FOLDS, XLU_FOLDS_DROPPING_NAN, build_pop, build_tiles, output_entries, refuse, row_at,
-    xlu_fold_type)
+    OUTPUT_KEY, UNITS_KEY, XLU_FOLDS, XLU_FOLDS_DROPPING_NAN, build_pop, build_tiles, output_entries, refuse,
+    register_bits, row_at, xlu_fold_type)
 
 import mlir.ir as ir  # noqa: E402
 from ....support.passes import pass_name  # noqa: E402
@@ -32,7 +33,7 @@ NAME = pass_name(__name__)
 # A fold names xlu0 or xlu1 (examples/tpu/xlu.hpp), so the reduces take at most two of the machine's XLUs.
 FOLD_UNITS = 2
 
-IDENTITY = {"max": float("-inf"), "sum": 0.0, "min": float("inf")}
+IDENTITY = {"max": float("-inf"), "sum": -0.0, "min": float("inf")}
 
 LOAD, STORE = "affine.vector_load", "affine.vector_store"
 
@@ -56,9 +57,9 @@ def run(module, *, subtarget, **_):
     for k, reduction in enumerate(r for r in reductions if r not in transposed and r not in converted):
         _xlu_lane_reduce(reduction, lanes, subtarget.vlen_bits, cap, units, k % units)
     for reduction in transposed:
-        _transposed_lane_reduce(reduction, lanes)
+        _transposed_lane_reduce(reduction, lanes, subtarget.vlen_bits)
     for reduction, readers in converted.items():
-        _reduce_into_the_convert(reduction, *readers, lanes)
+        _reduce_into_the_convert(reduction, *readers, lanes, subtarget.vlen_bits)
     return module
 
 
@@ -147,15 +148,23 @@ def _transposed(reductions, lanes, vlen):
 
 
 def _converted_across_the_lanes(red, lanes):
-    """(the fill of its result, the subview of it converted or None, the convert_layout) of a reduce that starts from
-    its combiner's identity and whose one reader lays its innermost dim across the lanes; else None."""
+    """(the fill of its result, the subview of it converted or None, the convert_layout, the op of their block that is or
+    holds it) of a reduce, in every trip of a loop maybe, that starts from its combiner's identity and whose one reader
+    lays its innermost dim across the lanes; else None."""
     src, dst = red.operands
     if name_of(producer(dst)) != "memref.alloc":
         return None
     users = [op_of(u.owner) for u in dst.uses if op_of(u.owner) != red and not ends_lifetime(op_of(u.owner), dst)]
     fill = next((o for o in users if o.name == STORE), None)
     reader = next((o for o in users if o != fill), None)
-    if len(users) != 2 or fill is None or not _fills_with_identity(fill, red, lanes):
+    if len(users) != 2 or fill is None or reader is None:
+        return None
+    top = red
+    while top.block != reader.block:
+        top = op_of(top.parent)
+        if top.name == "func.func":
+            return None
+    if not _fills_with_identity(fill, red, top, lanes):
         return None
     subview = reader if reader.name == "memref.subview" else None
     if subview is not None:
@@ -165,17 +174,43 @@ def _converted_across_the_lanes(red, lanes):
             return None
         reader = read[0]
     if reader.name != pytorchsim.ConvertLayoutOp.OPERATION_NAME or reader.operands[1] == dst \
-            or kind_of(reader) != "relayout" or not _follows_at_once(reader, red):
+            or kind_of(reader) != "relayout" or not (
+                _follows_at_once(reader, red) if top == red else _may_accumulate_in(reader.operands[1], top, reader)):
         return None
     shape = ir.MemRefType(reader.operands[1].type).shape
     if perm_of(reader, "dst_perm")[0] != perm_of(reader, "src_perm")[-1] or shape[0] % lanes:
         return None
-    return fill, subview, reader
+    return fill, subview, reader, top
 
 
-def _fills_with_identity(store, red, lanes):
-    """Whether `store` is all of a nest before `red`, in its block, that writes the identity of its combiner to every
-    element of its destination."""
+def _may_accumulate_in(mem, loop, reader):
+    """Whether `mem`, which `reader` after `loop` writes, may be written from before `loop` on: it is known there, and
+    no op from `loop` to `reader` takes the buffer it is a view of."""
+    root, slot = view_root(mem), slot_of(mem)
+    between = [o for o in map(op_of, loop.block.operations)
+               if loop.is_before_in_block(o) and o.is_before_in_block(reader)]
+    return loop.is_before_in_block(reader) and _is_known_before(mem, loop) and not any(
+        view_root(v) == root or slot is not None and slot_of(v) == slot
+        for top in [loop, *between] for o in [top, *walk(top)] if not is_view(o) for v in o.operands if is_memref(v))
+
+
+def _is_known_before(v, op, move=False):
+    """Whether `v` is made before `op`, or by ops after it in its block that touch no memory and could be; `move`: those
+    ops are moved before it."""
+    made = producer(v)
+    if made is None or made.block != op.block or made.is_before_in_block(op):
+        return True
+    if made == op or made.regions or not is_memory_effect_free(made) \
+            or not all(_is_known_before(x, op, move) for x in made.operands):
+        return False
+    if move:
+        made.move_before(op)
+    return True
+
+
+def _fills_with_identity(store, red, top, lanes):
+    """Whether `store` is all of a nest before `top`, `red` or what holds it, in its block, that writes the identity of
+    the combiner of `red` to every element of its destination."""
     nest, made = _elementwise_nest(store, lanes), producer(store.operands[0])
     if nest is None or nest[1] != [store] or name_of(made) != "arith.constant" or not _is_splat(store.operands[0]):
         return False
@@ -183,8 +218,8 @@ def _fills_with_identity(store, red, lanes):
     loops = [o for o in walk(lane) if o.name == "affine.for" and VECTOR_LOOP not in o.attributes]
     elements = math.prod([ir.IntegerAttr(nest[0].attributes["step"]).value, *(trip_count(o) or 0 for o in loops)])
     value = ir.DenseElementsAttr(made.attributes["value"]).get_splat_value().value
-    return value == IDENTITY[XLU_FOLDS[reduction_by(red)]] and lane.block == red.block \
-        and lane.is_before_in_block(red) and elements == math.prod(ir.MemRefType(red.operands[1].type).shape)
+    return value == IDENTITY[XLU_FOLDS[reduction_by(red)]] and lane.block == top.block \
+        and lane.is_before_in_block(top) and elements == math.prod(ir.MemRefType(red.operands[1].type).shape)
 
 
 def _follows_at_once(op, before):
@@ -339,7 +374,7 @@ def _spread_transfer(op, lanes):
     op.erase()
 
 
-def _transposed_lane_reduce(red, lanes):
+def _transposed_lane_reduce(red, lanes, vlen):
     """The source's rows transposed onto the lanes, a lane a row, then each row folded within its lane and combined
     with what the destination, laid across the lanes, holds."""
     from mlir.dialects import affine
@@ -352,14 +387,15 @@ def _transposed_lane_reduce(red, lanes):
         there = affine.AffineVectorLoadOp(one, dst, at, identity).result
         affine.AffineVectorStoreOp(_combine(red, total, there), dst, at, identity)
     with ir.InsertionPoint(red), red.location:
-        _fold_transposed_rows(red, src, rows, lanes, store)
+        _fold_transposed_rows(red, src, rows, lanes, vlen, store)
     red.erase()
 
 
-def _reduce_into_the_convert(red, fill, subview, convert, lanes):
-    """The reduce of the rows `convert` reads, transposed, each row's fold written where `convert` puts it; the
-    one-lane result, its fill and `convert` go."""
-    from mlir.dialects import affine, memref
+def _reduce_into_the_convert(red, fill, subview, convert, top, lanes, vlen):
+    """The reduce of the rows `convert` reads, transposed, each row's fold written where `convert` puts it, or combined
+    there with the trips' before it where `top` is a loop; the one-lane result, its fill and `convert` go."""
+    from mlir.dialects import affine, arith, memref
+    one = ir.VectorType.get([1], ir.MemRefType(convert.operands[1].type).element_type)
     src, held, dst = red.operands[0], red.operands[1], convert.operands[1]
     s_perm, d_perm = perm_of(convert, "src_perm"), perm_of(convert, "dst_perm")
     axes = [s_perm.index(a) for a in d_perm[1:]]
@@ -369,12 +405,21 @@ def _reduce_into_the_convert(red, fill, subview, convert, lanes):
 
     def store(total, ivs):
         at = [ivs[-1], *(const_index(0) if k == 0 else ivs[k - 1] for k in axes)]
+        if total is None:
+            total = arith.ConstantOp(one, ir.DenseElementsAttr.get_splat(
+                one, ir.FloatAttr.get(one.element_type, IDENTITY[XLU_FOLDS[reduction_by(red)]]))).result
+        elif top != red:
+            total = _combine(red, total, affine.AffineVectorLoadOp(one, dst, at, identity).result)
         affine.AffineVectorStoreOp(total, dst, at, identity)
-    with ir.InsertionPoint(convert), red.location:
+    if top != red:
+        _is_known_before(dst, top, move=True)
+        with ir.InsertionPoint(top), red.location:
+            _build_row_nest(rows, lanes, lambda ivs: store(None, ivs))
+    with ir.InsertionPoint(red if top != red else convert), red.location:
         if subview is not None:
             low, size = (list(int_array(subview.attributes[n])) for n in ("static_offsets", "static_sizes"))
             src = memref.subview(src, [0, *low], [ir.MemRefType(src.type).shape[0], *size], [1] * (len(low) + 1))
-        _fold_transposed_rows(red, src, rows, lanes, store)
+        _fold_transposed_rows(red, src, rows, lanes, vlen, store)
     alloc = producer(held)
     frees = [op_of(u.owner) for u in held.uses if ends_lifetime(op_of(u.owner), held)]
     for op in (convert, subview, red, _lane_loop_of(fill), *frees, alloc):
@@ -387,9 +432,10 @@ def _combine(red, a, b):
     return ir.Operation.create(reduction_by(red), results=[a.type], operands=[a, b]).results[0]
 
 
-def _fold_transposed_rows(red, src, rows, lanes, store):
+def _fold_transposed_rows(red, src, rows, lanes, vlen, store):
     """`src`'s rows, `rows` of them a lane once transposed onto the lanes, each folded within its lane by `red`'s
-    combiner: `store(total, ivs)` writes one row's fold, `ivs` the row's index over `rows`."""
+    combiner, a vector register at a time, as XLA adds each vpop to one running vector: `store(total, ivs)` writes one
+    row's fold, `ivs` the row's index over `rows`."""
     from mlir.dialects import affine, arith, vector
     by, used, elt = reduction_by(red), view_lanes(src), ir.MemRefType(src.type).element_type
     func = red
@@ -397,16 +443,8 @@ def _fold_transposed_rows(red, src, rows, lanes, store):
         func = op_of(func.parent)
     turned = build_a_scratchpad_alloc(func, [lanes, *rows, used], elt)
     rank = len(rows) + 2
-    wide, one = ir.VectorType.get([used], elt), ir.VectorType.get([1], elt)
-
-    def loop(trips, step=1, marks=(), inits=()):
-        made = affine.AffineForOp(0, trips, step, iter_args=list(inits))
-        for mark in marks:
-            made.operation.attributes[mark] = ir.BoolAttr.get(True) if mark == LANE_LOOP else ir.UnitAttr.get()
-        if not inits:
-            with ir.InsertionPoint(made.body):
-                affine.AffineYieldOp([])
-        return made
+    each = math.gcd(used, vlen // register_bits(elt))
+    wide, one = ir.VectorType.get([each], elt), ir.VectorType.get([1], elt)
 
     ir.Operation.create(pytorchsim.ConvertLayoutOp.OPERATION_NAME, operands=[src, turned], attributes={
         "src_perm": ir.DenseI64ArrayAttr.get(list(range(len(ir.MemRefType(src.type).shape)))),
@@ -414,13 +452,9 @@ def _fold_transposed_rows(red, src, rows, lanes, store):
     zero = const_index(0)
     seed = arith.ConstantOp(wide, ir.DenseElementsAttr.get_splat(
         wide, ir.FloatAttr.get(elt, IDENTITY[XLU_FOLDS[by]]))).result
-    body, ivs = loop(lanes, marks=(LANE_LOOP,)).body, []
-    for n in rows:
-        with ir.InsertionPoint.at_block_terminator(body):
-            nest = loop(n)
-        body, ivs = nest.body, ivs + [nest.induction_variable]
-    with ir.InsertionPoint.at_block_terminator(body):
-        fold = loop(used, used, (VECTOR_LOOP, REDUCE_LOOP), [seed])
+
+    def fold_row(ivs):
+        fold = _build_loop(used, each, (VECTOR_LOOP, REDUCE_LOOP), [seed])
         with ir.InsertionPoint(fold.body):
             run_of = affine.AffineVectorLoadOp(
                 wide, turned, [zero, *ivs, fold.induction_variable],
@@ -428,6 +462,29 @@ def _fold_transposed_rows(red, src, rows, lanes, store):
             affine.AffineYieldOp([_combine(red, run_of, fold.inner_iter_args[0])])
         kind = vector.CombiningKind[REDUCE_KIND[by]]
         store(vector.BroadcastOp(one, vector.ReductionOp(elt, kind, fold.results[0]).result).result, ivs)
+    _build_row_nest(rows, lanes, fold_row)
+
+
+def _build_loop(trips, step=1, marks=(), inits=()):
+    from mlir.dialects import affine
+    made = affine.AffineForOp(0, trips, step, iter_args=list(inits))
+    for mark in marks:
+        made.operation.attributes[mark] = ir.BoolAttr.get(True) if mark == LANE_LOOP else ir.UnitAttr.get()
+    if not inits:
+        with ir.InsertionPoint(made.body):
+            affine.AffineYieldOp([])
+    return made
+
+
+def _build_row_nest(rows, lanes, build):
+    """The loop over the lanes, and in it one over each extent of `rows`, `build(their counters)` its body."""
+    body, ivs = _build_loop(lanes, marks=(LANE_LOOP,)).body, []
+    for n in rows:
+        with ir.InsertionPoint.at_block_terminator(body):
+            nest = _build_loop(n)
+        body, ivs = nest.body, ivs + [nest.induction_variable]
+    with ir.InsertionPoint.at_block_terminator(body):
+        build(ivs)
 
 
 def _xlu_lane_reduce(move, lanes, vlen, cap, units, first):

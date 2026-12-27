@@ -40,5 +40,5 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "float32", (C,), SCRATCHPAD), Arg("w", IN, "float32", (R, C), SCRATCHPAD),
           Arg("y", OUT, "float32", (R,), SCRATCHPAD)],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=1e-4, atol=1e-4,
-    expect_ir={"2-target-independent.mlir": {"pytorchsim.transfer": 0, "affine.vector_load": 3}},
+    expect_ir={"2-target-independent.mlir": {"pytorchsim.transfer": 0, "affine.vector_load": 2}},
 )

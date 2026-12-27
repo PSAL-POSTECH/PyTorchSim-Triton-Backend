@@ -155,10 +155,114 @@ _COMBINERS = {"arith.addf": 0.0, "arith.addi": 0, "arith.maxnumf": float("-inf")
 
 def _rewrite_loop_partials_into_rows(module, func, trimmed=False):
     """A loop that carries a tile of partials (`acc = combine(acc, v)` an element, each trip) and after it reduces one
-    dim, of the tile or an expand_shape of it, carries the reduce's result instead, each trip reducing its chunk into it,
-    where both ops are one and start from its identity; a mask on the combine combines the identity where it is off."""
+    dim, of the tile or an expand_shape of it, unit dims aside, carries the reduce's result instead, a trip reducing its
+    chunk into it, where both ops are one from its identity (a mask combines it where off); one over the lanes too."""
     for loop in [o for o in walk(func) if name_of(o) == "scf.for"]:
         _loop_partials_into_rows(module, loop, trimmed)
+        for i in range(len(loop.results)):
+            _lane_reduce_into_loop(loop, i)
+
+
+def _lane_reduce_into_loop(loop, i):
+    """A reduce over the lanes of result `i` of `loop`, partials each trip combines into by the reduce's own op from its
+    identity, done in each trip as XLA's ReduceEmitter does in each window: the trip's partials start from the identity
+    and the loop carries what they reduce to."""
+    from mlir.ir import InsertionPoint
+    body = loop.regions[0].blocks[0]
+    carry, res = body.arguments[1 + i], loop.results[i]
+    yields = [x.operation for x in body.operations][-1]
+    if len(list(carry.uses)) != 1 or len(list(res.uses)) != 1:
+        return
+    use = next(iter(carry.uses))
+    gen, k, red = op_of(use.owner), use.operand_number, op_of(next(iter(res.uses)).owner)
+    if name_of(red) != "linalg.reduce" or len(red.operands) != 2 or red.operands[0] != res or not folds_lanes(red) \
+            or name_of(gen) != "linalg.generic" or gen.block != body or len(gen.results) != 1 \
+            or yields.operands[i] != gen.results[0] or len(list(gen.results[0].uses)) != 1:
+        return
+    combine = [o.operation.name for o in red.regions[0].blocks[0].operations][:-1]
+    fill, start = producer_op(loop.operands[3 + i]), producer_op(red.operands[1])
+    if len(combine) != 1 or combine[0] not in _COMBINERS or name_of(fill) != "linalg.fill" \
+            or _const_number(fill.operands[0]) != _COMBINERS[combine[0]] or name_of(start) != "linalg.fill" \
+            or not _is_empty(fill.operands[1]) or not _is_empty(start.operands[1]) \
+            or not _dominates(start.operands[0], loop):
+        return
+    found = _accumulation(gen, k, combine[0])
+    if found is None:
+        return
+    with InsertionPoint(loop):
+        made = op_of(start.operands[1].owner).clone()
+        into = start.clone()
+    into.operands[1] = made.results[0]
+    loop.operands[3 + i] = into.results[0]
+    with InsertionPoint(gen):
+        made = op_of(fill.operands[1].owner).clone()
+        if _reduces_a_dim(gen):
+            seed = fill.clone()
+            seed.operands[0], seed.operands[1] = _identity(combine[0], fill.operands[0].type), made.results[0]
+            made = seed
+    gen.operands[k] = made.results[0]
+    if made.name == "tensor.empty":
+        _drop_accumulator(gen.regions[0].blocks[0].arguments[k], *found)
+    carry.set_type(red.results[0].type)
+    res.set_type(red.results[0].type)
+    with InsertionPoint(yields):
+        each = red.clone()
+    each.operands[0], each.operands[1] = gen.results[0], carry
+    yields.operands[i] = each.results[0]
+    red.results[0].replace_all_uses_with(res)
+    red.erase()
+    for dead in (start, fill):
+        if not list(dead.results[0].uses):
+            dead.erase()
+
+
+def _identity(combine, ty):
+    """The value `combine` leaves any other of type `ty` unchanged with: of a float sum -0.0, which a fold drops."""
+    from mlir.dialects import arith
+    from mlir.ir import FloatAttr, FloatType, IntegerAttr
+    value = -0.0 if combine == "arith.addf" else _COMBINERS[combine]
+    return arith.ConstantOp(ty, (FloatAttr if isinstance(ty, FloatType) else IntegerAttr).get(ty, value)).result
+
+
+def _accumulation(gen, k, combine):
+    """(the op `combine` that alone combines what generic `gen` takes at operand `k` with a value made without it, the
+    select that keeps what it takes where a mask is off, or None) where `gen` yields that at each index; else None."""
+    from mlir.ir import AffineMapAttr, ArrayAttr
+    maps = [AffineMapAttr(m).value for m in ArrayAttr(gen.attributes["indexing_maps"])]
+    args, out = list(gen.regions[0].blocks[0].arguments), len(gen.operands) - 1
+    if maps[k] != maps[out] or k != out and list(args[out].uses):
+        return None
+    acc, last = args[k], [x.operation for x in gen.regions[0].blocks[0].operations][-1]
+    comb, keep = producer_op(last.operands[0]), None
+    if name_of(comb) == "arith.select" and comb.operands[2] == acc and len(list(comb.results[0].uses)) == 1:
+        comb, keep = producer_op(comb.operands[1]), comb
+    if name_of(comb) != combine or len(list(comb.results[0].uses)) != 1 or acc not in list(comb.operands) \
+            or len(list(acc.uses)) != (2 if keep else 1):
+        return None
+    return comb, keep
+
+
+def _drop_accumulator(acc, comb, keep):
+    """The value `comb` combines with `acc` in its place, the identity of `comb` where the mask of `keep` is off."""
+    from mlir.ir import InsertionPoint
+    x = comb.operands[1] if comb.operands[0] == acc else comb.operands[0]
+    if keep is not None:
+        with InsertionPoint(keep):
+            masked = _where_on(keep.operands[0], x, _COMBINERS[comb.name])
+        keep.results[0].replace_all_uses_with(masked)
+        keep.erase()
+    else:
+        comb.results[0].replace_all_uses_with(x)
+    comb.erase()
+
+
+def _reduces_a_dim(gen):
+    """Whether generic `gen` reduces a dim longer than one."""
+    from mlir.ir import AffineDimExpr, AffineMapAttr, ArrayAttr, RankedTensorType
+    iters = list(ArrayAttr(gen.attributes["iterator_types"]))
+    return any(isinstance(e, AffineDimExpr) and iters[e.position] != parallel_iterator() and n != 1
+               for v, m in zip(gen.operands, ArrayAttr(gen.attributes["indexing_maps"]))
+               for n, e in zip(RankedTensorType(v.type).shape, AffineMapAttr(m).value.results))
 
 
 def _loop_partials_into_rows(module, loop, trimmed):
@@ -171,21 +275,23 @@ def _loop_partials_into_rows(module, loop, trimmed):
     yields = [x.operation for x in body.operations][-1]
     for i, (init, res) in enumerate(zip(inits, loop.results)):
         carry = body.arguments[n_iv + i]
-        uses = list(carry.uses)
-        if len(uses) != 1 or len(list(res.uses)) != 1:
+        if len(list(carry.uses)) != 1 or len(list(res.uses)) != 1:
             continue
-        gen = _with_its_masks(lambda: op_of(next(iter(carry.uses)).owner))
-        uses = list(carry.uses)
-        red, view = op_of(next(iter(res.uses)).owner), None
+        units = _unit_reshapes(carry, yields.operands[i], res)
+        seen, after = (units[2].results[0], units[0].results[0]) if units else (carry, res)
+        gen = _with_its_masks(lambda: op_of(next(iter(seen.uses)).owner))
+        uses = list(seen.uses)
+        red, view = op_of(next(iter(after.uses)).owner), None
         if name_of(red) == "tensor.expand_shape" and len(list(red.results[0].uses)) == 1:
             red, view = op_of(next(iter(red.results[0].uses)).owner), red
         fill = op_of(getattr(init, "owner", None))
         if name_of(gen) != "linalg.generic" or name_of(red) != "linalg.reduce" \
-                or name_of(fill) != "linalg.fill" or yields.operands[i] != gen.results[0]:
+                or name_of(fill) != "linalg.fill" or gen.results[0] != (
+                    units[1].operands[0] if units else yields.operands[i]):
             continue
         if len(gen.results) != 1 or len(red.operands) != 2 or len(list(gen.results[0].uses)) != 1:
             continue
-        rank, wide = rank_of(carry), rank_of(red.operands[0])
+        rank, wide = rank_of(seen), rank_of(red.operands[0])
         dims, shape = list(int_array(red.attributes["dimensions"])), list(RankedTensorType(red.operands[0].type).shape)
         if len(dims) != 1 or folds_lanes(red) or view and any(n < 0 for n in shape):
             continue
@@ -273,14 +379,28 @@ def _loop_partials_into_rows(module, loop, trimmed):
                                        attributes=dict(o.attributes.items()), loc=o.location)
                 env.update(zip(o.results, got.results))
         yields.operands[i] = new.results[0]
-        gen.erase()
         red.results[0].replace_all_uses_with(res)
-        red.erase()
-        if view:
-            view.erase()
+        for dead in [red, *([view] if view else []), *units[:2], gen, *units[2:]]:
+            dead.erase()
         for dead in (rfill, rempty, fill):
             if dead is not None and not any(list(r.uses) for r in dead.results):
                 dead.erase()
+
+
+def _unit_reshapes(carry, yielded, res):
+    """The reshapes that only drop the unit dims of a loop's carried tile, for the body and for the reader after the
+    loop, and add them back for the yield: [the collapse of the result `res`, the expand that makes `yielded`, the
+    collapse of `carry`]; none otherwise."""
+    from mlir.ir import RankedTensorType
+    after, back, first = op_of(next(iter(res.uses)).owner), producer_op(yielded), op_of(next(iter(carry.uses)).owner)
+    if [name_of(o) for o in (after, back, first)] != [
+            "tensor.collapse_shape", "tensor.expand_shape", "tensor.collapse_shape"]:
+        return []
+    inner = first.results[0]
+    wide, narrow = ([n for n in RankedTensorType(v.type).shape if n != 1] for v in (carry, inner))
+    one_each = all(len(list(v.uses)) == 1 for v in (after.results[0], yielded, inner))
+    same = inner.type == after.results[0].type == back.operands[0].type
+    return [after, back, first] if one_each and same and wide == narrow else []
 
 
 def _with_its_masks(find):
