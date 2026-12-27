@@ -1,10 +1,9 @@
-"""A row max and min over 1024 f32 columns: legalize-vectors cuts the reduce loop to LMUL 4 and, as two sets of
-LMUL-4 partial vectors span the widest register group and the register file holds them, carries two sets, each
-folding every other chunk, combined after the loop; the in-order core overlaps one chunk's load -> combine chain
-with the other's. Breaks if the loop carries one set again: one vector load in the loop instead of two."""
+"""A column max and min over 1024 f32 rows, the 128 columns on the lanes: legalize-vectors cuts each lane's fold to
+LMUL 4 and carries two sets of partial vectors, each folding every other chunk, combined after the loop. Breaks if
+the loop carries one set again: one vector load in the loop instead of two."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
-M, N = 128, 1024
+M, N = 1024, 128
 
 
 def kernel():
@@ -15,8 +14,9 @@ def kernel():
     def ops_reduce_two_accumulator_sets_kernel(x_ptr, lo_ptr, hi_ptr, M: tl.constexpr, N: tl.constexpr):
         rows = tl.arange(0, M)[:, None]
         x = tl.load(x_ptr + rows * N + tl.arange(0, N)[None, :])
-        tl.store(lo_ptr + rows, tl.min(x, 1)[:, None])
-        tl.store(hi_ptr + rows, tl.max(x, 1)[:, None])
+        cols = tl.arange(0, N)
+        tl.store(lo_ptr + cols, tl.min(x, 0))
+        tl.store(hi_ptr + cols, tl.max(x, 0))
 
     return ops_reduce_two_accumulator_sets_kernel
 
@@ -28,14 +28,14 @@ def make_inputs(torch, seed=0):
 
 def reference(inputs):
     x = inputs["x"].reshape(M, N)
-    return {"lo": x.amin(dim=1), "hi": x.amax(dim=1)}
+    return {"lo": x.amin(dim=0), "hi": x.amax(dim=0)}
 
 
 SPEC = KernelSpec(
     name="ops_reduce_two_accumulator_sets_kernel", kernel=kernel,
     signature={"x_ptr": "*fp32", "lo_ptr": "*fp32", "hi_ptr": "*fp32", "M": "constexpr", "N": "constexpr"},
     constexprs={"M": M, "N": N},
-    args=[Arg("x", IN, "float32", (M * N,)), Arg("lo", OUT, "float32", (M,)), Arg("hi", OUT, "float32", (M,))],
+    args=[Arg("x", IN, "float32", (M * N,)), Arg("lo", OUT, "float32", (N,)), Arg("hi", OUT, "float32", (N,))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=0, atol=0,
     expect_ir={"passes/3-target-specific/02-tpu-legalize-vectors.mlir": {"affine.vector_load": 2}},
 )
