@@ -412,6 +412,201 @@ def a_load_into_a_window_nothing_reads_takes_no_wait():
     assert got == [TransferOp.OPERATION_NAME] * 2, got
 
 
+_ORDERED = """
+module {
+  func.func @f(%x: memref<65536xf32>, %n: index, %p: i1) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %z = arith.constant 0.0 : f32
+    %o = arith.constant 0 : i64
+    %s = memref.alloc() : memref<8x16xf32, 1>
+    %t = memref.alloc() : memref<8x16xf32, 1>
+    %i = memref.alloc() : memref<8xi64, 1>
+    %v = memref.subview %s[0, 0] [8, 16] [1, 1] : memref<8x16xf32, 1> to memref<8x16xf32, strided<[16, 1]>, 1>
+    BODY
+    memref.dealloc %s : memref<8x16xf32, 1>
+    memref.dealloc %i : memref<8xi64, 1>
+    return
+  }
+}
+"""
+
+_BUFFERS = {"%s": "memref<8x16xf32, 1>", "%t": "memref<8x16xf32, 1>", "%i": "memref<8xi64, 1>",
+            "%v": "memref<8x16xf32, strided<[16, 1]>, 1>"}
+
+
+def _write(buffer):
+    return f"linalg.fill ins({'%o : i64' if buffer == '%i' else '%z : f32'}) outs({buffer} : {_BUFFERS[buffer]})"
+
+
+def _read(buffer):
+    return f'"test.use"({buffer}) : ({_BUFFERS[buffer]}) -> ()'
+
+
+def _move(direction, tile, by_indices=False, rows=None):
+    """A transfer of `tile`, a gather or a scatter by the indices %i when `by_indices`; of its `rows` (first, end) alone."""
+    gathered = "[0, 1], gather_dim = 0 : i64, offset_stride = 16 : i64" if by_indices else "[16, 1]"
+    gathered += "" if rows is None else f", subview = [array<i64: {rows[0]}, {rows[1]}>, array<i64>]"
+    return (f'"pytorchsim.transfer"(%x, %c0, {tile}, %c0, %c0{", %i" * by_indices}) <{{async = true, '
+            f'direction = #pytorchsim<direction {direction}>, dram_arg = 0 : i64, dram_strides = {gathered}, '
+            f'operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, {int(by_indices)}, 0, 0, 0, 0>}}> : (memref<65536xf32>, '
+            f'index, {_BUFFERS[tile]}, index, index{", " + _BUFFERS["%i"] if by_indices else ""}) -> ()')
+
+
+def _loop(*body, trips=3):
+    """A loop of `trips` trips; None: a number of them that is not known."""
+    count = f"%l{sum(line.count('for %l') for line in body)}"
+    head = f"scf.for {count} = %c0 to %n step %c1" if trips is None else f"affine.for {count} = 0 to {trips}"
+    return "\n".join([head + " {", *body, "}"])
+
+
+def _branch(taken, other):
+    return "\n".join(["scf.if %p {", *taken, "} else {", *other, "}"])
+
+
+def _place(*body):
+    """The program of `body` with its waits placed."""
+    from mlir.ir import Module
+    module = Module.parse(_ORDERED.replace("BODY", "\n".join(body)))
+    place_waits.run(module)
+    assert module.operation.verify()
+    return module
+
+
+def _get_unwaited(*body):
+    """(op, transfer) for each op of the program that touches, with the transfer in flight, what it writes, or writes or
+    frees what it reads, and each wait for a load that comes with none in flight, on any way through the program."""
+    module, found = _place(*body), []
+    loads = {op.opview.semaphore for op in ir_utils.walk(module.operation)
+             if op.name == TransferOp.OPERATION_NAME and pytorchsim.is_load(op)}
+    body = [o for o in ir_utils.walk(module.operation) if o.name == "func.func"][0].regions[0].blocks[0]
+    left = {t for way in _run_block(body, [()], loads, found) for t in way}
+    return list(dict.fromkeys(f"{op} | {transfer}" for op, transfer in found)) + [f"never waited: {t}" for t in left]
+
+
+def _run_block(block, ways, loads, found):
+    """The transfers in flight behind `block` on each way there, `ways` being those in front of it: its ops run one after
+    another, a loop's body three times (one of no known number of trips from none to three), a branch's arms each on a way
+    of its own."""
+    for op in [ir_utils.op_of(o) for o in block.operations]:
+        if op.name in ("affine.for", "scf.for"):
+            trips = [ways]
+            for _ in range(3):
+                trips.append(_run_block(op.regions[0].blocks[0], trips[-1], loads, found))
+            ways = trips[-1] if op.name == "affine.for" else sum(trips, [])
+        elif op.name == "scf.if":
+            ways = [way for arm in op.regions for way in _run_block(arm.blocks[0], ways, loads, found)]
+        else:
+            ways = [_run_op(op, way, loads, found) for way in ways]
+        ways = list(dict.fromkeys(ways))
+    return ways
+
+
+def _run_op(op, flying, loads, found):
+    """The transfers in flight behind `op`, `flying` being those in front of it."""
+    if op.name == WaitOp.OPERATION_NAME:
+        left = tuple(t for t in flying if t.opview.semaphore != op.opview.semaphore)
+        found += [(op, "no load in flight")] * (left == flying and op.opview.semaphore in loads)
+        return left
+    found += [(op, t) for t in flying if t != op and _touches(op, t)]
+    return flying + (op,) * (op.name == TransferOp.OPERATION_NAME and op not in flying)
+
+
+def _touches(op, transfer):
+    from types import SimpleNamespace
+    tx = transfer.opview
+    written, read = (tx.sram, tx.gather_indices) if pytorchsim.is_load(transfer) else (None, tx.sram)
+    read = {pytorchsim.view_root(b) for b in (read, tx.gather_indices) if b is not None}
+    for i, value in enumerate(op.operands):
+        if not ir_utils.is_memref(value):
+            continue
+        use, root = SimpleNamespace(operand_number=i), pytorchsim.view_root(value)
+        ends = ir_utils.ends_lifetime(op, value) or ir_utils.writes_through_this_operand(op, use)
+        if root in read and ends:
+            return True
+        if written is not None and root == pytorchsim.view_root(written) \
+                and (ends or ir_utils.reads_through_this_operand(op, use)):
+            return True
+    return False
+
+
+def a_transfer_is_waited_before_what_it_reads_is_written_through_any_view():
+    """Breaks if a store through a view of a buffer is still in flight when the buffer is written, or a gather or a
+    scatter when its indices are."""
+    for body in ([_write("%s"), _move("store", "%v"), _write("%s"), _move("store", "%s")],
+                 [_write("%i"), _move("load", "%s", by_indices=True), _write("%i"), _read("%s")],
+                 [_write("%i"), _write("%s"), _move("store", "%s", by_indices=True), _write("%i")]):
+        assert not _get_unwaited(*body), _get_unwaited(*body)
+
+
+def a_store_in_a_loop_is_waited_before_a_next_trip_of_any_loop_around_it_writes_its_buffer():
+    """Breaks if a store is waited only behind its loop because the buffer is written there too, only at the end of an
+    uncounted loop around its own, or not where the loop around its own writes the buffer."""
+    fill, store = _write("%s"), _move("store", "%s")
+    for body in ([_loop(fill, _move("store", "%v"))],
+                 [fill, _loop(_write("%i"), _move("store", "%s", by_indices=True))],
+                 [_loop(fill, store), fill, store],
+                 [_loop(_loop(fill, store), trips=None)],
+                 [_loop(fill, _loop(store))]):
+        assert not _get_unwaited(*body), _get_unwaited(*body)
+
+
+def a_load_is_waited_in_the_loop_whose_next_trip_reads_its_tile():
+    """Breaks if a tile loaded ahead is looked up by the view it is loaded through, or if the next trip that reads it
+    is that of a loop around the load's own, or if only the last trip's gather is waited and the indices are written."""
+    read = _read("%s")
+    for body in ([_move("load", "%v"), _loop(read, _move("load", "%v"))],
+                 [_move("load", "%s"), _loop(read, _loop(_move("load", "%s")))],
+                 [_loop(_write("%i"), _move("load", "%s", by_indices=True)), read]):
+        assert not _get_unwaited(*body), _get_unwaited(*body)
+
+
+def a_load_is_waited_before_its_tile_is_written():
+    """Breaks if only what reads the tile counts: a fill, or another load, writes it with the load still to land on top, in
+    this trip, in the next or on one way through a branch."""
+    fill, load, read = _write("%s"), _move("load", "%s"), _read("%s")
+    for body in ([load, fill, read],
+                 [load, _move("load", "%v"), read],
+                 [_loop(fill, load), read],
+                 [_loop(fill, load, trips=None), read],
+                 [load, _loop(_branch([fill], []), read, load)],
+                 [load, _loop(_branch([fill, load], [])), read]):
+        assert not _get_unwaited(*body), _get_unwaited(*body)
+
+
+def pieces_of_a_tile_are_loaded_beside_one_another():
+    """Breaks if the load of one piece of a tile is waited before another, which shares no element with it, starts, or not
+    before one that does."""
+    for rows, apart in (((4, 8), True), ((3, 8), False)):
+        module = _place(_move("load", "%s", rows=(0, 4)), _move("load", "%s", rows=rows), _read("%s"))
+        names = [op.name for op in ir_utils.walk(module.operation) if op.name in (TransferOp.OPERATION_NAME, WaitOp.OPERATION_NAME)]
+        assert (names[:2] == [TransferOp.OPERATION_NAME] * 2) == apart and names.count(WaitOp.OPERATION_NAME) == 2, (rows, names)
+
+
+def a_transfer_in_one_arm_of_a_branch_is_not_waited_in_the_other():
+    """Breaks if the first op below a transfer that needs it, in program order, takes its wait when it stands in the
+    other arm of a branch: that arm does not run after the transfer, and what does finds it in flight; so does a next trip
+    of a loop, which may take either arm. Breaks too if a load is waited behind the branch: the other arm started none."""
+    fill, store, load, read = _write("%s"), _move("store", "%s"), _move("load", "%s"), _read("%s")
+    for body in ([fill, _branch([store], [fill]), fill, store],
+                 [fill, _loop(_branch([store], [fill]))],
+                 [_loop(_branch([fill, store], [fill]))],
+                 [_loop(_branch([fill], [fill, store]))],
+                 [_branch([load], [read]), read],
+                 [load, _loop(_branch([load], [read]))],
+                 [_branch([load], [_move("load", "%t"), _read("%t")]), read],
+                 [_loop(_branch([_loop(load)], [])), read]):
+        assert not _get_unwaited(*body), _get_unwaited(*body)
+
+
+def nested_loops_wait_a_store_once_each():
+    """Breaks if the loops around a store wait it at one place, twice: the second waits for what the first did."""
+    module = _place(_loop(_loop(_write("%s"), _move("store", "%s"))))
+    behind = [ir_utils.op_of(o).name for op in ir_utils.walk(module.operation) if op.name == WaitOp.OPERATION_NAME
+              for o in [list(op.block.operations)[[ir_utils.op_of(x) for x in op.block.operations].index(op) + 1]]]
+    assert sorted(behind) == ["affine.for", "linalg.fill", "memref.dealloc"], behind
+
+
 CASES = [a_whole_transfer_takes_one_wait_before_the_loop_that_reads_it,
          a_tile_both_arms_of_a_branch_read_is_waited_before_the_branch,
          a_gather_waits_after_it_starts_not_where_its_indices_are_read,
@@ -424,7 +619,14 @@ CASES = [a_whole_transfer_takes_one_wait_before_the_loop_that_reads_it,
          a_subtiled_transfers_wait_lands_in_the_buffer_its_tile_views,
          a_looped_store_waits_before_the_next_trips_writer_and_once_more_before_its_free,
          a_store_no_writer_follows_waits_before_its_buffers_free,
-         a_store_in_an_uncounted_loop_waits_at_the_end_of_each_trip]
+         a_store_in_an_uncounted_loop_waits_at_the_end_of_each_trip,
+         a_transfer_is_waited_before_what_it_reads_is_written_through_any_view,
+         a_store_in_a_loop_is_waited_before_a_next_trip_of_any_loop_around_it_writes_its_buffer,
+         a_load_is_waited_in_the_loop_whose_next_trip_reads_its_tile,
+         a_load_is_waited_before_its_tile_is_written,
+         pieces_of_a_tile_are_loaded_beside_one_another,
+         a_transfer_in_one_arm_of_a_branch_is_not_waited_in_the_other,
+         nested_loops_wait_a_store_once_each]
 
 
 def main():
