@@ -291,13 +291,13 @@ def _apply_width(w):
     if w.v == w.step:
         return
     tail = w.lp.operation.clone(InsertionPoint(w.lp)).operation if w.tail else None
-    _set_bounds(w.lp, 0, w.step - w.tail, w.v)
-    _rewrite_crossers(w.lp, _apply_width_inside(w.lp, w.step, w.v), w.step, w.v)
+    set_bounds(w.lp, 0, w.step - w.tail, w.v)
+    narrow_vectors(w.lp, w.step, w.v)
     if tail is None:
         return
     tail.move_after(w.lp.operation)
-    _set_bounds(tail, w.step - w.tail, w.step, w.tail)
-    _rewrite_crossers(tail, _apply_width_inside(tail, w.step, w.tail), w.step, w.tail)
+    set_bounds(tail, w.step - w.tail, w.step, w.tail)
+    narrow_vectors(tail, w.step, w.tail)
     _chain_tail(w.lp, tail, w.v, w.tail)
 
 
@@ -375,7 +375,8 @@ def _idempotent_kind(kind):
     return kind in ("and", "or") or kind.startswith(("max", "min"))
 
 
-def _set_bounds(lp, lo, hi, step):
+def set_bounds(lp, lo, hi, step):
+    """`lp` walked from `lo` to `hi` by `step`."""
     from mlir.ir import AffineMap, AffineMapAttr, IntegerAttr
     lp.attributes["lowerBoundMap"] = AffineMapAttr.get(AffineMap.get_constant(lo))
     lp.attributes["upperBoundMap"] = AffineMapAttr.get(AffineMap.get_constant(hi))
@@ -403,6 +404,11 @@ def _chain_tail(lp, tail, v, r):
         op_of(wide.owner).move_after(tail)
         for owner, k in uses:
             owner.operands[k] = back
+
+
+def narrow_vectors(lp, step, v):
+    """Every vector<`step`> in `lp` a vector<`v`>, one from outside it made again at that width."""
+    _rewrite_crossers(lp, _apply_width_inside(lp, step, v), step, v)
 
 
 def _apply_width_inside(lp, step, v):
