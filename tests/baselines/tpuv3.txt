@@ -480,6 +480,7 @@ PASS  tests/cases/mechanism/tile/tile_five_dim_one_lane_peel.py      1.07288e-06
 PASS  tests/cases/mechanism/tile/tile_five_dim_peel_lane_inner.py    not exercised -- this file pins the timing stage, which this run did not reach (--timing)  [1 UNIFORM]
 PASS  tests/cases/mechanism/tile/tile_gather_on_lane_axis_deeper.py  0 0.000244141
 PASS  tests/cases/mechanism/tile/tile_gathered_vector_read_by_lapping_rows.py 4.76837e-06  [1 UNIFORM]
+PASS  tests/cases/mechanism/tile/tile_gemm_column_max_in_a_tile_loop.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_at_pop.py        0.00390625
 PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_into_operand.py  0.0078125
 PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_into_operand_static.py 0.0078125
