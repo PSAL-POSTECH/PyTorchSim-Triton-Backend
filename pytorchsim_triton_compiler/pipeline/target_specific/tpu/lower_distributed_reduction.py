@@ -1,12 +1,12 @@
-"""lower_distributed_reduction: every `pytorchsim.distributed_reduction` in the form XLA's lane reduction takes on a
-v6e (ReduceEmitter::EmitLaneReduction): folded by the cross-lane unit, or its rows transposed onto the lanes by a
-convert_layout and each folded within its lane, into the layout its one reader converts the result to, if any."""
+"""lower_distributed_reduction: first states on each loop the bytes XLA counts for one trip's reduce outputs
+(ReduceOutput::SpillVmemInGranules) for tpu-buffer-tiles, then lowers each `pytorchsim.distributed_reduction` as XLA's
+lane reduction on a v6e (EmitLaneReduction): the cross-lane unit's, or its rows transposed and folded within lanes."""
 
 import math
 
 from .pytorchsim_tpu import XluPopOp, XluPushReduceOp
 from ....dialect import pytorchsim
-from ....dialect.pytorchsim import is_memory_effect_free
+from ....dialect.pytorchsim import is_memory_effect_free, view_root
 from ....support.bank_layout import (
     DISTRIBUTED_REDUCTION_OP, bank_view, build_a_scratchpad_alloc, get_rows_per_lane, in_scratchpad, reduction_by,
     view_lanes)
@@ -38,11 +38,14 @@ LOAD, STORE = "affine.vector_load", "affine.vector_store"
 
 FORBIDS = (DISTRIBUTED_REDUCTION_OP,)
 
-MARKERS = FORBIDS
+MARKERS = (*FORBIDS, "vector.reduction")
+
+REDUCE_OUTPUT_BYTES = "ptb.reduce_output_bytes"
 
 
 def run(module, *, subtarget, **_):
     """Every lane reduce lowered where it stands, the transposed ones' results first laid across the lanes."""
+    _note_reduce_outputs(module, subtarget)
     reductions = _lane_reduces_in(module)
     cap = output_entries(subtarget) if reductions else None
     units = max(1, min(int(subtarget.cp.get(UNITS_KEY, 1)), FOLD_UNITS))
@@ -57,6 +60,36 @@ def run(module, *, subtarget, **_):
     for reduction, readers in converted.items():
         _reduce_into_the_convert(reduction, *readers, lanes)
     return module
+
+
+def _note_reduce_outputs(module, subtarget):
+    """REDUCE_OUTPUT_BYTES on each scf.for: a trip's reduce outputs, each as one f32 window of XLA's chunks (sublanes x
+    lanes, the reduced dim one chunk): a partial a lane for each row, whether folded in the loop or after it."""
+    lanes, sublanes = subtarget.vector_lanes, subtarget.vlen_bits // 32
+    stores = (STORE, "vector.transfer_write", "memref.store")
+
+    def stored(reduction):
+        todo = [reduction]
+        while todo:
+            for use in todo.pop(0).results[0].uses:
+                o = op_of(use.owner)
+                if o.name in stores:
+                    return o.operands[1]
+                if len(o.results) == 1:
+                    todo.append(o)
+        raise ValueError("a vector.reduction of an scf.for reaches no store")
+
+    def chunked(memref):
+        return -(-math.prod(ir.MemRefType(memref.type).shape) // sublanes) * lanes * sublanes * 4
+
+    folds = _lane_reduces_in(module)
+    for loop in [o for o in walk(module.operation) if o.name == "scf.for"]:
+        held = walk(loop)
+        filled = [view_root(o.operands[1]) for o in held if o.name in stores]
+        total = sum(chunked(o.operands[1]) for o in folds if o in held or view_root(o.operands[0]) in filled)
+        total += sum(chunked(stored(o)) for o in held if o.name == "vector.reduction")
+        if total:
+            loop.attributes[REDUCE_OUTPUT_BYTES] = ir.IntegerAttr.get(ir.IntegerType.get_signless(64), total)
 
 
 def _lane_reduces_in(module):

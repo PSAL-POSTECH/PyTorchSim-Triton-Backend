@@ -14,7 +14,7 @@ from mlir.passmanager import PassManager
 from ...contract.kernel_object import CYCLE_CALLS
 from ...contract.stop import Reason, Refused
 from ...dialect import togsim as ts
-from ...support.ir_utils import walk_ops, attr_int, attr_i64_array
+from ...support.ir_utils import trip_count, walk, walk_ops, attr_int, attr_i64_array
 from .tog_builder import ir, _find_kernel
 
 ENTRY = "tog_entry"
@@ -707,18 +707,19 @@ def _assign_semaphores(ops, tile):
 
 def _get_semaphore_span(ops, at, index, tile):
     """(first, last) index of the ops through which the slot used by the ops `at` holds its semaphore. In the innermost
-    block all of them are under, from the op its first use is or is under, to its last use. A barrier takes all its
-    semaphore counts, so the count is 0 after a last use that is a barrier of that block itself, run whenever the
-    first use is. A slot that ends otherwise may leave bytes to the loop's next trip: it holds its semaphore all
-    through the program."""
+    block all of them are under, from the op its first use is or is under, to the end of the op its last is. A barrier
+    takes all its semaphore counts, so the count is 0 after a last use that is a barrier run whenever the first use
+    is: of that block itself, or under loops that make a trip. A slot that ends otherwise may leave bytes to the
+    loop's next trip: it holds its semaphore all through the program."""
     chains = [_get_ops_around(ops[i].operation, tile) for i in at]
     depth = 0
     while (all(len(c) > depth + 1 for c in chains) and len({index[c[depth]] for c in chains}) == 1
            and all(c[depth + 1].block == chains[0][depth + 1].block for c in chains)):
         depth += 1
-    if ops[at[-1]].operation.name != ts.MEMORY_BAR or len(chains[-1]) != depth + 1:
+    last = chains[-1][depth]
+    if ops[at[-1]].operation.name != ts.MEMORY_BAR or not all(trip_count(o) for o in chains[-1][depth:-1]):
         return 0, len(ops)
-    return index[chains[0][depth]], at[-1]
+    return index[chains[0][depth]], index[last] + len(walk(last))
 
 
 def _get_ops_around(op, tile):

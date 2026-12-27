@@ -493,16 +493,17 @@ def the_shape_is_the_machine_file_s_and_an_unstated_one_is_refused():
 
 def a_dot_that_follows_one_with_the_same_weights_stages_none_again():
     """Two dots in a block with one B, nothing writing it between, each one panel (K = 256 both
-    halves, as many pushes as the dots' group holds rows): they are one stream (_groups), so the
-    panel is staged and latched once, by the first dot's first input."""
+    halves, as many pushes as the dots' group holds rows): they are one stream (_groups), so each of the
+    loop's two windows, each written out, stages its panel and latches it once, at its first input."""
     group = set(_widths(SHARED_B))
     assert len(group) == 1, group
     _, ops, _, _, _, _ = _lowered(SHARED_B, MXU)
-    count = collections.Counter(name for name, _, _ in ops)
-    pushes = 256 // _push_rows(group.pop(), 2)
-    assert count[PUSH] == pushes, (pushes, count)
-    latched = [fmt for name, fmt, latch in ops if name == MATMUL and latch]
-    assert len(latched) == 1, latched
+    pushes, half = 256 // _push_rows(group.pop(), 2), len(ops) // 2
+    for window in (ops[:half], ops[half:]):
+        assert [name for name, _, _ in window[:pushes]] == [PUSH] * pushes, window
+        assert not any(name == PUSH for name, _, _ in window[pushes:]), window
+        latches = [latch for name, _, latch in window if name == MATMUL]
+        assert latches == [True] + [False] * (len(latches) - 1), window
 
 
 def a_dot_on_the_same_weights_kept_apart_says_why():

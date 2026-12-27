@@ -40,7 +40,9 @@ TPU = TpuTarget()
 class Minimal(Stage):
     CODEGEN = "riscv"
 
-    PASSES = TPU.PASSES[:2] + tuple(m for m in TPU.PASSES if m.__name__.endswith(('lower_program_id', 'lower_transfer', 'lower_wait', 'verify_lowered_ops')))
+    PASSES = tuple(m for m in TPU.PASSES if m.__name__.endswith((
+        'legalize_float_types', 'legalize_vectors', 'lower_program_id', 'lower_transfer', 'lower_wait',
+        'verify_lowered_ops')))
 
 targets._TARGETS["tpu"] = Minimal()
 sys.argv = ["pytorchsim-compile", case, "--workdir", work]

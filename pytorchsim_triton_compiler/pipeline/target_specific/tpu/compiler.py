@@ -6,16 +6,16 @@ from ....support import matmul
 from mlir.ir import ArrayAttr, StringAttr  # noqa: E402
 from ....support.ir_utils import elem_bits, walk
 from . import (
-    xlu, hoist_invariant_loads, legalize_float_types, legalize_transfers, legalize_vectors, lower_bank_view, lower_convert_layout,
-    lower_distributed_reduction, lower_divide, lower_gather, lower_dot, lower_lane_broadcast, lower_lane_id,
-    lower_math, lower_step, narrow_index_vectors,
+    buffer_tiles, xlu, hoist_invariant_loads, legalize_float_types, legalize_transfers, legalize_vectors,
+    lower_bank_view, lower_convert_layout, lower_distributed_reduction, lower_divide, lower_gather, lower_dot,
+    lower_lane_broadcast, lower_lane_id, lower_math, lower_step, narrow_index_vectors,
     lower_program_id, lower_reduction, lower_strided_load, lower_strided_store, lower_transfer, lower_wait,
     schedule_unit_instructions, to_vcix)
 
 
 class TpuTarget(Stage):
     """The TPU: the 20-slot descriptor DMA, the XLU's moves, the MXU, SFU, lane-index unit and XLU rules, the
-    units' instruction schedule. PASSES: the lane reductions in the form XLA gives each first, the 8-bit floats' converts as the machine has them and their storage as i8
+    units' instruction schedule. PASSES: each loop's reduce output bytes noted and the lane reductions in the form XLA gives each first, the 8-bit floats' converts as the machine has them and their storage as i8
     next, then the vector widths, then one rule per op family of the units, the layout converts onto the
     XLU first, the reductions folded after the dots (which read the ones they take to the pops), the lane index, the divides
     and square roots of a vector unit that has none, a lane value's broadcast (vrgather) and vector.step (vid.v), the math functions (refusing the math the base ISA has no instruction for) and the program ids last, then the transfers' waits and their cut to the descriptor's axes, then every block's instructions scheduled on the units, then every access bounded in its buffer's slot and each strided access, still an op for the check, as the
@@ -26,7 +26,7 @@ class TpuTarget(Stage):
               legalize_float_types, legalize_vectors, hoist_invariant_loads, lower_convert_layout, lower_dot, lower_reduction, narrow_index_vectors,
               lower_lane_id, lower_divide,
               lower_lane_broadcast, lower_step, lower_gather, lower_math,
-              lower_bank_view, lower_program_id, legalize_transfers, schedule_unit_instructions,
+              lower_bank_view, lower_program_id, legalize_transfers, buffer_tiles, schedule_unit_instructions,
               verify_scratchpad_containment, lower_strided_load,
               lower_strided_store, lower_transfer, lower_wait, to_vcix, verify_lowered_ops)
 
