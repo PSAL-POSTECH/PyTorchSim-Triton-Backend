@@ -736,7 +736,7 @@ class _Nest:
             return self._delinearized_index(dim, dims, idx_ty)
         if dim == p.vec_dim and dim != p.lane_dim:
             step = vector.StepOp(idx_ty).result
-            base = vector.BroadcastOp(idx_ty, self.ivs[-1]).result
+            base = vector.BroadcastOp(idx_ty, self.ivs[p.pos.get(dim, -1)]).result
             return arith.AddIOp(base, step).result
         if dim != p.lane_dim:
             iv = self.ivs[p.pos[dim]] if dim in p.pos else const_index(0)

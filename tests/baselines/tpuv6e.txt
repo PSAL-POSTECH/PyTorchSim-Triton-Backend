@@ -514,6 +514,7 @@ PASS  tests/cases/mechanism/reduce/reduce_rank0_two_axis.py          0
 PASS  tests/cases/mechanism/reduce/reduce_result_moves.py            3.8147e-06  [1 UNIFORM]
 PASS  tests/cases/mechanism/reduce/reduce_row_max.py                 0
 PASS  tests/cases/mechanism/reduce/reduce_row_sum.py                 1.90735e-06
+PASS  tests/cases/mechanism/reduce/reduce_rows_masked_beside_a_lane_fold.py 0  [1 UNIFORM]
 PASS  tests/cases/mechanism/reduce/reduce_scalar_add_lane1.py        0
 PASS  tests/cases/mechanism/reduce/reduce_scalar_exp.py              0
 PASS  tests/cases/mechanism/reduce/reduce_scalar_exp_read_back_in_lane1.py 2.38419e-07 4.76837e-07
