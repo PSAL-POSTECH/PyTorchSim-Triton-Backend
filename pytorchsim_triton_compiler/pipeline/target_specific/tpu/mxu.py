@@ -332,6 +332,24 @@ def registers_at_pops(loop, words, vlen):
                           free=lambda v: _splat_of(v) is not None)
 
 
+def registers_of_rows(epi, vlen):
+    """The vector registers of what the walk `epi` makes of a pop's rows alone and reads beside a value of one column tile (a causal
+    mask's key numbers): the pops of those rows read the same in every tile."""
+    from ....support.register_groups import registers_of
+    of_tile = {epi.loaded, *(v for v, _ in epi.inputs), *(r for o in epi.prelude for r in o.results),
+               *(v for v, d in epi.coords.items() if d == epi.n_axis)}
+    if epi.reduce is not None:
+        of_tile.add(epi.reduce.carried)
+    of_rows, shared = {v for v, d in epi.coords.items() if d != epi.n_axis}, set()
+    for o in epi.body:
+        if any(v in of_tile for v in o.operands):
+            of_tile.update(o.results)
+            shared.update(v for v in o.operands if v in of_rows)
+        elif any(v in of_rows for v in o.operands):
+            of_rows.update(o.results)
+    return sum(registers_of(v, epi.width, vlen) for v in shared)
+
+
 def _levels(loop):
     """The nest from `loop`: its loops, outermost first; the ops before the next loop in each but
     the innermost, in order, which run once a row of the loops around them; the innermost body;

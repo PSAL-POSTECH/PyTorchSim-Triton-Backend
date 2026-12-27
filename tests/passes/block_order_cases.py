@@ -4,6 +4,7 @@ and where it puts the wait for a transfer (scheduler.py, Sched.put_idle_waits_la
     python3 tests/passes/block_order_cases.py        exit 0 iff every case holds"""
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
@@ -48,6 +49,9 @@ def _model(ops):
                 width=WIDTH, valu=SLOTS["valu"], ports=(SLOTS["load"], SLOTS["store"], 4), mem=None, mem_issue=None,
                 store_buffer=None, vset_cycles=None, on_demand=set(), registers=REGISTERS, widest_group=GROUP, lives=[],
                 amounts={}, pools={})
+
+
+LOOP = {"kind": "unknown", "cls": None, "mops": 0, "regs": 0, "result": False, "vt": None, "vector": False, "boundary": True}
 
 
 def _next_trips_tile(reader):
@@ -110,6 +114,73 @@ def stage_2_s_order_stays_when_it_holds_no_more_registers_and_is_no_longer():
     assert over <= REGISTERS and order == placed, f"another order taken, {held} registers held for {over}"
 
 
+def a_unit_s_result_is_taken_behind_what_its_readers_need_beside_it():
+    """Breaks if a result is popped while the value added to it is still to be made: its unit's queue holds it for nothing, a register
+    group does not."""
+    ops, pops, total = [], [], []
+    for _ in range(10):
+        beside = len(ops)
+        ops += [_load(), _load(), {"reads": [beside, beside + 1], "lat": 6}, {"kind": "unit", "role": ("mxu", "pop"), "behind": pops[-1:]},
+                {"reads": [beside + 3, beside + 2] + total[-1:]}]
+        pops.append(beside + 3)
+        total.append(beside + 4)
+    _, _, held = _ordered(_model(ops + [_store(total[-1])]))
+    assert held <= REGISTERS, f"{held} registers held of {REGISTERS}"
+
+
+def an_op_that_frees_registers_goes_at_once_with_what_it_needs():
+    """Breaks if the last reader of a value keeps its place because something else it reads is not there yet: the values such readers
+    would free stay in registers until then."""
+    ops, chains = [], 10
+    for _ in range(chains):
+        ops += [_load(), _store(len(ops))]
+    for k in range(chains):
+        ops += [dict(_load(), regs=4, mops=4), {"reads": [2 * k, len(ops)], "regs": 4, "mops": 4}, dict(_store(len(ops) + 1), mops=4)]
+    _, _, held = _ordered(_model(ops))
+    assert held <= REGISTERS, f"{held} registers held of {REGISTERS}"
+
+
+def an_op_whose_unit_hands_its_result_over_at_once_waits_for_nothing_beside_it():
+    """Breaks if such an op is put behind what the reader of its result needs too, as a pop is: that may stand behind a loop the op
+    itself does not, and the loop was then ordered twice, and the block for ever."""
+    log = {"kind": "unit", "cls": "unit", "role": ("exp unit", "sync"), "lat": 4, "reads": [0]}
+    m = _model([_load(), LOOP, dict(_load(), behind=[1]), log, {"reads": [2, 3]}, _store(4)])
+    order = critical.block(m).order(critical.settings(), [])["order"]
+    assert sorted(order) == list(range(m["n"])) and order.index(1) < order.index(2), order
+
+
+def a_branch_that_yields_a_scalar_keeps_its_place():
+    """Breaks if such a branch, which makes no register value, counts as an address does, made wherever it is needed: what frees
+    registers and reads its value then took it along ahead of its place, it was ordered twice, and the block for ever."""
+    branch = {"cls": None, "mops": 0, "regs": 0, "vt": None, "vector": False, "boundary": True}
+    m = _model([_load(), _store(0), branch, _load(), {"reads": [2, 3]}, {"reads": [0, 4]}, _store(5)])
+    order = critical.block(m).order(critical.settings(), [])["order"]
+    assert sorted(order) == list(range(m["n"])) and order.index(2) < order.index(4), order
+
+
+def a_result_popped_ahead_of_a_loop_brings_nothing_along_from_behind_it():
+    """Breaks if the pop, taken before the loop with the value it reads, takes what the reader of its result needs too, which stands
+    behind the loop: the loop was then ordered twice, and the block for ever."""
+    pop = {"kind": "unit", "role": ("mxu", "pop"), "reads": [0]}
+    m = _model([_load(), _store(0), LOOP, dict(_load(), behind=[2]), pop, {"reads": [3, 4]}, _store(5)])
+    order = critical.block(m).order(critical.settings(), [])["order"]
+    assert sorted(order) == list(range(m["n"])) and order.index(2) < order.index(3), order
+
+
+def a_long_chain_is_ordered_in_seconds():
+    """Breaks if what frees registers is looked for along all of a chain from each of its ops on, though what is held for readers
+    behind it is more than there is to free: 4,000 ops took 20 seconds, and twice as many eight times that."""
+    ops, last = [_load(), _load()], 1
+    for _ in range(2000):
+        at = len(ops)
+        ops += [{"reads": [last, 0]}, {"reads": [last, 0]}, {"reads": [at, at + 1]}, _store(at + 2)]
+        last = at + 2
+    b, start = critical.block(_model(ops)), time.process_time()
+    order = b.order(critical.settings(), [])["order"]
+    took = time.process_time() - start
+    assert sorted(order) == list(range(len(ops))) and took < 30, f"{took:.0f} s for {len(ops)} ops"
+
+
 def a_wait_only_the_core_s_own_ops_come_behind_is_the_last_of_what_stands_before_it():
     """Breaks if the core waits for a tile the next trip reads while ops of this trip are left: it issues nothing meanwhile, and
     how long a transfer takes is known when it runs only."""
@@ -143,6 +214,12 @@ def a_wait_no_instruction_needs_gets_no_edge():
 
 CASES = [the_order_within_the_registers_is_taken_when_the_core_is_done_with_it_first,
          stage_2_s_order_stays_when_it_holds_no_more_registers_and_is_no_longer,
+         an_op_whose_unit_hands_its_result_over_at_once_waits_for_nothing_beside_it,
+         a_branch_that_yields_a_scalar_keeps_its_place,
+         a_unit_s_result_is_taken_behind_what_its_readers_need_beside_it,
+         an_op_that_frees_registers_goes_at_once_with_what_it_needs,
+         a_result_popped_ahead_of_a_loop_brings_nothing_along_from_behind_it,
+         a_long_chain_is_ordered_in_seconds,
          a_wait_only_the_core_s_own_ops_come_behind_is_the_last_of_what_stands_before_it,
          a_wait_a_transfer_comes_behind_keeps_its_place,
          a_wait_no_instruction_needs_gets_no_edge]

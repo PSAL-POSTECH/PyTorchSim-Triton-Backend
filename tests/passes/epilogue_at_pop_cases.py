@@ -1,12 +1,15 @@
 """An elementwise loop that only reads a dot's accumulator runs at the last K subtile's pops, its
 staging waits kept ahead of every store, and so does a walk folding C's rows by an op of any order
 (attention's scale, causal mask and row max); a loop reading other elements, writing the dot's own
-operand, or folding by an op whose answer depends on the order, stays a loop marked why.
+operand, or folding by an op whose answer depends on the order, stays a loop marked why. A drain whose
+rows carry such a fold empties one result queue behind the other where that holds fewer registers.
     python3 tests/passes/epilogue_at_pop_cases.py   exit 0 iff all"""
 import os
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
@@ -304,7 +307,31 @@ def allocated_buffers_lower_as_their_globals_do():
     assert got == want, (len(got), len(want), [x for x in set(got) if got.count(x) != want.count(x)])
 
 
+def a_drain_empties_one_result_queue_behind_the_other_where_that_holds_fewer_registers():
+    """Breaks if the pops of two queues take turns where the rows they reach carry a fold: each queue's stands in registers for the
+    whole drain. Or if one queue is emptied behind the other where it does not hold the inputs' rows: the array makes an input's rows
+    for both halves of the columns at once and stops at a queue that is full, and a queue emptied in parts keeps its fold between
+    them. Or if what every queue's pops read of their rows alone would stand in more registers than the other queues' folds."""
+    queues, halves, inputs, rows = [(0, 0), (1, 2)], (False, True), range(3, 13), 64
+    side_by_side = [(inputs.start, inputs.stop, queues, halves)]
+    with ir.Context(), ir.Location.unknown():
+        row = SimpleNamespace(acc=None)
+        u = SimpleNamespace(regs=2, rows=rows, pop_rows=32, queue=len(inputs) * rows, epi=None, open=dict.fromkeys(range(4), row))
+        take = lambda: lower_dot._turns(u, inputs.start, len(inputs), queues, True)
+        assert take() == side_by_side
+        row.acc = SimpleNamespace(type=ir.VectorType.get([32], ir.F32Type.get()))
+        with mock.patch.object(lower_dot.mxu, "registers_of_rows", lambda epi, vlen: 0):
+            assert take() == [(inputs.start, inputs.stop, [queue], [half]) for half in halves for queue in queues]
+            u.queue -= 1
+            assert take() == side_by_side
+            u.queue += 1
+        # four folds of four registers against one: twelve more; twenty pops' keys of one register against one's: nineteen more
+        with mock.patch.object(lower_dot.mxu, "registers_of_rows", lambda epi, vlen: 1):
+            assert take() == side_by_side
+
+
 CASES = [allocated_buffers_lower_as_their_globals_do,
+         a_drain_empties_one_result_queue_behind_the_other_where_that_holds_fewer_registers,
          the_epilogue_runs_beside_the_pops,
          a_loop_reading_another_element_stays_a_loop,
          every_staging_store_follows_the_wait_on_its_last_mvout,

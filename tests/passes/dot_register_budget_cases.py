@@ -1,10 +1,11 @@
 """mxu.registers_at_pops, what a dot's stream budgets for an epilogue at its pops: the values its
 ops keep live together, the ones it takes from outside and the ones its loops carry, each as wide as
 a pop's words in its own element; a splat constant holds no register (it goes to an instruction as a
-scalar), and an index is 64 bits.
+scalar), and an index is 64 bits. mxu.registers_of_rows: what of them a pop's rows alone make.
     python3 tests/passes/dot_register_budget_cases.py        exit 0 iff every case holds"""
 import os
 import sys
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
@@ -59,8 +60,38 @@ def an_index_from_outside_holds_a_register_at_the_pop_width():
     assert (with_8 - without_8, with_16 - without_16) == (1, 2), (with_8, without_8, with_16, without_16)
 
 
+# The body of attention's causal mask at the pops of keys %k.. of queries %q..: %tile of the column tile, %row of the rows.
+MASK = """func.func @f(%got: vector<16xf32>, %max: vector<16xf32>, %k: index, %q: index, %step: vector<16xi32>) -> vector<16xf32> {
+  %ninf = arith.constant dense<0xFF800000> : vector<16xf32>
+  %q32 = arith.index_cast %q : index to i32
+  %tile = vector.broadcast %q32 : i32 to vector<16xi32>
+  %k32 = arith.index_cast %k : index to i32
+  %from = vector.broadcast %k32 : i32 to vector<16xi32>
+  %row = arith.addi %from, %step : vector<16xi32>
+  %keep = arith.cmpi sge, %tile, %row : vector<16xi32>
+  %v = arith.select %keep, %got, %ninf : vector<16xi1>, vector<16xf32>
+  %n = arith.maximumf %max, %v : vector<16xf32>
+  return %n : vector<16xf32>
+}"""
+
+
+def what_a_pop_s_rows_alone_make_is_what_every_column_tile_reads():
+    """Breaks if the keys' numbers of a causal mask are not counted, which the pops of those rows read in every tile, or what is on the
+    way to them, the queries' of the tile or the popped rows are."""
+    with ir.Context(), ir.Location.unknown():
+        m = ir.Module.parse(MASK)
+        block = next(o for o in walk(m.operation) if o.name == "func.func").regions[0].blocks[0]
+        got, carried, k, q, _ = block.arguments
+        epi = SimpleNamespace(loaded=got, inputs=[], prelude=[], body=[o.operation for o in block.operations][:-1], coords={k: 1, q: 0},
+                              n_axis=0, reduce=SimpleNamespace(carried=carried), width=16)
+        assert mxu.registers_of_rows(epi, 256) == 2, mxu.registers_of_rows(epi, 256)
+        epi.coords = {q: 0}
+        assert mxu.registers_of_rows(epi, 256) == 0, mxu.registers_of_rows(epi, 256)
+
+
 CASES = [a_splat_constant_holds_no_register,
-         an_index_from_outside_holds_a_register_at_the_pop_width]
+         an_index_from_outside_holds_a_register_at_the_pop_width,
+         what_a_pop_s_rows_alone_make_is_what_every_column_tile_reads]
 
 
 def main():

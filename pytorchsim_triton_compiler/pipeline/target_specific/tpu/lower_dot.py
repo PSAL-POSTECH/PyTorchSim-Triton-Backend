@@ -586,7 +586,7 @@ def _prepare(op, lanes, vlen, popped, queue, facts, regs, arrays=1, hoisted=()):
     k_rows = _tail(K, lanes) if k_live == k_tiles else lanes
     u = _Unit(lanes=lanes, regs=regs, words=words, rows=rows, pack=pack, fmt=fmt, M=M, K=K, N=N, bt=bt,
               k_step=(N if bt else lanes) // pack_b, word=word_ty,
-              pop_rows=pop_rows, pop=ir.VectorType.get([pop_rows], i32), acc=ir.VectorType.get([pop_rows], acc_elt), inputs=inputs,
+              pop_rows=pop_rows, pop=ir.VectorType.get([pop_rows], i32), acc=ir.VectorType.get([pop_rows], acc_elt), inputs=inputs, queue=queue,
               last_rows=_tail(M, rows), k_rows=k_rows, live=None, batch=_batch_of(op, M, K, pack),
               a_base=None, b_base=None, c_base=None, k_bound=None)
     u.a_ext, u.b_ext, u.c_ext = (u.batch * M // pack, u.batch * K // pack_b, u.batch * M)
@@ -1084,19 +1084,43 @@ def _build_dot(us, ip, n_parts, k_parts, inputs, lag, held=None):
         if k_b == last_k:
             for _, off in offsets:
                 _open_rows(us[d], ip, n_tile_of(n_b) + off, n_upper_of(n_b))
-        d_ip, row, close = _pop_loop(ip, b_lo % per - d * inputs, b_hi - b_lo, us[d])
-        with d_ip:
-            for array, m_off, live in _halves(u, b_lo % per - d * inputs):
-                _build_pops(us[d], const_index(n_tile_of(n_b)), _plus(row, m_off), n_upper_of(n_b), k_b == 0,
-                            k_b == last_k, live, n_tile_of(n_b), k_pairs[k_b][3], array)
-            for array, off in offsets if not u.half else ():
-                _build_pops(us[d], const_index(n_tile_of(n_b) + off), row, n_upper_of(n_b), k_b == 0,
-                            k_b == last_k, u.last_rows if is_short else u.rows, n_tile_of(n_b) + off,
-                            k_pairs[k_b][3], array)
-        close()
+        # Where this run's rows wait: (array, its tile's offset, its first input's offset, rows).
+        queues = [(array, 0, m_off, live) for array, m_off, live in _halves(u, b_lo % per - d * inputs)] or [
+            (array, off, 0, u.last_rows if is_short else u.rows) for array, off in offsets]
+        for lo, hi, queues, halves in _turns(us[d], b_lo % per - d * inputs, b_hi - b_lo, queues, n_upper_of(n_b)):
+            tiles = {n_tile_of(n_b) + off + upper for _, off, _, _ in queues for upper in halves}
+            d_ip, row, close = _pop_loop(ip, lo, hi - lo, us[d], tiles)
+            with d_ip:
+                for array, off, m_off, live in queues:
+                    _build_pops(us[d], const_index(n_tile_of(n_b) + off), _plus(row, m_off), halves, k_b == 0,
+                                k_b == last_k, live, n_tile_of(n_b) + off, k_pairs[k_b][3], array)
+            close()
         if k_b == last_k and b_hi % inputs == 0:
             store(ip, n_b, d)
     return staged(n_count - 1, last_k)
+
+
+def _column_halves(u, upper):
+    """The halves of the columns an input's rows are popped of, lower (False) then upper: the lower one alone when its N
+    pair has no upper tile (its weights held no upper columns, so its vmatmul left none)."""
+    return (False, True)[:u.regs if upper else 1]
+
+
+def _turns(u, first, inputs, offsets, upper):
+    """The drain's pops of `inputs` inputs from `first` on, as runs (first input, last + 1, [(array, its tile's offset)], halves of
+    the columns): all the result queues input by input, or one emptied behind the other where that holds fewer registers. The one
+    keeps the running values of all the rows it reaches, the other one of them and, until the last queue has read them, what the
+    inputs' pops make of their rows alone (mxu.registers_of_rows). The other takes inputs whose rows a queue holds: the array makes
+    an input's rows for both halves at once and stops at a full queue, and one emptied in parts keeps its running value between them."""
+    from ....contract.machine import VLEN_BITS
+    from ....support.register_groups import registers_of
+    halves = _column_halves(u, upper)
+    running = [registers_of(r.acc, u.pop_rows, VLEN_BITS) for r in u.open.values() if r.acc is not None]
+    of_rows = mxu.registers_of_rows(u.epi, VLEN_BITS) if running else 0
+    if (not running or inputs * u.rows > u.queue
+            or sum(running) + of_rows <= max(running) + of_rows * inputs * (u.rows // u.pop_rows)):
+        return [(first, first + inputs, offsets, halves)]
+    return [(first, first + inputs, [one], [half]) for half in halves for one in offsets]
 
 
 def _plan_drain(total, lag, per, inputs, short):
@@ -1182,10 +1206,10 @@ def _build_pair(us, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, targ
                     tile, upper, p_dual = target(pop.back)
                     row = row_of(mv, m_lo, p_row)
                     for array, m_off, live in _halves(u, p_row + m - m_lo):
-                        _build_pops(us[g_pop], tile, _plus(row, m_off), upper, pop.first, pop.last, live,
+                        _build_pops(us[g_pop], tile, _plus(row, m_off), _column_halves(u, upper), pop.first, pop.last, live,
                                     tile_at(pop.back)[0], pop.dual, array)
                     for array, off in _n_offsets(u, p_dual) if not u.half else ():
-                        _build_pops(us[g_pop], _plus(tile, off), row, upper, pop.first, pop.last,
+                        _build_pops(us[g_pop], _plus(tile, off), row, _column_halves(u, upper), pop.first, pop.last,
                                     u.rows_of(p_row + m - m_lo), tile_at(pop.back)[0] + off, pop.dual, array)
             with at:
                 for k, _, upper, rows in feeds if u.half else ():
@@ -1430,12 +1454,12 @@ def _close_rows(u, ip, n_tile, upper):
                 mxu.close_row(u.epi, row)
 
 
-def _pop_loop(ip, first, trips, u):
+def _pop_loop(ip, first, trips, u, tiles=None):
     """_trip_loop at step 1 for a run of `u`'s pops (u None: none), the loop carrying the running
-    reductions of `u`'s open rows from trip to trip; the third value, called once the body is
-    built, ends the loop with them and has the rows take its results."""
+    reductions of `u`'s open rows (of the N `tiles` its pops reach, None: any) from trip to trip; the third
+    value, called once the body is built, ends the loop with them and has the rows take its results."""
     from mlir.dialects import affine, arith
-    rows = [] if u is None else [r for r in u.open.values() if r.acc is not None]
+    rows = [] if u is None else [r for n, r in u.open.items() if r.acc is not None and (tiles is None or n in tiles)]
     if trips == 1 or not rows:
         inner, v = _trip_loop(ip, first, trips, 1)
         return inner, v, lambda: None
@@ -1639,9 +1663,8 @@ def _build_input(u, k_tile, m_idx, k_upper, k_rows, latch, m_rows, arrays=(0,)):
         _on(MxuMatmulOp(lower, u.rvl, u.fmt, bool(latch)), array)
 
 
-def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False, array=0):
-    """One vmatmul's rows of `array`, `u.pop_rows` f32 (of an int8 dot, int32) at a time (the lower N tile, then
-    the upper at R 2 when the pair has one: else its weights held no upper columns, so its vmatmul left none),
+def _build_pops(u, n_tile, m_idx, halves, first, last, m_rows, n_at, dual=False, array=0):
+    """One vmatmul's rows of `array`, `u.pop_rows` f32 (of an int8 dot, int32) at a time of each of `halves` (_column_halves),
     added into C, the epilogue at the last; rows past `m_rows` are dropped. `dual`: arrays 0 and 1 hold the two K
     pairs' sums, which an int32 vpop adds as it takes them (vpop.add) and singles are popped from each and added
     (the v6e's vpop.f32 of each, vadd.f32)."""
@@ -1651,7 +1674,7 @@ def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False
     held, widened = {}, {}
     for row in range(0, u.rows, u.pop_rows):
         live = max(0, min(u.pop_rows, m_rows - row))
-        for upper in (False, True)[:u.regs if n_upper else 1]:
+        for upper in halves:
             fmt = FORMAT_INT8 if int32 else POP_SINGLES
             got = bitcast(_on(MxuPopOp(u.pop, u.pop_rvl, upper, fmt), array, dual and int32).result, u.acc)
             if dual and not int32:
