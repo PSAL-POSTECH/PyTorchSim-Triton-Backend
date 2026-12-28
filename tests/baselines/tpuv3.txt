@@ -134,6 +134,7 @@ PASS  tests/cases/mechanism/mask/mask_gs_stride0_scalar_dim.py       0 0
 PASS  tests/cases/mechanism/mask/mask_i16_and_is_not_a_true_term.py  0
 PASS  tests/cases/mechanism/mask/mask_i1_buffer_two_widths.py        0
 PASS  tests/cases/mechanism/mask/mask_negative_offset.py             0
+PASS  tests/cases/mechanism/mask/mask_of_40_elements_kept_for_two_selects.py 0 0
 PASS  tests/cases/mechanism/mask/mask_other_fill.py                  0 0
 PASS  tests/cases/mechanism/mask/mask_other_runtime_fill.py          0
 PASS  tests/cases/mechanism/mask/mask_padded_cols_elementwise_store.py 0

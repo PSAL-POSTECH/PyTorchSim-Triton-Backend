@@ -1,7 +1,8 @@
 """Predicates a kernel keeps in the scratchpad, one bit each instead of one byte. A buffer is taken only if the kernel
 does nothing with it but store predicates widened to bytes and load them to narrow them again, whole bytes of predicates at
-constant places: its bytes are 0 or 1, and nothing else (a transfer, a call) sees them. A read is then vlm.v alone, where it
-was a load of bytes, an and, a compare, and the vector configuration for bytes."""
+constant places, a power of two of them at once (llc moves no other number of bits by a vlm.v or a vsm.v): its bytes are 0
+or 1, and nothing else (a transfer, a call) sees them. A read is then vlm.v alone, where it was a load of bytes, an and, a
+compare, and the vector configuration for bytes."""
 import re
 
 _GLOBAL = re.compile(r"^(@\w+) = .*addrspace\(1\) global \[(\d+) x i8\] zeroinitializer")
@@ -33,7 +34,7 @@ def pack(ll):
         a = m or s
         if a and here:
             n, at = int(a[3] if m else a[2]), int(a[6] or 0)
-            if n % 8 or at % 8:
+            if n % 8 or n & (n - 1) or at % 8:
                 bad |= here
             (loads if m else stores)[i] = (fn, a)
         else:
