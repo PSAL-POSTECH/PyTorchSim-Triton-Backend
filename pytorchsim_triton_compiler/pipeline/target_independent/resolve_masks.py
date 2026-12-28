@@ -213,7 +213,8 @@ def _fold_the_argument_into_the_subview(load_op, arg_numels, grid):
     if ptr.name != "tts.make_tptr":
         return False
     sizes, strides, offsets, wrap = get_descriptor(ptr)
-    if any(not isinstance(x, int) for x in list(wrap) + list(sizes)) or any(get_steps(ptr)):
+    if (any(not isinstance(x, int) for x in list(wrap) + list(sizes)) or any(get_steps(ptr))
+            or get_flat_shape(ptr) is not None):
         return False
     dstride = get_dram_strides(sizes, strides)
     if any(not isinstance(d, int) or d < 0 for d in dstride):
@@ -225,8 +226,11 @@ def _fold_the_argument_into_the_subview(load_op, arg_numels, grid):
     cands = [a for a in range(len(sizes)) if not wrap[a] and dstride[a] > 0 and sizes[a] > 1]
     if numel is None or None in starts or not cands or any(lo == KDYN for lo, _ in window):
         return False
+    lanes = [range(lo, size if hi == KDYN else min(hi, size)) for size, (lo, hi) in zip(sizes, window)]
+    if not all(lanes):
+        return False
     axis = max(cands, key=lambda a: dstride[a])
-    first = sum(starts) + sum(lo * d for (lo, _), d, w in zip(window, dstride, wrap) if not w)
+    first = sum(starts[len(sizes):]) + sum(map(_get_least_offset, starts, strides, wrap, lanes))
     low, high = window[axis]
     fits = low + -(-(numel - first) // dstride[axis])
     if first < 0 or not low < fits < high:
@@ -235,6 +239,11 @@ def _fold_the_argument_into_the_subview(load_op, arg_numels, grid):
     dims[axis] = fits - low
     load_op.attributes["static_mask_dims"] = DenseI64ArrayAttr.get(dims)
     return True
+
+
+def _get_least_offset(start, stride, wrap, lanes):
+    """The least that `lanes` of an axis add to the address; an axis that wraps may reach it in any lane."""
+    return min((start + lane * stride) % wrap if wrap else start + lane * stride for lane in lanes)
 
 
 def _get_argument_index(ptr_op):

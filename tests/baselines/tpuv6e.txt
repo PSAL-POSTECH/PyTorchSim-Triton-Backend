@@ -164,6 +164,7 @@ PASS  tests/cases/mechanism/mask/mask_conv_pad_tap_never_inside.py   0
 PASS  tests/cases/mechanism/mask/mask_conv_tail_store_leaves_buffer.py 0
 PASS  tests/cases/mechanism/mask/mask_depthwise_pad_read_before_the_tensor.py 1.90735e-06
 PASS  tests/cases/mechanism/mask/mask_elem_on_wrapped_store.py       0
+PASS  tests/cases/mechanism/mask/mask_elements_of_a_tile_that_comes_round.py 0
 PASS  tests/cases/mechanism/mask/mask_flat_prefix_padded_row.py      0
 PASS  tests/cases/mechanism/mask/mask_gather_offset_out_of_range.py  0
 PASS  tests/cases/mechanism/mask/mask_gathered_rows_by_a_flag_and_a_low.py 0 0
@@ -207,6 +208,7 @@ PASS  tests/cases/mechanism/mask/mask_remainder_bound_is_true.py     0
 PASS  tests/cases/mechanism/mask/mask_rotate_half_under_the_numel_mask.py 0
 PASS  tests/cases/mechanism/mask/mask_row_flag_given_a_third_axis.py 0
 PASS  tests/cases/mechanism/mask/mask_row_scalar_store_unit_axis.py  0 0
+PASS  tests/cases/mechanism/mask/mask_rows_that_begin_inside_a_wrap.py 0
 PASS  tests/cases/mechanism/mask/mask_scatter_park_outside_the_argument.py 0
 PASS  tests/cases/mechanism/mask/mask_shared_by_two_reduces.py       8.9407e-08
 PASS  tests/cases/mechanism/mask/mask_shifted_range_ge_zero.py       0 0
