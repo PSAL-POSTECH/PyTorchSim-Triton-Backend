@@ -40,7 +40,8 @@ _LMUL = {1: "mf8", 2: "mf4", 4: "mf2", 8: "m1", 16: "m2", 32: "m4", 64: "m8"}
 # PUSHED).
 SFU_ENCODINGS = {"exp": (3, 0), "erf": (0, 0), "tanh": (1, 0), "sin": (2, 0), "cos": (2, 1), "log": (2, 2),
                  "atan": (2, 3)}
-EUP_ENCODINGS = {"exp2": 0, "erf": 1, "tanh": 2, "sin": 3, "cos": 4, "log": 5, "atan": 6}
+EUP_ENCODINGS = {"exp2": 0, "erf": 1, "tanh": 2, "sin": 3, "cos": 4, "log": 5, "atan": 6,
+                 "reciprocal": 8, "rsqrt": 9}
 SFU_OP = "pytorchsim_tpu.sfu."      # the SFU function fn's dialect op is SFU_OP + fn
 MISC_OP = "pytorchsim_tpu.misc."
 # Each MISC compute op's instruction (examples/tpu/misc.hpp): its VCIX dialect op, opcode, and the field at 19:15 the

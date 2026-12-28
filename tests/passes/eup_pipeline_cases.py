@@ -13,6 +13,7 @@ toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.contract import target as _target  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_divide  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_math as lvf  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import schedule_unit_instructions as svs  # noqa: E402
 from pytorchsim_triton_compiler.support.vector_loops import VECTOR_LOOP  # noqa: E402
@@ -198,6 +199,39 @@ def an_exp_stays_on_vcix_v_iv_on_a_machine_that_does_not_and_says_why():
     assert pushes == 0 and viv == 1 and why and svs.QUEUE_KEY in why, (pushes, viv, why)
 
 
+def _lowered_divide(**says):
+    """The ops' names, in order, after lower_divide of a loop's x / s and sqrt(x), s a lane value made before it."""
+    with ir.Context() as ctx, ir.Location.unknown():
+        ctx.allow_unregistered_dialects = True
+        m = ir.Module.parse('''module { func.func @f(%m: memref<256xf32>, %s: vector<1xf32>) {
+  affine.for %i = 0 to 256 step 32 {
+    %x = affine.vector_load %m[%i] : memref<256xf32>, vector<32xf32>
+    %b = vector.broadcast %s : vector<1xf32> to vector<32xf32>
+    %y = arith.divf %x, %b : vector<32xf32>
+    %z = math.sqrt %y : vector<32xf32>
+    affine.vector_store %z, %m[%i] : memref<256xf32>, vector<32xf32>
+  }
+  return
+} }''')
+        lower_divide.run(m, subtarget=_Machine({svs.QUEUE_KEY: 16, svs.LATENCY_KEY: 10, **says}))
+        assert m.operation.verify()
+        return [(o.name, [str(v.type) for v in o.operands]) for o in walk(m.operation)]
+
+
+def a_divide_and_a_root_go_to_the_eup_on_a_machine_that_has_none():
+    """The divisor's reciprocal is taken of the lane value, once, ahead of the loop."""
+    ops = _lowered_divide(**{lower_divide.FP_DIVIDE_KEY: 0})
+    names = [n for n, _ in ops]
+    assert not {"arith.divf", "math.sqrt"} & set(names), names
+    assert [t for n, t in ops if n == svs.PUSH] == [["vector<1xf32>"], ["vector<32xf32>"]], ops
+    assert names.index(svs.PUSH) < names.index("affine.for") and names.count("arith.mulf") == 2, names
+
+
+def a_divide_and_a_root_stay_on_a_machine_that_does_not_say():
+    names = [n for n, _ in _lowered_divide()]
+    assert svs.PUSH not in names and "arith.divf" in names and "math.sqrt" in names, names
+
+
 def _exp_of_a_difference(b_in_loop):
     """The ops' names after lowering exp(a - b) in a loop, b made outside it or (`b_in_loop`) in each trip."""
     with ir.Context() as ctx, ir.Location.unknown():
@@ -283,6 +317,8 @@ def a_read_of_what_a_trip_stored_stays_after_the_store():
 
 
 CASES = [an_exp_goes_to_the_eup_on_a_machine_that_states_it,
+         a_divide_and_a_root_go_to_the_eup_on_a_machine_that_has_none,
+         a_divide_and_a_root_stay_on_a_machine_that_does_not_say,
          an_exp_of_a_difference_the_loop_does_not_make_is_one_fma_and_no_subtraction,
          an_exp_of_a_difference_the_loop_makes_keeps_the_subtraction_and_the_product,
          an_exp_stays_on_vcix_v_iv_on_a_machine_that_does_not_and_says_why,
