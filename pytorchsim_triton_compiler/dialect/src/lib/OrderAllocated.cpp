@@ -153,8 +153,10 @@ struct Orderer {
     return 1;
   }
 
-  // Whether it is vector work of the program's: not a spill, a reload or an address llc added.
+  // Whether it is vector work of the program's, or gives a unit some: not a spill, a reload or an address llc added.
   bool works(const MirInstruction &i) const {
+    if (commandsUnit(i))
+      return !i.op->pops;
     if (i.kind == MirKind::vset || i.kind == MirKind::other)
       return false;
     return std::none_of(i.memory.begin(), i.memory.end(), [&](const MirAccess &a) {

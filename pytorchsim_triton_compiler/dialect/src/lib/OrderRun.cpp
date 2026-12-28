@@ -17,7 +17,7 @@ struct Edge {
 
 // For each instruction, the later ones that may not pass it and the cycles they issue after its first; `waits`: how many
 // each waits for. When a unit has a pop's result ready is known to the unit scheduler, not here: a pop stays behind the
-// vector work that one put before it, for an earlier place would only hold the core up.
+// vector work that one put before it, and behind what gives a unit work, for an earlier place would only hold the core up.
 std::vector<std::vector<Edge>> dependences(const std::vector<RunInstruction> &run, int registers,
                                            std::vector<int> &waits) {
   int n = run.size();

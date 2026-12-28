@@ -88,6 +88,19 @@ def a_length_in_x20_is_not_the_longest_one():
     return "PseudoVSETVLI renamable $x20, " in out
 
 
+def a_pop_stays_behind_what_gives_another_unit_work():
+    """A pop holds the core up till its unit has the result: an earlier place starts the other unit that much later."""
+    end = "implicit $vl, implicit $vtype"
+    unit = "-1 /* vl=VLMAX */, 5 /* e32 */, implicit-def dead $sf_vcix_state, implicit $sf_vcix_state, " + end
+    out = _ordered(_block(
+        0, ["liveins: $x10, $x11"], "dead $x0 = PseudoVSETVLI $x0, 210, implicit-def $vl, implicit-def $vtype",
+        f"renamable $v4m4 = PseudoVL4RE32_V $x10 :: (load (<vscale x 1 x s2048>) from @a, addrspace 1)",
+        f"PseudoSF_VC_IV_SE_M4 1, 1, killed renamable $v4m4, 11, {unit}",
+        f"renamable $v8 = PseudoSF_VC_V_I_SE_M1 2, 0, 0, {unit}",
+        "VS1R_V killed renamable $v8, $x11 :: (store (<vscale x 1 x s64>) into @b, addrspace 1)", "PseudoRET"))
+    return out.index("PseudoSF_VC_IV_SE_M4 1, 1") < out.index("PseudoSF_VC_V_I_SE_M1 2, 0")
+
+
 CASES = [v for v in list(globals().values()) if callable(v) and getattr(v, "__module__", "") == __name__
          and not v.__name__.startswith("_")]
 
