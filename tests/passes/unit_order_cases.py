@@ -167,13 +167,22 @@ def a_scalable_vector_reaches_past_its_least_length():
     assert g.keeps("store", "past") and not g.keeps("store", "other")
 
 
+def the_ops_of_two_xlus_keep_no_order():
+    """Breaks if a pop of one XLU waits for a pop of the other, or passes one of its own."""
+    def pop(name, unit):
+        return (f'%{name} = "pytorchsim_tpu.xlu.pop"(%vl) <{{mode = "transpose", unit = {unit} : i64}}> '
+                ": (i64) -> vector<16xi32>")
+    g = _Order(vl="%vl = arith.constant 16 : i64", a0=pop("a0", 0), a1=pop("a1", 0), b0=pop("b0", 1), b1=pop("b1", 1))
+    assert g.keeps("a0", "a1") and g.keeps("b0", "b1") and not g.keeps("a0", "b0") and not g.keeps("a1", "b0")
+
+
 CASES = [a_load_s_wait_holds_what_the_load_touches_and_nothing_else, a_store_in_flight_is_read_from_and_not_written,
          a_wait_takes_every_transfer_since_the_wait_before_it,
          a_loop_s_last_transfer_is_in_flight_behind_it_and_at_its_next_trip,
          a_negative_stride_reaches_below_the_offset, a_semaphore_of_no_constant_may_be_any,
          an_op_of_unknown_effects_is_passed_by_values_alone,
          an_undeclared_unit_op_that_states_it_touches_nothing_is_a_value, an_asm_s_constraints_are_read_beside_its_flag,
-         a_scalable_vector_reaches_past_its_least_length]
+         a_scalable_vector_reaches_past_its_least_length, the_ops_of_two_xlus_keep_no_order]
 
 
 def main():

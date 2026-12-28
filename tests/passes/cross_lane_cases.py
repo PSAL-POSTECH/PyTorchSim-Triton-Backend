@@ -7,7 +7,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from pytorchsim_triton_compiler.support.bank_layout import lane_rounds, need_per_lane
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu.xlu import (
-    MAPPED, XLU_PERMUTE, choose_mode, gather_rounds, permute_groups)
+    MAPPED, XLU_GATHER, XLU_PERMUTE, choose_mode, gather_rounds, permute_groups)
 from pytorchsim_triton_compiler.support.layout_convert import fold_onto_lanes  # noqa: E402
 
 LANES = 32
@@ -81,6 +81,15 @@ def a_gather_into_a_destination_of_two_lane_rounds_passes_over_the_first_only():
     assert got == [(0, 0, 1)], got
 
 
+def a_gather_takes_its_source_rows_in_the_order_the_destination_has_them():
+    """Breaks if a [256, 2] tile whose two columns every lane takes as rows, 256 long, is refused by the gather and
+    moved an element a push: its rows are (round, column), the destination's runs (column, round)."""
+    pairs = [((k, c), (lane, c * 2 * LANES + k)) for k in range(2 * LANES) for c in range(2) for lane in range(LANES)]
+    assert gather_rounds(pairs, [2 * LANES, 2], [1, 2, 2 * LANES], LANES, False) == [
+        (0, 0, 1), (1, 2 * LANES, 1), (2, LANES, 1), (3, 3 * LANES, 1)]
+    assert choose_mode(pairs, [2 * LANES, 2], [1, 2, 2 * LANES], LANES, False, 2 * LANES)[0] == XLU_GATHER
+
+
 CASES = [a_partial_lane_round_is_as_deep_as_a_whole_one,
          the_fold_puts_the_second_lane_round_one_row_deeper,
          the_fold_keeps_the_rows_of_a_deeper_tile_together,
@@ -88,7 +97,8 @@ CASES = [a_partial_lane_round_is_as_deep_as_a_whole_one,
          a_lane_xor_is_one_mapped_round_a_row,
          a_shift_out_of_the_padded_tile_reads_both_rows,
          a_tile_within_the_lanes_is_not_folded,
-         a_gather_into_a_destination_of_two_lane_rounds_passes_over_the_first_only]
+         a_gather_into_a_destination_of_two_lane_rounds_passes_over_the_first_only,
+         a_gather_takes_its_source_rows_in_the_order_the_destination_has_them]
 
 
 def main():

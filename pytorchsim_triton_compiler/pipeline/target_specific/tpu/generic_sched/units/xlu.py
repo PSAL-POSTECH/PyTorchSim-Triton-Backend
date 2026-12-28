@@ -41,8 +41,8 @@ push carries its operation in the field at 19:15 as the model reads it (xlu.hpp,
 carries its mode (to_vcix.XLU_FIELDS gives the same field). The generic call has no ivv form: set_pattern and
 push_reduce come only from the dialect.
 
-State machine: per unit, (open tile: its pushes, element count, kind; closed results not yet popped; slots left of
-the last result; whether they survive a push). Each op's step is the model's -- its faults included: check_fields()
+State machine: per unit (the declaration's instance: no XLU's op reads or changes another's), (open tile: its pushes,
+element count, kind; closed results not yet popped; slots left of the last result; whether they survive a push). Each op's step is the model's -- its faults included: check_fields()
 (an element over 32 bits, a fold's kind and width), check_fit() in both directions (a fold push on a move/exchange
 tile, a move/exchange push on a fold tile, a fold of another kind or width), the 65535 bound, a push larger than the
 input queue, a result larger than the output queue. One form is NOT modelled and is a fault of its step (a compile
@@ -385,6 +385,7 @@ def declare(g):
         "step": _step,
         # the pushes share the open tile and the pattern, the pops the output queues' heads
         "cells": unitkit.FIFO_CELLS,
+        "instance": _unit,
         "forgotten": _forgotten,
         # a closing push faults or not by the state it meets: an ARBITRARY before-shuffle closing a tile is a fault
         # in start (no pattern set) and taken after a set_pattern (_close -> _pattern_fault)

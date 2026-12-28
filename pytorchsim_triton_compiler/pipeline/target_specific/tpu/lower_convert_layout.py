@@ -15,9 +15,9 @@ from ....support.vcix import bitcast, i64 as a64, word_vector
 from .lower_in_bank import lower_in_bank
 from .units import lane_number
 from .xlu import (
-    MAPPED, OUTPUT_KEY, QUEUE_KEY, UNITS_KEY, XLU_GATHER, XLU_PERMUTE, as_type, build_pop_rows, build_push_rows,
-    build_row_loop, build_tiles, crossing_vector, crossing_words, crossings_of, element_from_words,
-    exchanges_ahead, lane_runs, output_entries, permute_runs, read_rows, refuse, register_bits, round_rows, row_at,
+    MAPPED, OUTPUT_KEY, QUEUE_KEY, UNITS_KEY, XLU_GATHER, XLU_PERMUTE, build_pop_rows, build_push_rows, build_row_loop,
+    build_tiles, crossing_vector, crossing_words, crossings_of, element_from_words,
+    exchanges_ahead, lane_runs, output_entries, permute_runs, refuse, register_bits, round_rows, row_at,
     tile_row)
 
 import mlir.ir as ir  # noqa: E402
@@ -193,59 +193,37 @@ def _lower_one_xlu_move(move, mode, plan, lanes, vlen, cap, queue=None, lmul=1, 
         return refuse(
             mode, move, "a lane's rows of one end of this move are not evenly "
             "spaced, so the bank has no single step to walk")
-    return _xlu_row_passes(move, lanes, vlen, mode, plan, lmul, units, ahead)
+    _xlu_row_passes(move, lanes, vlen, mode, plan, lmul, units, ahead)
+    move.erase()
+    return True
 
 
 def _xlu_all_gather(move, mode, plan, lanes, vlen, lmul=1, units=1, ahead=1):
-    """Every pass reads row j < rounds of the source, one tile a word of the element, and takes `per` rows of its
-    result, `step` apart, `chunk` at a time, lap after lap: in the destination when the last one ends inside it."""
-    from mlir.dialects import arith
+    """Every pass reads a row of the source and takes the lanes' values of it, `step` apart; together they fill a lane
+    round of the destination, in whatever order it has the source's rows, and one of more lane rounds repeats it."""
     src, dst = move.operands[0], move.operands[1]
-    bits = elem_bits(ir.MemRefType(src.type).element_type)
-    crossings, why = crossings_of(bits)
-    if not crossings:
-        return refuse(mode, move, why)
-    got = _xlu_all_gather_shape(src, dst, lanes, vlen * lmul // register_bits(ir.MemRefType(src.type).element_type))
-    if got is None:
+    n = None if is_uniform(src) else view_lanes(src)
+    if n is None or (n > lanes and n % lanes) or lane_size(dst) is None:
         return refuse(mode, move, "the shapes are not the unit's")
-    n, per, chunk, elt = got
-    i64 = ir.IntegerType.get_signless(64)
-
-
+    per, elt = min(n, lanes), ir.MemRefType(src.type).element_type
     with ir.InsertionPoint(move):
-        src_bank = bank_view(src, lanes)
-        dst_bank = bank_view(dst, lanes)
+        src_bank, dst_bank = bank_view(src, lanes), bank_view(dst, lanes)
     rounds = ir.MemRefType(src_bank.type).shape[1]
     trips, step = len(plan), plan[0][2]
-    apart = per if step == 1 else 1
-    if trips % rounds or plan != [(i % rounds, i // rounds * rounds * per + i % rounds * apart, step)
-                                  for i in range(trips)]:
+    if any(not 0 <= s_at < rounds for s_at, _, _ in plan) or sorted(
+            d_at + step * lane for _, d_at, _ in plan for lane in range(per)) != list(range(trips * per)):
         return refuse(
-            mode, move, f"the written passes are not {rounds} values per lane "
-            f"gathered {per} at a time, lap after lap")
+            mode, move, f"the passes over {rounds} rows a lane, {per} values each, do not fill a run of the "
+            f"destination once")
     lane_round = trips * per
     lane_rounds, rest = divmod(ir.MemRefType(dst_bank.type).shape[1], lane_round)
     if rest or not lane_rounds:
         return refuse(
             mode, move, "a lane would not end up with the whole tile")
-
-    one_ty = ir.VectorType.get([1], elt)
-    chunk_ty = ir.VectorType.get([chunk], elt)
-    with ir.InsertionPoint(move):
-        rvl1 = arith.ConstantOp(i64, a64(1)).result
-        rvlc = arith.ConstantOp(i64, a64(chunk)).result
-        pad = zero_of(elt)
-
-        def push(i, unit, h):
-            v = as_type(read_rows(src_bank, tile_row(i, 0, 1), 1, one_ty, pad), word_vector(one_ty))
-            _push(crossing_words(v, bits)[h], rvl1, mode, unit, True)
-
-        for lap in range(trips // rounds):
-            def pop(tiles, h, base=lap * rounds * per):
-                build_pop_rows(dst_bank, [(tile_row(i, base, apart), unit) for i, unit in tiles], step, per,
-                               chunk_ty, rvlc, h, bits, crossings, lambda t, n, unit: _pop(t, n, mode, unit), pad)
-            _exchanges(rounds, crossings, units, ahead if per == lanes else 1, push, pop)
-        if lane_rounds > 1:
+    _xlu_row_passes(move, lanes, vlen, mode, [(s_at, 1, d_at, step, 1, per) for s_at, d_at, _ in plan], lmul, units,
+                    ahead)
+    if lane_rounds > 1:
+        with ir.InsertionPoint(move):
             _copy_first_lane_round(dst_bank, lane_round, lane_rounds, elt, vlen)
     move.erase()
     return True
@@ -282,19 +260,6 @@ def _push(words, rvl, mode, unit, last):
 def _pop(ty, rvl, mode, unit):
     """What an xlu.pop of XLU `unit` takes, as `ty`."""
     return XluPopOp(ty, rvl, mode, unit=unit or None).result
-
-
-def _xlu_all_gather_shape(src, dst, lanes, per_reg):
-    elt = ir.MemRefType(src.type).element_type
-    n = None if is_uniform(src) else view_lanes(src)
-    if n is None or (n > lanes and n % lanes):
-        return None
-    if lane_size(dst) is None:
-        return None
-    import math
-    per = min(n, lanes)
-    chunk = math.gcd(per, per_reg)
-    return n, per, chunk, elt
 
 
 def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None, lmul=1):
@@ -713,5 +678,3 @@ def _xlu_row_passes(move, lanes, vlen, mode, passes, lmul=1, units=1, ahead=1):
             build_pop_rows(dst_bank, [(pass_of(i)[2], unit) for i, unit in tiles], by, wide, *group(wide), h, bits,
                            crossings, lambda t, n, unit: _pop(t, n, mode, unit), pad)
         _exchanges(len(passes), crossings, units, ahead if first[5] == lanes else 1, push, pop, even)
-    move.erase()
-    return True

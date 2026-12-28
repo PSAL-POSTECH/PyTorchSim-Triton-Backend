@@ -149,7 +149,7 @@ class Effects:
             on = [v for _, _, v in stated or () if v is not None]
             if any(is_buffer(v.type) and v not in on for v in op.operands):
                 t.unknown = "a unit op that does not state what it does to a buffer it takes"
-            t.keyed += [((UNIT, declared[0]), c, ALONE) for c in self.s.cells(*declared)]
+            t.keyed += [((UNIT, declared[0]), c, ALONE) for c in self.s.cells(op, *declared)]
         modes, results, lives, work = {}, list(op.results), set(), False
         spans = None
         for mode, resource, value in stated or ():
