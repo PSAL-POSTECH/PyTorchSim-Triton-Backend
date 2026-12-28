@@ -475,6 +475,7 @@ PASS  tests/cases/mechanism/ptr/ptr_wrap_then_step_one_axis.py       0
 PASS  tests/cases/mechanism/ptr/ptr_wrap_three_laps.py               0
 PASS  tests/cases/mechanism/ptr/ptr_wrap_too_many_laps.py            0
 PASS  tests/cases/mechanism/ptr/ptr_wrap_two_axes_one_walks.py       0
+PASS  tests/cases/mechanism/reduce/reduce_a_mask_by_row_lengths.py   0
 PASS  tests/cases/mechanism/reduce/reduce_after_fused_row_broadcast.py 6.10352e-05
 PASS  tests/cases/mechanism/reduce/reduce_bf16_tile_cast_in_its_readers.py 0  [1 UNIFORM]
 PASS  tests/cases/mechanism/reduce/reduce_both_axes_of_one_tile.py   1.90735e-06 1.90735e-06  [1 UNIFORM]
