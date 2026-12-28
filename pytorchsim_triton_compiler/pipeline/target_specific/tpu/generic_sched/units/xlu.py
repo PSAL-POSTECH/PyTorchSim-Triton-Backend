@@ -17,9 +17,8 @@ element is one value in every lane, vpu_num_lanes x bits / 8 bytes:
       close()); a tile no push closes closes at a pop.
   Elements of more than 32 bits are a fault of every XLU instruction (check_fields(): the unit takes 8, 16 and 32);
       set_pattern takes 32-bit words only; push_reduce folds f32, max and min also bf16.
-  A push after a pop forgets the slots no pop took -- unless the result was a move's (keep_; push(): left_ &&
-      !keep_). So the slots an exchange or a fold leaves unpopped at a function's exit are never read (field
-      "forgotten").
+  A push leaves the slots no pop took, of any result, in the output queue; the next pops take them first (push(),
+      pop()). So a result is popped whole, or the unit is left holding it.
   close(): the closed tile's result is one slot per element pushed, or vpu_num_lanes slots for an exchange (the XU
       bit; slots()) -- a fold makes one per element too; a result larger than the output queue
       (tpu_xlu_output_entries) is a fault. make() makes the oldest closed result once all its elements are in the
@@ -27,7 +26,8 @@ element is one value in every lane, vpu_num_lanes x bits / 8 bytes:
       queue.
   pop (pop()): the FIRST pop after pushes (left_ == 0) starts on the oldest closed result, or closes the open tile
       when none is closed; that pop and the later ones take vl slots each; one asking more slots than are left is a
-      fault. The pops of a cycle together take at most tpu_xlu_bytes_per_cycle bytes of the output queue (out_bytes_).
+      fault. A pop whose slots are all there ends in one cycle, and the output passes tpu_xlu_bytes_per_cycle bytes a
+      cycle: the unit's next pop takes its slots once those of the pops before leave some (out_bytes_).
   set_pattern: state the next pushes read (their pattern entries are copied at push time): no data. A tile whose
       operation shuffles ARBITRARY before is checked when it closes that every push of the tile took a pattern
       (check_pattern(), exit INVALID_XLU_PATTERN): the state keeps whether a pattern was set and whether every push of
@@ -41,25 +41,20 @@ push carries its operation in the field at 19:15 as the model reads it (xlu.hpp,
 carries its mode (to_vcix.XLU_FIELDS gives the same field). The generic call has no ivv form: set_pattern and
 push_reduce come only from the dialect.
 
-State machine: per unit (the declaration's instance: no XLU's op reads or changes another's), (open tile: its pushes,
-element count, kind; closed results not yet popped; slots left of the last result; whether they survive a push). Each op's step is the model's -- its faults included: check_fields()
-(an element over 32 bits, a fold's kind and width), check_fit() in both directions (a fold push on a move/exchange
+State machine: per unit (the declaration's unit_index: no XLU's op reads or changes another's), (open tile: its pushes,
+element count, kind; closed results not yet popped; the slots left of the last result, by the push each waits for).
+Each op's step is the model's -- its faults included: check_fields() (an element over 32 bits, a fold's kind and
+width), check_fit() in both directions (a fold push on a move/exchange
 tile, a move/exchange push on a fold tile, a fold of another kind or width), the 65535 bound, a push larger than the
 input queue, a result larger than the output queue. One form is NOT modelled and is a fault of its step (a compile
-error, not a guess): the LOAD push (field [4:3] = 3, loads()), which puts no element in and forgets no slot; the
+error, not a guess): the LOAD push (field [4:3] = 3, loads()), which puts no element in; the
 compiler's XLU_FIELDS has none today.
 What an order of the unit ops may change (bind; the scheduler keeps program order's):
-  - how many slots a push forgets (a non-move result popped in part: the slots no pop took yet). The count, not
-    only whether it forgets: a push placed before a pop that program order gives the result forgets that pop's
-    slots too, and the pop then takes the next result's instead (a wrong value, with no fault and the same pop
-    count). As many forgotten slots as in program order means every pop of the result that came before the push
-    still does;
   - a push of an exchange that would join a tile that is not its own (an exchange's result depends on the whole
-    tile), or of a fold (elementwise -- a fold folds element k over the lanes -- but its slots are forgotten by the
-    next push: a merged tile's later push would forget the earlier tile's slots). A move is elementwise (its shuffle
-    reads column k) and keeps its slots, so a move push joining the open tile of the same operation changes no
-    value: that order stays allowed -- but the first pop then waits for the joined pushes too (a timing the
-    scheduler's clock does not see: it times the pop from the pushes program order gives it);
+    tile). A move and a fold are elementwise (a move's shuffle reads column k, a fold folds element k over the lanes),
+    so such a push joining the open tile of the same operation changes no value: that order stays allowed -- but the
+    first pop then waits for the joined pushes too (a timing the scheduler's clock does not see: it times the pop from
+    the pushes program order gives it);
   - a push whose operation differs from the open tile's (the tile would be transformed by the later one).
 Timing, in the model's rate (rate(bits) = tpu_xlu_bytes_per_cycle / (vpu_num_lanes x bits / 8) elements a cycle,
 at least one 32-bit element, as configure() requires):
@@ -67,22 +62,21 @@ at least one 32-bit element, as configure() requires):
     of the input queue's head a cycle): vl / gcd(vl, rate) cycles, which hold this XLU's input (port ("in", u)); then
     the line of the tile's kind: tpu_xlu_move_latency_cycles (a move), tpu_xlu_fold_latency_cycles (a fold),
     tpu_xlu_exchange_32bit_latency_cycles / tpu_xlu_exchange_16bit_latency_cycles (an exchange of 32- / 16-bit
-    elements). The push's delay is the line's latency plus those cycles;
-  - a pop takes vl x (vpu_num_lanes x bits / 8) bytes of this XLU's output, a RATE of tpu_xlu_bytes_per_cycle
-    bytes a cycle ("rates": ("out", u)): the pops of one cycle share it, and a pop larger than what its cycle has
-    left continues into the next cycles (pop(): out_bytes_). Its register is ready at the end of the cycle that
-    gives it its last byte (no other delay).
+    elements). The push's delay is the line's latency, which the model counts from its first element, and a slot waits
+    for its own push alone (make(): slot i, for the push of element i, a slot past the elements for the last), once the
+    whole tile is in: a pop's src is the pushes of its slots, and a first pop's also the tile's last push, of which it
+    may take nothing (share 0: an order, no wait for its delay);
+  - a pop's register is ready 1 cycle after its issue once its slots are there (libtpu's latency of a v6e XLU's
+    result pop), and it holds this XLU's output (port ("out", u)) for vl x (vpu_num_lanes x bits / 8) /
+    tpu_xlu_bytes_per_cycle cycles: the unit's next pop waits that long, the core does not (pop(): out_bytes_).
   Where this differs from the model (not modelled, listed): the model's input takes one line's elements while
-  another line holds any (cycle(): `others`), a wait between pushes of different kinds the port does not see; the
-  model's pops share the rate in whole elements (a cycle's last bytes too few for one element of the pop are left),
-  here in bytes; and the declared delay is the line's latency and the input's cycles, which the model's first pop
-  passes by some cycles more (its queues' and output line's cycles).
+  another line holds any (cycle(): `others`), a wait between pushes of different kinds the port does not see; and
+  the model's first pop comes some cycles after the declared delay (its queues' and output line's cycles).
 Capacity ("resources"):
   - "elements" = the open tile plus the slots left, at most MAX_SLOTS (no machine key states it): a fault bound
     (65535), not a timing one;
   - "out<u>" = XLU u's output queue, tpu_xlu_output_entries slots: the op that closes a tile (a last push, or a first
-    pop) adds the result's slots, a pop takes its vl, a push that forgets slots takes what it forgets (_forgotten:
-    slots no op reads stay in the queue until then). The model takes a closing push whose result finds the queue full
+    pop) adds the result's slots, a pop takes its vl. The model takes a closing push whose result finds the queue full
     and makes the result once the earlier result's pops have freed room (make()); the budget does not let that order
     through: a result closes only when the queue holds it beside what earlier results have left. A result larger than
     the queue is a fault (_close).
@@ -104,10 +98,7 @@ def _kind(op, c):
     """(what the tile is, elementwise): ("move", field) / ("exchange", field) by the compiler's XLU_FIELDS bits,
     ("fold", reduce kind, element bits) for push_reduce."""
     if op.name == REDUCE:
-        # a fold's slots are elementwise too, but a push after its first pop forgets the slots no pop took (keep_
-        # is a move's alone, push()): a later push of a merged tile would forget the earlier tile's slots. Not
-        # elementwise for the order, then: its pushes keep their tile
-        return ("fold", c.str_attr(op, "kind"), c.elem_bits(op.operands[0])), False
+        return ("fold", c.str_attr(op, "kind"), c.elem_bits(op.operands[0])), True
     if op.name == PUSH:
         from ...to_vcix import XLU_FIELDS
         pre, xu, post = XLU_FIELDS[c.str_attr(op, "mode")]
@@ -117,8 +108,8 @@ def _kind(op, c):
         field = c.field(op, "imm")
         pre, xu = field >> 3, (field >> 2) & 1
     if pre == LOAD:
-        # a LOAD push (field [4:3] = 3) puts no element in: it stacks the after-pattern and forgets no slot
-        # (xlu.hpp loads(), push()); this state machine has no such step
+        # a LOAD push (field [4:3] = 3) puts no element in: it stacks the after-pattern (xlu.hpp loads(),
+        # push()); this state machine has no such step
         return ("load", field), None
     return (("exchange" if xu else "move"), field), not xu
 
@@ -183,11 +174,11 @@ def _too_wide(bits):
     return None
 
 
-# One unit's state: (open tile pushes [(tok, elements)], open tile elements, its kind, its push count, every push of
+# One unit's state: (open tile pushes [(tok, elements)], open tile elements, its kind, every push of
 # the open tile took a pattern (before_entries == elements), a pattern was set (pattern_width_ != 0; unit 0's alone
-# can be), closed results not yet started [(slots, kept, src, pushes)], slots left of the result the pops are on,
-# whether a push keeps them).
-_FRESH = ((), 0, None, 0, True, False, (), 0, False)
+# can be), closed results not yet started [their slots], the slots left of the result the pops are on), slots being
+# [(tok, how many wait for that push, how many of its did)].
+_FRESH = ((), 0, None, True, False, (), ())
 
 
 def _start(c):
@@ -218,7 +209,7 @@ def _close(u, c):
     """The unit's open tile closed (xlu.hpp close()): (new unit state, the change of elements held, fault). Its
     result: vpu_num_lanes slots for an exchange, one per element pushed else; a result the output queue
     (tpu_xlu_output_entries) can never hold is a fault."""
-    box, n, kind, count, tpat, pset, closed, left, keep = u
+    box, n, kind, tpat, pset, closed, left = u
     why = _pattern_fault(kind, tpat)
     if why:
         return u, 0, why
@@ -226,16 +217,32 @@ def _close(u, c):
     if out > c.key(RESULT_KEY):
         return u, 0, "xlu: a result of %d slots, and the output queue holds %d (%s)" % (out, c.key(RESULT_KEY),
                                                                                        RESULT_KEY)
-    src = tuple((t_, "tile", 1.0 if t_ is not None else 0.0) for t_, _ in box)
-    res = (out, kind[0] == "move", src, count)
-    return ((), 0, None, 0, True, pset, closed + (res,), left, keep), out - n, None
+    slots, held = [], 0
+    for i, (t_, vl) in enumerate(box):
+        of = min(vl, out - held) if i < len(box) - 1 else out - held
+        slots.append((t_, of, of))
+        held += of
+    return ((), 0, None, True, pset, closed + (tuple(slots),), left), out - n, None
+
+
+def _take(slots, vl):
+    """`vl` of `slots` taken: (the src of the pop that takes them, the pushes whose first slot it takes, the rest)."""
+    src, begun, rest = [], 0, list(slots)
+    while vl:
+        t_, left, of = rest[0]
+        n = min(vl, left)
+        src.append((t_, "tile", n / of if of and t_ is not None else 0.0))
+        begun += left == of
+        vl -= n
+        rest[:1] = [(t_, left - n, of)] if left > n else []
+    return src, begun, tuple(rest)
 
 
 def _step(op, role, state, tok, c):
     k = _unit(op, c)
     if k >= len(state):
         return {"state": state, "fault": "an op of XLU %d on a machine of %d (%s)" % (k, len(state), UNITS_KEY)}
-    box, n, kind, count, tpat, pset, closed, left, keep = state[k]
+    box, n, kind, tpat, pset, closed, left = state[k]
 
     def put(u):
         return state[:k] + (u,) + state[k + 1:]
@@ -249,7 +256,7 @@ def _step(op, role, state, tok, c):
             return {"state": state, "fault": _too_wide(bits) or "xlu set_pattern: lane numbers are words of 32 bits, "
                                              "not of %d (xlu.hpp check_fields())" % bits}
         # pattern_width_ = vl (set_pattern): from now on every move / exchange push of unit 0 takes it
-        return {"state": put((box, n, kind, count, tpat, True, closed, left, keep))}
+        return {"state": put((box, n, kind, tpat, True, closed, left))}
     if role == "push":
         vl = c.need_const(op.operands[-1], "the vl of %s" % op.name)
         queue = c.key(QUEUE)
@@ -274,13 +281,8 @@ def _step(op, role, state, tok, c):
         if n + vl > MAX_SLOTS:
             return {"state": state, "fault": "the open tile would hold more than 65535 elements (xlu.hpp "
                                              "check_fit())"}
-        # a push forgets what the pops' result has left unless it is a move's (push(): left_ && !keep_)
-        forgets = left if (left and not keep) else 0
-        joins = n > 0
-        bind = (forgets, joins and (not elementwise or kind != mine))
+        bind = True if n and (not elementwise or kind != mine) else None
         nbox = box + ((tok, vl),)
-        if tok is None and box and box[-1][0] is None:
-            nbox = box[:-1] + ((None, box[-1][1] + vl),)
         try:
             bits = c.elem_bits(op.operands[0])
         except (TypeError, IndexError):
@@ -288,18 +290,18 @@ def _step(op, role, state, tok, c):
         if _too_wide(bits):
             return {"state": state, "fault": _too_wide(bits)}
         ntpat = (tpat if n else True) and (pset or mine[0] == "fold")
-        u = (nbox, n + vl, mine, count + 1, ntpat, pset, closed, left - forgets, keep if not forgets else False)
+        u = (nbox, n + vl, mine, ntpat, pset, closed, left)
         grow, made = 0, 0
         if _last(op, c):
             u, grow, why = _close(u, c)
             if why:
                 return {"state": state, "fault": why}
-            made = u[6][-1][0]
+            made = _slots(u[5][-1])
         into = vl // math.gcd(vl, _rate(c, bits))
         # the push's elements hold this XLU's input that long: its next push waits for them (the input queue's slack
         # is not counted), the other XLU's does not
-        return {"state": put(u), "delta": _delta(k, vl - forgets + grow, made - forgets), "parts": ["tile"],
-                "made": 1, "bind": bind, "delay": _latency(c, mine, bits) + into, "port": ("in", k), "interval": into}
+        return {"state": put(u), "delta": _delta(k, vl + grow, made), "parts": ["tile"],
+                "made": 1, "bind": bind, "delay": _latency(c, mine, bits), "port": ("in", k), "interval": into}
     vl = c.need_const(op.operands[-1], "the vl of a pop")
     try:
         bits = c.elem_bits(op.results[0])
@@ -307,15 +309,15 @@ def _step(op, role, state, tok, c):
         bits = 32
     if _too_wide(bits):
         return {"state": state, "fault": _too_wide(bits)}
-    # the pop's slots come out of this XLU's output, tpu_xlu_bytes_per_cycle bytes a cycle shared by the pops of the
-    # cycle (the other XLU's output is its own)
-    timed = {"use": {("out", k): vl * _element_bytes(c, bits)}}
+    # the pop's bytes hold this XLU's output (the other XLU's is its own); its register is ready a cycle after its issue
+    timed = {"delay": 1, "port": ("out", k), "interval": vl * _element_bytes(c, bits) / c.key(BYTES)}
     if left:
-        if vl > left:
-            return {"state": state, "short": vl - left,
-                    "fault": "xlu pop: %d slots asked, %d left (xlu.hpp pop())" % (vl, left)}
-        return dict({"state": put((box, n, kind, count, tpat, pset, closed, left - vl, keep)),
-                     "delta": _delta(k, -vl, -vl)}, **timed)
+        if vl > _slots(left):
+            return {"state": state, "short": vl - _slots(left),
+                    "fault": "xlu pop: %d slots asked, %d left (xlu.hpp pop())" % (vl, _slots(left))}
+        src, begun, rest = _take(left, vl)
+        return dict({"state": put((box, n, kind, tpat, pset, closed, rest)), "delta": _delta(k, -vl, -vl),
+                     "src": src, "takes": begun}, **timed)
     grow, made = 0, 0
     u = state[k]
     if not closed:
@@ -327,14 +329,22 @@ def _step(op, role, state, tok, c):
         if why:
             return {"state": state, "fault": why}
         # the result this pop closes enters the output queue before the pop takes it
-        made = u[6][-1][0]
-    box, n, kind, count, tpat, pset, closed, _, _ = u
-    out, kept, src, pushes = closed[0]
+        made = _slots(u[5][-1])
+    box, n, kind, tpat, pset, closed, _ = u
+    out, last = _slots(closed[0]), closed[0][-1][0]
     if vl > out:
         return {"state": state, "short": vl - out,
                 "fault": "xlu pop: %d slots asked of a result of %d (xlu.hpp pop())" % (vl, out)}
-    return dict({"state": put((box, n, kind, count, tpat, pset, closed[1:], out - vl, kept)),
-                 "delta": _delta(k, grow - vl, made - vl), "src": list(src), "takes": pushes}, **timed)
+    src, begun, rest = _take(closed[0], vl)
+    if last is not None and all(t_ != last for t_, _, _ in src):
+        src.append((last, "tile", 0.0))
+    return dict({"state": put((box, n, kind, tpat, pset, closed[1:], rest)),
+                 "delta": _delta(k, grow - vl, made - vl), "src": src, "takes": begun}, **timed)
+
+
+def _slots(slots):
+    """How many slots `slots` are."""
+    return sum(n for _, n, _ in slots)
 
 
 def _out(k):
@@ -348,21 +358,6 @@ def _delta(k, elements, out):
     if out:
         d[_out(k)] = out
     return d
-
-
-def _forgotten(state, c):
-    """What of the units' holdings no later op can read (the declaration's "forgotten"): per unit, the slots left
-    of a result that is not a move's, with no tile open and no closed result waiting. The model's next push of that
-    unit throws them away before it takes its elements (push(): left_ && !keep_), set_pattern does not touch them,
-    and a pop with nothing pushed is a fault of this declaration -- so no op sequence the declaration accepts from
-    `start` reads them. A move's slots are kept by the next push; an open tile or a closed result waits for a pop.
-    The stock lowering relies on it: an all-gather pass pushes one element, its exchange makes vpu_num_lanes slots,
-    and the pass pops only the chunk it needs (lower_xlu_moves._xlu_all_gather); the next pass's push, or the end of
-    the program, drops the rest. They stay in the unit's output queue too, until that push."""
-    lost = {_out(k): u[7] for k, u in enumerate(state) if u[7] and not u[8] and not u[1] and not u[6]}
-    if lost:
-        lost["elements"] = sum(lost.values())
-    return lost
 
 
 def declare(g):
@@ -379,14 +374,11 @@ def declare(g):
         # the open tile and the slots left; each XLU's output queue of result slots
         "resources": lambda c, sizes: dict({"elements": MAX_SLOTS},
                                            **{_out(u): c.key(RESULT_KEY) for u in range(c.key(UNITS_KEY))}),
-        # each XLU's output: its bytes a cycle
-        "rates": lambda c: {("out", u): c.key(BYTES) for u in range(c.key(UNITS_KEY))},
         "start": _start,
         "step": _step,
         # the pushes share the open tile and the pattern, the pops the output queues' heads
         "cells": unitkit.FIFO_CELLS,
-        "instance": _unit,
-        "forgotten": _forgotten,
+        "unit_index": _unit,
         # a closing push faults or not by the state it meets: an ARBITRARY before-shuffle closing a tile is a fault
         # in start (no pattern set) and taken after a set_pattern (_close -> _pattern_fault)
         "state_faults": True,

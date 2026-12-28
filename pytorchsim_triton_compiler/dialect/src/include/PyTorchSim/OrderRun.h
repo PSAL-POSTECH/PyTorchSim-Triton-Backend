@@ -29,7 +29,8 @@ struct RunInstruction {
   int cycles;  // cycles its micro-ops take to issue
   bool pops;   // its result comes from a unit
   bool works;  // vector work of the program's
-  int hold = 1;         // cycles until it is done, before which nothing behind it commits
+  int unit = -1;       // the register that stands for the state of its unit
+  int hold = 1;        // cycles from it to the next instruction that takes a result of its unit
   bool serial = false; // its micro-ops each read what the one before it made (a reduction)
 };
 

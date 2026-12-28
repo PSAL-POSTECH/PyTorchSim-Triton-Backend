@@ -50,5 +50,5 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "float32", (R, C)), Arg("rows", OUT, "float32", (R,)),
           Arg("y", OUT, "float32", (R, C))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=1e-4, atol=1e-3, expect_stage="timing",
-    expect_ir={"passes/3-target-specific/04-tpu-lower-convert-layout.mlir": {'mode = "transpose"': 8}},
+    expect_ir={"passes/3-target-specific/04-tpu-lower-convert-layout.mlir": {'mode = "transpose"': 36}},
 )

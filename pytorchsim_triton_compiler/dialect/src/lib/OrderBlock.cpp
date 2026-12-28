@@ -565,8 +565,8 @@ struct Graph {
 //
 // The reference's FIFO-room hazard: 'a push that would overflow goes after the pop that frees the entry' [N 2 edge 3: that
 // it is made while the graph is built is I; question A3]. It is exact when a unit's adders keep their order and its takers
-// theirs (the chains) AND the amounts do not depend on how the two interleave. A unit whose amounts do (a push that forgets
-// what a pop did not take) is held to its budget by the caller's walk of the produced order, not by these edges.
+// theirs (the chains) AND the amounts do not depend on how the two interleave. A unit whose amounts do is held
+// to its budget by the caller's walk of the produced order, not by these edges.
 int addCapacityEdges(const BlockModel &m, Graph &g) {
   struct Of {
     std::vector<std::pair<int, Amount>> adds, takes;
@@ -2354,7 +2354,7 @@ Ops Ordering::within(const Ops &order, std::vector<int> &cycle) const {
     if (!held[x])
       return RegisterFile::Groups();
     ends.clear();
-    bool apart = ops[x].apart || merged(x); // or an op between two widths: its result is apart from its operands
+    bool apart = ops[x].earlyClobber || merged(x); // an op between two widths is apart too
     for (int p : g.reads[x])
       if (held[p]) {
         apart |= held[p] != held[x];
@@ -2643,7 +2643,7 @@ LiveRegisters liveRegisters(const BlockModel &m, const std::vector<int> &order) 
         live -= m.ops[p].registers;
         end[p] = k;
       }
-    if (!m.ops[i].apart)
+    if (!m.ops[i].earlyClobber)
       issued = live;
     hist.push_back(issued);
     out.over += issued > m.registers;
@@ -2652,7 +2652,7 @@ LiveRegisters liveRegisters(const BlockModel &m, const std::vector<int> &order) 
   }
   for (int k = 0; k < (int)order.size() && k <= out.at; ++k) {
     int i = order[k];
-    if (has[i] && m.ops[i].registers && (end[i] < 0 || end[i] >= out.at + !m.ops[order[out.at]].apart))
+    if (has[i] && m.ops[i].registers && (end[i] < 0 || end[i] >= out.at + !m.ops[order[out.at]].earlyClobber))
       out.held.push_back({i, m.ops[i].registers});
   }
   std::sort(hist.begin(), hist.end());

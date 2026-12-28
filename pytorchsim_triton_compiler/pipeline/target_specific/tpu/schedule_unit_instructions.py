@@ -225,7 +225,7 @@ def _hoist_invariants(loop):
                 continue
         elif not _is_value(o):
             read = _reads(o)
-            if not read or None in read and not _is_one_element(o):
+            if not read or None in read and not _is_single_element(o):
                 continue
             written = [_written(walk(loop))] if written is None else written
             if written[0] is None or read & written[0]:
@@ -241,7 +241,7 @@ def _hoist_invariants(loop):
             o.move_before(loop)
 
 
-def _is_one_element(op):
+def _is_single_element(op):
     """Whether what `op` gives is a vector of one element: a lane's scalar."""
     return [ir.VectorType(r.type).shape for r in op.results if isinstance(r.type, ir.VectorType)] == [[1]]
 
@@ -252,7 +252,7 @@ def _merge_repeats(block):
     nor a lane number, which merged would live from the first nest that reads it to the last."""
     held, splats = {}, set()
     for o in [x.operation for x in block.operations]:
-        read = _is_one_element(o) and _reads(o)
+        read = _is_single_element(o) and _reads(o)
         if not read and (not _is_value(o) or o.name == LaneIdOp.OPERATION_NAME):
             written = _written([o, *walk(o)])
             if written is None or written:

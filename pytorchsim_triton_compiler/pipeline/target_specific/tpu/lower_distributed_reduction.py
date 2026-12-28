@@ -4,7 +4,7 @@ lane reduction on a v6e (EmitLaneReduction): the cross-lane unit's, or its rows 
 
 import math
 
-from .pytorchsim_tpu import XluPopOp, XluPushReduceOp
+from .pytorchsim_tpu import XluPushReduceOp
 from ....dialect import pytorchsim
 from ....dialect.pytorchsim import is_memory_effect_free, view_root
 from ....support.bank_layout import (
@@ -21,7 +21,7 @@ from ...target_independent.vectorize import LANE_LOOP, REDUCE_LOOP
 from . import legalize_vectors
 from .units import lane_number
 from .xlu import (
-    OUTPUT_KEY, UNITS_KEY, XLU_FOLDS, XLU_FOLDS_DROPPING_NAN, build_tiles, output_entries, refuse, row_at,
+    OUTPUT_KEY, UNITS_KEY, XLU_FOLDS, XLU_FOLDS_DROPPING_NAN, build_pop, build_tiles, output_entries, refuse, row_at,
     xlu_fold_type)
 
 import mlir.ir as ir  # noqa: E402
@@ -471,9 +471,9 @@ def _xlu_lane_reduce(move, lanes, vlen, cap, units, first):
                     v = arith.SelectOp(arith.CmpFOp(arith.CmpFPredicate.UNO, v, v).result, identity, v).result
                 XluPushReduceOp(bitcast(v, words), rvl, XLU_FOLDS[by], unit=unit or None, last=True)
 
-            def pop(tiles):
-                taken = [XluPopOp(words, rvl, "reduce", unit=(first + unit) % units or None).result for _, unit in tiles]
-                for (row, _), got in zip(tiles, taken):
+            def pop(turn):
+                taken = [build_pop(w, 32, vlen, "reduce", (first + unit) % units) for _, unit in turn]
+                for (row, _), got in zip(turn, taken):
                     at = [const_index(0), row_at(row, None, 1)]
                     there = transfer_read(ty, dst_bank, at, pad, True)
                     combined = ir.Operation.create(by, results=[ty], operands=[bitcast(got, ty), there]).results[0]

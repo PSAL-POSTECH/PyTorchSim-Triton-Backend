@@ -6,11 +6,12 @@ from ....support.bank_layout import need_per_lane
 from ....support.layout_convert import fold_onto_lanes
 from ....support.math_ops import EXTREMES
 from ....support.ir_utils import build_trip_loop, const_index, elem_bits, transfer_read, transfer_write
-from ....support.vcix import bitcast, word_vector
+from ....support.vcix import bitcast, from_unit, i64 as a64, unit_vector, word_vector
 
 import mlir.ir as ir  # noqa: E402
 from ....dialect import pytorchsim
 from . import pytorchsim_tpu  # noqa: E402
+from .pytorchsim_tpu import XluPopOp  # noqa: E402
 
 # xlu.push_reduce: a tile of xlu_fold_type() folded across the lanes, by the fold each combiner makes, as the
 # kind states it once in C++ (dialect/src/lib/PyTorchSimTpuFolds.cpp), which the TritonGPU anchor reads too; a
@@ -353,6 +354,29 @@ def crossing_vector(n, bits):
     return ir.VectorType.get([n], ir.IntegerType.get_signless(crossing_width(bits)))
 
 
+def build_pop(n, bits, vlen, mode, unit=0):
+    """`n` rows of the XLU `unit`, one crossing of an element of `bits`: a pop a vector register, as the v6e's vpop,
+    joined into the register group the ALU takes, so that other instructions issue between them."""
+    from mlir.dialects import arith, llvm
+    each, i64 = vlen // crossing_width(bits), ir.IntegerType.get_signless(64)
+
+    def pop(ty, rvl):
+        return XluPopOp(ty, rvl, mode, unit=unit or None).result
+    rvl = arith.ConstantOp(i64, a64(min(each, n))).result
+    if n <= each:
+        return pop(crossing_vector(n, bits), rvl)
+    group = crossing_vector(unit_vector(n), bits)
+    joined = llvm.PoisonOp(group).result
+    for at in range(0, n, each):
+        rows = min(each, n - at)
+        if rows < each:
+            rvl = arith.ConstantOp(i64, a64(rows)).result
+        got = pop(crossing_vector(unit_vector(rows), bits), rvl)
+        joined = ir.Operation.create("llvm.intr.vector.insert", results=[group], operands=[joined, got],
+                                     attributes={"pos": a64(at)}).results[0]
+    return from_unit(joined, n)
+
+
 def plan_of(mode, pairs, s_shape, d_shape, lanes, src_uniform, src_lanes, folded=None):
     """The rounds the move `mode` runs for this correspondence on `lanes` lanes, as integer tuples, or None
     where it does not carry it; `src_uniform` is whether the source's buffer is one lane's,
@@ -530,14 +554,14 @@ def build_push_rows(bank, at, step, rows, in_ty, rvl, h, bits, emit, pad):
     push(_past(at, more * nr * step), True)
 
 
-def build_pop_rows(bank, tiles, step, rows, out_ty, rvl, h, bits, crossings, emit, pad):
+def build_pop_rows(bank, tiles, step, rows, out_ty, h, bits, crossings, emit, pad):
     """`rows` rows of each of `tiles`, (its first row, its XLU), popped into `bank` `step` apart, `out_ty` at a time:
-    word `h`, joined to the words before it, by `emit(type, rvl, unit)`. The XLUs' pops stand before the writes, so
+    word `h`, joined to the words before it, by `emit(rows, unit)`. The XLUs' pops stand before the writes, so
     each keeps a register of its own and they go at once."""
     nr = out_ty.shape[0]
 
     def pop(i):
-        for (at, _), got in [(t, emit(crossing_vector(nr, bits), rvl, t[1])) for t in tiles]:
+        for (at, _), got in [(t, emit(nr, t[1])) for t in tiles]:
             row = row_at(at, i, nr * step)
             v = element_from_words(got, h, bits, word_vector(out_ty), None if crossings == 1 or not h else as_type(
                 read_rows(bank, row, step, out_ty, pad), word_vector(out_ty)))

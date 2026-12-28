@@ -49,7 +49,7 @@ std::vector<std::vector<Edge>> dependences(const std::vector<RunInstruction> &ru
     for (int r : i.uses) {
       if (int w = writer[r]; w >= 0) { // a unit reads the whole group at once: it waits for the last micro-op's register
         bool whole = i.slot == kUnit && run[w].slot != kVset && run[w].latency;
-        after(w, run[w].latency + (whole ? run[w].cycles - 1 : 0));
+        after(w, r == i.unit && i.pops && run[w].pops ? run[w].hold : run[w].latency + (whole ? run[w].cycles - 1 : 0));
       }
       readers[r].push_back(k);
     }
@@ -128,7 +128,7 @@ struct Core {
   }
 
   // Issues the micro-ops of one instruction from this cycle on.
-  void take(int slot, int microOps, bool serial, int hold) {
+  void take(int slot, int microOps, bool serial) {
     for (int left = microOps; left > 0;) {
       int now = std::min(left, room(slot));
       if (now <= 0) {
@@ -138,7 +138,7 @@ struct Core {
       if (serial)
         now = 1;
       int stages = slot == kValu ? issue.valuStages : 1;
-      committed = std::max(committed, cycle + (slot == kLoad ? issue.load : std::max(hold, stages)));
+      committed = std::max(committed, cycle + (slot == kLoad ? issue.load : stages));
       int64_t free = slot == kVset && !issue.vset ? cycle + 1 : std::max(cycle + 1, committed - stages + 1);
       if (slot != kLoad && slot != kStore)
         for (int64_t &t : until[slot])
@@ -288,7 +288,7 @@ int64_t scheduleRun(const std::vector<RunInstruction> &run, int registers, const
     ready[slot].pop();
     order.push_back(k);
     int64_t first = starts[k] = cycle;
-    used.take(slot, run[k].microOps, run[k].serial, run[k].hold);
+    used.take(slot, run[k].microOps, run[k].serial);
     cycle = used.cycle;
     for (const Edge &e : behind[k]) {
       readyAt[e.to] = std::max(readyAt[e.to], e.cycles ? first + e.cycles : cycle);
@@ -352,7 +352,7 @@ int64_t scheduleRegions(const std::vector<RunInstruction> &run, const std::vecto
       cycle += issue.vset + (used.all >= issue.width);
       used.to(cycle);
     } else {
-      used.take(kVset, 1, false, 1);
+      used.take(kVset, 1, false);
       cycle = used.cycle;
     }
     look();
@@ -445,7 +445,7 @@ int64_t scheduleRegions(const std::vector<RunInstruction> &run, const std::vecto
     order.push_back(k);
     ++done;
     int64_t first = starts[k] = cycle;
-    used.take(slot, run[k].microOps, run[k].serial, run[k].hold);
+    used.take(slot, run[k].microOps, run[k].serial);
     cycle = used.cycle;
     for (const Edge &e : behind[k]) {
       readyAt[e.to] = std::max(readyAt[e.to], e.cycles ? first + e.cycles : cycle);

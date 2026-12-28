@@ -150,18 +150,19 @@ def an_i64_partial_round_joins_its_high_word_under_the_mask():
     assert low and high == low, (low, high)
 
 
-def a_partial_round_moves_a_register_of_rows():
+def a_partial_round_pushes_a_register_group_and_pops_a_register():
     """ptr_div_only_axis_split's partial round runs its rows on at step 1 and writes some lanes of a
-    row, so a push and a pop carry as many as a register group of the i64 lane numbers that pick
-    those lanes holds (ISA_MAX_LMUL * VLEN / 64). Breaks if it goes row by row, or stops at LMUL 1."""
+    row, so a push carries as many as a register group of the i64 lane numbers that pick those lanes
+    holds (ISA_MAX_LMUL * VLEN / 64), and a pop one register of them. Breaks if either changes."""
     from pytorchsim_triton_compiler.contract import machine
     per_reg = machine.ISA_MAX_LMUL * machine.VLEN_BITS // 64
     with ir.Context() as ctx, ir.Location.unknown():
         ctx.allow_unregistered_dialects = True
         m = ir.Module.parse(_after_cross_lane(SPLIT))
-        widths = {(o.name, ir.VectorType(o.results[0].type if _is_pop(o) else o.operands[0].type)
-                   .shape[0]) for o in walk(m.operation) if _is_push(o) or _is_pop(o)}
-    assert widths == {(XluPopOp.OPERATION_NAME, per_reg), (XluPushOp.OPERATION_NAME, per_reg)}, widths
+        pushed = {ir.VectorType(o.operands[0].type).shape[0] for o in walk(m.operation) if _is_push(o)}
+        popped = {ir.VectorType(o.results[0].type) for o in walk(m.operation) if _is_pop(o)}
+        bits = {t.shape[0] * t.element_type.width for t in popped}
+    assert pushed == {per_reg} and bits == {machine.VLEN_BITS}, (pushed, popped)
 
 
 def a_pattern_is_set_once_before_the_pushes_it_shapes():
@@ -177,7 +178,7 @@ def a_pattern_is_set_once_before_the_pushes_it_shapes():
     assert all(r.split().count("push") >= 2 for r in runs), [r.split().count("push") for r in runs]
 
 
-CASES = [every_permute_transfer_is_in_bounds, a_partial_round_moves_a_register_of_rows,
+CASES = [every_permute_transfer_is_in_bounds, a_partial_round_pushes_a_register_group_and_pops_a_register,
          a_pattern_is_set_once_before_the_pushes_it_shapes,
          a_partial_round_stores_under_its_mask_and_reads_nothing,
          an_i64_partial_round_joins_its_high_word_under_the_mask]

@@ -226,8 +226,10 @@ struct Orderer {
       r.latency = latency(i);
       r.cycles = cycles(i);
       r.pops = i.op->pops;
-      if (i.op->pops && unitOf(i.text) > core.units.matrix) // done when the unit's last byte is out
-        r.hold = r.latency = core.units.crossLaneRegister * std::max(1, atoi(i.text.c_str() + i.text.rfind("_M", i.text.find(' ')) + 2));
+      if (i.op->pops && unitOf(i.text) > core.units.matrix) { // ready a cycle later; its unit's next waits for its last byte
+        r.latency = 1;
+        r.hold = core.units.crossLaneRegister * std::max(1, atoi(i.text.c_str() + i.text.rfind("_M", i.text.find(' ')) + 2));
+      }
       r.works = works(i);
       r.serial = i.op->name.find("RED") != std::string::npos && i.kind == MirKind::valu;
       if (r.serial)
@@ -237,7 +239,7 @@ struct Orderer {
           if (auto of = std::find(regs->begin(), regs->end(), state); of != regs->end()) {
             regs->erase(of);
             if (int u = unitOf(i.text); u >= 0)
-              regs->push_back(each[u]);
+              regs->push_back(r.unit = each[u]);
             else
               regs->insert(regs->end(), each.begin(), each.end());
           }

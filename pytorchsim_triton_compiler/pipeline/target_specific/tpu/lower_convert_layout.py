@@ -7,7 +7,7 @@ import math
 
 from ....dialect import pytorchsim
 from ....dialect.pytorchsim import effects_list, view_root
-from .pytorchsim_tpu import XluPopOp, XluPushOp, XluSetPatternOp
+from .pytorchsim_tpu import XluPushOp, XluSetPatternOp
 from ....support.bank_layout import (
     bank_layout, bank_offset, bank_view, build_a_scratchpad_alloc, get_rows_per_lane, is_uniform, lane_size, row_major,
     view_lanes)
@@ -20,8 +20,8 @@ from ....support.vcix import bitcast, i64 as a64, word_vector
 from .lower_in_bank import lower_in_bank
 from .units import lane_number
 from .xlu import (
-    OUTPUT_KEY, QUEUE_KEY, UNITS_KEY, XLU_GATHER, XLU_PERMUTE, as_type, build_pop_rows, build_push_rows,
-    build_row_loop, build_tiles, crossing_vector, crossing_words, element_from_words, MAPPED, crossings_of,
+    OUTPUT_KEY, QUEUE_KEY, UNITS_KEY, XLU_GATHER, XLU_PERMUTE, as_type, build_pop, build_pop_rows, build_push_rows,
+    build_row_loop, build_tiles, crossing_width, crossing_words, element_from_words, MAPPED, crossings_of,
     exchanges_ahead, lane_runs, output_entries, permute_runs, refuse, register_bits, round_rows, row_at)
 
 import mlir.ir as ir  # noqa: E402
@@ -458,9 +458,7 @@ def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None, lmul=1):
         def pop_round(mask, di, w, h):
             wide = ir.VectorType.get([w], elt)
             wide_w = word_vector(wide)
-            wide_x = crossing_vector(w, bits)
-            rvl = rvl1 if w == 1 else rvl_of(w)
-            got = XluPopOp(wide_x, rvl, mode).result
+            got = build_pop(w, bits, vlen, mode)
             there = (cast(transfer_read(wide, dst_bank, [const_index(0), di],
                                         pad, True), wide_w) if h else None)
             got = element_from_words(got, h, bits, wide_w, there)
@@ -672,7 +670,8 @@ def _get_sweeps(plan):
 def _build_exchanges(move, mode, passes, lanes, vlen, lmul, units, ahead):
     """`move` as a loop over its tiles, one a pass, (source row, its step, destination row, its step, rows in, rows
     out), and word of the element, the nests beside it fused in, its pushes `ahead` tiles ahead of the pops
-    on the XLUs in turn; a tile popped in part, before its XLU's next push, which drops the rest."""
+    on the XLUs in turn. An exchange's result is a slot a lane: those past a pass's rows are popped unread, so that the
+    XLU's next pops take the next tile's."""
     from mlir.dialects import arith
     src, dst = move.operands[0], move.operands[1]
     elt = ir.MemRefType(src.type).element_type
@@ -681,21 +680,21 @@ def _build_exchanges(move, mode, passes, lanes, vlen, lmul, units, ahead):
     if not crossings:
         return refuse(mode, move, why)
     i64 = ir.IntegerType.get_signless(64)
-    per_reg = lmul * vlen // register_bits(elt)
+    per_reg, a_pop = lmul * vlen // register_bits(elt), vlen // crossing_width(bits)
     producer, consumer = _find_nests_to_fuse(move, passes, lanes) if crossings == 1 else (None, None)
     tiles_per_iteration = None
 
     def group(rows, width=None):
-        """The vector `rows` rows cross at a time, `width` of them if said, and its length as a value."""
-        n = width or math.gcd(rows, per_reg)
-        return ir.VectorType.get([n], elt), arith.ConstantOp(i64, a64(n)).result
+        """The vector `rows` rows cross at a time, `width` of them if said."""
+        return ir.VectorType.get([width or math.gcd(rows, per_reg)], elt)
 
     with ir.InsertionPoint(move if consumer is None else consumer.op):
         src_bank, dst_bank, pad = bank_view(src, lanes), bank_view(dst, lanes), zero_of(elt)
         for (s_step, d_step, rows, wide), run in itertools.groupby(passes, lambda p: (p[1], *p[3:])):
             tiles = [(p[0], p[2]) for p in run]
-            in_ty, in_rvl = group(rows, producer and producer.width)
-            out_ty, out_rvl = group(wide, consumer and consumer.width)
+            in_ty = group(rows, producer and producer.width)
+            in_rvl = arith.ConstantOp(i64, a64(in_ty.shape[0])).result
+            out_ty = group(wide, consumer and consumer.width)
             if consumer is not None:
                 source_of = {d + bank_offset(dst): s for s, d in tiles}
                 taken, whole = consumer.tiles(wide)
@@ -717,16 +716,18 @@ def _build_exchanges(move, mode, passes, lanes, vlen, lmul, units, ahead):
                         emit(word, in_rvl, k * producer.width == rows)
 
                 def pop(turn):
-                    def emit(ty, rvl, unit):
-                        return XluPopOp(ty, rvl, mode, unit=unit or None).result
+                    def emit(n, unit):
+                        return build_pop(n, bits, vlen, mode, unit)
                     if consumer is None:
-                        return build_pop_rows(dst_bank, turn, d_step, wide, out_ty, out_rvl, h, bits, crossings, emit,
-                                              pad)
-                    for at, unit in turn:
-                        consumer.forward_pop(at, wide // consumer.width, lambda: as_type(element_from_words(
-                            emit(crossing_vector(consumer.width, bits), out_rvl, unit), h, bits, word_vector(out_ty)),
-                            out_ty))
-                build_tiles(tiles, units, ahead if wide == lanes else 1, push, pop, tiles_per_iteration)
+                        build_pop_rows(dst_bank, turn, d_step, wide, out_ty, h, bits, crossings, emit, pad)
+                    else:
+                        for at, unit in turn:
+                            consumer.forward_pop(at, wide // consumer.width, lambda: as_type(element_from_words(
+                                emit(consumer.width, unit), h, bits, word_vector(out_ty)), out_ty))
+                    for at in range(wide, lanes, a_pop):
+                        for _, unit in turn:
+                            emit(min(a_pop, lanes - at), unit)
+                build_tiles(tiles, units, ahead, push, pop, tiles_per_iteration)
     for nest in (producer, consumer):
         if nest is not None:
             nest.op.erase()

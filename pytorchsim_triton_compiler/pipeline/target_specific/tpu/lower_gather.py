@@ -3,13 +3,13 @@ index rows set as its pattern, each source row pushed through ARBITRARY and popp
 destination; a gather inside each lane's bank is the shared vrgather lowering (gather_in_bank)."""
 
 from ....dialect.pytorchsim import GatherOp
-from .pytorchsim_tpu import XluPopOp, XluPushOp, XluSetPatternOp
+from .pytorchsim_tpu import XluPushOp, XluSetPatternOp
 from ....support.bank_layout import bank_view, get_rows_per_lane
 from .gather_in_bank import lower_gather_in_bank
 from ....support.ir_utils import const_index, elem_bits, transfer_read, transfer_write, walk_ops, zero_of
 from ....support.vcix import bitcast, i64 as a64, word_vector
 from .xlu import (
-    OUTPUT_KEY, QUEUE_KEY, batches, crossing_vector, crossing_words, crossings_of, element_from_words, output_entries,
+    OUTPUT_KEY, QUEUE_KEY, batches, build_pop, crossing_words, crossings_of, element_from_words, output_entries,
     refuse, register_bits)
 
 import mlir.ir as ir  # noqa: E402
@@ -186,12 +186,11 @@ def _lower_gather(group, lanes, vlen, cap, queue=None, lmul=1):
                                              else v, bits)[h], rvl, "permute")
 
         def pop(at, n):
-            rvl = const(i64, a64(n))
             for _src_bank, dst_bank, elt in members:
                 bits, wide = elem_bits(elt), ir.VectorType.get([n], elt)
                 wide_w = word_vector(wide)
                 for h in range(crossings_of(bits)[0]):
-                    got = XluPopOp(crossing_vector(n, bits), rvl, "permute").result
+                    got = build_pop(n, bits, vlen, "permute")
                     there = None
                     if h:
                         there = transfer_read(wide, dst_bank, [const_index(0), const_index(at)], zero_of(elt), True)
@@ -213,30 +212,28 @@ def _lower_gather(group, lanes, vlen, cap, queue=None, lmul=1):
                 for k in batch:
                     pop(*groups[k])
     if consumer is not None:
-        _pop_in_consumer(group, consumer)
+        _pop_in_consumer(group, consumer, vlen)
     for g in group:
         g.erase()
     return True
 
 
-def _pop_in_consumer(group, consumer):
+def _pop_in_consumer(group, consumer, vlen):
     """Each trip of the consumer loop pops its rows of every destination, in the order they were
     pushed, and reads them from the pop; they reach the destination too unless the loop stores
     its own over them."""
-    from mlir.dialects import affine, arith
+    from mlir.dialects import affine
     loop, loads, stored, n, ivs = consumer
-    i64 = ir.IntegerType.get_signless(64)
     body = loop.regions[0].blocks[0]
     popped = []
     with ir.InsertionPoint(list(body.operations)[0]), loop.location:
-        rvl = arith.ConstantOp(i64, a64(n)).result
         for g in group:
             elt = ir.MemRefType(g.operands[0].type).element_type
             bits, wide = elem_bits(elt), ir.VectorType.get([n], elt)
             wide_w = word_vector(wide)
             got = None
             for h in range(crossings_of(bits)[0]):
-                word = XluPopOp(crossing_vector(n, bits), rvl, "permute").result
+                word = build_pop(n, bits, vlen, "permute")
                 got = element_from_words(word, h, bits, wide_w, got)
             popped.append(bitcast(got, wide) if got.type != wide else got)
         for k, (g, got) in enumerate(zip(group, popped)):

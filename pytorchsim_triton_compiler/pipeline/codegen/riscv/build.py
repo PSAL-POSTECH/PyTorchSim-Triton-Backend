@@ -10,7 +10,7 @@ from ....contract import kernel_object
 from ....contract.kernel_spec import SCRATCHPAD
 from ....contract.stage_error import SpadOverflow, StageError
 from ...stage import lapper, run_tool
-from . import dead_stores, lane_moves, order_allocated, pack_conversions, pack_predicates, split_pops
+from . import dead_stores, lane_moves, order_allocated, pack_conversions, pack_predicates
 from .. import KERNEL_LL, c_driver
 from . import wrapper
 
@@ -141,12 +141,10 @@ places."""
 
 def _rewrite(text, t):
     """The LLVM IR `text` as the machine `t` does it with less: predicates as bits, no store nothing reads, the machine's own
-    f32 <-> bf16 conversions, a cross-lane result popped as fast as it is stored."""
+    f32 <-> bf16 conversions."""
     text = dead_stores.drop(pack_predicates.pack(text))
     if "tpu_misc_issue_width" in t.cp:          # the machine has the unit that packs and unpacks
         text = pack_conversions.rewrite(text)
-    if "tpu_xlu_units" in t.cp:
-        text = split_pops.split(text, order_allocated.stored_at_once(t) * t.vlen_bits // 16)
     return text
 
 
