@@ -510,6 +510,7 @@ PASS  tests/cases/mechanism/tile/tile_collapse_outer_axes.py         9.53674e-07
 PASS  tests/cases/mechanism/tile/tile_deeper_than_one_per_lane.py    0
 PASS  tests/cases/mechanism/tile/tile_dropped_dim_broadcast.py       0
 PASS  tests/cases/mechanism/tile/tile_exp_feeds_rowsum_and_dot.py    1.78814e-07
+PASS  tests/cases/mechanism/tile/tile_exp_joined_and_summed.py       0.00012207 2.28882e-05
 PASS  tests/cases/mechanism/tile/tile_fill_lane_axis_tail.py         2.86102e-06
 PASS  tests/cases/mechanism/tile/tile_five_dim_collapsed_trace_dims.py not exercised -- this file pins the timing stage, which this run did not reach (--timing)
 PASS  tests/cases/mechanism/tile/tile_five_dim_one_lane_peel.py      1.07288e-06
@@ -557,6 +558,7 @@ PASS  tests/cases/mechanism/tile/tile_retile_div_rem.py              0
 PASS  tests/cases/mechanism/tile/tile_rope_head_axis_transposed_store.py 0
 PASS  tests/cases/mechanism/tile/tile_rope_interleaved_pair_index.py 0
 PASS  tests/cases/mechanism/tile/tile_row_read_as_two_dims.py        0.00615692  [1 UNIFORM]
+PASS  tests/cases/mechanism/tile/tile_row_value_repeated_and_joined.py 0 0.000488281
 PASS  tests/cases/mechanism/tile/tile_row_written_into_lane_last_tile.py 0
 PASS  tests/cases/mechanism/tile/tile_scatter_wrapped_rows_past_lanes.py 0
 PASS  tests/cases/mechanism/tile/tile_spad_over_budget.py            blocked on the target -- three 262144-byte/lane tiles against a double-buffer budget of half the scratchp

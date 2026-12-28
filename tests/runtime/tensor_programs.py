@@ -1,8 +1,9 @@
-"""Small functions on tensors for the cases of a pass that rewrites elementwise ops and reduces: written an op at a time
-(Program), and what one returns, computed from its IR in numpy, which a pass must keep (behind)."""
+"""Small functions on tensors for the cases of a pass that rewrites elementwise ops, reduces, reshapes and dots: written
+an op at a time (Program), and what one returns, computed from its IR in numpy, which a pass must keep (behind)."""
 import numpy as np
 
 from mlir import ir
+from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: F401  (registers pytorchsim.dot)
 from pytorchsim_triton_compiler.support.ir_utils import indexing_maps, int_array, iterator_types, walk
 
 
@@ -31,12 +32,12 @@ class Program:
         self.body += (f"  %c_{name} = arith.constant {value} : {elem}\n  %{name} = linalg.fill"
                       f" ins(%c_{name} : {elem}) outs(%e_{name} : {self.ty(name)}) -> {self.ty(name)}\n")
 
-    def walk(self, name, shape, body, *reads, elem="f32"):
+    def walk(self, name, shape, body, *reads, elem="f32", into=None):
         """An elementwise op over `shape`: `body` makes %y of %a0, %a1, ..., an element of each of `reads`, a tile or it
-        and the axis of `shape` each of its own is."""
+        and the axis of `shape` each of its own is ("0": it has one element), and of %o, an element of `into`."""
         axes = [f"d{k}" for k in range(len(shape))]
         reads = [r if isinstance(r, tuple) else (r, range(len(shape))) for r in reads]
-        reads = [(v, [axes[a] for a in at]) for v, at in reads]
+        reads = [(v, [a if a == "0" else axes[a] for a in at]) for v, at in reads]
         self._empty(name, shape, elem)
         tiles, dims = [v for v, _at in reads], ", ".join(axes)
         maps = ", ".join(f"affine_map<({dims}) -> ({', '.join(at)})>" for at in [*(at for _v, at in reads), axes])
@@ -44,18 +45,41 @@ class Program:
         kinds = ", ".join(['"parallel"'] * len(shape))
         self.body += (f"  %{name} = linalg.generic {{indexing_maps = [{maps}], iterator_types = [{kinds}]}}\n"
                       f"      ins({', '.join('%' + v for v in tiles)} : {self.ty(*tiles)})"
-                      f" outs(%e_{name} : {self.ty(name)}) {{\n"
+                      f" outs(%{into or f'e_{name}'} : {self.ty(name)}) {{\n"
                       f"  ^bb0({args}%o: {elem}):\n    {body}\n    linalg.yield %y : {elem}\n  }} -> {self.ty(name)}\n")
+
+    def repeat(self, name, v, shape, dims):
+        """`v` along the other axes of `shape`, the same at every step along those of `dims`."""
+        self._empty(name, shape, self.types[v][1])
+        self.body += (f"  %{name} = linalg.broadcast ins(%{v} : {self.ty(v)}) outs(%e_{name} : {self.ty(name)})"
+                      f" dimensions = {list(dims)}\n")
+
+    def join(self, name, v, groups):
+        """`v` with the axes of each of `groups` as one."""
+        shape, elem = self.types[v]
+        self.types[name] = tuple(int(np.prod([shape[k] for k in g])) for g in groups), elem
+        self.body += f"  %{name} = tensor.collapse_shape %{v} {groups} : {self.ty(v)} into {self.ty(name)}\n"
 
     def fold(self, name, v, dims, body, start=0.0):
         """`v` folded over its axes `dims`: `body` makes %y of the element %a0 and the result so far %o, at first
-        `start`."""
+        `start`, a number or a tile."""
         shape, elem = self.types[v]
-        self.fill(f"z_{name}", [n for k, n in enumerate(shape) if k not in dims], start, elem)
-        self.types[name] = self.types[f"z_{name}"]
-        self.body += (f"  %{name} = linalg.reduce ins(%{v} : {self.ty(v)}) outs(%z_{name} : {self.ty(name)})"
+        if not isinstance(start, str):
+            self.fill(f"z_{name}", [n for k, n in enumerate(shape) if k not in dims], start, elem)
+            start = f"z_{name}"
+        self.types[name] = self.types[start]
+        self.body += (f"  %{name} = linalg.reduce ins(%{v} : {self.ty(v)}) outs(%{start} : {self.ty(name)})"
                       f" dimensions = {list(dims)}\n"
                       f"    (%a0: {elem}, %o: {elem}) {{\n      {body}\n      linalg.yield %y : {elem}\n    }}\n")
+
+    def dot(self, name, a, b, start):
+        """`start`, [N, M], plus the product of `b`, [N, K], and `a`, [K, M], or of a batch of each."""
+        self.types[name] = self.types[start]
+        batch = ["d3"] * (len(self.types[name][0]) - 2)
+        maps = ", ".join(f"affine_map<({', '.join(['d0', 'd1', 'd2', *batch])}) -> ({', '.join([*batch, *at])})>"
+                         for at in (["d2", "d1"], ["d0", "d2"], ["d0", "d1"]))
+        self.body += (f'  %{name} = "pytorchsim.dot"(%{a}, %{b}, %{start}) <{{indexing_maps = [{maps}]}}>'
+                      f" : ({self.ty(a, b, start)}) -> {self.ty(name)}\n")
 
     def module(self, *returned):
         args = ", ".join(f"%{v}: {self.ty(v)}" for v in self.args)
@@ -90,7 +114,7 @@ def _round_to_bf16(x):
 
 
 OPS = {"arith.addf": np.add, "arith.subf": np.subtract, "arith.mulf": np.multiply, "arith.negf": np.negative,
-       "arith.maxnumf": np.maximum, "arith.minnumf": np.minimum, "arith.truncf": _round_to_bf16,
+       "arith.maxnumf": np.maximum, "arith.minnumf": np.minimum, "arith.truncf": _round_to_bf16, "arith.extf": np.array,
        "arith.sitofp": np.array, "arith.index_cast": np.array}
 
 
@@ -120,6 +144,13 @@ def _run_op(op, vals, env):
         return [_cast(np.full(shape, 77), op.results[0])]       # what no op may read
     if op.name == "linalg.fill":
         return [np.full_like(vals[1], vals[0])]
+    if op.name == "linalg.broadcast":
+        return [np.broadcast_to(np.expand_dims(vals[0], tuple(int_array(op.attributes["dimensions"]))), shape)]
+    if op.name in ("tensor.collapse_shape", "tensor.expand_shape"):
+        return [vals[0].reshape(shape)]
+    if op.name == "pytorchsim.dot":
+        a, b, out = ("".join("ijkb"[e.position] for e in m.results) for m in indexing_maps(op))
+        return [vals[2] + np.einsum(f"{a},{b}->{out}", *(v.astype(vals[2].dtype) for v in vals[:2]))]
     if op.name in ("linalg.generic", "linalg.reduce"):
         return _run_walk(op, vals, env)
     raise NotImplementedError(op.name)
@@ -138,16 +169,20 @@ def _run_walk(op, vals, env):
         rank, reduced = vals[0].ndim, list(int_array(op.attributes["dimensions"]))
         maps = [ir.AffineMap.get_identity(rank),
                 ir.AffineMap.get(rank, 0, [ir.AffineDimExpr.get(d) for d in range(rank) if d not in reduced])]
-    size = {e.position: n for v, m in zip(vals, maps) for e, n in zip(m.results, v.shape)}
+    size = {e.position: n for v, m in zip(vals, maps) for e, n in zip(m.results, v.shape) if _is_dim(e)}
     kept, n_in = [d for d in sorted(size) if d not in reduced], len(vals) - len(op.results)
     grid, vals = np.indices([size[d] for d in kept]), vals[:n_in] + [np.array(v) for v in vals[n_in:]]
     for point in np.ndindex(*[size[d] for d in reduced]):
         index = dict(zip(kept, grid)) | {d: np.full(grid.shape[1:], p) for d, p in zip(reduced, point)}
-        at = [tuple(index[e.position] for e in m.results) for m in maps]
+        at = [tuple(index[e.position] if _is_dim(e) else 0 for e in m.results) for m in maps]
         made = _run_body(op.regions[0].blocks[0], [v[i] for v, i in zip(vals, at)], env, index)
         for v, i, x in zip(vals[n_in:], at[n_in:], made):
             v[i] = x
     return vals[n_in:]
+
+
+def _is_dim(e):
+    return isinstance(e, ir.AffineDimExpr)
 
 
 def _run_body(block, args, env, index):

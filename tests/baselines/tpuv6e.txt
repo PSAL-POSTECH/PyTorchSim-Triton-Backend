@@ -615,6 +615,7 @@ PASS  tests/cases/mechanism/tile/tile_collapse_outer_axes.py         0
 PASS  tests/cases/mechanism/tile/tile_deeper_than_one_per_lane.py    0
 PASS  tests/cases/mechanism/tile/tile_dropped_dim_broadcast.py       0
 PASS  tests/cases/mechanism/tile/tile_exp_feeds_rowsum_and_dot.py    1.49012e-07
+PASS  tests/cases/mechanism/tile/tile_exp_joined_and_summed.py       0.00012207 7.62939e-06
 PASS  tests/cases/mechanism/tile/tile_fill_lane_axis_tail.py         9.53674e-07
 PASS  tests/cases/mechanism/tile/tile_five_dim_collapsed_trace_dims.py not exercised -- this file pins the timing stage, which this run did not reach (--timing)
 PASS  tests/cases/mechanism/tile/tile_five_dim_one_lane_peel.py      2.98023e-07
@@ -671,6 +672,7 @@ PASS  tests/cases/mechanism/tile/tile_retile_div_rem.py              0
 PASS  tests/cases/mechanism/tile/tile_rope_head_axis_transposed_store.py 0
 PASS  tests/cases/mechanism/tile/tile_rope_interleaved_pair_index.py 0
 PASS  tests/cases/mechanism/tile/tile_row_read_as_two_dims.py        0.00616455  [1 UNIFORM]
+PASS  tests/cases/mechanism/tile/tile_row_value_repeated_and_joined.py 0 0.000244141
 PASS  tests/cases/mechanism/tile/tile_row_written_into_lane_last_tile.py 0
 PASS  tests/cases/mechanism/tile/tile_scatter_wrapped_rows_past_lanes.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_accumulated.py 0
@@ -888,6 +890,7 @@ PASS  tests/passes/reuse_input_as_init_cases.py                      pass cases
 PASS  tests/passes/runtime_attribute_cases.py                        pass cases
 PASS  tests/passes/share_spad_buffers_cases.py                       pass cases
 PASS  tests/passes/side_effect_resource_identity_cases.py            pass cases
+PASS  tests/passes/sink_joined_axes_cases.py                         pass cases
 PASS  tests/passes/spad_alloc_lifetimes_cases.py                     pass cases
 PASS  tests/passes/spad_containment_cases.py                         pass cases
 PASS  tests/passes/spad_poison_cases.py                              pass cases
