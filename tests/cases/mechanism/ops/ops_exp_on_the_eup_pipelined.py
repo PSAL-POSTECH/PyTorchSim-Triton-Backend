@@ -3,8 +3,8 @@ ahead of its pops (schedule_unit_instructions)."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 N = 32768
-# Four pushes and four pops, the loop's four trips unrolled.
-EUP_COUNTS = {"\"llvm.riscv.sf.vc.vv.se\"": 4, "\"llvm.riscv.sf.vc.v.x.se\"": 4, "pytorchsim.eup_pipeline": 0}
+# Eight pushes and eight pops of LMUL 4, the loop's eight trips unrolled.
+EUP_COUNTS = {"\"llvm.riscv.sf.vc.vv.se\"": 8, "\"llvm.riscv.sf.vc.v.x.se\"": 8, "pytorchsim.eup_pipeline": 0}
 
 
 def kernel():

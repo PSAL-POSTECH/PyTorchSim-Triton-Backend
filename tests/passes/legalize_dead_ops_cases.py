@@ -87,7 +87,7 @@ def _unread_after_legalize(text):
     ctx.allow_unregistered_dialects = True
     with ctx, ir.Location.unknown():
         m = ir.Module.parse(text)
-        legalize_vectors.run(m, lanes=T.vector_lanes, vlen=T.vlen_bits, lmul=8)
+        legalize_vectors.run(m, subtarget=T, vlen=T.vlen_bits, lmul=8)
         assert m.operation.verify()
         return [f"{o.name} -> {o.results[0].type}" for o in walk(m.operation)
                 if o.name in ("arith.constant", "vector.broadcast")
@@ -119,7 +119,7 @@ def a_reissued_scalar_chain_retires_only_values_of_ops_still_there():
         ctx.allow_unregistered_dialects = True
         with ctx, ir.Location.unknown():
             subview["m"] = ir.Module.parse(CHAIN)
-            legalize_vectors.run(subview["m"], lanes=T.vector_lanes, vlen=T.vlen_bits, lmul=8)
+            legalize_vectors.run(subview["m"], subtarget=T, vlen=T.vlen_bits, lmul=8)
             assert subview["m"].operation.verify()
     finally:
         legalize_vectors._retire = kept
@@ -136,7 +136,7 @@ def _legalized_ops(text, as_allocs):
         m = ir.Module.parse(text)
         if as_allocs:
             to_allocs(m)
-        legalize_vectors.run(m, lanes=T.vector_lanes, vlen=T.vlen_bits, lmul=8)
+        legalize_vectors.run(m, subtarget=T, vlen=T.vlen_bits, lmul=8)
         assert m.operation.verify()
         life = ("memref.get_global", "memref.alloc", "memref.dealloc", "memref.global")
         return [o.name for o in walk(m.operation) if o.name not in life]
@@ -157,7 +157,7 @@ def a_reissued_scalar_chain_is_one_element_wide_and_stored_as_is():
     ctx.allow_unregistered_dialects = True
     with ctx, ir.Location.unknown():
         m = ir.Module.parse(CHAIN)
-        legalize_vectors.run(m, lanes=T.vector_lanes, vlen=T.vlen_bits, lmul=8)
+        legalize_vectors.run(m, subtarget=T, vlen=T.vlen_bits, lmul=8)
         assert m.operation.verify()
         ops = list(walk(m.operation))
         exp = [o for o in ops if o.name == "pytorchsim.math.exp"]

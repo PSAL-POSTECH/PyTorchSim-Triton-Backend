@@ -1,7 +1,7 @@
 """mxu.registers_at_pops, what a dot's stream budgets for an epilogue at its pops: the values its
 ops keep live together, the ones it takes from outside and the ones its loops carry, each as wide as
 a pop's words in its own element; a splat constant holds no register (it goes to an instruction as a
-scalar), and an index is 64 bits.
+scalar), and an index is 64 bits. A result takes the registers of an operand read last (registers_live).
     python3 tests/passes/dot_register_budget_cases.py        exit 0 iff every case holds"""
 import os
 import sys
@@ -13,6 +13,7 @@ toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import mxu  # noqa: E402
 from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.support.register_groups import registers_live  # noqa: E402
 
 # A row max over C, its mask from an index vector made outside: the walk attention runs at QK's pops.
 WALK = """func.func @f(%C: memref<8x64xf32, 1>, %M: memref<8xf32, 1>) {
@@ -59,8 +60,29 @@ def an_index_from_outside_holds_a_register_at_the_pop_width():
     assert (with_8 - without_8, with_16 - without_16) == (1, 2), (with_8, without_8, with_16, without_16)
 
 
+def _live(*lines):
+    """registers_live of `lines`, over 8 elements, behind a load of f32 %x and one of bf16 %h."""
+    lines = ("%x = affine.vector_load %A[0] : memref<8xf32, 1>, vector<8xf32>",
+             "%h = affine.vector_load %B[0] : memref<8xbf16, 1>, vector<8xbf16>") + lines
+    with ir.Context() as ctx, ir.Location.unknown():
+        m = ir.Module.parse("func.func @f(%A: memref<8xf32, 1>, %B: memref<8xbf16, 1>) {\n"
+                            + "\n".join(lines) + "\nreturn }")
+        return registers_live([o for o in walk(m.operation) if o.name.split(".")[0] in ("affine", "arith")], [], 8, 256)
+
+
+def a_result_takes_the_register_of_an_operand_read_last():
+    """Breaks if it is counted beside one, or if a widened operand's register is taken."""
+    store = "affine.vector_store %{}, %A[0] : memref<8xf32, 1>, vector<8xf32>"
+    same = _live("%s = arith.mulf %x, %x : vector<8xf32>", store.format("s"),
+                 "affine.vector_store %h, %B[0] : memref<8xbf16, 1>, vector<8xbf16>")
+    widened = _live(store.format("x"), "%w = arith.extf %h : vector<8xbf16> to vector<8xf32>", store.format("w"))
+    read_again = _live("%s = arith.mulf %x, %x : vector<8xf32>", store.format("s"), store.format("x"))
+    assert (same, widened, read_again) == (2, 2, 2), (same, widened, read_again)
+
+
 CASES = [a_splat_constant_holds_no_register,
-         an_index_from_outside_holds_a_register_at_the_pop_width]
+         an_index_from_outside_holds_a_register_at_the_pop_width,
+         a_result_takes_the_register_of_an_operand_read_last]
 
 
 def main():

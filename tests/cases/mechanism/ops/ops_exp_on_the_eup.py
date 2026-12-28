@@ -1,14 +1,14 @@
 """An f32 exp on the EUP: a push of its argument (sf.vc.vv opcode 3) and a pop of its answer (sf.vc.v.x
 opcode 3), the pushes ahead of the pops. tpuv6e's EUP holds 26 registers (tpu_sfu_queue_registers
-16 + tpu_sfu_latency_cycles 10), three groups of LMUL 8, so the loop keeps the kernel's LMUL. Without the
+16 + tpu_sfu_latency_cycles 10), six groups of LMUL 4, so the loop keeps the VALU slots' LMUL. Without the
 SFU's exp (math_late_cases pops it) the exp stays math.exp after transform and is refused by name. Here y
 is written over x's buffer: every trip reads and writes only its own elements, so the loop is still
 pipelined (eup_pipeline_cases pins the loops that are not)."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 N = 32768
-# No math.exp left, four pushes and four pops, the loop's four trips unrolled.
-EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 4, '"llvm.riscv.sf.vc.v.x.se"': 4, "pytorchsim.math.exp": 0,
+# No math.exp left, eight pushes and eight pops of LMUL 4, the loop's eight trips unrolled.
+EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 8, '"llvm.riscv.sf.vc.v.x.se"': 8, "pytorchsim.math.exp": 0,
               "pytorchsim.eup_pipeline": 0}
 
 

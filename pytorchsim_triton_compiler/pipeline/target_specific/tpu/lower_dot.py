@@ -182,8 +182,7 @@ def _group(op, lanes, vlen, queue, lmul, regs):
         if rows <= lanes and rows <= queue and rows // 2 < M:
             try:
                 _refuse(op, M, K, rows, pack, queue, elt, acc_elt)
-                g = mxu.Pops(rows, words, ((-(-N // lanes), None, -(-M // rows)), K, M, rows, lanes))
-                walk = mxu.runs_at_pops(op, g, ir.VectorType.get([words], acc_elt))
+                walk = _walk_at_pops(op, lanes, words)
                 held = got * streams + (0 if walk is None else mxu.registers_at_pops(walk, words, vlen))
                 if held <= VECTOR_REGISTERS and (
                         walk is None or words * mxu.widest_element_bits(walk) <= vlen * ISA_MAX_LMUL):
@@ -196,6 +195,24 @@ def _group(op, lanes, vlen, queue, lmul, regs):
     if not fits:
         return 1
     return with_walk[0] if with_walk and mxu.epilogue_loop(op) is not None else fits[0][0]
+
+
+def _walk_at_pops(op, lanes, words):
+    """The loop that runs at `op`'s pops of `words` words each (mxu.runs_at_pops), or None."""
+    M, N, K = mm.get_mnk(op)
+    rows = words * (_operand(op, 0)[1] or 1)
+    g = mxu.Pops(rows, words, ((-(-N // lanes), None, -(-M // rows)), K, M, rows, lanes))
+    return mxu.runs_at_pops(op, g, ir.VectorType.get([words], ir.MemRefType(op.operands[2].type).element_type))
+
+
+def walks_at_pops(func, subtarget, lmul):
+    """The loops of `func` that run at a dot's pops, each dot's of the group it takes (_group)."""
+    from ....support.ir_utils import walk
+    lanes, vlen = subtarget.vector_lanes, subtarget.vlen_bits
+    entries, registers = _stated(subtarget)[0], _shape(subtarget).registers
+    found = [_walk_at_pops(o, lanes, vlen // 32 * _group(o, lanes, vlen, entries, lmul, registers))
+             for o in walk(func.operation) if o.name in mm.MATMUL_OPS]
+    return [o for o in found if o is not None]
 
 
 def _groups(dots, facts, units, dead):

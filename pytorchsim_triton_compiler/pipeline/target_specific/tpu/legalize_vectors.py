@@ -21,20 +21,29 @@ class _Fatal(Exception):
     pass
 
 
-def run(module, *, vlen, lmul, **_opts):
+def run(module, *, vlen, lmul, subtarget, **_opts):
     """Per function: each marked loop's width chosen and applied, scalar
-    transcendentals reissued, then the lane loops and the marks taken off."""
+    transcendentals reissued, the lane loops taken off, the partial sums split but in a loop
+    that runs at a dot's pops (a row's one fold there), then the marks taken off."""
     from mlir.ir import Location
 
+    from .generic_sched.scheduler import issue_model
+    from .lower_dot import walks_at_pops
+    from .mxu import within
+    valu_slots = issue_model(subtarget)["valu_slots"] or GROUPS[-1]
     loc = Location.unknown()
     with loc:
         for func in funcs(module):
             _mask_folded_values(func)
-            for w in _choose_widths(func, vlen, lmul):
+            widths = _choose_widths(func, vlen, lmul, valu_slots)
+            for w in widths:
                 _apply_width(w)
-                _split_accumulators(w, vlen)
             _rewrite_scalar_transcendentals(func, loc)
             _remove_lane_loops(func)
+            at_pops = walks_at_pops(func, subtarget, lmul)
+            for w in widths:
+                if not any(within(w.lp.operation, o) for o in at_pops):
+                    _split_accumulators(w, vlen)
             _remove_consumed_marks(func)
     return module
 
@@ -210,19 +219,30 @@ def _loop_lmul(lp, lmul):
     return got
 
 
-def _register_bound(lp, vlen, widest, step):
-    """The widest LMUL of GROUPS at which what `lp`'s body keeps live at once (registers_live, each
-    value as many elements as that LMUL gives the loop's widest, at most its step) fits the register
-    file (machine.VECTOR_REGISTERS): the width a build starts at, so that it spills seldom. A value a
-    pure op makes from no vector (a constant, a step, a scalar's broadcast) holds none: llc makes it
-    again where it is read, or takes it as a scalar operand."""
+def _register_bound(lp, vlen, widest, step, valu_slots):
+    """The widest LMUL of GROUPS within a cycle's `valu_slots` whose live registers fit the file: what `lp`'s body keeps live
+    at once (registers_live) and holds over its trips (_held_over_trips). An invariant is remade and not counted, and a
+    value a pure op makes from no vector (_from_scalars) holds none: llc makes it where it is read."""
     from ....contract.machine import VECTOR_REGISTERS
     block = lp.regions[0].blocks[0]
     ops, carried = [o.operation for o in block.operations], list(block.arguments)[1:]
-    fits = (m for m in reversed(GROUPS)
-            if registers_live(ops, carried, min(step, vlen * m // widest), vlen, free=_from_scalars)
-            <= VECTOR_REGISTERS)
+    held = carried + _held_over_trips(ops)
+    fits = (m for m in reversed(GROUPS) if m <= valu_slots and registers_live(
+        ops, held, min(step, vlen * m // widest), vlen, free=_from_scalars) <= VECTOR_REGISTERS)
     return next(fits, GROUPS[0])
+
+
+def _held_over_trips(ops):
+    """Twice each row that a layout conversion brings to a loop of body `ops`: the next trip's is popped while this trip's
+    is read (registers_live counts a value as often as it is listed)."""
+    from ....dialect.pytorchsim import view_root
+    from .lower_convert_layout import _users_of
+
+    def popped(o):
+        root = view_root(o.operands[0]) if o.name == "affine.vector_load" else None
+        return root is not None and any(u.name == "pytorchsim.convert_layout" and view_root(u.operands[1]) == root
+                                        for u in _users_of(root))
+    return 2 * [o.results[0] for o in ops if popped(o)]
 
 
 def _from_scalars(v):
@@ -234,22 +254,23 @@ def _from_scalars(v):
             and not any(isinstance(x.type, VectorType) for x in p.operands))
 
 
-def _choose_widths(func, vlen, lmul):
-    """Each marked loop's width: the fewest trips at most its cap (its LMUL, _loop_lmul, and its
-    register bound, _register_bound), a width dividing its step when one gives them, else the cap and the remainder
-    one tail trip (_apply_width); one loop at a width dividing its step where it reads whole pops of a dot's result,
-    which the matmul lowering then hands it at its pops."""
+def _choose_widths(func, vlen, lmul, valu_slots):
+    """Each marked loop's width: the fewest trips at most its cap (its LMUL, _loop_lmul and _register_bound, of the widest
+    element that holds a register, and no vector above the widest group), a width dividing its step when one gives them,
+    else the cap and the remainder one tail trip (_apply_width); one loop at a width dividing its step where it reads
+    whole pops of a dot's result, which the matmul lowering then hands it at its pops."""
     from mlir.ir import IntegerAttr
     widths, dots = [], _get_dot_rows(func, vlen)
     for lp in [o for o in walk(func.operation)
                if o.name == "affine.for" and VECTOR_LOOP in o.attributes]:
         body = lp.regions[0].blocks[0]
         step = IntegerAttr(lp.attributes["step"]).value
-        widest = _get_widest_bits(body, step)
-        if not widest:
+        every = _get_widest_bits(body, step)
+        if not every:
             continue
-        bound = min(_loop_lmul(lp, lmul), _register_bound(lp, vlen, widest, step))
-        cap = max(1, (vlen * bound) // widest)
+        widest = _get_widest_bits(body, step, _from_scalars) or every
+        bound = min(_loop_lmul(lp, lmul), _register_bound(lp, vlen, widest, step, valu_slots))
+        cap = max(1, min(vlen * bound // widest, vlen * GROUPS[-1] // every))
         v = max(d for d in range(1, min(step, cap) + 1) if step % d == 0)
         if -(-step // v) > -(-step // cap):
             rows = _get_read_rows(body, dots)
@@ -274,12 +295,13 @@ def _get_read_rows(body, dots):
                  for r in [view_root(op_of(o).operands[0])] if r in dots), None)
 
 
-def _get_widest_bits(body, step):
+def _get_widest_bits(body, step, free=lambda v: False):
+    """The bits of the widest element of the `step`-wide vectors `body`'s ops read and make, but for those `free`."""
     widest = 0
     for inner in walk_ops(body):
         for val in list(inner.operation.operands) + list(inner.operation.results):
             got = get_vector(val)
-            if got and got[0] == step:
+            if got and got[0] == step and not free(val):
                 widest = max(widest, elem_bits(got[1]))
     return widest
 

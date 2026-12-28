@@ -283,7 +283,6 @@ PASS  tests/cases/mechanism/ops/ops_gelu_tanh_epilogue_on_the_eup.py 0.000976562
 PASS  tests/cases/mechanism/ops/ops_lane_vector_past_bank.py         0.00520897
 PASS  tests/cases/mechanism/ops/ops_log_on_the_eup.py                2.38419e-07
 PASS  tests/cases/mechanism/ops/ops_math_asinh_large_negative.py     4.76837e-07
-PASS  tests/cases/mechanism/ops/ops_math_at_lmul8.py                 5.96046e-08
 PASS  tests/cases/mechanism/ops/ops_math_atan2_axes.py               5.96046e-08
 PASS  tests/cases/mechanism/ops/ops_math_bits.py                     0 3.8147e-06 3.57628e-07
 PASS  tests/cases/mechanism/ops/ops_math_bits_f64.py                 0

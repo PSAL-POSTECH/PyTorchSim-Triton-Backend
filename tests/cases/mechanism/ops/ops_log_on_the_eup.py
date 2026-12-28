@@ -4,7 +4,7 @@ model predates feat/eup-push-fn (it then pushes 2^x: the values)."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 N = 32768
-EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 4, '"llvm.riscv.sf.vc.v.x.se"': 4, "vcix.v.iv": 0, "pytorchsim.math.log": 0,
+EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 8, '"llvm.riscv.sf.vc.v.x.se"': 8, "vcix.v.iv": 0, "pytorchsim.math.log": 0,
               "pytorchsim.eup_pipeline": 0}
 
 
