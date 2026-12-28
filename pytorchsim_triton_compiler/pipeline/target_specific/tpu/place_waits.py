@@ -15,8 +15,8 @@ _BRANCH_OPS = ("scf.if", "scf.index_switch")
 
 
 def run(module, **_):
-    """Each transfer's semaphore, and its wait where the tile is first needed (or, for a store, before the first
-    free of a buffer it touches), naming the buffers the transfer touches."""
+    """Each transfer's semaphore, and its wait where the tile is first needed (a load nothing here reads: at the
+    function's end; a store: before the first free of a buffer it touches), naming the buffers it touches."""
     from mlir.dialects import arith
     from mlir.ir import IndexType, InsertionPoint, IntegerAttr
     order, transfers = {}, []
@@ -49,7 +49,7 @@ def run(module, **_):
             _wait_before_the_free(op, tx, at, order, slot_v, moved, index)
             continue
         if anchor is None:
-            continue
+            anchor = list(entry.operations)[-1]
         _wait_at(op, anchor, slot_v, moved, index, tx)
 
 

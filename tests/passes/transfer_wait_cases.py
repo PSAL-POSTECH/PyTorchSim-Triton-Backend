@@ -406,20 +406,54 @@ def loads_into_two_windows_of_a_buffer_are_waited_before_the_buffer_is_read():
     assert got == [TransferOp.OPERATION_NAME] * 2 + [WaitOp.OPERATION_NAME] * 2 + ["memref.load"], got
 
 
-def a_load_into_a_window_nothing_reads_takes_no_wait():
-    """Breaks (KeyError) if the next trip's first use of a window is looked up by the window, not by its buffer."""
+def a_load_into_a_window_nothing_reads_is_waited_behind_its_loads():
+    """Breaks (KeyError) if the next trip's first use of a window is looked up by the window, not by its buffer, or if
+    loads nothing reads are left in flight at the trip's end."""
     got = _windows("%s = arith.addf %acc, %acc : f32")
-    assert got == [TransferOp.OPERATION_NAME] * 2, got
+    assert got == [TransferOp.OPERATION_NAME] * 2 + [WaitOp.OPERATION_NAME] * 2, got
+
+
+_UNREAD = """
+module {
+  memref.global @out : memref<8x16xf32, 1>
+  func.func @f(%x: memref<65536xf32>) {
+    %c0 = arith.constant 0 : index
+    %s = memref.get_global @out : memref<8x16xf32, 1>
+    affine.for %i = 0 to 3 {
+      "pytorchsim.transfer"(%x, %c0, %s, %c0, %c0) <{async = true, direction = #pytorchsim<direction load>,
+          dram_arg = 0 : i64,
+          dram_strides = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
+          : (memref<65536xf32>, index, memref<8x16xf32, 1>, index, index) -> ()
+    }
+    return
+  }
+}
+"""
+
+
+def a_load_nothing_here_reads_is_waited_at_the_functions_end():
+    """Breaks if a kernel that only loads its scratchpad output ends with the load in flight, or waits for fewer
+    trips than it started."""
+    from mlir.ir import Module
+    module = Module.parse(_UNREAD)
+    _KEPT.append(module)
+    place_waits.run(module)
+    assert module.operation.verify()
+    waits = [o for o in ir_utils.walk(module.operation) if o.name == WaitOp.OPERATION_NAME]
+    assert len(waits) == 1 and _amount(waits[0]) == 3 * 8 * 16, waits
+    after = [o.operation for o in waits[0].block.operations]
+    assert after[after.index(waits[0]) + 1].name == "func.return", after
 
 
 CASES = [a_whole_transfer_takes_one_wait_before_the_loop_that_reads_it,
+         a_load_nothing_here_reads_is_waited_at_the_functions_end,
          a_tile_both_arms_of_a_branch_read_is_waited_before_the_branch,
          a_gather_waits_after_it_starts_not_where_its_indices_are_read,
          a_wait_that_leaves_out_a_buffer_of_its_transfer_is_refused,
          whole_loads_started_together_are_waited_before_the_first_of_them_is_read,
          a_tile_loaded_for_the_next_trip_is_waited_at_the_end_of_this_one,
          loads_into_two_windows_of_a_buffer_are_waited_before_the_buffer_is_read,
-         a_load_into_a_window_nothing_reads_takes_no_wait,
+         a_load_into_a_window_nothing_reads_is_waited_behind_its_loads,
          a_subtiled_transfer_takes_its_semaphore_and_one_wait_for_what_it_signals,
          a_subtiled_transfers_wait_lands_in_the_buffer_its_tile_views,
          a_looped_store_waits_before_the_next_trips_writer_and_once_more_before_its_free,
