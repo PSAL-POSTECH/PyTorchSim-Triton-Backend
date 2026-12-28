@@ -271,7 +271,8 @@ def _facts(op, before, lanes, vlen, grid):
 
 def _peel_k_loops(module):
     """Every scf.for whose body holds a matmul that carries C from trip to trip (_carries), of
-    constant bounds and no loop-carried values, with its first trip and its last taken out of it:
+    constant bounds and no loop-carried values, with its first trip and its last taken out of it, an
+    inner loop before the one around it (a loop of two trips goes, and what it holds with it):
     a kernel that walks K in blocks (Inductor's mm template, acc += dot over K) then has a dot
     before the loop and one after it. The first takes a C its fill proves zero as it is, and the
     fill goes; the last has the cast after the loop as its epilogue, run at its pops; and the K
@@ -281,7 +282,7 @@ def _peel_k_loops(module):
     from ....support.ir_utils import loop_bounds, trip_count, walk
     loops = [o for o in walk(module.operation) if o.name == "scf.for"
              and any(_carries(x.operation) for x in o.regions[0].blocks[0].operations)]
-    for loop in loops:
+    for loop in reversed(loops):
         trips = trip_count(loop)
         if trips is None or trips < 2 or len(loop.results) or len(loop.operands) > 3:
             continue

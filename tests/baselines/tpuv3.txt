@@ -98,6 +98,7 @@ PASS  tests/cases/mechanism/loops/loop_in_one_arm_makes_a_yielded_tile_anew.py 0
 PASS  tests/cases/mechanism/loops/loop_load_waited_after_the_loop.py 0
 PASS  tests/cases/mechanism/loops/loop_nested_yields_what_the_outer_trip_reads.py 0 0
 PASS  tests/cases/mechanism/loops/loop_of_no_trips_over_a_row_in_every_row.py 0 0  [1 UNIFORM]
+PASS  tests/cases/mechanism/loops/loop_of_two_trips_around_a_loop_over_k.py 5.72205e-06
 PASS  tests/cases/mechanism/loops/loop_one_load_yielded_as_two_tiles.py 0
 PASS  tests/cases/mechanism/loops/loop_replayed_from_one_step_in.py  not exercised -- this file pins the timing stage, which this run did not reach (--timing)
 PASS  tests/cases/mechanism/loops/loop_starts_from_a_row_sum_over_every_row.py 4.76837e-07  [1 UNIFORM]
