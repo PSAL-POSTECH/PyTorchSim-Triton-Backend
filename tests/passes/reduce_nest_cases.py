@@ -1,0 +1,137 @@
+"""A reduce over several last dims is one nest: pytorchsim-vectorize builds a loop for each outer dim around the
+vector's, all handing one vector of partial results on, folded once a row, and tpu-legalize-vectors cuts that vector.
+    python3 tests/passes/reduce_nest_cases.py        exit 0 iff every case holds"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
+
+toolchain.ensure_bindings()
+from mlir import ir  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_independent import vectorize  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import legalize_vectors  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import loop_bounds, walk  # noqa: E402
+
+LANES, VLEN = 128, 256
+TILE, ROW = "memref<128x3x2x88xf32, 1>", "memref<128xf32, 1>"
+ID, KEPT = "affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>", "affine_map<(d0, d1, d2, d3) -> (d0)>"
+SUM = f"""func.func @f(%t: {TILE}, %r: {ROW}) {{
+  %z = arith.constant 0.0 : f32
+  linalg.fill ins(%z : f32) outs(%r : {ROW})
+  linalg.reduce ins(%t : {TILE}) outs(%r : {ROW}) dimensions = [1, 2, 3]
+    (%a: f32, %o: f32) {{
+      %y = arith.addf %a, %o : f32
+      linalg.yield %y : f32
+    }}
+  return
+}}
+"""
+SUM_BESIDE_ITS_TILE = f"""func.func @f(%t: {TILE}, %u: {TILE}, %r: {ROW}) {{
+  linalg.generic {{indexing_maps = [{ID}, {ID}, {KEPT}],
+                  iterator_types = ["parallel", "reduction", "reduction", "reduction"]}}
+      ins(%t : {TILE}) outs(%u, %r : {TILE}, {ROW}) {{
+  ^bb0(%a: f32, %p: f32, %o: f32):
+    %x = arith.negf %a : f32
+    %y = arith.addf %x, %o : f32
+    linalg.yield %x, %y : f32, f32
+  }}
+  return
+}}
+"""
+WIDE = "memref<128x3x128xf32, 1>"
+LEAST_AND_MOST = f"""func.func @f(%t: {WIDE}, %l: {ROW}, %m: {ROW}) {{
+  linalg.generic {{indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d1, d2)>, affine_map<(d0, d1, d2) -> (d0)>,
+                                   affine_map<(d0, d1, d2) -> (d0)>],
+                  iterator_types = ["parallel", "reduction", "reduction"]}}
+      ins(%t : {WIDE}) outs(%l, %m : {ROW}, {ROW}) {{
+  ^bb0(%a: f32, %o: f32, %p: f32):
+    %x = arith.minnumf %a, %o : f32
+    %y = arith.maxnumf %a, %p : f32
+    linalg.yield %x, %y : f32, f32
+  }}
+  return
+}}
+"""
+
+
+def _vectorized(text):
+    m = ir.Module.parse(text)
+    vectorize.run(m, lanes=LANES)
+    assert m.operation.verify()
+    return m
+
+
+def _folds(m):
+    """(bounds, the type handed on) of each loop that hands something on, the outer ones first."""
+    return [(loop_bounds(o), str(o.results[0].type)) for o in walk(m.operation) if o.name == "affine.for" and o.results]
+
+
+def _widths(m, name, k):
+    """The type of operand or result `k` of each op `name`."""
+    return [str((list(o.results) or list(o.operands))[k].type) for o in walk(m.operation) if o.name == name]
+
+
+def each_outer_dim_is_a_loop_and_a_row_is_folded_once():
+    """Breaks if a reduce over several dims is refused, or folded once for each step of an outer one."""
+    m = _vectorized(SUM)
+    want = "vector<88xf32>"
+    assert _folds(m) == [((0, 3, 1), want), ((0, 2, 1), want), ((0, 88, 88), want)], str(m)
+    assert len(_widths(m, "vector.reduction", 0)) == 1, str(m)
+
+
+def a_tile_is_written_in_the_innermost_loop_of_the_fold():
+    """Breaks if a tile written beside a reduce over several dims is not written where its elements are made."""
+    m = _vectorized(SUM_BESIDE_ITS_TILE)
+    inner = [o for o in walk(m.operation) if o.name == "affine.for" and vectorize.REDUCE_LOOP in o.attributes]
+    assert len(inner) == 1 and len(_folds(m)) == 3, str(m)
+    assert [o.name for o in walk(inner[0]) if o.name.startswith("affine.vector")] == [
+        "affine.vector_load", "affine.vector_store"], str(m)
+    assert _widths(m, "affine.vector_store", 0) == ["vector<88xf32>", "vector<1xf32>"], str(m)
+
+
+def every_loop_of_the_nest_hands_on_what_the_cut_one_folds():
+    """Breaks if the loops around a cut one keep the uncut width: 88 elements are two trips of 32 and one of 24, from
+    whose sums the next step of the outer loops goes on."""
+    m = _vectorized(SUM)
+    legalize_vectors.run(m, lanes=LANES, vlen=VLEN, lmul=4)
+    assert m.operation.verify()
+    v32, v24 = "vector<32xf32>", "vector<24xf32>"
+    assert _folds(m) == [((0, 3, 1), v32), ((0, 2, 1), v32), ((0, 64, 32), v32), ((64, 88, 24), v24)], str(m)
+    assert "vector<88xf32>" not in str(m), str(m)
+
+
+def two_sets_of_partial_results_are_one_again_for_the_next_step():
+    """Breaks if the sets a cut loop folds its elements into are handed on apart, or one of them is lost, by the loop
+    around it."""
+    m = _vectorized(LEAST_AND_MOST)
+    legalize_vectors.run(m, lanes=LANES, vlen=VLEN, lmul=8)
+    assert m.operation.verify()
+    outer, inner = [o for o in walk(m.operation) if o.name == "affine.for" and o.results]
+    assert [(loop_bounds(o), len(o.results)) for o in (outer, inner)] == [((0, 3, 1), 2), ((0, 128, 64), 4)], str(m)
+    around = [o.operation for o in outer.regions[0].blocks[0].operations]
+    assert [o.name for o in around] == ["affine.for", "arith.minnumf", "arith.maxnumf", "affine.yield"], str(m)
+    assert [list(o.operands) for o in around[1:3]] == [list(inner.results)[::2], list(inner.results)[1::2]], str(m)
+
+
+CASES = [each_outer_dim_is_a_loop_and_a_row_is_folded_once, a_tile_is_written_in_the_innermost_loop_of_the_fold,
+         every_loop_of_the_nest_hands_on_what_the_cut_one_folds,
+         two_sets_of_partial_results_are_one_again_for_the_next_step]
+
+
+def main():
+    failed = 0
+    for case in CASES:
+        try:
+            with ir.Context() as ctx, ir.Location.unknown():
+                ctx.allow_unregistered_dialects = True
+                case()
+            print(f"PASS  {case.__name__}")
+        except Exception as e:  # noqa: BLE001
+            failed += 1
+            print(f"FAIL  {case.__name__}: {type(e).__name__}: {str(e)[:1500]}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

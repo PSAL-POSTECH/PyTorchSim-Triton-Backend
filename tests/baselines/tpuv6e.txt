@@ -881,6 +881,7 @@ PASS  tests/passes/order_allocated_cases.py                          pass cases
 PASS  tests/passes/pass_gate_cases.py                                pass cases
 PASS  tests/passes/pytorchsim_alias_cases.py                         pass cases
 PASS  tests/passes/pytorchsim_memory_effects_cases.py                pass cases
+PASS  tests/passes/reduce_nest_cases.py                              pass cases
 PASS  tests/passes/reduce_seed_cases.py                              pass cases
 PASS  tests/passes/regularize_layouts_cases.py                       pass cases
 PASS  tests/passes/reuse_input_as_init_cases.py                      pass cases

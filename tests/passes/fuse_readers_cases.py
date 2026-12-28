@@ -1,16 +1,19 @@
 """pytorchsim-fuse-elementwise-ops's reader-into-producer joins on IR no kernel reaches: the order readers
-join in is the order of the tile's uses, whatever addresses the ops landed at.
+join in is the order of the tile's uses, whatever addresses the ops landed at, and a reduce over several last dims joins
+as one over the last dim does.
     python3 tests/passes/fuse_readers_cases.py        exit 0 iff every case holds"""
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "runtime"))
 from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_independent import fuse_elementwise_ops
 from pytorchsim_triton_compiler.support.ir_utils import op_of, walk  # noqa: E402
+from tensor_programs import Program, behind, walks  # noqa: E402
 
 ID = "affine_map<(d0, d1) -> (d0, d1)>"
 T = "tensor<4x4xf32>"
@@ -111,9 +114,46 @@ def a_tile_read_behind_the_branch_too_stays_out_of_a_reduce_in_its_arm():
     assert [o.name for o in walk(func) if o.name.startswith("linalg.r")] == ["linalg.reduce"], "the reduce is gone"
 
 
+WIDE = (2, 3, 4)
+SUM, LEAST, MOST = (f"%y = arith.{op} %a0, %o : f32" for op in ("addf", "minnumf", "maxnumf"))
+FOLDED = ["parallel", "reduction", "reduction"]
+
+
+@_case
+def a_reduce_over_several_last_dims_joins_its_maker():
+    """Breaks if only a reduce over the last dim joins, alone or beside another reader: its tile is then stored. Or if
+    one joins an op that repeats a value along one of its dims: the loop of that dim then has no bound."""
+    p = Program(x=WIDE)
+    p.walk("p", WIDE, "%y = arith.negf %a0 : f32", "x")
+    p.fold("l", "p", [1, 2], SUM)
+    for returned in (["l"], ["l", "p"]):
+        m = behind([fuse_elementwise_ops], p, *returned)
+        assert walks(m) == [FOLDED], m
+    p = Program(x=WIDE[::2])
+    p.walk("p", WIDE, "%y = arith.negf %a0 : f32", ("x", [0, 2]))
+    p.fold("l", "p", [1, 2], SUM)
+    m = behind([fuse_elementwise_ops], p, "l")
+    assert walks(m) == [["parallel"] * 3, "linalg.reduce"], m
+
+
+@_case
+def two_reduces_are_one_walk_when_they_fold_the_same_last_dims():
+    """Breaks if a tile is walked once for each of them, or if a reduce of fewer dims is taken into the walk."""
+    p = Program(x=WIDE)
+    p.fold("lo", "x", [1, 2], LEAST, 9.0)
+    p.fold("hi", "x", [1, 2], MOST, -9.0)
+    p.fold("last", "x", [2], MOST, -9.0)
+    m = behind([fuse_elementwise_ops], p, "lo", "hi")
+    assert walks(m) == [FOLDED], m
+    m = behind([fuse_elementwise_ops], p, "lo", "hi", "last")
+    assert walks(m) == [FOLDED, "linalg.reduce"], m
+
+
 CASES = [two_elementwise_readers_join_in_the_order_of_the_tiles_uses,
          a_reduce_stays_out_of_an_op_nothing_else_bounds_its_dim_in,
-         a_tile_read_behind_the_branch_too_stays_out_of_a_reduce_in_its_arm]
+         a_tile_read_behind_the_branch_too_stays_out_of_a_reduce_in_its_arm,
+         a_reduce_over_several_last_dims_joins_its_maker,
+         two_reduces_are_one_walk_when_they_fold_the_same_last_dims]
 
 
 def main():

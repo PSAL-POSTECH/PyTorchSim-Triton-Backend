@@ -302,6 +302,7 @@ def _apply_width(w):
         return
     tail = w.lp.operation.clone(InsertionPoint(w.lp)).operation if w.tail else None
     _set_bounds(w.lp, 0, w.step - w.tail, w.v)
+    _apply_width_around(w.lp, w.step, w.v)
     _rewrite_crossers(w.lp, _apply_width_inside(w.lp, w.step, w.v), w.step, w.v)
     if tail is None:
         return
@@ -415,26 +416,35 @@ def _chain_tail(lp, tail, v, r):
             owner.operands[k] = back
 
 
-def _apply_width_inside(lp, step, v):
+def _resize(vals, step, v):
+    """Each vector<`step`> of `vals` retyped to `v` elements."""
     from mlir.ir import VectorType
-
-    def resize(val):
+    for val in vals:
         got = get_vector(val)
         if got and got[0] == step:
             val.set_type(VectorType.get([v], got[1]))
 
+
+def _apply_width_around(lp, step, v):
+    """The loops around `lp` that hand on what it folds do so at width `v`, from the first one's start values on."""
+    first, around = None, op_of(lp.parent)
+    while name_of(around) == "affine.for" and len(around.results):
+        _resize(list(around.regions[0].blocks[0].arguments) + list(around.results), step, v)
+        first, around = around, op_of(around.parent)
+    if first is not None:
+        _rewrite_crossers(first, [], step, v)
+
+
+def _apply_width_inside(lp, step, v):
     under = walk(lp)
     for inner in under:
         if LANE_SPLAT not in inner.attributes:
-            for res in inner.results:
-                resize(res)
+            _resize(inner.results, step, v)
     for owner in [lp] + under:
         for region in owner.regions:
             for blk in region.blocks:
-                for arg in blk.arguments:
-                    resize(arg)
-    for res in lp.results:
-        resize(res)
+                _resize(blk.arguments, step, v)
+    _resize(lp.results, step, v)
     return under
 
 

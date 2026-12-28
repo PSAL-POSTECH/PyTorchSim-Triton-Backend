@@ -27,7 +27,8 @@ _Plan = namedtuple(
     "memrefs n_in body lane_dim rows_per_lane active_lanes bounds steps vec_len vec_ty pos vec_dim bcast "
     "index_of strided reduce merged")
 
-_Reduce = namedtuple("_Reduce", "dim extent along kinds seeds rows")
+# `outer`: the sizes of the reduced dims in front of `dim`, a loop each around `dim`'s own.
+_Reduce = namedtuple("_Reduce", "dim extent along kinds seeds rows outer")
 
 _ABSORBED = "pytorchsim.absorbed_into_reduce"
 
@@ -207,12 +208,12 @@ def _get_loop_plan(op, lanes, seeds):
         reduced = []            # out = combine(in, init) per element: walked as an elementwise op
     if reduced:
         _verify_contract(len(shape) > 0, "a reduce's result has an axis to write", op)
-        real = [d for d in reduced if iter_shape[d] != 1]
-        _verify_contract(len(real) <= 1, "a reduce reduces exactly one dim", op)
-        dim = real[0] if real else reduced[0]
-        if real:
-            pos[dim] = len(bounds)
+        folded = [d for d in reduced if iter_shape[d] != 1]
+        pos.update({d: len(bounds) + i for i, d in enumerate(folded)})
+        *outer, dim = folded
         rows = _row_outputs(maps, n_in, dim)
+        _verify_contract(all((d in m) == (dim in m) for m in maps[n_in:] for d in outer),
+                        "an output walks every reduced dim or none", op)
         _verify_contract(len(rows) == len(maps) - n_in or op.name == "linalg.generic",
                         "only a generic writes tiles beside its reduce", op)
         kinds = _get_reduce_kinds(op, n_in, rows) if n_in == 1 and len(rows) == len(maps) - n_in else \
@@ -224,11 +225,13 @@ def _get_loop_plan(op, lanes, seeds):
         # (a row's max, its index) never walks it and is splatted along it like any other.
         last = bool(walk := [m for m in maps if dim in m]) and all(m[-1] == dim for m in walk)
         along = last and (kinds is not None or _is_pure_combiner(op, n_in))
+        _verify_contract(not outer or not along or kinds is not None,
+                        "a vector folded over several dims is combined by one op", op)
         if last:
             steps, vec_dim = None, dim if along else None
             vec_len = iter_shape[dim] if along else 1
         reduce = _Reduce(dim, iter_shape[dim], along, kinds,
-                         {k: v for k, v in seeds.items() if k in rows}, rows)
+                         {k: v for k, v in seeds.items() if k in rows}, rows, [iter_shape[d] for d in outer])
 
     merged = ()
     if reduce is not None and not reduce.along:
@@ -247,7 +250,7 @@ def _get_loop_plan(op, lanes, seeds):
     bcast = {k: vec_dim is None or vec_dim not in m for k, m in enumerate(maps)}
     index_of = [[pos.get(d) for d in m] for m in maps]
 
-    vec_pos = len(bounds) if reduce and reduce.along else len(bounds) - 1
+    vec_pos = pos[reduce.dim] if reduce and reduce.along else len(bounds) - 1
     strided = {}
     for k in range(len(memrefs)):
         walked = [a for a, p in enumerate(index_of[k]) if p == vec_pos]
@@ -302,11 +305,11 @@ def _fits_register_group(length, memrefs):
 
 
 def _coalesced_reduce(op, memrefs, maps, n_in, red, vec_dim, bounds, lane_dim):
-    """A reduce over the dim right outside its vector coalesces the two into one vector when every
+    """A reduce over the one dim right outside its vector coalesces the two into one vector when every
     input reads them as one run (stride the vector's length, then 1), the run fits one register group
     and the dim is a power of two long, so it folds in halves: ((dim, extent), (vec_dim, length))."""
     n, w = red.extent, bounds[-1]
-    if (red.kinds is None or len(red.rows) != len(maps) - n_in or vec_dim is None or red.dim == lane_dim
+    if (red.kinds is None or red.outer or len(red.rows) != len(maps) - n_in or vec_dim is None or red.dim == lane_dim
             or n < 2 or n & (n - 1) or not _fits_register_group(n * w, memrefs)):
         return ()
     for v, m in zip(memrefs[:n_in], maps[:n_in]):
@@ -326,8 +329,6 @@ def _find_maps(op, memrefs):
     reduced = []
     if op.name == "linalg.generic":
         reduced = _generic_reduced(op)
-        _verify_contract(len(reduced) <= 1,
-                        "a generic walks only parallel dims, or one reduction dim", op)
         maps = []
         for m in ArrayAttr(op.attributes["indexing_maps"]):
             dims = [None if isinstance(r, AffineConstantExpr) and r.value == 0
@@ -496,8 +497,8 @@ def _build_loops(op, plan):
 
 
 def _build_body(op, plan, nest):
-    from mlir.ir import InsertionPoint, MemRefType, UnitAttr, VectorType
-    from mlir.dialects import affine, vector
+    from mlir.ir import MemRefType, VectorType
+    from mlir.dialects import vector
     if plan.body is None:
         nest.store(vector.BroadcastOp(plan.vec_ty, op.operands[0]).result, len(plan.memrefs) - 1)
         return
@@ -537,20 +538,13 @@ def _build_body(op, plan, nest):
     if plan.merged:
         _build_folded_reduce(op, plan, nest, outs, seeds)
         return
-    loop = affine.AffineForOp(0, red.extent, red.extent if red.along else 1, iter_args=seeds)
-    if red.along:
-        loop.operation.attributes[VECTOR_LOOP] = UnitAttr.get()
-        loop.operation.attributes[REDUCE_LOOP] = UnitAttr.get()
-    with InsertionPoint(loop.body):
-        nest.ivs.append(loop.induction_variable)
-        made = vector_body(dict(zip([plan.body.arguments[k] for k in outs],
-                                    loop.inner_iter_args)))
+
+    def build_step(partials):
+        made = vector_body(dict(zip([plan.body.arguments[k] for k in outs], partials)))
         for k in tiles:
             nest.store(made[k - plan.n_in], k)
-        affine.AffineYieldOp([made[k - plan.n_in] for k in outs])
-        nest.ivs.pop()
-    for i, k in enumerate(outs):
-        got = loop.results[i]
+        return [made[k - plan.n_in] for k in outs]
+    for k, got in zip(outs, _build_reduce_loops(nest, [*red.outer, red.extent], red.along, seeds, build_step)):
         if red.along:
             elem = VectorType(got.type).element_type
             got = vector.BroadcastOp(VectorType.get([1], elem),
@@ -558,6 +552,26 @@ def _build_body(op, plan, nest):
             if k in late:
                 got = _combine(red.kinds[k], got, late[k])
         nest.store(got, k)
+
+
+def _build_reduce_loops(nest, sizes, along, partials, build_step):
+    """What `build_step` makes of a row's `partials`, step by step: a loop over each of its reduced dims, the last one
+    the vector's when `along`, hands them on."""
+    from mlir.ir import InsertionPoint, UnitAttr
+    from mlir.dialects import affine
+    if not sizes:
+        return build_step(partials)
+    size, *inner = sizes
+    rides = along and not inner
+    loop = affine.AffineForOp(0, size, size if rides else 1, iter_args=partials)
+    if rides:
+        loop.operation.attributes[VECTOR_LOOP] = UnitAttr.get()
+        loop.operation.attributes[REDUCE_LOOP] = UnitAttr.get()
+    with InsertionPoint(loop.body):
+        nest.ivs.append(loop.induction_variable)
+        affine.AffineYieldOp(_build_reduce_loops(nest, inner, along, list(loop.inner_iter_args), build_step))
+        nest.ivs.pop()
+    return list(loop.results)
 
 
 def _build_folded_reduce(op, plan, nest, outs, seeds):
