@@ -1,5 +1,5 @@
-"""Two gathers whose index tiles share a buffer, the second computed FROM the first in place -- and the
-snapshot copy between them that must survive."""
+"""Two gathers, the second one's indices computed from the first one's: each reads a buffer of its own that nothing
+writes after it, and no copy of one is made."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))))
@@ -58,7 +58,7 @@ SPEC = KernelSpec(
     extra={"scalar_args": [('xnumel', 'int32_t')],
            "scalar_values": {'xnumel': XNUMEL}},
     reference=reference, make_inputs=make_inputs,
-    # THE SNAPSHOT IS THE CLAIM, not the verdict: whether the rewrite that takes
-    # it away fires is decided by ASLR, so pass/fail alone is a coin flip.
-    expect_ir={"passes/2-target-independent/08-vectorize.mlir": {"pytorchsim.vector_loop": 5}},
+    # The three loops: the first gather's indices, the second's, the sum. The values alone say too little: a gather that
+    # reads its indices late may still find them.
+    expect_ir={"passes/2-target-independent/08-vectorize.mlir": {"pytorchsim.vector_loop": 3}},
 )

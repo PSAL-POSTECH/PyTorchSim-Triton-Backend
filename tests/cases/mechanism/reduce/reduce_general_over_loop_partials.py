@@ -1,45 +1,11 @@
-"""A general-combiner reduce whose INPUTS come out of an `scf.for`.
+"""A general-combiner reduce whose inputs come out of an `scf.for`: the split reduction Inductor emits when a row does
+not fit one tile, as in ViT's LayerNorm fused with its patch convolution. A loop folds the row into R partial columns
+and a second reduction combines those, here with flash attention's (max, sum) pair, so that one is the general path:
+seeded from slice 0 along the reduced axis, the rest folded in (reduce_general_combiner.py has the body alone).
 
-The split-reduction shape, which is what Inductor emits whenever a row does not
-fit one tile: a loop folds the row into R partial columns, and a second
-reduction combines those R partials. Here the combine is flash attention's
-(max, sum) pair, so the second reduction is the general path -- seed from slice
-0 along the reduced axis, fold the rest.
-
-WHAT IS NEW ABOUT IT, AND IT IS NOT THE COMBINER. reduce_general_combiner.py
-already covers the body. What this adds is WHERE THE OPERANDS COME FROM: `accm`
-and `accl` cross the loop's back edge, so the seed slice bufferizes into
-
-    memref.copy %subview, %alloc : memref<128xf32, strided<[512]>> to ...
-
-with the subview taken from an `scf.for` RESULT. bufferize's `_internal_buffer`
-walks a loop's block argument back to its init and stopped at a loop result,
-reporting the op name `scf.for` as if it were a storage -- so `_bank_copies`
-refused a copy whose buffer it could in fact name:
-
-    _Fatal: memref.copy between storage this pass cannot place (scf.for and
-            memref.alloc)
-
-Its own docstring states the identity as four spellings -- "init i, block
-argument i+1, result i and yielded value i are one buffer" -- and read three of
-them. Reading the fourth is the fix, and it is the same arithmetic from the
-other side.
-
-WHERE IT CAME FROM. ViT's LayerNorm, fused with the patch convolution and a
-transpose, split over 512-wide partials:
-`triton_npu_fused_add_addmm_cat_convolution_expand_native_layer_norm_permute_
-transpose_view_15`.
-
-WHAT WOULD BREAK THIS
-  * the loop-result hop going away again -- adapt dies in bufferize.
-  * off-by-one in that hop (operand `i + 3`: lb, ub, step, then the inits). A
-    wrong operand roots at some OTHER init, and with two carried tensors here
-    that is a different buffer of the same type, so the refusal does not fire
-    and the copy is banked against the wrong storage.
-  * R must stay > 1: at R == 1 the general converter yields the slices with no
-    linalg.reduce at all and the copy never appears.
-
-A split reduction: loop-carried partials combined by a general tl.reduce. Fixes bufferize._internal_buffer, which walked a loop's block argument to its init but stopped at a loop result.
+The seed slices are copied out of what the loop leaves, `accm` and `accl`, each in the buffer of the tile the loop
+carries. Breaks it: the other carried tile's buffer, which has the same type. R stays above 1: at R == 1 the slices
+are yielded with no reduce and the copy never appears.
 """
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(

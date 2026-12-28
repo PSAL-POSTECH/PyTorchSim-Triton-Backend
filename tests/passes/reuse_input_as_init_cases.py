@@ -45,6 +45,7 @@ def _run(text, one_shot=False):
     bufferize.reuse_unread_inits(m)
     assert m.operation.verify()
     if one_shot:
+        bufferize._YieldedTiles().rewrite(next(o for o in walk(m.operation) if o.name == "func.func"))
         PassManager.parse(bufferize.BUFFERIZE_PIPELINE).run(m.operation)
     return m, [o for o in walk(m.operation) if o.name == "linalg.generic"]
 

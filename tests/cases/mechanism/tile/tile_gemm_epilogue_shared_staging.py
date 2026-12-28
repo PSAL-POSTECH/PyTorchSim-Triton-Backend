@@ -1,6 +1,6 @@
-"""Regression guard (the tree before the fusion passes it too): two dots per window cast to bf16
-through one staging buffer, each cast at its pops after the MVOUT that drained it before. Breaks
-if a cast reads an unfinished sum or lands on bytes still being stored (values)."""
+"""Regression guard (the tree before the fusion passes it too): two dots per window cast to bf16,
+each through a staging buffer of the next window too, at its pops after the MVOUT that drained it before.
+Breaks if a cast reads an unfinished sum or lands on bytes still being stored (values)."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))))

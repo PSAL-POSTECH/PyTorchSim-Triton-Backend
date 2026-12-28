@@ -1,8 +1,7 @@
 """K beside V, loaded a trip ahead: a trip loads the next pair of tiles as one (N, 2) tile and carries its two halves,
 each a part of the buffer the load made, not a buffer of its own. The trip's last act is to copy them into the carried
 buffers (bufferize); without it a buffer's owner is decided at run time and the kernel is refused. Each trip stores
-its V, so a transfer reads a carried buffer, which begins as a whole one (V's first tile is read again at the end) and
-goes on as parts: refused if that leaves it a type that states no strides."""
+its V, so a transfer reads a carried buffer: refused if that has the type of a part, which states no strides."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))))

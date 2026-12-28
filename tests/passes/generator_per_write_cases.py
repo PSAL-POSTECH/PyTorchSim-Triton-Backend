@@ -65,12 +65,13 @@ def _module(body, outs):
 
 
 def _bufferized(text):
-    """(the fills, the copies) after the pass's split of generators and one-shot-bufferize."""
+    """(the fills, the copies) after the pass's steps before one-shot-bufferize, and that."""
     with ir.Context() as ctx, ir.Location.unknown():
         ctx.allow_unregistered_dialects = True
         m = ir.Module.parse(text)
         for f in [o for o in walk(m.operation) if o.name == "func.func"]:
             bufferize._rewrite_generators_per_write(f)
+            bufferize._YieldedTiles().rewrite(f)
         PassManager.parse(bufferize.BUFFERIZE_PIPELINE).run(m.operation)
         assert m.operation.verify()
         ops = list(walk(m.operation))

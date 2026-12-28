@@ -1,8 +1,8 @@
-"""An accumulator built by a PREDICATED add, then read twice: bufferize leaves
-a copy and the storage walk has to place it. Breaks it: dropping the second loop
-or the late store of acc, either of which removes the copy.
+"""An accumulator built by a predicated add, then read twice: a loop goes on from it and a store reads it behind that
+loop, so the loop starts from a copy. Breaks it: dropping the second loop or the late store of acc, either of which
+removes the copy.
 
-POSITIVE. THE BRANCH IS FOLDED BY HAND, and with it this kernel's old subject: it used to write `if flag > 0.0:` and pin the scf.if spelling of bufferize's storage walk (before the fix, on ec59cf0: adapt FAIL, '_Fatal: memref.copy between storage this pass cannot place (scf.if and memref.alloc)'). This route REFUSES control flow rather than lowering it -- the four other kernels that reach stage 4 with an scf.if are all refused by design -- and a branch that reaches the ELF is a branch the NPU model has to take a side of, so the flag rides as a `tl.where` and the load is unconditional. What is left pinned is the copy an accumulator read twice leaves behind. loop_16_mask_while still pins the scf.while spelling.
+The predicate rides as a `tl.where` and the load is unconditional; loop_16_mask_while pins the scf.while spelling.
 """
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
