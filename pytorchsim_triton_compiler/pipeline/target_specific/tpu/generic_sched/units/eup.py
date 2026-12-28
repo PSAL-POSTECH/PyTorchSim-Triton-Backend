@@ -8,7 +8,8 @@ queue, or stays at the pipeline's head while the output queue is full (72-74), a
 Coprocessor include/cp/pipeline.hpp Pipeline: blocked() = the head is finished; no row ages and none enters while
 blocked.
 sfu_pop takes a push's registers back in push order (113-123). Both queues are tpu_sfu_queue_registers registers
-(configure, 50-58).
+(configure, 50-58). A push also takes slots of the core's vector ALU, tpu_sfu_push_valu_slots for each of its registers;
+a pop takes none (one and none on a TPU v6e: tpu-perf-archive runs/v6e/hw/vector_slots/2026-12-28_pallas).
 
 The special functions (verf, vtanh, vsin / vcos / vlog / vatan, vexp: sf.vc.v.iv 0, 1, 2 with the field at 19:15 0..3,
 3; sfu.hpp:36-42) are one instruction each: at the head of the unit's in-order queue its group's registers enter the
@@ -21,7 +22,7 @@ holds is bounded by what the unit is GUARANTEED to hold whatever the timing ("re
 a stateless guard: a push or pop whose elements are not 32 bits is a fault (sfu.hpp head(): supported()). A special
 function reads the FIFO and leaves it as it was (_special)."""
 
-QUEUE, LATENCY = "tpu_sfu_queue_registers", "tpu_sfu_latency_cycles"
+QUEUE, LATENCY, SLOTS = "tpu_sfu_queue_registers", "tpu_sfu_latency_cycles", "tpu_sfu_push_valu_slots"
 EUP_POPS = "pytorchsim_tpu.eup_pops"   # lower_math.EUP_POPS
 
 
@@ -156,14 +157,16 @@ def declare(g):
     # the special functions: the dialect's ops, and the instructions a kernel states through the generic call
     ops.update({name: "sync" for name in _functions()})
     ops.update({e: "sync" for e in _encodings()})
+    push, pop = encoding("vcix.vv", 3), encoding("vcix.v.x", 3)
     g.declare_unit({
         "name": "eup",
         "doc": __doc__,
         "machines": ("pytorchsim_tpuv6e",),
         # sfu_push: sf.vc.vv 3; sfu_pop: sf.vc.v.x 3 (to_vcix._eup_push / _eup_pop); the special functions sf.vc.v.iv
         # 0..3 (to_vcix._sfu; sfu.hpp VERF .. VEXP)
-        "encodings": (encoding("vcix.vv", 3), encoding("vcix.v.x", 3)) + _encodings(),
+        "encodings": (push, pop) + _encodings(),
         "ops": ops,
+        "slots": {push: SLOTS},
         "resources": _resources,
         "start": start,
         "step": step2,

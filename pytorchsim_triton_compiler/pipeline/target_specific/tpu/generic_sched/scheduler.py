@@ -150,8 +150,10 @@ NO_INSTRUCTION = {"arith.bitcast", "vector.bitcast", "vector.shape_cast", "arith
 # Micro-ops: gem5's RVV cracks a vector instruction into one micro-op per register of its register group; each is an
 # instruction of the core's issue (a slot of the width), a vector ALU one also one of the VALU slots of its cycle
 # (gem5.vpu_valu_slots, vliw_pool's MinorVALUs), a vector load or store one also one of the LSQ's requests
-# (lsq_request_entries). A unit's (VCIX) instruction is one instruction. A widening multiply-accumulate (bf16.macc) is
-# one micro-op per register of its f32 result, under the vector configuration of its bf16 factors.
+# (lsq_request_entries). A unit's (VCIX) instruction is one instruction; the one that gives the core's vector ALU work
+# beside its unit (UNIT_OPTIONAL "slots") takes the VALU slots of as many micro-ops, its unit gets it with the last. A
+# widening multiply-accumulate (bf16.macc) is one micro-op per register of its f32 result, under the vector
+# configuration of its bf16 factors.
 # A vtype change: gem5 applies a vset whose new vtype and vl decode resolves (vsetivli; vsetvli with rs1 = x0) at
 # decode, and a vector instruction after it issues no earlier than the next cycle plus MinorCPU's vsetStallCycles
 # (execute.cc: vectorIssueFrom = the vset's issue cycle + 1 + vsetStallCycles). The clock takes the vsetvli as one
@@ -381,8 +383,12 @@ UNIT_OPTIONAL["cells"] = (
     "a pop stays behind the push whose data it takes is its Step's `src`, whatever the cells. A split is a claim of "
     "the declaration: any order that keeps the cells' orders, the pairs, the limits and every op's bind, with no "
     "fault, gives every pop the same data. Absent: one cell for every role, so the unit's ops keep program order")
+UNIT_OPTIONAL["slots"] = (
+    "{Encoding: key}: the unit's instructions that take slots of the core's vector ALU (VALU_KEY) beside the unit, and "
+    "the coprocessor-block key that states how many for each register the instruction writes, or reads when it writes "
+    "none. One with no entry, or whose key the machine does not state, takes a slot of the issue width alone")
 _OPTIONAL_DEFAULT = {"results_may_stay": False, "state_faults": False, "forgotten": None, "rates": None,
-                     "ordering": None, "cells": None}
+                     "ordering": None, "cells": None, "slots": {}}
 
 # What a Step (the value of a unit's "step") may state; a key it leaves out takes the default here.
 STEP_KEYS = {
@@ -449,6 +455,9 @@ def declare_unit(unit):
     if bad:
         raise ValueError("generic_sched: unit %r: an encoding is an Encoding (encoding.encoding), not %r"
                          % (name, bad[0]))
+    stray = [e for e in unit.get("slots", ()) if not any(e.within(x) for x in unit["encodings"])]
+    if stray:
+        raise ValueError("generic_sched: unit %r: slots of %s, which is not within its encodings" % (name, stray[0]))
     for other in UNITS.values():
         both = sorted(str(a) for a in unit["encodings"] for b in other["encodings"] if a.overlaps(b))
         if both:
@@ -1101,11 +1110,10 @@ class Sched:
         """In-order issue (issue_width stated): `k` micro-ops of class `cls` ("vmem", "valu", or any other) issued
         in turn, each at the clock's cycle or at the first later cycle with a slot of the width left (and, for a
         vector load or store, one of lsq_request_entries; for a vector ALU one, one of the VALU slots: issue_model).
-        Returns the cycle the first issues in; the cycle of the last is st.cyc. The clock is then that cycle plus
-        the share of the width used so far."""
+        Returns the cycle the last issues in, st.cyc: a unit gets its instruction then, and a result counts from it. The
+        clock is then that cycle plus the share of the width used so far."""
         import math
         lim = self.vmem if cls == "vmem" else self.valu if cls == "valu" else None
-        first = None
         for _ in range(k):
             c = math.floor(st.t + 1e-9)
             if c > st.cyc:
@@ -1119,8 +1127,7 @@ class Sched:
             st.used += 1
             st.cls[cls] = st.cls.get(cls, 0) + 1
             st.t = st.cyc + st.used / self.width
-            first = st.cyc if first is None else first
-        return first
+        return st.cyc
 
     def take_port(self, st, load, k):
         """In-order issue with the scratchpad's ports stated (issue_model "spad_ports"): the `k` micro-ops of a
@@ -1202,14 +1209,26 @@ class Sched:
             return "vmem"
         return "valu" if any(self.vec(r.type) for r in op.results) else "op"
 
+    @_fact
+    def issued_as(self, op):
+        """The issue class and the micro-ops of an op's instruction: a unit's takes the vector ALU slots its unit
+        states (UNIT_OPTIONAL "slots"), else one slot of the width."""
+        unit = role_of(op) or pure_role(op)
+        if not unit:
+            return self.slot_class(op), self.micro_ops(op)
+        slots = UNITS[unit[0]]["slots"]
+        key = next((slots[e] for e in slots if any(i.within(e) for i in instructions_of(op))), None)
+        k = self.ctx.key(key, 0) * self.ctx.register_group([*op.results, *op.operands][0]) if key else 0
+        return ("valu", k) if k else ("unit", 1)
+
     def cost(self, op):
         if self.width:
             # its issue alone: its micro-ops at the rate its class issues them (take_slot)
             if self.no_instruction(op):
                 return 0.0
-            if role_of(op) or pure_role(op) or len(op.regions):
+            if len(op.regions):
                 return 1.0 / self.width
-            cls, k = self.slot_class(op), self.micro_ops(op)
+            cls, k = self.issued_as(op)
             lim = self.mem_rate(op.name in LOADS) if cls == "vmem" else self.valu if cls == "valu" else None
             return k / min(self.width, lim or self.width)
         if op.name == "arith.constant":
@@ -1475,7 +1494,7 @@ class Sched:
             if kind == "push":
                 at = st.t
                 if self.width:
-                    at = self.take_slot(st, "unit")
+                    at = self.take_slot(st, *self.issued_as(op))
                 else:
                     st.t += self.core["push"]
                 base = st.t
@@ -1490,7 +1509,7 @@ class Sched:
             elif kind == "sync":
                 at = st.t
                 if self.width:
-                    at = self.take_slot(st, "unit")
+                    at = self.take_slot(st, *self.issued_as(op))
                 else:
                     st.t += self.core["sync"]
                 end = self.take_rates(unit, stp, st, at)
@@ -1517,7 +1536,7 @@ class Sched:
                 self.unit_free(unit, st, stp)
                 at = st.t
                 if self.width:
-                    at = self.take_slot(st, "unit")
+                    at = self.take_slot(st, *self.issued_as(op))
                 else:
                     st.t += self.core["pop"]
                 end = self.take_rates(unit, stp, st, at)
@@ -1558,17 +1577,15 @@ class Sched:
         if self.width:
             if self.no_instruction(op):
                 st.last = st.t
-            elif pr:
-                st.last = self.take_slot(st, "unit")     # a unit's instruction: one, on no VALU slot
             else:
-                # its micro-ops in turn; its result (a load's value, its class's latency) counts from the last
-                cls = self.slot_class(op)
+                # its micro-ops in turn; its result (a load's value, its class's or its unit's delay) counts from
+                # the last
+                cls, k = self.issued_as(op)
                 if cls == "vmem" and self.ports:
-                    served = self.take_port(st, op.name in LOADS, self.micro_ops(op))
+                    served = self.take_port(st, op.name in LOADS, k)
                     st.last = served if op.name in LOADS else st.cyc
                 else:
-                    self.take_slot(st, cls, self.micro_ops(op))
-                    st.last = st.cyc
+                    st.last = self.take_slot(st, cls, k)
         else:
             st.last = st.t
             st.t += self.cost(op)
@@ -2835,7 +2852,7 @@ class Sched:
             if noinst or region:
                 pass
             elif stp is not None:
-                cls = "unit"
+                cls, k = self.issued_as(o)
                 lat = 0 if (r and r[1] == "push") else max(ceil(stp["delay"]), use_cycles(unit, stp))
             elif ar:
                 cls = "op"
@@ -2870,7 +2887,7 @@ class Sched:
             m["regs"][i], m["escapes"][i] = f["regs"][i], f["escapes"][i]
             m["stands"][i] = self.constant_readers(o, f["users"][i], ops)
             m["regs_as_operand"][i] = (self.group_regs(self.vec(o.results[0].type)[1]) if m["stands"][i] else 0)
-            m["vector"][i] = bool(fields["vt"]) or f["regs"][i] > 0 or cls == "unit"
+            m["vector"][i] = bool(fields["vt"]) or f["regs"][i] > 0 or stp is not None
             for k_, v_ in fields.items():
                 m[k_][i] = v_
         keys = sorted({(a[0], a[1]) for i in amt for a in amt[i]})
@@ -3121,10 +3138,9 @@ class Sched:
                          # the in-order issue clock: the op's slot class (None: a constant, which takes none) and an
                          # ordinary op's result latency (Sched.result_latency)
                          "slot": (None if self.no_instruction(ops[i]) or len(ops[i].regions) else
-                                  "unit" if role.get(i) or pure_role(ops[i]) else self.slot_class(ops[i])),
-                         # its micro-ops (Sched.micro_ops; a unit's instruction is one)
-                         "mops": (1 if role.get(i) or pure_role(ops[i]) or len(ops[i].regions)
-                                  else self.micro_ops(ops[i])),
+                                  self.issued_as(ops[i])[0]),
+                         # its micro-ops (Sched.issued_as)
+                         "mops": 1 if len(ops[i].regions) else self.issued_as(ops[i])[1],
                          "lat": self.result_latency(ops[i])} for i in range(n)],
                 # the in-order issue clock beyond the width (issue_model)
                 "issue": {"valu_slots": self.valu, "vset_cycles": self.vset_cycles,

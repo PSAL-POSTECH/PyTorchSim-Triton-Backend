@@ -88,7 +88,7 @@ FIELDS = {
     "life": "per op: 'first' / 'last' when it only begins / ends buffers' lives, else None",
     "const": "per op: its result is made again at each use (a constant): it holds no register",
     "cls": "per op: its issue class -- None (no instruction, a region op), 'op', 'valu', 'load', 'store', 'unit'",
-    "mops": "per op: its micro-ops (a vector op: one a register of its group; a unit's instruction: one)",
+    "mops": "per op: its micro-ops (a vector op: one a register of its group; a unit's instruction: Sched.issued_as)",
     "lat": "per op: cycles from its last micro-op's issue to its result (a load: load-to-use; an ordinary op: its "
            "class's latency; a pop, sync or pure op: its Step's delay and its time on the rates it uses)",
     "role": "per op: None or (unit, 'push' | 'pop' | 'sync')",
