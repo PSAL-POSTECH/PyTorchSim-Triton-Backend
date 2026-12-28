@@ -1,9 +1,10 @@
 """The units' declarations say of an instruction in llc's machine IR what they say of the op of the tpu's dialect it was
-written from, as order_check reads the text.
+written from: as order_check reads the text, and as the pass that orders it does.
     python3 tests/passes/unit_instruction_cases.py        exit 0 iff every case holds"""
 import os
 import subprocess
 import sys
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
@@ -17,9 +18,10 @@ from mlir.dialects import arith, vector  # noqa: E402
 from pytorchsim_triton_compiler.contract import machine  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.codegen import to_llvm  # noqa: E402
-from pytorchsim_triton_compiler.pipeline.codegen.riscv import build  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.codegen.riscv import build, order_allocated  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_math, pytorchsim_tpu as tpu  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import to_vcix  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu.generic_sched import allocated_units  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu.generic_sched import scheduler  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu.lower_dot import (  # noqa: E402
     FORMAT_BF16, FORMAT_E4M3, POP_SINGLES)
@@ -95,13 +97,14 @@ UNITS = (_matrix_unit, _exponent_unit, _exchange_units, _misc_unit)
 
 
 def _answers(ops, c):
-    """[(its unit, its role, its Step)] of each of `ops`, (an op, its unit, its role), in their order."""
+    """[(its unit, its role, its Step, the parts of its unit it takes to start)] of each of `ops`, (an op, its unit, its
+    role), in their order."""
     states, out = {name: unit["start"](c) for name, unit in scheduler.UNITS.items()}, []
     for number, (op, name, role) in enumerate(ops):
         unit = scheduler.UNITS[name]
         step = unit["step"](op, role, states[name], number if role == "push" else None, c)
         states[name] = step["state"]
-        out.append((name, role, step))
+        out.append((name, role, step, unit["starts"] and unit["starts"](op, role, c)))
     return out
 
 
@@ -114,14 +117,14 @@ def _of_ops(module):
 
 
 def _machine_code(module):
-    """`module` in llc's machine IR once its vectors have their registers."""
+    """`module` in llc's machine IR, where the pass orders it."""
     to_llvm.run(to_vcix.run(module))
     target = machine.subtarget()
     ll = subprocess.run([toolchain.MLIR_TRANSLATE, "-mlir-to-llvmir"], input=str(module), capture_output=True,
                         text=True, check=True).stdout
     return subprocess.run([toolchain.LLC, f"-march={target.llc_march()}", f"-mattr={target.llc_mattr()}",
                            f"--riscv-v-vector-bits-max={target.vlen_bits}", *build.LLC_SCHEDULE_FLAGS,
-                           "-stop-after=virtregrewriter,0", "-o", "-"], input=ll, capture_output=True, text=True,
+                           f"-stop-after={order_allocated.PASS}", "-o", "-"], input=ll, capture_output=True, text=True,
                           check=True).stdout
 
 
@@ -132,6 +135,15 @@ def _as_checked(mir):
     units, (function,) = order_check.Units(target), order_check.functions(mir, target.vlen_bits).values()
     read = [units.of(i, function) for b in function.blocks for i in b.instructions]
     return _answers([(op, op.unit, op.role) for op in read if op], units.c)
+
+
+def _as_ordered(mir):
+    """The answers for the unit instructions of `mir` as the pass reads them."""
+    target, facts = machine.subtarget(), allocated_units.facts
+    with mock.patch.object(allocated_units, "facts", side_effect=facts) as asked:
+        order_allocated.order(mir, target)
+    read = [allocated_units._Instruction(*told) for block, _ in asked.call_args[0][0] for told in block]
+    return _answers([(i, i.unit, i.role) for i in read], allocated_units._Ctx(target))
 
 
 def _refuse_other(answers, of_ops):
@@ -150,8 +162,9 @@ def the_cases_hold_every_op_a_unit_takes():
 def an_instruction_is_to_its_unit_what_the_op_it_was_written_from_is():
     """Breaks if a unit's instruction is taken for another, or one of its fields is read from another's place."""
     for ops in UNITS:
-        of_ops = [a for a in _of_ops(_module(ops)) if a[1] != "pure"]
-        _refuse_other(_as_checked(_machine_code(_module(ops))), of_ops)
+        of_ops, mir = _of_ops(_module(ops)), _machine_code(_module(ops))
+        _refuse_other(_as_checked(mir), [a for a in of_ops if a[1] != "pure"])
+        _refuse_other(_as_ordered(mir), of_ops)
 
 
 CASES = [the_cases_hold_every_op_a_unit_takes, an_instruction_is_to_its_unit_what_the_op_it_was_written_from_is]

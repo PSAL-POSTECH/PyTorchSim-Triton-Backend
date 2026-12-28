@@ -4,7 +4,8 @@ schedule_unit_instructions runs to place a module's instructions:
     places every unit op of the module together;
   - a constant-trip loop that drives a unit is unrolled, so its trips are placed with the rest of its block;
   - llc gives the placed order its registers with its own instruction schedulers off, and codegen/riscv/order_allocated.py
-   then orders what it allocated, spills and addresses included, for the core; the unit ops keep the order given here.
+   then orders what it allocated, spills and addresses included, for the core; what is kept there of the units' order
+   given here, allocated_units.py asks of the same declarations.
 Not here: a register cap lowered by a rebuild after llc spilled (the compile builds a kernel once).
 
 Design. The body (scheduler.py) names no unit. A unit is a declaration (units/<name>.py, scheduler.UNIT_FIELDS):

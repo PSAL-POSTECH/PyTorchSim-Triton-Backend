@@ -23,6 +23,7 @@ a stateless guard: a push or pop whose elements are not 32 bits is a fault (sfu.
 function reads the FIFO and leaves it as it was (_special)."""
 
 QUEUE, LATENCY, SLOTS = "tpu_sfu_queue_registers", "tpu_sfu_latency_cycles", "tpu_sfu_push_valu_slots"
+WIDTH = "tpu_sfu_issue_width"       # instructions a cycle, one push of them at most
 EUP_POPS = "pytorchsim_tpu.eup_pops"   # lower_math.EUP_POPS
 
 
@@ -127,6 +128,20 @@ def _special(op, state, c):
     return {"state": state, "delay": c.key(LATENCY) + group, "interval": group, "limit": {"registers": q}, "fault": why}
 
 
+def _starts(op, role, c):
+    """tpu_sfu_issue_width instructions a cycle leave the unit's queue in their order, one push of them at most (sfu.hpp
+    cycle()): when the input queue has room for its registers, which enter the line one a cycle behind those already
+    there; a special function's enter it from the head."""
+    head = (1 / c.key(WIDTH), 0)
+    if role == "pop":
+        return {"head": head}
+    if role == "push":
+        group = c.register_group(op.operands[0])
+        return {"head": head, "push": (1, 0), "line": (group, max(0, c.key(QUEUE) - group))}
+    group = c.register_group(op.results[0])
+    return {"head": (group, 0), "line": (group, 0)}
+
+
 def _encodings():
     """The special functions' instructions, by opcode, from to_vcix.SFU_ENCODINGS: sf.vc.v.iv of each opcode, with
     the field values of its functions for FIELD_OPCODE (the one opcode whose mask reads the field)."""
@@ -170,6 +185,7 @@ def declare(g):
         "resources": _resources,
         "start": start,
         "step": step2,
+        "starts": _starts,
         # a special function takes nothing from the FIFO and leaves it as it was: what it needs of it is its Step's
         # limit
         "cells": {**unitkit.FIFO_CELLS, "sync": ("special",)},

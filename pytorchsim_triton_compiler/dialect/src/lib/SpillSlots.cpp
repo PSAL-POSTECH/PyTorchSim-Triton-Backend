@@ -1,0 +1,168 @@
+// llc lets spilled vectors that are not held at the same time share their bytes of the frame, by what it noted while
+// it gave the registers. The text a second run of llc starts from has none of that, and there each would keep bytes
+// of its own. So they are laid out here, in the order the instructions are left in: two slots share bytes unless one
+// is written while the other is to be read.
+//
+// The bytes are cut into objects one ADDI reaches all of from their start, so a block has one base for each it reads
+// (AddressesAtReaders.cpp). Where a slot is longer than that, each keeps the object llc gave it.
+#include "PyTorchSim/OrderAllocated.h"
+
+#include <algorithm>
+#include <map>
+
+namespace pytorchsim {
+namespace {
+
+constexpr int kReach = 2048; // an ADDI's: 0 to 2047 bytes
+constexpr std::string_view kObject = "%stack.";
+
+struct Slot {
+  int registers;
+  std::set<int> heldWith; // the slots held somewhere together with it
+  int at = -1;            // its first register of those laid out
+};
+
+int64_t numberBehind(std::string_view s, std::string_view name) {
+  int64_t n = -1;
+  readInteger(partition(partition(s, name).second, ",").first, n);
+  return n;
+}
+
+// The slot of `slots` that `i` loads or stores all of and names nowhere else; -1: none.
+int accessed(const MirInstruction &i, const std::map<int, Slot> &slots, const MirText &text) {
+  int registers = i.op->loads + i.op->stores;
+  if (!registers || i.memory.size() != 1 || i.memory[0].object < 0)
+    return -1;
+  std::string_view address = operandsOf(i)[i.op->stores ? 1 : 0];
+  int64_t number;
+  if (address != text.objects[i.memory[0].object] || !startsWith(address, kObject) ||
+      !readInteger(address.substr(kObject.size()), number))
+    return -1;
+  auto slot = slots.find(number);
+  return slot != slots.end() && slot->second.registers == registers ? number : -1;
+}
+
+// Fills `heldWith` of each of `slots`.
+void findHeldTogether(const MirFunction &f, std::map<int, Slot> &slots, const MirText &text) {
+  std::vector<std::set<int>> held =
+      readBehind(f.blocks, [&](const MirInstruction &i, std::vector<int> &writes, std::vector<int> &reads) {
+        if (int n = accessed(i, slots, text); n >= 0)
+          (i.op->stores ? writes : reads).push_back(n);
+      });
+  for (size_t b = 0; b < f.blocks.size(); ++b)
+    for (size_t k = f.blocks[b].instructions.size(); k--;) {
+      const MirInstruction &i = f.blocks[b].instructions[k];
+      int n = accessed(i, slots, text);
+      if (n < 0)
+        continue;
+      if (i.op->loads) {
+        held[b].insert(n);
+        continue;
+      }
+      held[b].erase(n);
+      for (int o : held[b]) {
+        slots.at(n).heldWith.insert(o);
+        slots.at(o).heldWith.insert(n);
+      }
+    }
+}
+
+// Gives each of `slots` its registers, the largest first, each the first free of all it is held with, at a multiple of
+// its size. Returns how many are laid out.
+int layOut(std::map<int, Slot> &slots) {
+  std::vector<std::pair<int, int>> largestFirst;
+  for (const auto &[n, slot] : slots)
+    largestFirst.push_back({-slot.registers, n});
+  std::sort(largestFirst.begin(), largestFirst.end());
+  int most = 0;
+  for (auto [size, n] : largestFirst) {
+    Slot &slot = slots.at(n);
+    int at = 0;
+    auto taken = [&](int o) {
+      const Slot &other = slots.at(o);
+      return other.at >= 0 && other.at < at + slot.registers && at < other.at + other.registers;
+    };
+    while (std::any_of(slot.heldWith.begin(), slot.heldWith.end(), taken))
+      at += slot.registers;
+    slot.at = at;
+    most = std::max(most, at + slot.registers);
+  }
+  return most;
+}
+
+// The stack objects a function lists before its body, and those of them that are `slots`: the spilled vectors it only
+// loads and stores whole.
+struct StackObjects {
+  StackObjects(std::string_view before, const MirFunction &f, const MirText &text) : head(before) {
+    size_t list = before.rfind("\nstack:");
+    if (list == std::string_view::npos)
+      return;
+    list = before.find('\n', list + 1) + 1;
+    head = before.substr(0, list);
+    tail = before.substr(list);
+    while (startsWith(tail, "  - { id: ")) {
+      std::string_view entry = entries.emplace_back(tail.substr(0, tail.find(" }\n") + 3));
+      tail.remove_prefix(entry.size());
+      int number = numberBehind(entry, "{ id: ");
+      next = std::max(next, number + 1);
+      // the size of a scalable object is that of registers of 64 bits
+      if (holds(entry, "type: spill-slot") && holds(entry, "stack-id: scalable-vector"))
+        slots[number] = {(int)numberBehind(entry, " size: ") / 8, {}};
+    }
+    for (const MirBlock &b : f.blocks)
+      for (const MirInstruction &i : b.instructions)
+        for (size_t at = i.text.find(kObject); at != std::string::npos; at = i.text.find(kObject, at + 1)) {
+          int n = std::stoi(i.text.substr(at + kObject.size()));
+          if (accessed(i, slots, text) != n)
+            slots.erase(n);
+        }
+  }
+
+  // The text they were read from, with slots of `sizes` registers, numbered from `next` on, in place of `slots`.
+  std::string with(const std::vector<int> &sizes) const {
+    std::string out(head);
+    for (std::string_view entry : entries)
+      if (!slots.count(numberBehind(entry, "{ id: ")))
+        out.append(entry);
+    for (size_t k = 0; k < sizes.size(); ++k)
+      out.append("  - { id: " + std::to_string(next + k) + ", type: spill-slot, size: " + std::to_string(8 * sizes[k]) +
+                 ", alignment: 8, stack-id: scalable-vector }\n");
+    return out.append(tail);
+  }
+
+  std::string_view head, tail;
+  std::vector<std::string_view> entries;
+  std::map<int, Slot> slots;
+  int next = 0; // above every object's number
+};
+
+} // namespace
+
+std::string shareSlots(std::string_view before, MirFunction &f, MirText &text) {
+  StackObjects stack(before, f, text);
+  std::map<int, Slot> &slots = stack.slots;
+  int each = kReach * 8 / text.vlen; // registers of an object
+  if (slots.empty() || std::any_of(slots.begin(), slots.end(), [&](auto &s) { return s.second.registers > each; }))
+    return std::string(before);
+  findHeldTogether(f, slots, text);
+  std::vector<int> sizes;
+  for (int registers = layOut(slots); registers > 0; registers -= each)
+    sizes.push_back(std::min(registers, each));
+  for (MirBlock &b : f.blocks)
+    for (MirInstruction &i : b.instructions) {
+      int n = accessed(i, slots, text);
+      if (n < 0)
+        continue;
+      std::string line = i.text, name = std::string(kObject) + std::to_string(n),
+                  object = std::string(kObject) + std::to_string(stack.next + slots[n].at / each);
+      int64_t byte = slots[n].at % each * text.vlen / 8;
+      int address = text.newRegister();
+      line.replace(line.rfind(name), name.size(), object + (byte ? " + " + std::to_string(byte) : ""));
+      line.replace(line.find(name), name.size(), text.registers[address]);
+      i = text.read(line);
+      i.addresses = {{address, {text.objects(object), byte}}};
+    }
+  return stack.with(sizes);
+}
+
+} // namespace pytorchsim

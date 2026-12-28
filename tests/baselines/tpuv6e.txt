@@ -848,6 +848,7 @@ PASS  tests/cases/workloads/varlen_packed_attn.py                    0.00354052 
 PASS  tests/cases/workloads/vl_window_reorder_attn.py                0.000847012  [4 UNIFORM]
 PASS  tests/cases/workloads/yolo_dfl.py                              4.57764e-05
 PASS  tests/passes/add_starts_behind_dots_cases.py                   pass cases
+PASS  tests/passes/addresses_at_readers_cases.py                     pass cases
 PASS  tests/passes/bf16_macc_cases.py                                pass cases
 PASS  tests/passes/block_order_cases.py                              pass cases
 PASS  tests/passes/buffer_effects_cases.py                           pass cases
@@ -889,8 +890,8 @@ PASS  tests/passes/mxu_matmul_cases.py                               pass cases
 PASS  tests/passes/mxu_schedule_cases.py                             pass cases
 PASS  tests/passes/op_verifier_cases.py                              pass cases
 PASS  tests/passes/order_allocated_cases.py                          pass cases
-PASS  tests/passes/pack_conversions_cases.py                         pass cases
 PASS  tests/passes/order_check_cases.py                              pass cases
+PASS  tests/passes/pack_conversions_cases.py                         pass cases
 PASS  tests/passes/pass_gate_cases.py                                pass cases
 PASS  tests/passes/pytorchsim_alias_cases.py                         pass cases
 PASS  tests/passes/pytorchsim_memory_effects_cases.py                pass cases
@@ -926,6 +927,7 @@ PASS  tests/runtime/failure_cases.py                                 pass cases
 PASS  tests/runtime/host_records_match_qemu_cases.py                 pass cases
 PASS  tests/runtime/loop_bounds_cases.py                             pass cases
 PASS  tests/runtime/masked_subtile_store_cases.py                    pass cases
+PASS  tests/runtime/micro_op_cases.py                                pass cases
 PASS  tests/runtime/qemu_launch_cases.py                             pass cases
 PASS  tests/runtime/runtime_attribute_cases.py                       pass cases
 PASS  tests/runtime/semaphore_cases.py                               pass cases

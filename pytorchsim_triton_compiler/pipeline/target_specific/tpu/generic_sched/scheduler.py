@@ -387,8 +387,13 @@ UNIT_OPTIONAL["slots"] = (
     "{Encoding: key}: the unit's instructions that take slots of the core's vector ALU (VALU_KEY) beside the unit, and "
     "the coprocessor-block key that states how many for each register the instruction writes, or reads when it writes "
     "none. One with no entry, or whose key the machine does not state, takes a slot of the issue width alone")
+UNIT_OPTIONAL["starts"] = (
+    "f(op, role, c) -> {part: (cycles, ahead)}: the parts of the unit (hashables) the op takes to start, beside what "
+    "its Step holds: each starts nothing else for `cycles` (0: nor before the op), and the op may be issued `ahead` "
+    "cycles before it is free. Read by the order behind llc (allocated_units), whose clock knows what the core issues "
+    "in each cycle, and by no placement. Absent: none")
 _OPTIONAL_DEFAULT = {"results_may_stay": False, "state_faults": False, "forgotten": None, "rates": None,
-                     "ordering": None, "cells": None, "slots": {}}
+                     "ordering": None, "cells": None, "slots": {}, "starts": None}
 
 # What a Step (the value of a unit's "step") may state; a key it leaves out takes the default here.
 STEP_KEYS = {

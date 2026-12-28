@@ -145,14 +145,18 @@ def _rewrite(text):
 
 
 def _compile(ctx, stage, common, ll, obj):
-    """LLVM IR -> object: llc up to its last scheduler, the allocated instructions ordered for the core, llc's rest."""
+    """LLVM IR -> object: llc until its vectors have their registers, order_allocated's work on the instructions, llc's
+    rest."""
     allocated, ordered, rewritten = f"{obj}.allocated.mir", f"{obj}.ordered.mir", f"{obj}.rewritten.ll"
     t = machine.subtarget()
     lap = lapper()
     with open(ll) as f, open(rewritten, "w") as to:
         to.write(_rewrite(f.read()))
     lap("rewrite-llvm-ir")
-    run_tool(ctx, stage, [toolchain.LLC, *common, f"-stop-before={order_allocated.PASS}", rewritten, "-o", allocated])
+    if not order_allocated.applies(t):
+        run_tool(ctx, stage, [toolchain.LLC, *common, rewritten, "-filetype=obj", "-o", obj])
+        return
+    run_tool(ctx, stage, [toolchain.LLC, *common, f"-stop-after={order_allocated.PASS}", rewritten, "-o", allocated])
     lap = lapper()
     with open(allocated) as f:
         mir = order_allocated.order(f.read(), t)

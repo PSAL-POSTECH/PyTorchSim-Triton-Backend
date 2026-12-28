@@ -1,100 +1,115 @@
 #ifndef PYTORCHSIM_ORDERRUN_H
 #define PYTORCHSIM_ORDERRUN_H
 
+#include "PyTorchSim/AllocatedMir.h"
+
+#include <array>
 #include <cstdint>
-#include <set>
 #include <utility>
 #include <vector>
 
-// The inner loops of OrderAllocated.cpp, on a run of instructions that may move. Registers and memory objects are
-// numbers here; what they mean, and which instructions a run holds, is OrderAllocated's.
 namespace pytorchsim {
 
-struct RunAccess {
-  bool writes;
-  int object;    // -1: not known
-  int64_t first; // its first byte
-  int64_t bytes; // -1: not known
-};
+// How the core issues (scheduler.core_model, issue_model).
+struct CoreIssue {
+  int width;         // micro-ops a cycle
+  int arithmetic;    // of them to the vector ALUs
+  int loads, stores; // of them to the scratchpad, which serves no more
+  int loadToUse;     // cycles until a load's value is there
+  int loadEnds;      // cycles until a load has ended
+  int vsetCycles;    // cycles from a vsetvli to the next vector instruction
+  int stages;        // of a vector ALU: what it does ends behind them
+  int integers;      // integer units, of one stage
 
-// kUnit: an instruction of a coprocessor's unit, of which the core hands over one a cycle.
-enum RunSlot { kValu, kLoad, kStore, kOther, kUnit, kVset, kRunSlots };
-
-struct RunInstruction {
-  std::vector<int> defs, uses;
-  std::vector<RunAccess> memory;
-  RunSlot slot;
-  int microOps;
-  int latency; // cycles from it to a use of what it defines
-  int cycles;  // cycles its micro-ops take to issue
-  bool pops;   // its result comes from a unit
-  bool works;  // vector work of the program's
-  int hold = 1;         // cycles until it is done, before which nothing behind it commits
-  bool serial = false; // its micro-ops each read what the one before it made (a reduction)
-};
-
-// What the core issues a cycle, in all and of each kind, by the function units it has for them.
-struct RunIssue {
-  int width, valu, loads, stores, accesses;
-  int scalars, vsets; // units of scalar integer work, and of vsetvlis
-  int load, loadUse;  // cycles from a load's issue to its commit, and to a use of its value
-  int valuStages;     // cycles a vector operation is in its unit, which takes another each
-  int vset;           // cycles from a vsetvli to the next vector instruction; 0: the same cycle
-};
-
-// What tells which of the ready instructions goes first: how far each is from the end of the run, told three ways.
-struct RunUrgency {
-  enum Way { kPath, kBackward, kBackwardFromStarts } way = kPath;
-  std::vector<int64_t> starts; // the cycle each instruction issued in, in the schedule made last with this
-};
-
-// The run in the order an in-order issue takes it soonest: of the instructions ready, the one farthest from the end first.
-// Fills `order` with positions; returns the cycles it takes to issue.
-int64_t scheduleRun(const std::vector<RunInstruction> &run, int registers, const RunIssue &issue, RunUrgency &urgency,
-                    std::vector<int> &order);
-
-// A vector configuration, or what of one an instruction needs. `vtype` as the ISA encodes it.
-struct VectorConfig {
-  enum Needs { kNothing, kLength, kRatio, kAll } needs = kNothing;
-  int length = -1, vtype = -1; // -1: not known
-
-  bool known() const { return length >= 0; }
-  // Element width over group size, the same for two types of which a vsetvli keeps the length (times 8).
-  static int ratio(int vtype) { return (8 << (vtype >> 3 & 7)) * 8 / ((vtype & 7) < 4 ? 8 << (vtype & 7) : 8 >> (8 - (vtype & 7))); }
-  // Whether an instruction that needs this runs right under `now`. One that leaves masked-off elements open takes them kept.
-  bool under(const VectorConfig &now) const {
-    if (needs == kNothing)
-      return true;
-    if (!now.known() || now.length != length)
-      return false;
-    if (needs == kLength)
-      return true;
-    if (needs == kRatio)
-      return ratio(now.vtype) == ratio(vtype);
-    return (now.vtype & 0x7f) == (vtype & 0x7f) && ((vtype & 0x80) || !(now.vtype & 0x80));
+  int slots(MirKind kind) const { // for micro-ops of `kind` alone
+    return kind == MirKind::valu ? arithmetic : kind == MirKind::load ? loads : kind == MirKind::store ? stores : width;
   }
 };
 
-// scheduleRun of a run without its vsetvlis, `needs[k]` what run[k] needs: the configurations are those of `regions` in their
-// order, and run[k], which stood in region `of[k]`, may go into an earlier or a later one it runs right under. A region left with
-// nothing of its own is passed over. `order` also holds -1 - c where configuration c of `set` is to be set. `sink`: a region whose
-// own are all farther than this many cycles from ready hands them to later ones (-1: never); `ownFirst`: a region's own before
-// what comes from another.
-int64_t scheduleRegions(const std::vector<RunInstruction> &run, const std::vector<VectorConfig> &needs, const std::vector<int> &of,
-                        const std::vector<VectorConfig> &regions, int registers, const RunIssue &issue, RunUrgency &urgency,
-                        int sink, bool ownFirst, const VectorConfig &then, std::vector<int> &order, std::vector<VectorConfig> &set);
-
-struct RunNames {
-  std::vector<std::vector<std::pair<int, int>>> defs, uses; // an instruction's (register, the one it becomes)
+// What an instruction takes of a part of a unit, which takes nothing else meanwhile.
+struct UnitHold {
+  int part;      // of all units' numbered together
+  double cycles;
+  int ahead;     // cycles the instruction may issue before the part is free
 };
 
-// Each value of the run in a register of `pool` (in the order a tie is broken in) put in the one of them free for all of
-// its range that has been free the longest. `made[r]`: r is a register rematerialize made up, which is in no pool;
-// `liveAfter[r]`: r is live behind the run. False when a value finds none; `without`, when given, then has the values made that
-// find none, or keep one of the run's from finding one.
-bool giveRegistersAgain(const std::vector<RunInstruction> &run, const std::vector<int> &pool,
-                        const std::vector<char> &made, const std::vector<char> &liveAfter, RunNames &names,
-                        std::set<int> *without = nullptr);
+// What its unit's declaration says of an instruction (generic_sched/allocated_units.py).
+struct UnitFacts {
+  uint32_t chains; // a bit for each it is one of: those of one keep their order. 0: its result is its operands' alone
+  std::vector<int> behind; // those it stays behind too (MirInstruction::unitInstruction): the pushes whose data it
+                           // takes, or the pops that make room for what it gives
+  int slots; // it takes of the vector ALUs, before its unit gets it
+  std::vector<UnitHold> holds;
+  int delay;  // cycles from when it holds them until its result is there, or what it gives its unit for others
+  bool timed; // whether its result waits for nothing else than what those in `behind` give
+};
+
+// An instruction as the clock and the order see it.
+struct RunInstruction {
+  RunInstruction(const MirInstruction &of, const UnitFacts *unit, const CoreIssue &core);
+
+  const MirVector *result() const {
+    return !of->vectors.empty() && of->vectors[0].defines ? &of->vectors[0] : nullptr;
+  }
+
+  const MirInstruction *of;
+  const UnitFacts *unit; // null: none's
+  int latency;
+};
+
+// A function unit of the core: a pipe of stages that stands still from when a micro-op is through until the core has
+// ended it.
+struct CorePipe {
+  int pushed = -1;                          // the cycle of its last micro-op
+  std::vector<std::pair<int, int>> through; // of each not ended: (through it, ended)
+
+  int free(int from); // the first cycle from `from` on, none before the last one asked, that it takes a micro-op
+  void take(int cycle, int stages, int &ended);
+};
+
+// The core's clock over the instructions of a block, issued in the order they are given: each micro-op in the first
+// cycle that has a slot for it and what it reads. It ends them in that order, and a vector ALU stands still until what
+// it did has ended: behind an instruction that waits for its unit, no more arithmetic goes than the ALUs have stages.
+class RunClock {
+public:
+  RunClock(const CoreIssue &core, int parts);
+
+  int soonest() const { return cycle + issued / core->width; } // the first cycle with a slot
+  // The cycle of its first micro-op, or, if that is later, the one its unit does it in, were it next.
+  int start(const RunInstruction &i) const;
+  void issue(const RunInstruction &i);
+  int end() const { return ended; } // the cycle all those issued have ended in
+
+private:
+  enum Pipes { kAlus, kIntegers };
+  bool full(MirKind kind) const;                         // whether this cycle has no slot for a micro-op more
+  void go(MirKind kind, int from);                       // on to the first cycle from `from` on with a slot
+  void take(MirKind kind, int from);                     // a micro-op there
+  void take(Pipes of, MirKind kind, int from, int stages); // and with one of these units, which it ends in; 0: only its
+                                                           // slot
+  int freeFrom(Pipes of, int from);                      // the first cycle from `from` on one of them takes a micro-op
+  bool configured(const MirConfiguration &asks) const;   // whether it needs no vsetvli
+  void configure(const MirInstruction &i);               // what it needs before its first micro-op
+  int ready(const RunInstruction &i, int microOp) const; // the first cycle with all this one reads
+  int waits(const RunInstruction &i) const; // the first cycle from which it goes without a gap, but for slots taken
+  int does(const RunInstruction &i) const;  // the first cycle its unit does it in
+  void tell(const RunInstruction &i); // its unit, in this cycle
+
+  const CoreIssue *core;
+  int cycle = 0, issued = 0, ended = 0; // this cycle, the micro-ops in it
+  std::array<int, 4> taken = {};        // of them of each kind
+  std::array<std::vector<CorePipe>, 2> pipes;
+  std::array<int, 2> free = {};         // the first cycle, none before this one, that one of each takes a micro-op
+  MirConfiguration configuration;
+  std::array<int, kVectors> vectors = {};   // the cycle each register is ready
+  // (a register, or who gave its unit data; the cycle it is ready), of those not ready long since
+  std::vector<std::pair<int, int>> scalars, data;
+  std::vector<double> parts;  // of the units: the time each is free
+};
+
+// Puts `run`, instructions that nothing between them keeps in place, in the order the core is through with them
+// soonest, `clock` before the first of them: returns their positions, `clock` behind the last.
+std::vector<int> orderRun(const std::vector<RunInstruction> &run, const CoreIssue &core, RunClock &clock);
 
 } // namespace pytorchsim
 

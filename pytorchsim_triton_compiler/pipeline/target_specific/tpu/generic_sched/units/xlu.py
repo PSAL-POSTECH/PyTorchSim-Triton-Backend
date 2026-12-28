@@ -39,7 +39,7 @@ Ops: the dialect's (xlu.push / push_reduce / pop / set_pattern, which to_vcix en
 instructions a kernel states through the generic call: xlu_push sf.vc.iv 3 and xlu_pop sf.vc.v.i 1 (Encodings), whose
 push carries its operation in the field at 19:15 as the model reads it (xlu.hpp, cp::rs1), where the dialect's push
 carries its mode (to_vcix.XLU_FIELDS gives the same field). The generic call has no ivv form: set_pattern and
-push_reduce, sf.vc.ivv 3 and 2, are met as instructions only behind llc.
+push_reduce, sf.vc.ivv 3 and 2, are met as instructions only behind llc (allocated_units).
 
 State machine: per unit, (open tile: its pushes, element count, kind; closed results not yet popped; slots left of
 the last result; whether they survive a push). Each op's step is the model's -- its faults included: check_fields()

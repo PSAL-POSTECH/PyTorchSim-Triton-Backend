@@ -39,6 +39,8 @@ import functools
 from collections import namedtuple
 
 QUEUE, DELAY, REGISTERS, ARRAYS = "tpu_mxu_queue_entries", "tpu_mxu_delay_cycles", "tpu_mxu_registers", "tpu_mxu_units"
+SLOTS = "tpu_mxu_issue_slots"           # pushes a cycle, over the arrays
+PUSH_CYCLES, XPOSE_PUSH_CYCLES, POP_CYCLES = "tpu_mxu_push_cycles", "tpu_mxu_xpose_push_cycles", "tpu_mxu_pop_cycles"
 MACS = "tpu_mxu_macs_per_pe"            # {member: multiply-accumulates a processing element does a cycle}
 FORMAT, INT8, E5M2 = 0x3, 1, 0x10       # mxu.hpp FORMAT, INT8; to_vcix.E5M2_RD carried in the op's format
 FP8 = 2                                 # mxu.hpp FP8: the format of the 8-bit floats
@@ -221,6 +223,33 @@ def _delay(v, c):
     return c.key(DELAY) + _into(v, c)
 
 
+def _starts(op, role, c):
+    """The unit starts its instructions in their order: an array one of its weights, one of its inputs and a vpop a
+    cycle, all arrays tpu_mxu_issue_slots of the first two kinds; a vpop with `add` is one of the next array too. A
+    vmatpush holds back the array's next by the cycles its registers take to stand in it, a vmatmul that latches it by
+    one less; a vpop the array's next (mxu.hpp start())."""
+    v = c.read(_view, op)
+    out = {"order": (0, 0)}
+    if role == "pop":
+        held = max(1, _hold(POP_CYCLES, v, c))
+        return out | {("pop", a): (held, 0) for a in range(v.array, v.array + 1 + v.add)}
+    out |= {("inputs" if v.op == _MATMUL or v.input else "weights", v.array): (1, 0), "push": (1 / c.key(SLOTS), 0)}
+    if v.op == _PUSH:
+        out["staged", v.array] = (_hold(XPOSE_PUSH_CYCLES if v.xpose else PUSH_CYCLES, v, c), 0)
+    elif v.op == _MATMUL and v.latch:
+        out["staged", v.array] = (0, 1)
+    return out
+
+
+def _hold(key, v, c):
+    """The cycles a vmatpush or a vpop holds back its array's next: `key`'s of its format, a register."""
+    cycles = c.keys().get(key)
+    if not isinstance(cycles, dict):
+        return 0
+    formats = ("f32", "int32") if v.op == _POP else ("f32", "int8", "fp8", "bf16")
+    return int(cycles.get(formats[v.format & FORMAT], 0)) * -(-_vl(v, "the vl of %s" % v.name) * 32 // c.vlen_bits)
+
+
 def _guard_start(c):
     """Each array's operand state (mxu.hpp State): per operand (weights, inputs) what its vmatprep holds (None: not
     held; else (rows or "?" when not a constant, kind)), whether a vmatpush has staged weights, whether a latch made
@@ -370,6 +399,7 @@ def declare(g):
         "resources": lambda c, sizes: _resources(c),
         "start": start2,
         "step": step2,
+        "starts": _starts,
         # the pushes share the input side (the queues' tails, the operand state), the pops the output side
         "cells": unitkit.FIFO_CELLS,
         # a vmatmul the fresh array refuses (no vmatprep held, nothing latched) is taken once they came before it

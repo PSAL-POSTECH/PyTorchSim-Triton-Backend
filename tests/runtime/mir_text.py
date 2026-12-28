@@ -117,9 +117,14 @@ def matmul(of, array=0, cfg=CFG):
     return _matrix(0, of, 7, array, cfg)
 
 
-def product(to):
+def product(to, array=0):
     """A vpop of the lower columns."""
-    return f"renamable $v{to}m2 = PseudoSF_VC_V_I_SE_M2 2, 0, 0, {CFG}, {STATE}"
+    return f"renamable $v{to}m2 = PseudoSF_VC_V_I_SE_M2 2, {array}, 0, {CFG}, {STATE}"
+
+
+def lane_index(to):
+    """The lanes' numbers, which the Misc unit makes of nothing it holds."""
+    return f"renamable $v{to}m2 = PseudoSF_VC_V_I_M2 0, 0, 0, {CFG}"
 
 
 def spill(of, slot, registers=2):
