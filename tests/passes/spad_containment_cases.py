@@ -152,6 +152,29 @@ def a_transfers_footprint_is_the_dmas_own_walk_of_its_descriptor():
     assert got == [("transfer", 64, 192, 128)], got
 
 
+def a_gathers_span_holds_its_indices_only_where_they_lie_in_its_tiles_buffer():
+    """Breaks if the bytes an op touches of a buffer leave out one of its accesses there, or take in one elsewhere."""
+    from pytorchsim_triton_compiler.pipeline.common.verify_scratchpad_containment import Ranges, get_span
+    from pytorchsim_triton_compiler.support.ir_utils import funcs, walk
+    window = "memref<8xi64, strided<[16]>, 1>"
+    allocs = [("t", "memref<8x16xi64, 1>"), ("i", "memref<8xi64, 1>")]
+    for indices, ty, spans in (("%i", "memref<8xi64, 1>", [(64, 96), (0, 8)]), ("%w", window, [(0, 96), None])):
+        body = (f"    %c8 = arith.constant 8 : index\n    %w = memref.reinterpret_cast %t to offset: [0], sizes: [8], "
+                f"strides: [16] : memref<8x16xi64, 1> to {window}\n"
+                f'    "pytorchsim.transfer"(%x, %c0, %t, %c8, %c0, {indices}) <{{async = true, direction = '
+                f"#pytorchsim<direction load>, dram_arg = 0 : i64, dram_strides = [0, 1], gather_dim = 0 : i64, "
+                f"offset_stride = 16 : i64, chunk_sizes = [8, 4], "
+                f"operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 1, 0, 0, 0, 0>}}> : "
+                f"(memref<65536xi64>, index, memref<8x16xi64, 1>, index, index, {ty}) -> ()")
+        with _ctx(), ir.Location.unknown():
+            module = ir.Module.parse(_func("%x: memref<65536xi64>", body, allocs))
+            func = funcs(module)[0]
+            buffers = [op.results[0] for op in walk(func) if op.name == "memref.alloc"]
+            gather = next(op for op in walk(func) if op.name == pytorchsim.TransferOp.OPERATION_NAME)
+            got = [get_span(gather, b, Ranges(func), T.vector_lanes) for b in buffers]
+            assert got == spans, (indices, got, spans)
+
+
 def an_op_that_states_nothing_or_lets_the_address_go_is_unknown_never_dropped():
     """A call, an unregistered op (no MemoryEffectOpInterface), and a pointer taken out of the buffer
     (Pure, no effect on it, no view) each reach the buffer in a way no index states: counted unknown.
@@ -262,6 +285,7 @@ CASES = [a_vector_past_its_lanes_share_is_refused_whatever_follows_it,
          an_index_known_only_at_run_time_is_unknown_never_refused,
          a_bank_view_describing_bytes_past_the_slot_is_refused_before_anything_reads_it,
          a_transfers_footprint_is_the_dmas_own_walk_of_its_descriptor,
+         a_gathers_span_holds_its_indices_only_where_they_lie_in_its_tiles_buffer,
          an_op_that_states_nothing_or_lets_the_address_go_is_unknown_never_dropped,
          a_masked_access_moves_what_its_mask_says_so_it_is_unknown_not_refused,
          the_footprint_walks_the_descriptor_the_encoder_packs,
