@@ -180,6 +180,7 @@ PASS  tests/cases/mechanism/mask/mask_i1_buffer_two_widths.py        0
 PASS  tests/cases/mechanism/mask/mask_integer_and_is_no_range.py     0
 PASS  tests/cases/mechanism/mask/mask_loaded_mask_before_the_tensor.py 0
 PASS  tests/cases/mechanism/mask/mask_loaded_mask_two_axes_before_the_tensor.py refused by design -- an element-masked box of two moving axes that starts before its tensor: no exact
+PASS  tests/cases/mechanism/mask/mask_low_of_a_tile_past_its_buffer.py 0
 PASS  tests/cases/mechanism/mask/mask_m_tail_subtile_store.py        0
 PASS  tests/cases/mechanism/mask/mask_negative_offset.py             0
 PASS  tests/cases/mechanism/mask/mask_numel_mask_that_never_cuts.py  0
@@ -195,6 +196,7 @@ PASS  tests/cases/mechanism/mask/mask_padded_rows_partial_lanes.py   1.52588e-05
 PASS  tests/cases/mechanism/mask/mask_padded_sum_of_ones_past_the_mask.py 3.05176e-05
 PASS  tests/cases/mechanism/mask/mask_parity_predicated_pair_loads.py 0
 PASS  tests/cases/mechanism/mask/mask_periodic_remainder_halves.py   0
+PASS  tests/cases/mechanism/mask/mask_picks_one_of_four_lanes_an_address.py 0 0
 PASS  tests/cases/mechanism/mask/mask_quotient_bound_past_its_width.py 0
 PASS  tests/cases/mechanism/mask/mask_quotient_negative_divisor.py   0
 PASS  tests/cases/mechanism/mask/mask_quotient_ranges_on_slice_offsets.py 0
@@ -223,6 +225,7 @@ PASS  tests/cases/mechanism/mask/mask_tog_piece_starts_at_the_clamp_low.py not e
 PASS  tests/cases/mechanism/mask/mask_tog_runtime_low_from_a_scalar.py not exercised -- this file pins the togcheck stage, which this run did not reach (--tog)
 PASS  tests/cases/mechanism/mask/mask_tog_runtime_low_from_the_program_id.py not exercised -- this file pins the togcheck stage, which this run did not reach (--tog)
 PASS  tests/cases/mechanism/mask/mask_tog_store_starts_at_the_clamp_low.py not exercised -- this file pins the togcheck stage, which this run did not reach (--tog)
+PASS  tests/cases/mechanism/mask/mask_two_ends_across_a_wrap.py      0 0
 PASS  tests/cases/mechanism/mask/mask_unit_axis_last_bare_mention.py 4.76837e-07
 PASS  tests/cases/mechanism/mask/mask_unparsed_to_gather.py          0
 PASS  tests/cases/mechanism/mask/mask_unsigned_index_below_zero.py   0 0 0 0 0

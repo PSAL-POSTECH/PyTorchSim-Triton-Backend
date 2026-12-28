@@ -142,6 +142,7 @@ PASS  tests/cases/mechanism/mask/mask_gs_stride0_scalar_dim.py       0 0
 PASS  tests/cases/mechanism/mask/mask_i16_and_is_not_a_true_term.py  0
 PASS  tests/cases/mechanism/mask/mask_i1_buffer_two_widths.py        0
 PASS  tests/cases/mechanism/mask/mask_integer_and_is_no_range.py     0
+PASS  tests/cases/mechanism/mask/mask_low_of_a_tile_past_its_buffer.py 0
 PASS  tests/cases/mechanism/mask/mask_negative_offset.py             0
 PASS  tests/cases/mechanism/mask/mask_of_40_elements_kept_for_two_selects.py 0 0
 PASS  tests/cases/mechanism/mask/mask_one_condition_beside_a_loaded_mask.py 0 0
@@ -155,6 +156,7 @@ PASS  tests/cases/mechanism/mask/mask_padded_rows_partial_lanes.py   1.52588e-05
 PASS  tests/cases/mechanism/mask/mask_padded_sum_of_ones_past_the_mask.py 4.57764e-05
 PASS  tests/cases/mechanism/mask/mask_parity_predicated_pair_loads.py 0
 PASS  tests/cases/mechanism/mask/mask_periodic_remainder_halves.py   0
+PASS  tests/cases/mechanism/mask/mask_picks_one_of_four_lanes_an_address.py 0 0
 PASS  tests/cases/mechanism/mask/mask_quotient_bound_past_its_width.py 0
 PASS  tests/cases/mechanism/mask/mask_quotient_negative_divisor.py   0
 PASS  tests/cases/mechanism/mask/mask_quotient_unsigned_div_signed_compare.py 0
@@ -170,6 +172,7 @@ PASS  tests/cases/mechanism/mask/mask_store_aliases_refuses_rmw.py   0
 PASS  tests/cases/mechanism/mask/mask_store_rmw_keeps_the_destination.py 0
 PASS  tests/cases/mechanism/mask/mask_structured_dims.py             0
 PASS  tests/cases/mechanism/mask/mask_tail_row_address_out_of_range.py 4.29153e-06
+PASS  tests/cases/mechanism/mask/mask_two_ends_across_a_wrap.py      0 0
 PASS  tests/cases/mechanism/mask/mask_unit_axis_last_bare_mention.py 4.76837e-07
 PASS  tests/cases/mechanism/mask/mask_unparsed_to_gather.py          0
 PASS  tests/cases/mechanism/mask/mask_unsigned_index_below_zero.py   0 0 0 0 0

@@ -231,9 +231,9 @@ def _fold_the_argument_into_the_subview(load_op, arg_numels, grid):
     fits = low + -(-(numel - first) // dstride[axis])
     if first < 0 or not low < fits < high:
         return False
-    ends = list(int_array(load_op.attributes["static_mask_dims"]))
-    ends[axis] = fits
-    load_op.attributes["static_mask_dims"] = DenseI64ArrayAttr.get(ends)
+    dims = list(int_array(load_op.attributes["static_mask_dims"]))
+    dims[axis] = fits - low
+    load_op.attributes["static_mask_dims"] = DenseI64ArrayAttr.get(dims)
     return True
 
 
@@ -390,8 +390,10 @@ def _rewrite_store_elem_mask(arg_numels, tensor_args, store_op, loc):
         for one_wrap in wraps:
             keep = {n: store_op.attributes[n] for n in _MASK_SUBVIEW if n in store_op.attributes}
             if one_wrap:
-                keep = {"static_mask_dims": _get_wrap_attr(store_op, "static_mask_dims", sizes, one_wrap, 1),
-                        "static_mask_lows": _get_wrap_attr(store_op, "static_mask_lows", sizes, one_wrap, 0)}
+                keep = {"static_mask_dims": _get_wrap_attr(store_op, "static_mask_dims", sizes,
+                                                           {d: high - low for d, (low, high) in one_wrap.items()}),
+                        "static_mask_lows": _get_wrap_attr(store_op, "static_mask_lows", [0] * len(sizes),
+                                                           {d: low for d, (low, _) in one_wrap.items()})}
             held = Operation.create(
                 "tts.load", results=[value.type], operands=ops[:seg[0]] + subview,
                 attributes=dict({"operandSegmentSizes": DenseI32ArrayAttr.get(
@@ -442,13 +444,13 @@ def _get_wraps(sizes, strides, wrap, window):
             for combo in itertools.product(*[c for _, c in runs])]
 
 
-def _get_wrap_attr(access_op, attr, sizes, one_wrap, end):
-    """`attr` with the wrap's axes replaced by its (low, high)[`end`]; the others keep what the access said."""
+def _get_wrap_attr(access_op, attr, whole, of_wrap):
+    """`attr` with the wrap's axes as `of_wrap` says them; the others keep what the access said, or `whole`."""
     from mlir.ir import DenseI64ArrayAttr
     old = int_array(access_op.attributes[attr]) if attr in access_op.attributes else []
-    if len(old) != len(sizes):
-        old = list(sizes) if end else [0] * len(sizes)
-    return DenseI64ArrayAttr.get([one_wrap[d][end] if d in one_wrap else v for d, v in enumerate(old)])
+    if len(old) != len(whole):
+        old = whole
+    return DenseI64ArrayAttr.get([of_wrap.get(d, v) for d, v in enumerate(old)])
 
 
 def _get_tile_bounds(sizes, strides, offsets, wrap, base):
@@ -515,18 +517,14 @@ def _get_wraps_past_the_mask(access_op, sizes, strides, offsets, wrap, wdims):
     wider than H * D)."""
     if "static_mask_dims" not in access_op.attributes:
         return set()
-    hi = int_array(access_op.attributes["static_mask_dims"])
-    lo = (int_array(access_op.attributes["static_mask_lows"])
-          if "static_mask_lows" in access_op.attributes else [0] * len(hi))
-    if len(hi) != len(sizes) or len(lo) != len(sizes):
-        return set()
-    past = set()
+    window, past = get_mask_window(access_op, sizes), set()
     for d in wdims:
         n, st = const_int(sizes[d]), const_int(strides[d])
         W, o = const_int(wrap[d]), const_int(offsets[d])
-        if None in (n, st, W, o) or W <= 0 or st < 0 or KDYN in (lo[d], hi[d]):
+        low, high = window[d]
+        if None in (n, st, W, o) or W <= 0 or st < 0 or KDYN in (low, high):
             continue
-        first, last = max(lo[d], 0), min(hi[d], n) - 1
+        first, last = max(low, 0), min(high, n) - 1
         if first <= last and 0 <= o + first * st and o + last * st < W:
             past.add(d)
     return past
