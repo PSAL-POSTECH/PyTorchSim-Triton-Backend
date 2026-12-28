@@ -414,6 +414,7 @@ PASS  tests/cases/mechanism/reduce/reduce_general_over_loop_partials.py 0 1.9073
 PASS  tests/cases/mechanism/reduce/reduce_global_over_both_axes.py   3.72529e-09
 PASS  tests/cases/mechanism/reduce/reduce_half_sum.py                0
 PASS  tests/cases/mechanism/reduce/reduce_i1_any_or.py               0
+PASS  tests/cases/mechanism/reduce/reduce_in_one_arm_of_a_branch.py  9.53674e-07 0
 PASS  tests/cases/mechanism/reduce/reduce_int_across_lanes_negative.py 0 0
 PASS  tests/cases/mechanism/reduce/reduce_lane_broadcast_across_loop.py 2.28882e-05
 PASS  tests/cases/mechanism/reduce/reduce_lane_wrapped_padding_is_cut.py 2.23517e-08  [1 UNIFORM]

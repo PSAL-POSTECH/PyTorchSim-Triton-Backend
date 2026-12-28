@@ -88,8 +88,32 @@ def a_reduce_stays_out_of_an_op_nothing_else_bounds_its_dim_in():
     assert [o.name for o in walk(func) if o.name.startswith("linalg.r")] == ["linalg.reduce"], "the reduce is gone"
 
 
+REDUCE_IN_AN_ARM = (f"func.func @f(%x: {T}, %z: {ROW}, %c: i1) -> ({ROW}, {T}) {{\n"
+                    f"  %e = tensor.empty() : {T}\n"
+                    + _generic("%p", "%x", "%e", "%s = arith.negf %a : f32")
+                    + f"""  %r = scf.if %c -> ({ROW}) {{
+    %t = linalg.reduce {{ arith.addf }} ins(%p : {T}) outs(%z : {ROW}) dimensions = [1]
+    scf.yield %t : {ROW}
+  }} else {{
+    scf.yield %z : {ROW}
+  }}
+  return %r, %p : {ROW}, {T}
+}}
+""")
+
+
+@_case
+def a_tile_read_behind_the_branch_too_stays_out_of_a_reduce_in_its_arm():
+    """The search for the reader's place among the ops of the arm ended past the module, and the process with it."""
+    m = ir.Module.parse(REDUCE_IN_AN_ARM)
+    func = [o for o in walk(m.operation) if o.name == "func.func"][0]
+    fuse_elementwise_ops._rewrite_readers_into_producers(func)
+    assert [o.name for o in walk(func) if o.name.startswith("linalg.r")] == ["linalg.reduce"], "the reduce is gone"
+
+
 CASES = [two_elementwise_readers_join_in_the_order_of_the_tiles_uses,
-         a_reduce_stays_out_of_an_op_nothing_else_bounds_its_dim_in]
+         a_reduce_stays_out_of_an_op_nothing_else_bounds_its_dim_in,
+         a_tile_read_behind_the_branch_too_stays_out_of_a_reduce_in_its_arm]
 
 
 def main():

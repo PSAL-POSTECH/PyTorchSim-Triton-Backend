@@ -502,11 +502,12 @@ def _walks(maps, dim):
 
 
 def _after_or_at(user, anchor):
-    """`user`, or the op of `anchor`'s block that holds it, is `anchor` or comes after it."""
-    o = user.operation
-    while o is not None and o.block != anchor.operation.block:
+    """`user`, or the op of `anchor`'s block that holds it, is `anchor` or comes after it; false where no op of that
+    block holds it, as when `anchor` is in an arm and `user` behind the branch."""
+    o, block = user.operation, anchor.operation.block
+    while o.name != "func.func" and o.block != block:
         o = o.parent
-    return o is not None and (o == anchor.operation or anchor.operation.is_before_in_block(o))
+    return o.name != "func.func" and (o == anchor.operation or anchor.operation.is_before_in_block(o))
 
 
 def _is_empty(v):
