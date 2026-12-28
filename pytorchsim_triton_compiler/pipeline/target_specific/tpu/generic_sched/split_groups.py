@@ -69,7 +69,7 @@ def run(module, vlen, issue):
     return count
 
 
-def _get_vector(v):
+def get_vector(v):
     """(elements, element type) of a vector of one fixed dimension, else None."""
     if not isinstance(v.type, ir.VectorType):
         return None
@@ -93,9 +93,9 @@ class _Cut:
             if n:
                 self.cut(op, n)
             elif op.name == "arith.bitcast" and op.operands[0] in self.parts:
-                element = _get_vector(op.results[0])[1]
+                element = get_vector(op.results[0])[1]
                 self.parts[op.results[0]] = [
-                    self.make(op.name, [p], ir.VectorType.get([_get_vector(p)[0]], element))
+                    self.make(op.name, [p], ir.VectorType.get([get_vector(p)[0]], element))
                     for p in self.parts[op.operands[0]]]
             else:
                 for i, v in enumerate(op.operands):
@@ -115,7 +115,7 @@ class _Cut:
         (a conversion counted where it is wider), holds a mask or another form of vector, is one instruction with the
         select that reads it, or its parts could not be joined two by two."""
         most = self.most.get(op.name)
-        types = [_get_vector(v) for v in (*op.operands, *op.results) if isinstance(v.type, ir.VectorType)]
+        types = [get_vector(v) for v in (*op.operands, *op.results) if isinstance(v.type, ir.VectorType)]
         if not most or not types or None in types or self.takes_a_mask(op):
             return None
         n, bits = types[0][0], [elem_bits(e) for _, e in types]
@@ -140,14 +140,14 @@ class _Cut:
         return m == ir.AffineMap.get_minor_identity(m.n_dims, 1)
 
     def cut(self, op, per):
-        n = _get_vector(op.results[0] if len(op.results) else op.operands[0])[0]
+        n = get_vector(op.results[0] if len(op.results) else op.operands[0])[0]
         attrs = attrs_of(op)
         self.count[op.name] = self.count.get(op.name, 0) + 1
         parts = []
         for at in range(0, n, per):
             operands, moved = self.move(op, at) if op.name in LOADS | STORES else (list(op.operands), {})
             operands = [self.get(v, at, per) if isinstance(v.type, ir.VectorType) else v for v in operands]
-            types = [ir.VectorType.get([per], _get_vector(r)[1]) for r in op.results]
+            types = [ir.VectorType.get([per], get_vector(r)[1]) for r in op.results]
             if op.name in ARITHMETIC:
                 parts.append(self.make(op.name, operands, types[0], attrs))
             else:
@@ -177,7 +177,7 @@ class _Cut:
 
     def get(self, v, at, n):
         """The elements [at, at + n) of `v`, in registers of their own."""
-        whole, element = _get_vector(v)
+        whole, element = get_vector(v)
         if v in self.parts:
             size = whole // len(self.parts[v])
             if n < size:
@@ -194,8 +194,8 @@ class _Cut:
         if op is not None and op.name == "arith.bitcast":
             return self.make(op.name, [self.get(op.operands[0], at, n)], ty)
         copied = self.get_copied(op, element) if op is not None else None
-        if copied is not None and n % _get_vector(copied)[0] == 0:
-            return self.join([copied] * (n // _get_vector(copied)[0]))
+        if copied is not None and n % get_vector(copied)[0] == 0:
+            return self.join([copied] * (n // get_vector(copied)[0]))
         mask = {"mask": ir.DenseI64ArrayAttr.get(list(range(at, at + n)))}
         return self.make("vector.shuffle", [v, v], ty, dict(mask, **self.mark(at, element)))
 
@@ -225,7 +225,7 @@ class _Cut:
         """`parts` in one register group: neighbours joined two by two. A part joined to itself is a copy, which moves
         data."""
         while len(parts) > 1:
-            n, element = _get_vector(parts[0])
+            n, element = get_vector(parts[0])
             ty = ir.VectorType.get([2 * n], element)
             mask = {"mask": ir.DenseI64ArrayAttr.get(list(range(2 * n)))}
             parts = [self.make("vector.shuffle", [a, b], ty, mask if a == b else dict(mask, **self.mark(n, element)))

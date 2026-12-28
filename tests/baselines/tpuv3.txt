@@ -220,6 +220,7 @@ PASS  tests/cases/mechanism/ops/ops_atomics_refused.py               refused by 
 PASS  tests/cases/mechanism/ops/ops_bf16_convert_elementwise.py      0
 PASS  tests/cases/mechanism/ops/ops_bf16_matmul.py                   0
 PASS  tests/cases/mechanism/ops/ops_bf16_matmul_short_tiles.py       3.8147e-06
+PASS  tests/cases/mechanism/ops/ops_bf16_products_added.py           0 0
 PASS  tests/cases/mechanism/ops/ops_bf16_store_gemm.py               0
 PASS  tests/cases/mechanism/ops/ops_cumsum.py                        7.15256e-07 0 1.19209e-07
 PASS  tests/cases/mechanism/ops/ops_cumsum_bool_promoted.py          0  [6 UNIFORM]
