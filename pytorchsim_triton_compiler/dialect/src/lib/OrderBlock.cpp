@@ -1945,8 +1945,8 @@ Ops Ordering::withNonInstructions(const Ops &real) const {
 //
 //   fewRegisters    the calendar's order kept for the ops that make no register value (pushes, stores, transfers: what the block is
 //                   for), every other op right before the first of them that needs it, and an op, or a run of ops each the only reader
-//                   of the one before, that ends with no more registers held than it began with as soon as its operands are there. A
-//                   value then lives from its reader's need, not from its own;
+//                   of the one before, that ends with no more registers held than it began with as soon as it can be done, with what it
+//                   needs. A value then lives from its reader's need, not from its own;
 //   within          that order issued on the calendar cycle by cycle, as the core issues: in order. A cycle nothing can be issued in
 //                   is given to a later op whose operands are there, when the registers of every op it passes leave room for what it
 //                   makes (less what it is the last to read). So a value is made early exactly as far as registers are free for it,
@@ -2081,41 +2081,94 @@ Ops Ordering::fewRegisters(const Ops &order) const {
     left[x] = g.readers[x].size();
     done[x] = !g.node[x];
     if (g.node[x])
-      free[x] = ops[x].kind == OpKind::Value && !ops[x].registers &&
+      free[x] = ops[x].kind == OpKind::Value && !ops[x].registers && !ops[x].boundary &&
                 std::all_of(g.in[x].begin(), g.in[x].end(), [&](const Edge &e) { return free[e.op]; });
   }
-  Ops result, run;
+  // chain: the last op of x, its only reader, that one's only reader .. . What x makes is held past every run that ends with an op e when
+  // one of its readers stands behind e (far: the last one) or leads to nothing as far as e (low: the least of where they lead).
+  std::vector<int> chain(n), far(n), low(n, n), leads(n);
+  for (int x = n; x--;) {
+    chain[x] = far[x] = leads[x] = x;
+    for (const To &s : g.out[x])
+      leads[x] = std::max(leads[x], leads[s.op]);
+    for (int s : g.readers[x]) {
+      far[x] = std::max(far[x], s);
+      low[x] = std::min(low[x], leads[s]);
+    }
+    if (g.escapes[x])
+      far[x] = n;
+    else if (g.readers[x].size() == 1)
+      chain[x] = chain[far[x]];
+  }
+  Ops result, run, needed;
   result.reserve(order.size());
   Marks inRun(n);
-  auto ready = [&](int x) {
-    return !ops[x].boundary && std::all_of(g.in[x].begin(), g.in[x].end(), [&](const Edge &e) {
-      return done[e.op] || free[e.op] || inRun.has(e.op);
-    });
+  int live = 0;           // the registers held for the readers still to come: the most a run can free
+  int more = 0;           // the registers held more once `run` is emitted
+  int last = 0, kept = 0; // the last op `run` can come to; the registers it holds past that one
+  std::vector<int> awaits(n, -1); // the unit's op, transfer or wait that last kept each op out of a run: while it does, it needs no walk
+  // x added to `run` behind all it needs that is not emitted yet; false when it is a boundary, or needs a unit's op, a transfer or a wait,
+  // which have an order of their own, and when `run` keeps more registers than it can free, whatever is added yet.
+  auto join = [&](int x) {
+    if (ops[x].boundary || (awaits[x] >= 0 && !done[awaits[x]] && !inRun.has(awaits[x])))
+      return false;
+    needed.assign(1, x);
+    inRun.add(x);
+    for (size_t k = 0; k < needed.size(); ++k) {
+      if (int y = needed[k]; far[y] > last || low[y] < last)
+        kept += held[y];
+      if (kept > live)
+        return false;
+      for (const Edge &e : g.in[needed[k]]) {
+        int p = e.op;
+        if (done[p] || free[p] || inRun.has(p))
+          continue;
+        if (ops[p].unit >= 0 || ops[p].async || ops[p].settles || ops[p].boundary) {
+          awaits[x] = p;
+          return false;
+        }
+        inRun.add(p);
+        needed.push_back(p);
+      }
+    }
+    std::sort(needed.begin(), needed.end());
+    for (int y : needed) {
+      run.push_back(y);
+      if (left[y] || g.escapes[y])
+        more += held[y];
+      for (int p : g.reads[y])
+        if (!--left[p] && !g.escapes[p])
+          more -= held[p];
+    }
+    return true;
   };
-  // `run` filled with x, its only reader, that one's only reader .. up to the first after which no more registers are held than before
-  // x; false when an op that is not ready, or has several readers, comes first.
+  // `run` filled with x, its only reader, that one's only reader .., each behind what it needs, up to the first after which no more
+  // registers are held than before; false when one that cannot be done yet, or has several readers, comes first.
   auto settlingRun = [&](int x) {
     run.clear();
     inRun.clear();
-    for (int more = 0;;) {
-      more += held[x];
-      for (int p : g.reads[x])
-        if ((left[p] == 1 && !g.escapes[p]) || inRun.has(p))
-          more -= held[p];
-      run.push_back(x);
-      inRun.add(x);
-      if (more <= 0)
-        return true;
-      if (g.readers[x].size() != 1 || g.escapes[x] || done[g.readers[x][0]] || !ready(g.readers[x][0]))
-        return false;
+    more = kept = 0;
+    last = chain[x];
+    bool settles = false;
+    while (join(x)) {
+      settles = more <= 0;
+      if (settles || g.readers[x].size() != 1 || g.escapes[x])
+        break;
       x = g.readers[x][0];
     }
+    for (int y : run)
+      for (int p : g.reads[y])
+        ++left[p];
+    return settles;
   };
   auto emit = [&](int x) {
     done[x] = true;
     result.push_back(x);
+    if (left[x] && !g.escapes[x])
+      live += held[x];
     for (int p : g.reads[x])
-      --left[p];
+      if (!--left[p] && !g.escapes[p])
+        live -= held[p];
   };
   auto byPosition = [&](int a, int b) { return pos[a] < pos[b]; };
   struct Level {
@@ -2173,8 +2226,7 @@ Ops Ordering::fewRegisters(const Ops &order) const {
             add(s);
       std::sort(near.begin(), near.end(), byPosition);
       for (int s : near) {
-        inRun.clear();
-        if (done[s] || !ready(s) ||
+        if (done[s] ||
             std::none_of(g.reads[s].begin(), g.reads[s].end(), [&](int p) { return held[p]; }))
           continue;
         if (settlingRun(s)) {
