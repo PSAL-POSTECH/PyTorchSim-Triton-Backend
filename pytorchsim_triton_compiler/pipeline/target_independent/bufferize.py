@@ -265,10 +265,11 @@ class _YieldedTiles:
     that buffer: the next op to write there would wait for the transfer. Then the op that makes a yielded value makes
     it in the tile it has to end in, where nothing needs what that holds, and the rest is copied there at the end of
     the block.
-    `tile_of`: the tile of each result of a branch. `placed`: (op, slot) of each op that stays in the tile it takes."""
+    `tile_of`: the tile of each result of a branch. `placed`: (op, slot) of each op that stays in the tile it takes.
+    `carried`: (its terminator, the tile of each value that yields) of each body of a loop."""
 
     def __init__(self):
-        self.tile_of, self.placed = {}, []
+        self.tile_of, self.placed, self.carried = {}, [], []
 
     def rewrite(self, func):
         writes = [(r, op, *_get_init(op, n)) for op in walk(func.operation) for n, r in enumerate(op.results)]
@@ -283,6 +284,8 @@ class _YieldedTiles:
         self.rewrite_block(func.operation.regions[0].blocks[0], [])
         for op, slot in self.placed:
             self.rewrite_to_write_where_it_reads(op, slot)
+        for last, tiles in self.carried:
+            _rewrite_to_yield_in_tiles(last, tiles)
 
     def rewrite_to_take_free_tile(self, op, slot, reads_init):
         """The tile `op` writes over in its operand `slot`: the one it takes, or one of its own, a copy where `op` reads
@@ -323,6 +326,8 @@ class _YieldedTiles:
                     last.operands[j] = held
             last.operands[k] = _build_copy_in(last.operands[k], tiles[k], last)
             to_copy.remove(k)
+        if op_of(block.owner).name in _LOOPS:
+            self.carried.append((last, tiles))
 
     def build_tiles_of_arms(self, cond, last, tiles):
         """The tile both arms of the branch `cond` leave each of its tensor results in: the one of `tiles` the result
@@ -524,6 +529,17 @@ def _build_copy_in(v, tile, before):
                                 operands=[v, tile]).results[0]
 
 
+def _rewrite_to_yield_in_tiles(last, tiles):
+    """What the terminator `last` of a loop's body yields, where that is in its tile, as a copy into that very tile, one
+    canonicalize drops: the type of its buffer is then that of the tile. One-shot-bufferize would look for it back from
+    the value, in both arms of each branch, and so twice as long with each. It refuses such a copy where it cannot tell
+    from the first that the two are one buffer."""
+    for k, tile in enumerate(tiles):
+        v = last.operands[k]
+        if _is_tensor(v) and v != tile and tile in _get_updated(v, known=True):
+            last.operands[k] = _build_copy_in(v, tile, last)
+
+
 def _build_reshaped_back(tile, reshapes):
     """`tile` in the shape from which `reshapes`, last first, make it: right behind where `tile` is made, since
     one-shot-bufferize takes a reshape for an op that reads."""
@@ -604,8 +620,9 @@ def _get_windows(v):
     return out
 
 
-def _get_updated(v):
-    """`v` and, back from it, each value the ops that make it update in place, in either arm of a branch."""
+def _get_updated(v, known=False):
+    """`v` and, back from it, each value the ops that make it update in place, in either arm of a branch. `known`: each
+    they write over, read or not, as far as one-shot-bufferize can tell from the first: not through a loop."""
     out, todo = [], [v]
     while todo:
         x = todo.pop(0)
@@ -617,7 +634,8 @@ def _get_updated(v):
             todo += [_get_terminator(r.blocks[0]).operands[x.result_number] for r in o.regions]
         elif o is not None:
             slot, reads_init = _get_init(o, x.result_number)
-            todo += [o.operands[slot]] if reads_init else []
+            goes_on = slot is not None and o.name not in _LOOPS if known else reads_init
+            todo += [o.operands[slot]] if goes_on else []
     return out
 
 

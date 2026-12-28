@@ -6,6 +6,7 @@ import os
 import random
 import re
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
@@ -449,10 +450,32 @@ def a_tile_a_branch_hands_on_to_the_next_one_is_still_the_loop_s():
 
 
 def many_branches_in_a_loop_are_settled_in_seconds():
-    """The work does not double with each of them."""
-    body = "".join(_if([f"%v{k + 1}"], "%i_t", _each(f"%w{k}", f"%v{k}"), [f"%w{k}"], "", [f"%v{k}"])
-                   for k in range(16))
-    _check(_func(_load("%a", 1) + _for(["%t"], 3, ["%v0"], ["%a"], body, ["%v16"]), ["%t"]), 1, 0)
+    """The work does not double with each of them. One arm writes, in turns the first and the second: an op, or a loop,
+    which one-shot-bufferize looks through twice."""
+    def branch(k, inner):
+        made = (inner([f"%w{k}"], 2, [f"%p{k}"], [f"%v{k}"], _each(f"%q{k}", f"%p{k}"), [f"%q{k}"]) if inner else
+                _each(f"%w{k}", f"%v{k}"))
+        arms = [(made, [f"%w{k}"]), ("", [f"%v{k}"])]
+        return _if([f"%v{k + 1}"], "%i_t", *arms[k % 2], *arms[k % 2 - 1])
+
+    for loop, (inner, few) in itertools.product(LOOPS, ((None, 12), (_for, 7), (_while, 7))):
+        spent = []
+        for n in (few, 2 * few):
+            text = loop(["%t"], 3, ["%v0"], ["%a"], "".join(branch(k, inner) for k in range(n)), [f"%v{n}"])
+            begin = time.process_time()
+            _check(_func(_load("%a", 1) + text, ["%t"]), 1, 0)
+            spent.append(time.process_time() - begin)
+        assert spent[1] < 40 * spent[0], f"{spent} s for {few} and {n} branches"
+
+
+def a_loop_in_an_arm_goes_on_in_the_tile():
+    """In one arm or in both."""
+    for loop, inner in itertools.product(LOOPS, LOOPS):
+        there, back = (inner([f"%{k}"], 2, [f"%p_{k}"], ["%a"], _each(f"%q_{k}", f"%p_{k}", scale=scale), [f"%q_{k}"])
+                       for k, scale in (("v", 0.5), ("w", -1.0)))
+        for then, yields, other, others in ((there, "%v", "", "%a"), ("", "%a", back, "%w"), (there, "%v", back, "%w")):
+            body = _if(["%a1"], "%i_t", then, [yields], other, [others])
+            _check(_func(_load("%a0", 1) + loop(["%t"], 3, ["%a"], ["%a0"], body, ["%a1"]), ["%t"]), 1, 0)
 
 
 def a_window_of_a_tile_is_updated_where_it_is():
@@ -767,7 +790,8 @@ CASES = [a_tile_read_and_then_loaded_anew_takes_no_other,
          an_arm_yields_a_tile_as_it_was_before_an_op_ahead_wrote_over_it, a_tile_one_arm_alone_loads_is_the_loop_s,
          a_tile_one_arm_goes_on_from_and_the_other_hands_on_keeps_its_value,
          a_tile_a_branch_hands_on_to_the_next_one_is_still_the_loop_s,
-         many_branches_in_a_loop_are_settled_in_seconds, a_window_of_a_tile_is_updated_where_it_is,
+         many_branches_in_a_loop_are_settled_in_seconds, a_loop_in_an_arm_goes_on_in_the_tile,
+         a_window_of_a_tile_is_updated_where_it_is,
          a_part_of_a_tile_moved_to_another_place_of_it_goes_through_another,
          a_tile_read_in_another_order_than_written_is_read_from_another, an_op_makes_two_values_in_two_tiles,
          one_window_of_a_tile_is_added_to_another, a_loaded_tile_yielded_through_an_op_that_copies_it_is_the_loop_s,

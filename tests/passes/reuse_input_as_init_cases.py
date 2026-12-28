@@ -46,7 +46,8 @@ def _run(text, one_shot=False):
     assert m.operation.verify()
     if one_shot:
         bufferize._YieldedTiles().rewrite(next(o for o in walk(m.operation) if o.name == "func.func"))
-        PassManager.parse(bufferize.BUFFERIZE_PIPELINE).run(m.operation)
+        for pipeline in (bufferize.BUFFERIZE_PIPELINE, "builtin.module(canonicalize)"):
+            PassManager.parse(pipeline).run(m.operation)
     return m, [o for o in walk(m.operation) if o.name == "linalg.generic"]
 
 

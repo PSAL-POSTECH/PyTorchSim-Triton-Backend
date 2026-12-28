@@ -65,14 +65,15 @@ def _module(body, outs):
 
 
 def _bufferized(text):
-    """(the fills, the copies) after the pass's steps before one-shot-bufferize, and that."""
+    """(the fills, the copies) after the pass's steps before one-shot-bufferize, that, and the canonicalize behind it."""
     with ir.Context() as ctx, ir.Location.unknown():
         ctx.allow_unregistered_dialects = True
         m = ir.Module.parse(text)
         for f in [o for o in walk(m.operation) if o.name == "func.func"]:
             bufferize._rewrite_generators_per_write(f)
             bufferize._YieldedTiles().rewrite(f)
-        PassManager.parse(bufferize.BUFFERIZE_PIPELINE).run(m.operation)
+        for pipeline in (bufferize.BUFFERIZE_PIPELINE, "builtin.module(canonicalize)"):
+            PassManager.parse(pipeline).run(m.operation)
         assert m.operation.verify()
         ops = list(walk(m.operation))
         fills = [o for o in ops if o.name == "linalg.fill"]
