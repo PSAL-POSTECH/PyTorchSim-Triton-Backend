@@ -1642,7 +1642,9 @@ class Sched:
         with the rest instead of standing as one region in it -- innermost first, replaced by its trips: one that
         holds a unit's instruction, and one that holds none when all its ops touch is buffers they name (order.py):
         one that signals or waits on a semaphore or records a runtime attribute stays, as the loops of the kernel's
-        transfers do (schedule_unit_instructions._open_single_trips)."""
+        transfers do (schedule_unit_instructions._open_single_trips). A loop whose nested ones were unrolled has its
+        invariants hoisted again, and at the end each block its repeats merged: what a nested trip read at its counter
+        is a read at a constant index then."""
         u = self.u
         n = 0
 
@@ -1668,10 +1670,18 @@ class Sched:
                     around.add(getattr(up, "operation", up))
                     up = up.parent
             if not inner:
+                for block in self.sms._driving_blocks(module) if n else ():
+                    self.sms._merge_repeats(block)
                 return n
+            parents = {}
             for loop in reversed(inner):
+                parent = getattr(loop.parent, "operation", loop.parent)
                 self.unroll(loop)
                 n += 1
+                if parent.name == "affine.for":
+                    parents[parent] = None
+            for parent in parents:
+                self.sms._hoist_invariants(parent)
 
     # ---- software pipelining that keeps the loop -----------------------------------------------
     KEPT = "pytorchsim.unit_pipelined"
