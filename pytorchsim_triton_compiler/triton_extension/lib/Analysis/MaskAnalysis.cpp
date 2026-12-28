@@ -1099,6 +1099,16 @@ LogicalResult MaskState::parseCmp(arith::CmpIOp cmpOp, const Location loc,
   if (failed(lhsState.parse(lhsValue, loc, builder)))
     return failure();
 
+  // An unsigned `<` is the signed one from 0 on, for a constant bound that is no negative number itself.
+  const bool isUnsigned = !lhsState.scalar && cmpOp.getPredicate() == arith::CmpIPredicate::ult;
+  if (isUnsigned && rhsState.scalar) {
+    unsigned bits = getElementTypeOrSelf(lhsValue.getType()).getIntOrFloatBitWidth();
+    if (auto bound = getConstantIntValue(rhsState.scalar); bound && !llvm::isUIntN(bits - 1, *bound))
+      return failure();
+  }
+  const bool mayBeNegative =
+      isUnsigned && !(lhsState.start && isNonNegativeMultipleOf(lhsState.start, 1));
+
   int32_t cmpDim = lhsState.scalar && rhsState.scalar ? 0 : -1;
   for (int32_t i = 0; i < lhsState.getRank(); i++) {
     auto dimIntAttr = getIntAttr(lhsState.dims[i]);
@@ -1118,7 +1128,7 @@ LogicalResult MaskState::parseCmp(arith::CmpIOp cmpOp, const Location loc,
   // it admitted sge, but its arms bind as (cmpDim != -1) || (slt) || (ult), so
   // a lower bound with no sized axis has always aborted here; refused instead.
   if (cmpDim == -1 && (cmpOp.getPredicate() == arith::CmpIPredicate::sge ||
-                       cmpOp.getPredicate() == arith::CmpIPredicate::sgt)) {
+                       cmpOp.getPredicate() == arith::CmpIPredicate::sgt || mayBeNegative)) {
     LLVM_DEBUG({
       InFlightDiagnostic diag =
           emitRemark(loc, "Unsupported cmpi lower bound with no sized axis");
@@ -1131,6 +1141,14 @@ LogicalResult MaskState::parseCmp(arith::CmpIOp cmpOp, const Location loc,
        cmpOp.getPredicate() == arith::CmpIPredicate::ult) &&
           "Unexpected case where no dimension has size larger than 1");
 
+  // The first lane whose value reaches `bound`, the axis' length where none does.
+  auto firstLaneFrom = [&](OpFoldResult bound) {
+    OpFoldResult start = lhsState.start ? lhsState.start
+                                        : OpFoldResult(builder.getIndexAttr(0));
+    OpFoldResult lo = subOFRs(bound, start, loc, builder);
+    lo = maxOFRs(lo, builder.getIndexAttr(0), loc, builder);
+    return minOFRs(lo, lhsState.dims[cmpDim], loc, builder);
+  };
   OpFoldResult newDim, newLow;
   if (lhsState.scalar) {
     assert(rhsState.scalar && "Unexpected case where rhs is not a scalar");
@@ -1159,9 +1177,17 @@ LogicalResult MaskState::parseCmp(arith::CmpIOp cmpOp, const Location loc,
     //
     // The correct formula is to optionally move `newDim` back to `start` using
     // max(newEnd, start).
-    auto newEnd = minOFRs(lhsState.end, rhsState.scalar, loc, builder);
+    OpFoldResult bound = rhsState.scalar;
+    // A bound that is a negative number at run time is past every index when read unsigned.
+    if (isUnsigned && !isNonNegativeMultipleOf(bound, 1))
+      bound = compareOFRs(bound, builder.getIndexAttr(0), arith::CmpIPredicate::slt, lhsState.end, bound, loc, builder);
+    auto newEnd = minOFRs(lhsState.end, bound, loc, builder);
     newEnd = maxOFRs(newEnd, lhsState.start, loc, builder);
     newDim = subOFRs(newEnd, lhsState.start, loc, builder);
+    if (mayBeNegative) {
+      newLow = firstLaneFrom(builder.getIndexAttr(0));
+      newDim = maxOFRs(subOFRs(newDim, newLow, loc, builder), builder.getIndexAttr(0), loc, builder);
+    }
   } else {
     // A LOWER BOUND ON THE VALUE IS A LOWER BOUND ON THE LANE only after the
     // range's own start is taken out: lane l holds start + l, so `value >= c`
@@ -1179,11 +1205,7 @@ LogicalResult MaskState::parseCmp(arith::CmpIOp cmpOp, const Location loc,
     OpFoldResult bound = rhsState.scalar;
     if (cmpOp.getPredicate() == arith::CmpIPredicate::sgt)
       bound = addOFRs(bound, builder.getIndexAttr(1), loc, builder);
-    OpFoldResult start = lhsState.start ? lhsState.start
-                                        : OpFoldResult(builder.getIndexAttr(0));
-    OpFoldResult lo = subOFRs(bound, start, loc, builder);
-    lo = maxOFRs(lo, builder.getIndexAttr(0), loc, builder);
-    lo = minOFRs(lo, lhsState.dims[cmpDim], loc, builder);
+    OpFoldResult lo = firstLaneFrom(bound);
     // A LOW OF ZERO IS NO LOW, and saying so keeps every mask that folded to
     // always-true spelled exactly as it was before this arm could carry one.
     if (auto c = getConstantIntValue(lo); c && *c == 0) {
