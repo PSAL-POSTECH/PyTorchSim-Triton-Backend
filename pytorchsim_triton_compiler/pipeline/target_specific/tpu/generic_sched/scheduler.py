@@ -74,8 +74,9 @@ CORE = {
     "vtype_change":     {"value": 1.0,  "doc": "clock steps a change of vector configuration costs"},
     "vtype_change_loop": {"value": 1.0, "doc": "clock steps a change of vector configuration costs inside a loop "
                                                "that runs more than one trip"},
-    "load_to_use":      {"value": 3.0,  "doc": "clock steps from a vector load's issue to the earliest issue of its "
-                                               "value's use (not measured)"},
+    "load_to_use":      {"gem5": "vpu_vector_load_latency_cycles", "value": 3.0,
+                         "doc": "clock steps from a vector load's issue to the earliest issue of its value's use, as the "
+                                "machine states it, else the value here (not measured)"},
     "vlen_bits":        {"machine": "vlen_bits", "doc": "bits of a vector register"},
     "issue_width":      {"gem5": "vpu_issue_width", "optional": True,
                          "doc": "instructions the core issues a cycle, in order (gem5.vpu_issue_width): stated, the "
@@ -97,37 +98,44 @@ CORE = {
 # the op's class after the op issues; an op that reads it issues no earlier (Sched.result_latency). The latencies
 # are the gem5 block's keys of the machine description, the ones gem5's functional unit pool reads (Coprocessor
 # examples/tpu/gem5/vpu_config.py: split_pool's adder, multiplier, divider, reduce and misc units, or vliw_pool's
-# VALU slots, every vector ALU op class on one unit; the scalar unit's FP, Int, IntMul and IntDiv units). No value
+# VALU slots, every vector ALU op class on one unit, a select, move or compare of its own latency where the machine
+# states vpu_valu_arith_latency_cycles for the others; the scalar unit's FP, Int, IntMul and IntDiv units). No value
 # here: a class names the keys of the units that may run it, in this order, and the first the machine states is its
 # latency; a class of which the machine states no key has none (its result is ready at once, as before).
 # Op classes follow gem5's op classes (SimdAdd/SimdAlu/SimdCmp/SimdShift, SimdMult/SimdMultAcc/SimdSqrt, SimdDiv,
 # SimdReduce*, SimdCvt/SimdExt/SimdMisc), named from the op: a vector result or a scalar one, and the operation.
+VALU_LATENCY_KEY, VALU_ARITH_KEY = "vpu_valu_latency_cycles", "vpu_valu_arith_latency_cycles"
 LATENCY_KEYS = {
-    "vector_add":    ("vpu_vector_add_latency_cycles", "vpu_valu_latency_cycles"),
-    "vector_mul":    ("vpu_vector_mul_latency_cycles", "vpu_valu_latency_cycles"),
-    "vector_div":    ("vpu_vector_div_latency_cycles", "vpu_valu_latency_cycles"),
-    "vector_reduce": ("vpu_vector_reduce_latency_cycles", "vpu_valu_latency_cycles"),
-    "vector_misc":   ("vpu_vector_misc_latency_cycles", "vpu_valu_latency_cycles"),
+    "vector_add":    ("vpu_vector_add_latency_cycles", VALU_ARITH_KEY, VALU_LATENCY_KEY),
+    "vector_mul":    ("vpu_vector_mul_latency_cycles", VALU_ARITH_KEY, VALU_LATENCY_KEY),
+    "vector_div":    ("vpu_vector_div_latency_cycles", VALU_ARITH_KEY, VALU_LATENCY_KEY),
+    "vector_reduce": ("vpu_vector_reduce_latency_cycles", VALU_ARITH_KEY, VALU_LATENCY_KEY),
+    "vector_misc":   ("vpu_vector_misc_latency_cycles", VALU_ARITH_KEY, VALU_LATENCY_KEY),
+    "vector_compare": ("vpu_vector_add_latency_cycles", VALU_LATENCY_KEY),
+    "vector_move":   ("vpu_vector_misc_latency_cycles", VALU_LATENCY_KEY),
     "scalar_int":    ("vpu_scalar_int_latency_cycles",),
     "scalar_mul":    ("vpu_scalar_int_mul_latency_cycles",),
     "scalar_div":    ("vpu_scalar_int_div_latency_cycles",),
     "scalar_fp":     ("vpu_scalar_fp_latency_cycles",),
 }
-# operation -> its class's stem ("add", "mul", "div", "reduce", "misc"); the vector or scalar half from the result
+# operation -> its class's stem ("add", "mul", "div", "reduce", "misc", "compare", "move"); the vector or
+# scalar half from the result
 _OP_STEM = {}
 for _stem, _names in {
         "add": ("arith.addf", "arith.subf", "arith.addi", "arith.subi", "arith.negf", "arith.maximumf",
                 "arith.minimumf", "arith.maxnumf", "arith.minnumf", "arith.maxsi", "arith.minsi", "arith.maxui",
-                "arith.minui", "arith.cmpf", "arith.cmpi", "arith.select", "arith.andi", "arith.ori", "arith.xori",
+                "arith.minui", "arith.andi", "arith.ori", "arith.xori",
                 "arith.shli", "arith.shrsi", "arith.shrui", "math.absf", "math.absi", "math.copysign"),
+        "compare": ("arith.cmpf", "arith.cmpi", "arith.select"),
+        "move": ("vector.broadcast", "vector.splat"),
         "mul": ("arith.mulf", "arith.muli", "math.fma", "vector.fma", "math.sqrt"),
         "div": ("arith.divf", "arith.divsi", "arith.divui", "arith.remf", "arith.remsi", "arith.remui",
                 "arith.ceildivsi", "arith.floordivsi"),
         "reduce": ("vector.reduction", "vector.multi_reduction"),
         "misc": ("arith.extf", "arith.truncf", "arith.extsi", "arith.extui", "arith.trunci", "arith.sitofp",
-                 "arith.uitofp", "arith.fptosi", "arith.fptoui", "arith.index_cast", "vector.broadcast",
-                 "vector.splat", "vector.shuffle", "vector.extract", "vector.insert", "vector.extract_strided_slice",
-                 "vector.insert_strided_slice", "vector.transpose")}.items():
+                 "arith.uitofp", "arith.fptosi", "arith.fptoui", "arith.index_cast", "vector.shuffle",
+                 "vector.extract", "vector.insert", "vector.extract_strided_slice", "vector.insert_strided_slice",
+                 "vector.transpose")}.items():
     for _n in _names:
         _OP_STEM[_n] = _stem
 # ops that move no data (a register reinterpreted, a shape renamed): no instruction, so no latency, no issue slot and
@@ -146,9 +154,11 @@ NO_INSTRUCTION = {"arith.bitcast", "vector.shape_cast", "arith.constant"} | UNDE
 # (execute.cc: vectorIssueFrom = the vset's issue cycle + 1 + vsetStallCycles). The clock takes the vsetvli as one
 # slot and the next vector op no earlier than that. No value here: vsetStallCycles is the gem5 block's VSET_STALL_KEY,
 # the one its machine (Coprocessor examples/tpu/gem5/machine.py) sets MinorCPU from; -1 there (every vset predicted
-# as a branch) is a cost this clock does not model.
+# as a branch) is a cost this clock does not model. A machine that states VSET_SAME_KEY 1 has none of it: the vector
+# instruction may issue in the vset's own cycle, and the vsetvli is one slot.
 VALU_KEY = "vpu_valu_slots"
 VSET_STALL_KEY = "vpu_vset_stall_cycles"
+VSET_SAME_KEY = "vpu_vset_same_cycle"
 # The scratchpad's ports (Coprocessor examples/tpu/gem5/machine.py, MultiPortScratchpad): vector loads, stores and
 # both together it serves a cycle. The core issues a load or store micro-op on a slot of the width alone and the
 # scratchpad serves it at the first cycle from its issue with a port left: a load's value counts from that cycle.
@@ -171,12 +181,14 @@ LOAD_COMMIT_KEYS = ("vpu_vector_load_store_latency_cycles", "vpu_spad_latency_cy
 def issue_model(machine):
     """What the in-order issue clock reads of the gem5 block beyond the width: {"valu_slots": VALU micro-ops a
     cycle or None (unsaid: the width alone), "vset_cycles": cycles from a vsetvli's issue to the next vector
-    instruction's or None (unsaid: the vsetvli is one slot), "source": the keys}."""
+    instruction's, 0 its own cycle, or None (unsaid: the vsetvli is one slot), "valu_stages": cycles a VALU
+    micro-op is in its unit, which takes another each, "source": the keys}."""
     g = getattr(machine, "gem5", None)
     g = g if isinstance(g, dict) else {}
     valu = g.get(VALU_KEY)
     out = {"valu_slots": int(valu) if valu else None, "vset_cycles": None, "spad_ports": None, "mem_issue": None,
-           "store_buffer": None, "scalar_ints": None, "load_commit": None, "source": {}}
+           "store_buffer": None, "scalar_ints": None, "load_commit": None, "source": {},
+           "valu_stages": int(g.get(VALU_ARITH_KEY) or g.get(VALU_LATENCY_KEY) or 1)}
     if all(g.get(k) is not None for k in SCALAR_INT_KEYS):
         out["scalar_ints"] = 2 * int(g[SCALAR_INT_KEYS[0]]) + int(g[SCALAR_INT_KEYS[1]])
         out["source"]["scalar_ints"] = "2 * machine.gem5.%s + machine.gem5.%s" % SCALAR_INT_KEYS
@@ -202,6 +214,8 @@ def issue_model(machine):
                              "not model" % (VSET_STALL_KEY, stall))
         out["vset_cycles"] = 1 + int(stall)
         out["source"]["vset_cycles"] = "1 + machine.gem5." + VSET_STALL_KEY
+        if int(g.get(VSET_SAME_KEY) or 0):
+            out["vset_cycles"], out["source"]["vset_cycles"] = 0, "machine.gem5." + VSET_SAME_KEY
     return out
 
 
@@ -240,6 +254,9 @@ def core_model(machine):
             values[name], source[name] = e["value"], "table"
             continue
         got, where = (getattr(machine, m, None), "machine." + m) if m else (g.get(k), "machine.gem5." + k)
+        if got is None and "value" in e:
+            values[name], source[name] = e["value"], "table"
+            continue
         if got is None and e.get("optional"):
             values[name], source[name] = None, "unsaid"
             continue

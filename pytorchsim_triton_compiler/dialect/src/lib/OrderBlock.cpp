@@ -2008,7 +2008,7 @@ int Ordering::issueCycles(const Ops &order, bool *covered) const {
     Need r = calendar.need(x);
     int config = configuration(x);
     if (config >= 0 && config != configNow) {
-      if (here)
+      if (here && m.vsetCycles)
         ++now;
       configNow = config;
     }
@@ -2208,8 +2208,8 @@ Ops Ordering::fewRegisters(const Ops &order) const {
 }
 
 // The nodes of `order` placed cycle by cycle (text above, second step); `cycle`: op -> the cycle it is issued in. An op of another
-// vector configuration than the last one's is issued first in its cycle (the vsetvli before it ends the issue group), and only in a
-// cycle that has no op of the last one's to give. An op whose result finds no group (RegisterFile) waits while another op may free one,
+// vector configuration than the last one's is issued first in its cycle where the vsetvli before it ends the issue group, and only
+// in a cycle that has no op of the last one's to give. An op whose result finds no group (RegisterFile) waits while another op may free one,
 // but no longer than storing the value and reading it back takes; then it is issued without.
 Ops Ordering::within(const Ops &order, std::vector<int> &cycle) const {
   Calendar calendar(m, st);
@@ -2378,7 +2378,7 @@ Ops Ordering::within(const Ops &order, std::vector<int> &cycle) const {
       int x = order[k];
       if ((k == fences[fence] && k != head) || when[x].operands > now)
         continue;
-      if (config[x] >= 0 && config[x] != configNow && (same || here))
+      if (config[x] >= 0 && config[x] != configNow && (same || (here && m.vsetCycles)))
         continue;
       const Need &r = need[x];
       takes = now;

@@ -55,7 +55,7 @@ std::vector<std::vector<Edge>> dependences(const std::vector<RunInstruction> &ru
     }
     for (int r : i.defs) {
       if (writer[r] >= 0)
-        after(writer[r], 1);
+        after(writer[r], run[writer[r]].slot == kVset ? std::min(run[writer[r]].latency, 1) : 1);
       for (int j : readers[r])
         after(j, 0);
       writer[r] = k;
@@ -98,7 +98,8 @@ std::vector<std::vector<Edge>> dependences(const std::vector<RunInstruction> &ru
 }
 
 // The core at one cycle of the order. It commits in order: what is done before an earlier instruction is keeps the function
-// unit it is in until that one commits, so a vector operation right behind a load holds its slot for as long as the load takes.
+// unit it is in until that one commits, so a vector operation right behind a load holds its slot for as long as the load takes,
+// but for the cycles the unit has stages for.
 struct Core {
   const RunIssue &issue;
   int64_t cycle = 0, committed = 0, setAt = -1; // the cycle of the last vsetvli: no vector instruction issues behind it there
@@ -114,7 +115,7 @@ struct Core {
 
   // The micro-ops of `slot` the cycle still takes.
   int room(int slot) const {
-    int left = setAt == cycle && slot != kOther ? 0 : issue.width - all;
+    int left = issue.vset && setAt == cycle && slot != kOther ? 0 : issue.width - all;
     if (slot == kLoad || slot == kStore)
       return std::min({left, issue.accesses - of[kLoad] - of[kStore], (slot == kLoad ? issue.loads : issue.stores) - of[slot]});
     return std::min<int>(left, std::count_if(until[slot].begin(), until[slot].end(), [&](int64_t t) { return t <= cycle; }));
@@ -136,11 +137,13 @@ struct Core {
       }
       if (serial)
         now = 1;
-      committed = std::max(committed, cycle + (slot == kLoad ? issue.load : hold));
+      int stages = slot == kValu ? issue.valuStages : 1;
+      committed = std::max(committed, cycle + (slot == kLoad ? issue.load : std::max(hold, stages)));
+      int64_t free = slot == kVset && !issue.vset ? cycle + 1 : std::max(cycle + 1, committed - stages + 1);
       if (slot != kLoad && slot != kStore)
         for (int64_t &t : until[slot])
           if (now && t <= cycle)
-            t = committed, --now, --left, ++all, ++of[slot];
+            t = free, --now, --left, ++all, ++of[slot];
       if (slot == kLoad || slot == kStore)
         of[slot] += now, all += now, left -= now;
       if (slot == kVset)
@@ -187,7 +190,9 @@ std::vector<int64_t> distances(const std::vector<RunInstruction> &run, const std
       pending.push({0, j});
   int of[kRunSlots] = {}, all = 0, most[kRunSlots];
   most[kValu] = issue.valu, most[kLoad] = issue.loads, most[kStore] = issue.stores, most[kOther] = issue.scalars;
-  most[kUnit] = most[kVset] = 1; // nothing of the vector unit issues behind a vsetvli in its cycle
+  most[kUnit] = 1;
+  // where a vsetvli ends its cycle, nothing of the vector unit issues behind it there
+  most[kVset] = issue.vset ? 1 : issue.vsets;
   int64_t cycle = 0;
   for (int done = 0; done < n;) {
     for (; !pending.empty() && pending.top().first <= cycle; pending.pop())
@@ -296,7 +301,7 @@ int64_t scheduleRun(const std::vector<RunInstruction> &run, int registers, const
 }
 
 int64_t scheduleRegions(const std::vector<RunInstruction> &run, const std::vector<VectorConfig> &needs, const std::vector<int> &region,
-                        const std::vector<VectorConfig> &regions, int registers, const RunIssue &issue, int vset, RunUrgency &urgency,
+                        const std::vector<VectorConfig> &regions, int registers, const RunIssue &issue, RunUrgency &urgency,
                         int sink, bool ownFirst, const VectorConfig &then, std::vector<int> &order, std::vector<VectorConfig> &set) {
   int n = run.size(), R = regions.size();
   std::vector<int> waits(n), of = region;
@@ -343,10 +348,13 @@ int64_t scheduleRegions(const std::vector<RunInstruction> &run, const std::vecto
     to.needs = VectorConfig::kAll;
     set.push_back(now = to);
     order.push_back(-(int)set.size());
-    if (used.all >= issue.width)
-      ++cycle;
-    cycle += vset;
-    used.to(cycle);
+    if (issue.vset) {
+      cycle += issue.vset + (used.all >= issue.width);
+      used.to(cycle);
+    } else {
+      used.take(kVset, 1, false, 1);
+      cycle = used.cycle;
+    }
     look();
   };
   for (int done = 0; done < n;) {

@@ -154,6 +154,7 @@ def order(mir, machine):
     mir = split_spills(mir, machine.vlen_bits, stored_at_once(machine))
     mir = native().order_allocated(mir, machine.vlen_bits, width=width, valu=valu, loads=loads, stores=stores,
                                    accesses=accesses, scalars=scalars, vsets=VECTOR_CONFIG_UNITS, load=load,
+                                   load_use=min(load, math.ceil(core["load_to_use"])), valu_stages=issue["valu_stages"],
                                    vset=vset, classes=classes, **_units(machine))
     return near_addresses(mir)
 

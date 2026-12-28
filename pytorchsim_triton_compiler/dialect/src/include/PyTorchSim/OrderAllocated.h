@@ -41,7 +41,6 @@ struct UnitCounts {
 struct CoreIssue {
   RunIssue slots;
   UnitCounts units;
-  int vset; // cycles from a vsetvli to the next vector instruction
   std::unordered_map<std::string, int> classes; // the cycles of each latency class
 };
 
