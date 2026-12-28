@@ -178,7 +178,7 @@ const MirOperation &MirText::operation(std::string_view name) {
     return out;
   static const std::regex kLmul("_M(\\d)(?:_|$)"), kWhole("^V[LS](\\d)R"), kWholeMove("^VMV(\\d)R"),
       kVset("^PseudoVSET(IVLI|VLIX0X0|VLIX0|VLI)$"), kUnit("^PseudoSF_VC_(V_)?[A-Z]+(_SE)?_MF?\\d$"),
-      kLoadStore("^(V[LS][1248]R(E\\d+)?_V|PseudoV[LS]S?E\\d+_V_\\w+|L[BHWD]U?|S[BHWD]|F[LS][HWD])$"),
+      kLoadStore("^(V[LS][1248]R(E\\d+)?_V|PseudoV[LS]S?E\\d+_V_\\w+|PseudoV[LS]M_V_\\w+|L[BHWD]U?|S[BHWD]|F[LS][HWD])$"),
       kVector("^(VMV[1248]R_V|PseudoV(?!SET|[LS]S?E\\d|[LS](SEG|SSEG|[UO]X)|[LS]M_V|LE\\d+FF)\\w+)$"),
       kScalar("^(ADDI?W?|SUBW?|MUL(H|HU|HSU|W)?|(DIV|REM)U?W?|ANDI?|ORI?|XORI?|S(LL|RL|RA)I?W?|SLTI?U?|LUI|AUIPC|"
               "F(ADD|SUB|MUL|DIV|MIN|MAX|SGNJN?X?|MADD|MSUB|NMADD|NMSUB|SQRT|CVT|EQ|LT|LE|MV|CLASS)_\\w+|"
@@ -200,7 +200,7 @@ const MirOperation &MirText::operation(std::string_view name) {
   auto is = [&](const std::regex &what) { return std::regex_search(op, m, what); };
   auto one = [&](const std::regex &what) { return is(what) ? m[1].str()[0] - '0' : 0; };
   out.name = op;
-  out.pops = startsWith(op, "PseudoSF_VC_V_");
+  out.pops = startsWith(op, "PseudoSF_VC_V_") && op.find("_SE_") != std::string::npos; // else it takes nothing of a unit
   out.loads = one(kLoadGroup);
   out.stores = one(kStoreGroup);
   out.moves = is(kMoveGroup);

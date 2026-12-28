@@ -113,6 +113,28 @@ class Known {
 public:
   Known(MirText &text, int spill) : text(text), spill(spill) {}
 
+  // The scalars held in registers and in slots, all a block hands to the next.
+  struct Scalars {
+    std::unordered_map<int, Scalar> registers;
+    std::map<Place, Scalar> slots;
+
+    // What both say; whether that is less than this said.
+    bool meet(const Scalars &o) {
+      size_t had = registers.size() + slots.size();
+      auto differ = [](const auto &of, const auto &item) {
+        auto got = of.find(item.first);
+        return got == of.end() || got->second.symbol != item.second.symbol || got->second.byte != item.second.byte;
+      };
+      for (auto r = registers.begin(); r != registers.end();)
+        r = differ(o.registers, *r) ? registers.erase(r) : std::next(r);
+      for (auto s = slots.begin(); s != slots.end();)
+        s = differ(o.slots, *s) ? slots.erase(s) : std::next(s);
+      return registers.size() + slots.size() < had;
+    }
+  };
+  Scalars scalars() const { return {scalar, slots}; }
+  void enter(const Scalars &of) { scalar = of.registers, slots = of.slots; }
+
   std::optional<Scalar> inRegister(int r) const {
     auto got = scalar.find(r);
     return got == scalar.end() ? std::nullopt : std::make_optional(got->second);
@@ -166,62 +188,73 @@ public:
   std::optional<Place> elsewhere(const Reading &r) const {
     if (!r.loads || r.place->object != spill)
       return std::nullopt;
-    const Held *own = nullptr, *best = nullptr;
-    int object = -1;
-    auto those = memory.find(spill);
-    if (those != memory.end())
-      for (const Held &h : those->second)
-        if (h.place == *r.place)
-          own = &h;
-    if (!own)
-      return std::nullopt;
-    for (const auto &[o, held] : memory)
-      if (o != spill)
-        for (const Held &h : held)
-          if (h.value == own->value && (!best || h.since < best->since))
-            best = &h, object = o;
-    return object < 0 ? std::nullopt : std::make_optional(best->place);
+    std::vector<int> own;
+    for (int k = 0; k < r.i.op->loads; ++k) {
+      const Held *h = at(spill, r.place->first + k * unit());
+      if (!h)
+        return std::nullopt;
+      own.push_back(h->value);
+    }
+    std::optional<Place> best;
+    int since = 0;
+    for (const auto &[o, held] : memory) {
+      if (o == spill || !startsWith(text.objects[o], "@"))
+        continue;
+      for (const auto &[first, h] : held) {
+        if (h.value != own[0] || (best && h.since >= since))
+          continue;
+        bool all = true;
+        for (int k = 1; k < r.i.op->loads && all; ++k) {
+          const Held *next = at(o, first + k * unit());
+          all = next && next->value == own[k];
+        }
+        if (all)
+          best = Place{o, first, r.place->bytes}, since = h.since;
+      }
+    }
+    return best;
   }
 
   // What is held once the instruction read as `r`, whose scalar result is `made`, is done.
   void after(const Reading &r, const std::optional<Scalar> &made) {
     const MirInstruction &i = r.i;
     const std::string &op = i.op->name;
-    int group = 0; // the value its register group gets, or its bytes
-    std::vector<int> to;
+    std::vector<int> to, values; // the registers of the group it gives, or stores, and what each holds
     if (r.loads) { // the group the instruction names, whatever wider one it also states it touches
       to = named(i.text);
-      group = valueOf(*r.place);
+      for (size_t k = 0; k < to.size(); ++k)
+        values.push_back(valueOf(r.place->object, r.place->first + k * unit()));
     } else if (r.stores) {
-      int &held = groups[named(r.operands[0])];
-      group = held = held ? held : ++values;
+      for (int v : named(r.operands[0])) {
+        int &held = vector[v];
+        values.push_back(held = held ? held : ++made_);
+      }
     } else if (i.op->moves) {
       to = named(i.text);
-      auto got = groups.find(named(r.operands[0]));
-      group = got == groups.end() ? 0 : got->second;
+      for (int v : named(r.operands[0])) {
+        auto got = vector.find(v);
+        values.push_back(got == vector.end() ? 0 : got->second);
+      }
     }
     std::optional<Scalar> stored = op == "SD" && r.slot ? of(r.operands[0]) : std::nullopt;
     for (int d : i.defs)
       scalar.erase(d);
-    std::vector<int> given = vectors(i.defs);
-    for (auto g = groups.begin(); g != groups.end() && !given.empty();)
-      g = std::any_of(g->first.begin(), g->first.end(),
-                      [&](int v) { return std::find(given.begin(), given.end(), v) != given.end(); })
-              ? groups.erase(g)
-              : std::next(g);
+    for (int v : vectors(i.defs))
+      vector.erase(v);
     if (i.stays && i.op->calls) {
       scalar.clear();
-      groups.clear();
+      vector.clear();
     }
     for (const MirAccess &a : i.memory)
       if (!a.plain || a.writes)
         written(a.plain ? a.object : -1, a.first, a.bytes);
     if (i.stays)
       written(-1, 0, -1);
-    if (r.stores)
-      put(*r.place, group);
-    else if (group)
-      groups[to] = group;
+    for (size_t k = 0; k < values.size(); ++k)
+      if (r.stores)
+        memory[r.place->object][r.place->first + k * unit()] = {values[k], ++puts};
+      else if (k < to.size() && values[k])
+        vector[to[k]] = values[k];
     if (op != "LD" && holds(i.text, "%stack.")) {
       frameObjects(i.text, text.objects, [&](int o) {
         for (auto s = slots.lower_bound(Place{o, INT64_MIN, INT64_MIN}); s != slots.end() && s->first.object == o;)
@@ -236,10 +269,19 @@ public:
 
 private:
   struct Held {
-    Place place;
     int value;
     int since; // the order in which the bytes became known
   };
+
+  int64_t unit() const { return text.vlen / 8; } // the bytes of one register
+
+  const Held *at(int object, int64_t first) const {
+    auto those = memory.find(object);
+    if (those == memory.end())
+      return nullptr;
+    auto h = those->second.find(first);
+    return h == those->second.end() ? nullptr : &h->second;
+  }
 
   // The vector registers of `regs`.
   std::vector<int> vectors(const std::vector<int> &regs) const {
@@ -271,22 +313,12 @@ private:
     return reg < 0 ? std::nullopt : inRegister(reg);
   }
 
-  int valueOf(const Place &p) {
-    for (const Held &h : memory[p.object])
-      if (h.place == p)
-        return h.value;
-    put(p, ++values);
-    return values;
-  }
-
-  void put(const Place &p, int value) {
-    std::vector<Held> &held = memory[p.object];
-    for (Held &h : held)
-      if (h.place == p) {
-        h.value = value;
-        return;
-      }
-    held.push_back({p, value, ++puts});
+  // The value of the register's worth of bytes of `object` from `first`.
+  int valueOf(int object, int64_t first) {
+    Held &h = memory[object][first];
+    if (!h.value)
+      h = {++made_, ++puts};
+    return h.value;
   }
 
   // Bytes of `object` written, or of one not known (-1): of any but the spill area, which llc alone accesses.
@@ -299,12 +331,8 @@ private:
     auto those = memory.find(object);
     if (those == memory.end())
       return;
-    std::vector<Held> &held = those->second;
-    held.erase(std::remove_if(held.begin(), held.end(),
-                              [&](const Held &h) {
-                                return size < 0 || (h.place.first < at + size && at < h.place.first + h.place.bytes);
-                              }),
-               held.end());
+    for (auto h = those->second.begin(); h != those->second.end();)
+      h = size < 0 || (h->first < at + size && at < h->first + unit()) ? those->second.erase(h) : std::next(h);
   }
 
   MirText &text;
@@ -312,9 +340,9 @@ private:
   std::unordered_map<int, Scalar> scalar;       // by its register
   std::map<Place, Scalar> slots;                // by its bytes of the frame
   std::unordered_map<std::string, Scalar> high; // by the label of the instruction that makes its high part
-  std::map<std::vector<int>, int> groups;       // a register group -> the number of the value it holds
-  std::unordered_map<int, std::vector<Held>> memory;
-  int values = 0, puts = 0;
+  std::unordered_map<int, int> vector; // a vector register -> the number of the value it holds
+  std::unordered_map<int, std::map<int64_t, Held>> memory; // a register's worth of bytes, by its object and first byte
+  int made_ = 0, puts = 0;
 };
 
 // New instructions of a function, each value in a new register.
@@ -368,18 +396,23 @@ private:
 // The instructions of a block as they are, and they again, what is known made before each that reads it: but for a
 // scalar in its register since before the last instruction that stays, which is there to read at once.
 void madeAtReaders(const MirBlock &block, Maker &maker, MirText &text, int spill, std::vector<Reading> &given,
-                   std::vector<Reading> &out) {
+                   std::vector<Reading> &out, const std::set<std::pair<int, int>> &asGiven,
+                   std::map<int, std::pair<int, int>> &readers, const Known::Scalars &entry) {
   Known now(text, spill);
-  std::map<Place, std::string> operand;
+  now.enter(entry);
+  std::unordered_map<int, std::string> space; // the address space of an object, as an operand states it
   std::set<int> recent;
   given.reserve(block.instructions.size());
   out.reserve(block.instructions.size());
+  int k = -1;
   for (const MirInstruction &i : block.instructions) {
+    std::pair<int, int> self{block.number, ++k};
+    bool leave = asGiven.count(self);
     Reading r(i, text);
     std::optional<Scalar> made = now.made(r);
     std::optional<Place> place = now.elsewhere(r);
     std::vector<std::pair<int, Scalar>> reads;
-    if (!i.stays && !made)
+    if (!i.stays && !made && !leave)
       for (int u : once(i.uses))
         if (auto value = now.inRegister(u); value && recent.count(u))
           reads.push_back({u, *value});
@@ -393,16 +426,20 @@ void madeAtReaders(const MirBlock &block, Maker &maker, MirText &text, int spill
     else
       recent.insert(i.defs.begin(), i.defs.end());
     if ((r.loads || r.stores) && r.place->object != spill)
-      operand[*r.place] = r.memoryOperand();
+      if (std::string of = r.memoryOperand(); true)
+        space[r.place->object] = of.find(", addrspace ") == std::string::npos ? "" : of.substr(of.find_last_of(','), of.find_last_of(')') - of.find_last_of(','));
     given.push_back(r);
-    if (place) {
-      out.push_back(maker.load(r, *place, operand.at(*place)));
+    if (place && !leave) {
+      out.push_back(maker.load(r, *place, "(load (<vscale x 1 x s" + std::to_string(64 * r.i.op->loads) + ">) from " + text.objects[place->object] +
+                                               (place->first ? " + " + std::to_string(place->first) : "") + ", align " +
+                                               std::to_string(place->first ? std::min<int64_t>(8, place->first & -place->first) : 8) + space.at(place->object) + ")"));
+      readers[out.back().before.back().defs.at(0)] = self;
       continue;
     }
     if (!reads.empty()) {
       MirRenames to;
       for (const auto &[u, value] : reads)
-        to.push_back({u, maker.scalar(value, r.before)});
+        to.push_back({u, maker.scalar(value, r.before)}), readers[to.back().second] = self;
       text.rename(r.i, {}, to);
     }
     out.push_back(std::move(r));
@@ -466,18 +503,70 @@ std::set<Place> keepStoresRead(std::vector<Reading> &readings, MirText &text, in
   return live;
 }
 
+// The scalars known where each block starts: what every block before it leaves known. A block no other leads to but the
+// first knows nothing.
+std::vector<Known::Scalars> scalarsEntering(const std::vector<MirBlock> &blocks, MirText &text, int spill) {
+  size_t n = blocks.size();
+  std::map<int, size_t> at;
+  for (size_t b = 0; b < n; ++b)
+    at[blocks[b].number] = b;
+  std::vector<Known::Scalars> entry(n);
+  std::vector<char> reached(n), wants(n);
+  std::vector<std::vector<Reading>> readings(n);
+  for (size_t b = 0; b < n; ++b) {
+    readings[b].reserve(blocks[b].instructions.size());
+    for (const MirInstruction &i : blocks[b].instructions)
+      readings[b].emplace_back(i, text);
+  }
+  std::vector<char> led(n);
+  for (const MirBlock &b : blocks)
+    for (int s : b.successors)
+      led[at.at(s)] = true;
+  for (size_t b = 0; b < n; ++b)
+    if (!b || !led[b])
+      reached[b] = wants[b] = true;
+  for (bool changes = true; changes;) {
+    changes = false;
+    for (size_t b = 0; b < n; ++b) {
+      if (!wants[b])
+        continue;
+      wants[b] = false;
+      changes = true;
+      Known now(text, spill);
+      now.enter(entry[b]);
+      for (const Reading &r : readings[b])
+        now.after(r, now.made(r));
+      Known::Scalars leaves = now.scalars();
+      for (int s : blocks[b].successors) {
+        size_t to = at.at(s);
+        if (!reached[to]) {
+          entry[to] = leaves;
+          reached[to] = wants[to] = true;
+        } else if (to && entry[to].meet(leaves)) {
+          wants[to] = true;
+        }
+      }
+    }
+  }
+  return entry;
+}
+
 } // namespace
 
 std::map<int, std::vector<MirInstruction>> rematerialize(MirText &text, const std::vector<MirBlock> &blocks,
-                                                         const std::string &function, std::set<int> &made) {
+                                                         const std::string &function, std::set<int> &made,
+                                                         const std::set<std::pair<int, int>> &asGiven,
+                                                         std::map<int, std::pair<int, int>> &readers) {
   int spill = text.objects("@" + function + ".vspill"); // llc's spill area of vector registers
   Maker maker(text, function, made);
   std::map<int, std::vector<Reading>> again;
   // behind a block that has a successor, whatever any block as given reads that it has not written may be read
   std::set<Place> entering;
+  std::vector<Known::Scalars> entry = scalarsEntering(blocks, text, spill);
+  size_t place = 0;
   for (const MirBlock &b : blocks) {
     std::vector<Reading> given;
-    madeAtReaders(b, maker, text, spill, given, again[b.number]);
+    madeAtReaders(b, maker, text, spill, given, again[b.number], asGiven, readers, entry[place++]);
     entering.merge(keepStoresRead(given, text, spill, {}, true));
   }
   std::map<int, const MirBlock *> at;
