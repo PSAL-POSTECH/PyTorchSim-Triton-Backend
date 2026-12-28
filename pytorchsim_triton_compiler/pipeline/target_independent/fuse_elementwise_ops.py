@@ -5,7 +5,7 @@ back and no tile is read twice for a reduce."""
 
 from ...support.bank_layout import is_uniform_shape
 from ...support.ir_utils import (
-    funcs, indexing_maps, int_array, name_of, op_of, parallel_iterator, rank_of, reassoc_groups, walk)
+    elem_bits, funcs, indexing_maps, int_array, name_of, op_of, parallel_iterator, rank_of, reassoc_groups, walk)
 from ...support.math_ops import EXTREMES
 
 FENCE = "pytorchsim.fusion_fence"
@@ -434,7 +434,13 @@ def _rewrite_readers_into_producers(func):
     """A tile several ops read is made once, by one walk that also does what its readers can do
     there: an elementwise reader over the same space joins it as another output, and a reduce over
     its last dims joins it as a reduced output. The tile stays an output only while something
-    else still reads it, so softmax's p is never written in f32 for a sum and a cast to read."""
+    else still reads it, so softmax's p is never written in f32 for a sum and a cast to read. Casts to
+    fewer bits join first: a walk that makes another tile of a cast's type cannot take it, and would
+    store its wider source."""
+    for cast in [o for o in walk(func) if _is_cast(o) and _is_narrowing(o)]:
+        maker = producer_op(cast.operands[0])
+        if _is_parallel_maker(maker):
+            _elementwise_reader_into(maker, [cast])
     failed = {}
     while True:
         for g in [o for o in walk(func) if hash(o) not in failed and _is_parallel_maker(o)]:
@@ -567,14 +573,14 @@ def _generic(ins, outs, maps, iters, loc):
     return gen, blk
 
 
-def _elementwise_reader_into(g):
-    """An all-parallel reader `e` of one of `g`'s tiles, over the same space, every other operand
+def _elementwise_reader_into(g, readers=()):
+    """An all-parallel reader `e` of one of `g`'s tiles, of `readers` if given, over the same space, every other operand
     of it already there where `g` is: `g` and `e` become one generic at `g`, `g`'s outputs first."""
     from mlir.dialects import linalg
     from mlir.ir import AffineMap, AffineMapAttr, ArrayAttr, InsertionPoint
     rank = rank_of(g.results[0])
     for j, r in enumerate(g.results):
-        for e in dict.fromkeys(op_of(u.owner) for u in r.uses):
+        for e in readers or dict.fromkeys(op_of(u.owner) for u in r.uses):
             if not _is_parallel_maker(e) or rank_of(e.results[0]) != rank:
                 continue
             e_in = len(e.operands) - len(e.results)
@@ -703,9 +709,10 @@ def _drop_unread_outputs(g):
 
 def _rewrite_casts_into_readers(func):
     """A cast-only generic leaves no tile of its own: a reduce reading it takes the cast into its
-    body, and every elementwise reader gets a copy of its own, which upstream then fuses."""
+    body, and every elementwise reader gets a copy of its own, which upstream then fuses. One that is
+    stored in place of its source is read as it is."""
     from mlir.ir import InsertionPoint
-    for cast in [o for o in walk(func) if _is_cast(o)]:
+    for cast in [o for o in walk(func) if _is_cast(o) and not _is_stored_for_its_source(o)]:
         for owner, n in [(op_of(u.owner), u.operand_number) for u in cast.results[0].uses]:
             if name_of(owner) == "linalg.reduce" and len(owner.operands) == 2 and n == 0:
                 if not folds_lanes(owner):
@@ -714,6 +721,20 @@ def _rewrite_casts_into_readers(func):
                 owner.operands[n] = cast.clone(ip=InsertionPoint(owner)).results[0]
         if not any(True for _ in cast.results[0].uses):
             cast.erase()
+
+
+def _is_stored_for_its_source(cast):
+    """Whether `cast`'s tile is stored, since something else than a walk reads it, and its source need not be: an
+    elementwise op makes that for the cast alone."""
+    source = cast.operands[0]
+    return _is_parallel_maker(producer_op(source)) and len(list(source.uses)) == 1 and any(
+        name_of(op_of(u.owner)) not in ("linalg.generic", "linalg.reduce") for u in cast.results[0].uses)
+
+
+def _is_narrowing(cast):
+    from mlir.ir import RankedTensorType
+    source, made = [elem_bits(RankedTensorType(v.type).element_type) for v in (cast.operands[0], cast.results[0])]
+    return made < source
 
 
 def _rewrite_index_makers_into_readers(func):

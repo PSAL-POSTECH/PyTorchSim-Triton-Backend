@@ -1,6 +1,6 @@
 """pytorchsim-fuse-elementwise-ops's reader-into-producer joins on IR no kernel reaches: the order readers
-join in is the order of the tile's uses, whatever addresses the ops landed at, and a reduce over several last dims joins
-as one over the last dim does.
+join in is the order of the tile's uses, whatever addresses the ops landed at, a reduce over several last dims joins as
+one over the last dim does, and a tile is not stored beside its cast.
     python3 tests/passes/fuse_readers_cases.py        exit 0 iff every case holds"""
 import os
 import sys
@@ -149,11 +149,64 @@ def two_reduces_are_one_walk_when_they_fold_the_same_last_dims():
     assert walks(m) == [FOLDED, "linalg.reduce"], m
 
 
+ROWS = (2, 4)
+NEG, ROUND = "%y = arith.negf %a0 : f32", "%y = arith.truncf %a0 : f32 to bf16"
+WIDEN, NEG_ROUNDED = "%y = arith.extf %a0 : bf16 to f32", "%n = arith.negf %a0 : f32\n    " + ROUND.replace("%a0", "%n")
+
+
+def _rounded(**more):
+    """A program that rounds %m, the tile of an op, to %c and reads that as %w."""
+    p = Program(x=ROWS, **more)
+    p.walk("m", ROWS, NEG, "x")
+    p.walk("c", ROWS, ROUND, "m", elem="bf16")
+    p.walk("w", ROWS, WIDEN, "c")
+    return p
+
+
+def _stored(p, *returned):
+    """The element types of the tiles each walk of `p` makes behind the pass, but for a value a row."""
+    m = behind([fuse_elementwise_ops], p, *returned)
+    return [[str(r.type.element_type) for r in o.results if len(r.type.shape) > 1]
+            for o in walk(m.operation) if o.name == "linalg.generic"]
+
+
+@_case
+def a_tile_stored_rounded_is_read_rounded():
+    """Breaks if a reader that repeats it, or makes a tile of its type, rounds the f32 tile again, which is then stored
+    too."""
+    p = _rounded(z=WIDE)
+    p.walk("r", WIDE, "%b = arith.extf %a0 : bf16 to f32\n    %y = arith.mulf %b, %a1 : f32", ("c", [0, 2]), "z")
+    p.fold("l", "r", [1, 2], SUM)
+    assert _stored(p, "c", "l") == [["bf16"], []]
+    p = _rounded()
+    p.walk("q", ROWS, NEG_ROUNDED, "w", elem="bf16")
+    assert _stored(p, "c", "q") == [["bf16"], ["bf16"]]
+
+
+@_case
+def a_tile_stored_rounded_is_rounded_in_the_loop_that_makes_it():
+    """Breaks if that loop goes into one that makes a tile of the cast's type, before the cast joins it: the f32 tile is
+    then stored for the cast. Or if a cast to more bits joins first too: the loop it joins then makes an f32 tile, so
+    it cannot join the one that makes %a, and reads %a back."""
+    p = _rounded()
+    p.walk("p", ROWS, "%y = arith.mulf %a0, %a1 : f32", "w", "x")
+    p.walk("q", ROWS, ROUND, "p", elem="bf16")
+    p.fold("l", "p", [1], SUM)
+    assert _stored(p, "c", "q", "l") == [["bf16"], ["bf16"]]
+    p = Program(x=ROWS)
+    p.walk("a", ROWS, NEG, "x")
+    p.walk("b", ROWS, NEG_ROUNDED, "a", elem="bf16")
+    p.walk("c", ROWS, WIDEN, "b")
+    assert _stored(p, "a", "b", "c") == [["f32", "bf16"], ["f32"]]
+
+
 CASES = [two_elementwise_readers_join_in_the_order_of_the_tiles_uses,
          a_reduce_stays_out_of_an_op_nothing_else_bounds_its_dim_in,
          a_tile_read_behind_the_branch_too_stays_out_of_a_reduce_in_its_arm,
          a_reduce_over_several_last_dims_joins_its_maker,
-         two_reduces_are_one_walk_when_they_fold_the_same_last_dims]
+         two_reduces_are_one_walk_when_they_fold_the_same_last_dims,
+         a_tile_stored_rounded_is_read_rounded,
+         a_tile_stored_rounded_is_rounded_in_the_loop_that_makes_it]
 
 
 def main():
