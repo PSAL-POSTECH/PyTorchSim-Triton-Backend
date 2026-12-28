@@ -255,7 +255,8 @@ SETTINGS = {
     "within_registers": (
         True, "the order is placed once more with the core's vector registers a resource (Ordering::within): what makes no "
               "register keeps the order stage 2 gave it, a value is made when it is needed, or earlier as far as "
-              "registers are free. The reference allocates registers after this scheduler and orders again with the "
+              "registers are free. It starts from stage 2's order and from the one where each value is made at its reader's need, "
+              "and the order the core issues in fewer cycles stays. The reference allocates registers after this scheduler and orders again with the "
               "spills in; the register allocator behind this one orders nothing. False: stage 2's order, its loads "
               "at their readers (loads_issue_at_their_reader)"),
     "one_vector_configuration_a_cycle": (

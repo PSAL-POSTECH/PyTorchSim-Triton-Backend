@@ -1965,7 +1965,10 @@ Ops Ordering::withNonInstructions(const Ops &real) const {
 //                   makes (less what it is the last to read). So a value is made early exactly as far as registers are free for it,
 //                   and no op passed holds more than the file unless it did already.
 //
-// Both read only the graph's edges (the dependences of order.py, the units' order and their room), so a pop delayed for its registers
+// The second step also takes the calendar's order as it is: where the file holds its values, moving each to its reader's need saves
+// nothing. run() keeps the order the core issues in fewer cycles (issueCycles).
+//
+// All read only the graph's edges (the dependences of order.py, the units' order and their room), so a pop delayed for its registers
 // is never behind a push that needs its room.
 
 // The cycles the core takes to issue `order` as it stands, in order, the values the file does not hold stored and read back where
@@ -2543,10 +2546,18 @@ BlockOrder Ordering::run() {
     order = loadsLeadReaders(atFirstNeed(order, [](const BlockOp &o) { return o.load; }, false));
   if (st.withinRegisters) {
     std::vector<int> cycle;
-    order = withNonInstructions(within(fewRegisters(real), cycle));
-    for (int x = 0; x < n; ++x)
-      if (cycle[x] >= 0)
-        B[x] = cycle[x];
+    int least = INT_MAX;
+    for (const Ops &from : {fewRegisters(real), real}) {
+      Ops other = withNonInstructions(within(from, cycle));
+      int its = issueCycles(other);
+      if (its >= least)
+        continue;
+      least = its;
+      order = std::move(other);
+      for (int x = 0; x < n; ++x)
+        if (cycle[x] >= 0)
+          B[x] = cycle[x];
+    }
   }
   order = atFirstNeed(order, [](const BlockOp &o) { return o.settles; }, true);
   order = settledTogether(order);
