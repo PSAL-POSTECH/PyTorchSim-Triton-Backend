@@ -3,6 +3,7 @@ and no op reads a buffer nothing fills; TOGSim is told no buffer, so the compile
 and written buffers each togsim op states, before a DMA or a barrier is guarded."""
 from ...dialect import togsim as ts
 from ...support.ir_utils import attr_i64_array, attr_int, const_int
+from ...support.scratchpad_arguments import argument_slots
 
 _BRANCHES = ("scf.if", "affine.if", "scf.index_switch")
 
@@ -35,10 +36,10 @@ class _Loop:
 
 def run(module, state, **_):
     """Refuse the TOG of `state.block` when an op may read a buffer before the wait on the load filling it, or reads
-    one that no load or compute fills and no on-chip argument keeps."""
+    one that no load or compute fills and is no scratchpad argument's slot."""
     flow = _read_block(state.block)
-    labels = state.bufs.labels()
-    _refuse_never_filled(flow, set(state.on_chip_buffers), labels)
+    labels, slots = state.bufs.labels(), argument_slots(module)
+    _refuse_never_filled(flow, {b for b, label in enumerate(labels) if label in slots}, labels)
     _run(flow, frozenset(), labels)
 
 
@@ -107,7 +108,7 @@ def _refuse_never_filled(flow, filled, labels):
         for b in call.reads:
             if b not in filled:
                 raise RuntimeError(f"the TOG reads buffer {labels[b]}, which no load or compute of the kernel "
-                                   f"fills and no argument on chip keeps: {call.text}")
+                                   f"fills and no argument is: {call.text}")
 
 
 def _run(flow, pending, labels):

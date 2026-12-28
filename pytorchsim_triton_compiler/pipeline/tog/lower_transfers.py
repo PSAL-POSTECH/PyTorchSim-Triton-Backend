@@ -1,10 +1,10 @@
 """togsim-lower-transfers: each togsim.transfer as a togsim.dma, with its buffers, live subview and gather
-position; a transfer of an on-chip argument is left out. The transfers stay, each with the code it holds, for
+position. The transfers stay, each with the code it holds, for
 togsim-eliminate-dead-code to erase."""
 import json
 
 from ...contract.stop import Reason, Refused
-from ...dialect.pytorchsim import RECORD_TRANSFER, is_load, moved_shape, ops_named
+from ...dialect.pytorchsim import RECORD_TRANSFER, moved_shape, ops_named
 from ...support.descriptor import get_bounded_dims, is_pad_chunk, read_subview, run_time_sized_axes
 from ...support.ir_utils import const_int
 from . import dependence_analysis as dep
@@ -286,12 +286,6 @@ def _build_one_dma(ctx, op, node, bufs, live, gathers=None, positions=None):
               () if subview is None else subview.extents, gather)
 
 
-def _on_chip_transfers(block, on_chip):
-    """The transfers in `block` of an argument `on_chip` names."""
-    return {o for o in ops_named(block.owner, TRANSFER)
-            if ir.IntegerAttr(o.attributes["dram_arg"]).value in on_chip}
-
-
 def _stamp_positions(module, positions):
     """Each gather's positions entry onto the kernel as JSON (kernel_object.GATHER_POSITIONS; gathers sharing a
     record state one), and its attribute's rank the TOG declares: the trip dims, then the tile's dims."""
@@ -312,20 +306,16 @@ def _stamp_positions(module, positions):
 
 def run(module, state, **_):
     """Each transfer of `state.block` the TOG moves as its DMA (buffer ids numbered in walk order, after the
-    computes'), the on-chip ones left out, the buffers their loads fill kept in `state.on_chip_buffers`; the
-    gathers' positions stamped on the kernel."""
+    computes'); the gathers' positions stamped on the kernel."""
     block, ctx = state.block, module.context
     dma_by_op = _collect_dma_nodes(state.builder)
     live = _build_live_subviews(block, dma_by_op)
-    left_out = _on_chip_transfers(block, state.on_chip)
-    state.unsignalled = left_out | {o for o in ops_named(block.owner, TRANSFER) if is_pad_chunk(o)}
+    state.unsignalled = {o for o in ops_named(block.owner, TRANSFER) if is_pad_chunk(o)}
     positions = []
     for op in ops_named(block.owner, TRANSFER):
         node = dma_by_op.get(op.operation)
         if node is None:
             continue
-        if op.operation not in left_out:
-            _build_one_dma(ctx, op, node, state.bufs, live, state.gathers, positions)
+        _build_one_dma(ctx, op, node, state.bufs, live, state.gathers, positions)
         state.originals.append(op)
     _stamp_positions(module, positions)
-    state.on_chip_buffers = sorted({state.bufs.of(dep.buffer_of(o.opview.sram)) for o in left_out if is_load(o)})

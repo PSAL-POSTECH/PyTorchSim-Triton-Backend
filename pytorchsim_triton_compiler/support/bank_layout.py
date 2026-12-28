@@ -72,7 +72,12 @@ def bank_layout(value):
 
 
 def bank_strides(value):
-    """The strides a lane's bank has for `value`, `bank_layout`'s."""
+    """The strides a lane's bank has for `value`, `bank_layout`'s; its type's where only its start is known at run
+    time."""
+    from mlir.ir import ShapedType
+    so = strides_and_offset(value)
+    if so is not None and ShapedType.get_dynamic_stride_or_offset() not in so[0]:
+        return so[0]
     return bank_layout(value)[0]
 
 

@@ -1,4 +1,5 @@
 #include "PyTorchSim/PyTorchSimOps.h"
+#include "PyTorchSimExt/ScratchpadArguments.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Analysis/TopologicalSortUtils.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -39,12 +40,24 @@ namespace mlir::triton::gpu {
 namespace {
 
 // A target whose global accesses take any layout at the same cost (a DMA into a scratchpad)
-// says so on the module; there no access anchors a layout.
+// says so on the module; there no access anchors a layout but a scratchpad argument's, which no DMA moves.
 bool isExpensiveLoadOrStoreHere(Operation *op) {
+  if (scratchpadArgumentOf(op))
+    return true;
   if (auto mod = op->getParentOfType<ModuleOp>())
     if (mod->hasAttr("ttg.global-access-any-layout"))
       return false;
   return isExpensiveLoadOrStore(op);
+}
+
+// Whether a load or store of a tile of `type` may access it in `enc` instead: a DMA in any layout, a scratchpad
+// argument's slot in one that keeps its lanes, whose elements each lane then walks in another order.
+bool takesLayout(Operation *access, RankedTensorType type, Attribute enc) {
+  if (!scratchpadArgumentOf(access))
+    return true;
+  auto lane = StringAttr::get(type.getContext(), "lane");
+  auto lanesOf = [&](Attribute e) { return toLinearLayout(type.getShape(), e).getBases().lookup(lane); };
+  return lanesOf(type.getEncoding()) == lanesOf(enc);
 }
 
 // -----------------------------------------------------------------------------
@@ -946,7 +959,8 @@ LogicalResult LayoutRematerialization::getRematerializableSlice(
   // Check if all the operations in the slice can be rematerialized.
   for (Value v : slice) {
     if (Operation *op = v.getDefiningOp()) {
-      if (!canBeRemat(op))
+      auto type = dyn_cast<RankedTensorType>(v.getType());
+      if (scratchpadArgumentOf(op) && type ? !takesLayout(op, type, layout.lookup(v)) : !canBeRemat(op))
         return failure();
     }
   }
@@ -1762,7 +1776,7 @@ bool absorbAccessConversions(ModuleOp module) {
   module.walk([&](StoreOp store) { stores.push_back(store); });
   for (StoreOp store : stores) {
     auto cvt = store.getValue().getDefiningOp<ConvertLayoutOp>();
-    if (!cvt)
+    if (!cvt || !takesLayout(store, cvt.getType(), cvt.getSrc().getType().getEncoding()))
       continue;
     Attribute enc = cvt.getSrc().getType().getEncoding();
     OpBuilder b(store);
@@ -1791,7 +1805,7 @@ bool absorbAccessConversions(ModuleOp module) {
       enc = cvt.getType().getEncoding();
       readers.push_back(cvt);
     }
-    if (!enc)
+    if (!enc || !takesLayout(load, type, enc))
       continue;
     OpBuilder b(load);
     for (OpOperand &o : load->getOpOperands())

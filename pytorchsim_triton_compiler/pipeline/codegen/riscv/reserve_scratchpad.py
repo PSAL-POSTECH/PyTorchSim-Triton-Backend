@@ -1,11 +1,13 @@
-"""riscv-reserve-scratchpad: the scratchpad reserved in .spad, after pipeline/codegen/to_llvm.py: every scratchpad global a
-definition of one lane's share, the bank-top anchor, the poison when asked, the kernel's code in its section."""
+"""riscv-reserve-scratchpad: the scratchpad reserved in .spad, after pipeline/codegen/to_llvm.py: every scratchpad
+global a definition of one lane's share, a scratchpad argument's slot one the driver fills, the bank-top anchor, the
+poison when asked, the kernel's code in its section."""
 
 import os
 
 
 SCRATCHPAD_SECTION = ".spad"
 SCRATCHPAD_TOP_SECTION = ".spadtop"
+ARGUMENT_SECTION = ".spadargs"
 KERNEL_SECTION = "pytorchsim_compute_kernel"
 SCRATCHPAD_TOP_SYMBOL = "spad_bank_top"
 
@@ -97,32 +99,35 @@ def _mint_the_bank_top_anchor(top):
                     RankedTensorType.get([4], i32), IntegerAttr.get(i32, 0))})
 
 
-def reserve_scratchpad_storage(module, vectorlane, vlen_bits, poison=0):
+def reserve_scratchpad_storage(module, vectorlane, vlen_bits, poison=0, slots=None):
     """Every scratchpad global as a dso_local DEFINITION of ONE lane's share in `.spad` (llc reaches
     it PC-relatively), starting on a vector-register boundary (a whole-register load never straddles
-    two), plus the bank-top anchor; every slot `poison` in each byte when it is not 0."""
+    two), plus the bank-top anchor; every slot `poison` in each byte when it is not 0. Those `slots` names
+    ({symbol: elements a lane}), the arguments', go to ARGUMENT_SECTION, unpoisoned: the driver fills them."""
     from mlir.dialects.llvm import ArrayType
-    from mlir.ir import IntegerAttr, IntegerType, StringAttr, TypeAttr, UnitAttr
+    from mlir.ir import Attribute, IntegerAttr, IntegerType, StringAttr, TypeAttr, UnitAttr
     from ....support.bank_layout import SPAD_SPACE, need_per_lane
     top = module.operation.regions[0].blocks[0]
-    reserved = []
+    reserved, slots = [], slots or {}
     for op in [o.operation for o in top.operations
                if o.operation.name == "llvm.mlir.global"
                and IntegerAttr(o.operation.attributes["addr_space"]).value == SPAD_SPACE]:
         name = StringAttr(op.attributes["sym_name"]).value
         numel, elem, lanes = _flatten(TypeAttr(op.attributes["global_type"]).value)
-        count = need_per_lane(numel, lanes, vectorlane)
-        value = _poison_tile(count, elem, poison) if poison else _zero_tile(count, elem)
+        count = slots.get(name) or need_per_lane(numel, lanes, vectorlane)
+        value = _poison_tile(count, elem, poison) if poison and name not in slots else _zero_tile(count, elem)
+        if name in slots:
+            op.attributes["linkage"] = Attribute.parse("#llvm.linkage<external>")
         op.attributes["global_type"] = TypeAttr.get(ArrayType.get(elem, count))
         op.attributes["value"] = value
-        op.attributes["section"] = StringAttr.get(SCRATCHPAD_SECTION)
+        op.attributes["section"] = StringAttr.get(ARGUMENT_SECTION if name in slots else SCRATCHPAD_SECTION)
         op.attributes["dso_local"] = UnitAttr.get()
         op.attributes["alignment"] = IntegerAttr.get(IntegerType.get_signless(64), vlen_bits // 8)
         reserved.append((name, count, elem))
     if reserved:
         anchor = _mint_the_bank_top_anchor(top)
         if poison:
-            _mint_the_poisoned_size(top, reserved, vlen_bits // 8, anchor, poison)
+            _mint_the_poisoned_size(top, [r for r in reserved if r[0] not in slots], vlen_bits // 8, anchor, poison)
     return reserved
 
 
@@ -163,11 +168,11 @@ def poisoned(lowered):
     return SCRATCHPAD_POISON_BYTES_SYMBOL in module_facts(lowered)[1]
 
 
-def run(module, *, vectorlane, subtarget, timing=False, log=None, **_):
+def run(module, *, vectorlane, subtarget, timing=False, log=None, slots=None, **_):
     """Reserve `module`'s scratchpad and return the reservations (`log` gets them). SCRATCHPAD_POISON_ENV is read here
     alone, and never for the timed binary (timing=True), whose data no one reads."""
     reserved = reserve_scratchpad_storage(module, vectorlane, subtarget.vlen_bits,
-                                    0 if timing else scratchpad_poison())
+                                    0 if timing else scratchpad_poison(), slots)
     place_kernel_code(module)
     if log is not None:
         log(f"[codegen] scratchpad reserved for {len(reserved)} global(s): "

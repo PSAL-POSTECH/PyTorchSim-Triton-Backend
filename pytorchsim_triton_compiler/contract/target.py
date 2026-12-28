@@ -113,7 +113,7 @@ class Subtarget:
 
     @property
     def resident_lane_bytes(self):
-        """The bytes of a lane's scratchpad a graph may keep a buffer on chip in across its kernels: the
+        """The bytes of a lane's scratchpad a graph may keep a buffer in across its kernels: the
         scratchpad but the share it keeps for its kernels' own buffers (compiler.spad_scoped_kb_per_lane,
         0 when unsaid; v6e XLA keeps 32 of its 128 MiB, its default scoped VMEM limit)."""
         return self.spad_size - self.spad_scoped

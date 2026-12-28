@@ -2,13 +2,14 @@
 riscv-reserve-scratchpad reserves in .spad, read by a get_global where the alloc stood (its dealloc goes;
 the globals keep the module order pytorchsim-bufferize gave them, the last minted first); then buffers of one
 type whose lives do not
-overlap share one."""
+overlap share one, a scratchpad argument's slot, which is the graph's, with none."""
 
 from ...dialect import pytorchsim
 from ...dialect.pytorchsim import effects_on, native, ops_named, ops_that
 from ...support.bank_layout import in_scratchpad, scratchpad_lives_left
 from ...support.ir_utils import bounds_lives_only, funcs, is_global, op_of
 from ...support.passes import pass_name
+from ...support.scratchpad_arguments import argument_slots
 from . import verify_scratchpad_containment
 
 NAME = pass_name(__name__)
@@ -44,8 +45,9 @@ def share_globals(module):
     function where a buffer cannot be told shares nothing and says why on SHARED_NOT."""
     from mlir.ir import StringAttr
     top = module.operation.regions[0].blocks[0]
+    arguments = argument_slots(module)
     for func in funcs(module):
-        why = _share(func.operation, top)
+        why = _share(func.operation, top, arguments)
         if why:
             func.operation.attributes[SHARED_NOT] = StringAttr.get(why)
 
@@ -97,11 +99,11 @@ def _materialize(module, op, taken, count):
     return count + 1
 
 
-def _share(func, top):
-    """Fold `func`'s buffers (scratchpad_lives) onto shared globals; why not, or None. A view makes no use:
-    what touches the buffer is what reads or writes through it, or the wait of a transfer that touches it. A global
-    no op reads or writes (a dot's C whose pops feed the epilogue alone) has no life: any global of its
-    type takes it."""
+def _share(func, top, arguments):
+    """Fold `func`'s buffers (scratchpad_lives) but the slots of `arguments` onto shared globals; why not, or None. A
+    view makes no use: what touches the buffer is what reads or writes through it, or the wait of a transfer that
+    touches it. A global no op reads or writes (a dot's C whose pops feed the epilogue alone) has no life: any global
+    of its type takes it."""
     from mlir.dialects.memref import GetGlobalOp
     from mlir.ir import BoolAttr, FlatSymbolRefAttr, StringAttr, TypeAttr
     # (position, first, last of its life) of an op: every loop that holds it whole
@@ -124,7 +126,8 @@ def _share(func, top):
                 for life in mine or [(at, count - 1)]:
                     touch(g, *life)
     globals_ = {StringAttr(o.operation.attributes["sym_name"]).value: o.operation
-                for o in top.operations if is_global(o)}
+                for o in top.operations if is_global(o)
+                and StringAttr(o.operation.attributes["sym_name"]).value not in arguments}
     by_type = {}
     for g, life in lives.items():
         if g in globals_:

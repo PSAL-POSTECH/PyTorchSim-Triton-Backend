@@ -20,15 +20,15 @@ def lower(op, load):
     indices = list(op.operands)[1 if load else 2:]
     n = VectorType(vec.type).shape[0]
     esize = elem_bytes(VectorType(vec.type).element_type)
-    so = strides_and_offset(mem)
-    if so is None or ShapedType.get_dynamic_stride_or_offset() in list(so[0]) + [so[1]]:
+    so, dynamic = strides_and_offset(mem), ShapedType.get_dynamic_stride_or_offset()
+    if so is None or dynamic in so[0]:
         raise NotImplementedError(f"a strided access through a memref with no static layout: {op}")
     Operation.create("togsim.access", results=[], operands=[mem], attributes={
         "direction": direction_attr(Direction.load if load else Direction.store)}, loc=op.location)
 
     def cst(ty, v):
         return arith.ConstantOp(ty, IntegerAttr.get(ty, v)).result
-    off = cst(idx, so[1])
+    off = memref.ExtractStridedMetadataOp(mem).results[1] if so[1] == dynamic else cst(idx, so[1])
     for i, st in zip(indices, so[0]):
         off = arith.AddIOp(off, arith.MulIOp(i, cst(idx, st)).result).result
     addr = arith.AddIOp(memref.ExtractAlignedPointerAsIndexOp(mem).result,

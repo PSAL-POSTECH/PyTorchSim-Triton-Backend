@@ -67,7 +67,7 @@ class Tog(Stage):
                 skeleton = emit_tog.skeleton(
                     ctx.workdir, ctx.path(CUSTOM) if codegen else
                     kernel_object.artifact(ctx.workdir, "target_specific_ir", manifest=manifest),
-                    ctx.spec.on_chip, pass_dir, dumps_passes(ctx), begin_cycle_binary)
+                    pass_dir, dumps_passes(ctx), begin_cycle_binary)
             if codegen:
                 codegen.wait_for_go()
                 manifest = kernel_object.read(ctx.workdir)

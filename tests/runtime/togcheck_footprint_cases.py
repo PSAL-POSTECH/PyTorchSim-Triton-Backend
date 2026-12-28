@@ -42,7 +42,8 @@ def _check(dmas, numel, role="out"):
     tog_record.ir_scalar_dram = lambda workdir: {}
     try:
         with tempfile.TemporaryDirectory() as d:
-            json.dump({"args": [{"name": "y", "dtype": "fp32", "role": role, "shape": [numel]}],
+            json.dump({"args": [{"name": "y", "dtype": "fp32", "role": role, "shape": [numel],
+                                "memory": "dram"}],
                        "grid": [1], "abi": {"parallel_axes": ["x"]}, "scratchpad_bytes_per_lane": 0,
                        "target": {"vpu_spad_size_kb_per_lane": 0}}, open(os.path.join(d, "kernel.json"), "w"))
             json.dump({"compute_types": [], "dispatch_extents": []}, open(os.path.join(d, "tile_types.json"), "w"))

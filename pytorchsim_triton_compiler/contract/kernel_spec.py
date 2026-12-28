@@ -2,12 +2,16 @@
 import math
 
 from .kernel_object import ITEMSIZE
+from .scratchpad import row_major_strides, scratchpad_layout
 from dataclasses import dataclass, field
 from typing import Callable
 
 IN = "in"
 OUT = "out"
 INOUT = "inout"
+
+DRAM = "dram"
+SCRATCHPAD = "scratchpad"
 
 OFFSET_INDEX_BITS = 32
 """The premise, not verified: every index a kernel computes at this width fits in it, as the frontend
@@ -23,11 +27,28 @@ def is_written(arg):
 
 @dataclass
 class Arg:
-    """One kernel argument that is backed by memory (a tensor)."""
+    """One kernel argument that is backed by memory (a tensor): `shape` counts the elements of its storage. `memory` is
+    where the graph has the tensor, DRAM or SCRATCHPAD; `sizes` and `strides` are the tensor's own, `shape` and
+    row-major when unsaid. One in the scratchpad is dense and starts at its storage's first element."""
     name: str
     role: str
     dtype: str
     shape: tuple
+    memory: str = DRAM
+    sizes: tuple = None
+    strides: tuple = None
+
+    def __post_init__(self):
+        if self.memory not in (DRAM, SCRATCHPAD):
+            raise ValueError(f"Arg.memory is {DRAM!r} or {SCRATCHPAD!r}, not {self.memory!r}: {self.name}")
+        self.sizes = tuple(self.shape if self.sizes is None else self.sizes)
+        self.strides = row_major_strides(self.sizes) if self.strides is None else tuple(self.strides)
+        if len(self.sizes) != len(self.strides):
+            raise ValueError(f"Arg.sizes and Arg.strides differ in length, {self.sizes} and {self.strides}: {self.name}")
+        if self.memory == SCRATCHPAD:
+            if math.prod(self.sizes) != self.numel:
+                raise ValueError(f"a scratchpad argument of sizes {self.sizes} in a storage of {self.numel}: {self.name}")
+            self.layout(1)
 
     @property
     def numel(self):
@@ -36,6 +57,10 @@ class Arg:
     @property
     def nbytes(self):
         return self.numel * ITEMSIZE[self.dtype]
+
+    def layout(self, lanes):
+        """The ScratchpadLayout of the tensor over `lanes` lanes."""
+        return scratchpad_layout(self.sizes, self.strides, lanes)
 
 
 @dataclass
@@ -64,9 +89,6 @@ class KernelSpec:
     ttir: str = ""
     """A path to the Triton IR the frontend starts from, when the kernel was already traced by a Triton
     that called this backend (triton_extension); "" runs `kernel` through the Triton frontend."""
-    on_chip: tuple = ()
-    """The arguments (spec.args indices) the graph keeps in the scratchpad across kernels: an input a kernel
-    before this one left there, an output left for a later one. The TOG moves none of them; the binary does."""
 
     def __post_init__(self):
         if not self.parallel_axes:
@@ -76,10 +98,6 @@ class KernelSpec:
             raise ValueError(
                 f"KernelSpec.parallel_axes is a set of distinct 'x'/'y'/'z', "
                 f"outermost first; got {self.parallel_axes!r}")
-        got = tuple(self.on_chip)
-        if not all(isinstance(a, int) and 0 <= a < len(self.args) for a in got) or len(set(got)) != len(got):
-            raise ValueError(f"KernelSpec.on_chip is distinct indices into args, not {self.on_chip!r}: {self.name}")
-        self.on_chip = got
         if self.expect not in ("pass", "refuse", "blocked", "open"):
             raise ValueError(
                 "KernelSpec.expect is 'pass', 'refuse', 'blocked' or 'open', "
@@ -119,11 +137,13 @@ class KernelSpec:
         return [a for a in self.args if is_written(a)]
 
 
-JSON_FIELDS = ("name", "signature", "args", "grid", "grid_rule", "on_chip", "parallel_axes", "extra")
+JSON_FIELDS = ("name", "signature", "args", "grid", "grid_rule", "parallel_axes", "extra")
 """What a JSON spec carries: what the pipeline reads of a kernel that the Triton IR does not hold --
-the signature's names and types, each tensor's role, dtype and shape, the grid, the rule,
-and the arguments the graph keeps on chip. No kernel, reference or inputs:
+the signature's names and types, the grid, the rule, and each tensor's ARG_FIELDS. No kernel, reference or inputs:
 a JSON spec is compiled, not checked."""
+
+ARG_FIELDS = ("name", "role", "dtype", "shape", "memory", "sizes", "strides")
+"""What a JSON spec states of each tensor, Arg's fields; `memory`, `sizes` and `strides` may be left out."""
 
 
 _TTIR_TOKEN = {"f64": "fp64", "f32": "fp32", "f16": "fp16", "bf16": "bf16", "f8E4M3FN": "fp8e4nv", "f8E5M2": "fp8e5",
@@ -167,7 +187,11 @@ def spec_from_json(text, ttir=""):
     wanted = got.pop("args")
     if len(wanted) != len(pointers):
         raise ValueError(f"{got['name']}: the spec states {len(wanted)} tensors, its kernel takes {len(pointers)}")
-    args = [Arg(a.get("name") or n, a["role"], a.get("dtype") or d, tuple(a["shape"]))
+    unknown = sorted({k for a in wanted for k in a} - set(ARG_FIELDS))
+    if unknown:
+        raise ValueError(f"a JSON spec's tensor holds {', '.join(ARG_FIELDS)}, not {', '.join(unknown)}")
+    args = [Arg(a.get("name") or n, a["role"], a.get("dtype") or d, tuple(a["shape"]), a.get("memory") or DRAM,
+                a.get("sizes"), a.get("strides"))
             for a, (n, d) in zip(wanted, pointers)]
     got["grid"] = tuple(got["grid"])
     if got.get("parallel_axes") is not None:

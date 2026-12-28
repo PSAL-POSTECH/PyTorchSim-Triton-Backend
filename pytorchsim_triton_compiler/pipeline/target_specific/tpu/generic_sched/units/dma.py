@@ -7,9 +7,6 @@ behind it. A load's data is usable dma_load_ready_cycles after it has all arrive
 requests are out (its dma_store_ready_cycles only keeps the run going). The keys are TOGSim's, read from the machine
 file as TOGSim reads them (0 unsaid).
 
-A transfer of an argument the graph keeps in the scratchpad at no charge (Ctx.kept_on_chip) is none of the engine's:
-the TOG leaves it out, so it holds the engine for nothing and its data is ready when it issues.
-
 Not modelled: the engine's request issue (bytes / dram_req_size requests at icnt_injection_ports_per_core a cycle) and
 the DRAM's own time: dram_req_size and the bandwidth are Ramulator's, from its config, not keys of the machine file."""
 
@@ -17,8 +14,6 @@ LOAD_HOLD, LOAD_READY, STORE_HOLD = "dma_load_latency_cycles", "dma_load_ready_c
 
 
 def _step(op, role, state, tok, c):
-    if c.kept_on_chip(op):
-        return {"state": state}
     if c.is_load(op):
         return {"state": state, "use": {"engine": c.machine_key(LOAD_HOLD)}, "delay": c.machine_key(LOAD_READY)}
     return {"state": state, "use": {"engine": c.machine_key(STORE_HOLD)}}

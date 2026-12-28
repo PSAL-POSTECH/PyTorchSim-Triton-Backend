@@ -41,11 +41,13 @@ def lower_module(module, *, subtarget, timing=False, checked=True, log=None, lap
     checked=False skips the checks, for a cut of a kernel whose own codegen step ran them; `lap(name)` times a
     step that writes no dump. {pass: what it returned}."""
     from ..stage import lapper, run_passes
+    from ...support.scratchpad_arguments import argument_slots
     lap = lap or lapper()
+    slots = {name: layout.rows_per_lane for name, layout in argument_slots(module).items()}
     return run_passes(module, codegen(subtarget).PASSES,
                       dict(timing=timing, vectorlane=subtarget.vector_lanes, subtarget=subtarget,
                            dump=(lambda name, _: lap(name)) if dump_dir else None, log=log, checked=checked,
-                           lap=lap),
+                           lap=lap, slots=slots),
                       stage="codegen", artifact=artifact, dump_dir=dump_dir,
                       dump=dump, lap=lap)
 

@@ -1,7 +1,8 @@
 """pytorchsim-eliminate-unread-padding: every scratchpad tile is trimmed, by its type, to the size its readers need
 (768 of a numel-768 block of 1024), worked backwards from the stores, on tensors, so bufferize allocates the
 trimmed buffers; a mask that only trims past the new size folds to true. It runs after fuse-elementwise-ops,
-whose casts re-made at each reader show who reads a tile; run before it, it trims less."""
+whose casts re-made at each reader show who reads a tile; run before it, it trims less. Last, the bounds of
+a scratchpad argument's read whose padding no op reads go: it is then a view of the argument's slot."""
 
 import logging
 import math
@@ -9,11 +10,12 @@ import math
 from ...support.bank_layout import is_uniform_shape
 from ...support.ir_utils import (
     CONDITION_VALUES, FOR_ARGS, FOR_INITS, const_int, funcs, indexing_maps, int_array, lanes_of_module,
-    op_of, parallel_iterator, producer, reassoc_groups, walk)
+    op_of, operand_segments, parallel_iterator, producer, reassoc_groups, walk)
 from ...support.liveness import interval, known_of, program_ids
 from ...support.math_ops import EXTREMES
 from .fuse_elementwise_ops import CASTS, folds_lanes
 from ...support.passes import pass_name
+from ...support.scratchpad_arguments import is_scratchpad_access
 
 NAME = pass_name(__name__)
 LOG = logging.getLogger(__name__)
@@ -46,18 +48,24 @@ _VECTOR_GRAIN = 8
 
 
 def run(module, grid=(), **_opts):
+    from mlir.ir import Location
     lanes = lanes_of_module(module)
     for func in funcs(module):
         _Live(func, grid, lanes).fit()
+        if any(o.name == _TRANSFER and is_scratchpad_access(o) for o in walk(func.operation)):
+            with Location.unknown():
+                _Live(func, grid, lanes, exact=True).drop_unread_bounds()
     return module
 
 
 class _Live:
     """A tile is a use of a fresh tensor (tensor.empty, bufferization.alloc_tensor) -- bufferize gives each
-    such use a buffer -- and every value written in place into it, through views and loops: its key."""
+    such use a buffer -- and every value written in place into it, through views and loops: its key. `exact`: what
+    is read is counted to the element, not to the vectors and lanes a trimmed op still walks."""
 
-    def __init__(self, func, grid, lanes):
+    def __init__(self, func, grid, lanes, exact=False):
         self.func = func
+        self.exact = exact
         self.lanes = lanes
         self.known = program_ids(func, grid)
         self.ops = [o for o in walk(func.operation)
@@ -251,6 +259,23 @@ class _Live:
                 break
         self._trim(self._sizes())
 
+    def drop_unread_bounds(self):
+        """The bounds of each read of a scratchpad argument that start at 0 and end where its readers do, or past."""
+        for _ in range(64):
+            if not self._sweep():
+                break
+        for o in [o for o in self.ops if o.name == _TRANSFER and is_scratchpad_access(o) and _is_load(o)]:
+            ref = self.ref_at(o, _sram_slot(o))
+            if ref is None or not _whole_tile(o, self.known):
+                continue
+            need, unread = self._need(ref[0]), []
+            for a, (lo, hi) in _bounds(o).items():
+                at, end = ref[1][a], interval(hi, self.known)
+                if isinstance(at, int) and interval(lo, self.known) == (0, 0) and end is not None and need[at] <= end[0]:
+                    unread.append(a)
+            if unread:
+                _without_bounds(o, unread)
+
     def _sweep(self):
         changed = False
         for o in reversed(self.ops):
@@ -376,6 +401,8 @@ class _Live:
         for d in self._reduced(o):
             it[d] = self._reduce_reach(o, d, maps, full[d])
         lane = maps[-1][0] if maps[-1] and not self._uniform(o, len(o.operands) - 1) else None
+        if self.exact:
+            return [min(n, f) if n > 0 else f for n, f in zip(it, full)]
         for d in range(len(it)):
             if d == lane:
                 it[d] = self._lane_trim(it[d], full[d])
@@ -415,10 +442,12 @@ class _Live:
     def _reduce_reach(self, o, d, maps, full):
         """Where the inputs of a reduce over `d` stop holding data: past it they hold the
         combiner's identity, so the reduce need not read them; `full` when that is not known."""
-        if o.name == _DOT:
-            return self._dot_reach(o, d, maps, full)
         if o.name == "linalg.generic":
             return self._generic_reach(o, d, full)
+        if self.exact:
+            return full
+        if o.name == _DOT:
+            return self._dot_reach(o, d, maps, full)
         if o.name != "linalg.reduce" or len(o.operands) != 2:
             return full
         body = [x.operation for x in o.regions[0].blocks[0].operations]
@@ -1015,6 +1044,29 @@ def _bounds(tx):
     axes = list(int_array(tx.attributes["bounded_dims"]))
     bounds = list(tx.opview.bounds)
     return {a: (bounds[2 * i], bounds[2 * i + 1]) for i, a in enumerate(axes)}
+
+
+def _without_bounds(tx, axes):
+    """`tx` made again without its bounds on tile axes `axes`, and with no pad when none is left."""
+    from ...dialect.pytorchsim import TransferOp
+    from mlir.ir import AttrBuilder, DenseI32ArrayAttr, InsertionPoint, Operation
+    left = {a: b for a, b in _bounds(tx).items() if a not in axes}
+    seg = operand_segments(tx)
+    at, attrs, operands = sum(seg[:6]), dict(tx.attributes.items()), list(tx.operands)
+    operands[at:at + seg[6]] = [v for b in left.values() for v in b]
+    if left:
+        attrs["bounded_dims"] = AttrBuilder.get("I64ArrayAttr")(list(left), context=None)
+    else:
+        del attrs["bounded_dims"], operands[at:at + seg[7]]
+        attrs.pop("pad", None)
+        seg[7] = 0
+    seg[6] = 2 * len(left)
+    attrs["operandSegmentSizes"] = DenseI32ArrayAttr.get(seg)
+    with InsertionPoint(tx), tx.location:
+        new = Operation.create(TransferOp.OPERATION_NAME, results=[r.type for r in tx.results], operands=operands,
+                               attributes=attrs)
+    tx.results[0].replace_all_uses_with(new.results[0])
+    tx.erase()
 
 
 def _copy_chain(o):
