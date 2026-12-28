@@ -88,6 +88,7 @@ PASS  tests/cases/mechanism/loops/loop_carried_tile_written_where_it_is_read.py 
 PASS  tests/cases/mechanism/loops/loop_compute_trip_from_data_tog.py 1.90735e-06
 PASS  tests/cases/mechanism/loops/loop_decayed_state_added_at_the_last_pops.py 5.96046e-08
 PASS  tests/cases/mechanism/loops/loop_decayed_state_joins_its_dot.py 1.19209e-07
+PASS  tests/cases/mechanism/loops/loop_if_arm_reads_a_tile_made_before_it.py 0 0 0
 FAIL  tests/cases/mechanism/loops/loop_if_compute_arms_by_data_tog.py failed with no diagnostic
 FAIL  tests/cases/mechanism/loops/loop_if_compute_arms_by_pid_tog.py failed with no diagnostic
 PASS  tests/cases/mechanism/loops/loop_if_puts_a_row_in_every_row_in_one_arm.py 0  [1 UNIFORM]

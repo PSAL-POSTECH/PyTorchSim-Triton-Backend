@@ -575,13 +575,14 @@ def _generic(ins, outs, maps, iters, loc):
 
 def _elementwise_reader_into(g, readers=()):
     """An all-parallel reader `e` of one of `g`'s tiles, of `readers` if given, over the same space, every other operand
-    of it already there where `g` is: `g` and `e` become one generic at `g`, `g`'s outputs first."""
+    of it already there where `g` is: `g` and `e` become one generic at `g`, `g`'s outputs first. One in a branch behind
+    `g` stays there."""
     from mlir.dialects import linalg
     from mlir.ir import AffineMap, AffineMapAttr, ArrayAttr, InsertionPoint
     rank = rank_of(g.results[0])
     for j, r in enumerate(g.results):
         for e in readers or dict.fromkeys(op_of(u.owner) for u in r.uses):
-            if not _is_parallel_maker(e) or rank_of(e.results[0]) != rank:
+            if not _is_parallel_maker(e) or rank_of(e.results[0]) != rank or _is_in_a_branch(e, g):
                 continue
             e_in = len(e.operands) - len(e.results)
             emaps = [AffineMapAttr(m).value for m in ArrayAttr(e.attributes["indexing_maps"])]
@@ -633,6 +634,17 @@ def _elementwise_reader_into(g, readers=()):
                 e.erase()
                 g.erase()
                 return True
+    return False
+
+
+def _is_in_a_branch(op, before):
+    """Whether `op` stands in a branch behind `before`. Outside it `op` would always run, and a branch between two tiles
+    made before it folds to a select of them, which nothing lowers."""
+    op = op.operation
+    while op.block != before.operation.block:
+        op = op.parent
+        if op.name == "scf.if":
+            return True
     return False
 
 
