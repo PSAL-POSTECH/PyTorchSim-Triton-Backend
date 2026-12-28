@@ -112,6 +112,8 @@ PASS  tests/cases/mechanism/loops/loop_carried_part_read_ahead.py    1.52588e-05
 PASS  tests/cases/mechanism/loops/loop_carried_tile_read_then_loaded_anew.py 0
 PASS  tests/cases/mechanism/loops/loop_carried_tile_written_where_it_is_read.py 0 0
 PASS  tests/cases/mechanism/loops/loop_compute_trip_from_data_tog.py 1.90735e-06
+PASS  tests/cases/mechanism/loops/loop_decayed_state_added_at_the_last_pops.py 3.05176e-05
+PASS  tests/cases/mechanism/loops/loop_decayed_state_joins_its_dot.py 0
 PASS  tests/cases/mechanism/loops/loop_if_compute_arms_by_data_tog.py not exercised -- this file pins the togcheck stage, which this run did not reach (--tog)
 PASS  tests/cases/mechanism/loops/loop_if_compute_arms_by_pid_tog.py not exercised -- this file pins the togcheck stage, which this run did not reach (--tog)
 PASS  tests/cases/mechanism/loops/loop_if_puts_a_row_in_every_row_in_one_arm.py 0  [1 UNIFORM]
@@ -286,6 +288,7 @@ PASS  tests/cases/mechanism/ops/ops_dot_3d.py                        0
 PASS  tests/cases/mechanism/ops/ops_dot_constexpr_k.py               0
 PASS  tests/cases/mechanism/ops/ops_dot_cut_to_numel.py              0.03125
 PASS  tests/cases/mechanism/ops/ops_dot_fp8_weights.py               0 0
+PASS  tests/cases/mechanism/ops/ops_dot_int8_product_added.py        0
 PASS  tests/cases/mechanism/ops/ops_dot_k_bound_fp8_weights.py       0
 PASS  tests/cases/mechanism/ops/ops_dot_k_bound_full_inputs.py       0 0
 PASS  tests/cases/mechanism/ops/ops_dot_k_bound_weights.py           0 0
@@ -841,6 +844,7 @@ PASS  tests/cases/workloads/upsample.py                              0 2.38419e-
 PASS  tests/cases/workloads/varlen_packed_attn.py                    0.00354052  [1 UNIFORM]
 PASS  tests/cases/workloads/vl_window_reorder_attn.py                0.000847012  [4 UNIFORM]
 PASS  tests/cases/workloads/yolo_dfl.py                              4.57764e-05
+PASS  tests/passes/add_starts_behind_dots_cases.py                   pass cases
 PASS  tests/passes/block_order_cases.py                              pass cases
 PASS  tests/passes/buffer_effects_cases.py                           pass cases
 PASS  tests/passes/buffer_roots_cases.py                             pass cases

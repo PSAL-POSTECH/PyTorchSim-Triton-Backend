@@ -32,14 +32,15 @@ class Program:
         self.body += (f"  %c_{name} = arith.constant {value} : {elem}\n  %{name} = linalg.fill"
                       f" ins(%c_{name} : {elem}) outs(%e_{name} : {self.ty(name)}) -> {self.ty(name)}\n")
 
-    def walk(self, name, shape, body, *reads, elem="f32", into=None):
+    def walk(self, name, shape, body, *reads, elem="f32", into=None, turned=False):
         """An elementwise op over `shape`: `body` makes %y of %a0, %a1, ..., an element of each of `reads`, a tile or it
-        and the axis of `shape` each of its own is ("0": it has one element), and of %o, an element of `into`."""
-        axes = [f"d{k}" for k in range(len(shape))]
+        and the axis of `shape` each of its own is ("0": it has one element), and of %o, an element of `into`. `turned`:
+        its loops run over the axes from the last to the first."""
+        axes = [f"d{k}" for k in range(len(shape))][::-1 if turned else 1]
         reads = [r if isinstance(r, tuple) else (r, range(len(shape))) for r in reads]
         reads = [(v, [a if a == "0" else axes[a] for a in at]) for v, at in reads]
         self._empty(name, shape, elem)
-        tiles, dims = [v for v, _at in reads], ", ".join(axes)
+        tiles, dims = [v for v, _at in reads], ", ".join(sorted(axes))
         maps = ", ".join(f"affine_map<({dims}) -> ({', '.join(at)})>" for at in [*(at for _v, at in reads), axes])
         args = "".join(f"%a{k}: {self.types[v][1]}, " for k, v in enumerate(tiles))
         kinds = ", ".join(['"parallel"'] * len(shape))
@@ -81,6 +82,18 @@ class Program:
         self.body += (f'  %{name} = "pytorchsim.dot"(%{a}, %{b}, %{start}) <{{indexing_maps = [{maps}]}}>'
                       f" : ({self.ty(a, b, start)}) -> {self.ty(name)}\n")
 
+    def loop(self, name, trips, first, step):
+        """What `trips` steps make of the tile `first`: `step` writes the ops of one, which find what the step before
+        made in the tile it is given, and returns the tile they make."""
+        state = f"{name}_before"
+        self.types[name] = self.types[state] = self.types[first]
+        for bound, value in (("from", 0), ("to", trips), ("by", 1)):
+            self.body += f"  %{bound}_{name} = arith.constant {value} : index\n"
+        self.body += (f"  %{name} = scf.for %i_{name} = %from_{name} to %to_{name} step %by_{name}"
+                      f" iter_args(%{state} = %{first}) -> ({self.ty(name)}) {{\n")
+        made = step(state)
+        self.body += f"  scf.yield %{made} : {self.ty(made)}\n  }}\n"
+
     def module(self, *returned):
         args = ", ".join(f"%{v}: {self.ty(v)}" for v in self.args)
         return ir.Module.parse(f"func.func @f({args}) -> ({self.ty(*returned)}) {{\n{self.body}"
@@ -104,7 +117,7 @@ def behind(passes, program, *returned):
     return m
 
 
-TYPES = {"f32": np.float32, "bf16": np.float32, "i32": np.int32, "index": np.int64}
+TYPES = {"f32": np.float32, "bf16": np.float32, "i32": np.int32, "i8": np.int8, "index": np.int64}
 
 
 def _round_to_bf16(x):
@@ -114,8 +127,8 @@ def _round_to_bf16(x):
 
 
 OPS = {"arith.addf": np.add, "arith.subf": np.subtract, "arith.mulf": np.multiply, "arith.negf": np.negative,
-       "arith.maxnumf": np.maximum, "arith.minnumf": np.minimum, "arith.truncf": _round_to_bf16, "arith.extf": np.array,
-       "arith.sitofp": np.array, "arith.index_cast": np.array}
+       "arith.maxnumf": np.maximum, "arith.minnumf": np.minimum, "arith.addi": np.add, "arith.muli": np.multiply,
+       "arith.truncf": _round_to_bf16, "arith.extf": np.array, "arith.sitofp": np.array, "arith.index_cast": np.array}
 
 
 def _cast(x, v):
@@ -127,13 +140,18 @@ def results(module):
     """What the one function of `module` returns of small whole numbers, whose sums and products are exact in f32."""
     (func,) = [o.operation for o in module.body.operations]
     block, draw = func.regions[0].blocks[0], np.random.default_rng(0)
-    env = {a: _cast(draw.integers(-4, 5, ir.ShapedType(a.type).shape), a) for a in block.arguments}
+    return _run_block(block, {a: _cast(draw.integers(-4, 5, ir.ShapedType(a.type).shape), a) for a in block.arguments})
+
+
+def _run_block(block, env):
+    """What `block` hands on, `env` the values of its arguments and of what is made outside it."""
+    env = dict(env)
     for op in [o.operation for o in block.operations]:
         vals = [env[v] for v in op.operands]
-        if op.name == "func.return":
+        if op.name in ("func.return", "scf.yield"):
             return vals
         env.update(zip(op.results, _run_op(op, vals, env)))
-    raise ValueError("no return")
+    raise ValueError("no terminator")
 
 
 def _run_op(op, vals, env):
@@ -153,6 +171,11 @@ def _run_op(op, vals, env):
         return [vals[2] + np.einsum(f"{a},{b}->{out}", *(v.astype(vals[2].dtype) for v in vals[:2]))]
     if op.name in ("linalg.generic", "linalg.reduce"):
         return _run_walk(op, vals, env)
+    if op.name == "scf.for":
+        body, bounds, carried = op.regions[0].blocks[0], [int(v) for v in vals[:3]], vals[3:]
+        for i in range(*bounds):
+            carried = _run_block(body, env | dict(zip(body.arguments, [i, *carried])))
+        return carried
     raise NotImplementedError(op.name)
 
 

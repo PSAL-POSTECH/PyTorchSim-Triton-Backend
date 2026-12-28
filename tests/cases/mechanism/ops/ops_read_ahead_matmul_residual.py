@@ -1,5 +1,5 @@
 """C = A @ B + R with A held and B streamed by 128-column tiles in two buffers, each tile read while the one before is
-multiplied: a tile's R, which its dot takes first, is loaded after the next tile's B in the source and starts before it
+multiplied: a tile's R, which its dot's pops read, is loaded after the next tile's B in the source and starts before it
 (place_waits)."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
