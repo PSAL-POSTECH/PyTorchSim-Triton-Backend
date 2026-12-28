@@ -4171,7 +4171,7 @@ void PtrAnalysis::noteUnsplittableAxes(triton::AddPtrOp op) {
     mlir::triton::MaskState mstate(useUnsafeMaskForRun);
     // A MASK NOBODY CAN READ CONSTRAINS NOTHING HERE because the access is
     // refused on it anyway; one that is not a box leaves no grain at all.
-    if (mstate.parse(mask, op.getLoc(), scratchBuilder).failed())
+    if (mstate.parseMask(mask, op.getLoc(), scratchBuilder).failed())
       continue;
     for (uint64_t i = 0; i < maskGrain.size(); i++) {
       if (!mstate.getUnstructuredMasks().empty() || i >= mstate.dims.size()) {
@@ -5229,7 +5229,7 @@ LogicalResult PtrAnalysis::rewriteLoadOp(triton::LoadOp op,
   // are moving.
   if (mask) {
     bool carry = canCarryUnparsedMask(ptr, mask, op.getType());
-    bool parsed = !wholeMask && mstate.parse(mask, loc, builder).succeeded();
+    bool parsed = !wholeMask && mstate.parseMask(mask, loc, builder).succeeded();
     bool partial = false;
     if (!parsed && !wholeMask && carry) {
       auto valueTy = dyn_cast<RankedTensorType>(op.getType());
@@ -5501,7 +5501,7 @@ LogicalResult PtrAnalysis::rewriteStoreOp(triton::StoreOp op,
   // are moving.
   if (mask) {
     bool carry = canCarryUnparsedMask(ptr, mask, val.getType());
-    bool parsed = !wholeMask && mstate.parse(mask, loc, builder).succeeded();
+    bool parsed = !wholeMask && mstate.parseMask(mask, loc, builder).succeeded();
     if (!parsed && !wholeMask && carry) {
       auto valueTy = dyn_cast<RankedTensorType>(val.getType());
       Value box = valueTy ? findBoxConjunct(mask, useUnsafeMask, loc, builder, valueTy.getShape(), false)

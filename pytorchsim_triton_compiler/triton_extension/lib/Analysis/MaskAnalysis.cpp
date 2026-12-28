@@ -66,6 +66,17 @@ LogicalResult MaskState::parse(Value operand, const Location loc,
   }
 }
 
+LogicalResult MaskState::parseMask(Value mask, const Location loc,
+                                   OpBuilder &builder) {
+  if (failed(parse(mask, loc, builder)))
+    return failure();
+  if (scalar && !dims.empty()) {
+    dims[0] = selectOFRs(scalar, dims[0], builder.getIndexAttr(0), loc, builder);
+    scalar = OpFoldResult();
+  }
+  return success();
+}
+
 tensor::ExtractSliceOp MaskState::getExtractSlice(Value source,
                                                   const Location loc,
                                                   OpBuilder &builder) const {
