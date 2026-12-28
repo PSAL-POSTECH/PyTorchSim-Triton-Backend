@@ -938,6 +938,20 @@ class Ordering {
   // The registers its result holds while something is still to read it (0: nothing does).
   int groupHeld(int x) const { return !g.readers[x].empty() || g.escapes[x] ? ops[x].registers : 0; }
 
+  bool readsMask(int x) const {
+    return std::any_of(g.reads[x].begin(), g.reads[x].end(), [&](int p) { return ops[p].mask && groupHeld(p); });
+  }
+
+  // Whether x's result may take the group of an operand x is the last to read. Not an early clobber's, not one of another width
+  // than an operand, and not one that becomes one instruction with its only reader, an op under a mask: that one writes where the
+  // mask lets it over a copy of the reader's other value.
+  bool reusesOperand(int x) const {
+    bool merged = g.readers[x].size() == 1 && !g.escapes[x] && readsMask(g.readers[x][0]);
+    return !ops[x].earlyClobber && !merged && std::all_of(g.reads[x].begin(), g.reads[x].end(), [&](int p) {
+      return !groupHeld(p) || groupHeld(p) == groupHeld(x);
+    });
+  }
+
   // [N 3.2] len(n) = max over successors s in the segment of (lat(n, s) + len(s)); edge latencies only. `nodes` in a
   // topological order; returns the largest.
   int lengthToEnd(const Ops &nodes, int sid) {
@@ -1616,12 +1630,12 @@ template <class Which> Ops Ordering::atFirstNeed(const Ops &order, Which which, 
   return result;
 }
 
-// Per position of `order`, the registers the core holds while that op is issued (its operands and its result together), when a
-// core of m.registers registers keeps what fits and, whenever a result does not fit, gives up the value that is read again the
-// latest (it is stored, and read back at its next reader) -- what a register allocator does with a value live over more than the
-// registers hold. A value holds its register group from its op (or its read-back) to its last reader, or to the end when it
-// escapes. `spilled`: each value given up while it is still to be read, and each read back (true), is added to it; a value is
-// stored once.
+// Per position of `order`, the registers the core holds while that op is issued (its operands and its result, which takes the
+// group of one it is the last to read where it may: reusesOperand), when a core of m.registers registers keeps what fits and,
+// whenever a result does not fit, gives up the value that is read again the latest (it is stored, and read back at its next
+// reader) -- what a register allocator does with a value live over more than the registers hold. A value holds its register
+// group from its op (or its read-back) to its last reader, or to the end when it escapes. `spilled`: each value given up while
+// it is still to be read, and each read back (true), is added to it; a value is stored once.
 std::vector<int> Ordering::registersHeld(const Ops &order, std::vector<std::pair<bool, int>> *spilled,
                                          std::vector<int> *where) const {
   std::vector<int> pos = positions(order, n), next(n, 0), slot(n, -1), held;
@@ -1673,6 +1687,9 @@ std::vector<int> Ordering::registersHeld(const Ops &order, std::vector<std::pair
       }
     }
     if (ops[i].registers && (!users[i].empty() || ops[i].escapes)) {
+      if (reusesOperand(i))
+        if (auto p = std::find_if(pinned.begin(), pinned.end(), [&](int v) { return nextUse(v, k) == -1; }); p != pinned.end())
+          drop(*p);
       hold(i);
       pinned.push_back(i);
       isPinned.add(i);
@@ -2315,12 +2332,6 @@ Ops Ordering::within(const Ops &order, std::vector<int> &cycle) const {
         end = std::max(end, at[u]);
     return end;
   };
-  // Whether x becomes one instruction with its only reader, an op under a mask: it writes where a mask lets it over a copy of the
-  // reader's other value, so its result is that copy and not one of its operands.
-  auto readsMask = [&](int x) {
-    return std::any_of(g.reads[x].begin(), g.reads[x].end(), [&](int p) { return ops[p].mask && held[p]; });
-  };
-  auto merged = [&](int x) { return g.readers[x].size() == 1 && !g.escapes[x] && readsMask(g.readers[x][0]); };
   // What issuing x, from position k, now changes in the registers held at the positions it passes: `change` (position, change); false
   // when one of them would then hold more than the file.
   std::vector<std::pair<int, int>> frees, change;
@@ -2354,15 +2365,10 @@ Ops Ordering::within(const Ops &order, std::vector<int> &cycle) const {
     if (!held[x])
       return RegisterFile::Groups();
     ends.clear();
-    bool apart = ops[x].earlyClobber || merged(x); // an op between two widths is apart too
-    for (int p : g.reads[x])
-      if (held[p]) {
-        apart |= held[p] != held[x];
-        if (last[p] <= k && after(p, k) < 0)
+    if (reusesOperand(x))
+      for (int p : g.reads[x])
+        if (held[p] && last[p] <= k && after(p, k) < 0)
           ends.push_back(p);
-      }
-    if (apart)
-      ends.clear();
     auto next = std::lower_bound(masked.begin(), masked.end(), head);
     bool crosses = !ops[x].mask && next != masked.end() && *next <= last[x];
     return file.seat(held[x], ends, crosses || ops[x].mask ? 1 : 0);

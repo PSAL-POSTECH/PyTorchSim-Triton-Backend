@@ -1,6 +1,6 @@
 """The order generic_sched keeps inside a block (generic_sched/order.py): two ops keep theirs when one reads the
 other's result or both touch one resource in modes that do not commute; a wait is the completion of the transfers
-signalled on its semaphore, and takes their accesses.
+signalled on its semaphore, and takes their accesses. And the order generic-critical gives within the registers.
     python3 tests/passes/unit_order_cases.py        exit 0 iff every case holds"""
 import os
 import sys
@@ -12,6 +12,7 @@ toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.contract import machine  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu.generic_sched import critical  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu.generic_sched import order, scheduler  # noqa: E402
 from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
@@ -176,13 +177,41 @@ def the_ops_of_two_xlus_keep_no_order():
     assert g.keeps("a0", "a1") and g.keeps("b0", "b1") and not g.keeps("a0", "b0") and not g.keeps("a1", "b0")
 
 
+def _block_order(registers, *ops):
+    """(the order generic-critical gives a block of `ops`, each (class, the ops it reads) and its value a group of 8,
+    on a core of `registers` vector registers; the most registers live over that order)."""
+    n, cls = len(ops), [c for c, _ in ops]
+    m = {k: [0] * n for k, what in critical.FIELDS.items() if what.startswith("per op")}
+    m.update({k: [None] * n for k in ("life", "role", "producer", "assoc")})
+    m.update({k: [[]] * n for k in ("completes", "stands", "amt", "cells", "holds", "room")})
+    m.update(cls=cls, kind=["value"] * n, preds=[r for _, r in ops], reads=[r for _, r in ops], mops=[8] * n,
+             lat=[{"load": 3, "valu": 4, "store": 0}[c] for c in cls], regs=[8 * (c != "store") for c in cls],
+             load=[c == "load" for c in cls], store=[c == "store" for c in cls], result=[c != "store" for c in cls],
+             vector=[True] * n, vt=[(32, 8, 64)] * n)
+    m.update(n=n, held0={}, budget={}, on_demand=(), lives=[], amounts={}, pools={}, registers=registers,
+             widest_group=8, width=12, valu=4, ports=(3, 2, 4), mem=2, mem_issue=6, store_buffer=8, vset_cycles=1)
+    b = critical.block(m)
+    got = b.order(critical.settings(), [])["order"]
+    return got, b.live_registers(got)["peak"]
+
+
+def a_result_in_the_registers_of_an_operand_read_last_is_no_spill():
+    """Breaks if a result is counted beside an operand its op is the last to read: the block then fits 32 registers only
+    with a spill, and the order a larger file gives is passed over for a longer one."""
+    block = (("load", []), ("valu", [0]), ("valu", [1]), ("valu", [1]), ("valu", [2, 3]), ("valu", [0, 1]), ("store", [4]),
+             ("store", [5]))
+    got, peak = _block_order(32, *block)
+    assert peak == 32 and got == _block_order(40, *block)[0], (got, peak)
+
+
 CASES = [a_load_s_wait_holds_what_the_load_touches_and_nothing_else, a_store_in_flight_is_read_from_and_not_written,
          a_wait_takes_every_transfer_since_the_wait_before_it,
          a_loop_s_last_transfer_is_in_flight_behind_it_and_at_its_next_trip,
          a_negative_stride_reaches_below_the_offset, a_semaphore_of_no_constant_may_be_any,
          an_op_of_unknown_effects_is_passed_by_values_alone,
          an_undeclared_unit_op_that_states_it_touches_nothing_is_a_value, an_asm_s_constraints_are_read_beside_its_flag,
-         a_scalable_vector_reaches_past_its_least_length, the_ops_of_two_xlus_keep_no_order]
+         a_scalable_vector_reaches_past_its_least_length, the_ops_of_two_xlus_keep_no_order,
+         a_result_in_the_registers_of_an_operand_read_last_is_no_spill]
 
 
 def main():
