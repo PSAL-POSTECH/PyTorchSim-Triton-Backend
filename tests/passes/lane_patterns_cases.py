@@ -1,9 +1,10 @@
 """tpu-lower-lane-broadcast, run before the standard lowering: a vector<1>'s broadcast
 hoisted out of the loop that uses it reaches llc as a vrgather; and tpu-lower-reduction's, a lane's own row folded by
 tpu-legalize-vectors as one vfred*/vred* whose answer stays in a register -- never vfmv.f.s /
-vmv.x.s, no vslidedown ladder; what has no register group or no RVV reduction is refused. Read off llc's
-object, decoded (elf/lane_moves).
+vmv.x.s, no vslidedown ladder; its slides, on a machine whose vector unit folds no register; what
+has no register group or no RVV reduction is refused. Read off llc's object, decoded (elf/lane_moves).
     python3 tests/passes/lane_patterns_cases.py        exit 0 iff every case holds"""
+import copy
 import os
 import subprocess
 import sys
@@ -27,7 +28,15 @@ from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 from pytorchsim_triton_compiler.support.math_ops import EXTREMES  # noqa: E402
 from pytorchsim_triton_compiler.support.register_groups import LaneBroadcastRefused, LaneReductionRefused
 
-T = machine.subtarget()
+
+def _machine(**keys):
+    """The suite's machine whose coprocessor block says of its reductions only `keys`."""
+    t = copy.copy(machine.subtarget())
+    t.cp = {k: v for k, v in t.cp.items() if k != lower_reduction.REDUCE_KEY} | keys
+    return t
+
+
+T, SLIDES = _machine(), _machine(**{lower_reduction.REDUCE_KEY: 0})
 OPIVI, OPFVV, OPMVV, OPIVX = 3, 1, 2, 4
 VRGATHER_VI = (OPIVI, 0b001100)
 VSLIDEDOWN = {(OPIVI, 0b001111), (OPIVX, 0b001111)}
@@ -43,27 +52,28 @@ COMBINER = {"arith.mulf": "arith.mulf", "arith.muli": "arith.muli", "arith.maxim
             "arith.addf": "arith.addf"}
 
 
-def _object(text, d):
-    """`text` through TO_LLVM, mlir-translate and llc: the object's path."""
+def _object(text, d, t):
+    """`text` on the machine `t` through TO_LLVM, mlir-translate and llc: the object's path."""
     src, out, ll, obj = (os.path.join(d, f) for f in ("k.mlir", "l.mlir", "k.ll", "k.o"))
     m = _parsed(text)
     with m.context, ir.Location.unknown():
-        lower_reduction.run(m, subtarget=T)
-        lower_lane_broadcast.run(m, subtarget=T)
+        lower_reduction.run(m, subtarget=t)
+        lower_lane_broadcast.run(m, subtarget=t)
         text = str(m)
     with open(src, "w") as f:
         f.write(text)
     lower_file(src, out, subtarget=T)
     subprocess.run([toolchain.MLIR_TRANSLATE, "-mlir-to-llvmir", out, "-o", ll], check=True)
     subprocess.run([toolchain.LLC, "-relocation-model=pic", "-march=" + T.llc_march(), "-O3",
-                    "-mattr=" + T.llc_mattr(), "-filetype=obj", ll, "-o", obj], check=True)
+                    "-mattr=" + T.llc_mattr(), f"--riscv-v-vector-bits-max={T.vlen_bits}",
+                    "-filetype=obj", ll, "-o", obj], check=True)
     return obj
 
 
-def _vector_ops(text):
+def _vector_ops(text, t=T):
     """((funct3, funct6) of every OP-V instruction, the vector-to-scalar moves) of `text`'s object."""
     with tempfile.TemporaryDirectory() as d:
-        obj = _object(text, d)
+        obj = _object(text, d, t)
         ops = [((w >> 12) & 7, w >> 26) for _, _, w in lane_moves.instruction_words(obj)
                if w is not None and w & 0x7F == lane_moves.OP_V]
         return ops, lane_moves.vector_to_scalar_moves(obj)
@@ -256,6 +266,18 @@ def a_row_that_is_no_power_of_two_is_one_reduction_of_its_own_length():
     _one_reduction("maxnumf", "f32", "vfredmax", n=3 * T.vlen_bits // 32)
 
 
+def a_row_on_a_machine_that_folds_no_register_is_its_registers_combined_and_three_slides():
+    """A last register partly filled too; 16-bit elements keep the instruction."""
+    per = T.vlen_bits // 32
+    for kind, elem, n in (("add", "f32", per), ("add", "f32", 8 * per), ("maxnumf", "f32", 3 * per),
+                          ("add", "f32", per + 4), ("maxsi", "i32", 2 * per)):
+        ops, moves = _vector_ops(_legalized(_row(kind, elem, n))[0], SLIDES)
+        assert sum(o in VSLIDEDOWN for o in ops) == per.bit_length() - 1, (kind, elem, n, ops)
+        assert not set(REDUCTION.values()) & set(ops) and not moves, (kind, elem, n, ops, moves)
+    ops, _ = _vector_ops(_legalized(_row("add", "i16", per))[0], SLIDES)
+    assert ops.count(REDUCTION["vredsum"]) == 1, ops
+
+
 def a_kind_with_no_rvv_reduction_keeps_the_halving_tree():
     """The tree halves down to vector<1> and its last combiner is what is stored: no
     vector.reduction left, and no shuffle widening the answer to a pair."""
@@ -308,6 +330,7 @@ CASES = [a_hoisted_lane_broadcast_is_a_vrgather_for_every_element_type,
          an_integer_reduction_is_its_vred,
          a_row_of_one_register_to_an_lmul_8_group_is_one_reduction,
          a_row_that_is_no_power_of_two_is_one_reduction_of_its_own_length,
+         a_row_on_a_machine_that_folds_no_register_is_its_registers_combined_and_three_slides,
          a_kind_with_no_rvv_reduction_keeps_the_halving_tree,
          the_choice_of_a_lane_reduction_over_a_halving_tree_reads_the_table_it_lowers_by,
          the_lane_pass_is_a_pass_of_layer_3_and_no_pass_of_to_llvm_is_theirs]

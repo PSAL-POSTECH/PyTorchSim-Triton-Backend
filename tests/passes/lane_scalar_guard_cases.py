@@ -1,5 +1,6 @@
 """Past llc, the object holds no vector-to-scalar move (analysis/lane_moves): build_elf refuses one.
     python3 tests/passes/lane_scalar_guard_cases.py        exit 0 iff every case holds"""
+import copy
 import os
 import subprocess
 import sys
@@ -17,7 +18,9 @@ from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_lane_b
 from pytorchsim_triton_compiler.pipeline.codegen.riscv import build  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.codegen.riscv import lane_moves  # noqa: E402
 
-T = machine.subtarget()
+T = copy.copy(machine.subtarget())
+# A vector unit that folds a register's elements.
+T.cp = {k: v for k, v in T.cp.items() if k != lower_reduction.REDUCE_KEY}
 
 HOISTED = """func.func @f(%x: memref<4x64xf32, 1>, %m: memref<4xf32, 1>, %o: memref<4x64xf32, 1>) {
   affine.for %r = 0 to 4 {
