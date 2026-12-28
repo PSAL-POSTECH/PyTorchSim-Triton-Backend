@@ -1,9 +1,12 @@
 """tpu-lower-reduction: a reduction (vector.reduction, pytorchsim.reduction) folded to a vector<1> answer, combined with
 its accumulators, read in place of its vector<1> broadcast. A vector.reduction the V extension has an instruction for
 is one vfred*/vred* over the register group holding the row, as the LLVM dialect's calls of the RISC-V intrinsic, the
-answer read at element 0; any other, a halving tree down to width 1."""
-from ....support.ir_utils import enum_of, funcs, op_of, walk
-from ....support.vector_loops import REDUCE_KIND, body_combine, build_reduce_tree, get_vector
+answer read at element 0; any other, a halving tree down to width 1. On a machine whose vector unit folds no register
+(REDUCE_KEY 0) one of 32-bit elements is the row's registers combined into one, then that one with itself slid by half
+its elements, by a quarter, down to one (_build_slide_tree), every op at one register's length."""
+from ....support.ir_utils import elem_bits, enum_of, funcs, op_of, walk
+from ....support.vector_loops import (
+    REDUCE_KIND, body_combine, build_reduce_tree, build_shuffle, build_slice, build_two_shuffle, get_vector)
 from .legalize_vectors import _IDENTITY, _Fatal, _build_element0, _identity, _is_float
 
 MARKERS = ("vector.reduction", "pytorchsim.reduction")
@@ -16,6 +19,11 @@ _INT_REDUCE = {"add": "vredsum", "maxsi": "vredmax", "minsi": "vredmin", "maxui"
               "minui": "vredminu", "and": "vredand", "or": "vredor", "xor": "vredxor"}
 
 _FRM_DYNAMIC = 7
+
+REDUCE_KEY = "tpu_vpu_reduce"
+
+# The elements a register is folded over by slides: the words its sublanes are.
+_SLID_BITS = 32
 
 
 def lane_reduction_instruction(kind, elem):
@@ -78,6 +86,41 @@ def _build_lane_reduction(red, kind, src, n, elem, vlen):
                             operands=[got], attributes={"pos": IntegerAttr.get(i64, 0)}).results[0]
 
 
+def _slides(red, elems, subtarget):
+    """Whether `red`, over `elems`, is folded by slides: the machine's vector unit folds no register (REDUCE_KEY 0;
+    unsaid, it does), the elements are words, a register group holds them, and what fills up a last register is known or
+    not needed."""
+    from ....support.register_groups import GROUPS
+    width = get_vector(red.operands[0])[0]
+    per = subtarget.vlen_bits // _SLID_BITS
+    return (int(subtarget.cp.get(REDUCE_KEY, 1)) == 0 and all(elem_bits(e) == _SLID_BITS for e in elems)
+            and width <= GROUPS[-1] * per and (width % per == 0 or lane_reduction_kind(red) is not None))
+
+
+def _build_slide_tree(red, srcs, width, elems, combine, loc, vlen):
+    """`srcs` (vectors of `width` words) folded by `combine` to vectors<1>: the last register filled up with the kind's
+    identity, the registers combined in pairs down to one, and that one combined with itself slid down by half its
+    elements, a quarter, ..., one."""
+    from mlir.dialects import arith
+    from mlir.ir import VectorType
+    per = vlen // _SLID_BITS
+    regs = -(-width // per)
+    if regs * per != width:
+        ident = _identity(lane_reduction_kind(red), srcs[0].type)
+        srcs = [build_two_shuffle(srcs[0], arith.ConstantOp(srcs[0].type, ident).result, elems[0],
+                                  list(range(width)) + [width] * (regs * per - width), loc)]
+    parts = [[build_slice(v, k * per, per, e, loc) for v, e in zip(srcs, elems)] if regs > 1 else srcs
+             for k in range(regs)]
+    while len(parts) > 1:
+        pairs = [combine(b, a, per) for a, b in zip(parts[::2], parts[1::2])]
+        parts = pairs + parts[len(pairs) * 2:]
+    got, by = parts[0], per // 2
+    while by:
+        slid = [build_shuffle(v, e, list(range(by, per)) + [-1] * by, loc) for v, e in zip(got, elems)]
+        got, by = combine(slid, got, per), by // 2
+    return [build_slice(v, 0, 1, e, loc) for v, e in zip(got, elems)]
+
+
 def _build_one(val, elem, loc):
     """`val` as a vector<1>: itself when it already is one, a scalar broadcast, a wider vector's
     element 0."""
@@ -116,9 +159,9 @@ def _get_combine(red, elems, loc):
         loc=loc).results[0]]
 
 
-def _rewrite_reductions(func, loc, vlen):
-    """Each reduction folded to a vector<1> answer -- one lane reduction, or a halving tree down
-    to width 1 -- combined with its accumulator there, read in place of its vector<1> broadcast."""
+def _rewrite_reductions(func, loc, subtarget):
+    """Each reduction folded to a vector<1> answer -- one lane reduction, a register's slides, or a halving tree
+    down to width 1 -- combined with its accumulator there, read in place of its vector<1> broadcast."""
     from mlir.ir import InsertionPoint
     for red in [o for o in walk(func.operation) if o.name in MARKERS]:
         n = len(red.results)
@@ -130,8 +173,10 @@ def _rewrite_reductions(func, loc, vlen):
         with InsertionPoint(bcasts[0]):
             if width < 2:
                 answers = list(srcs)
+            elif _slides(red, elems, subtarget):
+                answers = _build_slide_tree(red, srcs, width, elems, combine, loc, subtarget.vlen_bits)
             elif kind is not None:
-                answers = [_build_lane_reduction(red, kind, srcs[0], width, elems[0], vlen)]
+                answers = [_build_lane_reduction(red, kind, srcs[0], width, elems[0], subtarget.vlen_bits)]
             else:
                 answers = build_reduce_tree(srcs, width, elems, combine, loc)
             if accs:
@@ -148,5 +193,5 @@ def run(module, *, subtarget, **_):
     loc = Location.unknown()
     with loc:
         for func in funcs(module):
-            _rewrite_reductions(func, loc, subtarget.vlen_bits)
+            _rewrite_reductions(func, loc, subtarget)
     return module
