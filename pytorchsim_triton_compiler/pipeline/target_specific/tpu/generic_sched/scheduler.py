@@ -2844,10 +2844,6 @@ class Sched:
                                      "ahead", "boundary", "completes", "cells", "life", "settles", "regs_as_operand", "stands",
                                      "producer", "amt", "regs", "escapes", "vt", "load", "store", "mask", "vector",
                                      "result", "assoc")}
-        # The async ops that no work of a function's first block stands ahead of begin together, on units idle until
-        # then: each waits for those ahead of it. (Behind work, or in another block, what the unit still does is not
-        # known: an op counts alone.)
-        starts, busy, behind_work = f["entry"], {}, [False] * n
         for i, o in enumerate(ops):
             r = role.get(i)
             pr = self.pure(o) if not r else None
@@ -2886,12 +2882,7 @@ class Sched:
             m["const"][i] = noinst and bare and t.nothing and t.life is None
             m["cls"][i], m["mops"][i], m["lat"][i] = cls, k, lat
             m["role"][i], m["asyn"][i] = (r[0], r[1]) if r else None, ar
-            m["async_lat"][i], behind_work[i] = 0, any(behind_work[p] for p in f["preds"][i])
-            if ar:
-                engine, takes, delay = self.async_times(o)
-                if starts and not behind_work[i]:
-                    takes = busy[engine] = busy.get(engine, 0) + takes
-                m["async_lat"][i] = ceil(takes + delay)
+            m["async_lat"][i] = ceil(sum(self.async_times(o)[1:])) if ar else 0
             m["push_delay"][i] = max(ceil(stp["delay"]), use_cycles(unit, stp)) if (r and r[1] == "push") else 0
             m["holds"][i] = [(k_, c_, a_) for k_, c_, a_ in held]
             m["ahead"][i] = int(stp["ahead"]) if (r and stp["interval"]) else 0
@@ -2905,7 +2896,6 @@ class Sched:
             m["vector"][i] = bool(fields["vt"]) or f["regs"][i] > 0 or stp is not None
             for k_, v_ in fields.items():
                 m[k_][i] = v_
-            behind_work[i] |= m["vector"][i] or settles or region
         keys = sorted({(a[0], a[1]) for i in amt for a in amt[i]})
         m.update(f["holdings"])
         m.update(n=n, held0={k_: holds(k_) for k_ in keys}, budget={k_: self.budget(*k_) for k_ in keys},
@@ -2915,6 +2905,28 @@ class Sched:
                  on_demand={u_ for u_, d_ in UNITS.items() if d_["ordering"] == "on_demand"},
                  registers=int(self.core["vector_registers"]), widest_group=self.max_group)
         return m
+
+    def queue_first_loads(self, ops, m, b, sets):
+        """`b`, the model `m` of a function's first block as critical.py orders it, with the async ops that no work
+        stands ahead of queued: they begin together, on units idle until then, and each waits for those that the order
+        without queues puts ahead of it. (Behind work or a loop, what a unit still does is not known: an op counts
+        alone.)"""
+        import math
+        from . import critical
+        late, first, busy = [], {}, {}
+        ahead = m["boundary"].index(True) if True in m["boundary"] else len(ops)
+        for i, o in enumerate(ops[:ahead]):
+            late.append(any(late[p] or m["vector"][p] or m["settles"][p] for p in m["preds"][i]))
+            if m["asyn"][i] and not late[i]:
+                first[i] = self.async_times(o)
+        if len(first) < 2:
+            return b
+        for i in b.order(sets, [])["order"]:
+            if i in first:
+                unit, takes, delay = first[i]
+                busy[unit] = busy.get(unit, 0) + takes
+                m["async_lat"][i] = int(math.ceil(float(busy[unit] + delay) - 1e-9))
+        return critical.block(m)
 
     def unit_walk_edges(self, ops, order, role, refs, held0):
         """What the units' Steps say of `order` that its model does not hold: the block's unit ops issued in that
@@ -2989,6 +3001,8 @@ class Sched:
         tick = self.clock("block: setup", tick)
         extra, rounds, why, res = set(), 0, None, None
         try:
+            if f["entry"]:
+                b = self.queue_first_loads(ops, m, b, sets)
             while True:
                 res = b.order(sets, sorted(extra))
                 bad, _ = b.check(res["order"])
