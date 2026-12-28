@@ -9,7 +9,9 @@
 // waits. With it go the results read together with it as one group, and what is made in its place. (llc places the
 // vsetvli behind this: instructions of different vector configurations may pass each other.)
 //
-// The order given stays where the clock says that the new one is no shorter.
+// Which of two that can start in one cycle goes first, and how far ahead to look, no rule says for every run. So a run
+// is ordered with each of a few, and the clock says which the core is through with first; the order given stays where
+// none is shorter.
 //
 // At any time the instructions placed, and behind them the others as they were given under the names they have by
 // then, do the work of the run. So the oldest of the others can always go, no order runs out of registers, and none
@@ -264,6 +266,13 @@ bool staysBehind(const RunInstruction &later, const RunInstruction &earlier) {
   return !later.unit->timed && later.result() && !(earlier.unit && earlier.unit->chains && earlier.result());
 }
 
+// The cycles `later`, which stays behind `earlier`, goes after it at the least.
+int apart(const RunInstruction &later, const RunInstruction &earlier) {
+  if (later.unit && earlier.unit && has(later.unit->behind, earlier.of->unitInstruction))
+    return earlier.unit->delay;
+  return share(earlier.of->defs, later.of->uses) ? earlier.latency : 0;
+}
+
 // What stands in one place: the result of an instruction, with those another reads together with it as one group and
 // those made by reading it in place.
 struct Value {
@@ -275,13 +284,15 @@ struct Value {
 
 class Ordering {
 public:
-  // The names of `run` change as the order is made.
-  Ordering(std::vector<RunInstruction> &run, uint32_t readBehind, const CoreIssue &core);
+  // The names of `run` change as the order is made. It looks `times` as far ahead as the core issues while the slowest
+  // gets ready; of those that can start in one cycle the one with the longest way to the run's end behind it goes
+  // first where `farthest`, else the oldest.
+  Ordering(std::vector<RunInstruction> &run, uint32_t readBehind, const CoreIssue &core, int times, bool farthest);
   std::vector<int> order(RunClock &clock);
 
 private:
-  void follows(int later, int earlier) {
-    behind[earlier].push_back(later);
+  void follows(int later, int earlier, int cycles) {
+    behind[earlier].push_back({later, cycles});
     ++open[later];
   }
   void findValues();
@@ -298,27 +309,34 @@ private:
   std::vector<RunInstruction> &run;
   const uint32_t readBehind;
   const int n;
+  const bool farthest;
   int window = 0;
-  std::vector<int> open;                // of each, how many not placed it stays behind
-  std::vector<std::vector<int>> behind; // of each, those that stay behind it
-  std::vector<Value> values;            // by the first instruction that makes it
-  std::vector<int> joined;              // of each, one before it that makes the same value, or itself
+  std::vector<int> open;                                // of each, how many not placed it stays behind
+  std::vector<std::vector<std::pair<int, int>>> behind; // of each, (one that stays behind it, the cycles between)
+  std::vector<int> way;                                 // of each, the cycles from it to the run's end at the least
+  std::vector<Value> values;                            // by the first instruction that makes it
+  std::vector<int> joined;                              // of each, one before it that makes the same value, or itself
   // of each register, those not placed that name it: it only writes
   std::array<std::map<int, bool>, kVectors> naming;
 };
 
-Ordering::Ordering(std::vector<RunInstruction> &run, uint32_t readBehind, const CoreIssue &core)
-    : run(run), readBehind(readBehind), n(run.size()), open(n), behind(n), values(n), joined(n) {
+Ordering::Ordering(std::vector<RunInstruction> &run, uint32_t readBehind, const CoreIssue &core, int times,
+                   bool farthest)
+    : run(run), readBehind(readBehind), n(run.size()), farthest(farthest), open(n), behind(n), way(n), values(n),
+      joined(n) {
   for (const RunInstruction &i : run)
     if (!i.unit && i.of->kind != MirKind::store)
-      window = std::max(window, core.width * ((i.of->op->microOps - 1) / core.slots(i.of->kind) + i.latency));
+      window = std::max(window, times * core.width * ((i.of->op->microOps - 1) / core.slots(i.of->kind) + i.latency));
   findValues();
   for (int k = 0; k < n; ++k) {
     note(k);
     for (int j = std::max(0, k - window); j < k; ++j)
       if (staysBehind(run[k], run[j]))
-        follows(k, j);
+        follows(k, j, apart(run[k], run[j]));
   }
+  for (int k = n; k--;)
+    for (auto [later, cycles] : behind[k])
+      way[k] = std::max(way[k], way[later] + cycles);
 }
 
 void Ordering::findValues() {
@@ -341,7 +359,7 @@ void Ordering::findValues() {
       bool whole = std::find(from, to, -1) == to;
       for (; from != to; from = std::find_if(from, to, [m = *from](int other) { return other != m; }))
         if (*from >= 0) {
-          follows(k, *from);
+          follows(k, *from, run[*from].latency);
           join(*from, latest);
         }
       Value &value = values[valueOf(latest)];
@@ -444,11 +462,11 @@ std::vector<int> Ordering::order(RunClock &clock) {
     while (placed[oldest])
       ++oldest;
     int next = -1, by = 0, at = INT_MAX;
-    for (int k = oldest; k < n && k <= oldest + window && at > clock.soonest(); ++k) {
+    for (int k = oldest; k < n && k <= oldest + window && (farthest || at > clock.soonest()); ++k) {
       if (placed[k] || open[k])
         continue;
       int start = clock.start(run[k]);
-      if (start >= at)
+      if (start > at || (start == at && !(farthest && way[k] > way[next])))
         continue;
       if (std::optional<int> further = moveFor(k)) {
         next = k;
@@ -463,7 +481,7 @@ std::vector<int> Ordering::order(RunClock &clock) {
     clock.issue(run[next]);
     forget(next);
     placed[next] = true;
-    for (int later : behind[next])
+    for (auto [later, cycles] : behind[next])
       --open[later];
     out.push_back(next);
   }
@@ -515,19 +533,27 @@ std::vector<int> orderRun(std::vector<RunInstruction> &run, uint32_t readBehind,
                           RunClock &clock) {
   std::vector<int> given(run.size());
   std::iota(given.begin(), given.end(), 0);
-  RunClock behind = clock, then = clock;
+  std::vector<int> best = given;
+  std::vector<RunInstruction> names = run;
+  RunClock behind = clock;
   for (const RunInstruction &i : run)
     behind.issue(i);
-  std::vector<RunInstruction> renamed = run;
-  std::vector<int> order = Ordering(renamed, readBehind, core).order(then);
-  if (then.end() >= behind.end()) {
-    clock = std::move(behind);
-    return given;
-  }
-  prove(run, renamed, given, order, readBehind);
-  clock = std::move(then);
-  run = std::move(renamed);
-  return order;
+  for (int times : {1, 2, 4})
+    for (bool farthest : {false, true}) {
+      std::vector<RunInstruction> renamed = run;
+      RunClock then = clock;
+      std::vector<int> order = Ordering(renamed, readBehind, core, times, farthest).order(then);
+      if (then.end() >= behind.end())
+        continue;
+      best = std::move(order);
+      names = std::move(renamed);
+      behind = std::move(then);
+    }
+  if (best != given)
+    prove(run, names, given, best, readBehind);
+  clock = std::move(behind);
+  run = std::move(names);
+  return best;
 }
 
 } // namespace pytorchsim

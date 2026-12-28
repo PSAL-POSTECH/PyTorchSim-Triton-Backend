@@ -438,6 +438,20 @@ def a_unit_starts_no_more_a_cycle_than_it_states():
             and pops.index("VADD") < pops.rindex("SF_VC_V_I"))
 
 
+def the_load_a_long_way_hangs_on_goes_first():
+    """Breaks if, of loads the scratchpad serves one after the other, the one the most work waits for is not the first.
+    """
+    out = _block(load(8), load(10, 64), load(12, 128), load(14, 192), *[add(14, 14, 14)] * 6, store(14), WAIT,
+                 "PseudoRET")
+    return re.findall(r"from @a \+ (\d+)", out)[0] == "192"
+
+
+def a_long_way_far_behind_starts_with_what_is_in_front():
+    """Breaks if a chain of work starts only when that in front of it, which nothing hangs on, is nearly through."""
+    out = _block(splat(8), splat(14), *[work("SUB", 10, 8, 8)] * 40, *[add(14, 14, 14)] * 12, store(14), "PseudoRET")
+    return out[:out.index("PseudoVADD")].count("PseudoVSUB") < 8
+
+
 def a_tile_finds_its_units_idle():
     """Breaks if a push waits for what its unit was told in the tile before: the core stands still between them."""
     out = _block(splat(8), weights(8), WAIT, weights(8), *_sums(8), "PseudoRET")
