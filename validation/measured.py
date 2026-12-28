@@ -47,7 +47,7 @@ RPA3 = (f"runs/{RPA3_RUN}/rpa3/rows.jsonl", "attention/tpu_v6e_rpa3_kv.csv")
 #: The most cached tokens a step reads, over its sequences, that is compared: 8 x 32768 takes a CI step past its limit.
 RPA3_TOKENS = 128 * 1024
 #: The same kernel's prefill step from an empty cache, at Llama-3.1-70B's heads: the archive's run and the copy here.
-RPA3_PREFILL_RUN = "v6e/llama70b_vllm"
+RPA3_PREFILL_RUN = "v6e/layer/llama3_layer/2026-12-23_jax_vllm"
 RPA3_PREFILL = (f"runs/{RPA3_PREFILL_RUN}/rows.jsonl", "attention/tpu_v6e_rpa3_prefill.csv")
 
 
