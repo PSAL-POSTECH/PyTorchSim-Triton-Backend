@@ -45,6 +45,7 @@ def run(module, **_opts):
         for func in funcs(module):
             for op in [o for o in walk(func.operation) if o.name == "scf.while"]:
                 _rewrite_to_forward_by_place(op)
+            _rewrite_poisons_to_tiles(func)
             _rewrite_needless_copies(func)
             _rewrite_generators_per_write(func)
             _YieldedTiles().rewrite(func)
@@ -127,6 +128,14 @@ def _is_last_read_here(v, op, others):
         if user not in before:
             return False
     return True
+
+
+def _rewrite_poisons_to_tiles(func):
+    """A tensor of no content is a new tile for each op that takes it: as a poison it has no buffer to go on in."""
+    for op in [o for o in walk(func.operation) if o.name == "ub.poison" and _is_tensor(o.results[0])]:
+        for reader, k in [(op_of(u.owner), u.operand_number) for u in op.results[0].uses]:
+            reader.operands[k] = _build_tile(op.results[0].type, reader)
+        op.erase()
 
 
 def _rewrite_needless_copies(func):
@@ -532,7 +541,7 @@ def _build_reshaped_back(tile, reshapes):
 
 _RESHAPES = {"tensor.expand_shape": "tensor.collapse_shape", "tensor.collapse_shape": "tensor.expand_shape"}
 _VIEWS = (*_RESHAPES, "tensor.extract_slice", "tensor.cast")
-_UNDEFINED = ("tensor.empty", "bufferization.alloc_tensor", "ub.poison")
+_UNDEFINED = ("tensor.empty", "bufferization.alloc_tensor")
 
 
 def _is_undefined(v):

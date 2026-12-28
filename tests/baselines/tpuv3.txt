@@ -93,6 +93,7 @@ PASS  tests/cases/mechanism/loops/loop_if_rotates_three_carried_tiles.py 0 0 0
 PASS  tests/cases/mechanism/loops/loop_if_two_results_on_two_lane_axes.py 1.14441e-05 3.05176e-05  [1 UNIFORM]
 PASS  tests/cases/mechanism/loops/loop_if_yields_a_scalar_tog.py     0
 PASS  tests/cases/mechanism/loops/loop_if_yields_one_value_as_two_tiles.py 0 0
+PASS  tests/cases/mechanism/loops/loop_in_one_arm_makes_a_yielded_tile_anew.py 0
 PASS  tests/cases/mechanism/loops/loop_load_waited_after_the_loop.py 0
 PASS  tests/cases/mechanism/loops/loop_nested_yields_what_the_outer_trip_reads.py 0 0
 PASS  tests/cases/mechanism/loops/loop_one_load_yielded_as_two_tiles.py 0
