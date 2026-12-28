@@ -7,9 +7,10 @@ import itertools
 import math
 
 from ...contract.stop import Reason, Refusal
+from ...support.indexing_maps import maps_of
 from ...support.ir_utils import (
     GATHER_MASK, GATHER_OTHER, GATHER_OFF, GATHER_PTR, GS_MASK_SEG, attr_int, const_int, elem_bytes, elem_type, funcs,
-    int_array, name_of, op_of, operand_segments, splat, walk, zero_of)
+    int_array, name_of, op_of, operand_segments, producer, splat, walk, zero_of)
 from ...support.tts_access import (
     GATHER_PTR_OP, KDYN, MAX_WRAP_CHUNKS, Fatal, build_read_masked_offset, build_select, get_base_offset, get_descriptor,
     get_dram_arg, get_dram_strides, get_flat_shape, get_gather_ptr_facts, get_mask_window,
@@ -380,15 +381,14 @@ def _rewrite_store_elem_mask(arg_numels, tensor_args, store_op, loc):
     if get_flat_shape(ptr_op) is not None:
         return False
     sizes, strides, offsets, wrap = get_descriptor(ptr_op)
+    steps, ops = get_steps(ptr_op), list(store_op.operands)
+    value, mask = ops[seg[0]], ops[-1]
     window = get_mask_window(store_op, sizes)
-    wraps = _get_wraps(sizes, strides, wrap, window)
+    wraps = _get_wraps(sizes, strides, wrap, steps, window, _get_varying_axes(mask, {}))
     if wraps is None:
         return False
-    bounds = _get_tile_bounds(sizes, strides, offsets, wrap,
-                          get_base_offset(ptr_op))
-    ops = list(store_op.operands)
+    bounds = _get_tile_bounds(sizes, strides, offsets, wrap, steps, get_base_offset(ptr_op))
     subview = ops[seg[0] + seg[1]:seg[0] + seg[1] + seg[2] + seg[3]]
-    value, mask = ops[seg[0]], ops[-1]
     numel = _get_argument_numel(ptr_op, elem_type(value), arg_numels, tensor_args)
     if bounds is None or not (0 <= bounds[0] and bounds[1] < numel):
         return False
@@ -413,10 +413,31 @@ def _rewrite_store_elem_mask(arg_numels, tensor_args, store_op, loc):
     return True
 
 
-def _get_wraps(sizes, strides, wrap, window):
-    """Each repeating axis (stride 0, or a wrap of period W/gcd(W, stride) shorter than its window) split
-    into one-period wraps, one subview per combination in program order; [{}] when nothing repeats. None
-    where the wraps are runtime, too many, or a wrap still shares an address."""
+def _get_varying_axes(tile, known):
+    """The axes along which the elements of `tile` may differ. A linalg.generic's do along those its body reads the
+    index of, or an input that differs along them; a fill's do nowhere. `known`: the answers so far, by the tile."""
+    from mlir.ir import ShapedType
+    if tile in known:
+        return known[tile]
+    op, axes = producer(tile), {d for d, n in enumerate(ShapedType(tile.type).shape) if n != 1}
+    if op is not None and op.name == "linalg.fill":
+        axes = set()
+    elif op is not None and op.name == "linalg.generic" and len(op.results) == 1:
+        maps = maps_of(op)
+        dims = {attr_int(o, "dim") for o in walk(op) if o.name == "linalg.index"}
+        for v, of, read in zip(op.operands, maps, op.regions[0].blocks[0].arguments):
+            if len(list(read.uses)):
+                dims |= {of[d] for d in _get_varying_axes(v, known)}
+        if None not in dims:
+            axes = {d for d in axes if maps[-1][d] is None or maps[-1][d] in dims}
+    known[tile] = axes
+    return axes
+
+
+def _get_wraps(sizes, strides, wrap, steps, window, varying):
+    """Each axis of `varying`, those the mask differs along, that repeats an address (stride 0, a step, or a wrap of
+    period W/gcd(W, stride) shorter than its window) split into one-period wraps, one subview per combination in program
+    order; [{}] when nothing repeats. None where the wraps are runtime, too many, or a wrap still shares an address."""
     runs, spans = [], []
     for d, n in enumerate(sizes):
         st = const_int(strides[d])
@@ -426,8 +447,13 @@ def _get_wraps(sizes, strides, wrap, window):
             return None
         dyn = KDYN in window[d]
         lo, hi = (0, n) if dyn else (max(window[d][0], 0), min(window[d][1], n))
-        period = (W // math.gcd(W, abs(st)) if st else 1) if W else (1 if st == 0 else n + 1)
-        if hi - lo > period:
+        if st == 0 or (steps[d] and d in varying):
+            period = 1
+        elif steps[d]:
+            period = (hi - 1) // steps[d] - lo // steps[d] + 1
+        else:
+            period = W // math.gcd(W, abs(st)) if W else n + 1
+        if hi - lo > period and d in varying:
             if dyn:
                 return None
             runs.append((d, [(a, min(a + period, hi)) for a in range(lo, hi, period)]))
@@ -459,7 +485,7 @@ def _get_wrap_attr(access_op, attr, whole, of_wrap):
     return DenseI64ArrayAttr.get([of_wrap.get(d, v) for d, v in enumerate(old)])
 
 
-def _get_tile_bounds(sizes, strides, offsets, wrap, base):
+def _get_tile_bounds(sizes, strides, offsets, wrap, steps, base):
     lo = hi = 0
     if base is not None:
         o = const_int(base)
@@ -482,7 +508,7 @@ def _get_tile_bounds(sizes, strides, offsets, wrap, base):
             return None
         lo += off
         hi += off
-        span = (n - 1) * st
+        span = (n - 1) // (steps[d] or 1) * st
         hi += span if span >= 0 else 0
         lo += span if span < 0 else 0
     return lo, hi

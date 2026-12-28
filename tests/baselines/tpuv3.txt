@@ -159,6 +159,7 @@ PASS  tests/cases/mechanism/mask/mask_padded_rows_partial_lanes.py   1.52588e-05
 PASS  tests/cases/mechanism/mask/mask_padded_sum_of_ones_past_the_mask.py 4.57764e-05
 PASS  tests/cases/mechanism/mask/mask_parity_predicated_pair_loads.py 0
 PASS  tests/cases/mechanism/mask/mask_periodic_remainder_halves.py   0
+PASS  tests/cases/mechanism/mask/mask_picks_one_of_five_lanes_an_address.py 0
 PASS  tests/cases/mechanism/mask/mask_picks_one_of_four_lanes_an_address.py 0 0
 PASS  tests/cases/mechanism/mask/mask_quotient_bound_past_its_width.py 0
 PASS  tests/cases/mechanism/mask/mask_quotient_negative_divisor.py   0
@@ -168,6 +169,7 @@ PASS  tests/cases/mechanism/mask/mask_remainder_bound_at_or_above.py 0
 PASS  tests/cases/mechanism/mask/mask_remainder_bound_is_true.py     0
 PASS  tests/cases/mechanism/mask/mask_row_flag_given_a_third_axis.py 0
 PASS  tests/cases/mechanism/mask/mask_row_scalar_store_unit_axis.py  0 0
+PASS  tests/cases/mechanism/mask/mask_rows_of_lanes_that_share_an_address.py 0 0
 PASS  tests/cases/mechanism/mask/mask_rows_that_begin_inside_a_wrap.py 0
 PASS  tests/cases/mechanism/mask/mask_scatter_park_outside_the_argument.py 0
 PASS  tests/cases/mechanism/mask/mask_shared_by_two_reduces.py       1.49012e-07
