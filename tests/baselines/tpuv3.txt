@@ -340,6 +340,8 @@ PASS  tests/cases/mechanism/ptr/ptr_minmax_scalar_operand.py         0
 PASS  tests/cases/mechanism/ptr/ptr_minmax_unstructured_operand.py   0
 PASS  tests/cases/mechanism/ptr/ptr_modulo_bounded_by_mask.py        0
 PASS  tests/cases/mechanism/ptr/ptr_modulo_compose_reject.py         0
+PASS  tests/cases/mechanism/ptr/ptr_modulo_handed_on_by_a_loop.py    4.76837e-07
+PASS  tests/cases/mechanism/ptr/ptr_modulo_is_a_loops_bound.py       0
 PASS  tests/cases/mechanism/ptr/ptr_modulo_placement.py              0
 PASS  tests/cases/mechanism/ptr/ptr_modulo_store_value_is_not_a_mask.py 0
 PASS  tests/cases/mechanism/ptr/ptr_modulo_wrap_shapes.py            0

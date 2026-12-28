@@ -2284,16 +2284,33 @@ static void carryThroughDiv(llvm::DenseMap<Value, int64_t> &bound,
 }
 
 // Every value `op` carries `value` into, or nullopt if it cannot be crossed.
-// scf.for binds init operands[3+j], block args[1+j] and results[j] at one j;
-// any other region is crossed only when it holds no access of its own.
+// scf.for binds init operands[3+j], block args[1+j] and results[j] at one j, and
+// its yield's operands[j] to the same two; a branch's yield binds results[j]. A
+// loop's bound is read by the loop itself. Any other region is crossed only when
+// it holds no access of its own.
 static std::optional<SmallVector<Value>> forwardsInto(Operation *op,
                                                       Value value) {
   SmallVector<Value> out;
   if (auto forOp = dyn_cast<scf::ForOp>(op)) {
+    if (llvm::is_contained(op->getOperands().take_front(forOp.getNumControlOperands()), value))
+      return std::nullopt;
     for (auto [j, init] : llvm::enumerate(forOp.getInitArgs()))
       if (init == value) {
         out.push_back(forOp.getRegionIterArgs()[j]);
         out.push_back(forOp.getResult(j));
+      }
+    return out;
+  }
+  if (op->hasTrait<OpTrait::IsTerminator>()) {
+    Operation *parent = op->getParentOp();
+    auto forOp = dyn_cast<scf::ForOp>(parent);
+    if (!forOp && !isa<scf::IfOp>(parent))
+      return std::nullopt;
+    for (auto [j, handedOn] : llvm::enumerate(op->getOperands()))
+      if (handedOn == value) {
+        if (forOp)
+          out.push_back(forOp.getRegionIterArgs()[j]);
+        out.push_back(parent->getResult(j));
       }
     return out;
   }
