@@ -1,7 +1,7 @@
 """schedule_unit_instructions: the order of every block's instructions, which llc keeps. The blocks that drive a unit
 are cleaned (repeats merged, accesses rebased, loop invariants hoisted) and the unit scheduler (generic_sched: each
-unit a declaration, one placement for all of them) unrolls the loops that drive a unit and places every block that
-holds a unit op. The reading of the IR here (_root, _access, _linear) is the scheduler's too
+unit a declaration, one placement for all of them) unrolls the loops of a function that drives a unit and places every
+block of it. The reading of the IR here (_root, _access, _linear) is the scheduler's too
 (generic_sched.ir_view)."""
 import functools
 import sys
@@ -38,8 +38,8 @@ def eup_registers(subtarget):
 
 
 def run(module, subtarget=None, **opts):
-    """Every block that drives a unit with its ops in the order the unit scheduler (generic_sched) places them on
-    the machine (`subtarget`, else contract.machine.subtarget)."""
+    """Every block of a function that drives a unit with its ops in the order the unit scheduler (generic_sched) places
+    them on the machine (`subtarget`, else contract.machine.subtarget)."""
     from ....contract import machine
     return schedule(module, subtarget or machine.subtarget(), **opts)
 
