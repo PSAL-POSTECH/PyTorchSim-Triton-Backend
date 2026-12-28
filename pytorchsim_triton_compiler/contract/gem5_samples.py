@@ -131,6 +131,23 @@ def dumps(stats, width, counters=()):
     return out
 
 
+def windows(stats):
+    """{(tile, call): (first tick, last tick, cycles, committed micro-ops)} of every marked dump: when gem5 ran it, on
+    the clock a debug trace of the same run prints, and how much. Needs no model library."""
+    out = {}
+    for block in stats.split("Begin Simulation Statistics")[1:]:
+        w = {}
+        for line in block.splitlines():
+            field = line.split()
+            if len(field) > 1 and field[0] in (TILE_ID, CALL, CYCLES, COMMITTED, "simTicks", "finalTick"):
+                w[field[0]] = int(float(field[1]))
+        if len(w) != 6:
+            raise SampleError(f"a dump lacks one of {TILE_ID}, {CALL}, {CYCLES}, {COMMITTED}, simTicks, finalTick")
+        if w[TILE_ID] != _UNMARKED:
+            out[(w[TILE_ID], w[CALL])] = (w["finalTick"] - w["simTicks"], w["finalTick"], w[CYCLES], w[COMMITTED])
+    return out
+
+
 def samples(stats, width, counters=()):
     """{(tile, call): dump} of every marked dump; the last dump must be the unmarked end-of-run one,
     and no other may be unmarked or name a (tile, call) twice."""
