@@ -42,6 +42,13 @@ BY_ELEMENT = (""""tts.load"(%px, %z, %m) <{operandSegmentSizes = array<i32: 1, 0
       static_mask_dims = array<i64: 64, 128>}> : (memref<64x128xf32>, f32, memref<64x128xi1>) -> memref<64x128xf32>""")
 WHOLE = (""""tts.load"(%px) <{operandSegmentSizes = array<i32: 1, 0, 0, 0, 0>,
       static_mask_dims = array<i64: 64, 128>}> : (memref<64x128xf32>) -> memref<64x128xf32>""")
+GATHERED = f"""%r = tensor.from_elements %p : tensor<1xi32>
+  %g = "tts.make_gather_scatter_tptr"(%y, %r, %m) <{{gather_scatter_dim = 0 : i32,
+      operandSegmentSizes = array<i32: 1, 1, 0, 0, 0, 1, 0>, sizes = array<i64: 64, 128>,
+      static_offsets = array<i64: 0, 0>, static_shape = array<i64: 0, 0>, static_strides = array<i64: 1, 1>}}>
+      : (memref<100x128xf32>, tensor<1xi32>, memref<64x128xi1>) -> memref<64x128xf32>
+  "tts.store"(%g, %v) <{{operandSegmentSizes = array<i32: 1, 1, 0, 0, 0>,
+      static_mask_dims = array<i64: 0, 128>}}> : (memref<64x128xf32>, memref<64x128xf32>) -> ()"""
 CUT = f""""tts.store"(%py, %v, %live) <{{operandSegmentSizes = array<i32: 1, 1, 1, 0, 0>,
       static_mask_dims = array<i64: {DYN}, 128>}}> : (memref<64x128xf32>, memref<64x128xf32>, index) -> ()"""
 KEPT = """"tts.store"(%py, %v) <{operandSegmentSizes = array<i32: 1, 1, 0, 0, 0>,
@@ -74,6 +81,11 @@ def an_unmasked_load_keeps_the_launch_grid():
     assert _bound(WHOLE, CUT) == 8, _bound(WHOLE, CUT)
 
 
+def a_store_whose_row_mask_its_pointer_holds_keeps_the_launch_grid():
+    """A 1x1 convolution's output, row % width: breaks if the 0 its mask size then holds is read as no rows."""
+    assert _bound(BY_ELEMENT, GATHERED) == 8, _bound(BY_ELEMENT, GATHERED)
+
+
 def loads_alone_keep_the_launch_grid():
     assert _bound(BY_ELEMENT, "") == 8, _bound(BY_ELEMENT, "")
 
@@ -89,8 +101,8 @@ def a_size_divided_with_a_remainder_is_not():
 
 CASES = [a_load_masked_by_element_asks_no_bound_where_the_store_has_one, a_store_with_no_bound_keeps_the_launch_grid,
          a_store_every_program_makes_at_one_place_keeps_the_launch_grid, an_unmasked_load_keeps_the_launch_grid,
-         loads_alone_keep_the_launch_grid, a_size_divided_without_a_remainder_is_followed,
-         a_size_divided_with_a_remainder_is_not]
+         a_store_whose_row_mask_its_pointer_holds_keeps_the_launch_grid, loads_alone_keep_the_launch_grid,
+         a_size_divided_without_a_remainder_is_followed, a_size_divided_with_a_remainder_is_not]
 
 
 def main():

@@ -100,13 +100,26 @@ def _get_access_dead_from(o, axis):
     seg = [int(x) for x in o.attributes["operandSegmentSizes"]]
     first = 1 if o.name == "tts.load" else 2
     dyn = iter(list(o.operands)[first:first + seg[1 if o.name == "tts.load" else 2]])
-    best = None
-    for d in int_array(o.attributes["static_mask_dims"]):
+    gathered, best = _get_axis_masked_on_pointer(o), None
+    for i, d in enumerate(int_array(o.attributes["static_mask_dims"])):
+        if i == gathered:
+            continue
         f = _eval_in_pid(next(dyn), axis) if d == _DYNAMIC else [(0, 0, d)]
         p = None if f is None else _get_dead_suffix(f)
         if p is not None:
             best = p if best is None else min(best, p)
     return None if best is None else max(1, best)
+
+
+def _get_axis_masked_on_pointer(o):
+    """The gathered axis of access `o` whose mask, one bit a row, its pointer holds, or None: the 0 among the
+    access's mask sizes there says that no box bounds the axis, not that it has no rows."""
+    from .ir_utils import attr_int
+    from .tts_access import GATHER_PTR_OP, get_gather_ptr_facts
+    ptr = producer(o.operands[0])
+    if ptr is None or ptr.name != GATHER_PTR_OP or get_gather_ptr_facts(ptr)[5] is None:
+        return None
+    return attr_int(ptr, "gather_scatter_dim")
 
 
 def _is_moved_by(o, axis):
