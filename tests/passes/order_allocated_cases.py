@@ -73,6 +73,21 @@ def a_group_is_read_from_no_buffer_that_holds_half_of_it():
     return "from @b" not in out
 
 
+def a_length_in_x20_is_not_the_longest_one():
+    """The stack pointer, x2, stands for the longest: it is above any length. Runs of over 64 have vsetvlis anew."""
+    end = "implicit $vl, implicit $vtype"
+    work = [t for k in range(22) for t in (
+        f"renamable $v8 = PseudoVLE32_V_M1 undef renamable $v8, $x10, $noreg, 5, 2, {end} :: "
+        f"(load (s512) from @a + {64 * k}, addrspace 1)",
+        "renamable $v9 = nofpexcept PseudoVFADD_VV_M1_E32 undef renamable $v9, killed renamable $v8, renamable $v8, "
+        f"7, $noreg, 5, 1, {end}, implicit $frm",
+        f"PseudoVSE32_V_M1 killed renamable $v9, $x11, $noreg, 5, {end} :: "
+        f"(store (s512) into @b + {64 * k}, addrspace 1)")]
+    out = _ordered(_block(0, ["liveins: $x10, $x11, $x20"], "dead $x0 = PseudoVSETVLI renamable $x20, 208, "
+                          "implicit-def $vl, implicit-def $vtype", *work, "PseudoRET"))
+    return "PseudoVSETVLI renamable $x20, " in out
+
+
 CASES = [v for v in list(globals().values()) if callable(v) and getattr(v, "__module__", "") == __name__
          and not v.__name__.startswith("_")]
 

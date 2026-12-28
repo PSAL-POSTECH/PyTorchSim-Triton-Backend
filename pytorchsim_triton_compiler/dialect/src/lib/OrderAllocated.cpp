@@ -338,7 +338,7 @@ struct Orderer {
       length = most;
     } else if (i.op->name == "PseudoVSETVLIX0X0" && now.known()) {
       length = now.length;
-    } else if (i.op->name == "PseudoVSETVLI" && holds(of[0], "$x2")) {
+    } else if (i.op->name == "PseudoVSETVLI" && of[0] == "$x2") {
       length = most;
     } else {
       return out;
