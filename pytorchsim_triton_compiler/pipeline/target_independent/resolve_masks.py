@@ -8,8 +8,8 @@ import math
 
 from ...contract.stop import Reason, Refusal
 from ...support.ir_utils import (
-    GATHER_MASK, GATHER_OTHER, GATHER_OFF, GATHER_PTR, GS_MASK_SEG, attr_int, const_int, elem_type, funcs, int_array,
-    name_of, op_of, operand_segments, splat, walk, zero_of)
+    GATHER_MASK, GATHER_OTHER, GATHER_OFF, GATHER_PTR, GS_MASK_SEG, attr_int, const_int, elem_bytes, elem_type, funcs,
+    int_array, name_of, op_of, operand_segments, splat, walk, zero_of)
 from ...support.tts_access import (
     GATHER_PTR_OP, KDYN, MAX_WRAP_CHUNKS, Fatal, build_read_masked_offset, build_select, get_base_offset, get_descriptor,
     get_dram_arg, get_dram_strides, get_flat_shape, get_gather_ptr_facts, get_mask_window,
@@ -117,9 +117,10 @@ def _get_ends_known(static, values, grid, least):
 
 def _rewrite_subviews_into_their_tensors(module, arg_numels, grid):
     for func in funcs(module):
+        tensor_args = [a for a in func.operation.regions[0].blocks[0].arguments if is_buffer(a.type)]
         for op in walk(func.operation):
             if name_of(op) == "tts.load" and _has_element_mask(op):
-                _fold_the_argument_into_the_subview(op, arg_numels, grid)
+                _fold_the_argument_into_the_subview(op, arg_numels, tensor_args, grid)
 
 
 def _rewrite_read_masks(module, loc):
@@ -204,7 +205,7 @@ def _has_element_mask(access_op):
     return len(seg) >= 5 and bool(seg[4])
 
 
-def _fold_the_argument_into_the_subview(load_op, arg_numels, grid):
+def _fold_the_argument_into_the_subview(load_op, arg_numels, tensor_args, grid):
     """End the subview of an element-masked load at its tensor's last element, along its outermost moving axis,
     where it starts at one address over the grid; a start that moves with the program is left as it is."""
     from mlir.ir import DenseI64ArrayAttr
@@ -219,12 +220,16 @@ def _fold_the_argument_into_the_subview(load_op, arg_numels, grid):
     dstride = get_dram_strides(sizes, strides)
     if any(not isinstance(d, int) or d < 0 for d in dstride):
         return False
-    numel, window = arg_numels.get(_get_argument_index(ptr)), get_mask_window(load_op, sizes)
+    try:
+        numel = _get_argument_numel(ptr, elem_type(load_op.results[0]), arg_numels, tensor_args)
+    except Fatal:
+        return False
+    window = get_mask_window(load_op, sizes)
     base = get_base_offset(ptr)
     starts = [x if isinstance(x, int) else constant_over_grid(x, grid)
               for x in list(offsets) + ([] if base is None else [base])]
     cands = [a for a in range(len(sizes)) if not wrap[a] and dstride[a] > 0 and sizes[a] > 1]
-    if numel is None or None in starts or not cands or any(lo == KDYN for lo, _ in window):
+    if None in starts or not cands or any(lo == KDYN for lo, _ in window):
         return False
     lanes = [range(lo, size if hi == KDYN else min(hi, size)) for size, (lo, hi) in zip(sizes, window)]
     if not all(lanes):
@@ -246,17 +251,10 @@ def _get_least_offset(start, stride, wrap, lanes):
     return min((start + lane * stride) % wrap if wrap else start + lane * stride for lane in lanes)
 
 
-def _get_argument_index(ptr_op):
-    blk = op_of(ptr_op).parent
-    while blk is not None and name_of(blk) != "func.func":
-        blk = op_of(blk).parent
-    if blk is None:
-        return None
-    tensors = [a for a in blk.regions[0].blocks[0].arguments if is_buffer(a.type)]
-    try:
-        return get_dram_arg(ptr_op.operands[0], tensors)[1]
-    except Fatal:
-        return None
+def _get_argument_numel(ptr_op, elem, arg_numels, tensor_args):
+    """How many elements of type `elem`, the pointer's, fit in the tensor behind it, whose own type may be another."""
+    arg, index = get_dram_arg(ptr_op.operands[0], tensor_args)
+    return arg_numels[index] * elem_bytes(elem_type(arg)) // elem_bytes(elem)
 
 
 def _rewrite_gather(op, loc):
@@ -388,13 +386,12 @@ def _rewrite_store_elem_mask(arg_numels, tensor_args, store_op, loc):
         return False
     bounds = _get_tile_bounds(sizes, strides, offsets, wrap,
                           get_base_offset(ptr_op))
-    arg_index = get_dram_arg(ptr_op.operands[0], tensor_args)[1]
-    if bounds is None or not (0 <= bounds[0]
-                              and bounds[1] < arg_numels[arg_index]):
-        return False
     ops = list(store_op.operands)
     subview = ops[seg[0] + seg[1]:seg[0] + seg[1] + seg[2] + seg[3]]
     value, mask = ops[seg[0]], ops[-1]
+    numel = _get_argument_numel(ptr_op, elem_type(value), arg_numels, tensor_args)
+    if bounds is None or not (0 <= bounds[0] and bounds[1] < numel):
+        return False
     with InsertionPoint(store_op):
         for one_wrap in wraps:
             keep = {n: store_op.attributes[n] for n in _MASK_SUBVIEW if n in store_op.attributes}

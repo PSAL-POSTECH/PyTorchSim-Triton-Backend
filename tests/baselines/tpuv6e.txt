@@ -153,6 +153,8 @@ PASS  tests/cases/mechanism/mask/mask_assert_expand3d.py             0
 PASS  tests/cases/mechanism/mask/mask_assert_revcmp.py               open, ours to fix -- a C++ assert in MaskAnalysis: a crash, not a refusal, so ours to fix (#260)
 PASS  tests/cases/mechanism/mask/mask_bound_from_num_programs.py     0
 PASS  tests/cases/mechanism/mask/mask_bound_on_quotient.py           0
+PASS  tests/cases/mechanism/mask/mask_bytes_of_a_tensor_of_words.py 0
+PASS  tests/cases/mechanism/mask/mask_bytes_stored_to_a_tensor_of_words.py 0
 PASS  tests/cases/mechanism/mask/mask_carriers_on_a_wrapped_gather.py 0 0 0 0 0
 PASS  tests/cases/mechanism/mask/mask_cat_range_on_a_digit_cut_dim.py 0 0
 PASS  tests/cases/mechanism/mask/mask_clamped_store_turned_tile.py   0
