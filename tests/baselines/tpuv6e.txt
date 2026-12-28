@@ -697,6 +697,7 @@ PASS  tests/cases/mechanism/tile/tile_spad_over_budget.py            blocked on 
 PASS  tests/cases/mechanism/tile/tile_spad_unit_axis.py              9.15527e-05
 PASS  tests/cases/mechanism/tile/tile_split_join_offset_view_at_extent.py 0
 PASS  tests/cases/mechanism/tile/tile_split_second_half_stored.py    0
+PASS  tests/cases/mechanism/tile/tile_sums_rounded_behind_both_dots.py 0
 PASS  tests/cases/mechanism/tile/tile_transpose_longer_than_the_machine.py 0.000508342
 PASS  tests/cases/mechanism/tile/tile_transposed_ins_map.py          0.000152588
 PASS  tests/cases/mechanism/tile/tile_unit_axis_collapse_last_namer.py 1.43051e-06  [1 UNIFORM]

@@ -1,5 +1,5 @@
 """pytorchsim-add-starts-behind-dots on small modules: a start made for one dot is added behind it, in the loop that
-reads the dot's result, no value changes, and the pass leaves every other start.
+reads the dot's result, which moves there, no value changes, and the pass leaves every other start.
     python3 tests/passes/add_starts_behind_dots_cases.py        exit 0 iff every case holds"""
 import os
 import sys
@@ -16,7 +16,7 @@ from pytorchsim_triton_compiler.support.ir_utils import name_of, producer, walk 
 from tensor_programs import Program, behind  # noqa: E402
 
 K, SUM = 3, (2, 32)
-NEG, MUL = (f"%y = arith.{op} : f32" for op in ("negf %a0", "mulf %a0, %a1"))
+NEG, MUL, ADD = (f"%y = arith.{op} : f32" for op in ("negf %a0", "mulf %a0, %a1", "addf %a0, %o"))
 WIDEN, ROUND = "%y = arith.extf %a0 : bf16 to f32", "%y = arith.truncf %a0 : f32 to bf16"
 ADD_AND_ROUND = ("%x = arith.extf %a1 : bf16 to f32\n    %z = arith.addf %a0, %x : f32\n"
                  "    %y = arith.truncf %z : f32 to bf16")
@@ -134,6 +134,31 @@ def a_loop_may_read_what_the_pops_make():
     assert _starts(_moved(p, "o")) == ["linalg.fill"]
 
 
+def _read_further_on():
+    """(what stands between the dot and the ops that read its result, a program that returns %o)."""
+    def program(*between, takes=()):
+        p = _decayed(_program())
+        p.dot("d", "a", "b", "start")
+        for op, *how in between:
+            getattr(p, op)(*how)
+        p.walk("u", SUM, MUL if takes else NEG, "d", *takes)
+        p.walk("o", SUM, ROUND, "u", elem="bf16")
+        return p
+    fold = "fold", "q", "f", [1], ADD
+    yield "a fold", program(fold)
+    yield "another dot", program(("dot", "q", "a", "b", "f"))
+    yield "an op whose tile a later dot takes too", program(
+        ("walk", "t", SUM, NEG, "f"), ("dot", "q", "a", "b", "t"), takes=["t"])
+    yield "a fold they take the result of", program(fold, ("repeat", "w", "q", SUM, [1]), takes=["w"])
+
+
+def what_reads_the_result_further_on_moves_behind_the_dot():
+    """Breaks if it stays there: its loop reads the result from the tile the pops are stored in, and the start stays. Or
+    if what it takes does not move ahead of the dot: the program is then not valid."""
+    for what, p in _read_further_on():
+        assert _starts(_moved(p, "o"))[0] == "linalg.fill", what
+
+
 def _kept():
     """(what keeps the start, a program that returns %o)."""
     def read(p, start="start"):
@@ -168,7 +193,7 @@ def _kept():
     yield "two ops read the result", p
     p = _decayed(_program())
     p.dot("d", "a", "b", "start")
-    p.fold("o", "d", [1], "%y = arith.addf %a0, %o : f32")
+    p.fold("o", "d", [1], ADD)
     yield "a fold reads the result", p
     p = _decayed(_program())
     p.dot("d", "a", "b", "start")
@@ -192,15 +217,15 @@ def _kept():
     yield "the result is read in each step of a loop", q
     p = _decayed(_program())
     p.dot("d", "a", "b", "start")
-    p.fold("q", "f", [1], "%y = arith.addf %a0, %o : f32")
-    p.walk("o", SUM, NEG, "d")
-    yield "a fold stands between the dot and the op that reads its result", p
+    p.dot("q", "a", "b", "f")
+    p.walk("o", SUM, MUL, "d", "q")
+    yield "the op that reads the result takes a later dot's too", p
     p = _decayed(_program())
     p.dot("d", "a", "b", "start")
-    p.walk("t", SUM, NEG, "f")
-    p.walk("o", SUM, MUL, "d", "t")
-    p.dot("q", "a", "b", "t")
-    yield "an op whose tile a later dot takes too stands between them", p
+    p.fold("q", "f", [1], ADD)
+    p.walk("u", SUM, NEG, "d")
+    p.fold("o", "u", [1], ADD)
+    yield "a fold behind another reads what the loop makes", p
     p = _decayed(_program(shape=(2, *SUM)), shape=(2, *SUM))
     p.dot("d", "a", "b", "start")
     p.walk("o", (2, *SUM), NEG, "d")
@@ -216,7 +241,8 @@ def every_other_start_stays():
 CASES = [a_decayed_sum_joins_the_loop_behind_its_dot, a_state_a_loop_hands_on_is_decayed_behind_each_steps_dot,
          a_decay_another_loop_reads_too_is_read_as_the_tile_it_is_stored_in, an_integer_start_is_added_as_an_integer,
          a_dot_from_anothers_sums_keeps_that_start, what_is_made_for_the_loop_alone_may_stand_before_it,
-         a_loop_may_read_what_the_pops_make, every_other_start_stays]
+         a_loop_may_read_what_the_pops_make, what_reads_the_result_further_on_moves_behind_the_dot,
+         every_other_start_stays]
 
 
 def main():
