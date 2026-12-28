@@ -35,6 +35,15 @@ def arithmetic_group(issue):
     return largest_group(issue["valu_slots"]) if issue.get("valu_slots") else None
 
 
+def store_group(issue):
+    """The widest register group the scratchpad of `issue` (scheduler.issue_model) takes of a store in a cycle, None when
+    the machine does not say."""
+    if not issue.get("spad_ports"):
+        return None
+    _, stores, both = issue["spad_ports"]
+    return largest_group(min(stores, both))
+
+
 def same_registers(op):
     """Whether `op` only names registers that hold its value already: parts of a group joined or taken (PART), the first
     registers of a group under a scalable type or a fixed one."""
@@ -49,9 +58,9 @@ def run(module, vlen, issue):
     ALU's slots. {op name: ops cut}."""
     most = {}
     if issue.get("spad_ports"):
-        loads, stores, both = issue["spad_ports"]
+        loads, _, both = issue["spad_ports"]
         most.update(dict.fromkeys(LOADS, largest_group(min(loads, both))))
-        most.update(dict.fromkeys(STORES, largest_group(min(stores, both))))
+        most.update(dict.fromkeys(STORES, store_group(issue)))
     if arithmetic_group(issue):
         most.update(dict.fromkeys(ARITHMETIC | QUEUED, arithmetic_group(issue)))
     count = {}

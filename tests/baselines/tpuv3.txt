@@ -307,6 +307,7 @@ PASS  tests/cases/mechanism/ops/ops_xlu_all_gather_i64.py            not exercis
 PASS  tests/cases/mechanism/ops/ops_xlu_all_gather_i64_loaded_row.py 0  [1 UNIFORM]
 PASS  tests/cases/mechanism/ops/ops_xlu_all_gather_rows_longer_than_the_machine.py 0.00350606 9.53674e-07  [1 UNIFORM]
 PASS  tests/cases/mechanism/ops/ops_xlu_all_gather_tile.py           9.53674e-07
+PASS  tests/cases/mechanism/ops/ops_xlu_all_gather_units_in_turn.py  0  [1 UNIFORM]
 PASS  tests/cases/mechanism/ops/ops_xlu_broadcast_i64.py             0  [1 UNIFORM]
 PASS  tests/cases/mechanism/ops/ops_xlu_crossing_carried_row_longer_than_the_machine.py 4.57764e-05  [1 UNIFORM]
 PASS  tests/cases/mechanism/ops/ops_xlu_crossing_lane_axis_longer_than_the_machine.py not exercised -- this file pins the timing stage, which this run did not reach (--timing)
