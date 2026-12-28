@@ -11,6 +11,7 @@ from ...support.ir_utils import (
     CONDITION_VALUES, FOR_ARGS, FOR_INITS, const_int, funcs, indexing_maps, int_array, lanes_of_module,
     op_of, operand_segments, parallel_iterator, producer, reassoc_groups, walk)
 from ...support.liveness import interval, known_of, program_ids
+from ...support.layout_convert import kind_of, logical_shape, perm_of, window_of
 from ...support.math_ops import EXTREMES
 from .fuse_elementwise_ops import (
     CASTS, folds_lanes, _rewrite_loop_partials_into_rows, _rewrite_producers_into_reduces)
@@ -43,7 +44,7 @@ _IDENTITY = {
 # on an elementwise copy whose mask folded and that stays: why its readers do not read its input
 COPY_KEPT = "pytorchsim.copy_kept_because"
 
-# a last axis is trimmed only to a multiple of this
+# a last axis is trimmed only to a multiple of this, unless its class holds rows of other tiles (_exact_rows)
 _VECTOR_GRAIN = 8
 
 
@@ -294,7 +295,7 @@ class _Live:
             else:
                 for k, v in enumerate(o.operands):
                     if _is_tensor(v):
-                        changed |= self._ask(o, k, None)
+                        changed |= self._ask(o, k, _window_reach(o) if k == 0 else None)
         return changed
 
     def _ask(self, o, k, extents):
@@ -551,6 +552,7 @@ class _Live:
         followed, pinned (_tie), disagreeing on size or scale, or with no subview; a lane axis: _lane_trim."""
         from fractions import Fraction
         parent, rel, why, clash, vectors = {}, {}, {}, [], set()
+        alike, carried = _Union(), []
 
         def find(x):
             """(root, f): one element of `x` is f of `root`'s."""
@@ -574,6 +576,7 @@ class _Live:
                 find((b, a))
                 if self.tied.find((b, a)) != (b, a):
                     join((b, a), 1, self.tied.find((b, a)), 1)
+                    alike.join((b, a), self.tied.find((b, a)))
                 if b in self.pinned:
                     why.setdefault((b, a), []).append(self.pinned[b])
         for o in self.ops:
@@ -604,6 +607,10 @@ class _Live:
             for d, keys in by_dim.items():
                 for k, sc in keys[1:]:
                     join(k, sc, *keys[0])
+                    if _is_relayout(o):
+                        carried.append((keys[0][0], k))
+                    else:
+                        alike.join(k, keys[0][0])
                 for w in kept.get(d, []):
                     why.setdefault(keys[0][0], []).append(w)
         classes, pops = {}, self._pops()
@@ -637,6 +644,10 @@ class _Live:
             want = -(-need // step) * step
             if any(a == 0 and not is_uniform_shape(self.shape[b]) for b, a, _ in members):
                 want = self._lane_trim(want, full)
+            elif not grain and 0 < need < want and all(sc == 1 for _, _, sc in members):
+                for b, a in self._exact_rows([(b, a) for b, a, _ in members], alike, carried):
+                    out[b][a] = need
+                members = [m for m in members if out[m[0]][m[1]] == full]
             if 0 < want < full:
                 for b, a, sc in members:
                     out[b][a] = want // sc
@@ -658,6 +669,16 @@ class _Live:
                 out[(ref[0], len(self.shape[ref[0]]) - 1)] = rows
         return out
 
+    def _exact_rows(self, members, alike, carried):
+        """The axes of a class no dot makes, trimmed to the very rows read: each set walked alike that holds a tile's rows,
+        every one a vector of work, whichever tiles have it as their last axis. A relayout between a set of last axes alone, which
+        stays whole, and an exact one reads a window of its source, so its source is never the smaller."""
+        sets = {alike.find(m) for m in members}
+        whole = sets - {alike.find((b, a)) for b, a in members if a < len(self.shape[b]) - 1}
+        for _ in sets:
+            whole |= {alike.find(s) for s, d in carried if alike.find(d) in whole}
+        return [m for m in members if alike.find(m) not in whole]
+
     def _keep(self, members, reason):
         """Log that the class of `members` keeps its size, and why, when a member needs less."""
         if any(self._need(b)[a] < self.shape[b][a] for b, a, _ in members):
@@ -669,6 +690,7 @@ class _Live:
         are trimmed apart made again for each size but its first use's."""
         from mlir.ir import DenseI64ArrayAttr, RankedTensorType
         trim = {b: s for b, s in shapes.items() if s != self.shape[b]}
+        relayouts = [o for o in self.ops if _is_relayout(o)]
         if trim:
             whole = [(o, [d for d in window_axes(o)[0] if d < len(_shape(o.operands[1]))]) for o in self.ops
                      if window_axes(o) is not None]
@@ -698,6 +720,12 @@ class _Live:
                 sizes, now = list(int_array(o.attributes["static_sizes"])), list(_shape(o.operands[1]))
                 o.attributes["static_sizes"] = DenseI64ArrayAttr.get(
                     [now[d] if d in axes else n for d, n in enumerate(sizes)])
+            for o in relayouts:
+                src, dst = (logical_shape(list(_shape(o.operands[k])), perm_of(o, p))
+                            for k, p in enumerate(("src_perm", "dst_perm")))
+                if src != dst:
+                    for name, v in (("offsets", [0] * len(dst)), ("sizes", dst), ("strides", [1] * len(dst))):
+                        o.attributes[f"static_{name}"] = DenseI64ArrayAttr.get(v)
         self.refs = {}
         self._fold_bodies()
         self.func.operation.verify()
@@ -896,6 +924,19 @@ def _is_broadcast_copy(o):
     """A pytorchsim.convert_layout that broadcasts (added_dims) into the whole of its destination."""
     return (o.name == "pytorchsim.convert_layout" and "added_dims" in o.attributes
             and "into_window" not in o.attributes and "static_offsets" not in o.attributes)
+
+
+def _is_relayout(o):
+    """A pytorchsim.convert_layout of the same logical shape on both sides, whole."""
+    return o.name == "pytorchsim.convert_layout" and kind_of(o) == "relayout"
+
+
+def _window_reach(o):
+    """How far a pytorchsim.convert_layout of a window of its source reads each source axis; None for another op."""
+    if o.name != "pytorchsim.convert_layout" or "static_offsets" not in o.attributes or "into_window" in o.attributes:
+        return None
+    ends = [lo + (n - 1) * step + 1 for lo, n, step in zip(*window_of(o))]
+    return [ends[axis] for axis in perm_of(o, "src_perm")]
 
 
 def _shape(v):

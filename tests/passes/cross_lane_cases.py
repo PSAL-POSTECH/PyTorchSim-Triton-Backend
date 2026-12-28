@@ -90,6 +90,13 @@ def a_gather_takes_its_source_rows_in_the_order_the_destination_has_them():
     assert choose_mode(pairs, [2 * LANES, 2], [1, 2, 2 * LANES], LANES, False, 2 * LANES)[0] == XLU_GATHER
 
 
+def a_gather_of_some_source_rows_passes_over_those_only():
+    """Breaks if a [128, 8] tile whose first 7 columns every lane takes, 128 long each, is refused by the gather for
+    the column no lane reads and moved an element a push."""
+    pairs = [((k, c), (lane, c * LANES + k)) for k in range(LANES) for c in range(7) for lane in range(LANES)]
+    assert gather_rounds(pairs, [LANES, 8], [1, 7, LANES], LANES, False) == [(c, c * LANES, 1) for c in range(7)]
+
+
 CASES = [a_partial_lane_round_is_as_deep_as_a_whole_one,
          the_fold_puts_the_second_lane_round_one_row_deeper,
          the_fold_keeps_the_rows_of_a_deeper_tile_together,
@@ -98,7 +105,8 @@ CASES = [a_partial_lane_round_is_as_deep_as_a_whole_one,
          a_shift_out_of_the_padded_tile_reads_both_rows,
          a_tile_within_the_lanes_is_not_folded,
          a_gather_into_a_destination_of_two_lane_rounds_passes_over_the_first_only,
-         a_gather_takes_its_source_rows_in_the_order_the_destination_has_them]
+         a_gather_takes_its_source_rows_in_the_order_the_destination_has_them,
+         a_gather_of_some_source_rows_passes_over_those_only]
 
 
 def main():

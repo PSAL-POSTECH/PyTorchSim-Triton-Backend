@@ -522,13 +522,67 @@ def a_gather_keeps_its_index_tile_with_its_tile():
     assert shapes and all(a == b for a, b in shapes), shapes
 
 
+# a softmax times its values at eliminate-unread-padding's input, cut down: a [1024, 8] tile holding 7 columns is turned
+# into rows, broadcast to the lanes and summed along its 1024, of which the store keeps 7
+_BROADCAST_ROWS = """#map = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
+#map1 = affine_map<(d0, d1, d2) -> (d0, d1)>
+module attributes {"ttg.global-access-any-layout", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "pytorchsim:0", "ttg.threads-per-warp" = 128 : i32} {
+  func.func @broadcast_rows_kernel(%arg0: memref<*xf32>, %arg1: memref<*xf32>, %arg2: i32, %arg3: i32, %arg4: i32, %arg5: i32, %arg6: i32, %arg7: i32) {
+    %cst = arith.constant 0.000000e+00 : f32
+    %c0 = arith.constant 0 : index
+    %c7 = arith.constant 7 : index
+    %c7_i32 = arith.constant 7 : i32
+    %0 = memref.reinterpret_cast %arg0 to offset: [0], sizes: [7168], strides: [1] : memref<*xf32> to memref<7168xf32>
+    %1 = memref.reinterpret_cast %arg1 to offset: [0], sizes: [896], strides: [1] : memref<*xf32> to memref<896xf32>
+    %2 = tensor.empty() : tensor<1024x8xf32>
+    %3 = "pytorchsim.transfer"(%0, %c0, %2, %c0, %c0, %c0, %c7) <{async = true, bounded_dims = [1], direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_strides = [1, 1024], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>, pad = 0 : i64}> : (memref<7168xf32>, index, tensor<1024x8xf32>, index, index, index, index) -> tensor<1024x8xf32>
+    %4 = tensor.empty() : tensor<1x8x1024xf32>
+    %expanded = tensor.expand_shape %3 [[0, 1], [2]] output_shape [1024, 1, 8] : tensor<1024x8xf32> into tensor<1024x1x8xf32>
+    %5 = "pytorchsim.convert_layout"(%expanded, %4) <{dst_perm = array<i64: 0, 1, 2>, src_perm = array<i64: 2, 0, 1>}> : (tensor<1024x1x8xf32>, tensor<1x8x1024xf32>) -> tensor<1x8x1024xf32>
+    %6 = tensor.empty() : tensor<128x1x8x1024xf32>
+    %7 = "pytorchsim.convert_layout"(%5, %6) <{added_dims = array<i64: 0>, dst_perm = array<i64: 0, 1, 2, 3>, src_perm = array<i64: 0, 1, 2>}> : (tensor<1x8x1024xf32>, tensor<128x1x8x1024xf32>) -> tensor<128x1x8x1024xf32>
+    %collapsed = tensor.collapse_shape %7 [[0, 1], [2], [3]] : tensor<128x1x8x1024xf32> into tensor<128x8x1024xf32>
+    %8 = tensor.empty() : tensor<128x8xf32>
+    %9 = linalg.fill ins(%cst : f32) outs(%8 : tensor<128x8xf32>) -> tensor<128x8xf32>
+    %10 = linalg.generic {indexing_maps = [#map, #map1], iterator_types = ["parallel", "parallel", "reduction"]} ins(%collapsed : tensor<128x8x1024xf32>) outs(%9 : tensor<128x8xf32>) {
+    ^bb0(%in: f32, %out: f32):
+      %11 = linalg.index 1 : index
+      %12 = arith.index_cast %11 : index to i32
+      %13 = arith.cmpi slt, %12, %c7_i32 : i32
+      %14 = arith.select %13, %in, %cst : f32
+      %15 = arith.addf %14, %out : f32
+      linalg.yield %15 : f32
+    } -> tensor<128x8xf32>
+    "pytorchsim.transfer"(%1, %c0, %10, %c0, %c0, %c0, %c7) <{async = true, bounded_dims = [1], direction = #pytorchsim<direction store>, dram_arg = 1 : i64, dram_strides = [1, 128], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>, pad = 0 : i64}> : (memref<896xf32>, index, tensor<128x8xf32>, index, index, index, index) -> ()
+    return
+  }
+}
+"""
+
+
+def broadcast_rows_are_cut_to_the_rows_read():
+    """Breaks if the 8 columns the loaded tile keeps, a vector each lane row, are 8 rows to broadcast where 7 are read:
+    the copy out of the tile takes a window of it, and the mask on the 7 folds."""
+    ctx, m = _parsed(_BROADCAST_ROWS)
+    with ctx, ir.Location.unknown():
+        fit.run(m, grid=())
+        assert m.operation.verify()
+        shapes = _fresh_shapes(m)
+        windows = [list(ir.DenseI64ArrayAttr(o.attributes["static_sizes"])) for o in walk(m.operation)
+                   if o.name == "pytorchsim.convert_layout" and "static_sizes" in o.attributes]
+    assert sorted(shapes) == [[1, 7, 1024], [128, 1, 7, 1024], [128, 7], [1024, 8]], shapes
+    assert windows == [[1, 7, 1024]], windows
+    assert "arith.select" not in str(m)
+
+
 CASES = [bufferize_allocates_the_cut_tiles, a_copy_with_one_input_left_alone_goes_into_its_readers,
          a_reduce_reads_the_loaded_tile_a_later_write_goes_beside,
          a_reduce_reads_the_loaded_tile_a_later_write_of_a_part_goes_beside,
          a_dot_is_cut_to_what_its_store_keeps_and_its_product_reaches, a_dot_keeps_k_where_no_padding_is_0,
          a_broadcast_copy_is_cut_through, a_dot_operand_through_a_merging_collapse_keeps_k_with_the_other,
          a_merged_view_is_cut_on_its_outermost_axis_below_the_lanes,
-         a_merged_view_with_no_subview_keeps_its_class_and_says_so, a_gather_keeps_its_index_tile_with_its_tile]
+         a_merged_view_with_no_subview_keeps_its_class_and_says_so, a_gather_keeps_its_index_tile_with_its_tile,
+         broadcast_rows_are_cut_to_the_rows_read]
 
 
 def main():

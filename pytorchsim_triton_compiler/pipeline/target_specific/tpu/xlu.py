@@ -245,9 +245,9 @@ def _get_lane_runs(seen):
     return out
 
 def gather_rounds(pairs, src_shape, dst_shape, lanes, src_uniform):
-    """Every pass of a gathering move, `(source depth, destination depth, step)`, one per source row of a lane round, in
-    whatever order the destination has them; a destination of more lane rounds takes its first only, which the lowering
-    copies in-lane into the rest (lower_convert_layout._copy_first_lane_round)."""
+    """Every pass of a gathering move, `(source depth, destination depth, step)`, one per source row it reads, each read
+    in every lane, in whatever order the destination has them; a destination of more lane rounds takes its first only,
+    which the lowering copies in-lane into the rest (lower_convert_layout._copy_first_lane_round)."""
     if pairs is None or not dst_shape or not src_shape or src_uniform:
         return None
     per = src_shape[0]
@@ -255,23 +255,20 @@ def gather_rounds(pairs, src_shape, dst_shape, lanes, src_uniform):
         if per % lanes:
             return None
         pairs, per = fold_onto_lanes(pairs, src_shape, [], lanes), lanes
-    numel = 1
-    for n in src_shape:
-        numel *= n
     total = 1
     for n in dst_shape:
         total *= n
-    if total != numel * dst_shape[0] or len(pairs) != numel * len({t[0] for _f, t in pairs}):
-        return None
-    rows = numel // per
     first = {f[1]: t[1] for f, t in pairs if f[0] == 0}
+    rows = len(first)
+    if total != rows * per * dst_shape[0] or len(pairs) != rows * per * len({t[0] for _f, t in pairs}):
+        return None
     step = next((t[1] - first.get(f[1], t[1]) for f, t in pairs if f[0] == 1), 1)
-    if sorted(first) != list(range(rows)) or step not in (1, rows) or any(
-            t[1] != first[f[1]] + step * f[0] for f, t in pairs):
+    if step not in (1, rows) or any(
+            f[1] not in first or t[1] != first[f[1]] + step * f[0] for f, t in pairs):
         return None
     if _lane_rounds(dst_shape, lanes) is None:
         return None
-    return [(i, first[i], step) for i in range(rows)]
+    return [(i, first[i], step) for i in sorted(first)]
 
 def _lane_rounds(shape, lanes):
     if shape[0] <= lanes:
