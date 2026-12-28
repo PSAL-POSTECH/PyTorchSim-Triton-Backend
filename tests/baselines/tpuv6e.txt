@@ -216,6 +216,7 @@ PASS  tests/cases/mechanism/mixed/mixed_gemm_partial_n.py            1.52588e-05
 PASS  tests/cases/mechanism/mixed/mixed_matmul_a_written_in_sram.py  0
 PASS  tests/cases/mechanism/mixed/mixed_matmul_b_through_reused_acc.py 0
 PASS  tests/cases/mechanism/mixed/mixed_matmul_dead_lane_inputs.py   0.00143896  [1 UNIFORM]
+PASS  tests/cases/mechanism/mixed/mixed_matmul_epilogue_beside_a_row_sum.py 0 0  [1 UNIFORM]
 PASS  tests/cases/mechanism/mixed/mixed_matmul_output_as_operand.py  0.587524  [1 UNIFORM]
 PASS  tests/cases/mechanism/mixed/mixed_matmul_reduce_axis0.py       0.000244141  [1 UNIFORM]
 PASS  tests/cases/mechanism/mixed/mixed_matmul_reduce_axis1.py       0.000106812

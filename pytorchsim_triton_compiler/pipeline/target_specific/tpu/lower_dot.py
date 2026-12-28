@@ -123,10 +123,11 @@ def run(module, *, subtarget, grid=(), lmul=None, **_):
     dead += [nest for o, f in zip(dots, facts) for nest in _fills_past_live(o, f.live[1], vectorlane)]
     units = []
     arrays = int(subtarget.cp.get(UNITS_KEY, 1))
+    zeroed = [o.operation for o, f in zip(dots, facts) if f.init is not None]
     for o, w, f, h in zip(dots, widths, facts, hoisted):
         _refuse_fp8_unstated(subtarget, o)
         units.append(_prepare(o, vectorlane, w, queue_entries, f, shape.registers, arrays, h,
-                              bool(int(subtarget.cp.get(SINGLES_KEY, 0)))))
+                              bool(int(subtarget.cp.get(SINGLES_KEY, 0))), zeroed))
     held = None
     groups, why = _groups(dots, facts, units, dead)
     for group in groups:
@@ -383,11 +384,11 @@ def _ends_in_bf16_cast(epi):
             and isinstance(ir.VectorType(o.operands[0].type).element_type, ir.F32Type))
 
 
-def _read_after(op, buf, skip):
+def _read_after(op, buf, skip, zeroed):
     """Whether an op after `op` -- later in its block, then in each block around it, a loop around
-    it too (its next trip) -- reads `buf`'s buffer, `skip` (an op, with what it holds) aside; one
-    that does not touch its data (a dealloc, touches_data) is no reader."""
-    from ....support.ir_utils import touches_data, walk, writes_through_this_operand
+    it too (its next trip) -- reads `buf`'s buffer, `skip` (an op, with what it holds) aside, and the
+    dots `zeroed`, which add to a zero that is filled in ahead of each."""
+    from ....support.ir_utils import reads_through_this_operand, walk
     root = mxu.buffer_root(buf)
 
     def reads(o):
@@ -396,8 +397,7 @@ def _read_after(op, buf, skip):
                 continue
             for k, v in enumerate(list(x.operands)):
                 if isinstance(v.type, ir.MemRefType) and mxu.buffer_root(v) == root \
-                        and touches_data(x, mxu._Use(k)) \
-                        and not writes_through_this_operand(x, mxu._Use(k)):
+                        and reads_through_this_operand(x, mxu._Use(k)) and not (k == 2 and x in zeroed):
                     return True
         return False
     o = op.operation
@@ -542,7 +542,7 @@ def _batch_of(op, M, K, pack):
     return nb
 
 
-def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=(), singles=False):
+def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=(), singles=False, zeroed=()):
     """The _Unit `op`'s stream is built from (_build_dot); the loads `hoisted` in front of it go back before
     the loop after it when that loop does not run at the pops. Short dimensions take the whole last tile, as
     the v6e pads; lane tiles past the operands' data (facts.live) are not computed. `singles`: the unit takes them."""
@@ -623,7 +623,7 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=(), singles=
             o.move_before(loop)
     # The sum's last write to C is left out when nothing after the dot reads C but its epilogue,
     # which takes the sum at the pops: C would hold what nobody reads.
-    u.c_read_after = u.epi is None or _read_after(op, C, u.epi.nest)
+    u.c_read_after = u.epi is None or _read_after(op, C, u.epi.nest, zeroed)
     # An epilogue whose f32 value is rounded to bf16 for its store goes through the unit's pack: two registers of one N
     # tile, end to end in the buffer, rounded and packed two to a word -- the v6e's vpack -- and stored as
     # words, so the casts take no 16-bit vtype and a pop run no vsetvli each way (see _build_pops).
