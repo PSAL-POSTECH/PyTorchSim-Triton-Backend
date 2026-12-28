@@ -204,6 +204,7 @@ PASS  tests/cases/mechanism/mask/mask_unparsed_to_gather.py          0
 PASS  tests/cases/mechanism/mask/mask_unstructured_read_leaves_the_buffer.py 0
 PASS  tests/cases/mechanism/math/frem_bf16_refused.py                refused by design -- pytorchsim-lower-math: arith.remf has no RVV instruction
 PASS  tests/cases/mechanism/math/frem_f32_refused.py                 refused by design -- pytorchsim-lower-math: arith.remf has no RVV instruction
+PASS  tests/cases/mechanism/mixed/mixed_dot_minus_tile_reduce_axis1.py 0
 PASS  tests/cases/mechanism/mixed/mixed_flip_nonsquare.py            0.000152588
 PASS  tests/cases/mechanism/mixed/mixed_flip_nonsquare_wide.py       0.000152588
 PASS  tests/cases/mechanism/mixed/mixed_flip_partial_n.py            0.00012207  [1 UNIFORM]
