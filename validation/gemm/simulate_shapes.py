@@ -469,10 +469,11 @@ def where(conditions, keys):
     return (lambda w: all(str(w[col]) in vals for col, vals in want.items())) if want else None
 
 
-def main(here=HERE, keys=KEYS, doc=__doc__, rank=None, in_ci=None):
+def main(here=HERE, keys=KEYS, doc=__doc__, rank=None, in_ci=None, own_kernels=None):
     """Command line: the output directory, the pool size, the bundle and optionally a subset or a shard; `here`
     is the suite's directory, whose name the bundle's workloads carry, `keys` the columns that name a workload,
-    and `rank` / `in_ci` what load_bundle costs and caps them by."""
+    `rank` / `in_ci` what load_bundle costs and caps them by, and `own_kernels(workloads, folder)` puts the suite's
+    own kernels, written under `folder`, in place of the bundle's."""
     ap = argparse.ArgumentParser(description=doc)
     ap.add_argument("--out", required=True, help="results.json and logs/ go here")
     ap.add_argument("--work", help="kernel workdirs (default: OUT/work)")
@@ -503,6 +504,8 @@ def main(here=HERE, keys=KEYS, doc=__doc__, rank=None, in_ci=None):
     shapes = load_bundle(os.path.abspath(args.bundle), os.path.basename(here), keys, gen, rank, in_ci,
                          where(args.where, keys))
     print(f"{len(shapes)} workloads in {args.bundle} -> {gen}", flush=True)
+    if own_kernels:
+        own_kernels(shapes, gen)
     if args.only:
         unknown = set(args.only) - {s["kernel"] for s in shapes}
         if unknown:
