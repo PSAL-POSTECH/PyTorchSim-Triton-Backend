@@ -15,6 +15,7 @@ from pytorchsim_triton_compiler.contract import target as _target  # noqa: E402
 from pytorchsim_triton_compiler.contract.kernel_spec import Arg  # noqa: E402
 
 V6E = "tpuv6e"
+BF16 = ("zfbfmin", "zvfbfmin", "zvfbfwma")     # the scalar and the vector conversions, the widening multiply-accumulate
 
 
 def _spec():
@@ -75,8 +76,8 @@ def _build_argv(t, links=None):
 
 def _build_takes_isa():
     v6e = _target.load(V6E)
-    raw = dict(v6e.as_dict(), isa=[e for e in v6e.isa if e not in ("zvfbfmin", "zvfh")])
-    lean = _target.parse(raw, "<no zvfbfmin, no zvfh>")
+    raw = dict(v6e.as_dict(), isa=[e for e in v6e.isa if e not in ("zvfh", *BF16)])
+    lean = _target.parse(raw, "<no bf16, no zvfh>")
     (mattr, march), (lean_mattr, lean_march) = _build_argv(v6e), _build_argv(lean)
     # llc runs in two halves, each told the same machine
     ok = (mattr == [f"-mattr={v6e.llc_mattr()}"] * 2 and march == [f"-march={v6e.gcc_march()}"]
@@ -163,6 +164,23 @@ def _isa_states_one_vector_length_and_one_accelerator():
           and "vector length" in refused["no vector length"]
           and "every pytorchsim_* is it" in refused["xsfvcp stated"] and v6e.vlen_bits == 256)
     return ok, refused
+
+
+def _bf16_multiply_accumulate_requires_the_conversions():
+    """Breaks if llc or a simulator is not told of vfwmaccbf16's extension, or a machine is taken that names it without
+    the bf16 conversions RISC-V requires beside it."""
+    v6e = _target.load(V6E)
+    rest, refused = [e for e in v6e.isa if e not in BF16], {}
+    t = _target.parse(dict(v6e.as_dict(), isa=[*BF16, *rest]), "<case>")
+    for left_out in BF16[:2]:
+        try:
+            _target.parse(dict(v6e.as_dict(), isa=[e for e in t.isa if e != left_out]), "<case>")
+            refused[left_out] = None
+        except _target.TargetError as e:
+            refused[left_out] = str(e)
+    ok = ({"+" + e for e in BF16} <= set(t.llc_mattr().split(",")) and "_".join(BF16) in t.isa_string()
+          and t.gcc_march() == v6e.gcc_march() and all("zvfbfwma requires" in (r or "") for r in refused.values()))
+    return ok, {"llc": t.llc_mattr(), "machine": t.isa_string(), "refused": refused}
 
 
 def _dma_load_latency_is_togsims_key():
@@ -432,6 +450,7 @@ CASES = {"build_takes_isa_from_target": _build_takes_isa,
          "manifest_states_machine_once": _manifest_states_the_machine_once,
          "override_not_as_compiled": _override_is_not_as_compiled,
          "isa_one_vlen_one_accel": _isa_states_one_vector_length_and_one_accelerator,
+         "bf16_macc_requires_conversions": _bf16_multiply_accumulate_requires_the_conversions,
          "cp_block_verbatim": _cp_block_reaches_the_model_as_it_is,
          "model_found_by_descriptor": _model_found_by_its_descriptor,
          "gem5_machine_is_the_models": _gem5_machine_is_the_models,

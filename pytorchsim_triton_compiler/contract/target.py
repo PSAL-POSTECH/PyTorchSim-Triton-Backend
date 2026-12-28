@@ -21,7 +21,9 @@ EXTENSIONS = {
     "c": ("+c", "c", "c"),
     "v": ("+v", "v", "v"),
     "zvfh": ("+zvfh", "zfh", "zfh,zvfh"),
+    "zfbfmin": ("+zfbfmin", None, "zfbfmin"),
     "zvfbfmin": ("+zvfbfmin", None, "zvfbfmin"),
+    "zvfbfwma": ("+zvfbfwma", None, "zvfbfwma"),
     # The official fp8 conversions (vfwcvtbf16.f.f.v, vfncvtbf16.f.f.w, vfncvt.f.f.q, the format from
     # vtype.altfmt); llc only assembles them, so the C wrapper's gcc takes none.
     "zvfofp8min": ("+experimental-zvfofp8min", None, "zvfofp8min"),
@@ -297,7 +299,8 @@ def _plain(text):
 
 
 def _isa_problems(isa):
-    """What is wrong with an isa list: an unknown name, or not exactly one zvl<N>b and one pytorchsim_*."""
+    """What is wrong with an isa list: an unknown name, not exactly one zvl<N>b and one pytorchsim_*, or an extension
+    without those RISC-V requires beside it."""
     bad = []
     unknown = [e for e in isa if spelling(e) is None]
     if unknown:
@@ -310,6 +313,8 @@ def _isa_problems(isa):
                    f"it is stated once")
     elif zvl_bits(zvl[0]) < 32 or zvl_bits(zvl[0]) & (zvl_bits(zvl[0]) - 1):
         bad.append(f"{zvl[0]}: the vector length is not a power of two of at least 32 bits")
+    if "zvfbfwma" in isa and not {"zfbfmin", "zvfbfmin"} <= set(isa):
+        bad.append("zvfbfwma requires zfbfmin and zvfbfmin, and isa does not name both")
     accel = [e for e in isa if is_accel(e)]
     if len(accel) != 1:
         bad.append(f"isa names {len(accel)} accelerators ({', '.join(accel) or f'no {ACCEL_PREFIX}*'}); "
