@@ -2,7 +2,8 @@
 the bytes it spans, a value as a linear form. The reading is schedule_unit_instructions' own (its merges, rebases and
 hoists read the IR the same way); what is added here is the bytes of an access (_span) and which ops are unit
 instructions to the scheduler: the ops to_vcix writes as an instruction of a unit (to_vcix.INSTRUCTIONS) and the
-instructions themselves, not an op to_vcix writes as an instruction of the core (pytorchsim_tpu.fp8.convert, Zvfofp8min's)."""
+instructions themselves, not an op to_vcix writes as an instruction of the core (pytorchsim_tpu.fp8.convert and
+bf16.macc, Zvfofp8min's and Zvfbfwma's)."""
 import functools
 
 import mlir.ir as ir
