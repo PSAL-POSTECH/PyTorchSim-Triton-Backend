@@ -1,6 +1,6 @@
 """pytorchsim-fuse-elementwise-ops's reader-into-producer joins on IR no kernel reaches: the order readers
 join in is the order of the tile's uses, whatever addresses the ops landed at, a reduce over several last dims joins as
-one over the last dim does, and a tile is not stored beside its cast.
+one over the last dim does, a tile is not stored beside its cast, and two of one type are made in one walk.
     python3 tests/passes/fuse_readers_cases.py        exit 0 iff every case holds"""
 import os
 import sys
@@ -11,6 +11,7 @@ from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
+from pytorchsim_triton_compiler.contract import machine  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_independent import fuse_elementwise_ops
 from pytorchsim_triton_compiler.support.ir_utils import op_of, walk  # noqa: E402
 from tensor_programs import Program, behind, walks  # noqa: E402
@@ -150,7 +151,8 @@ def two_reduces_are_one_walk_when_they_fold_the_same_last_dims():
 
 
 ROWS = (2, 4)
-NEG, ROUND = "%y = arith.negf %a0 : f32", "%y = arith.truncf %a0 : f32 to bf16"
+NEG, SCALED = "%y = arith.negf %a0 : f32", "%y = arith.mulf %a0, %a1 : f32"
+ROUND = "%y = arith.truncf %a0 : f32 to bf16"
 WIDEN, NEG_ROUNDED = "%y = arith.extf %a0 : bf16 to f32", "%n = arith.negf %a0 : f32\n    " + ROUND.replace("%a0", "%n")
 
 
@@ -180,24 +182,59 @@ def a_tile_stored_rounded_is_read_rounded():
     assert _stored(p, "c", "l") == [["bf16"], []]
     p = _rounded()
     p.walk("q", ROWS, NEG_ROUNDED, "w", elem="bf16")
-    assert _stored(p, "c", "q") == [["bf16"], ["bf16"]]
+    assert _stored(p, "c", "q") == [["bf16", "bf16"]]
 
 
 @_case
 def a_tile_stored_rounded_is_rounded_in_the_loop_that_makes_it():
-    """Breaks if that loop goes into one that makes a tile of the cast's type, before the cast joins it: the f32 tile is
-    then stored for the cast. Or if a cast to more bits joins first too: the loop it joins then makes an f32 tile, so
-    it cannot join the one that makes %a, and reads %a back."""
+    """Breaks if that loop does not take the cast for a tile of the cast's type that it makes too: the f32 tile is then
+    stored for the cast."""
     p = _rounded()
-    p.walk("p", ROWS, "%y = arith.mulf %a0, %a1 : f32", "w", "x")
+    p.walk("p", ROWS, SCALED, "w", "x")
     p.walk("q", ROWS, ROUND, "p", elem="bf16")
     p.fold("l", "p", [1], SUM)
-    assert _stored(p, "c", "q", "l") == [["bf16"], ["bf16"]]
-    p = Program(x=ROWS)
-    p.walk("a", ROWS, NEG, "x")
-    p.walk("b", ROWS, NEG_ROUNDED, "a", elem="bf16")
-    p.walk("c", ROWS, WIDEN, "b")
-    assert _stored(p, "a", "b", "c") == [["f32", "bf16"], ["f32"]]
+    assert _stored(p, "c", "q", "l") == [["bf16", "bf16"]]
+
+
+@_case
+def two_tiles_of_one_type_are_made_in_one_walk():
+    """Breaks if a reader stays a walk of its own because its maker makes a tile of the same type: the maker's tile, and
+    what both read, is then loaded again."""
+    p = Program(x=ROWS, z=ROWS)
+    p.walk("m", ROWS, "%y = arith.maxnumf %a0, %a1 : f32", "x", "z")
+    p.walk("l", ROWS, "%y = arith.subf %a0, %a1 : f32", "x", "m")
+    m = behind([fuse_elementwise_ops], p, "m", "l")
+    assert walks(m) == [["parallel"] * 2], m
+
+
+@_case
+def a_walk_in_one_run_and_one_that_goes_row_by_row_stay_two():
+    """Breaks if one of them joins the other, whichever makes what the other reads: the first goes row by row then. They
+    do become one where a lane has one row, or where the reader is a cast."""
+    row = ("r", [0])
+    for rounds in (1, 2):
+        shape = (rounds * machine.VECTORLANE_SIZE, 4)
+        for makes, reads in (((SCALED, "x", row), (NEG, "m")), ((NEG, "x"), (SCALED, "m", row)),
+                             ((SCALED, "x", row), (ROUND, "m"))):
+            p, elem = Program(x=shape, r=shape[:1]), "bf16" if reads[0] == ROUND else "f32"
+            p.walk("m", shape, *makes)
+            p.walk("l", shape, *reads, elem=elem)
+            m = behind([fuse_elementwise_ops], p, "m", "l")
+            assert len(walks(m)) == (rounds if elem == "f32" else 1), m
+
+
+@_case
+def a_walk_writes_no_more_than_a_lane_holds():
+    """Breaks if a stored tile's stored reader joins the walk that makes it whatever they take: both are live at once
+    there, where apart the reader can be written over the tile."""
+    most = machine.subtarget().spad_budget // 8
+    for cols, made_in in ((most, 1), (most + 1, 2)):
+        shape = (machine.VECTORLANE_SIZE, cols)
+        p = Program(x=shape)
+        p.walk("m", shape, NEG, "x")
+        p.walk("l", shape, NEG, "m")
+        m = behind([fuse_elementwise_ops], p, "m", "l")
+        assert len(walks(m)) == made_in, m
 
 
 CASES = [two_elementwise_readers_join_in_the_order_of_the_tiles_uses,
@@ -206,7 +243,10 @@ CASES = [two_elementwise_readers_join_in_the_order_of_the_tiles_uses,
          a_reduce_over_several_last_dims_joins_its_maker,
          two_reduces_are_one_walk_when_they_fold_the_same_last_dims,
          a_tile_stored_rounded_is_read_rounded,
-         a_tile_stored_rounded_is_rounded_in_the_loop_that_makes_it]
+         a_tile_stored_rounded_is_rounded_in_the_loop_that_makes_it,
+         two_tiles_of_one_type_are_made_in_one_walk,
+         a_walk_in_one_run_and_one_that_goes_row_by_row_stay_two,
+         a_walk_writes_no_more_than_a_lane_holds]
 
 
 def main():

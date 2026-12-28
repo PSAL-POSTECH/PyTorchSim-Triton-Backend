@@ -3,9 +3,11 @@ decided, a broadcast included; a cast is re-made at each reader, an op only a re
 reduce's body, and two reduces of one tile are one walk, so no made tile is written to the scratchpad and read
 back and no tile is read twice for a reduce."""
 
-from ...support.bank_layout import is_uniform_shape
+import math
+
+from ...support.bank_layout import is_uniform_shape, lane_rounds
 from ...support.ir_utils import (
-    elem_bits, funcs, indexing_maps, int_array, name_of, op_of, parallel_iterator, rank_of, reassoc_groups, walk)
+    elem_bytes, funcs, indexing_maps, int_array, name_of, op_of, parallel_iterator, rank_of, reassoc_groups, walk)
 from ...support.math_ops import EXTREMES
 
 FENCE = "pytorchsim.fusion_fence"
@@ -434,13 +436,7 @@ def _rewrite_readers_into_producers(func):
     """A tile several ops read is made once, by one walk that also does what its readers can do
     there: an elementwise reader over the same space joins it as another output, and a reduce over
     its last dims joins it as a reduced output. The tile stays an output only while something
-    else still reads it, so softmax's p is never written in f32 for a sum and a cast to read. Casts to
-    fewer bits join first: a walk that makes another tile of a cast's type cannot take it, and would
-    store its wider source."""
-    for cast in [o for o in walk(func) if _is_cast(o) and _is_narrowing(o)]:
-        maker = producer_op(cast.operands[0])
-        if _is_parallel_maker(maker):
-            _elementwise_reader_into(maker, [cast])
+    else still reads it, so softmax's p is never written in f32 for a sum and a cast to read."""
     failed = {}
     while True:
         for g in [o for o in walk(func) if hash(o) not in failed and _is_parallel_maker(o)]:
@@ -573,15 +569,16 @@ def _generic(ins, outs, maps, iters, loc):
     return gen, blk
 
 
-def _elementwise_reader_into(g, readers=()):
-    """An all-parallel reader `e` of one of `g`'s tiles, of `readers` if given, over the same space, every other operand
+def _elementwise_reader_into(g):
+    """An all-parallel reader `e` of one of `g`'s tiles, over the same space, every other operand
     of it already there where `g` is: `g` and `e` become one generic at `g`, `g`'s outputs first. One in a branch behind
-    `g` stays there."""
+    `g` stays there. So does one when only one of the two is walked as one run, which would go row by row as well, but
+    for a cast: its source is then not stored. And one with which the walk would write more than a lane holds at once."""
     from mlir.dialects import linalg
     from mlir.ir import AffineMap, AffineMapAttr, ArrayAttr, InsertionPoint
     rank = rank_of(g.results[0])
     for j, r in enumerate(g.results):
-        for e in readers or dict.fromkeys(op_of(u.owner) for u in r.uses):
+        for e in dict.fromkeys(op_of(u.owner) for u in r.uses):
             if not _is_parallel_maker(e) or rank_of(e.results[0]) != rank or _is_in_a_branch(e, g):
                 continue
             e_in = len(e.operands) - len(e.results)
@@ -589,21 +586,22 @@ def _elementwise_reader_into(g, readers=()):
             reads = [k for k in range(e_in) if e.operands[k] in list(g.results)]
             if any(emaps[k] != AffineMap.get_identity(rank) for k in reads):
                 continue
+            if _is_one_run(g) != _is_one_run(e) and not _is_cast(e):
+                continue
             if any(e.operands[k] not in list(g.results) and not _dominates(e.operands[k], g)
                    for k in range(e_in)):
                 continue
             if not all(_dominates(v, g) for v in _captured(e)):
                 continue
-            # Every output needs a buffer of its own: two on one init (an empty tensor of one type
-            # is one value after cse) make bufferization run the op once for each.
-            g_outs = list(g.operands)[len(g.operands) - len(g.results):]
-            inits = [str(o.type) if _is_empty(o) else o for o in g_outs]
-            outs = []
+            kept = [v for v in g.results if any(op_of(u.owner) != e for u in v.uses)]
+            if not _fit_a_lane(kept + list(e.results)):
+                continue
+            # Two outputs cannot be written over one tile; of an empty one each gets a buffer of its own.
+            inits, outs = list(g.operands)[len(g.operands) - len(g.results):], []
             for o in list(e.operands)[e_in:]:
-                key = str(o.type) if _is_empty(o) else o
-                if key in inits:
+                if o in inits and not _is_empty(o):
                     break
-                inits.append(key)
+                inits.append(o)
                 if _dominates(o, g):
                     outs.append(o)
                 elif _is_empty(o):
@@ -646,6 +644,25 @@ def _is_in_a_branch(op, before):
         if op.name == "scf.if":
             return True
     return False
+
+
+def _fit_a_lane(tiles):
+    """Whether a lane's scratchpad holds its parts of the tensors `tiles` at once."""
+    from mlir.ir import RankedTensorType
+    from ...contract import machine
+    types = [RankedTensorType(v.type) for v in tiles]
+    return sum(lane_rounds(t.shape[0], machine.VECTORLANE_SIZE) * math.prod(t.shape[1:]) * elem_bytes(t.element_type)
+               for t in types if t.rank) <= machine.subtarget().spad_budget
+
+
+def _is_one_run(op):
+    """Whether vectorize walks a lane's part of the elementwise `op`'s tiles as one run: `op` takes the same element of
+    each tile, or the lane has one row. One that repeats a row's value is walked row by row."""
+    from mlir.ir import RankedTensorType
+    from ...contract import machine
+    maps, shape = indexing_maps(op), RankedTensorType(op.results[0].type).shape
+    rows = lane_rounds(shape[0], machine.VECTORLANE_SIZE) * math.prod(shape[1:-1]) if len(shape) > 1 else 1
+    return rows == 1 or all(m == maps[0] for m in maps)
 
 
 def _reduce_reader_into(g):
@@ -741,12 +758,6 @@ def _is_stored_for_its_source(cast):
     source = cast.operands[0]
     return _is_parallel_maker(producer_op(source)) and len(list(source.uses)) == 1 and any(
         name_of(op_of(u.owner)) not in ("linalg.generic", "linalg.reduce") for u in cast.results[0].uses)
-
-
-def _is_narrowing(cast):
-    from mlir.ir import RankedTensorType
-    source, made = [elem_bits(RankedTensorType(v.type).element_type) for v in (cast.operands[0], cast.results[0])]
-    return made < source
 
 
 def _rewrite_index_makers_into_readers(func):

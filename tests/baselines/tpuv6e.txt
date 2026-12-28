@@ -668,6 +668,7 @@ PASS  tests/cases/mechanism/tile/tile_matmul_reads_a_sibling_view.py 0
 PASS  tests/cases/mechanism/tile/tile_mean_of_two_layouts.py         1.19209e-07
 PASS  tests/cases/mechanism/tile/tile_one_bank_row_into_deeper_tile.py 0
 PASS  tests/cases/mechanism/tile/tile_one_bank_row_times_banked_tile.py 4.76837e-07
+PASS  tests/cases/mechanism/tile/tile_pairs_exchanged_in_one_loop.py 0 0 0 0
 PASS  tests/cases/mechanism/tile/tile_rank3_computed_row_inlane.py   9.53674e-07
 PASS  tests/cases/mechanism/tile/tile_rank3_row_inlane.py            0
 PASS  tests/cases/mechanism/tile/tile_rebank_longer_than_the_machine.py 0
