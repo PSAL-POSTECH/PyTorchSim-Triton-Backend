@@ -160,6 +160,7 @@ PASS  tests/cases/mechanism/mask/mask_depthwise_pad_read_before_the_tensor.py 1.
 PASS  tests/cases/mechanism/mask/mask_elem_on_wrapped_store.py       0
 PASS  tests/cases/mechanism/mask/mask_flat_prefix_padded_row.py      0
 PASS  tests/cases/mechanism/mask/mask_gather_offset_out_of_range.py  0
+PASS  tests/cases/mechanism/mask/mask_gathered_rows_by_a_flag_and_a_low.py 0 0
 PASS  tests/cases/mechanism/mask/mask_gs_dim_mismatch.py             0
 PASS  tests/cases/mechanism/mask/mask_gs_elem_on_other_axis.py       0
 PASS  tests/cases/mechanism/mask/mask_gs_from_structured.py          0
@@ -170,12 +171,14 @@ PASS  tests/cases/mechanism/mask/mask_gs_stride0_scalar_dim.py       0 0
 PASS  tests/cases/mechanism/mask/mask_halfspace_cat_channels.py      0
 PASS  tests/cases/mechanism/mask/mask_i16_and_is_not_a_true_term.py  0
 PASS  tests/cases/mechanism/mask/mask_i1_buffer_two_widths.py        0
+PASS  tests/cases/mechanism/mask/mask_integer_and_is_no_range.py     0
 PASS  tests/cases/mechanism/mask/mask_loaded_mask_before_the_tensor.py 0
 PASS  tests/cases/mechanism/mask/mask_loaded_mask_two_axes_before_the_tensor.py refused by design -- an element-masked box of two moving axes that starts before its tensor: no exact
 PASS  tests/cases/mechanism/mask/mask_m_tail_subtile_store.py        0
 PASS  tests/cases/mechanism/mask/mask_negative_offset.py             0
 PASS  tests/cases/mechanism/mask/mask_numel_mask_that_never_cuts.py  0
 PASS  tests/cases/mechanism/mask/mask_of_40_elements_kept_for_two_selects.py 0 0
+PASS  tests/cases/mechanism/mask/mask_one_condition_beside_a_loaded_mask.py 0 0
 PASS  tests/cases/mechanism/mask/mask_one_condition_for_every_element.py 0 0
 PASS  tests/cases/mechanism/mask/mask_other_fill.py                  0 0
 PASS  tests/cases/mechanism/mask/mask_other_runtime_fill.py          0
@@ -194,6 +197,7 @@ PASS  tests/cases/mechanism/mask/mask_read_leaves_the_buffer_beside_a_wrap.py 0
 PASS  tests/cases/mechanism/mask/mask_remainder_bound_at_or_above.py 0
 PASS  tests/cases/mechanism/mask/mask_remainder_bound_is_true.py     0
 PASS  tests/cases/mechanism/mask/mask_rotate_half_under_the_numel_mask.py 0
+PASS  tests/cases/mechanism/mask/mask_row_flag_given_a_third_axis.py 0
 PASS  tests/cases/mechanism/mask/mask_row_scalar_store_unit_axis.py  0 0
 PASS  tests/cases/mechanism/mask/mask_scatter_park_outside_the_argument.py 0
 PASS  tests/cases/mechanism/mask/mask_shared_by_two_reduces.py       8.9407e-08
