@@ -686,6 +686,7 @@ PASS  tests/cases/workloads/rope.py                                  0
 PASS  tests/cases/workloads/rope_2d.py                               4.76837e-07
 PASS  tests/cases/workloads/rope_interleaved_pairs.py                0
 PASS  tests/cases/workloads/rope_scaled.py                           1.01328e-06
+PASS  tests/cases/workloads/rpa_prefill_short_bf16.py                0 0.015625  [2 UNIFORM]
 PASS  tests/cases/workloads/rvq_nearest_code.py                      0 0  [1 UNIFORM]
 PASS  tests/cases/workloads/rwkv_token_shift.py                      0 0 0 0 0
 PASS  tests/cases/workloads/safe_softmax_masked_tail.py              2.23517e-08
