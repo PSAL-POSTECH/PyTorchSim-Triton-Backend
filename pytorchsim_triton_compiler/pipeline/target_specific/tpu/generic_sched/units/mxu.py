@@ -92,7 +92,7 @@ def _view(op, c):
     call is read field by field as to_vcix writes the dialect op: the form and opcode its op (to_vcix.INSTRUCTIONS), the
     field at 19:15 its format bits and its own bits beside them, rd its array (rd[3:0]) and E5M2_RD (a vpop: rs2 its
     array)."""
-    from ...to_vcix import ADD, E5M2_RD, FIRST_HALF, FORMAT_BITS, LATCH, SECOND, SECOND_HALF, XPOSE
+    from ...to_vcix import ADD, E5M2_RD, FIRST_HALF, FORMAT_BITS, LATCH, PREP_MSK_OPCODE, SECOND, SECOND_HALF, XPOSE
     name = op.name
     # its vl operand: the last, but the masked vmatprep's, whose last is the rows live (words, vl, live)
     of = {"name": name, "vl": c.const(op.operands[1] if name == _PREP_MSK else op.operands[-1])}
@@ -112,7 +112,11 @@ def _view(op, c):
         else:
             of["upper"], of["add"] = c.bool_attr(op, "upper"), c.has_attr(op, ADD_ATTR)
         return _Op(**of)
-    name = _instructions()[(name, c.int_attr(op, "opcode"))]
+    opcode = c.int_attr(op, "opcode")
+    name = _instructions()[(name, opcode)]
+    if name == _PREP_MSK:
+        rd, formats = c.field(op, "rd"), {o: f for f, o in PREP_MSK_OPCODE.items()}
+        return _Op(op=_PREP, format=formats[opcode] | (rd & E5M2_RD), array=rd & (E5M2_RD - 1), input=False, **of)
     imm = c.field(op, "imm")
     if name == _POP:
         return _Op(op=name, format=imm & FORMAT_BITS, array=c.field(op, "rs2"),
@@ -132,7 +136,9 @@ def _view(op, c):
 def _instructions():
     """{(VCIX dialect op, opcode): the dialect op it is written from} of the unit's ops (to_vcix.INSTRUCTIONS)."""
     from ...to_vcix import INSTRUCTIONS
-    return {INSTRUCTIONS[n][:2]: n for n in (_MATMUL, _PUSH, _PREP, _POP)}
+    form, opcodes, _ = INSTRUCTIONS[_PREP_MSK]
+    return {**{INSTRUCTIONS[n][:2]: n for n in (_MATMUL, _PUSH, _PREP, _POP)},
+            **{(form, opcode): _PREP_MSK for opcode in opcodes}}
 
 
 def _rows_in_word(fmt):
@@ -348,19 +354,17 @@ def declare(g):
         v = c.read(_view, op)
         # with no push to name, the same op in the same state again: a kernel's trips
         return c.once(of_view, v, role, state, None) if tok is None else of_view(v, role, state, tok, c)
-    # vmatmul, vmatpush, vmatprep: sf.vc.iv 0, 1, 2; vpop: sf.vc.v.i 2 (to_vcix.INSTRUCTIONS)
-    from ...to_vcix import INSTRUCTIONS
-    encodings = {n: encoding(form, opcode) for (form, opcode), n in _instructions().items()}
-    roles = {_PREP: "push", _PUSH: "push", _MATMUL: "push", _POP: "pop"}
-    # the masked vmatprep's instructions: its form, an opcode a format (to_vcix.INSTRUCTIONS)
-    masked = tuple(encoding(INSTRUCTIONS[_PREP_MSK][0], o) for o in INSTRUCTIONS[_PREP_MSK][1])
+    # vmatmul, vmatpush, vmatprep: sf.vc.iv 0, 1, 2; vpop: sf.vc.v.i 2; the masked vmatprep: sf.vc.xv, an opcode a
+    # format (to_vcix.INSTRUCTIONS)
+    encodings = {encoding(form, opcode): n for (form, opcode), n in _instructions().items()}
+    roles = {_PREP: "push", _PUSH: "push", _MATMUL: "push", _POP: "pop", _PUSH_XPOSE: "push", _PREP_MSK: "push"}
     g.declare_unit({
         "name": "mxu",
         "doc": __doc__,
         "machines": ("pytorchsim_tpuv6e",),
-        "encodings": tuple(encodings.values()) + masked,
+        "encodings": tuple(encodings),
         # the dialect's ops, and the same instructions through the generic call (_view reads them alike)
-        "ops": {**roles, _PUSH_XPOSE: "push", _PREP_MSK: "push", **{encodings[n]: role for n, role in roles.items()}},
+        "ops": {**roles, **{e: roles[n] for e, n in encodings.items()}},
         # the state machine: one FIFO of rows per array and output half (unitkit.fifo); a push's rows are ready the
         # line's delay after it issues
         "resources": lambda c, sizes: _resources(c),

@@ -153,17 +153,17 @@ def declare(g):
 
     def step2(op, role, state, tok, c):
         return _special(op, state, c) if role == "sync" else step(op, role, state, tok, c)
-    ops = {"pytorchsim_tpu.eup.push": "push", "pytorchsim_tpu.eup.pop": "pop"}
+    # sfu_push: sf.vc.vv 3; sfu_pop: sf.vc.v.x 3 (to_vcix._eup_push / _eup_pop)
+    push, pop = encoding("vcix.vv", 3), encoding("vcix.v.x", 3)
+    ops = {"pytorchsim_tpu.eup.push": "push", "pytorchsim_tpu.eup.pop": "pop", push: "push", pop: "pop"}
     # the special functions: the dialect's ops, and the instructions a kernel states through the generic call
     ops.update({name: "sync" for name in _functions()})
     ops.update({e: "sync" for e in _encodings()})
-    push, pop = encoding("vcix.vv", 3), encoding("vcix.v.x", 3)
     g.declare_unit({
         "name": "eup",
         "doc": __doc__,
         "machines": ("pytorchsim_tpuv6e",),
-        # sfu_push: sf.vc.vv 3; sfu_pop: sf.vc.v.x 3 (to_vcix._eup_push / _eup_pop); the special functions sf.vc.v.iv
-        # 0..3 (to_vcix._sfu; sfu.hpp VERF .. VEXP)
+        # beside them the special functions sf.vc.v.iv 0..3 (to_vcix._sfu; sfu.hpp VERF .. VEXP)
         "encodings": (push, pop) + _encodings(),
         "ops": ops,
         "slots": {push: SLOTS},
