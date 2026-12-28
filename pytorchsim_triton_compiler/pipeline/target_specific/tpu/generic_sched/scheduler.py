@@ -1424,8 +1424,7 @@ class Sched:
         on_step(i, op, r, stp) sees each of them (regions' ops get tok None and are not shown)."""
         for i, o in enumerate(ops):
             if len(o.regions):
-                trips = (self.u.trip_count(o) or 1) if o.name == "affine.for" else 1
-                for _ in range(trips):
+                for _ in range(self.u.trip_count(o) or 1):
                     before = (dict(states), dict(held) if held is not None else None)
                     for region in o.regions:
                         for b in region.blocks:
@@ -2288,7 +2287,7 @@ class Sched:
                     sm.append(now)
             for i, o in enumerate(ops):
                 if len(o.regions):
-                    trips = (u.trip_count(o) or 1) if o.name == "affine.for" else 1
+                    trips = u.trip_count(o) or 1
                     last_state = None
                     for t_ in range(trips):
                         path.append("%s#%d%s trip %d of %d entered holding %s" % (o.name, i, " carried" if "pytorchsim.unit_carried" in o.attributes else " kept" if self.KEPT in o.attributes else "", t_, trips, {self.label(*k_): v_ for k_, v_ in held.items()}))
@@ -2567,11 +2566,11 @@ class Sched:
         return base, idx, shape[0], writes
 
     def unknown_trips(self, op):
-        """The units `op`, a region op, drives in a loop whose trips are not a constant (or under any region op that is
-        no affine.for): the walk of the unit's state (run_unit_ops) takes such a loop as one trip."""
+        """The units `op`, a region op, drives in a loop whose trips are not a constant, or under a region op that is no
+        counted loop: the walk of the unit's state (run_unit_ops) takes such an op as one trip."""
         out = set()
         for x in [op] + self.u.walk(op):
-            if len(x.regions) and not (x.name == "affine.for" and self.u.trip_count(x) is not None):
+            if len(x.regions) and self.u.trip_count(x) is None:
                 out.update(role_of(y)[0] for y in self.u.walk(x) if role_of(y))
         return out
 
@@ -2675,20 +2674,21 @@ class Sched:
         n = len(ops)
         unit_ops = [i for i in range(n) if not len(ops[i].regions) and self.drives_unit(ops[i])]
         role = {i: role_of(ops[i]) for i in unit_ops}
-        # Program order from the state the units are in now (the live state the ops are placed from): each unit
-        # op's Step -- what it adds / takes (amt), the results it makes, its bind (kept by every order below).
-        live = dict(self.ustate)
-        ref, _ = self.program_order(ops, live)
-        refs = [(live, ref)]        # program order's Steps from each state the block is entered in, the live one first
+        # Program order from the state the block is first entered in, by the walk of the function (by the clock, which
+        # takes a kernel's loop as one trip, where no walk knows the block): each unit op's Step -- what it adds /
+        # takes (amt), the results it makes, its bind (kept by every order below).
+        entry_min, entry_max = self.entries.get(block, (None, None))
+        starts = self.entry_sm.get(block) if entry_min is not None else None
+        first = dict(starts[0] if starts else self.ustate)
+        ref, _ = self.program_order(ops, first)
+        refs = [(first, ref)]       # program order's Steps from each state the block is entered in, the first one first
         amt = {i: self.deltas(role[i], ref[i]) for i in ref}
         made = {i: ref[i]["made"] for i in ref}
         for i in unit_ops:
             if role[i] and role[i][1] == "push":
                 role[i] = (role[i][0], "push", bool(ref[i]["parts"]))
-        entry_min, entry_max = self.entries.get(block, (None, None))
-        starts = self.entry_sm.get(block) if entry_min is not None else None
         if starts:
-            refs += [(st_, self.program_order(ops, st_)[0]) for st_ in starts if st_ != live]
+            refs += [(st_, self.program_order(ops, st_)[0]) for st_ in starts if st_ != first]
         else:
             # not known (no walk of the function): the block needs the units to hold at least what its own pops take
             # beyond its pushes -- the running levels are raised to it -- and pairs from the live state, not exactly
@@ -2699,7 +2699,7 @@ class Sched:
                     low[(u_, h_)] = min(low.get((u_, h_), 0), run_[(u_, h_)])
             for k_, v_ in low.items():
                 self.unit_now[k_] = max(self.unit_now.get(k_, 0), -v_)
-            starts = [live]
+            starts = [first]
         # Which push a pop's results come from, from the state machines over EVERY state the block is
         # entered with (entry_states walked the function), not from where ops stand.
         walks = [next(steps for s_, steps in refs if s_ == st_) for st_ in starts]
