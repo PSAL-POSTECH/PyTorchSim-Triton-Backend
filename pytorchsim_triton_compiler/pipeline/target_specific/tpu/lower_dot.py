@@ -119,13 +119,13 @@ def run(module, *, subtarget, grid=(), lmul=None, **_):
     hoisted = [_hoist_epilogue_loads(o) for o in dots]
     lmul = ISA_MAX_LMUL if lmul is None else lmul
     pop_lmul = arithmetic_group(issue_model(subtarget)) or ISA_MAX_LMUL
-    lmuls = [_groups_of(o, vectorlane, vlen, queue_entries, lmul, pop_lmul, shape.registers) for o in dots]
+    arrays = int(subtarget.cp.get(UNITS_KEY, 1))
+    lmuls = [_groups_of(o, vectorlane, vlen, queue_entries, lmul, pop_lmul, shape.registers, arrays) for o in dots]
     facts = [_facts(o, dots[i - 1] if i else None, vectorlane, vlen * w, grid)
              for i, (o, (w, _)) in enumerate(zip(dots, lmuls))]
     dead = mxu.dead_initializers([f.init for f in facts if f.init is not None])
     dead += [nest for o, f in zip(dots, facts) for nest in _fills_past_live(o, f.live[1], vectorlane)]
     units = []
-    arrays = int(subtarget.cp.get(UNITS_KEY, 1))
     zeroed = [o.operation for o, f in zip(dots, facts) if f.init is not None]
     for o, (w, popped), f, h in zip(dots, lmuls, facts, hoisted):
         _refuse_fp8_unstated(subtarget, o)
@@ -168,10 +168,11 @@ def _walk_batch(u, ip):
     return inner
 
 
-def _groups_of(op, lanes, vlen, queue, lmul, pop_lmul, regs):
+def _groups_of(op, lanes, vlen, queue, lmul, pop_lmul, regs, arrays):
     """(The LMUL of `op`'s inputs, that of its pops): the widest up to `lmul` the unit and M take whose stream (a tile's
     inputs, a push as wide, a tile's pops, what the epilogue holds) fits the vector registers, with the widest pops up
-    to `pop_lmul` that take an input's rows in whole parts; a pair the epilogue runs at the pops of first."""
+    to `pop_lmul` that take an input's rows in whole parts; a pair the epilogue runs at the pops of first. A dot of
+    one panel is `arrays` arrays' work as two inputs or more (_Unit.half): no input takes all its rows."""
     from ....contract.machine import ISA_MAX_LMUL, VECTOR_REGISTERS
     A, C = op.operands[0], op.operands[2]
     elt, acc_elt = ir.MemRefType(A.type).element_type, ir.MemRefType(C.type).element_type
@@ -180,6 +181,7 @@ def _groups_of(op, lanes, vlen, queue, lmul, pop_lmul, regs):
     pop_lmul = min(pop_lmul, lmul)
     upper = regs - 1
     staged, taken = (1 + upper * (K > lanes)) + 1, 1 + upper * (N > lanes)
+    one_panel = arrays > 1 and max(K, N) <= regs * lanes
 
     def with_pops(got):
         """(got, the LMUL of the pops, whether the epilogue runs at them) of the pops that fit beside `got`."""
@@ -199,7 +201,8 @@ def _groups_of(op, lanes, vlen, queue, lmul, pop_lmul, regs):
     got = lmul
     while got:
         rows = vlen * got // 32 * pack
-        if rows <= lanes and rows <= queue and rows // 2 < M:
+        full = rows if one_panel else rows // 2
+        if rows <= lanes and rows <= queue and full < M:
             try:
                 _refuse(op, M, K, rows, pack, queue, elt, acc_elt)
                 fits += with_pops(got)
