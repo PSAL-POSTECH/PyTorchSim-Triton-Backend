@@ -31,9 +31,11 @@ FORBIDS = mm.MATMUL_OPS
 
 MARKERS = FORBIDS
 
-# The operand formats the unit takes (the mxu ops' `format`): int8, 8-bit floats and bf16; 0 is no operand format
-# (an f32 operand is pushed and streamed as bf16 words, rounded as they are read, _words). A pop's is POP_SINGLES (f32)
-# or FORMAT_INT8 (int32).
+# The operand formats the unit takes (the mxu ops' `format`): int8, 8-bit floats and bf16; SINGLES (f32), a row a word,
+# only where the machine states SINGLES_KEY, and the lowering gives it to inputs alone (_single_words). Any other f32
+# operand is pushed and streamed as bf16 words, rounded as they are read (_words). A pop's is POP_SINGLES (f32) or
+# FORMAT_INT8 (int32).
+SINGLES = 0
 POP_SINGLES, FORMAT_INT8, FORMAT_E4M3, FORMAT_BF16 = 0, 1, 2, 3
 FORMAT_E5M2 = FORMAT_E4M3 | E5M2_RD
 ROWS_A_WORD = {FORMAT_INT8: 4, FORMAT_E4M3: 4, FORMAT_BF16: 2}
@@ -46,6 +48,8 @@ QUEUE_KEY, DELAY_KEY = "tpu_mxu_queue_entries", "tpu_mxu_delay_cycles"
 # The registers an operand spans, which the subtarget must state; the formats the unit has, the members of its
 # multiply-accumulate mapping (an 8-bit float dot needs its fp8).
 REGISTERS_KEY, MACS_KEY = MXU_REGISTERS_KEY, "tpu_mxu_macs_per_pe"
+# Whether the unit takes singles, each rounded to bf16 as it enters, at bf16's rows a cycle (unstated: it does not).
+SINGLES_KEY = "tpu_mxu_single_inputs"
 # Arrays of the unit: with two, a dot's K pairs go to them by twos and one pop takes both sums, or its N pairs by
 # twos where that leaves each array less of the dot (_spread), as the v6e gives each array half the panels.
 UNITS_KEY = "tpu_mxu_units"
@@ -121,7 +125,8 @@ def run(module, *, subtarget, grid=(), lmul=None, **_):
     arrays = int(subtarget.cp.get(UNITS_KEY, 1))
     for o, w, f, h in zip(dots, widths, facts, hoisted):
         _refuse_fp8_unstated(subtarget, o)
-        units.append(_prepare(o, vectorlane, w, queue_entries, f, shape.registers, arrays, h))
+        units.append(_prepare(o, vectorlane, w, queue_entries, f, shape.registers, arrays, h,
+                              bool(int(subtarget.cp.get(SINGLES_KEY, 0)))))
     held = None
     groups, why = _groups(dots, facts, units, dead)
     for group in groups:
@@ -537,10 +542,10 @@ def _batch_of(op, M, K, pack):
     return nb
 
 
-def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
+def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=(), singles=False):
     """The _Unit `op`'s stream is built from (_build_dot); the loads `hoisted` in front of it go back before
     the loop after it when that loop does not run at the pops. Short dimensions take the whole last tile, as
-    the v6e pads; lane tiles past the operands' data (facts.live) are not computed."""
+    the v6e pads; lane tiles past the operands' data (facts.live) are not computed. `singles`: the unit takes them."""
     from mlir.dialects import arith
 
     A, B, C = op.operands[0], op.operands[1], op.operands[2]
@@ -574,6 +579,7 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, hoisted=()):
               acc=ir.VectorType.get([words], acc_elt), inputs=inputs,
               last_rows=_tail(M, rows), k_rows=k_rows, live=None, batch=_batch_of(op, M, K, pack),
               a_base=None, b_base=None, c_base=None, k_bound=None)
+    u.singles = singles and isinstance(elt, ir.F32Type)
     u.a_ext, u.b_ext, u.c_ext = (u.batch * M // pack, u.batch * K // pack_b, u.batch * M)
     ip = ir.InsertionPoint(op)
     with ip:
@@ -1483,6 +1489,17 @@ def _words(u, bank, at, rows=None):
     return vector.BitCastOp(u.word, got).result
 
 
+def _single_words(u, at):
+    """A whole register of an f32 A's rows at `at` as singles, not rounded: a row a word, so the words of its first
+    `u.words` rows, then of the next, each its own vmatmul's."""
+    from mlir.dialects import arith
+    first = arith.MulIOp(at[1], const_index(u.pack)).result
+    vec = ir.VectorType.get([u.words], ir.F32Type.get())
+    return [bitcast(transfer_read(vec, u.a, [at[0], arith.AddIOp(first, const_index(row)).result],
+                                  zero_of(ir.F32Type.get()), True), u.word)
+            for row in range(0, u.rows, u.words)]
+
+
 def _bound_rows(w):
     """The weights unit `w` of a dot with a k_bound, once a dot: a register's row numbers at B's own width
     (`k_rows`) and its zeros (`k_zero`), which _bounded compares and selects by."""
@@ -1600,7 +1617,8 @@ def _push_pair_transposed(u, n_tile, k_at, half, at, live, array, depth):
 
 def _build_input(u, k_tile, m_idx, k_upper, k_rows, latch, m_rows, arrays=(0,)):
     """One register of `m_rows` rows of A: a vmatprep of the upper K tile (R 2 only), then the vmatmul, to each
-    of `arrays`, read once; zero past `k_rows`; `latch` makes the staged weights active."""
+    of `arrays`, read once; zero past `k_rows`; `latch` makes the staged weights active. Singles (u.singles) are a
+    row a word: the register is `u.pack` vmatmuls, each with its vmatprep, the first the one that latches."""
     from mlir.dialects import arith
     size, span = u.a_ext, u.rows // u.pack
 
@@ -1608,16 +1626,21 @@ def _build_input(u, k_tile, m_idx, k_upper, k_rows, latch, m_rows, arrays=(0,)):
         if last and k_rows < u.lanes:
             return arith.SelectOp(u.live, words, u.zero).result
         return words
-    upper = None
+    single = u.singles and m_rows == u.rows
+
+    def read(k_up):
+        at = _at(k_tile, k_up, size, m_idx, span, 0, u.a_base)
+        return [words_of(w, k_up == bool(k_upper)) for w in
+                (_single_words(u, at) if single else [_words(u, u.a, at, m_rows)])]
+    uppers = None
     if u.regs > 1:
-        upper = (words_of(_words(u, u.a, _at(k_tile, True, size, m_idx, span, 0, u.a_base), m_rows), True)
-                 if k_upper else u.zero)
-    lower = words_of(_words(u, u.a, _at(k_tile, False, size, m_idx, span, 0, u.a_base), m_rows),
-                     not k_upper)
-    for array in arrays:
-        if upper is not None:
-            _on(MxuPrepOp(upper, u.rvl, u.fmt, True), array)
-        _on(MxuMatmulOp(lower, u.rvl, u.fmt, bool(latch)), array)
+        uppers = read(True) if k_upper else [u.zero] * (u.pack if single else 1)
+    fmt = SINGLES if single else u.fmt
+    for i, lower in enumerate(read(False)):
+        for array in arrays:
+            if uppers is not None:
+                _on(MxuPrepOp(uppers[i], u.rvl, fmt, True), array)
+            _on(MxuMatmulOp(lower, u.rvl, fmt, bool(latch) and not i), array)
 
 
 def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False, array=0):
