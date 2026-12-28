@@ -12,10 +12,20 @@ using namespace mlir::bufferization;
 
 namespace {
 
+/// Whether an op keeps what its init holds, or part of it.
+bool keepsInit(pytorchsim::TransferOp op) { return op.getSubview().has_value(); }
+bool keepsInit(pytorchsim::ConvertLayoutOp op) { return op.getIntoWindow(); }
+bool keepsInit(pytorchsim::GatherOp) { return false; }
+bool keepsInit(pytorchsim::DotOp) { return true; }
+
 template <typename OpTy>
 struct DpsOpInterface
     : public DstBufferizableOpInterfaceExternalModel<DpsOpInterface<OpTy>,
                                                      OpTy> {
+  bool bufferizesToMemoryRead(Operation *op, OpOperand &operand, const AnalysisState &) const {
+    return !cast<DestinationStyleOpInterface>(op).isDpsInit(&operand) || keepsInit(cast<OpTy>(op));
+  }
+
   LogicalResult bufferize(Operation *op, RewriterBase &rewriter,
                           const BufferizationOptions &options,
                           const BufferizationState &state) const {
