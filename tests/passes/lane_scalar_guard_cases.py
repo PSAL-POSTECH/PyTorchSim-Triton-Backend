@@ -1,6 +1,7 @@
 """Past llc, the object holds no vector-to-scalar move (analysis/lane_moves): build_elf refuses one.
     python3 tests/passes/lane_scalar_guard_cases.py        exit 0 iff every case holds"""
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -162,15 +163,14 @@ def _build_with_object_of(made, d):
     """build_elf with llc's object made from the LLVM IR file `made`, the other tools recorded; the link raises _Linked."""
     def run(ctx, stage_name, cmd, **kw):
         if cmd[0] == toolchain.LLC:
-            subprocess.run([made if a == f["k.ll"] else a for a in cmd], check=True, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE)
+            subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if cmd[0] == toolchain.RISCV_GCC:
             raise _Linked()
     saved = build.run_tool
     build.run_tool = run
     ctx = types.SimpleNamespace(kernel_path="k.py", spec=None, log=lambda *_: None)
     f = {k: os.path.join(d, k) for k in ("k.mlir", "k.ll", "k.o", "w.c", "k.elf")}
-    open(f["k.ll"], "w").close()
+    shutil.copy(made, f["k.ll"])
     try:
         build.build_elf(ctx, "codegen", "t", f["k.mlir"], f["k.ll"], f["k.o"], f["w.c"], f["k.elf"])
     finally:

@@ -162,6 +162,10 @@ SPAD_PORT_KEYS = ("vpu_spad_load_ports", "vpu_spad_store_ports", "vpu_spad_acces
 VECTOR_LOAD_STORE_UNITS = 4
 MEM_ISSUE_KEYS = ("vpu_scalar_units", "vpu_memory_issue_width")
 STORE_BUFFER_KEY = "vpu_store_buffer_entries"
+# The integer units of the core's pool: two a scalar unit (vpu_config.py, _scalar_unit) and the extra ones.
+SCALAR_INT_KEYS = ("vpu_scalar_units", "vpu_extra_int_units")
+# A vector load commits, and what is done behind it with it, once its unit and the scratchpad are through with it.
+LOAD_COMMIT_KEYS = ("vpu_vector_load_store_latency_cycles", "vpu_spad_latency_cycles")
 
 
 def issue_model(machine):
@@ -172,7 +176,13 @@ def issue_model(machine):
     g = g if isinstance(g, dict) else {}
     valu = g.get(VALU_KEY)
     out = {"valu_slots": int(valu) if valu else None, "vset_cycles": None, "spad_ports": None, "mem_issue": None,
-           "store_buffer": None, "source": {}}
+           "store_buffer": None, "scalar_ints": None, "load_commit": None, "source": {}}
+    if all(g.get(k) is not None for k in SCALAR_INT_KEYS):
+        out["scalar_ints"] = 2 * int(g[SCALAR_INT_KEYS[0]]) + int(g[SCALAR_INT_KEYS[1]])
+        out["source"]["scalar_ints"] = "2 * machine.gem5.%s + machine.gem5.%s" % SCALAR_INT_KEYS
+    if all(g.get(k) is not None for k in LOAD_COMMIT_KEYS):
+        out["load_commit"] = sum(int(g[k]) for k in LOAD_COMMIT_KEYS)
+        out["source"]["load_commit"] = " + ".join("machine.gem5." + k for k in LOAD_COMMIT_KEYS)
     if all(g.get(k) for k in MEM_ISSUE_KEYS):
         out["mem_issue"] = min(VECTOR_LOAD_STORE_UNITS + int(g[MEM_ISSUE_KEYS[0]]), int(g[MEM_ISSUE_KEYS[1]]))
         out["source"]["mem_issue"] = "min(%d + machine.gem5.%s, machine.gem5.%s)" % (
@@ -596,6 +606,11 @@ class Ctx:
         """The machine file's top-level key `name` (a Subtarget field: contract/target.KEYS) as an int; 0 unsaid, as
         TOGSim reads its own keys."""
         return int(getattr(self._subtarget, name, None) or 0)
+
+    @functools.cached_property
+    def dram_bytes_per_cycle(self):
+        """The DRAM's bytes a core cycle (Subtarget.dram_bytes_per_cycle), None when the machine does not say."""
+        return self._subtarget.dram_bytes_per_cycle()
 
     def is_load(self, op):
         from .....dialect.pytorchsim import is_load
