@@ -408,7 +408,7 @@ def _read_after(op, buf, skip, zeroed):
             return True
         o = mxu._parent(o)
         o = o.operation if o is not None and hasattr(o, "operation") else o
-        if o is not None and o.name in ("scf.for", "affine.for") and reads(o):
+        if o is not None and o.name in ("scf.for", "scf.while", "affine.for") and reads(o):
             return True
     return False
 
