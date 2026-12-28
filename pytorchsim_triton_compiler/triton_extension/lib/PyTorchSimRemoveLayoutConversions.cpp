@@ -84,11 +84,16 @@ bool takesLayout(Operation *access, RankedTensorType type, Attribute enc) {
 //    analysis phase.
 class LayoutPropagation {
 public:
-  // Structure to keep track of the layout associated to a value.
+  // Structure to keep track of the layout associated to a value, and for each of
+  // its encodings the elements of the largest anchor it comes from.
   struct LayoutInfo {
-    LayoutInfo(Attribute encoding) { encodings.insert(encoding); }
+    LayoutInfo(RankedTensorType anchor) {
+      encodings.insert(anchor.getEncoding());
+      anchorElements[anchor.getEncoding()] = anchor.getNumElements();
+    }
     LayoutInfo() {}
     llvm::SmallSetVector<Attribute, 8> encodings;
+    llvm::SmallDenseMap<Attribute, int64_t, 4> anchorElements;
   };
   LayoutPropagation(FuncOp F) : funcOp(F) {}
   // Find the anchor ops and set their layout in the data structure.
@@ -254,7 +259,7 @@ bool isLayoutAnchor(Operation *op) {
 void LayoutPropagation::initAnchorLayout() {
   auto addAnchor = [&](Value v) {
     if (auto tensorType = dyn_cast<RankedTensorType>(v.getType())) {
-      layouts.insert({v, LayoutInfo(tensorType.getEncoding())});
+      layouts.insert({v, LayoutInfo(tensorType)});
     }
   };
 
@@ -297,8 +302,15 @@ void LayoutPropagation::setEncoding(ValueRange values, LayoutInfo &info,
       } else {
         dstEncoding = inferDstEncoding(op, encoding);
       }
-      if (dstEncoding)
-        hasChanged |= layouts[value].encodings.insert(dstEncoding);
+      if (!dstEncoding)
+        continue;
+      LayoutInfo &to = layouts[value];
+      hasChanged |= to.encodings.insert(dstEncoding);
+      int64_t &elements = to.anchorElements[dstEncoding];
+      if (int64_t from = info.anchorElements.lookup(encoding); from > elements) {
+        elements = from;
+        hasChanged = true;
+      }
     }
     if (hasChanged)
       changed.push_back(value);
@@ -394,10 +406,18 @@ void LayoutPropagation::propagateLayout() {
   }
 }
 
+// A layout whose anchors are all smaller than the value gives way to one of an
+// anchor as large: the small side is converted before it is broadcast.
 void LayoutPropagation::resolveConflicts() {
   for (auto &it : layouts) {
     Operation *op = it.first.getDefiningOp();
     LayoutInfo &info = it.second;
+    int64_t size = cast<RankedTensorType>(it.first.getType()).getNumElements();
+    auto isSmaller = [&](Attribute e) {
+      return info.anchorElements.lookup(e) < size;
+    };
+    if (!llvm::all_of(info.encodings, isSmaller))
+      info.encodings.remove_if(isSmaller);
     if (info.encodings.size() <= 1)
       continue;
     // Hacky resolve, prefer block encoding.
