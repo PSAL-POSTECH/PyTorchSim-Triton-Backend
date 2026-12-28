@@ -120,7 +120,7 @@ FIELDS = {
     "mem": "vector load and store micro-ops a cycle when `ports` is None (None: the width alone)",
     "mem_issue": "vector load and store micro-ops the core issues a cycle (None: not stated)",
     "store_buffer": "store micro-ops the store buffer holds (None: not stated)",
-    "vset_cycles": "cycles from a vsetvli's issue to the next vector instruction's (None or 1: the next cycle)",
+    "vset_cycles": "cycles from a vsetvli's issue to the next vector instruction's (0: the same cycle; None or 1: the next)",
     "on_demand": "the units whose ops are no seeds of the critical order (their declaration's `ordering`)",
     "registers": "vector registers of the core (what the last stage places within)",
     "widest_group": "the registers of the widest register group (LMUL)",

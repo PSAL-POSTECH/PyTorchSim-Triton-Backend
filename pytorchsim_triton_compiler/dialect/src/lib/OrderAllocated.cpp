@@ -144,9 +144,9 @@ struct Orderer {
     case MirKind::other:
       return i.op->microOps ? i.op->classCycles : 0;
     case MirKind::load:
-      return core.slots.load;
+      return core.slots.loadUse;
     case MirKind::vset:
-      return core.vset;
+      return core.slots.vset;
     case MirKind::store:
       break;
     }
@@ -399,7 +399,7 @@ struct Orderer {
           std::vector<int> placed;
           std::vector<VectorConfig> those;
           urgency.way = way;
-          int64_t took = scheduleRegions(as, needs, region, regions, text.registers.size(), core.slots, core.vset, urgency, sink, ownFirst,
+          int64_t took = scheduleRegions(as, needs, region, regions, text.registers.size(), core.slots, urgency, sink, ownFirst,
                                          then, placed, those);
           if (took < least)
             least = took, order = std::move(placed), set = std::move(those);

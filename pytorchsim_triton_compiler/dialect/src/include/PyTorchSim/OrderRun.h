@@ -37,7 +37,9 @@ struct RunInstruction {
 struct RunIssue {
   int width, valu, loads, stores, accesses;
   int scalars, vsets; // units of scalar integer work, and of vsetvlis
-  int load;           // cycles from a load's issue to its commit
+  int load, loadUse;  // cycles from a load's issue to its commit, and to a use of its value
+  int valuStages;     // cycles a vector operation is in its unit, which takes another each
+  int vset;           // cycles from a vsetvli to the next vector instruction; 0: the same cycle
 };
 
 // What tells which of the ready instructions goes first: how far each is from the end of the run, told three ways.
@@ -79,7 +81,7 @@ struct VectorConfig {
 // own are all farther than this many cycles from ready hands them to later ones (-1: never); `ownFirst`: a region's own before
 // what comes from another.
 int64_t scheduleRegions(const std::vector<RunInstruction> &run, const std::vector<VectorConfig> &needs, const std::vector<int> &of,
-                        const std::vector<VectorConfig> &regions, int registers, const RunIssue &issue, int vset, RunUrgency &urgency,
+                        const std::vector<VectorConfig> &regions, int registers, const RunIssue &issue, RunUrgency &urgency,
                         int sink, bool ownFirst, const VectorConfig &then, std::vector<int> &order, std::vector<VectorConfig> &set);
 
 struct RunNames {

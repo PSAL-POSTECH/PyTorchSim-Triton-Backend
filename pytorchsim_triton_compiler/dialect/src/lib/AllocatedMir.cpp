@@ -188,10 +188,12 @@ const MirOperation &MirText::operation(std::string_view name) {
       kLoadGroup("^VL([1248])RE\\d+_V$"), kStoreGroup("^VS([1248])R_V$"), kMoveGroup("^VMV[1248]R_V$"),
       kCall("CALL|TAIL");
   static const std::pair<const char *, std::regex> kVectorClass[] = {
+      {"vector_compare", std::regex("^PseudoV(MF?(S|EQ|NE|LT|LE|GT|GE)|M(N?AND|N?OR|XN?OR|ANDN|ORN)_MM|F?MERGE)")},
+      {"vector_move", std::regex("^(VMV\\d|PseudoVF?MV_V)")},
       {"vector_div", std::regex("^PseudoV(F?R?DIV|REM)")},
       {"vector_mul", std::regex("^PseudoV(F?W?N?M(UL|ACC|ADD|SAC|SUB)|SMUL|FSQRT)")},
       {"vector_reduce", std::regex("^PseudoVF?W?RED")},
-      {"vector_misc", std::regex("^(VMV\\d|PseudoV(F?[WN]?CVT|[SZ]EXT|F?MV_|F?SLIDE|RGATHER|COMPRESS|ID_))")}};
+      {"vector_misc", std::regex("^(PseudoV(F?[WN]?CVT|[SZ]EXT|F?MV_|F?SLIDE|RGATHER|COMPRESS|ID_))")}};
   static const std::pair<const char *, std::regex> kScalarClass[] = {
       {"scalar_fp", std::regex("^F")}, {"scalar_div", std::regex("^(DIV|REM)")}, {"scalar_mul", std::regex("^MUL")}};
   static const std::string_view kMakesScalar[] = {"LUI", "AUIPC", "ADDI", "ADDIW", "ADD", "SLLI"};
@@ -227,7 +229,7 @@ const MirOperation &MirText::operation(std::string_view name) {
     out.microOps = whole            ? whole
                    : gather         ? lmul * lmul
                    : is(kTwoWidths) ? 2 * lmul
-                   : compare        ? lmul + 1
+                   : compare        ? lmul + (lmul > 1) // of a group, one more puts the mask together
                                     : lmul;
     std::string cls = "vector_add";
     for (const auto &[named, what] : kVectorClass)
