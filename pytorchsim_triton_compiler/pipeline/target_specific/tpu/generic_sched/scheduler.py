@@ -1617,11 +1617,11 @@ class Sched:
             out["async"] = True
         return out
 
-    def async_latency(self, op):
-        """Cycles from an async op's issue to its dependents, alone: its time on its unit's rates, then its delay."""
+    def async_times(self, op):
+        """(an async op's unit, the cycles it takes of the unit's rates, its delay from their end to its dependents)."""
         r = async_role(op)
         stp = self.alone(op, r)
-        return max([a / c for _, c, a in self.held_rates(r[0], stp)] + [0.0]) + stp["delay"]
+        return r[0], max([a / c for _, c, a in self.held_rates(r[0], stp)] + [0.0]), stp["delay"]
 
     def unit_free(self, unit, st, stp):
         """Wait until `unit` can take the op whose Step is `stp`: each rate it takes (its `use`, its interval's port)
@@ -2734,7 +2734,8 @@ class Sched:
         # A unit one of the block's region ops drives an unknown number of times: its state behind that op is not
         # known, so its ops keep program order in the whole block.
         self.serial = frozenset(u_ for o in ops if len(o.regions) for u_ in self.unknown_trips(o))
-        g = graph(self.effects, ops, self.is_entry(block), self.unit_edges(role, ref, producer_of))
+        entry = self.is_entry(block)
+        g = graph(self.effects, ops, entry, self.unit_edges(role, ref, producer_of))
         self.graphs.append((block, ops, g))
         preds, reads = g.preds, g.reads
         for t in g.touch:
@@ -2767,7 +2768,7 @@ class Sched:
         # the order is critical.py's two stages: no cycle-by-cycle placement, no register cap, no comparison of
         # the order with program order on the clock.
         return self.place_critical(block, st, ops, term, dict(
-            graph=g, serial=self.serial, holdings=self.holdings(block, g), preds=preds, reads=reads,
+            graph=g, entry=entry, serial=self.serial, holdings=self.holdings(block, g), preds=preds, reads=reads,
             role=role, ref=ref, amt=amt, made=made, producer_of=producer_of,
             unpopped=unpopped, refs=refs, entry_max=entry_max, regs=regs, escapes=escapes, users=users,
             asyn=asyn, needs=needs, rlat=rlat, prog_peak=prog_peak, unit_ops=unit_ops, tick=tick))
@@ -2843,6 +2844,10 @@ class Sched:
                                      "ahead", "boundary", "completes", "cells", "life", "settles", "regs_as_operand", "stands",
                                      "producer", "amt", "regs", "escapes", "vt", "load", "store", "mask", "vector",
                                      "result", "assoc")}
+        # The async ops that no work of a function's first block stands ahead of begin together, on units idle until
+        # then: each waits for those ahead of it. (Behind work, or in another block, what the unit still does is not
+        # known: an op counts alone.)
+        starts, busy, behind_work = f["entry"], {}, [False] * n
         for i, o in enumerate(ops):
             r = role.get(i)
             pr = self.pure(o) if not r else None
@@ -2881,7 +2886,12 @@ class Sched:
             m["const"][i] = noinst and bare and t.nothing and t.life is None
             m["cls"][i], m["mops"][i], m["lat"][i] = cls, k, lat
             m["role"][i], m["asyn"][i] = (r[0], r[1]) if r else None, ar
-            m["async_lat"][i] = ceil(self.async_latency(o)) if ar else 0
+            m["async_lat"][i], behind_work[i] = 0, any(behind_work[p] for p in f["preds"][i])
+            if ar:
+                engine, takes, delay = self.async_times(o)
+                if starts and not behind_work[i]:
+                    takes = busy[engine] = busy.get(engine, 0) + takes
+                m["async_lat"][i] = ceil(takes + delay)
             m["push_delay"][i] = max(ceil(stp["delay"]), use_cycles(unit, stp)) if (r and r[1] == "push") else 0
             m["holds"][i] = [(k_, c_, a_) for k_, c_, a_ in held]
             m["ahead"][i] = int(stp["ahead"]) if (r and stp["interval"]) else 0
@@ -2895,6 +2905,7 @@ class Sched:
             m["vector"][i] = bool(fields["vt"]) or f["regs"][i] > 0 or stp is not None
             for k_, v_ in fields.items():
                 m[k_][i] = v_
+            behind_work[i] |= m["vector"][i] or settles or region
         keys = sorted({(a[0], a[1]) for i in amt for a in amt[i]})
         m.update(f["holdings"])
         m.update(n=n, held0={k_: holds(k_) for k_ in keys}, budget={k_: self.budget(*k_) for k_ in keys},

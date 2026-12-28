@@ -286,10 +286,10 @@ def _loop(trips, *body):
 
 
 def _names(block):
-    """The matrix unit's ops of `block` in order by their short names, a loop as the list of its own."""
+    """The matrix unit's ops and the waits of `block` in order by their short names, a loop as the list of its own."""
     ops = [x.operation for x in block.operations]
     return [_names(o.regions[0].blocks[0]) if len(o.regions) else o.name.rsplit(".", 1)[-1]
-            for o in ops if len(o.regions) or o.name in UNIT]
+            for o in ops if len(o.regions) or o.name in (*UNIT, pytorchsim.WaitOp.OPERATION_NAME)]
 
 
 def _scheduled(*parts):
@@ -298,7 +298,8 @@ def _scheduled(*parts):
     ctx, m = _parse(f"""
 func.func @f(%c: memref<4x8xf32>, %w: vector<8xi32>, %v: vector<8xi32>, %x: vector<8xi32>, %e: vector<64xf32>,
              %n: index) {{
-{constants}  %rvl = arith.constant 8 : i64{"".join(parts)}
+{constants}  %zero = arith.constant 0 : i32
+  %rvl = arith.constant 8 : i64{"".join(parts)}
   return
 }}
 """)
@@ -341,6 +342,34 @@ def a_block_is_ordered_from_what_all_trips_before_it_left():
     assert got == [[], _PAIRED], got
 
 
+def _loaded(*names):
+    """The weights %w`name` of each of `names`: their loads one after the other, then their waits."""
+    n = 65536
+    dram, tile = f"memref<{n}xi32>", f"memref<{n}xi32, 1>"
+    loads = [f"""
+  %t{x} = memref.alloc() : {tile}
+  %d{x} = memref.alloc() : {dram}
+  "pytorchsim.transfer"(%d{x}, %c0, %t{x}, %c0, %c{k}) <{{async = true, direction = #pytorchsim<direction load>,
+      dram_arg = 0 : i64, dram_strides = [1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}>
+      : ({dram}, index, {tile}, index, index) -> ()""" for k, x in enumerate(names)]
+    waits = [f"""
+  %n{x} = arith.constant {n} : index
+  "pytorchsim.wait"(%c{k}, %n{x}, %t{x}, %d{x}) : (index, index, {tile}, {dram}) -> ()
+  %w{x} = vector.transfer_read %t{x}[%c0], %zero {{in_bounds = [true]}} : {tile}, vector<8xi32>"""
+             for k, x in enumerate(names)]
+    return "".join(loads + waits)
+
+
+def the_first_weights_are_used_while_the_next_are_loaded():
+    """Two weights loaded where the function starts, a matmul on each: the engine brings one behind the other. Taken to
+    come together, both are waited for before the first matmul. In a loop, whose trip before may have left the engine
+    busy, a load still counts alone."""
+    dots = _loaded("a", "b") + _matmul("%wa") + _pop(0) + _matmul("%wb") + _pop(1)
+    dot = ["push", "prep", "matmul", "pop"]
+    assert _scheduled(dots) == ["wait", *dot, "wait", *dot], _scheduled(dots)
+    assert _scheduled(_loop("%c2", dots)) == [["wait", "wait", *_PAIRED]], _scheduled(_loop("%c2", dots))
+
+
 def a_loop_is_walked_until_its_trips_repeat():
     """A billion trips, each of which leaves the unit as it found it: the walk ends with the first that does."""
     got = _scheduled(*_DOTS, _loop("%c1000000000", _matmul("%w"), _pop(2)))
@@ -353,6 +382,7 @@ CASES = [the_units_issues_and_pops_each_keep_the_lowerings_order,
          what_each_trip_pushes_is_popped_behind_the_loop,
          a_block_is_ordered_from_what_all_trips_before_it_left,
          a_loop_is_walked_until_its_trips_repeat,
+         the_first_weights_are_used_while_the_next_are_loaded,
          a_read_of_c_moves_ahead_of_a_write_it_cannot_alias,
          a_read_of_c_stays_behind_a_write_that_overlaps_it,
          each_pops_lane_number_stays_its_own]
