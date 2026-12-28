@@ -1703,8 +1703,9 @@ std::vector<int> Ordering::registersHeld(const Ops &order, std::vector<std::pair
 
 // `order` with each async op moved up to just behind the last op before it that it must follow: the async op or boundary before
 // it -- async ops keep their order -- or the last op it depends on that is work of the core (an instruction with a vector operand
-// or result, a memory access, a unit's op) or a wait. The scalar ops and those that are no instruction it depends on that stand
-// behind that point move with it, in their order (switch `async_ops_lead`). An op moves only over ops it has no edge from.
+// or result, a memory access, a unit's op) or a wait. The scalar ops, those that are no instruction and the waits for transfers
+// that all began before the block, of those it depends on that stand behind that point, move with it, in their order (switch
+// `async_ops_lead`). An op moves only over ops it has no edge from.
 // One that begins something held of a finite pool (model lives: a load's buffer, its semaphore) holds it over every op it passes:
 // it passes only as many as leave each pool within what it allows.
 Ops Ordering::asyncOpsLead(const Ops &order) const {
@@ -1766,9 +1767,12 @@ Ops Ordering::asyncOpsLead(const Ops &order) const {
         d[x] = d[result[from]];
     return from;
   };
-  auto carried = [&](int x) { // a scalar value op or no instruction: it holds no register group and is no wait or boundary
+  // whether it moves with what needs it: no instruction, a wait for what began before the block, or a scalar value op (it holds no
+  // register group)
+  auto carried = [&](int x) {
     const BlockOp &o = ops[x];
-    return o.noinst || (o.kind == OpKind::Value && !o.registers && o.role == UnitRole::None && !o.async);
+    return o.noinst || (o.settles && o.completes.empty()) ||
+           (o.kind == OpKind::Value && !o.registers && o.role == UnitRole::None && !o.async);
   };
   std::vector<int> stands(n, -1); // op -> its position in `result`
   Marks seen(n), needed(n);

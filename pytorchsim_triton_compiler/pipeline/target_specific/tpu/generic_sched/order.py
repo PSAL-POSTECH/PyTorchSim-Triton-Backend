@@ -16,7 +16,8 @@ effects_list) and, for a unit's op, the cells its unit's declaration names -- ne
                       nothing touches nothing
 
 A wait touches no memory of its own: it is the completion of the transfers signalled on its semaphore since the wait
-before it, so it takes their accesses, with their ranges (Order.graph).
+before it, so it takes their accesses, with their ranges (Order.graph). Where they all began before the block, it keeps
+its order with the ops behind it alone: it may come as early as in the block's first place.
 
 Names appear in the range readers alone (Effects.spans): a reader narrows an access to its bytes, and an op none reads
 is the whole buffer's.
@@ -445,8 +446,10 @@ def graph(effects, ops, entry, unit_edges=None):
         elif t.nothing and s.scalar(op):
             scalars.append(i)
         mem = g.mem[i] = list(t.mem)
+        began = bool(t.waits) and not len(op.regions)   # a wait whose transfers all began before the block
         for key in t.waits:
             for j, accesses in in_flight(key) + pending.get(None, []):
+                began &= j is None
                 mem += accesses
                 if j is not None:
                     preds.add(j)
@@ -490,9 +493,9 @@ def graph(effects, ops, entry, unit_edges=None):
             for root in meet(a.root):
                 b = buffers.get(root)
                 if b is not None:
-                    b.meet(a.span if root == a.root else None, a.writes, preds)
+                    b.meet(a.span if root == a.root else None, a.writes, set() if began else preds)
         for a in mem:
-            if a.writes and a.span is None:
+            if a.writes and a.span is None and not began:
                 if a.root is ANY:
                     buffers.clear()
                 buffers[a.root] = _Buffer()
