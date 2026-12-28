@@ -101,6 +101,7 @@ def join_rows(shapes_csv, real, results, beside=None):
                 "program": key[0], "R": key[1], "C": key[2], "kernel": s["kernel"],
                 "kernels": int(s["kernels"]), "launches": int(s["launches"]), "bin": size_bin(key[1], key[2]), "bytes": nbytes, "flops": flops,
                 "ai": flops / nbytes, "real_us": real_us, "lead_in_us": lead_in_us, "sim_us": sim_us,
+                "p10_us": int(t["p10_ns"]) / 1000 - lead_in_us, "p90_us": int(t["p90_ns"]) / 1000 - lead_in_us,
                 "ratio": None if sim_us is None else sim_us / real_us,
                 "real_gf": flops / real_us / 1e3, "sim_gf": None if sim_us is None else flops / sim_us / 1e3,
                 "real_gbps": nbytes / real_us / 1e3, "sim_gbps": None if sim_us is None else nbytes / sim_us / 1e3,
@@ -210,7 +211,7 @@ def topk_summary(rows):
 
 def emit_csv(path, rows):
     """The joined table, one line per shape."""
-    cols = ["program", "R", "C", "kernel", "kernels", "launches", "base_us", "vs_main", "bytes", "flops", "ai", "real_us", "lead_in_us", "sim_us", "ratio",
+    cols = ["program", "R", "C", "kernel", "kernels", "launches", "base_us", "vs_main", "bytes", "flops", "ai", "real_us", "p10_us", "p90_us", "lead_in_us", "sim_us", "ratio",
             "real_e_lanes_us", "ratio_e_lanes", "real_torchxla_us", "ratio_torchxla", "real_gbps", "sim_gbps", "real_gf", "sim_gf", "status", "run_id", "total_cycles", "rc", "failed_step",
             "log", "target", "accel", "model", "togsim_config"]
     with open(path, "w", newline="") as fh:

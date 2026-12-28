@@ -59,6 +59,8 @@ def join_rows(shapes_csv, real, results):
                 "kernels": int(s["kernels"]), "launches": int(s["launches"]), "ci": s.get("ci") != "0",
                 "skipped": skipped, "flops": flops, "bytes": nbytes, "ai": flops / nbytes,
                 "real_us": real_us, "real_kernel_us": float(t["kernel_us"]), "sim_us": sim_us,
+                # The RPA v3 tables give no spread.
+                "p10_us": int(t["p10_ns"]) / 1000 if t.get("p10_ns") else None, "p90_us": int(t["p90_ns"]) / 1000 if t.get("p90_ns") else None,
                 "ratio": None if sim_us is None else sim_us / real_us,
                 "real_tf": flops / real_us / 1e6, "sim_tf": None if sim_us is None else flops / sim_us / 1e6,
                 "real_gbps": nbytes / real_us / 1e3, "sim_gbps": None if sim_us is None else nbytes / sim_us / 1e3,
@@ -156,7 +158,7 @@ def emit_summary(rows, chips, meta):
 
 def emit_csv(path, rows):
     """The joined table, one line per shape."""
-    cols = ["kind", "Hq", "Hkv", "S", "kernel", "kernels", "launches", "base_us", "vs_main", "ci", "flops", "bytes", "ai", "real_us",
+    cols = ["kind", "Hq", "Hkv", "S", "kernel", "kernels", "launches", "base_us", "vs_main", "ci", "flops", "bytes", "ai", "real_us", "p10_us", "p90_us",
             "real_kernel_us", "sim_us", "ratio", "real_tf", "sim_tf", "real_gbps", "sim_gbps", "status", "run_id",
             "total_cycles", "wall_s", "rc", "failed_step", "log", "target", "accel", "model", "togsim_config"]
     with open(path, "w", newline="") as fh:

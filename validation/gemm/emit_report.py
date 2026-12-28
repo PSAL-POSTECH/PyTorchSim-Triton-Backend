@@ -64,7 +64,8 @@ def join_rows(shapes_csv, real_csvs, results):
                 "M": key[0], "K": key[1], "N": key[2], "kernel": s["kernel"], "kernels": int(s["kernels"]),
                 "launches": int(s["launches"]), "source": t["source"], "run_id": t["run_id"],
                 "status": t["status"], "skipped": skipped, "flops": flops, "bytes": nbytes,
-                "ai": flops / nbytes, "real_us": real_us, "lead_in_us": lead_in_us, "real_tf": flops / real_us / 1e6,
+                "ai": flops / nbytes, "real_us": real_us, "lead_in_us": lead_in_us,
+                "p10_us": int(t["p10_ns"]) / 1000 - lead_in_us, "p90_us": int(t["p90_ns"]) / 1000 - lead_in_us, "real_tf": flops / real_us / 1e6,
                 "sim_us": sim_us, "sim_tf": None if sim_us is None else flops / sim_us / 1e6,
                 "ratio": None if sim_us is None else sim_us / real_us,
                 "total_cycles": got.get("total_cycles"),
@@ -192,7 +193,7 @@ def emit_summary(rows, chips, meta):
 def emit_csv(path, rows):
     """The joined table, one line per shape, for anyone who wants the numbers without the page."""
     cols = ["M", "K", "N", "kernel", "kernels", "launches", "source", "run_id", "status", "skipped", "flops", "bytes",
-            "ai", "real_us", "lead_in_us", "sim_us", "ratio", "real_tf", "sim_tf", "total_cycles", "base_us", "vs_main", "rc",
+            "ai", "real_us", "p10_us", "p90_us", "lead_in_us", "sim_us", "ratio", "real_tf", "sim_tf", "total_cycles", "base_us", "vs_main", "rc",
             "failed_step", "log", "target", "accel", "model", "togsim_config"]
     with open(path, "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
