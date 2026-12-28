@@ -4,22 +4,30 @@
 //
 // So the instructions are ordered once more, with the registers given. Of those that need nothing of one still to be
 // placed, the one the core can start first is the next. It is looked for only as far ahead as the core issues while the
-// slowest of them gets ready: more has no gap to fill. (llc places the vsetvli behind this: instructions of different
-// vector configurations may pass each other.)
+// slowest of them gets ready: more has no gap to fill. Where older instructions still need what stands in its result's
+// registers, the result takes a group none of the others needs until it is read for the last time, or the instruction
+// waits. With it go the results read together with it as one group, and what is made in its place. (llc places the
+// vsetvli behind this: instructions of different vector configurations may pass each other.)
 //
 // The order given stays where the clock says that the new one is no shorter.
+//
+// At any time the instructions placed, and behind them the others as they were given under the names they have by
+// then, do the work of the run. So the oldest of the others can always go, no order runs out of registers, and none
+// needs a copy or a spill.
 #include "PyTorchSim/OrderRun.h"
 
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <map>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 
 namespace pytorchsim {
 
 RunInstruction::RunInstruction(const MirInstruction &of, const UnitFacts *unit, const CoreIssue &core)
-    : of(&of), unit(unit),
+    : of(&of), vectors(of.vectors), unit(unit),
       latency(of.kind == MirKind::load ? core.loadToUse : unit && result() ? unit->delay : of.op->classCycles) {}
 
 // ---- the clock ------------------------------------------------------------------------------------------------------
@@ -104,7 +112,7 @@ bool RunClock::configured(const MirConfiguration &asks) const {
 
 int RunClock::ready(const RunInstruction &i, int microOp) const {
   int at = cycle;
-  for (const MirVector &v : i.of->vectors)
+  for (const MirVector &v : i.vectors)
     if (v.reads)
       for (auto [r, end] = partOf(v.registers, microOp, i.of->op->microOps); r < end; ++r)
         at = std::max(at, vectors[v.first + r]);
@@ -239,16 +247,11 @@ bool share(const std::vector<int> &a, const std::vector<int> &b) {
   return std::any_of(a.begin(), a.end(), [&](int r) { return has(b, r); });
 }
 
-// Whether `later` stays behind `earlier`.
+// Whether `later` stays behind `earlier` for more than what stands in a vector register.
 bool staysBehind(const RunInstruction &later, const RunInstruction &earlier) {
   const MirInstruction &a = *earlier.of, &b = *later.of;
   if (share(a.defs, b.uses) || share(a.defs, b.defs) || share(a.uses, b.defs))
     return true;
-  for (const MirVector &x : a.vectors)
-    for (const MirVector &y : b.vectors)
-      if (((x.defines && (y.defines || y.reads)) || (x.reads && y.defines)) && x.first < y.first + y.registers &&
-          y.first < x.first + x.registers)
-        return true;
   for (const MirAccess &x : a.memory)
     for (const MirAccess &y : b.memory)
       if (meet(x, y))
@@ -261,30 +264,177 @@ bool staysBehind(const RunInstruction &later, const RunInstruction &earlier) {
   return !later.unit->timed && later.result() && !(earlier.unit && earlier.unit->chains && earlier.result());
 }
 
+// What stands in one place: the result of an instruction, with those another reads together with it as one group and
+// those made by reading it in place.
+struct Value {
+  int first = 0, registers = 0;           // of that group
+  int last = 0;                           // the last instruction that names it
+  bool keeps = false;                     // it stands where it stands
+  std::vector<std::pair<int, int>> named; // (an instruction, its vector operand), of all that name it
+};
+
 class Ordering {
 public:
-  Ordering(const std::vector<RunInstruction> &run, const CoreIssue &core);
+  // The names of `run` change as the order is made.
+  Ordering(std::vector<RunInstruction> &run, uint32_t readBehind, const CoreIssue &core);
   std::vector<int> order(RunClock &clock);
 
 private:
-  const std::vector<RunInstruction> &run;
+  void follows(int later, int earlier) {
+    behind[earlier].push_back(later);
+    ++open[later];
+  }
+  void findValues();
+  int valueOf(int k) const { return joined[k] == k ? k : valueOf(joined[k]); } // which of `values` it makes
+  // Makes those of both one, whose group and last instruction the operand says that reads them together.
+  void join(int j, int k);
+  // Instruction k is one of those not placed that name the registers it has now, or none any more.
+  void note(int k);
+  void forget(int k);
+  // How many registers further on its value has to stand for it to be placed now; nothing: it has to wait.
+  std::optional<int> moveFor(int k) const;
+  void move(const Value &value, int by);
+
+  std::vector<RunInstruction> &run;
+  const uint32_t readBehind;
   const int n;
   int window = 0;
   std::vector<int> open;                // of each, how many not placed it stays behind
   std::vector<std::vector<int>> behind; // of each, those that stay behind it
+  std::vector<Value> values;            // by the first instruction that makes it
+  std::vector<int> joined;              // of each, one before it that makes the same value, or itself
+  // of each register, those not placed that name it: it only writes
+  std::array<std::map<int, bool>, kVectors> naming;
 };
 
-Ordering::Ordering(const std::vector<RunInstruction> &run, const CoreIssue &core)
-    : run(run), n(run.size()), open(n), behind(n) {
+Ordering::Ordering(std::vector<RunInstruction> &run, uint32_t readBehind, const CoreIssue &core)
+    : run(run), readBehind(readBehind), n(run.size()), open(n), behind(n), values(n), joined(n) {
   for (const RunInstruction &i : run)
     if (!i.unit && i.of->kind != MirKind::store)
       window = std::max(window, core.width * ((i.of->op->microOps - 1) / core.slots(i.of->kind) + i.latency));
-  for (int k = 0; k < n; ++k)
+  findValues();
+  for (int k = 0; k < n; ++k) {
+    note(k);
     for (int j = std::max(0, k - window); j < k; ++j)
-      if (staysBehind(run[k], run[j])) {
-        behind[j].push_back(k);
-        ++open[k];
+      if (staysBehind(run[k], run[j]))
+        follows(k, j);
+  }
+}
+
+void Ordering::findValues() {
+  std::array<int, kVectors> maker; // of what stands in each register; -1: from before the run
+  maker.fill(-1);
+  for (int k = 0; k < n; ++k) {
+    const std::vector<MirVector> &vectors = run[k].vectors;
+    const MirVector *result = run[k].result();
+    // llc's text does not say which operand is its result's register by definition. It can only be the first behind
+    // it, and then names the same
+    bool tied = result && run[k].of->op->ties && vectors.size() > 1 && vectors[1].first == result->first;
+    for (int o = 0; o < (int)vectors.size(); ++o) {
+      const MirVector &v = vectors[o];
+      if (!v.reads)
+        continue;
+      auto from = maker.begin() + v.first, to = from + v.registers;
+      int latest = *std::max_element(from, to);
+      if (latest < 0)
+        continue;
+      bool whole = std::find(from, to, -1) == to;
+      for (; from != to; from = std::find_if(from, to, [m = *from](int other) { return other != m; }))
+        if (*from >= 0) {
+          follows(k, *from);
+          join(*from, latest);
+        }
+      Value &value = values[valueOf(latest)];
+      if (v.registers > value.registers) {
+        value.first = v.first;
+        value.registers = v.registers;
       }
+      value.last = k;
+      value.keeps |= !whole || !v.renamable;
+      value.named.push_back({k, o});
+    }
+    joined[k] = k;
+    if (!result)
+      continue;
+    values[k] = {result->first, result->registers, k, !result->renamable || !result->first, {{k, 0}}};
+    if (tied && !vectors[1].reads)
+      values[k].named.push_back({k, 1});
+    else if (tied && maker[result->first] < 0)
+      values[k].keeps = true;
+    else if (tied)
+      join(maker[result->first], k);
+    std::fill_n(maker.begin() + result->first, result->registers, k);
+  }
+  for (int r = 0; r < kVectors; ++r)
+    if (maker[r] >= 0 && readBehind >> r & 1)
+      values[valueOf(maker[r])].keeps = true;
+}
+
+void Ordering::join(int j, int k) {
+  auto [older, younger] = std::minmax({valueOf(j), valueOf(k)});
+  if (older == younger)
+    return;
+  joined[younger] = older;
+  Value &to = values[older];
+  const Value &from = values[younger];
+  to.keeps |= from.keeps;
+  to.named.insert(to.named.end(), from.named.begin(), from.named.end());
+}
+
+void Ordering::note(int k) {
+  for (const MirVector &v : run[k].vectors) // its result first
+    for (int r = v.first; r < v.first + v.registers; ++r) {
+      bool &writes = naming[r][k];
+      writes = v.defines || (writes && !v.reads);
+    }
+}
+
+void Ordering::forget(int k) {
+  for (const MirVector &v : run[k].vectors)
+    for (int r = v.first; r < v.first + v.registers; ++r)
+      naming[r].erase(k);
+}
+
+std::optional<int> Ordering::moveFor(int k) const {
+  const MirVector *result = run[k].result();
+  if (!result)
+    return 0;
+  auto own = naming.begin() + result->first;
+  if (std::all_of(own, own + result->registers, [&](const auto &those) { return those.begin()->first == k; }))
+    return 0;
+  const Value &value = values[valueOf(k)];
+  auto isBefore = [&](std::pair<int, int> of) { // in the same registers
+    const MirVector &v = run[of.first].vectors[of.second];
+    return of.first < k && v.first < result->first + result->registers && result->first < v.first + v.registers;
+  };
+  if (value.keeps || std::any_of(value.named.begin(), value.named.end(), isBefore))
+    return std::nullopt;
+  int best = 0, latest = -1; // v0, the mask register, is not given
+  for (int first = value.registers; first < kVectors; first += value.registers) {
+    int until = INT_MAX;
+    for (int r = first; r < first + value.registers; ++r) {
+      if (naming[r].empty()) {
+        until = readBehind >> r & 1 ? -1 : until;
+        continue;
+      }
+      auto [next, writes] = *naming[r].begin();
+      until = std::min(until, writes && next > value.last ? next : -1);
+    }
+    if (until > latest) {
+      best = first;
+      latest = until;
+    }
+  }
+  return best ? std::make_optional(best - value.first) : std::nullopt;
+}
+
+void Ordering::move(const Value &value, int by) {
+  for (auto [i, o] : value.named)
+    forget(i);
+  for (auto [i, o] : value.named)
+    run[i].vectors[o].first += by;
+  for (auto [i, o] : value.named)
+    note(i);
 }
 
 std::vector<int> Ordering::order(RunClock &clock) {
@@ -293,16 +443,25 @@ std::vector<int> Ordering::order(RunClock &clock) {
   for (int oldest = 0; (int)out.size() < n;) {
     while (placed[oldest])
       ++oldest;
-    int next = -1, at = INT_MAX;
+    int next = -1, by = 0, at = INT_MAX;
     for (int k = oldest; k < n && k <= oldest + window && at > clock.soonest(); ++k) {
       if (placed[k] || open[k])
         continue;
-      if (int start = clock.start(run[k]); start < at) {
+      int start = clock.start(run[k]);
+      if (start >= at)
+        continue;
+      if (std::optional<int> further = moveFor(k)) {
         next = k;
+        by = *further;
         at = start;
       }
     }
+    Value &value = values[valueOf(next)];
+    if (by)
+      move(value, by);
+    value.keeps = true;
     clock.issue(run[next]);
+    forget(next);
     placed[next] = true;
     for (int later : behind[next])
       --open[later];
@@ -311,24 +470,31 @@ std::vector<int> Ordering::order(RunClock &clock) {
   return out;
 }
 
-// Stops the compile unless `run` in `order` does its work: every operand reads what it read, what is left in each
-// register is what was, and what stays behind another is behind it.
-void prove(const std::vector<RunInstruction> &run, const std::vector<int> &given, const std::vector<int> &order) {
-  auto readBy = [&](const std::vector<int> &order) {
-    std::vector<std::vector<int>> read(run.size() + 1);
-    std::vector<int> maker(kVectors, -1);
+// Stops the compile unless `ours` in `order` does the work of `run`: every operand reads what it read, what is read
+// behind stands where it stood, and what stays behind another is behind it.
+void prove(const std::vector<RunInstruction> &run, const std::vector<RunInstruction> &ours,
+           const std::vector<int> &given, const std::vector<int> &order, uint32_t readBehind) {
+  using Content = std::pair<int, int>; // (the instruction that made it, or -1; its place in the result)
+  auto readBy = [&](const std::vector<RunInstruction> &of, const std::vector<int> &order) {
+    std::vector<std::vector<Content>> read(run.size() + 1);
+    std::array<Content, kVectors> content;
+    for (int r = 0; r < kVectors; ++r)
+      content[r] = {-1, r};
     for (int k : order) {
-      for (const MirVector &v : run[k].of->vectors)
+      for (const MirVector &v : of[k].vectors)
         if (v.reads)
-          read[k].insert(read[k].end(), maker.begin() + v.first, maker.begin() + v.first + v.registers);
-      if (const MirVector *result = run[k].result())
-        std::fill_n(maker.begin() + result->first, result->registers, k);
+          read[k].insert(read[k].end(), content.begin() + v.first, content.begin() + v.first + v.registers);
+      if (const MirVector *result = of[k].result())
+        for (int r = 0; r < result->registers; ++r)
+          content[result->first + r] = {k, r};
     }
-    read.back() = maker;
+    for (int r = 0; r < kVectors; ++r)
+      if (readBehind >> r & 1)
+        read.back().push_back(content[r]);
     return read;
   };
   std::vector<char> placed(run.size());
-  bool right = order.size() == run.size() && readBy(given) == readBy(order);
+  bool right = order.size() == run.size() && readBy(run, given) == readBy(ours, order);
   size_t oldest = 0;
   for (int k : order) {
     while (oldest < run.size() && placed[oldest])
@@ -345,19 +511,22 @@ void prove(const std::vector<RunInstruction> &run, const std::vector<int> &given
 
 } // namespace
 
-std::vector<int> orderRun(const std::vector<RunInstruction> &run, const CoreIssue &core, RunClock &clock) {
+std::vector<int> orderRun(std::vector<RunInstruction> &run, uint32_t readBehind, const CoreIssue &core,
+                          RunClock &clock) {
   std::vector<int> given(run.size());
   std::iota(given.begin(), given.end(), 0);
   RunClock behind = clock, then = clock;
   for (const RunInstruction &i : run)
     behind.issue(i);
-  std::vector<int> order = Ordering(run, core).order(then);
+  std::vector<RunInstruction> renamed = run;
+  std::vector<int> order = Ordering(renamed, readBehind, core).order(then);
   if (then.end() >= behind.end()) {
     clock = std::move(behind);
     return given;
   }
-  prove(run, given, order);
+  prove(run, renamed, given, order, readBehind);
   clock = std::move(then);
+  run = std::move(renamed);
   return order;
 }
 

@@ -1,6 +1,6 @@
-"""order_allocated on llc's machine IR behind its vectors' registers, a few instructions at a time: their order, and
-the spilled vectors laid out. Whether a text still does its work is order_check's to say, which knows nothing of the
-pass, and whether llc takes it, llc's own verifier's.
+"""order_allocated on llc's machine IR behind its vectors' registers, a few instructions at a time: their order, the
+registers they then have, and the spilled vectors laid out. Whether a text still does its work is order_check's to say,
+which knows nothing of the pass, and whether llc takes it, llc's own verifier's.
     python3 tests/passes/order_allocated_cases.py        exit 0 iff every case holds"""
 import os
 import re
@@ -19,8 +19,8 @@ from pytorchsim_triton_compiler.pipeline.target_specific.tpu.generic_sched impor
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu.generic_sched.encoding import encoding  # noqa: E402
 from runtime import order_check  # noqa: E402
 from runtime.mir_text import (CALL, CFG, HALF, STATE, WAIT, add, exchange, exchanged, exp, exp_result,  # noqa: E402
-                              group, lane_index, load, matmul, prep, product, reload, spill, splat, store, tanh,
-                              text, weights, work)
+                              group, lane_index, load, matmul, multiply_add, prep, product, reload, spill, splat,
+                              store, tanh, text, weights, work)
 
 V6E = target.load("tpuv6e")             # the cases are about its core and its units
 for price in ("tpu_misc_valu_slots", "tpu_sfu_push_valu_slots"):
@@ -113,6 +113,129 @@ def an_integer_is_used_in_the_cycle_it_is_made_in():
     out = _block("%3:gpr = ADDI %1, 8", load(8, 0, 1).replace("%1", "%3"), "%4:gpr = ADDI %3, 8",
                  load(9, 32, 1).replace("%1", "%4"), work("ADD", 10, 8, 9, 1), store(10, registers=1), "PseudoRET")
     return _is_before(out, "%4:gpr", "VL1RE32_V %3")
+
+
+def a_result_takes_a_free_group_where_older_work_needs_its_own():
+    """Breaks if an instruction waits for no more than the register llc gave its result."""
+    out = _block(*LATE, splat(8), work("SUB", 12, 8, 8), work("XOR", 12, 12, 12), *KEPT)
+    new = _registers(out, "VMV_V_I")[0]
+    return (_is_before(out, "VMV_V_I", "VADD") and new != 8 and _registers(out, "VSUB")[2:] == [new, new]
+            and _compiled(out))
+
+
+def a_result_waits_where_no_group_is_free():
+    """Breaks if a value is written over one that is still to be read."""
+    out = _block(load(16, 256, 8), load(24, 512, 8), load(8, 0, 8), store(8, 0, registers=8), splat(8, 8),
+                 store(8, 256, registers=8), WAIT, store(16, 512, registers=8), store(24, 768, registers=8),
+                 "PseudoRET")
+    return _is_before(out, "into @b + 0", "VMV_V_I") and _registers(out, "VMV_V_I")[0] == 8
+
+
+def a_result_read_in_place_keeps_its_register():
+    """Breaks if an operand whose content counts is torn from the result the instruction ties it to."""
+    out = _block(splat(8), splat(12), load(14), add(10, 14, 8), multiply_add(8, 12, 12), work("XOR", 12, 8, 8), *KEPT)
+    return _registers(out, "VMACC")[:2] == [8, 8] and _is_before(out, "VADD", "VMACC") and _compiled(out)
+
+
+def an_undefined_operand_tied_to_the_result_is_renamed_with_it():
+    """Breaks if a result has another register than the operand the instruction ties to it."""
+    out = _block(*LATE, splat(8), work("SUB", 8, 8, 8), work("XOR", 12, 8, 8), *KEPT)
+    tied = [_registers(out, op)[:2] for op in ("VMV_V_I", "VSUB")]
+    return all(a == b != 8 for a, b in tied) and _compiled(out)
+
+
+def _with_no_others_free(*lines, free=()):
+    """`lines` where every register but v0, v1 and `free` holds what is read behind them."""
+    held = [(n, 1) for n in range(2, 8) if n not in free] + [(8, 8), (16, 8), (24, 8)]
+    return _block(*(load(n, 32 * n, size) for n, size in held), WAIT, *lines, WAIT,
+                  *(store(n, 32 * n, registers=size) for n, size in held), "PseudoRET")
+
+
+def the_mask_register_is_never_given():
+    """Breaks if v0 is given to a value that is no mask because nothing else is free."""
+    out = _with_no_others_free(load(1, 0, 1), store(1, 0, registers=1), splat(1, 1), store(1, 32, registers=1))
+    return _registers(out, "VMV_V_I") == [1, 1]
+
+
+def a_group_starts_at_a_multiple_of_its_size():
+    """Breaks if two free registers are given that no instruction can name as one group."""
+    out = _with_no_others_free(load(2), store(2), splat(2), *[work("XOR", 2, 2, 2)] * 4, store(2, 64),
+                               free=(2, 3, 5, 6))
+    return _registers(out, "VMV_V_I") == [2, 2]
+
+
+def a_register_read_behind_the_run_keeps_its_name():
+    """Breaks if a value is renamed that something reads behind a wait, in the next block, or in the loop's next trip.
+    """
+    run = [load(10), add(12, 10, 8), splat(8), work("SUB", 14, 8, 8), store(12), store(14, 64)]
+    before = [*ARGUMENTS, load(8)]
+    outs = (_ordered(text(([*before, *run, WAIT, store(8, 128), "PseudoRET"], ()))),
+            _ordered(text(([*before, *run], (1,)), ([store(8, 128), "PseudoRET"], (), group(8)))),
+            _ordered(text((before, (1,)), ([store(8, 128), *run, "BNE %5, $x0, %bb.1"], (1, 2), group(8)),
+                          (["PseudoRET"], ()))))
+    return all(_registers(out, "VMV_V_I")[0] == 8 for out in outs)
+
+
+def two_results_read_as_one_group_move_together():
+    """Breaks if the halves of a group are renamed apart, or if both wait for the registers llc gave them."""
+    out = _block(*LATE, splat(8, 1), splat(9, 1), work("SUB", 12, 8, 8), work("XOR", 12, 12, 12), *KEPT)
+    first, new = _registers(out, "VMV_V_I")[0], _registers(out, "VSUB")[2]
+    return new != 8 and first in (new, new + 1) and _is_before(out, "VSUB", "VADD") and _compiled(out)
+
+
+def what_is_made_in_place_moves_with_what_was_there():
+    """Breaks if an instruction that writes over its own operand waits for older work that needs the register."""
+    out = _block(*LATE, splat(14), splat(8), multiply_add(8, 14, 14), work("XOR", 12, 8, 8), *KEPT)
+    new = _registers(out, "VMACC")
+    return new[0] == new[1] != 8 and _is_before(out, "VMACC", "VADD") and _compiled(out)
+
+
+def half_a_group_waits_for_the_readers_of_what_it_is_written_over():
+    """Breaks if, of what shares a group, the younger goes first with the group in other registers."""
+    halves = [work("AND", 8, 14, 14, 1), work("OR", 9, 14, 14, 1)]
+    out = _block(load(14, 128), *LATE, *halves, work("SUB", 12, 8, 8), splat(8, 1), work("XOR", 12, 8, 12), *KEPT)
+    return _is_before(out, "VSUB", "VMV_V_I")
+
+
+def half_a_group_stays_with_the_half_that_is_placed():
+    """Breaks if a half goes to other registers with one that is in its place, over what has stood there since."""
+    out = _block(splat(9, 1), load(14), work("ADD", 10, 14, 15, 1), work("SUB", 11, 10, 10, 1),
+                 work("XOR", 11, 11, 11, 1), work("AND", 12, 11, 9, 1), splat(8, 1), load(2, 128), store(2, 128),
+                 work("OR", 9, 10, 14, 1), work("SUB", 16, 8, 8), store(12, registers=1), store(16, 64), "PseudoRET")
+    return _is_before(out, "VAND", "VOR")
+
+
+def what_goes_with_a_value_from_before_a_wait_keeps_its_register():
+    """Breaks if a half is renamed though the other half is from before the wait, or a sum written over such a value."""
+    def behind_it(*lines):
+        return _block(load(8), WAIT, load(10), add(12, 10, 8), *lines, work("SUB", 14, 8, 8),
+                      *[work("XOR", 14, 14, 14)] * 4, store(12), store(14, 64), "PseudoRET")
+    half, sum_ = behind_it(splat(9, 1)), behind_it(splat(14), multiply_add(8, 14, 14))
+    return _registers(half, "VMV_V_I") == [9, 9] and _registers(sum_, "VMACC")[:2] == [8, 8]
+
+
+def a_result_never_overlaps_its_sources():
+    """Breaks if a result is given the registers its own instruction is the last to read."""
+    gather = ("early-clobber renamable $v8m8 = PseudoVRGATHER_VV_M8_E32 undef renamable $v8m8, renamable $v16m8, "
+              f"renamable $v24m8, {CFG}, 1 /* ta, mu */")
+    out = _block(load(16, 256, 8), load(24, 512, 8), load(8, 0, 8), store(8, 0, registers=8), gather,
+                 store(8, 256, registers=8), "PseudoRET")
+    return _registers(out, "VRGATHER") == [8, 8, 16, 24]
+
+
+def a_register_without_the_renamable_flag_keeps_its_name():
+    """Breaks if a register is changed that llc says has to be the one it is, or the other half of its group is."""
+    whole, halves = [splat(8).replace("renamable ", "", 1)], [splat(8, 1), splat(9, 1).replace("renamable ", "", 1)]
+    return all(_registers(_block(*LATE, *made, work("SUB", 12, 8, 8), *KEPT), "VMV_V_I")[0] == 8
+               for made in (whole, halves))
+
+
+def a_tuple_of_registers_keeps_its_name():
+    """Breaks if two registers that are no group, as a segment load's, become one: llc has no copy between the two."""
+    pair = "renamable $v13_v14 = COPY renamable $v21_v22"
+    out = _block(load(8), add(10, 8, 14), pair, work("SUB", 12, 13, 14, 1), work("XOR", 12, 12, 12, 1), store(10),
+                 store(12, 64, registers=1), "PseudoRET", entered=(group(14), "$v21", "$v22"))
+    return "$v13_v14 = COPY" in out
 
 
 def nothing_passes_a_transfer_a_wait_a_mark_or_a_call():

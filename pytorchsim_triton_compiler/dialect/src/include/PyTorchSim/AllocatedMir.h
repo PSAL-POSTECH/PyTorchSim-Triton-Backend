@@ -50,6 +50,7 @@ struct MirOperation {
   int ratio = 0;             // of an element's bits to its group, where its name states that alone
   bool anyWidth = false;     // an element's bits are its access's own, not the vector configuration's
   bool unitStride = false;   // its access starts at its address and reaches no further than its group
+  bool ties = false;         // its result may be its first vector operand's register by definition
   int loads = 0, stores = 0; // the registers a load, a store of whole registers moves
   bool makesScalar = false;  // of constants, a constant
   bool integer = false;      // the integer units': it can use what one issued in its cycle makes
@@ -61,6 +62,7 @@ constexpr int kVectors = 32; // vector registers: the first of all registers' nu
 struct MirVector { // a vector operand: v`first` and those behind it
   int first, registers;
   bool defines, reads; // the result; an operand whose content counts (none that is `undef`)
+  bool renamable;      // any other of its class would do as well, llc says
 };
 
 // What an instruction asks of the vector configuration (vl, vtype); 0: nothing.
@@ -109,6 +111,8 @@ public:
   MirInstruction scalar(std::string text, std::string_view op, int def, std::vector<int> uses);
   // Scalar registers it uses by other names.
   void rename(MirInstruction &i, const MirRenames &uses);
+  // Its vector operands as `vectors` has them, each of as many registers as before.
+  void renameVectors(MirInstruction &i, const std::vector<MirVector> &vectors);
   // A virtual register none of the functions read has.
   int newRegister() { return covered("%" + std::to_string(virtuals))[0]; }
   // What the AUIPC and the ADDI that make the address `of` stand on, the first one's label `label`: all of the first's

@@ -203,6 +203,7 @@ const MirOperation &MirText::operation(std::string_view name) {
               "F(ADD|SUB|MUL|DIV|MIN|MAX|SGNJN?X?|MADD|MSUB|NMADD|NMSUB|SQRT|CVT|EQ|LT|LE|MV|CLASS)_\\w+|"
               "INIT_UNDEF|COPY)$"),
       kStrided("^PseudoV([LS])SE(\\d+)"), kUnitStride("^PseudoV[LS]E\\d"), kCompare("^PseudoVMF?(S|EQ|NE|LT|LE|GT|GE)"),
+      kMaskLogic("^PseudoVM\\w+_MM_"), kThreeVectors("^PseudoSF_VC_(V_)?[A-Z]{3}_"),
       kNarrows("^PseudoV(NSR[AL]|NCLIP|FNCVT)"), kWidens("^PseudoVF?W(?!RED)"),
       kLoadGroup("^VL([1248])RE\\d+_V$"), kStoreGroup("^VS([1248])R_V$"), kCall("^Pseudo(CALL|TAIL)");
   static const std::pair<const char *, std::regex> kVectorClass[] = {
@@ -237,6 +238,10 @@ const MirOperation &MirText::operation(std::string_view name) {
     out.ratio = std::stoi(m[1]);
   int group = std::max(out.group, 1), over = out.over;
   out.unit = is(kUnit);
+  // nothing is kept of what stood in the result of a whole-register move, a compare or mask logic that is not masked,
+  // or a unit's instruction of fewer than three vectors
+  out.ties = out.unit ? is(kThreeVectors)
+                      : !is(kWholeMove) && (endsWith(op, "_MASK") || !(is(kCompare) || is(kMaskLogic)));
   if (is(kLoadStore)) {
     int whole = one(kWhole);
     out.kind = MirKind::load;
@@ -488,7 +493,7 @@ MirInstruction MirText::read(std::string_view line) {
       const std::vector<int> &regs = covered(r.name);
       bool made = side.data() == left.data() || defines(r.flags), undefined = holds(r.flags, "undef");
       if (!regs.empty() && regs[0] < kVectors) {
-        out.vectors.push_back({regs[0], (int)regs.size(), made, !made && !undefined});
+        out.vectors.push_back({regs[0], (int)regs.size(), made, !made && !undefined, holds(r.flags, "renamable")});
         out.stays |= holds(r.name, "_"); // a tuple, which is no group
         results += made;
         continue;
@@ -562,6 +567,28 @@ void MirText::rename(MirInstruction &i, const MirRenames &uses) {
   i.text = std::move(out);
   for (int &u : i.uses)
     u = other(u);
+}
+
+void MirText::renameVectors(MirInstruction &i, const std::vector<MirVector> &vectors) {
+  auto same = [](const MirVector &a, const MirVector &b) { return a.first == b.first; };
+  if (std::equal(vectors.begin(), vectors.end(), i.vectors.begin(), same))
+    return;
+  std::string_view text = i.text, body = partition(text, " :: ").first;
+  std::string out;
+  size_t done = 0;
+  auto operand = vectors.begin();
+  MirRegister r;
+  for (size_t from = 0; nextRegister(body, from, r); from = r.end()) {
+    const std::vector<int> &regs = covered(r.name);
+    if (regs.empty() || regs[0] >= kVectors)
+      continue;
+    // its name is `v`, the first register's number and its group's size
+    out.append(text.substr(done, r.at + 1 - done)).append(std::to_string((operand++)->first));
+    done = r.at + 1 + std::to_string(regs[0]).size();
+  }
+  out.append(text.substr(done));
+  i.text = std::move(out);
+  i.vectors = vectors;
 }
 
 std::pair<std::string, std::string> MirText::addressOperands(const MirScalar &of, const std::string &label) const {

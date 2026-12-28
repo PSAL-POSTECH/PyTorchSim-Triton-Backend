@@ -48,12 +48,11 @@ struct UnitFacts {
 struct RunInstruction {
   RunInstruction(const MirInstruction &of, const UnitFacts *unit, const CoreIssue &core);
 
-  const MirVector *result() const {
-    return !of->vectors.empty() && of->vectors[0].defines ? &of->vectors[0] : nullptr;
-  }
+  const MirVector *result() const { return !vectors.empty() && vectors[0].defines ? &vectors[0] : nullptr; }
 
   const MirInstruction *of;
-  const UnitFacts *unit; // null: none's
+  std::vector<MirVector> vectors; // under the names they have in this order
+  const UnitFacts *unit;          // null: none's
   int latency;
 };
 
@@ -108,8 +107,10 @@ private:
 };
 
 // Puts `run`, instructions that nothing between them keeps in place, in the order the core is through with them
-// soonest, `clock` before the first of them: returns their positions, `clock` behind the last.
-std::vector<int> orderRun(const std::vector<RunInstruction> &run, const CoreIssue &core, RunClock &clock);
+// soonest, `clock` before the first of them: returns their positions, their new names in `run`, `clock` behind the
+// last. `readBehind`: a bit for each vector register read behind them before it is written.
+std::vector<int> orderRun(std::vector<RunInstruction> &run, uint32_t readBehind, const CoreIssue &core,
+                          RunClock &clock);
 
 } // namespace pytorchsim
 
