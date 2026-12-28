@@ -86,6 +86,18 @@ def an_op_that_frees_registers_goes_at_once_with_what_it_needs():
     assert held <= REGISTERS, f"{held} registers held of {REGISTERS}"
 
 
+def a_sum_takes_its_terms_one_after_another():
+    """Breaks if a run of sums, each the only reader of the one before, is emitted in the program's order: its terms, loaded ahead of
+    it from the last one on, then all stand in registers at once, and deform_conv2d's waited for its last transfer first."""
+    ops, terms = _chains(12, latency=10), 9
+    first = len(ops)
+    ops += [_load() for _ in range(terms)]
+    for k in range(1, terms):
+        ops.append({"reads": [len(ops) - 1, first + terms - 1 - k]})
+    _, held = _ordered(_model(ops + [_store(len(ops) - 1)]))
+    assert held <= REGISTERS, f"{held} registers held of {REGISTERS}"
+
+
 def a_branch_that_yields_a_scalar_keeps_its_place():
     """Breaks if such a branch, which makes no register value, counts as an address does, made wherever it is needed: what frees
     registers and reads its value then took it along ahead of its place, it was ordered twice, and the block for ever."""
@@ -112,6 +124,7 @@ def a_long_chain_is_ordered_in_seconds():
 CASES = [the_order_within_the_registers_is_taken_where_stage_2_s_holds_more,
          stage_2_s_order_stays_where_the_registers_hold_its_values,
          an_op_that_frees_registers_goes_at_once_with_what_it_needs,
+         a_sum_takes_its_terms_one_after_another,
          a_branch_that_yields_a_scalar_keeps_its_place,
          a_long_chain_is_ordered_in_seconds]
 

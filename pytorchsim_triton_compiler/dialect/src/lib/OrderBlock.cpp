@@ -2176,17 +2176,49 @@ Ops Ordering::fewRegisters(const Ops &order) const {
     size_t at = 0;
     Ops preds;
   };
+  // takes: the registers held at once while an op and what it still needs are made. What leaves nothing held goes first, then what
+  // takes the most more than it leaves (Sethi and Ullman 1970): of a sum's two operands the sum so far, not the term, which else is
+  // held meanwhile.
+  std::vector<int> takes(n);
+  Marks seen(n), given(n);
+  Ops open;
+  auto byRegisters = [&](int a, int b) {
+    auto key = [&](int x) { return std::make_tuple(held[x] > 0, held[x] ? held[x] - takes[x] : 0, pos[x]); };
+    return key(a) < key(b);
+  };
+  auto preds = [&](int x) {
+    Ops result;
+    given.clear();
+    for (const Edge &e : g.in[x])
+      if (!done[e.op] && !given.has(e.op)) {
+        given.add(e.op);
+        result.push_back(e.op);
+      }
+    std::sort(result.begin(), result.end(), byRegisters);
+    return result;
+  };
   // `goal` behind what it depends on that is not emitted yet, depth first; `then` after each op emitted.
   auto emitWithFree = [&](int goal, auto then) {
+    seen.clear();
+    seen.add(goal);
+    open.assign(1, goal);
+    for (size_t k = 0; k < open.size(); ++k)
+      for (const Edge &e : g.in[open[k]])
+        if (!done[e.op] && !seen.has(e.op)) {
+          seen.add(e.op);
+          open.push_back(e.op);
+        }
+    std::sort(open.begin(), open.end());
+    for (int x : open) {
+      int before = 0;
+      takes[x] = held[x];
+      for (int p : preds(x)) {
+        takes[x] = std::max(takes[x], before + takes[p]);
+        before += held[p];
+      }
+    }
     std::vector<Level> stack;
-    auto enter = [&](int x) {
-      Level level{x};
-      for (const Edge &e : g.in[x])
-        if (!done[e.op])
-          level.preds.push_back(e.op);
-      std::sort(level.preds.begin(), level.preds.end(), byPosition);
-      stack.push_back(std::move(level));
-    };
+    auto enter = [&](int x) { stack.push_back(Level{x, 0, preds(x)}); };
     enter(goal);
     while (!stack.empty()) {
       Level &top = stack.back();
@@ -2230,8 +2262,7 @@ Ops Ordering::fewRegisters(const Ops &order) const {
             std::none_of(g.reads[s].begin(), g.reads[s].end(), [&](int p) { return held[p]; }))
           continue;
         if (settlingRun(s)) {
-          for (int z : run)
-            emitWithFree(z, [](int) {});
+          emitWithFree(run.back(), [](int) {});
           todo.insert(todo.end(), run.begin(), run.end());
         }
       }
