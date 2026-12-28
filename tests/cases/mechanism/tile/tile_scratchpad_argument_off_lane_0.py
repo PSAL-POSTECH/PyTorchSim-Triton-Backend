@@ -1,7 +1,7 @@
-"""x, a row of 256 in the scratchpad (Arg.memory), read 128 columns at a time from column 64: the tile starts in lane
-64, so no lane holds it where the kernel reads it. Refused by name, as every access that is no view of the slot is."""
+"""x, a row of 256 in the scratchpad (Arg.memory), read 128 columns at a time from column 64: half of the tile is in the
+other half of the lanes of each of two lane rounds, and a convert_layout carries each across. Breaks if the slot is
+seen as the tile, whose columns would come 64 lanes off."""
 from pytorchsim_triton_compiler.contract.kernel_spec import IN, OUT, SCRATCHPAD, Arg, KernelSpec
-from pytorchsim_triton_compiler.contract.stop import Reason, Stop
 
 N = 128
 
@@ -31,6 +31,6 @@ SPEC = KernelSpec(
     signature={"x_ptr": "*fp32", "y_ptr": "*fp32", "N": "constexpr"}, constexprs={"N": N},
     args=[Arg("x", IN, "float32", (2 * N,), SCRATCHPAD), Arg("y", OUT, "float32", (N,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    expect="refuse", expect_why="a tile that starts in lane 64 of a scratchpad argument is no view of its slot",
-    expect_stop=Stop("target-independent", Reason.SCRATCHPAD_ARGUMENT),
+    rtol=0, atol=0,
+    expect_ir={"2-target-independent.mlir": {"pytorchsim.transfer": 1, "pytorchsim.convert_layout": 2}},
 )

@@ -1,6 +1,7 @@
 """pytorchsim-lower-scratchpad-accesses: a transfer whose DRAM side is a scratchpad argument's slot moves nothing: a
 tile read is a view of the slot and one stored is written there by the op or layout conversion that makes it, where no
-access of the slot comes between; else the tile is copied from or to that view by a linalg.generic."""
+access of the slot comes between; else the tile is copied from or to that view by a linalg.generic. A tile read that
+starts off lane 0 is no view: convert_layouts carry its lanes across."""
 from ...dialect.pytorchsim import ConvertLayoutOp, TransferOp, effects_on, is_load
 from ...support.bank_layout import is_uniform_shape
 from ...support.ir_utils import (
@@ -35,7 +36,11 @@ def _lower(func, layouts):
         a.writer = _direct_writer(a, accesses, at)
         a.converted = a.writer is None
         a.writer = a.writer or _converting_writer(a, accesses, at)
-    loads = [a for a in accesses if a.load]
+    for a in accesses:
+        if a.load and a.starts_off_lane_0:
+            _convert_across_lanes(a)
+            a.op.erase()
+    loads = [a for a in accesses if a.load and not a.starts_off_lane_0]
     views = [_reads_a_view(a, stores, at) for a in loads]
     for a, reads_view in zip(loads, views):
         if reads_view:
@@ -73,6 +78,7 @@ class _Access:
         dims, bounds = list(int_array(tx.bounded_dims)) if tx.bounded_dims is not None else [], list(tx.bounds)
         self.bounds = {a: (bounds[2 * i], bounds[2 * i + 1]) for i, a in enumerate(dims)}
         self.strides = self._strides()
+        self.start, self.column = self._start()
         self._view = None
 
     def refuse(self, why):
@@ -106,14 +112,45 @@ class _Access:
             self.refuse("that one lane holds")
         return out
 
+    def _start(self):
+        """The tile's first element as (a multiple of the lanes, an int or an index value; the constant past it)."""
+        start, constant = self.op.operands[1], 0
+        while name_of(producer(start)) == "arith.addi":
+            a, b = producer(start).operands
+            c = const_int(b) if const_int(a) is None else const_int(a)
+            if c is None:
+                break
+            start, constant = b if const_int(b) is None else a, constant + c
+        whole = const_int(start)
+        if whole is not None:
+            start, constant = 0, constant + whole
+        elif divisor(start) % self.layout.lanes:
+            return self.op.operands[1], 0
+        return start, constant
+
+    @property
+    def starts_off_lane_0(self):
+        return self.column % self.layout.lanes != 0
+
     @property
     def offset(self):
         """The lane row the tile starts at, an int or an index value; refused when it may start off lane 0."""
-        from mlir.dialects import arith
-        start, columns, lanes, pitch = self.op.operands[1], self.layout.columns, self.layout.lanes, self.layout.padded_rows
+        start = self.op.operands[1]
         first = const_int(start)
         if first is not None and first < 0 or first is None and any(const_int(lo) != 0 for lo, _ in self.bounds.values()):
             self.refuse("that may start before the tensor")
+        return self.offset_of(start)
+
+    def element(self, k):
+        """The tensor's element `k` past the multiple of the lanes the tile starts from, an int or an index value."""
+        from mlir.dialects import arith
+        return k if self.start == 0 else self.start if k == 0 else arith.AddIOp(self.start, const_index(k)).result
+
+    def offset_of(self, start):
+        """The lane row of the tensor's element `start`, an int or an index value; refused when it may be off lane 0."""
+        from mlir.dialects import arith
+        columns, lanes, pitch = self.layout.columns, self.layout.lanes, self.layout.padded_rows
+        first = const_int(start)
         if first is not None:
             lane, row = self.layout.position(first)
             if lane:
@@ -196,6 +233,52 @@ class _Access:
                     (column + n * step - 1) // self.layout.lanes >= self.layout.rows_per_lane // self.layout.padded_rows:
                 return False
         return True
+
+
+def _convert_across_lanes(a):
+    """The tile of load `a`, which starts off lane 0 of the slot, made by a convert_layout for each lane round it reads,
+    one of whose two ends starts at lane 0; the rest of the tile holds the pad."""
+    from mlir.dialects import linalg
+    from mlir.ir import InsertionPoint
+    if a.boxes:
+        a.refuse("off lane 0 that fills a part of itself")
+    box, masked, empty = a.region()
+    for k, lo, hi in masked:
+        if k or const_int(lo) is None or const_int(hi) is None:
+            a.refuse("off lane 0 with bounds of run time")
+        box[0], empty = (const_int(lo), const_int(hi)), empty or const_int(lo) >= const_int(hi)
+    low, high = box.pop(0, (0, a.shape[0]))
+    row, column = divmod(a.column + low, a.layout.columns)
+    if row < 0 or column + high - low > a.layout.columns or a.layout.rows != 1 and divisor(a.start) % a.layout.columns:
+        a.refuse("whose lane axis leaves a row of the tensor")
+    with InsertionPoint(a.op):
+        if a.bounds:
+            linalg.fill(_pad_of(a), outs=[a.tile])
+        while low < high and not empty:
+            lane = column % a.layout.lanes
+            width = min(a.layout.lanes - lane, high - low)
+            if lane and low:
+                a.refuse(f"whose element {low} is in lane {lane}")
+            _convert_lanes(a, a.element(row * a.layout.columns + column - lane), lane, low, width, box)
+            low, column = low + width, column + width
+
+
+def _convert_lanes(a, start, lane, low, width, box):
+    """`width` lanes of the slot from `lane` on, in the lane round that starts at element `start`, carried to the tile
+    of `a` from its lane `low` on, over the part `box` of the tile's other axes."""
+    into = low != 0
+    shape = [width if into else min(a.layout.lanes, a.layout.columns), *a.shape[1:]]
+    slot, tile = a.build_cast(a.offset_of(start), shape, a.strides), a.tile
+    whole = {k: box.get(k, (0, n)) for k, n in enumerate(a.shape) if k}
+    if into:
+        slot = _part(slot, whole, shape)
+    else:
+        tile = _part(tile, {0: (0, width), **whole}, a.shape)
+    axes = list(range(len(shape)))
+    ConvertLayoutOp(None, slot, tile, axes, axes,
+                    static_offsets=[low if into else lane, *(lo for lo, _ in whole.values())],
+                    static_sizes=[width, *(hi - lo for lo, hi in whole.values())], static_strides=[1] * len(shape),
+                    into_window=into)
 
 
 def _users(buffer):
