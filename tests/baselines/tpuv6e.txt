@@ -219,6 +219,7 @@ PASS  tests/cases/mechanism/mask/mask_tog_runtime_low_from_the_program_id.py not
 PASS  tests/cases/mechanism/mask/mask_tog_store_starts_at_the_clamp_low.py not exercised -- this file pins the togcheck stage, which this run did not reach (--tog)
 PASS  tests/cases/mechanism/mask/mask_unit_axis_last_bare_mention.py 4.76837e-07
 PASS  tests/cases/mechanism/mask/mask_unparsed_to_gather.py          0
+PASS  tests/cases/mechanism/mask/mask_unsigned_index_less_its_low.py 0
 PASS  tests/cases/mechanism/mask/mask_unstructured_read_leaves_the_buffer.py 0
 PASS  tests/cases/mechanism/math/frem_bf16_refused.py                refused by design -- pytorchsim-lower-math: arith.remf has no RVV instruction
 PASS  tests/cases/mechanism/math/frem_f32_refused.py                 refused by design -- pytorchsim-lower-math: arith.remf has no RVV instruction
