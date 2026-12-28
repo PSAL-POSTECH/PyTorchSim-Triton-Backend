@@ -22,9 +22,8 @@ WHAT `expect_ir` PINS, AND WHY IT IS HERE. The array's whole vocabulary, spelt a
 the `vcix.*` DIALECT ops of the matrix unit (bf16 rows, two to a word). Its two arrays share the rows of A, so for each
 6 `vcix.iv` (four vmatpush of B's 32 rows and the zeros under them, with no vmatprep, B having no upper N tile; one
 vmatmul of 16 rows of A after its vmatprep) and one `vcix.v.i`, which reads a vector back -- the pop of those rows for
-the lower half of the columns (B is no wider than the lanes, so its vmatmul leaves no upper half); one more is the lane
-index, which is the same instruction. Spelt instead as an `llvm.call_intrinsic` naming
-`llvm.riscv.sf.vc.*.se` -- which is what this backend emitted while the fork's ops
+the lower half of the columns (B is no wider than the lanes, so its vmatmul leaves no upper half). Spelt instead as an
+`llvm.call_intrinsic` naming `llvm.riscv.sf.vc.*.se` -- which is what this backend emitted while the fork's ops
 were unavailable -- both counts are 0. The ASSEMBLY IS IDENTICAL either way,
 so no value and no instruction can witness this; the artifact is the only place
 the claim lives. The counts do not move under PYTORCHSIM_COMPILE_BANK_VIEW.
@@ -87,6 +86,6 @@ SPEC = KernelSpec(
           Arg("o", OUT, "float32", (M * M,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
     expect_ir={"passes/1-frontend/05-layouts.mlir": {"ttg.dot_op": 0},
-               "4-codegen.mlir": {"vcix.iv": 12, "vcix.v.i": 3}},
-    expect_ir_on={"tpuv3": {"4-codegen.mlir": {"vcix.iv": 10, "vcix.v.i": 3}}},
+               "4-codegen.mlir": {"vcix.iv": 12, "vcix.v.i": 2}},
+    expect_ir_on={"tpuv3": {"4-codegen.mlir": {"vcix.iv": 10, "vcix.v.i": 2}}},
 )
