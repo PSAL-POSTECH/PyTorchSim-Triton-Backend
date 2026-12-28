@@ -1940,8 +1940,8 @@ Ops Ordering::withNonInstructions(const Ops &real) const {
 
 // ---- the order within the core's vector register file ---------------------------------------------------------------
 // The placement on the calendar counts issue slots, latencies and the units' rates, not registers: the order it gives may hold many
-// times the registers there are, and what the register allocator then stores and reads back is work no stage placed. Here the
-// registers are a resource of the order, in two steps over the whole block:
+// times the registers there are, and what the register allocator then stores and reads back is work no stage placed. Where they hold
+// its values it stays. Else the registers are a resource of the order here, in two steps over the whole block:
 //
 //   fewRegisters    the calendar's order kept for the ops that make no register value (pushes, stores, transfers: what the block is
 //                   for), every other op right before the first of them that needs it, and an op, or a run of ops each the only reader
@@ -2591,7 +2591,9 @@ BlockOrder Ordering::run() {
   Ops order = withNonInstructions(real);
   if (st.loadsIssueAtTheirReader)
     order = loadsLeadReaders(atFirstNeed(order, [](const BlockOp &o) { return o.load; }, false));
-  if (st.withinRegisters) {
+  std::vector<std::pair<bool, int>> spilled;
+  registersHeld(order, &spilled);
+  if (st.withinRegisters && !spilled.empty()) {
     std::vector<int> cycle;
     order = withNonInstructions(within(fewRegisters(real), cycle));
     for (int x = 0; x < n; ++x)

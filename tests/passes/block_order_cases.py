@@ -1,5 +1,5 @@
-"""The order generic_sched gives a block within the vector registers (critical.py, OrderBlock.cpp): a value stands in them no longer
-than its readers need.
+"""The order generic_sched gives a block (critical.py, OrderBlock.cpp): stage 2's where the vector registers hold its values, else
+the one made within them, in which a value stands in registers no longer than its readers need.
     python3 tests/passes/block_order_cases.py        exit 0 iff every case holds"""
 import os
 import sys
@@ -49,11 +49,29 @@ def _model(ops):
                 amounts={}, pools={})
 
 
-def _ordered(m):
+def _ordered(m, **settings):
     """(the order, the most registers it holds)."""
     b = critical.block(m)
-    order = b.order(critical.settings(), [])["order"]
+    order = b.order(critical.settings(settings), [])["order"]
     return order, b.live_registers(order)["peak"]
+
+
+def the_order_within_the_registers_is_taken_where_stage_2_s_holds_more():
+    """Stage 2's calendar lets a chain's op go before the chain ahead of it: with the ops slow, their values pile up."""
+    m = _model(_chains(12, latency=10))
+    _, over = _ordered(m, within_registers=False)
+    _, held = _ordered(m)
+    assert over > REGISTERS, f"stage 2's order holds {over} registers: nothing to choose"
+    assert held <= REGISTERS, f"{held} registers held of {REGISTERS}"
+
+
+def stage_2_s_order_stays_where_the_registers_hold_its_values():
+    """Breaks if the other order is taken all the same: it knows no more of the machine, and a decode kernel's work then stood behind
+    the wait for a transfer that stage 2 had put it beside."""
+    m = _model(_chains(24, latency=1))
+    order, held = _ordered(m)
+    placed, over = _ordered(m, within_registers=False)
+    assert over <= REGISTERS and order == placed, f"another order taken, {held} registers held for {over}"
 
 
 def an_op_that_frees_registers_goes_at_once_with_what_it_needs():
@@ -91,7 +109,9 @@ def a_long_chain_is_ordered_in_seconds():
     assert sorted(order) == list(range(len(ops))) and took < 30, f"{took:.0f} s for {len(ops)} ops"
 
 
-CASES = [an_op_that_frees_registers_goes_at_once_with_what_it_needs,
+CASES = [the_order_within_the_registers_is_taken_where_stage_2_s_holds_more,
+         stage_2_s_order_stays_where_the_registers_hold_its_values,
+         an_op_that_frees_registers_goes_at_once_with_what_it_needs,
          a_branch_that_yields_a_scalar_keeps_its_place,
          a_long_chain_is_ordered_in_seconds]
 
