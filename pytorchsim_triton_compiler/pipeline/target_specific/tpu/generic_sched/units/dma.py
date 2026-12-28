@@ -10,18 +10,30 @@ file as TOGSim reads them (0 unsaid).
 A transfer of an argument the graph keeps in the scratchpad at no charge (Ctx.kept_on_chip) is none of the engine's:
 the TOG leaves it out, so it holds the engine for nothing and its data is ready when it issues.
 
-Not modelled: the engine's request issue (bytes / dram_req_size requests at icnt_injection_ports_per_core a cycle) and
-the DRAM's own time: dram_req_size and the bandwidth are Ramulator's, from its config, not keys of the machine file."""
+The transfers share the DRAM's bandwidth (Subtarget.dram_bytes_per_cycle): one also holds the engine for its bytes over the
+bytes a core cycle, as v6e's compiler counts one (the first's latency, then bytes over HBM bytes a cycle)."""
 
+import math
+
+TRANSFER = "pytorchsim.transfer"
 LOAD_HOLD, LOAD_READY, STORE_HOLD = "dma_load_latency_cycles", "dma_load_ready_cycles", "dma_store_latency_cycles"
+
+
+def _bytes_time(op, c):
+    from ......dialect import pytorchsim
+    if not c.dram_bytes_per_cycle:
+        return 0
+    tx = getattr(op, "operation", op).opview
+    return math.ceil(math.prod(pytorchsim.moved_shape(op)) * tx.sram.type.element_type.width / 8 / c.dram_bytes_per_cycle)
 
 
 def _step(op, role, state, tok, c):
     if c.kept_on_chip(op):
         return {"state": state}
+    under_way = _bytes_time(op, c)
     if c.is_load(op):
-        return {"state": state, "use": {"engine": c.machine_key(LOAD_HOLD)}, "delay": c.machine_key(LOAD_READY)}
-    return {"state": state, "use": {"engine": c.machine_key(STORE_HOLD)}}
+        return {"state": state, "use": {"engine": c.machine_key(LOAD_HOLD) + under_way}, "delay": c.machine_key(LOAD_READY)}
+    return {"state": state, "use": {"engine": c.machine_key(STORE_HOLD) + under_way}}
 
 
 def declare(g):

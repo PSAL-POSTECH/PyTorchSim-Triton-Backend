@@ -607,6 +607,11 @@ class Ctx:
         TOGSim reads its own keys."""
         return int(getattr(self._subtarget, name, None) or 0)
 
+    @functools.cached_property
+    def dram_bytes_per_cycle(self):
+        """The DRAM's bytes a core cycle (Subtarget.dram_bytes_per_cycle), None when the machine does not say."""
+        return self._subtarget.dram_bytes_per_cycle()
+
     def is_load(self, op):
         from .....dialect.pytorchsim import is_load
         return is_load(op)
