@@ -218,6 +218,7 @@ PASS  tests/cases/mechanism/ops/ops_assume.py                        1.14441e-05
 PASS  tests/cases/mechanism/ops/ops_atan2_spills_at_lmul8.py         2.38419e-07
 PASS  tests/cases/mechanism/ops/ops_atomics_refused.py               refused by design -- atomics are not on this backend's path, and that is a decision rather than a low
 PASS  tests/cases/mechanism/ops/ops_bf16_convert_elementwise.py      0
+PASS  tests/cases/mechanism/ops/ops_bf16_every_code.py               0 0
 PASS  tests/cases/mechanism/ops/ops_bf16_matmul.py                   0
 PASS  tests/cases/mechanism/ops/ops_bf16_matmul_short_tiles.py       3.8147e-06
 PASS  tests/cases/mechanism/ops/ops_bf16_products_added.py           0 0

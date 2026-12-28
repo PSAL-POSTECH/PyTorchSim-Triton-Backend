@@ -1,6 +1,5 @@
-"""bf16 A and B, f32 accumulator, C STORED as bf16 (the chip writes bf16): acc.to(bf16) reaches the
-machine as vfncvtbf16.f.f.w (Zvfbfmin). Breaks without a Spike that runs Zvfbfmin and zvfbfmin in
-its --isa: "An illegal instruction was executed!" (measured on 670ae21, Spike before 7532e30)."""
+"""bf16 A and B, f32 accumulator, C STORED as bf16 (the chip writes bf16): acc.to(bf16) reaches the machine as the Misc
+unit's pack (vfncvtbf16.f.f.w on a machine without the unit). Breaks if a pack loses or swaps elements of a row."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))))

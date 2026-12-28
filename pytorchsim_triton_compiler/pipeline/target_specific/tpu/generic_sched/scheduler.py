@@ -43,7 +43,7 @@ import os
 from .....contract.stop import Reason, Refusal
 from .....dialect.pytorchsim import native
 from .encoding import FIELDS, Encoding, decoded, encoding, find, name_of, values_of
-from . import fuse_products, split_groups
+from . import fuse_products, pack_conversions, split_groups
 from .order import SEMAPHORE, STATE_CELL, UNIT, Effects, graph, in_flight_conflicts, merged
 
 LOG = logging.getLogger(__name__)
@@ -1632,14 +1632,15 @@ class Sched:
     def unroll_all(self, module):
         """Every constant-trip affine.for of a function that drives a unit, whose ops are the block's then, placed
         with the rest instead of standing as one region in it -- innermost first, replaced by its trips: one that
-        holds a unit's instruction, and one that holds none when all its ops touch is buffers they name (order.py):
-        one that signals or waits on a semaphore or records a runtime attribute stays, as the loops of the kernel's
-        transfers do (schedule_unit_instructions._open_single_trips)."""
+        holds a unit's instruction (a conversion pack_conversions gives a unit is one), and one that holds none when
+        all its ops touch is buffers they name (order.py): one that signals or waits on a semaphore or records a
+        runtime attribute stays, as the loops of the kernel's transfers do
+        (schedule_unit_instructions._open_single_trips)."""
         u = self.u
         n = 0
 
         def unit(x):
-            return role_of(x) or pure_of(x)
+            return role_of(x) or pure_of(x) or pack_conversions.is_converted(x, PURE)
 
         def plain(o):
             t = self.effects.touches(o)
@@ -3180,6 +3181,8 @@ class Sched:
         tick = self.clock("splitting", tick)
         fused = fuse_products.run(module, self.subtarget)
         tick = self.clock("fusing", tick)
+        conversions = pack_conversions.run(module, self.vlen, self.issue, PURE)
+        tick = self.clock("conversions", tick)
         self.static_vtype_changes = self.count_vtype_changes(module)     # reported; decides nothing
         st = State()
         self.unit_now, self.ustate, self.bind_seen, self.entry_sm = {}, {}, None, {}
@@ -3227,6 +3230,7 @@ class Sched:
             "est_cycles": round(st.t, 1), "est_wait": round(st.wait, 1), "est_vset": st.nvset,
             "peak_live_regs": st.peak, "unrolled": unrolled, "pipelined": list(self.piped), "split": split,
             "fused": fused,
+            "conversions": conversions,
             # the declarations as this run read them: the units it met an op of, and the core's timing model
             "units": {u_: {"budget": {res: self.budget(u_, res) for res in self.resources(u_)},
                            "push_sizes": {k[1]: v for k, v in self.push_sizes.items() if k[0] == u_},

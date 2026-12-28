@@ -16,6 +16,11 @@ from pytorchsim_triton_compiler.support.ir_utils import const_int, producer, wal
 VLEN = 512
 CORE = {"spad_ports": (3, 2, 4), "valu_slots": 4}      # loads and stores go two registers a cycle, arithmetic four
 ROW = "memref<4x256xf32, 1>"
+PACK, UNPACK_LO, UNPACK_HI = ("pytorchsim_tpu.misc." + x for x in ("pack", "unpack_lo", "unpack_hi"))
+
+
+class _Word(tuple):
+    """The two bf16 a word of 32 bits holds, the lower first."""
 
 
 def _module(body, more=""):
@@ -66,7 +71,22 @@ def _stores(module):
         elif op.name == "vector.broadcast":
             out = [op.operands[0]] * n
         elif op.name == "vector.shuffle":
-            out = [(got[0] + got[1])[k] for k in ir.DenseI64ArrayAttr(op.attributes["mask"])]
+            out = [(got[0] + got[1])[k] if k >= 0 else None for k in ir.DenseI64ArrayAttr(op.attributes["mask"])]
+        elif op.name == "arith.bitcast":        # the same bits
+            out = got[0]
+        elif op.name == "vector.bitcast" and n > len(got[0]):
+            out = [half for word in got[0] for half in word or (None, None)]
+        elif op.name == "vector.bitcast":
+            out = [_Word(got[0][2 * k:2 * k + 2]) for k in range(n)]
+        elif op.name == PACK:
+            vl = const_int(op.operands[2])
+            halves = [("arith.truncf", e) for e in got[0][:vl] + got[1][:vl]]
+            out = [_Word(halves[2 * k:2 * k + 2]) for k in range(vl)] + [None] * (n - vl)
+        elif op.name in (UNPACK_LO, UNPACK_HI):
+            vl = const_int(op.operands[1])
+            halves = [half for word in got[0][:vl] for half in word]
+            halves = halves[vl:] if op.name == UNPACK_HI else halves[:vl]
+            out = [("arith.extf", half) for half in halves] + [None] * (n - vl)
         elif op.name == "llvm.intr.vector.insert":
             into, part = (got if ir.VectorType(op.operands[0].type) == ir.VectorType(op.results[0].type) else got[::-1])
             at = ir.IntegerAttr(op.attributes["pos"]).value * (VLEN // 64 if ir.VectorType(op.operands[1].type).scalable else 1)

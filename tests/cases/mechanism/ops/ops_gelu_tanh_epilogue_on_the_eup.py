@@ -7,7 +7,7 @@ from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN,
 M, N, K = 128, 128, 256
 BM, BN, BK = 128, 128, 128
 EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 4, '"llvm.riscv.sf.vc.v.x.se"': 4, '"vcix.v.iv"': 0,
-              '"llvm.riscv.sf.vc.v.iv"': 4}         # the unpacks of the matrix unit's bf16
+              '"llvm.riscv.sf.vc.v.iv"': 8}         # the unpacks of the bf16
 
 
 def kernel():
@@ -61,5 +61,6 @@ SPEC = KernelSpec(
     grid=(M // BM, N // BN), reference=reference, make_inputs=make_inputs, rtol=2e-2, atol=2e-2,
     expect_ir={"3-target-specific.mlir": {k: v for k, v in EUP_COUNTS.items() if "riscv" not in k and "vcix" not in k},
                "4-codegen.mlir": {k: v for k, v in EUP_COUNTS.items() if "riscv" in k or "vcix" in k}},
-    expect_ir_on={"tpuv3": {"4-codegen.mlir": {'"llvm.riscv.sf.vc.vv.se"': 8, '"llvm.riscv.sf.vc.v.x.se"': 8}}},
+    expect_ir_on={"tpuv3": {"4-codegen.mlir": {'"llvm.riscv.sf.vc.vv.se"': 8, '"llvm.riscv.sf.vc.v.x.se"': 8,
+                                               '"llvm.riscv.sf.vc.v.iv"': 12}}},
 )

@@ -273,6 +273,7 @@ PASS  tests/cases/mechanism/ops/ops_atan2_spills_at_lmul8.py         2.38419e-07
 PASS  tests/cases/mechanism/ops/ops_atan_on_the_eup.py               1.19209e-07
 PASS  tests/cases/mechanism/ops/ops_atomics_refused.py               refused by design -- atomics are not on this backend's path, and that is a decision rather than a low
 PASS  tests/cases/mechanism/ops/ops_bf16_convert_elementwise.py      0
+PASS  tests/cases/mechanism/ops/ops_bf16_every_code.py               0 0
 PASS  tests/cases/mechanism/ops/ops_bf16_matmul.py                   1.52588e-05
 PASS  tests/cases/mechanism/ops/ops_bf16_matmul_short_tiles.py       3.8147e-06
 PASS  tests/cases/mechanism/ops/ops_bf16_products_added.py           0 0
@@ -888,6 +889,7 @@ PASS  tests/passes/mxu_matmul_cases.py                               pass cases
 PASS  tests/passes/mxu_schedule_cases.py                             pass cases
 PASS  tests/passes/op_verifier_cases.py                              pass cases
 PASS  tests/passes/order_allocated_cases.py                          pass cases
+PASS  tests/passes/pack_conversions_cases.py                         pass cases
 PASS  tests/passes/pass_gate_cases.py                                pass cases
 PASS  tests/passes/pytorchsim_alias_cases.py                         pass cases
 PASS  tests/passes/pytorchsim_memory_effects_cases.py                pass cases
