@@ -42,5 +42,5 @@ def stored_at_once(machine):
 def order(mir, machine):
     """The MIR text `mir` as this pass leaves it, for a machine it applies to."""
     classes = {c: cycles or 0 for c, (cycles, _) in latency_model(machine).items()}     # one not stated: ready at once
-    return native().order_allocated(mir, machine.vlen_bits, **_core(machine), classes=classes,
-                                    units=functools.partial(allocated_units.facts, machine=machine))
+    return native().order_allocated(mir, machine.vlen_bits, **_core(machine), together=stored_at_once(machine),
+                                    classes=classes, units=functools.partial(allocated_units.facts, machine=machine))

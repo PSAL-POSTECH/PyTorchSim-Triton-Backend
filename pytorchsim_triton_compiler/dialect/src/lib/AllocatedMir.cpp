@@ -680,7 +680,13 @@ MirFunction readFunction(std::string_view before, std::string_view body, MirText
       out.blocks.emplace_back();
     } else if (out.blocks.empty()) {
       out.layout.push_back({-1, {line}});
-    } else if (startsWith(line, "    liveins:") || startsWith(line, "    successors:")) {
+    } else if (startsWith(line, "    liveins:")) {
+      out.layout.back().second.push_back(line);
+      MirRegister r;
+      for (size_t from = 0; nextRegister(line, from, r); from = r.end())
+        if (const std::vector<int> &regs = text.covered(r.name); !regs.empty() && regs[0] < kVectors)
+          out.blocks.back().entering |= bitsOf({regs[0], (int)regs.size()});
+    } else if (startsWith(line, "    successors:")) {
       out.layout.back().second.push_back(line);
       for (size_t k = line.find("%bb."); k != std::string_view::npos; k = line.find("%bb.", k + 1)) {
         size_t end = k + 4;

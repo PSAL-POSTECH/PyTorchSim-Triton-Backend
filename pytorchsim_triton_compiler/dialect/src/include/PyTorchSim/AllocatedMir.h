@@ -155,6 +155,7 @@ private:
 
 struct MirBlock {
   std::vector<int> successors; // their places
+  uint32_t entering = 0;       // a bit for each vector register that holds something in front of it
   std::vector<MirInstruction> instructions;
 };
 
@@ -166,6 +167,8 @@ struct MirFunction {
 // The function of the text `body`; `before`, what stands before that, lists its registers.
 MirFunction readFunction(std::string_view before, std::string_view body, MirText &text);
 std::string writeFunction(const MirFunction &f); // its body
+// The bits of the vector registers an operand names.
+inline uint32_t bitsOf(const MirVector &v) { return (uint32_t)(((uint64_t)1 << v.registers) - 1) << v.first; }
 // What an instruction writes and reads, added to the two lists.
 using MirTouched = std::function<void(const MirInstruction &, std::vector<int> &writes, std::vector<int> &reads)>;
 // For each block, by its place, what is read behind it before it is written again.

@@ -478,9 +478,42 @@ def the_order_is_the_same_twice():
     return _block(*lines, "PseudoRET") == _block(*lines, "PseudoRET")
 
 
-def _slots(*lines, slots=(2, 2)):
+def _slots(*lines, slots=(2, 2), entered=(), **more):
     """`lines` left in the order given: a wait stands between each two."""
-    return _ordered(text(([*ARGUMENTS, *(i for line in lines for i in (line, WAIT)), "PseudoRET"], ()), slots=slots))
+    return _ordered(text(([*ARGUMENTS, *(i for line in lines for i in (line, WAIT)), "PseudoRET"], (), *entered),
+                         slots=slots), **more)
+
+
+def _spilled(out):
+    """How many registers at a time `out` stores to its stack, and loads from there."""
+    return [[int(n) for n in re.findall(rf"{op}(\d)R.* :: .*%stack", out)] for op in ("VS", "VL")]
+
+
+def a_spilled_group_goes_in_the_pieces_a_cycle_takes():
+    """Breaks if more registers are stored at once than the scratchpad has ports for: no other work goes between."""
+    lines = [load(8, 0, 8), spill(8, 0, 8), load(16, 256, 1), spill(16, 1, 1), reload(8, 0, 8), store(8, registers=8),
+             reload(16, 1, 1), store(16, 256, registers=1)]
+    two, one = (_slots(*lines, slots=(8, 1), machine=m) for m in (V6E, V3))
+    return _spilled(two) == [[2] * 4 + [1]] * 2 and _spilled(one) == [[1] * 9] * 2 and _compiled(two)
+
+
+def a_piece_nothing_was_written_to_is_not_stored():
+    """Breaks if llc has to refuse a store of registers that hold nothing, or if one that holds something is lost."""
+    lines = [spill(8, 0, 4), reload(8, 0, 4), store(8), store(10, 64)]
+    half = _slots(load(8), *lines[:3], slots=(4,))
+    behind = _slots(load(8), CALL, load(10), *lines[:2], lines[3], slots=(4,))
+    entered = _slots(*lines, slots=(4,), entered=(group(8, 4),))
+    return ([len(_spilled(out)[0]) for out in (half, behind, entered)] == [1, 1, 2]
+            and _compiled(half) and _compiled(behind))
+
+
+def a_group_held_over_a_call_is_stored():
+    """Breaks if what llc puts in front of a call is taken for the call, behind which no vector register holds
+    anything."""
+    out = _slots(load(8, 0, 4), "ADJCALLSTACKDOWN 0, 0, implicit-def dead $x2, implicit $x2", spill(8, 0, 4), CALL,
+                 "ADJCALLSTACKUP 0, 0, implicit-def dead $x2, implicit $x2", reload(8, 0, 4), store(8, registers=4),
+                 slots=(4,))
+    return _spilled(out) == [[2, 2]] * 2
 
 
 def slots_not_held_at_once_share_their_rows():

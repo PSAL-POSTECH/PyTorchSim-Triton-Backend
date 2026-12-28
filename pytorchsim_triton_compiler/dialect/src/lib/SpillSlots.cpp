@@ -3,6 +3,9 @@
 // of its own. So they are laid out here, in the order the instructions are left in: two slots share bytes unless one
 // is written while the other is to be read.
 //
+// The scratchpad stores only so many registers a cycle. A slot of more is cut into slots of so many, so that other work
+// can go between them.
+//
 // The bytes are cut into objects one ADDI reaches all of from their start, so a block has one base for each it reads
 // (AddressesAtReaders.cpp). Where a slot is longer than that, each keeps the object llc gave it.
 #include "PyTorchSim/OrderAllocated.h"
@@ -136,7 +139,55 @@ struct StackObjects {
   int next = 0; // above every object's number
 };
 
+// The line that stores `v` to slot `number`, or loads it from there.
+std::string spill(bool stores, const MirVector &v, int number) {
+  std::string many = std::to_string(v.registers), slot = std::string(kObject) + std::to_string(number),
+              name = std::string(v.renamable ? "renamable " : "") + "$v" + std::to_string(v.first) +
+                     (v.registers > 1 ? "m" + many : ""),
+              bytes = " (<vscale x 1 x s" + std::to_string(64 * v.registers) + ">) ", end = slot + ", align 8)";
+  return stores ? "    VS" + many + "R_V " + name + ", " + slot + " :: (store" + bytes + "into " + end
+                : "    " + name + " = VL" + many + "RE8_V " + slot + " :: (load" + bytes + "from " + end;
+}
+
 } // namespace
+
+std::string splitSlots(std::string_view before, MirFunction &f, MirText &text, int registers) {
+  StackObjects stack(before, f, text);
+  std::map<int, int> parts; // of each slot to be cut, the number of its first part's
+  std::vector<int> sizes;
+  for (auto s = stack.slots.begin(); s != stack.slots.end();) {
+    int many = s->second.registers / registers;
+    if (many <= 1) {
+      s = stack.slots.erase(s);
+      continue;
+    }
+    parts[s++->first] = stack.next + sizes.size();
+    sizes.insert(sizes.end(), many, registers);
+  }
+  for (MirBlock &b : f.blocks) {
+    std::vector<MirInstruction> out;
+    uint32_t written = b.entering; // the registers that hold something
+    for (MirInstruction &i : b.instructions) {
+      uint32_t makes = 0;
+      for (const MirVector &v : i.vectors)
+        makes |= v.defines ? bitsOf(v) : 0;
+      if (i.op->calls)
+        written = 0;
+      if (int n = accessed(i, stack.slots, text); n < 0) {
+        out.push_back(std::move(i));
+      } else {
+        MirVector part = i.vectors[0];
+        part.registers = registers;
+        for (int k = parts[n]; part.first < i.vectors[0].first + i.vectors[0].registers; ++k, part.first += registers)
+          if (i.op->loads || (written & bitsOf(part))) // llc takes no store of what nothing was written to
+            out.push_back(text.read(spill(i.op->stores, part, k)));
+      }
+      written |= makes;
+    }
+    b.instructions = std::move(out);
+  }
+  return stack.with(sizes);
+}
 
 std::string shareSlots(std::string_view before, MirFunction &f, MirText &text) {
   StackObjects stack(before, f, text);

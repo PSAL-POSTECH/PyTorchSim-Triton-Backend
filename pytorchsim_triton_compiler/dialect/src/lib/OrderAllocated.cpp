@@ -6,9 +6,6 @@
 
 namespace pytorchsim {
 
-// The bits of the vector registers an operand names.
-static uint32_t bitsOf(const MirVector &v) { return (uint32_t)(((uint64_t)1 << v.registers) - 1) << v.first; }
-
 // Puts the instructions of `f` in the order the core is through with them soonest, between those that stay.
 static void orderInstructions(MirFunction &f, MirText &text, const CoreIssue &core,
                               const std::vector<UnitFacts> &units) {
@@ -58,16 +55,17 @@ static void orderInstructions(MirFunction &f, MirText &text, const CoreIssue &co
   }
 }
 
-std::string orderAllocated(const std::string &mir, int vlen, const CoreIssue &core,
+std::string orderAllocated(const std::string &mir, int vlen, const CoreIssue &core, int together,
                            const std::unordered_map<std::string, int> &classes,
                            const std::function<std::vector<UnitFacts>(const std::vector<UnitBlock> &)> &units) {
   MirText text(vlen, classes);
   int ahead = core.width * classes.at("scalar_int"); // what the core issues while an ADDI's result gets ready
   return withFunctions(mir, [&](std::string_view before, std::string_view body, const std::string &name) {
     MirFunction f = readFunction(before, body, text);
+    std::string changed = splitSlots(before, f, text, together);
     nameAddresses(f, text);
     orderInstructions(f, text, core, units(unitBlocks(f)));
-    std::string changed = shareSlots(before, f, text);
+    changed = shareSlots(changed, f, text);
     makeAddresses(f, text, name, ahead);
     return std::make_pair(changed, writeFunction(f));
   });
