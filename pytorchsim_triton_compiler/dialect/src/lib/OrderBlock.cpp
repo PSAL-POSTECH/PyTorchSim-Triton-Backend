@@ -1012,7 +1012,7 @@ class Ordering {
   Ops stage1(const Ops &nodes, int sid, SegmentFacts &facts);
   Ops stage2(const Ops &order, int sid, Calendar &calendar, int base);
   std::vector<int> registersHeld(const Ops &order, std::vector<std::pair<bool, int>> *spilled, std::vector<int> *where = nullptr) const;
-  int issueCycles(const Ops &order, bool *covered = nullptr) const;
+  int issueCycles(const Ops &order, size_t *moved, bool *covered = nullptr) const;
   int configuration(int i) const;
   Ops configurationsAdjacent(const Ops &order) const;
   template <class Which> Ops atFirstNeed(const Ops &order, Which which, bool last) const;
@@ -1957,12 +1957,14 @@ Ops Ordering::withNonInstructions(const Ops &real) const {
 
 // The cycles the core takes to issue `order` as it stands, in order, the values the file does not hold stored and read back where
 // registersHeld gives them up and reads them again. It stands at a wait until what its units were given before that is done.
-// `covered`: whether every wait's transfers are the block's and have landed when the core gets to it.
-int Ordering::issueCycles(const Ops &order, bool *covered) const {
+// `moved`: how many times one is stored or read back. `covered`: whether every wait's transfers are the block's and have landed
+// when the core gets to it.
+int Ordering::issueCycles(const Ops &order, size_t *moved, bool *covered) const {
   Calendar calendar(m, st);
   std::vector<std::pair<bool, int>> spilled;
   std::vector<int> where, cycle(n, -1), taken(n, -1);
   registersHeld(order, &spilled, &where);
+  *moved = spilled.size();
   int now = 0, configNow = -1, wait = 0, done = 0; // done: when the results of what the units were given are there
   bool here = false;
   size_t next = 0;
@@ -2045,7 +2047,8 @@ int Ordering::issueCycles(const Ops &order, bool *covered) const {
 
 // `order`, or it with its waits side by side behind every op that depends on none of them, and what depends on them behind those,
 // when what stands before them covers their transfers -- else the transfers would have no work beside them -- and it takes the fewer
-// cycles, the core standing at a wait until its units are done. Only behind the last boundary: none is crossed.
+// cycles, the core standing at a wait until its units are done, and moves no more values out of the registers and back: what is stored
+// takes room of the scratchpad, which no cycle tells. Only behind the last boundary: none is crossed.
 Ops Ordering::settledTogether(const Ops &order) const {
   size_t from = 0;
   for (size_t k = 0; k < order.size(); ++k)
@@ -2067,8 +2070,9 @@ Ops Ordering::settledTogether(const Ops &order) const {
     if (std::find(waits.begin(), waits.end(), x) == waits.end())
       joined.push_back(x);
   bool covered = true;
-  int joinedCycles = issueCycles(joined, &covered);
-  return covered && joinedCycles < issueCycles(order) ? joined : order;
+  size_t moved = 0, joinedMoved = 0;
+  int cycles = issueCycles(order, &moved), joinedCycles = issueCycles(joined, &joinedMoved, &covered);
+  return covered && joinedCycles < cycles && joinedMoved <= moved ? joined : order;
 }
 
 // The nodes of `order` (text above, first step). Boundaries keep their place.

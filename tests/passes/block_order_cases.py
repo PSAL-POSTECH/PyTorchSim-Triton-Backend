@@ -98,6 +98,20 @@ def a_sum_takes_its_terms_one_after_another():
     assert held <= REGISTERS, f"{held} registers held of {REGISTERS}"
 
 
+def waits_go_side_by_side_only_where_the_registers_hold_what_stands_before_them():
+    """Breaks if the waits are put side by side behind every op that needs none of them though the registers do not hold what those
+    ops make: it counts fewer cycles, and a running maximum of 1,024 trips then stored more a lane than the scratchpad has."""
+    none = {"cls": None, "mops": 0, "regs": 0, "vt": None, "vector": False, "result": False}
+    ops, chains = [dict(none, asyn=True, async_lat=56), dict(none, settles=True, behind=[0], completes=[0])], 16
+    for _ in range(chains):
+        at, half = len(ops), {"regs": GROUP // 2, "mops": GROUP // 2}
+        ops += [_load()] + [dict(_load(), regs=2, mops=2, behind=[1])] * 2
+        for k in (1, 2):
+            ops += [dict(half, reads=[at, at + k]), dict(_store(len(ops)), mops=GROUP // 2)]
+    _, held = _ordered(_model(ops))
+    assert held <= REGISTERS, f"{held} registers held of {REGISTERS}"
+
+
 def a_branch_that_yields_a_scalar_keeps_its_place():
     """Breaks if such a branch, which makes no register value, counts as an address does, made wherever it is needed: what frees
     registers and reads its value then took it along ahead of its place, it was ordered twice, and the block for ever."""
@@ -125,6 +139,7 @@ CASES = [the_order_within_the_registers_is_taken_where_stage_2_s_holds_more,
          stage_2_s_order_stays_where_the_registers_hold_its_values,
          an_op_that_frees_registers_goes_at_once_with_what_it_needs,
          a_sum_takes_its_terms_one_after_another,
+         waits_go_side_by_side_only_where_the_registers_hold_what_stands_before_them,
          a_branch_that_yields_a_scalar_keeps_its_place,
          a_long_chain_is_ordered_in_seconds]
 
