@@ -11,8 +11,7 @@ NAME = pass_name(__name__)
 
 _TRANSFER = pytorchsim.TransferOp.OPERATION_NAME
 _FENCE = "pytorchsim.fusion_fence"
-_PURE = ("arith.", "affine.apply", "tensor.", "linalg.", "bufferization.alloc_tensor", "memref.reinterpret_cast",
-         "memref.cast", "memref.subview", "math.")
+_ALLOC = "bufferization.alloc_tensor"
 
 
 def run(module, **_opts):
@@ -35,7 +34,7 @@ def _blocks_with_dots(func):
 
 def _hoist(block):
     """Each load after a dot that needs none, with what it reads, moved before the first dot since the last
-    store; then each narrow value made from such loads, the same way."""
+    store; then each narrow value made from such loads, the same way. One that needs an op that cannot move stays."""
     ops = [o.operation for o in block.operations]
     at = {o: i for i, o in enumerate(ops)}
     anchor, dirty, todo = None, set(), []
@@ -50,7 +49,7 @@ def _hoist(block):
             load = name_of(o) == _TRANSFER and pytorchsim.is_load(o.opview)
             if load and _reaches_dot(o):
                 continue
-            if load or _is_narrow_value(o):
+            if (load or _is_narrow_value(o)) and _can_move(o, anchor, at):
                 todo.append((o, anchor, load))
     for o, a, _ in todo:
         _move(o, a, at)
@@ -102,14 +101,21 @@ def _computes(o):
     return any(n not in CASTS and n != "linalg.yield" for n in body)
 
 
+def _can_move(o, anchor, at):
+    """Whether `o` and each op after `anchor` it needs only read memory, if they touch any: no store to DRAM is between
+    (_hoist). An alloc_tensor, which states no effects, is a tile of its own."""
+    if at[o] < at[anchor]:
+        return True
+    reads = name_of(o) in (_TRANSFER, _ALLOC) or pytorchsim.effects_of(o) <= {"read"}
+    return reads and all(_can_move(p, anchor, at) for p in _makers(o, at))
+
+
 def _move(o, anchor, at):
     """`o` before `anchor`, after what it reads, moved the same way."""
     if at[o] < at[anchor]:
         return
     for p in _makers(o, at):
         _move(p, anchor, at)
-    if not name_of(o).startswith(_PURE) and name_of(o) != _TRANSFER:
-        raise RuntimeError(f"hoist-above-dots: {name_of(o)} is not moved")
     o.move_before(anchor)
     at[o] = at[anchor] - 0.5
 
