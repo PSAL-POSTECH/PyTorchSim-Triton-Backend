@@ -17,7 +17,7 @@ pytorchsim.register()
 WIDTH, REGISTERS, GROUP = 8, 32, 8
 SLOTS = {"valu": 4, "load": 3, "store": 2}
 OP = {"kind": "value", "cls": "valu", "mops": GROUP, "lat": 1, "regs": GROUP, "vt": (32, GROUP, 1024), "vector": True,
-      "result": True, "boundary": False, "span_cycles": 0, "noinst": False, "settles": False, "life": None, "const": False,
+      "result": True, "boundary": False, "noinst": False, "settles": False, "life": None,
       "role": None, "asyn": False, "async_lat": 0, "push_delay": 0, "ahead": 0, "producer": None, "regs_as_operand": 0,
       "escapes": False, "load": False, "store": False, "mask": False, "assoc": None}
 LISTS = ("completes", "cells", "holds", "room", "amt", "stands")
