@@ -15,15 +15,14 @@ name: images
 # pulls: its torch is the one PyTorchSim states (validation/pytorchsim/bundle.json), so there is nothing to take out of it.
 #
 # The stages are built natively on the med runner of each host architecture, by compiler (arm64 on aarch64, the Mac Studio
-# nodes) and compiler-x64 (x64 on x86_64), and pushed as <tag>-arm64 and <tag>-x64. The reports and the kernels run on the
-# arm64 build and wait for it alone. The manifest job joins each pair under the unsuffixed tag, so `docker pull
-# <image>:<tag>` picks by host. A pull request builds arm64 alone and joins nothing: the unsuffixed tags are shared, and
-# one joined from arm64 alone would leave them without x64.
+# nodes) and compiler-x64 (x64 on x86_64), and pushed as <tag>-arm64 and <tag>-x64. The other jobs run on the build of
+# the node they get. The manifest job joins each pair under the unsuffixed tag, so `docker pull <image>:<tag>` picks by
+# host. A pull request joins nothing: the unsuffixed tags are shared.
 
 on:
   push:
     branches: [develop, main]
-  # A pull request builds for arm64 and times the workloads of validation/quick.txt; labelled ci:full it times them all.
+  # A pull request times the workloads of validation/quick.txt; labelled ci:full it times them all.
   # A pull request labelled ci:<suite> times only the labelled suites; adding or removing one of those labels reruns it.
   # ci:qwen3_8b_ops times the qwen3_8b suite's ops alone (its layers left out), as a dispatch's suites input can.
   # ci:layer_moe_ops times the layer suite's MoE ops that Qwen3-8B does not have (dispatch, combine, router_post).
@@ -138,10 +137,10 @@ jobs:
               "$IMAGE:${{ github.sha }}-arm64" python3 "$t" || exit 1
           done
 
-  # The same images for x64, which only the manifest waits for. Set the repository variable X64_BUILDS to off when the
-  # x86_64 nodes cannot run jobs: arm64 alone is then joined under the unsuffixed tags.
+  # The same images for x64. Set the repository variable X64_BUILDS to off when the x86_64 nodes cannot run jobs: every
+  # job then runs on arm64, which alone is joined under the unsuffixed tags.
   compiler-x64:
-    if: ${{ github.event_name != 'pull_request' && vars.X64_BUILDS != 'off' }}
+    if: ${{ vars.X64_BUILDS != 'off' && github.event.action != 'closed' && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["ci:full","ci:gemm","ci:vector","ci:attention","ci:layer","ci:qwen3_8b","ci:qwen3_8b_ops","ci:layer_moe_ops"]'), github.event.label.name)) }}
     environment: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/claude/') && 'probe' || '' }}
     runs-on: [self-hosted, slurm, med, x86_64]
     timeout-minutes: 600
@@ -152,7 +151,7 @@ jobs:
       - uses: ./.github/actions/stages
         with:
           arch: x64
-          push_also: ${{ !startsWith(github.ref, 'refs/heads/claude/') }}
+          push_also: ${{ github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/heads/claude/') }}
           token: ${{ secrets.GITHUB_TOKEN }}
 
   # One shard of one suite's report (validation/<suite>/simulate_shapes.py --shard K/N, the largest workloads spread
@@ -162,13 +161,15 @@ jobs:
   # suite's dispatch, combine and router_post ops). A pull
   # request reuses main's timing of every kernel whose timing key main's last run holds (--reuse, from the baseline).
   simulate:
-    needs: compiler
+    needs: [compiler, compiler-x64]
+    if: ${{ !cancelled() && needs.compiler.result == 'success' }}
     name: simulate ${{ matrix.suite }} ${{ matrix.k }}/${{ matrix.n }}
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.compiler.outputs.shards) }}
-    runs-on: [self-hosted, slurm, med, aarch64]
+    # any-arch: a Mac Studio node when one is free, else an x86_64 one. Without the x64 images, a Mac Studio node.
+    runs-on: ${{ fromJSON(needs.compiler-x64.result == 'success' && '["self-hosted", "slurm", "med", "any-arch"]' || '["self-hosted", "slurm", "med", "aarch64"]') }}
     timeout-minutes: 120
     permissions: {contents: read, packages: read, actions: read}
     env:
@@ -188,7 +189,9 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: pull
         shell: bash
-        run: docker pull "$IMAGE:${{ github.sha }}-arm64"
+        run: |
+          case $(uname -m) in aarch64) a=arm64 ;; *) a=x64 ;; esac
+          echo "IMAGE=$IMAGE:${{ github.sha }}-$a" >> "$GITHUB_ENV"; docker pull "$IMAGE:${{ github.sha }}-$a"
       - name: baseline
         if: github.event_name == 'pull_request'
         shell: bash
@@ -218,7 +221,7 @@ jobs:
           rm -rf out; mkdir -p out
           t0=$SECONDS
           docker run --rm --name "$CONTAINER" --cpus "$REPORT_JOBS" -u "$(id -u):$(id -g)" -e HOME=/tmp \
-            -v "$PWD/out:/out" "${mounts[@]}" -w /workspace/pytorchsim-triton-compiler "$IMAGE:${{ github.sha }}-arm64" \
+            -v "$PWD/out:/out" "${mounts[@]}" -w /workspace/pytorchsim-triton-compiler "$IMAGE" \
             python3 "validation/$d/simulate_shapes.py" --out /out --work /tmp/work --jobs "$REPORT_JOBS" \
               --timeout "${budget[$SUITE]:-900}" --target "$REPORT_TARGET" --shard "$SHARD" ${cap[$SUITE]} "${reuse[@]}" "${only[@]}"
           rc=$?
@@ -238,9 +241,9 @@ jobs:
   # Each suite's shards merged into one run's results (simulate_shapes --merge), then the reports, the error targets
   # and the uploads, each report set against the results main's last run left.
   report:
-    needs: [compiler, simulate]
+    needs: [compiler, compiler-x64, simulate]
     if: ${{ !cancelled() && needs.compiler.result == 'success' }}
-    runs-on: [self-hosted, slurm, med, aarch64]
+    runs-on: ${{ fromJSON(needs.compiler-x64.result == 'success' && '["self-hosted", "slurm", "med", "any-arch"]' || '["self-hosted", "slurm", "med", "aarch64"]') }}
     timeout-minutes: 30
     permissions: {contents: read, packages: read, actions: read, issues: write, pull-requests: write}
     env:
@@ -260,7 +263,9 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: pull
         shell: bash
-        run: docker pull "$IMAGE:${{ github.sha }}-arm64"
+        run: |
+          case $(uname -m) in aarch64) a=arm64 ;; *) a=x64 ;; esac
+          echo "IMAGE=$IMAGE:${{ github.sha }}-$a" >> "$GITHUB_ENV"; docker pull "$IMAGE:${{ github.sha }}-$a"
       - uses: actions/download-artifact@v4
         with:
           pattern: shard-*
@@ -278,7 +283,7 @@ jobs:
             if [ ${#parts[@]} = 0 ]; then echo "::warning::$s: no shard left results"; rc=1; continue; fi
             docker run --rm --name "$CONTAINER-$s-merge" -u "$(id -u):$(id -g)" -e HOME=/tmp \
               -v "$PWD/shards:/shards:ro" -v "$PWD/$s-validation:/out" -w /workspace/pytorchsim-triton-compiler \
-              "$IMAGE:${{ github.sha }}-arm64" python3 "validation/${dir[$s]:-$s}/simulate_shapes.py" --merge "${parts[@]}" --out /out \
+              "$IMAGE" python3 "validation/${dir[$s]:-$s}/simulate_shapes.py" --merge "${parts[@]}" --out /out \
               || { echo "::warning::$s: not every shard left results"; rc=1; }
             jq -r --arg s "$s" '[.shapes[].kernels[]?] | "\($s): \(map(select(.reused)) | length) of \(length) kernels reused the baseline timing"' \
               "$s-validation/results.json" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -307,7 +312,7 @@ jobs:
               cp "baseline/${dir[$r]:-$r}/results.json" "$r-validation/baseline.json"
             fi
             docker run --rm --name "$CONTAINER-$r-report" -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD/$r-validation:/out" \
-              -w /workspace/pytorchsim-triton-compiler "$IMAGE:${{ github.sha }}-arm64" \
+              -w /workspace/pytorchsim-triton-compiler "$IMAGE" \
               python3 "validation/${dir[$r]:-$r}/emit_report.py" --results /out/results.json --out /out "${base[@]}" \
                 --shapes /out/generated/shapes.csv --commit "$HEAD_SHA" --ref "$REF" \
                 --commit-url "${{ github.server_url }}/${{ github.repository }}/commit/$HEAD_SHA" \
@@ -468,8 +473,9 @@ jobs:
   # hold a line for every kernel and case (--all-recorded). The
   # report is uploaded whatever the verdict. Not a need of manifest: a red sweep does not hold back the image.
   kernels:
-    needs: compiler
-    runs-on: [self-hosted, slurm, med, aarch64]
+    needs: [compiler, compiler-x64]
+    if: ${{ !cancelled() && needs.compiler.result == 'success' }}
+    runs-on: ${{ fromJSON(needs.compiler-x64.result == 'success' && '["self-hosted", "slurm", "med", "any-arch"]' || '["self-hosted", "slurm", "med", "aarch64"]') }}
     timeout-minutes: 60
     permissions: {contents: read, packages: read}
     env:
@@ -482,7 +488,9 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: pull
         shell: bash
-        run: docker pull "$IMAGE:${{ github.sha }}-arm64"
+        run: |
+          case $(uname -m) in aarch64) a=arm64 ;; *) a=x64 ;; esac
+          echo "IMAGE=$IMAGE:${{ github.sha }}-$a" >> "$GITHUB_ENV"; docker pull "$IMAGE:${{ github.sha }}-$a"
       - name: run.py
         timeout-minutes: 45
         shell: bash
@@ -492,7 +500,7 @@ jobs:
           rm -rf out; mkdir -p out
           t0=$SECONDS
           docker run --rm --name "$CONTAINER" --cpus "$(nproc)" -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD/out:/out" \
-            -w /workspace/pytorchsim-triton-compiler "$IMAGE:${{ github.sha }}-arm64" \
+            -w /workspace/pytorchsim-triton-compiler "$IMAGE" \
             python3 tests/run.py -j "$(nproc)" --all-recorded --workdir /tmp/work -o /out/report.txt | tee out/run.txt
           rc=$?
           echo "tests/run.py exit $rc after $((SECONDS - t0)) s on $(hostname)"
