@@ -406,13 +406,13 @@ class BundleError(SystemExit):
     """The bundle cannot be timed here."""
 
 
-def load_bundle(bundle, suite, keys, out, rank=None, in_ci=None, pick=None):
+def load_bundle(bundle, suite, keys, out, rank=None, in_ci=None, pick=None, only=None):
     """The workloads of `suite` in the bundle at `bundle`, each with the spec of every kernel it launches and how
     often; OUT/shapes.csv lists them, OUT/externs.json the calls each one's manifest says Inductor left to aten (not
     simulated) and OUT/bundle.json is the bundle's own. Refused when the bundle's kernels were built under another
     torch than this one, which loads them. `rank` costs a workload (default: its sizes' product), which orders the
     pool and the shards; `in_ci(workload)` says whether --ci times it (default: all), `pick(workload)` whether
-    --where keeps it (default: all)."""
+    --where keeps it (default: all). With `only`, the workloads of these names are the set."""
     with open(os.path.join(bundle, "bundle.json")) as fh:
         meta = json.load(fh)
     here = importlib.metadata.version("torch")
@@ -421,7 +421,7 @@ def load_bundle(bundle, suite, keys, out, rank=None, in_ci=None, pick=None):
     os.makedirs(out, exist_ok=True)
     shutil.copyfile(os.path.join(bundle, "bundle.json"), os.path.join(out, "bundle.json"))
     shapes, externs = [], {}
-    for name in sorted(os.listdir(bundle)):
+    for name in sorted(only or os.listdir(bundle)):
         path = os.path.join(bundle, name, "manifest.json")
         if not os.path.isfile(path):
             continue
@@ -502,7 +502,7 @@ def main(here=HERE, keys=KEYS, doc=__doc__, rank=None, in_ci=None, own_kernels=N
     out = os.path.abspath(args.out)
     gen = os.path.join(out, "generated")
     shapes = load_bundle(os.path.abspath(args.bundle), os.path.basename(here), keys, gen, rank, in_ci,
-                         where(args.where, keys))
+                         where(args.where, keys), args.only)
     print(f"{len(shapes)} workloads in {args.bundle} -> {gen}", flush=True)
     if own_kernels:
         own_kernels(shapes, gen)
@@ -510,7 +510,6 @@ def main(here=HERE, keys=KEYS, doc=__doc__, rank=None, in_ci=None, own_kernels=N
         unknown = set(args.only) - {s["kernel"] for s in shapes}
         if unknown:
             raise SystemExit(f"not in the bundle: {', '.join(sorted(unknown))}")
-        shapes = [s for s in shapes if s["kernel"] in args.only]
     if args.where:
         shapes = [s for s in shapes if s["picked"]]
         print(f"--where {' '.join(args.where)}: {len(shapes)} shapes", flush=True)
