@@ -1,5 +1,5 @@
-"""A JSON spec, as the Triton backend's pytorchsim_spec option carries it: the graph's on_chip reaches
-the KernelSpec as the file form states them; a field JSON_FIELDS does not name, or a bad index, is refused.
+"""A JSON spec, as the Triton backend's pytorchsim_spec option carries it: each tensor's memory, sizes and strides reach
+its Arg; a field JSON_FIELDS or ARG_FIELDS does not name, or a tensor no slot of the scratchpad holds, is refused.
     python3 tests/passes/json_spec_cases.py        exit 0 iff every case holds"""
 import json
 import os
@@ -12,42 +12,52 @@ SIGNATURE = {"in_ptr0": "*i8", "in_ptr1": "*i8", "out_ptr0": "*i32", "xnumel": "
 ARGS = [{"role": "in", "shape": [64]}, {"role": "in", "shape": [64]}, {"role": "out", "shape": [64]}]
 
 
-def _json(**kw):
-    return json.dumps(dict(name="probe", signature=SIGNATURE, args=ARGS, grid=[1], **kw))
+def _json(first=None, **kw):
+    args = [dict(ARGS[0], **(first or {})), *ARGS[1:]]
+    return json.dumps(dict(name="probe", signature=SIGNATURE, args=args, grid=[1], **kw))
 
 
-def on_chip_reaches_the_spec_as_a_tuple():
-    spec = spec_from_json(_json(on_chip=[0, 2]))
-    assert spec.on_chip == (0, 2), spec.on_chip
-
-
-def a_spec_that_states_none_keeps_nothing_on_chip():
-    spec = spec_from_json(_json())
-    assert spec.on_chip == (), spec.on_chip
-
-
-def a_field_json_fields_does_not_name_is_refused():
+def _refused(text, said):
     try:
-        spec_from_json(_json(on_chip_args=[0]))
+        spec_from_json(text)
     except ValueError as e:
-        assert "on_chip_args" in str(e), e
+        assert said in str(e), e
         return
-    raise AssertionError("taken: on_chip_args")
+    raise AssertionError(f"taken: {text}")
 
 
-def an_index_past_the_arguments_is_refused():
-    try:
-        spec_from_json(_json(on_chip=[3]))
-    except ValueError as e:
-        assert "KernelSpec.on_chip" in str(e), e
-        return
-    raise AssertionError("taken: on_chip=[3]")
+def a_tensor_states_its_memory_sizes_and_strides():
+    x = spec_from_json(_json({"memory": "scratchpad", "sizes": [4, 16], "strides": [16, 1]})).args[0]
+    assert (x.memory, x.sizes, x.strides, x.shape) == ("scratchpad", (4, 16), (16, 1), (64,)), x
 
 
-CASES = [on_chip_reaches_the_spec_as_a_tuple,
-         a_spec_that_states_none_keeps_nothing_on_chip,
-         a_field_json_fields_does_not_name_is_refused,
-         an_index_past_the_arguments_is_refused]
+def a_tensor_that_states_none_is_a_row_of_its_storage_in_dram():
+    x = spec_from_json(_json()).args[0]
+    assert (x.memory, x.sizes, x.strides) == ("dram", (64,), (1,)), x
+
+
+def a_transposed_tensor_is_laid_out_by_the_dimension_that_steps_one():
+    at = spec_from_json(_json({"memory": "scratchpad", "sizes": [16, 4], "strides": [1, 16]})).args[0].layout(8)
+    assert (at.rows, at.columns, at.lane_rounds, at.padded_rows, at.rows_per_lane) == (4, 16, 2, 8, 16), at
+    assert at.position(16 + 9) == (1, 8 + 1), at.position(25)
+
+
+def a_field_no_table_names_is_refused():
+    _refused(_json(on_chip=[0]), "on_chip")
+    _refused(_json({"space": 1}), "space")
+
+
+def a_scratchpad_tensor_no_slot_holds_is_refused():
+    _refused(_json({"memory": "sram"}), "Arg.memory")
+    _refused(_json({"memory": "scratchpad", "sizes": [4, 8], "strides": [16, 1]}), "storage of 64")
+    _refused(_json({"memory": "scratchpad", "sizes": [4, 16], "strides": [32, 1]}), "not dense")
+
+
+CASES = [a_tensor_states_its_memory_sizes_and_strides,
+         a_tensor_that_states_none_is_a_row_of_its_storage_in_dram,
+         a_transposed_tensor_is_laid_out_by_the_dimension_that_steps_one,
+         a_field_no_table_names_is_refused,
+         a_scratchpad_tensor_no_slot_holds_is_refused]
 
 if __name__ == "__main__":
     failed = 0

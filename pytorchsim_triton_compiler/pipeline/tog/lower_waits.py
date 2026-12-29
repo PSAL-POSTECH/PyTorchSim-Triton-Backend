@@ -1,5 +1,5 @@
 """togsim-lower-waits: each wait on the loads of a semaphore as a togsim.memory_barrier; a store's wait, and
-the waits only an on-chip transfer or a fill chunk signals, are not lowered."""
+the waits only a fill chunk signals, are not lowered."""
 from ...dialect.pytorchsim import RECORD_TRANSFER, RECORD_WAIT, is_load, ops_named
 from ...support.ir_utils import const_int
 from ...dialect import togsim as ts

@@ -4,7 +4,7 @@ the pass that fits it (legalize-transfers) and the pass that writes it (tpu-lowe
 from collections import namedtuple
 
 from ..dialect.pytorchsim import Direction, delinearized_offset, direction_of, tile_shape, walked_shape
-from .bank_layout import bank_block_strides, bank_strides, in_scratchpad, is_uniform, row_major
+from .bank_layout import bank_block_strides, bank_strides, in_scratchpad, is_uniform
 from .ir_utils import elem_bytes, int_array, strides_and_offset
 
 
@@ -249,13 +249,13 @@ def one_lane_slot(shape4, named, op):
 
 
 def elem_offset(mtype, indices):
-    """(the offset `mtype` states, [(index, its row-major stride)] of each index that moves it) of
-    the element `indices` name: where a DMA end's address is taken. None when no offset is stated."""
+    """(the offset `mtype` states, None when only known at run time, [(index, its stride)] of each index that moves
+    it) of the element `indices` name: where a DMA end's address is taken. None when no strides are stated."""
     from mlir.ir import ShapedType
-    so = strides_and_offset(mtype)
-    if so is None or so[1] == ShapedType.get_dynamic_stride_or_offset():
+    so, dynamic = strides_and_offset(mtype), ShapedType.get_dynamic_stride_or_offset()
+    if so is None or dynamic in so[0]:
         return None
-    return so[1], [(i, st) for i, st in zip(indices, row_major(list(mtype.shape))) if st != 0]
+    return None if so[1] == dynamic else so[1], [(i, st) for i, st in zip(indices, so[0]) if st != 0]
 
 
 def sram_footprints(op, vectorlane, interval_of):
@@ -270,7 +270,7 @@ def sram_footprints(op, vectorlane, interval_of):
     dims = [LANE_STRIDE if i == d4.vsa else d for i, d in enumerate(d4.shape)]
     depth = block[d4.vsa] * LANE_STRIDE * (outer - 1) + sum(b * (d - 1) for b, d in zip(block, dims)) + 1
     at = elem_offset(tx.sram_ty, sidx)
-    reach = None if at is None else [(i, i) if isinstance(i, int) else interval_of(i)
+    reach = None if at is None or at[0] is None else [(i, i) if isinstance(i, int) else interval_of(i)
                                      for i, _ in at[1]]
     out = [(tx.sram, None if reach is None or None in reach else (
         at[0] + sum(min(a * s, b * s) for (a, b), (_, s) in zip(reach, at[1])),

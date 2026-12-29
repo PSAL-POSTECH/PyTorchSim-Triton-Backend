@@ -4,12 +4,13 @@ so bufferize may write where it reads (one-shot-bufferize's conflict analysis de
 the regions of loops and branches yield is given one tile each. Last, the static lifetimes of what it allocated
 are checked."""
 
-from ...dialect.pytorchsim import effects_on, view_root
+from ...dialect.pytorchsim import TransferOp, effects_on, view_root
 from ...support.bank_layout import SPAD_SPACE, in_scratchpad
 from ...support.ir_utils import (
     CONDITION_VALUES, DOT_OP, FOR_ARGS, FOR_INITS, funcs, get_condition_forwarded, indexing_maps, is_memref, is_view,
     iterator_types, view_source, name_of, op_of, operand_segments, parallel_iterator, producer,
     set_indexing_maps, unread_destinations, walk, writes_through_this_operand)
+from ...support.scratchpad_arguments import is_scratchpad_access
 
 TRANSFER = "pytorchsim.transfer"
 
@@ -102,11 +103,19 @@ def _get_candidates(op, slot, n_in, maps):
         v = op.operands[k]
         if v.type != out.type or maps[k] != maps[slot] or v in inits:
             continue
+        if _is_slot_read(v):
+            continue
         others = [op_of(u.owner) for u in v.uses if op_of(u.owner) != op]
         if not _is_last_read_here(v, op, others):
             continue
         ranked.append((bool(others), k))
     return [op.operands[k] for _, k in sorted(ranked)]
+
+
+def _is_slot_read(v):
+    """`v` is a tile of a scratchpad argument: a view of the slot, which only the argument's stores write."""
+    o = producer(v)
+    return name_of(o) == TransferOp.OPERATION_NAME and is_scratchpad_access(o)
 
 
 def _is_last_read_here(v, op, others):

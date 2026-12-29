@@ -1,5 +1,5 @@
-"""tts.{load,store,gather,scatter}, and loads and stores through a tile of pointers ->
-pytorchsim.transfer."""
+"""tts.{load,store,gather,scatter}, and loads and stores through a tile of pointers -> pytorchsim.transfer. One whose
+DRAM side is a scratchpad argument's slot stands for its access until pytorchsim-lower-scratchpad-accesses."""
 
 from collections import namedtuple
 
@@ -16,6 +16,8 @@ from ...support.tts_access import (
     GATHER_PTR_OP, KDYN, MAX_WRAP_CHUNKS, Fatal, build_select, get_base_offset, get_descriptor, get_dram_arg,
     get_dram_strides, get_flat_shape, get_gather_ptr_facts, get_mask_window, get_ptr_op, get_steps,
     is_buffer, split_access_operands, build_read_masked_offset)
+from ...contract.scratchpad import argument_symbol
+from ...support.scratchpad_arguments import ArgumentAccessRefused, scratchpad_arguments, slot_type
 
 FORBIDS = ("tts.*", "tt.*", "ttx.*")
 
@@ -38,7 +40,7 @@ class PointerTileUnconverted(Fatal, Refusal):
     reason = Reason.POINTER_TILE_UNCONVERTED
 
 
-def run(module, arg_numels=None, **opts):
+def run(module, arg_numels=None, lanes=None, **opts):
     """The table of contents, in the file's order: per function 1 tiles of pointers, 2 every access into a
     transfer, 3 the scalar pointers left. The masks are resolved by pytorchsim-resolve-masks before."""
     from mlir.ir import Location
@@ -50,9 +52,11 @@ def run(module, arg_numels=None, **opts):
     loc = Location.unknown()
     with loc:
         for func in funcs(module):
+            held = scratchpad_arguments(func, lanes)
             for dot in [o for o in walk(func.operation) if o.name == _DOT and len(o.results) == 1]:
                 _take_dot_operands(dot)
-            cx = _Ctx(func, arg_numels)
+            cx = _Ctx(func, arg_numels, held)
+            _declare_slots(module, cx, held)
             _rewrite_pointer_tiles(cx, func, loc)
             for op in _get_ordered_accesses(func):
                 _rewrite_access(cx, op)
@@ -67,9 +71,10 @@ def run(module, arg_numels=None, **opts):
 
 class _Ctx:
 
-    def __init__(self, func, arg_numels):
+    def __init__(self, func, arg_numels, held):
         from mlir.ir import IndexType, IntegerType
         self.arg_numels = arg_numels
+        self.held = held
         self.entry = func.operation.regions[0].blocks[0]
         self.block_args = list(self.entry.arguments)
         # A DRAM argument is numbered among the TENSORS, in `dram_arg`, `arg_numels` and TOGSim's
@@ -98,7 +103,7 @@ class _Ctx:
         return self._consts[v]
 
     def flat_view(self, memref_arg, arg_index):
-        """rank-1 memref<Nxelem> over the whole DRAM tensor."""
+        """rank-1 memref<Nxelem> over the whole DRAM tensor; a scratchpad argument's slot."""
         from mlir.ir import InsertionPoint, MemRefType, ShapedType
         from mlir.dialects import memref
         if arg_index in self._flats:
@@ -106,7 +111,8 @@ class _Ctx:
         numel = self.arg_numels[arg_index]
         elem = ShapedType(memref_arg.type).element_type
         with InsertionPoint.at_block_begin(self.entry):
-            v = memref.ReinterpretCastOp(
+            v = memref.GetGlobalOp(slot_type(self.held[arg_index], elem), argument_symbol(arg_index)).result \
+                if arg_index in self.held else memref.ReinterpretCastOp(
                 MemRefType.get([numel], elem), memref_arg, [], [], [],
                 static_offsets=[0], static_sizes=[numel],
                 static_strides=[1]).result
@@ -116,9 +122,10 @@ class _Ctx:
     def any_argument(self):
         """The DRAM operand a tile of pointers' transfer carries because the op needs one: the first
         argument's view."""
-        i, arg = next((i, a) for i, a in enumerate(self.block_args)
-                      if is_buffer(a.type))
-        return self.flat_view(arg, i)
+        i = next((i for i in range(len(self.tensor_args)) if i not in self.held), None)
+        if i is None:
+            raise ArgumentAccessRefused("a tile of pointers in a kernel whose tensors are all in the scratchpad")
+        return self.flat_view(self.tensor_args[i], i)
 
     def base_memref(self, base):
         """A pointer base -> the memref arg behind its unrealized_conversion_cast, and that arg's
@@ -217,6 +224,25 @@ class _Ctx:
         9/14)."""
         if tile is not None:
             self.staged[tile] = (scratchpad, tx)
+
+
+def _declare_slots(module, cx, held):
+    """The global of each scratchpad argument's slot, at the module's top."""
+    from mlir.ir import InsertionPoint, Operation, ShapedType, StringAttr, TypeAttr
+    for k, layout in held.items():
+        elem = ShapedType(cx.tensor_args[k].type).element_type
+        if elem_bits(elem) < 8:
+            raise ArgumentAccessRefused(f"scratchpad argument {k} is a tensor of {elem}, which no slot holds")
+        with InsertionPoint.at_block_begin(module.operation.regions[0].blocks[0]):
+            Operation.create("memref.global", results=[], operands=[], attributes={
+                "sym_name": StringAttr.get(argument_symbol(k)), "type": TypeAttr.get(slot_type(layout, elem))})
+
+
+def _refuse_scratchpad(cx, arg_index, form, op):
+    """Refuse `op`, which accesses argument `arg_index` in a `form` that is no view of a slot, when it is in the
+    scratchpad."""
+    if arg_index in cx.held:
+        raise ArgumentAccessRefused(f"scratchpad argument {arg_index} is accessed by {form}: {op}")
 
 
 def _rewrite_pointer_tiles(cx, func, loc):
@@ -964,6 +990,7 @@ def _rewrite_scalar(cx, access_op, is_gather):
             else access_op.operands[3])
 
     dram_arg, arg_index = cx.base_memref(access_op.operands[0])
+    _refuse_scratchpad(cx, arg_index, "a scalar read or write", access_op)
     from mlir.ir import ShapedType
     want = (access_op.results[0].type if is_gather
             else access_op.operands[2].type)
@@ -1120,6 +1147,11 @@ def _rewrite_into_transfer(cx, acc, dram_offset, dstride, index=None, ostride=No
     if floor is not None:
         bounded_dims, bounds = _build_floor_bounds(cx, bounded_dims, bounds, acc.sizes, floor, dram_offset)
     dstride, dyn_stride_axes, dyn_stride_ops = cx.stride_attrs(dstride)
+    for form, found in (("an index per element", index is not None), ("a wrapping or stepping address", cut),
+                        ("a stride known only at run time", dyn_stride_axes),
+                        ("an offset below the tensor", floor is not None)):
+        if found:
+            _refuse_scratchpad(cx, acc.arg_index, form, acc.op)
     scratchpad = _build_tile_buffer(acc.op, acc.kind, acc.sizes, acc.elem, value)
     attrs = cx.base_attrs(acc.kind, dstride, acc.arg_index)
     ostride_op = None
@@ -1226,6 +1258,7 @@ def _lower_ptr_to_int(cx, func):
             raise Fatal(f"a TENSOR tt.ptr_to_int outlived _rewrite_pointer_tiles, "
                          f"which dissolves those first: {op}")
         dram_arg, arg_index = cx.base_memref(op.operands[0])
+        _refuse_scratchpad(cx, arg_index, "its address", op)
         dram = cx.flat_view(dram_arg, arg_index)
         with InsertionPoint(op):
             base = memref.ExtractAlignedPointerAsIndexOp(dram).result

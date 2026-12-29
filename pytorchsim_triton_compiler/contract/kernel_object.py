@@ -7,7 +7,7 @@ from . import cp_model
 
 MANIFEST = "kernel.json"
 
-FORMAT = 17
+FORMAT = 18
 """The kernel.json format this compiler reads and writes: a manifest of another format is refused."""
 
 GATHER_POSITIONS = "gather_positions"
@@ -18,10 +18,6 @@ the tile (row-major over `dims`) sits at sum_k strides_k * i_k + offset_stride *
 rank-0 runtime attribute the run reads it from, or {scalar, casts}: the kernel's scalar argument of that name,
 its value the launch's (scalar_value), each through apply_casts. Not in the hashed runtime_attributes table: the records
 ELF writes the raw snapshot, and the TOGSim input step writes the positions (runtime/togsim_input.py)."""
-
-ON_CHIP = "on_chip"
-"""What the TOG takes the graph to keep in the scratchpad, {args}: KernelSpec.on_chip's arguments, which the TOG
-moves none of."""
 
 TOG_MASKED_ROWS = True
 """A tile graph is built for a transfer whose masked rows start where the program does (stop.TOG_MASK_START): what a
@@ -34,8 +30,8 @@ EXECUTABLES = ("elf", "host_binary")
 """The artifact a codegen's run makes for a device to launch: the RISC-V ELF, or the host codegen's native binary."""
 
 SCRATCHPAD = "scratchpad_bytes_per_lane"
-"""The ELF's .spad section, the bytes per lane its programs hold in the scratchpad at once: what every
-dispatch of the kernel's TOG states as its `.spad`."""
+"""The ELF's .spad section, the bytes per lane a program's own tiles take at once, without the scratchpad arguments,
+which the graph keeps: what every dispatch of the kernel's TOG states as its `.spad`."""
 
 MACHINE_CONFIG = "machine.yml"
 
@@ -263,8 +259,8 @@ def writable(manifest):
 
 
 def splittable(manifest):
-    """Whether the launch grid may be cut into ranges across processes."""
-    return not any(a["role"] == "inout" for a in manifest["args"])
+    """Whether the launch grid may be cut into ranges across processes: each writes a scratchpad argument back whole."""
+    return not any(a["role"] == "inout" or a["role"] == "out" and a["memory"] == "scratchpad" for a in manifest["args"])
 
 
 def disagreements(manifest, spec):
@@ -347,7 +343,8 @@ def describe(spec, subtarget, kernel_addr, artifacts, scratchpad_bytes_per_lane,
         "grid_bound": None if grid_bound is None else list(grid_bound),
         "target": dict(subtarget.as_dict(), name=subtarget.name, file=subtarget.file),
         "args": [{"name": a.name, "role": a.role, "dtype": a.dtype,
-                  "shape": list(a.shape)} for a in spec.args],
+                  "shape": list(a.shape), "memory": a.memory, "sizes": list(a.sizes),
+                  "strides": list(a.strides)} for a in spec.args],
         "scalars": scalar_entries(spec),
         "abi": {"parallel_axes": list(spec.parallel_axes),
                 "kernel_addr": list(kernel_addr)},
@@ -417,16 +414,6 @@ def gather_positions(entry, extents, rows, offset_stride):
     rows = np.asarray(rows, dtype=np.int64).reshape(math.prod(extents[:trips]), math.prod(row_shape))
     taken = rows[:, coords[axis]] if axis >= 0 else rows
     return list(extents[:trips]) + list(dims), (base[None, :] + offset_stride * taken).ravel()
-
-
-def on_chip(manifest):
-    """The manifest's ON_CHIP, nothing kept when it states none."""
-    return manifest.get(ON_CHIP) or {"args": []}
-
-
-def set_on_chip(manifest, args):
-    """State `args` as `manifest`'s ON_CHIP, replacing what a previous TOG stage stated."""
-    manifest[ON_CHIP] = {"args": list(args)}
 
 
 def add_artifact(manifest, kind, relpath):

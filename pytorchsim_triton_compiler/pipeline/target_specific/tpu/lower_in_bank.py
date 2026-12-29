@@ -70,6 +70,9 @@ def _get_loads_of_this_copy(op, dst):
     a trip ago, and one behind it what `op` wrote."""
     from ....dialect.pytorchsim import view_root
     from ....support.ir_utils import is_memref, reads_through_this_operand, writes_through_this_operand
+    from ....support.scratchpad_arguments import slot_of
+    if slot_of(dst) is not None:
+        return "the result is a scratchpad argument, which a later kernel reads"
     root = view_root(dst)
     uses, work = [], [root]
     while work:

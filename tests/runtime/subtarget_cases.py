@@ -12,14 +12,14 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from pytorchsim_triton_compiler.contract import kernel_object as ko  # noqa: E402
 from pytorchsim_triton_compiler.contract import target as _target  # noqa: E402
+from pytorchsim_triton_compiler.contract.kernel_spec import Arg  # noqa: E402
 
 V6E = "tpuv6e"
 
 
 def _spec():
     return types.SimpleNamespace(name="k", grid=(2,), extra={}, signature={"x": "*fp32"},
-                                 args=[types.SimpleNamespace(name="x", role="out", dtype="float32",
-                                                             shape=(4,))],
+                                 args=[Arg("x", "out", "float32", (4,))],
                                  parallel_axes=("x",))
 
 
@@ -114,7 +114,7 @@ def _manifest_states_the_machine_once():
         run = ko.run_options(back, d, config.COPROCESSOR_BUILD, got)
         yml = open(run["machine_config"]).read()
         machine_config = run["machine_config"].replace(d, "<d>")
-    ok = (got["format"] == ko.FORMAT == 17 and "run" not in got and back.file == t.file
+    ok = (got["format"] == ko.FORMAT == 18 and "run" not in got and back.file == t.file
           and "qemu_cpu" not in run
           and yml.splitlines()[0] == "isa: rv64gcv_zfh_zvfh_zvfbfmin"
           and f"vpu_vector_length_bits: {t.vlen_bits}" in yml.splitlines()

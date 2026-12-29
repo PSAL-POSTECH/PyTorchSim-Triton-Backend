@@ -15,8 +15,8 @@ WAIT = '"togsim.memory_barrier"({sem}) : (index) -> ()'
 READ = """"togsim.compute"() {{tile_id = 0 : i64, compute_type = 0 : i32, read_bufs = array<i64: {bufs}>,
           write_bufs = array<i64: 2>}} : () -> ()"""
 KERNEL = """
-module {{
-  func.func @kernel(%x: memref<*xf32>, %taken: i1) {{
+module attributes {{"ttg.threads-per-warp" = 128 : i32}} {{
+  func.func @kernel(%x: memref<*xf32>{held}, %taken: i1) {{
     %c0 = arith.constant 0 : index
     %c1 = arith.constant 1 : index
     %c4 = arith.constant 4 : index
@@ -27,7 +27,8 @@ module {{
   }}
 }}
 """
-LABELS = ["spad0", "spad1", "spad2", "spad3"]
+LABELS = ["spad0", "spad1", "spad2", "scratchpad_argument0"]
+HELD = """ {pytorchsim.memory = "scratchpad", pytorchsim.sizes = array<i64: 64>, pytorchsim.strides = array<i64: 1>}"""
 
 
 def _load(sem, buf, extent=None):
@@ -37,14 +38,14 @@ def _load(sem, buf, extent=None):
                        types="index, index, index")
 
 
-def _refusal(body, filled_outside=()):
+def _refusal(body, held=""):
     """What verify_reads refuses the kernel of `body` with, or None."""
     from mlir.ir import Module
-    module = Module.parse(KERNEL.format(body=body))
+    module = Module.parse(KERNEL.format(body=body, held=held))
     assert module.operation.verify()
     kernel = list(module.body.operations)[0]
     try:
-        verify_reads.run(module, SimpleNamespace(block=kernel.regions[0].blocks[0], on_chip_buffers=filled_outside,
+        verify_reads.run(module, SimpleNamespace(block=kernel.regions[0].blocks[0],
                                                  bufs=SimpleNamespace(labels=lambda: LABELS)))
     except RuntimeError as e:
         return str(e)
@@ -88,11 +89,11 @@ def a_fill_chunk_no_wait_covers_leaves_its_buffer_readable():
 
 
 def a_buffer_nothing_fills_is_read_only_when_the_graph_fills_it():
-    """Breaks if a read of a buffer no load or compute fills passes, or an on-chip argument's buffer is not taken
+    """Breaks if a read of a buffer no load or compute fills passes, or a scratchpad argument's slot is not taken
     for one."""
     why = _refusal(READ.format(bufs="3"))
-    assert why and "spad3" in why and "fills" in why, why
-    assert _refusal(READ.format(bufs="3"), filled_outside=[3]) is None
+    assert why and "scratchpad_argument0" in why and "fills" in why, why
+    assert _refusal(READ.format(bufs="3"), held=HELD) is None
 
 
 CASES = [loads_of_a_loop_waited_once_after_it_are_read_and_a_read_ahead_of_that_wait_is_refused,

@@ -2,7 +2,8 @@
 reads, on Triton with the pytorchsim extension plugged in (setup/triton.sh builds it). Each step's IR but the
 last is in passes/1-frontend/ as NN-<name>.mlir:
 
-  01-ttir         the Triton frontend, where an atomic is refused
+  01-ttir         the Triton frontend, where an atomic is refused, each scratchpad argument's memory, sizes and
+                  strides stated on the function (annotate_arguments)
   02-ttclean      the no-ops nothing below can parse erased, each tensor tt.assert made a scalar one (a plugin pass)
   03..06, then 1-frontend.mlir
                   STEPS: TTGIR with every layout decided, lowered to linalg/memref with every
@@ -11,6 +12,7 @@ last is in passes/1-frontend/ as NN-<name>.mlir:
 Frontend.run(ctx) is the stage. It runs this same file as a worker in a process of its own -- libtriton
 carries an MLIR of its own, and beside the bindings' one the dialect registries cross -- and then
 checks, on the bindings' side, that 06-linalg kept a layout on every tile."""
+import json
 import os
 import sys
 
@@ -59,6 +61,30 @@ def reduce_tensor_asserts(module, ctx):
     pm = ir.pass_manager(ctx)
     passes.plugin.reduce_tensor_assert(pm)
     pm.run(module, "reduce_tensor_assert")
+
+
+def argument_attributes(args):
+    """The attributes of each of `args`' parameter, "" for none: the memory, sizes and strides of one the scratchpad
+    holds, by which the layouts and every later stage lower its accesses. None on a target that is not the machine's
+    accelerator's: it has no scratchpad, and takes every tensor from the image a launch gives it."""
+    from ...contract import machine
+    from ...contract.kernel_spec import SCRATCHPAD
+    from ..target_specific import accelerator_target_name, target_name
+    subtarget = machine.subtarget()
+    if target_name(subtarget) != accelerator_target_name(subtarget):
+        return [""] * len(args)
+    ints = lambda v: "array<i64: %s>" % ", ".join(map(str, v)) if len(v) else "array<i64>"
+    return ["" if a.memory != SCRATCHPAD else '{pytorchsim.memory = "%s", pytorchsim.sizes = %s, '
+            "pytorchsim.strides = %s}" % (a.memory, ints(a.sizes), ints(a.strides)) for a in args]
+
+
+def annotate_arguments(module, ctx, stated):
+    """State `stated`, argument_attributes' answer, on the parameters of `module`'s function."""
+    from triton._C.libtriton import ir, passes
+    if any(stated):
+        pm = ir.pass_manager(ctx)
+        passes.plugin.annotate_arguments(pm, stated)
+        pm.run(module, "annotate_arguments")
 
 
 def refuse_atomics(module):
@@ -173,7 +199,7 @@ class Frontend(Stage):
         from ..stage import run_tool
         stop.clear(ctx.workdir)
         cmd = [sys.executable, os.path.abspath(__file__), ctx.kernel_path, machine.VECTORLANE_SIZE,
-               ctx.workdir, anchor_options()]
+               ctx.workdir, anchor_options(), json.dumps(argument_attributes(ctx.spec.args))]
         try:
             run_tool(ctx, "triton-compile", cmd, env=toolchain.triton_env())
         except StageError as e:
@@ -258,7 +284,6 @@ def _main(argv):
     from pytorchsim_triton_compiler.contract.kernel_spec import load_spec
 
     if argv[1] == "--count-ops":
-        import json
         from triton._C.libtriton import ir
         from triton.backends.compiler import GPUTarget
         from triton.compiler.compiler import make_backend
@@ -268,12 +293,13 @@ def _main(argv):
         print(json.dumps({path: op_counts(path, ctx) for path in argv[2:]}))
         return
 
-    kernel, lanes, workdir, anchor = argv[1], int(argv[2]), argv[3], argv[4]
+    kernel, lanes, workdir, anchor, stated = argv[1], int(argv[2]), argv[3], argv[4], json.loads(argv[5])
     ttir_path, clean_path = (os.path.join(workdir, a) for a in ARTIFACTS[:2])
     os.makedirs(os.path.join(workdir, PASS_DIR), exist_ok=True)
 
     print("[triton-compile] frontend", flush=True)
     module, ctx = emit_ttir(load_spec(kernel))
+    annotate_arguments(module, ctx, stated)
     with open(ttir_path, "w") as f:
         f.write(str(module))
     try:

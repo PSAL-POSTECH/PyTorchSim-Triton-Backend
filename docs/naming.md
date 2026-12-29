@@ -13,6 +13,7 @@ first, a term of our own only where no standard one exists. New code follows thi
 | A kernel block's value in the scratchpad | `tile` | -- |
 | The memory allocation holding a tile | `buffer` | -- |
 | A per-lane scratchpad partition | `bank` | -- |
+| A scratchpad argument's place in every lane's bank | `slot` | -- |
 | A one-bank tile every lane reads the same | `uniform` | `one_bank` |
 
 `tile` is the value, `buffer` the memory. `scratchpad` names the memory and its address space; `sram` is only

@@ -22,7 +22,8 @@ def _float8_has_a_size():
 
 def _manifest(grid, role="out"):
     return {"name": "k", "grid": [grid], "scalars": [], "abi": {"kernel_addr": [0, 4]},
-            "args": [{"name": "o", "role": role, "dtype": "uint8", "shape": [grid]}]}
+            "args": [{"name": "o", "role": role, "dtype": "uint8", "shape": [grid],
+                      "memory": "dram"}]}
 
 
 def _launch(grid, want_jobs, offset):

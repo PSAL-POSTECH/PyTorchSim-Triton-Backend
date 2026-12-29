@@ -574,7 +574,6 @@ class Ctx:
         self._ir, self._const, self._vlen = ir, const_int, vlen     # vlen: a call, the run's CORE vlen_bits
         self._subtarget = subtarget
         self._once, self._read = {}, None
-        self.on_chip = frozenset()      # (argument, 'in' | 'out') of the transfers kept_on_chip names
 
     @property
     def vlen_bits(self):
@@ -632,16 +631,6 @@ class Ctx:
     def is_load(self, op):
         from .....dialect.pytorchsim import is_load
         return is_load(op)
-
-    def kept_on_chip(self, op):
-        """Whether `op` is a transfer of an argument the graph keeps in the scratchpad and charges nothing for
-        (KernelSpec.residents, cost FREE, in the transfer's direction): its data is where the kernel reads or
-        leaves it already, the TOG leaves the transfer out (KernelSpec.left_out) and no engine does any work for
-        it. The pairs are the run's (scheduler.run, from the compile's `residents`); none stated: no transfer is."""
-        if not self.on_chip or op.name != "pytorchsim.transfer" or "dram_arg" not in op.attributes:
-            return False
-        arg = self._ir.IntegerAttr(op.attributes["dram_arg"]).value
-        return (arg, "in" if self.is_load(op) else "out") in self.on_chip
 
     def registers(self, value):
         """The vector registers a value spans."""
@@ -2853,13 +2842,8 @@ class Sched:
             m["noinst"][i] = noinst and not settles
             m["const"][i] = noinst and bare and t.nothing and t.life is None
             m["cls"][i], m["mops"][i], m["lat"][i] = cls, k, lat
-            # A transfer of an argument the graph keeps on chip at no charge (Ctx.kept_on_chip) is no async op of
-            # the order: no engine works for it and the TOG holds no transfer there, so nothing waits for it. It stays
-            # an op of one slot with its dependences as they are -- what writes the buffer it reads comes before it,
-            # what writes that buffer again after it -- as edges of order.
-            free = ar and self.ctx.kept_on_chip(o)
-            m["role"][i], m["asyn"][i] = (r[0], r[1]) if r else None, ar and not free
-            m["async_lat"][i] = ceil(self.async_latency(o)) if (ar and not free) else 0
+            m["role"][i], m["asyn"][i] = (r[0], r[1]) if r else None, ar
+            m["async_lat"][i] = ceil(self.async_latency(o)) if ar else 0
             m["push_delay"][i] = max(ceil(stp["delay"]), use_cycles(unit, stp)) if (r and r[1] == "push") else 0
             m["holds"][i] = [(k_, c_, a_) for k_, c_, a_ in held]
             m["ahead"][i] = int(stp["ahead"]) if (r and stp["interval"]) else 0
@@ -3273,7 +3257,6 @@ def run(module, subtarget, report, **kw):
     load_units(machine_units(subtarget.accel))
     s = Sched(subtarget, report)
     s.noalias = frozenset(kw.get("noalias_args") or ())
-    s.ctx.on_chip = frozenset((r.arg, r.dir) for r in (kw.get("residents") or ()) if r.cost == "free")
     from ....common import pytorchsim_extern_to_vcix as ext
     calls = [o for o in s.u.walk(module.operation) if o.name == ext.VcixOp.OPERATION_NAME]
     if calls:

@@ -391,6 +391,8 @@ def _rewrite_signature(kernel, ctx):
         block.erase_argument(i)
     kern = _type(ctx, "togsim::Kernel&")
     block.add_argument(kern, ir.Location.unknown(ctx))
+    if "arg_attrs" in kernel.operation.attributes:
+        del kernel.operation.attributes["arg_attrs"]
     kernel.operation.attributes["function_type"] = ir.TypeAttr.get(ir.FunctionType.get([kern], []))
     kernel.operation.attributes["sym_name"] = ir.StringAttr.get(ENTRY)
     kernel.operation.attributes["sym_visibility"] = ir.StringAttr.get("private")
