@@ -10,6 +10,7 @@ from ...support.ir_utils import elem_bytes, funcs, op_of, producer, strides_and_
 from ...support.descriptor import sram_footprints
 from ...support.liveness import interval, known_of
 from ...support.passes import pass_name
+from ...support.scratchpad_arguments import argument_slots, slot_of
 
 NAME = pass_name(__name__)
 MARKERS = (StridedLoadOp.OPERATION_NAME, StridedStoreOp.OPERATION_NAME)
@@ -41,14 +42,14 @@ def audit(module, vectorlane):
     """(checked, unknown, outside) over every access of a scratchpad buffer in `module`: how many are
     proven inside, (op, what) of each whose range is not static, (op, what, lo, hi, slot) of each
     proven to leave its slot."""
-    checked, unknown, outside = 0, [], []
+    checked, unknown, outside, arguments = 0, [], [], argument_slots(module)
     for func in funcs(module):
         known, slots = Ranges(func), {}         # buffer -> its slot's bytes, None where it is no allocation
         for op in ops_that(func, "TAKES_SCRATCHPAD"):
             for what, v, span in _accesses(op, known, vectorlane):
                 root = view_root(v)
                 if root not in slots:
-                    slots[root] = _slot_bytes(root, vectorlane) if _is_allocated(root) else None
+                    slots[root] = _slot_bytes(root, vectorlane, arguments)
                 slot = slots[root]
                 if span is None or slot is None:
                     unknown.append((op, what))
@@ -95,10 +96,15 @@ def _elem(v):
     return MemRefType(v.type).element_type
 
 
-def _slot_bytes(root, vectorlane):
-    """One lane's share of `root` as .spad reserves it: need_per_lane, the one definition."""
+def _slot_bytes(root, vectorlane, arguments):
+    """One lane's share of `root` as .spad reserves it: need_per_lane, the one definition, or what the layout in
+    `arguments` of a scratchpad argument's slot takes; None where it is neither."""
     from mlir.ir import MemRefType
     mt = MemRefType(root.type)
+    if slot_of(root) in arguments:
+        return arguments[slot_of(root)].rows_per_lane * elem_bytes(mt.element_type)
+    if not _is_allocated(root):
+        return None
     numel = 1
     for d in mt.shape:
         numel *= d
