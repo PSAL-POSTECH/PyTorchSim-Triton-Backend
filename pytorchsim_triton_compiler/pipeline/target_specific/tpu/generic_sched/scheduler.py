@@ -27,7 +27,7 @@ live vector registers and the current vtype.
 
 The code it takes is lowered mechanically (each push popped right behind it: lower_dot's lag 1,
 schedule_vpu_stream and lower_xlu_moves told so by the machine's compiler.unit_scheduler). Loops of constant trip
-count that drive a unit are pipelined (kept, retimed) or unrolled, and the unit ops' order is their unit's declared
+count that drive a unit are unrolled, and the unit ops' order is their unit's declared
 cells (of a FIFO unit: pushes keep their order, pops keep theirs) and pairing (a pop follows the pushes whose results it
 takes: Sched.pair), and a unit is never asked to hold more than its declared budget.
 
@@ -44,8 +44,8 @@ from .....contract.stop import Reason, Refusal
 from .....dialect.pytorchsim import native, ops_that
 from .encoding import FIELDS, Encoding, decoded, encoding, find, name_of, values_of
 from . import split_groups
-from .issue_slots import ARITHMETIC, LOADS, STORES, UNIT_SLOT_KEYS, issue_lmul, issue_slot
-from .order import SEMAPHORE, STATE_CELL, UNIT, Effects, graph, in_flight_conflicts, merged
+from .issue_slots import ARITHMETIC, LOADS, STORES, UNIT_SLOT_KEYS, issue_slot
+from .order import SEMAPHORE, STATE_CELL, UNIT, Effects, graph, in_flight_conflicts
 
 LOG = logging.getLogger(__name__)
 
@@ -53,7 +53,7 @@ DUMP_ENV = "PYTORCHSIM_UNIT_SCHED_DUMP"
 # Set (to anything): a placed order that fails the final check stops the compile (tests), instead of program order
 # being put back (Sched.run).
 STRICT_ENV = "PYTORCHSIM_UNIT_SCHED_STRICT"
-# Set (to anything): a measurement baseline -- no block is placed and no loop retimed (pipelining, carrying), so every
+# Set (to anything): a measurement baseline -- no block is placed, so every
 # unit op stays in the order the mechanical lowering wrote (each pop right behind its push); unrolling, the clock,
 # verify and the spill feedback run as usual. Decides nothing otherwise.
 PROGRAM_ENV = "PYTORCHSIM_UNIT_SCHED_PROGRAM_ORDER"
@@ -814,9 +814,7 @@ OPAQUE_DOC = (
     "any ordinary op (Sched.cost: CORE vector_op with a vector result, else scalar_op -- the same convention, no "
     "constant of its own), and waits for no result of it; the dump marks it, and a region op that holds one "
     "(\"opaque\"), the block report counts them (blocks[].opaque_ops) and a block that holds one has no lower bound. "
-    "Loops: one that holds it is neither pipelined nor carried (Sched.transform, before any plan: retiming moves "
-    "pops and pushes across trips, which an op of unknown unit state forbids); unrolling keeps program order and is "
-    "allowed. "
+    "Loops: one that holds it is unrolled, which keeps program order. "
     "Reported: each run's model lists the opaque ops by instruction and count (\"opaque\"), and the compile log "
     "names them. It is taken in the order the kernel wrote it: a kernel whose own order cannot finish (a unit "
     "waiting for ever) is not refused at compile time, it hangs as written.")
@@ -828,10 +826,6 @@ ACCUMULATES = {"arith.addi": "addi", "arith.mulf": "mulf", "arith.andi": "and", 
                "arith.xori": "xor", "arith.maximumf": "maxf", "arith.maxnumf": "maxf", "arith.minimumf": "minf",
                "arith.minnumf": "minf"}
 SCALAR_ACCUMULATES = {"arith.muli": "muli"}
-
-class Transformed(RuntimeError):
-    """A failure after a loop transformation started to change the IR: never a skip, the compile must stop."""
-
 
 class Refused(RuntimeError, Refusal):
     """The scheduler refuses the kernel: its code, in program order, asks a declared unit for what it cannot do or
@@ -848,15 +842,6 @@ class Problem(str):
         p = super().__new__(cls, text)
         p.kind = kind
         return p
-
-
-class Outcome(str):
-    """What a loop transformation did (Sched.transform): its note, and whether it changed the loop (applied)."""
-
-    def __new__(cls, applied, text):
-        o = super().__new__(cls, text)
-        o.applied = applied
-        return o
 
 
 class State:
@@ -913,11 +898,6 @@ def _fact(f):
 
 
 class Sched:
-    # Fixed limits of the search (implementation limits, not timing values): the most ops a loop's unrolled body
-    # may hold (a longer loop is unrolled in part), the most a pop-first loop's lag is of its trips (trips // KEEP_DIV).
-    UNROLL_MAX = 6000
-    KEEP_DIV = 4
-
     def __init__(self, subtarget, report):
         import mlir.ir as ir
         from .....support import ir_utils
@@ -950,7 +930,6 @@ class Sched:
         self.bind_seen = None                           # op -> the binds program order gives it (entry_states; verify)
         self.entry_sm = {}                              # block -> the distinct unit states it is entered with
         self.unit_now = {}
-        self.piped = []
         self.report = report
         self.done_blocks = set()
         self.blocks = []
@@ -1265,11 +1244,6 @@ class Sched:
                 vt = v
         return n
 
-    def span(self, ops):
-        """Clock steps a straight run of `ops` takes on the core, unit waits left out: the pipelining lag's time
-        of one trip: the sum of the costs."""
-        return sum(self.cost(o) for o in ops)
-
     # ---- the interpreter of the unit declarations (UNITS): the only place the body reads them ----------------
     def start_state(self, unit):
         """The unit's state when the kernel starts (declared "start")."""
@@ -1351,7 +1325,7 @@ class Sched:
     def alone(self, op, r):
         """The op's Step in the unit's starting state, with no token: what a push gives the unit whatever came
         before it (its amounts, its delay) for the questions that are not asked in a state (sizes, capacity in
-        pushes, a loop's lag). (Not kept: ops are cloned and erased while the pass runs.)"""
+        pushes). (Not kept: ops are cloned and erased while the pass runs.)"""
         return self.step(op, r, self.start_state(r[0]))
 
     def deltas(self, r, stp):
@@ -1429,20 +1403,6 @@ class Sched:
                              "has no answer (a producing push must add to a resource)" % (unit, op_key(op)))
         return max(1, int(min(self.budget(unit, res) // d for res, d in adds)))
 
-    def trips_held(self, unit, pushes, ahead):
-        """How many trips' pushes (`pushes`: the unit's push ops of one trip) the unit holds at once: over the
-        resources they add to, the budget -- less `ahead` of the trip's largest single push, already in the unit
-        when a trip starts -- over what one trip adds."""
-        total, single = {}, {}
-        for o in pushes:
-            for _, res, d in self.amount(o, role_of(o)):
-                if d > 0:
-                    total[res] = total.get(res, 0) + d
-                    single[res] = max(single.get(res, 0), d)
-        if not total:
-            raise ValueError("generic_sched: unit %r: the trip's pushes add to no resource" % unit)
-        return int(min((self.budget(unit, res) - ahead * single[res]) // a for res, a in total.items()))
-
     def scan_pushes(self, module):
         """(unit, resource) -> the sorted amounts the function's pushes add to it, alone (reported); and, in
         op_sizes, every amount any op of the function moves of it, a push's addition or a pop's taking (what a
@@ -1497,7 +1457,7 @@ class Sched:
     # ---- the clock ----------------------------------------------------------------------------
     def advance(self, op, st, pops=None, paired=False, after=None):
         """The clock (and the units' running state) over one op issued now. A push: `pops` None -- code whose
-        pushes and pops this pass has not paired (a kept loop, a later trip, an order it only times) -- its Step's
+        pushes and pops this pass has not paired (a later trip, an order it only times) -- its Step's
         `made` results enter the unit's ready FIFO; else the `pops` schedule() states: the results no pop of its
         block takes. When its results are ready is stated (push_ready). A pop waits for
         the head of that FIFO: unpaired, for its Step's `takes` entries; paired (schedule), for one when its Step
@@ -1575,17 +1535,11 @@ class Sched:
             return
         if len(op.regions):
             trips = (self.u.trip_count(op) or 1) if op.name == "affine.for" else 1
-            kept = self.is_kept(op)
             st.loop += trips > 1
             for region in op.regions:
                 for block in region.blocks:
                     for _ in range(trips):
-                        if kept:
-                            # a pipelined loop's body stays as retimed: only its time is counted
-                            for o in [x.operation for x in block.operations]:
-                                self.advance(o, st)
-                        else:
-                            self.block(block, st)
+                        self.block(block, st)
             st.loop -= trips > 1
             return
         vt = self.vtype(op)
@@ -1665,22 +1619,12 @@ class Sched:
             self.advance(o, st)
 
     # ---- unrolling ----------------------------------------------------------------------------
-    def unrolled_ops(self, loop):
-        """The ops `loop` holds unrolled whole (UNROLL_MAX), 0 when its trips are not known. One that carries a sum
-        through a unit counts at the widest group: lower_math.carried_lmul gives it more trips for the same elements,
-        each on what the vector ALU takes in a cycle."""
-        ops, widest = self.u.walk(loop), self.max_group
-        carried = max((self.group_regs((self.vec(r.type) or (0, 0))[1]) for r in loop.results), default=0)
-        narrowed = carried == issue_lmul(self.issue, ARITHMETIC) and any(role_of(o) for o in ops)
-        return (self.u.trip_count(loop) or 0) * len(ops) * (carried if narrowed else widest) // widest
-
     def unroll_all(self, module):
         """Every constant-trip affine.for of a function that drives a unit, whose ops are the block's then, placed
         with the rest instead of standing as one region in it -- innermost first, replaced by its trips: one that
-        holds a unit's instruction, and one that holds none when
-        all its ops touch is buffers they name (order.py): one that signals or waits on a semaphore or records a
-        runtime attribute stays, as the loops of the kernel's transfers do
-        (schedule_unit_instructions._open_single_trips). An innermost one too long for that is unrolled in part."""
+        holds a unit's instruction, and one that holds none when all its ops touch is buffers they name (order.py): one
+        that signals or waits on a semaphore or records a runtime attribute stays, as the loops of the kernel's
+        transfers do (schedule_unit_instructions._open_single_trips)."""
         u = self.u
         n = 0
 
@@ -1691,19 +1635,13 @@ class Sched:
             t = self.effects.touches(o)
             return t.unknown is None and not t.keyed
 
-        def fits(o):
-            return 0 < self.unrolled_ops(o) <= self.UNROLL_MAX
-
         def opens(o):
-            return not self.is_kept(o) and (any(unit(x) for x in u.walk(o)) or plain(o))
-
-        def loops():
-            return [o for f in driven for o in u.walk(f) if o.name == "affine.for"]
+            return u.trip_count(o) and (any(unit(x) for x in u.walk(o)) or plain(o))
         driven = [f for f in u.walk(module.operation) if f.name == "func.func" and any(unit(x) for x in u.walk(f))]
         while True:
             inner, around = [], set()       # around: the ops a loop of `inner` is under
-            for o in reversed(loops()):
-                if o in around or not fits(o) or not opens(o):
+            for o in reversed([o for f in driven for o in u.walk(f) if o.name == "affine.for"]):
+                if o in around or not opens(o):
                     continue
                 inner.append(o)
                 up = o.parent
@@ -1711,69 +1649,12 @@ class Sched:
                     around.add(getattr(up, "operation", up))
                     up = up.parent
             if not inner:
-                innermost = [o for o in loops() if not any(x.name == "affine.for" for x in u.walk(o) if x != o)]
-                return n + sum(self.unroll_in_part(o) for o in innermost if opens(o))
+                return n
             for loop in reversed(inner):
                 self.unroll(loop)
                 n += 1
 
-    # ---- software pipelining that keeps the loop -----------------------------------------------
-    KEPT = "pytorchsim.unit_pipelined"
-
-    def is_kept(self, o):
-        return o.name == "affine.for" and self.KEPT in o.attributes
-
-    def pipeline_all(self, module):
-        """Innermost constant-trip loops that drive one unit and change vtype in their body:
-        retimed in place -- the pop side of iteration i runs in iteration i + L -- and kept as loops."""
-        u = self.u
-        done = 0
-        self._retimed, self._entered = module, None
-        for o in list(u.walk(module.operation)):
-            if o.name != "affine.for" or self.is_kept(o):
-                continue
-            if any(x.name == "affine.for" for x in u.walk(o) if x != o):
-                continue
-            if not any(role_of(x) for x in u.walk(o)):
-                continue
-            why = self.transform(o, self.pipeline_plan, self.pipeline_apply, "skip", "pipelining")
-            self.piped.append(why)
-            done += why.applied
-        return done
-
-    def transform(self, loop, plan_of, apply, skip, what):
-        """analyse -> decide -> mutate. `plan_of` only reads the IR: whatever it refuses, and whatever goes wrong
-        in it, is a skip with its reason (the loop is as it was). `apply` changes the IR and checks nothing:
-        a failure there leaves the loop half changed, so it stops the compile. A loop that holds an opaque op
-        (OPAQUE_DOC) is left alone before any plan: retiming moves pops and pushes across trips, which an op of
-        unknown unit state forbids."""
-        opaque = sorted({op_key(o) for o in self.u.walk(loop) if self.opaque(o)})
-        if opaque:
-            return Outcome(False, "%s: the body holds opaque op(s) (no unit of this run declares them): %s"
-                           % (skip, ", ".join(opaque[:6])))
-        try:
-            plan = plan_of(loop)
-        except Exception:
-            import traceback
-            return Outcome(False, "%s: the analysis failed, nothing was changed: %s"
-                           % (skip, traceback.format_exc()[-400:]))
-        if isinstance(plan, str):
-            return Outcome(False, plan)
-        try:
-            return Outcome(True, apply(plan))
-        except Exception as e:
-            raise Transformed("generic_sched: %s failed after it started to change the loop (%s: %s)"
-                              % (what, type(e).__name__, e)) from e
-
-    # ---- what a loop transformation may assume of an op: what it touches (order.py), nothing else ------------
-    def body_touches(self, ops):
-        """(the Touch of every op of a loop body, None) or (None, the reason the loop cannot be transformed)."""
-        touch = self.effects.settled(ops)
-        unknown = sorted({"%s (%s)" % (op_key(o), t.unknown) for o, t in zip(ops, touch) if t.unknown is not None})
-        if unknown:
-            return None, "the body holds op(s) whose effects are not known: %s" % ", ".join(unknown[:6])
-        return touch, None
-
+    # ---- which buffers may name the same memory ------------------------------------------------
     def is_fresh(self, root):
         if root not in self._fresh:
             self._fresh[root] = bool(_is_fresh(root))
@@ -1827,446 +1708,6 @@ class Sched:
         from .....support.tts_access import is_buffer
         args = list(root.owner.arguments)
         return [a for a in args if is_buffer(a.type)].index(root)
-
-    def retime_refusal(self, ops, touch, late, needed, carried=False):
-        """Why a loop body split into an early (push) side and a late (pop) side may not be retimed; None when it
-        may. The one check of pipelining and carrying of what the ops touch besides their units (`touch`: the units'
-        part is retime_breaks').
-        `needed`: the early ops the late side reads, which run AGAIN (as copies) when the late side runs.
-        Pipelining: the late side of a trip runs after the early side of LATER trips. How accesses
-          of different trips lie is not analysed, so buffers are compared whole (by root).
-        Carrying (`carried`): the late side only moves behind the rest of its own trip's early side. That order is
-          the block's graph's (the late side is closed under it); what is left to check is a copy: it reads again
-          after the early ops that followed the original in the trip, so none of those may conflict with it, asked of
-          the two ops themselves (order.Effects.conflict) -- a write the graph orders behind the read through a third
-          op has no edge of its own."""
-        def names(t, writes):
-            return sorted({str(a.root)[:60].replace("\n", " ") for a in t.mem if a.writes == writes})
-        early = [i for i in range(len(ops)) if i not in late]
-        conflict = self.effects.conflict
-        first, second = merged([touch[i] for i in early]), merged([touch[i] for i in sorted(late)])
-        if not carried and conflict(first, second, ranges=False):
-            return ("the push side and the pop side share a buffer one of them writes, or a semaphore or record "
-                    "[push reads %s | pop writes %s | pop reads %s]" % (
-                        names(first, False)[:3], names(second, True)[:3], names(second, False)[:3]))
-        for i in sorted(needed):
-            t = touch[i]
-            if t.keyed or any(a.writes for a in t.mem):
-                return ("the pop side reads %s of the push side, which cannot run twice (it writes, or changes a "
-                        "unit's state, a semaphore or a record)" % op_key(ops[i]))
-            if not t.mem:
-                continue
-            if not carried:
-                if conflict(t, first, ranges=False):
-                    return ("the pop side reads %s of the push side again in a later trip, from a buffer the push side "
-                            "writes (%s)" % (op_key(ops[i]), names(t, False)[:2]))
-                continue
-            for j in early:
-                if j > i and conflict(t, touch[j]):
-                    return ("the pop side reads %s (op %d) of the push side again at the next trip's start, after %s (op %d) "
-                            "of its own trip, which may write what it reads (%s)" % (
-                                op_key(ops[i]), i, op_key(ops[j]), j, names(t, False)[:2]))
-        return None
-
-    def op_after(self, loop):
-        """The op right behind `loop` in its block (None at the block's end)."""
-        nxt, seen = None, False
-        for x in loop.block.operations:
-            if seen:
-                nxt = x.operation
-                break
-            if x.operation == loop:
-                seen = True
-        return nxt
-
-    def trip_steps(self, ops, unit):
-        """The Steps of one trip of a loop body's unit ops in program order, from the unit's starting state:
-        what a push makes (results, delay) as the loop itself issues it."""
-        states = {unit: self.start_state(unit)}
-        steps = {}
-
-        def seen(i, o, r, stp):
-            steps[i] = stp
-        self.run_unit_ops(ops, states, on_step=seen)
-        return steps
-
-    def retime_breaks(self, ops, unit, trips, order):
-        """Why a retimed order of a loop's unit ops changes what they do with the unit's data, or None. `order`:
-        [(trip, op index)] of the unit ops as the retimed code issues them; the program order is trip after trip.
-        Both are issued on the unit's state machine from its starting state, and every op's bind (and the absence
-        of a fault) must be the same in both."""
-        idx = [i for i, o in enumerate(ops) if role_of(o) and not len(o.regions)]
-
-        def run(seq):
-            # a fault is recorded like a bind: the starting state is not the loop's entry state (a pop-first body
-            # takes, in its first trip, what came before the loop), so what counts is that both orders agree
-            state, out = self.start_state(unit), {}
-            for t_, i in seq:
-                stp = self.step(ops[i], role_of(ops[i]), state)
-                out[(t_, i)] = (stp["bind"], bool(stp["fault"]))
-                state = stp["state"]
-            return out
-        prog = run([(t_, i) for t_ in range(trips) for i in idx])
-        got = run([x for x in order if x[1] in idx])
-        for k_, b_ in prog.items():
-            if got.get(k_, b_) != b_:
-                return "%s of trip %d does %r (bind, fault) with the unit's data where program order does %r" % (
-                    op_key(ops[k_[1]]), k_[0], got[k_], b_)
-        return None
-
-    def entered_with(self, body):
-        """({(unit, resource): the most held}, the units' states) as the loop of `body` is entered, from the walk of the
-        module's program order. Read once a stage, when a plan first asks: a retimed loop leaves the units as it did,
-        so what the other loops are entered with stays."""
-        if self._entered is None:
-            entries, self.entry_sm, self.bind_seen = {}, {}, None
-            self.verify(self._retimed, entries)
-            self._entered = {b: (most, self.entry_sm[b][0]) for b, (_, most) in entries.items()}
-        return self._entered[body]
-
-    def fits(self, body, ops, order):
-        """Whether the units hold what `order` ([(trip, op index)], as retime_breaks takes it) puts in them, from what
-        they hold as the loop is entered: the code ahead of a loop may have filled them already (a matrix product's
-        first inputs go in before its loop)."""
-        most, states = self.entered_with(body)
-        held, states = dict(most), dict(states)
-        for _, i in order:
-            r = role_of(ops[i])
-            if not r:
-                continue
-            u_ = r[0]
-            stp = self.step(ops[i], r, states[u_] if u_ in states else self.start_state(u_))
-            states[u_] = stp["state"]
-            for _, h_, d_ in self.deltas(r, stp):
-                held[(u_, h_)] = held.get((u_, h_), 0) + d_
-                if d_ > 0 and held[(u_, h_)] > self.budget(u_, h_) + 1e-9:
-                    return False
-        return True
-
-    def pipeline_plan(self, loop):
-        """Reads only. A string: why this loop is left alone. A dict: everything pipeline_apply needs."""
-        ir, u = self.ir, self.u
-        first, last, step = u.loop_bounds(loop)
-        trips = u.trip_count(loop)
-        if not trips or trips < 3:
-            return "skip: fewer than 3 trips"
-        body = loop.regions[0].blocks[0]
-        ops = [o.operation for o in body.operations]
-        term, ops = ops[-1], ops[:-1]
-        if any(len(o.regions) for o in ops):
-            return "skip: nested regions"
-        iv, carried = body.arguments[0], list(body.arguments[1:])
-        roles = [(i, role_of(o)) for i, o in enumerate(ops) if role_of(o)]
-        units = {r[0] for _, r in roles}
-        if len(units) != 1:
-            return "skip: not exactly one unit"
-        unit = units.pop()
-        if any(r[1] == "sync" for _, r in roles):
-            return "skip: a sync op in the body (retiming moves pops past it; not done)"
-        pushes = [i for i, r in roles if r[1] == "push"]
-        pops = [i for i, r in roles if r[1] == "pop"]
-        if not pushes or not pops:
-            return "skip: no push or no pop"
-        # Two shapes from mechanical lowering: push then its pop in one iteration, or (already one behind) the
-        # pop of the push before, then the next push. Either way every pop moves back by the same number of
-        # iterations, so pushes keep their order and pops keep theirs.
-        push_first = max(pushes) < min(pops)
-        vts = {self.vtype(o) for o in ops} - {None}
-        too_big = self.unrolled_ops(loop) > self.UNROLL_MAX
-        from . import critical
-        if (not too_big and self.policy == "critical"
-                and critical.settings(self.subtarget.critical_scheduler)["unit_loops_unrolled"]):
-            return "skip: unit_loops_unrolled (unrolled instead)"
-        if len(vts) < 2 and not too_big:
-            return "skip: one vtype (unrolled instead)"
-        # a small loop already one behind: worth keeping only if its body changes vtype (unrolled, every change is
-        # paid in full) and it runs long enough for the steady trips to outweigh the unrolled head and tail
-        if not push_first and not too_big:
-            return "skip: pop-first and small (unrolled instead)"
-        touch, why = self.body_touches(ops)
-        if why:
-            return "skip: " + why
-        # B: the pops and all that follows from them or from the carried values. A: the rest.
-        defs = {}
-        for i, o in enumerate(ops):
-            for r in o.results:
-                defs[r] = i
-        inb = [False] * len(ops)
-        while True:
-            for i, o in enumerate(ops):
-                if i in pops or any((v in carried) or (v in defs and inb[defs[v]]) for v in o.operands):
-                    inb[i] = True
-            # a read of a buffer the pop side writes (the running sum it adds to) belongs to the pop side:
-            # it must see the write of the trip before
-            written = {a.root for i in range(len(ops)) if inb[i] for a in touch[i].mem if a.writes}
-            more = [i for i in range(len(ops)) if not inb[i] and touch[i].mem
-                    and all(not a.writes for a in touch[i].mem) and any(a.root in written for a in touch[i].mem)]
-            if not more:
-                break
-            for i in more:
-                inb[i] = True
-        if any(inb[i] for i in pushes):
-            return "skip: a push depends on a pop of the same iteration"
-        late = {i for i in range(len(ops)) if inb[i]}
-        # what the pop side takes from the push side: it gets its own copies, run again `lag` trips later
-        needed = set()
-        stack = [v for i, o in enumerate(ops) if inb[i] for v in o.operands]
-        while stack:
-            v = stack.pop()
-            if v in defs and not inb[defs[v]] and defs[v] not in needed:
-                needed.add(defs[v])
-                stack.extend(ops[defs[v]].operands)
-        # The pop side of iteration i will run after the push side of i+1 .. i+lag: neither may write a
-        # buffer the other touches, and nothing the pop side re-reads may have changed meanwhile.
-        why = self.retime_refusal(ops, touch, late, needed)
-        if why:
-            return "skip: " + why
-        # The lag, from the declarations: enough iterations to cover the unit's latency, within its capacity.
-        steps = self.trip_steps(ops, unit)
-        need = steps[max(pushes)]["delay"]
-        t_it = max(1.0, self.span(ops))
-        # the trip's pushes that make results (their Steps say so), else its pops
-        groups = max(1, sum(1 for i in pushes if steps[i]["made"]) or len(pops))
-        # the trips the unit holds at once, in its own resources: push-first, one of them is the trip running;
-        # pop-first, one push is already in the unit when a trip starts
-        held = self.trips_held(unit, [ops[i] for i in pushes], 0 if push_first else 1)
-        room = held - 1 if push_first else held
-        lag = min(trips - 1, room, -(-int(need) // int(t_it)))
-        if not push_first and not too_big:
-            lag = min(lag, trips // self.KEEP_DIV)
-        if lag < 1:
-            return "skip: the unit cannot hold another iteration (room for %d more, %d group(s) a trip)" % (room, groups)
-        nxt = self.op_after(loop)
-        if nxt is None:
-            return "skip: nothing follows the loop in its block (no place for the epilogue)"
-        # the unit ops as the pipelined code issues them: prologue, steady trips (the pop side lag behind), epilogue;
-        # the lag as far as the unit holds them beside what is in it already
-        while True:
-            sim = min(trips, lag + 4)
-            order = [(t_, i) for t_ in range(lag) for i in range(len(ops)) if not inb[i]]
-            order += [(t_ - lag if inb[i] else t_, i) for t_ in range(lag, sim) for i in range(len(ops))]
-            order += [(t_, i) for t_ in range(sim - lag, sim) for i in range(len(ops)) if inb[i]]
-            if self.fits(body, ops, order):
-                break
-            lag -= 1
-            if lag < 1:
-                return "skip: the unit cannot hold another iteration beside what it holds as the loop is entered"
-        why = self.retime_breaks(ops, unit, sim, order)
-        if why:
-            return "skip: retiming changes what the unit does: " + why
-        return {"loop": loop, "body": body, "ops": ops, "term": term, "iv": iv, "carried": carried, "inb": inb,
-                "needed": sorted(needed), "lag": lag, "first": first, "step": step, "trips": trips, "nxt": nxt,
-                "note": "ok: unit %s lag %d trips %d need %d t_it %.1f %s" % (
-                    unit, lag, trips, need, t_it, "push-first" if push_first else "pop-first")}
-
-    def pipeline_apply(self, p):
-        """Changes the IR as planned. Decides nothing and refuses nothing (see transform)."""
-        ir, u = self.ir, self.u
-        loop, body, ops, term, iv, carried, inb = (p[k] for k in ("loop", "body", "ops", "term", "iv", "carried", "inb"))
-        lag, first, step, trips, nxt = (p[k] for k in ("lag", "first", "step", "trips", "nxt"))
-        shift = lag * step
-        # 1. prologue: the push side of the first `lag` iterations.
-        a_ops = [o for i, o in enumerate(ops) if not inb[i]]
-        with ir.InsertionPoint(loop) as ip, loop.location:
-            for k in range(lag):
-                u.clone_ops(a_ops, {iv: u.const_index(first + k * step)}, ip)
-        # 2. the loop starts `lag` iterations in.
-        loop.attributes["lowerBoundMap"] = ir.AffineMapAttr.get(ir.AffineMap.get_constant(first + shift))
-        # 3. the pop side reads iteration i - lag: its index, and its own copies of what it takes from the push side.
-        with ir.InsertionPoint.at_block_begin(body), loop.location:
-            d0 = ir.AffineDimExpr.get(0)
-            apply = ir.Operation.create("affine.apply", results=[ir.IndexType.get()], operands=[iv], attributes={
-                "map": ir.AffineMapAttr.get(ir.AffineMap.get(1, 0, [d0 - shift]))})
-            iv_b = apply.results[0]
-        m = {iv: iv_b}
-        copies = []
-        with ir.InsertionPoint(ops[0]) as ip, loop.location:
-            for i in p["needed"]:
-                new = ops[i].clone(ip).operation
-                for k, v in enumerate(list(new.operands)):
-                    if v in m:
-                        new.operands[k] = m[v]
-                m.update(zip(ops[i].results, new.results))
-                copies.append(new)
-        b_ops = [o for i, o in enumerate(ops) if inb[i]]
-        for o in b_ops:
-            for k, v in enumerate(list(o.operands)):
-                if v in m:
-                    o.operands[k] = m[v]
-        # 4. epilogue: the pop side of the last `lag` iterations, after the loop.
-        values = list(loop.results)
-        slots = []
-        yielded = list(term.operands)
-        with ir.InsertionPoint(nxt) as ip, loop.location:
-            for k in range(lag):
-                mm = {iv_b: u.const_index(first + (trips - lag + k) * step)}
-                mm.update(zip(carried, values))
-                for o in copies + b_ops:
-                    new = o.clone(ip).operation
-                    for q, v in enumerate(list(new.operands)):
-                        if v in mm:
-                            new.operands[q] = mm[v]
-                            if mm[v] in list(loop.results):
-                                slots.append((new, q, mm[v]))
-                    mm.update(zip(o.results, new.results))
-                values = [mm.get(v, v) for v in yielded]
-        for r, f in zip(loop.results, values):
-            r.replace_all_uses_with(f)
-        for new, q, v in slots:
-            new.operands[q] = v
-        loop.attributes[self.KEPT] = ir.StringAttr.get("lag %d" % lag)
-        return p["note"]
-
-    # ---- carrying the last pops of a big loop's trip into the next trip ---------------------------
-    def carry_all(self, module):
-        """Loops left after unrolling (too big to unroll) whose body is straight-line and drives one unit:
-        the pops of the trip's last groups, and all that follows from them, run at the start of the next
-        trip, so the next trip's pushes fill their wait."""
-        u = self.u
-        self._retimed, self._entered = module, None
-        for o in list(u.walk(module.operation)):
-            if o.name != "affine.for" or self.is_kept(o) or "pytorchsim.unit_carried" in o.attributes:
-                continue
-            body = o.regions[0].blocks[0]
-            if any(len(x.operation.regions) for x in body.operations):
-                continue
-            if not any(role_of(x.operation) for x in body.operations):
-                continue
-            self.piped.append(self.transform(o, self.carry_plan, self.carry_apply, "carry skip", "carrying"))
-
-    def carry_plan(self, loop):
-        """Reads only. A string: why this loop is left alone. A dict: everything carry_apply needs."""
-        ir, u = self.ir, self.u
-        first, last, step = u.loop_bounds(loop)
-        trips = u.trip_count(loop)
-        if not trips or trips < 2:
-            return "carry skip: fewer than 2 trips"
-        if len(loop.results):
-            return "carry skip: the loop carries values"
-        body = loop.regions[0].blocks[0]
-        ops = [o.operation for o in body.operations]
-        term, ops = ops[-1], ops[:-1]
-        iv = body.arguments[0]
-        roles = {i: role_of(o) for i, o in enumerate(ops) if role_of(o)}
-        units = {r[0] for r in roles.values()}
-        if len(units) != 1:
-            return "carry skip: not exactly one unit"
-        unit = units.pop()
-        if any(r[1] == "sync" for r in roles.values()):
-            return "carry skip: a sync op in the body (carrying moves pops past it; not done)"
-        steps = self.trip_steps(ops, unit)
-        prod = [i for i, r in sorted(roles.items()) if r[1] == "push" and steps[i]["made"]]
-        pops = [i for i, r in roles.items() if r[1] == "pop"]
-        if len(prod) < 2 or not pops or len(pops) % len(prod):
-            return "carry skip: pushes and pops do not pair up in a trip"
-        q = len(pops) // len(prod)                       # pops a producing push
-        already = sum(1 for i in pops if i < prod[0]) // q   # groups the lowering already pops a trip late
-        need = steps[prod[-1]]["delay"]
-        t_group = max(1.0, self.span(ops) / len(prod))
-        want = -(-int(need) // int(t_group)) + 1
-        cap = self.cap(unit, ops[prod[-1]])
-        k = min(want, cap - 1, len(prod) - 1) - already
-        if k < 1:
-            return "carry skip: nothing to gain (want %d cap %d groups %d already %d)" % (want, cap, len(prod), already)
-        touch, why = self.body_touches(ops)
-        if why:
-            return "carry skip: " + why
-        # B_late: the last k groups' pops and every op that must stay after one of them.
-        # The units' own order is retime_breaks', on their state machines: the graph leaves it out.
-        g = graph(self.effects, ops, entry=False)
-        n, preds = len(ops), g.preds
-        succs = [[] for _ in range(n)]
-        for i in range(n):
-            for p_ in preds[i]:
-                succs[p_].append(i)
-        # the unit ops as the carried code issues them: the first trip's early part, then per trip the late part of
-        # the trip before and its own early part, then the last trip's late part; as many groups late as the unit
-        # holds beside what is in it already
-        sim = min(trips, 4)
-        while True:
-            late, stack = set(), list(pops[-k * q:])
-            while stack:
-                x = stack.pop()
-                if x not in late:
-                    late.add(x)
-                    stack.extend(succs[x])
-            order = [(0, i) for i in range(n) if i not in late]
-            for t_ in range(1, sim):
-                order += [(t_ - 1, i) for i in sorted(late)] + [(t_, i) for i in range(n) if i not in late]
-            order += [(sim - 1, i) for i in sorted(late)]
-            if self.fits(body, ops, order):
-                break
-            k -= 1
-            if k < 1:
-                return "carry skip: the unit cannot hold a late group beside what it holds as the loop is entered"
-        if any(roles.get(i) and roles[i][1] == "push" for i in late):
-            return "carry skip: a push follows from the late pops"
-        defs = {}
-        for i, o in enumerate(ops):
-            for r in o.results:
-                defs[r] = i
-        if any(v in defs and defs[v] in late for i, o in enumerate(ops) if i not in late for v in o.operands):
-            return "carry skip: an early op reads a late one"
-        late_ops = [ops[i] for i in sorted(late)]
-        # what the late part takes from the early part: it gets its own copies, run again at the next trip's start
-        needed, stack = set(), [v for o in late_ops for v in o.operands]
-        while stack:
-            v = stack.pop()
-            if v in defs and defs[v] not in late and defs[v] not in needed:
-                needed.add(defs[v])
-                stack.extend(ops[defs[v]].operands)
-        why = self.retime_refusal(ops, touch, late, needed, carried=True)
-        if why:
-            return "carry skip: " + why
-        nxt = self.op_after(loop)
-        if nxt is None:
-            return "carry skip: nothing follows the loop in its block (no place for the last trip's late part)"
-        why = self.retime_breaks(ops, unit, sim, order)
-        if why:
-            return "carry skip: retiming changes what the unit does: " + why
-        return {"loop": loop, "body": body, "ops": ops, "iv": iv, "late": late, "needed": sorted(needed), "k": k,
-                "first": first, "step": step, "trips": trips, "nxt": nxt,
-                "note": "carry ok: unit %s %d groups late (want %d cap %d of %d, %d already) %d ops" % (
-                    unit, k, want, cap, len(prod), already, len(late_ops))}
-
-    def carry_apply(self, p):
-        """Changes the IR as planned. Decides nothing and refuses nothing (see transform)."""
-        ir, u = self.ir, self.u
-        loop, body, ops, iv, late = (p[k] for k in ("loop", "body", "ops", "iv", "late"))
-        first, step, trips, nxt = (p[k] for k in ("first", "step", "trips", "nxt"))
-        late_ops = [ops[i] for i in sorted(late)]
-        early_ops = [ops[i] for i in range(len(ops)) if i not in late]
-        # 1. the first trip, without the late part, ahead of the loop
-        with ir.InsertionPoint(loop) as ip, loop.location:
-            u.clone_ops(early_ops, {iv: u.const_index(first)}, ip)
-        loop.attributes["lowerBoundMap"] = ir.AffineMapAttr.get(ir.AffineMap.get_constant(first + step))
-        # 2. in the loop: the late part of the trip before, first; it reads that trip's index and its own
-        #    copies of what it takes from the early part
-        with ir.InsertionPoint.at_block_begin(body), loop.location:
-            d0 = ir.AffineDimExpr.get(0)
-            iv_b = ir.Operation.create("affine.apply", results=[ir.IndexType.get()], operands=[iv], attributes={
-                "map": ir.AffineMapAttr.get(ir.AffineMap.get(1, 0, [d0 - step]))}).results[0]
-        m = {iv: iv_b}
-        copies = []
-        anchor = ops[0]
-        with ir.InsertionPoint(anchor) as ip, loop.location:
-            for i in p["needed"]:
-                new = ops[i].clone(ip).operation
-                for kk, v in enumerate(list(new.operands)):
-                    if v in m:
-                        new.operands[kk] = m[v]
-                m.update(zip(ops[i].results, new.results))
-                copies.append(new)
-        for o in late_ops:
-            for kk, v in enumerate(list(o.operands)):
-                if v in m:
-                    o.operands[kk] = m[v]
-            o.move_before(anchor)
-        # 3. the last trip's late part, after the loop
-        with ir.InsertionPoint(nxt) as ip, loop.location:
-            u.clone_ops(copies + late_ops, {iv_b: u.const_index(first + (trips - 1) * step)}, ip)
-        loop.attributes["pytorchsim.unit_carried"] = ir.StringAttr.get("%d groups" % p["k"])
-        return p["note"]
 
     # ---- the static check: no order this pass leaves may ask a unit to hold more than it can ----------
     def entry_states(self, module):
@@ -2345,7 +1786,8 @@ class Sched:
                     trips = u.trip_count(o) or 1
                     last_state = None
                     for t_ in range(trips):
-                        path.append("%s#%d%s trip %d of %d entered holding %s" % (o.name, i, " carried" if "pytorchsim.unit_carried" in o.attributes else " kept" if self.KEPT in o.attributes else "", t_, trips, {self.label(*k_): v_ for k_, v_ in held.items()}))
+                        path.append("%s#%d trip %d of %d entered holding %s" % (
+                            o.name, i, t_, trips, {self.label(*k_): v_ for k_, v_ in held.items()}))
                         if binds is not None:
                             frames.append({})
                         for region in o.regions:
@@ -2575,30 +2017,6 @@ class Sched:
         for r, f in zip(loop.results, values):
             r.replace_all_uses_with(f)
         loop.erase()
-
-    def unroll_in_part(self, loop):
-        """`loop` with as many of its trips in one as UNROLL_MAX allows, a divisor of them all; whether that is more than
-        one."""
-        ir, u = self.ir, self.u
-        trips, held = u.trip_count(loop) or 0, self.unrolled_ops(loop)
-        factor = max((f for f in range(2, trips) if trips % f == 0 and held * f <= self.UNROLL_MAX * trips), default=1)
-        body, step = loop.regions[0].blocks[0], u.loop_bounds(loop)[2]
-        *ops, term = [o.operation for o in body.operations]
-        iv, carried = body.arguments[0], list(body.arguments[1:])
-        yielded = values = list(term.operands)
-        ip = ir.InsertionPoint(term)
-        with ip, loop.location:
-            for k in range(1, factor):
-                later = ir.AffineMap.get(1, 0, [ir.AffineExpr.get_dim(0) + k * step])
-                at = ir.Operation.create("affine.apply", results=[ir.IndexType.get()], operands=[iv],
-                                         attributes={"map": ir.AffineMapAttr.get(later)}).results[0]
-                m = {iv: at, **dict(zip(carried, values))}
-                u.clone_ops(ops, m, ip)
-                values = [m.get(v, v) for v in yielded]
-        for i, v in enumerate(values):
-            term.operands[i] = v
-        loop.attributes["step"] = ir.IntegerAttr.get(ir.IndexType.get(), step * factor)
-        return factor > 1
 
     # ---- dependencies -------------------------------------------------------------------------
     def affine_eval(self, e, dims, syms):
@@ -3280,14 +2698,8 @@ class Sched:
         self._resources, self._queues, self._res_keys = {}, {}, {}
         self.push_sizes = self.scan_pushes(module)
         tick = self.clock("declarations checked", tick)
-        if self.policy != "program":
-            self.pipeline_all(module)
-        tick = self.clock("pipelining", tick)
         unrolled = self.unroll_all(module)
         tick = self.clock("unrolling", tick)
-        if self.policy != "program":
-            self.carry_all(module)
-        tick = self.clock("carrying", tick)
         split = split_groups.run(module, self.vlen, self.issue)
         tick = self.clock("splitting", tick)
         self.static_vtype_changes = self.count_vtype_changes(module)     # reported; decides nothing
@@ -3335,7 +2747,7 @@ class Sched:
             # the placed order failed the check and program order was put back (why), or None
             "fell_back": fell_back, "policy": self.policy,
             "est_cycles": round(st.t, 1), "est_wait": round(st.wait, 1), "est_vset": st.nvset,
-            "peak_live_regs": st.peak, "unrolled": unrolled, "pipelined": list(self.piped), "split": split,
+            "peak_live_regs": st.peak, "unrolled": unrolled, "split": split,
             # the declarations as this run read them: the units it met an op of, and the core's timing model
             "units": {u_: {"budget": {res: self.budget(u_, res) for res in self.resources(u_)},
                            "push_sizes": {k[1]: v for k, v in self.push_sizes.items() if k[0] == u_},
