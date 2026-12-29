@@ -991,8 +991,6 @@ def _rewrite_scalar(cx, access_op, is_gather):
             else access_op.operands[3])
 
     dram_arg, arg_index = cx.base_memref(access_op.operands[0])
-    if mask is not None:
-        _refuse_scratchpad(cx, arg_index, "a masked scalar write", access_op)
     from mlir.ir import ShapedType
     want = (access_op.results[0].type if is_gather
             else access_op.operands[2].type)

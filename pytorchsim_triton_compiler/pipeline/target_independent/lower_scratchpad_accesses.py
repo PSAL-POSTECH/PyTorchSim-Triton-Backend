@@ -67,6 +67,7 @@ class _Access:
         self.layout, self.writer, self.converted = layouts[self.slot], None, False
         tx = op.opview
         self.shape = list(self.tile.type.shape)
+        self.extents = self.shape or [1]  # a scalar's tile has no axis; its bounds are of axis 0, one element long
         self.steps = list(int_array(tx.dram_strides))
         boxes = [list(int_array(b)) for b in tx.subview] if tx.subview is not None else [[]] * len(self.shape)
         self.boxes = {a: tuple(b) for a, b in enumerate(boxes) if b}
@@ -168,7 +169,7 @@ class _Access:
             if a in self.boxes:
                 return box, [], True
             if c_lo is None or c_hi is None or a == 0:
-                if (c_lo, c_hi) != (0, self.shape[a]):
+                if (c_lo, c_hi) != (0, self.extents[a]):
                     masked.append((a, lo, hi))
             elif c_lo >= c_hi:
                 return box, [], True
@@ -181,7 +182,7 @@ class _Access:
         and ends with the tensor's rows, columns or lane rounds."""
         first = const_int(self.op.operands[1])
         for a, (lo, hi) in self.bounds.items():
-            n, step, end = self.shape[a], self.steps[a], const_int(hi)
+            n, step, end = self.extents[a], self.steps[a], const_int(hi)
             if const_int(lo) == 0 and end is not None and end >= n:
                 continue
             if const_int(lo) != 0 or end is None or first is None:
@@ -512,8 +513,9 @@ def _build_masked_copy(src, dst, masked, pad):
     with InsertionPoint(block):
         keep = None
         for axis, low, high in masked:
-            k = Operation.create("linalg.index", results=[IndexType.get()],
-                                 attributes={"dim": IntegerAttr.get(IntegerType.get_signless(64), axis)}).results[0]
+            k = const_index(0) if not t.shape else Operation.create(
+                "linalg.index", results=[IndexType.get()],
+                attributes={"dim": IntegerAttr.get(IntegerType.get_signless(64), axis)}).results[0]
             for pred, bound in ((arith.CmpIPredicate.sge, low), (arith.CmpIPredicate.slt, high)):
                 if pred == arith.CmpIPredicate.sge and const_int(bound) == 0:
                     continue
