@@ -19,7 +19,7 @@ from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu.pytorchsim_tpu import XluPopOp, XluPushOp  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu.xlu import QUEUE_KEY  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu.lower_convert_layout import XLU_PIPELINE  # noqa: E402
-from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import trip_count  # noqa: E402
 
 KERNEL = os.path.join(ROOT, "tests", "cases", "mechanism", "ops", "ops_cumsum_bool_promoted.py")
 
@@ -37,19 +37,17 @@ def _machine(d, queue):
     return out
 
 
-def _block_of(o):
-    """The loop or function body `o` sits in, as the op that holds it."""
-    p = o.parent
-    while p is not None and p.name not in ("affine.for", "scf.for", "func.func"):
-        p = p.parent
-    return p
+def _in_order(op):
+    """The ops under `op` in the order they run, a loop's as many times as it has trips."""
+    for o in [x.operation for region in op.regions for block in region.blocks for x in block.operations]:
+        yield o
+        for _ in range((trip_count(o) or 1) if o.name in ("affine.for", "scf.for") else 1):
+            yield from _in_order(o)
 
 
 def _lowered(queue):
-    """(the most permute rows a block has pushed and not yet popped, in program order, how many
-    pushes there are, why the pass did not push ahead or None) -- read off the cross-lane pass's
-    own output. A push spans a register group, so a move's pushes and pops may share a block with
-    no loop between them: what says it pushed ahead is that rows wait in the queue, more than one."""
+    """(the most permute pushes not yet popped, in the order they run, how many pushes there are, why the pass did
+    not push ahead or None) -- read off the cross-lane pass's own output."""
     with tempfile.TemporaryDirectory() as d:
         env = dict(os.environ, PYTORCHSIM_COMPILE_TARGET=_machine(d, queue))
         w = os.path.join(d, "w")
@@ -61,20 +59,17 @@ def _lowered(queue):
         with ir.Context() as ctx, ir.Location.unknown():
             ctx.allow_unregistered_dialects = True
             m = ir.Module.parse(open(os.path.join(w, "passes/3-target-specific", out[0])).read())
-            why, pushes, waiting, deepest = None, 0, {}, 0
-            for o in walk(m.operation):
+            why, pushes, waiting, deepest = None, 0, 0, 0
+            for o in _in_order(m.operation):
                 if o.name == "func.func" and XLU_PIPELINE in o.attributes:
                     why = ir.StringAttr(o.attributes[XLU_PIPELINE]).value
                 push = (o.name == XluPushOp.OPERATION_NAME
                         and ir.StringAttr(o.attributes["mode"]).value == "permute")
-                pop = o.name == XluPopOp.OPERATION_NAME
-                block = _block_of(o)
                 if push:
-                    pushes += 1
-                    waiting[block] = waiting.get(block, 0) + 1
-                    deepest = max(deepest, waiting[block])
-                elif pop:
-                    waiting[block] = max(0, waiting.get(block, 0) - 1)
+                    pushes, waiting = pushes + 1, waiting + 1
+                    deepest = max(deepest, waiting)
+                elif o.name == XluPopOp.OPERATION_NAME:
+                    waiting = max(0, waiting - 1)
             return deepest, pushes, why
 
 

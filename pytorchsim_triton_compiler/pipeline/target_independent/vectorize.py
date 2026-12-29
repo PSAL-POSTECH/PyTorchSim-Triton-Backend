@@ -272,7 +272,7 @@ def _contiguous_run(op, memrefs, maps, nord, bounds):
     """How many of an elementwise nest's trailing loops walk ONE run of every operand's bank: every
     operand maps the dims alike over one shape, the last steps 1, and each one before steps the
     elements of the loops inside it -- one vector then covers them all, and legalize cuts it to
-    what an instruction issues. A body reading an index coalesces only what fits one register group."""
+    what an instruction issues. A body reading an index coalesces only what fits a register."""
     from mlir.ir import MemRefType
     shape = list(MemRefType(memrefs[-1].type).shape)
     if nord[-1] is None or any(m != maps[-1] for m in maps) \
@@ -290,28 +290,27 @@ def _contiguous_run(op, memrefs, maps, nord, bounds):
         n -= 1
     body = None if op.name == "linalg.fill" else op.regions[0].blocks[0]
     if body is not None and any(o.operation.name == "linalg.index" for o in body.operations):
-        while n > 1 and not _fits_register_group(math.prod(bounds[-n:]), memrefs):
+        while n > 1 and not _fits_register(math.prod(bounds[-n:]), memrefs):
             n -= 1
     return n
 
 
-def _fits_register_group(length, memrefs):
-    """Whether a vector of `length` elements of each of `memrefs` fits one register group at the
-    subtarget's widest LMUL."""
+def _fits_register(length, memrefs):
+    """Whether a vector of `length` elements of each of `memrefs` fits a vector register."""
     from mlir.ir import MemRefType
     from ...contract import machine
     bits = max(elem_bits(MemRefType(v.type).element_type) for v in memrefs)
-    return length * bits <= machine.VLEN_BITS * machine.ISA_MAX_LMUL
+    return length * bits <= machine.VLEN_BITS
 
 
 def _coalesced_reduce(op, memrefs, maps, n_in, red, vec_dim, bounds, lane_dim):
     """A reduce over the one dim right outside its vector coalesces the two into one vector when every
-    input reads them as one run (stride the vector's length, then 1), the run fits one register group
+    input reads them as one run (stride the vector's length, then 1), the run fits a register
     and the dim is a power of two long, so it folds in halves: ((dim, extent), (vec_dim, length))."""
     n, w = red.extent, bounds[-1]
     if (red.kinds is None or red.outer_sizes or len(red.rows) != len(maps) - n_in or vec_dim is None
             or red.dim == lane_dim
-            or n < 2 or n & (n - 1) or not _fits_register_group(n * w, memrefs)):
+            or n < 2 or n & (n - 1) or not _fits_register(n * w, memrefs)):
         return ()
     for v, m in zip(memrefs[:n_in], maps[:n_in]):
         if red.dim in m and vec_dim not in m:

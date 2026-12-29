@@ -109,7 +109,7 @@ def step(ctx):
             module = Module.parse(f.read())
         run_passes(module, stage.PASSES,
                    dict(subtarget=subtarget, vectorlane=subtarget.vector_lanes, grid=ctx.grid_bound,
-                        lmul=machine.ISA_MAX_LMUL, vlen=machine.VLEN_BITS),
+                        vlen=machine.VLEN_BITS),
                    stage="target-specific", artifact=src, dump_dir=pass_dir,
                    dump=dumps_passes(ctx))
         ctx.module = module

@@ -10,7 +10,6 @@ import math
 
 from ....dialect.pytorchsim import native
 from ...target_specific.tpu.generic_sched import allocated_units
-from ...target_specific.tpu.generic_sched.issue_slots import STORE, issue_lmul
 from ...target_specific.tpu.generic_sched.scheduler import core_model, issue_model, latency_model
 
 PASS = "virtregrewriter,0"
@@ -37,5 +36,6 @@ def applies(machine):
 def order(mir, machine):
     """The MIR text `mir` as this pass leaves it, for a machine it applies to."""
     classes = {c: cycles or 0 for c, (cycles, _) in latency_model(machine).items()}     # one not stated: ready at once
-    return native().order_allocated(mir, machine.vlen_bits, **_core(machine),
-                                    together=issue_lmul(issue_model(machine), STORE), classes=classes, units=functools.partial(allocated_units.facts, machine=machine))
+    core = _core(machine)
+    return native().order_allocated(mir, machine.vlen_bits, **core, together=core["stores"], classes=classes,
+                                    units=functools.partial(allocated_units.facts, machine=machine))

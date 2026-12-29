@@ -297,6 +297,7 @@ PASS  tests/cases/workloads/upsample.py                              0 2.38419e-
 PASS  tests/cases/workloads/varlen_packed_attn.py                    0.00354052  [1 UNIFORM]
 PASS  tests/cases/workloads/vl_window_reorder_attn.py                0.000847012  [4 UNIFORM]
 PASS  tests/cases/workloads/yolo_dfl.py                              4.57764e-05
+PASS  tests/passes/register_parts_cases.py                           pass cases
 PASS  tests/passes/sink_accumulator_inits_cases.py                   pass cases
 PASS  tests/passes/address_rematerialization_cases.py                pass cases
 PASS  tests/passes/block_order_cases.py                              pass cases
@@ -354,7 +355,6 @@ PASS  tests/passes/sink_reshapes_cases.py                            pass cases
 PASS  tests/passes/spad_alloc_lifetimes_cases.py                     pass cases
 PASS  tests/passes/spad_containment_cases.py                         pass cases
 PASS  tests/passes/spad_poison_cases.py                              pass cases
-PASS  tests/passes/split_groups_cases.py                             pass cases
 PASS  tests/passes/strided_spad_pointer_cases.py                     pass cases
 PASS  tests/passes/target_cases.py                                   pass cases
 PASS  tests/passes/transfer_wait_cases.py                            pass cases

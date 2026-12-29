@@ -40,11 +40,10 @@ def register_group(n, bits, vlen):
     return whole, m
 
 
-def registers_live(ops, carried, words, vlen, free=lambda v: False):
-    """The vector registers `ops` (in order) keep live at once, each vector value `words` of its own
-    element wide (an index 64 bits, a mask a register): the most their results hold together, the
-    vectors they take from outside, and the `carried` ones a loop around them carries. A value `free`
-    says holds none (a splat constant, which goes to an instruction as a scalar) counts none. A runtime
+def registers_live(ops, carried, vlen, free=lambda v: False):
+    """The vector registers `ops` (in order) keep live at once (an index 64 bits, a mask a register): the most their
+    results hold together, the vectors they take from outside, and the `carried` ones a loop around them carries. A
+    value `free` says holds none (a splat constant, which goes to an instruction as a scalar) counts none. A runtime
     attribute record and the ops made for it alone are no code of the timed binary, so they count none."""
     from mlir.ir import BlockArgument, IndexType, VectorType
     from ..pipeline.target_independent.mark_runtime_attributes import PLUMBING, RECORDS
@@ -56,7 +55,7 @@ def registers_live(ops, carried, words, vlen, free=lambda v: False):
             return 0
         e = VectorType(v.type).element_type
         bits = 64 if isinstance(e, IndexType) else elem_bits(e)
-        return -(-words * bits // vlen)
+        return -(-VectorType(v.type).shape[0] * bits // vlen)
     made = {r for o in ops for r in o.results}
     last = {}
     for i, o in enumerate(ops):

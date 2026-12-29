@@ -7,9 +7,8 @@ pipelined (eup_pipeline_cases pins the loops that are not)."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 N = 32768
-# No math.exp left, eight pushes and eight pops: the loop's four trips unrolled, the eight registers of each four a push, as
-# many as the vector ALU takes in a cycle (gem5.vpu_valu_slots).
-EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 8, '"llvm.riscv.sf.vc.v.x.se"': 8, "pytorchsim.math.exp": 0,
+# No math.exp left, 32 pushes and 32 pops: the loop unrolled whole, a register each.
+EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 32, '"llvm.riscv.sf.vc.v.x.se"': 32, "pytorchsim.math.exp": 0,
               "pytorchsim.eup_pipeline": 0}
 
 

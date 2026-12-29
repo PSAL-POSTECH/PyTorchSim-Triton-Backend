@@ -1,7 +1,6 @@
 """schedule_unit_instructions unrolls an EUP loop and runs a trip's push ahead of earlier trips' pops where the trips
 touch their own elements, the EUP never holding more registers than its two queues; a read or a copy of what a trip
-writes stays after the write, and the pushes and the pops each keep their order. The tpu target's max_lmul bounds an
-exp's loop to the widest LMUL whose groups the EUP holds, carried_lmul the sum it carries to what the vector ALU takes in a cycle.
+writes stays after the write, and the pushes and the pops each keep their order.
     python3 tests/passes/eup_pipeline_cases.py        exit 0 iff every case holds"""
 import os
 import sys
@@ -188,47 +187,6 @@ _EXP_LOOP = f'''module {{ func.func @f(%m: memref<8192xf32>) {{
 }} }}'''
 
 
-_SUM_LOOP = f'''module {{ func.func @f(%m: memref<8192xf32>, %zero: vector<8192xf32>) -> vector<8192xf32> {{
-  %sum = affine.for %i = 0 to 8192 step 8192 iter_args(%s = %zero) -> (vector<8192xf32>) {{
-    %x = affine.vector_load %m[%i] : memref<8192xf32>, vector<8192xf32>
-    %y = "pytorchsim.math.exp"(%x) : (vector<8192xf32>) -> vector<8192xf32>
-    %t = arith.addf %s, %y : vector<8192xf32>
-    affine.yield %t : vector<8192xf32>
-  }} {{{VECTOR_LOOP}, {REDUCE_LOOP}}}
-  return %sum : vector<8192xf32>
-}} }}'''
-
-
-def _carried(text):
-    """(the LMUL carried_lmul bounds what `text`'s loop carries to on the machine in use, whether its trips overlap)."""
-    with ir.Context() as ctx, ir.Location.unknown():
-        ctx.allow_unregistered_dialects = True
-        m = ir.Module.parse(text)
-        loop = next(o for o in walk(m.operation) if o.name == "affine.for")
-        return lvf.carried_lmul(loop), lvf.trips_overlap(loop)
-
-
-def _bound(holds):
-    """The LMUL an EUP of `holds` registers bounds a loop holding an f32 exp to (max_lmul)."""
-    with ir.Context() as ctx, ir.Location.unknown():
-        ctx.allow_unregistered_dialects = True
-        m = ir.Module.parse(_EXP_LOOP)
-        loop = next(o for o in walk(m.operation) if o.name == "affine.for")
-        return lvf.eup_lmul(holds) if lvf.is_eup_loop(loop) else None
-
-
-def the_widest_lmul_the_eup_holds_bounds_an_exp_loop():
-    groups = svs.MIN_DEPTH + 1
-    assert _bound(groups * 4) == 4 and _bound(groups * 4 + groups - 1) == 4 and _bound(groups) == 1, \
-        (_bound(groups * 4), _bound(groups))
-
-
-def an_eup_that_holds_every_lmul_or_says_nothing_leaves_the_loop_alone():
-    from pytorchsim_triton_compiler.contract.machine import ISA_MAX_LMUL
-    groups = svs.MIN_DEPTH + 1
-    assert _bound(groups * ISA_MAX_LMUL) is None and _bound(None) is None and _bound(groups - 1) is None
-
-
 class _Machine:
     """What lower_math reads of a subtarget: its VLEN and its coprocessor block."""
     def __init__(self, cp):
@@ -239,9 +197,9 @@ def _lowered_exp(cp):
     """(pushes, SFU exps, why the function says the EUP is not used, or None) for one f32 exp."""
     with ir.Context() as ctx, ir.Location.unknown():
         ctx.allow_unregistered_dialects = True
-        m = ir.Module.parse('''module { func.func @f(%x: vector<32xf32>) -> vector<32xf32> {
-  %y = "pytorchsim.math.exp"(%x) : (vector<32xf32>) -> vector<32xf32>
-  return %y : vector<32xf32>
+        m = ir.Module.parse('''module { func.func @f(%x: vector<8xf32>) -> vector<8xf32> {
+  %y = "pytorchsim.math.exp"(%x) : (vector<8xf32>) -> vector<8xf32>
+  return %y : vector<8xf32>
 } }''')
         lvf.run(m, subtarget=_Machine(cp))
         ops = list(walk(m.operation))
@@ -254,8 +212,8 @@ def _lowered_exp(cp):
 EXP = '"pytorchsim.math.exp"(%x)'
 
 
-def _sum_loop(made, lmul=4, masked=False):
-    """The elements a trip of the loop that sums `made` of a row of 1024 f32 takes at the kernel's `lmul`, and the partial sums it
+def _sum_loop(made, masked=False):
+    """The elements a trip of the loop that sums `made` of a row of 1024 f32 takes, and the partial sums it
     carries; `masked`: of the row's first 700 alone, which the loop tells by their numbers."""
     mask = """%step = vector.step : vector<1024xindex>
     %in = arith.cmpi ult, %step, %end : vector<1024xindex>
@@ -275,7 +233,7 @@ def _sum_loop(made, lmul=4, masked=False):
   affine.vector_store %sum, %d[0] : memref<1024xf32>, vector<1024xf32>
   return
 }} }}''')
-        legalize_vectors.run(m, vlen=VLEN, lmul=lmul)
+        legalize_vectors.run(m, vlen=VLEN)
         loop = next(o for o in walk(m.operation) if o.name == "affine.for")
         load = next(o for o in walk(loop) if o.name == "affine.vector_load")
         return ir.VectorType(load.results[0].type).shape[0], len(loop.results)
@@ -286,14 +244,15 @@ def a_softmax_s_sum_is_carried_once():
     it and overlaps its trips, so the others would only hold registers."""
     with _on("tpuv6e"):
         through, walked = _sum_loop(EXP), _sum_loop('"arith.negf"(%x)')
-        assert through == (VLEN * _alu_group() // 32, 1) and walked == (32, 2), (through, walked)
+        width = VLEN // 32
+        assert through == (width, 1) and walked[0] == width and walked[1] > 1, (through, walked)
 
 
 def a_mask_does_not_narrow_a_sum_of_exps():
     """Breaks if what a loop carries is bounded by its widest element: the numbers a mask is made of are 64 bits, so an f32 sum would
-    stand in half the registers the vector ALU takes in a cycle, and the loop make twice the trips."""
+    stand in half a register, and the loop make twice the trips."""
     with _on("tpuv6e"):
-        assert _sum_loop(EXP, 8, True) == _sum_loop(EXP, 8) == (VLEN * _alu_group() // 32, 1), _sum_loop(EXP, 8, True)
+        assert _sum_loop(EXP, True) == _sum_loop(EXP) == (VLEN // 32, 1), _sum_loop(EXP, True)
 
 
 def _on(name):
@@ -302,50 +261,6 @@ def _on(name):
     from pytorchsim_triton_compiler.contract import machine
     target = _target.load(name)
     return mock.patch.object(machine, "subtarget", lambda: target)
-
-
-def _alu_group():
-    """The registers the vector ALU of the machine in use takes in a cycle."""
-    from pytorchsim_triton_compiler.contract import machine
-    from pytorchsim_triton_compiler.pipeline.target_specific.tpu.generic_sched import issue_slots, scheduler
-    return issue_slots.issue_lmul(scheduler.issue_model(machine.subtarget()), issue_slots.ARITHMETIC)
-
-
-def a_loop_that_sums_exps_takes_a_trip_the_vector_alu_takes_in_a_cycle():
-    """Breaks if the sum such a loop carries stands in more registers than the vector ALU takes in a cycle."""
-    with _on("tpuv6e"):
-        assert _carried(_SUM_LOOP) == (_alu_group(), True) and _alu_group() < 8, (_carried(_SUM_LOOP), _alu_group())
-
-
-def an_exp_loop_that_carries_nothing_keeps_its_width():
-    """Breaks if its trips are narrowed: nothing stands in registers from trip to trip."""
-    with _on("tpuv6e"):
-        assert _carried(_EXP_LOOP) == (None, True), _carried(_EXP_LOOP)
-
-
-def a_loop_whose_exp_waits_for_another_result_keeps_its_width():
-    """Breaks if the trips of a loop whose exp takes another's result, or what the trip before leaves, are narrowed as those of a
-    loop with one exp are: the EUP takes the pushes trip by trip, so a trip starts behind the first result of the one before,
-    and twice as many trips wait twice as long."""
-    vector = "(vector<8192xf32>) -> vector<8192xf32>"
-    of_another = _SUM_LOOP.replace("%t = arith.addf %s, %y", f'''%n = arith.negf %y : vector<8192xf32>
-    %z = "pytorchsim.math.exp"(%n) : {vector}
-    %t = arith.addf %s, %z''')
-    of_the_trip_before = _SUM_LOOP.replace("%t = arith.addf %s, %y", f'''%z = "pytorchsim.math.exp"(%s) : {vector}
-    %t = arith.mulf %z, %y''')
-    beside = _SUM_LOOP.replace("%t = arith.addf %s, %y", f'''%n = "pytorchsim.math.exp"(%x) : {vector}
-    %z = arith.addf %y, %n : vector<8192xf32>
-    %t = arith.addf %s, %z''')
-    with _on("tpuv6e"):
-        assert _carried(of_another) == (None, False), _carried(of_another)
-        assert _carried(of_the_trip_before) == (None, False), _carried(of_the_trip_before)
-        assert _carried(beside) == (_alu_group(), True), _carried(beside)
-
-
-def an_exp_loop_of_a_machine_whose_eup_the_scheduler_does_not_drive_keeps_its_width():
-    """Breaks if the trips of such a loop, which stays a loop (pytorchsim_tpuv3), are narrowed: each waits for its own result."""
-    with _on("tpuv3"):
-        assert _carried(_SUM_LOOP) == (None, False), _carried(_SUM_LOOP)
 
 
 def an_exp_goes_to_the_eup_on_a_machine_that_states_it():
@@ -419,14 +334,14 @@ def _exp_of_a_difference(b_in_loop):
     """The ops' names after lowering exp(a - b) in a loop, b made outside it or (`b_in_loop`) in each trip."""
     with ir.Context() as ctx, ir.Location.unknown():
         ctx.allow_unregistered_dialects = True
-        make_b = "%b = affine.vector_load %m[%i] : memref<256xf32>, vector<32xf32>" if b_in_loop else ""
-        m = ir.Module.parse(f'''module {{ func.func @f(%m: memref<256xf32>, %bo: vector<32xf32>) {{
+        make_b = "%b = affine.vector_load %m[%i] : memref<256xf32>, vector<8xf32>" if b_in_loop else ""
+        m = ir.Module.parse(f'''module {{ func.func @f(%m: memref<256xf32>, %bo: vector<8xf32>) {{
   affine.for %i = 0 to 256 step 32 {{
-    %a = affine.vector_load %m[%i] : memref<256xf32>, vector<32xf32>
+    %a = affine.vector_load %m[%i] : memref<256xf32>, vector<8xf32>
     {make_b}
-    %d = arith.subf %a, {"%b" if b_in_loop else "%bo"} : vector<32xf32>
-    %y = "pytorchsim.math.exp"(%d) : (vector<32xf32>) -> vector<32xf32>
-    affine.vector_store %y, %m[%i] : memref<256xf32>, vector<32xf32>
+    %d = arith.subf %a, {"%b" if b_in_loop else "%bo"} : vector<8xf32>
+    %y = "pytorchsim.math.exp"(%d) : (vector<8xf32>) -> vector<8xf32>
+    affine.vector_store %y, %m[%i] : memref<256xf32>, vector<8xf32>
   }}
   return
 }} }}''')
@@ -509,12 +424,6 @@ CASES = [an_exp_goes_to_the_eup_on_a_machine_that_states_it,
          a_transfer_loop_narrower_than_its_vector_keeps_each_read_after_the_write_before,
          a_write_into_a_later_trips_elements_keeps_each_read_after_the_write_before,
          a_push_that_reads_its_own_trips_pop_follows_it,
-         the_widest_lmul_the_eup_holds_bounds_an_exp_loop,
-         an_eup_that_holds_every_lmul_or_says_nothing_leaves_the_loop_alone,
-         a_loop_that_sums_exps_takes_a_trip_the_vector_alu_takes_in_a_cycle,
-         an_exp_loop_that_carries_nothing_keeps_its_width,
-         a_loop_whose_exp_waits_for_another_result_keeps_its_width,
-         an_exp_loop_of_a_machine_whose_eup_the_scheduler_does_not_drive_keeps_its_width,
          a_softmax_s_sum_is_carried_once,
          a_mask_does_not_narrow_a_sum_of_exps,
          a_copy_out_of_what_a_trip_stored_stays_after_the_store,

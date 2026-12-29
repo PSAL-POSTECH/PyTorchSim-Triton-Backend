@@ -126,31 +126,31 @@ def _left(m):
 def a_conversion_asks_the_configuration_of_the_work_around_it():
     """Breaks if an instruction between the load and the store runs at 16 bits: the core then issues a vsetvli before it
     and one behind."""
-    m = _converted(f"""    %a = affine.vector_load %h[0, 0] : {HALVES}, vector<64xbf16>
-    %w = arith.extf %a : vector<64xbf16> to vector<64xf32>
-    %b = arith.addf %w, %w : vector<64xf32>
-    %t = arith.truncf %b : vector<64xf32> to vector<64xbf16>
-    affine.vector_store %t, %g[0, 0] : {HALVES}, vector<64xbf16>""")
+    m = _converted(f"""    %a = affine.vector_load %h[0, 0] : {HALVES}, vector<16xbf16>
+    %w = arith.extf %a : vector<16xbf16> to vector<16xf32>
+    %b = arith.addf %w, %w : vector<16xf32>
+    %t = arith.truncf %b : vector<16xf32> to vector<16xbf16>
+    affine.vector_store %t, %g[0, 0] : {HALVES}, vector<16xbf16>""")
     sched = _scheduler()
     types = [ir.VectorType(o.results[0].type) for o in walk(m.operation) if len(o.results)
              and isinstance(o.results[0].type, ir.VectorType) and o.name not in LOADS
              and o.name not in scheduler.NO_INSTRUCTION and not sched.names_registers(o)]
-    assert [(elem_bits(t.element_type), t.shape[0]) for t in types] == [(32, 64), (32, 64), (32, 32)], m
+    assert [(elem_bits(t.element_type), t.shape[0]) for t in types] == [(32, 16)] * 3, m
 
 
-def a_pack_takes_the_two_halves_of_its_value():
-    """Breaks if a value of more than one register is packed with itself, or one of a single register is cut."""
-    for n, vl in ((128, 64), (64, 32), (80, 64), (48, 32), (32, 16), (16, 16)):
+def a_pack_takes_its_value_twice():
+    """Breaks if a length that is no power of two loses an element, or a pack reads another value's half."""
+    for n in (16, 12, 8):
         m = _converted(f"""    %a = affine.vector_load %x[0, 0] : {ROW}, vector<{n}xf32>
     %t = arith.truncf %a : vector<{n}xf32> to vector<{n}xbf16>
     affine.vector_store %t, %g[0, 0] : {HALVES}, vector<{n}xbf16>""")
         pack, = _named(m, PACK)
-        assert _lengths(m, PACK) == [vl] and (pack.operands[0] == pack.operands[1]) == (n == 16) and not _left(m), m
+        assert _lengths(m, PACK) == [n] and pack.operands[0] == pack.operands[1] and not _left(m), m
 
 
-def an_unpack_takes_the_lower_half_of_a_group():
+def an_unpack_takes_the_lower_half_of_a_register():
     """Breaks if a length that is no power of two loses an element, or a rounded value read again is not its pack's."""
-    for n in (128, 64, 48, 16):
+    for n in (16, 12, 8):
         m = _converted(f"""    %a = affine.vector_load %x[0, 0] : {ROW}, vector<{n}xf32>
     %t = arith.truncf %a : vector<{n}xf32> to vector<{n}xbf16>
     %w = arith.extf %t : vector<{n}xbf16> to vector<{n}xf32>
@@ -174,22 +174,22 @@ def a_shuffle_that_moves_no_data_is_no_instruction():
 
 def what_the_unit_does_not_take_stays_the_core_s():
     """Breaks if a rounding mode is dropped, a scalar or another format converted by the unit, or a value wider than
-    a register group given to it."""
-    body = f"""    %a = affine.vector_load %x[0, 0] : {ROW}, vector<64xf32>
-    %t = arith.truncf %a {{}} : vector<64xf32> to vector<64xbf16>
-    affine.vector_store %t, %g[0, 0] : {HALVES}, vector<64xbf16>"""
+    a register given to it."""
+    body = f"""    %a = affine.vector_load %x[0, 0] : {ROW}, vector<16xf32>
+    %t = arith.truncf %a {{}} : vector<16xf32> to vector<16xbf16>
+    affine.vector_store %t, %g[0, 0] : {HALVES}, vector<16xbf16>"""
     assert not _left(_converted(body.format("")))
     assert len(_left(_converted(body.format("toward_zero")))) == 1
     m = _converted(f"""    %t = arith.truncf %s : f32 to bf16
-    %all = vector.broadcast %t : bf16 to vector<64xbf16>
-    affine.vector_store %all, %g[0, 0] : {HALVES}, vector<64xbf16>
-    %a = affine.vector_load %x[0, 0] : {ROW}, vector<64xf32>
-    %q = arith.truncf %a : vector<64xf32> to vector<64xf16>
-    %w = arith.extf %q : vector<64xf16> to vector<64xf32>
-    affine.vector_store %w, %y[0, 0] : {ROW}, vector<64xf32>
-    %b = affine.vector_load %x[1, 0] : {ROW}, vector<144xf32>
-    %n = arith.truncf %b : vector<144xf32> to vector<144xbf16>
-    affine.vector_store %n, %g[1, 0] : {HALVES}, vector<144xbf16>""")
+    %all = vector.broadcast %t : bf16 to vector<16xbf16>
+    affine.vector_store %all, %g[0, 0] : {HALVES}, vector<16xbf16>
+    %a = affine.vector_load %x[0, 0] : {ROW}, vector<16xf32>
+    %q = arith.truncf %a : vector<16xf32> to vector<16xf16>
+    %w = arith.extf %q : vector<16xf16> to vector<16xf32>
+    affine.vector_store %w, %y[0, 0] : {ROW}, vector<16xf32>
+    %b = affine.vector_load %x[1, 0] : {ROW}, vector<32xf32>
+    %n = arith.truncf %b : vector<32xf32> to vector<32xbf16>
+    affine.vector_store %n, %g[1, 0] : {HALVES}, vector<32xbf16>""")
     assert len(_left(m)) == 4 and not _named(m, PACK, UNPACK_LO), m
 
 
@@ -198,11 +198,11 @@ def a_loop_of_conversions_is_unrolled_as_any_that_drives_a_unit():
     results of the one before it."""
     m = ir.Module.parse(f"""func.func @f(%h: {HALVES}, %g: {HALVES}) {{
   affine.for %i = 0 to 4 {{
-    %a = affine.vector_load %h[%i, 0] : {HALVES}, vector<32xbf16>
-    %w = arith.extf %a : vector<32xbf16> to vector<32xf32>
-    %b = arith.addf %w, %w : vector<32xf32>
-    %t = arith.truncf %b : vector<32xf32> to vector<32xbf16>
-    affine.vector_store %t, %g[%i, 0] : {HALVES}, vector<32xbf16>
+    %a = affine.vector_load %h[%i, 0] : {HALVES}, vector<16xbf16>
+    %w = arith.extf %a : vector<16xbf16> to vector<16xf32>
+    %b = arith.addf %w, %w : vector<16xf32>
+    %t = arith.truncf %b : vector<16xf32> to vector<16xbf16>
+    affine.vector_store %t, %g[%i, 0] : {HALVES}, vector<16xbf16>
   }}
   return
 }}""")
@@ -212,8 +212,8 @@ def a_loop_of_conversions_is_unrolled_as_any_that_drives_a_unit():
 
 
 CASES = [a_conversion_asks_the_configuration_of_the_work_around_it,
-         a_pack_takes_the_two_halves_of_its_value,
-         an_unpack_takes_the_lower_half_of_a_group,
+         a_pack_takes_its_value_twice,
+         an_unpack_takes_the_lower_half_of_a_register,
          a_shuffle_that_moves_no_data_is_no_instruction,
          what_the_unit_does_not_take_stays_the_core_s,
          a_loop_of_conversions_is_unrolled_as_any_that_drives_a_unit]

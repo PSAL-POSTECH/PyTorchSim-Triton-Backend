@@ -43,7 +43,6 @@ import os
 from .....contract.stop import Reason, Refusal
 from .....dialect.pytorchsim import native, ops_that
 from .encoding import FIELDS, Encoding, decoded, encoding, find, name_of, values_of
-from . import split_groups
 from .issue_slots import ARITHMETIC, LOADS, STORES, UNIT_SLOT_KEYS, issue_slot
 from .order import SEMAPHORE, STATE_CELL, UNIT, Effects, graph, in_flight_conflicts
 
@@ -2696,8 +2695,6 @@ class Sched:
         tick = self.clock("declarations checked", tick)
         unrolled = self.unroll_all(module)
         tick = self.clock("unrolling", tick)
-        split = split_groups.run(module, self.vlen, self.issue)
-        tick = self.clock("splitting", tick)
         self.static_vtype_changes = self.count_vtype_changes(module)     # reported; decides nothing
         st = State()
         self.unit_now, self.ustate, self.bind_seen, self.entry_sm = {}, {}, None, {}
@@ -2743,7 +2740,7 @@ class Sched:
             # the placed order failed the check and program order was put back (why), or None
             "fell_back": fell_back, "policy": self.policy,
             "est_cycles": round(st.t, 1), "est_wait": round(st.wait, 1), "est_vset": st.nvset,
-            "peak_live_regs": st.peak, "unrolled": unrolled, "split": split,
+            "peak_live_regs": st.peak, "unrolled": unrolled,
             # the declarations as this run read them: the units it met an op of, and the core's timing model
             "units": {u_: {"budget": {res: self.budget(u_, res) for res in self.resources(u_)},
                            "push_sizes": {k[1]: v for k, v in self.push_sizes.items() if k[0] == u_},
