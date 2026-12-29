@@ -1,0 +1,16 @@
+{
+ "workload": "attention_mla2_e4m3_1seq_64x1x256_e4m3",
+ "suite": "attention",
+ "kind": "mla2_e4m3_1seq",
+ "Hq": 64,
+ "Hkv": 1,
+ "S": 256,
+ "dtype": "e4m3",
+ "launches": [
+  {
+   "kernel": "_mla_v2_kernel",
+   "dir": "00__mla_v2_kernel"
+  }
+ ],
+ "externs": []
+}

@@ -51,6 +51,12 @@ RPA3_PREFILL_RUN = "v6e/layer/llama3_layer/2026-12-23_jax_vllm"
 RPA3_PREFILL = (f"runs/{RPA3_PREFILL_RUN}/rows.jsonl", "attention/tpu_v6e_rpa3_prefill.csv")
 #: That run's decode step, over a cache of as many tokens: the copy here.
 RPA3_DECODE = (RPA3_PREFILL[0], "attention/tpu_v6e_rpa3_decode.csv")
+#: vLLM TPU's MLA v2 at Kimi-K2's attention, one sequence over an E4M3 cache: the archive's run and the copy here.
+MLA_RUN = "v6e/kernel/mla_v2/2026-12-23_pallas_kimi"
+MLA = (f"runs/{MLA_RUN}/mla/rows.jsonl", "attention/tpu_v6e_mla2.csv")
+#: The points of that run that are compared: a decode step, and a prefill step of the last 128 tokens, at three contexts.
+MLA_POINTS = ("mla:ci:d:1x256", "mla:k9:d:1x1024", "mla:k9:d:1x4096",
+              "mla:k9:p:128x1024", "mla:k9:p:128x2048", "mla:k9:p:128x4096")
 
 
 def rpa3_rows(path):
@@ -112,6 +118,27 @@ def resnet50_rows(path):
              "images": n, "latency_ns": round(float(got[f"stock_b{n}"]["device_us"]) * 1000)} for n in RESNET50_IMAGES]
 
 
+def mla_rows(path):
+    """The attention report's rows of the MLA v2 run at `path`: S is the context after the step, whose last T tokens are the
+    step's own, and the time is the attention kernel's (the MLA-d op of a decode, the MLA-m op of a prefill, median of the
+    steps), not the module's, which also converts its operands' layouts and types."""
+    with open(path) as fh:
+        points = {p["point"]: p for p in map(json.loads, fh)}
+    # The heads, the two parts of a token's KV, and what the cache holds for both.
+    rows, h, d, r, held = [], 64, 512, 64, 640
+    for name in MLA_POINTS:
+        p = points[name]
+        S, T, decode = p["kv_len"], p["q_len"], p["case"] == "d"
+        op, us = next((o, v[1]) for o, v in p["ops_us"].items() if o.startswith("MLA-d-" if decode else "MLA-m-"))
+        pairs = T * (S - T) + T * (T + 1) // 2      # (query token, key token), causal within the step
+        rows.append({"device": "v6e", "framework": "pallas", "op": "attention", "run_id": MLA_RUN, "dtype_in": "e4m3",
+                     "dtype_out": "e4m3", "kind": "mla2_e4m3_1seq" if decode else f"mla2_e4m3_prefill{T}", "Hq": h, "Hkv": 1,
+                     "S": S, "latency_ns": round(us * 1000), "kernel": op, "kernel_us": us, "step_us": p["median_us"],
+                     "flops": 2 * h * (2 * d + r) * pairs, "bytes": T * h * (2 * d + r) + (S + T) * held,
+                     "status": p["status"], "trace": p["trace"]})
+    return rows
+
+
 def copy_archive(archive):
     """Copy each table's compared rows out of the checkout at `archive`, naming its commit."""
     commit = subprocess.check_output(["git", "-C", archive, "rev-parse", "--short=7", "HEAD"], text=True).strip()
@@ -122,7 +149,7 @@ def copy_archive(archive):
             cols = rd.fieldnames + ["archive_repo", "archive_commit"]
         write(rows, cols, src, commit, dst)
     for (src, dst), read in ((RPA3, rpa3_rows), (RPA3_PREFILL, lambda p: rpa3_step_rows(p, "prefill")),
-                             (RPA3_DECODE, lambda p: rpa3_step_rows(p, "decode")), (RESNET50, resnet50_rows)):
+                             (RPA3_DECODE, lambda p: rpa3_step_rows(p, "decode")), (RESNET50, resnet50_rows), (MLA, mla_rows)):
         rows = [dict(r, archive_repo=ARCHIVE_REPO, archive_commit=commit) for r in read(os.path.join(archive, src))]
         write(rows, list(rows[0]), src, commit, dst)
 
