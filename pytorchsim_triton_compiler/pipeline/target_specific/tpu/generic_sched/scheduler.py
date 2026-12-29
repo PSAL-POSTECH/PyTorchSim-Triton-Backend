@@ -1427,18 +1427,22 @@ class Sched:
         """Whether a push gives its unit data a pop takes (a Step with parts), alone."""
         return r[1] == "push" and bool(self.alone(op, r)["parts"])
 
-    def run_unit_ops(self, ops, states, held=None, tok=None, on_step=None):
+    def run_unit_ops(self, ops, states, held=None, tok=None, on_step=None, unknown=None):
         """Issue `ops` (a block's ops, regions walked by their trips) in order on `states` ({unit: state}, changed in
         place); `held` ({(unit, resource): amount}) follows the deltas. A loop's trips stop being walked once a trip
         leaves states and held as it found them (the rest repeat it). tok(i, op) names the block's own pushes;
-        on_step(i, op, r, stp) sees each of them (regions' ops get tok None and are not shown)."""
+        on_step(i, op, r, stp) sees each of them (regions' ops get tok None and are not shown). `unknown`: the units are
+        added whose state behind a region of unknown trips depends on their number: a trip leaves it another."""
         for i, o in enumerate(ops):
             if len(o.regions):
                 for _ in range(self.u.trip_count(o) or 1):
                     before = (dict(states), dict(held) if held is not None else None)
                     for region in o.regions:
+                        found = dict(states)
                         for b in region.blocks:
-                            self.run_unit_ops([x.operation for x in b.operations], states, held)
+                            self.run_unit_ops([x.operation for x in b.operations], states, held, unknown=unknown)
+                        if unknown is not None and self.u.trip_count(o) is None:
+                            unknown.update(u_ for u_ in states if states[u_] != found.get(u_, self.start_state(u_)))
                     if before == (states, held):
                         break
                 continue
@@ -2062,15 +2066,6 @@ class Sched:
             return None
         return base, idx, shape[0], writes
 
-    def unknown_trips(self, op):
-        """The units `op`, a region op, drives in a loop whose trips are not a constant, or under a region op that is no
-        counted loop: the walk of the unit's state (run_unit_ops) takes such an op as one trip."""
-        out = set()
-        for x in [op] + self.u.walk(op):
-            if len(x.regions) and self.u.trip_count(x) is None:
-                out.update(role_of(y)[0] for y in self.u.walk(x) if role_of(y))
-        return out
-
     def unit_edges(self, role, steps, producer_of):
         """f(i): the ops of the block that op i stays behind by what its unit's Steps (`steps`, program order's) say
         beyond the cells; asked for each op in program order (order.graph):
@@ -2103,16 +2098,16 @@ class Sched:
             return out
         return behind
 
-    def program_order(self, ops, start):
+    def program_order(self, ops, start, unknown=None):
         """The block's unit ops issued in program order on the unit states `start` ({unit: state}; loops of the
         block walked by their trips): per op of the block with a role, its Step (with the block's pushes named by
-        their index), and the states it leaves."""
+        their index), and the states it leaves. `unknown`: run_unit_ops'."""
         steps = {}
         states = dict(start)
 
         def seen(i, o, r, stp):
             steps[i] = stp
-        self.run_unit_ops(ops, states, tok=lambda i, o: i, on_step=seen)
+        self.run_unit_ops(ops, states, tok=lambda i, o: i, on_step=seen, unknown=unknown)
         return steps, states
 
     def pair(self, ops, role, walks, exact):
@@ -2177,7 +2172,8 @@ class Sched:
         entry_min, entry_max = self.entries.get(block, (None, None))
         starts = self.entry_sm.get(block) if entry_min is not None else None
         first = dict(starts[0] if starts else self.ustate)
-        ref, _ = self.program_order(ops, first)
+        unknown = set()
+        ref, _ = self.program_order(ops, first, unknown)
         refs = [(first, ref)]       # program order's Steps from each state the block is entered in, the first one first
         amt = {i: self.deltas(role[i], ref[i]) for i in ref}
         made = {i: ref[i]["made"] for i in ref}
@@ -2185,7 +2181,7 @@ class Sched:
             if role[i] and role[i][1] == "push":
                 role[i] = (role[i][0], "push", bool(ref[i]["parts"]))
         if starts:
-            refs += [(st_, self.program_order(ops, st_)[0]) for st_ in starts if st_ != first]
+            refs += [(st_, self.program_order(ops, st_, unknown)[0]) for st_ in starts if st_ != first]
         else:
             # not known (no walk of the function): the block needs the units to hold at least what its own pops take
             # beyond its pushes -- the running levels are raised to it -- and pairs from the live state, not exactly
@@ -2202,9 +2198,9 @@ class Sched:
         walks = [next(steps for s_, steps in refs if s_ == st_) for st_ in starts]
         producer_of, pops_of, unpopped = self.pair(ops, role, walks, exact=entry_min is not None)
         tick = self.clock("block: units in program order", tick)
-        # A unit one of the block's region ops drives an unknown number of times: its state behind that op is not
-        # known, so its ops keep program order in the whole block.
-        self.serial = frozenset(u_ for o in ops if len(o.regions) for u_ in self.unknown_trips(o))
+        # A unit whose state behind one of the block's region ops is not known: its ops keep program order in the whole
+        # block.
+        self.serial = frozenset(unknown)
         entry = self.is_entry(block)
         g = graph(self.effects, ops, entry, self.unit_edges(role, ref, producer_of))
         self.graphs.append((block, ops, g))

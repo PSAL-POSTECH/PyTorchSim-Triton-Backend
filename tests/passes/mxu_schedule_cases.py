@@ -315,14 +315,12 @@ _PAIRED = ["push", "prep", "matmul", "push", "prep", "matmul", "pop", "pop"]
 
 def matmuls_beside_a_loop_of_constant_trips_are_ordered_as_without_it():
     """Two matmuls in front of a loop the kernel wrote, its trips a constant: the second's push goes ahead of the
-    first's pop, as where no loop is. With trips the run gives, what the loop leaves in the unit is not known, and the
-    unit's ops keep their order."""
+    first's pop, as where no loop is. With trips the run gives too: a trip leaves the unit as it found it."""
     assert _scheduled(*_DOTS) == _PAIRED
     dot = ["push", "prep", "matmul", "pop"]
-    got = _scheduled(*_DOTS, _loop("%c2", _matmul("%w"), _pop(2)))
-    assert got == [*_PAIRED, dot], got
-    got = _scheduled(*_DOTS, _loop("%n", _matmul("%w"), _pop(2)))
-    assert got == [*dot, *dot, dot], got
+    for trips in ("%c2", "%n"):
+        got = _scheduled(*_DOTS, _loop(trips, _matmul("%w"), _pop(2)))
+        assert got == [*_PAIRED, dot], (trips, got)
 
 
 def what_each_trip_pushes_is_popped_behind_the_loop():
