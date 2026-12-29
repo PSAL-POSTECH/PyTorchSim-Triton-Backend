@@ -332,6 +332,7 @@ PASS  tests/passes/lower_steps_cases.py                              pass cases
 PASS  tests/passes/mask_past_the_tensor_cases.py                     pass cases
 PASS  tests/passes/masked_sum_cases.py                               pass cases
 PASS  tests/passes/math_late_cases.py                                pass cases
+PASS  tests/passes/misc_conversions_cases.py                       pass cases
 PASS  tests/passes/misc_unit_cases.py                                pass cases
 PASS  tests/passes/mvin_replicate_cases.py                           pass cases
 PASS  tests/passes/mxu_matmul_cases.py                               pass cases
@@ -339,7 +340,6 @@ PASS  tests/passes/mxu_schedule_cases.py                             pass cases
 PASS  tests/passes/op_verifier_cases.py                              pass cases
 PASS  tests/passes/order_allocated_cases.py                          pass cases
 PASS  tests/passes/order_check_cases.py                              pass cases
-PASS  tests/passes/pack_conversions_cases.py                         pass cases
 PASS  tests/passes/pass_gate_cases.py                                pass cases
 PASS  tests/passes/pytorchsim_alias_cases.py                         pass cases
 PASS  tests/passes/pytorchsim_memory_effects_cases.py                pass cases
