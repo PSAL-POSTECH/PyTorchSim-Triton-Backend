@@ -7,7 +7,7 @@
 // can go between them.
 //
 // The bytes are cut into objects one ADDI reaches all of from their start, so a block has one base for each it reads
-// (AddressesAtReaders.cpp). Where a slot is longer than that, each keeps the object llc gave it.
+// (AddressRematerialization.cpp). Where a slot is longer than that, each keeps the object llc gave it.
 #include "PyTorchSim/OrderAllocated.h"
 
 #include <algorithm>

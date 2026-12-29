@@ -146,7 +146,7 @@ nanobind_add_module(_pytorchsim_ext NB_STATIC
   lib/PyTorchSimDialect.cpp lib/PyTorchSimOps.cpp lib/PyTorchSimBufferize.cpp lib/TogsimDialect.cpp
   lib/PyTorchSimExternDialect.cpp lib/CrossLaneFolds.cpp ${TARGET_SOURCES} ${TARGET_FOLD_SOURCES}
   lib/Effects.cpp lib/Loops.cpp lib/OpsUnder.cpp lib/OpLists.cpp lib/Intervals.cpp lib/LinearLayouts.cpp
-  lib/OrderBlock.cpp lib/AllocatedMir.cpp lib/AddressesAtReaders.cpp lib/OrderRun.cpp lib/SpillSlots.cpp
+  lib/OrderBlock.cpp lib/AllocatedMir.cpp lib/AddressRematerialization.cpp lib/OrderRun.cpp lib/SpillSlots.cpp
   lib/OrderAllocated.cpp
   ${TRITON_TOOLS}
   "${GEN}/PyTorchSim/PyTorchSimOps.h.inc" "${GEN}/PyTorchSim/PyTorchSimOps.cpp.inc"

@@ -13,8 +13,8 @@
 #include <vector>
 
 // An instruction of llc's machine IR (MIR, its text) and what it touches: registers, bytes of memory, the slot it
-// issues on. OrderAllocated.cpp, OrderRun.cpp, AddressesAtReaders.cpp and SpillSlots.cpp read and write a function
-// through these.
+// issues on. OrderAllocated.cpp, OrderRun.cpp, AddressRematerialization.cpp and SpillSlots.cpp read and write a
+// function through these.
 namespace pytorchsim {
 
 // Names as numbers, in the order they are met.

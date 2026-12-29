@@ -1,6 +1,6 @@
-"""The addresses order_allocated makes at their readers (AddressesAtReaders.cpp): each instruction that read an address
-reads that address still, made for it alone; what is no address, or stands where nothing may be put, stays.
-    python3 tests/passes/addresses_at_readers_cases.py        exit 0 iff every case holds"""
+"""The addresses order_allocated makes at their readers (AddressRematerialization.cpp): each instruction that read an
+address reads that address still, made for it alone; what is no address, or stands where nothing may be put, stays.
+    python3 tests/passes/address_rematerialization_cases.py        exit 0 iff every case holds"""
 import os
 import re
 import sys
