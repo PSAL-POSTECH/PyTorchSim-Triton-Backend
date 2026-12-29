@@ -11,13 +11,13 @@ NAME = pass_name(__name__)
 
 def run(module, **_opts):
     from mlir.ir import Location
-    from .fuse_elementwise_ops import _rewrite_reshapes_past_readers
+    from .fuse_elementwise_ops import _sink_reshapes
     from .split_dot_rows import erase_unused
     with Location.unknown():
         for f in funcs(module):
             for dot in [o for o in walk(f.operation) if name_of(o) == DOT_OP]:
                 _merge(dot)
-            _rewrite_reshapes_past_readers(f.operation)
+            _sink_reshapes(f.operation)
             erase_unused(f.operation)
     return module
 

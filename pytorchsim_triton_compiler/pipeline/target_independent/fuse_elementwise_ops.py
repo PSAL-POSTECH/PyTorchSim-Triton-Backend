@@ -1,7 +1,6 @@
-"""pytorchsim-fuse-elementwise-ops: collapse the elementwise linalg chain into one op after the layouts are
-decided, a broadcast included; a cast is re-made at each reader, an op only a reduce reads goes into the
-reduce's body, and two reduces of one tile are one walk, so no made tile is written to the scratchpad and read
-back and no tile is read twice for a reduce."""
+"""pytorchsim-fuse-elementwise-ops: producer-consumer and sibling fusion of elementwise ops, broadcasts and
+reductions once the layouts are decided; casts are rematerialized at their consumers. Intermediate results are then
+not stored in the scratchpad."""
 
 import math
 
@@ -32,33 +31,33 @@ def run(module, **_opts):
             _rewrite_broadcasts_to_generics(f.operation)
             _rewrite_array_fences(f.operation)
             _rewrite_reshape_fences(f.operation)
-            _rewrite_casts_into_readers(f.operation)
+            _rematerialize_casts(f.operation)
             PassManager.parse("func.func(linalg-fuse-elementwise-ops)").run(f.operation)
             _erase_fences(f.operation)
-            _rewrite_loop_partials_into_rows(f.operation)
-            _rewrite_producers_into_reduces(f.operation)
-            _rewrite_sibling_reduces(f.operation)
-            _rewrite_readers_into_producers(f.operation)
-            _rewrite_index_makers_into_readers(f.operation)
+            _rewrite_loop_carried_reductions(f.operation)
+            _fuse_producers_into_reductions(f.operation)
+            _fuse_sibling_reductions(f.operation)
+            _fuse_consumers_into_producers(f.operation)
+            _fuse_index_producers(f.operation)
     _clean_up(module)
     return module
 
 
-def _rewrite_reshapes_past_readers(func):
-    """An elementwise walk over a dot's result expanded to more axes walks the dot's own axes, and what it makes is
-    expanded instead: the dot's results are then read as the dot leaves them, so the walk can run at its pops."""
+def _sink_reshapes(func):
+    """Sinks a tensor.expand_shape of a dot's result below its elementwise consumers: they iterate over the dims of
+    the dot, so they can be fused with its pops, and their results are expanded instead."""
     for g in [o for o in walk(func) if name_of(o) == "linalg.generic"]:
         for v in list(g.operands)[:-len(g.results)]:
             x = op_of(getattr(v, "owner", None))
             if (name_of(x) == "tensor.expand_shape"
                     and name_of(op_of(getattr(x.operands[0], "owner", None))) in _ARRAY_OPS):
-                if _reshape_past_reader(g, v, reassoc_groups(x)):
+                if _sink_reshape(g, v, reassoc_groups(x)):
                     break
 
 
-def _reshape_past_reader(g, v, groups):
-    """`g`, which reads the expanded `v` element for element, over `v`'s axes before the expansion (`groups`), its
-    results expanded; False when a map takes part of a group or the body reads an index."""
+def _sink_reshape(g, v, groups):
+    """Rewrites the elementwise `g`, a consumer of the expanded `v`, over the dims of `v` before the expansion
+    (`groups`) and expands its results. False if a map splits a group or the body uses linalg.index."""
     from mlir.dialects import tensor
     from mlir.ir import AffineDimExpr, AffineMap, ArrayAttr, InsertionPoint, IntegerAttr, IntegerType, RankedTensorType
     maps, rank = indexing_maps(g), rank_of(v)
@@ -69,7 +68,7 @@ def _reshape_past_reader(g, v, groups):
             or any(t != parallel_iterator() for t in ArrayAttr(g.attributes["iterator_types"])) \
             or any(name_of(o) == "linalg.index" for o in walk(g)) or len(list(v.uses)) != 1:
         return False
-    taken = [_groups_taken(m, [[axes[a] for a in r] for r in groups]) for m in maps]
+    taken = [_match_reassociation(m, [[axes[a] for a in r] for r in groups]) for m in maps]
     n_in = len(g.operands) - len(g.results)
     if None in taken or any(t != list(range(len(groups))) for t in taken[n_in:]):
         return False
@@ -111,8 +110,8 @@ def _reshape_past_reader(g, v, groups):
     return True
 
 
-def _groups_taken(m, groups):
-    """The groups of axes the map `m` takes, each whole and in order, or None."""
+def _match_reassociation(m, groups):
+    """The reassociation groups that the results of the map `m` cover, each whole and in order, or None."""
     from mlir.ir import AffineDimExpr
     at = [e.position if isinstance(e, AffineDimExpr) else None for e in m.results]
     out = []
@@ -156,17 +155,15 @@ _COMBINERS = {"arith.addf": 0.0, "arith.addi": 0, "arith.maxnumf": float("-inf")
               EXTREMES["arith.maximumf"]: float("-inf"), EXTREMES["arith.minimumf"]: float("inf")}
 
 
-def _rewrite_loop_partials_into_rows(func):
-    """Inductor's looped reduction keeps a [rows, R0] tile of partials across the loop
-    (`acc = combine(acc, v)` per element each trip) and reduces it over R0 once after the loop.
-    When the combine and the reduce are the same op and both start from its identity, that is the
-    loop carrying one value a row, each trip reducing its chunk into it: the carried tile becomes a
-    [rows] tensor and the per-element combine a generic that reduces its last dim into the carry."""
+def _rewrite_loop_carried_reductions(func):
+    """Rewrites a loop that accumulates a [rows, R0] tensor elementwise, reduced over R0 after the loop by the same
+    op and from its identity: each iteration reduces its own R0 and the loop carries [rows]. Inductor emits this
+    form."""
     for loop in [o for o in walk(func) if name_of(o) == "scf.for"]:
-        _loop_partials_into_rows(loop)
+        _rewrite_loop_carried_reduction(loop)
 
 
-def _loop_partials_into_rows(loop):
+def _rewrite_loop_carried_reduction(loop):
     from mlir.ir import (
         AffineDimExpr, AffineMap, AffineMapAttr, ArrayAttr, Attribute, DenseI32ArrayAttr, InsertionPoint,
         Operation, RankedTensorType)
@@ -285,12 +282,11 @@ def _const_number(v):
     return None
 
 
-def _rewrite_producers_into_reduces(func):
-    """A `linalg.reduce` over the last dims of one input that an all-parallel generic makes and no
-    one else reads becomes one generic: the producer's inputs and maps, the reduce's init, and a
-    body that runs the producer's then combines into the init."""
+def _fuse_producers_into_reductions(func):
+    """Fuses into a linalg.reduce over the trailing dims the elementwise producer of its input, if it has no other
+    use: one generic with the producer's inputs and maps and the init of the reduction."""
     for red in [o for o in walk(func) if name_of(o) == "linalg.reduce"]:
-        fused = _producer_into_reduce(red)
+        fused = _fuse_producer_into_reduction(red)
         if fused is not None:
             prod = op_of(red.operands[0].owner)
             for a, b in zip(red.results, fused.results):
@@ -299,7 +295,7 @@ def _rewrite_producers_into_reduces(func):
             prod.erase()
 
 
-def _producer_into_reduce(red):
+def _fuse_producer_into_reduction(red):
     from mlir.ir import (
         AffineDimExpr, AffineMap, AffineMapAttr, ArrayAttr, Attribute, DenseI32ArrayAttr, InsertionPoint,
         Operation, RankedTensorType)
@@ -310,7 +306,7 @@ def _producer_into_reduce(red):
     if name_of(prod) != "linalg.generic" or len(prod.results) != 1 \
             or len(list(src.uses)) != 1:
         return None
-    rank, last = rank_of(src), _count_last_dims(red)
+    rank, last = rank_of(src), _count_trailing_reduced_dims(red)
     if not last:
         return None
     if any(t != parallel_iterator() for t in ArrayAttr(prod.attributes["iterator_types"])):
@@ -322,7 +318,7 @@ def _producer_into_reduce(red):
     pbody, rbody = prod.regions[0].blocks[0], red.regions[0].blocks[0]
     if list(pbody.arguments[n_in].uses):
         return None                     # the producer reads its own init
-    if not _walks(maps[:n_in], range(rank - last, rank)):
+    if not _are_dims_bounded(maps[:n_in], range(rank - last, rank)):
         return None                     # nothing left would bound the loop of a reduced dim
     kept = AffineMap.get(rank, 0, [AffineDimExpr.get(d) for d in range(rank - last)])
     out_ty = RankedTensorType(red.results[0].type)
@@ -360,14 +356,13 @@ def _producer_into_reduce(red):
     return gen
 
 
-def _rewrite_sibling_reduces(func):
-    """Two `linalg.reduce`s of one input over the same last dims, each into an init of its own, become one
-    generic with both inits as outputs: the input is walked once for both, as XLA's loop fusion takes a
-    row's min and max together."""
+def _fuse_sibling_reductions(func):
+    """Fuses two linalg.reduce ops of one input over the same trailing dims, with different inits, into one generic
+    with both inits as outputs (sibling fusion, as XLA does for a row's min and max)."""
     from mlir.dialects import linalg
     from mlir.ir import AffineDimExpr, AffineMap, Attribute, InsertionPoint
     while True:
-        found = _sibling_reduces(func)
+        found = _find_sibling_reductions(func)
         if found is None:
             return
         a, b, at = found
@@ -395,73 +390,70 @@ def _rewrite_sibling_reduces(func):
         b.erase()
 
 
-def _sibling_reduces(func):
-    """(a, b, at): two one-input `linalg.reduce`s of one block reading one value over the same last dims, a first,
-    into different inits, and the one of them the merged walk stands at -- b when nothing reads a's result
-    before it, else a when b's init (or the fill making it) and what b's body reads are there; or None."""
-    reds = [o for o in walk(func) if name_of(o) == "linalg.reduce" and _count_last_dims(o)]
+def _find_sibling_reductions(func):
+    """(a, b, at): two sibling reductions in one block, a first, and the one the fused op replaces: b if no use of
+    a's result precedes it, else a if b's init (or its linalg.fill) and captured values are available there. Or None."""
+    reds = [o for o in walk(func) if name_of(o) == "linalg.reduce" and _count_trailing_reduced_dims(o)]
     for i, a in enumerate(reds):
         for b in reds[i + 1:]:
             if b.operands[0] != a.operands[0] or b.operation.block != a.operation.block \
-                    or _count_last_dims(b) != _count_last_dims(a) \
+                    or _count_trailing_reduced_dims(b) != _count_trailing_reduced_dims(a) \
                     or b.operands[1] == a.operands[1] or b.operands[1] == a.results[0]:
                 continue
-            if all(op_of(u.owner) != b and _after_or_at(op_of(u.owner), b) for u in a.results[0].uses):
+            if all(op_of(u.owner) != b and _is_at_or_after(op_of(u.owner), b) for u in a.results[0].uses):
                 return a, b, b
             init = b.operands[1]
             fill = op_of(getattr(init, "owner", None))
             movable = name_of(fill) == "linalg.fill" and len(list(init.uses)) == 1 \
                 and all(_dominates(v, a) for v in fill.operands)
-            if (_dominates(init, a) or movable) and all(_dominates(v, a) for v in _captured(b)):
+            if (_dominates(init, a) or movable) and all(_dominates(v, a) for v in _get_captured_values(b)):
                 return a, b, a
     return None
 
 
-def _count_last_dims(red):
-    """How many dims `red` folds, when it reads one input and they are its last ones and no lane's; else 0."""
+def _count_trailing_reduced_dims(red):
+    """The number of dims `red` reduces if it has one input and they are its trailing dims, without the lane dim;
+    else 0."""
     dims, rank = list(int_array(red.attributes["dimensions"])), rank_of(red.operands[0])
     last = dims == list(range(rank - len(dims), rank))
-    return len(dims) if len(red.operands) == 2 and last and not folds_lanes(red) else 0
+    return len(dims) if len(red.operands) == 2 and last and not reduces_lane_dim(red) else 0
 
 
-def folds_lanes(red):
-    """A reduce over the lane axis (axis 0 of a tile not in one bank) folds the lanes: it is lowered
-    as a move across them, so no walk takes it into its body."""
+def reduces_lane_dim(red):
+    """Whether `red` reduces the lane dimension (dim 0 of a distributed tensor). It is lowered to a cross-lane
+    operation and therefore not fused."""
     from mlir.ir import ShapedType
     shape = list(ShapedType(red.operands[0].type).shape)
     return 0 in list(int_array(red.attributes["dimensions"])) and not is_uniform_shape(shape)
 
 
-def _rewrite_readers_into_producers(func):
-    """A tile several ops read is made once, by one walk that also does what its readers can do
-    there: an elementwise reader over the same space joins it as another output, and a reduce over
-    its last dims joins it as a reduced output. The tile stays an output only while something
-    else still reads it, so softmax's p is never written in f32 for a sum and a cast to read."""
+def _fuse_consumers_into_producers(func):
+    """Fuses into a producer its elementwise consumers over the same iteration space, as further outputs, and its
+    reductions over the trailing dims. A result stays an output only while it has another use."""
     failed = {}
     while True:
-        for g in [o for o in walk(func) if hash(o) not in failed and _is_parallel_maker(o)]:
-            seen = _seen_by(g)
+        for g in [o for o in walk(func) if hash(o) not in failed and _is_elementwise_producer(o)]:
+            seen = _get_fusion_dependencies(g)
             changed = {hash(x) for x in seen + walk(g) + [x for u in seen[1:] for r in u.results
-                                                          for x in _seen_by_use_of(r)]}
-            if _elementwise_reader_into(g) or _reduce_reader_into(g):
+                                                          for x in _get_users(r)]}
+            if _fuse_elementwise_consumer(g) or _fuse_reduction_consumer(g):
                 failed = {f: s for f, s in failed.items() if not s & changed}
                 break
             failed[hash(g)] = {hash(x) for x in seen}
         else:
             break
     for g in [o for o in walk(func) if name_of(o) == "linalg.generic" and len(o.results) > 1]:
-        _drop_unread_outputs(g)
+        _remove_unused_outputs(g)
 
 
-def _seen_by(g):
-    """What a try to fuse `g` into a reader reads: `g`, the ops that read its results and the bodies of the
-    generics and reduces among them. A failed try fails again until a fusion erases or rewires one of
-    them; ops are told by their hash, taken while they live."""
-    return [g] + [x for r in g.results for x in _seen_by_use_of(r)]
+def _get_fusion_dependencies(g):
+    """The ops whose change can turn a failed fusion of `g` into a possible one: `g`, the users of its results and
+    the bodies of the generics and reduces among them. They are compared by hash while they live."""
+    return [g] + [x for r in g.results for x in _get_users(r)]
 
 
-def _seen_by_use_of(v):
-    """The ops that read `v`, and the body of a generic or reduce among them (where a fusion looks)."""
+def _get_users(v):
+    """The users of `v`, and the ops in the body of each linalg.generic or linalg.reduce among them."""
     out = []
     for u in v.uses:
         o = op_of(u.owner)
@@ -469,8 +461,9 @@ def _seen_by_use_of(v):
     return out
 
 
-def _is_parallel_maker(op):
-    """An all-parallel generic whose outputs are written element for element and never read."""
+def _is_elementwise_producer(op):
+    """Whether `op` is a linalg.generic with parallel iterators only, identity output maps and no use of its outputs'
+    initial values."""
     from mlir.ir import AffineMap, AffineMapAttr, ArrayAttr
     if name_of(op) != "linalg.generic" or not op.results:
         return False
@@ -502,15 +495,15 @@ def _dominates(v, op):
     return False
 
 
-def _walks(maps, dims):
-    """Each of `dims` is an axis of one of `maps`, which bounds its loop."""
+def _are_dims_bounded(maps, dims):
+    """Whether each of `dims` occurs in one of `maps`, which gives its loop a bound."""
     from mlir.ir import AffineDimExpr
     return set(dims) <= {e.position for m in maps for e in m.results if isinstance(e, AffineDimExpr)}
 
 
-def _after_or_at(user, anchor):
-    """`user`, or the op of `anchor`'s block that holds it, is `anchor` or comes after it; false where no op of that
-    block holds it, as when `anchor` is in an arm and `user` behind the branch."""
+def _is_at_or_after(user, anchor):
+    """Whether `user`, or its ancestor in the block of `anchor`, is `anchor` or follows it; False if it has no
+    ancestor in that block."""
     o, block = user.operation, anchor.operation.block
     while o.name != "func.func" and o.block != block:
         o = o.parent
@@ -521,8 +514,8 @@ def _is_empty(v):
     return name_of(op_of(getattr(v, "owner", None))) == "tensor.empty"
 
 
-def _captured(op):
-    """The values `op`'s body reads that are made outside it."""
+def _get_captured_values(op):
+    """The values used in the body of `op` and defined outside it."""
     ops = walk(op)
     inside = set()
     for o in [op.operation] + ops:
@@ -569,32 +562,31 @@ def _generic(ins, outs, maps, iters, loc):
     return gen, blk
 
 
-def _elementwise_reader_into(g):
-    """An all-parallel reader `e` of one of `g`'s tiles, over the same space, every other operand
-    of it already there where `g` is: `g` and `e` become one generic at `g`, `g`'s outputs first. One in a branch behind
-    `g` stays there. So does one when only one of the two is walked as one run, which would go row by row as well, but
-    for a cast: its source is then not stored. And one with which the walk would write more than a lane holds at once."""
+def _fuse_elementwise_consumer(g):
+    """Fuses into the producer `g` an elementwise consumer `e` over the same iteration space whose other operands
+    dominate `g`. Not fused: a conditionally executed `e`, a contiguous access with a row-wise one (unless `e` is a
+    cast), and outputs that together exceed the scratchpad."""
     from mlir.dialects import linalg
     from mlir.ir import AffineMap, AffineMapAttr, ArrayAttr, InsertionPoint
     rank = rank_of(g.results[0])
     for j, r in enumerate(g.results):
         for e in dict.fromkeys(op_of(u.owner) for u in r.uses):
-            if not _is_parallel_maker(e) or rank_of(e.results[0]) != rank or _is_in_a_branch(e, g):
+            if not _is_elementwise_producer(e) or rank_of(e.results[0]) != rank or _is_conditionally_executed(e, g):
                 continue
             e_in = len(e.operands) - len(e.results)
             emaps = [AffineMapAttr(m).value for m in ArrayAttr(e.attributes["indexing_maps"])]
             reads = [k for k in range(e_in) if e.operands[k] in list(g.results)]
             if any(emaps[k] != AffineMap.get_identity(rank) for k in reads):
                 continue
-            if _is_one_run(g) != _is_one_run(e) and not _is_cast(e):
+            if _has_contiguous_access(g) != _has_contiguous_access(e) and not _is_cast(e):
                 continue
             if any(e.operands[k] not in list(g.results) and not _dominates(e.operands[k], g)
                    for k in range(e_in)):
                 continue
-            if not all(_dominates(v, g) for v in _captured(e)):
+            if not all(_dominates(v, g) for v in _get_captured_values(e)):
                 continue
             kept = [v for v in g.results if any(op_of(u.owner) != e for u in v.uses)]
-            if not _fit_a_lane(kept + list(e.results)):
+            if not _fits_scratchpad(kept + list(e.results)):
                 continue
             # Two outputs cannot be written over one tile; of an empty one each gets a buffer of its own.
             inits, outs = list(g.operands)[len(g.operands) - len(g.results):], []
@@ -635,9 +627,9 @@ def _elementwise_reader_into(g):
     return False
 
 
-def _is_in_a_branch(op, before):
-    """Whether `op` stands in a branch behind `before`. Outside it `op` would always run, and a branch between two tiles
-    made before it folds to a select of them, which nothing lowers."""
+def _is_conditionally_executed(op, before):
+    """Whether `op` is nested in an scf.if after `before`. Fusing it would execute it unconditionally, and the emptied
+    branch would fold to a select of tensors, which has no lowering."""
     op = op.operation
     while op.block != before.operation.block:
         op = op.parent
@@ -646,8 +638,8 @@ def _is_in_a_branch(op, before):
     return False
 
 
-def _fit_a_lane(tiles):
-    """Whether a lane's scratchpad holds its parts of the tensors `tiles` at once."""
+def _fits_scratchpad(tiles):
+    """Whether the per-lane size of the tensors `tiles` together is within the scratchpad budget."""
     from mlir.ir import RankedTensorType
     from ...contract import machine
     types = [RankedTensorType(v.type) for v in tiles]
@@ -655,9 +647,9 @@ def _fit_a_lane(tiles):
                for t in types if t.rank) <= machine.subtarget().spad_budget
 
 
-def _is_one_run(op):
-    """Whether vectorize walks a lane's part of the elementwise `op`'s tiles as one run: `op` takes the same element of
-    each tile, or the lane has one row. One that repeats a row's value is walked row by row."""
+def _has_contiguous_access(op):
+    """Whether vectorize lowers the elementwise `op` to one contiguous loop per lane: all indexing maps are equal, or a
+    lane holds a single row. An `op` that broadcasts a value along a row is lowered row by row."""
     from mlir.ir import RankedTensorType
     from ...contract import machine
     maps, shape = indexing_maps(op), RankedTensorType(op.results[0].type).shape
@@ -665,26 +657,25 @@ def _is_one_run(op):
     return rows == 1 or all(m == maps[0] for m in maps)
 
 
-def _reduce_reader_into(g):
-    """A `linalg.reduce` over the last dims of one of `g`'s tiles, everything else that reads
-    `g` after it: one generic at the reduce, those dims reductions, `g`'s outputs written as
-    they were and the reduce's init combined into as a row."""
+def _fuse_reduction_consumer(g):
+    """Fuses into the producer `g` a linalg.reduce over the trailing dims of one of its results, if all other users
+    of `g` follow it: one generic at the reduce, with the outputs of `g` and the reduction's."""
     from mlir.dialects import linalg
     from mlir.ir import AffineDimExpr, AffineMap, AffineMapAttr, ArrayAttr, Attribute, InsertionPoint
     rank = rank_of(g.results[0])
     for j, r in enumerate(g.results):
         for red in dict.fromkeys(op_of(u.owner) for u in r.uses):
-            last = _count_last_dims(red) if name_of(red) == "linalg.reduce" and red.operands[0] == r else 0
+            last = _count_trailing_reduced_dims(red) if name_of(red) == "linalg.reduce" and red.operands[0] == r else 0
             if not last:
                 continue
-            if not all(_after_or_at(op_of(u.owner), red) for x in g.results for u in x.uses):
+            if not all(_is_at_or_after(op_of(u.owner), red) for x in g.results for u in x.uses):
                 continue
             g_in = len(g.operands) - len(g.results)
             if red.operands[1] in list(g.operands)[g_in:]:
                 continue
             gmaps = [AffineMapAttr(m).value for m in ArrayAttr(g.attributes["indexing_maps"])]
             read_on = [m for m, x in zip(gmaps[g_in:], g.results) if any(op_of(u.owner) != red for u in x.uses)]
-            if not _walks(gmaps[:g_in] + read_on, range(rank - last, rank)):
+            if not _are_dims_bounded(gmaps[:g_in] + read_on, range(rank - last, rank)):
                 continue                # nothing left would bound the loop of a reduced dim
             kept = AffineMap.get(rank, 0, [AffineDimExpr.get(d) for d in range(rank - last)])
             with InsertionPoint(red):
@@ -707,8 +698,8 @@ def _reduce_reader_into(g):
     return False
 
 
-def _drop_unread_outputs(g):
-    """`g` again without the outputs nothing reads, when made into an empty tensor."""
+def _remove_unused_outputs(g):
+    """Rebuilds `g` without its unused outputs whose init is a tensor.empty."""
     from mlir.dialects import linalg
     from mlir.ir import AffineMapAttr, ArrayAttr, InsertionPoint
     n_out = len(g.results)
@@ -736,54 +727,50 @@ def _drop_unread_outputs(g):
     g.erase()
 
 
-def _rewrite_casts_into_readers(func):
-    """A cast-only generic leaves no tile of its own: a reduce reading it takes the cast into its
-    body, and every elementwise reader gets a copy of its own, which upstream then fuses. One that is
-    stored in place of its source is read as it is."""
+def _rematerialize_casts(func):
+    """Rematerializes each cast at its consumers, so that its result is not stored: fused into a reduction, cloned
+    for an elementwise consumer, with which upstream fuses it. A materialized cast is not duplicated."""
     from mlir.ir import InsertionPoint
-    for cast in [o for o in walk(func) if _is_cast(o) and not _is_stored_for_its_source(o)]:
+    for cast in [o for o in walk(func) if _is_cast(o) and not _is_materialized_cast(o)]:
         for owner, n in [(op_of(u.owner), u.operand_number) for u in cast.results[0].uses]:
             if name_of(owner) == "linalg.reduce" and len(owner.operands) == 2 and n == 0:
-                if not folds_lanes(owner):
-                    _rewrite_reduce_over_cast(owner, cast)
+                if not reduces_lane_dim(owner):
+                    _fuse_cast_into_reduction(owner, cast)
             elif name_of(owner) == "linalg.generic" and n < len(owner.operands) - len(owner.results):
                 owner.operands[n] = cast.clone(ip=InsertionPoint(owner)).results[0]
         if not any(True for _ in cast.results[0].uses):
             cast.erase()
 
 
-def _is_stored_for_its_source(cast):
-    """Whether `cast`'s tile is stored, since something else than a walk reads it, and its source need not be: an
-    elementwise op makes that for the cast alone."""
+def _is_materialized_cast(cast):
+    """Whether the result of `cast` is written to the scratchpad in any case (it has a user other than a linalg.generic
+    or linalg.reduce) while its source, an elementwise result with no other use, need not be."""
     source = cast.operands[0]
-    return _is_parallel_maker(producer_op(source)) and len(list(source.uses)) == 1 and any(
+    return _is_elementwise_producer(producer_op(source)) and len(list(source.uses)) == 1 and any(
         name_of(op_of(u.owner)) not in ("linalg.generic", "linalg.reduce") for u in cast.results[0].uses)
 
 
-def _rewrite_index_makers_into_readers(func):
-    """A generic that reads no tile -- its element made of its indices and constants, as a mask
-    is -- leaves no tile of its own: each generic reading it makes the element itself, from its
-    own indices through its map of that operand. A mask the reduces of a softmax share is then a
-    compare on the index in each reduce, where eliminate-unread-padding sees how far the reduce needs to
-    read."""
-    for mk in [o for o in walk(func) if _is_index_maker(o)]:
+def _fuse_index_producers(func):
+    """Fuses a generic without inputs, computed from its indices and constants (such as a mask), into every generic
+    that consumes it. A mask is then a comparison in the consumer, where eliminate-unread-padding can read its bound."""
+    for producer in [o for o in walk(func) if _is_index_producer(o)]:
         done = []
         while True:
-            uses = [(op_of(u.owner), u.operand_number) for u in mk.results[0].uses]
+            uses = [(op_of(u.owner), u.operand_number) for u in producer.results[0].uses]
             todo = [(o, k) for o, k in uses if name_of(o) == "linalg.generic"
                     and k < len(o.operands) - len(o.results) and (o, k) not in done]
             if not todo:
                 break
             owner, n = todo[0]
-            if not _index_maker_into(owner, n, mk):
+            if not _fuse_index_producer(owner, n, producer):
                 done.append((owner, n))
-        if not any(True for _ in mk.results[0].uses):
-            mk.erase()
+        if not any(True for _ in producer.results[0].uses):
+            producer.erase()
 
 
-def _is_index_maker(op):
-    """An all-parallel generic of one output and no input, written through a permutation of its
-    dims, whose body reads only its indices and values from outside."""
+def _is_index_producer(op):
+    """Whether `op` is a linalg.generic with one output, no input and parallel iterators only, whose output map is a
+    permutation and whose body uses only indices and captured values."""
     from mlir.ir import AffineMapAttr, ArrayAttr
     if name_of(op) != "linalg.generic" or len(op.operands) != 1 or len(op.results) != 1:
         return False
@@ -799,15 +786,13 @@ def _is_index_maker(op):
                or i.operation.name.startswith("arith.") for i in blk.operations)
 
 
-def _index_maker_into(reader, n, mk):
-    """`reader` again without its operand `n`: its body makes that element with `mk`'s body, each
-    `linalg.index d` of it the reader's dim its map gives for d. Left as it is when that map is
-    not one dim of the reader per dim of the tile, `mk` reads a value not there at `reader`, or no
-    other operand's map walks one of the reader's dims (its loops would have no bound)."""
+def _fuse_index_producer(consumer, n, producer):
+    """Rewrites `consumer` with the body of `producer` in place of operand `n`, indices mapped by that operand's map.
+    False if the map is no projection onto dims, a captured value is unavailable, or a dim would lose its loop bound."""
     from mlir.ir import (
         AffineDimExpr, AffineMapAttr, ArrayAttr, InsertionPoint, IntegerAttr, IntegerType, Operation)
-    maps = [AffineMapAttr(m).value for m in ArrayAttr(reader.attributes["indexing_maps"])]
-    made_by = AffineMapAttr(ArrayAttr(mk.attributes["indexing_maps"])[0]).value
+    maps = [AffineMapAttr(m).value for m in ArrayAttr(consumer.attributes["indexing_maps"])]
+    made_by = AffineMapAttr(ArrayAttr(producer.attributes["indexing_maps"])[0]).value
     try:
         at = [AffineDimExpr(e).position for e in maps[n].results]
         # the maker's dim d is the tile's dim i where its (permutation) map puts d
@@ -815,19 +800,19 @@ def _index_maker_into(reader, n, mk):
         dims = [at[own.index(d)] for d in range(len(own))]
     except ValueError:
         return False
-    if not all(_dominates(v, reader) for v in _captured(mk)):
+    if not all(_dominates(v, consumer) for v in _get_captured_values(producer)):
         return False
-    n_in = len(reader.operands) - len(reader.results)
-    keep = [k for k in range(len(reader.operands)) if k != n]
+    n_in = len(consumer.operands) - len(consumer.results)
+    keep = [k for k in range(len(consumer.operands)) if k != n]
     walked = {e.position for k in keep for e in maps[k].results if isinstance(e, AffineDimExpr)}
     if len(walked) != maps[n].n_dims:
         return False
-    with InsertionPoint(reader):
-        new, blk = _generic([reader.operands[k] for k in keep if k < n_in],
-                            [reader.operands[k] for k in keep if k >= n_in],
+    with InsertionPoint(consumer):
+        new, blk = _generic([consumer.operands[k] for k in keep if k < n_in],
+                            [consumer.operands[k] for k in keep if k >= n_in],
                             [maps[k] for k in keep],
-                            list(ArrayAttr(reader.attributes["iterator_types"])), reader.location)
-    rb, mb = reader.regions[0].blocks[0], mk.regions[0].blocks[0]
+                            list(ArrayAttr(consumer.attributes["iterator_types"])), consumer.location)
+    rb, mb = consumer.regions[0].blocks[0], producer.regions[0].blocks[0]
     with InsertionPoint(blk):
         env = {}
         made = None
@@ -848,9 +833,9 @@ def _index_maker_into(reader, n, mk):
         env[rb.arguments[n]] = made
         from mlir.dialects import linalg
         linalg.YieldOp(_inline_body(rb, env))
-    for a, b in zip(reader.results, new.results):
+    for a, b in zip(consumer.results, new.results):
         a.replace_all_uses_with(b)
-    reader.erase()
+    consumer.erase()
     return True
 
 
@@ -871,8 +856,8 @@ def _is_cast(op):
     return len(steps) > 1 and steps[-1].name == "linalg.yield" and steps[-1].operands[0] == cur
 
 
-def _rewrite_reduce_over_cast(red, cast):
-    """`red` again, reading the cast's own input and casting each element before it combines."""
+def _fuse_cast_into_reduction(red, cast):
+    """Rewrites `red` to take the operand of `cast` and to cast each element in its body."""
     from mlir.ir import InsertionPoint, Operation
     src, init = cast.operands[0], red.operands[1]
     old = red.regions[0].blocks[0]

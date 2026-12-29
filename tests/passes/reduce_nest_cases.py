@@ -62,8 +62,8 @@ def _vectorized(text):
     return m
 
 
-def _folds(m):
-    """(bounds, the type handed on) of each loop that hands something on, the outer ones first."""
+def _get_loop_carried_types(m):
+    """(bounds, type of the first iter_arg) of each loop with iter_args, outermost first."""
     return [(loop_bounds(o), str(o.results[0].type)) for o in walk(m.operation) if o.name == "affine.for" and o.results]
 
 
@@ -72,38 +72,38 @@ def _widths(m, name, k):
     return [str((list(o.results) or list(o.operands))[k].type) for o in walk(m.operation) if o.name == name]
 
 
-def each_outer_dim_is_a_loop_and_a_row_is_folded_once():
-    """Breaks if a reduce over several dims is refused, or folded once for each step of an outer one."""
+def one_loop_per_reduced_dim_and_one_horizontal_reduction():
+    """Fails if a reduction over several dims is refused, or has a vector.reduction per iteration of an outer loop."""
     m = _vectorized(SUM)
     want = "vector<88xf32>"
-    assert _folds(m) == [((0, 3, 1), want), ((0, 2, 1), want), ((0, 88, 88), want)], str(m)
+    assert _get_loop_carried_types(m) == [((0, 3, 1), want), ((0, 2, 1), want), ((0, 88, 88), want)], str(m)
     assert len(_widths(m, "vector.reduction", 0)) == 1, str(m)
 
 
-def a_tile_is_written_in_the_innermost_loop_of_the_fold():
-    """Breaks if a tile written beside a reduce over several dims is not written where its elements are made."""
+def elementwise_output_is_stored_in_the_innermost_loop():
+    """Fails if an elementwise output beside a reduction over several dims is not stored where it is computed."""
     m = _vectorized(SUM_BESIDE_ITS_TILE)
     inner = [o for o in walk(m.operation) if o.name == "affine.for" and vectorize.REDUCE_LOOP in o.attributes]
-    assert len(inner) == 1 and len(_folds(m)) == 3, str(m)
+    assert len(inner) == 1 and len(_get_loop_carried_types(m)) == 3, str(m)
     assert [o.name for o in walk(inner[0]) if o.name.startswith("affine.vector")] == [
         "affine.vector_load", "affine.vector_store"], str(m)
     assert _widths(m, "affine.vector_store", 0) == ["vector<88xf32>", "vector<1xf32>"], str(m)
 
 
-def every_loop_of_the_nest_hands_on_what_the_cut_one_folds():
-    """Breaks if the loops around a cut one keep the uncut width: 88 elements are two trips of 32 and one of 24, from
-    whose sums the next step of the outer loops goes on."""
+def enclosing_loops_carry_the_legalized_vector_width():
+    """Fails if the enclosing loops keep the width before legalization: 88 elements are two iterations of 32 and a
+    remainder of 24, whose accumulators the next iteration of the outer loops takes."""
     m = _vectorized(SUM)
     legalize_vectors.run(m, lanes=LANES, vlen=VLEN, lmul=4)
     assert m.operation.verify()
     v32, v24 = "vector<32xf32>", "vector<24xf32>"
-    assert _folds(m) == [((0, 3, 1), v32), ((0, 2, 1), v32), ((0, 64, 32), v32), ((64, 88, 24), v24)], str(m)
+    assert _get_loop_carried_types(m) == [
+        ((0, 3, 1), v32), ((0, 2, 1), v32), ((0, 64, 32), v32), ((64, 88, 24), v24)], str(m)
     assert "vector<88xf32>" not in str(m), str(m)
 
 
-def two_sets_of_partial_results_are_one_again_for_the_next_step():
-    """Breaks if the sets a cut loop folds its elements into are handed on apart, or one of them is lost, by the loop
-    around it."""
+def split_accumulators_are_combined_before_the_outer_yield():
+    """Fails if the enclosing loop carries the split accumulators separately, or drops one of them."""
     m = _vectorized(LEAST_AND_MOST)
     legalize_vectors.run(m, lanes=LANES, vlen=VLEN, lmul=8)
     assert m.operation.verify()
@@ -114,9 +114,9 @@ def two_sets_of_partial_results_are_one_again_for_the_next_step():
     assert [list(o.operands) for o in around[1:3]] == [list(inner.results)[::2], list(inner.results)[1::2]], str(m)
 
 
-CASES = [each_outer_dim_is_a_loop_and_a_row_is_folded_once, a_tile_is_written_in_the_innermost_loop_of_the_fold,
-         every_loop_of_the_nest_hands_on_what_the_cut_one_folds,
-         two_sets_of_partial_results_are_one_again_for_the_next_step]
+CASES = [one_loop_per_reduced_dim_and_one_horizontal_reduction, elementwise_output_is_stored_in_the_innermost_loop,
+         enclosing_loops_carry_the_legalized_vector_width,
+         split_accumulators_are_combined_before_the_outer_yield]
 
 
 def main():

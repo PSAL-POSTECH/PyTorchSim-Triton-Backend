@@ -302,13 +302,13 @@ def _apply_width(w):
         return
     tail = w.lp.operation.clone(InsertionPoint(w.lp)).operation if w.tail else None
     _set_bounds(w.lp, 0, w.step - w.tail, w.v)
-    _apply_width_around(w.lp, w.step, w.v)
-    _rewrite_crossers(w.lp, _apply_width_inside(w.lp, w.step, w.v), w.step, w.v)
+    _apply_width_to_enclosing_loops(w.lp, w.step, w.v)
+    _rewrite_crossers(w.lp, _apply_width_to_body(w.lp, w.step, w.v), w.step, w.v)
     if tail is None:
         return
     tail.move_after(w.lp.operation)
     _set_bounds(tail, w.step - w.tail, w.step, w.tail)
-    _rewrite_crossers(tail, _apply_width_inside(tail, w.step, w.tail), w.step, w.tail)
+    _rewrite_crossers(tail, _apply_width_to_body(tail, w.step, w.tail), w.step, w.tail)
     _chain_tail(w.lp, tail, w.v, w.tail)
 
 
@@ -416,8 +416,8 @@ def _chain_tail(lp, tail, v, r):
             owner.operands[k] = back
 
 
-def _resize(vals, step, v):
-    """Each vector<`step`> of `vals` retyped to `v` elements."""
+def _set_vector_width(vals, step, v):
+    """Sets the type of each vector of `step` elements in `vals` to `v` elements."""
     from mlir.ir import VectorType
     for val in vals:
         got = get_vector(val)
@@ -425,26 +425,26 @@ def _resize(vals, step, v):
             val.set_type(VectorType.get([v], got[1]))
 
 
-def _apply_width_around(lp, step, v):
-    """The loops around `lp` that hand on what it folds do so at width `v`, from the first one's start values on."""
+def _apply_width_to_enclosing_loops(lp, step, v):
+    """Sets to `v` the width of the accumulators that the loops enclosing `lp` carry, and of their initial values."""
     first, around = None, op_of(lp.parent)
     while name_of(around) == "affine.for" and len(around.results):
-        _resize(list(around.regions[0].blocks[0].arguments) + list(around.results), step, v)
+        _set_vector_width(list(around.regions[0].blocks[0].arguments) + list(around.results), step, v)
         first, around = around, op_of(around.parent)
     if first is not None:
         _rewrite_crossers(first, [], step, v)
 
 
-def _apply_width_inside(lp, step, v):
+def _apply_width_to_body(lp, step, v):
     under = walk(lp)
     for inner in under:
         if LANE_SPLAT not in inner.attributes:
-            _resize(inner.results, step, v)
+            _set_vector_width(inner.results, step, v)
     for owner in [lp] + under:
         for region in owner.regions:
             for blk in region.blocks:
-                _resize(blk.arguments, step, v)
-    _resize(lp.results, step, v)
+                _set_vector_width(blk.arguments, step, v)
+    _set_vector_width(lp.results, step, v)
     return under
 
 
