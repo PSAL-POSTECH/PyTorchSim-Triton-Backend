@@ -856,8 +856,8 @@ def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None):
                for first, pairs, upper, rows, dual in k_parts for t in range(pairs)]
 
     def staged(i, q):
-        """What K pair `q` of N pair `i` stages: its tiles, their rows and its format."""
-        return (n_tile_of(i), n_upper_of(i), n_dual_of(i)) + k_pairs[q] + (u.fmt, u.K, bool(u.half))
+        """What K pair `q` of N pair `i` stages: its tiles, their rows, its format and which way B is laid."""
+        return (n_tile_of(i), n_upper_of(i), n_dual_of(i)) + k_pairs[q] + (u.fmt, u.K, bool(u.half), u.bt)
     reuse = held is not None and held == staged(0, 0)
 
     def plan(i, q):

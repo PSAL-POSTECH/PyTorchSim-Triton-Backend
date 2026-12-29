@@ -131,6 +131,7 @@ PASS  tests/cases/mechanism/tile/tile_bias_row_in_looped_reduce.py   2.6077e-08 
 PASS  tests/cases/mechanism/tile/tile_broadcast_op_row_into_reused_tile.py 0  [2 UNIFORM]
 PASS  tests/cases/mechanism/tile/tile_exp_feeds_rowsum_and_dot.py    1.49012e-07
 PASS  tests/cases/mechanism/tile/tile_gather_leaves_slots_at_each_trip.py  0
+PASS  tests/cases/mechanism/tile/tile_gemm_dots_in_program_order.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_at_pop.py        0.0625
 PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_into_operand.py  0.015625
 PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_shared_staging.py 0.25
