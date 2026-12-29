@@ -1004,19 +1004,20 @@ def _fuse_reduction_consumer(g):
 
 
 def _remove_unused_outputs(g):
-    """Rebuilds `g` without its unused outputs whose init is a tensor.empty."""
+    """Rebuilds `g` without its unused outputs whose init its body does not read, if the others bound every loop."""
     from mlir.dialects import linalg
     from mlir.ir import AffineMapAttr, ArrayAttr, InsertionPoint
     n_out = len(g.results)
     g_in = len(g.operands) - n_out
     blk = g.regions[0].blocks[0]
     gone = [i for i, r in enumerate(g.results)
-            if not list(r.uses) and not list(blk.arguments[g_in + i].uses)
-            and name_of(op_of(getattr(g.operands[g_in + i], "owner", None))) == "tensor.empty"]
+            if not list(r.uses) and not list(blk.arguments[g_in + i].uses)]
     if not gone or len(gone) == n_out:
         return
     keep = [i for i in range(n_out) if i not in gone]
     maps = [AffineMapAttr(m).value for m in ArrayAttr(g.attributes["indexing_maps"])]
+    if not _are_dims_bounded(maps[:g_in] + [maps[g_in + i] for i in keep], range(maps[0].n_dims)):
+        return
     with InsertionPoint(g):
         new, nb = _generic(list(g.operands)[:g_in], [g.operands[g_in + i] for i in keep],
                            maps[:g_in] + [maps[g_in + i] for i in keep],

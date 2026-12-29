@@ -1195,7 +1195,7 @@ def _rewrite_into_transfer(cx, acc, dram_offset, dstride, index=None, ostride=No
     if floor is not None:
         bounded_dims, bounds = _build_floor_bounds(cx, bounded_dims, bounds, acc.sizes, floor, dram_offset)
     dstride, dyn_stride_axes, dyn_stride_ops = cx.stride_attrs(dstride)
-    for form, found in (("an index per element", index is not None), ("a wrapping or stepping address", cut),
+    for form, found in (("an index per element", index is not None), ("a wrapping or stepping address", cut and not is_load_kind(acc.kind)),
                         ("a stride known only at run time", dyn_stride_axes),
                         ("an offset below the tensor", floor is not None)):
         if found:

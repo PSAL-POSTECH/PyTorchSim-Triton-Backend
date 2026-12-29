@@ -141,6 +141,10 @@ def pairs_of(op, kind, lanes):
         refuse("element index leaves its buffer")
     s_lane, s_row = np.divmod(s_flat, _rows_of(s_phys))
     d_lane, d_row = np.divmod(d_flat, _rows_of(d_phys))
+    if "lane_shift" in op.attributes:
+        if s_phys[0] > lanes:
+            refuse("turned source is longer than the lanes")
+        s_lane = (s_lane + lane_shift_of(op)) % lanes
     if is_uniform(dst):
         s_lane, s_row = np.repeat(s_lane, lanes), np.repeat(s_row, lanes)
         d_lane, d_row = np.tile(np.arange(lanes, dtype=np.int64), d_flat.size), np.repeat(d_row, lanes)
@@ -198,6 +202,12 @@ def logical_shape(shape, perm):
     for k, a in enumerate(perm):
         out[a] = shape[k]
     return out
+
+
+def lane_shift_of(op):
+    """How many lanes further on, around, the machine has each element of the source than its axis 0 says."""
+    from mlir.ir import IntegerAttr
+    return IntegerAttr(op.attributes["lane_shift"]).value if "lane_shift" in op.attributes else 0
 
 
 def window_of(op):

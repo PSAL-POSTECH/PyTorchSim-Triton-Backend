@@ -1,5 +1,5 @@
 """x, a row of 256 in the scratchpad (Arg.memory), read 128 columns at a time from column 64: the tile starts in lane
-64, so no lane holds it where the kernel reads it. Refused by name, as every access that is no view of the slot is."""
+64 and goes on in the next lane round, so it is no view of the slot, nor one turned over the lanes. Refused by name."""
 from pytorchsim_triton_compiler.contract.kernel_spec import IN, OUT, SCRATCHPAD, Arg, KernelSpec
 from pytorchsim_triton_compiler.contract.stop import Reason, Stop
 

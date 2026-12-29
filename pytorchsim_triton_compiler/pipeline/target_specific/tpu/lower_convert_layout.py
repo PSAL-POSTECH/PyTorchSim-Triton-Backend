@@ -9,7 +9,7 @@ from ....dialect import pytorchsim
 from .pytorchsim_tpu import XluPopOp, XluPushOp, XluSetPatternOp
 from ....support.bank_layout import (
     bank_view, build_a_scratchpad_alloc, get_rows_per_lane, is_uniform, lane_size, row_major, view_lanes)
-from ....support.layout_convert import kind_of, pairs_of, physical_groups
+from ....support.layout_convert import kind_of, lane_shift_of, pairs_of, physical_groups
 from ....support.ir_utils import const_index, elem_bits, funcs, name_of, op_of, strides_and_offset, transfer_read
 from ....support.ir_utils import transfer_write, walk, zero_of
 from ....support.vcix import bitcast, i64 as a64, word_vector
@@ -61,7 +61,7 @@ def _rewrite(op, lanes, vlen, per_cycle, cap, queue, units=1, ahead=1):
     s_shape, d_shape = list(src.type.shape), list(dst.type.shape)
     pairs = pairs_of(op, kind, lanes)
     src_uniform = is_uniform(src)
-    modes = {"modes": (XLU_PERMUTE,)} if "into_window" in op.attributes else {}
+    modes = {"modes": (XLU_PERMUTE,)} if "into_window" in op.attributes or lane_shift_of(op) else {}
     chosen = choose_mode(pairs, s_shape, d_shape, lanes, src_uniform, view_lanes(src), **modes)
     if chosen is None:
         raise NotImplementedError(f"a {kind} convert_layout no XLU move carries: {op}")

@@ -466,9 +466,21 @@ bool splitsKeptDimOffPowerOfTwo(Operation *root, RankedTensorType t, int axis) {
   return found;
 }
 
-// The elements `v`, an index or a pointer tile, steps by along its dim `d`; none where it is no sum of ranges times
-// constants, or a remainder of one that Triton states not to wrap within the dim (tt.contiguity).
-std::optional<int64_t> strideOf(Value v, int d) {
+// The constant every element of tile `v` is, behind conversions of its layout.
+std::optional<int64_t> splatOf(Value v) {
+  while (auto cvt = v.getDefiningOp<ConvertLayoutOp>())
+    v = cvt.getSrc();
+  DenseElementsAttr k;
+  if (!matchPattern(v, m_Constant(&k)) || !k.isSplat())
+    return std::nullopt;
+  return k.getSplatValue<APInt>().getSExtValue();
+}
+
+// The elements `v`, an index or a pointer tile, steps by along its dim `d`; none where it is no sum or difference of
+// ranges times constants, or a remainder of one that Triton does not state to stay whole within the dim (tt.contiguity).
+// A step of one that wraps at the `lanes`' count counts as one: its elements go on over the lanes, around
+// (lower-scratchpad-accesses).
+std::optional<int64_t> strideOf(Value v, int d, unsigned lanes) {
   Operation *def = v.getDefiningOp();
   auto t = dyn_cast<RankedTensorType>(v.getType());
   if (!def || !t)
@@ -478,31 +490,28 @@ std::optional<int64_t> strideOf(Value v, int d) {
   if (isa<MakeRangeOp>(def))
     return 1;
   if (isa<ConvertLayoutOp, arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp>(def))
-    return strideOf(def->getOperand(0), d);
+    return strideOf(def->getOperand(0), d, lanes);
   if (auto wide = dyn_cast<BroadcastOp>(def))
-    return strideOf(wide.getSrc(), d);
+    return strideOf(wide.getSrc(), d, lanes);
   if (auto unit = dyn_cast<ExpandDimsOp>(def))
-    return strideOf(unit.getSrc(), d - (d > int(unit.getAxis())));
-  if (isa<arith::AddIOp, AddPtrOp>(def)) {
-    auto a = strideOf(def->getOperand(0), d), b = strideOf(def->getOperand(1), d);
-    return a && b ? std::optional<int64_t>(*a + *b) : std::nullopt;
+    return strideOf(unit.getSrc(), d - (d > int(unit.getAxis())), lanes);
+  if (isa<arith::AddIOp, arith::SubIOp, AddPtrOp>(def)) {
+    auto a = strideOf(def->getOperand(0), d, lanes), b = strideOf(def->getOperand(1), d, lanes);
+    return a && b ? std::optional<int64_t>(isa<arith::SubIOp>(def) ? *a - *b : *a + *b) : std::nullopt;
   }
   if (isa<arith::RemSIOp, arith::RemUIOp>(def)) {
+    auto step = strideOf(def->getOperand(0), d, lanes);
     auto runs = def->getAttrOfType<DenseIntElementsAttr>("tt.contiguity");
     if (runs && runs.getNumElements() == t.getRank() && runs.getValues<APInt>()[d].getSExtValue() >= t.getShape()[d])
-      return strideOf(def->getOperand(0), d);
+      return step;
+    if (step == 1 && t.getShape()[d] <= int64_t(lanes) && splatOf(def->getOperand(1)) == int64_t(lanes))
+      return step;
   }
   if (isa<arith::MulIOp>(def))
-    for (int c : {0, 1}) {
-      Value by = def->getOperand(c);
-      while (auto cvt = by.getDefiningOp<ConvertLayoutOp>())
-        by = cvt.getSrc();
-      DenseElementsAttr k;
-      if (!matchPattern(by, m_Constant(&k)) || !k.isSplat())
-        continue;
-      if (auto x = strideOf(def->getOperand(1 - c), d))
-        return *x * k.getSplatValue<APInt>().getSExtValue();
-    }
+    for (int c : {0, 1})
+      if (auto k = splatOf(def->getOperand(c)))
+        if (auto x = strideOf(def->getOperand(1 - c), d, lanes))
+          return *x * *k;
   return std::nullopt;
 }
 
@@ -533,7 +542,7 @@ Attribute scratchpadLayoutOf(RankedTensorType t, Value ptr, int64_t columns, uns
     int64_t n = t.getShape()[d];
     if (n == 1)
       continue;
-    std::optional<int64_t> step = strideOf(ptr, d);
+    std::optional<int64_t> step = strideOf(ptr, d, lanes);
     if (!step || *step < 0 || !llvm::isPowerOf2_64(n))
       return {};
     for (int64_t bit = 1; bit < n; bit *= 2) {

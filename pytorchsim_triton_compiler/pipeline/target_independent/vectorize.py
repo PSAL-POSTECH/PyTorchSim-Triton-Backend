@@ -748,13 +748,9 @@ class _Nest:
         dims = [d for d, _ in p.merged]
         if dim in dims and (p.reduce is None or self.width > p.vec_len):
             return self._delinearized_index(dim, dims, idx_ty)
-        if dim == p.vec_dim and dim != p.lane_dim:
-            step = vector.StepOp(idx_ty).result
-            base = vector.BroadcastOp(idx_ty, self.ivs[-1]).result
-            return arith.AddIOp(base, step).result
         if dim != p.lane_dim:
-            iv = self.ivs[p.pos[dim]] if dim in p.pos else const_index(0)
-            return vector.BroadcastOp(idx_ty, iv).result
+            at = vector.BroadcastOp(idx_ty, self.ivs[p.pos[dim]] if dim in p.pos else const_index(0)).result
+            return arith.AddIOp(at, vector.StepOp(idx_ty).result).result if dim == p.vec_dim else at
         lane = LaneIdOp(idx_ty, machine.VECTORLANE_SIZE).result
         if p.rows_per_lane > 1:
             slot = vector.BroadcastOp(idx_ty, self.ivs[p.pos[p.lane_dim]]).result
