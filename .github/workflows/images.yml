@@ -518,12 +518,13 @@ jobs:
 
   # Each image's per-architecture pair joined under the unsuffixed tag -- the tag the next stage's FROM, PyTorchSim's
   # pin and anyone pulling it name -- so it resolves to the build of the host. imagetools works on the registry and
-  # needs no builder container. The compiler pair is joined for pushes only: pull requests do not publish it.
+  # needs no builder container. The compiler pair is joined for pushes only: pull requests do not publish it. The
+  # reports do not hold it back: PyTorchSim needs the image to regenerate the kernels they time.
   manifest:
-    needs: [compiler, compiler-x64, simulate]
+    needs: [compiler, compiler-x64]
     if: >-
       ${{ !cancelled() && github.event_name != 'pull_request' && needs.compiler.result == 'success' &&
-          needs.simulate.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.compiler-x64.result) }}
+          contains(fromJSON('["success", "skipped"]'), needs.compiler-x64.result) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions: {contents: read, packages: write}
@@ -566,10 +567,10 @@ jobs:
             join "$IMAGE" "$(printf %s "$REF_NAME" | tr '/' '-')-runtime"
           fi
 
-  # After main's image is published and its reports pass, PyTorchSim gets a pull request moving its compiler pin
-  # here: one branch (bot/ptb-bump) force-pushed from its integration branch, one open pull request, the newest
-  # main commit winning. A newer run cancels an older one. Needs the PTS_BUMP_TOKEN secret, which can push to
-  # PyTorchSim and open pull requests there; this workflow's own token reads this repository and its image.
+  # After main's image is published, PyTorchSim gets a pull request moving its compiler pin here: one branch
+  # (bot/ptb-bump) force-pushed from its integration branch, one open pull request, the newest main commit winning. A
+  # newer run cancels an older one. Needs the PTS_BUMP_TOKEN secret, which can push to PyTorchSim and open pull
+  # requests there; this workflow's own token reads this repository and its image.
   pts-pin-bump:
     needs: [compiler, manifest]
     if: ${{ !cancelled() && needs.manifest.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
