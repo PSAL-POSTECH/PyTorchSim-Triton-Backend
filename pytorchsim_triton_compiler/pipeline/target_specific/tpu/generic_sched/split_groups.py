@@ -13,8 +13,8 @@ import mlir.ir as ir
 from .....support.ir_utils import attrs_of, const_index, const_int, elem_bits, producer, walk
 
 PART = "pytorchsim.part"
-LOADS = {"affine.vector_load", "vector.transfer_read"}
-STORES = {"affine.vector_store", "vector.transfer_write"}
+LOADS = {"affine.vector_load", "vector.load", "vector.transfer_read"}
+STORES = {"affine.vector_store", "vector.store", "vector.transfer_write"}
 ARITHMETIC = {"math.absf", "math.fma"} | {"arith." + x for x in (
     "addf", "subf", "mulf", "divf", "negf", "maximumf", "minimumf", "maxnumf", "minnumf", "addi", "subi", "muli",
     "maxsi", "minsi", "maxui", "minui", "andi", "ori", "xori", "shli", "shrsi", "shrui", "select", "extf", "truncf",

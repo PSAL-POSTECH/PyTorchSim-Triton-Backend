@@ -830,7 +830,7 @@ ACCUMULATES = {"arith.addi": "addi", "arith.mulf": "mulf", "arith.andi": "and", 
                "arith.xori": "xor", "arith.maximumf": "maxf", "arith.maxnumf": "maxf", "arith.minimumf": "minf",
                "arith.minnumf": "minf"}
 SCALAR_ACCUMULATES = {"arith.muli": "muli"}
-LOADS = {"vector.transfer_read", "affine.vector_load"}   # ordinary ops whose result takes the load-to-use distance
+LOADS = {"vector.transfer_read", "affine.vector_load", "vector.load"}   # ordinary ops whose result takes the load-to-use distance
 
 class Transformed(RuntimeError):
     """A failure after a loop transformation started to change the IR: never a skip, the compile must stop."""

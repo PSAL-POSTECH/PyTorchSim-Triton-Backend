@@ -32,6 +32,8 @@ MISC_EXTREMES = {EXTREMES["arith.minimumf"]: MiscMinimumOp, EXTREMES["arith.maxi
 
 FORBIDS = tuple(STANDARD)
 
+FP_FMA_KEY = "tpu_vpu_fp_fma"
+
 
 def run(module, *, subtarget, **_):
     """Every pytorchsim.math op onto its unit where it stands. An f32 function
@@ -43,6 +45,7 @@ def run(module, *, subtarget, **_):
     from .schedule_unit_instructions import EUP_PIPELINE, LATENCY_KEY, QUEUE_KEY, eup_registers
     vlen = subtarget.vlen_bits
     has_eup = eup_registers(subtarget) is not None
+    fuses = int(subtarget.cp.get(FP_FMA_KEY, 1)) != 0  # unsaid, the vector unit has the instruction
     for op in [o for o in walk(module.operation) if o.name in STANDARD]:
         if op.name in MISC_EXTREMES:
             _rewrite_extreme(op, vlen * ISA_MAX_LMUL)
@@ -51,7 +54,7 @@ def run(module, *, subtarget, **_):
             _rewrite_standard(op)
             continue
         if is_f32_vector(op.results[0].type) and has_eup:
-            _rewrite_eup(op, vlen)
+            _rewrite_eup(op, vlen, fuses)
             continue
         if is_f32_vector(op.results[0].type):
             func = op.parent
@@ -162,15 +165,15 @@ def is_f32_vector(ty):
         return False
 
 
-def _times_log2e(v, scale, vt):
-    """`v` * log2(e) at the current point. Of `a - b` in a loop that does not make b (attention's row
-    max over a row's trips) it is one fma, a * log2(e) - b * log2(e): the subtraction goes, and b's
+def _times_log2e(v, scale, vt, fuses):
+    """`v` * log2(e) at the current point. On a machine that `fuses`, of `a - b` in a loop that does not make b (attention's
+    row max over a row's trips) it is one fma, a * log2(e) - b * log2(e): the subtraction goes, and b's
     product is made once, before the loop; a b made every trip would cost a product each, so stays."""
     from mlir.ir import Operation
     from ....support.ir_utils import producer
     p = producer(v)
     body = p.block if p is not None else None
-    if p is None or p.name != "arith.subf" or len(list(v.uses)) != 1 or \
+    if not fuses or p is None or p.name != "arith.subf" or len(list(v.uses)) != 1 or \
             body.owner.name not in ("affine.for", "scf.for") or not defined_outside(p.operands[1], body):
         return Operation.create("arith.mulf", results=[vt], operands=[v, scale]).results[0]
     from mlir.ir import InsertionPoint
@@ -197,7 +200,7 @@ def push_and_pop(x, function):
     return got if wide_ty == vt else _shuffle(got, vt, list(range(w)))
 
 
-def _rewrite_eup(op, vlen):
+def _rewrite_eup(op, vlen, fuses):
     """`op`, an f32 function of SFU_FUNCTIONS, as the push of its operand (exp's times log2(e)) and its pop."""
     from mlir.ir import DenseElementsAttr, F32Type, FloatAttr, InsertionPoint, Operation, VectorType
     from ....contract.machine import ISA_MAX_LMUL
@@ -213,7 +216,7 @@ def _rewrite_eup(op, vlen):
         if exp:
             scale = Operation.create("arith.constant", results=[vt], attributes={
                 "value": DenseElementsAttr.get_splat(vt, FloatAttr.get(F32Type.get(), LOG2_E))}).results[0]
-            x = _times_log2e(x, scale, vt)
+            x = _times_log2e(x, scale, vt, fuses)
         got = push_and_pop(x, EUP_FUNCTIONS[op.name])
     arg = op.operands[0]
     op.results[0].replace_all_uses_with(got)

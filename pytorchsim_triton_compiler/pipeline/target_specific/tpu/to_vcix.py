@@ -374,17 +374,15 @@ def _unit(op):
 
 
 def _xlu_push_reduce(op):
-    """xlu_push_reduce is sf.vc.ivv opcode 2, its immediate the reduce kind, the unit at [3] and LAST where
-    the push closes its tile."""
-    import mlir.ir as ir
+    """xlu_push_reduce is sf.vc.ivv opcode 2 reading vs2 alone, its immediate the reduce kind, the unit at [3] and
+    LAST where the push closes its tile. Its vd, which the unit does not read, is vs2 again: any other value would
+    hold registers for nothing."""
     w, vl = op.operands
-    vt = ir.VectorType(w.type)
     opcode = _const(_int_attr(64, 2))
-    zero = _const(ir.DenseElementsAttr.get_splat(vt, ir.IntegerAttr.get(vt.element_type, 0)), w.type)
     last = LAST if "last" in op.attributes else 0
     field = XLU_REDUCE_FIELD[_str(op.attributes["kind"])] | _unit(op) << 3 | last
     kind = _const(_int_attr(64, _simm5(field)))
-    _intrinsic(op, "llvm.riscv.sf.vc.ivv.se", [opcode, zero, w, kind, vl])
+    _intrinsic(op, "llvm.riscv.sf.vc.ivv.se", [opcode, w, w, kind, vl])
 
 
 def _prep_imm(op):
