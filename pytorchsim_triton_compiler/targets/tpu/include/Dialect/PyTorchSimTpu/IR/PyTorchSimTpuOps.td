@@ -13,8 +13,8 @@ def PyTorchSimTpu_Dialect : Dialect {
   let cppNamespace = "::pytorchsim::tpu";
 }
 
-// An op stated Pure is a function of its operands (tpu::Misc keeps no state; fp8.convert, bf16.macc are the core's).
-// A unit op that states nothing moves its unit's state, which the unit's declaration describes (generic_sched/units).
+// An op stated Pure is a function of its operands (tpu::Misc keeps no state, fp8.convert is the core's own). A unit op
+// that states nothing moves its unit's state, which the unit's declaration describes (generic_sched/units).
 class PyTorchSimTpu_Op<string mnemonic, list<Trait> traits = []>
     : Op<PyTorchSimTpu_Dialect, mnemonic, traits>;
 
@@ -59,12 +59,6 @@ def PyTorchSimTpu_Fp8ConvertOp : PyTorchSimTpu_Op<"fp8.convert", [Pure]> {
   let summary = "Zvfofp8min's convert of `x`, element by element: 8-bit floats (as i8) to bf16 (vfwcvtbf16.f.f.v), bf16 to them (vfncvtbf16.f.f.w) or f32 to them (vfncvt.f.f.q); `e5m2` names E5M2 (vtype.altfmt), else E4M3.";
   let arguments = (ins AnyVectorOfAnyRank:$x, UnitAttr:$e5m2);
   let results = (outs AnyVectorOfAnyRank:$y);
-}
-
-def PyTorchSimTpu_Bf16MaccOp : PyTorchSimTpu_Op<"bf16.macc", [Pure]> {
-  let summary = "Zvfbfwma's vfwmaccbf16.vv: `start` plus `a` times `b`, element by element, rounded once.";
-  let arguments = (ins VectorOfAnyRankOf<[F32]>:$start, VectorOfAnyRankOf<[BF16]>:$a, VectorOfAnyRankOf<[BF16]>:$b);
-  let results = (outs VectorOfAnyRankOf<[F32]>:$y);
 }
 
 def PyTorchSimTpu_MiscMinimumOp : PyTorchSimTpu_Op<"misc.minimum", [Pure]> {

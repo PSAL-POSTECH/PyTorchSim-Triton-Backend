@@ -64,7 +64,7 @@ XLU_SET_PATTERN, XLU_PUSH_REDUCE = "pytorchsim_tpu.xlu.set_pattern", "pytorchsim
 # the vcix dialect does not name is written as its llvm intrinsic), its opcode (the opcodes, where the op's format
 # chooses among them: PREP_MSK_OPCODE), and the fields the op's name alone fixes ({}: its attributes set them). The unit scheduler
 # (generic_sched), which runs before this pass, reads here which instruction a unit op becomes; an op of TO_VCIX
-# with no entry is no unit's instruction (fp8.convert is Zvfofp8min's and bf16.macc Zvfbfwma's, the core's own).
+# with no entry is no unit's instruction (fp8.convert is Zvfofp8min's, the core's own).
 INSTRUCTIONS = {
     **{MISC_OP + name: (form, opcode, {} if imm is None else {"imm": imm})
        for name, (form, opcode, imm) in MISC_ENCODINGS.items()},
@@ -247,36 +247,6 @@ def _fp8_convert(op):
     op.erase()
 
 
-def _bf16_macc(op):
-    """bf16.macc: Zvfbfwma's vfwmaccbf16.vv over its elements, rounding as frm says (7), tail and mask agnostic (3)."""
-    import mlir.ir as ir
-    n = _length(op.results[0].type)
-    start, a, b = (_scalable(v) for v in op.operands)
-    frm, vl, policy = (_const(_int_attr(64, k)) for k in (7, n, 3))
-    got = _call("llvm.riscv.vfwmaccbf16", [start, a, b, frm, vl, policy], [start.type]).result
-    padded = ir.VectorType.get([1 << (n - 1).bit_length()], ir.F32Type.get())
-    out = ir.Operation.create("llvm.intr.vector.extract", results=[padded], operands=[got],
-                              attributes={"pos": _int_attr(64, 0)}).result
-    op.results[0].replace_all_uses_with(_padded(out, n))
-    op.erase()
-
-
-def _scalable(v):
-    """Fixed vector `v` in the scalable register group that holds it, undefined past its end."""
-    import mlir.ir as ir
-    from mlir.dialects import llvm
-    from ....contract import machine
-    element, n = ir.VectorType(v.type).element_type, _length(v.type)
-    padded = 1 << (n - 1).bit_length()
-    if n < padded:
-        mask = ir.DenseI32ArrayAttr.get(list(range(n)) + [-1] * (padded - n))
-        v = ir.Operation.create("llvm.shufflevector", results=[ir.VectorType.get([padded], element)], operands=[v, v],
-                                attributes={"mask": mask}).results[0]
-    group = ir.VectorType.get([max(1, padded // (machine.VLEN_BITS // 64))], element, scalable=[True])
-    return ir.Operation.create("llvm.intr.vector.insert", results=[group], operands=[llvm.PoisonOp(group).result, v],
-                               attributes={"pos": _int_attr(64, 0)}).results[0]
-
-
 def _padded(v, n):
     """The first n elements of fixed vector `v`, its element 0 again past its end (llvm.shufflevector); `v` itself
     when it has n."""
@@ -403,7 +373,6 @@ def _matmul_imm(op):
 
 #: unit op name -> its encoder, which replaces the op where it stands.
 TO_VCIX = {
-    "pytorchsim_tpu.bf16.macc": _bf16_macc,
     **{MISC_OP + name: _misc(name) for name in MISC_ENCODINGS if name != "unpack_b11"},
     MISC_OP + "unpack_b11": _unpack_b11,
     "pytorchsim_tpu.fp8.convert": _fp8_convert,

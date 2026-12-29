@@ -66,7 +66,6 @@ PASS  tests/cases/mechanism/ops/ops_assert_tensors.py                0  [3 UNIFO
 PASS  tests/cases/mechanism/ops/ops_atan_on_the_eup.py               1.19209e-07
 PASS  tests/cases/mechanism/ops/ops_bf16_matmul.py                   1.52588e-05
 PASS  tests/cases/mechanism/ops/ops_bf16_matmul_short_tiles.py       3.8147e-06
-PASS  tests/cases/mechanism/ops/ops_bf16_products_added.py           0 0
 PASS  tests/cases/mechanism/ops/ops_broadcast_copy_cut_to_numel.py   0  [1 UNIFORM]
 PASS  tests/cases/mechanism/ops/ops_cos_on_the_eup.py                5.96046e-08
 PASS  tests/cases/mechanism/ops/ops_cumsum_bool_promoted.py          0  [6 UNIFORM]
@@ -299,7 +298,6 @@ PASS  tests/cases/workloads/vl_window_reorder_attn.py                0.000847012
 PASS  tests/cases/workloads/yolo_dfl.py                              4.57764e-05
 PASS  tests/passes/sink_accumulator_inits_cases.py                   pass cases
 PASS  tests/passes/addresses_at_readers_cases.py                     pass cases
-PASS  tests/passes/bf16_macc_cases.py                                pass cases
 PASS  tests/passes/block_order_cases.py                              pass cases
 PASS  tests/passes/buffer_effects_cases.py                           pass cases
 PASS  tests/passes/buffer_roots_cases.py                             pass cases

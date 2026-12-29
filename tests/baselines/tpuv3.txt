@@ -52,7 +52,6 @@ PASS  tests/cases/mechanism/mixed/mixed_two_axis_folds_one_class.py  0.00012207 
 PASS  tests/cases/mechanism/ops/ops_assert.py                        open, ours to fix -- a02 dies on an IndexError (a linalg.yield with no operands) before vectorize can
 PASS  tests/cases/mechanism/ops/ops_bf16_matmul.py                   0
 PASS  tests/cases/mechanism/ops/ops_bf16_matmul_short_tiles.py       3.8147e-06
-PASS  tests/cases/mechanism/ops/ops_bf16_products_added.py           0 0
 PASS  tests/cases/mechanism/ops/ops_cumsum_bool_promoted.py          0  [6 UNIFORM]
 PASS  tests/cases/mechanism/ops/ops_dot_constexpr_k.py               1.90735e-06
 PASS  tests/cases/mechanism/ops/ops_exp_on_the_eup.py                1.14441e-05
