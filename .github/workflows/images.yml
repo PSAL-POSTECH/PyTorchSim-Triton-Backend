@@ -17,11 +17,13 @@ name: images
 # x86_64, arm64 on aarch64), and pushed as <tag>-x64 and <tag>-arm64; the manifest job joins each
 # pair under the unsuffixed tag, so `docker pull <image>:<tag>` picks by host. The reports run on
 # the arm64 build only (the aarch64 runners are the Mac Studio nodes); the x64 build is still
-# built, smoke-tested and published.
+# built, smoke-tested and published. A pull request builds arm64 alone and joins nothing: the unsuffixed tags
+# are shared, and one joined from arm64 alone would leave them without x64.
 
 on:
   push:
     branches: [develop, main]
+  # A pull request builds for arm64 and times the workloads of validation/quick.txt; labelled ci:full it times them all.
   # A pull request labelled ci:<suite> times only the labelled suites; adding or removing one of those labels reruns it.
   # ci:qwen3_8b_ops times the qwen3_8b suite's ops alone (its layers left out), as a dispatch's suites input can.
   # ci:layer_moe_ops times the layer suite's MoE ops that Qwen3-8B does not have (dispatch, combine, router_post).
@@ -51,7 +53,7 @@ on:
 # develop is never cancelled: every commit there publishes its own image, which pins name. Adding or removing any
 # other label starts a run that does nothing, in a group of its own, so it cancels nothing either.
 concurrency:
-  group: images-${{ github.event_name == 'pull_request' && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["ci:gemm","ci:vector","ci:attention","ci:layer","ci:qwen3_8b","ci:qwen3_8b_ops","ci:layer_moe_ops"]'), github.event.label.name)) && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  group: images-${{ github.event_name == 'pull_request' && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["ci:full","ci:gemm","ci:vector","ci:attention","ci:layer","ci:qwen3_8b","ci:qwen3_8b_ops","ci:layer_moe_ops"]'), github.event.label.name)) && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -71,7 +73,7 @@ env:
 jobs:
   tags:
     # A dispatch on claude/* runs unreviewed code: it waits for the `probe` environment's approval.
-    if: ${{ github.event.action != 'closed' && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["ci:gemm","ci:vector","ci:attention","ci:layer","ci:qwen3_8b","ci:qwen3_8b_ops","ci:layer_moe_ops"]'), github.event.label.name)) }}
+    if: ${{ github.event.action != 'closed' && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["ci:full","ci:gemm","ci:vector","ci:attention","ci:layer","ci:qwen3_8b","ci:qwen3_8b_ops","ci:layer_moe_ops"]'), github.event.label.name)) }}
     environment: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/claude/') && 'probe' || '' }}
     runs-on: [self-hosted, slurm, med, aarch64]
     timeout-minutes: 10
@@ -83,6 +85,7 @@ jobs:
       arches: ${{ steps.tag.outputs.arches }}
       suites: ${{ steps.suites.outputs.suites }}
       partial: ${{ steps.suites.outputs.partial }}
+      quick: ${{ steps.suites.outputs.quick }}
       shards: ${{ steps.shards.outputs.shards }}
     steps:
       - uses: actions/checkout@v5
@@ -98,7 +101,7 @@ jobs:
             echo "prebuilt=$(setup/prebuilt_tag.sh)"
             arm='{"arch":"arm64","runner":"aarch64","simulate":true}'
             x64='{"arch":"x64","runner":"x86_64","simulate":false}'
-            if [ "$X64_BUILDS" = on ]; then echo "arches=[$x64,$arm]"; else echo "arches=[$arm]"; fi
+            if [ "$X64_BUILDS" = on ] && [ "$GITHUB_EVENT_NAME" != pull_request ]; then echo "arches=[$x64,$arm]"; else echo "arches=[$arm]"; fi
           } | tee -a "$GITHUB_OUTPUT"
       # The validation suites this run times: those a pull request's ci:<suite> labels or a dispatch's suites input
       # name, every suite without one. qwen3_8b_ops is the qwen3_8b suite's ops alone, named only. layer_moe_ops is the
@@ -108,21 +111,26 @@ jobs:
         env:
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           ASKED: ${{ inputs.suites }}
+          EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
+          has() { jq -e --arg l "ci:$1" '(. // []) | index($l)' <<<"$LABELS" >/dev/null; }
           all=(gemm vector attention layer qwen3_8b); named=("${all[@]}" qwen3_8b_ops layer_moe_ops); sel=()
           for s in ${ASKED:-}; do
             printf '%s\n' "${named[@]}" | grep -qx -- "$s" || { echo "::error::suites: no suite $s (${named[*]})"; exit 1; }
             sel+=("$s")
           done
-          for s in "${named[@]}"; do jq -e --arg l "ci:$s" '(. // []) | index($l)' <<<"$LABELS" >/dev/null && sel+=("$s"); done
-          if [ ${#sel[@]} = 0 ]; then echo "suites=${all[*]}"; echo partial=false
-          else echo "suites=${sel[*]}"; echo partial=true; fi | tee -a "$GITHUB_OUTPUT"
+          for s in "${named[@]}"; do has "$s" && sel+=("$s"); done
+          if [ ${#sel[@]} != 0 ]; then echo "suites=${sel[*]}"; echo partial=true
+          elif [ "$EVENT" = pull_request ] && ! has full; then
+            echo "suites=$(sed '/^#/d; s/ .*//' validation/quick.txt | sort -u | xargs)"; echo partial=true; echo quick=true
+          else echo "suites=${all[*]}"; echo partial=false; fi | tee -a "$GITHUB_OUTPUT"
       # The simulate matrix: SHARDS parts of every suite this run times.
       - id: shards
         shell: bash
         env:
           SUITES: ${{ steps.suites.outputs.suites }}
+          SHARDS: ${{ steps.suites.outputs.quick != 'true' && env.SHARDS || '' }}
         run: |
           set -euo pipefail
           declare -A n=(); for kv in $SHARDS; do n[${kv%%=*}]=${kv#*=}; done
@@ -266,6 +274,7 @@ jobs:
       REPORT_TARGET: ${{ inputs.report_target || 'tpuv6e' }}
       SUITE: ${{ matrix.suite }}
       SHARD: ${{ matrix.k }}/${{ matrix.n }}
+      QUICK: ${{ needs.tags.outputs.quick }}
     steps:
       - uses: actions/checkout@v5
         with: {fetch-depth: 1}
@@ -302,12 +311,13 @@ jobs:
           if [ -f "baseline/$d/results.json" ]; then
             reuse=(--reuse /baseline/results.json); mounts=(-v "$PWD/baseline/$d:/baseline:ro")
           fi
+          only=(); [ "$QUICK" != true ] || only=(--only $(sed -n "s/^$SUITE //p" validation/quick.txt))
           rm -rf out; mkdir -p out
           t0=$SECONDS
           docker run --rm --name "$CONTAINER" --cpus "$REPORT_JOBS" -u "$(id -u):$(id -g)" -e HOME=/tmp \
             -v "$PWD/out:/out" "${mounts[@]}" -w /workspace/pytorchsim-triton-compiler "$IMAGE:${{ github.sha }}-arm64" \
             python3 "validation/$d/simulate_shapes.py" --out /out --work /tmp/work --jobs "$REPORT_JOBS" \
-              --timeout "${budget[$SUITE]:-900}" --target "$REPORT_TARGET" --shard "$SHARD" ${cap[$SUITE]} "${reuse[@]}"
+              --timeout "${budget[$SUITE]:-900}" --target "$REPORT_TARGET" --shard "$SHARD" ${cap[$SUITE]} "${reuse[@]}" "${only[@]}"
           rc=$?
           echo "$SUITE shard $SHARD exit $rc after $((SECONDS - t0)) s on $(hostname)"
           exit $rc
@@ -336,6 +346,7 @@ jobs:
       REF: ${{ github.head_ref || github.ref_name }}
       SUITES: ${{ needs.tags.outputs.suites }}
       PARTIAL: ${{ needs.tags.outputs.partial }}
+      QUICK: ${{ needs.tags.outputs.quick }}
     steps:
       - uses: actions/checkout@v5
         with: {fetch-depth: 1}
@@ -418,7 +429,8 @@ jobs:
           declare -A dir=([qwen3_8b_ops]=qwen3_8b [layer_moe_ops]=layer)
           suites=(); for s in $SUITES; do suites+=(--suite "${dir[$s]:-$s}=$s-validation"); done
           { if [ "$PARTIAL" = true ]; then
-              echo "**Partial run** (ci:<suite> labels): only $SUITES timed; the other suites' groups are not measured."
+              if [ "$QUICK" = true ]; then echo "**Quick run**: the workloads of validation/quick.txt; the label ci:full times them all."
+              else echo "**Partial run** (ci:<suite> labels): only $SUITES timed; the other suites' groups are not measured."; fi
               echo
             fi
             python3 validation/error_targets.py "${suites[@]}" "${prev[@]}" --json error-targets.json --label "$LABEL"
@@ -598,6 +610,7 @@ jobs:
   # needs no builder container. The compiler pair is joined for pushes only: pull requests do not publish it.
   manifest:
     needs: [tags, compiler, simulate]
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions: {contents: read, packages: write}
