@@ -97,6 +97,21 @@ def rpa3_step_rows(path, step):
     return sorted(rows, key=lambda r: r["S"])
 
 
+#: torchvision's ResNet-50 as XLA compiles it, inference in bf16: the archive's run and the copy here.
+RESNET50_RUN = "v6e/model/resnet50/2026-12-23_jax_opt"
+RESNET50 = (f"runs/{RESNET50_RUN}/jax/rn50_opt.csv", "resnet50/tpu_v6e_resnet50_jax.csv")
+RESNET50_IMAGES = (1, 8)
+
+
+def resnet50_rows(path):
+    """The resnet50 report's rows of the run at `path`: the module's device time, median of 99 steps, at the batch sizes
+    RESNET50_IMAGES, of the model as torchvision writes it (the run's `stock` cases)."""
+    with open(path, newline="") as fh:
+        got = {r["case"]: r for r in csv.DictReader(fh)}
+    return [{"device": "v6e", "framework": "jax", "op": "resnet50", "run_id": RESNET50_RUN, "dtype_in": "bf16",
+             "images": n, "latency_ns": round(float(got[f"stock_b{n}"]["device_us"]) * 1000)} for n in RESNET50_IMAGES]
+
+
 def copy_archive(archive):
     """Copy each table's compared rows out of the checkout at `archive`, naming its commit."""
     commit = subprocess.check_output(["git", "-C", archive, "rev-parse", "--short=7", "HEAD"], text=True).strip()
@@ -107,7 +122,7 @@ def copy_archive(archive):
             cols = rd.fieldnames + ["archive_repo", "archive_commit"]
         write(rows, cols, src, commit, dst)
     for (src, dst), read in ((RPA3, rpa3_rows), (RPA3_PREFILL, lambda p: rpa3_step_rows(p, "prefill")),
-                             (RPA3_DECODE, lambda p: rpa3_step_rows(p, "decode"))):
+                             (RPA3_DECODE, lambda p: rpa3_step_rows(p, "decode")), (RESNET50, resnet50_rows)):
         rows = [dict(r, archive_repo=ARCHIVE_REPO, archive_commit=commit) for r in read(os.path.join(archive, src))]
         write(rows, list(rows[0]), src, commit, dst)
 
