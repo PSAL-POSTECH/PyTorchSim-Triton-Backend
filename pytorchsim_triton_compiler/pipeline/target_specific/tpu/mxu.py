@@ -1,6 +1,6 @@
 """mxu: what the matrix unit lowering reads around a dot -- a C proven zero and its dead fill, a loop
 reading C run as the epilogue at its last pops (or KEPT_APART with why not), how far a masked operand's
-data reaches and who reads C past it, and a buffer's uses between two ops."""
+data reaches and who reads C past it, a buffer's uses between two ops, and whether ops must keep their order."""
 import sys
 from collections import namedtuple
 
@@ -10,7 +10,7 @@ toolchain.activate_bindings(sys.path)
 
 import mlir.ir as ir  # noqa: E402
 
-from ....dialect.pytorchsim import TransferOp, effects_on, is_bank_view, is_retyped_view, is_load
+from ....dialect.pytorchsim import TransferOp, effects_list, effects_on, is_bank_view, is_retyped_view, is_load
 from ....support.bank_layout import bank_layout, bank_view, lane_size  # noqa: E402
 from ....support.ir_utils import (
     const_int, eval_affine, int_array, is_get_global, is_view, loop_bounds, op_of, producer, touches_data,
@@ -65,6 +65,27 @@ def is_fresh(root):
         return True
     p = producer(root)
     return p is not None and "allocate" in effects_on(p, root)
+
+
+def touched_by(ops):
+    """{buffer_root: whether it is written} of the memory `ops`, with what they hold, state they touch; under None,
+    memory an op does not name, or all of it, written, for an op that states nothing."""
+    from ....support.ir_utils import walk
+    out = {}
+    for o in [x for op in ops for x in [op] + walk(op)]:
+        stated = effects_list(o)
+        for mode, resource, v in [("write", "", None)] if stated is None else stated:
+            if resource == "":      # memory: a unit's state and a semaphore have a name
+                root = None if v is None else buffer_root(v)
+                out[root] = out.get(root, False) or mode != "read"
+    return out
+
+
+def conflict(a, b):
+    """Whether ops that touch `a` and ops that touch `b` (touched_by) must keep their order: one may write what the
+    other touches. Two roots are two buffers only where one is_fresh: two arguments may be one."""
+    return any((w or x) and (r is None or s is None or r == s or not (is_fresh(r) or is_fresh(s)))
+               for r, w in a.items() for s, x in b.items())
 
 
 def is_plain(v):

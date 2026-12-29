@@ -128,7 +128,8 @@ def run(module, *, subtarget, grid=(), lmul=None, **_):
     for o, (w, popped), f, h in zip(dots, lmuls, facts, hoisted):
         _refuse_fp8_unstated(subtarget, o)
         units.append(_prepare(o, vectorlane, vlen * w, vlen * popped, queue_entries, f, shape.registers, arrays, h,
-                              bool(int(subtarget.cp.get(SINGLES_KEY, 0))), zeroed))
+                              bool(int(subtarget.cp.get(SINGLES_KEY, 0))), zeroed,
+                              [x.split.store for x in units if x.split is not None]))
     held = None
     for o, u, f in zip(dots, units, facts):
         held = _build_dot(u, _walk_batch(u, ir.InsertionPoint(o.operation)), u.n_parts, u.k_parts, u.half or u.inputs,
@@ -493,7 +494,7 @@ def _batch_of(op, M, K, pack):
     return nb
 
 
-def _prepare(op, lanes, vlen, popped, queue, facts, regs, arrays=1, hoisted=(), singles=False, zeroed=()):
+def _prepare(op, lanes, vlen, popped, queue, facts, regs, arrays=1, hoisted=(), singles=False, zeroed=(), moved=()):
     """The _Unit `op`'s stream is built from (_build_dot), an input `vlen` bits wide in a lane and a pop `popped`;
     the loads `hoisted` in front of it go back before the loop after it when that loop does not run at the
     pops. Short dimensions take the whole last tile, as the v6e pads; lane tiles past the operands' data
@@ -596,7 +597,7 @@ def _prepare(op, lanes, vlen, popped, queue, facts, regs, arrays=1, hoisted=(), 
     # The store of what the dot made goes out an N pair at a time, as each pair's last pops land; that of a walk
     # which maps each row goes out whole, for cut into one an N pair it ran slower.
     u.split = _SplitStore.of(op, u.epi.d.value if u.epi is not None and u.epi.d is not None
-                             else C, u.epi, lanes)
+                             else C, u.epi, lanes, moved)
     if u.epi is not None and u.epi.reduce is None and u.epi.prelude:
         u.split = None
     u.n_parts, u.k_parts, u.n_live = n_parts, k_parts, n_live
@@ -710,8 +711,8 @@ class _SplitStore:
     """The one store of a dot's result -- the epilogue's buffer, or C -- cut into one store an N
     pair: emitted where the pair's last pops have written its columns, it drains them while the
     stream goes on, as the v6e writes results back while it computes. A store that moves its whole
-    tile, after the dot in its block with nothing between reading or writing the buffer; one the
-    descriptor already cuts, gathers or strides at run time is left as it is."""
+    tile, after the dot in its block with nothing between that uses the buffer or must stay ahead of
+    the store (mxu.conflict); one the descriptor already cuts, gathers or strides at run time is left as it is."""
 
     def __init__(self, store, lanes):
         from ....support.bank_layout import bank_strides
@@ -725,18 +726,21 @@ class _SplitStore:
         self.emitted = []
 
     @classmethod
-    def of(cls, op, out, epi, lanes):
+    def of(cls, op, out, epi, lanes, moved=()):
+        """The _SplitStore of the dot `op`, whose result is in `out`, or None. `moved`: the stores that go to dots before
+        it, so ahead of it."""
         from ....dialect.pytorchsim import TransferOp, is_load
         from ....support.ir_utils import walk
-        root = mxu.buffer_root(out)
+        root, passed = mxu.buffer_root(out), []
         ops = [o.operation for o in op.operation.block.operations]
         at = next(i for i, o in enumerate(ops) if o == op.operation)
         for o in ops[at + 1:]:
-            if epi is not None and mxu.within(o, epi.nest):
+            if epi is not None and mxu.within(o, epi.nest) or any(o == x for x in moved):
                 continue
             touches = [v for x in [o] + [y for y in walk(o) if y != o] for v in x.operands
                        if isinstance(v.type, ir.MemRefType) and mxu.buffer_root(v) == root]
             if not touches:
+                passed.append(o)
                 continue
             if o.name != TransferOp.OPERATION_NAME or is_load(o):
                 return None
@@ -747,6 +751,8 @@ class _SplitStore:
                 return None
             split = cls(o, lanes)
             if len(split.shape) != 2 or split.shape[0] % lanes or not set(split.masked) <= {0, 1}:
+                return None
+            if mxu.conflict(mxu.touched_by(passed), mxu.touched_by([o])):
                 return None
             if not _hoist_operands(o, op.operation, ops[at + 1:]):
                 return None
