@@ -224,12 +224,6 @@ SETTINGS = {
                "placed early -- by the frontier rule, or because its users found no free slot until later -- "
                "does not hold its registers until then (and phase D's room is then taken on the edges to "
                "readers only)"),
-    "unit_loops_unrolled": (
-        True, "whether a loop that drives a unit and is small enough to unroll is always unrolled, so that its "
-               "trips are placed together with the rest of the block (trips overlap, instruction by "
-               "instruction). False: such a loop whose body changes vector configuration is kept as a loop, its "
-               "pops retimed to a later trip; the block placement then sees one trip at a time. True: the "
-               "reference's final code for the same work holds no inner loop"),
     "micro_ops_take_earlier_slots": (True, "an op of several micro-ops whose cycles b .. b + span - 1 have not "
                                      "the slots for all of them takes the rest in the cycles before b, down "
                                      "to the cycle its operands are there: it still ends in b + span - 1 (the "

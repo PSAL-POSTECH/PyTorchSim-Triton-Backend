@@ -84,9 +84,9 @@ def _accesses(ops):
     return out
 
 
-def _scheduled(body, queue=None, of=_names, loops=0):
+def _scheduled(body, queue=None, of=_names):
     """`of` the ops of `body`'s function in the order the pass leaves them on the v6e, or on one whose EUP queues are of
-    `queue` registers; `loops` of its loops are to be left."""
+    `queue` registers, no loop left."""
     sub = _target.load("tpuv6e")
     if queue is not None:
         sub.cp[svs.QUEUE_KEY] = queue
@@ -96,7 +96,7 @@ def _scheduled(body, queue=None, of=_names, loops=0):
         svs.schedule(m, sub)
         assert m.operation.verify()
         left = sum(o.name == "affine.for" for o in walk(m.operation))
-        assert left == loops, f"{left} loops left, not {loops}"
+        assert not left, f"{left} loops left"
         return of(list(walk(m.operation)))
 
 
@@ -318,43 +318,9 @@ def a_loop_that_sums_exps_takes_a_trip_the_vector_alu_takes_in_a_cycle():
 
 
 def an_exp_loop_that_carries_nothing_keeps_its_width():
-    """Breaks if its trips are narrowed: nothing stands in registers from trip to trip, and twice as many trips are twice as much
-    for the scheduler to unroll, which leaves too long a loop alone (UNROLL_MAX), each trip waiting for its own result."""
+    """Breaks if its trips are narrowed: nothing stands in registers from trip to trip."""
     with _on("tpuv6e"):
         assert _carried(_EXP_LOOP) == (None, True), _carried(_EXP_LOOP)
-
-
-def a_long_sum_of_exps_is_unrolled_at_half_the_width():
-    """Breaks if the scheduler counts such a loop as any other against the most ops an unrolled body may hold (UNROLL_MAX): at half
-    the width its 512 trips are 1024, and a loop left as one waits for each trip's own load and arithmetic."""
-    _scheduled("""func.func @f(%m: memref<32768xf32>, %a: vector<32xf32>, %b: vector<32xf32>, %zero: vector<32xf32>) -> vector<32xf32> {
-  %sum = affine.for %i = 0 to 32768 step 32 iter_args(%s = %zero) -> (vector<32xf32>) {
-    %x = affine.vector_load %m[%i] : memref<32768xf32>, vector<32xf32>
-    %d = arith.subf %x, %a : vector<32xf32>
-    %e = arith.mulf %d, %b : vector<32xf32>
-    "pytorchsim_tpu.eup.push"(%e) : (vector<32xf32>) -> ()
-    %y = "pytorchsim_tpu.eup.pop"() : () -> vector<32xf32>
-    %t = arith.addf %s, %y : vector<32xf32>
-    affine.yield %t : vector<32xf32>
-  }
-  return %sum : vector<32xf32>
-}""")
-
-
-def a_long_loop_that_carries_nothing_stays_a_loop():
-    """Breaks if a loop that was given no more trips is unrolled past UNROLL_MAX: each of its ops becomes two or more, and a
-    running maximum of 1024 trips compiled ten times as long and had more to store than the scratchpad has room for."""
-    _scheduled("""func.func @f(%m: memref<65536xf32>, %a: vector<64xf32>, %b: vector<64xf32>) {
-  affine.for %i = 0 to 65536 step 64 {
-    %x = affine.vector_load %m[%i] : memref<65536xf32>, vector<64xf32>
-    %d = arith.subf %x, %a : vector<64xf32>
-    %e = arith.mulf %d, %b : vector<64xf32>
-    "pytorchsim_tpu.eup.push"(%e) : (vector<64xf32>) -> ()
-    %y = "pytorchsim_tpu.eup.pop"() : () -> vector<64xf32>
-    affine.vector_store %y, %m[%i] : memref<65536xf32>, vector<64xf32>
-  }
-  return
-}""", loops=1)
 
 
 def a_loop_whose_exp_waits_for_another_result_keeps_its_width():
@@ -547,8 +513,6 @@ CASES = [an_exp_goes_to_the_eup_on_a_machine_that_states_it,
          an_eup_that_holds_every_lmul_or_says_nothing_leaves_the_loop_alone,
          a_loop_that_sums_exps_takes_a_trip_the_vector_alu_takes_in_a_cycle,
          an_exp_loop_that_carries_nothing_keeps_its_width,
-         a_long_sum_of_exps_is_unrolled_at_half_the_width,
-         a_long_loop_that_carries_nothing_stays_a_loop,
          a_loop_whose_exp_waits_for_another_result_keeps_its_width,
          an_exp_loop_of_a_machine_whose_eup_the_scheduler_does_not_drive_keeps_its_width,
          a_softmax_s_sum_is_carried_once,

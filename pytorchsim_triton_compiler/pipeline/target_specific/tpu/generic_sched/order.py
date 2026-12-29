@@ -310,17 +310,6 @@ class Effects:
                 out.setdefault(key, []).extend(mem)
         return {k: list(dict.fromkeys(mem)) for k, mem in out.items()}
 
-    def settled(self, ops):
-        """The Touch of each op, read outside any block's order: a wait takes the accesses of every transfer of its
-        function on its semaphore."""
-        out, every = [self.touches(op) for op in ops], None
-        for op, t in zip(ops, out):
-            if t.waits:
-                every = self.signalled(self.s.function_of(op)) if every is None else every
-                for k in t.waits + [None]:
-                    t.mem += every.get(k, [])
-        return out
-
 
 _READERS = {"vector.transfer_read": Effects._transfer_run, "vector.transfer_write": Effects._transfer_run,
             "affine.vector_load": Effects._affine_run, "affine.vector_store": Effects._affine_run,
