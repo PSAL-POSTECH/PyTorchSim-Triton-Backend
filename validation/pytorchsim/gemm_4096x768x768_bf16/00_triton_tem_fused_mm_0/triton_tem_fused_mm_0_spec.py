@@ -45,9 +45,9 @@ SPEC = KernelSpec(
     signature={'arg_A': '*bf16', 'arg_B': '*bf16', 'out_ptr0': '*bf16'},
     constexprs={},
     args=[
-        Arg('arg_A', 'in', 'bfloat16', (3145728,)),
-        Arg('arg_B', 'in', 'bfloat16', (589824,)),
-        Arg('out_ptr0', 'out', 'bfloat16', (3145728,)),
+        Arg('arg_A', 'in', 'bfloat16', (3145728,), 'dram', (4096, 768), (768, 1)),
+        Arg('arg_B', 'in', 'bfloat16', (589824,), 'dram', (768, 768), (768, 1)),
+        Arg('out_ptr0', 'out', 'bfloat16', (3145728,), 'dram', (4096, 768), (768, 1)),
     ],
     grid=(4, 1, 1),
     parallel_axes=('z', 'y', 'x'),

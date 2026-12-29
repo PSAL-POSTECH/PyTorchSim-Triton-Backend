@@ -7,8 +7,8 @@
  "dtype": "bf16",
  "launches": [
   {
-   "kernel": "triton_tem_fused_mm_0",
-   "dir": "00_triton_tem_fused_mm_0"
+   "kernel": "triton_unk_fused_mm_0",
+   "dir": "00_triton_unk_fused_mm_0"
   }
  ],
  "externs": []

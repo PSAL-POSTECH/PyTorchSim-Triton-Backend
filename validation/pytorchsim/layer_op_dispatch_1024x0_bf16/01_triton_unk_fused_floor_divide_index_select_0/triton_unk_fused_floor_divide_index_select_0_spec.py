@@ -46,9 +46,9 @@ SPEC = KernelSpec(
     signature={'in_ptr0': '*i64', 'in_ptr1': '*bf16', 'out_ptr0': '*bf16', 'ynumel': 'i32', 'xnumel': 'i32', 'YBLOCK': 'constexpr', 'XBLOCK': 'constexpr'},
     constexprs={'XBLOCK': 2048, 'YBLOCK': 512},
     args=[
-        Arg('in_ptr0', 'in', 'int64', (8192,)),
-        Arg('in_ptr1', 'in', 'bfloat16', (2097152,)),
-        Arg('out_ptr0', 'out', 'bfloat16', (16777216,)),
+        Arg('in_ptr0', 'in', 'int64', (8192,), 'dram', (8192,), (1,)),
+        Arg('in_ptr1', 'in', 'bfloat16', (2097152,), 'dram', (1024, 2048), (2048, 1)),
+        Arg('out_ptr0', 'out', 'bfloat16', (16777216,), 'dram', (8192, 2048), (2048, 1)),
     ],
     grid=(1, 1, 1),
     parallel_axes=('x',),

@@ -28,12 +28,12 @@ def kernel():
 def make_inputs(torch, seed=0):
     g = torch.Generator().manual_seed(seed)
     out = {}
-    out['in_out_ptr0'] = torch.randn(2097152, generator=g).to(torch.bfloat16)
-    out['in_ptr0'] = torch.randn(16384, generator=g).to(torch.float32)
-    out['in_ptr1'] = torch.randn(128, generator=g).to(torch.bfloat16)
-    out['in_ptr2'] = torch.randn(65536, generator=g).to(torch.float32)
-    out['in_ptr3'] = torch.randn(2097152, generator=g).to(torch.bfloat16)
-    out['in_ptr4'] = torch.randn(65536, generator=g).to(torch.float32)
+    out['in_ptr0'] = torch.randn(524288, generator=g).to(torch.bfloat16)
+    out['in_ptr1'] = torch.randn(4096, generator=g).to(torch.float32)
+    out['in_ptr2'] = torch.randn(128, generator=g).to(torch.bfloat16)
+    out['in_ptr3'] = torch.randn(65536, generator=g).to(torch.float32)
+    out['in_ptr4'] = torch.randn(524288, generator=g).to(torch.bfloat16)
+    out['in_ptr5'] = torch.randn(65536, generator=g).to(torch.float32)
     return out
 
 
@@ -46,22 +46,22 @@ def reference(inputs):
 SPEC = KernelSpec(
     name='triton_unk_fused__scaled_dot_product_fused_attention_overrideable__to_copy_add_mean_mul_pow_rsqrt_transpose_unsqueeze_view_6',
     kernel=kernel,
-    signature={'in_out_ptr0': '*bf16', 'in_ptr0': '*fp32', 'in_ptr1': '*bf16', 'in_ptr2': '*fp32', 'in_ptr3': '*bf16', 'in_ptr4': '*fp32', 'znumel': 'i32', 'ynumel': 'i32', 'xnumel': 'i32', 'ZBLOCK': 'constexpr', 'YBLOCK': 'constexpr', 'XBLOCK': 'constexpr'},
-    constexprs={'XBLOCK': 128, 'YBLOCK': 32, 'ZBLOCK': 256},
+    signature={'in_ptr0': '*bf16', 'in_ptr1': '*fp32', 'in_ptr2': '*bf16', 'in_ptr3': '*fp32', 'in_ptr4': '*bf16', 'in_ptr5': '*fp32', 'out_ptr0': '*bf16', 'znumel': 'i32', 'ynumel': 'i32', 'xnumel': 'i32', 'ZBLOCK': 'constexpr', 'YBLOCK': 'constexpr', 'XBLOCK': 'constexpr'},
+    constexprs={'XBLOCK': 128, 'YBLOCK': 8, 'ZBLOCK': 512},
     args=[
-        Arg('in_out_ptr0', 'inout', 'bfloat16', (2097152,)),
-        Arg('in_ptr0', 'in', 'float32', (16384,)),
-        Arg('in_ptr1', 'in', 'bfloat16', (128,)),
-        Arg('in_ptr2', 'in', 'float32', (65536,)),
-        Arg('in_ptr3', 'in', 'bfloat16', (2097152,)),
-        Arg('in_ptr4', 'in', 'float32', (65536,)),
+        Arg('in_ptr0', 'in', 'bfloat16', (524288,), 'dram', (512, 1024), (1024, 1)),
+        Arg('in_ptr1', 'in', 'float32', (4096,), 'dram', (512, 8, 1), (8, 1, 4096)),
+        Arg('in_ptr2', 'in', 'bfloat16', (128,), 'dram', (128,), (1,)),
+        Arg('in_ptr3', 'in', 'float32', (65536,), 'dram', (512, 128), (128, 1)),
+        Arg('in_ptr4', 'in', 'bfloat16', (524288,), 'scratchpad', (512, 8, 128), (1024, 128, 1)),
+        Arg('in_ptr5', 'in', 'float32', (65536,), 'dram', (512, 128), (128, 1)),
+        Arg('out_ptr0', 'out', 'bfloat16', (524288,), 'dram', (1, 8, 512, 128), (524288, 128, 1024, 1)),
     ],
     grid=(1, 1, 1),
     parallel_axes=('x',),
     grid_rule=False,
-    on_chip=(4,),
     reference=reference,
     make_inputs=make_inputs,
     extra={"scalar_args": [('znumel', 'int32_t'), ('ynumel', 'int32_t'), ('xnumel', 'int32_t')],
-           "scalar_values": {'znumel': 512, 'ynumel': 32, 'xnumel': 128}},
+           "scalar_values": {'znumel': 512, 'ynumel': 8, 'xnumel': 128}},
 )

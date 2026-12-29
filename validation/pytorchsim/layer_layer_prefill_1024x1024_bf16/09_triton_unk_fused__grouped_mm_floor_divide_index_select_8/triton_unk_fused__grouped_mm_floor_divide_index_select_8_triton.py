@@ -7,20 +7,15 @@ from torch._inductor.runtime.triton_helpers import libdevice, math as tl_math
 from torch._inductor.runtime.hints import AutotuneHint, ReductionHint, TileHint, DeviceProperties
 triton_helpers.set_driver_to_gpu()
 
-@triton.jit
-def _triton_helper_fn_add0(arg0_0, arg1_0):
-    tmp0 = arg0_0 + arg1_0
-    return tmp0
-
 @triton_heuristics.fixed_config(
-    config={'XBLOCK': 1},
+    config={'XBLOCK': 128},
     filename=__file__,
-    triton_meta={'signature': {'in_ptr0': '*i32', 'out_ptr0': '*i64', 'xnumel': 'constexpr', 'r0_numel': 'i32', 'XBLOCK': 'constexpr'}, 'device': DeviceProperties(type='npu', index=0, multi_processor_count=1, cc=0, major=None, regs_per_multiprocessor=None, max_threads_per_multi_processor=None, max_threads_per_block=1024, warp_size=None), 'constants': {'xnumel': 1}, 'native_matmul': False, 'enable_fp_fusion': True, 'launch_pdl': False, 'disable_ftz': False, 'backend_options': {'pytorchsim_spec': '{"args": [{"role": "in", "dtype": "int32", "shape": [128]}, {"role": "out", "dtype": "int64", "shape": [128]}], "grid": [1, 1, 1], "grid_rule": false, "parallel_axes": ["x"], "extra": {"scalar_values": {"xnumel": 1, "r0_numel": 128}}, "on_chip": [0, 1]}', 'pytorchsim_tog': False, 'pytorchsim_target': '/workspace/pytorchsim-triton-compiler/third_party/TOGSim/configs/tpuv6e.yml', 'pytorchsim_lowering': ''}, 'configs': [{(0,): [['tt.divisibility', 16]], (1,): [['tt.divisibility', 16]], (3,): [['tt.divisibility', 16]]}]},
-    inductor_meta={'grid_type': 'FixedGrid', 'kernel_name': 'triton_unk_fused__grouped_mm_floor_divide_index_select_8', 'mutated_arg_names': [], 'optimize_mem': True, 'no_x_dim': False, 'atomic_add_found': False, 'num_load': 2, 'num_store': 1, 'num_reduction': 0, 'autotune_hints': (), 'fixed_grid': [1, 1, 1], 'backend_hash': 'D2EA4F00727F926E53F0C0F535CF2A2D0CA9149ACF2938DBCDC595663F24FD03', 'assert_indirect_indexing': True, 'autotune_local_cache': True, 'autotune_pointwise': True, 'autotune_remote_cache': None, 'force_disable_caches': False, 'dynamic_scale_rblock': True, 'incremental_autotune': False, 'max_autotune': False, 'max_autotune_pointwise': False, 'min_split_scan_rblock': 256, 'spill_threshold': 16, 'store_cubin': False, 'deterministic': False, 'batch_invariant': False, 'force_filter_reduction_configs': False, 'mix_order_reduction_allow_multi_stages': True, 'dynamic_disable_pipelining': True, 'are_deterministic_algorithms_enabled': False}
+    triton_meta={'signature': {'in_ptr0': '*i64', 'out_ptr0': '*i64', 'xnumel': 'i32', 'r0_numel': 'i32', 'XBLOCK': 'constexpr'}, 'device': DeviceProperties(type='npu', index=0, multi_processor_count=1, cc=0, major=None, regs_per_multiprocessor=None, max_threads_per_multi_processor=None, max_threads_per_block=1024, warp_size=None), 'constants': {}, 'native_matmul': False, 'enable_fp_fusion': True, 'launch_pdl': False, 'disable_ftz': False, 'backend_options': {'pytorchsim_spec': '{"args": [{"role": "in", "dtype": "int64", "shape": [128], "memory": "scratchpad", "sizes": [128], "strides": [1]}, {"role": "out", "dtype": "int64", "shape": [128], "memory": "dram", "sizes": [128], "strides": [1]}], "grid": [1, 1, 1], "grid_rule": false, "parallel_axes": ["x"], "extra": {"scalar_values": {"xnumel": 128, "r0_numel": 128}}}', 'pytorchsim_tog': False, 'pytorchsim_target': '/workspace/pytorchsim-triton-compiler/third_party/TOGSim/configs/tpuv6e.yml', 'pytorchsim_lowering': ''}, 'configs': [{(0,): [['tt.divisibility', 16]], (1,): [['tt.divisibility', 16]], (2,): [['tt.divisibility', 16]], (3,): [['tt.divisibility', 16]]}]},
+    inductor_meta={'grid_type': 'FixedGrid', 'kernel_name': 'triton_unk_fused__grouped_mm_floor_divide_index_select_8', 'mutated_arg_names': [], 'optimize_mem': True, 'no_x_dim': False, 'atomic_add_found': False, 'num_load': 1, 'num_store': 1, 'num_reduction': 1, 'autotune_hints': (), 'fixed_grid': [1, 1, 1], 'backend_hash': '27097FCD86E4C8E2CF73E52FC7C18D75AD035859D389322D34D0E39D1B402EB2', 'assert_indirect_indexing': True, 'autotune_local_cache': True, 'autotune_pointwise': True, 'autotune_remote_cache': None, 'force_disable_caches': False, 'dynamic_scale_rblock': True, 'incremental_autotune': False, 'max_autotune': False, 'max_autotune_pointwise': False, 'min_split_scan_rblock': 256, 'spill_threshold': 16, 'store_cubin': False, 'deterministic': False, 'batch_invariant': False, 'force_filter_reduction_configs': False, 'mix_order_reduction_allow_multi_stages': True, 'dynamic_disable_pipelining': True, 'are_deterministic_algorithms_enabled': False}
 )
 @triton.jit
 def triton_unk_fused__grouped_mm_floor_divide_index_select_8(in_ptr0, out_ptr0, xnumel, r0_numel, XBLOCK : tl.constexpr):
-    xnumel = 1
+    xnumel = 128
     r0_numel = 128
     R0_BLOCK: tl.constexpr = 128
     rnumel = r0_numel
@@ -33,15 +28,13 @@ def triton_unk_fused__grouped_mm_floor_divide_index_select_8(in_ptr0, out_ptr0, 
     r0_mask = tl.full([R0_BLOCK], True, tl.int1)[None, :]
     roffset = r0_offset
     rindex = r0_index
-    r0_0 = r0_index
-    tmp0 = tl.load(in_ptr0 + (r0_0), None, eviction_policy='evict_last')
-    tmp1 = ((-1) + r0_0).to(tl.int32)
-    tmp2 = tl.full([1, 1], 0, tl.int64)
-    tmp3 = tmp1 >= tmp2
-    tmp4 = tl.load(in_ptr0 + (tl.broadcast_to((-1) + r0_0, [XBLOCK, R0_BLOCK])), tmp3, eviction_policy='evict_first', other=0.0)
-    tmp5 = tmp0 > tmp4
-    tmp6 = tmp5.to(tl.int64)
-    tmp7 = tmp6.to(tl.int64)
-    tmp8 = tl.broadcast_to(tmp7, [XBLOCK, R0_BLOCK])
-    tmp9, = tl.associative_scan((tmp8,), 1, _triton_helper_fn_add0)
-    tl.store(out_ptr0 + (tl.broadcast_to(r0_0, [XBLOCK, R0_BLOCK])), tmp9, None)
+    r0_1 = r0_index
+    x0 = xindex
+    tmp0 = tl.load(in_ptr0 + (r0_1), None, eviction_policy='evict_last')
+    tmp1 = (x0).to(tl.int64)
+    tmp2 = (tmp1).to(tl.int64)
+    tmp3 = tmp0 <= tmp2
+    tmp4 = tmp3.to(tl.int64)
+    tmp5 = tl.broadcast_to(tmp4, [XBLOCK, R0_BLOCK])
+    tmp7 = tl.sum(tmp5, 1)[:, None].to(tl.int64)
+    tl.store(out_ptr0 + (x0), tmp7, None)

@@ -32,7 +32,7 @@ def make_inputs(torch, seed=0):
     out['in_ptr0'] = recorded['in_ptr0']
     out['in_ptr1'] = recorded['in_ptr1']
     out['in_ptr2'] = recorded['in_ptr2']
-    out['in_ptr3'] = recorded['in_ptr3']
+    out['in_ptr3'] = torch.randn(8, generator=g).to(torch.int64)
     out['in_ptr4'] = torch.randn(16384, generator=g).to(torch.bfloat16)
     out['in_ptr5'] = torch.randn(8, generator=g).to(torch.bfloat16)
     return out
@@ -50,18 +50,17 @@ SPEC = KernelSpec(
     signature={'in_ptr0': '*i64', 'in_ptr1': '*i64', 'in_ptr2': '*i64', 'in_ptr3': '*i64', 'in_ptr4': '*bf16', 'in_ptr5': '*bf16', 'out_ptr1': '*bf16', 'xnumel': 'i32', 'r0_numel': 'i32', 'XBLOCK': 'constexpr'},
     constexprs={'XBLOCK': 2048},
     args=[
-        Arg('in_ptr0', 'in', 'int64', (8,)),
-        Arg('in_ptr1', 'in', 'int64', (128,)),
-        Arg('in_ptr2', 'in', 'int64', (128,)),
-        Arg('in_ptr3', 'in', 'int64', (8,)),
-        Arg('in_ptr4', 'in', 'bfloat16', (16384,)),
-        Arg('in_ptr5', 'in', 'bfloat16', (8,)),
-        Arg('out_ptr1', 'out', 'bfloat16', (2048,)),
+        Arg('in_ptr0', 'in', 'int64', (8,), 'dram', (1, 8), (8, 1)),
+        Arg('in_ptr1', 'in', 'int64', (128,), 'dram', (128,), (1,)),
+        Arg('in_ptr2', 'in', 'int64', (128,), 'dram', (128,), (1,)),
+        Arg('in_ptr3', 'in', 'int64', (8,), 'scratchpad', (8,), (1,)),
+        Arg('in_ptr4', 'in', 'bfloat16', (16384,), 'dram', (8, 2048), (2048, 1)),
+        Arg('in_ptr5', 'in', 'bfloat16', (8,), 'dram', (1, 8), (8, 1)),
+        Arg('out_ptr1', 'out', 'bfloat16', (2048,), 'dram', (1, 2048), (2048, 1)),
     ],
     grid=(1, 1, 1),
     parallel_axes=('x',),
     grid_rule=False,
-    on_chip=(1, 2, 3),
     reference=reference,
     make_inputs=make_inputs,
     extra={"scalar_args": [('xnumel', 'int32_t'), ('r0_numel', 'int32_t')],

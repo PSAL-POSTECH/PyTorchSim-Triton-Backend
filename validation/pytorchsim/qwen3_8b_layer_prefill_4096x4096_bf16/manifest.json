@@ -28,40 +28,40 @@
    "dir": "04_triton_unk_fused__to_copy_add_cat_mean_mul_neg_pow_rsqrt_slice_view_4"
   },
   {
-   "kernel": "triton_tem_fused_mm_5",
-   "dir": "05_triton_tem_fused_mm_5"
+   "kernel": "triton_tem_fused_mm_3",
+   "dir": "03_triton_tem_fused_mm_3"
+  },
+  {
+   "kernel": "triton_unk_fused__scaled_dot_product_fused_attention_overrideable__to_copy_add_mean_mul_pow_rsqrt_transpose_unsqueeze_view_5",
+   "dir": "05_triton_unk_fused__scaled_dot_product_fused_attention_overrideable__to_copy_add_mean_mul_pow_rsqrt_transpose_unsqueeze_view_5"
   },
   {
    "kernel": "triton_unk_fused__scaled_dot_product_fused_attention_overrideable__to_copy_add_mean_mul_pow_rsqrt_transpose_unsqueeze_view_6",
    "dir": "06_triton_unk_fused__scaled_dot_product_fused_attention_overrideable__to_copy_add_mean_mul_pow_rsqrt_transpose_unsqueeze_view_6"
   },
   {
-   "kernel": "triton_unk_fused__scaled_dot_product_fused_attention_overrideable__to_copy_add_mean_mul_pow_rsqrt_transpose_unsqueeze_view_7",
-   "dir": "07_triton_unk_fused__scaled_dot_product_fused_attention_overrideable__to_copy_add_mean_mul_pow_rsqrt_transpose_unsqueeze_view_7"
-  },
-  {
    "kernel": "_prefill_kernel",
-   "dir": "08__prefill_kernel"
+   "dir": "07__prefill_kernel"
   },
   {
-   "kernel": "triton_tem_fused_add_select_transpose_view_8",
-   "dir": "09_triton_tem_fused_add_select_transpose_view_8"
+   "kernel": "triton_tem_fused_add_select_transpose_view_7",
+   "dir": "08_triton_tem_fused_add_select_transpose_view_7"
   },
   {
-   "kernel": "triton_unk_fused__to_copy_add_mean_mul_pow_rsqrt_9",
-   "dir": "10_triton_unk_fused__to_copy_add_mean_mul_pow_rsqrt_9"
+   "kernel": "triton_unk_fused__to_copy_add_mean_mul_pow_rsqrt_0",
+   "dir": "00_triton_unk_fused__to_copy_add_mean_mul_pow_rsqrt_0"
   },
   {
-   "kernel": "triton_tem_fused__to_copy_add_mean_mm_mul_pow_rsqrt_10",
-   "dir": "11_triton_tem_fused__to_copy_add_mean_mm_mul_pow_rsqrt_10"
+   "kernel": "triton_tem_fused__to_copy_add_mean_mm_mul_pow_rsqrt_8",
+   "dir": "09_triton_tem_fused__to_copy_add_mean_mm_mul_pow_rsqrt_8"
   },
   {
-   "kernel": "triton_unk_fused__to_copy_mul_silu_slice_11",
-   "dir": "12_triton_unk_fused__to_copy_mul_silu_slice_11"
+   "kernel": "triton_unk_fused__to_copy_mul_silu_slice_9",
+   "dir": "10_triton_unk_fused__to_copy_mul_silu_slice_9"
   },
   {
-   "kernel": "triton_tem_fused__to_copy_add_mul_silu_slice_12",
-   "dir": "13_triton_tem_fused__to_copy_add_mul_silu_slice_12"
+   "kernel": "triton_tem_fused__to_copy_add_mul_silu_slice_10",
+   "dir": "11_triton_tem_fused__to_copy_add_mul_silu_slice_10"
   }
  ],
  "externs": []

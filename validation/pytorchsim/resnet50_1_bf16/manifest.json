@@ -225,8 +225,8 @@
    "dir": "33_triton_unk_fused__native_batch_norm_legit_no_training_add_convolution_mean_relu_33"
   },
   {
-   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_add_addmm_convolution_mean_relu_t_view_34",
-   "dir": "34_triton_unk_fused__native_batch_norm_legit_no_training_add_addmm_convolution_mean_relu_t_view_34"
+   "kernel": "triton_unk_fused_addmm_as_strided_t_view_34",
+   "dir": "34_triton_unk_fused_addmm_as_strided_t_view_34"
   }
  ],
  "externs": []

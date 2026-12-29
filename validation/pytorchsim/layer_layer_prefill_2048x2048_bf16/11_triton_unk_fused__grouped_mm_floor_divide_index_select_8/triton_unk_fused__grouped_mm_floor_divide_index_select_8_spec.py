@@ -28,7 +28,7 @@ def kernel():
 def make_inputs(torch, seed=0):
     g = torch.Generator().manual_seed(seed)
     out = {}
-    out['in_ptr0'] = torch.randn(128, generator=g).to(torch.int32)
+    out['in_ptr0'] = torch.randn(128, generator=g).to(torch.int64)
     return out
 
 
@@ -41,18 +41,17 @@ def reference(inputs):
 SPEC = KernelSpec(
     name='triton_unk_fused__grouped_mm_floor_divide_index_select_8',
     kernel=kernel,
-    signature={'in_ptr0': '*i32', 'out_ptr0': '*i64', 'xnumel': 'constexpr', 'r0_numel': 'i32', 'XBLOCK': 'constexpr'},
-    constexprs={'xnumel': 1, 'XBLOCK': 1},
+    signature={'in_ptr0': '*i64', 'out_ptr0': '*i64', 'xnumel': 'i32', 'r0_numel': 'i32', 'XBLOCK': 'constexpr'},
+    constexprs={'XBLOCK': 128},
     args=[
-        Arg('in_ptr0', 'in', 'int32', (128,)),
-        Arg('out_ptr0', 'out', 'int64', (128,)),
+        Arg('in_ptr0', 'in', 'int64', (128,), 'scratchpad', (128,), (1,)),
+        Arg('out_ptr0', 'out', 'int64', (128,), 'dram', (128,), (1,)),
     ],
     grid=(1, 1, 1),
     parallel_axes=('x',),
     grid_rule=False,
-    on_chip=(0, 1),
     reference=reference,
     make_inputs=make_inputs,
-    extra={"scalar_args": [('r0_numel', 'int32_t')],
-           "scalar_values": {'r0_numel': 128}},
+    extra={"scalar_args": [('xnumel', 'int32_t'), ('r0_numel', 'int32_t')],
+           "scalar_values": {'xnumel': 128, 'r0_numel': 128}},
 )

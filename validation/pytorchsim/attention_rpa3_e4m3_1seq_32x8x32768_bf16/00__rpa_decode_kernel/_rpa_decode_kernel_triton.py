@@ -1,13 +1,27 @@
+
+
 import triton
 import triton.language as tl
+
+from torch._inductor.runtime import triton_helpers, triton_heuristics
+from torch._inductor.runtime.triton_helpers import libdevice, math as tl_math
+from torch._inductor.runtime.hints import AutotuneHint, ReductionHint, TileHint, DeviceProperties
+
+@triton_heuristics.user_autotune(
+    configs=[],
+    inductor_meta={'grid_type': 'FixedGrid', 'fixed_grid': ['_grid_0', '_grid_1', '_grid_2'], 'extra_launcher_args': ['_grid_0', '_grid_1', '_grid_2'], 'declared_constexpr_names': ['HKV', 'G', 'GP', 'D', 'PS', 'PPS', 'BKV', 'SCALE', 'HAS_V_SCALE', 'V_SCALE', 'AHEAD'], 'kernel_name': '_rpa_decode_kernel_0', 'backend_hash': '27097FCD86E4C8E2CF73E52FC7C18D75AD035859D389322D34D0E39D1B402EB2', 'assert_indirect_indexing': True, 'autotune_local_cache': True, 'autotune_pointwise': True, 'autotune_remote_cache': None, 'force_disable_caches': False, 'dynamic_scale_rblock': True, 'incremental_autotune': False, 'max_autotune': False, 'max_autotune_pointwise': False, 'min_split_scan_rblock': 256, 'spill_threshold': 16, 'store_cubin': False, 'deterministic': False, 'batch_invariant': False, 'force_filter_reduction_configs': False, 'mix_order_reduction_allow_multi_stages': True, 'dynamic_disable_pipelining': True, 'are_deterministic_algorithms_enabled': False},
+    triton_meta={'signature': {'q_ptr': '*bf16', 'k_ptr': '*fp8e4nv', 'v_ptr': '*fp8e4nv', 'c_ptr': '*fp8e4nv', 'lens_ptr': '*i32', 'pages_ptr': '*i32', 'o_ptr': '*bf16', 'HKV': 'constexpr', 'G': 'constexpr', 'GP': 'constexpr', 'D': 'constexpr', 'PS': 'constexpr', 'PPS': 'constexpr', 'BKV': 'constexpr', 'SCALE': 'constexpr', 'HAS_V_SCALE': 'constexpr', 'V_SCALE': 'constexpr', 'AHEAD': 'constexpr'}, 'device': DeviceProperties(type='npu', index=0, multi_processor_count=1, cc=0, major=None, regs_per_multiprocessor=None, max_threads_per_multi_processor=None, max_threads_per_block=1024, warp_size=None), 'constants': {'HKV': 8, 'G': 4, 'GP': 4, 'D': 128, 'PS': 16, 'PPS': 2048, 'BKV': 8192, 'SCALE': 0.08838834764831845, 'HAS_V_SCALE': True, 'V_SCALE': 1.0, 'AHEAD': 0}, 'configs': [{(0,): [['tt.divisibility', 16]], (1,): [['tt.divisibility', 16]], (2,): [['tt.divisibility', 16]], (3,): [['tt.divisibility', 16]], (4,): [['tt.divisibility', 16]], (5,): [['tt.divisibility', 16]], (6,): [['tt.divisibility', 16]]}], 'backend_options': {'pytorchsim_spec': '{"args": [{"role": "in", "dtype": "bfloat16", "shape": [4096], "memory": "dram", "sizes": [1, 32, 128], "strides": [4096, 128, 1]}, {"role": "in", "dtype": "float8_e4m3fn", "shape": [1024], "memory": "dram", "sizes": [1, 8, 128], "strides": [1024, 128, 1]}, {"role": "in", "dtype": "float8_e4m3fn", "shape": [1024], "memory": "dram", "sizes": [1, 8, 128], "strides": [1024, 128, 1]}, {"role": "inout", "dtype": "float8_e4m3fn", "shape": [67108864], "memory": "dram", "sizes": [2048, 16, 16, 128], "strides": [32768, 2048, 128, 1]}, {"role": "in", "dtype": "int32", "shape": [1], "memory": "dram", "sizes": [1], "strides": [1]}, {"role": "in", "dtype": "int32", "shape": [2048], "memory": "dram", "sizes": [2048], "strides": [1]}, {"role": "inout", "dtype": "bfloat16", "shape": [4096], "memory": "dram", "sizes": [1, 32, 128], "strides": [4096, 128, 1]}], "grid": [1, 1, 1], "grid_rule": true, "parallel_axes": ["z", "y", "x"], "extra": {"scalar_values": {}}}', 'pytorchsim_tog': False, 'pytorchsim_target': '/workspace/pytorchsim-triton-compiler/third_party/TOGSim/configs/tpuv6e.yml', 'pytorchsim_lowering': ''}},
+    filename=__file__,
+    custom_kernel=True,
+)
 @triton.jit
 def _rpa_decode_kernel(q_ptr, k_ptr, v_ptr, c_ptr, lens_ptr, pages_ptr, o_ptr, HKV: tl.constexpr,
                        G: tl.constexpr, GP: tl.constexpr, D: tl.constexpr, PS: tl.constexpr,
                        PPS: tl.constexpr, BKV: tl.constexpr, SCALE: tl.constexpr,
                        HAS_V_SCALE: tl.constexpr, V_SCALE: tl.constexpr, AHEAD: tl.constexpr):
     """Sequence pid, block by block as v3 runs a decode, two KV heads at a time: every head's query and new token
-    read first, each pair's K and V read AHEAD + 1 pairs before it is computed (lens and pages prefetched); then
-    the new K and V stored at token kv_len - 1. The score scaled by SCALE and p @ V by V_SCALE."""
+    read first, each pair's K and V read AHEAD + 1 pairs before it is computed; then the new K and V stored at
+    token kv_len - 1. The score scaled by SCALE and p @ V by V_SCALE."""
     b = tl.program_id(0)
     rd = tl.arange(0, D)
     rg = tl.arange(0, GP)
@@ -36,8 +50,8 @@ def _rpa_decode_kernel(q_ptr, k_ptr, v_ptr, c_ptr, lens_ptr, pages_ptr, o_ptr, H
                 ahead = ahead + (_rpa_pair_kv(c_ptr, pages_ptr, b, i * NP + hp + AHEAD + 1, HKV, D, PS, PPS, BKV),)
             kva, kvb = ahead[0]
             ahead = _rest(ahead)
-            kba, vba = tl.split(layout_constraint(tl.permute(kva, (0, 2, 1)), lane_layout(1, 3, (0, 2))))
-            kbb, vbb = tl.split(layout_constraint(tl.permute(kvb, (0, 2, 1)), lane_layout(1, 3, (0, 2))))
+            kba, vba = tl.split(layout_constraint(tl.permute(kva, (0, 2, 1)), lane_layout((1, 0, 2))))
+            kbb, vbb = tl.split(layout_constraint(tl.permute(kvb, (0, 2, 1)), lane_layout((1, 0, 2))))
             sa = _rpa_scores(qs[2 * hp], kba, live, SCALE)
             sb = _rpa_scores(qs[2 * hp + 1], kbb, live, SCALE)
             if i == 0:
@@ -89,7 +103,7 @@ def _rpa_pages(pages_ptr, b, start, PPS: tl.constexpr, PS: tl.constexpr, BKV: tl
 
 @triton.jit
 def _rpa_block_kv(c_ptr, pg, h, HKV: tl.constexpr, D: tl.constexpr, PS: tl.constexpr, BKV: tl.constexpr):
-    """KV head h's K and V rows of the block whose pages are `pg`, one DMA a token row, (BKV, 2, D)."""
+    """KV head h's K and V rows of the block whose pages are `pg`, gathered from all of them, (BKV, 2, D)."""
     base = (pg[:, None, None] * PS + tl.arange(0, PS)[None, :, None]) * (2 * HKV * D)
     return tl.reshape(tl.load(c_ptr + (base + (2 * h) * D + tl.arange(0, 2 * D)[None, None, :])), (BKV, 2, D))
 
@@ -111,20 +125,18 @@ def _rest(t):
 from triton.language.extra.pytorchsim import layout_constraint as layout_constraint
 
 @triton.constexpr_function
-def lane_layout(axis, rank=2, inner=None):
-    """The machine's lanes along `axis`, one element each; the lane count is the target's. `inner` orders the other
-    dims inside a lane, the fastest first (default: the last first), so a dim given last is each lane's outermost."""
+def lane_layout(order):
+    """The machine's lanes along order[0], one element each, the lane count the target's; `order` is a Triton
+    BlockedLayout order, the fastest dim first, so the rank is len(order) and a dim given last is each lane's
+    outermost."""
     from pytorchsim_triton_compiler.contract import machine
     from triton.experimental.gluon.language._layouts import BlockedLayout
-    axis = getattr(axis, "value", axis)
-    rank = getattr(rank, "value", rank)
-    inner = getattr(inner, "value", inner)
+    order = [int(getattr(d, "value", d)) for d in getattr(order, "value", order)]
+    rank = len(order)
+    if sorted(order) != list(range(rank)):
+        raise ValueError(f"lane_layout: {order} is no order of {rank} dims")
     tpw = [1] * rank
-    tpw[axis] = machine.VECTORLANE_SIZE
-    rest = [d for d in reversed(range(rank)) if d != axis] if inner is None else [int(d) for d in inner]
-    if sorted(rest + [axis]) != list(range(rank)):
-        raise ValueError(f"lane_layout: inner {rest} with lane axis {axis} is no order of {rank} dims")
-    order = [axis] + rest
+    tpw[order[0]] = machine.VECTORLANE_SIZE
     return BlockedLayout(size_per_thread=[1] * rank, threads_per_warp=tpw,
                          warps_per_cta=[1] * rank, order=order)
 

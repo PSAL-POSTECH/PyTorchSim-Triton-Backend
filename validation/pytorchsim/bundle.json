@@ -1,5 +1,5 @@
 {
- "compiler": "4c3e8e393971af36238653ffdc52d88c62da728f",
+ "compiler": "ce6b99c47b38a4baf84bb4d4077658ebd58682e3",
  "machine": {
   "address_map": {
    "dram_base": 2147483648,
@@ -11,6 +11,7 @@
   },
   "coprocessor": {
    "tpu_misc_issue_width": 2,
+   "tpu_misc_latency_cycles": 2,
    "tpu_mxu_delay_cycles": 187,
    "tpu_mxu_issue_slots": 2,
    "tpu_mxu_macs_per_pe": {
@@ -18,20 +19,72 @@
     "fp8": 1,
     "int8": 2
    },
+   "tpu_mxu_pop_cycles": {
+    "f32": 2,
+    "int32": 1
+   },
+   "tpu_mxu_push_cycles": {
+    "bf16": 4,
+    "f32": 2,
+    "fp8": 4,
+    "int8": 4
+   },
    "tpu_mxu_queue_entries": 512,
    "tpu_mxu_registers": 2,
+   "tpu_mxu_single_inputs": 1,
    "tpu_mxu_units": 2,
-   "tpu_sfu_latency_cycles": 10,
+   "tpu_mxu_xpose_push_cycles": {
+    "bf16": 8,
+    "f32": 4,
+    "fp8": 8,
+    "int8": 8
+   },
+   "tpu_sfu_issue_width": 2,
+   "tpu_sfu_latency_cycles": 11,
    "tpu_sfu_queue_registers": 16,
    "tpu_vpu_fp8_b11": 1,
+   "tpu_vpu_fp_divide": 0,
    "tpu_vpu_fp_fma": 0,
+   "tpu_vpu_reduce": 0,
+   "tpu_xlu0_conflict_cycles": {
+    "exchange16_exchange32": 1,
+    "exchange16_fold": 10,
+    "exchange16_move": 6,
+    "exchange32_exchange16": 33,
+    "exchange32_fold": 42,
+    "exchange32_move": 38,
+    "fold_exchange16": 42,
+    "fold_exchange32": 42,
+    "fold_move": 19,
+    "move_exchange16": 27,
+    "move_exchange32": 27,
+    "move_fold": 28
+   },
+   "tpu_xlu1_conflict_cycles": {
+    "exchange16_exchange32": 7,
+    "exchange16_fold": 10,
+    "exchange16_move": 1,
+    "exchange32_exchange16": 27,
+    "exchange32_fold": 36,
+    "exchange32_move": 27,
+    "fold_exchange16": 42,
+    "fold_exchange32": 48,
+    "fold_move": 14,
+    "move_exchange16": 32,
+    "move_exchange32": 38,
+    "move_fold": 33
+   },
    "tpu_xlu_bytes_per_cycle": 1024,
-   "tpu_xlu_exchange_16bit_latency_cycles": 97,
-   "tpu_xlu_exchange_32bit_latency_cycles": 123,
-   "tpu_xlu_fold_latency_cycles": 137,
+   "tpu_xlu_exchange_16bit_latency_cycles": 87,
+   "tpu_xlu_exchange_32bit_latency_cycles": 113,
+   "tpu_xlu_fold_elements_per_cycle": {
+    "bf16": 2,
+    "f32": 2
+   },
+   "tpu_xlu_fold_latency_cycles": 127,
    "tpu_xlu_input_entries": 256,
    "tpu_xlu_issue_width": 2,
-   "tpu_xlu_move_latency_cycles": 123,
+   "tpu_xlu_move_latency_cycles": 113,
    "tpu_xlu_output_entries": 392,
    "tpu_xlu_units": 2
   },
@@ -39,6 +92,7 @@
   "dma_load_latency_cycles": 0,
   "dma_load_ready_cycles": 890,
   "dma_store_latency_cycles": 0,
+  "dram_channels": 32,
   "gem5": {
    "vpu_bus_clock_mhz": 8000,
    "vpu_bus_forward_latency_cycles": 0,
@@ -84,10 +138,13 @@
    "vpu_spad_store_ports": 2,
    "vpu_store_buffer_entries": 8,
    "vpu_store_buffer_stores_per_cycle": 8,
+   "vpu_valu_arith_latency_cycles": 2,
    "vpu_valu_latency_cycles": 1,
    "vpu_valu_slots": 4,
    "vpu_vector_config_latency_cycles": 1,
+   "vpu_vector_load_latency_cycles": 1,
    "vpu_vector_load_store_latency_cycles": 1,
+   "vpu_vset_same_cycle": 1,
    "vpu_vset_stall_cycles": 0
   },
   "isa": [
@@ -103,6 +160,7 @@
    "pytorchsim_tpuv6e",
    "spad-vector-memory"
   ],
+  "ramulator_config_path": "../configs/ramulator2_configs/HBM3_TPUv6e.yaml",
   "systolic_array_unit": "TPUV6E_MXU",
   "vpu_max_lmul": 8,
   "vpu_num_lanes": 128,
@@ -110,11 +168,11 @@
   "vpu_spad_size_kb_per_lane": 1024,
   "vpu_vector_registers": 32
  },
- "pytorchsim": "108d479b2e43307db842439b6faaf9f83c01f26a",
+ "pytorchsim": "f06f655bf4c0eae5b1160daed53284839c0479ab",
  "tog_abi": {
   "api": [
-   "2.1.0",
-   131328
+   "2.2.0",
+   131584
   ]
  },
  "torch": "2.15.0+cpu"

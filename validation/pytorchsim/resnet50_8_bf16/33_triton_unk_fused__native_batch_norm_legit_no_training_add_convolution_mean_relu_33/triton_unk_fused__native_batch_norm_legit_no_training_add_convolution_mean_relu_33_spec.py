@@ -55,7 +55,7 @@ SPEC = KernelSpec(
         Arg('in_ptr3', 'in', 'bfloat16', (2048,), 'dram', (2048,), (1,)),
         Arg('in_ptr4', 'in', 'bfloat16', (2048,), 'dram', (2048,), (1,)),
         Arg('in_ptr5', 'in', 'bfloat16', (802816,), 'dram', (8, 2048, 7, 7), (100352, 1, 14336, 2048)),
-        Arg('out_ptr1', 'out', 'bfloat16', (16384,), 'scratchpad', (8, 2048, 1, 1), (2048, 1, 16384, 16384)),
+        Arg('out_ptr1', 'out', 'bfloat16', (16384,), 'scratchpad', (8, 2048, 1, 1), (2048, 1, 1, 1)),
     ],
     grid=(1, 1, 1),
     parallel_axes=('x',),
