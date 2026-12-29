@@ -37,7 +37,8 @@ SCOPES = {"kernel": "the kernels alone, transfers included",
           "module": "the whole program: also what it spends outside the kernels"}
 #: The measured time of each suite's results.csv (its emit_report.join_rows): what real_us is.
 SUITE_SCOPE = {"gemm": ("kernel", "latency less the launch's lead-in"), "vector": ("kernel", "latency less the launch's lead-in"),
-               "attention": ("module", "latency"), "layer": ("module", "latency"), "qwen3_8b": ("module", "latency")}
+               "attention": ("module", "latency"), "layer": ("module", "latency"), "qwen3_8b": ("module", "latency"),
+               "resnet50": ("module", "latency")}
 LOCATION = re.compile(r' loc\((?:"[^"]*"|[^()"]|\([^()]*\))*\)')
 #: key -> (what it is, whether a submission needs it)
 FIELDS = collections.OrderedDict([

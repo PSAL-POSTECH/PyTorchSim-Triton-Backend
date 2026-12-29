@@ -1,0 +1,3 @@
+device,framework,op,run_id,dtype_in,images,latency_ns,archive_repo,archive_commit
+v6e,jax,resnet50,v6e/model/resnet50/2026-12-23_jax_opt,bf16,1,138442,https://github.com/PSAL-POSTECH/tpu-perf-archive,e959a8b
+v6e,jax,resnet50,v6e/model/resnet50/2026-12-23_jax_opt,bf16,8,456336,https://github.com/PSAL-POSTECH/tpu-perf-archive,e959a8b

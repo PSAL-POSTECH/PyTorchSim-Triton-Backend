@@ -8,7 +8,7 @@ set -uo pipefail
 : "${REPO:?owner/name}"
 OUT=${1:?the directory to write}
 SUITES="gemm vector attention layer"
-NEWER="qwen3_8b"
+NEWER="qwen3_8b resnet50"
 mkdir -p "$OUT"
 
 api() { curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$@"; }
