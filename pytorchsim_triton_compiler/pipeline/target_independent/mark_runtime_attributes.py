@@ -602,9 +602,9 @@ class _Marker:
 
     def dram_address(self, read):
         """(the DRAM memref, the element index into it) of what `read` reads: its own index when it
-        reads DRAM, else the address the load transfer filling its scratchpad element in the same trip reads: the
-        buffer's one writer, or the last of them before the read; a tile anything else writes is a value the kernel
-        computed."""
+        reads DRAM, or a tile that is the DRAM tensor whole (_is_whole_tensor), else the address the load transfer
+        filling its scratchpad element in the same trip reads: the buffer's one writer, or the last of them before the
+        read; a tile anything else writes is a value the kernel computed."""
         op = read.op
         mem = next(v for v in op.operands if is_memref(v))
         root = view_root(mem)
@@ -618,6 +618,8 @@ class _Marker:
         if w is None or w.name != TransferOp.OPERATION_NAME or not is_load(w):
             raise refuse(f"a TOG-side value rests on {_short(op)}, a value the kernel computed inside "
                          f"{_short(read.loops[-1])}")
+        if len(writers) == 1 and mem == root and self._is_whole_tensor(w):
+            return w.opview.dram, op.operands[len(op.operands) - 1]
         if [self.at(x) for x in self.loops_of(w)] != [self.at(x) for x in read.loops]:
             raise refuse(f"{_short(op)} reads a tile {_short(w)} fills in another trip")
         tx = w.opview
@@ -630,6 +632,14 @@ class _Marker:
         if n != 1 or self.ir.MemRefType(tx.dram.type).rank != 1:
             raise refuse(f"{_short(op)} reads one element of a {n}-element tile {_short(w)}")
         return tx.dram, tx.dram_offset
+
+    def _is_whole_tensor(self, load):
+        """Whether `load`, in no loop, fills a tile of one lane with a DRAM tensor of one dim whole: the tile's elements
+        are the tensor's."""
+        tx = load.opview
+        dram, tile = self.ir.MemRefType(tx.dram.type), self.ir.MemRefType(tx.sram.type)
+        return (not self.loops_of(load) and tx.gather_indices is None and tx.bounded_dims is None
+                and const_int(tx.dram_offset) == 0 and tile.shape == [1, *dram.shape])
 
     def bounds_of(self, loop, read):
         """(lb, ub, step) of a loop an in-loop read moves with: bounds defined above the loop nest, a

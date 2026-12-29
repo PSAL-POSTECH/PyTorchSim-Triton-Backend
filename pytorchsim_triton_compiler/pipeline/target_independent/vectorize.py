@@ -918,7 +918,7 @@ def _verify_nothing_unbanked(module):
         for op in walk(func.operation):
             if op.name in ("memref.load", "memref.store"):
                 buf = op.operands[0 if op.name == "memref.load" else 1]
-                if is_scratchpad_buffer(buf) and math.prod(MemRefType(buf.type).shape) > 1:
+                if is_scratchpad_buffer(buf) and not is_uniform(buf) and math.prod(MemRefType(buf.type).shape) > 1:
                     raise NotVectorisable(
                         f"'{op.name}' addresses a scratchpad buffer as if it were flat, but "
                         f"the DMA banked it one slice per lane: {op}")
