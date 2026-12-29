@@ -1,8 +1,8 @@
 #include "PyTorchSim/AllocatedMir.h"
 
 #include <algorithm>
-#include <optional>
 #include <regex>
+#include <stdexcept>
 
 namespace pytorchsim {
 
@@ -49,6 +49,11 @@ bool readInteger(std::string_view s, int64_t &value) {
   return true;
 }
 
+int64_t signedBits(__int128 x, int bits) {
+  __int128 half = (__int128)1 << (bits - 1), all = (__int128)1 << bits, m = (x + half) % all;
+  return (int64_t)((m < 0 ? m + all : m) - half);
+}
+
 std::vector<std::string_view> splitOperands(std::string_view s) {
   std::vector<std::string_view> out;
   int depth = 0;
@@ -66,6 +71,13 @@ std::vector<std::string_view> splitOperands(std::string_view s) {
   }
   out.push_back(strip(s.substr(start)));
   return out;
+}
+
+std::vector<std::string_view> operandsOf(const MirInstruction &i) {
+  std::string_view body = partition(i.text, " :: ").first;
+  size_t eq = body.find(" = ");
+  return splitOperands(
+      body.substr(body.find(i.op->name, eq == std::string_view::npos ? 0 : eq + 1) + i.op->name.size()));
 }
 
 // Where the memory operand that starts at the bracket `at` ends, or npos: brackets one deep, and names in backquotes.
@@ -97,15 +109,15 @@ std::vector<std::string_view> memoryOperands(std::string_view s) {
 bool nextRegister(std::string_view text, size_t from, MirRegister &got) {
   static const std::string_view kFlags[] = {"implicit-def", "implicit", "dead",          "killed",  "undef",
                                             "renamable",    "def",      "early-clobber", "internal"};
-  size_t at = from;
-  for (;; ++at) {
-    at = text.find('$', at);
-    if (at == std::string_view::npos)
+  size_t start = from; // a physical register's `$`, or the `%` of a virtual one
+  for (;; ++start) {
+    start = text.find_first_of("$%", start);
+    if (start == std::string_view::npos)
       return false;
-    if (at + 1 < text.size() && isWord(text[at + 1]))
+    if (start + 1 < text.size() && (text[start] == '$' ? isWord(text[start + 1]) : isDigit(text[start + 1])))
       break;
   }
-  size_t end = at + 1, start = at;
+  size_t end = start + 1, at = text[start] == '$' ? end : start;
   while (end < text.size() && isWord(text[end]))
     ++end;
   for (bool more = true; more;) {
@@ -123,7 +135,7 @@ bool nextRegister(std::string_view text, size_t from, MirRegister &got) {
         break;
       }
   }
-  got = {start, at, text.substr(start, at - start), text.substr(at + 1, end - at - 1)};
+  got = {start, at, text.substr(start, at - start), text.substr(at, end - at)};
   return true;
 }
 
@@ -133,7 +145,7 @@ static bool onlyRegisters(std::string_view left) {
     MirRegister r;
     if (!nextRegister(left, at, r) || r.start != at)
       return false;
-    at = r.dollar + 1 + r.name.size();
+    at = std::min(left.find(',', r.end()), left.size()); // behind a virtual one its part and its class
     if (at == left.size())
       return true;
     if (left.substr(at, 2) != ", ")
@@ -142,11 +154,18 @@ static bool onlyRegisters(std::string_view left) {
   }
 }
 
+MirText::MirText(int vlen, std::unordered_map<std::string, int> classes) : vlen(vlen), classes(std::move(classes)) {
+  for (int v = 0; v < kVectors; ++v)
+    registers("v" + std::to_string(v));
+}
+
 const std::vector<int> &MirText::covered(std::string_view name) {
   auto got = covers.try_emplace(std::string(name));
   std::vector<int> &out = got.first->second;
   if (!got.second)
     return out;
+  if (int64_t n; startsWith(name, "%") && readInteger(name.substr(1), n))
+    virtuals = std::max(virtuals, n + 1);
   auto digits = [](std::string_view s) { return !s.empty() && std::all_of(s.begin(), s.end(), isDigit); };
   for (size_t at = 0; at <= name.size();) {
     std::string_view part = name.substr(at, name.find('_', at) - at);
@@ -176,17 +195,17 @@ const MirOperation &MirText::operation(std::string_view name) {
   MirOperation &out = got.first->second;
   if (!got.second)
     return out;
-  static const std::regex kLmul("_M(\\d)(?:_|$)"), kWhole("^V[LS](\\d)R"), kWholeMove("^VMV(\\d)R"),
-      kVset("^PseudoVSET(IVLI|VLIX0X0|VLIX0|VLI)$"), kUnit("^PseudoSF_VC_(V_)?[A-Z]+(_SE)?_MF?\\d$"),
-      kLoadStore("^(V[LS][1248]R(E\\d+)?_V|PseudoV[LS]S?E\\d+_V_\\w+|PseudoV[LS]M_V_\\w+|L[BHWD]U?|S[BHWD]|F[LS][HWD])$"),
+  static const std::regex kLmul("_M(F?)(\\d)(?:_|$)"), kRatio("_B(\\d+)(?:_|$)"), kWhole("^V[LS](\\d)R"),
+      kWholeMove("^VMV(\\d)R"), kUnit("^PseudoSF_VC_(V_)?[A-Z]+(_SE)?_MF?\\d$"),
+      kLoadStore("^(V[LS][1248]R(E\\d+)?_V|PseudoV[LS](S?E\\d+|M)_V_\\w+|L[BHWD]U?|S[BHWD]|F[LS][HWD])$"),
       kVector("^(VMV[1248]R_V|PseudoV(?!SET|[LS]S?E\\d|[LS](SEG|SSEG|[UO]X)|[LS]M_V|LE\\d+FF)\\w+)$"),
       kScalar("^(ADDI?W?|SUBW?|MUL(H|HU|HSU|W)?|(DIV|REM)U?W?|ANDI?|ORI?|XORI?|S(LL|RL|RA)I?W?|SLTI?U?|LUI|AUIPC|"
               "F(ADD|SUB|MUL|DIV|MIN|MAX|SGNJN?X?|MADD|MSUB|NMADD|NMSUB|SQRT|CVT|EQ|LT|LE|MV|CLASS)_\\w+|"
-              "INIT_UNDEF)$"),
-      // one side is a group twice as wide as the other
-      kTwoWidths("^PseudoV(W|FW|NSR[AL]|NCLIP|FNCVT)"), kCompare("^PseudoVMF?(S|EQ|NE|LT|LE|GT|GE)"),
-      kLoadGroup("^VL([1248])RE\\d+_V$"), kStoreGroup("^VS([1248])R_V$"), kMoveGroup("^VMV[1248]R_V$"),
-      kCall("CALL|TAIL");
+              "INIT_UNDEF|COPY)$"),
+      kStrided("^PseudoV([LS])SE(\\d+)"), kUnitStride("^PseudoV[LS]E\\d"), kCompare("^PseudoVMF?(S|EQ|NE|LT|LE|GT|GE)"),
+      kMaskLogic("^PseudoVM\\w+_MM_"), kThreeVectors("^PseudoSF_VC_(V_)?[A-Z]{3}_"),
+      kNarrows("^PseudoV(NSR[AL]|NCLIP|FNCVT)"), kWidens("^PseudoVF?W(?!RED)"),
+      kLoadGroup("^VL([1248])RE\\d+_V$"), kStoreGroup("^VS([1248])R_V$"), kCall("^Pseudo(CALL|TAIL)");
   static const std::pair<const char *, std::regex> kVectorClass[] = {
       {"vector_compare", std::regex("^PseudoV(MF?(S|EQ|NE|LT|LE|GT|GE)|M(N?AND|N?OR|XN?OR|ANDN|ORN)_MM|F?MERGE)")},
       {"vector_move", std::regex("^(VMV\\d|PseudoVF?MV_V)")},
@@ -201,44 +220,61 @@ const MirOperation &MirText::operation(std::string_view name) {
   std::smatch m;
   auto is = [&](const std::regex &what) { return std::regex_search(op, m, what); };
   auto one = [&](const std::regex &what) { return is(what) ? m[1].str()[0] - '0' : 0; };
+  auto cyclesOf = [&](const std::string &cls) {
+    auto got = classes.find(cls);
+    return got == classes.end() ? 0 : got->second;
+  };
   out.name = op;
-  out.pops = startsWith(op, "PseudoSF_VC_V_") && op.find("_SE_") != std::string::npos; // else it takes nothing of a unit
   out.loads = one(kLoadGroup);
   out.stores = one(kStoreGroup);
-  out.moves = is(kMoveGroup);
   out.makesScalar = std::find(std::begin(kMakesScalar), std::end(kMakesScalar), op) != std::end(kMakesScalar);
   out.calls = is(kCall);
   out.known = true;
-  int lmul = is(kLmul) ? m[1].str()[0] - '0' : 1;
+  if (is(kLmul)) {
+    out.group = 1;
+    (m[1].length() ? out.over : out.group) = m[2].str()[0] - '0';
+  }
+  if (is(kRatio))
+    out.ratio = std::stoi(m[1]);
+  int group = std::max(out.group, 1), over = out.over;
+  out.unit = is(kUnit);
+  // nothing is kept of what stood in the result of a whole-register move, a compare or mask logic that is not masked,
+  // or a unit's instruction of fewer than three vectors
+  out.ties = out.unit ? is(kThreeVectors)
+                      : !is(kWholeMove) && (endsWith(op, "_MASK") || !(is(kCompare) || is(kMaskLogic)));
   if (is(kLoadStore)) {
     int whole = one(kWhole);
     out.kind = MirKind::load;
-    out.microOps = whole ? whole : lmul;
+    out.microOps = whole ? whole : group;
+    out.anyWidth = true;
+    out.unitStride = is(kUnitStride);
+    // one an element, for a load one more a register; a load that is not masked reads a register at once
+    if (is(kStrided) && (m[1] == "S" || endsWith(op, "_MASK")))
+      out.microOps = vlen * group / over / std::stoi(m[2]) + (m[1] == "L" ? group : 0);
     return out;
   }
-  if (is(kVset)) {
-    out.kind = MirKind::vset;
-    out.microOps = 1;
-    return out;
-  }
-  bool unit = is(kUnit);
-  if (!unit && is(kVector)) {
+  if (!out.unit && is(kVector)) {
     int whole = one(kWholeMove);
-    bool compare = is(kCompare), gather = holds(op, "VRGATHER");
+    bool gather = holds(op, "VRGATHER");
     out.kind = MirKind::valu;
-    out.microOps = whole            ? whole
-                   : gather         ? lmul * lmul
-                   : is(kTwoWidths) ? 2 * lmul
-                   : compare        ? lmul + (lmul > 1) // of a group, one more puts the mask together
-                                    : lmul;
     std::string cls = "vector_add";
     for (const auto &[named, what] : kVectorClass)
       if (is(what)) {
         cls = named;
         break;
       }
-    out.late = compare || gather || cls == "vector_reduce";
-    out.classCycles = classes.at(cls);
+    bool compare = is(kCompare), reduce = cls == "vector_reduce";
+    out.late = compare || gather || reduce;
+    out.merges = compare && group > 1;
+    out.serial = reduce;
+    out.microOps = whole               ? whole
+                   : gather            ? group * group + group
+                   : compare           ? group + (group > 1)
+                   : reduce            ? group + 1
+                   : is(kNarrows)      ? (over > 1 ? 1 : 3 * group)
+                   : is(kWidens)       ? (over > 1 ? 1 : 2 * group)
+                                       : group;
+    out.classCycles = cyclesOf(cls);
     return out;
   }
   bool scalar = is(kScalar);
@@ -249,8 +285,9 @@ const MirOperation &MirText::operation(std::string_view name) {
       break;
     }
   out.microOps = op == "INIT_UNDEF" ? 0 : 1;
-  out.classCycles = classes.at(cls);
-  out.known = scalar || unit;
+  out.classCycles = cyclesOf(cls);
+  out.integer = scalar && cls == "scalar_int";
+  out.known = scalar || out.unit;
   return out;
 }
 
@@ -363,7 +400,8 @@ const MirAccess &MirText::access(std::string_view operand) {
   }
   int64_t offset = 0;
   size_t plus = at.rfind(" + ");
-  if (plus != std::string_view::npos && !startsWith(at.substr(plus + 3), "-") && readInteger(at.substr(plus + 3), offset))
+  if (plus != std::string_view::npos && !startsWith(at.substr(plus + 3), "-") &&
+      readInteger(at.substr(plus + 3), offset))
     at = at.substr(0, plus);
   if (startsWith(at, "`")) {
     auto address = at.size() > 1 ? constantAddress(at.substr(1, at.size() - 2)) : std::nullopt;
@@ -403,6 +441,28 @@ static bool defines(std::string_view flags) {
   return false;
 }
 
+// What the operands `of` an instruction ask: one says an element's bits (`5 /* e32 */`), the one before it the length.
+MirConfiguration MirText::configuration(std::string_view of, const MirOperation &op) {
+  static const std::string_view kWidth = " /* e";
+  size_t at = of.find(kWidth);
+  int64_t width, length;
+  if (at == std::string_view::npos ||
+      !readInteger(partition(of.substr(at + kWidth.size()), " ").first, width))
+    return {};
+  MirConfiguration out;
+  out.ratio = op.ratio ? op.ratio : op.group ? width * op.over / op.group : 0;
+  out.width = op.anyWidth || op.ratio ? 0 : width;
+  if (!out.ratio)
+    return out;
+  std::string_view before = of.substr(0, of.rfind(',', at));
+  before = strip(before.substr(before.rfind(',') + 1));
+  if (MirRegister r; readInteger(partition(before, " ").first, length))
+    out.length = length < 0 ? vlen / out.ratio : length;
+  else if (nextRegister(before, 0, r) && !covered(r.name).empty())
+    out.length = -covered(r.name)[0];
+  return out;
+}
+
 MirInstruction MirText::read(std::string_view line) {
   MirInstruction out;
   out.text = withoutKills(line);
@@ -426,31 +486,46 @@ MirInstruction MirText::read(std::string_view line) {
     while (end < right.size() && isWord(right[end]))
       ++end;
   out.op = &operation(right.substr(at, end - at));
-  bool frame = end > at && holds(right.substr(0, at), "frame-"), wide = false;
+  int results = 0;
   for (std::string_view side : {left, right}) {
     MirRegister r;
-    for (size_t from = 0; nextRegister(side, from, r); from = r.dollar + 1 + r.name.size()) {
+    for (size_t from = 0; nextRegister(side, from, r); from = r.end()) {
       const std::vector<int> &regs = covered(r.name);
-      wide |= regs.size() > 1 && registers[regs[0]][0] == 'x';
-      if (side.data() == left.data() || defines(r.flags))
+      bool made = side.data() == left.data() || defines(r.flags), undefined = holds(r.flags, "undef");
+      if (!regs.empty() && regs[0] < kVectors) {
+        out.vectors.push_back({regs[0], (int)regs.size(), made, !made && !undefined, holds(r.flags, "renamable")});
+        out.stays |= holds(r.name, "_"); // a tuple, which is no group
+        results += made;
+        continue;
+      }
+      // the core's own: an argument's, the stack's
+      out.stays |= !regs.empty() && (r.name[0] == 'x' || r.name[0] == 'f') && isDigit(r.name[1]);
+      // a flag nothing reads binds nothing, and what a unit holds is its declaration's to say (UnitFacts)
+      if (r.name == "sf_vcix_state" || (made && r.name[0] != '%' && holds(r.flags, "dead")))
+        continue;
+      if (made)
         out.defs.insert(out.defs.end(), regs.begin(), regs.end());
-      else if (!holds(r.flags, "undef") && r.name != "noreg")
+      else if (!undefined && r.name != "noreg")
         out.uses.insert(out.uses.end(), regs.begin(), regs.end());
     }
   }
+  if (out.op->name == "COPY" && !out.vectors.empty())
+    out.op = &operation("VMV" + std::to_string(out.vectors[0].registers) + "R_V");
+  out.asks = configuration(right.substr(end), *out.op);
   bool unsaid = false;
   for (std::string_view operand : memoryOperands(memory)) {
-    out.memory.push_back(access(operand.substr(1, operand.size() - 2)));
-    unsaid |= !out.memory.back().plain;
+    MirAccess got = access(operand.substr(1, operand.size() - 2));
+    if (got.bytes < 0 && out.op->unitStride)
+      got.bytes = out.op->microOps * vlen / 8;
+    out.memory.push_back(got);
+    unsaid |= !got.plain;
   }
   out.kind = out.op->kind;
   bool accesses = out.kind == MirKind::load;
   if (accesses && !out.memory.empty() && out.memory[0].plain && out.memory[0].writes)
     out.kind = MirKind::store;
-  int stack = registers("x2");
-  out.stays = !out.op->known || wide || unsaid || memory.empty() != out.memory.empty() ||
-              out.memory.empty() == accesses || frame ||
-              std::find(out.defs.begin(), out.defs.end(), stack) != out.defs.end();
+  out.stays |= !out.op->known || results > 1 || unsaid || memory.empty() != out.memory.empty() ||
+               out.memory.empty() == accesses;
   return out;
 }
 
@@ -464,40 +539,279 @@ MirInstruction MirText::scalar(std::string text, std::string_view op, int def, s
   return out;
 }
 
-void MirText::rename(MirInstruction &i, const MirRenames &defs, const MirRenames &uses) {
-  auto other = [](const MirRenames &to, int r) {
-    for (auto [from, name] : to)
+void MirText::rename(MirInstruction &i, const MirRenames &uses) {
+  if (uses.empty())
+    return;
+  auto other = [&](int r) {
+    for (auto [from, name] : uses)
       if (from == r)
         return name;
     return r;
   };
-  auto same = [](const MirRenames &to) {
-    return std::all_of(to.begin(), to.end(), [](auto &one) { return one.first == one.second; });
-  };
-  if (same(defs) && same(uses))
-    return;
   std::string_view text = i.text, body = partition(text, " :: ").first;
   size_t left = body.find(" = "), done = 0;
   std::string out;
   out.reserve(text.size() + 8);
   MirRegister r;
-  for (size_t from = 0; nextRegister(body, from, r); from = r.dollar + 1 + r.name.size()) {
+  for (size_t from = 0; nextRegister(body, from, r); from = r.end()) {
     const std::vector<int> &regs = covered(r.name);
-    if (regs.size() != 1)
+    if (regs.size() != 1 || (left != std::string_view::npos && r.start < left) || holds(r.flags, "implicit-def"))
       continue;
-    bool defined = (left != std::string_view::npos && r.start < left) || holds(r.flags, "implicit-def");
-    int to = other(defined ? defs : uses, regs[0]);
+    int to = other(regs[0]);
     if (to == regs[0])
       continue;
-    out.append(text.substr(done, r.dollar + 1 - done)).append(registers[to]);
-    done = r.dollar + 1 + registers[regs[0]].size();
+    out.append(text.substr(done, r.at - done)).append(registers[to]);
+    done = r.at + registers[regs[0]].size();
   }
   out.append(text.substr(done));
   i.text = std::move(out);
-  for (int &d : i.defs)
-    d = other(defs, d);
   for (int &u : i.uses)
-    u = other(uses, u);
+    u = other(u);
+}
+
+void MirText::renameVectors(MirInstruction &i, const std::vector<MirVector> &vectors) {
+  auto same = [](const MirVector &a, const MirVector &b) { return a.first == b.first; };
+  if (std::equal(vectors.begin(), vectors.end(), i.vectors.begin(), same))
+    return;
+  std::string_view text = i.text, body = partition(text, " :: ").first;
+  std::string out;
+  size_t done = 0;
+  auto operand = vectors.begin();
+  MirRegister r;
+  for (size_t from = 0; nextRegister(body, from, r); from = r.end()) {
+    const std::vector<int> &regs = covered(r.name);
+    if (regs.empty() || regs[0] >= kVectors)
+      continue;
+    // its name is `v`, the first register's number and its group's size
+    out.append(text.substr(done, r.at + 1 - done)).append(std::to_string((operand++)->first));
+    done = r.at + 1 + std::to_string(regs[0]).size();
+  }
+  out.append(text.substr(done));
+  i.text = std::move(out);
+  i.vectors = vectors;
+}
+
+std::pair<std::string, std::string> MirText::addressOperands(const MirScalar &of, const std::string &label) const {
+  std::string at = of.byte ? (of.byte > 0 ? " + " : " - ") + std::to_string(std::abs(of.byte)) : "",
+              name = "<mcsymbol " + label + ">";
+  return {"target-flags(riscv-pcrel-hi) " + objects[of.symbol] + at + ", pre-instr-symbol " + name,
+          "target-flags(riscv-pcrel-lo) " + name};
+}
+
+static std::string_view label(std::string_view s) {
+  size_t at = s.find("<mcsymbol ");
+  return at == std::string_view::npos ? std::string_view() : partition(s.substr(at + 10), ">").first;
+}
+
+std::optional<MirScalar> MirScalars::in(int reg) const {
+  auto got = held.find(reg);
+  return got == held.end() ? std::nullopt : std::make_optional(got->second);
+}
+
+std::optional<MirScalar> MirScalars::of(std::string_view operand) const {
+  int64_t n;
+  if (readInteger(operand, n))
+    return MirScalar{-1, n};
+  MirRegister r;
+  if (!nextRegister(operand, 0, r))
+    return std::nullopt;
+  if (r.name == "x0")
+    return MirScalar{-1, 0};
+  int reg = text.registers.find(r.name);
+  return reg < 0 ? std::nullopt : in(reg);
+}
+
+std::optional<MirScalar> MirScalars::made(const MirInstruction &i) {
+  const std::string &op = i.op->name;
+  std::vector<std::string_view> operands = operandsOf(i);
+  int64_t n;
+  if (op == "LUI")
+    return readInteger(operands[0], n) && n >= 0 ? std::make_optional(MirScalar{-1, signedBits((__int128)n << 12, 32)})
+                                                   : std::nullopt;
+  if (op == "AUIPC") {
+    static const std::string_view kHigh = "target-flags(riscv-pcrel-hi) ";
+    std::string_view of = operands[0];
+    if (!startsWith(of, kHigh) || of.size() <= kHigh.size() + 1 || of[kHigh.size()] != '@')
+      return std::nullopt;
+    auto [symbol, at] = partition(of.substr(kHigh.size()), " ");
+    n = 0;
+    if (!std::all_of(symbol.begin() + 1, symbol.end(), [](char c) { return isWord(c) || c == '.' || c == '$'; }) ||
+        (!at.empty() && ((at[0] != '+' && at[0] != '-') || at.substr(1, 1) != " " || !readInteger(at.substr(2), n))))
+      return std::nullopt;
+    high[std::string(label(i.text))] = {text.objects(symbol), startsWith(at, "-") ? -n : n};
+    return std::nullopt;
+  }
+  if (operands.size() < 2)
+    return std::nullopt;
+  if (holds(operands[1], "riscv-pcrel-lo")) {
+    auto got = high.find(std::string(label(operands[1])));
+    return got == high.end() ? std::nullopt : std::make_optional(got->second);
+  }
+  std::optional<MirScalar> a = of(operands[0]), b = of(operands[1]);
+  if (!a || !b || (a->symbol >= 0 && (b->symbol >= 0 || op == "ADDIW" || op == "SLLI")) ||
+      (b->symbol >= 0 && op != "ADD") || (op == "SLLI" && (b->byte < 0 || b->byte > 63)))
+    return std::nullopt;
+  __int128 byte = op == "SLLI" ? (__int128)a->byte << b->byte : (__int128)a->byte + b->byte;
+  if (op == "ADDIW")
+    byte = signedBits(byte, 32);
+  if (signedBits(byte, 32) != byte)
+    return std::nullopt;
+  return MirScalar{a->symbol >= 0 ? a->symbol : b->symbol, (int64_t)byte};
+}
+
+MirFunction readFunction(std::string_view before, std::string_view body, MirText &text) {
+  static const std::string_view kEntry = "{ id: ";
+  MirFunction out;
+  std::unordered_map<int, int> places; // of the blocks, by their numbers
+  int unitInstructions = 0;
+  // the last of the list has the highest number, and no instruction need name it any more
+  std::string_view listed = partition(partition(before, "\nregisters:").second, "\nliveins:").first;
+  if (size_t last = listed.rfind(kEntry); last != std::string_view::npos)
+    text.covered("%" + std::string(partition(listed.substr(last + kEntry.size()), ",").first));
+  for (size_t at = 0; at <= body.size();) {
+    std::string_view line = body.substr(at, body.find('\n', at) - at);
+    at += line.size() + 1;
+    if (startsWith(line, "  bb.") && line.size() > 5 && isDigit(line[5])) {
+      size_t end = 5;
+      while (end < line.size() && isDigit(line[end]))
+        ++end;
+      out.layout.push_back({(int)out.blocks.size(), {line}});
+      places[std::stoi(std::string(line.substr(5, end - 5)))] = out.blocks.size();
+      out.blocks.emplace_back();
+    } else if (out.blocks.empty()) {
+      out.layout.push_back({-1, {line}});
+    } else if (startsWith(line, "    liveins:")) {
+      out.layout.back().second.push_back(line);
+      MirRegister r;
+      for (size_t from = 0; nextRegister(line, from, r); from = r.end())
+        if (const std::vector<int> &regs = text.covered(r.name); !regs.empty() && regs[0] < kVectors)
+          out.blocks.back().entering |= bitsOf({regs[0], (int)regs.size()});
+    } else if (startsWith(line, "    successors:")) {
+      out.layout.back().second.push_back(line);
+      for (size_t k = line.find("%bb."); k != std::string_view::npos; k = line.find("%bb.", k + 1)) {
+        size_t end = k + 4;
+        while (end < line.size() && isDigit(line[end]))
+          ++end;
+        if (end > k + 4)
+          out.blocks.back().successors.push_back(std::stoi(std::string(line.substr(k + 4, end - k - 4))));
+      }
+    } else if (startsWith(line, "    ")) {
+      out.blocks.back().instructions.push_back(text.read(line));
+      if (MirInstruction &i = out.blocks.back().instructions.back(); i.op->unit)
+        i.unitInstruction = unitInstructions++;
+    }
+  }
+  for (MirBlock &b : out.blocks)
+    for (int &s : b.successors)
+      s = places.at(s);
+  return out;
+}
+
+std::string writeFunction(const MirFunction &f) {
+  std::string out;
+  auto line = [&](std::string_view s) { out.append(s).append("\n"); };
+  for (const auto &[at, head] : f.layout) {
+    for (std::string_view s : head)
+      line(s);
+    if (at < 0)
+      continue;
+    for (const MirInstruction &i : f.blocks[at].instructions)
+      line(i.text);
+    line("");
+  }
+  if (!out.empty())
+    out.pop_back();
+  return out;
+}
+
+std::vector<std::set<int>> readBehind(const std::vector<MirBlock> &blocks, const MirTouched &touched) {
+  size_t n = blocks.size();
+  std::vector<std::set<int>> entering(n), written(n), out(n);
+  std::vector<int> writes, reads;
+  for (size_t b = 0; b < n; ++b)
+    for (size_t k = blocks[b].instructions.size(); k--;) {
+      writes.clear();
+      reads.clear();
+      touched(blocks[b].instructions[k], writes, reads);
+      for (int w : writes) {
+        entering[b].erase(w);
+        written[b].insert(w);
+      }
+      entering[b].insert(reads.begin(), reads.end());
+    }
+  for (bool changes = true; changes;) {
+    changes = false;
+    for (size_t b = n; b--;) {
+      for (int s : blocks[b].successors)
+        out[b].insert(entering[s].begin(), entering[s].end());
+      for (int r : out[b])
+        if (!written[b].count(r))
+          changes |= entering[b].insert(r).second;
+    }
+  }
+  return out;
+}
+
+std::vector<UnitBlock> unitBlocks(const MirFunction &f) {
+  std::vector<UnitBlock> out;
+  for (const MirBlock &b : f.blocks) {
+    out.push_back({{}, b.successors});
+    for (const MirInstruction &i : b.instructions) {
+      if (i.unitInstruction < 0)
+        continue;
+      UnitInstruction &told = out.back().instructions.emplace_back();
+      std::string_view form = partition(i.op->name, "PseudoSF_VC_").second;
+      for (char c : form.substr(0, std::min(form.find("_SE_"), form.rfind('_'))))
+        told.form += c == '_' ? '.' : (char)tolower(c);
+      for (std::string_view operand : operandsOf(i)) // the length and the width have a word behind them
+        if (int64_t field; readInteger(operand, field))
+          told.fields.push_back(field);
+      for (const MirVector &v : i.vectors)
+        (v.defines ? told.made : told.read).push_back(v.registers);
+      told.length = std::max<int64_t>(i.asks.length, 0);
+      told.width = i.asks.width;
+    }
+  }
+  return out;
+}
+
+// The name of the last function `s` begins.
+static std::string lastName(std::string_view s) {
+  static const std::string_view kName = "name:";
+  for (size_t behind = s.size(), at; (at = s.substr(0, behind).rfind(kName)) != std::string_view::npos; behind = at) {
+    std::string_view line = partition(s.substr(at + kName.size()), "\n").first, name = strip(line);
+    if ((!at || s[at - 1] == '\n') && startsWith(line, " ") && !name.empty())
+      return std::string(name.substr(0, name.find_first_of(" \t")));
+  }
+  throw std::invalid_argument("a function's body with no name before it");
+}
+
+std::string withFunctions(const std::string &mir,
+                          const std::function<std::pair<std::string, std::string>(
+                              std::string_view before, std::string_view body, const std::string &name)> &of) {
+  static const std::string_view kBody = "body:", kEnd = "\n...";
+  std::string out;
+  out.reserve(mir.size() + mir.size() / 8);
+  std::string_view rest = mir;
+  size_t from = 0; // where the next body may start in `rest`
+  for (;;) {
+    size_t at = rest.find(kBody, from);
+    if (at == std::string_view::npos)
+      break;
+    size_t end = rest.find_first_not_of(' ', at + kBody.size());
+    if ((at && rest[at - 1] != '\n') || end == at + kBody.size() || rest.substr(end, 2) != "|\n") {
+      from = at + 1;
+      continue;
+    }
+    std::string_view before = rest.substr(0, at);
+    rest.remove_prefix(end + 2);
+    size_t stop = std::min(rest.find(kEnd), rest.size());
+    auto [head, body] = of(before, rest.substr(0, stop), lastName(before));
+    out.append(head).append("body:             |\n").append(body);
+    rest.remove_prefix(stop);
+    from = 0;
+  }
+  return out.append(rest);
 }
 
 } // namespace pytorchsim

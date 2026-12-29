@@ -32,7 +32,7 @@ def reference(inputs):
     return {}
 
 
-CONSTEXPRS = {'HKV': 8, 'T': 1024, 'G': 8, 'D': 128, 'L': 1024, 'PS': 16, 'PPS': 64, 'BQ': 128, 'BQC': 64, 'BKVC': 512, 'SCALE': 0.08838834764831845}
+CONSTEXPRS = {'HKV': 8, 'T': 1024, 'G': 8, 'D': 128, 'L': 1024, 'PS': 16, 'PPS': 64, 'BQ': 128, 'BQC': 64, 'BKVC': 512, 'LANES': 128, 'SCALE': 0.08838834764831845}
 SPEC = KernelSpec(
     name='_rpa_prefill_kernel',
     kernel=kernel,

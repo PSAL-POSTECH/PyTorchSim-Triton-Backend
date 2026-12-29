@@ -262,8 +262,134 @@ def a_matmul_pushes_its_weights_ahead_of_the_pops_of_the_one_before():
         assert unit == ["push", "prep", "matmul", "push", "prep", "matmul", "pop", "pop"], unit
 
 
+def _matmul(w):
+    """A matmul of eight f32 rows on weights `w`."""
+    return f"""
+  "pytorchsim_tpu.mxu.push"({w}, %rvl) {{format = 0 : i64, second_half = false}} : (vector<8xi32>, i64) -> ()
+  "pytorchsim_tpu.mxu.prep"(%x, %rvl) {{format = 0 : i64, input = true}} : (vector<8xi32>, i64) -> ()
+  "pytorchsim_tpu.mxu.matmul"(%x, %rvl) {{format = 0 : i64, latch = true}} : (vector<8xi32>, i64) -> ()"""
+
+
+def _pop(k):
+    """The pop of a matmul's rows into row `k` of %c."""
+    return f"""
+  %p{k} = "pytorchsim_tpu.mxu.pop"(%rvl) {{format = 0 : i64, upper = false}} : (i64) -> vector<8xi32>
+  %f{k} = arith.bitcast %p{k} : vector<8xi32> to vector<8xf32>
+  vector.transfer_write %f{k}, %c[%c{k}, %c0] {{in_bounds = [true]}} : vector<8xf32>, memref<4x8xf32>"""
+
+
+def _loop(trips, *body):
+    """A loop the kernel wrote, of `trips` trips: a constant of _scheduled, or %n."""
+    return f"""
+  scf.for %t = %c0 to {trips} step %c1 {{{"".join(body)}
+  }}"""
+
+
+def _names(block):
+    """The matrix unit's ops and the waits of `block` in order by their short names, a loop as the list of its own."""
+    ops = [x.operation for x in block.operations]
+    return [_names(o.regions[0].blocks[0]) if len(o.regions) else o.name.rsplit(".", 1)[-1]
+            for o in ops if len(o.regions) or o.name in (*UNIT, pytorchsim.WaitOp.OPERATION_NAME)]
+
+
+def _scheduled(*parts):
+    """_names of a function of `parts`, scheduled; %n is a value of the run."""
+    constants = "".join(f"  %c{k} = arith.constant {k} : index\n" for k in (0, 1, 2, 3, 4, 10 ** 9))
+    ctx, m = _parse(f"""
+func.func @f(%c: memref<4x8xf32>, %w: vector<8xi32>, %v: vector<8xi32>, %x: vector<8xi32>, %e: vector<64xf32>,
+             %n: index) {{
+{constants}  %zero = arith.constant 0 : i32
+  %rvl = arith.constant 8 : i64{"".join(parts)}
+  return
+}}
+""")
+    with ctx, ir.Location.unknown():
+        sched.schedule(m, _target.load(MXU))
+        assert m.operation.verify()
+        return _names(m.body.operations[0].regions[0].blocks[0])
+
+
+_DOTS = (_matmul("%w"), _pop(0), _matmul("%v"), _pop(1))
+_PAIRED = ["push", "prep", "matmul", "push", "prep", "matmul", "pop", "pop"]
+
+
+def matmuls_beside_a_loop_of_constant_trips_are_ordered_as_without_it():
+    """Two matmuls in front of a loop the kernel wrote, its trips a constant: the second's push goes ahead of the
+    first's pop, as where no loop is. With trips the run gives, what the loop leaves in the unit is not known, and the
+    unit's ops keep their order."""
+    assert _scheduled(*_DOTS) == _PAIRED
+    dot = ["push", "prep", "matmul", "pop"]
+    got = _scheduled(*_DOTS, _loop("%c2", _matmul("%w"), _pop(2)))
+    assert got == [*_PAIRED, dot], got
+    got = _scheduled(*_DOTS, _loop("%n", _matmul("%w"), _pop(2)))
+    assert got == [*dot, *dot, dot], got
+
+
+def what_each_trip_pushes_is_popped_behind_the_loop():
+    """A matmul in each of three trips and their three pops behind the loop: taken for one trip, it leaves nothing
+    for the second pop, and the program is refused."""
+    got = _scheduled(_loop("%c3", _matmul("%w")), _pop(0), _pop(1), _pop(2))
+    assert got == [["push", "prep", "matmul"], "pop", "pop", "pop"], got
+
+
+def a_block_is_ordered_from_what_all_trips_before_it_left():
+    """Four pushes into the exp unit, a loop of four trips that pops them, and a loop of two matmuls and an exp,
+    which the unit refuses while it holds more than two of the pushes: it holds none, and the matmuls are ordered."""
+    push = '\n  "pytorchsim_tpu.eup.push"(%e) : (vector<64xf32>) -> ()'
+    pop = '\n  %y = "pytorchsim_tpu.eup.pop"() : () -> vector<64xf32>'
+    exp = '\n  %y = "pytorchsim_tpu.sfu.exp"(%e) : (vector<64xf32>) -> vector<64xf32>'
+    got = _scheduled(push * 4, _loop("%c4", pop), _loop("%c2", *_DOTS, exp))
+    assert got == [[], _PAIRED], got
+
+
+def _loaded(*names, **places):
+    """The weights %w`name` of each of `names`: their loads one after the other, from %c0 or the place `places` gives
+    for the name, then their waits."""
+    n = 65536
+    dram, tile = f"memref<{n}xi32>", f"memref<{n}xi32, 1>"
+    loads = [f"""
+  %t{x} = memref.alloc() : {tile}
+  %d{x} = memref.alloc() : {dram}
+  "pytorchsim.transfer"(%d{x}, {places.get(x, "%c0")}, %t{x}, %c0, %c{k})
+      <{{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_strides = [1],
+        operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}>
+      : ({dram}, index, {tile}, index, index) -> ()""" for k, x in enumerate(names)]
+    waits = [f"""
+  %n{x} = arith.constant {n} : index
+  "pytorchsim.wait"(%c{k}, %n{x}, %t{x}, %d{x}) : (index, index, {tile}, {dram}) -> ()
+  %w{x} = vector.transfer_read %t{x}[%c0], %zero {{in_bounds = [true]}} : {tile}, vector<8xi32>"""
+             for k, x in enumerate(names)]
+    return "".join(loads + waits)
+
+
+def the_first_weights_are_used_while_the_next_are_loaded():
+    """Two weights loaded where the function starts, a matmul on each: the engine brings one behind the other. Taken to
+    come together, both are waited for before the first matmul; and so they are where the one used first is written last
+    and starts first, the other's place being computed, if the queue is the program's. In a loop, whose trip before may
+    have left the engine busy, and behind one, a load still counts alone."""
+    both = _matmul("%wa") + _pop(0) + _matmul("%wb") + _pop(1)
+    dots, dot = _loaded("a", "b") + both, ["push", "prep", "matmul", "pop"]
+    assert _scheduled(dots) == ["wait", *dot, "wait", *dot], _scheduled(dots)
+    got = _scheduled("\n  %at = arith.muli %n, %n : index", _loaded("b", "a", b="%at"), both)
+    assert got == ["wait", *dot, "wait", *dot], got
+    assert _scheduled(_loop("%c2", dots)) == [["wait", "wait", *_PAIRED]], _scheduled(_loop("%c2", dots))
+    got = _scheduled(_loop("%c2", _matmul("%w"), _pop(2)), dots)
+    assert got[1:] == ["wait", "wait", *_PAIRED], got
+
+
+def a_loop_is_walked_until_its_trips_repeat():
+    """A billion trips, each of which leaves the unit as it found it: the walk ends with the first that does."""
+    got = _scheduled(*_DOTS, _loop("%c1000000000", _matmul("%w"), _pop(2)))
+    assert got == [*_PAIRED, ["push", "prep", "matmul", "pop"]], got
+
+
 CASES = [the_units_issues_and_pops_each_keep_the_lowerings_order,
          a_matmul_pushes_its_weights_ahead_of_the_pops_of_the_one_before,
+         matmuls_beside_a_loop_of_constant_trips_are_ordered_as_without_it,
+         what_each_trip_pushes_is_popped_behind_the_loop,
+         a_block_is_ordered_from_what_all_trips_before_it_left,
+         a_loop_is_walked_until_its_trips_repeat,
+         the_first_weights_are_used_while_the_next_are_loaded,
          a_read_of_c_moves_ahead_of_a_write_it_cannot_alias,
          a_read_of_c_stays_behind_a_write_that_overlaps_it,
          each_pops_lane_number_stays_its_own]

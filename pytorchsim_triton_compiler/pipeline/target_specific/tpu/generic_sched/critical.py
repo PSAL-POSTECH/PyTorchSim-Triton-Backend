@@ -8,7 +8,8 @@ once more within the vector register file.
   stage 2  that order is placed as soon as possible, in the order given, on a calendar of the core's per-cycle
            limits (Calendar); the ops whose result is a register are then moved toward their users; the order is
            the ops sorted by (virtual cycle, stage-1 position).
-  last     that order is placed once more, now with the vector registers as a resource (Ordering::fewRegisters, within).
+  last     where the vector registers do not hold its values, that order is placed once more with them as a resource
+           (Ordering::fewRegisters, within).
 
 The stages are C++ (dialect/src/lib/OrderBlock.cpp, dialect/src/include/PyTorchSim/OrderBlock.h); here are what they read --
 a block's model and the settings -- and what the names in them mean.
@@ -87,7 +88,7 @@ FIELDS = {
     "life": "per op: 'first' / 'last' when it only begins / ends buffers' lives, else None",
     "const": "per op: its result is made again at each use (a constant): it holds no register",
     "cls": "per op: its issue class -- None (no instruction, a region op), 'op', 'valu', 'load', 'store', 'unit'",
-    "mops": "per op: its micro-ops (a vector op: one a register of its group; a unit's instruction: one)",
+    "mops": "per op: its micro-ops (a vector op: one a register of its group; a unit's instruction: Sched.issued_as)",
     "lat": "per op: cycles from its last micro-op's issue to its result (a load: load-to-use; an ordinary op: its "
            "class's latency; a pop, sync or pure op: its Step's delay and its time on the rates it uses)",
     "role": "per op: None or (unit, 'push' | 'pop' | 'sync')",
@@ -252,11 +253,11 @@ SETTINGS = {
                                     "loads stand some bundles ahead of their readers). Off: the load keeps "
                                     "the place of its cycle"),
     "within_registers": (
-        True, "the order is placed once more with the core's vector registers a resource (Ordering::within): what makes no "
-              "register keeps the order stage 2 gave it, a value is made when it is needed, or earlier as far as "
-              "registers are free. The reference allocates registers after this scheduler and orders again with the "
-              "spills in; the register allocator behind this one orders nothing. False: stage 2's order, its loads "
-              "at their readers (loads_issue_at_their_reader)"),
+        True, "where the core's vector registers do not hold the values of stage 2's order, it is placed once more with "
+              "them a resource (Ordering::within): what makes no register keeps the order stage 2 gave it, a value is "
+              "made when it is needed, or earlier as far as registers are free. The reference allocates registers after "
+              "this scheduler and orders again with the spills in; the register allocator behind this one orders "
+              "nothing. False: stage 2's order, its loads at their readers (loads_issue_at_their_reader)"),
     "one_vector_configuration_a_cycle": (
         False, "stage 2's calendar lets a cycle hold vector ops of one vector configuration only (a vsetvli "
                "between two takes the next cycle at the earliest). False, the reference: its slot tracker has "

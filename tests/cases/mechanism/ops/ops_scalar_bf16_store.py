@@ -1,4 +1,4 @@
-"""A row sum narrowed to bf16 as one scalar: the vector path converts with vfncvtbf16, while a scalar f32 -> bf16
+"""A row sum narrowed to bf16 as one scalar: the vector path has an instruction for it, while a scalar f32 -> bf16
 store used to lower to the libcall __truncsfbf2, which the RISC-V link has no definition of (binary stage).
 A scalar store is a one-element transfer through the scratchpad, so the narrowing is the vector path's and the
 kernel builds and verifies."""

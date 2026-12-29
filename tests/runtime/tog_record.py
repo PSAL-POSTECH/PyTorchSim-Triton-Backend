@@ -7,6 +7,7 @@ TOG describes the kernel that was compiled. This dlopens it, records every
 import itertools
 import json
 import math
+import operator
 import os
 import subprocess
 import tempfile
@@ -577,13 +578,16 @@ _EVAL = {"arith.addi": lambda a, b: a + b, "arith.subi": lambda a, b: a - b, "ar
          "arith.maxsi": max, "arith.minsi": min,
          "arith.divsi": lambda a, b: abs(a) // abs(b) * (1 if (a < 0) == (b < 0) else -1),
          "arith.floordivsi": lambda a, b: a // b,
-         "arith.remsi": lambda a, b: a - b * (abs(a) // abs(b) * (1 if (a < 0) == (b < 0) else -1))}
+         "arith.remsi": lambda a, b: a - b * (abs(a) // abs(b) * (1 if (a < 0) == (b < 0) else -1)),
+         "arith.select": lambda holds, a, b: a if holds else b,
+         **{("arith.cmpi", i): f for i, f in enumerate((operator.eq, operator.ne, operator.lt, operator.le,
+                                                        operator.gt, operator.ge))}}    # the signed predicates
 _CASTS = ("arith.index_cast", "arith.index_castui", "arith.extsi", "arith.extui")
 
 
 def _get_expr(v, depth=0):
     """`v` as a tree togcheck evaluates per program -- ("const", n), ("arg", i) of the kernel's own
-    arguments, (op, a, b) of _EVAL -- or None where it rests on anything else (a load, a loop)."""
+    arguments, (op, operands ..) of _EVAL -- or None where it rests on anything else (a load, a loop)."""
     import mlir.ir as ir
     if depth > 64:
         return None
@@ -598,9 +602,10 @@ def _get_expr(v, depth=0):
             return None
     if o.name in _CASTS:
         return _get_expr(o.operands[0], depth + 1)
-    if o.name in _EVAL:
-        a, b = _get_expr(o.operands[0], depth + 1), _get_expr(o.operands[1], depth + 1)
-        return None if a is None or b is None else (o.name, a, b)
+    op = (o.name, ir.IntegerAttr(o.attributes["predicate"]).value) if o.name == "arith.cmpi" else o.name
+    if op in _EVAL:
+        operands = [_get_expr(x, depth + 1) for x in o.operands]
+        return None if None in operands else (op, *operands)
     return None
 
 
@@ -625,10 +630,10 @@ def _get_value(e, env):
         return e[1]
     if e[0] == "arg":
         return env.get(e[1])
-    a, b = _get_value(e[1], env), _get_value(e[2], env)
-    if a is None or b is None or (b == 0 and e[0] in ("arith.divsi", "arith.floordivsi", "arith.remsi")):
+    operands = [_get_value(x, env) for x in e[1:]]
+    if None in operands or (operands[-1] == 0 and e[0] in ("arith.divsi", "arith.floordivsi", "arith.remsi")):
         return None
-    return _EVAL[e[0]](a, b)
+    return _EVAL[e[0]](*operands)
 
 
 def _get_item_env(manifest, nargs, iv):

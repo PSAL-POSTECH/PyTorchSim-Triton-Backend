@@ -68,12 +68,12 @@ def _fill(name, over=None, ty=T):
             f"{{\n^bb0(%old: f32):\nlinalg.yield %one : f32\n}} -> {ty}\n")
 
 
-def _both(names, a, tiles):
-    """`names`: what each of the two `tiles` holds, + `a` and + 1, made there by one op."""
+def _both(names, a, tiles, held=("%old", "%was")):
+    """`names`: what each of the two `tiles` holds, or `held` in its place, + `a` and + 1, made there by one op."""
     k = names[0][1:]
     return (f'%v_{k}:2 = linalg.generic {{indexing_maps = [{ID}, {ID}, {ID}], iterator_types = ["parallel"]}} '
             f"ins({a} : {T}) outs({', '.join(tiles)} : {T}, {T}) {{\n^bb0(%lhs: f32, %old: f32, %was: f32):\n"
-            f"%new = arith.addf %old, %lhs : f32\n%more = arith.addf %was, %one : f32\n"
+            f"%new = arith.addf {held[0]}, %lhs : f32\n%more = arith.addf {held[1]}, %one : f32\n"
             f"linalg.yield %new, %more : f32, f32\n}} -> ({T}, {T})\n" + _named(names, f"%v_{k}"))
 
 
@@ -497,9 +497,11 @@ def a_tile_read_in_another_order_than_written_is_read_from_another():
 
 
 def an_op_makes_two_values_in_two_tiles():
-    """Also where it takes one tile twice."""
+    """Also where it takes one tile twice, and where that holds nothing."""
     for loop in LOOPS:
         _check_over_two(loop, _both(["%a1", "%b1"], "%b", ["%a", "%a"]), ["%a1", "%b1"], 3)
+        body = f"%e = tensor.empty() : {T}\n" + _both(["%u", "%v"], "%b", ["%e", "%e"], held=["%lhs"] * 2)
+        _check_over_two(loop, body + _each("%a1", "%u", "%a") + _each("%b1", "%v", "%b"), ["%a1", "%b1"], 4)
 
 
 def one_window_of_a_tile_is_added_to_another():

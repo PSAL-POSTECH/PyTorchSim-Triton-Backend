@@ -47,7 +47,12 @@ MISC_OP = "pytorchsim_tpu.misc."
 # Each MISC compute op's instruction (examples/tpu/misc.hpp): its VCIX dialect op, opcode, and the field at 19:15 the
 # model tells it apart by (None: none). The op MISC_OP + name.
 MISC_ENCODINGS = {"lane_idx": ("vcix.v.i", 0, None), "unpack_b11": ("vcix.v.iv", 2, UNPACK_B11_IMM),
-                  "minimum": ("vcix.v.sv", 0, None), "maximum": ("vcix.v.sv", 1, None)}
+                  "minimum": ("vcix.v.sv", 0, None), "maximum": ("vcix.v.sv", 1, None),
+                  "pack": ("vcix.v.sv", 2, None), "unpack_lo": ("vcix.v.iv", 2, 8), "unpack_hi": ("vcix.v.iv", 2, 9)}
+# The intrinsic to_vcix writes each of those forms by, which says that the instruction touches its registers alone: the
+# unit keeps nothing between two. By the VCIX dialect's ops they would keep their place among all units' instructions.
+STATELESS = {"vcix.v.i": "llvm.riscv.sf.vc.v.i", "vcix.v.iv": "llvm.riscv.sf.vc.v.iv",
+             "vcix.v.sv": "llvm.riscv.sf.vc.v.vv"}
 EUP_PUSH, EUP_POP = "pytorchsim_tpu.eup.push", "pytorchsim_tpu.eup.pop"
 MXU_PREP, MXU_PREP_MSK = "pytorchsim_tpu.mxu.prep", "pytorchsim_tpu.mxu.prep.msk"
 MXU_PUSH, MXU_PUSH_XPOSE = "pytorchsim_tpu.mxu.push", "pytorchsim_tpu.mxu.push.xpose"
@@ -59,7 +64,7 @@ XLU_SET_PATTERN, XLU_PUSH_REDUCE = "pytorchsim_tpu.xlu.set_pattern", "pytorchsim
 # the vcix dialect does not name is written as its llvm intrinsic), its opcode (the opcodes, where the op's format
 # chooses among them: PREP_MSK_OPCODE), and the fields the op's name alone fixes ({}: its attributes set them). The unit scheduler
 # (generic_sched), which runs before this pass, reads here which instruction a unit op becomes; an op of TO_VCIX
-# with no entry is no unit's instruction (fp8.convert is Zvfofp8min's, the core's own).
+# with no entry is no unit's instruction (fp8.convert is Zvfofp8min's and bf16.macc Zvfbfwma's, the core's own).
 INSTRUCTIONS = {
     **{MISC_OP + name: (form, opcode, {} if imm is None else {"imm": imm})
        for name, (form, opcode, imm) in MISC_ENCODINGS.items()},
@@ -165,39 +170,34 @@ def _const(attr, ty=None):
                                attributes={"value": attr}).result
 
 
-def _intrinsic(op, intrin, operands, results=()):
-    """`op` replaced by llvm.call_intrinsic `intrin` of `operands`, a form the vcix dialect does not name."""
+def _call(intrin, operands, results=()):
+    """llvm.call_intrinsic `intrin` of `operands`, a form the vcix dialect does not name."""
     import mlir.ir as ir
-    operands = _carried(operands)
-    new = ir.Operation.create("llvm.call_intrinsic", results=_unit_types_of(results), operands=operands,
-                              attributes={
+    return ir.Operation.create("llvm.call_intrinsic", results=results, operands=operands, attributes={
         "intrin": ir.StringAttr.get(intrin), "op_bundle_sizes": ir.DenseI32ArrayAttr.get([]),
         "operandSegmentSizes": ir.DenseI32ArrayAttr.get([len(operands), 0])})
-    _replace_results(op, new)
 
 
-def _lane_idx(op):
-    _replace(op, "vcix.v.i", {"opcode": _int_attr(64, 0), "rs2": _int_attr(64, 0), "imm": _int_attr(64, 0)})
+def _intrinsic(op, intrin, operands, results=()):
+    """`op` replaced by _call of the intrinsic, its vectors the unit's."""
+    _replace_results(op, _call(intrin, _carried(operands), _unit_types_of(results)))
 
 
-def _extreme(opcode):
-    """MISC: the f32 minimum (opcode 0) and maximum (1) that carry a NaN (examples/tpu/misc.hpp), sf.vc.v.vv."""
-    return lambda op: _replace(op, "vcix.v.sv", {"opcode": _int_attr(64, opcode)})
+def _misc(name):
+    """MISC (examples/tpu/misc.hpp): the instruction `name` of MISC_ENCODINGS on the op's vectors, `vl` of them."""
+    form, opcode, imm = MISC_ENCODINGS[name]
 
-
-def _pack(op):
-    """MISC: the bf16 pack (examples/tpu/misc.hpp), sf.vc.v.vv opcode 2."""
-    _replace(op, "vcix.v.sv", {"opcode": _int_attr(64, 2)})
-
-
-def _unpack(imm):
-    """MISC: the pack the other way, sf.vc.v.iv opcode 2, `imm` which half."""
-    return lambda op: _replace(op, "vcix.v.iv", {"opcode": _int_attr(64, 2), "imm": _int_attr(32, imm)})
+    def encode(op):
+        ty, vectors = op.results[0].type, [v for v in op.operands if _length(v.type)]
+        vl = op.operands[len(vectors)] if len(vectors) < len(op.operands) else _const(_vl_of(ty))
+        fields = [_const(_int_attr(64, k)) for k in ((0, 0) if form == "vcix.v.i" else () if imm is None else (imm,))]
+        _intrinsic(op, STATELESS[form], [_const(_int_attr(64, opcode)), *vectors, *fields, vl], [ty])
+    return encode
 
 
 def _unpack_b11(op):
-    """misc.unpack_b11: the bytes put first in a vector of words, sf.vc.v.iv opcode 2 UNPACK_B11_IMM over `vl` of
-    them, the f32 words it writes read back as many."""
+    """misc.unpack_b11: the bytes put first in a vector of words, MISC_ENCODINGS' instruction over `vl` of them, the
+    f32 words it writes read back as many."""
     import mlir.ir as ir
     from mlir.dialects import vector
     from ....support.vcix import bitcast, from_unit, unit_vector
@@ -208,9 +208,9 @@ def _unpack_b11(op):
     first = ir.Operation.create("vector.shuffle", results=[ir.VectorType.get([4 * u], i8)], operands=[x, x],
                                 attributes={"mask": ir.DenseI64ArrayAttr.get(list(range(n)) + [-1] * (4 * u - n))})
     words = vector.BitCastOp(ir.VectorType.get([u], i32), first.results[0]).result
-    got = ir.Operation.create("vcix.v.iv", results=[ir.VectorType.get([u], i32)],
-                              operands=[words, _const(_int_attr(64, n))],
-                              attributes={"opcode": _int_attr(64, 2), "imm": _int_attr(32, UNPACK_B11_IMM)})
+    form, opcode, imm = MISC_ENCODINGS["unpack_b11"]
+    got = _call(STATELESS[form], [_const(_int_attr(64, opcode)), words, _const(_int_attr(64, imm)),
+                                  _const(_int_attr(64, n))], [words.type])
     op.results[0].replace_all_uses_with(bitcast(from_unit(got.results[0], n), op.results[0].type))
     op.erase()
 
@@ -245,6 +245,36 @@ def _fp8_convert(op):
                               operands=[got], attributes={"pos": ir.IntegerAttr.get(i64, 0)}).results[0]
     op.results[0].replace_all_uses_with(_padded(out, n))
     op.erase()
+
+
+def _bf16_macc(op):
+    """bf16.macc: Zvfbfwma's vfwmaccbf16.vv over its elements, rounding as frm says (7), tail and mask agnostic (3)."""
+    import mlir.ir as ir
+    n = _length(op.results[0].type)
+    start, a, b = (_scalable(v) for v in op.operands)
+    frm, vl, policy = (_const(_int_attr(64, k)) for k in (7, n, 3))
+    got = _call("llvm.riscv.vfwmaccbf16", [start, a, b, frm, vl, policy], [start.type]).result
+    padded = ir.VectorType.get([1 << (n - 1).bit_length()], ir.F32Type.get())
+    out = ir.Operation.create("llvm.intr.vector.extract", results=[padded], operands=[got],
+                              attributes={"pos": _int_attr(64, 0)}).result
+    op.results[0].replace_all_uses_with(_padded(out, n))
+    op.erase()
+
+
+def _scalable(v):
+    """Fixed vector `v` in the scalable register group that holds it, undefined past its end."""
+    import mlir.ir as ir
+    from mlir.dialects import llvm
+    from ....contract import machine
+    element, n = ir.VectorType(v.type).element_type, _length(v.type)
+    padded = 1 << (n - 1).bit_length()
+    if n < padded:
+        mask = ir.DenseI32ArrayAttr.get(list(range(n)) + [-1] * (padded - n))
+        v = ir.Operation.create("llvm.shufflevector", results=[ir.VectorType.get([padded], element)], operands=[v, v],
+                                attributes={"mask": mask}).results[0]
+    group = ir.VectorType.get([max(1, padded // (machine.VLEN_BITS // 64))], element, scalable=[True])
+    return ir.Operation.create("llvm.intr.vector.insert", results=[group], operands=[llvm.PoisonOp(group).result, v],
+                               attributes={"pos": _int_attr(64, 0)}).results[0]
 
 
 def _padded(v, n):
@@ -373,14 +403,10 @@ def _matmul_imm(op):
 
 #: unit op name -> its encoder, which replaces the op where it stands.
 TO_VCIX = {
-    "pytorchsim_tpu.misc.lane_idx": _lane_idx,
-    "pytorchsim_tpu.misc.pack": _pack,
-    "pytorchsim_tpu.misc.unpack_lo": _unpack(8),
-    "pytorchsim_tpu.misc.unpack_hi": _unpack(9),
-    "pytorchsim_tpu.misc.unpack_b11": _unpack_b11,
+    "pytorchsim_tpu.bf16.macc": _bf16_macc,
+    **{MISC_OP + name: _misc(name) for name in MISC_ENCODINGS if name != "unpack_b11"},
+    MISC_OP + "unpack_b11": _unpack_b11,
     "pytorchsim_tpu.fp8.convert": _fp8_convert,
-    "pytorchsim_tpu.misc.minimum": _extreme(INSTRUCTIONS[MISC_OP + "minimum"][1]),
-    "pytorchsim_tpu.misc.maximum": _extreme(INSTRUCTIONS[MISC_OP + "maximum"][1]),
     **{f"pytorchsim_tpu.sfu.{fn}": _sfu(*code) for fn, code in SFU_ENCODINGS.items()},
     "pytorchsim_tpu.eup.push": _eup_push,
     "pytorchsim_tpu.eup.pop": _eup_pop,

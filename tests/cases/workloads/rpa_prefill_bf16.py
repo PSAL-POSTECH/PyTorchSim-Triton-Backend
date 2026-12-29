@@ -1,11 +1,12 @@
 """One prefill step of vLLM TPU's ragged paged attention v3 (tpu-inference kernels/ragged_paged_attention/v3) from an
 empty bf16 KV cache: each sequence's query blocks in order, each over the KV blocks up to it, a query and a KV block
-read ahead of the one computed, one head's p @ V beside the next head's scores, a running softmax whose state is bf16,
-and the last query block writing the step's K and V into their pages.
+read ahead of the one computed, one head's p @ V beside the next head's scores, a running softmax whose state (max, sum,
+decay) is LANES equal bf16 copies a row, and the last query block writing the step's K and V into their pages.
 
 Two sequences of 512 tokens at v3's own block sizes (rpa_mixed_blocks): queries of 128 in two parts of 64, KV of 256.
-The second sequence ends inside its second KV block, so the rest of that block is masked. The validation suite times
-this kernel at the lengths measured on a v6e (validation/attention, kind rpa3_bf16_prefill).
+The second sequence ends inside its second KV block, so the rest of that block is masked. rpa_prefill_short_bf16.py is
+the step on prompts of 128. The validation suite times this kernel at the lengths measured on a v6e
+(validation/attention, kind rpa3_bf16_prefill).
 
 torch equivalent: o = softmax(q @ K.T * scale, causal, keys below the length) @ V a sequence and head, and
 cache[pages] = (K, V)."""
@@ -15,9 +16,8 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, INOUT, OUT  # noqa: E402
 
-B, HKV, G, D, PS, L = 2, 2, 8, 128, 16, 512
-LENS = (512, 300)
-PPS, SCALE = L // PS, D ** -0.5
+B, HKV, G, D, PS, LANES = 2, 2, 8, 128, 16, 128
+SCALE = D ** -0.5
 
 
 def blocks(g, tokens):
@@ -46,12 +46,14 @@ def kernel():
         return qs
 
     @triton.jit
-    def empty(HKV: tl.constexpr, G: tl.constexpr, D: tl.constexpr, BQC: tl.constexpr, NC: tl.constexpr):
-        """A query block's state before its first KV block: (max, sum, accumulator) tuples."""
+    def empty(HKV: tl.constexpr, G: tl.constexpr, D: tl.constexpr, BQC: tl.constexpr, NC: tl.constexpr,
+              LANES: tl.constexpr):
+        """A query block's state before its first KV block: (max, sum, accumulator) tuples. A row's max, sum and decay
+        are LANES equal bf16 copies, as v3 keeps them."""
         ms, ls, accs = (), (), ()
         for i in tl.static_range(NC * HKV):
-            ms = ms + (tl.full((BQC * G,), -1.0e30, dtype=tl.bfloat16),)
-            ls = ls + (tl.zeros((BQC * G,), dtype=tl.bfloat16),)
+            ms = ms + (tl.full((BQC * G, LANES), -1.0e30, dtype=tl.bfloat16),)
+            ls = ls + (tl.zeros((BQC * G, LANES), dtype=tl.bfloat16),)
             accs = accs + (tl.zeros((BQC * G, D), dtype=tl.bfloat16),)
         return ms, ls, accs
 
@@ -76,13 +78,30 @@ def kernel():
             tl.store(c_ptr + (slot[:, None] + (2 * h + 1) * D + rd[None, :]), vs[h])
 
     @triton.jit
+    def broadcast_minor(x, K: tl.constexpr):
+        """v3's broadcast_minor: a row's equal copies in x as K columns, the first K of them or all of them repeated."""
+        R: tl.constexpr = x.shape[0]
+        W: tl.constexpr = x.shape[1]
+        if K < W:
+            x, _ = tl.split(tl.permute(tl.reshape(x, (R, 2, W // 2)), (0, 2, 1)))
+            x = broadcast_minor(x, K)
+        elif K > W:
+            x = tl.reshape(tl.broadcast_to(x[:, None, :], (R, K // W, W)), (R, K))
+        return x
+
+    @triton.jit
+    def accumulate(x, a, new):
+        """v3's update of a sum over the KV blocks, in bf16: decay * x + new."""
+        return (broadcast_minor(a, x.shape[1]).to(tl.float32) * x.to(tl.float32) + new).to(tl.bfloat16)
+
+    @triton.jit
     def softmax(s, live, m, l, SCALE: tl.constexpr):
-        """v3's step 1 after the scores: (p, max, sum, decay), the state in bf16."""
+        """v3's step 1 after the scores: (p, max, sum, decay), all in bf16."""
         s = tl.where(live, s * SCALE, -1.0e30)
-        m_new = tl.maximum(m, tl.max(s, axis=1).to(tl.bfloat16)).to(tl.bfloat16)
-        p = tl.exp(s - m_new[:, None].to(tl.float32))
-        a = tl.exp(m.to(tl.float32) - m_new.to(tl.float32))
-        l = (a * l.to(tl.float32) + tl.sum(p, axis=1)).to(tl.bfloat16)
+        m_new = tl.maximum(m, tl.max(s, axis=1, keep_dims=True)).to(tl.bfloat16)
+        p = tl.exp(s - broadcast_minor(m_new, s.shape[1]).to(tl.float32))
+        a = tl.exp(m.to(tl.float32) - m_new.to(tl.float32)).to(tl.bfloat16)
+        l = accumulate(l, a, tl.sum(p, axis=1, keep_dims=True))
         return p.to(tl.bfloat16), m_new, l, a
 
     @triton.jit
@@ -116,12 +135,12 @@ def kernel():
             s = tl.dot(qs[i], kts[i % HKV], out_dtype=tl.float32)
             pv = tl.dot(p, vs[(i - 1) % HKV], out_dtype=tl.float32)
             p, m, l, a2 = softmax(s, lives[i // HKV], ms[i], ls[i], SCALE)
-            accs = put1(accs, i - 1, (a[:, None] * accs[i - 1].to(tl.float32) + pv).to(tl.bfloat16))
+            accs = put1(accs, i - 1, accumulate(accs[i - 1], a, pv))
             ms, ls = put1(ms, i, m), put1(ls, i, l)
             a = a2
         I: tl.constexpr = NC * HKV - 1
         pv = tl.dot(p, vs[HKV - 1], out_dtype=tl.float32)
-        accs = put1(accs, I, (a[:, None] * accs[I].to(tl.float32) + pv).to(tl.bfloat16))
+        accs = put1(accs, I, accumulate(accs[I], a, pv))
         return ms, ls, accs
 
     @triton.jit
@@ -132,13 +151,14 @@ def kernel():
         for c in tl.static_range(NC):
             for h in tl.static_range(HKV):
                 at = (h * T + first + c * BQC) * G + r
-                acc, l = accs[c * HKV + h].to(tl.float32), ls[c * HKV + h].to(tl.float32)
-                tl.store(o_ptr + at[:, None] * D + rd[None, :], (acc / l[:, None]).to(o_ptr.dtype.element_ty))
+                acc, l = accs[c * HKV + h].to(tl.float32), broadcast_minor(ls[c * HKV + h], D).to(tl.float32)
+                tl.store(o_ptr + at[:, None] * D + rd[None, :], (acc / l).to(o_ptr.dtype.element_ty))
 
     @triton.jit
     def rpa_prefill_kernel(q_ptr, kv_ptr, c_ptr, lens_ptr, pages_ptr, o_ptr, HKV: tl.constexpr, T: tl.constexpr,
                            G: tl.constexpr, D: tl.constexpr, L: tl.constexpr, PS: tl.constexpr, PPS: tl.constexpr,
-                           BQ: tl.constexpr, BQC: tl.constexpr, BKVC: tl.constexpr, SCALE: tl.constexpr):
+                           BQ: tl.constexpr, BQC: tl.constexpr, BKVC: tl.constexpr, LANES: tl.constexpr,
+                           SCALE: tl.constexpr):
         """Sequence pid's prompt of L tokens, its first lens[pid] live: v3's query blocks in order, each over the KV
         blocks up to it and both read one block ahead; the last one writes the prompt's K and V into the cache."""
         b = tl.program_id(0)
@@ -151,7 +171,7 @@ def kernel():
             k0, w0 = tl.split(layout_constraint(kv0[h], lane_layout((1, 0, 2))))
             ks, ws = ks + (k0,), ws + (w0,)
         for first in range(0, LAST, BQ):
-            ms, ls, accs = empty(HKV, G, D, BQC, NC)
+            ms, ls, accs = empty(HKV, G, D, BQC, NC, LANES)
             q_next = queries(q_ptr, b * L + first + BQ, HKV, T, G, D, BQC, NC)
             for start in range(0, first + BQ, BKVC):
                 after = tl.where(start + BKVC < first + BQ, start + BKVC, 0)
@@ -163,7 +183,7 @@ def kernel():
                 ks, ws = k_next, w_next
             put_block(o_ptr, b * L + first, ls, accs, HKV, T, G, D, BQC, NC)
             qs = q_next
-        ml, ll, accl = empty(HKV, G, D, BQC, NC)
+        ml, ll, accl = empty(HKV, G, D, BQC, NC, LANES)
         for start in range(0, L, BKVC):
             pg = tl.load(pages_ptr + b * PPS + start // PS + tl.arange(0, BKVC // PS))
             after = tl.where(start + BKVC < L, start + BKVC, 0)
@@ -179,40 +199,45 @@ def kernel():
     return rpa_prefill_kernel
 
 
-def make_inputs(torch, seed=0):
-    g = torch.Generator().manual_seed(seed)
+def spec(L, LENS):
+    """The step on two prompts of L tokens, the first LENS of each live."""
+    PPS = L // PS
+    BQ, BQC, BKVC = blocks(G, L)
 
-    def bf16(*shape):
-        return torch.randn(*shape, generator=g).to(torch.bfloat16)
-    return {"q": bf16(HKV, B * L, G, D), "kv": bf16(B * L, 2 * HKV, D), "c": bf16(B * PPS, PS, 2 * HKV, D),
-            "lens": torch.tensor(LENS, dtype=torch.int32),
-            "pages": torch.randperm(B * PPS, generator=g).to(torch.int32)}
+    def make_inputs(torch, seed=0):
+        g = torch.Generator().manual_seed(seed)
+
+        def bf16(*shape):
+            return torch.randn(*shape, generator=g).to(torch.bfloat16)
+        return {"q": bf16(HKV, B * L, G, D), "kv": bf16(B * L, 2 * HKV, D), "c": bf16(B * PPS, PS, 2 * HKV, D),
+                "lens": torch.tensor(LENS, dtype=torch.int32),
+                "pages": torch.randperm(B * PPS, generator=g).to(torch.int32)}
+
+    def reference(inputs):
+        import torch
+        q, kv = inputs["q"].reshape(HKV, B, L, G, D).float(), inputs["kv"].reshape(B, L, 2 * HKV, D)
+        cache = inputs["c"].reshape(B * PPS, PS, 2 * HKV, D).clone()
+        cache[inputs["pages"].long()] = kv.reshape(B * PPS, PS, 2 * HKV, D)
+        at, out = torch.arange(L), torch.empty(HKV, B, L, G, D)
+        for b, n in enumerate(LENS):
+            dead = (at[None, :] > at[:, None]) | (at[None, :] >= n)
+            for h in range(HKV):
+                s = torch.einsum("tgd,kd->gtk", q[h, b], kv[b, :, 2 * h].float()) * SCALE
+                p = torch.softmax(s.masked_fill(dead, float("-inf")), dim=-1)
+                out[h, b] = torch.einsum("gtk,kd->tgd", p, kv[b, :, 2 * h + 1].float())
+        return {"o": out.reshape(HKV, B * L, G, D).to(torch.bfloat16), "c": cache}
+
+    constexprs = {"HKV": HKV, "T": B * L, "G": G, "D": D, "L": L, "PS": PS, "PPS": PPS, "BQ": BQ, "BQC": BQC,
+                  "BKVC": BKVC, "LANES": LANES, "SCALE": SCALE}
+    return KernelSpec(
+        name="rpa_prefill_kernel", kernel=kernel,
+        signature=dict({n: "*bf16" for n in ("q_ptr", "kv_ptr", "c_ptr", "o_ptr")}, lens_ptr="*i32", pages_ptr="*i32",
+                       **{n: "constexpr" for n in constexprs}),
+        constexprs=constexprs,
+        args=[Arg("q", IN, "bfloat16", (HKV, B * L, G, D)), Arg("kv", IN, "bfloat16", (B * L, 2 * HKV, D)),
+              Arg("c", INOUT, "bfloat16", (B * PPS, PS, 2 * HKV, D)), Arg("lens", IN, "int32", (B,)),
+              Arg("pages", IN, "int32", (B * PPS,)), Arg("o", OUT, "bfloat16", (HKV, B * L, G, D))],
+        grid=(B,), reference=reference, make_inputs=make_inputs, rtol=3e-2, atol=3e-2, expect="pass")
 
 
-def reference(inputs):
-    import torch
-    q, kv = inputs["q"].reshape(HKV, B, L, G, D).float(), inputs["kv"].reshape(B, L, 2 * HKV, D)
-    cache = inputs["c"].reshape(B * PPS, PS, 2 * HKV, D).clone()
-    cache[inputs["pages"].long()] = kv.reshape(B * PPS, PS, 2 * HKV, D)
-    at, out = torch.arange(L), torch.empty(HKV, B, L, G, D)
-    for b, n in enumerate(LENS):
-        dead = (at[None, :] > at[:, None]) | (at[None, :] >= n)
-        for h in range(HKV):
-            s = torch.einsum("tgd,kd->gtk", q[h, b], kv[b, :, 2 * h].float()) * SCALE
-            p = torch.softmax(s.masked_fill(dead, float("-inf")), dim=-1)
-            out[h, b] = torch.einsum("gtk,kd->tgd", p, kv[b, :, 2 * h + 1].float())
-    return {"o": out.reshape(HKV, B * L, G, D).to(torch.bfloat16), "c": cache}
-
-
-BQ, BQC, BKVC = blocks(G, L)
-CONSTEXPRS = {"HKV": HKV, "T": B * L, "G": G, "D": D, "L": L, "PS": PS, "PPS": PPS, "BQ": BQ, "BQC": BQC, "BKVC": BKVC,
-              "SCALE": SCALE}
-SPEC = KernelSpec(
-    name="rpa_prefill_kernel", kernel=kernel,
-    signature=dict({n: "*bf16" for n in ("q_ptr", "kv_ptr", "c_ptr", "o_ptr")}, lens_ptr="*i32", pages_ptr="*i32",
-                   **{n: "constexpr" for n in CONSTEXPRS}),
-    constexprs=CONSTEXPRS,
-    args=[Arg("q", IN, "bfloat16", (HKV, B * L, G, D)), Arg("kv", IN, "bfloat16", (B * L, 2 * HKV, D)),
-          Arg("c", INOUT, "bfloat16", (B * PPS, PS, 2 * HKV, D)), Arg("lens", IN, "int32", (B,)),
-          Arg("pages", IN, "int32", (B * PPS,)), Arg("o", OUT, "bfloat16", (HKV, B * L, G, D))],
-    grid=(B,), reference=reference, make_inputs=make_inputs, rtol=3e-2, atol=3e-2, expect="pass")
+SPEC = spec(512, (512, 300))

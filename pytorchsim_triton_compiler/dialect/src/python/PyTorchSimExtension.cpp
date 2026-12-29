@@ -1,4 +1,5 @@
 #include "PyTorchSim-c/Dialects.h"
+#include "PyTorchSim/AllocatedMir.h"
 #include "PyTorchSim/Intervals.h"
 #include "PyTorchSim/LinearLayouts.h"
 #include "PyTorchSim/OpLists.h"
@@ -11,11 +12,13 @@
 
 #include <memory>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/tuple.h>
 #include <nanobind/stl/unordered_map.h>
 #include <nanobind/stl/vector.h>
 
@@ -332,19 +335,49 @@ NB_MODULE(_pytorchsim_ext, m) {
       "(the first op whose scratchpad buffer cannot be told or \"\", {global: (first, last) position touched}, "
       "[(op, position, first, last of its life)] of the ops named in `asked`, how many ops).");
   m.def(
+      "micro_ops",
+      [](const std::string &name, int vlen) { return pytorchsim::MirText(vlen, {}).operation(name).microOps; },
+      nb::arg("name"), nb::arg("vlen"),
+      "The micro-ops a machine operation of llc's is counted as (AllocatedMir.h).");
+  m.def(
       "order_allocated",
-      [](const std::string &mir, int vlen, int width, int valu, int loads, int stores, int accesses, int scalars, int vsets,
-         int load, int loadUse, int valuStages, int matrix, int crossLane, int crossLaneRegister, int vset,
-         const std::unordered_map<std::string, int> &classes) {
+      [](const std::string &mir, int vlen, int width, int arithmetic, int loads, int stores, int loadToUse,
+         int loadEnds, int vsetCycles, int stages, int integers, int together,
+         const std::unordered_map<std::string, int> &classes, const nb::callable &units) {
+        auto facts = [&](const std::vector<pytorchsim::UnitBlock> &blocks) {
+          nb::gil_scoped_acquire held;
+          auto whole = [](const auto &of) { return nb::tuple(nb::cast(of)); };
+          nb::list asked;
+          for (const pytorchsim::UnitBlock &b : blocks) {
+            nb::list instructions;
+            for (const pytorchsim::UnitInstruction &i : b.instructions)
+              instructions.append(
+                  nb::make_tuple(i.form, whole(i.fields), whole(i.made), whole(i.read), i.length, i.width));
+            asked.append(nb::make_tuple(instructions, b.successors));
+          }
+          std::vector<pytorchsim::UnitFacts> out;
+          using Holds = std::vector<std::tuple<int, double, int>>;
+          for (const auto &[chains, behind, slots, holds, delay, timed] :
+               nb::cast<std::vector<std::tuple<uint32_t, std::vector<int>, int, Holds, int, bool>>>(units(asked))) {
+            out.push_back({chains, behind, slots, {}, delay, timed});
+            for (auto [part, cycles, ahead] : holds)
+              out.back().holds.push_back({part, cycles, ahead});
+          }
+          return out;
+        };
         return pytorchsim::orderAllocated(mir, vlen,
-                                          {{width, valu, loads, stores, accesses, scalars, vsets, load, loadUse, valuStages, vset},
-                                           {matrix, crossLane, crossLaneRegister},
-                                           classes});
+                                          {width, arithmetic, loads, stores, loadToUse, loadEnds, vsetCycles, stages,
+                                           integers},
+                                          together, classes, facts);
       },
-      nb::arg("mir"), nb::arg("vlen"), nb::kw_only(), nb::arg("width"), nb::arg("valu"), nb::arg("loads"), nb::arg("stores"),
-      nb::arg("accesses"), nb::arg("scalars"), nb::arg("vsets"), nb::arg("load"),
-      nb::arg("load_use"), nb::arg("valu_stages"), nb::arg("matrix"), nb::arg("cross_lane"),
-      nb::arg("cross_lane_register"), nb::arg("vset"), nb::arg("classes"),
+      nb::arg("mir"), nb::arg("vlen"), nb::kw_only(), nb::arg("width"), nb::arg("arithmetic"), nb::arg("loads"),
+      nb::arg("stores"), nb::arg("load_to_use"), nb::arg("load_ends"), nb::arg("vset_cycles"), nb::arg("stages"),
+      nb::arg("integers"), nb::arg("together"), nb::arg("classes"), nb::arg("units"),
       nb::call_guard<nb::gil_scoped_release>(),
-      "The MIR text `mir` with every function's instructions ordered (OrderAllocated.h).");
+      "The MIR text `mir` with every function's instructions ordered, their addresses made and its spilled vectors "
+      "laid out, `together` registers a store or a load at the most (OrderAllocated.h), for a core that issues as the "
+      "numbers say (OrderRun.h, CoreIssue). `units` is asked for each function, of its blocks as (its unit "
+      "instructions, its successors), an instruction as (form, integers, registers of each vector made, of each read, "
+      "length, bits of an element): the UnitFacts of each (OrderRun.h) as (chains, behind, slots, [(part, cycles, "
+      "ahead)], delay, timed).");
 }

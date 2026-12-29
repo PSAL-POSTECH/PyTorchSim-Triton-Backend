@@ -1,578 +1,559 @@
+// The core issues in order. An instruction that waits, for a value or a slot, holds back all behind it, those too that
+// could go. The scheduler before llc orders for that, but it does not know the registers: two values llc gives one
+// register keep their instructions in order, whatever else they wait for.
+//
+// So the instructions are ordered once more, with the registers given. Of those that need nothing of one still to be
+// placed, the one the core can start first is the next. It is looked for only as far ahead as the core issues while the
+// slowest of them gets ready: more has no gap to fill. Where older instructions still need what stands in its result's
+// registers, the result takes a group none of the others needs until it is read for the last time, or the instruction
+// waits. With it go the results read together with it as one group, and what is made in its place. (llc places the
+// vsetvli behind this: instructions of different vector configurations may pass each other.)
+//
+// Which of two that can start in one cycle goes first, and how far ahead to look, no rule says for every run. So a run
+// is ordered with each of a few, and the clock says which the core is through with first; the order given stays where
+// none is shorter.
+//
+// At any time the instructions placed, and behind them the others as they were given under the names they have by
+// then, do the work of the run. So the oldest of the others can always go, no order runs out of registers, and none
+// needs a copy or a spill.
 #include "PyTorchSim/OrderRun.h"
 
 #include <algorithm>
-#include <functional>
-#include <queue>
-#include <set>
-#include <tuple>
-#include <unordered_map>
+#include <climits>
+#include <cmath>
+#include <map>
+#include <numeric>
+#include <optional>
+#include <stdexcept>
 
 namespace pytorchsim {
-namespace {
 
-struct Edge {
-  int to;
-  int cycles;
-};
+RunInstruction::RunInstruction(const MirInstruction &of, const UnitFacts *unit, const CoreIssue &core)
+    : of(&of), vectors(of.vectors), unit(unit),
+      latency(of.kind == MirKind::load ? core.loadToUse : unit && result() ? unit->delay : of.op->classCycles) {}
 
-// For each instruction, the later ones that may not pass it and the cycles they issue after its first; `waits`: how many
-// each waits for. When a unit has a pop's result ready is known to the unit scheduler, not here: a pop stays behind the
-// vector work that one put before it, for an earlier place would only hold the core up.
-std::vector<std::vector<Edge>> dependences(const std::vector<RunInstruction> &run, int registers,
-                                           std::vector<int> &waits) {
-  int n = run.size();
-  std::vector<std::vector<Edge>> behind(n);
-  std::vector<int> cycles(n, -1), met; // of the instruction read: an earlier one -> cycles, the most of what applies
-  std::vector<int> work, writer(registers, -1);
-  std::vector<std::vector<int>> readers(registers);
-  struct Earlier {
-    int at;
-    int64_t first, bytes;
-  };
-  std::unordered_map<int, std::vector<Earlier>> stores, loads;
-  for (int k = 0; k < n; ++k) {
-    const RunInstruction &i = run[k];
-    auto after = [&](int j, int c) {
-      if (j == k || cycles[j] >= c)
-        return;
-      if (cycles[j] < 0)
-        met.push_back(j);
-      cycles[j] = c;
-    };
-    if (i.pops) { // behind the work since the last pop, which is behind the rest
-      for (int j : work)
-        after(j, 0);
-      work.clear();
-    } else if (i.works) {
-      work.push_back(k);
-    }
-    for (int r : i.uses) {
-      if (int w = writer[r]; w >= 0) { // a unit reads the whole group at once: it waits for the last micro-op's register
-        bool whole = i.slot == kUnit && run[w].slot != kVset && run[w].latency;
-        after(w, run[w].latency + (whole ? run[w].cycles - 1 : 0));
-      }
-      readers[r].push_back(k);
-    }
-    for (int r : i.defs) {
-      if (writer[r] >= 0)
-        after(writer[r], run[writer[r]].slot == kVset ? std::min(run[writer[r]].latency, 1) : 1);
-      for (int j : readers[r])
-        after(j, 0);
-      writer[r] = k;
-      readers[r].clear();
-      if (std::find(i.uses.begin(), i.uses.end(), r) != i.uses.end())
-        readers[r].push_back(k);
-    }
-    for (const RunAccess &a : i.memory) {
-      auto behindThose = [&](int object, const std::vector<Earlier> &those) {
-        for (const Earlier &e : those)
-          if (a.object < 0 || object < 0 || e.bytes < 0 || a.bytes < 0 ||
-              (a.first < e.first + e.bytes && e.first < a.first + a.bytes))
-            after(e.at, 1);
-      };
-      for (auto *earlier : {&stores, &loads}) {
-        if (earlier == &loads && !a.writes)
-          continue;
-        if (a.object < 0) {
-          for (auto &those : *earlier)
-            behindThose(those.first, those.second);
-          continue;
-        }
-        for (int object : {a.object, -1}) {
-          auto those = earlier->find(object);
-          if (those != earlier->end())
-            behindThose(object, those->second);
-        }
-      }
-    }
-    for (const RunAccess &a : i.memory)
-      (a.writes ? stores : loads)[a.object].push_back({k, a.first, a.bytes});
-    waits[k] = met.size();
-    for (int j : met) {
-      behind[j].push_back({k, cycles[j]});
-      cycles[j] = -1;
-    }
-    met.clear();
-  }
-  return behind;
+// ---- the clock ------------------------------------------------------------------------------------------------------
+
+static bool has(const std::vector<int> &those, int one) {
+  return std::find(those.begin(), those.end(), one) != those.end();
 }
 
-// The core at one cycle of the order. It commits in order: what is done before an earlier instruction is keeps the function
-// unit it is in until that one commits, so a vector operation right behind a load holds its slot for as long as the load takes,
-// but for the cycles the unit has stages for.
-struct Core {
-  const RunIssue &issue;
-  int64_t cycle = 0, committed = 0, setAt = -1; // the cycle of the last vsetvli: no vector instruction issues behind it there
-  int all = 0, of[kRunSlots] = {};
-  std::vector<int64_t> until[kRunSlots]; // when each function unit is given back
+// Of `registers`, those micro-op `m` of `of` reads or writes: (the first, the one behind them).
+static std::pair<int, int> partOf(int registers, int m, int of) {
+  int first = m * registers / of;
+  return {first, std::max(first + 1, (m + 1) * registers / of)};
+}
 
-  explicit Core(const RunIssue &issue) : issue(issue) {
-    until[kValu].assign(issue.valu, 0);
-    until[kUnit].assign(1, 0);
-    until[kOther].assign(issue.scalars, 0);
-    until[kVset].assign(issue.vsets, 0);
-  }
+int CorePipe::free(int from) {
+  through.erase(std::remove_if(through.begin(), through.end(), [&](auto &t) { return t.second <= from; }),
+                through.end());
+  from = std::max(from, pushed + 1);
+  for (auto [at, end] : through)
+    if (at <= from)
+      from = std::max(from, end);
+  return from;
+}
 
-  // The micro-ops of `slot` the cycle still takes.
-  int room(int slot) const {
-    int left = issue.vset && setAt == cycle && slot != kOther ? 0 : issue.width - all;
-    if (slot == kLoad || slot == kStore)
-      return std::min({left, issue.accesses - of[kLoad] - of[kStore], (slot == kLoad ? issue.loads : issue.stores) - of[slot]});
-    return std::min<int>(left, std::count_if(until[slot].begin(), until[slot].end(), [&](int64_t t) { return t <= cycle; }));
-  }
+// `ended`: when all before it have ended, then when it has too.
+void CorePipe::take(int cycle, int stages, int &ended) {
+  int at = cycle + stages;
+  if (!through.empty())
+    at = std::max(at, through.back().second + 1);
+  ended = std::max(ended, at);
+  through.push_back({at, ended});
+}
 
-  void to(int64_t next) {
-    cycle = next;
-    all = 0;
-    std::fill(std::begin(of), std::end(of), 0);
-  }
+RunClock::RunClock(const CoreIssue &core, int parts) : core(&core), parts(parts) {
+  pipes[kAlus].resize(core.arithmetic);
+  pipes[kIntegers].resize(core.integers);
+}
 
-  // Issues the micro-ops of one instruction from this cycle on.
-  void take(int slot, int microOps, bool serial, int hold) {
-    for (int left = microOps; left > 0;) {
-      int now = std::min(left, room(slot));
-      if (now <= 0) {
-        to(cycle + 1);
-        continue;
-      }
-      if (serial)
-        now = 1;
-      int stages = slot == kValu ? issue.valuStages : 1;
-      committed = std::max(committed, cycle + (slot == kLoad ? issue.load : std::max(hold, stages)));
-      int64_t free = slot == kVset && !issue.vset ? cycle + 1 : std::max(cycle + 1, committed - stages + 1);
-      if (slot != kLoad && slot != kStore)
-        for (int64_t &t : until[slot])
-          if (now && t <= cycle)
-            t = free, --now, --left, ++all, ++of[slot];
-      if (slot == kLoad || slot == kStore)
-        of[slot] += now, all += now, left -= now;
-      if (slot == kVset)
-        setAt = cycle;
-      if (serial && left)
-        to(cycle + 1);
-    }
+bool RunClock::full(MirKind kind) const {
+  return issued == core->width || taken[(int)kind] == core->slots(kind);
+}
+
+void RunClock::go(MirKind kind, int from) {
+  if (from > cycle || full(kind)) {
+    cycle = std::max(from, cycle + 1);
+    issued = 0;
+    taken = {};
   }
+}
+
+void RunClock::take(MirKind kind, int from) {
+  go(kind, from);
+  ++issued;
+  ++taken[(int)kind];
+}
+
+int RunClock::freeFrom(Pipes of, int from) {
+  int soonest = INT_MAX;
+  for (CorePipe &p : pipes[of])
+    soonest = std::min(soonest, p.free(from));
+  return soonest;
+}
+
+void RunClock::take(Pipes of, MirKind kind, int from, int stages) {
+  do
+    go(kind, freeFrom(of, std::max(from, cycle)));
+  while (freeFrom(of, cycle) != cycle);
+  ++issued;
+  ++taken[(int)kind];
+  CorePipe &pipe =
+      *std::find_if(pipes[of].begin(), pipes[of].end(), [&](CorePipe &p) { return p.free(cycle) == cycle; });
+  pipe.pushed = cycle;
+  if (stages)
+    pipe.take(cycle, stages, ended);
+}
+
+bool RunClock::configured(const MirConfiguration &asks) const {
+  auto same = [](int64_t a, int64_t b) { return !a || !b || a == b; };
+  return same(asks.length, configuration.length) && same(asks.ratio, configuration.ratio) &&
+         same(asks.width, configuration.width);
+}
+
+int RunClock::ready(const RunInstruction &i, int microOp) const {
+  int at = cycle;
+  for (const MirVector &v : i.vectors)
+    if (v.reads)
+      for (auto [r, end] = partOf(v.registers, microOp, i.of->op->microOps); r < end; ++r)
+        at = std::max(at, vectors[v.first + r]);
+  return at;
+}
+
+int RunClock::waits(const RunInstruction &i) const {
+  int at = cycle;
+  for (int m = 0; m < i.of->op->microOps; ++m)
+    at = std::max(at, ready(i, m) - m / core->slots(i.of->kind));
+  for (int u : i.of->uses)
+    for (auto [scalar, when] : scalars)
+      if (scalar == u)
+        at = std::max(at, when - i.of->op->integer);
+  return at;
+}
+
+int RunClock::does(const RunInstruction &i) const {
+  int at = cycle;
+  if (!i.unit)
+    return at;
+  for (auto [from, when] : data)
+    if (has(i.unit->behind, from))
+      at = std::max(at, when);
+  for (const UnitHold &h : i.unit->holds)
+    at = std::max(at, (int)parts[h.part] - h.ahead);
+  return at;
+}
+
+int RunClock::start(const RunInstruction &i) const {
+  bool changes = !configured(i.of->asks);
+  // issued for it and before it: what makes its addresses, and a vsetvli
+  int slot = issued + i.of->addresses.size() + changes;
+  int at = cycle + slot / core->width;
+  if (changes)
+    at = std::max(at, cycle + (slot - 1) / core->width + core->vsetCycles);
+  at = std::max({at, waits(i), does(i)});
+  if (i.of->kind == MirKind::valu || (i.unit && i.unit->slots))
+    at = std::max(at, free[kAlus]);
+  if (i.of->op->integer || !i.of->addresses.empty())
+    at = std::max(at, free[kIntegers]);
+  return at == cycle && full(i.of->kind) ? cycle + 1 : at;
+}
+
+void RunClock::configure(const MirInstruction &i) {
+  const MirConfiguration &asks = i.asks;
+  bool changes = !configured(asks);
+  for (size_t k = 0; k < i.addresses.size(); ++k)
+    take(kIntegers, MirKind::other, cycle, 1);
+  if (changes) {
+    take(MirKind::other, cycle);
+    ended = std::max(ended, cycle + 1);
+    go(MirKind::other, cycle + core->vsetCycles);
+  }
+  if (asks.ratio)
+    configuration = {asks.length, asks.ratio, asks.width || changes ? asks.width : configuration.width};
+  else if (asks.width)
+    configuration.width = asks.width;
+  if (i.op->calls)
+    configuration = {};
+}
+
+void RunClock::tell(const RunInstruction &i) {
+  double done = does(i), held = done; // from when it holds the last of its unit's parts
+  for (const UnitHold &h : i.unit->holds) {
+    double from = std::max(parts[h.part], done);
+    parts[h.part] = from + h.cycles;
+    held = std::max(held, from);
+  }
+  if (!i.result())
+    data.push_back({i.of->unitInstruction, (int)std::ceil(held) + i.unit->delay});
+}
+
+void RunClock::issue(const RunInstruction &i) {
+  const MirOperation &op = *i.of->op;
+  const MirKind kind = i.of->kind;
+  const MirVector *result = i.result();
+  configure(*i.of);
+  int from = waits(i), there = 0; // the cycle what it makes is there
+  auto writes = [&](int first, int end) {
+    for (int r = first; r < end; ++r)
+      vectors[result->first + r] = there;
+  };
+  for (int m = 0; m < op.microOps; ++m) {
+    if (m && (op.serial || (op.merges && m == op.microOps - 1)))
+      from = std::max(from, cycle + op.classCycles);
+    int at = std::max(from, ready(i, m));
+    if (i.unit && i.unit->slots)
+      for (int s = 0; s < i.unit->slots; ++s) // its unit gets it with the last
+        take(kAlus, MirKind::valu, at, 0);
+    else if (kind == MirKind::valu || op.integer)
+      take(op.integer ? kIntegers : kAlus, kind, at, op.integer ? 1 : core->stages);
+    else
+      take(kind, at);
+    there = does(i) + i.latency;
+    if (kind == MirKind::load)
+      ended = std::max(ended, cycle + core->loadEnds);
+    else if (kind != MirKind::valu && !op.integer)
+      ended = std::max(ended, result ? there : does(i) + 1);
+    if (result && !op.late)
+      std::apply(writes, partOf(result->registers, m, op.microOps));
+  }
+  if (result && (op.late || !op.microOps))
+    writes(0, result->registers);
+  for (auto *those : {&scalars, &data})
+    those->erase(std::remove_if(those->begin(), those->end(), [&](auto &s) { return s.second <= cycle; }),
+                 those->end());
+  if (i.unit)
+    tell(i);
+  if (i.of->stays) // at a tile's mark or a wait the core stands still, and its units go on
+    std::fill(parts.begin(), parts.end(), 0);
+  for (int d : i.of->defs)
+    scalars.push_back({d, cycle + i.latency});
+  for (Pipes of : {kAlus, kIntegers})
+    free[of] = freeFrom(of, cycle);
+}
+
+// ---- the order ------------------------------------------------------------------------------------------------------
+
+namespace {
+
+// Whether both touch a byte and one writes it.
+bool meet(const MirAccess &a, const MirAccess &b) {
+  if (!a.writes && !b.writes)
+    return false;
+  if (a.object != b.object)
+    return a.object < 0 || b.object < 0;
+  return a.object < 0 || a.bytes < 0 || b.bytes < 0 || (a.first < b.first + b.bytes && b.first < a.first + a.bytes);
+}
+
+bool share(const std::vector<int> &a, const std::vector<int> &b) {
+  return std::any_of(a.begin(), a.end(), [&](int r) { return has(b, r); });
+}
+
+// Whether `later` stays behind `earlier` for more than what stands in a vector register.
+bool staysBehind(const RunInstruction &later, const RunInstruction &earlier) {
+  const MirInstruction &a = *earlier.of, &b = *later.of;
+  if (share(a.defs, b.uses) || share(a.defs, b.defs) || share(a.uses, b.defs))
+    return true;
+  for (const MirAccess &x : a.memory)
+    for (const MirAccess &y : b.memory)
+      if (meet(x, y))
+        return true;
+  if (!later.unit || !later.unit->chains)
+    return false;
+  if (earlier.unit && ((earlier.unit->chains & later.unit->chains) || has(later.unit->behind, a.unitInstruction)))
+    return true;
+  // when its unit has the result is not known: what need not wait for it goes first
+  return !later.unit->timed && later.result() && !(earlier.unit && earlier.unit->chains && earlier.result());
+}
+
+// The cycles `later`, which stays behind `earlier`, goes after it at the least.
+int apart(const RunInstruction &later, const RunInstruction &earlier) {
+  if (later.unit && earlier.unit && has(later.unit->behind, earlier.of->unitInstruction))
+    return earlier.unit->delay;
+  return share(earlier.of->defs, later.of->uses) ? earlier.latency : 0;
+}
+
+// What stands in one place: the result of an instruction, with those another reads together with it as one group and
+// those made by reading it in place.
+struct Value {
+  int first = 0, registers = 0;           // of that group
+  int last = 0;                           // the last instruction that names it
+  bool keeps = false;                     // it stands where it stands
+  std::vector<std::pair<int, int>> named; // (an instruction, its vector operand), of all that name it
 };
 
-template <class T> using Soonest = std::priority_queue<T, std::vector<T>, std::greater<T>>;
+class Ordering {
+public:
+  // The names of `run` change as the order is made. It looks `times` as far ahead as the core issues while the slowest
+  // gets ready; of those that can start in one cycle the one with the longest way to the run's end behind it goes
+  // first where `farthest`, else the oldest.
+  Ordering(std::vector<RunInstruction> &run, uint32_t readBehind, const CoreIssue &core, int times, bool farthest);
+  std::vector<int> order(RunClock &clock);
 
-// How far each instruction's issue is from the end of the run: the longest path of cycles behind it (kPath), or its place in a
-// list schedule of the run from its end backwards, within the core's slots, which is no shorter: where more is ready than a cycle
-// takes, the path alone does not tell which has to go first. That one takes the instruction farthest from the start of the run
-// first, by the paths, or by the schedule made last (kBackwardFromStarts).
-std::vector<int64_t> distances(const std::vector<RunInstruction> &run, const std::vector<std::vector<Edge>> &behind,
-                               const RunIssue &issue, const RunUrgency &urgency) {
-  int n = run.size();
-  std::vector<int64_t> path(n);
-  for (int j = n - 1; j >= 0; --j) {
-    path[j] = run[j].cycles;
-    for (const Edge &e : behind[j])
-      path[j] = std::max(path[j], path[e.to] + e.cycles);
+private:
+  void follows(int later, int earlier, int cycles) {
+    behind[earlier].push_back({later, cycles});
+    ++open[later];
   }
-  if (urgency.way == RunUrgency::kPath)
-    return path;
-  std::vector<std::vector<Edge>> before(n);
-  std::vector<int64_t> head(n, 0), far(n, 0), readyAt(n, 0);
-  std::vector<int> waits(n);
-  for (int j = 0; j < n; ++j) {
-    waits[j] = behind[j].size();
-    for (const Edge &e : behind[j]) {
-      before[e.to].push_back({j, e.cycles});
-      head[e.to] = std::max(head[e.to], head[j] + e.cycles);
-    }
+  void findValues();
+  int valueOf(int k) const { return joined[k] == k ? k : valueOf(joined[k]); } // which of `values` it makes
+  // Makes those of both one, whose group and last instruction the operand says that reads them together.
+  void join(int j, int k);
+  // Instruction k is one of those not placed that name the registers it has now, or none any more.
+  void note(int k);
+  void forget(int k);
+  // How many registers further on its value has to stand for it to be placed now; nothing: it has to wait.
+  std::optional<int> moveFor(int k) const;
+  void move(const Value &value, int by);
+
+  std::vector<RunInstruction> &run;
+  const uint32_t readBehind;
+  const int n;
+  const bool farthest;
+  int window = 0;
+  std::vector<int> open;                                // of each, how many not placed it stays behind
+  std::vector<std::vector<std::pair<int, int>>> behind; // of each, (one that stays behind it, the cycles between)
+  std::vector<int> way;                                 // of each, the cycles from it to the run's end at the least
+  std::vector<Value> values;                            // by the first instruction that makes it
+  std::vector<int> joined;                              // of each, one before it that makes the same value, or itself
+  // of each register, those not placed that name it: it only writes
+  std::array<std::map<int, bool>, kVectors> naming;
+};
+
+Ordering::Ordering(std::vector<RunInstruction> &run, uint32_t readBehind, const CoreIssue &core, int times,
+                   bool farthest)
+    : run(run), readBehind(readBehind), n(run.size()), farthest(farthest), open(n), behind(n), way(n), values(n),
+      joined(n) {
+  for (const RunInstruction &i : run)
+    if (!i.unit && i.of->kind != MirKind::store)
+      window = std::max(window, times * core.width * ((i.of->op->microOps - 1) / core.slots(i.of->kind) + i.latency));
+  findValues();
+  for (int k = 0; k < n; ++k) {
+    note(k);
+    for (int j = std::max(0, k - window); j < k; ++j)
+      if (staysBehind(run[k], run[j]))
+        follows(k, j, apart(run[k], run[j]));
   }
-  if (urgency.way == RunUrgency::kBackwardFromStarts && (int)urgency.starts.size() == n)
-    head = urgency.starts;
-  std::priority_queue<std::pair<int64_t, int>> ready[kRunSlots]; // (head, position)
-  Soonest<std::pair<int64_t, int>> pending;
-  for (int j = 0; j < n; ++j)
-    if (!waits[j])
-      pending.push({0, j});
-  int of[kRunSlots] = {}, all = 0, most[kRunSlots];
-  most[kValu] = issue.valu, most[kLoad] = issue.loads, most[kStore] = issue.stores, most[kOther] = issue.scalars;
-  most[kUnit] = 1;
-  // where a vsetvli ends its cycle, nothing of the vector unit issues behind it there
-  most[kVset] = issue.vset ? 1 : issue.vsets;
-  int64_t cycle = 0;
-  for (int done = 0; done < n;) {
-    for (; !pending.empty() && pending.top().first <= cycle; pending.pop())
-      ready[run[pending.top().second].slot].push({head[pending.top().second], pending.top().second});
-    int slot = -1;
-    std::pair<int64_t, int> best;
-    bool any = false;
-    for (int s = 0; s < kRunSlots; ++s) {
-      if (ready[s].empty())
+  for (int k = n; k--;)
+    for (auto [later, cycles] : behind[k])
+      way[k] = std::max(way[k], way[later] + cycles);
+}
+
+void Ordering::findValues() {
+  std::array<int, kVectors> maker; // of what stands in each register; -1: from before the run
+  maker.fill(-1);
+  for (int k = 0; k < n; ++k) {
+    const std::vector<MirVector> &vectors = run[k].vectors;
+    const MirVector *result = run[k].result();
+    // llc's text does not say which operand is its result's register by definition. It can only be the first behind
+    // it, and then names the same
+    bool tied = result && run[k].of->op->ties && vectors.size() > 1 && vectors[1].first == result->first;
+    for (int o = 0; o < (int)vectors.size(); ++o) {
+      const MirVector &v = vectors[o];
+      if (!v.reads)
         continue;
-      any = true;
-      int left = std::min(issue.width - all, most[s] - of[s]);
-      if (s == kLoad || s == kStore)
-        left = std::min(left, issue.accesses - of[kLoad] - of[kStore]);
-      if (left > 0 && (slot < 0 || ready[s].top() > best))
-        best = ready[s].top(), slot = s;
+      auto from = maker.begin() + v.first, to = from + v.registers;
+      int latest = *std::max_element(from, to);
+      if (latest < 0)
+        continue;
+      bool whole = std::find(from, to, -1) == to;
+      for (; from != to; from = std::find_if(from, to, [m = *from](int other) { return other != m; }))
+        if (*from >= 0) {
+          follows(k, *from, run[*from].latency);
+          join(*from, latest);
+        }
+      Value &value = values[valueOf(latest)];
+      if (v.registers > value.registers) {
+        value.first = v.first;
+        value.registers = v.registers;
+      }
+      value.last = k;
+      value.keeps |= !whole || !v.renamable;
+      value.named.push_back({k, o});
     }
-    if (slot < 0) {
-      cycle = any ? cycle + 1 : std::max(cycle + 1, pending.top().first);
-      all = 0;
-      std::fill(std::begin(of), std::end(of), 0);
+    joined[k] = k;
+    if (!result)
       continue;
+    values[k] = {result->first, result->registers, k, !result->renamable || !result->first, {{k, 0}}};
+    if (tied && !vectors[1].reads)
+      values[k].named.push_back({k, 1});
+    else if (tied && maker[result->first] < 0)
+      values[k].keeps = true;
+    else if (tied)
+      join(maker[result->first], k);
+    std::fill_n(maker.begin() + result->first, result->registers, k);
+  }
+  for (int r = 0; r < kVectors; ++r)
+    if (maker[r] >= 0 && readBehind >> r & 1)
+      values[valueOf(maker[r])].keeps = true;
+}
+
+void Ordering::join(int j, int k) {
+  auto [older, younger] = std::minmax({valueOf(j), valueOf(k)});
+  if (older == younger)
+    return;
+  joined[younger] = older;
+  Value &to = values[older];
+  const Value &from = values[younger];
+  to.keeps |= from.keeps;
+  to.named.insert(to.named.end(), from.named.begin(), from.named.end());
+}
+
+void Ordering::note(int k) {
+  for (const MirVector &v : run[k].vectors) // its result first
+    for (int r = v.first; r < v.first + v.registers; ++r) {
+      bool &writes = naming[r][k];
+      writes = v.defines || (writes && !v.reads);
     }
-    int k = best.second;
-    ready[slot].pop();
-    ++done;
-    for (int left = run[k].microOps;;) {
-      int room = std::min(issue.width - all, most[slot] - of[slot]);
-      if (slot == kLoad || slot == kStore)
-        room = std::min(room, issue.accesses - of[kLoad] - of[kStore]);
-      int now = std::min(left, std::max(room, 0));
-      if (run[k].serial)
-        now = std::min(now, 1);
-      all += now, of[slot] += now, left -= now;
-      if (left <= 0)
-        break;
-      ++cycle, all = 0;
-      std::fill(std::begin(of), std::end(of), 0);
+}
+
+void Ordering::forget(int k) {
+  for (const MirVector &v : run[k].vectors)
+    for (int r = v.first; r < v.first + v.registers; ++r)
+      naming[r].erase(k);
+}
+
+std::optional<int> Ordering::moveFor(int k) const {
+  const MirVector *result = run[k].result();
+  if (!result)
+    return 0;
+  auto own = naming.begin() + result->first;
+  if (std::all_of(own, own + result->registers, [&](const auto &those) { return those.begin()->first == k; }))
+    return 0;
+  const Value &value = values[valueOf(k)];
+  auto isBefore = [&](std::pair<int, int> of) { // in the same registers
+    const MirVector &v = run[of.first].vectors[of.second];
+    return of.first < k && v.first < result->first + result->registers && result->first < v.first + v.registers;
+  };
+  if (value.keeps || std::any_of(value.named.begin(), value.named.end(), isBefore))
+    return std::nullopt;
+  int best = 0, latest = -1; // v0, the mask register, is not given
+  for (int first = value.registers; first < kVectors; first += value.registers) {
+    int until = INT_MAX;
+    for (int r = first; r < first + value.registers; ++r) {
+      if (naming[r].empty()) {
+        until = readBehind >> r & 1 ? -1 : until;
+        continue;
+      }
+      auto [next, writes] = *naming[r].begin();
+      until = std::min(until, writes && next > value.last ? next : -1);
     }
-    far[k] = std::max(cycle + 1, path[k]);
-    for (const Edge &e : before[k]) {
-      readyAt[e.to] = std::max(readyAt[e.to], cycle + e.cycles);
-      if (!--waits[e.to])
-        pending.push({readyAt[e.to], e.to});
+    if (until > latest) {
+      best = first;
+      latest = until;
     }
   }
-  return far;
+  return best ? std::make_optional(best - value.first) : std::nullopt;
+}
+
+void Ordering::move(const Value &value, int by) {
+  for (auto [i, o] : value.named)
+    forget(i);
+  for (auto [i, o] : value.named)
+    run[i].vectors[o].first += by;
+  for (auto [i, o] : value.named)
+    note(i);
+}
+
+std::vector<int> Ordering::order(RunClock &clock) {
+  std::vector<int> out;
+  std::vector<char> placed(n);
+  for (int oldest = 0; (int)out.size() < n;) {
+    while (placed[oldest])
+      ++oldest;
+    int next = -1, by = 0, at = INT_MAX;
+    for (int k = oldest; k < n && k <= oldest + window && (farthest || at > clock.soonest()); ++k) {
+      if (placed[k] || open[k])
+        continue;
+      int start = clock.start(run[k]);
+      if (start > at || (start == at && !(farthest && way[k] > way[next])))
+        continue;
+      if (std::optional<int> further = moveFor(k)) {
+        next = k;
+        by = *further;
+        at = start;
+      }
+    }
+    Value &value = values[valueOf(next)];
+    if (by)
+      move(value, by);
+    value.keeps = true;
+    clock.issue(run[next]);
+    forget(next);
+    placed[next] = true;
+    for (auto [later, cycles] : behind[next])
+      --open[later];
+    out.push_back(next);
+  }
+  return out;
+}
+
+// Stops the compile unless `ours` in `order` does the work of `run`: every operand reads what it read, what is read
+// behind stands where it stood, and what stays behind another is behind it.
+void prove(const std::vector<RunInstruction> &run, const std::vector<RunInstruction> &ours,
+           const std::vector<int> &given, const std::vector<int> &order, uint32_t readBehind) {
+  using Content = std::pair<int, int>; // (the instruction that made it, or -1; its place in the result)
+  auto readBy = [&](const std::vector<RunInstruction> &of, const std::vector<int> &order) {
+    std::vector<std::vector<Content>> read(run.size() + 1);
+    std::array<Content, kVectors> content;
+    for (int r = 0; r < kVectors; ++r)
+      content[r] = {-1, r};
+    for (int k : order) {
+      for (const MirVector &v : of[k].vectors)
+        if (v.reads)
+          read[k].insert(read[k].end(), content.begin() + v.first, content.begin() + v.first + v.registers);
+      if (const MirVector *result = of[k].result())
+        for (int r = 0; r < result->registers; ++r)
+          content[result->first + r] = {k, r};
+    }
+    for (int r = 0; r < kVectors; ++r)
+      if (readBehind >> r & 1)
+        read.back().push_back(content[r]);
+    return read;
+  };
+  std::vector<char> placed(run.size());
+  bool right = order.size() == run.size() && readBy(run, given) == readBy(ours, order);
+  size_t oldest = 0;
+  for (int k : order) {
+    while (oldest < run.size() && placed[oldest])
+      ++oldest;
+    for (int j = oldest; j < k; ++j)
+      right &= placed[j] || !staysBehind(run[k], run[j]);
+    right &= !placed[k];
+    placed[k] = true;
+  }
+  if (!right)
+    throw std::logic_error("the machine instructions from '" + run[0].of->text + "' on, in an order that does not do "
+                           "their work");
 }
 
 } // namespace
 
-int64_t scheduleRun(const std::vector<RunInstruction> &run, int registers, const RunIssue &issue, RunUrgency &urgency,
-                    std::vector<int> &order) {
-  int n = run.size();
-  std::vector<int> waits(n);
-  std::vector<std::vector<Edge>> behind = dependences(run, registers, waits);
-  std::vector<int64_t> path = distances(run, behind, issue, urgency), readyAt(n, 0), starts(n);
-  Soonest<std::pair<int64_t, int>> pending;
-  for (int k = 0; k < n; ++k)
-    if (!waits[k])
-      pending.push({0, k});
-  Soonest<std::pair<int64_t, int>> ready[kRunSlots]; // (-path, position)
-  int64_t cycle = 0;
-  Core used(issue);
-  order.clear();
-  while ((int)order.size() < n) {
-    for (; !pending.empty() && pending.top().first <= cycle; pending.pop()) {
-      int k = pending.top().second;
-      ready[run[k].slot].push({-path[k], k});
-    }
-    // one that a cycle takes whole before one it does not
-    std::tuple<bool, int64_t, int> best;
-    int slot = -1;
-    bool any = false;
-    for (int s = 0; s < kRunSlots; ++s) {
-      if (ready[s].empty())
+std::vector<int> orderRun(std::vector<RunInstruction> &run, uint32_t readBehind, const CoreIssue &core,
+                          RunClock &clock) {
+  std::vector<int> given(run.size());
+  std::iota(given.begin(), given.end(), 0);
+  std::vector<int> best = given;
+  std::vector<RunInstruction> names = run;
+  RunClock behind = clock;
+  for (const RunInstruction &i : run)
+    behind.issue(i);
+  for (int times : {1, 2, 4})
+    for (bool farthest : {false, true}) {
+      std::vector<RunInstruction> renamed = run;
+      RunClock then = clock;
+      std::vector<int> order = Ordering(renamed, readBehind, core, times, farthest).order(then);
+      if (then.end() >= behind.end())
         continue;
-      any = true;
-      int left = used.room(s);
-      if (left <= 0)
-        continue;
-      auto [length, k] = ready[s].top();
-      std::tuple<bool, int64_t, int> here{run[k].microOps > left, length, k};
-      if (slot < 0 || here < best)
-        best = here, slot = s;
+      best = std::move(order);
+      names = std::move(renamed);
+      behind = std::move(then);
     }
-    if (slot < 0) {
-      cycle = any ? cycle + 1 : std::max(cycle + 1, pending.top().first);
-      used.to(cycle);
-      continue;
-    }
-    int k = std::get<2>(best);
-    ready[slot].pop();
-    order.push_back(k);
-    int64_t first = starts[k] = cycle;
-    used.take(slot, run[k].microOps, run[k].serial, run[k].hold);
-    cycle = used.cycle;
-    for (const Edge &e : behind[k]) {
-      readyAt[e.to] = std::max(readyAt[e.to], e.cycles ? first + e.cycles : cycle);
-      if (!--waits[e.to])
-        pending.push({readyAt[e.to], e.to});
-    }
-  }
-  urgency.starts = std::move(starts);
-  return cycle + 1;
-}
-
-int64_t scheduleRegions(const std::vector<RunInstruction> &run, const std::vector<VectorConfig> &needs, const std::vector<int> &region,
-                        const std::vector<VectorConfig> &regions, int registers, const RunIssue &issue, RunUrgency &urgency,
-                        int sink, bool ownFirst, const VectorConfig &then, std::vector<int> &order, std::vector<VectorConfig> &set) {
-  int n = run.size(), R = regions.size();
-  std::vector<int> waits(n), of = region;
-  std::vector<std::vector<Edge>> behind = dependences(run, registers, waits);
-  std::vector<int64_t> path = distances(run, behind, issue, urgency), readyAt(n, 0), starts(n);
-  std::vector<VectorConfig> kinds;
-  std::vector<int> kind(n);
-  for (int k = 0; k < n; ++k) {
-    size_t c = 0;
-    for (; c < kinds.size(); ++c)
-      if (kinds[c].needs == needs[k].needs && (needs[k].needs == VectorConfig::kNothing ||
-          (kinds[c].length == needs[k].length && kinds[c].vtype == needs[k].vtype)))
-        break;
-    if (c == kinds.size())
-      kinds.push_back(needs[k]);
-    kind[k] = c;
-  }
-  const int K = kinds.size();
-  std::vector<std::vector<char>> fits(R, std::vector<char>(K));
-  for (int r = 0; r < R; ++r)
-    for (int c = 0; c < K; ++c)
-      fits[r][c] = kinds[c].under(regions[r]);
-  std::vector<std::set<int>> own(R); // what of each region's is not issued, but for what needs no configuration
-  for (int k = 0; k < n; ++k)
-    if (needs[k].needs != VectorConfig::kNothing)
-      own[of[k]].insert(k);
-  std::vector<std::set<std::pair<int64_t, int>>> ready(K * kRunSlots);
-  std::set<std::pair<int64_t, int>> pending;
-  for (int k = 0; k < n; ++k)
-    if (!waits[k])
-      pending.insert({0, k});
-  std::vector<char> open(K); // runs under what is set now
-  VectorConfig now = regions[0];
-  int at = 0;
-  auto look = [&] {
-    for (int c = 0; c < K; ++c)
-      open[c] = kinds[c].under(now);
-  };
-  look();
-  order.clear(), set.clear();
-  int64_t cycle = 0;
-  Core used(issue);
-  auto configure = [&](VectorConfig to) {
-    to.needs = VectorConfig::kAll;
-    set.push_back(now = to);
-    order.push_back(-(int)set.size());
-    if (issue.vset) {
-      cycle += issue.vset + (used.all >= issue.width);
-      used.to(cycle);
-    } else {
-      used.take(kVset, 1, false, 1);
-      cycle = used.cycle;
-    }
-    look();
-  };
-  for (int done = 0; done < n;) {
-    for (; !pending.empty() && pending.begin()->first <= cycle; pending.erase(pending.begin())) {
-      int k = pending.begin()->second;
-      ready[kind[k] * kRunSlots + run[k].slot].insert({-path[k], k});
-    }
-    // on to the next region with something of its own, once this one has nothing left
-    while (at + 1 < R && own[at].empty()) {
-      ++at;
-      if (own[at].empty())
-        continue;
-      bool runs = std::all_of(own[at].begin(), own[at].end(), [&](int k) { return open[kind[k]]; });
-      if (!runs)
-        configure(regions[at]);
-    }
-    for (; !pending.empty() && pending.begin()->first <= cycle; pending.erase(pending.begin())) {
-      int k = pending.begin()->second;
-      ready[kind[k] * kRunSlots + run[k].slot].insert({-path[k], k});
-    }
-    std::tuple<bool, bool, int64_t, int> best;
-    int bucket = -1;
-    bool any = false;
-    for (int c = 0; c < K; ++c)
-      for (int s = 0; s < kRunSlots && open[c]; ++s) {
-        auto &those = ready[c * kRunSlots + s];
-        if (those.empty())
-          continue;
-        any = true;
-        int left = used.room(s), looked = 0;
-        if (left <= 0)
-          continue;
-        for (auto [length, k] : those) {
-          bool mine = !ownFirst || needs[k].needs == VectorConfig::kNothing || of[k] <= at;
-          std::tuple<bool, bool, int64_t, int> here{run[k].microOps > left, !mine, length, k};
-          if (bucket < 0 || here < best)
-            best = here, bucket = c * kRunSlots + s;
-          if (mine || ++looked > 24)
-            break;
-        }
-      }
-    if (bucket < 0) {
-      // the region's own that are far from ready go to a later region that runs them
-      if (sink >= 0 && !own[at].empty() && !any) {
-        int64_t soonest = INT64_MAX;
-        for (int k : own[at])
-          if (!waits[k])
-            soonest = std::min(soonest, readyAt[k]);
-        if (soonest > cycle + sink) {
-          std::vector<std::pair<int, int>> to;
-          for (int k : own[at]) {
-            int r = at + 1;
-            while (r < R && r < at + 12 && (own[r].empty() || !fits[r][kind[k]]))
-              ++r;
-            if (r == R || r == at + 12)
-              break;
-            to.push_back({k, r});
-          }
-          if (to.size() == own[at].size()) {
-            for (auto [k, r] : to)
-              own[at].erase(k), own[r].insert(k), of[k] = r;
-            continue;
-          }
-        }
-      }
-      if (!any && pending.empty()) { // only what another configuration runs
-        int other = -1;
-        for (int c = 0; c < K; ++c)
-          for (int s = 0; s < kRunSlots; ++s)
-            if (auto &those = ready[c * kRunSlots + s]; !those.empty() && (other < 0 || those.begin()->first < -path[other]))
-              other = those.begin()->second;
-        if (other < 0)
-          return INT64_MAX;
-        VectorConfig to = needs[other];
-        if (to.vtype & 0x40)
-          to.vtype &= ~0x80;
-        configure(to);
-        continue;
-      }
-      cycle = any || pending.empty() ? cycle + 1 : std::max(cycle + 1, pending.begin()->first);
-      used.to(cycle);
-      continue;
-    }
-    int k = std::get<3>(best), slot = run[k].slot;
-    ready[bucket].erase({-path[k], k});
-    if (needs[k].needs != VectorConfig::kNothing)
-      own[of[k]].erase(k);
-    order.push_back(k);
-    ++done;
-    int64_t first = starts[k] = cycle;
-    used.take(slot, run[k].microOps, run[k].serial, run[k].hold);
-    cycle = used.cycle;
-    for (const Edge &e : behind[k]) {
-      readyAt[e.to] = std::max(readyAt[e.to], e.cycles ? first + e.cycles : cycle);
-      if (!--waits[e.to])
-        pending.insert({readyAt[e.to], e.to});
-    }
-  }
-  if (!then.under(now))
-    configure(then);
-  urgency.starts = std::move(starts);
-  return cycle + 1;
-}
-
-bool giveRegistersAgain(const std::vector<RunInstruction> &run, const std::vector<int> &pool,
-                        const std::vector<char> &made, const std::vector<char> &liveAfter, RunNames &names,
-                        std::set<int> *without) {
-  // A value in a register, from the instruction that defines it to its last use; `bound` to that register when it comes
-  // from before the run or goes on after it.
-  struct Range {
-    int reg, first, last;
-    bool bound;
-  };
-  int n = run.size(), registers = made.size();
-  std::vector<Range> ranges;
-  std::vector<int> now(registers, -1), place(registers, -1); // register -> its range so far; its place in the pool
-  for (size_t p = 0; p < pool.size(); ++p)
-    place[pool[p]] = p;
-  auto given = [&](int r) { return place[r] >= 0 || made[r]; };
-  auto begin = [&](int r, int first, int last, bool bound) {
-    now[r] = ranges.size();
-    ranges.push_back({r, first, last, bound});
-  };
-  std::vector<std::vector<std::pair<int, int>>> defines(n), reads(n); // (register, range)
-  for (int k = 0; k < n; ++k) {
-    for (int r : run[k].uses) {
-      if (!given(r))
-        continue;
-      if (now[r] < 0)
-        begin(r, -1, k, true);
-      ranges[now[r]].last = k;
-      reads[k].push_back({r, now[r]});
-    }
-    for (size_t d = 0; d < run[k].defs.size(); ++d) {
-      int r = run[k].defs[d];
-      if (!given(r) || std::find(run[k].defs.begin(), run[k].defs.begin() + d, r) != run[k].defs.begin() + d)
-        continue;
-      begin(r, k, k, false);
-      defines[k].push_back({r, now[r]});
-    }
-  }
-  for (int r : pool) {
-    if (!liveAfter[r])
-      continue;
-    if (now[r] < 0)
-      begin(r, -1, n, true);
-    ranges[now[r]].last = n;
-    ranges[now[r]].bound = true;
-  }
-  std::vector<std::vector<std::pair<int, int>>> bound(pool.size());
-  for (const Range &g : ranges)
-    if (g.bound && place[g.reg] >= 0)
-      bound[place[g.reg]].push_back({g.first, g.last});
-  for (auto &those : bound)
-    std::sort(those.begin(), those.end());
-  std::vector<int> held(pool.size(), -2); // where the last range given it ends, in half instructions
-  bool found = true;
-  std::vector<std::pair<int, int>> standing; // values made that were given a register: (last use, name)
-  for (Range &g : ranges) {
-    if (g.bound)
-      continue;
-    int best = -1, bestFree = 0;
-    for (size_t p = 0; p < pool.size(); ++p) {
-      if (held[p] > 2 * g.first || (best >= 0 && held[p] >= bestFree))
-        continue; // taken still, or free for less long than the best
-      auto next = std::upper_bound(bound[p].begin(), bound[p].end(), std::make_pair(g.first, n + 1));
-      int free = held[p];
-      if (next != bound[p].begin()) {
-        auto before = std::prev(next);
-        if (before->first == g.first)
-          continue;
-        free = std::max(free, 2 * before->second);
-      }
-      if (free > 2 * g.first || (next != bound[p].end() && next->first < g.last))
-        continue;
-      if (best < 0 || free < bestFree)
-        best = p, bestFree = free;
-    }
-    if (best < 0) {
-      if (!without)
-        return false;
-      found = false;
-      // the value made here, or those made that stand where this one would: their readers take what the run had
-      if (made[g.reg])
-        without->insert(g.reg);
-      else {
-        size_t had = without->size();
-        for (const auto &[last, r] : standing)
-          if (last >= g.first)
-            without->insert(r);
-        for (const bool near : {true, false}) // those made while it is live, or else any
-          if (without->size() == had)
-            for (const Range &m : ranges)
-              if (!m.bound && m.reg < registers && made[m.reg] && (!near || (m.first <= g.last && g.first <= m.last)))
-                without->insert(m.reg);
-      }
-      continue;
-    }
-    int was = g.reg;
-    if (without && made[was]) {
-      standing.erase(std::remove_if(standing.begin(), standing.end(), [&](auto &s) { return s.first < g.first; }),
-                     standing.end());
-      standing.push_back({g.last, was});
-    }
-    g.reg = pool[best];
-    held[best] = std::max(2 * g.last, 2 * g.first + 1); // a value nothing reads still takes it where it is defined
-  }
-  if (!found)
-    return false;
-  names.defs.assign(n, {});
-  names.uses.assign(n, {});
-  for (int k = 0; k < n; ++k) {
-    for (auto [r, g] : defines[k])
-      names.defs[k].push_back({r, ranges[g].reg});
-    for (auto [r, g] : reads[k])
-      names.uses[k].push_back({r, ranges[g].reg});
-  }
-  return true;
+  if (best != given)
+    prove(run, names, given, best, readBehind);
+  clock = std::move(behind);
+  run = std::move(names);
+  return best;
 }
 
 } // namespace pytorchsim

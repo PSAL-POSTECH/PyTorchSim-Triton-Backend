@@ -4,7 +4,8 @@ schedule_unit_instructions runs to place a module's instructions:
     places every unit op of the module together;
   - a constant-trip loop that drives a unit is unrolled, so its trips are placed with the rest of its block;
   - llc gives the placed order its registers with its own instruction schedulers off, and codegen/riscv/order_allocated.py
-   then orders what it allocated, spills and addresses included, for the core; the unit ops keep the order given here.
+   then orders what it allocated, spills and addresses included, for the core; what is kept there of the units' order
+   given here, allocated_units.py asks of the same declarations.
 Not here: a register cap lowered by a rebuild after llc spilled (the compile builds a kernel once).
 
 Design. The body (scheduler.py) names no unit. A unit is a declaration (units/<name>.py, scheduler.UNIT_FIELDS):
@@ -23,8 +24,9 @@ Design. The body (scheduler.py) names no unit. A unit is a declaration (units/<n
                         stalled pipeline holds, unitkit.stalling_line);
   cells                 the parts of its state each role uses, one op at a time (a FIFO's two ends:
                         unitkit.FIFO_CELLS); a unit that declares none is one cell, its ops in program order;
-  optional: results_may_stay, state_faults, forgotten, and the unit's rates (a capacity a cycle the ops of a
-                        cycle share, by the amount each uses: capacity.py) -- scheduler.UNIT_OPTIONAL.
+  optional: results_may_stay, state_faults, forgotten, the unit's rates (a capacity a cycle the ops of a
+                        cycle share, by the amount each uses: capacity.py), and the slots of the core's vector ALU its
+                        instructions take beside it -- scheduler.UNIT_OPTIONAL.
 Principle: two ops keep their order when one reads the other's result or both touch one resource -- a buffer, a cell of
 a unit, a semaphore, a runtime record -- in ways that do not commute (order.py); a pop also follows the pushes whose
 data it takes, as the Steps pair them. So work that shares nothing with a load passes its wait. No unit is asked to

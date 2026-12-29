@@ -43,6 +43,7 @@ import os
 from .....contract.stop import Reason, Refusal
 from .....dialect.pytorchsim import native
 from .encoding import FIELDS, Encoding, decoded, encoding, find, name_of, values_of
+from . import fuse_products, pack_conversions, split_groups
 from .order import SEMAPHORE, STATE_CELL, UNIT, Effects, graph, in_flight_conflicts, merged
 
 LOG = logging.getLogger(__name__)
@@ -61,7 +62,8 @@ amounts, registers and the order placed), to be read offline. Diagnostic only: i
 # ---- the core's timing model ---------------------------------------------------------------------------------
 # One table for every constant of the clock the scheduler keeps. "value": the literal the scheduler uses. These
 # literals are NOT measured: the clock only ranks orders, it times nothing the simulator reports. "machine": the
-# attribute of the machine description that states the value (no literal: the machine always states it).
+# attribute of the machine description that states the value (no literal: the machine always states it). "gem5": the
+# key of its gem5 block, or the keys whose sum the value is.
 CORE = {
     "vector_op":        {"value": 1.0,  "doc": "clock steps of an op with a vector result, or a vector store"},
     "scalar_op":        {"value": 0.25, "doc": "clock steps of any other ordinary op"},
@@ -128,7 +130,7 @@ for _stem, _names in {
                 "arith.shli", "arith.shrsi", "arith.shrui", "math.absf", "math.absi", "math.copysign"),
         "compare": ("arith.cmpf", "arith.cmpi", "arith.select"),
         "move": ("vector.broadcast", "vector.splat"),
-        "mul": ("arith.mulf", "arith.muli", "math.fma", "vector.fma", "math.sqrt"),
+        "mul": ("arith.mulf", "arith.muli", "math.fma", "vector.fma", "math.sqrt", fuse_products.MACC),
         "div": ("arith.divf", "arith.divsi", "arith.divui", "arith.remf", "arith.remsi", "arith.remui",
                 "arith.ceildivsi", "arith.floordivsi"),
         "reduce": ("vector.reduction", "vector.multi_reduction"),
@@ -141,14 +143,17 @@ for _stem, _names in {
 # ops that move no data (a register reinterpreted, a shape renamed): no instruction, so no latency, no issue slot and
 # no vector configuration of their own
 UNDEFINED = {"llvm.mlir.poison", "llvm.mlir.undef", "ub.poison"}     # a value of no content: it holds no register
-NO_INSTRUCTION = {"arith.bitcast", "vector.shape_cast", "arith.constant"} | UNDEFINED
+NO_INSTRUCTION = {"arith.bitcast", "vector.bitcast", "vector.shape_cast", "arith.constant"} | UNDEFINED
 
 
 # ---- the in-order issue clock beyond the width: gem5's micro-ops and the vsetvli's stall -----------------------
 # Micro-ops: gem5's RVV cracks a vector instruction into one micro-op per register of its register group; each is an
 # instruction of the core's issue (a slot of the width), a vector ALU one also one of the VALU slots of its cycle
 # (gem5.vpu_valu_slots, vliw_pool's MinorVALUs), a vector load or store one also one of the LSQ's requests
-# (lsq_request_entries). A unit's (VCIX) instruction is one instruction.
+# (lsq_request_entries). A unit's (VCIX) instruction is one instruction; the one that gives the core's vector ALU work
+# beside its unit (UNIT_OPTIONAL "slots") takes the VALU slots of as many micro-ops, its unit gets it with the last. A
+# widening multiply-accumulate (bf16.macc) is one micro-op per register of its f32 result, under the vector
+# configuration of its bf16 factors.
 # A vtype change: gem5 applies a vset whose new vtype and vl decode resolves (vsetivli; vsetvli with rs1 = x0) at
 # decode, and a vector instruction after it issues no earlier than the next cycle plus MinorCPU's vsetStallCycles
 # (execute.cc: vectorIssueFrom = the vset's issue cycle + 1 + vsetStallCycles). The clock takes the vsetvli as one
@@ -378,8 +383,17 @@ UNIT_OPTIONAL["cells"] = (
     "a pop stays behind the push whose data it takes is its Step's `src`, whatever the cells. A split is a claim of "
     "the declaration: any order that keeps the cells' orders, the pairs, the limits and every op's bind, with no "
     "fault, gives every pop the same data. Absent: one cell for every role, so the unit's ops keep program order")
+UNIT_OPTIONAL["slots"] = (
+    "{Encoding: key}: the unit's instructions that take slots of the core's vector ALU (VALU_KEY) beside the unit, and "
+    "the coprocessor-block key that states how many for each register the instruction writes, or reads when it writes "
+    "none. One with no entry, or whose key the machine does not state, takes a slot of the issue width alone")
+UNIT_OPTIONAL["starts"] = (
+    "f(op, role, c) -> {part: (cycles, ahead)}: the parts of the unit (hashables) the op takes to start, beside what "
+    "its Step holds: each starts nothing else for `cycles` (0: nor before the op), and the op may be issued `ahead` "
+    "cycles before it is free. Read by the order behind llc (allocated_units), whose clock knows what the core issues "
+    "in each cycle, and by no placement. Absent: none")
 _OPTIONAL_DEFAULT = {"results_may_stay": False, "state_faults": False, "forgotten": None, "rates": None,
-                     "ordering": None, "cells": None}
+                     "ordering": None, "cells": None, "slots": {}, "starts": None}
 
 # What a Step (the value of a unit's "step") may state; a key it leaves out takes the default here.
 STEP_KEYS = {
@@ -446,6 +460,9 @@ def declare_unit(unit):
     if bad:
         raise ValueError("generic_sched: unit %r: an encoding is an Encoding (encoding.encoding), not %r"
                          % (name, bad[0]))
+    stray = [e for e in unit.get("slots", ()) if not any(e.within(x) for x in unit["encodings"])]
+    if stray:
+        raise ValueError("generic_sched: unit %r: slots of %s, which is not within its encodings" % (name, stray[0]))
     for other in UNITS.values():
         both = sorted(str(a) for a in unit["encodings"] for b in other["encodings"] if a.overlaps(b))
         if both:
@@ -898,7 +915,7 @@ def _fact(f):
 
 class Sched:
     # Fixed limits of the search (implementation limits, not timing values): the most ops a loop's unrolled body
-    # may hold, the most a pop-first loop's lag is of its trips (trips // KEEP_DIV).
+    # may hold (a longer loop is unrolled in part), the most a pop-first loop's lag is of its trips (trips // KEEP_DIV).
     UNROLL_MAX = 6000
     KEEP_DIV = 4
 
@@ -996,9 +1013,10 @@ class Sched:
 
     @_fact
     def no_instruction(self, op):
-        """Whether `op` is no instruction of the core: it moves no data (NO_INSTRUCTION), or all it does is begin or
-        end buffers' lives, name a buffer, or act on semaphores, transfers in flight and runtime records."""
-        if op.name in NO_INSTRUCTION:
+        """Whether `op` is no instruction of the core: it moves no data (NO_INSTRUCTION, split_groups.same_registers), or
+        all it does is begin or end buffers' lives, name a buffer, or act on semaphores, transfers in flight and
+        runtime records."""
+        if op.name in NO_INSTRUCTION or split_groups.same_registers(op):
             return True
         return not len(op.regions) and self.effects.whole(op).quiet
 
@@ -1073,11 +1091,13 @@ class Sched:
 
     @_fact
     def vtype(self, op):
-        if op.name in NO_INSTRUCTION:
+        if op.name in NO_INSTRUCTION or split_groups.same_registers(op):
             return None         # it moves no data: it asks no vector configuration
         vals = [r.type for r in op.results]
         if op.name == "vector.transfer_write":
             vals.append(op.operands[0].type)
+        elif op.name == fuse_products.MACC:
+            vals = [op.operands[1].type]
         for t in vals:
             v = self.vec(t)
             if v and v[0] > 1:
@@ -1095,11 +1115,10 @@ class Sched:
         """In-order issue (issue_width stated): `k` micro-ops of class `cls` ("vmem", "valu", or any other) issued
         in turn, each at the clock's cycle or at the first later cycle with a slot of the width left (and, for a
         vector load or store, one of lsq_request_entries; for a vector ALU one, one of the VALU slots: issue_model).
-        Returns the cycle the first issues in; the cycle of the last is st.cyc. The clock is then that cycle plus
-        the share of the width used so far."""
+        Returns the cycle the last issues in, st.cyc: a unit gets its instruction then, and a result counts from it. The
+        clock is then that cycle plus the share of the width used so far."""
         import math
         lim = self.vmem if cls == "vmem" else self.valu if cls == "valu" else None
-        first = None
         for _ in range(k):
             c = math.floor(st.t + 1e-9)
             if c > st.cyc:
@@ -1113,8 +1132,7 @@ class Sched:
             st.used += 1
             st.cls[cls] = st.cls.get(cls, 0) + 1
             st.t = st.cyc + st.used / self.width
-            first = st.cyc if first is None else first
-        return first
+        return st.cyc
 
     def take_port(self, st, load, k):
         """In-order issue with the scratchpad's ports stated (issue_model "spad_ports"): the `k` micro-ops of a
@@ -1145,7 +1163,7 @@ class Sched:
     def micro_ops(self, op):
         """The micro-ops an ordinary vector op issues as (gem5's cracking): the registers of its value, or of the
         value a store writes (vtype's); 1 for any other op."""
-        vt = self.vtype(op)
+        vt = self.vec(op.results[0].type) if op.name == fuse_products.MACC else self.vtype(op)
         return vt[1] if vt else 1
 
     def vset_before(self, op, st):
@@ -1196,14 +1214,26 @@ class Sched:
             return "vmem"
         return "valu" if any(self.vec(r.type) for r in op.results) else "op"
 
+    @_fact
+    def issued_as(self, op):
+        """The issue class and the micro-ops of an op's instruction: a unit's takes the vector ALU slots its unit
+        states (UNIT_OPTIONAL "slots"), else one slot of the width."""
+        unit = role_of(op) or pure_role(op)
+        if not unit:
+            return self.slot_class(op), self.micro_ops(op)
+        slots = UNITS[unit[0]]["slots"]
+        key = next((slots[e] for e in slots if any(i.within(e) for i in instructions_of(op))), None)
+        k = self.ctx.key(key, 0) * self.ctx.register_group([*op.results, *op.operands][0]) if key else 0
+        return ("valu", k) if k else ("unit", 1)
+
     def cost(self, op):
         if self.width:
             # its issue alone: its micro-ops at the rate its class issues them (take_slot)
             if self.no_instruction(op):
                 return 0.0
-            if role_of(op) or pure_role(op) or len(op.regions):
+            if len(op.regions):
                 return 1.0 / self.width
-            cls, k = self.slot_class(op), self.micro_ops(op)
+            cls, k = self.issued_as(op)
             lim = self.mem_rate(op.name in LOADS) if cls == "vmem" else self.valu if cls == "valu" else None
             return k / min(self.width, lim or self.width)
         if op.name == "arith.constant":
@@ -1421,8 +1451,7 @@ class Sched:
         on_step(i, op, r, stp) sees each of them (regions' ops get tok None and are not shown)."""
         for i, o in enumerate(ops):
             if len(o.regions):
-                trips = (self.u.trip_count(o) or 1) if o.name == "affine.for" else 1
-                for _ in range(trips):
+                for _ in range(self.u.trip_count(o) or 1):
                     before = (dict(states), dict(held) if held is not None else None)
                     for region in o.regions:
                         for b in region.blocks:
@@ -1470,7 +1499,7 @@ class Sched:
             if kind == "push":
                 at = st.t
                 if self.width:
-                    at = self.take_slot(st, "unit")
+                    at = self.take_slot(st, *self.issued_as(op))
                 else:
                     st.t += self.core["push"]
                 base = st.t
@@ -1485,7 +1514,7 @@ class Sched:
             elif kind == "sync":
                 at = st.t
                 if self.width:
-                    at = self.take_slot(st, "unit")
+                    at = self.take_slot(st, *self.issued_as(op))
                 else:
                     st.t += self.core["sync"]
                 end = self.take_rates(unit, stp, st, at)
@@ -1512,7 +1541,7 @@ class Sched:
                 self.unit_free(unit, st, stp)
                 at = st.t
                 if self.width:
-                    at = self.take_slot(st, "unit")
+                    at = self.take_slot(st, *self.issued_as(op))
                 else:
                     st.t += self.core["pop"]
                 end = self.take_rates(unit, stp, st, at)
@@ -1553,17 +1582,15 @@ class Sched:
         if self.width:
             if self.no_instruction(op):
                 st.last = st.t
-            elif pr:
-                st.last = self.take_slot(st, "unit")     # a unit's instruction: one, on no VALU slot
             else:
-                # its micro-ops in turn; its result (a load's value, its class's latency) counts from the last
-                cls = self.slot_class(op)
+                # its micro-ops in turn; its result (a load's value, its class's or its unit's delay) counts from
+                # the last
+                cls, k = self.issued_as(op)
                 if cls == "vmem" and self.ports:
-                    served = self.take_port(st, op.name in LOADS, self.micro_ops(op))
+                    served = self.take_port(st, op.name in LOADS, k)
                     st.last = served if op.name in LOADS else st.cyc
                 else:
-                    self.take_slot(st, cls, self.micro_ops(op))
-                    st.last = st.cyc
+                    st.last = self.take_slot(st, cls, k)
         else:
             st.last = st.t
             st.t += self.cost(op)
@@ -1590,11 +1617,11 @@ class Sched:
             out["async"] = True
         return out
 
-    def async_latency(self, op):
-        """Cycles from an async op's issue to its dependents, alone: its time on its unit's rates, then its delay."""
+    def async_times(self, op):
+        """(an async op's unit, the cycles it takes of the unit's rates, its delay from their end to its dependents)."""
         r = async_role(op)
         stp = self.alone(op, r)
-        return max([a / c for _, c, a in self.held_rates(r[0], stp)] + [0.0]) + stp["delay"]
+        return r[0], max([a / c for _, c, a in self.held_rates(r[0], stp)] + [0.0]), stp["delay"]
 
     def unit_free(self, unit, st, stp):
         """Wait until `unit` can take the op whose Step is `stp`: each rate it takes (its `use`, its interval's port)
@@ -1615,30 +1642,45 @@ class Sched:
             self.advance(o, st)
 
     # ---- unrolling ----------------------------------------------------------------------------
+    def unrolled_ops(self, loop):
+        """The ops `loop` holds unrolled whole (UNROLL_MAX), 0 when its trips are not known. One that carries a sum
+        through a unit counts at the widest group: lower_math.carried_lmul gives it more trips for the same elements,
+        each on what the vector ALU takes in a cycle."""
+        ops, widest = self.u.walk(loop), self.max_group
+        carried = max((self.group_regs((self.vec(r.type) or (0, 0))[1]) for r in loop.results), default=0)
+        narrowed = carried == split_groups.arithmetic_group(self.issue) and any(role_of(o) for o in ops)
+        return (self.u.trip_count(loop) or 0) * len(ops) * (carried if narrowed else widest) // widest
+
     def unroll_all(self, module):
         """Every constant-trip affine.for of a function that drives a unit, whose ops are the block's then, placed
         with the rest instead of standing as one region in it -- innermost first, replaced by its trips: one that
-        holds a unit's instruction, and one that holds none when all its ops touch is buffers they name (order.py):
-        one that signals or waits on a semaphore or records a runtime attribute stays, as the loops of the kernel's
-        transfers do (schedule_unit_instructions._open_single_trips)."""
+        holds a unit's instruction (a conversion pack_conversions gives a unit is one), and one that holds none when
+        all its ops touch is buffers they name (order.py): one that signals or waits on a semaphore or records a
+        runtime attribute stays, as the loops of the kernel's transfers do
+        (schedule_unit_instructions._open_single_trips). An innermost one too long for that is unrolled in part."""
         u = self.u
         n = 0
 
         def unit(x):
-            return role_of(x) or pure_of(x)
+            return role_of(x) or pure_of(x) or pack_conversions.is_converted(x, PURE)
 
         def plain(o):
             t = self.effects.touches(o)
             return t.unknown is None and not t.keyed
 
         def fits(o):
-            return (u.trip_count(o) or 0) > 0 and u.trip_count(o) * len(u.walk(o)) <= self.UNROLL_MAX
+            return 0 < self.unrolled_ops(o) <= self.UNROLL_MAX
+
+        def opens(o):
+            return not self.is_kept(o) and (any(unit(x) for x in u.walk(o)) or plain(o))
+
+        def loops():
+            return [o for f in driven for o in u.walk(f) if o.name == "affine.for"]
         driven = [f for f in u.walk(module.operation) if f.name == "func.func" and any(unit(x) for x in u.walk(f))]
         while True:
             inner, around = [], set()       # around: the ops a loop of `inner` is under
-            for o in reversed([o for f in driven for o in u.walk(f) if o.name == "affine.for"]):
-                if (o in around or self.is_kept(o) or not fits(o)
-                        or not (any(unit(x) for x in u.walk(o)) or plain(o))):
+            for o in reversed(loops()):
+                if o in around or not fits(o) or not opens(o):
                     continue
                 inner.append(o)
                 up = o.parent
@@ -1646,7 +1688,8 @@ class Sched:
                     around.add(getattr(up, "operation", up))
                     up = up.parent
             if not inner:
-                return n
+                innermost = [o for o in loops() if not any(x.name == "affine.for" for x in u.walk(o) if x != o)]
+                return n + sum(self.unroll_in_part(o) for o in innermost if opens(o))
             for loop in reversed(inner):
                 self.unroll(loop)
                 n += 1
@@ -1906,7 +1949,7 @@ class Sched:
         # iterations, so pushes keep their order and pops keep theirs.
         push_first = max(pushes) < min(pops)
         vts = {self.vtype(o) for o in ops} - {None}
-        too_big = trips * len(u.walk(loop)) > self.UNROLL_MAX
+        too_big = self.unrolled_ops(loop) > self.UNROLL_MAX
         from . import critical
         if (not too_big and self.policy == "critical"
                 and critical.settings(self.subtarget.critical_scheduler)["unit_loops_unrolled"]):
@@ -2276,7 +2319,7 @@ class Sched:
                     sm.append(now)
             for i, o in enumerate(ops):
                 if len(o.regions):
-                    trips = (u.trip_count(o) or 1) if o.name == "affine.for" else 1
+                    trips = u.trip_count(o) or 1
                     last_state = None
                     for t_ in range(trips):
                         path.append("%s#%d%s trip %d of %d entered holding %s" % (o.name, i, " carried" if "pytorchsim.unit_carried" in o.attributes else " kept" if self.KEPT in o.attributes else "", t_, trips, {self.label(*k_): v_ for k_, v_ in held.items()}))
@@ -2510,6 +2553,30 @@ class Sched:
             r.replace_all_uses_with(f)
         loop.erase()
 
+    def unroll_in_part(self, loop):
+        """`loop` with as many of its trips in one as UNROLL_MAX allows, a divisor of them all; whether that is more than
+        one."""
+        ir, u = self.ir, self.u
+        trips, held = u.trip_count(loop) or 0, self.unrolled_ops(loop)
+        factor = max((f for f in range(2, trips) if trips % f == 0 and held * f <= self.UNROLL_MAX * trips), default=1)
+        body, step = loop.regions[0].blocks[0], u.loop_bounds(loop)[2]
+        *ops, term = [o.operation for o in body.operations]
+        iv, carried = body.arguments[0], list(body.arguments[1:])
+        yielded = values = list(term.operands)
+        ip = ir.InsertionPoint(term)
+        with ip, loop.location:
+            for k in range(1, factor):
+                later = ir.AffineMap.get(1, 0, [ir.AffineExpr.get_dim(0) + k * step])
+                at = ir.Operation.create("affine.apply", results=[ir.IndexType.get()], operands=[iv],
+                                         attributes={"map": ir.AffineMapAttr.get(later)}).results[0]
+                m = {iv: at, **dict(zip(carried, values))}
+                u.clone_ops(ops, m, ip)
+                values = [m.get(v, v) for v in yielded]
+        for i, v in enumerate(values):
+            term.operands[i] = v
+        loop.attributes["step"] = ir.IntegerAttr.get(ir.IndexType.get(), step * factor)
+        return factor > 1
+
     # ---- dependencies -------------------------------------------------------------------------
     def affine_eval(self, e, dims, syms):
         ir = self.ir
@@ -2555,11 +2622,11 @@ class Sched:
         return base, idx, shape[0], writes
 
     def unknown_trips(self, op):
-        """The units `op`, a region op, drives in a loop whose trips are not a constant (or under any region op that is
-        no affine.for): the walk of the unit's state (run_unit_ops) takes such a loop as one trip."""
+        """The units `op`, a region op, drives in a loop whose trips are not a constant, or under a region op that is no
+        counted loop: the walk of the unit's state (run_unit_ops) takes such an op as one trip."""
         out = set()
         for x in [op] + self.u.walk(op):
-            if len(x.regions) and not (x.name == "affine.for" and self.u.trip_count(x) is not None):
+            if len(x.regions) and self.u.trip_count(x) is None:
                 out.update(role_of(y)[0] for y in self.u.walk(x) if role_of(y))
         return out
 
@@ -2663,20 +2730,21 @@ class Sched:
         n = len(ops)
         unit_ops = [i for i in range(n) if not len(ops[i].regions) and self.drives_unit(ops[i])]
         role = {i: role_of(ops[i]) for i in unit_ops}
-        # Program order from the state the units are in now (the live state the ops are placed from): each unit
-        # op's Step -- what it adds / takes (amt), the results it makes, its bind (kept by every order below).
-        live = dict(self.ustate)
-        ref, _ = self.program_order(ops, live)
-        refs = [(live, ref)]        # program order's Steps from each state the block is entered in, the live one first
+        # Program order from the state the block is first entered in, by the walk of the function (by the clock, which
+        # takes a kernel's loop as one trip, where no walk knows the block): each unit op's Step -- what it adds /
+        # takes (amt), the results it makes, its bind (kept by every order below).
+        entry_min, entry_max = self.entries.get(block, (None, None))
+        starts = self.entry_sm.get(block) if entry_min is not None else None
+        first = dict(starts[0] if starts else self.ustate)
+        ref, _ = self.program_order(ops, first)
+        refs = [(first, ref)]       # program order's Steps from each state the block is entered in, the first one first
         amt = {i: self.deltas(role[i], ref[i]) for i in ref}
         made = {i: ref[i]["made"] for i in ref}
         for i in unit_ops:
             if role[i] and role[i][1] == "push":
                 role[i] = (role[i][0], "push", bool(ref[i]["parts"]))
-        entry_min, entry_max = self.entries.get(block, (None, None))
-        starts = self.entry_sm.get(block) if entry_min is not None else None
         if starts:
-            refs += [(st_, self.program_order(ops, st_)[0]) for st_ in starts if st_ != live]
+            refs += [(st_, self.program_order(ops, st_)[0]) for st_ in starts if st_ != first]
         else:
             # not known (no walk of the function): the block needs the units to hold at least what its own pops take
             # beyond its pushes -- the running levels are raised to it -- and pairs from the live state, not exactly
@@ -2687,7 +2755,7 @@ class Sched:
                     low[(u_, h_)] = min(low.get((u_, h_), 0), run_[(u_, h_)])
             for k_, v_ in low.items():
                 self.unit_now[k_] = max(self.unit_now.get(k_, 0), -v_)
-            starts = [live]
+            starts = [first]
         # Which push a pop's results come from, from the state machines over EVERY state the block is
         # entered with (entry_states walked the function), not from where ops stand.
         walks = [next(steps for s_, steps in refs if s_ == st_) for st_ in starts]
@@ -2696,7 +2764,8 @@ class Sched:
         # A unit one of the block's region ops drives an unknown number of times: its state behind that op is not
         # known, so its ops keep program order in the whole block.
         self.serial = frozenset(u_ for o in ops if len(o.regions) for u_ in self.unknown_trips(o))
-        g = graph(self.effects, ops, self.is_entry(block), self.unit_edges(role, ref, producer_of))
+        entry = self.is_entry(block)
+        g = graph(self.effects, ops, entry, self.unit_edges(role, ref, producer_of))
         self.graphs.append((block, ops, g))
         preds, reads = g.preds, g.reads
         for t in g.touch:
@@ -2729,7 +2798,7 @@ class Sched:
         # the order is critical.py's two stages: no cycle-by-cycle placement, no register cap, no comparison of
         # the order with program order on the clock.
         return self.place_critical(block, st, ops, term, dict(
-            graph=g, serial=self.serial, holdings=self.holdings(block, g), preds=preds, reads=reads,
+            graph=g, entry=entry, serial=self.serial, holdings=self.holdings(block, g), preds=preds, reads=reads,
             role=role, ref=ref, amt=amt, made=made, producer_of=producer_of,
             unpopped=unpopped, refs=refs, entry_max=entry_max, regs=regs, escapes=escapes, users=users,
             asyn=asyn, needs=needs, rlat=rlat, prog_peak=prog_peak, unit_ops=unit_ops, tick=tick))
@@ -2819,7 +2888,7 @@ class Sched:
             if noinst or region:
                 pass
             elif stp is not None:
-                cls = "unit"
+                cls, k = self.issued_as(o)
                 lat = 0 if (r and r[1] == "push") else max(ceil(stp["delay"]), use_cycles(unit, stp))
             elif ar:
                 cls = "op"
@@ -2843,7 +2912,7 @@ class Sched:
             m["const"][i] = noinst and bare and t.nothing and t.life is None
             m["cls"][i], m["mops"][i], m["lat"][i] = cls, k, lat
             m["role"][i], m["asyn"][i] = (r[0], r[1]) if r else None, ar
-            m["async_lat"][i] = ceil(self.async_latency(o)) if ar else 0
+            m["async_lat"][i] = ceil(sum(self.async_times(o)[1:])) if ar else 0
             m["push_delay"][i] = max(ceil(stp["delay"]), use_cycles(unit, stp)) if (r and r[1] == "push") else 0
             m["holds"][i] = [(k_, c_, a_) for k_, c_, a_ in held]
             m["ahead"][i] = int(stp["ahead"]) if (r and stp["interval"]) else 0
@@ -2854,7 +2923,7 @@ class Sched:
             m["regs"][i], m["escapes"][i] = f["regs"][i], f["escapes"][i]
             m["stands"][i] = self.constant_readers(o, f["users"][i], ops)
             m["regs_as_operand"][i] = (self.group_regs(self.vec(o.results[0].type)[1]) if m["stands"][i] else 0)
-            m["vector"][i] = bool(fields["vt"]) or f["regs"][i] > 0 or cls == "unit"
+            m["vector"][i] = bool(fields["vt"]) or f["regs"][i] > 0 or stp is not None
             for k_, v_ in fields.items():
                 m[k_][i] = v_
         keys = sorted({(a[0], a[1]) for i in amt for a in amt[i]})
@@ -2866,6 +2935,28 @@ class Sched:
                  on_demand={u_ for u_, d_ in UNITS.items() if d_["ordering"] == "on_demand"},
                  registers=int(self.core["vector_registers"]), widest_group=self.max_group)
         return m
+
+    def queue_first_loads(self, ops, m, b, sets):
+        """`b`, the model `m` of a function's first block as critical.py orders it, with the async ops that no work
+        stands ahead of queued: they begin together, on units idle until then, and each waits for those that the order
+        without queues puts ahead of it. (Behind work or a loop, what a unit still does is not known: an op counts
+        alone.)"""
+        import math
+        from . import critical
+        late, first, busy = [], {}, {}
+        ahead = m["boundary"].index(True) if True in m["boundary"] else len(ops)
+        for i, o in enumerate(ops[:ahead]):
+            late.append(any(late[p] or m["vector"][p] or m["settles"][p] for p in m["preds"][i]))
+            if m["asyn"][i] and not late[i]:
+                first[i] = self.async_times(o)
+        if len(first) < 2:
+            return b
+        for i in b.order(sets, [])["order"]:
+            if i in first:
+                unit, takes, delay = first[i]
+                busy[unit] = busy.get(unit, 0) + takes
+                m["async_lat"][i] = int(math.ceil(float(busy[unit] + delay) - 1e-9))
+        return critical.block(m)
 
     def unit_walk_edges(self, ops, order, role, refs, held0):
         """What the units' Steps say of `order` that its model does not hold: the block's unit ops issued in that
@@ -2940,6 +3031,8 @@ class Sched:
         tick = self.clock("block: setup", tick)
         extra, rounds, why, res = set(), 0, None, None
         try:
+            if f["entry"]:
+                b = self.queue_first_loads(ops, m, b, sets)
             while True:
                 res = b.order(sets, sorted(extra))
                 bad, _ = b.check(res["order"])
@@ -3105,10 +3198,9 @@ class Sched:
                          # the in-order issue clock: the op's slot class (None: a constant, which takes none) and an
                          # ordinary op's result latency (Sched.result_latency)
                          "slot": (None if self.no_instruction(ops[i]) or len(ops[i].regions) else
-                                  "unit" if role.get(i) or pure_role(ops[i]) else self.slot_class(ops[i])),
-                         # its micro-ops (Sched.micro_ops; a unit's instruction is one)
-                         "mops": (1 if role.get(i) or pure_role(ops[i]) or len(ops[i].regions)
-                                  else self.micro_ops(ops[i])),
+                                  self.issued_as(ops[i])[0]),
+                         # its micro-ops (Sched.issued_as)
+                         "mops": 1 if len(ops[i].regions) else self.issued_as(ops[i])[1],
                          "lat": self.result_latency(ops[i])} for i in range(n)],
                 # the in-order issue clock beyond the width (issue_model)
                 "issue": {"valu_slots": self.valu, "vset_cycles": self.vset_cycles,
@@ -3161,6 +3253,12 @@ class Sched:
         if self.policy != "program":
             self.carry_all(module)
         tick = self.clock("carrying", tick)
+        split = split_groups.run(module, self.vlen, self.issue)
+        tick = self.clock("splitting", tick)
+        fused = fuse_products.run(module, self.subtarget)
+        tick = self.clock("fusing", tick)
+        conversions = pack_conversions.run(module, self.vlen, self.issue, PURE)
+        tick = self.clock("conversions", tick)
         self.static_vtype_changes = self.count_vtype_changes(module)     # reported; decides nothing
         st = State()
         self.unit_now, self.ustate, self.bind_seen, self.entry_sm = {}, {}, None, {}
@@ -3206,7 +3304,9 @@ class Sched:
             # the placed order failed the check and program order was put back (why), or None
             "fell_back": fell_back, "policy": self.policy,
             "est_cycles": round(st.t, 1), "est_wait": round(st.wait, 1), "est_vset": st.nvset,
-            "peak_live_regs": st.peak, "unrolled": unrolled, "pipelined": list(self.piped),
+            "peak_live_regs": st.peak, "unrolled": unrolled, "pipelined": list(self.piped), "split": split,
+            "fused": fused,
+            "conversions": conversions,
             # the declarations as this run read them: the units it met an op of, and the core's timing model
             "units": {u_: {"budget": {res: self.budget(u_, res) for res in self.resources(u_)},
                            "push_sizes": {k[1]: v for k, v in self.push_sizes.items() if k[0] == u_},

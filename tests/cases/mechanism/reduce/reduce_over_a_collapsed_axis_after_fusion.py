@@ -1,8 +1,10 @@
 """A row mean and variance over an axis the linalg lowering split and collapsed back
 ([X, 2, 256] -> [X, 512]): fusion after layout must not fold the collapse through
-the reduce, which re-opens it as a fold over two axes vectorize cannot take.
+the reduce, which re-opens it as a fold over two axes.
 
-Stable Diffusion's group norm in its smallest form: a per-group bias read by `col // 256` splits the row, the sum folds it collapsed. Fusion folding the collapse through the reduce made it a fold over [1, 2], which vectorize refuses.
+Stable Diffusion's group norm in its smallest form: a per-group bias read by `col // 256` splits the row, the sum folds
+it collapsed. Fusion folding the collapse through the reduce made it a fold over [1, 2], which vectorize refused while
+it took one axis.
 """
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 

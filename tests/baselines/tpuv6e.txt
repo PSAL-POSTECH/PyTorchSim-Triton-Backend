@@ -112,6 +112,9 @@ PASS  tests/cases/mechanism/loops/loop_carried_part_read_ahead.py    1.52588e-05
 PASS  tests/cases/mechanism/loops/loop_carried_tile_read_then_loaded_anew.py 0
 PASS  tests/cases/mechanism/loops/loop_carried_tile_written_where_it_is_read.py 0 0
 PASS  tests/cases/mechanism/loops/loop_compute_trip_from_data_tog.py 1.90735e-06
+PASS  tests/cases/mechanism/loops/loop_decayed_state_added_at_the_last_pops.py 3.05176e-05
+PASS  tests/cases/mechanism/loops/loop_decayed_state_joins_its_dot.py 0
+PASS  tests/cases/mechanism/loops/loop_if_arm_reads_a_tile_made_before_it.py 0 0 0
 PASS  tests/cases/mechanism/loops/loop_if_compute_arms_by_data_tog.py not exercised -- this file pins the togcheck stage, which this run did not reach (--tog)
 PASS  tests/cases/mechanism/loops/loop_if_compute_arms_by_pid_tog.py not exercised -- this file pins the togcheck stage, which this run did not reach (--tog)
 PASS  tests/cases/mechanism/loops/loop_if_puts_a_row_in_every_row_in_one_arm.py 0  [1 UNIFORM]
@@ -218,6 +221,7 @@ PASS  tests/cases/mechanism/mask/mask_tog_dma_empty_in_every_work_item.py 0
 PASS  tests/cases/mechanism/mask/mask_tog_dma_starts_at_the_clamp_low.py not exercised -- this file pins the togcheck stage, which this run did not reach (--tog)
 PASS  tests/cases/mechanism/mask/mask_tog_dma_starts_at_the_corner_of_two_clamps.py not exercised -- this file pins the togcheck stage, which this run did not reach (--tog)
 PASS  tests/cases/mechanism/mask/mask_tog_low_beside_loops_from_zero.py not exercised -- this file pins the togcheck stage, which this run did not reach (--tog)
+PASS  tests/cases/mechanism/mask/mask_tog_one_condition_holds_in_no_work_item.py 0
 PASS  tests/cases/mechanism/mask/mask_tog_peeled_load_sized_across_its_loop.py not exercised -- this file pins the togcheck stage, which this run did not reach (--tog)
 PASS  tests/cases/mechanism/mask/mask_tog_peeled_load_sized_runtime_low.py 0
 PASS  tests/cases/mechanism/mask/mask_tog_piece_starts_at_the_clamp_low.py not exercised -- this file pins the togcheck stage, which this run did not reach (--tog)
@@ -271,8 +275,10 @@ PASS  tests/cases/mechanism/ops/ops_atan2_spills_at_lmul8.py         2.38419e-07
 PASS  tests/cases/mechanism/ops/ops_atan_on_the_eup.py               1.19209e-07
 PASS  tests/cases/mechanism/ops/ops_atomics_refused.py               refused by design -- atomics are not on this backend's path, and that is a decision rather than a low
 PASS  tests/cases/mechanism/ops/ops_bf16_convert_elementwise.py      0
+PASS  tests/cases/mechanism/ops/ops_bf16_every_code.py               0 0
 PASS  tests/cases/mechanism/ops/ops_bf16_matmul.py                   1.52588e-05
 PASS  tests/cases/mechanism/ops/ops_bf16_matmul_short_tiles.py       3.8147e-06
+PASS  tests/cases/mechanism/ops/ops_bf16_products_added.py           0 0
 PASS  tests/cases/mechanism/ops/ops_bf16_store_gemm.py               0.125
 PASS  tests/cases/mechanism/ops/ops_broadcast_copy_cut_to_numel.py   0  [1 UNIFORM]
 PASS  tests/cases/mechanism/ops/ops_cos_on_the_eup.py                5.96046e-08
@@ -286,9 +292,11 @@ PASS  tests/cases/mechanism/ops/ops_dot_3d.py                        0
 PASS  tests/cases/mechanism/ops/ops_dot_constexpr_k.py               0
 PASS  tests/cases/mechanism/ops/ops_dot_cut_to_numel.py              0.03125
 PASS  tests/cases/mechanism/ops/ops_dot_fp8_weights.py               0 0
+PASS  tests/cases/mechanism/ops/ops_dot_int8_product_added.py        0
 PASS  tests/cases/mechanism/ops/ops_dot_k_bound_fp8_weights.py       0
 PASS  tests/cases/mechanism/ops/ops_dot_k_bound_full_inputs.py       0 0
 PASS  tests/cases/mechanism/ops/ops_dot_k_bound_weights.py           0 0
+PASS  tests/cases/mechanism/ops/ops_dot_rounded_under_a_value_made_before_it.py 0  [1 UNIFORM]
 PASS  tests/cases/mechanism/ops/ops_dot_transposed_weights.py        0 0
 PASS  tests/cases/mechanism/ops/ops_dot_turned_for_a_row_reduce.py   0.0035063
 PASS  tests/cases/mechanism/ops/ops_erf_on_the_eup.py                4.39584e-07
@@ -333,6 +341,7 @@ PASS  tests/cases/mechanism/ops/ops_one_buffer_two_lane_axes.py      0
 PASS  tests/cases/mechanism/ops/ops_permute_inside_the_bank.py       0
 PASS  tests/cases/mechanism/ops/ops_quantize_int8_saturates.py       0
 PASS  tests/cases/mechanism/ops/ops_read_ahead_matmul.py             0
+PASS  tests/cases/mechanism/ops/ops_read_ahead_matmul_residual.py    0
 PASS  tests/cases/mechanism/ops/ops_reassoc_into_descriptor.py       0
 PASS  tests/cases/mechanism/ops/ops_reduce.py                        2.98023e-07 2.38419e-07  [2 UNIFORM]
 PASS  tests/cases/mechanism/ops/ops_reduce_broadcast.py              1.90735e-06 9.53674e-07
@@ -386,6 +395,7 @@ PASS  tests/cases/mechanism/ops/ops_xlu_all_gather_i64.py            not exercis
 PASS  tests/cases/mechanism/ops/ops_xlu_all_gather_i64_loaded_row.py 0  [1 UNIFORM]
 PASS  tests/cases/mechanism/ops/ops_xlu_all_gather_rows_longer_than_the_machine.py 0.00350618 9.53674e-07  [1 UNIFORM]
 PASS  tests/cases/mechanism/ops/ops_xlu_all_gather_tile.py           9.53674e-07
+PASS  tests/cases/mechanism/ops/ops_xlu_all_gather_units_in_turn.py  0  [1 UNIFORM]
 PASS  tests/cases/mechanism/ops/ops_xlu_broadcast_i64.py             0  [1 UNIFORM]
 PASS  tests/cases/mechanism/ops/ops_xlu_crossing_carried_row_longer_than_the_machine.py 3.05176e-05  [1 UNIFORM]
 PASS  tests/cases/mechanism/ops/ops_xlu_crossing_lane_axis_longer_than_the_machine.py not exercised -- this file pins the timing stage, which this run did not reach (--timing)
@@ -613,6 +623,7 @@ PASS  tests/cases/mechanism/tile/tile_collapse_outer_axes.py         0
 PASS  tests/cases/mechanism/tile/tile_deeper_than_one_per_lane.py    0
 PASS  tests/cases/mechanism/tile/tile_dropped_dim_broadcast.py       0
 PASS  tests/cases/mechanism/tile/tile_exp_feeds_rowsum_and_dot.py    1.49012e-07
+PASS  tests/cases/mechanism/tile/tile_exp_joined_and_summed.py       0.00012207 7.62939e-06
 PASS  tests/cases/mechanism/tile/tile_fill_lane_axis_tail.py         9.53674e-07
 PASS  tests/cases/mechanism/tile/tile_five_dim_collapsed_trace_dims.py not exercised -- this file pins the timing stage, which this run did not reach (--timing)
 PASS  tests/cases/mechanism/tile/tile_five_dim_one_lane_peel.py      2.98023e-07
@@ -620,11 +631,13 @@ PASS  tests/cases/mechanism/tile/tile_five_dim_peel_lane_inner.py    not exercis
 PASS  tests/cases/mechanism/tile/tile_gather_leaves_slots_at_each_trip.py  0
 PASS  tests/cases/mechanism/tile/tile_gather_on_lane_axis_deeper.py  0 0
 PASS  tests/cases/mechanism/tile/tile_gathered_vector_read_by_lapping_rows.py 2.86102e-06  [1 UNIFORM]
+PASS  tests/cases/mechanism/tile/tile_gemm_column_max_in_a_tile_loop.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_at_pop.py        0.0625
 PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_into_operand.py  0.015625
 PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_into_operand_static.py 0.015625
 PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_scale_of_the_program.py 3.8147e-06
 PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_shared_staging.py 0.25
+PASS  tests/cases/mechanism/tile/tile_gemm_few_rows_packed_at_pop.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_k_loop_masked_n.py        0.0078125
 PASS  tests/cases/mechanism/tile/tile_gemm_k_pair_and_lone_tile.py   7.15256e-07
 PASS  tests/cases/mechanism/tile/tile_gemm_k_pair_and_short_tile_int8.py 0
@@ -656,6 +669,7 @@ PASS  tests/cases/mechanism/tile/tile_matmul_reads_a_sibling_view.py 0
 PASS  tests/cases/mechanism/tile/tile_mean_of_two_layouts.py         1.19209e-07
 PASS  tests/cases/mechanism/tile/tile_one_bank_row_into_deeper_tile.py 0
 PASS  tests/cases/mechanism/tile/tile_one_bank_row_times_banked_tile.py 4.76837e-07
+PASS  tests/cases/mechanism/tile/tile_pairs_exchanged_in_one_loop.py 0 0 0 0
 PASS  tests/cases/mechanism/tile/tile_rank3_computed_row_inlane.py   9.53674e-07
 PASS  tests/cases/mechanism/tile/tile_rank3_row_inlane.py            0
 PASS  tests/cases/mechanism/tile/tile_rebank_longer_than_the_machine.py 0
@@ -667,6 +681,7 @@ PASS  tests/cases/mechanism/tile/tile_retile_div_rem.py              0
 PASS  tests/cases/mechanism/tile/tile_rope_head_axis_transposed_store.py 0
 PASS  tests/cases/mechanism/tile/tile_rope_interleaved_pair_index.py 0
 PASS  tests/cases/mechanism/tile/tile_row_read_as_two_dims.py        0.00616455  [1 UNIFORM]
+PASS  tests/cases/mechanism/tile/tile_row_value_repeated_and_joined.py 0 0.000244141
 PASS  tests/cases/mechanism/tile/tile_row_written_into_lane_last_tile.py 0
 PASS  tests/cases/mechanism/tile/tile_scatter_wrapped_rows_past_lanes.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_accumulated.py 0
@@ -683,6 +698,7 @@ PASS  tests/cases/mechanism/tile/tile_spad_over_budget.py            blocked on 
 PASS  tests/cases/mechanism/tile/tile_spad_unit_axis.py              9.15527e-05
 PASS  tests/cases/mechanism/tile/tile_split_join_offset_view_at_extent.py 0
 PASS  tests/cases/mechanism/tile/tile_split_second_half_stored.py    0
+PASS  tests/cases/mechanism/tile/tile_sums_rounded_behind_both_dots.py 0
 PASS  tests/cases/mechanism/tile/tile_transpose_longer_than_the_machine.py 0.000508342
 PASS  tests/cases/mechanism/tile/tile_transposed_ins_map.py          0.000152588
 PASS  tests/cases/mechanism/tile/tile_unit_axis_collapse_last_namer.py 1.43051e-06  [1 UNIFORM]
@@ -806,6 +822,7 @@ PASS  tests/cases/workloads/rope_scaled.py                           1.07288e-06
 PASS  tests/cases/workloads/rpa_decode_bf16.py                       0 0.00195312  [56 UNIFORM]
 PASS  tests/cases/workloads/rpa_decode_e4m3.py                       0 0.000976562  [56 UNIFORM]
 PASS  tests/cases/workloads/rpa_prefill_bf16.py                      0 0.015625  [6 UNIFORM]
+PASS  tests/cases/workloads/rpa_prefill_short_bf16.py                0 0.015625  [2 UNIFORM]
 PASS  tests/cases/workloads/rvq_nearest_code.py                      0 0  [1 UNIFORM]
 PASS  tests/cases/workloads/rwkv_token_shift.py                      0 0 0 0 0
 PASS  tests/cases/workloads/safe_softmax_masked_tail.py              2.38419e-07
@@ -835,6 +852,10 @@ PASS  tests/cases/workloads/upsample.py                              0 2.38419e-
 PASS  tests/cases/workloads/varlen_packed_attn.py                    0.00354052  [1 UNIFORM]
 PASS  tests/cases/workloads/vl_window_reorder_attn.py                0.000847012  [4 UNIFORM]
 PASS  tests/cases/workloads/yolo_dfl.py                              4.57764e-05
+PASS  tests/passes/add_starts_behind_dots_cases.py                   pass cases
+PASS  tests/passes/addresses_at_readers_cases.py                     pass cases
+PASS  tests/passes/bf16_macc_cases.py                                pass cases
+PASS  tests/passes/block_order_cases.py                              pass cases
 PASS  tests/passes/buffer_effects_cases.py                           pass cases
 PASS  tests/passes/buffer_roots_cases.py                             pass cases
 PASS  tests/passes/clamp_divisor_cases.py                            pass cases
@@ -868,31 +889,41 @@ PASS  tests/passes/lower_steps_cases.py                              pass cases
 PASS  tests/passes/mask_past_the_tensor_cases.py                     pass cases
 PASS  tests/passes/masked_sum_cases.py                               pass cases
 PASS  tests/passes/math_late_cases.py                                pass cases
+PASS  tests/passes/misc_unit_cases.py                                pass cases
 PASS  tests/passes/mvin_replicate_cases.py                           pass cases
 PASS  tests/passes/mxu_matmul_cases.py                               pass cases
 PASS  tests/passes/mxu_schedule_cases.py                             pass cases
 PASS  tests/passes/op_verifier_cases.py                              pass cases
 PASS  tests/passes/order_allocated_cases.py                          pass cases
+PASS  tests/passes/order_check_cases.py                              pass cases
+PASS  tests/passes/pack_conversions_cases.py                         pass cases
 PASS  tests/passes/pass_gate_cases.py                                pass cases
 PASS  tests/passes/pytorchsim_alias_cases.py                         pass cases
 PASS  tests/passes/pytorchsim_memory_effects_cases.py                pass cases
+PASS  tests/passes/reduce_nest_cases.py                              pass cases
 PASS  tests/passes/reduce_seed_cases.py                              pass cases
 PASS  tests/passes/regularize_layouts_cases.py                       pass cases
 PASS  tests/passes/reuse_input_as_init_cases.py                      pass cases
 PASS  tests/passes/runtime_attribute_cases.py                        pass cases
 PASS  tests/passes/share_spad_buffers_cases.py                       pass cases
 PASS  tests/passes/side_effect_resource_identity_cases.py            pass cases
+PASS  tests/passes/sink_joined_axes_cases.py                         pass cases
 PASS  tests/passes/spad_alloc_lifetimes_cases.py                     pass cases
 PASS  tests/passes/spad_containment_cases.py                         pass cases
 PASS  tests/passes/spad_poison_cases.py                              pass cases
+PASS  tests/passes/split_groups_cases.py                             pass cases
 PASS  tests/passes/strided_spad_pointer_cases.py                     pass cases
 PASS  tests/passes/target_cases.py                                   pass cases
 PASS  tests/passes/transfer_wait_cases.py                            pass cases
 PASS  tests/passes/uniform_root_cases.py                             pass cases
+PASS  tests/passes/unit_instruction_cases.py                         pass cases
 PASS  tests/passes/unit_order_cases.py                               pass cases
+PASS  tests/passes/unit_slots_cases.py                               pass cases
+PASS  tests/passes/unroll_cases.py                                   pass cases
 PASS  tests/passes/verify_reads_cases.py                             pass cases
 PASS  tests/passes/xlu_gather_consumer_pop_cases.py                  pass cases
 PASS  tests/passes/xlu_permute_emission_cases.py                     pass cases
+PASS  tests/passes/xlu_pop_width_cases.py                            pass cases
 PASS  tests/passes/xlu_push_ahead_cases.py                           pass cases
 PASS  tests/passes/xlu_uniform_ends_cases.py                         pass cases
 PASS  tests/passes/yielded_tiles_cases.py                            pass cases
@@ -902,6 +933,7 @@ PASS  tests/runtime/failure_cases.py                                 pass cases
 PASS  tests/runtime/host_records_match_qemu_cases.py                 pass cases
 PASS  tests/runtime/loop_bounds_cases.py                             pass cases
 PASS  tests/runtime/masked_subtile_store_cases.py                    pass cases
+PASS  tests/runtime/micro_op_cases.py                                pass cases
 PASS  tests/runtime/qemu_launch_cases.py                             pass cases
 PASS  tests/runtime/runtime_attribute_cases.py                       pass cases
 PASS  tests/runtime/semaphore_cases.py                               pass cases

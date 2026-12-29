@@ -1,6 +1,5 @@
-"""bf16 in, f32 arithmetic, bf16 out: vfwcvtbf16.f.f.v and vfncvtbf16.f.f.w (Zvfbfmin) on a vector,
-compared bit-exact with torch. Breaks on a Spike without Zvfbfmin or without zvfbfmin in its --isa
-(illegal instruction, measured on 670ae21), and a wrong rounding or NaN shows as a mismatch."""
+"""bf16 in, f32 arithmetic, bf16 out: the Misc unit's unpack and pack on a vector (vfwcvtbf16.f.f.v and vfncvtbf16.f.f.w
+on a machine without the unit), compared bit-exact with torch: a wrong rounding or NaN shows as a mismatch."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))))

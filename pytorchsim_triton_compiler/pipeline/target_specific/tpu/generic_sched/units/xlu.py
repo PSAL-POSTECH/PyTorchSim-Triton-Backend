@@ -39,7 +39,7 @@ Ops: the dialect's (xlu.push / push_reduce / pop / set_pattern, which to_vcix en
 instructions a kernel states through the generic call: xlu_push sf.vc.iv 3 and xlu_pop sf.vc.v.i 1 (Encodings), whose
 push carries its operation in the field at 19:15 as the model reads it (xlu.hpp, cp::rs1), where the dialect's push
 carries its mode (to_vcix.XLU_FIELDS gives the same field). The generic call has no ivv form: set_pattern and
-push_reduce come only from the dialect.
+push_reduce, sf.vc.ivv 3 and 2, are met as instructions only behind llc (allocated_units).
 
 State machine: per unit, (open tile: its pushes, element count, kind; closed results not yet popped; slots left of
 the last result; whether they survive a push). Each op's step is the model's -- its faults included: check_fields()
@@ -102,11 +102,14 @@ REDUCE = "pytorchsim_tpu.xlu.push_reduce"
 def _kind(op, c):
     """(what the tile is, elementwise): ("move", field) / ("exchange", field) by the compiler's XLU_FIELDS bits,
     ("fold", reduce kind, element bits) for push_reduce."""
-    if op.name == REDUCE:
+    if _is(op, REDUCE, c):
         # a fold's slots are elementwise too, but a push after its first pop forgets the slots no pop took (keep_
         # is a move's alone, push()): a later push of a merged tile would forget the earlier tile's slots. Not
         # elementwise for the order, then: its pushes keep their tile
-        return ("fold", c.str_attr(op, "kind"), c.elem_bits(op.operands[0])), False
+        from ...to_vcix import XLU_REDUCE_FIELD
+        kind = (c.str_attr(op, "kind") if op.name == REDUCE
+                else {field: k for k, field in XLU_REDUCE_FIELD.items()}.get(c.field(op, "imm") & 7))
+        return ("fold", kind, c.elem_bits(op.operands[0])), False
     if op.name == PUSH:
         from ...to_vcix import XLU_FIELDS
         pre, xu, post = XLU_FIELDS[c.str_attr(op, "mode")]
@@ -137,11 +140,20 @@ UNIT_ATTR, LAST_ATTR, LAST_RD = "unit", "last", 0x10     # xlu_move.UNIT_ATTR / 
 FOLD_UNITS = 2      # xlu.hpp Xlu(): push_reduce's field has one bit for its unit, so units 0 and 1 fold
 
 
+def _is(op, name, c):
+    """Whether `op` is the dialect's op `name`, or the instruction to_vcix writes that as, a sf.vc.ivv."""
+    from ...to_vcix import INSTRUCTIONS
+    return op.name == name or (op.name == "vcix.ivv" and c.int_attr(op, "opcode") == INSTRUCTIONS[name][1])
+
+
 def _unit(op, c):
-    """The XLU an op is for: its `unit` (the dialect's push, pop and push_reduce), else rd[3:0] of the generic
-    call's xlu_push, rs2 of its xlu_pop; 0 for set_pattern (unit 0 alone takes it: xlu.hpp Xlu())."""
+    """The XLU an op is for: its `unit` (the dialect's push, pop and push_reduce), else rd[3:0] of the instruction
+    xlu_push, the field's [3] of xlu_push_reduce, rs2 of xlu_pop; 0 for set_pattern (unit 0 alone takes it: xlu.hpp
+    Xlu())."""
     if op.name in (PUSH, POP, SET, REDUCE):
         return c.int_attr(op, UNIT_ATTR) if op.name != SET and c.has_attr(op, UNIT_ATTR) else 0
+    if op.name == "vcix.ivv":
+        return c.field(op, "imm") >> 3 & 1 if _is(op, REDUCE, c) else 0
     return c.field(op, "rd") & (LAST_RD - 1) if op.name == "vcix.iv" else c.field(op, "rs2")
 
 
@@ -150,7 +162,7 @@ def _last(op, c):
     the dialect's `last` of either; a tile no push closes closes at a pop)."""
     if op.name in (PUSH, REDUCE):
         return c.has_attr(op, LAST_ATTR)
-    return op.name == "vcix.iv" and bool(c.field(op, "rd") & LAST_RD)
+    return bool(c.field(op, "rd" if op.name == "vcix.iv" else "imm") & LAST_RD)
 
 
 def _rate(c, bits):
@@ -239,7 +251,7 @@ def _step(op, role, state, tok, c):
     def put(u):
         return state[:k] + (u,) + state[k + 1:]
 
-    if op.name == SET:
+    if _is(op, SET, c):
         try:
             bits = c.elem_bits(op.operands[0])
         except TypeError:
@@ -368,13 +380,15 @@ def declare(g):
     from .. import unitkit
     from ..encoding import encoding
     push, pop = encoding("vcix.iv", 3), encoding("vcix.v.i", 1)
+    pattern, reduce = encoding("vcix.ivv", 3), encoding("vcix.ivv", 2)
     g.declare_unit({
         "name": "xlu",
         "doc": __doc__,
         "machines": ("pytorchsim_tpuv6e",),
         # xlu_push: sf.vc.iv 3; xlu_pop: sf.vc.v.i 1; xlu_set_pattern / xlu_push_reduce: sf.vc.ivv 3 / 2 (to_vcix)
-        "encodings": (push, pop, encoding("vcix.ivv", 3), encoding("vcix.ivv", 2)),
-        "ops": {SET: "push", PUSH: "push", REDUCE: "push", POP: "pop", push: "push", pop: "pop"},
+        "encodings": (push, pop, pattern, reduce),
+        "ops": {SET: "push", PUSH: "push", REDUCE: "push", POP: "pop",
+                pattern: "push", push: "push", reduce: "push", pop: "pop"},
         # the open tile and the slots left; each XLU's output queue of result slots
         "resources": lambda c, sizes: dict({"elements": MAX_SLOTS},
                                            **{_out(u): c.key(RESULT_KEY) for u in range(c.key(UNITS_KEY))}),

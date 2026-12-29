@@ -39,6 +39,8 @@ import functools
 from collections import namedtuple
 
 QUEUE, DELAY, REGISTERS, ARRAYS = "tpu_mxu_queue_entries", "tpu_mxu_delay_cycles", "tpu_mxu_registers", "tpu_mxu_units"
+SLOTS = "tpu_mxu_issue_slots"           # pushes a cycle, over the arrays
+PUSH_CYCLES, XPOSE_PUSH_CYCLES, POP_CYCLES = "tpu_mxu_push_cycles", "tpu_mxu_xpose_push_cycles", "tpu_mxu_pop_cycles"
 MACS = "tpu_mxu_macs_per_pe"            # {member: multiply-accumulates a processing element does a cycle}
 FORMAT, INT8, E5M2 = 0x3, 1, 0x10       # mxu.hpp FORMAT, INT8; to_vcix.E5M2_RD carried in the op's format
 FP8 = 2                                 # mxu.hpp FP8: the format of the 8-bit floats
@@ -92,7 +94,7 @@ def _view(op, c):
     call is read field by field as to_vcix writes the dialect op: the form and opcode its op (to_vcix.INSTRUCTIONS), the
     field at 19:15 its format bits and its own bits beside them, rd its array (rd[3:0]) and E5M2_RD (a vpop: rs2 its
     array)."""
-    from ...to_vcix import ADD, E5M2_RD, FIRST_HALF, FORMAT_BITS, LATCH, SECOND, SECOND_HALF, XPOSE
+    from ...to_vcix import ADD, E5M2_RD, FIRST_HALF, FORMAT_BITS, LATCH, PREP_MSK_OPCODE, SECOND, SECOND_HALF, XPOSE
     name = op.name
     # its vl operand: the last, but the masked vmatprep's, whose last is the rows live (words, vl, live)
     of = {"name": name, "vl": c.const(op.operands[1] if name == _PREP_MSK else op.operands[-1])}
@@ -112,7 +114,11 @@ def _view(op, c):
         else:
             of["upper"], of["add"] = c.bool_attr(op, "upper"), c.has_attr(op, ADD_ATTR)
         return _Op(**of)
-    name = _instructions()[(name, c.int_attr(op, "opcode"))]
+    opcode = c.int_attr(op, "opcode")
+    name = _instructions()[(name, opcode)]
+    if name == _PREP_MSK:
+        rd, formats = c.field(op, "rd"), {o: f for f, o in PREP_MSK_OPCODE.items()}
+        return _Op(op=_PREP, format=formats[opcode] | (rd & E5M2_RD), array=rd & (E5M2_RD - 1), input=False, **of)
     imm = c.field(op, "imm")
     if name == _POP:
         return _Op(op=name, format=imm & FORMAT_BITS, array=c.field(op, "rs2"),
@@ -132,7 +138,9 @@ def _view(op, c):
 def _instructions():
     """{(VCIX dialect op, opcode): the dialect op it is written from} of the unit's ops (to_vcix.INSTRUCTIONS)."""
     from ...to_vcix import INSTRUCTIONS
-    return {INSTRUCTIONS[n][:2]: n for n in (_MATMUL, _PUSH, _PREP, _POP)}
+    form, opcodes, _ = INSTRUCTIONS[_PREP_MSK]
+    return {**{INSTRUCTIONS[n][:2]: n for n in (_MATMUL, _PUSH, _PREP, _POP)},
+            **{(form, opcode): _PREP_MSK for opcode in opcodes}}
 
 
 def _rows_in_word(fmt):
@@ -185,8 +193,9 @@ def _amount(lower, v, role, c):
 
 
 def _results(lower, v, c):
-    """Pops a matmul's results feed where the code does not pair them: each half hands its rows out a register
-    (vl rows) a pop, as the lowering pops them -- rows / vl pops a half it goes to (_halves_of)."""
+    """Pops a matmul's results feed where the code does not pair them, for the clock's report alone: rows / vl for each
+    half they go to (_halves_of), as pops on the input's registers would take them; the lowering's take as many as fit
+    (lower_dot._groups_of)."""
     return len(_halves_of(lower, c)) * _rows_in_word(v.format)
 
 
@@ -212,6 +221,33 @@ def _delay(v, c):
     """A vmatmul's rows into the array's line (_into), then the line: tpu_mxu_delay_cycles, a key the model
     requires (configure)."""
     return c.key(DELAY) + _into(v, c)
+
+
+def _starts(op, role, c):
+    """The unit starts its instructions in their order: an array one of its weights, one of its inputs and a vpop a
+    cycle, all arrays tpu_mxu_issue_slots of the first two kinds; a vpop with `add` is one of the next array too. A
+    vmatpush holds back the array's next by the cycles its registers take to stand in it, a vmatmul that latches it by
+    one less; a vpop the array's next (mxu.hpp start())."""
+    v = c.read(_view, op)
+    out = {"order": (0, 0)}
+    if role == "pop":
+        held = max(1, _hold(POP_CYCLES, v, c))
+        return out | {("pop", a): (held, 0) for a in range(v.array, v.array + 1 + v.add)}
+    out |= {("inputs" if v.op == _MATMUL or v.input else "weights", v.array): (1, 0), "push": (1 / c.key(SLOTS), 0)}
+    if v.op == _PUSH:
+        out["staged", v.array] = (_hold(XPOSE_PUSH_CYCLES if v.xpose else PUSH_CYCLES, v, c), 0)
+    elif v.op == _MATMUL and v.latch:
+        out["staged", v.array] = (0, 1)
+    return out
+
+
+def _hold(key, v, c):
+    """The cycles a vmatpush or a vpop holds back its array's next: `key`'s of its format, a register."""
+    cycles = c.keys().get(key)
+    if not isinstance(cycles, dict):
+        return 0
+    formats = ("f32", "int32") if v.op == _POP else ("f32", "int8", "fp8", "bf16")
+    return int(cycles.get(formats[v.format & FORMAT], 0)) * -(-_vl(v, "the vl of %s" % v.name) * 32 // c.vlen_bits)
 
 
 def _guard_start(c):
@@ -347,24 +383,23 @@ def declare(g):
         v = c.read(_view, op)
         # with no push to name, the same op in the same state again: a kernel's trips
         return c.once(of_view, v, role, state, None) if tok is None else of_view(v, role, state, tok, c)
-    # vmatmul, vmatpush, vmatprep: sf.vc.iv 0, 1, 2; vpop: sf.vc.v.i 2 (to_vcix.INSTRUCTIONS)
-    from ...to_vcix import INSTRUCTIONS
-    encodings = {n: encoding(form, opcode) for (form, opcode), n in _instructions().items()}
-    roles = {_PREP: "push", _PUSH: "push", _MATMUL: "push", _POP: "pop"}
-    # the masked vmatprep's instructions: its form, an opcode a format (to_vcix.INSTRUCTIONS)
-    masked = tuple(encoding(INSTRUCTIONS[_PREP_MSK][0], o) for o in INSTRUCTIONS[_PREP_MSK][1])
+    # vmatmul, vmatpush, vmatprep: sf.vc.iv 0, 1, 2; vpop: sf.vc.v.i 2; the masked vmatprep: sf.vc.xv, an opcode a
+    # format (to_vcix.INSTRUCTIONS)
+    encodings = {encoding(form, opcode): n for (form, opcode), n in _instructions().items()}
+    roles = {_PREP: "push", _PUSH: "push", _MATMUL: "push", _POP: "pop", _PUSH_XPOSE: "push", _PREP_MSK: "push"}
     g.declare_unit({
         "name": "mxu",
         "doc": __doc__,
         "machines": ("pytorchsim_tpuv6e",),
-        "encodings": tuple(encodings.values()) + masked,
+        "encodings": tuple(encodings),
         # the dialect's ops, and the same instructions through the generic call (_view reads them alike)
-        "ops": {**roles, _PUSH_XPOSE: "push", _PREP_MSK: "push", **{encodings[n]: role for n, role in roles.items()}},
+        "ops": {**roles, **{e: roles[n] for e, n in encodings.items()}},
         # the state machine: one FIFO of rows per array and output half (unitkit.fifo); a push's rows are ready the
         # line's delay after it issues
         "resources": lambda c, sizes: _resources(c),
         "start": start2,
         "step": step2,
+        "starts": _starts,
         # the pushes share the input side (the queues' tails, the operand state), the pops the output side
         "cells": unitkit.FIFO_CELLS,
         # a vmatmul the fresh array refuses (no vmatprep held, nothing latched) is taken once they came before it
