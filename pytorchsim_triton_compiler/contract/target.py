@@ -118,6 +118,15 @@ class Subtarget:
         0 when unsaid; v6e XLA keeps 32 of its 128 MiB, its default scoped VMEM limit)."""
         return self.spad_size - self.spad_scoped
 
+    def dram_bytes_per_cycle(self):
+        """The bytes a core cycle the DRAM the machine file names moves at its peak: the channels, each the pseudo channels,
+        width and transfer rate its Ramulator2 file states. None for a machine that names no such file or no clock."""
+        if not (self.ramulator_config_path and self.dram_channels and self.core_freq_mhz):
+            return None
+        dram = _decode(os.path.join(configs_dir(), self.ramulator_config_path))["memory_system"]["controllers"][0]["dram"]
+        channel = dram["org"]["count"][1] * dram["channel_width"] / 8 * dram["timing"][0]       # MB/s: MT/s is timing's first
+        return self.dram_channels * channel / self.core_freq_mhz
+
     @property
     def accel(self):
         """The accelerator extension, pytorchsim_<name>."""
@@ -341,6 +350,8 @@ KEYS = (
     Key(("dma_load_latency_cycles",), "dma_load_latency_cycles", None),
     Key(("dma_load_ready_cycles",), "dma_load_ready_cycles", None),
     Key(("dma_store_latency_cycles",), "dma_store_latency_cycles", None),
+    Key(("dram_channels",), "dram_channels", None),
+    Key(("ramulator_config_path",), "ramulator_config_path", None, number=False),
 ) + tuple(Key(("address_map", k), k, REQUIRED) for k in ADDRESS_MAP)
 
 

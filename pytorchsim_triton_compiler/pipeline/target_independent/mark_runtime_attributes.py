@@ -323,7 +323,8 @@ class _Marker:
 
     def mark(self):
         """Record every sink resting on a read -- a branch's condition outside every loop as itself, any
-        other at the read points it rests on -- each record stamped with the SOURCES its value is read from."""
+        other at the read points it rests on, unless one of them stands in a loop with no iv -- each record stamped
+        with the SOURCES its value is read from."""
         reached, conditions = [], []
         for s in self.sinks():
             got = self.reads_of(s.value)
@@ -332,10 +333,11 @@ class _Marker:
             if s.kind == "branch" and self.outside_loops(s.value) and not _in(s.value.owner, got):
                 conditions += [] if any(c == s.value for c in conditions) else [s.value]
                 continue
+            if any(self.planned(r, lambda r=r: self.loops_of(r)) is False for r in got):
+                continue
             reached += [r for r in got if not _in(r, reached)]
         gathers = [o for o in self.ops if o.name == TransferOp.OPERATION_NAME and o.opview.gather_indices is not None]
-        reads = [Read(r, self.result_of(r), loops) for r in reached
-                 for loops in [self.planned(r, lambda r=r: self.loops_of(r))] if loops is not False]
+        reads = [Read(r, self.result_of(r), self.loops_of(r)) for r in reached]
         reads += [Read(c.owner.operation, c, []) for c in conditions]
         plans = [(self.at(r.op), "read", r, self.planned(r.op, lambda r=r: self.array_plan(r)) if r.loops
                   else None) for r in reads]

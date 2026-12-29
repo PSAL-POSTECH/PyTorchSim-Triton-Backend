@@ -50,10 +50,10 @@ def run(module, *, subtarget, **_):
         if op.name not in SFU_FUNCTIONS:
             _rewrite_standard(op)
             continue
-        if _is_f32_vector(op.results[0].type) and has_eup:
+        if is_f32_vector(op.results[0].type) and has_eup:
             _rewrite_eup(op, vlen)
             continue
-        if _is_f32_vector(op.results[0].type):
+        if is_f32_vector(op.results[0].type):
             func = op.parent
             while func is not None and func.name != "func.func":
                 func = func.parent
@@ -154,7 +154,7 @@ LOG2_E = 1.4426950408889634
 PUSH, POP = EupPushOp.OPERATION_NAME, EupPopOp.OPERATION_NAME
 
 
-def _is_f32_vector(ty):
+def is_f32_vector(ty):
     from mlir.ir import F32Type, VectorType
     try:
         return isinstance(VectorType(ty).element_type, F32Type)
@@ -183,9 +183,23 @@ def _times_log2e(v, scale, vt):
     return Operation.create("math.fma", results=[vt], operands=[a, scale, nbc]).results[0]
 
 
+def push_and_pop(x, function):
+    """The EUP's `function` (to_vcix.EUP_ENCODINGS) of `x`, a rank-1 vector of f32 no wider than a register group, at the
+    current point: its push and its pop, at the next power of two of its length."""
+    from mlir.ir import StringAttr, VectorType
+    vt = VectorType(x.type)
+    w = vt.shape[0]
+    wide_ty = vt if not w & (w - 1) else VectorType.get([1 << (w - 1).bit_length()], vt.element_type)
+    if wide_ty != vt:
+        x = _shuffle(x, wide_ty, [i if i < w else 0 for i in range(wide_ty.shape[0])])
+    EupPushOp(x).operation.attributes[EUP_FUNCTION] = StringAttr.get(function)
+    got = EupPopOp(wide_ty).result
+    return got if wide_ty == vt else _shuffle(got, vt, list(range(w)))
+
+
 def _rewrite_eup(op, vlen):
     """`op`, an f32 function of SFU_FUNCTIONS, as the push of its operand (exp's times log2(e)) and its pop."""
-    from mlir.ir import DenseElementsAttr, F32Type, FloatAttr, InsertionPoint, Operation, StringAttr, VectorType
+    from mlir.ir import DenseElementsAttr, F32Type, FloatAttr, InsertionPoint, Operation, VectorType
     from ....contract.machine import ISA_MAX_LMUL
     vt = VectorType(op.results[0].type)
     if len(vt.shape) != 1:
@@ -200,14 +214,7 @@ def _rewrite_eup(op, vlen):
             scale = Operation.create("arith.constant", results=[vt], attributes={
                 "value": DenseElementsAttr.get_splat(vt, FloatAttr.get(F32Type.get(), LOG2_E))}).results[0]
             x = _times_log2e(x, scale, vt)
-        w = vt.shape[0]
-        wide_ty = vt if not w & (w - 1) else VectorType.get([1 << (w - 1).bit_length()], vt.element_type)
-        if wide_ty != vt:
-            x = _shuffle(x, wide_ty, [i if i < w else 0 for i in range(wide_ty.shape[0])])
-        EupPushOp(x).operation.attributes[EUP_FUNCTION] = StringAttr.get(EUP_FUNCTIONS[op.name])
-        got = EupPopOp(wide_ty).result
-        if wide_ty != vt:
-            got = _shuffle(got, vt, list(range(w)))
+        got = push_and_pop(x, EUP_FUNCTIONS[op.name])
     arg = op.operands[0]
     op.results[0].replace_all_uses_with(got)
     op.erase()
@@ -224,21 +231,25 @@ def _shuffle(v, ty, mask):
 
 
 def max_lmul(loop):
-    """The widest LMUL a vector loop whose own body holds an f32 function of SFU_FUNCTIONS may take: the widest
+    """The widest LMUL a vector loop whose own body holds an f32 function the EUP computes may take: the widest
     whose MIN_DEPTH + 1 groups the EUP holds while schedule_unit_instructions pipelines it (eup_registers), or None when
     every LMUL fits, the machine does not say what the EUP holds, or the loop holds no such function."""
     from ....contract import machine
     from .schedule_unit_instructions import eup_registers
-    return eup_lmul(eup_registers(machine.subtarget())) if is_eup_loop(loop) else None
+    from . import lower_divide
+    t = machine.subtarget()
+    divides = lower_divide.MARKERS if lower_divide.on_the_eup(t) else ()
+    return eup_lmul(eup_registers(t)) if is_eup_loop(loop, divides) else None
 
 
-def is_eup_loop(loop):
-    """Is `loop` a vector loop whose own body holds an f32 function this lowering sends to the EUP?"""
+def is_eup_loop(loop, divides=()):
+    """Is `loop` a vector loop whose own body holds an f32 function this lowering sends to the EUP, or one of the ops
+    `divides` (lower_divide's, where the machine has them on the EUP)?"""
     from mlir.dialects import affine
     from ....support.vector_loops import VECTOR_LOOP
     if not isinstance(loop.opview, affine.AffineForOp) or VECTOR_LOOP not in loop.attributes:
         return False
-    return any(o.name in SFU_FUNCTIONS and _is_f32_vector(o.results[0].type)
+    return any((o.name in SFU_FUNCTIONS or o.name in divides) and is_f32_vector(o.results[0].type)
                for o in loop.regions[0].blocks[0].operations)
 
 

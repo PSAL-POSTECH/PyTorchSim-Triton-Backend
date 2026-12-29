@@ -15,14 +15,15 @@ from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
-from pytorchsim_triton_compiler.dialect.pytorchsim import is_load  # noqa: E402
+from pytorchsim_triton_compiler.dialect.pytorchsim import is_load, view_root  # noqa: E402
 from pytorchsim_triton_compiler.dialect.togsim import TransferOp, WaitOp  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.common.verify_scratchpad_containment import Ranges, get_span  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu.pytorchsim_tpu import MxuPopOp  # noqa: E402
 from pytorchsim_triton_compiler.support.passes import dump_name  # noqa: E402
 from pytorchsim_triton_compiler.support import matmul  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_dot  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import legalize_vectors  # noqa: E402
-from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import funcs, walk  # noqa: E402
 
 TILE = os.path.join(ROOT, "tests", "cases", "mechanism", "tile")
 AT_POP = os.path.join(TILE, "tile_gemm_epilogue_at_pop.py")
@@ -119,8 +120,8 @@ def _root(v):
 
 def every_staging_store_follows_the_wait_on_its_last_mvout():
     """A regression guard, not a pin (the tree before the fusion passes it too): a store into a
-    staging buffer follows the wait of the MVOUT draining it (every transfer is async), in 3-target-specific,
-    where the transfers are already togsim.transfer records."""
+    staging buffer follows the wait of the MVOUT draining those bytes (every transfer is async), in
+    3-target-specific, where the transfers are already togsim.transfer records."""
     with tempfile.TemporaryDirectory() as d, ir.Context() as ctx:
         ctx.allow_unregistered_dialects = True
         _compile(STAGING, d, "target-specific")
@@ -131,17 +132,26 @@ def every_staging_store_follows_the_wait_on_its_last_mvout():
                          and ir.BoolAttr(o.attributes["async"]).value]
         staging = {_root(o.opview.sram) for o in outs}
         assert staging, "no MVOUT"
-        pending, stores = set(), 0
+        pending, stores, known = {}, 0, Ranges(funcs(m)[0])
+
+        def drains(out, store):
+            buffer = view_root(store.operands[1])
+            if view_root(out.opview.sram) != buffer:
+                return False
+            (a, b), (c, d) = (get_span(o, buffer, known, machine.VECTORLANE_SIZE) for o in (out, store))
+            return a < d and c < b
+
         for _ in range(2):
             for o in walk(m.operation):
                 if o.name == WaitOp.OPERATION_NAME:
-                    pending.discard(o.operands[0])
+                    pending.pop(o.operands[0], None)
                 elif o in pending_after:
-                    pending.add(o.opview.semaphore)
+                    pending[o.opview.semaphore] = o
                 elif o.name in ("vector.transfer_write", "affine.vector_store") \
                         and _root(o.operands[1]) in staging:
                     stores += 1
-                    assert not pending, f"a staging store ahead of its wait: {o}"
+                    assert not any(drains(out, o) for out in pending.values()), \
+                        f"a staging store ahead of its wait: {o}"
         assert stores, "no staging store"
 
 

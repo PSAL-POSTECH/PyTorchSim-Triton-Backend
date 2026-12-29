@@ -4,14 +4,14 @@ scheduler.UNIT_FIELDS.
 
 The model (misc.hpp): an in-order queue of 2 x tpu_misc_issue_width instructions (configure, 51-59) of which
 tpu_misc_issue_width a cycle are taken (cycle(), 64-79: issue_.utilize(1) per instruction, set_width(width)); each
-writes its values and completes in the cycle it is taken (values(), complete()). Its compute instructions --
+is done tpu_misc_latency_cycles after its issue. Its compute instructions --
 vlane_idx (each lane's number), the unpacks, minimum / maximum -- read their source registers and write vd, and nothing else: the unit keeps no state
 between them (its only member besides the queue and the issue port is the DMA, which these never touch). None of
 them faults (apply() returns "" for them; only a transfer can fault, 64-76).
 
 So every op here is "pure" (scheduler.ROLE_DOC): no state, no order of its own. Its Step states its timing only:
-  delay     1: the cycle after its issue its result is written (taken the next cycle at the earliest: the core hands
-            it to the unit's queue on issue, and cycle() takes it);
+  delay     tpu_misc_latency_cycles, from its issue to its result's reader's (a key the machine must state, as the
+            model requires it);
   interval  1 / tpu_misc_issue_width: the unit takes that many a cycle (a key the machine must state: the model
             requires it, configure: examples::required).
 
@@ -21,10 +21,10 @@ minimum / maximum sf.vc.v.vv 0 / 1 (the VCIX dialect's vcix.v.sv); unpack_b11 sf
 tells them apart (encoding.py). The DMA instructions (custom-1) are no VCIX instruction of the compute forms
 and are not declared here."""
 
-WIDTH = "tpu_misc_issue_width"
+WIDTH, LATENCY = "tpu_misc_issue_width", "tpu_misc_latency_cycles"
 
 def _step(op, role, state, tok, c):
-    return {"state": state, "delay": 1, "interval": 1.0 / c.key(WIDTH)}
+    return {"state": state, "delay": c.key(LATENCY), "interval": 1.0 / c.key(WIDTH)}
 
 
 def declare(g):

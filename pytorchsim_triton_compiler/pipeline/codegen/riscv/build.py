@@ -10,7 +10,7 @@ from ....contract import kernel_object
 from ....contract.kernel_spec import SCRATCHPAD
 from ....contract.stage_error import SpadOverflow, StageError
 from ...stage import lapper, run_tool
-from . import lane_moves, order_allocated
+from . import dead_stores, lane_moves, order_allocated, pack_conversions, pack_predicates, split_pops
 from .. import KERNEL_LL, c_driver
 from . import wrapper
 
@@ -139,13 +139,29 @@ which llc's own schedulers, knowing nothing of it, would undo. What llc adds wit
 places."""
 
 
+def _rewrite(text, t):
+    """The LLVM IR `text` as the machine `t` does it with less: predicates as bits, no store nothing reads, the machine's own
+    f32 <-> bf16 conversions, a cross-lane result popped as fast as it is stored."""
+    text = dead_stores.drop(pack_predicates.pack(text))
+    if "tpu_misc_issue_width" in t.cp:          # the machine has the unit that packs and unpacks
+        text = pack_conversions.rewrite(text)
+    if "tpu_xlu_units" in t.cp:
+        text = split_pops.split(text, order_allocated.stored_at_once(t) * t.vlen_bits // 16)
+    return text
+
+
 def _compile(ctx, stage, common, ll, obj):
     """LLVM IR -> object: llc up to its last scheduler, the allocated instructions ordered for the core, llc's rest."""
-    allocated, ordered = f"{obj}.allocated.mir", f"{obj}.ordered.mir"
-    run_tool(ctx, stage, [toolchain.LLC, *common, f"-stop-before={order_allocated.PASS}", ll, "-o", allocated])
+    allocated, ordered, rewritten = f"{obj}.allocated.mir", f"{obj}.ordered.mir", f"{obj}.rewritten.ll"
+    t = machine.subtarget()
+    lap = lapper()
+    with open(ll) as f, open(rewritten, "w") as to:
+        to.write(_rewrite(f.read(), t))
+    lap("rewrite-llvm-ir")
+    run_tool(ctx, stage, [toolchain.LLC, *common, f"-stop-before={order_allocated.PASS}", rewritten, "-o", allocated])
     lap = lapper()
     with open(allocated) as f:
-        mir = order_allocated.order(f.read(), machine.subtarget())
+        mir = order_allocated.order(f.read(), t)
     with open(ordered, "w") as f:
         f.write(mir)
     lap("order-allocated-instructions")

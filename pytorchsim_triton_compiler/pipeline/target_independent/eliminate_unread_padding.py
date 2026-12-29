@@ -30,7 +30,7 @@ _VIEWS = ("tensor.expand_shape", "tensor.collapse_shape")
 _TRANSFER = "pytorchsim.transfer"
 _REGIONS = ("scf.for", "scf.while", "scf.if", "scf.yield", "scf.condition")
 _INTO_DEST = ("tensor.insert_slice", "tensor.insert")
-_FOLD_LT = (2, 6)            # arith.cmpi predicates slt, ult
+_SLT, _ULT = _FOLD_LT = (2, 6)            # arith.cmpi predicates slt, ult
 
 # combiner -> the padding value that leaves it unchanged
 _IDENTITY = {
@@ -734,7 +734,7 @@ class _Live:
                 pred = IntegerAttr(x.attributes["predicate"]).value
                 c = _int_const(x.operands[1])
                 lhs = interval(x.operands[0], known)
-                if pred in _FOLD_LT and c is not None and lhs is not None and lhs[1] < c:
+                if c is not None and lhs is not None and lhs[1] < c and (pred == _SLT or pred == _ULT and lhs[0] >= 0):
                     with InsertionPoint(o):
                         t = arith.ConstantOp(IntegerType.get_signless(1), 1).result
                     x.results[0].replace_all_uses_with(t)

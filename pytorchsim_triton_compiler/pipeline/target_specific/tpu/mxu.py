@@ -424,7 +424,7 @@ def _match_epilogue(op, loop, g, c, ip):
     outs = ([D] if D is not None else []) + [_access_buffer(x) for x in row_stores]
     ins = [_access_buffer(x) for x in loads if _access_buffer(x) != C]
     # An input the loop stores back to, element by element, is read at the pop that writes it.
-    buffers = [C] + outs + [x for x in ins if x != D] + [_access_buffer(x) for x in row_loads]
+    buffers = [C] + outs + [x for x in ins if D is None or x != D] + [_access_buffer(x) for x in row_loads]
     if len({buffer_root(x) for x in buffers}) != len(buffers):
         raise _KeptApart("two of C, its outputs and its other inputs are one buffer")
     _refuse_overlap(op, loop, outs, buffers[1 + len(outs):])

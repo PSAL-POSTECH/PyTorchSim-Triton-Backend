@@ -235,7 +235,8 @@ jobs:
         if: matrix.simulate
         shell: bash
         run: |
-          for t in validation/layer/test_incomplete.py validation/layer/test_cap.py validation/qwen3_8b/test_report.py; do
+          for t in validation/layer/test_incomplete.py validation/layer/test_cap.py validation/qwen3_8b/test_report.py \
+                   validation/test_cycle_gap.py; do
             docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -w /workspace/pytorchsim-triton-compiler \
               "$IMAGE:${{ github.sha }}-${{ matrix.arch }}" python3 "$t" || exit 1
           done

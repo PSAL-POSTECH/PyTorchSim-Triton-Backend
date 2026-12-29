@@ -166,7 +166,7 @@ struct Block {
     m.memory = wholeOr0(model["mem"]);
     m.memoryIssue = wholeOr0(model["mem_issue"]);
     m.storeBuffer = wholeOr0(model["store_buffer"]);
-    m.vsetCycles = wholeOr0(model["vset_cycles"]);
+    m.vsetCycles = model["vset_cycles"].is_none() ? 1 : whole(model["vset_cycles"]);
     m.registers = whole(model["registers"]);
     m.widestGroup = whole(model["widest_group"]);
     if (nb::object ports = model["ports"]; !ports.is_none())

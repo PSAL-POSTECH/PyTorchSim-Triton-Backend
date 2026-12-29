@@ -65,7 +65,9 @@ def _build_register_reads(op, src, dst, rows, lanes):
 def _get_loads_of_this_copy(op, dst):
     """The vector loads that read what `op` writes into `dst`'s buffer: every read of the buffer
     whose last writer before it is `op`, in `op`'s block or nested in an op after it there; why not
-    when the buffer is read any other way, or before `op` inside a loop around `op`."""
+    when the buffer is read any other way, or before `op` inside a loop around `op`, or when the next
+    writer stands in a loop or a branch that `op` is not in: a read ahead of it may take what it wrote
+    a trip ago, and one behind it what `op` wrote."""
     from ....dialect.pytorchsim import view_root
     from ....support.ir_utils import is_memref, reads_through_this_operand, writes_through_this_operand
     from ....support.scratchpad_arguments import slot_of
@@ -92,6 +94,8 @@ def _get_loads_of_this_copy(op, dst):
     at = order(op)
     writes = sorted(order(o) for o, u in uses if writes_through_this_operand(o, u))
     upto = next((k for k in writes if k > at), len(ops))
+    if upto < len(ops) and _is_run_apart(ops[upto], op.operation):
+        return f"the result is written again in a loop or a branch: {name_of(ops[upto])}"
     loops = _get_enclosing_loops(op.operation)
     out = []
     for o, u in uses:
@@ -104,7 +108,7 @@ def _get_loads_of_this_copy(op, dst):
             continue
         if name_of(o) not in _READS:
             return f"the result is read by other than a vector load: {name_of(o)}"
-        if _get_ancestor_in(o.operation, op.operation.parent) is None:
+        if _get_ancestor_in(o.operation, op.operation.block) is None:
             return f"the result is read outside the copy's block: {name_of(o)}"
         out.append(o)
     return out or "nothing reads the result"
@@ -130,9 +134,22 @@ def _is_inside(o, anc):
     return False
 
 
-def _get_ancestor_in(o, block_owner):
-    """`o` or the op around it whose parent is `block_owner`."""
-    while o is not None and o.parent != block_owner:
+def _is_run_apart(o, op):
+    """Whether `o` stands in a loop or a branch in a region that `op` is not in, and so may run more often than `op` or
+    not at all. An affine.for is one pass over a tile, which always runs."""
+    around = [op]
+    while name_of(around[-1].parent) != "func.func":
+        around.append(around[-1].parent)
+    while not any(o.block == a.block for a in around):
+        o = o.parent
+        if name_of(o).startswith("scf."):
+            return True
+    return False
+
+
+def _get_ancestor_in(o, block):
+    """`o` or the op around it that stands in `block`."""
+    while o is not None and o.block != block:
         if name_of(o) == "func.func":
             return None
         o = o.parent

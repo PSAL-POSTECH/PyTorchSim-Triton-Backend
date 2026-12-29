@@ -275,8 +275,8 @@ def touches_data(o, use):
 
 
 def writes_through_this_operand(o, use):
-    """Does `o` write the buffer it takes at this operand?"""
-    if not touches_data(o, use):
+    """Does `o` write the buffer it takes at this operand? Not when all `o` states of it is a read."""
+    if not touches_data(o, use) or effects_on(o, o.operands[use.operand_number]) == frozenset({"read"}):
         return False
     nm = o.name
     i = use.operand_number

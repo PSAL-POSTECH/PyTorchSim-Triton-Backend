@@ -12,9 +12,8 @@ WHAT IT PINNED BEFORE, AND WHY THAT IS GONE. This kernel used to be
 `dims`, and parseExpandDims' rank>1 recovery arm then did `dims[dim] = ...` on
 that empty SmallVector -- `Assertion 'idx < size()' failed`, SIGABRT, rc=134,
 no later pass and no executable. Making the comparison supported is what makes
-that arm unreachable FROM HERE; the arm itself is no longer covered by any
-kernel, and a mask that is still unsupported for some other reason would reach
-it again.
+that arm unreachable FROM HERE; mask_row_flag_given_a_third_axis.py reaches it,
+with a compare that is no range, and there every axis gets its whole extent.
 
 WHAT WOULD BREAK IT. Folding a lower bound away instead of carrying it -- which
 is what the `>= 0` arm did until Inductor's padded convolution proved the start

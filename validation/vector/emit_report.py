@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """results.json + shapes.csv + the measured v6e softmax, load and topk rows -> report.html (self-contained: inline SVG and
 vanilla JS), summary.md and results.csv. Raw simulated time against raw measured time, nothing fitted; a failed
-kernel is shown, not dropped. The kernels are the ones PyTorchSim launches for each program (validation/pytorchsim); with
+kernel is shown, not dropped. The kernels are the ones PyTorchSim launches for each program (validation/pytorchsim), and for
+softmax the measured Pallas program in Triton (softmax_pallas.py); with
 --baseline (main's results.json) each workload is also set against main's simulated time."""
 import argparse
 import csv
@@ -101,6 +102,7 @@ def join_rows(shapes_csv, real, results, beside=None):
                 "program": key[0], "R": key[1], "C": key[2], "kernel": s["kernel"],
                 "kernels": int(s["kernels"]), "launches": int(s["launches"]), "bin": size_bin(key[1], key[2]), "bytes": nbytes, "flops": flops,
                 "ai": flops / nbytes, "real_us": real_us, "lead_in_us": lead_in_us, "sim_us": sim_us,
+                "p10_us": int(t["p10_ns"]) / 1000 - lead_in_us, "p90_us": int(t["p90_ns"]) / 1000 - lead_in_us,
                 "ratio": None if sim_us is None else sim_us / real_us,
                 "real_gf": flops / real_us / 1e3, "sim_gf": None if sim_us is None else flops / sim_us / 1e3,
                 "real_gbps": nbytes / real_us / 1e3, "sim_gbps": None if sim_us is None else nbytes / sim_us / 1e3,
@@ -156,7 +158,7 @@ def count_chips(rows):
 def emit_summary(rows, chips, meta):
     """Markdown for a job summary: the chips, the per-program table, the failures, the worst outliers."""
     out = [f"### Vector validation: TOGSim vs TPU v6e ({len(rows)} shapes) @ `{meta['commit'][:12]}`", "",
-           f"Ran on {meta['ran_on']}. Kernels are PyTorchSim's for each program.", "",
+           f"Ran on {meta['ran_on']}. Kernels are PyTorchSim's for each program, and for softmax the measured Pallas program in Triton.", "",
            "| " + " | ".join(label for _, label, _ in chips) + " |", "|" + "---|" * len(chips),
            "| " + " | ".join(f"**{value}**" for value, _, _ in chips) + " |", "",
            "| program | elements | n | ±10% | ±20% | median abs error | ratio geomean |", "|---|---|---:|---:|---:|---:|---:|"]
@@ -210,7 +212,7 @@ def topk_summary(rows):
 
 def emit_csv(path, rows):
     """The joined table, one line per shape."""
-    cols = ["program", "R", "C", "kernel", "kernels", "launches", "base_us", "vs_main", "bytes", "flops", "ai", "real_us", "lead_in_us", "sim_us", "ratio",
+    cols = ["program", "R", "C", "kernel", "kernels", "launches", "base_us", "vs_main", "bytes", "flops", "ai", "real_us", "p10_us", "p90_us", "lead_in_us", "sim_us", "ratio",
             "real_e_lanes_us", "ratio_e_lanes", "real_torchxla_us", "ratio_torchxla", "real_gbps", "sim_gbps", "real_gf", "sim_gf", "status", "run_id", "total_cycles", "rc", "failed_step",
             "log", "target", "accel", "model", "togsim_config"]
     with open(path, "w", newline="") as fh:
@@ -338,7 +340,7 @@ p,li{max-width:80ch}ul{margin:6px 0;padding-left:20px}
 <header style="display:grid;gap:6px">
 <div class="meta">@@HEAD@@</div>
 <h1>TOGSim vs TPU v6e: @@N@@ vector shapes (softmax · max · sum · add1 · slice · topk)</h1>
-<p class="meta" style="margin:0">Every workload runs the kernels PyTorchSim launches for the program at that shape (validation/pytorchsim; the bundle.json this run used is generated/bundle.json in the artifact), a workload of several kernels timed as the sum of its launches.</p>
+<p class="meta" style="margin:0">Every workload but softmax runs the kernels PyTorchSim launches for the program at that shape (validation/pytorchsim; the bundle.json this run used is generated/bundle.json in the artifact), a workload of several kernels timed as the sum of its launches. Softmax runs the Pallas program it was measured as, written in Triton (validation/vector/softmax_pallas.py).</p>
 </header>
 <section class="chips" id="chips"></section>
 <section class="box" id="failbox" hidden><h2>Simulation failures</h2>
@@ -383,7 +385,7 @@ p,li{max-width:80ch}ul{margin:6px 0;padding-left:20px}
  <div class="scroll"><table id="raw"></table></div></section>
 <section class="box"><h2>Reading notes</h2><ul>
  <li>Every shape is compiled for and timed on the target in the header line; a shape that ran on anything else is a failure, not a number. Output values are not checked (no Spike), and no constant is fitted: the ratio is the simulated time over the measured <code>latency_ns</code> less the program's <code>lead_in_ns</code> where its table measures one: the time from the module's start to its first op (0.29-0.32 µs under torch_xla and in the topk Pallas runs, 3.7 ns in the softmax Pallas run), which is the measuring framework's launch and not the kernel. A table without it is compared with its whole latency.</li>
- <li>The measured time is the whole XLA module's device time. Softmax is measured as one fused Pallas kernel at the block of the bundle's kernel for it (tpu-perf-archive data/v6e/op/softmax/pallas.csv, checked against the kernel's constexprs before a run): one kernel, as TOGSim runs one Triton kernel. torch_xla would run it as three XLA ops (reduce, fusion, normalize). max, sum, add1 and slice are torch_xla programs. topk is measured as PyTorchSim's rounds (K times max, index min and mask) in one Pallas kernel at the bundle kernel's block, checked the same way, with a row on each lane as PyTorchSim lays it out; torch_xla runs torch.topk as a full sort over E, shown beside it with the same kernel in the TPU's layout (a row across the lanes).</li>
+ <li>The measured time is the whole XLA module's device time. Softmax is measured as one fused Pallas kernel (tpu-perf-archive data/v6e/op/softmax/pallas.csv), and TOGSim runs that kernel in Triton at the same block and grid. torch_xla would run it as three XLA ops (reduce, fusion, normalize). max, sum, add1 and slice are torch_xla programs. topk is measured as PyTorchSim's rounds (K times max, index min and mask) in one Pallas kernel at the bundle kernel's block, checked against the kernel's constexprs before a run, with a row on each lane as PyTorchSim lays it out; torch_xla runs torch.topk as a full sort over E, shown beside it with the same kernel in the TPU's layout (a row across the lanes).</li>
  <li>The programs are PyTorchSim's (scripts/ci/bundle.py there): softmax over the last dim, max and sum of all of x as f32, x + 1, x[:1, :1] + 1 as f32, and torch.topk of f32 x along the last dim. Their blocks are the ones Inductor and PyTorchSim pick, not XLA's.</li>
  <li>vs main is this run's TOGSim time divided by the one main's last report recorded for the same workload; above 1 means this run is slower.</li>
  <li>Not compared: the softmax table's model-only shapes (not on the grid) and the load table's gemm8, aspect, subtile, ragged and edge series.</li>

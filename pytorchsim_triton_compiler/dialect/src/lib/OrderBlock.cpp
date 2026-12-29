@@ -1011,15 +1011,16 @@ class Ordering {
                        std::vector<int> &anchor) const;
   Ops stage1(const Ops &nodes, int sid, SegmentFacts &facts);
   Ops stage2(const Ops &order, int sid, Calendar &calendar, int base);
-  std::vector<int> registersHeld(const Ops &order, std::vector<std::pair<bool, int>> *spilled) const;
+  std::vector<int> registersHeld(const Ops &order, std::vector<std::pair<bool, int>> *spilled, std::vector<int> *where = nullptr) const;
+  int issueCycles(const Ops &order, bool *covered = nullptr) const;
   int configuration(int i) const;
   Ops configurationsAdjacent(const Ops &order) const;
   template <class Which> Ops atFirstNeed(const Ops &order, Which which, bool last) const;
   Ops asyncOpsLead(const Ops &order) const;
   Ops loadsLeadReaders(const Ops &order) const;
   Ops withNonInstructions(const Ops &real) const;
-  int spillCycles(const Ops &order) const;
   Ops fewRegisters(const Ops &order) const;
+  Ops settledTogether(const Ops &order) const;
   Ops within(const Ops &order, std::vector<int> &cycle) const;
 
   std::vector<int> scratch[4];
@@ -1621,7 +1622,8 @@ template <class Which> Ops Ordering::atFirstNeed(const Ops &order, Which which, 
 // registers hold. A value holds its register group from its op (or its read-back) to its last reader, or to the end when it
 // escapes. `spilled`: each value given up while it is still to be read, and each read back (true), is added to it; a value is
 // stored once.
-std::vector<int> Ordering::registersHeld(const Ops &order, std::vector<std::pair<bool, int>> *spilled) const {
+std::vector<int> Ordering::registersHeld(const Ops &order, std::vector<std::pair<bool, int>> *spilled,
+                                         std::vector<int> *where) const {
   std::vector<int> pos = positions(order, n), next(n, 0), slot(n, -1), held;
   std::vector<std::vector<int>> users(n);
   for (int i = 0; i < n; ++i)
@@ -1665,6 +1667,8 @@ std::vector<int> Ordering::registersHeld(const Ops &order, std::vector<std::pair
       if (slot[p] < 0) { // read back
         if (spilled)
           spilled->push_back({true, p});
+        if (where)
+          where->push_back(k);
         hold(p);
       }
     }
@@ -1685,6 +1689,8 @@ std::vector<int> Ordering::registersHeld(const Ops &order, std::vector<std::pair
       if (spilled && end >= 0 && !stored[v]) {
         stored[v] = true;
         spilled->push_back({false, v});
+        if (where)
+          where->push_back(k);
       }
     }
     held.push_back(total);
@@ -1697,9 +1703,10 @@ std::vector<int> Ordering::registersHeld(const Ops &order, std::vector<std::pair
 
 // `order` with each async op moved up to just behind the last op before it that it must follow: the async op or boundary before
 // it -- async ops keep their order -- or the last op it depends on that is work of the core (an instruction with a vector operand
-// or result, a memory access, a unit's op) or a wait. The scalar ops and those that are no instruction it depends on that stand
-// behind that point move with it, in their order (switch `async_ops_lead`). An op moves only over ops it has no edge from.
-// One that begins something held of a finite pool (model lives: a load's buffer, its semaphore) holds it over every op it passes:
+// or result, a memory access, a unit's op) or a wait. The scalar ops, those that are no instruction and the waits for transfers
+// that all began before the block, of those it depends on that stand behind that point, move with it, in their order (switch
+// `async_ops_lead`). An op moves only over ops it has no edge from.
+// One that begins something held of a finite pool (model lives: a load's buffer) holds it over every op it passes:
 // it passes only as many as leave each pool within what it allows.
 Ops Ordering::asyncOpsLead(const Ops &order) const {
   if (std::none_of(ops.begin(), ops.end(), [](const BlockOp &o) { return o.async; }))
@@ -1760,9 +1767,12 @@ Ops Ordering::asyncOpsLead(const Ops &order) const {
         d[x] = d[result[from]];
     return from;
   };
-  auto carried = [&](int x) { // a scalar value op or no instruction: it holds no register group and is no wait or boundary
+  // whether it moves with what needs it: no instruction, a wait for what began before the block, or a scalar value op (it holds no
+  // register group)
+  auto carried = [&](int x) {
     const BlockOp &o = ops[x];
-    return o.noinst || (o.kind == OpKind::Value && !o.registers && o.role == UnitRole::None && !o.async);
+    return o.noinst || (o.settles && o.completes.empty()) ||
+           (o.kind == OpKind::Value && !o.registers && o.role == UnitRole::None && !o.async);
   };
   std::vector<int> stands(n, -1); // op -> its position in `result`
   Marks seen(n), needed(n);
@@ -1942,23 +1952,123 @@ Ops Ordering::withNonInstructions(const Ops &real) const {
 //                   makes (less what it is the last to read). So a value is made early exactly as far as registers are free for it,
 //                   and no op passed holds more than the file unless it did already.
 //
-// run() keeps the calendar's order when that, with the cycles its spills take, is the shorter. Both read only the graph's edges (the
-// dependences of order.py, the units' order and their room), so a pop delayed for its registers is never behind a push that needs its
-// room.
+// Both read only the graph's edges (the dependences of order.py, the units' order and their room), so a pop delayed for its registers
+// is never behind a push that needs its room.
 
-// The cycles `order` pays for the values the file does not hold: each stored once and read back at its next reader (registersHeld), on
-// the core's memory ports, a reader waiting for its value.
-int Ordering::spillCycles(const Ops &order) const {
+// The cycles the core takes to issue `order` as it stands, in order, the values the file does not hold stored and read back where
+// registersHeld gives them up and reads them again. It stands at a wait until what its units were given before that is done.
+// `covered`: whether every wait's transfers are the block's and have landed when the core gets to it.
+int Ordering::issueCycles(const Ops &order, bool *covered) const {
+  Calendar calendar(m, st);
   std::vector<std::pair<bool, int>> spilled;
-  registersHeld(order, &spilled);
-  int wait = 0, cycles = 0;
+  std::vector<int> where, cycle(n, -1), taken(n, -1);
+  registersHeld(order, &spilled, &where);
+  int now = 0, configNow = -1, wait = 0, done = 0; // done: when the results of what the units were given are there
+  bool here = false;
+  size_t next = 0;
   for (const BlockOp &o : ops)
     if (o.load)
       wait = std::max(wait, o.latency);
-  Calendar calendar(m, st);
-  for (auto [back, v] : spilled)
-    cycles += calendar.span(back ? OpClass::Load : OpClass::Store, ops[v].registers) + (back ? wait : 0);
-  return cycles;
+  static const std::vector<Hold> kHolds;
+  static const std::vector<Room> kRoom;
+  Taken took;
+  auto move = [&](OpClass cls, int registers) { // a spill or a reload: whole registers, of no configuration
+    int left = calendar.span(cls, registers);
+    now += left - 1;
+    here = true;
+    return now;
+  };
+  for (int k = 0; k < (int)order.size(); ++k) {
+    int x = order[k], t = now;
+    for (; next < where.size() && where[next] == k; ++next) {
+      int end = move(spilled[next].first ? OpClass::Load : OpClass::Store, ops[spilled[next].second].registers);
+      if (spilled[next].first)
+        t = std::max(t, end + wait);
+    }
+    if (!g.node[x])
+      continue;
+    int port = 0;
+    for (const Edge &e : g.in[x]) {
+      int p = e.op, latency = e.latency;
+      if (cycle[p] < 0)
+        continue;
+      int c = taken[p] >= 0 && (e.unported >= 0 || ops[x].producer == p) ? taken[p] : cycle[p];
+      if (ops[x].ahead && e.unported >= 0) {
+        port = std::max(port, c + latency);
+        latency = e.unported;
+        c = cycle[p];
+      }
+      t = std::max(t, c + latency);
+    }
+    if (covered && ops[x].settles)
+      *covered &= t <= std::max(now, done) &&
+                  std::any_of(g.in[x].begin(), g.in[x].end(), [&](const Edge &e) { return ops[e.op].async; });
+    if (ops[x].settles)
+      t = std::max(t, done);
+    if (t > now) {
+      now = t;
+      here = false;
+    }
+    Need r = calendar.need(x);
+    int config = configuration(x);
+    if (config >= 0 && config != configNow) {
+      if (here && m.vsetCycles)
+        ++now;
+      configNow = config;
+    }
+    if (r.any) {
+      if (ops[x].ahead && !r.holds->empty()) {
+        for (;; ++now) {
+          auto [b, e] = calendar.findAhead(r, now, std::max(port, now), ops[x].ahead);
+          if (b != now)
+            continue;
+          calendar.addAhead(r, now, e, took);
+          if (e > now)
+            taken[x] = e;
+          break;
+        }
+      } else {
+        while (!calendar.fits(r, now))
+          ++now;
+        calendar.add(r, now, -1, took);
+      }
+      here = true;
+    }
+    cycle[x] = now;
+    for (const To &s : g.out[x])
+      if (ops[s.op].producer == x)
+        done = std::max(done, (taken[x] >= 0 ? taken[x] : now) + s.latency);
+    now += (r.any ? r.span : 1) - 1;
+  }
+  return now + 1;
+}
+
+// `order`, or it with its waits side by side behind every op that depends on none of them, and what depends on them behind those,
+// when what stands before them covers their transfers -- else the transfers would have no work beside them -- and it takes the fewer
+// cycles, the core standing at a wait until its units are done. Only behind the last boundary: none is crossed.
+Ops Ordering::settledTogether(const Ops &order) const {
+  size_t from = 0;
+  for (size_t k = 0; k < order.size(); ++k)
+    if (ops[order[k]].boundary)
+      from = k + 1;
+  std::vector<char> behind(n, false);
+  Ops joined(order.begin(), order.begin() + from), waits, rest;
+  for (size_t k = from; k < order.size(); ++k) {
+    int x = order[k];
+    behind[x] = ops[x].settles || std::any_of(ops[x].preds.begin(), ops[x].preds.end(), [&](int p) { return behind[p]; }) ||
+                std::any_of(g.in[x].begin(), g.in[x].end(), [&](const Edge &e) { return behind[e.op]; });
+    (behind[x] ? rest : joined).push_back(x);
+  }
+  for (int x : rest)
+    if (ops[x].settles && std::none_of(ops[x].preds.begin(), ops[x].preds.end(), [&](int p) { return behind[p]; }))
+      waits.push_back(x);
+  joined.insert(joined.end(), waits.begin(), waits.end());
+  for (int x : rest)
+    if (std::find(waits.begin(), waits.end(), x) == waits.end())
+      joined.push_back(x);
+  bool covered = true;
+  int joinedCycles = issueCycles(joined, &covered);
+  return covered && joinedCycles < issueCycles(order) ? joined : order;
 }
 
 // The nodes of `order` (text above, first step). Boundaries keep their place.
@@ -2102,8 +2212,8 @@ Ops Ordering::fewRegisters(const Ops &order) const {
 }
 
 // The nodes of `order` placed cycle by cycle (text above, second step); `cycle`: op -> the cycle it is issued in. An op of another
-// vector configuration than the last one's is issued first in its cycle (the vsetvli before it ends the issue group), and only in a
-// cycle that has no op of the last one's to give. An op whose result finds no group (RegisterFile) waits while another op may free one,
+// vector configuration than the last one's is issued first in its cycle where the vsetvli before it ends the issue group, and only
+// in a cycle that has no op of the last one's to give. An op whose result finds no group (RegisterFile) waits while another op may free one,
 // but no longer than storing the value and reading it back takes; then it is issued without.
 Ops Ordering::within(const Ops &order, std::vector<int> &cycle) const {
   Calendar calendar(m, st);
@@ -2272,7 +2382,7 @@ Ops Ordering::within(const Ops &order, std::vector<int> &cycle) const {
       int x = order[k];
       if ((k == fences[fence] && k != head) || when[x].operands > now)
         continue;
-      if (config[x] >= 0 && config[x] != configNow && (same || here))
+      if (config[x] >= 0 && config[x] != configNow && (same || (here && m.vsetCycles)))
         continue;
       const Need &r = need[x];
       takes = now;
@@ -2431,19 +2541,13 @@ BlockOrder Ordering::run() {
     order = loadsLeadReaders(atFirstNeed(order, [](const BlockOp &o) { return o.load; }, false));
   if (st.withinRegisters) {
     std::vector<int> cycle;
-    Ops other = withNonInstructions(within(fewRegisters(real), cycle));
-    // the shorter of the two, each with the cycles its spills take
-    int last = 0;
-    for (int c : cycle)
-      last = std::max(last, c);
-    if (last + spillCycles(other) < top + spillCycles(order)) {
-      order = std::move(other);
-      for (int x = 0; x < n; ++x)
-        if (cycle[x] >= 0)
-          B[x] = cycle[x];
-    }
+    order = withNonInstructions(within(fewRegisters(real), cycle));
+    for (int x = 0; x < n; ++x)
+      if (cycle[x] >= 0)
+        B[x] = cycle[x];
   }
   order = atFirstNeed(order, [](const BlockOp &o) { return o.settles; }, true);
+  order = settledTogether(order);
   if (st.asyncOpsLead)
     order = asyncOpsLead(order);
   Ops sorted = order;

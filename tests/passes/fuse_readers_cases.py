@@ -60,7 +60,60 @@ def two_elementwise_readers_join_in_the_order_of_the_tiles_uses():
     assert len(seen) == 1, seen
 
 
-CASES = [two_elementwise_readers_join_in_the_order_of_the_tiles_uses]
+ROW = "tensor<4xf32>"
+ONE_REDUCE = f"""func.func @f(%x: {ROW}, %z: {ROW}) -> {ROW} {{
+  %e = tensor.empty() : {T}
+  %p = linalg.generic {{indexing_maps = [affine_map<(d0, d1) -> (d0)>, {ID}],
+                       iterator_types = ["parallel", "parallel"]}} ins(%x : {ROW}) outs(%e : {T}) {{
+  ^bb0(%a: f32, %o: f32):
+    %i = linalg.index 1 : index
+    %n = arith.index_cast %i : index to i32
+    %c = arith.sitofp %n : i32 to f32
+    %s = arith.addf %a, %c : f32
+    linalg.yield %s : f32
+  }} -> {T}
+  %r = linalg.reduce {{ arith.addf }} ins(%p : {T}) outs(%z : {ROW}) dimensions = [1]
+  return %r : {ROW}
+}}
+"""
+
+
+@_case
+def a_reduce_stays_out_of_an_op_nothing_else_bounds_its_dim_in():
+    """A reduce over an axis only an index has: the tile it reads is what bounds the axis, so neither join takes it."""
+    m = ir.Module.parse(ONE_REDUCE)
+    func = [o for o in walk(m.operation) if o.name == "func.func"][0]
+    fuse_elementwise_ops._rewrite_producers_into_reduces(func)
+    fuse_elementwise_ops._rewrite_readers_into_producers(func)
+    assert [o.name for o in walk(func) if o.name.startswith("linalg.r")] == ["linalg.reduce"], "the reduce is gone"
+
+
+REDUCE_IN_AN_ARM = (f"func.func @f(%x: {T}, %z: {ROW}, %c: i1) -> ({ROW}, {T}) {{\n"
+                    f"  %e = tensor.empty() : {T}\n"
+                    + _generic("%p", "%x", "%e", "%s = arith.negf %a : f32")
+                    + f"""  %r = scf.if %c -> ({ROW}) {{
+    %t = linalg.reduce {{ arith.addf }} ins(%p : {T}) outs(%z : {ROW}) dimensions = [1]
+    scf.yield %t : {ROW}
+  }} else {{
+    scf.yield %z : {ROW}
+  }}
+  return %r, %p : {ROW}, {T}
+}}
+""")
+
+
+@_case
+def a_tile_read_behind_the_branch_too_stays_out_of_a_reduce_in_its_arm():
+    """The search for the reader's place among the ops of the arm ended past the module, and the process with it."""
+    m = ir.Module.parse(REDUCE_IN_AN_ARM)
+    func = [o for o in walk(m.operation) if o.name == "func.func"][0]
+    fuse_elementwise_ops._rewrite_readers_into_producers(func)
+    assert [o.name for o in walk(func) if o.name.startswith("linalg.r")] == ["linalg.reduce"], "the reduce is gone"
+
+
+CASES = [two_elementwise_readers_join_in_the_order_of_the_tiles_uses,
+         a_reduce_stays_out_of_an_op_nothing_else_bounds_its_dim_in,
+         a_tile_read_behind_the_branch_too_stays_out_of_a_reduce_in_its_arm]
 
 
 def main():

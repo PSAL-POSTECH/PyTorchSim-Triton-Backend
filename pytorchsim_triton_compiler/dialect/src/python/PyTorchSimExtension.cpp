@@ -333,12 +333,18 @@ NB_MODULE(_pytorchsim_ext, m) {
       "[(op, position, first, last of its life)] of the ops named in `asked`, how many ops).");
   m.def(
       "order_allocated",
-      [](const std::string &mir, int vlen, int width, int valu, int loads, int stores, int accesses, int vset, int load,
+      [](const std::string &mir, int vlen, int width, int valu, int loads, int stores, int accesses, int scalars, int vsets,
+         int load, int loadUse, int valuStages, int matrix, int crossLane, int crossLaneRegister, int vset,
          const std::unordered_map<std::string, int> &classes) {
-        return pytorchsim::orderAllocated(mir, vlen, {{width, valu, loads, stores, accesses}, vset, load, classes});
+        return pytorchsim::orderAllocated(mir, vlen,
+                                          {{width, valu, loads, stores, accesses, scalars, vsets, load, loadUse, valuStages, vset},
+                                           {matrix, crossLane, crossLaneRegister},
+                                           classes});
       },
-      nb::arg("mir"), nb::arg("vlen"), nb::arg("width"), nb::arg("valu"), nb::arg("loads"), nb::arg("stores"),
-      nb::arg("accesses"), nb::arg("vset"), nb::arg("load"), nb::arg("classes"),
+      nb::arg("mir"), nb::arg("vlen"), nb::kw_only(), nb::arg("width"), nb::arg("valu"), nb::arg("loads"), nb::arg("stores"),
+      nb::arg("accesses"), nb::arg("scalars"), nb::arg("vsets"), nb::arg("load"),
+      nb::arg("load_use"), nb::arg("valu_stages"), nb::arg("matrix"), nb::arg("cross_lane"),
+      nb::arg("cross_lane_register"), nb::arg("vset"), nb::arg("classes"),
       nb::call_guard<nb::gil_scoped_release>(),
       "The MIR text `mir` with every function's instructions ordered (OrderAllocated.h).");
 }

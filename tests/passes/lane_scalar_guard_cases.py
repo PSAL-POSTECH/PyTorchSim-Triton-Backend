@@ -1,6 +1,8 @@
 """Past llc, the object holds no vector-to-scalar move (analysis/lane_moves): build_elf refuses one.
     python3 tests/passes/lane_scalar_guard_cases.py        exit 0 iff every case holds"""
+import copy
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,7 +19,9 @@ from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_lane_b
 from pytorchsim_triton_compiler.pipeline.codegen.riscv import build  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.codegen.riscv import lane_moves  # noqa: E402
 
-T = machine.subtarget()
+T = copy.copy(machine.subtarget())
+# A vector unit that folds a register's elements.
+T.cp = {k: v for k, v in T.cp.items() if k != lower_reduction.REDUCE_KEY}
 
 HOISTED = """func.func @f(%x: memref<4x64xf32, 1>, %m: memref<4xf32, 1>, %o: memref<4x64xf32, 1>) {
   affine.for %r = 0 to 4 {
@@ -162,15 +166,14 @@ def _build_with_object_of(made, d):
     """build_elf with llc's object made from the LLVM IR file `made`, the other tools recorded; the link raises _Linked."""
     def run(ctx, stage_name, cmd, **kw):
         if cmd[0] == toolchain.LLC:
-            subprocess.run([made if a == f["k.ll"] else a for a in cmd], check=True, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE)
+            subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if cmd[0] == toolchain.RISCV_GCC:
             raise _Linked()
     saved = build.run_tool
     build.run_tool = run
     ctx = types.SimpleNamespace(kernel_path="k.py", spec=None, log=lambda *_: None)
     f = {k: os.path.join(d, k) for k in ("k.mlir", "k.ll", "k.o", "w.c", "k.elf")}
-    open(f["k.ll"], "w").close()
+    shutil.copy(made, f["k.ll"])
     try:
         build.build_elf(ctx, "codegen", "t", f["k.mlir"], f["k.ll"], f["k.o"], f["w.c"], f["k.elf"])
     finally:

@@ -120,7 +120,7 @@ FIELDS = {
     "mem": "vector load and store micro-ops a cycle when `ports` is None (None: the width alone)",
     "mem_issue": "vector load and store micro-ops the core issues a cycle (None: not stated)",
     "store_buffer": "store micro-ops the store buffer holds (None: not stated)",
-    "vset_cycles": "cycles from a vsetvli's issue to the next vector instruction's (None or 1: the next cycle)",
+    "vset_cycles": "cycles from a vsetvli's issue to the next vector instruction's (0: the same cycle; None or 1: the next)",
     "on_demand": "the units whose ops are no seeds of the critical order (their declaration's `ordering`)",
     "registers": "vector registers of the core (what the last stage places within)",
     "widest_group": "the registers of the widest register group (LMUL)",
@@ -229,12 +229,12 @@ SETTINGS = {
                "instruction). False: such a loop whose body changes vector configuration is kept as a loop, its "
                "pops retimed to a later trip; the block placement then sees one trip at a time. True: the "
                "reference's final code for the same work holds no inner loop"),
-    "micro_ops_take_earlier_slots": (False, "an op of several micro-ops whose cycles b .. b + span - 1 have not "
+    "micro_ops_take_earlier_slots": (True, "an op of several micro-ops whose cycles b .. b + span - 1 have not "
                                      "the slots for all of them takes the rest in the cycles before b, down "
                                      "to the cycle its operands are there: it still ends in b + span - 1 (the "
                                      "edges out of it are unchanged). Off: it is placed only where those "
                                      "cycles alone take every micro-op"),
-    "memory_issue_and_service": (False, "a vector load or store micro-op is issued and served apart, as the core "
+    "memory_issue_and_service": (True, "a vector load or store micro-op is issued and served apart, as the core "
                                  "does: issued mem_issue a cycle (loads and stores together), a load's served "
                                  "by the load ports in the cycles its value counts from as before, a store's "
                                  "served by the store ports at the first cycles from its issue that have one, "
@@ -254,8 +254,7 @@ SETTINGS = {
     "within_registers": (
         True, "the order is placed once more with the core's vector registers a resource (Ordering::within): what makes no "
               "register keeps the order stage 2 gave it, a value is made when it is needed, or earlier as far as "
-              "registers are free; the order stage 2 gave stays when, its spills counted, it is "
-              "the shorter. The reference allocates registers after this scheduler and orders again with the "
+              "registers are free. The reference allocates registers after this scheduler and orders again with the "
               "spills in; the register allocator behind this one orders nothing. False: stage 2's order, its loads "
               "at their readers (loads_issue_at_their_reader)"),
     "one_vector_configuration_a_cycle": (

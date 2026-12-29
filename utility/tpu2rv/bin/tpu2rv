@@ -1,0 +1,4 @@
+#!/bin/sh
+# tpu2rv: see tpu2rv --help. PYTHON: one with numpy and yaml.
+H=$(cd "$(dirname "$0")/.." && pwd)
+exec env PYTHONPATH="$H:$H/../.." "${PYTHON:-python3}" -c "import sys; from tpu2rv.cli import main; sys.exit(main())" "$@"
