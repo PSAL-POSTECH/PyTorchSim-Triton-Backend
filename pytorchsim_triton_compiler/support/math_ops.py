@@ -110,7 +110,7 @@ class Native:
                 f"this is a per-FORMAT derivation and not a per-width one. "
                 f"Refused rather than answered with a plausible wrong integer: "
                 f"add the format's field here together with a kernel that "
-                f"runs it (tests/cases/mechanism/ops/ops_math_exponent_field_f64.py).")
+                f"runs it.")
         return self.ki(23), self.ki(0xFF), self.ki(127)
 
     def itof(self, i):
