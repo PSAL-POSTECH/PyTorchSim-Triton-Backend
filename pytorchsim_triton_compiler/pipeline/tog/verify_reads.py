@@ -2,9 +2,10 @@
 and no op reads a buffer nothing fills; TOGSim is told no buffer, so the compiler judges this from the read
 and written buffers each togsim op states, before a DMA or a barrier is guarded."""
 from ...dialect import togsim as ts
+from ...contract.scratchpad import scalar_symbol
 from ...support.carried_buffers import FOR_LOOPS, get_inits, get_yielded
 from ...support.ir_utils import attr_i64_array, attr_int, const_int, trip_count
-from ...support.scratchpad_arguments import argument_slots
+from ...support.scratchpad_arguments import argument_slots, scalar_copies
 
 _BRANCHES = ("scf.if", "affine.if", "scf.index_switch")
 
@@ -47,9 +48,9 @@ _INIT, _ARG, _YIELDED, _RESULT = range(4)
 
 def run(module, state, **_):
     """Refuse the TOG of `state.block` when an op may read a buffer before the wait on the load filling it, or reads
-    one that no load or compute fills and is no scratchpad argument's slot."""
+    one that no load or compute fills and is no scratchpad argument's slot or scalar copy."""
     flow = _read_block(state.block)
-    labels, slots = state.bufs.labels(), argument_slots(module)
+    labels, slots = state.bufs.labels(), {*argument_slots(module), *map(scalar_symbol, scalar_copies(module))}
     _refuse_never_filled(flow, {b for b, label in enumerate(labels) if label in slots}, labels)
     _run(flow, frozenset(), labels)
 

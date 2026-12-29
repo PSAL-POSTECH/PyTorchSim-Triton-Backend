@@ -12,7 +12,7 @@ CONSTRAINTS = "r,r,~{memory},~{dirflag},~{fpsr},~{flags}"
 
 CONFIG_DESC = 7
 MVIN, MVOUT = 2, 3
-FUNC7 = {Direction.load: MVIN, Direction.store: MVOUT}
+FUNC7 = {Direction.load: MVIN, Direction.store: MVOUT, Direction.scalar: MVOUT}
 DESC_SLOTS = 20
 
 S_FLAGS = 14

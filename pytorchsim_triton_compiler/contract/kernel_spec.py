@@ -29,7 +29,8 @@ def is_written(arg):
 class Arg:
     """One kernel argument that is backed by memory (a tensor): `shape` counts the elements of its storage. `memory` is
     where the graph has the tensor, DRAM or SCRATCHPAD; `sizes` and `strides` are the tensor's own, `shape` and
-    row-major when unsaid. One in the scratchpad is dense and starts at its storage's first element."""
+    row-major when unsaid. One in the scratchpad is dense and starts at its storage's first element, and no other
+    argument overlaps it: each has a slot of its own."""
     name: str
     role: str
     dtype: str

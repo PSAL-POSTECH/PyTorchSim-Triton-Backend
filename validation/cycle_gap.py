@@ -272,16 +272,22 @@ def transfer_of(op, text):
     tag = re.search(r"addr_name=(\w+).* tag_id=\[(\w+,\w+)\]", text)
     if tag and op in ("MOVIN", "MEMORY_BAR"):
         out["tag"] = tag[1], tag[2]
+    name = re.search(r"addr_name=(\w+).* tile=(\d+)", text)
+    if name and op in ("MOVSCALAR", "MEMORY_BAR"):
+        out["name"] = name[1], name[2]
     return out
 
 
 def steps_of(ops, path):
-    """The run as the measured program's steps are written: its reads, writes, waits and computes in the order issued."""
-    out, last = [], {}
+    """The run as the measured program's steps are written: its reads, writes, waits and computes in the order issued.
+    A transfer to the scalar memory (MOVSCALAR) and its wait are none: it reads no argument from memory."""
+    out, last, scalar = [], {}, {d.get("name") for d in ops if d["op"] == "MOVSCALAR"}
     for d in sorted((d for d in ops if d["op"] in ("COMP", "MOVIN", "MOVOUT", "MEMORY_BAR")), key=lambda d: d["issued"]):
         if d["op"] == "COMP":
             out.append({"op": "compute"})
         elif d["op"] == "MEMORY_BAR":
+            if scalar and d.get("name") in scalar:
+                continue
             if d.get("tag") not in last:
                 raise Refused(f"{path}: a wait issued at {d['issued']} names no read issued before it")
             out.append({"op": "wait", "for": last[d["tag"]]})

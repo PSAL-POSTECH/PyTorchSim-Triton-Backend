@@ -43,7 +43,7 @@ static std::string g_so, g_dir;
 static int32_t g_declared = 0;
 static const int32_t* g_rank = nullptr;
 static std::map<std::pair<int64_t, int32_t>, Record> g_records;
-static std::set<int64_t> g_programs, g_dispatched;
+static std::set<int64_t> g_programs, g_dispatched, g_since;   // g_since: the keys since the last barrier
 
 [[noreturn]] static void refuse(const std::string& what) {
   fprintf(stderr, "tog_record: %s\n", what.c_str());
@@ -214,14 +214,20 @@ extern "C" void togsim_dispatch(EmitCtx* ctx, togsim_tile_fn fn, int64_t* iv, in
   printf("{\"op\": \"dispatch\", \"key\": %lld, \"spad\": %lld", (long long)key, (long long)spad_bytes_per_lane);
   iv_out();
   printf("}\n");
-  if (g_declared > 0 && !g_dispatched.insert(key).second)
+  if (g_declared > 0 && !g_since.insert(key).second)
     refuse(tog() + "two work-items are dispatched under key " + std::to_string(key));
+  g_dispatched.insert(key);
   g_key = key;
   g_in_item = true;
   fn(ctx, iv, n_iv);
   g_in_item = false;
   g_iv.clear();
   ++g_item;
+}
+
+extern "C" void togsim_dispatch_barrier(EmitCtx*) {
+  printf("{\"op\": \"dispatch_barrier\"}\n");
+  g_since.clear();
 }
 
 // The run's and the recording's key sets are one: a key only one of them names is a launch the other did not make.

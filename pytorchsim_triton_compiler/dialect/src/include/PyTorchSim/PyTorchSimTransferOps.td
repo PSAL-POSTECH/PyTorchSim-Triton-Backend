@@ -9,9 +9,10 @@ include "mlir/Interfaces/SideEffectInterfaces.td"
 // The transfer and the wait as one definition: pytorchsim's ops, and togsim's records the target-specific layer
 // leaves in their place for the TOG, each a def over these classes in its own dialect.
 
-// Which way a transfer moves: DRAM into the scratchpad, or out to DRAM.
+// Which way a transfer moves: DRAM into the scratchpad, out to DRAM, or out to the memory the core's scalar
+// instructions read, which cannot read the scratchpad.
 def PyTorchSim_Direction : I32EnumAttr<"Direction", "which way a transfer moves",
-    [I32EnumAttrCase<"load", 0>, I32EnumAttrCase<"store", 1>]> {
+    [I32EnumAttrCase<"load", 0>, I32EnumAttrCase<"store", 1>, I32EnumAttrCase<"scalar", 2>]> {
   let cppNamespace = "::pytorchsim";
   let genSpecializedAttr = 0;
 }
@@ -26,7 +27,8 @@ class PyTorchSim_TransferBase<Dialect dialect, string mnemonic, dag extraArgumen
                                          DeclareOpInterfaceMethods<MemoryEffectsOpInterface>], extraTraits)> {
   let summary = "One DMA between DRAM and a scratchpad tile.";
   let description = !strconcat([{
-    `direction` is load (DRAM into the scratchpad) or store. The scratchpad side `sram` is
+    `direction` is load (DRAM into the scratchpad), store, or scalar, a store whose `dram` is the scalar
+    instructions' memory. The scratchpad side `sram` is
     the operand every axis reader relates; the DRAM side carries no layout, only `dram_strides`. A tensor tile and one result is the
     form above bufferization, a memref tile and no result the form below.
     Past the six fixed slots: the `gather_indices` (read at `offset_stride`), a

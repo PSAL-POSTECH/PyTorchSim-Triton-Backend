@@ -12,11 +12,14 @@ import subprocess
 from mlir.passmanager import PassManager
 
 from ...contract.kernel_object import CYCLE_CALLS
+from ...contract.scratchpad import PROLOGUE
 from ...contract.stop import Reason, Refused
 from ...dialect import togsim as ts
+from ...dialect.pytorchsim import RECORD_TRANSFER, moved_shape
+from ...support.bank_layout import lane_row_bytes
 from ...support.carried_buffers import get_reaching_values
-from ...support.ir_utils import walk_ops, attr_int, attr_i64_array
-from .tog_builder import ir, _find_kernel
+from ...support.ir_utils import attr_i64_array, attr_int, elem_bytes, lanes_of_module, walk_ops
+from .tog_builder import find_prologue, ir, _find_kernel
 
 ENTRY = "tog_entry"
 WORK_ITEM = "tog_work_item"
@@ -40,6 +43,11 @@ _INCLUDES = '#include "togsim.hpp"\n'
 
 def _idx(v):
     return ir.IntegerAttr.get(ir.IndexType.get(), int(v))
+
+
+def _idx_literal(v):
+    """The number `v` itself among a call's args, where an index attribute names an operand."""
+    return ir.IntegerAttr.get(ir.IntegerType.get_signless(64), int(v))
 
 
 def _opaque(ctx, text):
@@ -843,6 +851,41 @@ def _expand_signed_index_div(module):
     return len(victims)
 
 
+def _prologue_bytes(module):
+    """The bytes each transfer of the prologue moves: the whole lane rows its argument lies in."""
+    func = find_prologue(module)
+    if func is None:
+        return []
+    lanes = lanes_of_module(module)
+    return [lane_row_bytes(moved_shape(op), elem_bytes(ir.MemRefType(op.operation.opview.sram.type).element_type), lanes)
+            for op in walk_ops(func.regions[0].blocks[0]) if op.operation.name == RECORD_TRANSFER]
+
+
+def _dispatch_prologue(ctx, kernel, kernel_arg, sizes, keyed):
+    """The program that moves `sizes` bytes each to the scalar instructions' memory and waits for them all, dispatched
+    first, and the barrier that holds the kernel's programs until it has ended."""
+    item_ty = _type(ctx, "togsim::Item&")
+    with ir.Location.unknown(ctx):
+        func = ir.Operation.create("func.func", regions=1, ip=ir.InsertionPoint(kernel), attributes={
+            "function_type": ir.TypeAttr.get(ir.FunctionType.get([item_ty], [])),
+            "sym_name": ir.StringAttr.get(PROLOGUE), "sym_visibility": ir.StringAttr.get("private")})
+        block = func.regions[0].blocks.append(item_ty)
+        with ir.InsertionPoint(block):
+            item, semaphore = block.arguments[0], _call(ctx, "togsim::semaphore", [block.arguments[0]], "togsim::Semaphore")
+            for size in sizes:
+                moved = _call(ctx, "togsim::Transfer", [semaphore], "togsim::Transfer", args=[
+                    _opaque(ctx, "togsim::SCRATCHPAD"), _opaque(ctx, "togsim::SCALAR"),
+                    _idx_literal(size), _idx(0)])
+                _call(ctx, "togsim::transfer", [item, moved])
+            _call(ctx, "togsim::wait", [item, _call(ctx, "togsim::Wait", [semaphore], "togsim::Wait")])
+            ir.Operation.create("func.return")
+        with ir.InsertionPoint.at_block_begin(kernel.regions[0].blocks[0]):
+            how = "togsim::Keyed<void>" if keyed else "togsim::Counted<void>"
+            first = _call(ctx, how, [], how, args=[_idx_literal(0)] * (2 if keyed else 1))
+            _call(ctx, "togsim::dispatch", [kernel_arg, first], template=[_opaque(ctx, PROLOGUE)])
+            _call(ctx, "togsim::barrier", [kernel_arg])
+
+
 def lower_to_emitc(skeleton_module, scratchpad_bytes_per_lane, program=None):
     """Lower a skeleton+API module (in place) to an EmitC module of a togsim.hpp TOG: the entry
     ENTRY, the program WORK_ITEM dispatched with `.spad` `scratchpad_bytes_per_lane`, their constants and
@@ -852,6 +895,7 @@ def lower_to_emitc(skeleton_module, scratchpad_bytes_per_lane, program=None):
     if kernel is None:
         raise ValueError("no kernel function found in skeleton module")
 
+    prologue = _prologue_bytes(skeleton_module)
     _strip_aux(skeleton_module, keep=kernel)
     ranks = _runtime_attribute_ranks(kernel)
     n_nodes = _node_count(kernel)
@@ -865,6 +909,8 @@ def lower_to_emitc(skeleton_module, scratchpad_bytes_per_lane, program=None):
         ctx, kernel, kernel_arg, program, keyed=bool(ranks), scalars=scalars)
     _rewrite_attribute_reads(ctx, tile, item)
     _rewrite_togsim_ops(ctx, tile, item)
+    if prologue:
+        _dispatch_prologue(ctx, kernel, kernel_arg, prologue, keyed=bool(ranks or fields))
     if program is not None:
         program.sizes_handed = tuple(handed)
         program.scalars_handed = tuple(handed_scalars)

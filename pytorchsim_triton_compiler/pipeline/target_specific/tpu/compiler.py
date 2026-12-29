@@ -6,7 +6,8 @@ from ....support import matmul
 from mlir.ir import ArrayAttr, StringAttr  # noqa: E402
 from ....support.ir_utils import elem_bits, walk
 from . import (
-    xlu, hoist_invariant_loads, legalize_float_types, legalize_transfers, legalize_vectors, lower_bank_view, lower_convert_layout,
+    xlu, fill_scalar_memory, hoist_invariant_loads, legalize_float_types, legalize_transfers, legalize_vectors,
+    lower_bank_view, lower_convert_layout,
     lower_distributed_reduction, lower_divide, lower_gather, lower_dot, lower_lane_broadcast, lower_lane_id,
     lower_math, lower_step, narrow_index_vectors, pipeline_loops,
     lower_program_id, lower_reduction, lower_strided_load, lower_strided_store, lower_transfer, lower_wait,
@@ -25,7 +26,8 @@ class TpuTarget(Stage):
     access bounded in its buffer's slot and each strided access, still an op for the check, as the togsim.access
     record of its buffer and the vector unit's
     strided intrinsic, then each transfer left as the TOG's record holding the DMA written for it and each wait as
-    its record, then the unit ops written as VCIX."""
+    its record, those of the prologue that fills the scalar instructions' memory too, then the unit ops written as
+    VCIX."""
 
     PASSES = (legalize_float_types, narrow_index_vectors, legalize_vectors, hoist_invariant_loads,
               lower_convert_layout, lower_dot, lower_reduction,
@@ -33,7 +35,7 @@ class TpuTarget(Stage):
               lower_lane_broadcast, lower_step, lower_distributed_reduction, lower_gather, lower_math,
               lower_bank_view, lower_program_id, legalize_transfers, pipeline_loops, schedule_unit_instructions,
               verify_scratchpad_containment, lower_strided_load,
-              lower_strided_store, lower_transfer, lower_wait, to_vcix, verify_lowered_ops)
+              lower_strided_store, fill_scalar_memory, lower_transfer, lower_wait, to_vcix, verify_lowered_ops)
 
     CODEGEN = "riscv"
 

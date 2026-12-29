@@ -16,7 +16,7 @@ from ...support.tts_access import (
     GATHER_PTR_OP, KDYN, MAX_WRAP_CHUNKS, Fatal, build_select, get_base_offset, get_descriptor, get_dram_arg,
     get_dram_strides, get_flat_shape, get_gather_ptr_facts, get_mask_window, get_ptr_op, get_steps,
     is_buffer, split_access_operands, build_read_masked_offset)
-from ...contract.scratchpad import argument_symbol
+from ...contract.scratchpad import argument_symbol, scalar_symbol
 from ...support.scratchpad_arguments import ArgumentAccessRefused, scratchpad_arguments, slot_type
 
 FORBIDS = ("tts.*", "tt.*", "ttx.*")
@@ -60,6 +60,7 @@ def run(module, arg_numels=None, lanes=None, **opts):
             _rewrite_pointer_tiles(cx, func, loc)
             for op in _get_ordered_accesses(func):
                 _rewrite_access(cx, op)
+            _declare_scalar_copies(module, cx)
             _lower_ptr_to_int(cx, func)
             _drop_dead_ptr_casts(func)
 
@@ -82,11 +83,12 @@ class _Ctx:
         self.tensor_args = [a for a in self.block_args if is_buffer(a.type)]
         self.i64 = IntegerType.get_signless(64)
         self.idx = IndexType.get()
-        self._consts, self._flats = {}, {}
+        self._consts, self._flats, self._copies = {}, {}, {}
         self.wide_index = {}
         self.flat_index = {}
         self.staged = {}
         self.claimed_index = set()
+        self.scalar_reads, self.stored = {}, set()     # argument -> a scalar read of it; the arguments written
 
     def _i64_arr(self, vals):
         from mlir.ir import AttrBuilder
@@ -118,6 +120,20 @@ class _Ctx:
                 static_strides=[1]).result
         self._flats[arg_index] = v
         return v
+
+    def scalar_copy(self, arg_index):
+        """The scalar instructions' copy of a scratchpad argument."""
+        from mlir.ir import InsertionPoint
+        from mlir.dialects import memref
+        if arg_index not in self._copies:
+            with InsertionPoint.at_block_begin(self.entry):
+                self._copies[arg_index] = memref.GetGlobalOp(self.scalar_copy_type(arg_index), scalar_symbol(arg_index)).result
+        return self._copies[arg_index]
+
+    def scalar_copy_type(self, arg_index):
+        """The memref type of the scalar instructions' copy of a scratchpad argument, its elements in memory order."""
+        from mlir.ir import MemRefType, ShapedType
+        return MemRefType.get([self.arg_numels[arg_index]], ShapedType(self.tensor_args[arg_index].type).element_type)
 
     def any_argument(self):
         """The DRAM operand a tile of pointers' transfer carries because the op needs one: the first
@@ -211,8 +227,10 @@ class _Ctx:
                  fill=None, strides=(), offset_stride=None):
         """One transfer, async from the start: legalize-transfers gives it its semaphore and its wait."""
         from mlir.ir import RankedTensorType
-        yields = (isinstance(scratchpad.type, RankedTensorType) and "direction" in attrs
-                  and is_load_kind(direction_in(attrs["direction"])))
+        load = "direction" in attrs and is_load_kind(direction_in(attrs["direction"]))
+        if not load:
+            self.stored.add(attrs["dram_arg"].value)
+        yields = isinstance(scratchpad.type, RankedTensorType) and load
         return TransferOp(
             scratchpad.type if yields else None, dram, dram_offset, scratchpad, self.const(0),
             self.const(0), list(masked), list(strides), gather_indices=index,
@@ -236,6 +254,24 @@ def _declare_slots(module, cx, held):
         with InsertionPoint.at_block_begin(module.operation.regions[0].blocks[0]):
             Operation.create("memref.global", results=[], operands=[], attributes={
                 "sym_name": StringAttr.get(argument_symbol(k)), "type": TypeAttr.get(slot_type(layout, elem))})
+
+
+def _declare_scalar_copies(module, cx):
+    """The global of the scalar instructions' copy of each scratchpad argument they read, which the launch's prologue fills
+    (tpu-fill-scalar-memory) before the first program: refused for one a program writes, whose copy would be old."""
+    from mlir.ir import (
+        DenseElementsAttr, FloatAttr, FloatType, InsertionPoint, IntegerAttr, Operation, RankedTensorType, StringAttr, TypeAttr)
+    for k, read in cx.scalar_reads.items():
+        if k in cx.stored:
+            raise ArgumentAccessRefused(f"scratchpad argument {k} is read by the scalar instructions, from the copy made "
+                                        f"before the first program, and written by the kernel: {read}")
+        ty = cx.scalar_copy_type(k)
+        elem = ty.element_type
+        zero = FloatAttr.get(elem, 0.0) if isinstance(elem, FloatType) else IntegerAttr.get(elem, 0)
+        with InsertionPoint.at_block_begin(module.operation.regions[0].blocks[0]):
+            Operation.create("memref.global", results=[], operands=[], attributes={
+                "sym_name": StringAttr.get(scalar_symbol(k)), "sym_visibility": StringAttr.get("private"), "type": TypeAttr.get(ty),
+                "initial_value": DenseElementsAttr.get_splat(RankedTensorType.get(ty.shape, elem), zero)})
 
 
 def _refuse_scratchpad(cx, arg_index, form, op):
@@ -985,13 +1021,15 @@ def _rewrite_unstructured(cx, access_op, kind):
 def _rewrite_scalar(cx, access_op, is_gather):
     """A scalar read or write is a one-element transfer through the scratchpad, as every DRAM access is. The scalar core
     writes one lane alone, so what is written to a scratchpad argument is a tile every lane fills, masked off with the
-    element it held."""
+    element it held. An element of an argument longer than one may be in any lane: the scalar instructions read it in
+    their copy of the argument."""
     from mlir.ir import InsertionPoint, IndexType, RankedTensorType
-    from mlir.dialects import arith, bufferization, linalg, tensor
+    from mlir.dialects import arith, bufferization, linalg, memref, tensor
     mask = (None if is_gather or len(access_op.operands) <= 3
             else access_op.operands[3])
 
     dram_arg, arg_index = cx.base_memref(access_op.operands[0])
+    copied = is_gather and arg_index in cx.held and cx.arg_numels[arg_index] > 1
     from mlir.ir import ShapedType
     want = (access_op.results[0].type if is_gather
             else access_op.operands[2].type)
@@ -1000,7 +1038,7 @@ def _rewrite_scalar(cx, access_op, is_gather):
         raise Fatal(f"scalar access wants a {want} out of a {arg_elem} buffer "
                      f"and a memref.load has no element size to scale: "
                      f"{access_op}")
-    dram = cx.flat_view(dram_arg, arg_index)
+    dram = None if copied else cx.flat_view(dram_arg, arg_index)
     off = access_op.operands[1]
     scalar = RankedTensorType.get([], want)
 
@@ -1012,7 +1050,12 @@ def _rewrite_scalar(cx, access_op, is_gather):
     with InsertionPoint(access_op):
         idx = (off if isinstance(off.type, IndexType)
                else arith.IndexCastOp(cx.idx, off).result)
-        if is_gather:
+        if copied:
+            cx.scalar_reads.setdefault(arg_index, str(access_op))
+            got = memref.LoadOp(cx.scalar_copy(arg_index), [idx]).result
+            if want != arg_elem:
+                got = arith.BitcastOp(want, got).result
+        elif is_gather:
             got = read()
         else:
             # A write mask bounds the one element, [0, mask ? 1 : 0), as a tile's mask bounds its
