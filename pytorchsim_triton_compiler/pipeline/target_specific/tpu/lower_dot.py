@@ -130,6 +130,8 @@ def run(module, *, subtarget, grid=(), lmul=None, **_):
         units.append(_prepare(o, vectorlane, vlen * w, vlen * popped, queue_entries, f, shape.registers, arrays, h,
                               bool(int(subtarget.cp.get(SINGLES_KEY, 0))), zeroed,
                               [x.split.store for x in units if x.split is not None]))
+    for i, (o, u) in enumerate(zip(dots, units)):
+        u.pro = _prologue(o, u, vlen, [x.epi.nest for x in units[:i] if x.epi is not None])
     held = None
     for o, u, f in zip(dots, units, facts):
         held = _build_dot(u, _walk_batch(u, ir.InsertionPoint(o.operation)), u.n_parts, u.k_parts, u.half or u.inputs,
@@ -157,6 +159,13 @@ def _walk_batch(u, ip):
     return inner
 
 
+def _held_by_stream(N, K, lanes, regs, group, popped):
+    """The registers the stream of a dot holds at once: a tile's inputs and a push as wide, `group` registers each, and a
+    tile's pops, `popped` each."""
+    upper = regs - 1
+    return group * (2 + upper * (K > lanes)) + popped * (1 + upper * (N > lanes))
+
+
 def _groups_of(op, lanes, vlen, queue, lmul, pop_lmul, regs, arrays):
     """(The LMUL of `op`'s inputs, that of its pops): the widest up to `lmul` the unit and M take whose stream (a tile's
     inputs, a push as wide, a tile's pops, what the epilogue holds) fits the vector registers, with the widest pops up
@@ -168,8 +177,6 @@ def _groups_of(op, lanes, vlen, queue, lmul, pop_lmul, regs, arrays):
     M, N, K = mm.get_mnk(op)
     pack = _operand(op, 0)[1] or 1
     pop_lmul = min(pop_lmul, lmul)
-    upper = regs - 1
-    staged, taken = (1 + upper * (K > lanes)) + 1, 1 + upper * (N > lanes)
     one_panel = arrays > 1 and max(K, N) <= regs * lanes
 
     def with_pops(got):
@@ -179,7 +186,8 @@ def _groups_of(op, lanes, vlen, queue, lmul, pop_lmul, regs, arrays):
             words = vlen * popped // 32
             g = mxu.Pops(rows, words, ((-(-N // lanes), None, -(-M // rows)), K, M, rows, lanes))
             walk = mxu.runs_at_pops(op, g, ir.VectorType.get([words], acc_elt))
-            held = got * staged + popped * taken + (0 if walk is None else mxu.registers_at_pops(walk, words, vlen))
+            held = _held_by_stream(N, K, lanes, regs, got, popped) + (
+                0 if walk is None else mxu.registers_at_pops(walk, words, vlen))
             if held <= VECTOR_REGISTERS and (
                     walk is None or words * mxu.widest_element_bits(walk) <= vlen * ISA_MAX_LMUL):
                 fits.append((got, popped, walk is not None))
@@ -201,6 +209,32 @@ def _groups_of(op, lanes, vlen, queue, lmul, pop_lmul, regs, arrays):
     fits = fits or with_pops(1)
     with_walk = [f for f in fits if f[2]]
     return (with_walk or fits or [(1, 1, False)])[0][:2]
+
+
+def _prologue(op, u, vlen, taken):
+    """The walk before `op` that makes its C, run where the first pops read it (mxu.find_prologue), or None: not one
+    of `taken`, and only where the pops keep their width with what it holds."""
+    from ....contract.machine import ISA_MAX_LMUL, VECTOR_REGISTERS
+    if u.zero_c or u.batch != 1 or u.last_rows != u.rows:
+        return None
+    pro = mxu.find_prologue(op, u.reach._replace(words=u.pop_rows), mxu.GemmOperand(u.c, u.acc, u.acc_pad),
+                            ir.InsertionPoint(op))
+    if pro is None or pro.nest in taken:
+        return None
+    held = (_held_by_stream(u.N, u.K, u.lanes, u.regs, u.words * 32 // vlen, u.pop_rows * 32 // vlen)
+            + mxu.registers_at_pops(pro.nest, u.pop_rows, vlen))
+    if held > VECTOR_REGISTERS or u.pop_rows * mxu.widest_element_bits(pro.nest) > vlen * ISA_MAX_LMUL:
+        return None
+    # what the epilogue writes at a pop, a later pop of the prologue would read
+    ends = [] if u.epi is None else [mxu.buffer_root(v) for v in u.epi.outputs]
+    if any(root in ends for root in _reads(pro) if root != mxu.buffer_root(op.operands[2])):
+        return None
+    return pro
+
+
+def _reads(walk):
+    """The buffers (mxu.buffer_root) a walk run at the pops reads."""
+    return [mxu.buffer_root(x.value) for _, x, _ in walk.inputs]
 
 
 # What step 2 decides of a dot: its _zero_init proof (or None), the (N, K) lane tiles it computes,
@@ -564,12 +598,13 @@ def _prepare(op, lanes, vlen, popped, queue, facts, regs, arrays=1, hoisted=(), 
     # is settled here, pair by pair, and the loops are cut where it changes: no input tests it at
     # run time.
     n_parts, k_parts = _spread(_pairs(n_live, lanes, lanes, regs), _pairs(k_live, u.k_rows, lanes, regs), regs,
-                               arrays, k_dual=not bt)
+                               arrays)
     pairs_total = sum(part[1] for part in k_parts)
     u.zero_c = facts.init is not None
     # The epilogue is matched against all of C: past the live N tiles it reads what only stores
     # that bounds those columns away read on (_live_tiles).
     g = mxu.Pops(rows, pop_rows, ((n_tiles, pairs_total, inputs), K, M, rows, lanes))
+    u.reach, u.pro = g, None
     u.epi = None
     if u.last_rows == rows and u.batch == 1:
         u.epi = mxu.find_epilogue(op, g, mxu.GemmOperand(u.c, u.acc, u.acc_pad), ip)
@@ -578,8 +613,8 @@ def _prepare(op, lanes, vlen, popped, queue, facts, regs, arrays=1, hoisted=(), 
         for o in hoisted:
             o.move_before(loop)
     # The sum's last write to C is left out when nothing after the dot reads C but its epilogue,
-    # which takes the sum at the pops: C would hold what nobody reads.
-    u.c_read_after = u.epi is None or _read_after(op, C, u.epi.nest, zeroed)
+    # which takes the sum at the pops: C would hold what nobody reads. An epilogue that stores to C writes over it.
+    u.c_read_after = u.epi is None or (C not in list(u.epi.outputs) and _read_after(op, C, u.epi.nest, zeroed))
     # An epilogue whose f32 value is rounded to bf16 for its store goes through the unit's pack: two registers of one N
     # tile, end to end in the buffer, rounded and packed two to a word -- the v6e's vpack -- and stored as
     # words, so the casts take no 16-bit vtype and a pop run no vsetvli each way (see _build_pops).
@@ -658,8 +693,9 @@ def _finish(op, u):
         u.split.done(u.n_live)
     if u.open:
         raise RuntimeError(f"{NAME}: the epilogue's rows {sorted(u.open)} were never closed")
-    if u.epi is not None:
-        u.epi.nest.erase()
+    for walk in (u.epi, u.pro):
+        if walk is not None:
+            walk.nest.erase()
     op.erase()
 
 
@@ -1267,9 +1303,9 @@ def _split(parts, regs, lone=False):
     return out
 
 
-def _spread(n_pairs, k_pairs, regs, arrays, k_dual=True):
-    """(N parts, K parts) as _split's: with two arrays the K pairs by twos (unless not `k_dual`), or the N pairs
-    where array 0 is then left fewer (N pair, K pair) panels; with one, none dual."""
+def _spread(n_pairs, k_pairs, regs, arrays):
+    """(N parts, K parts) as _split's: with two arrays the K pairs by twos, or the N pairs where array 0 is then left
+    fewer (N pair, K pair) panels; with one, none dual."""
     def plain(parts):
         return [p + (False,) for p in parts]
 
@@ -1278,7 +1314,7 @@ def _spread(n_pairs, k_pairs, regs, arrays, k_dual=True):
     if arrays < 2:
         return plain(n_pairs), plain(k_pairs)
     by_n, by_k = _split(n_pairs, regs), _split(k_pairs, regs, lone=True)
-    if not k_dual or trips(by_n) * trips(k_pairs) < trips(n_pairs) * trips(by_k):
+    if trips(by_n) * trips(k_pairs) < trips(n_pairs) * trips(by_k):
         return by_n, plain(k_pairs)
     return plain(n_pairs), by_k
 
@@ -1626,8 +1662,12 @@ def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False
             if first and u.zero_c:
                 total = got
             else:
-                total = (arith.AddIOp if int32 else arith.AddFOp)(
-                    transfer_read(got.type, u.c, at, u.acc_pad, True), got).result
+                if first and u.pro is not None:
+                    before = mxu.build_prologue(u.pro, at, lambda: arith.AddIOp(
+                        arith.MulIOp(m_idx, const_index(u.rows)).result, const_index(row)).result)
+                else:
+                    before = transfer_read(got.type, u.c, at, u.acc_pad, True)
+                total = (arith.AddIOp if int32 else arith.AddFOp)(before, got).result
             # The sum's last write to C is left out when nobody reads C but the epilogue, which takes it here.
             if not (last and not u.c_read_after):
                 transfer_write(total, u.c, at, True)

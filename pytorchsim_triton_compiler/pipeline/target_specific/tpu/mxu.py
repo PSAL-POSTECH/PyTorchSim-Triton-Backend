@@ -216,8 +216,10 @@ def covers(outer, inner):
     return all(any(a <= lo and hi <= b for a, b in outer) for lo, hi in inner)
 
 
-_Epilogue = namedtuple("_Epilogue", "nest loaded inputs body stored d invariant width walk "
-                                    "coords n_axis prelude reduce")
+# A walk of C's elements run at a dot's pops: after the dot, on what it reads of C (`loaded`, the epilogue), or before
+# it, making the C the first pops add to (`stored`, the prologue).
+_Walk = namedtuple("_Walk", "nest loaded inputs body stored d invariant width walk "
+                            "coords n_axis prelude reduce outputs")
 
 # The running reduction of an epilogue's innermost loop: the value it carries, what each trip
 # combines into it, its seed, the loop's result, and the ops after the loop that make the row's
@@ -273,13 +275,13 @@ def find_epilogue(op, g, c, ip):
     """The first loop after `op`, past nothing but ops of no effect that make values from values
     (elementwise, _ALIGNED), when it reads C's elements only to write each, through elementwise
     ops (by dialect, is_elementwise: effects_on could say an op has no effect, not that it
-    is elementwise), to the same element of one other buffer, or to fold them along each row of C (_Reduction). The
+    is elementwise), to the same element of one buffer, C or another, or to fold them along each row of C (_Reduction). The
     loops around its innermost may make, a row at a time, what the row's elements take."""
     o = epilogue_loop(op)
     if o is None:
         return None
     try:
-        return _match_epilogue(op, o, g, c, ip)
+        return _match_walk(op, o, g, c, ip)
     except _KeptApart as e:
         if _among(o, _block_users(op.operands[2], o.block)):
             o.attributes[KEPT_APART] = ir.StringAttr.get(f"not run at the pops: {e}")
@@ -299,11 +301,40 @@ def epilogue_loop(op, loads=None):
                                   or is_view(o) and buffer_root(o.results[0]) not in roots):
             loads.append(o)
             continue
-        if (len(o.regions) or not len(o.results) or not _is_aligned(o)
-                or any(isinstance(v.type, ir.MemRefType)
-                       for v in list(o.operands) + list(o.results))):
+        if not _makes_values(o):
             return None
     return None
+
+
+def prologue_loop(op):
+    """The loop find_prologue tries to run at `op`'s first pops, or None: the last op before `op` but views and ops of
+    no effect that make values from values."""
+    ops = [o.operation for o in op.operation.block.operations]
+    for o in reversed(ops[:ops.index(op.operation)]):
+        if o.name == "affine.for":
+            return o
+        if not is_view(o) and not _makes_values(o):
+            return None
+    return None
+
+
+def _makes_values(o):
+    """Whether `o` is an op of no effect that makes values from values (elementwise, _ALIGNED)."""
+    return (not len(o.regions) and len(o.results) > 0 and _is_aligned(o)
+            and not any(isinstance(v.type, ir.MemRefType) for v in list(o.operands) + list(o.results)))
+
+
+def find_prologue(op, g, c, ip):
+    """prologue_loop's loop when all it does is to store in each element of C, through elementwise ops, what it makes
+    of the same element of C or of other buffers, as find_epilogue reads them: the pops that start an element's sum
+    then add to it as it is made. None for any other."""
+    o = prologue_loop(op)
+    if o is None:
+        return None
+    try:
+        return _match_walk(op, o, g, c, ip, before=True)
+    except _KeptApart:
+        return None
 
 
 def whole_tile_load(o):
@@ -322,7 +353,7 @@ def runs_at_pops(op, g, vec):
     if o is None:
         return None
     try:
-        _match_epilogue(op, o, g, GemmOperand(None, vec, None), None)
+        _match_walk(op, o, g, GemmOperand(None, vec, None), None)
     except _KeptApart:
         return None
     return o
@@ -401,8 +432,8 @@ def _reduction_of(loop, inner, post):
     return _Reduction(carried, combined, loop.opview.inits[0], result, post)
 
 
-def _match_epilogue(op, loop, g, c, ip):
-    """find_epilogue's loop as an _Epilogue, or _KeptApart saying why it stays a loop."""
+def _match_walk(op, loop, g, c, ip, before=False):
+    """find_epilogue's loop, or with `before` find_prologue's, as a _Walk, or _KeptApart saying why it stays a loop."""
     from ....support.indexing_maps import MATMUL_N, matmul_axis
     C = op.operands[2]
     nest, prelude, inner, post = _levels(loop)
@@ -423,15 +454,27 @@ def _match_epilogue(op, loop, g, c, ip):
             raise _KeptApart(f"its body holds {o.name}, not an elementwise op")
     if len(stores) > 1 or not (stores or reduce):
         raise _KeptApart(f"it stores {len(stores)} times, not once")
-    reads_c = [x for x in loads if _access_buffer(x) == C]
-    if len(reads_c) != 1 or not _one_vector(reads_c[0].results[0].type):
-        raise _KeptApart("it does not read C once into a 1-D vector")
-    width_cons = ir.VectorType(reads_c[0].results[0].type).shape[0]
-    access = _access(reads_c[0])
+    if before and (prelude or reduce is not None):
+        raise _KeptApart("its rows make more than C's elements")
+    of_c = [x for x in (stores if before else loads) if _access_buffer(x) == C]
+    if len(of_c) != 1 or not _one_vector(_accessed(of_c[0]).type):
+        raise _KeptApart(f"it does not {'store' if before else 'read'} C once, a 1-D vector at a time")
+    width_cons = ir.VectorType(_accessed(of_c[0]).type).shape[0]
+    access = _access(of_c[0])
     D, stored = (_access_buffer(stores[0]), stores[0].operands[0]) if stores else (None, None)
     if stores and (_access(stores[0]) != access or not _one_vector(stored.type)
                    or ir.VectorType(stored.type).shape[0] != width_cons):
         raise _KeptApart("it does not store the element it reads of C")
+    strides = bank_layout(C)[0]
+    gr, _, M, rows, SS = g.reach
+    # Where the walk takes a loop's counter for a value, the pops give it: the in-lane row of C
+    # along N, the tile a pop's lanes are of; along M, the pop's first element. C must be the
+    # pops' [N in-lane, M] bank for it.
+    n_axis = matmul_axis(op, 2, MATMUL_N)
+    m, idx = access
+    by_rows = (len(strides) == 2 and strides[n_axis] == M and strides[1 - n_axis] == 1
+               and (m is None or _is_identity(m)))
+    coords = {v: d for d, v in enumerate(idx) if v in ivs} if by_rows else {}
     row_loads, row_stores = ([o for o in prelude if o.name in _LOADS],
                              [o for o in post if o.name in _STORES])
     for o in prelude + post:
@@ -444,33 +487,35 @@ def _match_epilogue(op, loop, g, c, ip):
         raise _KeptApart("what its rows fold is stored nowhere")
     outs = ([D] if D is not None else []) + [_access_buffer(x) for x in row_stores]
     ins = [_access_buffer(x) for x in loads if _access_buffer(x) != C]
-    # An input the loop stores back to, element by element, is read at the pop that writes it.
-    buffers = [C] + outs + [x for x in ins if D is None or x != D] + [_access_buffer(x) for x in row_loads]
+    # An input the loop stores back to, element by element, is read at the pop that writes it. C may be that input:
+    # the pop that ends an element's sum then stores what the loop makes of it in the sum's place.
+    others = [x for x in outs if x != C or D is None or x != D]
+    inputs = [x for x in ins if D is None or x != D] + [_access_buffer(x) for x in row_loads]
+    buffers = [C] + others + inputs
     if len({buffer_root(x) for x in buffers}) != len(buffers):
         raise _KeptApart("two of C, its outputs and its other inputs are one buffer")
-    _refuse_overlap(op, loop, outs, buffers[1 + len(outs):])
-    for x in loads:
-        if _access(x) != access or not _one_vector(x.results[0].type) \
-                or ir.VectorType(x.results[0].type).shape[0] != width_cons:
-            raise _KeptApart("a load does not read the element its store writes")
-    if not all(_banked_alike(x, C) for x in ([D] if D is not None else []) + ins):
+    if not before:              # prologue_loop goes past nothing that reads or writes a buffer
+        _refuse_overlap(op, loop, others, inputs)
+    if D is not None and D != C and not _banked_alike(D, C):
         raise _KeptApart("a buffer it touches is not banked as C is")
+    # An input is read where C is, or all rows of C read one run of it (_row_start), at C's column.
+    starts = {}
+    for x in loads:
+        if not _one_vector(x.results[0].type) or ir.VectorType(x.results[0].type).shape[0] != width_cons:
+            raise _KeptApart("a load does not read the element its store writes")
+        buf = _access_buffer(x)
+        if _access(x) == access and (buf == C or _banked_alike(buf, C)):
+            continue
+        starts[x.results[0]] = None if buf == D else _row_start(x, coords, 1 - n_axis)
+        if starts[x.results[0]] is None:
+            raise _KeptApart("a buffer it touches is not banked as C is" if _access(x) == access else
+                             "a load does not read the element its store writes")
     width = ir.VectorType(c.vec).shape[0]
     if reduce is not None and width != width_cons:
         comb = producer(reduce.combined).name
         if comb in _COUNTED and not _splat_is(reduce.init, _COUNTED[comb]):
             raise _KeptApart(f"its {comb} fold's seed is not the identity, which a row folds once "
                              f"a lane: {width} times at the pops, {width_cons} in the walk")
-    strides = bank_layout(C)[0]
-    gr, _, M, rows, SS = g.reach
-    # Where the walk takes a loop's counter for a value, the pops give it: the in-lane row of C
-    # along N, the tile a pop's lanes are of; along M, the pop's first element. C must be the
-    # pops' [N in-lane, M] bank for it.
-    n_axis = matmul_axis(op, 2, MATMUL_N)
-    m, idx = access
-    by_rows = (len(strides) == 2 and strides[n_axis] == M and strides[1 - n_axis] == 1
-               and (m is None or _is_identity(m)))
-    coords = {v: d for d, v in enumerate(idx) if v in ivs} if by_rows else {}
     defined = {r for o in prelude + loads + body + post for r in o.results}
     if reduce is not None:
         defined |= {reduce.carried, reduce.result}
@@ -495,6 +540,8 @@ def _match_epilogue(op, loop, g, c, ip):
             elif v not in defined:
                 outside.append(v)
     coords = {v: d for v, d in coords.items() if v in counted}
+    if before and n_axis in coords.values():
+        raise _KeptApart("it takes the index of a row, which the first pops are not given")
     for o in body:
         for v in list(o.operands) + list(o.results):
             if isinstance(v.type, ir.VectorType) and not (
@@ -509,7 +556,7 @@ def _match_epilogue(op, loop, g, c, ip):
     pops = [n * M + m * rows + i for n in range(gr[0]) for m in range(gr[2])
             for i in range(0, g.rows, g.words)]
     if runs_of(cons, width_cons) is None or runs_of(cons, width_cons) != runs_of(pops, width):
-        raise _KeptApart("the elements it reads are not the ones the pops write")
+        raise _KeptApart("the elements of C it walks are not the ones the pops write")
     if ip is None:
         return None
     invariant = {}
@@ -519,22 +566,44 @@ def _match_epilogue(op, loop, g, c, ip):
         inputs = []
         for x in loads:
             buf = _access_buffer(x)
-            if buf == C:
+            if x == of_c[0]:
                 continue
             elt = ir.MemRefType(buf.type).element_type
-            inputs.append((x.results[0], GemmOperand(bank_view(buf, SS),
-                                                      ir.VectorType.get([width], elt),
-                                                      zero_of(elt))))
+            inputs.append((x.results[0], c if buf == C else
+                           GemmOperand(bank_view(buf, SS), ir.VectorType.get([width], elt), zero_of(elt)),
+                           starts.get(x.results[0])))
         d = None if D is None else GemmOperand(
             bank_view(D, SS), ir.VectorType.get([width], ir.MemRefType(D.type).element_type), None)
-    return _Epilogue(loop, reads_c[0].results[0], inputs, body, stored, d, invariant,
-                     width, width_cons, coords, n_axis, prelude, reduce)
+    return _Walk(loop, None if before else _accessed(of_c[0]), inputs, body, stored, d, invariant,
+                 width, width_cons, coords, n_axis, prelude, reduce, outs)
 
 
 def _is_identity(m):
     """Is the affine map (None: no map) one that takes each index as its own?"""
     return m is None or (m.n_symbols == 0 and len(m.results) == m.n_dims and all(
         isinstance(e, ir.AffineDimExpr) and e.position == k for k, e in enumerate(m.results)))
+
+
+def _row_start(o, coords, axis):
+    """Where in its bank the load `o` reads element 0 along C's `axis`, when that axis's counter is the one index it takes
+    and a step of it the next element there: every row of C reads the same run. None for any other load."""
+    m, idx = _access(o)
+    at = list(idx) if m is None else [
+        idx[e.position] if isinstance(e, ir.AffineDimExpr) else e.value if isinstance(e, ir.AffineConstantExpr) else None
+        for e in m.results]
+    strides = bank_layout(_access_buffer(o))[0]
+    if len(at) != len(strides):
+        return None
+    start, moving = 0, 0
+    for v, stride in zip(at, strides):
+        n = v if v is None or isinstance(v, int) else const_int(v)
+        if n is not None:
+            start += n * stride
+        elif stride == 1 and coords.get(v) == axis:
+            moving += 1
+        else:
+            return None
+    return start if moving == 1 else None
 
 
 def _wide(ty, walk):
@@ -627,6 +696,11 @@ def _body_ops(loop):
 
 def _access_buffer(o):
     return o.operands[1] if o.name in _STORES else o.operands[0]
+
+
+def _accessed(o):
+    """The value a vector load makes or a vector store writes."""
+    return o.operands[0] if o.name in _STORES else o.results[0]
 
 
 def _access(o):
@@ -810,11 +884,11 @@ def close_row(epi, row):
 
 
 def widened_inputs(epi):
-    """The bf16 inputs of `epi` its body only casts to f32: [(the walk's value, its GemmOperand)]."""
+    """The bf16 inputs of `epi`, read where C is, its body only casts to f32: [(the walk's value, its GemmOperand)]."""
     out = []
-    for loaded, operand in epi.inputs:
+    for loaded, operand, start in epi.inputs:
         users = [u.owner for u in loaded.uses]
-        if (isinstance(ir.MemRefType(operand.value.type).element_type, ir.BF16Type) and users
+        if (start is None and isinstance(ir.MemRefType(operand.value.type).element_type, ir.BF16Type) and users
                 and all(u.name == "arith.extf" and _among(u, epi.body)
                         and isinstance(ir.VectorType(u.results[0].type).element_type, ir.F32Type) for u in users)):
             out.append((loaded, operand))
@@ -822,33 +896,48 @@ def widened_inputs(epi):
 
 
 def build_epilogue(epi, total, at, row, column, unrounded=False, wide=()):
-    """The epilogue on one pop's sum, of `row`: its other inputs read where the pop's C element
-    sits, its ops retyped to the pop's width, the result written there in its own buffer and folded
-    into the row's. `column()` is the index along M of the pop's first element, for an op that
-    takes it. `unrounded`: the value its last op, a cast, would store is returned and not stored. `wide`: the inputs
-    given as f32, (value, its f32) each, in place of a load and the casts of it."""
+    """The epilogue on one pop's sum, of `row` (_build_walk at the pop's elements of C), its result written there in its
+    own buffer and folded into the row's. `unrounded`: the value its last op, a cast, would store
+    is returned and not stored. `wide`: the inputs given as f32, (value, its f32) each, in place of a load
+    and the casts of it."""
     vals = dict(row.vals)
     vals[epi.loaded] = total
     if epi.reduce is not None:
         vals[epi.reduce.carried] = row.acc
-    for iv, d in epi.coords.items():
-        if d != epi.n_axis:
-            vals[iv] = column()
-            break
-    given = [loaded for loaded, _ in wide]
-    for loaded, operand in epi.inputs:
-        if loaded not in given:
-            vals[loaded] = transfer_read(operand.vec, operand.value, at, operand.pad, True)
     for loaded, value in wide:
         vals.update((u.owner.results[0], value) for u in loaded.uses)
-    for o in epi.body[:-1] if unrounded else epi.body:
-        if not (len(o.results) and o.results[0] in vals):
-            _clone(o, vals, epi.walk, epi.width)
+    _build_walk(epi, vals, at, column, epi.body[:-1] if unrounded else epi.body, [loaded for loaded, _ in wide])
     if epi.d is not None and not unrounded:
         transfer_write(vals[epi.stored], epi.d.value, at, True)
     if epi.reduce is not None:
         row.acc = vals[epi.reduce.combined]
     return vals[epi.body[-1].operands[0]] if unrounded else None
+
+
+def build_prologue(pro, at, column):
+    """What the prologue makes of the elements of C at `at`, for a pop to add to (_build_walk)."""
+    vals = dict(pro.invariant)
+    _build_walk(pro, vals, at, column, pro.body)
+    return vals[pro.stored]
+
+
+def _build_walk(walk, vals, at, column, body, given=()):
+    """`body` of `walk` at the pop whose elements of C sit at `at`, what it makes entered in `vals`: its inputs but the
+    `given` read there, or at the pop's column of the row all rows read (_row_start), its ops retyped to the pop's width.
+    `column()` is the index along M of the pop's first element, for an op that takes it."""
+    from mlir.dialects import arith
+    from ....support.ir_utils import const_index
+    for iv, d in walk.coords.items():
+        if d != walk.n_axis:
+            vals[iv] = column()
+            break
+    for loaded, operand, start in walk.inputs:
+        if loaded not in given:
+            where = at if start is None else [const_index(0), arith.AddIOp(column(), const_index(start)).result]
+            vals[loaded] = transfer_read(operand.vec, operand.value, where, operand.pad, True)
+    for o in body:
+        if not (len(o.results) and o.results[0] in vals):
+            _clone(o, vals, walk.walk, walk.width)
 
 
 def data_reach(op, buf, axis, known):

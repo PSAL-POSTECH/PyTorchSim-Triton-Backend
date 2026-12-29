@@ -7,7 +7,8 @@ import math
 
 from ...support.bank_layout import is_uniform_shape, lane_rounds
 from ...support.ir_utils import (
-    elem_bytes, funcs, indexing_maps, int_array, name_of, op_of, parallel_iterator, rank_of, reassoc_groups, walk)
+    elem_bytes, funcs, indexing_maps, int_array, iterator_types, name_of, op_of, parallel_iterator, rank_of,
+    reassoc_groups, rename_loops, walk)
 from ...support.math_ops import EXTREMES
 
 FENCE = "pytorchsim.fusion_fence"
@@ -35,6 +36,7 @@ def run(module, **_opts):
             _rewrite_casts_into_readers(f.operation)
             PassManager.parse("func.func(linalg-fuse-elementwise-ops)").run(f.operation)
             _erase_fences(f.operation)
+            _rewrite_walks_in_output_order(f.operation)
             _rewrite_index_makers_into_readers(f.operation)
             _rewrite_loop_partials_into_rows(f.operation)
             _rewrite_producers_into_reduces(f.operation)
@@ -154,6 +156,21 @@ def _rewrite_broadcasts_to_generics(func):
 
 _COMBINERS = {"arith.addf": 0.0, "arith.addi": 0, "arith.maxnumf": float("-inf"), "arith.minnumf": float("inf"),
               EXTREMES["arith.maximumf"]: float("-inf"), EXTREMES["arith.minimumf"]: float("inf")}
+
+
+def _rewrite_walks_in_output_order(func):
+    """An all-parallel generic that writes every output in one other order of its loops (upstream keeps the consumer's
+    loops, a transpose's among them) has its loops named in the outputs' order: the same elements, and the joins below
+    see one space where there is one."""
+    from mlir.ir import AffineDimExpr, AffineMap
+    for g in [o for o in walk(func) if name_of(o) == "linalg.generic" and o.results]:
+        maps, types = indexing_maps(g), iterator_types(g)
+        out, rank = maps[-1], len(types)
+        if (any(t != parallel_iterator() for t in types) or any(m != out for m in maps[-len(g.results):])
+                or out == AffineMap.get_identity(rank) or not out.is_permutation):
+            continue
+        at = {AffineDimExpr(e).position: k for k, e in enumerate(out.results)}
+        rename_loops(g, [at[d] for d in range(rank)])
 
 
 def _rewrite_loop_partials_into_rows(func):

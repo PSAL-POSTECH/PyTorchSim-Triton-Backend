@@ -47,6 +47,6 @@ SPEC = KernelSpec(
     constexprs={"R": R, "C": C, "B": B},
     args=[Arg("x", IN, "float32", (R, C)), Arg("o", OUT, "float32", (R, C))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=1e-4, atol=1e-4,
-    # THE READ IS THE CLAIM: five buffers and six stores, none for a copy of the tile or for the exp.
-    expect_ir={"2-target-independent.mlir": {"memref.alloc": 5, "affine.vector_store": 6}},
+    # THE READ IS THE CLAIM: three buffers and six stores, none for a copy of the tile or for the exp.
+    expect_ir={"2-target-independent.mlir": {"memref.alloc": 3, "affine.vector_store": 6}},
 )
