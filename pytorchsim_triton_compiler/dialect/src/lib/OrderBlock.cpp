@@ -1702,12 +1702,14 @@ std::vector<int> Ordering::registersHeld(const Ops &order, std::vector<std::pair
 }
 
 // `order` with each async op moved up to just behind the last op before it that it must follow: the async op or boundary before
-// it -- async ops keep their order -- or the last op it depends on that is work of the core (an instruction with a vector operand
-// or result, a memory access, a unit's op) or a wait. The scalar ops, those that are no instruction and the waits for transfers
-// that all began before the block, of those it depends on that stand behind that point, move with it, in their order (switch
-// `async_ops_lead`). An op moves only over ops it has no edge from.
-// One that begins something held of a finite pool (model lives: a load's buffer) holds it over every op it passes:
-// it passes only as many as leave each pool within what it allows.
+// it -- async ops keep their order -- or the last op it depends on that stays. The ops it depends on that stand behind that point
+// and do not stay move with it, in their order (switch `async_ops_lead`). An op moves only over ops it has no edge from.
+// The scalar ops, those that are no instruction and the waits for transfers that all began before the block move with any async op;
+// the other waits stay. The work of the core (an instruction with a vector operand or result, a memory access, a unit's op) moves
+// only with an op the block waits for (completes: a load, whose time runs while the core works): a store ends the work that makes
+// what it stores.
+// What it and the ops that move with it begin of a finite pool (model lives: a load's buffer, the buffer of the indices it reads)
+// is held over every op they pass: they pass only as many as leave each pool within what it allows.
 Ops Ordering::asyncOpsLead(const Ops &order) const {
   if (std::none_of(ops.begin(), ops.end(), [](const BlockOp &o) { return o.async; }))
     return order;
@@ -1735,15 +1737,28 @@ Ops Ordering::asyncOpsLead(const Ops &order) const {
   Ops result;
   std::vector<int64_t> ask(m.pools.size());
   std::vector<char> asks(m.pools.size());
-  // The first position from `from` op x may stand at, ahead of result[position:], within the pools; counted as placed there.
+  Marks seen(n), needed(n);
+  // The first position from `from` op x may stand at, ahead of result[position:], within the pools; counted as placed there. The
+  // ops it needs (`needed`) go with it, and what they begin is held over the ops they pass too.
   auto lead = [&](int x, int from) {
-    if (!begins[x].empty()) {
+    std::vector<std::pair<int, int>> taken = begins[x];
+    if (!taken.empty() || std::any_of(result.begin() + from, result.end(), [&](int y) { return needed.has(y) && !begins[y].empty(); })) {
       int k = result.size();
       for (; k > from; --k) {
         int y = result[k - 1];
+        if (needed.has(y)) {
+          for (auto [kind, c] : begins[y]) {
+            auto of = std::find_if(taken.begin(), taken.end(), [&, kind = kind](auto &b) { return b.first == kind; });
+            if (of == taken.end())
+              taken.push_back({kind, c});
+            else
+              of->second += c;
+          }
+          continue;
+        }
         std::fill(ask.begin(), ask.end(), 0);
         std::fill(asks.begin(), asks.end(), false);
-        for (auto [kind, c] : begins[x])
+        for (auto [kind, c] : taken)
           if (int64_t more = at[kind][y] + c - most[kind]; more > 0) {
             ask[m.kinds[kind].pool] += more * m.kinds[kind].amount;
             asks[m.kinds[kind].pool] = true;
@@ -1755,7 +1770,7 @@ Ops Ordering::asyncOpsLead(const Ops &order) const {
           break;
         for (size_t p = 0; p < ask.size(); ++p)
           left[p] -= ask[p];
-        for (auto [kind, c] : begins[x]) {
+        for (auto [kind, c] : taken) {
           at[kind][y] += c;
           most[kind] = std::max<int64_t>(most[kind], at[kind][y]);
         }
@@ -1767,15 +1782,17 @@ Ops Ordering::asyncOpsLead(const Ops &order) const {
         d[x] = d[result[from]];
     return from;
   };
-  // whether it moves with what needs it: no instruction, a wait for what began before the block, or a scalar value op (it holds no
-  // register group)
-  auto carried = [&](int x) {
-    const BlockOp &o = ops[x];
-    return o.noinst || (o.settles && o.completes.empty()) ||
-           (o.kind == OpKind::Value && !o.registers && o.role == UnitRole::None && !o.async);
+  Marks waited(n);
+  for (const BlockOp &o : ops)
+    for (int p : o.completes)
+      waited.add(p);
+  // whether it moves with an async op that needs it, `withWork` when the block waits for that one
+  auto carried = [&](int y, bool withWork) {
+    const BlockOp &o = ops[y];
+    return o.settles ? o.completes.empty()
+                     : withWork || o.noinst || (o.kind == OpKind::Value && !o.registers && o.role == UnitRole::None);
   };
   std::vector<int> stands(n, -1); // op -> its position in `result`
-  Marks seen(n), needed(n);
   Ops todo;
   int floor = 0; // the position behind the last async op or boundary of `result`
   for (int x : order) {
@@ -1807,7 +1824,7 @@ Ops Ordering::asyncOpsLead(const Ops &order) const {
       todo.pop_back();
       if (stands[y] < floor)
         continue;
-      if (carried(y)) {
+      if (carried(y, waited.has(x))) {
         needed.add(y);
         addBefore(y);
       } else {
@@ -1941,7 +1958,10 @@ Ops Ordering::withNonInstructions(const Ops &real) const {
 // ---- the order within the core's vector register file ---------------------------------------------------------------
 // The placement on the calendar counts issue slots, latencies and the units' rates, not registers: the order it gives may hold many
 // times the registers there are, and what the register allocator then stores and reads back is work no stage placed. Where they hold
-// its values it stays. Else the registers are a resource of the order here, in two steps over the whole block:
+// its values it stays. Else the registers are a resource of the order here, in two steps over the whole block, and that order is
+// taken where the core issues it in no more cycles than the calendar's, both with what they do not hold stored and read back
+// (issueCycles): a value kept in memory takes the memory ports, which the block may leave idle, and a wait for registers the core.
+// It is taken too where the calendar's stores more than the lane's scratchpad has room for (BlockModel::stackRegisters).
 //
 //   fewRegisters    the calendar's order kept for the ops that make no register value (pushes, stores, transfers: what the block is
 //                   for), every other op right before the first of them that needs it, and an op, or a run of ops each the only reader
@@ -1965,27 +1985,37 @@ int Ordering::issueCycles(const Ops &order, size_t *moved, bool *covered) const 
   std::vector<int> where, cycle(n, -1), taken(n, -1);
   registersHeld(order, &spilled, &where);
   *moved = spilled.size();
-  int now = 0, configNow = -1, wait = 0, done = 0; // done: when the results of what the units were given are there
+  int now = 0, configNow = -1, done = 0; // done: when the results of what the units were given are there
   bool here = false;
   size_t next = 0;
-  for (const BlockOp &o : ops)
-    if (o.load)
-      wait = std::max(wait, o.latency);
   static const std::vector<Hold> kHolds;
   static const std::vector<Room> kRoom;
   Taken took;
-  auto move = [&](OpClass cls, int registers) { // a spill or a reload: whole registers, of no configuration
-    int left = calendar.span(cls, registers);
-    now += left - 1;
-    here = true;
-    return now;
+  // A spill takes the first cycle from now on with room for it; a reload the last one its value is there in time from, back to
+  // where the value was last in a register: behind the register allocator they are ordered among the other ops (OrderAllocated).
+  // The cycle its last micro-op is issued in.
+  std::vector<int> touched(n, 0);
+  auto move = [&](bool back, int v) {
+    Need r;
+    r.any = r.memory = true;
+    r.cls = back ? OpClass::Load : OpClass::Store;
+    r.microOps = ops[v].registers;
+    r.span = calendar.span(r.cls, r.microOps);
+    r.holds = &kHolds;
+    r.room = &kRoom;
+    int at = back ? calendar.findBefore(r, now - m.loadToUse - r.span + 1, touched[v], -1) : -1;
+    if (at < 0)
+      at = calendar.findAfter(r, now, -1);
+    calendar.add(r, at, -1, took);
+    return at + r.span - 1;
   };
   for (int k = 0; k < (int)order.size(); ++k) {
     int x = order[k], t = now;
     for (; next < where.size() && where[next] == k; ++next) {
-      int end = move(spilled[next].first ? OpClass::Load : OpClass::Store, ops[spilled[next].second].registers);
-      if (spilled[next].first)
-        t = std::max(t, end + wait);
+      auto [back, v] = spilled[next];
+      int end = move(back, v);
+      if (back)
+        t = std::max(t, end + m.loadToUse);
     }
     if (!g.node[x])
       continue;
@@ -2036,7 +2066,9 @@ int Ordering::issueCycles(const Ops &order, size_t *moved, bool *covered) const 
       }
       here = true;
     }
-    cycle[x] = now;
+    cycle[x] = touched[x] = now;
+    for (int p : ops[x].reads)
+      touched[p] = now;
     for (const To &s : g.out[x])
       if (ops[s.op].producer == x)
         done = std::max(done, (taken[x] >= 0 ? taken[x] : now) + s.latency);
@@ -2626,19 +2658,36 @@ BlockOrder Ordering::run() {
   Ops order = withNonInstructions(real);
   if (st.loadsIssueAtTheirReader)
     order = loadsLeadReaders(atFirstNeed(order, [](const BlockOp &o) { return o.load; }, false));
+  auto finished = [&](const Ops &placed) { // its waits, then its async ops, where they go in the order `placed`
+    Ops settled = settledTogether(atFirstNeed(placed, [](const BlockOp &o) { return o.settles; }, true));
+    return st.asyncOpsLead ? asyncOpsLead(settled) : settled;
+  };
+  order = finished(order);
   std::vector<std::pair<bool, int>> spilled;
   registersHeld(order, &spilled);
   if (st.withinRegisters && !spilled.empty()) {
     std::vector<int> cycle;
-    order = withNonInstructions(within(fewRegisters(real), cycle));
-    for (int x = 0; x < n; ++x)
-      if (cycle[x] >= 0)
-        B[x] = cycle[x];
+    size_t moved = 0;
+    std::vector<int> last(n, -1); // a value's last read-back, behind which its place is another value's
+    for (int k = 0; k < (int)spilled.size(); ++k)
+      if (spilled[k].first)
+        last[spilled[k].second] = k;
+    int64_t standing = 0, stored = 0; // registers in the scratchpad now, and the most at once
+    for (int k = 0; k < (int)spilled.size(); ++k) {
+      auto [back, v] = spilled[k];
+      if (!back)
+        stored = std::max(stored, standing += ops[v].registers);
+      else if (last[v] == k && !ops[v].escapes)
+        standing -= ops[v].registers;
+    }
+    Ops held = finished(withNonInstructions(within(fewRegisters(real), cycle)));
+    if (stored > m.stackRegisters || issueCycles(held, &moved) <= issueCycles(order, &moved)) {
+      order = std::move(held);
+      for (int x = 0; x < n; ++x)
+        if (cycle[x] >= 0)
+          B[x] = cycle[x];
+    }
   }
-  order = atFirstNeed(order, [](const BlockOp &o) { return o.settles; }, true);
-  order = settledTogether(order);
-  if (st.asyncOpsLead)
-    order = asyncOpsLead(order);
   Ops sorted = order;
   std::sort(sorted.begin(), sorted.end());
   for (int x = 0; x < n; ++x)

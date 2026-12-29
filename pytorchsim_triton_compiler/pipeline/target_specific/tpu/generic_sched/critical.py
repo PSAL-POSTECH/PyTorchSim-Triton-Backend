@@ -84,7 +84,7 @@ FIELDS = {
     "reads": "per op: the ops whose result it reads (a subset of preds)",
     "completes": "per op: the async ops it waits for (a subset of preds): the edges that carry their latency",
     "noinst": "per op: it is no instruction (it moves no data): no slot, no latency, no vector configuration",
-    "settles": "per op: it is a wait: no slot of the core, but a node, as what it waits for takes time",
+    "settles": "per op: it is a barrier of the TOG: no slot of the core, but a node, as what it waits for takes time",
     "life": "per op: 'first' / 'last' when it only begins / ends buffers' lives, else None",
     "const": "per op: its result is made again at each use (a constant): it holds no register",
     "cls": "per op: its issue class -- None (no instruction, a region op), 'op', 'valu', 'load', 'store', 'unit'",
@@ -125,6 +125,9 @@ FIELDS = {
     "on_demand": "the units whose ops are no seeds of the critical order (their declaration's `ordering`)",
     "registers": "vector registers of the core (what the last stage places within)",
     "widest_group": "the registers of the widest register group (LMUL)",
+    "load_to_use": "cycles from a vector load's last micro-op to the ops that read it: of a value read back from memory",
+    "stack_registers": "the registers a lane's scratchpad has room for beside the bytes a kernel may claim of it and the "
+                       "tensors it finds there: the most an order may store",
     "lives": "[(pool, kind, [ops])]: something held of a finite pool from the first of the ops to the last; things of "
              "one kind that are not held at once share a place",
     "amounts": "{(pool, kind): what one place takes of the pool}",
@@ -197,12 +200,12 @@ SETTINGS = {
               "first prototype)"),
     "async_ops_lead": (
         True, "an async op (the core issues it and goes on: its time runs outside the core) is ordered ahead of the "
-              "ops placed since the async op or boundary before it that it does not depend on, the scalars it reads "
-              "with it, as far as the finite pools allow (model lives). Issuing it sooner never delays it, and what "
-              "stands between two async ops is a piece of work of its own to whatever reads the order by them (the "
-              "tile-operation graph makes a compute node of it): an async op the calendar gave a later cycle only "
-              "for a scalar operand would cut the work it is placed in. False: it stays where its virtual cycle put "
-              "it"),
+              "ops placed since the async op or boundary before it that it does not depend on, the scalars it "
+              "reads with it -- and for a load, whose time runs while the core works, the work it needs -- as far "
+              "as the finite pools allow (model lives). Issuing it sooner never delays it, and what stands between "
+              "two async ops is a piece of work of its own to whatever reads the order by them (the tile-operation "
+              "graph makes a compute node of it): an async op the calendar gave a later cycle only for a scalar "
+              "operand would cut the work it is placed in. False: it stays where its virtual cycle put it"),
     "one_time_line": (
         False, "False, the reference: a segment is a basic block [N 1 Scope] -- every segment of more than two ops "
                "is placed on a calendar of its own from cycle 0, and no cycle of another segment is read (the "
@@ -255,7 +258,8 @@ SETTINGS = {
     "within_registers": (
         True, "where the core's vector registers do not hold the values of stage 2's order, it is placed once more with "
               "them a resource (Ordering::within): what makes no register keeps the order stage 2 gave it, a value is "
-              "made when it is needed, or earlier as far as registers are free. The reference allocates registers after "
+              "made when it is needed, or earlier as far as registers are free. That order is taken where the core issues "
+              "it in no more cycles, or stage 2's stores more than there is room for (Ordering::issueCycles). The reference allocates registers after "
               "this scheduler and orders again with the spills in; the register allocator behind this one orders "
               "nothing. False: stage 2's order, its loads at their readers (loads_issue_at_their_reader)"),
     "one_vector_configuration_a_cycle": (

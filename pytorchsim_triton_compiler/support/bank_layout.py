@@ -177,14 +177,19 @@ def scratchpad_lives_left(module):
     return ops_that(module, "BOUNDS_SCRATCHPAD")
 
 
+def found_per_lane(module):
+    """The bytes of a lane the tensors a kernel finds in the scratchpad take: the globals of its `module`."""
+    from mlir.ir import TypeAttr
+    held = [TypeAttr(o.attributes["type"]).value for o in ops_named(module, "memref.global")]
+    return sum(bytes_per_lane(ty) for ty in held if in_scratchpad(ty))
+
+
 def fits_unshared(func):
     """Whether a lane's scratchpad holds the buffers of `func` when no two of them share a place: in the bytes a kernel may
-    claim, and in what the tensors its module finds there, its globals, leave."""
-    from mlir.ir import TypeAttr
+    claim, and in what the tensors it finds there leave."""
     from ..contract import machine
     t, made = machine.subtarget(), [r.type for o in scratchpad_lives_left(func) for r in o.results]
-    held = [TypeAttr(o.attributes["type"]).value for o in ops_named(func.operation.parent, "memref.global")]
-    room = t.spad_size - sum(bytes_per_lane(ty) for ty in held if in_scratchpad(ty))
+    room = t.spad_size - found_per_lane(func.operation.parent)
     return sum(bytes_per_lane(ty) for ty in made if in_scratchpad(ty)) <= min(t.spad_budget, room)
 
 

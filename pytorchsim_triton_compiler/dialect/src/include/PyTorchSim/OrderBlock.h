@@ -88,6 +88,8 @@ struct BlockModel {
   int vsetCycles; // from a vsetvli to the next vector instruction; 0: the same cycle
   std::optional<std::array<int, 3>> ports;                       // load, store, both
   int registers, widestGroup;
+  int loadToUse;          // of a value read back from memory
+  int64_t stackRegisters; // the most registers the block's order may keep in the lane's scratchpad
   struct Pool {
     std::string name;
     int64_t size;

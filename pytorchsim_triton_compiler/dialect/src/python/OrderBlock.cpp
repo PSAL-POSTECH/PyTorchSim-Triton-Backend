@@ -169,6 +169,8 @@ struct Block {
     m.vsetCycles = model["vset_cycles"].is_none() ? 1 : whole(model["vset_cycles"]);
     m.registers = whole(model["registers"]);
     m.widestGroup = whole(model["widest_group"]);
+    m.loadToUse = whole(model["load_to_use"]);
+    m.stackRegisters = nb::cast<int64_t>(model["stack_registers"]);
     if (nb::object ports = model["ports"]; !ports.is_none())
       m.ports = {whole(ports[0]), whole(ports[1]), whole(ports[2])};
     for (auto [name, size] : nb::cast<nb::dict>(model["pools"])) {

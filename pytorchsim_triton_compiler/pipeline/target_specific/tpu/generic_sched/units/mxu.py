@@ -23,6 +23,9 @@ it still enter -- as many cycles ahead as the rows the queue holds beside its ow
 - rows) / rows_a_cycle (the Step's `ahead`): issued no earlier than that, it finds room whatever the core did
 meanwhile, and the array's input does not idle while the core issues nothing. Not modelled: the earlier readiness of a
 vmatmul's first rows (its pops wait for its last).
+A vmatpush holds the port its array takes weights by (port ("weights", array)), tpu_mxu_push_cycles or
+tpu_mxu_xpose_push_cycles, and the vmatmul that latches them waits for it; a vpop holds its array's output (port ("out",
+array)) tpu_mxu_pop_cycles, and with [3] the next array's as well.
 
 Ops: the dialect's (mxu.prep / push / matmul / pop, which to_vcix encodes), and the instructions a kernel
 states through the generic call: vmatmul, vmatpush, vmatprep sf.vc.iv 0, 1, 2 and vpop sf.vc.v.i 2 (Encodings, the
@@ -364,6 +367,14 @@ def declare(g):
             out["port"], out["interval"] = ("in", v.array), _into(v, c)
             # the input queue takes it while the rows before it still enter (the module's text)
             out["ahead"] = max(0, c.key(QUEUE) - _rows(v)) // _rows_a_cycle(v.format, c)
+            if v.latch:     # it takes the staged weights once the last vmatpush is in
+                out["beside"] = {("weights", v.array): 0}
+        elif v.op == _PUSH:
+            out["port"], out["interval"] = ("weights", v.array), _hold(XPOSE_PUSH_CYCLES if v.xpose else PUSH_CYCLES, v, c)
+        elif v.op == _POP:
+            out["port"], out["interval"] = ("out", v.array), _hold(POP_CYCLES, v, c)
+            if v.add:
+                out["beside"] = {("out", v.array + 1): _hold(POP_CYCLES, v, c)}
         return out
     # the operand state beside the row FIFOs: its faults, and the halves a vmatmul's rows go to (read before the
     # op changes it, as mxu.hpp matmul() reads it before it latches)

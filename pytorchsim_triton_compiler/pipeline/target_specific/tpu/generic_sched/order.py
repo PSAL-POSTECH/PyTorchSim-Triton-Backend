@@ -22,8 +22,9 @@ its order with the ops behind it alone: it may come as early as in the block's f
 Names appear in the range readers alone (Effects.spans): a reader narrows an access to its bytes, and an op none reads
 is the whole buffer's.
 
-Only the edge from a transfer to the wait that takes it is a COMPLETION (it carries the transfer's time); every other
-edge is order. A transfer no wait of the block takes completes at each op that depends on it."""
+Only the edge from a transfer the work-item waits for (Effects.is_waited_for: a load) to the wait that takes it is a
+COMPLETION (it carries the transfer's time); every other edge is order. Such a transfer no wait of the block takes
+completes at each op that depends on it."""
 
 import bisect
 from collections import namedtuple
@@ -310,6 +311,16 @@ class Effects:
                 out.setdefault(key, []).extend(mem)
         return {k: list(dict.fromkeys(mem)) for k, mem in out.items()}
 
+    def is_waited_for(self, op):
+        """Whether the work-item ever waits for the transfer `op`: for a load the TOG holds. A store's wait orders what
+        follows it and is no barrier of the TOG (tog/place_barriers.py)."""
+        from .....dialect.pytorchsim import TRANSFER_OPS
+        return op.name in TRANSFER_OPS and self.s.ctx.is_load(op)
+
+    def waited_for(self, func):
+        """The semaphores (None: not a constant) that a transfer of `func` the work-item waits for signals."""
+        return {key for x in self.s.u.walk(func) for key, _ in self.whole(x).signals if self.is_waited_for(x)}
+
     def settled(self, ops):
         """The Touch of each op, read outside any block's order: a wait takes the accesses of every transfer of its
         function on its semaphore."""
@@ -379,11 +390,12 @@ class _Buffer:
 class Graph:
     """The order of one block: per op its Touch (`touch`), its accesses with those it takes from transfers (`mem`),
     the ops it depends on (`preds`, all earlier), of them those whose result it reads (`reads`) and the transfers
-    whose completion it waits for (`completes`); `taken`: {transfer: the wait or region that takes it}."""
+    whose completion it waits for (`completes`); `taken`: {transfer: the wait or region that takes it}; `barriers`: the
+    waits that a transfer the work-item waits for signals."""
 
     def __init__(self, n):
         self.touch, self.mem, self.preds, self.reads = [], [[] for _ in range(n)], [], []
-        self.completes, self.taken = [set() for _ in range(n)], {}
+        self.completes, self.taken, self.barriers = [set() for _ in range(n)], {}, set()
 
     def kind(self, i):
         """'unknown' (its effects), 'unit' (it reads or changes a unit's state), 'access', or 'value' (it touches
@@ -408,6 +420,7 @@ def graph(effects, ops, entry, unit_edges=None):
     keyed, buffers, partners, loose = {}, {}, {ANY: [ANY]}, [ANY]
     pending = {}            # semaphore -> [(transfer of the block or None, its accesses)] since its last wait
     outside = None if not entry else {}
+    waited_for = None       # the semaphores of the transfers the work-item waits for
     last_unknown, since, scalars = None, [], []
 
     def in_flight(key):
@@ -453,10 +466,16 @@ def graph(effects, ops, entry, unit_edges=None):
                 mem += accesses
                 if j is not None:
                     preds.add(j)
-                    g.completes[i].add(j)
                     g.taken[j] = i
+                    if effects.is_waited_for(ops[j]):
+                        g.completes[i].add(j)
             if not len(op.regions):
                 pending[key] = []       # a region may run no trip, or signal again after its wait
+        if t.waits or (not t.signals and t.stated(SEMAPHORE)):
+            if waited_for is None:
+                waited_for = effects.waited_for(s.function_of(op))
+            if waited_for and (not t.waits or not waited_for.isdisjoint([None, *t.waits])):
+                g.barriers.add(i)
         for key, accesses in t.signals:
             if key is not None:
                 in_flight(key)
@@ -504,7 +523,7 @@ def graph(effects, ops, entry, unit_edges=None):
         since.append(i)
     for i in range(n):
         g.completes[i].update(j for j in g.preds[i]
-                              if j not in g.taken and g.touch[j].signals and not len(ops[j].regions))
+                              if j not in g.taken and g.touch[j].signals and effects.is_waited_for(ops[j]))
     return g
 
 

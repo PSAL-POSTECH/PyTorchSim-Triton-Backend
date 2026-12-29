@@ -313,16 +313,15 @@ _DOTS = (_matmul("%w"), _pop(0), _matmul("%v"), _pop(1))
 _PAIRED = ["push", "prep", "matmul", "push", "prep", "matmul", "pop", "pop"]
 
 
-def matmuls_beside_a_loop_of_constant_trips_are_ordered_as_without_it():
-    """Two matmuls in front of a loop the kernel wrote, its trips a constant: the second's push goes ahead of the
-    first's pop, as where no loop is. With trips the run gives, what the loop leaves in the unit is not known, and the
-    unit's ops keep their order."""
+def matmuls_beside_a_loop_are_ordered_as_without_it():
+    """Two matmuls in front of a loop the kernel wrote: the second's push goes ahead of the first's pop, as where no
+    loop is. Also with trips the run gives: a trip here leaves the unit as it found it."""
     assert _scheduled(*_DOTS) == _PAIRED
     dot = ["push", "prep", "matmul", "pop"]
     got = _scheduled(*_DOTS, _loop("%c2", _matmul("%w"), _pop(2)))
     assert got == [*_PAIRED, dot], got
     got = _scheduled(*_DOTS, _loop("%n", _matmul("%w"), _pop(2)))
-    assert got == [*dot, *dot, dot], got
+    assert got == [*_PAIRED, dot], got
 
 
 def what_each_trip_pushes_is_popped_behind_the_loop():
@@ -385,7 +384,7 @@ def a_loop_is_walked_until_its_trips_repeat():
 
 CASES = [the_units_issues_and_pops_each_keep_the_lowerings_order,
          a_matmul_pushes_its_weights_ahead_of_the_pops_of_the_one_before,
-         matmuls_beside_a_loop_of_constant_trips_are_ordered_as_without_it,
+         matmuls_beside_a_loop_are_ordered_as_without_it,
          what_each_trip_pushes_is_popped_behind_the_loop,
          a_block_is_ordered_from_what_all_trips_before_it_left,
          a_loop_is_walked_until_its_trips_repeat,
