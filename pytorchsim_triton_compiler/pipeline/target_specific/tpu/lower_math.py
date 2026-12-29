@@ -1,4 +1,4 @@
-"""lower_math: every pytorchsim.math op onto the model's units (to_vcix writes them as VCIX). An f32 function
+"""lower_math: every pytorchsim.math op onto the model's units (to_vcix writes them as VCIX). An f32 or bf16 function
 goes to the EUP, pushed (eup.push, its EUP_FUNCTION) and popped (eup.pop), exp as the v6e computes it, the 2^x
 of x * log2(e); an f64 one, or any without an EUP, to its sfu.<function>. An f32 rank-1 vector minimum or maximum
 no wider than a register goes to the Misc unit's minimum / maximum, one instruction that carries a NaN as
@@ -8,7 +8,7 @@ configuration stays that of the f32 ops around it, where vfncvtbf16 and vfwcvtbf
 What no unit takes is the standard op again, for the base ISA, and a standard math op left that the base ISA has
 no instruction for is refused."""
 
-from ....support.ir_utils import defined_outside, ops_held, walk
+from ....support.ir_utils import defined_outside, elem_bits, ops_held, walk
 from ....support.math_ops import EXTREMES, FUNCTIONS, STANDARD, MathUnlowered, reissue, unlowered_math
 
 from .pytorchsim_tpu import (
@@ -39,7 +39,7 @@ FORBIDS = tuple(STANDARD)
 
 
 def run(module, *, subtarget, **_):
-    """Every pytorchsim.math op onto its unit where it stands. An f32 function
+    """Every pytorchsim.math op onto its unit where it stands. An f32 or bf16 function
     goes to the EUP when the machine states what the EUP holds (schedule_unit_instructions.eup_registers), else to its
     vcix.v.iv, and the function says why on EUP_PIPELINE. A standard math op left that the base ISA has no
     instruction for is refused."""
@@ -54,7 +54,7 @@ def run(module, *, subtarget, **_):
         if op.name not in SFU_FUNCTIONS:
             _rewrite_standard(op)
             continue
-        if is_f32_vector(op.results[0].type) and has_eup:
+        if is_eup_vector(op.results[0].type) and has_eup:
             _rewrite_eup(op, vlen)
             continue
         if is_f32_vector(op.results[0].type):
@@ -228,15 +228,25 @@ def is_f32_vector(ty):
         return False
 
 
+def is_eup_vector(ty):
+    """Is `ty` a vector of the types the EUP computes in, f32 and bf16?"""
+    from mlir.ir import BF16Type, VectorType
+    try:
+        return isinstance(VectorType(ty).element_type, BF16Type) or is_f32_vector(ty)
+    except (TypeError, ValueError):
+        return False
+
+
 def _times_log2e(v, scale, vt):
     """`v` * log2(e) at the current point. Of `a - b` in a loop that does not make b (attention's row
     max over a row's trips) it is one fma, a * log2(e) - b * log2(e): the subtraction goes, and b's
-    product is made once, before the loop; a b made every trip would cost a product each, so stays."""
+    product is made once, before the loop; a b made every trip would cost a product each, so stays. Zvfbfa has
+    no bf16 fma of one width."""
     from mlir.ir import Operation
     from ....support.ir_utils import producer
     p = producer(v)
     body = p.block if p is not None else None
-    if p is None or p.name != "arith.subf" or len(list(v.uses)) != 1 or \
+    if not is_f32_vector(vt) or p is None or p.name != "arith.subf" or len(list(v.uses)) != 1 or \
             body.owner.name not in ("affine.for", "scf.for") or not defined_outside(p.operands[1], body):
         return Operation.create("arith.mulf", results=[vt], operands=[v, scale]).results[0]
     from mlir.ir import InsertionPoint
@@ -250,8 +260,8 @@ def _times_log2e(v, scale, vt):
 
 
 def push_and_pop(x, function):
-    """The EUP's `function` (to_vcix.EUP_ENCODINGS) of `x`, a rank-1 vector of f32 no wider than a register, at the
-    current point: its push and its pop, at the next power of two of its length."""
+    """The EUP's `function` (to_vcix.EUP_ENCODINGS) of `x`, a rank-1 vector of f32 or bf16 no wider than a register,
+    at the current point: its push and its pop, at the next power of two of its length."""
     from mlir.ir import StringAttr, VectorType
     vt = VectorType(x.type)
     w = vt.shape[0]
@@ -264,19 +274,19 @@ def push_and_pop(x, function):
 
 
 def _rewrite_eup(op, vlen):
-    """`op`, an f32 function of SFU_FUNCTIONS, as the push of its operand (exp's times log2(e)) and its pop."""
-    from mlir.ir import DenseElementsAttr, F32Type, FloatAttr, InsertionPoint, Operation, VectorType
+    """`op`, an f32 or bf16 function of SFU_FUNCTIONS, as the push of its operand (exp's times log2(e)) and its pop."""
+    from mlir.ir import DenseElementsAttr, FloatAttr, InsertionPoint, Operation, VectorType
     vt = VectorType(op.results[0].type)
     if len(vt.shape) != 1:
-        raise NotImplementedError(f"{op.name} on {vt}: the EUP takes a rank-1 vector of f32: {op}")
-    if vt.shape[0] * 32 > vlen:
+        raise NotImplementedError(f"{op.name} on {vt}: the EUP takes a rank-1 vector of f32 or bf16: {op}")
+    if vt.shape[0] * elem_bits(vt.element_type) > vlen:
         raise NotImplementedError(f"{vt} is wider than a register; legalize caps it: {op}")
     exp = op.name == FUNCTIONS["math.exp"]
     with InsertionPoint(op):
         x = op.operands[0]
         if exp:
             scale = Operation.create("arith.constant", results=[vt], attributes={
-                "value": DenseElementsAttr.get_splat(vt, FloatAttr.get(F32Type.get(), LOG2_E))}).results[0]
+                "value": DenseElementsAttr.get_splat(vt, FloatAttr.get(vt.element_type, LOG2_E))}).results[0]
             x = _times_log2e(x, scale, vt)
         got = push_and_pop(x, EUP_FUNCTIONS[op.name])
     arg = op.operands[0]
@@ -295,7 +305,7 @@ def _shuffle(v, ty, mask):
 
 
 def is_eup_loop(loop, divides=()):
-    """Is `loop` a vector loop whose own body holds an f32 function this lowering sends to the EUP, or one of the ops
+    """Is `loop` a vector loop whose own body holds a function this lowering sends to the EUP, or one of the ops
     `divides` (lower_divide's, where the machine has them on the EUP)?"""
     from mlir.dialects import affine
     from ....support.vector_loops import VECTOR_LOOP
@@ -305,7 +315,7 @@ def is_eup_loop(loop, divides=()):
 
 
 def _goes_to_the_eup(op, divides):
-    return (op.name in SFU_FUNCTIONS or op.name in divides) and is_f32_vector(op.results[0].type)
+    return (op.name in SFU_FUNCTIONS or op.name in divides) and is_eup_vector(op.results[0].type)
 
 
 def _divides():
