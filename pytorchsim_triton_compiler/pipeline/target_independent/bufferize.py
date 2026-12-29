@@ -5,7 +5,7 @@ the regions of loops and branches yield is given one tile each. Last, the static
 are checked."""
 
 from ...dialect.pytorchsim import TransferOp, effects_on, view_root
-from ...support.bank_layout import SPAD_SPACE, in_scratchpad
+from ...support.bank_layout import LOOP_NUMBER, MADE_IN_LOOP, SPAD_SPACE, in_scratchpad
 from ...support.ir_utils import (
     CONDITION_VALUES, DOT_OP, FOR_ARGS, FOR_INITS, funcs, get_condition_forwarded, indexing_maps, is_memref, is_view,
     iterator_types, view_source, name_of, op_of, operand_segments, parallel_iterator, producer,
@@ -985,15 +985,34 @@ def _apply_scratchpad_encoding(module):
 
 def _place_allocs_at_entry(module):
     """Every buffer bufferize allocated at the top of its function's entry block, each one moved ahead of the
-    last: the one storage each had as a global, in the order those had; every alias of one a view."""
+    last: the one storage each had as a global, in the order those had; every alias of one a view. One made in
+    a loop keeps which loop (MADE_IN_LOOP), which where it stands no longer says."""
+    numbers = 0
     for func in funcs(module):
         entry = func.operation.regions[0].blocks[0]
         for op in _get_allocs(func):
             _refuse_a_hoist(op)
+            numbers = _mark_loop(op, func, numbers)
             first = entry.operations[0].operation
             if first != op:
                 op.move_before(first)
             _verify_aliases_are_views(op.results[0])
+
+
+def _mark_loop(op, func, numbers):
+    """MADE_IN_LOOP on `op`, an alloc in a loop of `func`, and the innermost such loop's number on the loop (LOOP_NUMBER);
+    how many numbers are given."""
+    from mlir.ir import IntegerAttr, IntegerType
+    loop = op_of(op.operation.parent)
+    while loop != func.operation and loop.name not in _LOOPS:
+        loop = op_of(loop.parent)
+    if loop == func.operation:
+        return numbers
+    if LOOP_NUMBER not in loop.attributes:
+        loop.attributes[LOOP_NUMBER] = IntegerAttr.get(IntegerType.get_signless(64), numbers)
+        numbers += 1
+    op.attributes[MADE_IN_LOOP] = loop.attributes[LOOP_NUMBER]
+    return numbers
 
 
 def _get_allocs(func):
