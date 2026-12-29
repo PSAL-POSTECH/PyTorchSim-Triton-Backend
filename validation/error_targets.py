@@ -9,8 +9,8 @@ slow rows can hide.
     python3 validation/error_targets.py --suite gemm=DIR --suite vector=DIR ... [--config JSON] [--previous JSON]
                                         [--json PATH] [--label NAME]
 A suite is any name the config's groups take; one given no --suite has no rows, so its groups are "not measured".
---previous adds main's last geomeans and the workloads that crossed `spread`; --label is what this run is called beside
-them. The chart above the table is a Mermaid block, which GitHub draws in a comment and in the job summary. A group
+--previous adds main's last geomeans, over the workloads this run holds, and the workloads that crossed `spread`; --label
+is what this run is called beside them. The chart above the table is a Mermaid block, which GitHub draws in a comment and in the job summary. A group
 with no timed workload is "not measured", never off target. Stdlib only: it runs on the CI host."""
 import argparse
 import csv
@@ -61,9 +61,23 @@ def assign(config, rows_by_suite):
     return out, part, ungrouped
 
 
+def geomean(ratios):
+    done = [q for q in ratios if q is not None]
+    return math.exp(sum(math.log(q) for q in done) / len(done)) if done else None
+
+
+def over_the_same(previous, ratios):
+    """`previous` with each group's geomean over the workloads this run holds of the group, so that a run of a part of
+    them is set against main's same part; a group this run holds none of keeps main's own."""
+    for name, g in (previous.get("groups") or {}).items():
+        if g.get("ratios") and ratios.get(name):
+            g["geomean"] = geomean(q for k, q in g["ratios"].items() if k in ratios[name])
+    return previous
+
+
 def summarize(ratios, target, spread, excluded, part=None):
     done = [q for q in ratios.values() if q is not None]
-    gm = math.exp(sum(math.log(q) for q in done) / len(done)) if done else None
+    gm = geomean(done)
     within = sum(1 for q in done if abs(q - 1) <= spread)
     return {"workloads": len(ratios), "timed": len(done), "geomean": gm, "within_spread": within,
             "outside_spread": len(done) - within, "excluded": excluded,
@@ -192,7 +206,7 @@ def main():
     previous = None
     if args.previous and os.path.isfile(args.previous):
         with open(args.previous) as fh:
-            previous = json.load(fh)
+            previous = over_the_same(json.load(fh), ratios)
     print(markdown(config, summary, ungrouped, previous, args.label), end="")
     if args.json:
         with open(args.json, "w") as fh:
