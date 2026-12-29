@@ -675,69 +675,37 @@ def _semaphore_slot(op):
     return ir.IntegerAttr(c.attributes["value"]).value
 
 
-def _assign_semaphores(ops, tile):
-    """Op index -> the togsim::Semaphore each load and barrier uses, and how many are made (togsim.hpp caps a
-    program at 64): slots whose spans (_get_semaphore_span) do not meet share one."""
-    index, uses = {op.operation: i for i, op in enumerate(ops)}, {}
+def _get_semaphore_slots(ops):
+    """Op index -> the slot each load and barrier of the program names; every load signals one, and a barrier waits
+    on one a load before it signals."""
+    slots, loaded = {}, set()
     for i, op in enumerate(ops):
-        o = op.operation
-        is_load = o.name == ts.DMA and attr_int(op, ts.ATTR_DIR) == ts.DIR_LOAD
+        name = op.operation.name
+        is_load = name == ts.DMA and attr_int(op, ts.ATTR_DIR) == ts.DIR_LOAD
         if is_load and not _attr_bool(op, ts.ATTR_IS_ASYNC):
             raise ValueError("a load that signals no semaphore: every togsim.hpp load signals one, and a wait "
                              "on it is what lets its buffer be read")
-        if not is_load and o.name != ts.MEMORY_BAR:
+        if not is_load and name != ts.MEMORY_BAR:
             continue
-        slot = _semaphore_slot(op)
-        if not is_load and slot not in uses:
-            raise ValueError(f"a barrier on semaphore {slot}, which no load signals")
-        uses.setdefault(slot, []).append(i)
-    spans = sorted((*_get_semaphore_span(ops, at, index, tile), slot) for slot, at in uses.items())
-    phys, free, live, made = {}, [], [], 0
-    for start, end, slot in spans:
-        free += [s for e, s in live if e < start]
-        live = [(e, s) for e, s in live if e >= start]
-        semaphore = free.pop() if free else made
-        made = max(made, semaphore + 1)
-        live.append((end, semaphore))
-        phys.update((i, semaphore) for i in uses[slot])
-    return phys, made
-
-
-def _get_semaphore_span(ops, at, index, tile):
-    """(first, last) index of the ops through which the slot used by the ops `at` holds its semaphore. In the innermost
-    block all of them are under, from the op its first use is or is under, to its last use. A barrier takes all its
-    semaphore counts, so the count is 0 after a last use that is a barrier of that block itself, run whenever the
-    first use is. A slot that ends otherwise may leave bytes to the loop's next trip: it holds its semaphore all
-    through the program."""
-    chains = [_get_ops_around(ops[i].operation, tile) for i in at]
-    depth = 0
-    while (all(len(c) > depth + 1 for c in chains) and len({index[c[depth]] for c in chains}) == 1
-           and all(c[depth + 1].block == chains[0][depth + 1].block for c in chains)):
-        depth += 1
-    if ops[at[-1]].operation.name != ts.MEMORY_BAR or len(chains[-1]) != depth + 1:
-        return 0, len(ops)
-    return index[chains[0][depth]], at[-1]
-
-
-def _get_ops_around(op, tile):
-    """The ops of the program `op` is under, outermost first, then `op`."""
-    out = []
-    while op != tile:
-        out.insert(0, op)
-        op = getattr(op.parent, "operation", op.parent)
-    return out
+        slots[i] = _semaphore_slot(op)
+        if is_load:
+            loaded.add(slots[i])
+        elif slots[i] not in loaded:
+            raise ValueError(f"a barrier on semaphore {slots[i]}, which no load signals")
+    return slots
 
 
 def _rewrite_togsim_ops(ctx, tile, item):
     """Every skeleton op of the program as the togsim.hpp call it is: a load, a store, a wait or
-    a compute. A togsim::Semaphore is made at entry for each slot in flight at once; a load signals it
-    and a barrier waits it."""
+    a compute. A togsim::Semaphore is made at entry for each slot; a load signals it and a barrier
+    waits it."""
     block = tile.regions[0].blocks[0]
     loc = ir.Location.unknown(ctx)
     ops = list(walk_ops(block))
-    phys, made = _assign_semaphores(ops, tile)
+    slots = _get_semaphore_slots(ops)
     with ir.InsertionPoint(block.operations[0]), loc:
-        semaphores = [_call(ctx, "togsim::semaphore", [item], "togsim::Semaphore") for _ in range(made)]
+        semaphores = {slot: _call(ctx, "togsim::semaphore", [item], "togsim::Semaphore")
+                      for slot in dict.fromkeys(slots.values())}
 
     for i, op in enumerate(ops):
         name = op.operation.name
@@ -745,7 +713,7 @@ def _rewrite_togsim_ops(ctx, tile, item):
             continue
         with ir.InsertionPoint(op), loc:
             if name == ts.DMA and attr_int(op, ts.ATTR_DIR) == ts.DIR_LOAD:
-                load = _call(ctx, "togsim::Load", [_desc(ctx, op), semaphores[phys[i]]], "togsim::Load")
+                load = _call(ctx, "togsim::Load", [_desc(ctx, op), semaphores[slots[i]]], "togsim::Load")
                 _call(ctx, "togsim::load", [item, load])
             elif name == ts.DMA:
                 store = _call(ctx, "togsim::Store", [_desc(ctx, op)], "togsim::Store")
@@ -753,7 +721,7 @@ def _rewrite_togsim_ops(ctx, tile, item):
             elif name == ts.MEMORY_BAR:
                 # The full wait: togsim.hpp passes every byte loaded on the semaphore since its last wait as
                 # both .bytes and .consume, each load's counted as TOGSim counts it (togsim_bytes).
-                wait = _call(ctx, "togsim::Wait", [semaphores[phys[i]]], "togsim::Wait")
+                wait = _call(ctx, "togsim::Wait", [semaphores[slots[i]]], "togsim::Wait")
                 _call(ctx, "togsim::wait", [item, wait])
             else:
                 if attr_int(op, ts.ATTR_COMPUTE_TYPE):
