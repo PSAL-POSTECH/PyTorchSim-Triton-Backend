@@ -2740,7 +2740,7 @@ class Sched:
         # the order is critical.py's two stages: no cycle-by-cycle placement, no register cap, no comparison of
         # the order with program order on the clock.
         return self.place_critical(block, st, ops, term, dict(
-            graph=g, serial=self.serial, holdings=self.holdings(block, ops, g), preds=preds, reads=reads,
+            graph=g, serial=self.serial, holdings=self.holdings(block, g), preds=preds, reads=reads,
             role=role, ref=ref, amt=amt, made=made, producer_of=producer_of,
             unpopped=unpopped, refs=refs, entry_max=entry_max, regs=regs, escapes=escapes, users=users,
             asyn=asyn, needs=needs, rlat=rlat, prog_peak=prog_peak, unit_ops=unit_ops, tick=tick))
@@ -2750,19 +2750,16 @@ class Sched:
         f = getattr(block.owner, "operation", block.owner)
         return f.name == "func.func" and f.regions[0].blocks[0] == block
 
-    # togsim.hpp's cap on the semaphores a program holds (tog/emit_cpp.py _assign_semaphores: a wait frees one)
-    SEMAPHORES = 64
-
-    def holdings(self, block, ops, g):
-        """What the block's order holds of two finite pools (critical.FIELDS lives, pools, amounts): the scratchpad, a
+    def holdings(self, block, g):
+        """What the block's order holds of a finite pool (critical.FIELDS lives, pools, amounts), the scratchpad: a
         buffer from the first op that touches it to the last, as materialize_scratchpad_buffers shares globals --
-        among the buffers of one type -- against the bytes a kernel may claim (Subtarget.spad_budget); and the
-        semaphores, a load's from its issue to its wait (a store signals none in the TOG). Of a function's entry
-        block; in any other, a buffer lives through the loop around it and the order changes neither."""
+        among the buffers of one type -- against the bytes a kernel may claim (Subtarget.spad_budget). Of a
+        function's entry block; in any other, a buffer lives through the loop around it and the order does not
+        change it."""
         if not self.is_entry(block):
             return {"lives": [], "pools": {}, "amounts": {}}
         from .....support.bank_layout import in_scratchpad, lanes_of_shape
-        spans, lives, amounts = {}, [], {("semaphores", ""): 1}
+        spans, lives, amounts = {}, [], {}
         for i, mem in enumerate(g.mem):
             if g.touch[i].life is None:
                 for root in {a.root for a in mem}:
@@ -2777,11 +2774,7 @@ class Sched:
                 kind = str(root.type)
                 amounts[("scratchpad", kind)] = size // max(1, lanes_of_shape(list(t.shape)))
                 lives.append(("scratchpad", kind, at))
-        for i, t in enumerate(g.touch):
-            if t.signals and not len(ops[i].regions) and any(a.writes and a.root in spad for a in t.mem):
-                lives.append(("semaphores", "", [i, g.taken.get(i, len(ops) - 1)]))
-        return {"lives": lives, "amounts": amounts,
-                "pools": {"scratchpad": self.subtarget.spad_budget, "semaphores": self.SEMAPHORES}}
+        return {"lives": lives, "amounts": amounts, "pools": {"scratchpad": self.subtarget.spad_budget}}
 
     # ---- the placement generic-critical (critical.py) -----------------------------------------------------------
     # The most times a block is ordered again for what the walk of its unit ops found (unit_walk_edges): an

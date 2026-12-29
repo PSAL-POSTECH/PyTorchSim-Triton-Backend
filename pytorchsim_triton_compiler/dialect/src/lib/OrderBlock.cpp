@@ -1705,7 +1705,7 @@ std::vector<int> Ordering::registersHeld(const Ops &order, std::vector<std::pair
 // it -- async ops keep their order -- or the last op it depends on that is work of the core (an instruction with a vector operand
 // or result, a memory access, a unit's op) or a wait. The scalar ops and those that are no instruction it depends on that stand
 // behind that point move with it, in their order (switch `async_ops_lead`). An op moves only over ops it has no edge from.
-// One that begins something held of a finite pool (model lives: a load's buffer, its semaphore) holds it over every op it passes:
+// One that begins something held of a finite pool (model lives: a load's buffer) holds it over every op it passes:
 // it passes only as many as leave each pool within what it allows.
 Ops Ordering::asyncOpsLead(const Ops &order) const {
   if (std::none_of(ops.begin(), ops.end(), [](const BlockOp &o) { return o.async; }))
