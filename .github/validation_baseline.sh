@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# From main's newest images run with every suite of SUITES: OUT/<suite>/results.json (and that of each suite of NEWER
-# it has: a suite main's runs have not timed yet has no baseline), OUT/commit and OUT/error-targets.json. Leaves OUT
-# empty when main has none yet, and never fails the job.
+# From main's newest images run, by a push or by pts-kernels.yml's dispatch, with every suite of SUITES:
+# OUT/<suite>/results.json (and that of each suite of NEWER it has: a suite main's runs have not timed yet has no
+# baseline), OUT/commit and OUT/error-targets.json. Leaves OUT empty when main has none yet, and never fails the job.
 #   GH_TOKEN=... REPO=owner/name .github/validation_baseline.sh OUT
 set -uo pipefail
 : "${GH_TOKEN:?a token that reads the actions of this repository}"
@@ -13,7 +13,9 @@ mkdir -p "$OUT"
 
 api() { curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$@"; }
 
-RUNS=$(api "https://api.github.com/repos/$REPO/actions/workflows/images.yml/runs?branch=main&event=push&per_page=30") \
+RUNS=$(api "https://api.github.com/repos/$REPO/actions/workflows/images.yml/runs?branch=main&per_page=60" \
+  | jq '.workflow_runs |= map(select(.event == "push" or
+        (.event == "workflow_dispatch" and .triggering_actor.login == "github-actions[bot]")))') \
   || { echo "::warning::could not list main's images runs: no baseline"; exit 0; }
 for run in $(jq -r --arg me "${GITHUB_RUN_ID:-0}" '.workflow_runs[] | select((.id|tostring) != $me) | .id' <<<"$RUNS"); do
   ARTS=$(api "https://api.github.com/repos/$REPO/actions/runs/$run/artifacts?per_page=100") || continue
