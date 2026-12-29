@@ -534,6 +534,10 @@ def main(here=HERE, keys=KEYS, doc=__doc__, rank=None, in_ci=None, own_kernels=N
     reuse = reusable(args.reuse) if args.reuse and os.path.isfile(args.reuse) else None
     if args.reuse:
         print(f"--reuse {args.reuse}: {len(reuse or {})} kernels' timing to take where the key matches", flush=True)
+    # TOGSim's DRAM threads spin while they wait (its docs/running.md), so more than its default 2 pay only while
+    # processors are free.
+    if 2 * len(shapes) <= args.jobs:
+        os.environ.setdefault("TOGSIM_DRAM_THREADS", "4")
     done = []
     once = Once()
     write_results(results, args, machine, done, len(shapes), keys, part)
