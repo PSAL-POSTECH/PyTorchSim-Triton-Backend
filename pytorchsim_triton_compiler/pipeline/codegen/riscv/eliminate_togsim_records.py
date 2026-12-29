@@ -1,9 +1,11 @@
 """convert-eliminate-togsim-records: every togsim.transfer, togsim.wait and togsim.access erased, the records the TOG
 reads (a pytorchsim transfer or wait never gets here: convert-pytorchsim-extern-to-vcix refuses it). A transfer's code is moved out to
 where it stood; timing=True erases it with the record instead and keeps what its stores read, for the one-tile binary
-gem5 times. A wait leaves a barrier to memory accesses. A module global nothing reads after them goes too."""
+gem5 times. A wait leaves a barrier to memory accesses. A module global nothing reads after them goes too, but the slot
+of a scratchpad argument, which the driver reads."""
 from ....dialect.pytorchsim import RECORD_ACCESS, RECORD_TRANSFER, RECORD_WAIT, is_load, ops_named
 from ....support.descriptor import TransferFacts
+from ....support.scratchpad_arguments import argument_slots
 
 
 def run(module, timing=False, **_):
@@ -21,7 +23,7 @@ def run(module, timing=False, **_):
         if op.name == RECORD_WAIT and not timing:
             _hold_memory(op)
         op.erase()
-    _erase_globals_nothing_reads(module.operation.regions[0].blocks[0])
+    _erase_globals_nothing_reads(module.operation.regions[0].blocks[0], argument_slots(module))
 
 
 def _hold_memory(op):
@@ -49,7 +51,7 @@ def _keep_read(op):
                              "r,~{memory}", has_side_effects=True, asm_dialect=0)
 
 
-def _erase_globals_nothing_reads(top):
+def _erase_globals_nothing_reads(top, kept=()):
     from mlir.ir import FlatSymbolRefAttr, StringAttr
     named = ops_named(top.owner, "memref.get_global", "memref.global")
     read, declared = set(), [o for o in named if o.name == "memref.global"]
@@ -60,5 +62,5 @@ def _erase_globals_nothing_reads(top):
             else:
                 read.add(FlatSymbolRefAttr(o.attributes["name"]).value)
     for g in declared:
-        if StringAttr(g.attributes["sym_name"]).value not in read:
+        if StringAttr(g.attributes["sym_name"]).value not in {*read, *kept}:
             g.erase()
