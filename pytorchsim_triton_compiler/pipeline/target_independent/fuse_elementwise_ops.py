@@ -7,14 +7,15 @@ import math
 
 from ...support.bank_layout import is_uniform_shape, lane_rounds
 from ...support.ir_utils import (
-    elem_bytes, funcs, indexing_maps, int_array, name_of, op_of, parallel_iterator, rank_of, reassoc_groups, walk)
+    DOT_OP, elem_bytes, elementwise_generic, funcs, indexing_maps, int_array, name_of, op_of, parallel_iterator,
+    rank_of, reassoc_groups, walk, zero_of)
 from ...support.math_ops import EXTREMES
 
 FENCE = "pytorchsim.fusion_fence"
 
 FORBIDS = (FENCE,)
 
-_ARRAY_OPS = ("pytorchsim.dot",)
+_ARRAY_OPS = (DOT_OP,)
 
 _COLLAPSE = "tensor.collapse_shape"
 _REASSOCIATIONS = (_COLLAPSE, "tensor.expand_shape")
@@ -33,6 +34,7 @@ def run(module, **_opts):
         for f in funcs(module):
             _rewrite_broadcasts_to_generics(f.operation)
             _sink_reshapes(f.operation)
+            _sink_accumulator_inits(f.operation)
             _rewrite_array_fences(f.operation)
             _rewrite_reshape_fences(f.operation)
             _rematerialize_casts(f.operation)
@@ -45,6 +47,41 @@ def run(module, **_opts):
             _fuse_index_producers(f.operation)
     _clean_up(module)
     return module
+
+
+def _sink_accumulator_inits(func):
+    """Rewrites a dot whose init is an elementwise producer's result as a zero-initialized dot followed by an
+    elementwise addition of that result, which is fused with the producer and the dot's consumers. Not for batched
+    dots, which are lowered without an epilogue."""
+    from mlir.dialects import arith, linalg, tensor
+    from mlir.ir import InsertionPoint, IntegerType, RankedTensorType
+    for dot in [o for o in walk(func) if name_of(o) == DOT_OP and rank_of(o.results[0]) == 2]:
+        init, result = dot.operands[2], dot.results[0]
+        producer = producer_op(init)
+        if (name_of(producer) != "linalg.generic" or producer.block != dot.block or len(list(init.uses)) != 1
+                or not _has_elementwise_backward_slice(init)
+                or any(name_of(op_of(u.owner)) == DOT_OP for u in result.uses)):
+            continue
+        init_type = RankedTensorType(init.type)
+        add = arith.AddIOp if isinstance(init_type.element_type, IntegerType) else arith.AddFOp
+        with InsertionPoint(dot), dot.location:
+            empty = tensor.EmptyOp(init_type.shape, init_type.element_type).result
+            dot.operands[2] = linalg.fill(zero_of(init_type.element_type), outs=[empty])
+        with InsertionPoint.after(dot):
+            accumulated = elementwise_generic([result, init], init_type.element_type,
+                                              lambda a, b: add(a, b).result, dot.location)
+        result.replace_all_uses_except(accumulated, producer_op(accumulated))
+
+
+def _has_elementwise_backward_slice(value):
+    """Whether the elementwise ops fused into `value` access every tensor with one indexing map, none a dot's result."""
+    producer = producer_op(value)
+    if name_of(producer) != "linalg.generic" or len(list(value.uses)) > 1:
+        return name_of(producer) != DOT_OP
+    maps, n_out = indexing_maps(producer), len(producer.results)
+    outs = list(producer.regions[0].blocks[0].arguments)[-n_out:]
+    return all(m == maps[0] for m in maps) and not any(list(a.uses) for a in outs) and all(
+        _has_elementwise_backward_slice(x) for x in list(producer.operands)[:-n_out])
 
 
 def _sink_reshapes(func, producers=None):
