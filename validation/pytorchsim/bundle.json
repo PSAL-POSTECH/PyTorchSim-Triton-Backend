@@ -1,5 +1,5 @@
 {
- "compiler": "ce6b99c47b38a4baf84bb4d4077658ebd58682e3",
+ "compiler": "86328880b339c38b0bf57bd625de10bf2fad3db3",
  "machine": {
   "address_map": {
    "dram_base": 2147483648,
@@ -168,7 +168,7 @@
   "vpu_spad_size_kb_per_lane": 1024,
   "vpu_vector_registers": 32
  },
- "pytorchsim": "f06f655bf4c0eae5b1160daed53284839c0479ab",
+ "pytorchsim": "d1f15cd73aef1752630bda775d77dd7af7b1734c",
  "tog_abi": {
   "api": [
    "2.2.0",
