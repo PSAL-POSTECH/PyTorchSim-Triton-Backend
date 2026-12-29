@@ -54,10 +54,10 @@ struct BlockOp { // critical.FIELDS
   OpClass cls;
   UnitRole role;
   Life life;
-  bool boundary, settles, noinst, constant, async, escapes, load, store, mask, vector, result;
+  bool boundary, settles, noinst, async, escapes, load, store, mask, vector, result;
   bool onDemand;                          // its unit's ops are no seeds of the critical order
   int unit;                               // -1: no op of a unit with state
-  int spanCycles, microOps, latency, asyncLatency, pushDelay, ahead;
+  int microOps, latency, asyncLatency, pushDelay, ahead;
   int producer;                           // -1: none
   int registers, registersAsOperand;
   int configuration;                      // of BlockModel::configurations; -1: none
@@ -103,21 +103,17 @@ struct BlockModel {
 
 struct BlockSettings { // critical.SETTINGS
   int hoistRangeForRegisterProducers, longLiveRangeThreshold, maxMaskLiveRange, maxLoadLiveRange,
-      roomForRegisterDependency, denseRatio, anchorDistanceCap, orderEdgeLatency, anchorMinEdgeLatency,
-      hoistRangeDivisor;
-  bool flowdownSideEffecting, regionIsCustomCall, noInstructionNodes, denseOutgoingStoreLoadFree,
-      membersExcludeStoreCritical, longRangeNeedsBoth, findBeforeKeepsOwn, asyncOpsLead, oneTimeLine,
-      accumulationWeight, onDemandPopsFlow, unitPopsFlow, microOpsTakeEarlierSlots, memoryIssueAndService,
-      loadsIssueAtTheirReader, withinRegisters, oneVectorConfigurationACycle, reserveVsetSlot, configurationsAdjacent,
-      stage2;
+      roomForRegisterDependency, denseRatio, anchorDistanceCap, orderEdgeLatency, anchorMinEdgeLatency;
+  bool asyncOpsLead, accumulationWeight, microOpsTakeEarlierSlots, memoryIssueAndService, loadsIssueAtTheirReader,
+      withinRegisters, configurationsAdjacent, stage2;
 };
 
-struct SegmentFacts { // stage 1's, and the cycles stage 2 placed it in
+struct SegmentFacts { // stage 1's, and the last cycle stage 2 placed an op of it in
   int ops, critical;
   int64_t length;
   bool dense, storesCritical;
   int anchored;
-  int firstCycle, lastCycle;
+  int lastCycle;
 };
 
 struct PlacementCounts {
