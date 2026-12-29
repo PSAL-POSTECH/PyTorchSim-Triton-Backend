@@ -126,6 +126,7 @@ void registerAll() {
   registerNamed([] { return gpu::createTritonGPUPyTorchSimRegularizeLayouts(); });
   registerNamed([] { return createPyTorchSimConvertTritonToTritonGPU(); });
   registerNamed([] { return createPyTorchSimReduceTensorAssert(); });
+  registerNamed([] { return createPyTorchSimReadScratchpadOnce(); });
   registerNamed([] { return createTritonToStructuredPass(); });
   registerNamed([] { return createTritonToUnstructuredPass(); });
   registerNamed([] { return createTritonArithToLinalgPass(); });

@@ -153,6 +153,7 @@ PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_loaded_by_dma.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_off_lane_0.py refused by design -- a tile that starts in lane 64 of a scratchpad argument is no view of its slot
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_read_then_stored.py 0 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_reduced_into.py 1.43051e-05  [1 UNIFORM]
+PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_repeated.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_reshaped_in_a_loop.py 2.67029e-05  [1 UNIFORM]
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_scalar.py  0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_transposed_into_itself.py 0

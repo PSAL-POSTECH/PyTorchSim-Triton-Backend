@@ -4,7 +4,8 @@ last is in passes/1-frontend/ as NN-<name>.mlir:
 
   01-ttir         the Triton frontend, where an atomic is refused, each scratchpad argument's memory, sizes and
                   strides stated on the function (annotate_arguments)
-  02-ttclean      the no-ops nothing below can parse erased, each tensor tt.assert made a scalar one (a plugin pass)
+  02-ttclean      the no-ops nothing below can parse erased, each tensor tt.assert made a scalar one, each repeated
+                  read of a scratchpad argument one read and a broadcast (plugin passes)
   03..06, then 1-frontend.mlir
                   STEPS: TTGIR with every layout decided, lowered to linalg/memref with every
                   encoding carried down, the layouts regularized
@@ -61,6 +62,15 @@ def reduce_tensor_asserts(module, ctx):
     pm = ir.pass_manager(ctx)
     passes.plugin.reduce_tensor_assert(pm)
     pm.run(module, "reduce_tensor_assert")
+
+
+def read_scratchpad_once(module, ctx):
+    """Make each load that repeats elements of a scratchpad argument one that reads them once, and a broadcast (the
+    plugin's pytorchsim-read-scratchpad-once): before the lanes are placed, which are those of what is read."""
+    from triton._C.libtriton import ir, passes
+    pm = ir.pass_manager(ctx)
+    passes.plugin.pipeline(pm, ["pytorchsim-read-scratchpad-once"])
+    pm.run(module, "read_scratchpad_once")
 
 
 def argument_attributes(args):
@@ -190,7 +200,7 @@ class Frontend(Stage):
     PASSES = ()
 
     def run(self, ctx):
-        """the Triton frontend -> 01-ttir, the no-ops dropped -> 02-ttclean, then each of STEPS (TTGIR, the layouts,
+        """the Triton frontend -> 01-ttir, that cleaned -> 02-ttclean, then each of STEPS (TTGIR, the layouts,
         linalg, regularized layouts) -> 1-frontend.mlir"""
         from ...contract import machine
         from .. import toolchain
@@ -312,6 +322,7 @@ def _main(argv):
     if n:
         print(f"[triton-compile] {n} no-op(s) erased before the lowering", flush=True)
     reduce_tensor_asserts(module, ctx)
+    read_scratchpad_once(module, ctx)
     with open(clean_path, "w") as f:
         f.write(str(module))
 

@@ -473,7 +473,7 @@ std::optional<int64_t> strideOf(Value v, int d) {
   auto t = dyn_cast<RankedTensorType>(v.getType());
   if (!def || !t)
     return std::nullopt;
-  if (t.getShape()[d] == 1 || isa<SplatOp>(def) || matchPattern(v, m_Constant()))
+  if (isConstantAlong(v, d))
     return 0;
   if (isa<MakeRangeOp>(def))
     return 1;
@@ -565,7 +565,20 @@ Attribute scratchpadLayoutOf(RankedTensorType t, Value ptr, int64_t columns, uns
   for (auto *held : {&rows, &rounds})
     for (auto &[at, base] : *held)
       regs.push_back(base);
-  return LinearEncodingAttr::get(ctx, LinearLayout(std::move(bases), ll.getOutDims(), /*requireSurjective=*/true));
+  LinearLayout held(std::move(bases), ll.getOutDims(), /*requireSurjective=*/true);
+  // Said as the default layout of the tile with dim `d` on the lanes where it is that one: a broadcast then widens the
+  // tile's dims of one element in the default order. A tile of one element has no such dim, and is every lane's.
+  SmallVector<unsigned> order(llvm::reverse(llvm::seq<unsigned>(0, rank)));
+  for (int d = 0; d < rank; ++d) {
+    if (t.getShape()[d] == 1)
+      continue;
+    SmallVector<unsigned> ones(rank, 1), onLanes(rank, 1);
+    onLanes[d] = lanes;
+    auto same = BlockedEncodingAttr::get(ctx, ones, onLanes, ones, order, CGAEncodingAttr::get1CTALayout(ctx, rank));
+    if (toLinearLayout(t.getShape(), same) == held)
+      return same;
+  }
+  return LinearEncodingAttr::get(ctx, held);
 }
 
 // The accesses of a scratchpad argument in the layout the tensor has there, the values they load and store converted

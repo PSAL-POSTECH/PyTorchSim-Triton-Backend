@@ -1,8 +1,10 @@
 // The tensors a kernel finds, or leaves, in the scratchpad (kernel_spec.Arg.memory): the attributes their function
-// arguments carry from the frontend on, and the accesses of one.
+// arguments carry from the frontend on, the accesses of one, and the axes a tile repeats its elements along.
 #pragma once
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 
@@ -36,6 +38,39 @@ inline BlockArgument scratchpadArgumentOf(Operation *op) {
   auto func = arg ? dyn_cast<FunctionOpInterface>(arg.getOwner()->getParentOp()) : FunctionOpInterface();
   auto memory = func ? func.getArgAttrOfType<StringAttr>(arg.getArgNumber(), kMemoryAttr) : StringAttr();
   return memory && memory.getValue() == kScratchpadMemory ? arg : BlockArgument();
+}
+
+// An op whose element at an index is computed from its operands' at that index alone.
+inline bool isElementwise(Operation *op) {
+  return isa<AddPtrOp>(op) ||
+         (OpTrait::hasElementwiseMappableTraits(op) && isMemoryEffectFree(op) && op->getNumResults() == 1);
+}
+
+// The dim of `op`'s source that dim `d` of its result is, for an op that only moves dims; -1 for the one it adds.
+inline int sourceDim(ExpandDimsOp op, int d) {
+  int axis = op.getAxis();
+  return d == axis ? -1 : d - (d > axis);
+}
+
+// Whether every element of tile `v` along its dim `d` is the same, by what computes it.
+inline bool isConstantAlong(Value v, int d) {
+  if (cast<RankedTensorType>(v.getType()).getShape()[d] == 1)
+    return true;
+  Operation *def = v.getDefiningOp();
+  if (!def)
+    return false;
+  SplatElementsAttr k;
+  if (isa<SplatOp>(def) || matchPattern(v, m_Constant(&k)))
+    return true;
+  if (auto wide = dyn_cast<BroadcastOp>(def))
+    return isConstantAlong(wide.getSrc(), d);
+  if (auto unit = dyn_cast<ExpandDimsOp>(def))
+    return isConstantAlong(unit.getSrc(), sourceDim(unit, d));
+  if (auto turned = dyn_cast<TransOp>(def))
+    return isConstantAlong(turned.getSrc(), turned.getOrder()[d]);
+  return isElementwise(def) && llvm::all_of(def->getOperands(), [&](Value o) {
+    return !isa<RankedTensorType>(o.getType()) || isConstantAlong(o, d);
+  });
 }
 
 }

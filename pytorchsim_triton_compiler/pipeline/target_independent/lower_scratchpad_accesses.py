@@ -95,6 +95,8 @@ class _Access:
                 stride = self.layout.rows_per_lane if n <= lanes else 1 if columns == lanes else pitch
                 if n > lanes and max(out, default=0) > stride:
                     self.refuse("whose lane rounds are not its outermost axis")
+            elif step == 0:
+                self.refuse(f"whose axis {a} repeats one element")
             elif step % columns == 0:
                 stride = step // columns
             elif step % lanes == 0 and step < columns:

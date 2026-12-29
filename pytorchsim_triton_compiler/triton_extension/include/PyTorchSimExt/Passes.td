@@ -52,4 +52,9 @@ def PyTorchSimReduceTensorAssert : Pass<"pytorchsim-reduce-tensor-assert", "mlir
   let dependentDialects = ["mlir::arith::ArithDialect", "mlir::triton::TritonDialect"];
 }
 
+def PyTorchSimReadScratchpadOnce : Pass<"pytorchsim-read-scratchpad-once", "mlir::ModuleOp"> {
+  let summary = "A load that repeats elements of a scratchpad argument along a dim as one that does not, broadcast";
+  let dependentDialects = ["mlir::arith::ArithDialect", "mlir::triton::TritonDialect"];
+}
+
 #endif
