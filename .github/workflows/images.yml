@@ -241,10 +241,11 @@ jobs:
 
   # Each suite's shards merged into one run's results (simulate_shapes --merge), then the reports, the error targets
   # and the uploads, each report set against the results main's last run left.
+  # Nothing is simulated here, so it runs on GitHub's own runners, of the architecture whose image was built.
   report:
     needs: [compiler, compiler-x64, simulate]
     if: ${{ !cancelled() && needs.compiler.result == 'success' }}
-    runs-on: ${{ fromJSON(needs.compiler-x64.result == 'success' && '["self-hosted", "slurm", "med", "any-arch"]' || '["self-hosted", "slurm", "med", "aarch64"]') }}
+    runs-on: ${{ needs.compiler-x64.result == 'success' && 'ubuntu-latest' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 30
     permissions: {contents: read, packages: read, actions: read, issues: write, pull-requests: write}
     env:
