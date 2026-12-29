@@ -42,13 +42,14 @@ def Togsim_MemoryBarrierOp : Togsim_Op<"memory_barrier", [Togsim_CallEffects]> {
 }
 
 def Togsim_TransferOp : PyTorchSim_TransferBase<Togsim_Dialect, "transfer",
-    (ins I64ArrayAttr:$dims, I64ArrayAttr:$strides, I64Attr:$lead),
+    (ins I64ArrayAttr:$dims, I64ArrayAttr:$strides, I64Attr:$lead, I64Attr:$lane_dim),
     (region SizedRegion<1>:$code), [NoTerminator], [{
     The record holds, besides what the transfer it replaces states, the code the target wrote for it in
     the one block of `code` (it uses values defined outside) and what its descriptor walks: `dims` and
     `strides`, the extents and DRAM strides of the dims it walks (a uniform load's lane copies
-    included), and `lead`, how many of them stand ahead of the tile's axis 0. The TOG reads these
-    three and never `code`; the codegen moves `code` out in place of the record, or erases it with the record.
+    included), `lead`, how many of them stand ahead of the tile's axis 0, and `lane_dim`, the one whose elements
+    lie one on each lane. The TOG reads these four and never `code`; the codegen moves `code` out in place of the
+    record, or erases it with the record.
   }]>;
 
 def Togsim_WaitOp : PyTorchSim_WaitBase<Togsim_Dialect, "wait">;

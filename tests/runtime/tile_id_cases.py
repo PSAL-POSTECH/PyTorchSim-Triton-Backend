@@ -38,7 +38,7 @@ def _kernel(body):
 
 def _dma(args, const):
     op = togsim.TransferOp(None, args[0], const(0), args[1], const(0), const(0), [], [],
-                           pytorchsim.direction_attr(pytorchsim.Direction.load), 0, [8, 1], [8, 8], [8, 1], 0,
+                           pytorchsim.direction_attr(pytorchsim.Direction.load), 0, [8, 1], [8, 8], [8, 1], 0, 0,
                            async_=True)
     op.code.blocks.append()
 

@@ -258,9 +258,10 @@ class _Tx(Walk):
 
 
 def walk(op, vectorlane):
-    """(dims, DRAM strides, lead) the descriptor `_build_direct` writes for transfer `op` walks, its
+    """(dims, DRAM strides, lead, lane dim) the descriptor `_build_direct` writes for transfer `op` walks, its
     subview narrowing them as moved_shape does, a uniform MVIN's lane copies included; leading size-1
-    pad dims are left out, and `lead` counts the pad dims kept ahead of the tile's axis 0."""
+    pad dims are left out, `lead` counts the pad dims kept ahead of the tile's axis 0, and the lane dim is the
+    one the lanes ride: of a tile stored from one lane, a dim of one element, a pad kept when it has none."""
     tx = _Tx(op, None, vectorlane)
     if len(tx.tile_shape) > DMA_DIMS:
         _unfitted(tx)
@@ -268,8 +269,11 @@ def walk(op, vectorlane):
     shape = list(d4.shape)
     for d, (lo, hi) in (tx.subview or {}).items():
         shape[d4.expand + d] = hi - lo
-    start = next((i for i in range(d4.expand) if shape[i] != 1), d4.expand)
-    return shape[start:], list(d4.dram[start:]), d4.expand - start
+    start, lane = next((i for i in range(d4.expand) if shape[i] != 1), d4.expand), d4.vsa
+    if lane < start:
+        lane = next((i for i in range(start, DMA_DIMS) if shape[i] == 1), start - 1)
+        start = min(start, lane)
+    return shape[start:], list(d4.dram[start:]), d4.expand - start, lane - start
 
 
 def _build_direct(tx, block):

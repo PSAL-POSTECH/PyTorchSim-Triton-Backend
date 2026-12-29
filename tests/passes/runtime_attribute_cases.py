@@ -377,7 +377,7 @@ def the_skeleton_keeps_an_iter_arg_a_dma_address_runs_by():
         f"    {_mvin('%x', 'memref<4096xf32>', '%off', '%t', 'memref<16xf32, 1>', 1)}\n"
         "    %n = arith.addi %off, %j : index\n    scf.yield %n : index\n  }")
     m = ir.Module.parse("\n".join(
-        l.replace("pytorchsim.transfer", "togsim.transfer").replace("dram_arg", "dims = [16], strides = [1], lead = 0 : i64, dram_arg")
+        l.replace("pytorchsim.transfer", "togsim.transfer").replace("dram_arg", "dims = [16], strides = [1], lead = 0 : i64, lane_dim = 0 : i64, dram_arg")
         .replace("}> : (", "}> ({\n^bb0:\n}) : (") if "pytorchsim.transfer" in l else l for l in str(m).splitlines()))
     run_passes(m, Tog.PASSES[1:], dict(state=TogState()), stage="tog")
     loop = next(o for o in walk(m.operation) if o.name == "scf.for")

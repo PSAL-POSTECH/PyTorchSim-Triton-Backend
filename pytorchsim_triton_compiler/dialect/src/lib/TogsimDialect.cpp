@@ -11,7 +11,7 @@ using namespace togsim;
 #include "PyTorchSim/TogsimOps.cpp.inc"
 
 /// The shared checks, then the record's own: its code in one block, and a walk of as many strides as dims, of which
-/// `lead` stand ahead of the tile.
+/// `lead` stand ahead of the tile and one, `lane_dim`, is the lanes'.
 LogicalResult TransferOp::verify() {
   if (failed(pytorchsim::verifyTransfer(*this)))
     return failure();
@@ -22,6 +22,8 @@ LogicalResult TransferOp::verify() {
     return emitOpError("walks ") << dims << " dims with " << getStrides().size() << " strides";
   if (getLead() < 0 || (size_t)getLead() > dims)
     return emitOpError("states ") << getLead() << " leading dims of a walk of " << dims;
+  if (getLaneDim() < 0 || (size_t)getLaneDim() >= dims)
+    return emitOpError("states lane dim ") << getLaneDim() << " of a walk of " << dims << " dims";
   return success();
 }
 

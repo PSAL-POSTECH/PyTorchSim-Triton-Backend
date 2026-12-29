@@ -25,7 +25,8 @@ def _count(dims):
 def _dma(offset, dims, strides, dir=1):
     """A dma naming no buffer: only its footprint speaks."""
     return {"op": "dma", "dir": dir, "arg": 0, "offset": offset, "dims": dims, "strides": strides,
-            "elem_bits": 32, "sem": 0, "bytes": 4 * _count(dims), "indirect": False}
+            "elem_bits": 32, "sem": 0, "bytes": 4 * _count(dims), "indirect": False,
+            "lane_dim": 0}
 
 
 def _check(dmas, numel, role="out"):
@@ -33,7 +34,7 @@ def _check(dmas, numel, role="out"):
     transfers, so only the footprint verdicts can speak."""
     events = [{"op": "dispatch", "key": 0, "spad": 0, "iv": [0]}] + dmas
     transfers = [{"dir": e["dir"], "arg": 0, "dims": tuple(e["dims"]), "strides": tuple(e["strides"]),
-                  "elem_bits": 32, "masked": False, "clamped_axes": (), "indirect": False,
+                  "elem_bits": 32, "masked": False, "clamped_axes": (), "indirect": False, "lane_dim": 0,
                   "runtime_strides": False}
                  for e in dmas]
     saved = tog_record.record, tog_record.ir_transfers, tog_record.ir_scalar_dram

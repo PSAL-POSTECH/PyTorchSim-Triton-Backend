@@ -27,7 +27,7 @@ module {{
     %row = arith.muli %py, {size} : i32
     %o = arith.index_cast %row : i32 to index
     %sem = arith.constant 0 : index
-    "togsim.dma"(%o, %sem) {{dir = 0 : i32, arg_id = 0 : i32, dims = array<i64: 128>,
+    "togsim.dma"(%o, %sem) {{dir = 0 : i32, arg_id = 0 : i32, dims = array<i64: 128>, lane_dim = 0 : i32,
         strides = array<i64: 1>, elem = "f32", is_async = true, indirect = 0 : i32}} : (index, index) -> ()
     "togsim.memory_barrier"(%sem) : (index) -> ()
     return
@@ -105,7 +105,7 @@ module {
     %row = arith.muli %py, %n : i32
     %o = arith.index_cast %row : i32 to index
     %sem = arith.constant 0 : index
-    "togsim.dma"(%o, %sem) {dir = 0 : i32, arg_id = 0 : i32, dims = array<i64: 128>,
+    "togsim.dma"(%o, %sem) {dir = 0 : i32, arg_id = 0 : i32, dims = array<i64: 128>, lane_dim = 0 : i32,
         strides = array<i64: 1>, elem = "f32", is_async = true, indirect = 0 : i32} : (index, index) -> ()
     "togsim.memory_barrier"(%sem) : (index) -> ()
     return

@@ -176,16 +176,16 @@ extern "C" const int64_t* togsim_runtime_attribute(EmitCtx*, int32_t id, int32_t
   return r->second.values.data();
 }
 
-extern "C" void togsim_dma(EmitCtx*, int32_t dir, int32_t arg_id, uint64_t offset, int32_t ndim, const int64_t* dims,
-                           const int64_t* strides, int32_t elem_bits, uint64_t sem,
-                           const int64_t* element_offsets, int64_t n_offsets) {
+extern "C" void togsim_dma_lanes(EmitCtx*, int32_t dir, int32_t arg_id, uint64_t offset, int32_t ndim,
+                                 const int64_t* dims, const int64_t* strides, int32_t elem_bits, uint64_t sem,
+                                 const int64_t* element_offsets, int64_t n_offsets, int32_t lane_dim) {
   int64_t elements = 1;
   for (int32_t k = 0; k < ndim; k++) elements *= dims[k];
   if (element_offsets) elements = n_offsets;
   printf("{\"op\": \"dma\", \"dir\": %d, \"arg\": %d, \"offset\": %llu, \"elem_bits\": %d, \"sem\": %llu, "
-         "\"bytes\": %lld",
+         "\"bytes\": %lld, \"lane_dim\": %d",
          dir, arg_id, (unsigned long long)offset, elem_bits, (unsigned long long)sem,
-         (long long)togsim_bytes(elements, elem_bits));
+         (long long)togsim_bytes(elements, elem_bits), lane_dim);
   arr("dims", dims, ndim);
   arr("strides", strides, strides ? ndim : 0);
   if (element_offsets) arr("offsets", element_offsets, n_offsets);
