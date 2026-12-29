@@ -6,8 +6,8 @@ from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN,
 
 M, N, K = 128, 128, 256
 BM, BN, BK = 128, 128, 128
-EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 4, '"llvm.riscv.sf.vc.v.x.se"': 4, '"vcix.v.iv"': 0,
-              '"llvm.riscv.sf.vc.v.iv"': 8}         # the unpacks of the bf16
+EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 16, '"llvm.riscv.sf.vc.v.x.se"': 16, '"vcix.v.iv"': 0,
+              '"llvm.riscv.sf.vc.v.iv"': 32}         # the unpacks of the bf16
 
 
 def kernel():

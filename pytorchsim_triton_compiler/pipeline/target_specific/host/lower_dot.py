@@ -1,14 +1,17 @@
 """pytorchsim-lower-dot: every pytorchsim.dot as loops over its tiles, init += A x B with the products summed from zero
 in f32 (i32 for an integer tile); a unit-stride output dim accumulates a row of products per k as one vector. B's rows
-at and past a dot's k_bound are zeros. Its operands are f32 or integers: host-legalize-float-types made the bf16 and
-8-bit float tiles f32, so the products are exact f32 ones."""
+at and past a dot's k_bound are zeros. A pytorchsim.fused_dot is its dot, then its body on that. Its operands are f32 or
+integers: host-legalize-float-types made the bf16 and 8-bit float tiles f32, so the products are exact f32 ones."""
+from math import gcd
+
 from mlir.dialects import arith, math, memref, scf, vector
 from mlir.ir import (
-    AffineDimExpr, AffineMapAttr, ArrayAttr, DenseElementsAttr, F32Type, FloatAttr, FloatType, InsertionPoint,
-    IntegerAttr, IntegerType, MemRefType, Operation, VectorType)
+    AffineDimExpr, AffineMap, AffineMapAttr, ArrayAttr, DenseElementsAttr, F32Type, FloatAttr, FloatType,
+    InsertionPoint, IntegerAttr, IntegerType, MemRefType, Operation, VectorType)
 
 from ....support.passes import pass_name
-from ....support.ir_utils import walk
+from ....support.ir_utils import FUSED_DOT_OP, attrs_of, build_vector_body, operand_segments, walk
+from ....support.vector_loops import REDUCE_KIND, get_identity
 from ....contract import host_cpu
 from . import tiles as tl
 
@@ -126,7 +129,9 @@ def _dot_rows(lanes, op):
     op.erase()
 
 
-MARKERS = (DOT,)
+MARKERS = (DOT, FUSED_DOT_OP)
+_BODY_WIDTH = 64
+"""The elements a fused dot's body takes at a time, at the most."""
 
 
 def _plan(op, lanes):
@@ -284,7 +289,65 @@ def _basis(i, sizes):
     return list(reversed(out))
 
 
+def _split_fused_dot(op):
+    """`op` as a pytorchsim.dot and a loop over each lane's row of its product that computes the body in vectors, the
+    reductions carried along the row."""
+    _, _, _, n_out, n_in, _ = operand_segments(op)
+    operands = list(op.operands)
+    product, outs, ins = operands[2], operands[3:3 + n_out], operands[3 + n_out:3 + n_out + n_in]
+    block = op.regions[0].blocks[0]
+    args, results = list(block.arguments), list([o.operation for o in block.operations][-1].operands)
+    maps = [AffineMapAttr(m).value for m in ArrayAttr(op.attributes["consumer_maps"])]
+    taken = dict(zip(args, [(product, AffineMap.get_identity(2)), *zip(ins, maps[n_out:])]))
+    folds = [k for k in range(n_out) if maps[k] != AffineMap.get_identity(2)]
+    rows, columns = MemRefType(product.type).shape
+    width = gcd(columns, _BODY_WIDTH)
+
+    def at(m, row, column):
+        return [[row, column][e.position] if isinstance(e, AffineDimExpr) else tl.cst(0) for e in m.results]
+
+    def build_row(ivs, _):
+        def build_vectors(rivs, accs):
+            column = arith.MulIOp(rivs[0], tl.cst(width)).result
+
+            def value(v):
+                ty = VectorType.get([width], v.type)
+                if v in taken:
+                    mem, m = taken[v]
+                    index = at(m, ivs[0], column)
+                    if m == AffineMap.get_identity(2):
+                        return Operation.create("vector.load", results=[ty], operands=[mem, *index]).results[0]
+                    return vector.BroadcastOp(ty, memref.LoadOp(mem, index).result).result
+                if v == args[-2]:
+                    return vector.BroadcastOp(ty, ivs[0]).result
+                if v == args[-1]:
+                    return arith.AddIOp(vector.BroadcastOp(ty, column).result, vector.StepOp(ty).result).result
+                return None
+            env = {args[1 + n_in + k]: acc for k, acc in zip(folds, accs)}
+            made = build_vector_body(block.operations, width, env, provide=value, loc=op.location)
+            for k in range(n_out):
+                if k not in folds:
+                    Operation.create("vector.store", operands=[made[k], outs[k], *at(maps[k], ivs[0], column)])
+            return [made[k] for k in folds]
+        kinds = [results[k].owner.operation.name for k in folds]
+        types = [VectorType.get([width], results[k].type) for k in folds]
+        accs = tl.loops([columns // width], build_vectors, [
+            arith.ConstantOp(t, DenseElementsAttr.get_splat(t, get_identity(c, t.element_type))).result
+            for c, t in zip(kinds, types)])
+        for k, c, acc in zip(folds, kinds, accs):
+            got = vector.ReductionOp(results[k].type, vector.CombiningKind[REDUCE_KIND[c]], acc).result
+            memref.StoreOp(got, outs[k], at(maps[k], ivs[0], None))
+        return []
+    with InsertionPoint(op), op.location:
+        Operation.create(DOT, operands=operands[:3] + operands[3 + n_out + n_in:], attributes={
+            k: v for k, v in attrs_of(op).items() if k not in ("consumer_maps", "operandSegmentSizes")})
+        tl.loops([rows], build_row)
+    op.erase()
+
+
 def run(module, vectorlane=None, **_):
-    """Every pytorchsim.dot as its loops."""
+    """Every pytorchsim.dot, a fused one's too, as its loops."""
+    for op in [o for o in walk(module.operation) if o.name == FUSED_DOT_OP]:
+        _split_fused_dot(op)
     for op in [o for o in walk(module.operation) if o.name == DOT]:
         _dot(vectorlane, op)

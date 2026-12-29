@@ -304,8 +304,8 @@ def writes_through_this_operand(o, use):
     if nm == "linalg.reduce":
         n = len(o.operands)
         return i >= n // 2 if n and not n % 2 else True
-    if nm == DOT_OP:
-        return i == 2
+    if nm in DOT_OPS:
+        return i == 2 or nm == FUSED_DOT_OP and i in range(2, 3 + operand_segments(o)[3])
     if nm in ("linalg.generic", "linalg.broadcast", "linalg.fill", "linalg.map"):
         try:
             n_in = operand_segments(o)[0]
@@ -328,6 +328,8 @@ def reads_through_this_operand(o, use):
     nm = o.name
     if nm in ("linalg.reduce", DOT_OP):
         return True
+    if nm == FUSED_DOT_OP:
+        return use.operand_number == 2
     if nm == "linalg.generic":
         return any(True for _ in o.regions[0].blocks[0].arguments[use.operand_number].uses)
     return nm not in ("affine.vector_store", "memref.store", "memref.copy", "linalg.transpose",
@@ -473,12 +475,14 @@ def iterator_types(op):
 
 
 DOT_OP = "pytorchsim.dot"
+FUSED_DOT_OP = "pytorchsim.fused_dot"
+DOT_OPS = (DOT_OP, FUSED_DOT_OP)
 
 
 def array_kind(op):
-    """"matmul" or "batch_matmul" for the op the matrix unit takes, pytorchsim.dot, by its rank;
+    """"matmul" or "batch_matmul" for the ops the matrix unit takes, DOT_OPS, by the rank of the product;
     else None."""
-    if name_of(op) != DOT_OP:
+    if name_of(op) not in DOT_OPS:
         return None
     return "matmul" if rank_of(op.operands[2]) == 2 else "batch_matmul"
 

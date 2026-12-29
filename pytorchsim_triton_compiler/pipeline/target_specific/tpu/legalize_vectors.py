@@ -4,7 +4,8 @@ vectors, and the lane loops gone -- the machine runs them. The reductions are fo
 
 from collections import namedtuple
 
-from ....support.ir_utils import attrs_of, elem_bits, enum_of, funcs, is_shaped, name_of, op_of, producer, walk, walk_ops
+from ....support.ir_utils import (
+    FUSED_DOT_OP, attrs_of, elem_bits, enum_of, funcs, is_shaped, name_of, op_of, producer, walk, walk_ops)
 from ....support.math_ops import FUNCTIONS, STANDARD, is_elementwise
 from ....support.register_groups import GROUPS, registers_live
 from ....support.bank_layout import build_a_scratchpad_alloc
@@ -247,10 +248,9 @@ def _from_scalars(v):
 def _choose_widths(func, vlen, lmul):
     """Each marked loop's width: the fewest trips at most its cap (its LMUL, _loop_lmul, its register
     bound, _register_bound, and what it carries, _carried_elements), a width dividing its step when one
-    gives them, else the cap and the remainder one tail trip (_apply_width); one loop at a width dividing its step
-    where it reads whole pops of a dot's result, which the matmul lowering then hands it at its pops."""
+    gives them, else the cap and the remainder one tail trip (_apply_width)."""
     from mlir.ir import IntegerAttr
-    widths, dots = [], _get_dot_rows(func, vlen)
+    widths = []
     for lp in [o for o in walk(func.operation)
                if o.name == "affine.for" and VECTOR_LOOP in o.attributes]:
         body = lp.regions[0].blocks[0]
@@ -262,26 +262,9 @@ def _choose_widths(func, vlen, lmul):
         cap = max(1, min((vlen * bound) // widest, _carried_elements(lp, vlen, step)))
         v = max(d for d in range(1, min(step, cap) + 1) if step % d == 0)
         if -(-step // v) > -(-step // cap):
-            rows = _get_read_rows(body, dots)
-            whole = min(step & -step, 1 << (cap.bit_length() - 1))
-            v = whole if rows and step % cap and whole % rows == 0 else cap
+            v = cap
         widths.append(_Width(lp, step, widest, v, step % v))
     return widths
-
-
-def _get_dot_rows(func, vlen):
-    """{the scratchpad buffer of a dot's result: the rows of it one pop of the matrix unit writes}."""
-    from mlir.ir import MemRefType
-    from ....dialect.pytorchsim import view_root
-    return {view_root(o.operands[2]): vlen // elem_bits(MemRefType(o.operands[0].type).element_type)
-            for o in walk(func.operation) if o.name == "pytorchsim.dot"}
-
-
-def _get_read_rows(body, dots):
-    """The rows a pop writes of the dot's result `body` reads; None when it reads none."""
-    from ....dialect.pytorchsim import view_root
-    return next((dots[r] for o in walk_ops(body) if name_of(o) == "affine.vector_load"
-                 for r in [view_root(op_of(o).operands[0])] if r in dots), None)
 
 
 def _get_widest_bits(body, step):
@@ -493,7 +476,7 @@ def _rewrite_scalar_transcendentals(func, loc):
     twinned = _find_ops_to_twin(must)
     twin = _build_scalar_twins(func, twinned, loc)
     for owner, i, v in back:
-        with InsertionPoint(owner):
+        with InsertionPoint(op_of(owner.parent) if _is_in_scalar_body(owner) else owner):
             owner.operands[i] = _build_scalar_out_of_lanes(func, twin[v], loc)
     for b in sinks:
         src, want = twin[b.operands[0]], b.results[0].type
@@ -518,10 +501,16 @@ def _rewrite_scalar_transcendentals(func, loc):
 
 def _is_scalar_transcendental(op):
     """A scalar float math op the base ISA has no instruction for: only a vector unit, or an
-    expansion over vectors, can compute it. A reduction's combiner is not one: tpu-lower-reduction widens it."""
+    expansion over vectors, can compute it. One in a region that a later pass widens is not: a reduction's combiner
+    (tpu-lower-reduction), a fused dot's body (tpu-lower-dot)."""
     return (op.name in STANDARD and STANDARD[op.name] in FUNCTIONS and len(op.results) == 1
             and not is_shaped(op.results[0]) and _is_float(op.results[0])
-            and op.parent.name != "pytorchsim.reduction")
+            and not _is_in_scalar_body(op))
+
+
+def _is_in_scalar_body(op):
+    """Whether `op` is in the body of a reduction or a fused dot, which their own lowerings widen."""
+    return name_of(op_of(op.parent)) in ("pytorchsim.reduction", FUSED_DOT_OP)
 
 
 def _find_chain_to_move(seeds):
@@ -548,7 +537,7 @@ def _find_chain_to_move(seeds):
 def _is_scalar_elementwise(op):
     return (is_elementwise(op.name) and op.name != "arith.constant"
             and len(op.results) == 1 and not is_shaped(op.results[0])
-            and not any(is_shaped(o) for o in op.operands))
+            and not any(is_shaped(o) for o in op.operands) and not _is_in_scalar_body(op))
 
 
 def _is_float(v):

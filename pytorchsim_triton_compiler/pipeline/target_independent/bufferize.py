@@ -7,9 +7,10 @@ static one of the scratchpad that nothing frees: the block that holds its memref
 from ...dialect.pytorchsim import TransferOp, effects_on, view_root
 from ...support.bank_layout import SPAD_SPACE, allocate_in, in_scratchpad
 from ...support.ir_utils import (
-    CONDITION_VALUES, DOT_OP, FOR_ARGS, FOR_INITS, funcs, get_condition_forwarded, get_uses_through_views,
-    indexing_maps, is_memref, is_view, iterator_types, view_source, name_of, op_of, operand_segments,
-    parallel_iterator, producer, set_indexing_maps, unread_destinations, walk, writes_through_this_operand)
+    CONDITION_VALUES, DOT_OP, DOT_OPS, FOR_ARGS, FOR_INITS, FUSED_DOT_OP, funcs, get_condition_forwarded,
+    get_uses_through_views, indexing_maps, is_memref, is_view, iterator_types, view_source, name_of, op_of,
+    operand_segments, parallel_iterator, producer, set_indexing_maps, unread_destinations, walk,
+    writes_through_this_operand)
 from ...support.scratchpad_arguments import is_scratchpad_access
 
 TRANSFER = "pytorchsim.transfer"
@@ -240,7 +241,7 @@ def _writes_in_place(o, use):
         return use.operand_number >= FOR_INITS
     if nm == "scf.while":
         return True
-    if nm.startswith("linalg.") or nm == DOT_OP:
+    if nm.startswith("linalg.") or nm in DOT_OPS:
         return writes_through_this_operand(o, use)
     return False
 
@@ -426,7 +427,7 @@ class _YieldedTiles:
         others, windows, maps = self.get_other_reads(op, slot, tile), _get_windows(tile), indexing_maps(op)
         if not others or op.name == "tensor.insert_slice":
             return True
-        return (maps is not None and maps[slot].is_permutation
+        return (maps is not None and slot < len(maps) and maps[slot].is_permutation
                 and all(t == parallel_iterator() for t in iterator_types(op))
                 and all(k < len(op.operands) - len(op.results) and maps[k] == maps[slot]
                         and _get_windows(op.operands[k]) == windows for k in others))
@@ -581,6 +582,8 @@ def _get_init(op, n):
     if nm.startswith("linalg."):
         slot = len(op.operands) - len(op.results) + n
         return slot, slot not in unread_destinations(op)
+    if nm == FUSED_DOT_OP:
+        return 2 + n, n == 0
     return {"scf.for": (FOR_INITS + n, True), "scf.while": (n, True), DOT_OP: (2, True),
             "pytorchsim.transfer": (2, "subview" in op.attributes), "pytorchsim.gather": (2, False),
             "pytorchsim.convert_layout": (1, "into_window" in op.attributes),
@@ -869,19 +872,12 @@ def _rewrite_i1_edges_to_i8(func, i1, i8):
             blk = op.regions[0].blocks[0]
             if len(blk.arguments) and blk.arguments[0].type == i1:
                 blk.arguments[0].set_type(i8)
-        if not op.name.startswith("linalg.") or not op.regions:
+        edges = _get_body_edges(op)
+        if edges is None:
             continue
-        block = op.regions[0].blocks[0]
-        yield_op = block.operations[len(block.operations) - 1]
-        if yield_op.name != "linalg.yield":
-            continue
-        n_out = len(yield_op.operands)
-        n_in = len(op.operands) - n_out
-        if n_in < 0 or len(block.arguments) != n_in + n_out:
-            continue
-        for i in range(min(len(block.arguments), n_in + n_out)):
-            arg = block.arguments[i]
-            if _get_memref_elem(op.operands[i]) != i8 or arg.type != i1:
+        block, taken, yield_op, outs = edges
+        for arg, buffer in taken:
+            if _get_memref_elem(buffer) != i8 or arg.type != i1:
                 continue
             arg.set_type(i8)
             with InsertionPoint.at_block_begin(block), op.location:
@@ -890,12 +886,29 @@ def _rewrite_i1_edges_to_i8(func, i1, i8):
             arg.replace_all_uses_with(narrow.results[0])
             narrow.operands[0] = arg
         for j in range(len(yield_op.operands)):
-            if (_get_memref_elem(op.operands[n_in + j]) == i8
+            if (_get_memref_elem(outs[j]) == i8
                     and yield_op.operands[j].type == i1):
                 with InsertionPoint(yield_op), yield_op.location:
                     wide = Operation.create("arith.extui", results=[i8],
                                             operands=[yield_op.operands[j]])
                 yield_op.operands[j] = wide.results[0]
+
+
+def _get_body_edges(op):
+    """(the body of a linalg op or a fused dot, [(argument, the buffer it is an element of)], its yield, the buffers
+    that gets the elements of); None for another op."""
+    if not (op.name.startswith("linalg.") or op.name == FUSED_DOT_OP) or not op.regions:
+        return None
+    block, operands = op.regions[0].blocks[0], list(op.operands)
+    yield_op = block.operations[len(block.operations) - 1]
+    outs = operands[len(operands) - len(yield_op.operands):]
+    if op.name == FUSED_DOT_OP:
+        n_out, n_in = operand_segments(op)[3:5]
+        outs = operands[3:3 + n_out]
+        operands = [operands[2], *operands[3 + n_out:3 + n_out + n_in], *outs]
+    elif yield_op.name != "linalg.yield" or len(block.arguments) != len(operands):
+        return None
+    return block, list(zip(block.arguments, operands)), yield_op, outs
 
 
 def _rewrite_trunc_ext_chain_to_i8(func, i1, i8):

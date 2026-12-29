@@ -9,13 +9,19 @@ toolchain.activate_bindings(sys.path)
 
 import mlir.ir as ir  # noqa: E402
 
-from .ir_utils import DOT_OP  # noqa: E402
+from .ir_utils import DOT_OPS, FUSED_DOT_OP, name_of, operand_segments  # noqa: E402
 from .indexing_maps import MATMUL_K, MATMUL_M, MATMUL_N, matmul_axis  # noqa: E402
 
-MATMUL_OPS = (DOT_OP,)
+MATMUL_OPS = DOT_OPS
 
 class ArrayRefusal(Exception):
     """The array cannot take this matmul."""
+
+
+def get_k_bound(op):
+    """The dot's k_bound (its rows of B at and past it are zeros), or None."""
+    bounded = operand_segments(op)[-1] if name_of(op) == FUSED_DOT_OP else len(op.operands) > 3
+    return list(op.operands)[-1] if bounded else None
 
 
 def get_mnk(op):

@@ -132,6 +132,7 @@ PASS  tests/cases/mechanism/tile/tile_exp_feeds_rowsum_and_dot.py    1.49012e-07
 PASS  tests/cases/mechanism/tile/tile_gather_leaves_slots_at_each_trip.py  0
 PASS  tests/cases/mechanism/tile/tile_gemm_dots_in_program_order.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_at_pop.py        0.0625
+PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_few_rows.py        0
 PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_into_operand.py  0.015625
 PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_shared_staging.py 0.25
 PASS  tests/cases/mechanism/tile/tile_gemm_k_loop_masked_n.py        0.0078125
@@ -305,7 +306,6 @@ PASS  tests/passes/clamp_divisor_cases.py                            pass cases
 PASS  tests/passes/compose_reshape_cases.py                          pass cases
 PASS  tests/passes/cross_lane_cases.py                               pass cases
 PASS  tests/passes/cut_digits_cases.py                               pass cases
-PASS  tests/passes/dot_register_budget_cases.py                      pass cases
 PASS  tests/passes/dot_rows_cases.py                                 pass cases
 PASS  tests/passes/eliminate_unread_padding_cases.py                 pass cases
 PASS  tests/passes/epilogue_at_pop_cases.py                          pass cases

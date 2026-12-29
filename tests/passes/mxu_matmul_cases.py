@@ -137,7 +137,7 @@ def _lowered(kernel, subtarget):
 
 def a_bf16_dot_of_k_128_stages_the_first_half_and_latches_once():
     """K = 128 a block, eight registers a group: one push into the first half of the depth (format 3), with no
-    vmatprep, N having no upper tile. K walks two blocks, peeled into two dots (_peel_k_loops); M = 128 is one
+    vmatprep, N having no upper tile. K walks two blocks, peeled into two dots (_peel_first_trips); M = 128 is one
     input a dot, which latches.
 
     Its 128 rows are four pops of 32, the registers the vector ALU takes in a cycle, of the lower half of the
@@ -550,7 +550,7 @@ def _facts_of(kernel):
                 open(_dump(d, legalize_vectors)) as f:
             ctx.allow_unregistered_dialects = True
             module = ir.Module.parse(f.read())
-            mxu_pass._peel_k_loops(module)
+            mxu_pass._peel_first_trips(module)
             dots = [o for o in walk(module.operation) if o.name in matmul.MATMUL_OPS]
             facts = [mxu_pass._facts(o, dots[i - 1] if i else None, t.vector_lanes, t.vlen_bits,
                                      (1, 1, 1)) for i, o in enumerate(dots)]
@@ -559,14 +559,11 @@ def _facts_of(kernel):
 
 
 def a_k_loop_gives_its_first_and_last_trips_apart():
-    """K = 384 in blocks of 128 is three trips: the first and the last come out of the loop, the
-    middle one stays. Only the first takes a C its fill proves zero; each trip's K block is one
+    """K = 384 in blocks of 128 is three trips: the last, which takes the consumer, and the first come out of the loop,
+    and the one left is no loop. Only the first takes a C its fill proves zero; each trip's K block is one
     lane tile, and N = 384 is three of the block's four lane tiles in every trip."""
     facts, loops = _facts_of(K_LOOP)
-    assert len(facts) == 3 and len(loops) == 1, (facts, loops)
-    # The middle trips' loop starts at 0: the TOG's sample runs a loop's trip from its start, and
-    # one that started past it ran none, so its markers never fired.
-    assert loops == [(0, 128)], loops
+    assert len(facts) == 3 and not loops, (facts, loops)
     assert [f.init is not None for f in facts] == [True, False, False], facts
     assert [f.live for f in facts] == [(3, 1)] * 3, facts
 
@@ -608,7 +605,7 @@ def _lmuls(kernel, lmul=None, arrays=1):
             module = ir.Module.parse(f.read())
             t = _target.load(MXU)
             queue, _ = mxu_pass._stated(t)
-            mxu_pass._peel_k_loops(module)
+            mxu_pass._peel_first_trips(module)
             return [mxu_pass._groups_of(o, t.vector_lanes, t.vlen_bits, queue, ISA_MAX_LMUL if lmul is None else lmul,
                                         issue_lmul(issue_model(t), "arithmetic"), mxu_pass._shape(t).registers, arrays)
                     for o in walk(module.operation) if o.name in matmul.MATMUL_OPS]

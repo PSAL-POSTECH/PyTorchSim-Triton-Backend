@@ -1,7 +1,6 @@
-"""An elementwise loop that only reads a dot's accumulator runs at the last K subtile's pops, its
-staging waits kept ahead of every store, and so does a walk folding C's rows by an op of any order
-(attention's scale, causal mask and row max); a loop reading other elements, writing the dot's own
-operand, or folding by an op whose answer depends on the order, stays a loop marked why.
+"""The elementwise consumer of a dot, fused into it (pytorchsim.fused_dot), runs at the last K subtile's pops, its
+staging waits kept ahead of every store, and so does one that reduces the rows by an op of any order (attention's
+scale, causal mask and row max).
     python3 tests/passes/epilogue_at_pop_cases.py   exit 0 iff all"""
 import os
 import subprocess
@@ -20,15 +19,13 @@ from pytorchsim_triton_compiler.dialect.togsim import TransferOp, WaitOp  # noqa
 from pytorchsim_triton_compiler.pipeline.common.verify_scratchpad_containment import Ranges, get_span  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu.pytorchsim_tpu import MxuPopOp  # noqa: E402
 from pytorchsim_triton_compiler.support.passes import dump_name  # noqa: E402
-from pytorchsim_triton_compiler.support import matmul  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_dot  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import legalize_vectors  # noqa: E402
-from pytorchsim_triton_compiler.support.ir_utils import funcs, walk  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import FUSED_DOT_OP, funcs, walk  # noqa: E402
 
 TILE = os.path.join(ROOT, "tests", "cases", "mechanism", "tile")
 AT_POP = os.path.join(TILE, "tile_gemm_epilogue_at_pop.py")
 STAGING = os.path.join(TILE, "tile_gemm_epilogue_shared_staging.py")
-INTO_OPERAND = os.path.join(TILE, "tile_gemm_epilogue_into_operand.py")
 # Causal flash attention: QK^T is followed by a walk over its rows -- the scale, the causal mask's
 # select, the row's max carried along it and stored a row at a time.
 ROW_FOLD = os.path.join(ROOT, "tests", "cases", "mechanism", "loops",
@@ -83,28 +80,6 @@ def the_epilogue_runs_beside_the_pops():
             assert _holds_pop(blk), f"a cast stands apart from the pops: {o}"
 
 
-def a_loop_reading_another_element_stays_a_loop():
-    """The cast's store is turned to write C's transposed element: its map's results reversed,
-    whether the walk indexes C by two counters or by one run of a bank ([0, i])."""
-    with tempfile.TemporaryDirectory() as d, ir.Context() as ctx, ir.Location.unknown():
-        ctx.allow_unregistered_dialects = True
-        _compile(AT_POP, d, "target-specific")
-        m = _parse(_before_target(d))
-        stores = [o for o in walk(m.operation) if o.name == "affine.vector_store"
-                  and isinstance(o.operands[0].type, ir.VectorType)
-                  and ir.VectorType(o.operands[0].type).element_type == ir.BF16Type.get()]
-        assert len(stores) == 1, len(stores)
-        st = stores[0]
-        at = ir.AffineMapAttr(st.attributes["map"]).value
-        turned = ir.AffineMap.get(at.n_dims, at.n_symbols, list(at.results)[::-1])
-        assert turned != at, at
-        st.attributes["map"] = ir.AffineMapAttr.get(turned)
-        lower_dot.run(m, subtarget=machine.subtarget())
-        names = _names(m)
-        assert names.count("arith.truncf") == 1, names.count("arith.truncf")
-        assert names.count("affine.vector_load") == 2, names.count("affine.vector_load")
-
-
 def _root(v):
     while True:
         o = getattr(v, "owner", None)
@@ -155,32 +130,6 @@ def every_staging_store_follows_the_wait_on_its_last_mvout():
         assert stores, "no staging store"
 
 
-def a_loop_writing_the_dots_operand_stays_a_loop_and_says_why():
-    with tempfile.TemporaryDirectory() as d, ir.Context() as ctx:
-        ctx.allow_unregistered_dialects = True
-        _compile(INTO_OPERAND, d, "target-specific")
-        m = _parse(_matmul_dump(d))
-        kept = [o for o in walk(m.operation) if o.name == "affine.for"
-                and matmul.KEPT_APART in o.attributes]
-        assert len(kept) == 1 and "pytorchsim.dot" in ir.StringAttr(
-            kept[0].attributes[matmul.KEPT_APART]).value, kept
-        assert any(o.name == "arith.truncf" for o in walk(kept[0])), "the cast left its loop"
-        log = open(os.path.join(d, "stage.log")).read().splitlines()
-        assert any(matmul.KEPT_APART in line for line in log), "stage.log does not say why"
-
-
-def _row_walk(m):
-    """(QK^T's C, the walk's loop over C's rows, the op its innermost loop folds each row by)."""
-    dot = next(o for o in walk(m.operation) if o.name == "pytorchsim.dot")
-    C = _root(dot.operands[2])
-    inner = [o for o in walk(m.operation) if o.name == "affine.for" and len(o.results)
-             and any(x.name == "affine.vector_load" and _root(x.operands[0]) == C for x in walk(o))]
-    assert len(inner) == 1, inner
-    outer = inner[0].parent
-    fold = inner[0].regions[0].blocks[0].operations[-1].operands[0].owner
-    return C, outer, fold
-
-
 def _from_pops(m):
     """The names of the ops a pop's value reaches, through any op that makes a value of it."""
     seen, todo = set(), [o.results[0] for o in walk(m.operation) if o.name == MxuPopOp.OPERATION_NAME]
@@ -202,92 +151,26 @@ def _reads(m, C):
             and _root(o.operands[0]) == C]
 
 
-def a_walk_folding_the_rows_runs_at_the_pops_mask_and_max_with_it():
+def _reduced_at_the_pops(kernel, ops):
     with tempfile.TemporaryDirectory() as d, ir.Context() as ctx, ir.Location.unknown():
         ctx.allow_unregistered_dialects = True
-        _compile(ROW_FOLD, d, "target-specific")
+        _compile(kernel, d, "target-specific")
         m = _parse(_before_target(d))
-        C, _, fold = _row_walk(m)
-        assert fold.name == "arith.maxnumf", fold.name
+        dot = next(o for o in walk(m.operation) if o.name == FUSED_DOT_OP)
+        C = _root(dot.operands[2])
         lower_dot.run(m, subtarget=machine.subtarget())
         assert m.operation.verify()
-        assert not _reads(m, C), "a loop still reads QK^T's C back"
+        assert not _reads(m, C), "a loop still reads the product back"
         reached = _from_pops(m)
-        assert {"arith.mulf", "arith.select", "arith.maxnumf"} <= reached, sorted(reached)
-        assert not [o for o in walk(m.operation) if matmul.KEPT_APART in o.attributes]
+        assert ops <= reached, sorted(reached)
 
 
-def a_walk_summing_the_rows_stays_a_loop_and_says_why():
-    """The fold made an addf: the pops reach a row's elements in another order, and fewer at a
-    time, than the walk, and a float sum's answer depends on the order."""
-    with tempfile.TemporaryDirectory() as d, ir.Context() as ctx, ir.Location.unknown():
-        ctx.allow_unregistered_dialects = True
-        _compile(ROW_FOLD, d, "target-specific")
-        m = _parse(_before_target(d))
-        C, outer, fold = _row_walk(m)
-        with ir.InsertionPoint(fold):
-            add = ir.Operation.create("arith.addf", results=[fold.results[0].type],
-                                      operands=list(fold.operands))
-        fold.results[0].replace_all_uses_with(add.results[0])
-        fold.erase()
-        lower_dot.run(m, subtarget=machine.subtarget())
-        assert m.operation.verify()
-        assert matmul.KEPT_APART in outer.attributes, "the walk is not marked"
-        why = ir.StringAttr(outer.attributes[matmul.KEPT_APART]).value
-        assert "any order" in why, why
-        assert len(_reads(m, C)) == 1, "the walk does not read C back"
-        assert "arith.select" not in _from_pops(m), "the mask left the walk"
+def a_mask_and_a_row_max_run_at_the_pops():
+    _reduced_at_the_pops(ROW_FOLD, {"arith.mulf", "arith.select", "arith.maxnumf"})
 
 
-def _inner_fold(m, C):
-    """The loop of the walk over C's rows that folds them, and the op it folds them by."""
-    inner = [o for o in walk(m.operation) if o.name == "affine.for" and len(o.results)
-             and any(x.name == "affine.vector_load" and _root(x.operands[0]) == C for x in walk(o))]
-    assert len(inner) == 1, inner
-    return inner[0], inner[0].regions[0].blocks[0].operations[-1].operands[0].owner
-
-
-def a_walk_xoring_the_rows_from_the_identity_runs_at_the_pops():
-    with tempfile.TemporaryDirectory() as d, ir.Context() as ctx, ir.Location.unknown():
-        ctx.allow_unregistered_dialects = True
-        _compile(ROW_XOR, d, "target-specific")
-        m = _parse(_before_target(d))
-        dot = next(o for o in walk(m.operation) if o.name == "pytorchsim.dot")
-        C = _root(dot.operands[2])
-        _, fold = _inner_fold(m, C)
-        assert fold.name == "arith.xori", fold.name
-        lower_dot.run(m, subtarget=machine.subtarget())
-        assert m.operation.verify()
-        assert not _reads(m, C), "a loop still reads the dot's C back"
-        assert "arith.xori" in _from_pops(m), "the xor left the pops"
-
-
-def a_walk_xoring_the_rows_from_another_seed_stays_a_loop_and_says_why():
-    """The seed made 1: a row folds its seed once a lane, and the pops are narrower than the walk,
-    so an xor would fold it another number of times."""
-    from mlir.dialects import arith
-    with tempfile.TemporaryDirectory() as d, ir.Context() as ctx, ir.Location.unknown():
-        ctx.allow_unregistered_dialects = True
-        _compile(ROW_XOR, d, "target-specific")
-        m = _parse(_before_target(d))
-        dot = next(o for o in walk(m.operation) if o.name == "pytorchsim.dot")
-        C = _root(dot.operands[2])
-        inner, _ = _inner_fold(m, C)
-        seed = inner.opview.inits[0]
-        ty = ir.VectorType(seed.type)
-        with ir.InsertionPoint(inner.parent):
-            one = arith.ConstantOp(ty, ir.DenseElementsAttr.get_splat(
-                ty, ir.IntegerAttr.get(ty.element_type, 1))).result
-        k = [x for x in inner.operands].index(seed)
-        inner.operands[k] = one
-        one.owner.move_before(inner)
-        # At LMUL 1 a pop takes one register, half an input's 16 rows: narrower than the walk.
-        lower_dot.run(m, subtarget=machine.subtarget(), lmul=1)
-        assert m.operation.verify()
-        assert matmul.KEPT_APART in inner.parent.attributes, "the walk is not marked"
-        why = ir.StringAttr(inner.parent.attributes[matmul.KEPT_APART]).value
-        assert "identity" in why, why
-        assert len(_reads(m, C)) == 1, "the walk does not read C back"
+def a_row_xor_from_its_identity_runs_at_the_pops():
+    _reduced_at_the_pops(ROW_XOR, {"arith.xori"})
 
 
 def _lowered_ops(transformed, as_allocs):
@@ -316,13 +199,9 @@ def allocated_buffers_lower_as_their_globals_do():
 
 CASES = [allocated_buffers_lower_as_their_globals_do,
          the_epilogue_runs_beside_the_pops,
-         a_loop_reading_another_element_stays_a_loop,
          every_staging_store_follows_the_wait_on_its_last_mvout,
-         a_loop_writing_the_dots_operand_stays_a_loop_and_says_why,
-         a_walk_folding_the_rows_runs_at_the_pops_mask_and_max_with_it,
-         a_walk_summing_the_rows_stays_a_loop_and_says_why,
-         a_walk_xoring_the_rows_from_the_identity_runs_at_the_pops,
-         a_walk_xoring_the_rows_from_another_seed_stays_a_loop_and_says_why]
+         a_mask_and_a_row_max_run_at_the_pops,
+         a_row_xor_from_its_identity_runs_at_the_pops]
 
 
 def main():

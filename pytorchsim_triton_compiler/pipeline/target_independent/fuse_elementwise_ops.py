@@ -7,8 +7,8 @@ import math
 
 from ...support.bank_layout import is_uniform_shape, lane_rounds
 from ...support.ir_utils import (
-    DOT_OP, elem_bytes, elementwise_generic, funcs, indexing_maps, int_array, name_of, op_of, parallel_iterator,
-    rank_of, reassoc_groups, walk, zero_of)
+    DOT_OP, FUSED_DOT_OP, attrs_of, elem_bytes, elementwise_generic, funcs, indexing_maps, int_array, name_of, op_of,
+    parallel_iterator, rank_of, reassoc_groups, walk, zero_of)
 from ...support.math_ops import EXTREMES
 
 FENCE = "pytorchsim.fusion_fence"
@@ -20,6 +20,8 @@ _ARRAY_OPS = (DOT_OP,)
 _COLLAPSE = "tensor.collapse_shape"
 _REASSOCIATIONS = (_COLLAPSE, "tensor.expand_shape")
 _RESHAPES = (*_REASSOCIATIONS, "tensor.reshape")
+
+_SPECULATABLE = ("linalg.", "arith.", "tensor.")
 
 
 CASTS = ("arith.extf", "arith.truncf", "arith.sitofp", "arith.uitofp", "arith.fptosi",
@@ -52,7 +54,7 @@ def run(module, **_opts):
 def _sink_accumulator_inits(func):
     """Rewrites a dot whose init is an elementwise producer's result as a zero-initialized dot followed by an
     elementwise addition of that result, which is fused with the producer and the dot's consumers. Not for batched
-    dots, which are lowered without an epilogue."""
+    dots, which take no consumer."""
     from mlir.dialects import arith, linalg, tensor
     from mlir.ir import InsertionPoint, IntegerType, RankedTensorType
     for dot in [o for o in walk(func) if name_of(o) == DOT_OP and rank_of(o.results[0]) == 2]:
@@ -82,6 +84,175 @@ def _has_elementwise_backward_slice(value):
     outs = list(producer.regions[0].blocks[0].arguments)[-n_out:]
     return all(m == maps[0] for m in maps) and not any(list(a.uses) for a in outs) and all(
         _has_elementwise_backward_slice(x) for x in list(producer.operands)[:-n_out])
+
+
+def fuse_consumers_into_dots(func):
+    """Fuses into each dot of two axes the first elementwise consumer over the axes of its result whose other operands
+    can be computed before the dot (pytorchsim.fused_dot), wherever in the block it is; for a dot a loop accumulates
+    in, into that of the last iteration, which is peeled."""
+    for loop in [o for o in walk(func) if name_of(o) == "scf.for"]:
+        if any(_is_fusible_into_dot(op_of(u.owner), dot, r) for dot, r in get_accumulating_dots(loop) for u in r.uses):
+            _peel_last_iteration(loop)
+    for dot in [o for o in walk(func) if name_of(o) == DOT_OP and rank_of(o.results[0]) == 2]:
+        ops = [o.operation for o in dot.block.operations]
+        following = ops[ops.index(dot) + 1:]
+        for consumer in [o for o in following if _is_fusible_into_dot(o, dot, dot.results[0])]:
+            operand_slice = _get_backward_slice(consumer, set(following))
+            if all(o.name.startswith(_SPECULATABLE) and dot.results[0] not in _get_used_values(o)
+                   for o in operand_slice):
+                for o in [o for o in following if o in operand_slice]:
+                    o.move_before(dot)
+                _fuse_into_dot(dot, consumer)
+                break
+
+
+def get_accumulating_dots(loop):
+    """(dot, result of `loop`, an scf.for) for each dot of two axes in its body that adds into what the iteration before
+    made."""
+    block = loop.regions[0].blocks[0]
+    accumulators, made = list(block.arguments)[1:], [producer_op(v) for v in _get_terminator(block).operands]
+    return [(dot, result) for dot, init, result in zip(made, accumulators, loop.results)
+            if name_of(dot) == DOT_OP and dot.operands[2] == init and rank_of(result) == 2]
+
+
+def _get_terminator(block):
+    return [o.operation for o in block.operations][-1]
+
+
+def _peel_last_iteration(loop):
+    """The last iteration of `loop`, of constant bounds, as ops after it."""
+    from mlir.dialects import arith
+    from mlir.ir import InsertionPoint, IntegerAttr
+    from ...support.ir_utils import clone_ops, loop_bounds, trip_count
+    trips, block = trip_count(loop), loop.regions[0].blocks[0]
+    if not trips:
+        return
+    lower, _, step = loop_bounds(loop)
+    ops, results = [o.operation for o in block.operations], list(loop.results)
+    following = [o.operation for o in loop.block.operations]
+    ip = InsertionPoint(following[following.index(loop) + 1])
+    uses = [(op_of(u.owner), u.operand_number, k) for k, r in enumerate(results) for u in r.uses]
+    ty = loop.operands[0].type
+    with ip, loop.location:
+        last = arith.ConstantOp(ty, IntegerAttr.get(ty, lower + (trips - 1) * step)).result
+    values = dict(zip(block.arguments, [last, *results]))
+    clone_ops(ops[:-1], values, ip)
+    for owner, n, k in uses:
+        owner.operands[n] = values.get(ops[-1].operands[k], ops[-1].operands[k])
+    with InsertionPoint(loop), loop.location:
+        loop.operands[1] = arith.ConstantOp(ty, IntegerAttr.get(ty, lower + (trips - 1) * step)).result
+
+
+def _is_fusible_into_dot(consumer, dot, result):
+    """Whether the body of `consumer`, a linalg.generic or linalg.reduce over the axes of the dot's `result`, can take
+    each element as it is produced, in any order: the other operands are indexed by both axes, the lanes' or none, and
+    an output by both or it is a reduction along the last, from its identity, by a combiner of any order."""
+    from mlir.ir import AffineMap
+    from ...support.fp8 import get_fp8_sew
+    from ...support.indexing_maps import MATMUL_N, matmul_axis
+    from ...support.vector_loops import is_identity_fill, order_independent_combiner
+    if (name_of(consumer) not in ("linalg.generic", "linalg.reduce") or list(consumer.operands).count(result) != 1
+            or matmul_axis(dot, 2, MATMUL_N) != 0):
+        return False
+    slot, identity = list(consumer.operands).index(result), AffineMap.get_identity(2)
+    n_in, maps = len(consumer.operands) - len(consumer.results), _get_maps_over(consumer, slot)
+    body = consumer.regions[0]
+    if (slot >= n_in or maps is None or any(m != identity and not _drops_last_dim(m) for m in maps)
+            or any(get_fp8_sew(_elem_type(v)) is not None for v in consumer.operands)):
+        return False
+    results = [o.operation for o in body.blocks[0].operations][-1].operands
+    for k in range(n_in, len(maps)):
+        accumulator = body.blocks[0].arguments[k]
+        if maps[k] == identity:
+            if list(accumulator.uses):
+                return False
+            continue
+        combiner = order_independent_combiner(results[k - n_in], accumulator)
+        if combiner is None or not is_identity_fill(producer_op(consumer.operands[k]), combiner):
+            return False
+    return True
+
+
+def _get_maps(op):
+    """The indexing maps of the linalg op `op`, which a named one implies."""
+    from mlir.dialects import linalg
+    from mlir.ir import AffineMapAttr, ArrayAttr
+    return [AffineMapAttr(m).value for m in ArrayAttr(linalg.get_indexing_maps(op))]
+
+
+def _get_maps_over(consumer, slot):
+    """The indexing maps of `consumer` with the axes of its operand `slot` as dims; None unless that operand's map is a
+    permutation."""
+    from mlir.ir import AffineMap
+    maps = _get_maps(consumer)
+    if not maps[slot].is_permutation:
+        return None
+    axis_of = AffineMap.get_permutation(_get_axes(maps[slot]))
+    return [AffineMap.get(m.n_dims, 0, [e.compose(axis_of) for e in m.results]) for m in maps]
+
+
+def _get_axes(permutation):
+    """For each dim of the map `permutation`, the result it is."""
+    from mlir.ir import AffineDimExpr
+    dims = [AffineDimExpr(e).position for e in permutation.results]
+    return [dims.index(d) for d in range(len(dims))]
+
+
+def _drops_last_dim(m):
+    """Whether the map `m` of two dims has a result for the first at the most, the others the constant 0."""
+    from mlir.ir import AffineConstantExpr, AffineDimExpr
+    dims = [e for e in m.results if not isinstance(e, AffineConstantExpr)]
+    return m.n_dims == 2 and (not dims or isinstance(dims[0], AffineDimExpr) and len(dims) == 1
+                              and m.results[0] == dims[0] and AffineDimExpr(dims[0]).position == 0)
+
+
+def _fuse_into_dot(dot, consumer):
+    """`dot` and its `consumer` as one pytorchsim.fused_dot in the place of the dot."""
+    from mlir.dialects import tensor
+    from mlir.ir import (
+        AffineMapAttr, ArrayAttr, DenseI32ArrayAttr, IndexType, InsertionPoint, IntegerAttr, Operation,
+        RankedTensorType)
+    slot, body = list(consumer.operands).index(dot.results[0]), consumer.regions[0]
+    n_in, maps = len(consumer.operands) - len(consumer.results), _get_maps_over(consumer, slot)
+    ins, outs = [k for k in range(n_in) if k != slot], list(range(n_in, len(maps)))
+    k_bound = list(dot.operands)[3:]
+    with InsertionPoint(dot), dot.location:
+        inits = [tensor.EmptyOp(RankedTensorType(r.type).shape, _elem_type(r)).result for r in consumer.results]
+        fused = Operation.create(
+            FUSED_DOT_OP, results=[dot.results[0].type, *(v.type for v in inits)],
+            operands=[*list(dot.operands)[:3], *inits, *(consumer.operands[k] for k in ins), *k_bound],
+            attributes={**dict(attrs_of(dot)),
+                        "consumer_maps": ArrayAttr.get([AffineMapAttr.get(maps[k]) for k in outs + ins]),
+                        "operandSegmentSizes": DenseI32ArrayAttr.get([1, 1, 1, len(outs), len(ins), len(k_bound)])},
+            regions=1)
+    args = [slot] + ins + outs
+    block = fused.regions[0].blocks.append(*[_elem_type(consumer.operands[k]) for k in args], *[IndexType.get()] * 2)
+    env = {body.blocks[0].arguments[k]: a for k, a in zip(args, block.arguments)}
+    indices = [o for o in walk(consumer) if name_of(o) == "linalg.index"]
+    axes = _get_axes(_get_maps(consumer)[slot])
+    env.update({o.results[0]: block.arguments[len(args) + axes[IntegerAttr(o.attributes["dim"]).value]]
+                for o in indices})
+    with InsertionPoint(block):
+        Operation.create("pytorchsim.yield", operands=_inline_body(body.blocks[0], env), loc=consumer.location)
+    for old, new in zip([dot.results[0], *consumer.results], fused.results):
+        old.replace_all_uses_with(new)
+    consumer.erase()
+    dot.erase()
+
+
+def _get_backward_slice(op, within):
+    """The ops of the set `within` that `op` transitively depends on."""
+    backward_slice, worklist = set(), [op]
+    while worklist:
+        producers = {producer_op(v) for v in _get_used_values(worklist.pop())} & within - backward_slice
+        backward_slice |= producers
+        worklist += producers
+    return backward_slice
+
+
+def _get_used_values(op):
+    """The operands of `op` and of the ops nested in it."""
+    return [v for o in (op, *walk(op)) for v in o.operands]
 
 
 def _sink_reshapes(func, producers=None):
@@ -667,6 +838,8 @@ def _inline_body(blk, env):
         o = inner.operation
         if o.name == "linalg.yield":
             return [env.get(v, v) for v in o.operands]
+        if o.name == "linalg.index" and o.results[0] in env:
+            continue
         got = Operation.create(o.name, results=[r.type for r in o.results],
                                operands=[env.get(v, v) for v in o.operands],
                                attributes=dict(o.attributes.items()), loc=o.location)

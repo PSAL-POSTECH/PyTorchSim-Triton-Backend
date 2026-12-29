@@ -1,7 +1,7 @@
 """pytorchsim-hoist-above-dots: what the elementwise readers of a dot's result read that no dot makes -- a load, and
 what is computed from loads alone on fewer elements than the tile it is broadcast to -- is made before the dot, so the
-array's results stream into their readers with no load to wait for in between. A load another dot takes stays: it
-would hold the scratchpad through the dots before its own."""
+array's results stream into their readers with no load to wait for in between. A loop that accumulates a dot is one.
+A load another dot takes stays: it would hold the scratchpad through the dots before its own."""
 
 from ...dialect import pytorchsim
 from ...support.ir_utils import DOT_OP, funcs, name_of, op_of, walk
@@ -26,10 +26,16 @@ def run(module, **_opts):
 
 def _blocks_with_dots(func):
     out = []
-    for dot in [o for o in walk(func) if name_of(o) == DOT_OP]:
+    for dot in [o for o in walk(func) if _is_dot(o)]:
         if dot.block not in out:
             out.append(dot.block)
     return out
+
+
+def _is_dot(o):
+    """Whether `o` is a dot or a loop whose result one accumulates."""
+    from .fuse_elementwise_ops import get_accumulating_dots
+    return name_of(o) == DOT_OP or name_of(o) == "scf.for" and bool(get_accumulating_dots(o))
 
 
 def _hoist(block):
@@ -39,11 +45,11 @@ def _hoist(block):
     at = {o: i for i, o in enumerate(ops)}
     anchor, dirty, todo = None, set(), []
     for o in ops:
-        if name_of(o) == DOT_OP and anchor is None:
-            anchor = o
-        elif _writes_dram(o):
+        if _writes_dram(o):
             anchor = None
-        if name_of(o) == DOT_OP or any(p in dirty for p in _makers(o, at)):
+        elif _is_dot(o) and anchor is None:
+            anchor = o
+        if _is_dot(o) or any(p in dirty for p in _makers(o, at)):
             dirty.add(o)
         elif anchor is not None:
             load = name_of(o) == _TRANSFER and pytorchsim.is_load(o.opview)
