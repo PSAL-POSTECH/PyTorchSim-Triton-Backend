@@ -15,7 +15,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
-HASH = re.compile(rb"'backend_hash': '[0-9a-f]+'")
+HASH = re.compile(rb"'backend_hash': '[0-9a-fA-F]+'")
 
 
 def workloads(bundle):
