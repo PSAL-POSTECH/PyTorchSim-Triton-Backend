@@ -33,6 +33,29 @@ def PyTorchSim_DotOp : PyTorchSim_Op<"dot", [DestinationStyleOpInterface, PyTorc
   }];
 }
 
+def PyTorchSim_FusedDotOp : PyTorchSim_Op<"fused_dot", [DestinationStyleOpInterface, AttrSizedOperandSegments,
+    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let summary = "A matrix product with the elementwise consumer of its result fused into it.";
+  let description = [{
+    A `pytorchsim.dot` of two axes whose consumer, a linalg.generic over the axes of the product, is computed on each
+    element as the product yields it. `body` takes the element of the product, one of each of `ins` and of `outs`, and
+    the element's index along each axis; it yields one element of each of `outs`. `consumer_maps` index `outs`, then
+    `ins`, by the axes of `init`. An output whose map drops the last axis is a reduction along it: its block argument
+    is the partial result, which starts from the identity of the combiner. No output's previous contents are read.
+  }];
+  let arguments = (ins AnyShaped:$a, AnyShaped:$b, AnyShaped:$init, Variadic<AnyShaped>:$outs,
+                       Variadic<AnyShaped>:$ins, Optional<AnySignlessInteger>:$k_bound,
+                       OptionalAttr<AffineMapArrayAttr>:$indexing_maps, AffineMapArrayAttr:$consumer_maps);
+  let results = (outs Variadic<AnyRankedTensor>:$tensors);
+  let regions = (region SizedRegion<1>:$body);
+  let hasVerifier = 1;
+  let extraClassDeclaration = [{
+    ::mlir::MutableOperandRange getDpsInitsMutable() {
+      return ::mlir::MutableOperandRange(getOperation(), 2, 1 + getOuts().size());
+    }
+  }];
+}
+
 def PyTorchSim_GatherOp : PyTorchSim_Op<"gather", [DestinationStyleOpInterface,
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Each element of a tile taken from another along one axis, at the place an index tile names.";

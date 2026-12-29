@@ -12,18 +12,19 @@ using namespace mlir::bufferization;
 
 namespace {
 
-/// Whether an op keeps what its init holds, or part of it.
-bool keepsInit(pytorchsim::TransferOp op) { return op.getSubview().has_value(); }
-bool keepsInit(pytorchsim::ConvertLayoutOp op) { return op.getIntoWindow(); }
-bool keepsInit(pytorchsim::GatherOp) { return false; }
-bool keepsInit(pytorchsim::DotOp) { return true; }
+/// Whether an op keeps what an init of it holds, or part of it.
+bool keepsInit(pytorchsim::TransferOp op, OpOperand &) { return op.getSubview().has_value(); }
+bool keepsInit(pytorchsim::ConvertLayoutOp op, OpOperand &) { return op.getIntoWindow(); }
+bool keepsInit(pytorchsim::GatherOp, OpOperand &) { return false; }
+bool keepsInit(pytorchsim::DotOp, OpOperand &) { return true; }
+bool keepsInit(pytorchsim::FusedDotOp op, OpOperand &init) { return &init == &op.getInitMutable(); }
 
 template <typename OpTy>
 struct DpsOpInterface
     : public DstBufferizableOpInterfaceExternalModel<DpsOpInterface<OpTy>,
                                                      OpTy> {
   bool bufferizesToMemoryRead(Operation *op, OpOperand &operand, const AnalysisState &) const {
-    return !cast<DestinationStyleOpInterface>(op).isDpsInit(&operand) || keepsInit(cast<OpTy>(op));
+    return !cast<DestinationStyleOpInterface>(op).isDpsInit(&operand) || keepsInit(cast<OpTy>(op), operand);
   }
 
   LogicalResult bufferize(Operation *op, RewriterBase &rewriter,
@@ -60,6 +61,8 @@ struct DpsOpInterface
     OperationState made(op->getLoc(), op->getName(), operands, TypeRange{},
                         op->getAttrs());
     made.propertiesAttr = op->getPropertiesAsAttribute();
+    for (Region &region : op->getRegions())
+      made.addRegion()->takeBody(region);
     rewriter.insert(Operation::create(made));
     replaceOpWithBufferizedValues(rewriter, op, replacements);
     return success();
@@ -142,6 +145,7 @@ void registerBufferizableOpInterfaceExternalModels(DialectRegistry &registry) {
     ConvertLayoutOp::attachInterface<DpsOpInterface<ConvertLayoutOp>>(*ctx);
     GatherOp::attachInterface<DpsOpInterface<GatherOp>>(*ctx);
     DotOp::attachInterface<DpsOpInterface<DotOp>>(*ctx);
+    FusedDotOp::attachInterface<DpsOpInterface<FusedDotOp>>(*ctx);
   });
   registry.addExtension(+[](MLIRContext *ctx, external::PyTorchSimExternDialect *) {
     external::VcixOp::attachInterface<VcixOpInterface>(*ctx);

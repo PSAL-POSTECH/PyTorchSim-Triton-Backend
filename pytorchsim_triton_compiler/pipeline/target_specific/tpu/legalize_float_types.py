@@ -6,7 +6,7 @@ from ....support.fp8 import Fp8Refused
 
 # The isa extension of the official fp8 converts (Zvfofp8min); without it the v6e's E4M3FN rules hold.
 FP8_EXTENSION = "zvfofp8min"
-# The attributes a pytorchsim.dot carries for its fp8 A and B: "e4m3" or "e5m2".
+# The attributes a dot carries for its fp8 A and B: "e4m3" or "e5m2".
 FP8_OPERAND_ATTRS = ("a_fp8", "b_fp8")
 _FORMATS = {"e8": "e4m3", "e8alt": "e5m2"}
 
@@ -31,9 +31,8 @@ def run(module, *, subtarget, **_):
 def _name_dot_operands(module):
     """Each dot's 8-bit float A and B named by its format (FP8_OPERAND_ATTRS), which the retype to i8 loses."""
     import mlir.ir as ir
-    from ....dialect.pytorchsim import DotOp
-    from ....support.ir_utils import walk
-    for op in [o for o in walk(module.operation) if o.name == DotOp.OPERATION_NAME]:
+    from ....support.ir_utils import DOT_OPS, walk
+    for op in [o for o in walk(module.operation) if o.name in DOT_OPS]:
         for name, v in zip(FP8_OPERAND_ATTRS, op.operands[:2]):
             sew = fp8.get_fp8_sew(ir.ShapedType(v.type).element_type)
             if sew is not None:

@@ -55,13 +55,14 @@ def an_allocated_one_lane_buffer_is_counted_as_its_global_is():
 
 def _fresh_roots(m, fn):
     from pytorchsim_triton_compiler.pipeline.target_specific.tpu import mxu
+    from pytorchsim_triton_compiler.pipeline.target_specific.tpu.generic_sched import scheduler
     from pytorchsim_triton_compiler.support.bank_layout import is_a_scratchpad_buffer
     entry = fn.regions[0].blocks[0]
     made = [o.results[0] for o in entry.operations
             if o.operation.name in ("memref.alloc", "memref.get_global")]
     return ([is_a_scratchpad_buffer(v) for v in made],
-            [mxu.is_fresh(mxu.buffer_root(v)) for v in made],
-            mxu.is_fresh(entry.arguments[0]))
+            [scheduler._is_fresh(mxu.buffer_root(v)) for v in made],
+            scheduler._is_fresh(entry.arguments[0]))
 
 
 def an_allocated_buffer_is_a_root_no_other_names():

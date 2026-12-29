@@ -18,6 +18,36 @@ REDUCE_KIND = {
 }
 
 
+def get_identity(combiner, elem):
+    """The identity of `combiner`, an op of REDUCE_KIND, as an attribute of the type `elem`."""
+    from mlir.ir import FloatAttr, IntegerAttr, IntegerType
+    kind = REDUCE_KIND[combiner]
+    if not isinstance(elem, IntegerType):
+        return FloatAttr.get(elem, {"ADD": -0.0, "MUL": 1.0}.get(kind, float("-inf" if "MAX" in kind else "inf")))
+    top = (1 << (elem.width - 1)) - 1
+    return IntegerAttr.get(elem, {"MUL": 1, "MAXSI": -top - 1, "MINSI": top, "MINUI": -1, "AND": -1}.get(kind, 0))
+
+
+def order_independent_combiner(result, accumulator):
+    """The op that makes `result`, a reduction body's, of `accumulator` and one other value, if its answer is the same
+    in any order (no float sum or product) and nothing else takes either; else None."""
+    from .ir_utils import name_of, op_of, producer
+    combiner = producer(result)
+    if (name_of(combiner) not in REDUCE_KIND or name_of(combiner) in ("arith.addf", "arith.mulf")
+            or [op_of(u.owner) for u in accumulator.uses] != [combiner]
+            or len(list(result.uses)) != 1 or list(combiner.operands).count(accumulator) != 1):
+        return None
+    return combiner
+
+
+def is_identity_fill(op, combiner):
+    """Whether `op` is a linalg.fill with the identity of `combiner`."""
+    from .ir_utils import name_of, producer
+    value = producer(op.operands[0]) if name_of(op) == "linalg.fill" else None
+    return (name_of(value) == "arith.constant"
+            and value.attributes["value"] == get_identity(combiner.name, op.operands[0].type))
+
+
 def get_vector(v):
     from mlir.ir import VectorType
     try:

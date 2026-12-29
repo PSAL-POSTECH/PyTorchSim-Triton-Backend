@@ -16,7 +16,7 @@ from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu.pytorchsim_tpu import MxuPopOp  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_dot  # noqa: E402
 from pytorchsim_triton_compiler.support.passes import dump_name  # noqa: E402
-from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import DOT_OPS, walk  # noqa: E402
 
 CASES_DIR = os.path.join(ROOT, "tests", "cases")
 STAGING = os.path.join(CASES_DIR, "mechanism", "tile", "tile_gemm_epilogue_shared_staging.py")
@@ -53,7 +53,7 @@ def _root(v):
 
 def _lower(m):
     """(accumulator roots, every loop store into one of them after the matmul lowering) for module `m`."""
-    roots = {_root(o.operands[2]) for o in walk(m.operation) if o.name == "pytorchsim.dot"}
+    roots = {_root(o.operands[2]) for o in walk(m.operation) if o.name in DOT_OPS}
     assert roots, "no dot"
     lower_dot.run(m, subtarget=machine.subtarget())
     assert m.operation.verify()
@@ -126,7 +126,7 @@ def a_loaded_accumulator_adds_every_pop():
 
 
 def a_k_loop_s_first_trip_writes_its_pops_and_the_fill_goes():
-    """K = 2 * BK: the loop's two trips come out of it (lower_dot's _peel_k_loops), the first a
+    """K = 2 * BK: the loop's two trips come out of it (lower_dot's _peel_first_trips), the first a
     dot whose C its fill proves zero, so its pops are written and the fill goes; the second's pops
     are added. (A loop that carries its C kept its fill and added every pop before the peel.)"""
     with tempfile.TemporaryDirectory() as d, ir.Context() as ctx, ir.Location.unknown():
@@ -152,7 +152,7 @@ def a_non_zero_fill_is_kept_and_added_to():
 
 def _zero_fill_in_loop(m):
     """The store of zero into QK^T's C in the loop over key blocks."""
-    dot = next(o for o in walk(m.operation) if o.name == "pytorchsim.dot")
+    dot = next(o for o in walk(m.operation) if o.name in DOT_OPS)
     assert dot.parent.name == "scf.for", dot.parent.name
     C = _root(dot.operands[2])
     fills = [o for o in walk(dot.parent) if o.name == "affine.vector_store"

@@ -1,5 +1,5 @@
 """pytorchsim-merge-dot-rows: a dot whose rows are several axes takes them as one, its tiles' axes merged and its
-result expanded; an elementwise walk over that result then walks the dot's own axes."""
+result expanded; an elementwise op over that result then has the dot's own axes, and is fused into the dot."""
 
 import math
 
@@ -11,13 +11,14 @@ NAME = pass_name(__name__)
 
 def run(module, **_opts):
     from mlir.ir import Location
-    from .fuse_elementwise_ops import _sink_reshapes
+    from .fuse_elementwise_ops import _sink_reshapes, fuse_consumers_into_dots
     from .split_dot_rows import erase_unused
     with Location.unknown():
         for f in funcs(module):
             for dot in [o for o in walk(f.operation) if name_of(o) == DOT_OP]:
                 _merge(dot)
             _sink_reshapes(f.operation, (DOT_OP,))
+            fuse_consumers_into_dots(f.operation)
             erase_unused(f.operation)
     return module
 

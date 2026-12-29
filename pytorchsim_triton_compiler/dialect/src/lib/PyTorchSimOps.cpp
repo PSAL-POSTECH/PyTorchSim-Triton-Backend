@@ -47,6 +47,39 @@ void DotOp::getEffects(EffectList &effects) {
   addOnBuffer(effects, MemoryEffects::Write::get(), getInitMutable());
 }
 
+/// The body takes an element of the product, of each input and output, and an index per axis, and yields the outputs'.
+LogicalResult FusedDotOp::verify() {
+  auto init = cast<ShapedType>(getInit().getType());
+  if (init.getRank() != 2)
+    return emitOpError("the product has two axes");
+  if (getConsumerMaps().size() != getOuts().size() + getIns().size())
+    return emitOpError("states a map for each of outs and ins");
+  SmallVector<Type> types = {init.getElementType()};
+  for (ValueRange values : {ValueRange(getIns()), ValueRange(getOuts())})
+    for (Type t : values.getTypes())
+      types.push_back(cast<ShapedType>(t).getElementType());
+  types.append(2, IndexType::get(getContext()));
+  if (getBody().front().getArgumentTypes() != TypeRange(types))
+    return emitOpError("the body takes an element of the product, of each of ins and outs, and two indices");
+  auto yield = dyn_cast<YieldOp>(getBody().front().getTerminator());
+  if (!yield || yield.getValues().getTypes() != TypeRange(types).slice(1 + getIns().size(), getOuts().size()))
+    return emitOpError("the body yields an element of each of outs");
+  return success();
+}
+
+/// Occupies the systolic array in every form; on buffers reads `a`, `b` and `ins`, adds into `init` and writes `outs`.
+void FusedDotOp::getEffects(EffectList &effects) {
+  effects.emplace_back(MemoryEffects::Write::get(), UnitState::get());
+  addOnBuffer(effects, MemoryEffects::Read::get(), getAMutable());
+  addOnBuffer(effects, MemoryEffects::Read::get(), getBMutable());
+  addOnBuffer(effects, MemoryEffects::Read::get(), getInitMutable());
+  addOnBuffer(effects, MemoryEffects::Write::get(), getInitMutable());
+  for (OpOperand &o : getInsMutable())
+    addOnBuffer(effects, MemoryEffects::Read::get(), o);
+  for (OpOperand &o : getOutsMutable())
+    addOnBuffer(effects, MemoryEffects::Write::get(), o);
+}
+
 /// Occupies the unit that carries it in every form; on buffers reads `src` and writes part of
 /// `dst`, which it also reads since a window or broadcast leaves the rest of `dst` as it was.
 void ConvertLayoutOp::getEffects(EffectList &effects) {

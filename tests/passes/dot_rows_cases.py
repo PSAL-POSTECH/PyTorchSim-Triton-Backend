@@ -12,7 +12,7 @@ from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402,F401
 from pytorchsim_triton_compiler.pipeline.target_independent import (  # noqa: E402
     eliminate_unread_padding, merge_dot_rows, split_dot_rows)
-from pytorchsim_triton_compiler.support.ir_utils import DOT_OP, indexing_maps, walk  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import DOT_OP, FUSED_DOT_OP, indexing_maps, walk  # noqa: E402
 
 LOAD = "operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>"
 BOXED = "operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 4, 0, 0, 0>"
@@ -68,8 +68,9 @@ def _shapes(more, passes, rows=4, cols=32):
             assert m.operation.verify()
         out = {DOT_OP: [], "linalg.generic": []}
         for o in walk(m.operation):
-            if o.name in out:
-                out[o.name].append([list(ir.RankedTensorType(v.type).shape) for v in o.operands
+            name = DOT_OP if o.name == FUSED_DOT_OP else o.name
+            if name in out:
+                out[name].append([list(ir.RankedTensorType(v.type).shape) for v in o.operands
                                     if isinstance(v.type, ir.RankedTensorType)])
         return out[DOT_OP], out["linalg.generic"], [indexing_maps(o)[0].n_dims for o in walk(m.operation)
                                                      if o.name == DOT_OP]
@@ -114,10 +115,10 @@ def a_dot_whose_result_two_ops_read_is_left():
 
 
 def a_walk_over_the_result_walks_the_dots_own_axes():
-    """Breaks if the walk after the dot keeps height and width apart: the matmul lowering runs a walk at its pops
-    where both take the same axes."""
+    """Breaks if the walk after the dot keeps height and width apart: it is fused into the dot where both take the
+    same axes."""
     dots, walks, _ = _shapes(WALKED, ALL, cols=24)
-    assert dots == [[[16, 96], [16, 16], [16, 96]]] and walks == [[[16, 96], [16, 96]]], (dots, walks)
+    assert dots == [[[16, 96], [16, 16], [16, 96], [16, 96]]] and not walks, (dots, walks)
 
 
 CASES = [a_dot_read_as_height_and_width_walks_both, each_row_axis_is_cut_to_what_is_read_in_whole_pops,
