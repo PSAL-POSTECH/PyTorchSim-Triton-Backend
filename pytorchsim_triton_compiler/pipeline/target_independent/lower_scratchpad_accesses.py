@@ -127,6 +127,8 @@ class _Access:
         from mlir.dialects import arith
         start, layout = self.op.operands[1], self.layout
         columns, lanes, pitch = layout.columns, layout.lanes, layout.padded_rows
+        if layout.rows * columns == 1:
+            return 0
         if const_int(start) is not None:
             return self.layout.position(const_int(start))[1]
         over = lambda op, v, n: v if n == 1 and op is arith.DivUIOp else op(v, const_index(n)).result
