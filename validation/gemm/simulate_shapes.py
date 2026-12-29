@@ -367,13 +367,16 @@ def write_results(path, args, machine, done, total, keys=KEYS, part=None):
 
 def merge(paths, out, keys=KEYS):
     """The results.json of shard runs, the logs/ and ir/ beside each and their generated/, as one run's in `out`: every
-    part must be planned on the same machine from the same bundle, expected is the whole set's; 1 if one is missing."""
+    part must be planned on the same machine from the same bundle, expected is the whole set's; 1 if one is missing. The
+    parts may have run on nodes of either architecture, whose builds of the tools differ: each kernel's timing key holds
+    its own."""
     parts = []
     for p in paths:
         with open(p) as fh:
             parts.append(json.load(fh))
     first = parts[0]
-    if any(r["machine"] != first["machine"] for r in parts):
+    machine = {k: v for k, v in first["machine"].items() if all(r["machine"].get(k) == v for r in parts)}
+    if any(set(r["machine"]) - set(machine) - {"timing_tools"} for r in parts):
         raise SystemExit("shards were planned on different machines: " + ", ".join(paths))
     kernels = [s["kernel"] for r in parts for s in r["shapes"]]
     if len(kernels) != len(set(kernels)):
@@ -394,7 +397,7 @@ def merge(paths, out, keys=KEYS):
 
     class Args:
         jobs, timeout = first["jobs"], first["timeout_s"]
-    write_results(os.path.join(out, "results.json"), Args, first["machine"],
+    write_results(os.path.join(out, "results.json"), Args, machine,
                   [s for r in parts for s in r["shapes"]], first["shard"]["total"], keys)
     if seen != list(range(n)):
         print(f"merged shards {seen} of {n}: the rest left no results", flush=True)
