@@ -15,8 +15,8 @@ So every op here is "pure" (scheduler.ROLE_DOC): no state, no order of its own. 
             model requires it);
   interval  1 / tpu_misc_issue_width: the unit takes that many a cycle (a key the machine must state: the model
             requires it, configure: examples::required).
-All but vlane_idx also take slots of the core's vector ALU, tpu_misc_valu_slots for each register they write: one on a
-TPU v6e (tpu-perf-archive runs/v6e/hw/vector_slots/2026-12-28_pallas).
+Each also takes a vector ALU slot of the core for each register it writes, as on a TPU v6e (tpu-perf-archive
+isa/v6e/v6e_isa.tsv, and runs/v6e/hw/vector_slots/2026-12-28_pallas).
 
 Encodings: the compiler's own table, to_vcix.MISC_ENCODINGS (the ops the compiler writes: vlane_idx sf.vc.v.i 0;
 minimum / maximum / pack sf.vc.v.vv 0 / 1 / 2 (the VCIX dialect's vcix.v.sv); unpack_lo / unpack_hi / unpack_b11
@@ -24,8 +24,7 @@ sf.vc.v.iv 2 with the field at 19:15 8 / 9 / 10 -- the same form and opcode as t
 vatan (units/eup.py, field 0..3): the field tells them apart (encoding.py). The DMA instructions (custom-1) are no
 VCIX instruction of the compute forms and are not declared here."""
 
-WIDTH, LATENCY, SLOTS = "tpu_misc_issue_width", "tpu_misc_latency_cycles", "tpu_misc_valu_slots"
-TAKES_SLOTS = ("pack", "unpack_lo", "unpack_hi", "unpack_b11", "minimum", "maximum")
+WIDTH, LATENCY = "tpu_misc_issue_width", "tpu_misc_latency_cycles"
 
 
 def _step(op, role, state, tok, c):
@@ -34,6 +33,7 @@ def _step(op, role, state, tok, c):
 
 def declare(g):
     from ..encoding import encoding
+    from ..issue_slots import ARITHMETIC
     from ...to_vcix import MISC_ENCODINGS, MISC_OP
     encodings = {name: encoding(form, opcode, **({} if imm is None else {"imm": imm}))
                  for name, (form, opcode, imm) in MISC_ENCODINGS.items()}
@@ -48,7 +48,7 @@ def declare(g):
         "machines": ("pytorchsim_tpu", "pytorchsim_tpuv3", "pytorchsim_tpuv6e"),
         "encodings": tuple(encodings.values()),
         "ops": ops,
-        "slots": {encodings[name]: SLOTS for name in TAKES_SLOTS},
+        "slots": dict.fromkeys(encodings.values(), ARITHMETIC),
         # no state: what it holds is nothing, whatever the order
         "resources": lambda c, sizes: {"instructions": 0},
         "start": lambda c: (),

@@ -313,12 +313,14 @@ def max_lmul(loop):
 
 def carried_lmul(loop):
     """The widest LMUL of what a vector loop whose trips the scheduler can overlap (trips_overlap) carries, a sum: what
-    the vector ALU takes in a cycle (split_groups.arithmetic_group), as it stands in registers through all the trips,
+    the vector ALU takes in a cycle (issue_slots.issue_lmul), as it stands in registers through all the trips,
     and wider trips overlap no more. None for another loop."""
     from ....contract import machine
+    from .generic_sched.issue_slots import ARITHMETIC, issue_lmul
     from .generic_sched.scheduler import issue_model
-    from .generic_sched.split_groups import arithmetic_group
-    return arithmetic_group(issue_model(machine.subtarget())) if len(loop.results) and trips_overlap(loop) else None
+    if not len(loop.results) or not trips_overlap(loop):
+        return None
+    return issue_lmul(issue_model(machine.subtarget()), ARITHMETIC)
 
 
 def is_eup_loop(loop, divides=()):

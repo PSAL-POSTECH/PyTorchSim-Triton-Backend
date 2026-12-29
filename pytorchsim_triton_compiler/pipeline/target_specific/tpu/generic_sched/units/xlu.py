@@ -377,7 +377,7 @@ def _forgotten(state, c):
 
 
 def declare(g):
-    from .. import unitkit
+    from .. import issue_slots, unitkit
     from ..encoding import encoding
     push, pop = encoding("vcix.iv", 3), encoding("vcix.v.i", 1)
     pattern, reduce = encoding("vcix.ivv", 3), encoding("vcix.ivv", 2)
@@ -387,6 +387,7 @@ def declare(g):
         "machines": ("pytorchsim_tpuv6e",),
         # xlu_push: sf.vc.iv 3; xlu_pop: sf.vc.v.i 1; xlu_set_pattern / xlu_push_reduce: sf.vc.ivv 3 / 2 (to_vcix)
         "encodings": (push, pop, pattern, reduce),
+        "slots": {**dict.fromkeys((push, pattern, reduce), issue_slots.PUSH), pop: issue_slots.POP},
         "ops": {SET: "push", PUSH: "push", REDUCE: "push", POP: "pop",
                 pattern: "push", push: "push", reduce: "push", pop: "pop"},
         # the open tile and the slots left; each XLU's output queue of result slots

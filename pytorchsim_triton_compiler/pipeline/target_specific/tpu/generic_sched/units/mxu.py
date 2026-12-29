@@ -350,6 +350,7 @@ def _guard(v, role, gs, c):
 def declare(g):
     from .. import unitkit
     from ..encoding import encoding
+    from ..issue_slots import POP, PUSH
     # one FIFO machine per set of halves a vmatmul's rows go to; both keep the same state
     start, step = unitkit.fifo(functools.partial(_amount, False), functools.partial(_results, False), _delay)
     _, step_lower = unitkit.fifo(functools.partial(_amount, True), functools.partial(_results, True), _delay)
@@ -400,6 +401,7 @@ def declare(g):
         "start": start2,
         "step": step2,
         "starts": _starts,
+        "slots": {e: PUSH if roles[n] == "push" else POP for e, n in encodings.items()},
         # the pushes share the input side (the queues' tails, the operand state), the pops the output side
         "cells": unitkit.FIFO_CELLS,
         # a vmatmul the fresh array refuses (no vmatprep held, nothing latched) is taken once they came before it

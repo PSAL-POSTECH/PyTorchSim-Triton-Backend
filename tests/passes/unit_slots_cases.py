@@ -1,5 +1,5 @@
-"""generic_sched: a unit's instruction that gives the core's vector ALU work beside its unit takes the slots the machine
-states for it (scheduler.UNIT_OPTIONAL "slots"), and one slot of the issue width when it states none.
+"""generic_sched: a unit's instruction that gives the core's vector ALU work beside its unit takes the slots its unit
+declares for it (scheduler.UNIT_OPTIONAL "slots"), one for each of its registers.
     python3 tests/passes/unit_slots_cases.py        exit 0 iff every case holds"""
 import os
 import sys
@@ -13,9 +13,8 @@ from pytorchsim_triton_compiler.contract import target as _target  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu.generic_sched import scheduler  # noqa: E402
 
-MISC, PUSHED = "tpu_misc_valu_slots", "tpu_sfu_push_valu_slots"
 WORDS = "vector<32xi32>"        # four registers: what the vector ALU takes in a cycle
-OPS = {
+ARITHMETIC = {
     "pack": f'%pack = "pytorchsim_tpu.misc.pack"(%w, %w, %n) : ({WORDS}, {WORDS}, i64) -> {WORDS}',
     "unpack_lo": f'%lo = "pytorchsim_tpu.misc.unpack_lo"(%w, %n) : ({WORDS}, i64) -> {WORDS}',
     "unpack_hi": f'%hi = "pytorchsim_tpu.misc.unpack_hi"(%w, %n) : ({WORDS}, i64) -> {WORDS}',
@@ -23,19 +22,16 @@ OPS = {
     "minimum": f'%min = "pytorchsim_tpu.misc.minimum"(%w, %w, %n) : ({WORDS}, {WORDS}, i64) -> {WORDS}',
     "maximum": f'%max = "pytorchsim_tpu.misc.maximum"(%w, %w, %n) : ({WORDS}, {WORDS}, i64) -> {WORDS}',
     "lane_idx": f'%lane = "pytorchsim_tpu.misc.lane_idx"(%n) : (i64) -> {WORDS}',
-    "push": f'"pytorchsim_tpu.eup.push"(%w) : ({WORDS}) -> ()',
-    "pop": f'%pop = "pytorchsim_tpu.eup.pop"() : () -> {WORDS}'}
-TAKES = {"pack": MISC, "unpack_lo": MISC, "unpack_hi": MISC, "unpack_b11": MISC, "minimum": MISC, "maximum": MISC,
-         "push": PUSHED}
+    "push": f'"pytorchsim_tpu.eup.push"(%w) : ({WORDS}) -> ()'}
+POP = f'%pop = "pytorchsim_tpu.eup.pop"() : () -> {WORDS}'
 
 
-def _scheduled(*lines, **stated):
-    """A function of `lines` through the scheduler of a tpuv6e that states `stated` alone of the two keys: the
-    scheduler, the function's ops, the cycle its clock issues the last of them in, and the cycles the order counts."""
+def _scheduled(*lines, **gem5):
+    """A function of `lines` through the scheduler of a tpuv6e, `gem5` stated beside its core's keys: the scheduler, the
+    function's ops, the cycle its clock issues the last of them in, the cycles the order counts, and the module, which
+    the ops live in."""
     subtarget = _target.load("tpuv6e")
-    for key in (MISC, PUSHED):
-        subtarget.cp.pop(key, None)
-    subtarget.cp.update(stated)
+    subtarget.gem5.update(gem5)
     scheduler.load_units(scheduler.machine_units(subtarget.accel))
     report = {"models": []}
     sched = scheduler.Sched(subtarget, report)
@@ -44,44 +40,36 @@ def _scheduled(*lines, **stated):
     sched.run(m)
     block, = report["models"][0]["blocks"]
     ops = [o.operation for o in m.body.operations[0].regions[0].blocks[0].operations][:-1]
-    return sched, ops, int(block["est"]), block["critical"]["virtual_cycles"]
+    return sched, ops, int(block["est"]), block["critical"]["virtual_cycles"], m
 
 
-def _issued(**stated):
-    """The issue class and the micro-ops of each of OPS."""
-    sched, ops, _, _ = _scheduled(*OPS.values(), **stated)
-    return {o.name.rsplit(".", 1)[1]: sched.issued_as(o) for o in ops}
+def an_instruction_takes_the_slots_its_unit_declares():
+    """Breaks if one that takes the arithmetic's slots takes none, or not one for each of its registers, or if a pop
+    takes any."""
+    sched, ops, *_kept = _scheduled(*ARITHMETIC.values(), POP)
+    got = {o.name.rsplit(".", 1)[1]: sched.issued_as(o) for o in ops}
+    assert got == {**dict.fromkeys(ARITHMETIC, ("valu", 4)), "pop": ("unit", 1)}, got
 
 
-def an_instruction_takes_the_slots_the_machine_states():
-    """Breaks if an instruction takes the other key's slots or not those of each of its registers, if one no key is of
-    takes any, or if a machine without the keys counts otherwise than one slot of the width."""
-    assert _issued() == dict.fromkeys(OPS, ("unit", 1)), _issued()
-    stated = {MISC: 1, PUSHED: 2}
-    got = _issued(**stated)
-    assert got == {k: ("valu", 4 * stated[TAKES[k]]) if k in TAKES else ("unit", 1) for k in OPS}, got
+def all_units_share_the_slots_of_their_results():
+    """Breaks if a unit's result takes no slot of those the machine has for all units' or not one a register."""
+    for a_cycle, cycles in ((4, 1), (2, 2), (1, 4)):
+        sched, ops, *_kept = _scheduled(ARITHMETIC["push"], POP, vpu_pop_slots=a_cycle)
+        (key, most, taken), = [h for h in sched.held_rates("eup", sched.alone(ops[1], scheduler.role_of(ops[1])))
+                               if h[0][0] == "slots"]
+        assert (key, taken / most) == (("slots", "pop"), cycles), (key, most, taken)
 
 
 def a_conversion_shares_a_cycle_s_slots_with_the_arithmetic():
-    """Breaks if the clock, the order or the time of a trip (Sched.span) puts a conversion beside additions, or another
-    one, that fill the cycle."""
-    three = f"%sum = arith.addi %w, %w : {WORDS}", OPS["pack"], OPS["unpack_lo"]
-    assert _scheduled(*three)[2:] == (0, 0)
-    sched, ops, clock, cycles = _scheduled(*three, **{MISC: 1})
-    assert (clock, cycles, sched.span(ops)) == (2, 2, 3), (clock, cycles, sched.span(ops))
+    """Breaks if the clock or the order puts a conversion beside additions, or another one, that fill the cycle."""
+    three = f"%sum = arith.addi %w, %w : {WORDS}", ARITHMETIC["pack"], ARITHMETIC["unpack_lo"]
+    _, _, clock, cycles, _ = _scheduled(*three)
+    assert (clock, cycles) == (2, 2), (clock, cycles)
 
 
-def a_unit_gets_its_instruction_with_the_last_slot():
-    """Breaks if a result is there as if the unit had got an instruction whose slots take two cycles in the first."""
-    for body, key in (((OPS["push"], OPS["pop"]), PUSHED),
-                      ((OPS["pack"], OPS["push"].replace("%w", "%pack"), OPS["pop"]), MISC)):
-        within, over = (_scheduled(*body, **{key: k})[2] for k in (1, 2))
-        assert over == within + 1, (key, within, over)
-
-
-CASES = [an_instruction_takes_the_slots_the_machine_states,
-         a_conversion_shares_a_cycle_s_slots_with_the_arithmetic,
-         a_unit_gets_its_instruction_with_the_last_slot]
+CASES = [an_instruction_takes_the_slots_its_unit_declares,
+         all_units_share_the_slots_of_their_results,
+         a_conversion_shares_a_cycle_s_slots_with_the_arithmetic]
 
 
 def main():

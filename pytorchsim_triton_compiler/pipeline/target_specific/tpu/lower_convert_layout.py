@@ -33,11 +33,11 @@ XLU_PIPELINE = "pytorchsim.xlu_pipeline"
 
 def run(module, *, subtarget, lmul=None, **_opts):
     """Each convert, in the order it stands, onto its carrier, a push or a pop a group of `lmul` registers
-    at most: the kernel's LMUL. A pop of an exchange takes what the scratchpad takes of a store in a cycle."""
+    at most: the kernel's LMUL. A pop of an exchange takes what issues in a cycle."""
     from ....contract.machine import ISA_MAX_LMUL
     from ....support.ir_utils import LANES_ATTR, lanes_of_module
+    from .generic_sched.issue_slots import POP, issue_lmul
     from .generic_sched.scheduler import issue_model
-    from .generic_sched.split_groups import store_group
     lanes = subtarget.vector_lanes
     per_cycle = lanes_of_module(module) if LANES_ATTR in module.operation.attributes else None
     queue = int(subtarget.cp[QUEUE_KEY]) if QUEUE_KEY in subtarget.cp else None
@@ -47,7 +47,7 @@ def run(module, *, subtarget, lmul=None, **_opts):
     units = int(subtarget.cp.get(UNITS_KEY, 1))
     ahead = exchanges_ahead(subtarget) if converts else 1
     lmul = ISA_MAX_LMUL if lmul is None else lmul
-    pop_lmul = min(lmul, store_group(issue_model(subtarget)) or lmul)
+    pop_lmul = min(lmul, issue_lmul(issue_model(subtarget), POP))
     for op in converts:
         _rewrite(op, lanes, subtarget.vlen_bits, per_cycle, cap, queue, lmul, units, ahead, pop_lmul)
     return module

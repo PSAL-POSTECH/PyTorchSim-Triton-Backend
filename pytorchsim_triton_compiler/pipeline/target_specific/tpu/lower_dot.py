@@ -104,11 +104,11 @@ def run(module, *, subtarget, grid=(), lmul=None, **_):
     3. Each dot rewritten as a stream of its own; the fills step 2 found dead go.
     `grid` is the launch grid, which bounds the program ids a masked load's bounds are made of. A
     dot's inputs and its pops each take a group of registers (_groups_of): at the most the kernel's LMUL,
-    `lmul`, and of a pop what the arithmetic on it is done with in a cycle (split_groups.arithmetic_group)."""
+    `lmul`, and of a pop what the arithmetic on it is done with in a cycle (issue_slots.issue_lmul)."""
     from ....contract.machine import ISA_MAX_LMUL
     from ....support.ir_utils import walk
+    from .generic_sched.issue_slots import ARITHMETIC, issue_lmul
     from .generic_sched.scheduler import issue_model
-    from .generic_sched.split_groups import arithmetic_group
     vectorlane, vlen = subtarget.vector_lanes, subtarget.vlen_bits
     queue_entries, delay = _stated(subtarget)
     shape = _shape(subtarget)
@@ -116,7 +116,7 @@ def run(module, *, subtarget, grid=(), lmul=None, **_):
     dots = [o for o in walk(module.operation) if o.name in mm.MATMUL_OPS]
     hoisted = [_hoist_epilogue_loads(o) for o in dots]
     lmul = ISA_MAX_LMUL if lmul is None else lmul
-    pop_lmul = arithmetic_group(issue_model(subtarget)) or ISA_MAX_LMUL
+    pop_lmul = issue_lmul(issue_model(subtarget), ARITHMETIC)
     arrays = int(subtarget.cp.get(UNITS_KEY, 1))
     lmuls = [_groups_of(o, vectorlane, vlen, queue_entries, lmul, pop_lmul, shape.registers, arrays) for o in dots]
     facts = [_facts(o, dots[i - 1] if i else None, vectorlane, vlen * w, grid)

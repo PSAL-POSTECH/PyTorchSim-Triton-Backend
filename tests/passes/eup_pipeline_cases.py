@@ -307,8 +307,8 @@ def _on(name):
 def _alu_group():
     """The registers the vector ALU of the machine in use takes in a cycle."""
     from pytorchsim_triton_compiler.contract import machine
-    from pytorchsim_triton_compiler.pipeline.target_specific.tpu.generic_sched import scheduler, split_groups
-    return split_groups.arithmetic_group(scheduler.issue_model(machine.subtarget()))
+    from pytorchsim_triton_compiler.pipeline.target_specific.tpu.generic_sched import issue_slots, scheduler
+    return issue_slots.issue_lmul(scheduler.issue_model(machine.subtarget()), issue_slots.ARITHMETIC)
 
 
 def a_loop_that_sums_exps_takes_a_trip_the_vector_alu_takes_in_a_cycle():
