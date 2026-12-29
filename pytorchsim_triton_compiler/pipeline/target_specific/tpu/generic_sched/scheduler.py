@@ -53,8 +53,8 @@ DUMP_ENV = "PYTORCHSIM_UNIT_SCHED_DUMP"
 # being put back (Sched.run).
 STRICT_ENV = "PYTORCHSIM_UNIT_SCHED_STRICT"
 # Set (to anything): a measurement baseline -- no block is placed and no loop retimed (pipelining, carrying), so every
-# unit op stays in the order the mechanical lowering wrote (each pop right behind its push); unrolling, the clock,
-# verify and the spill feedback run as usual. Decides nothing otherwise.
+# unit op stays in the order the mechanical lowering wrote (each pop right behind its push); unrolling, the clock
+# and verify run as usual. Decides nothing otherwise.
 PROGRAM_ENV = "PYTORCHSIM_UNIT_SCHED_PROGRAM_ORDER"
 """A directory: every block the scheduler places is written there as JSON (its dependency graph, op costs, unit
 amounts, registers and the order placed), to be read offline. Diagnostic only: it decides nothing."""
@@ -938,10 +938,7 @@ class Sched:
         self.static_vtype_changes = None
         self.ctx = Ctx(ir, ir_utils.const_int, lambda: self.vlen, subtarget)
         # Register pressure: a value occupies its register group (the LMUL group that holds it, RVV: a power of two
-        # up to the machine's widest group, beyond that whole widest groups); the live groups are capped at the
-        # machine's vector registers (vpu_vector_registers), lowered only by the spill feedback (the
-        # cap in `report`), and no op the scheduler chooses to place early takes the live groups over the cap.
-        self.limit = None
+        # up to the machine's widest group, beyond that whole widest groups).
         self.max_group = None
         self.stack_bytes = 0                            # of a lane, for what the core's registers do not hold (run)
         self.op_sizes = {}                              # (unit, resource) -> every amount the function's ops move (run)
@@ -2811,7 +2808,7 @@ class Sched:
         rlat = [self.result_latency(o) for o in ops]      # an ordinary op's result latency (in-order issue clock)
         uses_left = [len(users[i]) for i in range(n)]
         # the live registers of the block in the order it came in (program order): the pressure the code had
-        # before this placement (reported; the spill feedback asks whether the placement raised it)
+        # before this placement (reported)
         prog_peak, lv_, ul_ = 0, 0, list(uses_left)
         for i in range(n):
             if users[i] or escapes[i]:
@@ -3173,7 +3170,7 @@ class Sched:
                             "est": round(st.t - t0, 1), "wait": round(st.wait - w0, 1), "prog_est": None,
                             "placed_est": round(st.t - t0, 1), "kept_program": why is not None,
                             "vset": st.nvset - v0, "max_outstanding": max_out, "alias_edges_dropped": 0,
-                            "peak": peak_here, "prog_peak": f["prog_peak"], "cap": None,
+                            "peak": peak_here, "prog_peak": f["prog_peak"],
                             "opaque_ops": sum(1 for o in ops if self.holds_opaque(o)),
                             # ops of unknown effects: nothing crosses them; units a loop of unknown trips drives,
                             # whose ops keep program order here
@@ -3197,7 +3194,7 @@ class Sched:
             v_ = self.vtype(ops[i])
             return list(v_) if v_ else None
         dump = {"sig": sig, "n": n, "init": init, "core": dict(self.core),
-                "vset": self.vset, "vset_loop": self.vset_loop, "limit": self.limit,
+                "vset": self.vset, "vset_loop": self.vset_loop,
                 "vector_registers": self.core["vector_registers"],
                 "ops": [{"name": ops[i].name, "kind": kind[i],
                          "cost": self.cost(ops[i]),
@@ -3235,17 +3232,14 @@ class Sched:
             json.dump(dump, f)
 
     def resolve_pressure(self):
-        """The widest register group and the cap for this run: the machine's vector registers, or the lower cap the
-        spill feedback set (report["cap"]). Read at every run: a rebuild after a spill runs again."""
+        """The widest register group of the machine, and its vector registers in the report."""
         t = self.subtarget
         regs, most = getattr(t, "vector_registers", None), getattr(t, "max_lmul", None)
         if not regs or not most:
-            raise ValueError("generic_sched: the register cap reads vector_registers and max_lmul from the machine "
+            raise ValueError("generic_sched: the scheduler reads vector_registers and max_lmul from the machine "
                              "description; it states %s / %s" % (regs, most))
         self.max_group = int(most)
         self.report["registers"], self.report["max_group"] = int(regs), int(most)
-        cap = self.report.get("cap")
-        self.limit = int(regs) if cap is None else int(cap)
 
     def run(self, module):
         import time
@@ -3370,7 +3364,7 @@ def run(module, subtarget, report, **kw):
     """The generic scheduler over `module`, right behind the target's block-scheduling pass (schedule_unit_instructions,
     whose block placement it replaces): the machine's units declared (machine_units), the kernel's generic unit calls
     written as instructions first (lower_generic_calls), then one Sched.run over every unit op of the module. `report`: the
-    compile's dict (the cap the spill feedback set, and each run's model appended under "models")."""
+    compile's dict (each run's model is appended under "models")."""
     load_units(machine_units(subtarget.accel))
     s = Sched(subtarget, report)
     s.noalias = frozenset(kw.get("noalias_args") or ())
