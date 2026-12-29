@@ -59,7 +59,6 @@ SPEC = KernelSpec(
     grid=(1, 1, 1),
     parallel_axes=('x',),
     grid_rule=False,
-    on_chip=(),
     reference=reference,
     make_inputs=make_inputs,
     extra={"scalar_args": [('znumel', 'int32_t'), ('ynumel', 'int32_t'), ('xnumel', 'int32_t')],

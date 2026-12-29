@@ -52,7 +52,7 @@ def make_spec(R, C, block_rows):
         signature={"x_ptr": "*bf16", "o_ptr": "*bf16", "C": "constexpr", "XBLOCK": "constexpr", "CBLOCK": "constexpr"},
         constexprs={"C": C, "XBLOCK": block_rows, "CBLOCK": 1 << (C - 1).bit_length()},
         args=[Arg("x_ptr", "in", "bfloat16", (R * C,)), Arg("o_ptr", "out", "bfloat16", (R * C,))],
-        grid=(R // block_rows, 1, 1), parallel_axes=("x",), grid_rule=False, on_chip=(),
+        grid=(R // block_rows, 1, 1), parallel_axes=("x",), grid_rule=False,
         reference=reference, make_inputs=make_inputs)
 
 
