@@ -78,9 +78,9 @@ struct Block {
         out.push_back(whole(v));
       return out;
     };
-    nb::list kind = field("kind"), boundary = field("boundary"), spanCycles = field("span_cycles"),
+    nb::list kind = field("kind"), boundary = field("boundary"),
              preds = field("preds"), reads = field("reads"), completes = field("completes"), noinst = field("noinst"),
-             settles = field("settles"), life = field("life"), constant = field("const"), cls = field("cls"),
+             settles = field("settles"), life = field("life"), cls = field("cls"),
              mops = field("mops"), lat = field("lat"), role = field("role"), cell = field("cells"),
              async = field("asyn"), asyncLat = field("async_lat"), pushDelay = field("push_delay"),
              holds = field("holds"), room = field("room"), ahead = field("ahead"), producer = field("producer"),
@@ -114,7 +114,6 @@ struct Block {
       o.boundary = truth(boundary[i]);
       o.settles = truth(settles[i]);
       o.noinst = truth(noinst[i]);
-      o.constant = truth(constant[i]);
       o.async = truth(async[i]);
       o.escapes = truth(escapes[i]);
       o.load = truth(load[i]);
@@ -122,7 +121,6 @@ struct Block {
       o.mask = truth(mask[i]);
       o.vector = truth(vector[i]);
       o.result = truth(result[i]);
-      o.spanCycles = wholeOr0(spanCycles[i]);
       o.microOps = whole(mops[i]);
       o.latency = whole(lat[i]);
       o.asyncLatency = whole(asyncLat[i]);
@@ -210,25 +208,12 @@ BlockSettings readSettings(nb::dict st) {
   out.anchorDistanceCap = number("anchor_distance_cap");
   out.orderEdgeLatency = number("order_edge_latency");
   out.anchorMinEdgeLatency = number("anchor_min_edge_latency");
-  out.hoistRangeDivisor = number("hoist_range_divisor");
-  out.flowdownSideEffecting = flag("flowdown_side_effecting");
-  out.regionIsCustomCall = flag("region_is_custom_call");
-  out.noInstructionNodes = flag("no_instruction_nodes");
-  out.denseOutgoingStoreLoadFree = flag("dense_outgoing_store_load_free");
-  out.membersExcludeStoreCritical = flag("members_exclude_store_critical");
-  out.longRangeNeedsBoth = flag("long_range_needs_both");
-  out.findBeforeKeepsOwn = flag("find_before_keeps_own");
   out.asyncOpsLead = flag("async_ops_lead");
-  out.oneTimeLine = flag("one_time_line");
   out.accumulationWeight = flag("accumulation_weight");
-  out.onDemandPopsFlow = flag("on_demand_pops_flow");
-  out.unitPopsFlow = flag("unit_pops_flow");
   out.microOpsTakeEarlierSlots = flag("micro_ops_take_earlier_slots");
   out.memoryIssueAndService = flag("memory_issue_and_service");
   out.loadsIssueAtTheirReader = flag("loads_issue_at_their_reader");
   out.withinRegisters = flag("within_registers");
-  out.oneVectorConfigurationACycle = flag("one_vector_configuration_a_cycle");
-  out.reserveVsetSlot = flag("reserve_vset_slot");
   out.configurationsAdjacent = flag("configurations_adjacent");
   out.stage2 = flag("stage2");
   return out;
@@ -248,7 +233,6 @@ nb::dict orderOf(const Block &b, nb::dict settings, const std::vector<std::pair<
     facts["dense"] = s.dense;
     facts["stores_critical"] = s.storesCritical;
     facts["anchored"] = s.anchored;
-    facts["first_cycle"] = s.firstCycle;
     facts["last_cycle"] = s.lastCycle;
     segments.append(facts);
   }

@@ -19,9 +19,7 @@ The reference is the scheduler described in the two reverse-engineering notes th
 (their own marks: [O] read from code, [I] inferred), and as
   [A n] / [Q n]  the answers a later reading of the reference's binary gave to the questions the notes left open
                  (static analysis; where an answer corrects a note, the answer is what is implemented).
-A point that is still open is ONE named switch of SETTINGS (marked "UNRESOLVED") with the notes' reading as its
-value, so that an answer is a change of a value, not of the code. A switch marked "RESOLVED" keeps its other value
-only so that the first prototype's numbers can be reproduced offline.
+A point the notes leave open is marked "UNRESOLVED": at its setting, or where the code takes one reading of it.
 
 Functions of a block MODEL alone (a dict of lists, one entry an op in program order; FIELDS below): no IR, no unit
 name, no machine value of their own. The compiler builds the model from its dependences and the units' declarations
@@ -33,7 +31,7 @@ What differs from the reference, and why (each also where it is implemented):
     several cycles and a data edge is `span - 1` cycles longer than the op's result latency (the reference: one
     instruction, one slot);
   - ops that are no instruction (model "noinst": a constant, a register renamed) are not nodes: an edge passes
-    through them (switch `no_instruction_nodes`);
+    through them;
   - a segment is the reference's basic block [N 1 Scope]: ops never cross an op of unknown effects or a region op,
     the stages read no edge that leaves the segment, and stage 2 places each on a calendar of its own from cycle
     0. (The reference's other cut, a kSchedulingBarrier INSIDE a block -- one graph for stage 1, stage 2's ranges
@@ -53,19 +51,22 @@ What differs from the reference, and why (each also where it is implemented):
     cumulative pushes and pops];
   - the reference's one on-demand unit is, while it schedules, ONE instruction (send and receive fused, neither a
     push nor a pop, no FIFO edge, split after stage 2 [A 4]); here its push and its pop are two ops with the
-    push's delay between them and the unit's room as edges (switch `on_demand_pops_flow`);
+    push's delay between them and the unit's room as edges;
+  - stage 2 moves a unit's pop toward its users as any register producer (the reference: a result pop is fixed where
+    phase B placed it [N 4.2 phase C]): a pop placed early -- by the frontier rule, or because its users found no free
+    slot until later -- does not hold its registers until then;
   - what a unit op does that depends on the interleaving (a bind, a fault, an amount) is not in the model: the
     caller walks the produced order through the declarations and hands back program-order edges
     (OrderBlock.order's `extra`), and the block is ordered again;
   - the ops of one virtual cycle are ordered by vector configuration, not by stage-1 position alone (switch
     `configurations_adjacent`: the reference has no configuration instruction, this core issues in order and a
-    vsetvli ends its cycle's issue group);
-and, only with the switch `one_vector_configuration_a_cycle` (off: the reference has no counterpart):
-  - a cycle holds vector ops of one vector configuration only (the vsetvli).
+    vsetvli ends its cycle's issue group).
 Not carried (off by default in the reference, or of other targets): the LP alternative and phase A [N 4.2, 4.3],
 group scheduling [N 3.9], the `relative` sort key [N 3.1], DelayVpopForMxuLatency (a no-op on the reference machine
 [N 3.4]), GroupNodes (only for regions that are no custom call [N 3.7c]), DistributeMatpushesEvenly [N 3.3], the
-final packer (our core issues in program order: there is nothing to back-fill into).
+final packer (our core issues in program order: there is nothing to back-fill into), a divisor of phase B's hoist
+range for a vector or mask result (1 on the reference's machine, inferred, not read [Q 8]), side effects other than
+pops moved toward their users (only for regions that are no custom call [N 4.2 LP gate]).
 DistributeMatpushesEvenly has two parts and neither is carried. Its arithmetic (len of a weight latch raised by a
 share of the latency between the matmuls before it) adds nothing while a unit's pushes are one chain of
 zero-latency edges: the declarations state no rate between two pushes. Its edges (the latches of one epoch
@@ -79,14 +80,12 @@ FIELDS = {
     "kind": "per op: 'value' (it touches nothing) | 'unit' | 'access' | 'unknown' (its effects): order.Graph.kind",
     "boundary": "per op: it keeps its place and no op crosses it (unknown effects, a region op)",
     "region": "per op: whether it is a region op (a loop kept in the block)",
-    "span_cycles": "per op: for a region op, the cycles it takes (0: not known); 0 for any other",
     "preds": "per op: every op it depends on (all earlier in program order)",
     "reads": "per op: the ops whose result it reads (a subset of preds)",
     "completes": "per op: the async ops it waits for (a subset of preds): the edges that carry their latency",
     "noinst": "per op: it is no instruction (it moves no data): no slot, no latency, no vector configuration",
     "settles": "per op: it is a barrier of the TOG: no slot of the core, but a node, as what it waits for takes time",
     "life": "per op: 'first' / 'last' when it only begins / ends buffers' lives, else None",
-    "const": "per op: its result is made again at each use (a constant): it holds no register",
     "cls": "per op: its issue class -- None (no instruction, a region op), 'op', 'valu', 'load', 'store', 'unit'",
     "mops": "per op: its micro-ops (a vector op: one a register of its group; a unit's instruction: Sched.issued_as)",
     "lat": "per op: cycles from its last micro-op's issue to its result (a load: load-to-use; an ordinary op: its "
@@ -168,36 +167,6 @@ SETTINGS = {
            "the reference's cost, latency x degree^2, keeps anchors from spreading through such an op only if "
            "its edges have a latency. That its data edges always have one (1 without its latency table [N 2 "
            "edge 2]) is not read from its code. 0: the latency as it is"),
-    "hoist_range_divisor": (
-        1, "phase B divides the hoist range of a vector or mask result by q*q, q = ceil(a target count / the "
-           "vector-load slots of a cycle); 1 on the reference's machine [Q 8: 2 / 2; the count's value there is "
-           "inferred, not read]. This is that divisor, the reference's value"),
-    "flowdown_side_effecting": (
-        False, "phase C: whether side-effecting register producers (a unit's pops, sync ops) may be moved toward "
-               "their users. The reference: its flag (default on) AND a region that is no custom call or is "
-               "convolution-like [N 4.2 LP gate]; a kernel given to this compiler is the counterpart of a custom "
-               "call, hence False"),
-    "region_is_custom_call": (
-        True, "stage 1: vector stores are critical when no op but async ones is and no store has a load among its "
-              "successors -- in the reference only for a custom call [N 3.1]. A kernel given to this compiler is "
-              "taken as one"),
-    "no_instruction_nodes": (
-        False, "RESOLVED [A 2]: ops that are no instruction (a constant, a register renamed) are no nodes of the "
-               "graph, edges pass through them (the reference's constants are module objects with no edges). "
-               "True: every op is a node (the first prototype)"),
-    "dense_outgoing_store_load_free": (
-        False, "RESOLVED [Q 4]: in the dense anchoring a vector store -> vector load edge costs nothing in the "
-               "incoming direction only. True: in both"),
-    "members_exclude_store_critical": (
-        True, "UNRESOLVED [N 9]: in the dense members list, 'not critical' is asked with the block's "
-              "stores_critical (True) or with False"),
-    "long_range_needs_both": (
-        True, "RESOLVED [Q 10]: phase C1's `long` holds when the test on the placed cycles AND the same test on "
-              "the latest cycles hold. False: when either does"),
-    "find_before_keeps_own": (
-        True, "RESOLVED [A 5, Q 12]: phase D searches the cycle to move an op to with the op's own requirement "
-              "still counted where it stands, and removes it only when the op moves. False: taken out first (the "
-              "first prototype)"),
     "async_ops_lead": (
         True, "an async op (the core issues it and goes on: its time runs outside the core) is ordered ahead of the "
               "ops placed since the async op or boundary before it that it does not depend on, the scalars it "
@@ -206,27 +175,10 @@ SETTINGS = {
               "two async ops is a piece of work of its own to whatever reads the order by them (the tile-operation "
               "graph makes a compute node of it): an async op the calendar gave a later cycle only for a scalar "
               "operand would cut the work it is placed in. False: it stays where its virtual cycle put it"),
-    "one_time_line": (
-        False, "False, the reference: a segment is a basic block [N 1 Scope] -- every segment of more than two ops "
-               "is placed on a calendar of its own from cycle 0, and no cycle of another segment is read (the "
-               "reference's graph has no edge between two blocks). True (the first prototype): one calendar and "
-               "one time line over the block, a segment starting at the latest cycle placed before it"),
     "accumulation_weight": (
         True, "stage 1, dense: a chain of ops of one associative class, each the sole user of the one before, "
               "adds its length to the distance of every edge at one of its ops, so that anchors do not spread "
               "through an accumulation [N 3.7a; Q 3]. False: no weight (the first prototype)"),
-    "on_demand_pops_flow": (
-        True, "UNRESOLVED [A 4, Q 9]: whether stage 2 may move the pop of an on-demand unit toward its users "
-               "when `flowdown_side_effecting` is off. The reference's receive is side effecting, but while it "
-               "schedules it has no receive: one fused instruction whose class is not read. False: the pop is "
-               "side effecting"),
-    "unit_pops_flow": (
-        True, "whether stage 2 may move a unit's pop (not an on-demand unit's) toward its users, as it moves any "
-               "other register producer: within its edges (the unit's order, the room it frees for a push). "
-               "False, the reference: a result pop is fixed where phase B placed it [N 4.2 phase C]. True: a pop "
-               "placed early -- by the frontier rule, or because its users found no free slot until later -- "
-               "does not hold its registers until then (and phase D's room is then taken on the edges to "
-               "readers only)"),
     "unit_loops_unrolled": (
         True, "whether a loop that drives a unit and is small enough to unroll is always unrolled, so that its "
                "trips are placed together with the rest of the block (trips overlap, instruction by "
@@ -262,13 +214,6 @@ SETTINGS = {
               "it in no more cycles, or stage 2's stores more than there is room for (Ordering::issueCycles). The reference allocates registers after "
               "this scheduler and orders again with the spills in; the register allocator behind this one orders "
               "nothing. False: stage 2's order, its loads at their readers (loads_issue_at_their_reader)"),
-    "one_vector_configuration_a_cycle": (
-        False, "stage 2's calendar lets a cycle hold vector ops of one vector configuration only (a vsetvli "
-               "between two takes the next cycle at the earliest). False, the reference: its slot tracker has "
-               "no such rule [P 2.2, 2.4]. True: the rule of this core's issue model (the first prototype)"),
-    "reserve_vset_slot": (
-        True, "only with one_vector_configuration_a_cycle: the calendar keeps one slot of the width in every "
-              "cycle that holds an op with a vector configuration, for the vsetvli that may precede it"),
     "configurations_adjacent": (
         True, "the ops stage 2 gave one virtual cycle are ordered by vector configuration: those of the "
               "configuration in force first, those of the configuration the next cycle begins with last "

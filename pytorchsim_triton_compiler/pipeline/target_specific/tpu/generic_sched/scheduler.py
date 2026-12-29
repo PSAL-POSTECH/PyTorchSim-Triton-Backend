@@ -2865,13 +2865,11 @@ class Sched:
 
     @_fact
     def modelled(self, o):
-        """What critical_model takes from an op's form alone: whether it has regions, is no instruction, is a constant if
-        it touches nothing and is none; its class, micro-ops and load-to-use as an ordinary op; and the fields of
-        critical.FIELDS that are the form's."""
-        from .....support.tts_access import is_buffer
+        """What critical_model takes from an op's form alone: whether it has regions, is no instruction; its class,
+        micro-ops and load-to-use as an ordinary op; and the fields of critical.FIELDS that are the form's."""
         types = [x.type for x in o.results]
         vt, load, c_ = self.vtype(o), o.name in LOADS, self.slot_class(o)
-        return (len(o.regions) > 0, self.no_instruction(o), not len(o.operands) and not any(map(is_buffer, types)),
+        return (len(o.regions) > 0, self.no_instruction(o),
                 (("load" if load else "store") if c_ == "vmem" else c_), self.micro_ops(o), load,
                 {"vt": tuple(vt) if vt else None, "load": load, "store": o.name in self.VMEM and not load,
                  "mask": any((self.vec(x) or (0,))[0] == 1 for x in types), "result": len(types) > 0,
@@ -2891,7 +2889,7 @@ class Sched:
         def use_cycles(unit, stp):
             # the cycles an op takes the rates it uses for (advance: its result no earlier than the end of them)
             return max([ceil(a / self.rates(unit)[k]) for k, a in stp["use"].items() if a] + [0])
-        m = {k: [None] * n for k in ("kind", "region", "span_cycles", "preds", "reads", "noinst", "const", "cls",
+        m = {k: [None] * n for k in ("kind", "region", "preds", "reads", "noinst", "cls",
                                      "mops", "lat", "role", "asyn", "async_lat", "push_delay", "holds", "room",
                                      "ahead", "boundary", "completes", "cells", "life", "settles", "regs_as_operand", "stands",
                                      "producer", "amt", "regs", "escapes", "vt", "load", "store", "mask", "vector",
@@ -2900,7 +2898,7 @@ class Sched:
             r = role.get(i)
             pr = self.pure(o) if not r else None
             ar = f["asyn"][i]
-            region, noinst, bare, ordinary, micro_ops, load, fields = self.modelled(o)
+            region, noinst, ordinary, micro_ops, load, fields = self.modelled(o)
             t = g.touch[i]
             # a barrier issues nothing, but what it waits for has a time: it is a node of the order, of no slot
             settles = noinst and i in g.barriers
@@ -2917,21 +2915,15 @@ class Sched:
             else:
                 cls, k = ordinary, micro_ops
                 lat = ceil(self.lul or 0) if load else int(f["rlat"][i] or 0)
-            # a region op is a boundary of the order and gets no virtual cycle (OrderBlock.cpp): no duration
-            # is asked of the clock for it
-            span = 0
             held = self.held_rates(unit, stp) if stp is not None else []
             m["kind"][i], m["boundary"][i] = g.kind(i), region or t.unknown is not None
             m["settles"][i], m["life"][i] = settles, t.life
             m["completes"][i] = sorted(g.completes[i])
             m["cells"][i] = [(u_, c_) for (_, u_), c_, _ in (k_ for k_ in t.keyed if k_[0][0] == UNIT)
                              if c_ is not None]
-            m["region"][i], m["span_cycles"][i] = region, span
+            m["region"][i] = region
             m["preds"][i], m["reads"][i] = sorted(f["preds"][i]), sorted(set(f["reads"][i]))
-            # an op that is no instruction, has no operand, touches nothing and makes no buffer is a constant: made
-            # again at each use
             m["noinst"][i] = noinst and not settles
-            m["const"][i] = noinst and bare and t.nothing and t.life is None
             m["cls"][i], m["mops"][i], m["lat"][i] = cls, k, lat
             m["role"][i], m["asyn"][i] = (r[0], r[1]) if r else None, ar
             m["async_lat"][i] = ceil(sum(self.async_times(o)[1:])) if ar else 0

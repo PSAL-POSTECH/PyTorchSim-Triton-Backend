@@ -83,14 +83,10 @@ public:
 //               micro-op is placed in those cycles, and no micro-op is placed in them after; another such op of the same
 //               cycle b waits with it (two units' pops side by side). The reference's bundles hold no instruction that
 //               waits: no counterpart there.
-//   vt          only with the switch one_vector_configuration_a_cycle (else -1: not asked). Its vector configuration: a
-//               cycle holds vector ops of one configuration (a vsetvli between two takes the next cycle at the earliest:
-//               scheduler.py's issue model); a vector load or store asks only for the same vector length, as llc's
-//               vsetvli insertion does. With vset_cycles > 1 two cycles of different configurations are that far apart.
 struct Need {
   bool any = false; // none: no instruction
   OpClass cls = OpClass::None;
-  int microOps = 0, span = 1, waits = 0, vt = -1;
+  int microOps = 0, span = 1, waits = 0;
   bool memory = false;
   const std::vector<Hold> *holds = nullptr;
   const std::vector<Room> *room = nullptr;
@@ -134,17 +130,12 @@ class Calendar {
     Limit of[3];
     int n = 0;
   };
-  struct Configurations { // of a cycle: how many ops of each
-    std::vector<std::pair<int, int>> strict;   // (configuration, ops)
-    std::vector<std::pair<double, int>> memory; // (vector length, load and store ops)
-  };
 
   const BlockModel &m;
-  int keys, gap, memoryIssue;
-  bool configured, reserve, earlier, apart;
+  int keys, memoryIssue;
+  bool earlier, apart;
   int top = -1;            // the latest cycle anything was ever added to (findAfter's end)
   std::vector<double> use; // cycle x key
-  std::vector<Configurations> asked;
   Taken scratch;
 
   double used(int c, int key) const {
@@ -155,9 +146,6 @@ class Calendar {
     if ((size_t)(c + 1) * keys > use.size())
       use.resize(std::max<size_t>((size_t)(c + 1) * keys, use.size() * 2), 0.0);
     use[(size_t)c * keys + key] += by;
-  }
-  bool anyAsked(int c) const {
-    return c >= 0 && c < (int)asked.size() && !(asked[c].strict.empty() && asked[c].memory.empty());
   }
 
   Limits limits(OpClass cls) const {
@@ -178,55 +166,13 @@ class Calendar {
     return out;
   }
 
-  bool configurationFits(int c, int vt, bool memory) const {
-    const auto &want = m.configurations[vt];
-    for (int d = -(gap - 1); d < gap; ++d) {
-      if (!anyAsked(c + d))
-        continue;
-      const Configurations &got = asked[c + d];
-      for (auto [v, ops] : got.strict)
-        if (d == 0 && memory ? m.configurations[v][2] != want[2]
-                             : v != vt && !(d != 0 && memory && m.configurations[v][2] == want[2]))
-          return false;
-      if (d == 0)
-        for (auto [length, ops] : got.memory)
-          if (length != want[2])
-            return false;
-    }
-    return true;
-  }
-
-  void countConfiguration(int c, int vt, bool memory, int by) {
-    if (c >= (int)asked.size())
-      asked.resize(c + 1);
-    bool was = anyAsked(c);
-    auto change = [by](auto &of, auto key) {
-      auto at = std::find_if(of.begin(), of.end(), [&](auto &e) { return e.first == key; });
-      if (at == of.end())
-        of.push_back({key, by});
-      else if (!(at->second += by))
-        of.erase(at);
-    };
-    if (memory)
-      change(asked[c].memory, m.configurations[vt][2]);
-    else
-      change(asked[c].strict, vt);
-    bool now = anyAsked(c);
-    if (reserve && was != now)
-      count(c, kWidth, now ? 1 : -1);
-  }
-
-  // Micro-op slots cycle c has left for need r (0: also when its vector configuration does not fit).
-  int freeSlots(const Need &r, const Limits &of, int c) const {
-    if (r.vt >= 0 && !configurationFits(c, r.vt, r.memory))
-      return 0;
+  // Micro-op slots cycle c has left.
+  int freeSlots(const Limits &of, int c) const {
     if (used(c, kWaits))
       return 0;
     double left = m.width;
     for (int k = 0; k < of.n; ++k)
       left = std::min(left, of.of[k].most - used(c, of.of[k].pool));
-    if (r.vt >= 0 && reserve && !anyAsked(c))
-      left = std::min(left, m.width - used(c, kWidth) - 1); // the vsetvli's slot would go with it
     return std::max(0, (int)(left + kEps));
   }
 
@@ -260,12 +206,7 @@ class Calendar {
     int left = r.microOps;
     for (int j = 0; j < r.span; ++j) {
       int c = b + j;
-      if (r.vt >= 0 && !configurationFits(c, r.vt, r.memory)) {
-        if (before && j < r.span - 1)
-          continue;
-        return false;
-      }
-      int f = std::min(left, freeSlots(r, of, c));
+      int f = std::min(left, freeSlots(of, c));
       if (j == 0 && f <= 0 && !(before && r.span > 1))
         return false;
       if (f) {
@@ -277,7 +218,7 @@ class Calendar {
       if (!before || out.slots.empty() || out.slots.back().cycle != b + r.span - 1)
         return false;
       for (int c = b - 1; left && c >= floor; --c) {
-        int f = std::min(left, freeSlots(r, of, c));
+        int f = std::min(left, freeSlots(of, c));
         if (f) {
           out.slots.push_back({c, f, false});
           left -= f;
@@ -312,11 +253,7 @@ class Calendar {
     int left = r.microOps, issue = ceilDiv(r.microOps, std::min(memoryIssue, m.width));
     for (int j = 0; j < issue; ++j) {
       int c = b + j;
-      if (r.vt >= 0 && !configurationFits(c, r.vt, r.memory))
-        return false;
       double some = std::min(m.width - used(c, kWidth), memoryIssue - used(c, kMemoryIssue));
-      if (r.vt >= 0 && reserve && !anyAsked(c))
-        some = std::min(some, m.width - used(c, kWidth) - 1);
       int f = std::min(left, std::max(0, (int)(some + kEps)));
       if (j == 0 && f <= 0)
         return false;
@@ -344,8 +281,6 @@ class Calendar {
   void apply(const Need &r, const Taken &got, int sign) {
     Limits of = limits(r.cls);
     for (const Taken::Slots &s : got.slots) {
-      if (r.vt >= 0 && !s.served)
-        countConfiguration(s.cycle, r.vt, r.memory, sign);
       if (s.served) {
         count(s.cycle, r.cls == OpClass::Load ? kLoads : kStores, sign * s.microOps);
         count(s.cycle, kMemory, sign * s.microOps);
@@ -368,20 +303,16 @@ class Calendar {
 
 public:
   Calendar(const BlockModel &m, const BlockSettings &st)
-      : m(m), keys(kPools + m.rates), gap(std::max(1, m.vsetCycles)),
-        memoryIssue(st.memoryIssueAndService ? m.memoryIssue : 0), configured(st.oneVectorConfigurationACycle),
-        reserve(configured && st.reserveVsetSlot), earlier(st.microOpsTakeEarlierSlots),
-        apart(memoryIssue && m.storeBuffer && m.ports) {}
+      : m(m), keys(kPools + m.rates), memoryIssue(st.memoryIssueAndService ? m.memoryIssue : 0),
+        earlier(st.microOpsTakeEarlierSlots), apart(memoryIssue && m.storeBuffer && m.ports) {}
 
   void clear() {
     use.clear();
-    asked.clear();
     top = -1;
   }
 
-  // Cycles the `k` micro-ops of class `cls` take at the least; `vt`: of an op that asks a vector configuration (with the
-  // reserved slot, one slot of the width less a cycle).
-  int span(OpClass cls, int k, bool vt = false) const {
+  // Cycles the `k` micro-ops of class `cls` take at the least.
+  int span(OpClass cls, int k) const {
     if (cls == OpClass::None || k <= 0)
       return 1;
     if (cls == OpClass::Load && apart) // the cycles the load ports serve it in: its value's edge
@@ -389,17 +320,11 @@ public:
     Limits of = limits(cls);
     int per = INT_MAX;
     for (int j = 0; j < of.n; ++j)
-      per = std::min(per, of.of[j].most - (of.of[j].pool == kWidth && vt && reserve ? 1 : 0));
+      per = std::min(per, of.of[j].most);
     if (per <= 0)
       throw Unorderable(std::string("calendar: no cycle takes a micro-op of class ") + className(cls) + " (the width " +
                         std::to_string(m.width) + ")");
     return std::max(1, ceilDiv(k, per));
-  }
-
-  // Whether op i asks a vector configuration of its cycles: only under the switch, and not a unit's op with state (the
-  // issue model: no vsetvli before it).
-  bool asksConfiguration(int i) const {
-    return configured && m.ops[i].configuration >= 0 && m.ops[i].role == UnitRole::None;
   }
 
   Need need(int i) const {
@@ -412,8 +337,7 @@ public:
     r.any = true;
     r.cls = o.cls;
     r.microOps = o.microOps;
-    r.vt = asksConfiguration(i) ? o.configuration : -1;
-    r.span = span(o.cls, o.microOps, r.vt >= 0);
+    r.span = span(o.cls, o.microOps);
     r.waits = o.cls == OpClass::Unit && o.result && !o.async ? std::max(0, o.latency - 1) : 0;
     r.memory = o.cls == OpClass::Load || o.cls == OpClass::Store;
     r.holds = o.async ? &noHolds : &o.holds;
@@ -429,7 +353,7 @@ public:
     if (!r.any)
       return t;
     for (; !takes(r, t, floor, false, scratch); ++t)
-      if (t > top + gap)
+      if (t > top + 1)
         fitsNowhere(r);
     return t;
   }
@@ -452,7 +376,7 @@ public:
         for (int b = std::max(t, e - ahead); b <= e; ++b)
           if (takes(r, b, -1, true, scratch))
             return {b, e};
-      if (e > top + gap)
+      if (e > top + 1)
         fitsNowhere(r);
     }
   }
@@ -538,8 +462,8 @@ struct To {
 //   unknown effects)                              edges [N 2 edges 1, 5, 6, 7]. (With 0 an op every load depends on is at
 //                                                 distance 0 of all of them, and the dense anchoring of stage 1 spreads
 //                                                 through it.)
-// An op that is no instruction (and is no node: switch no_instruction_nodes) hands the edges into it to its dependents,
-// latencies added, and the ops it reads to its readers.
+// An op that is no instruction is no node: it hands the edges into it to its dependents, latencies added, and the ops it
+// reads to its readers.
 //
 // An edge is a memory dependence when it is one between two ops that access memory (kind 'access') and no order of one
 // unit's ops; one that is also a data edge is that only when the op reads nothing of the other.
@@ -627,9 +551,9 @@ Graph buildGraph(const BlockModel &m, const BlockSettings &st, const std::vector
   std::vector<int> toResult(n);
   for (int i = 0; i < n; ++i) {
     const BlockOp &o = m.ops[i];
-    g.node[i] = st.noInstructionNodes || !o.noinst;
+    g.node[i] = !o.noinst;
     g.escapes[i] = o.escapes;
-    toResult[i] = o.noinst ? 0 : calendar.span(o.cls, o.microOps, calendar.asksConfiguration(i)) - 1 + o.latency;
+    toResult[i] = calendar.span(o.cls, o.microOps) - 1 + o.latency;
   }
   std::vector<int> slot(n);
   Marks met(n), read(n), completed(n);
@@ -927,9 +851,8 @@ class Ordering {
     return (storesCritical && o.store) || o.async || (o.role != UnitRole::None && !o.onDemand);
   }
 
-  // The reference's 'produces a register' (a predicate, scalar, vector mask or vector result): an op with a result that an
-  // instruction makes -- not a constant (made again at its uses).
-  bool producesRegister(int i) const { return ops[i].result && !ops[i].constant && !ops[i].store; }
+  // The reference's 'produces a register' (a predicate, scalar, vector mask or vector result), of a node.
+  bool producesRegister(int i) const { return ops[i].result && !ops[i].store; }
 
   // The reference's LloInstructionIsSideEffecting: an op that pushes or pops a FIFO or writes machine state [Q 9: every
   // unit's result pop is; a vector load is not] -- a unit's op with state, or an async op.
@@ -990,11 +913,9 @@ class Ordering {
     return lengthToEnd(nodes, sid);
   }
 
-  // [N 3.1] stores_critical: a custom call, no critical op but async ones, and no vector store with a vector load among its
-  // successors (AllStoresAreSink).
+  // [N 3.1] stores_critical: no critical op but async ones, and no vector store with a vector load among its successors
+  // (AllStoresAreSink). The reference asks it of a custom call only; a kernel given to this compiler is taken as one.
   bool storesAreCritical(const Ops &nodes, int sid) const {
-    if (!st.regionIsCustomCall)
-      return false;
     for (int x : nodes) {
       if (critical(x, false) && !ops[x].async)
         return false;
@@ -1010,7 +931,7 @@ class Ordering {
   void anchorToClosest(const Ops &nodes, int sid, const Ops &seeds, const std::vector<int> &indegree,
                        std::vector<int> &anchor) const;
   Ops stage1(const Ops &nodes, int sid, SegmentFacts &facts);
-  Ops stage2(const Ops &order, int sid, Calendar &calendar, int base);
+  Ops stage2(const Ops &order, int sid, Calendar &calendar);
   std::vector<int> registersHeld(const Ops &order, std::vector<std::pair<bool, int>> *spilled, std::vector<int> *where = nullptr) const;
   int issueCycles(const Ops &order, size_t *moved, bool *covered = nullptr) const;
   int configuration(int i) const;
@@ -1112,7 +1033,7 @@ void Ordering::anchorToClosest(const Ops &nodes, int sid, const Ops &seeds, cons
     for (const Edge &e : g.in[x])
       reach(e.op, e.op, x, e.latency, ops[e.op].store && ops[x].load);
     for (const To &s : g.out[x])
-      reach(s.op, x, s.op, s.latency, st.denseOutgoingStoreLoadFree && ops[x].store && ops[s.op].load);
+      reach(s.op, x, s.op, s.latency, false);
   }
 }
 
@@ -1148,8 +1069,8 @@ Ops Ordering::stage1(const Ops &nodes, int sid, SegmentFacts &facts) {
   int anchored = 0;
   if (dense) { // [N 3.7] PREP_DENSE; (c) GroupNodes: not for a custom call
     anchorToClosest(nodes, sid, C, waits, anchor);
-    for (int x : nodes)
-      if (anchor[x] >= 0 && !critical(x, sc && st.membersExcludeStoreCritical)) {
+    for (int x : nodes) // UNRESOLVED [N 9]: whether 'not critical' is asked with the segment's stores_critical, as here
+      if (anchor[x] >= 0 && !critical(x, sc)) {
         members[rank[anchor[x]]].push_back(x);
         ++anchored;
       }
@@ -1257,7 +1178,7 @@ Ops Ordering::stage1(const Ops &nodes, int sid, SegmentFacts &facts) {
   for (int x : nodes) // the rest, in program order
     if (!done[x])
       order.push_back(x);
-  facts = {(int)nodes.size(), (int)C.size(), longest, dense, sc, anchored, 0, 0};
+  facts = {(int)nodes.size(), (int)C.size(), longest, dense, sc, anchored, 0};
   return order;
 }
 
@@ -1266,7 +1187,7 @@ Ops Ordering::stage1(const Ops &nodes, int sid, SegmentFacts &facts) {
 // possible in the given order, a register producer no farther behind the frontier than the hoist range), C (which register
 // producers may move toward their users), D (move them, latest first; a load or a mask that finds no cycle close enough is put
 // there all the same and not counted: a forced placement) and E (the sort).
-Ops Ordering::stage2(const Ops &order, int sid, Calendar &calendar, int base) {
+Ops Ordering::stage2(const Ops &order, int sid, Calendar &calendar) {
   int count = order.size();
   std::vector<int> idx = positions(order, n);
   lengths(order, sid, storesAreCritical(order, sid)); // [N 4.1 steps 1, 3]
@@ -1281,8 +1202,7 @@ Ops Ordering::stage2(const Ops &order, int sid, Calendar &calendar, int base) {
     hasUsers[k] = !g.readers[x].empty() || g.escapes[x];
   }
   int threshold = st.longLiveRangeThreshold;
-  int latest = base, end = base;
-  bool one = st.oneTimeLine;
+  int latest = 0, end = 0;
   // An op its unit queues (model "ahead") is issued in B[x] and its holds are taken from F[x] >= B[x] on. What follows its
   // data -- the next op of the port it holds, the pop of its result -- is timed from F[x]; every other edge from its issue. An
   // op that may itself be queued waits for the port's op before it only with its holds (te): its issue follows that op's by the
@@ -1293,13 +1213,12 @@ Ops Ordering::stage2(const Ops &order, int sid, Calendar &calendar, int base) {
   std::vector<char> beside(n, false);
   auto cycleOf = [&](int p) { return std::max(B[p], 0); };
   for (int k = 0; k < count; ++k) { // ---- phase B
-    int x = order[k], t = base, te = base, q = ops[x].ahead;
+    int x = order[k], t = 0, te = 0, q = ops[x].ahead;
     for (const Edge &e : g.in[x]) {
       // a predecessor of this segment (placed: the order is topological). One of another segment is of another basic block:
-      // the reference's graph has no such edge [N 1 Scope]. (On the first prototype's one time line it bounds with the cycle
-      // it got.)
+      // the reference's graph has no such edge [N 1 Scope].
       int p = e.op, latency = e.latency;
-      if (seg[p] != sid && !one)
+      if (seg[p] != sid)
         continue;
       int at = cycleOf(p);
       if (F[p] >= 0 && (e.unported >= 0 || ops[x].producer == p || beside[p]))
@@ -1312,9 +1231,7 @@ Ops Ordering::stage2(const Ops &order, int sid, Calendar &calendar, int base) {
       t = std::max(t, at + latency);
     }
     if (reg[k] && hasUsers[k]) {
-      // a scalar result: the whole range; a vector (or mask) result: the range over the divisor [N 4.2]
-      int divisor = !(ops[x].registers || ops[x].mask) ? 1 : std::max(1, st.hoistRangeDivisor);
-      int lb = latest - (ceilDiv(st.hoistRangeForRegisterProducers, divisor) + std::max(0, ln[x] - (end - latest)));
+      int lb = latest - (st.hoistRangeForRegisterProducers + std::max(0, ln[x] - (end - latest)));
       if (lb > t) {
         ++out.counts.heldToFrontier;
         t = lb;
@@ -1334,9 +1251,9 @@ Ops Ordering::stage2(const Ops &order, int sid, Calendar &calendar, int base) {
       if (need[k].any && need[k].waits) {
         // the first cycle the unit's order alone lets it be issued in: what it takes from a push need not be there yet (it
         // waits for it in the unit, as for its own result)
-        int lo = base;
+        int lo = 0;
         for (const Edge &e : g.in[x])
-          if (seg[e.op] == sid || one)
+          if (seg[e.op] == sid)
             lo = std::max(lo, cycleOf(e.op) + (ops[x].producer == e.op ? 0 : e.latency));
         b = calendar.findWaiting(need[k], lo, t);
       }
@@ -1360,14 +1277,12 @@ Ops Ordering::stage2(const Ops &order, int sid, Calendar &calendar, int base) {
   for (int k = count - 1; k >= 0; --k) { // ---- phase C1
     int x = order[k];
     bool pop = ops[x].role == UnitRole::Pop;
-    bool flows = pop && (ops[x].onDemand ? st.onDemandPopsFlow : st.unitPopsFlow);
-    bool criticalPop = pop && !ops[x].onDemand && !flows; // the reference's Matres
-    bool effect = sideEffecting(x) && !flows;
-    // a pop that flows and whose result nothing reads (a result the kernel drops) is bound by its successors alone -- the
-    // unit's order, the room it frees: fixed where phase B put it, it would hold every pop before it of the unit's order there
-    // too
-    bool drain = flows && reg[k] && !hasUsers[k];
-    if (((!reg[k] || !hasUsers[k] || (!st.flowdownSideEffecting && effect) || criticalPop) && !drain) || beside[x]) {
+    // A pop moves toward its users as any register producer does, within its edges; any other side effect stays. The reference
+    // fixes a result pop where phase B put it [N 4.2 phase C]; what it does with an on-demand unit's is UNRESOLVED [A 4, Q 9].
+    // A pop whose result nothing reads (a result the kernel drops) is bound by its successors alone -- the unit's order, the
+    // room it frees: fixed where phase B put it, it would hold every pop before it of the unit's order there too.
+    bool drain = pop && reg[k] && !hasUsers[k];
+    if (((!reg[k] || !hasUsers[k] || (sideEffecting(x) && !pop)) && !drain) || beside[x]) {
       fixed[k] = true;
       alap[k] = B[x];
       continue;
@@ -1387,7 +1302,7 @@ Ops Ordering::stage2(const Ops &order, int sid, Calendar &calendar, int base) {
     alap[k] = a;
     if (any) {
       bool l1 = threshold < most1 - least1, l2 = threshold < most2 - least2;
-      isLong[k] = st.longRangeNeedsBoth ? l1 && l2 : l1 || l2;
+      isLong[k] = l1 && l2; // [Q 10]
     }
   }
   int anyFixed = 0;
@@ -1439,7 +1354,7 @@ Ops Ordering::stage2(const Ops &order, int sid, Calendar &calendar, int base) {
     for (int u : g.readers[x])
       if (B[u] >= 0)
         soonest = std::min(soonest, B[u]);
-    if (soonest == INT_MAX && !hasUsers[k]) // a pop that flows, of a result nothing reads
+    if (soonest == INT_MAX && !hasUsers[k]) // a pop of a result nothing reads
       for (const To &s : g.out[x])
         if (B[s.op] >= 0)
           soonest = std::min(soonest, B[s.op]);
@@ -1449,12 +1364,11 @@ Ops Ordering::stage2(const Ops &order, int sid, Calendar &calendar, int base) {
     for (const To &s : g.out[x]) {
       if (B[s.op] < 0)
         continue;
-      // with unit_pops_flow the room is a register dependency's only: an edge to an op that does not read x (the order of a
-      // unit's pops) carries no register, and with the room on it every pop of a unit would be held two cycles ahead of the
-      // next one, all the way back from the last
-      bool reads = s.reads || !st.unitPopsFlow;
+      // the room is a register dependency's only: an edge to an op that does not read x (the order of a unit's pops) carries
+      // no register, and with the room on it every pop of a unit would be held two cycles ahead of the next one, all the way
+      // back from the last
       int room = st.roomForRegisterDependency, slack = ln[x] - s.latency - (seg[s.op] == sid ? ln[s.op] : 0);
-      t = std::min(t, B[s.op] - (s.latency + (reads && slack < room ? room : 0)));
+      t = std::min(t, B[s.op] - (s.latency + (s.reads && slack < room ? room : 0)));
     }
     if (t <= B[x])
       continue;
@@ -1463,15 +1377,12 @@ Ops Ordering::stage2(const Ops &order, int sid, Calendar &calendar, int base) {
     bool close = ops[x].mask || ops[x].load;
     int near = ops[x].mask ? st.maxMaskLiveRange : st.maxLoadLiveRange;
     int lo = close ? std::max(B[x] + 1, t - near) : B[x] + 1;
-    if (!st.findBeforeKeepsOwn)
-      calendar.remove(need[k], got[k]);
     int b = calendar.findBefore(need[k], t, lo, floor[k]);
     bool ok = b >= 0;
     if (!ok && close)
       b = t - near; // forced: put there, not counted in the calendar
     if (b > B[x]) {
-      if (st.findBeforeKeepsOwn)
-        calendar.remove(need[k], got[k]);
+      calendar.remove(need[k], got[k]); // only now [A 5, Q 12]: the search counts its own requirement where it stands
       if (ok) {
         calendar.add(need[k], b, floor[k], got[k]);
       } else {
@@ -1481,8 +1392,6 @@ Ops Ordering::stage2(const Ops &order, int sid, Calendar &calendar, int base) {
       ++out.counts.moved;
       out.counts.movedCycles += b - B[x];
       B[x] = b;
-    } else if (!st.findBeforeKeepsOwn) {
-      calendar.add(need[k], B[x], floor[k], got[k]);
     }
   }
   for (int k = 0; k < count; ++k)
@@ -2611,49 +2520,30 @@ BlockOrder Ordering::run() {
     for (int x : segments[sid].ops)
       seg[x] = sid;
   Calendar calendar(m, st);
-  bool one = st.oneTimeLine;
-  int top = 0; // the latest cycle placed so far
   Ops real;
   for (size_t sid = 0; sid < segments.size(); ++sid) {
     const Ops &xs = segments[sid].ops;
     if (segments[sid].boundary) {
-      // a boundary keeps its place. The reference gives it no cycle [Q 16]; on the first prototype's one time line it stands behind
-      // everything placed and what it waits for
-      int x = xs[0];
-      if (one) {
-        int at = top;
-        for (const Edge &e : g.in[x])
-          if (B[e.op] >= 0)
-            at = std::max(at, B[e.op] + e.latency);
-        B[x] = at;
-        top = at + ops[x].spanCycles;
-      }
+      int x = xs[0]; // a boundary keeps its place and has no cycle [Q 16]
       out.stage1.push_back(x);
       real.push_back(x);
       continue;
     }
-    int base = one ? top : 0;
     bool placed = st.stage2 && xs.size() > 2; // [N 4.1 step 5]: runs of 1-2 nodes are untouched
     SegmentFacts facts;
     Ops order = stage1(xs, sid, facts);
     out.stage1.insert(out.stage1.end(), order.begin(), order.end());
     if (placed) {
-      if (!one)
-        calendar.clear(); // a block's own tracker
-      order = stage2(order, sid, calendar, base);
+      calendar.clear(); // a block's own tracker
+      order = stage2(order, sid, calendar);
       if (st.configurationsAdjacent)
         order = configurationsAdjacent(order);
-    } else if (one) {
-      for (int x : order)
-        B[x] = base;
     }
-    facts.firstCycle = facts.lastCycle = base;
     for (int x : order)
       facts.lastCycle = std::max(facts.lastCycle, B[x]);
     out.virtualCycles = std::max(out.virtualCycles, facts.lastCycle);
     out.segments.push_back(facts);
     real.insert(real.end(), order.begin(), order.end());
-    top = facts.lastCycle;
   }
   Ops order = withNonInstructions(real);
   if (st.loadsIssueAtTheirReader)
