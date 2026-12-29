@@ -2,10 +2,8 @@
 and no op reads a buffer nothing fills; TOGSim is told no buffer, so the compiler judges this from the read
 and written buffers each togsim op states, before a DMA or a barrier is guarded."""
 from ...dialect import togsim as ts
-from ...support.ir_utils import attr_i64_array, attr_int, const_int
+from ...support.ir_utils import BRANCH_OPS, attr_i64_array, attr_int, const_int
 from ...support.scratchpad_arguments import argument_slots
-
-_BRANCHES = ("scf.if", "affine.if", "scf.index_switch")
 
 
 class _Call:
@@ -80,7 +78,7 @@ def _read_block(block):
                 out.append(_Call(text, reads, []))
         elif not regions:
             continue
-        elif op.name in _BRANCHES:
+        elif op.name in BRANCH_OPS:
             arms = [_region(blocks) for blocks in regions if blocks]
             out.append(_Branch(arms, len(arms) < len(regions)))
         else:

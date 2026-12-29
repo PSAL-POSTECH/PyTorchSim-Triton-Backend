@@ -12,7 +12,7 @@ from ...dialect.pytorchsim import (
     terminator_controls, view_root)
 from ...dialect.togsim import (
     RuntimeAttributeArrayOp, RuntimeAttributeElementOp, RuntimeAttributeIndexOp, RuntimeAttributeScalarOp)
-from ...support.ir_utils import const_int, funcs, is_memref, walk
+from ...support.ir_utils import const_int, funcs, is_memref, next_op, walk
 from ...support.passes import pass_name
 
 NAME = pass_name(__name__)
@@ -25,6 +25,9 @@ PLUMBING = "togsim.runtime_attribute_plumbing"
 does not compute node and the ELF and the sample erase with the records."""
 
 MAX_RANK = 8
+
+SLT = 2
+"""arith.cmpi's predicate `slt`, as its attribute numbers it."""
 
 _CASTS = ("arith.index_cast", "arith.index_castui", "arith.extsi", "arith.extui", "arith.trunci")
 
@@ -45,7 +48,7 @@ the lowering of the records and the TOG build find again in the records they rea
 
 Read = namedtuple("Read", "op value loops")
 Sink = namedtuple("Sink", "op value kind")
-Dim = namedtuple("Dim", "loop stride lb ub step")
+Dim = namedtuple("Dim", "loop stride lb ub step ahead")
 
 
 def refuse(message):
@@ -199,6 +202,28 @@ def _parent_op(op):
 def rests_on_data(value, func):
     """Whether `value`, of function `func`, rests on a memory read: what the TOG has only as a record."""
     return bool(_Marker(func).reads_of(value))
+
+
+def constant_step(yielded, arg, casts=_CASTS):
+    """The constant `yielded` adds to the iter_arg `arg` each trip, through `casts`, or None when it is not `arg` plus one."""
+    from mlir.ir import BlockArgument
+    v, step = yielded, 0
+    while v != arg:
+        if isinstance(v, BlockArgument):
+            return None
+        op = v.owner.operation
+        ops = list(op.operands)
+        if op.name in casts:
+            v = ops[0]
+        elif op.name in ("arith.addi", "arith.subi") and const_int(ops[1]) is not None:
+            step += const_int(ops[1]) * (1 if op.name == "arith.addi" else -1)
+            v = ops[0]
+        elif op.name == "arith.addi" and const_int(ops[0]) is not None:
+            step += const_int(ops[0])
+            v = ops[1]
+        else:
+            return None
+    return step
 
 
 def _short(op):
@@ -414,6 +439,18 @@ class _Marker:
                         group.append(o)
         return next((g for k, g in self._writers if _same(k, root)), [])
 
+    def write_before(self, op, root):
+        """The op of `op`'s block whose write of buffer `root` is the last before `op`: the one `op` reads. None where that
+        write is in a region of an op of the block, or in none of its ops."""
+        writers = self.writers_of(root)
+        ops = [o.operation for o in op.block.operations]
+        for o in reversed(ops[:next(k for k, o in enumerate(ops) if _same(o, op))]):
+            if _in(o, writers):
+                return o
+            if len(o.regions) and any(_in(x, writers) for x in walk(o)):
+                return None
+        return None
+
     def planned(self, op, plan):
         """`plan()`, or False with `op` stamped UNRECORDED when no static capacity bounds its record."""
         try:
@@ -537,17 +574,11 @@ class _Marker:
 
     def record_scalar(self, read, i):
         ir = self.ir
-        with ir.InsertionPoint(self.next_op(read.op)), read.op.location:
+        with ir.InsertionPoint(next_op(read.op)), read.op.location:
             rec = ir.Operation.create(SCALAR, results=[read.value.type], operands=[read.value],
                                       attributes=self.attrs(i, 0))
         self.yield_record(read, rec)
         return [rec]
-
-    @staticmethod
-    def next_op(op):
-        """The op after `op` in its block: its block's terminator follows every non-terminator."""
-        ops = [o.operation for o in op.block.operations]
-        return ops[next(k for k, o in enumerate(ops) if _same(o, op)) + 1]
 
     def array_of(self, read):
         """(source, outer terms, constant, dims) of the DRAM elements an in-loop read takes over every
@@ -564,15 +595,16 @@ class _Marker:
             stride = terms.pop(("trip", self.at(loop)), 0)
             if stride:
                 lb, ub, step = self.bounds_of(loop, read)
-                dims.append(Dim(loop, stride, lb, ub, step))
+                dims.append(Dim(loop, stride, lb, ub, step, self.tested_ahead(loop, read.op)))
         if len(dims) > MAX_RANK:
             raise refuse(f"the record of {_short(read.op)} would have rank {len(dims)}, above {MAX_RANK}")
         return source, [(self.values[k], c) for (_, k), c in terms.items()], const, dims
 
     def dram_address(self, read):
         """(the DRAM memref, the element index into it) of what `read` reads: its own index when it
-        reads DRAM, else the address the one load transfer filling its scratchpad element in the same
-        trip reads; a tile anything else writes is a value the kernel computed."""
+        reads DRAM, else the address the load transfer filling its scratchpad element in the same trip reads: the
+        buffer's one writer, or the last of them before the read; a tile anything else writes is a value the kernel
+        computed."""
         op = read.op
         mem = next(v for v in op.operands if is_memref(v))
         root = view_root(mem)
@@ -581,15 +613,11 @@ class _Marker:
             if self.ir.MemRefType(mem.type).rank != 1 or len(idx) != 1:
                 raise refuse(f"{_short(op)} reads DRAM through a memref of other than one dim")
             return mem, idx[0]
-        writers = []
-        for o in self.ops:
-            if any(is_memref(v) and _same(view_root(v), root) and "write" in effects_on(o, v)
-                   for v in o.operands) and not _in(o, writers):
-                writers.append(o)
-        if len(writers) != 1 or writers[0].name != TransferOp.OPERATION_NAME or not is_load(writers[0]):
+        writers = self.writers_of(root)
+        w = writers[0] if len(writers) == 1 else self.write_before(op, root)
+        if w is None or w.name != TransferOp.OPERATION_NAME or not is_load(w):
             raise refuse(f"a TOG-side value rests on {_short(op)}, a value the kernel computed inside "
                          f"{_short(read.loops[-1])}")
-        w = writers[0]
         if [self.at(x) for x in self.loops_of(w)] != [self.at(x) for x in read.loops]:
             raise refuse(f"{_short(op)} reads a tile {_short(w)} fills in another trip")
         tx = w.opview
@@ -616,6 +644,19 @@ class _Marker:
                 raise refuse(f"the base, or trip count of {_short(loop)}, of {_short(read.op)} is "
                              f"defined inside the loop nest")
         return lb, ub, step
+
+    def tested_ahead(self, loop, op):
+        """How far ahead of the counter of `loop` a branch around `op` in it finds the loop not ended yet, 0 where none
+        tests it: the trips `op` runs in end that much earlier than the loop's."""
+        got, ahead = loop_like(loop), 0
+        inner, p = op, _parent_op(op)
+        while not _same(p, loop):
+            test = None if p.name != "scf.if" or isinstance(p.operands[0], self.ir.BlockArgument) else p.operands[0].owner
+            if (test is not None and test.name == "arith.cmpi" and inner.block == p.regions[0].blocks[0]
+                    and test.operation.attributes["predicate"].value == SLT and test.operands[1] == got.ubs[0]):
+                ahead = max(ahead, constant_step(test.operands[0], got.ivs[0], casts=()) or 0)
+            inner, p = p, _parent_op(p)
+        return ahead
 
     def above(self, v, loop):
         """Whether `v` is defined outside `loop`."""
@@ -687,7 +728,7 @@ class _Marker:
         """An iter_arg as its init plus a constant per trip when its yield is itself plus one; refused
         as a chase or an accumulation when its yield rests on a read."""
         _, init, yielded = next(t for t in loop.iter_args if t[0] == v)
-        step = self.self_step(yielded, v) if yielded is not None else None
+        step = constant_step(yielded, v) if yielded is not None else None
         if step is not None:
             terms, const = self.affine(init, read, stack)
             terms = dict(terms)
@@ -703,26 +744,6 @@ class _Marker:
                          f"read in {_short(owner)}")
         raise refuse(f"the address of {_short(read.op)} rests on an iter_arg of {_short(owner)} that is "
                      f"no induction")
-
-    def self_step(self, yielded, arg):
-        """The constant `yielded` adds to `arg` each trip, or None when it is not `arg` plus one."""
-        v, step = yielded, 0
-        while v != arg:
-            if isinstance(v, self.ir.BlockArgument):
-                return None
-            op = v.owner.operation
-            ops = list(op.operands)
-            if op.name in _CASTS:
-                v = ops[0]
-            elif op.name in ("arith.addi", "arith.subi") and const_int(ops[1]) is not None:
-                step += const_int(ops[1]) * (1 if op.name == "arith.addi" else -1)
-                v = ops[0]
-            elif op.name == "arith.addi" and const_int(ops[0]) is not None:
-                step += const_int(ops[0])
-                v = ops[1]
-            else:
-                return None
-        return step
 
     def passes_through(self, v, op):
         """Whether `v` is the result of `op` but for integer casts."""
@@ -746,7 +767,7 @@ class _Marker:
             lb = dim.lb if isinstance(dim.lb, int) else const_int(dim.lb)
             ub = dim.ub if isinstance(dim.ub, int) else const_int(dim.ub)
             if lb is not None and ub is not None:
-                out.append(max(1, -(-(ub - lb) // dim.step)))
+                out.append(max(1, -(-(ub - lb - dim.ahead) // dim.step)))
             elif numel is not None:
                 out.append((numel - 1) // abs(dim.stride) + 1)
             else:
@@ -781,12 +802,14 @@ class _Marker:
             extents = []
             for d in dims:
                 span = keep(arith.SubIOp(index(d.ub), index(d.lb)).result)
+                if d.ahead:
+                    span = keep(arith.SubIOp(span, cst(d.ahead)).result)
                 trips = keep(arith.CeilDivSIOp(span, cst(d.step)).result)
                 extents.append(keep(arith.MaxSIOp(trips, cst(0)).result))
             whole = ir.Operation.create(ARRAY, results=[], operands=[source, base] + extents,
                                         attributes=self.attrs(i, len(dims), strides=[d.stride for d in dims],
                                                               capacity=cap))
-        with ir.InsertionPoint(self.next_op(read.op)), read.op.location:
+        with ir.InsertionPoint(next_op(read.op)), read.op.location:
             trips = []
             for d in dims:
                 t = keep(arith.SubIOp(index(loop_like(d.loop).ivs[0]), index(d.lb)).result)

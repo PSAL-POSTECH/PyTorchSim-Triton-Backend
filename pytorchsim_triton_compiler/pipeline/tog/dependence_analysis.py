@@ -3,7 +3,7 @@ from ...dialect import pytorchsim
 from ...dialect.pytorchsim import RECORD_ACCESS, RECORD_TRANSFER, is_load
 from ...support.bank_layout import in_scratchpad, is_a_scratchpad_buffer
 from ...support.ir_utils import ends_lifetime, is_memref
-from .tog_builder import ir
+from .tog_builder import NOT_STATED, ir
 
 
 def _carried_into(arg):
@@ -102,8 +102,9 @@ def buffer_of(memref_val):
 
 
 def _skips(op, mrefs):
-    """Does `op` only end the lives of the buffers it takes (ends_lifetime), touching no data?"""
-    return all(ends_lifetime(op, v) for v in mrefs)
+    """Does `op` touch no data of the buffers it takes: it only ends their lives (ends_lifetime), or is a wait the TOG does
+    not state?"""
+    return NOT_STATED in op.operation.attributes or all(ends_lifetime(op, v) for v in mrefs)
 
 
 _LOAD_OPS = {"vector.transfer_read", "affine.vector_load", "vector.load", "vector.maskedload",

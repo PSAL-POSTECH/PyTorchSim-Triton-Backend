@@ -445,12 +445,12 @@ module {
 
 
 def a_masked_loads_size_reaches_its_wait_though_other_transfers_read_the_semaphores_constant():
-    """The TOG sizes a masked load by its bounds unless a wait on it sits where they are not defined: a transfer on
-    another semaphore whose offset is the same constant waits for nothing of it."""
+    """The TOG sizes a masked load by its bounds wherever the wait on it sits, one where they are not defined too: the
+    barrier waits only if the load ran (togsim.ATTR_IF_LOADED) and tests no bound."""
     from mlir.ir import Module
     from pytorchsim_triton_compiler.support.descriptor import run_time_sized_axes
     wait = '"pytorchsim.wait"(%c0, %n, %s) : (index, index, memref<8x16xf32, 1>) -> ()'
-    for before, inside, want in ((wait, "", [0]), ("", wait, [])):
+    for before, inside, want in ((wait, "", [0]), ("", wait, [0])):
         module = Module.parse(_MASKED_LOAD.replace("BEFORE", before).replace("INSIDE", inside))
         load = next(o for o in ir_utils.walk(module.operation) if ir_utils.name_of(o) == TransferOp.OPERATION_NAME)
         got = run_time_sized_axes(load, [8, 16], 0)

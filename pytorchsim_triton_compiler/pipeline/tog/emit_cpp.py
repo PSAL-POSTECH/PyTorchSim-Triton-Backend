@@ -36,6 +36,15 @@ _PIPELINE = ("builtin.module("
 
 _INCLUDES = '#include "togsim.hpp"\n'
 
+_WAIT_IF_LOADED = """
+// `loaded`: whether a load has signalled the semaphore since its last wait. A wait for no load would never end.
+static inline void signalled(bool& loaded) { loaded = true; }
+static inline void wait_if_loaded(togsim::Item& w, const togsim::Semaphore& sem, bool& loaded) {
+  if (loaded) togsim::wait(w, togsim::Wait{sem});
+  loaded = false;
+}
+"""
+
 
 def _idx(v):
     return ir.IntegerAttr.get(ir.IndexType.get(), int(v))
@@ -679,7 +688,7 @@ def _semaphore_slot(op):
 
 def _get_semaphore_slots(ops):
     """Op index -> the slot each load and barrier of the program names; every load signals one, and a barrier waits
-    on one a load before it signals."""
+    on one a load signals."""
     slots, loaded = {}, set()
     for i, op in enumerate(ops):
         name = op.operation.name
@@ -692,15 +701,17 @@ def _get_semaphore_slots(ops):
         slots[i] = _semaphore_slot(op)
         if is_load:
             loaded.add(slots[i])
-        elif slots[i] not in loaded:
-            raise ValueError(f"a barrier on semaphore {slots[i]}, which no load signals")
+    for slot in slots.values():
+        if slot not in loaded:
+            raise ValueError(f"a barrier on semaphore {slot}, which no load signals")
     return slots
 
 
 def _rewrite_togsim_ops(ctx, tile, item):
     """Every skeleton op of the program as the togsim.hpp call it is: a load, a store, a wait or
     a compute. A togsim::Semaphore is made at entry for each slot; a load signals it and a barrier
-    waits it."""
+    waits it. One with a barrier that may find no load to wait for (togsim.ATTR_IF_LOADED) has a flag
+    beside it that says whether there is one."""
     block = tile.regions[0].blocks[0]
     loc = ir.Location.unknown(ctx)
     ops = list(walk_ops(block))
@@ -708,6 +719,8 @@ def _rewrite_togsim_ops(ctx, tile, item):
     with ir.InsertionPoint(block.operations[0]), loc:
         semaphores = {slot: _call(ctx, "togsim::semaphore", [item], "togsim::Semaphore")
                       for slot in dict.fromkeys(slots.values())}
+        flags = {slot: _call(ctx, "bool", [], "bool", [_opaque(ctx, "false")]) for slot in dict.fromkeys(
+            slots[i] for i, op in enumerate(ops) if ts.ATTR_IF_LOADED in op.operation.attributes)}
 
     for i, op in enumerate(ops):
         name = op.operation.name
@@ -717,9 +730,13 @@ def _rewrite_togsim_ops(ctx, tile, item):
             if name == ts.DMA and attr_int(op, ts.ATTR_DIR) == ts.DIR_LOAD:
                 load = _call(ctx, "togsim::Load", [_desc(ctx, op), semaphores[slots[i]]], "togsim::Load")
                 _call(ctx, "togsim::load", [item, load])
+                if slots[i] in flags:
+                    _call(ctx, "signalled", [flags[slots[i]]])
             elif name == ts.DMA:
                 store = _call(ctx, "togsim::Store", [_desc(ctx, op)], "togsim::Store")
                 _call(ctx, "togsim::store", [item, store])
+            elif name == ts.MEMORY_BAR and slots[i] in flags:
+                _call(ctx, "wait_if_loaded", [item, semaphores[slots[i]], flags[slots[i]]])
             elif name == ts.MEMORY_BAR:
                 # The full wait: togsim.hpp passes every byte loaded on the semaphore since its last wait as
                 # both .bytes and .consume, each load's counted as TOGSim counts it (togsim_bytes).
@@ -866,7 +883,8 @@ def emitc_to_cpp(emitc_module):
         input=str(emitc_module), capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError("mlir-translate --mlir-to-cpp failed:\n" + proc.stderr)
-    return tog_banner() + _INCLUDES + proc.stdout
+    helpers = _WAIT_IF_LOADED if "wait_if_loaded(" in proc.stdout else ""
+    return tog_banner() + _INCLUDES + helpers + proc.stdout
 
 
 def compile_so(cpp_path, so_path):

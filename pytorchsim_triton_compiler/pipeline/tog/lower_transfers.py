@@ -1,6 +1,5 @@
 """togsim-lower-transfers: each togsim.transfer as a togsim.dma, with its buffers, live subview and gather
-position. The transfers stay, each with the code it holds, for
-togsim-eliminate-dead-code to erase."""
+position. The transfers stay, each with the code it holds, for togsim-eliminate-dead-code to erase."""
 import json
 
 from ...contract.stop import Reason, Refused
@@ -310,7 +309,6 @@ def run(module, state, **_):
     block, ctx = state.block, module.context
     dma_by_op = _collect_dma_nodes(state.builder)
     live = _build_live_subviews(block, dma_by_op)
-    state.unsignalled = {o for o in ops_named(block.owner, TRANSFER) if is_pad_chunk(o)}
     positions = []
     for op in ops_named(block.owner, TRANSFER):
         node = dma_by_op.get(op.operation)

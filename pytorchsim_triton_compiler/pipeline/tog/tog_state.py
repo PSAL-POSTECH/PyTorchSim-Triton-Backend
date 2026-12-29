@@ -32,5 +32,4 @@ class TogState:
         self.builder = self.block = None
         self.bufs = BufferIds()
         self.gathers = {}
-        self.unsignalled = set()
         self.originals = []

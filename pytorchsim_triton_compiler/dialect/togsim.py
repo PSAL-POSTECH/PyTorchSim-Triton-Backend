@@ -26,6 +26,7 @@ ATTR_STRIDES   = "strides"
 ATTR_LEAD      = "lead"
 ATTR_ELEM      = "elem"
 ATTR_IS_ASYNC  = "is_async"
+ATTR_IF_LOADED = "if_loaded"      # a barrier: it waits only if a load signalled its semaphore since the last one
 ATTR_TILE_ID   = "tile_id"
 ATTR_COMPUTE_TYPE = "compute_type"
 ATTR_READ_BUFS  = "read_bufs"

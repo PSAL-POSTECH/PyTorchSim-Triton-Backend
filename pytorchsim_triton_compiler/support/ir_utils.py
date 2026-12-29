@@ -482,6 +482,23 @@ def set_indexing_maps(op, maps):
         [AffineMapAttr.get(m) for m in maps])
 
 
+BRANCH_OPS = ("scf.if", "affine.if", "scf.index_switch")
+"""The ops whose regions are the arms of a branch: control passes one of them, or none."""
+
+
+def within(op, nest):
+    """Whether the op `op` is `nest` or inside it."""
+    while op is not None and op != nest:
+        op = op_of(op).parent
+    return op is not None
+
+
+def next_op(op):
+    """The op after `op` in its block: its block's terminator follows every non-terminator."""
+    ops = [o.operation for o in op.block.operations]
+    return ops[ops.index(op_of(op)) + 1]
+
+
 def defined_outside(v, body):
     """Whether the value `v` is made outside the block `body`."""
     if isinstance(v, BlockArgument):
