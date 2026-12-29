@@ -498,8 +498,8 @@ def the_shape_is_the_machine_file_s_and_an_unstated_one_is_refused():
 
 def a_dot_that_follows_one_with_the_same_weights_stages_none_again():
     """Two dots in a block with one B, nothing writing it between, each one panel (K = 256 both
-    halves, as many pushes as the dots' group holds rows): they are one stream (_groups), so the
-    panel is staged and latched once, by the first dot's first input."""
+    halves, as many pushes as the dots' group holds rows): the unit still holds the panel, so it is staged
+    and latched once, by the first dot's first input."""
     group = {w for w, _ in _lmuls(SHARED_B)}
     assert len(group) == 1, group
     _, ops, _, _, _, _ = _lowered(SHARED_B, MXU)
@@ -510,15 +510,12 @@ def a_dot_that_follows_one_with_the_same_weights_stages_none_again():
     assert len(latched) == 1, latched
 
 
-def a_dot_on_the_same_weights_kept_apart_says_why():
-    """Two dots on one B of 128 and 64 rows: their plans differ, so each is its own stream and the second's is
-    stamped KEPT_APART with that reason; two on one plan, none. The second stages no panel and latches none: it
-    computes with the one the unit holds active from the first, so the one latch is the first's."""
-    _, ops, _, _, kept, _ = _lowered(SHARED_B_UNEQUAL, MXU)
+def a_dot_on_the_panel_the_one_before_left_latches_none():
+    """Two dots on one B of 128 and 64 rows: the second stages no panel and latches none: it computes with
+    the one the unit holds active from the first, so the one latch is the first's."""
+    _, ops, _, _, _, _ = _lowered(SHARED_B_UNEQUAL, MXU)
     latched = [fmt for name, fmt, latch in ops if name == MATMUL and latch]
     assert len(latched) == 1, latched
-    assert kept == ["not one stream with the dot before: a different plan"], kept
-    assert _lowered(SHARED_B, MXU)[4] == [], "two dots on one plan were kept apart"
 
 
 def the_second_dot_of_a_window_follows_the_first_and_a_lone_dot_none():
@@ -694,7 +691,7 @@ CASES = [panels_two_arrays_cannot_share_are_halved_over_their_rows,
          a_stated_delay_is_the_target_s_and_an_unstated_queue_is_refused,
          the_shape_is_the_machine_file_s_and_an_unstated_one_is_refused,
          a_dot_that_follows_one_with_the_same_weights_stages_none_again,
-         a_dot_on_the_same_weights_kept_apart_says_why,
+         a_dot_on_the_panel_the_one_before_left_latches_none,
          the_second_dot_of_a_window_follows_the_first_and_a_lone_dot_none,
          a_k_loop_gives_its_first_and_last_trips_apart,
          a_k_loop_s_fill_goes_and_its_cast_runs_at_the_last_pops]

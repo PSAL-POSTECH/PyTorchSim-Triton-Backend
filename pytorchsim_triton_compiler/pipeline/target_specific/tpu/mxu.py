@@ -196,7 +196,7 @@ def covers(outer, inner):
 
 
 _Epilogue = namedtuple("_Epilogue", "nest loaded inputs body stored d invariant width walk "
-                                    "coords n_axis prelude reduce outputs")
+                                    "coords n_axis prelude reduce")
 
 # The running reduction of an epilogue's innermost loop: the value it carries, what each trip
 # combines into it, its seed, the loop's result, and the ops after the loop that make the row's
@@ -507,7 +507,7 @@ def _match_epilogue(op, loop, g, c, ip):
         d = None if D is None else GemmOperand(
             bank_view(D, SS), ir.VectorType.get([width], ir.MemRefType(D.type).element_type), None)
     return _Epilogue(loop, reads_c[0].results[0], inputs, body, stored, d, invariant,
-                     width, width_cons, coords, n_axis, prelude, reduce, outs)
+                     width, width_cons, coords, n_axis, prelude, reduce)
 
 
 def _is_identity(m):
