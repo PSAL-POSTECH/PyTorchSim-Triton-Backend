@@ -81,4 +81,5 @@ SPEC = KernelSpec(
           Arg("out_ptr1", OUT, "bfloat16", (Y * X,))],
     grid=(1, 16), parallel_axes=("y", "x"),
     reference=reference, make_inputs=make_inputs,
+    rtol=2 ** -7,  # one unit in the last place of a bf16, the output's rounding
 )
