@@ -43,7 +43,7 @@ def audit(module, vectorlane):
     proven to leave its slot."""
     checked, unknown, outside = 0, [], []
     for func in funcs(module):
-        known, slots = _Ranges(func), {}        # buffer -> its slot's bytes, None where it is no allocation
+        known, slots = Ranges(func), {}         # buffer -> its slot's bytes, None where it is no allocation
         for op in ops_that(func, "TAKES_SCRATCHPAD"):
             for what, v, span in _accesses(op, known, vectorlane):
                 root = view_root(v)
@@ -53,13 +53,24 @@ def audit(module, vectorlane):
                 if span is None or slot is None:
                     unknown.append((op, what))
                     continue
-                width = elem_bytes(_elem(v))
-                lo, hi = span[0] * width, span[1] * width
+                lo, hi = _in_bytes(v, span)
                 if lo < 0 or hi > slot:
                     outside.append((op, what, lo, hi, slot))
                 else:
                     checked += 1
     return Audit(checked, unknown, outside)
+
+
+def get_span(op, buffer, known, vectorlane):
+    """[lo, hi) in bytes of one lane's share of the scratchpad buffer `buffer` that `op` touches, its indices in
+    the ranges `known` (a Ranges) says; None when that is not static."""
+    spans = [span and _in_bytes(v, span) for _, v, span in _accesses(op, known, vectorlane) if view_root(v) == buffer]
+    return (min(lo for lo, _ in spans), max(hi for _, hi in spans)) if spans and None not in spans else None
+
+
+def _in_bytes(v, span):
+    width = elem_bytes(_elem(v))
+    return span[0] * width, span[1] * width
 
 
 def _footprints(op, vectorlane, interval_of):
@@ -312,18 +323,18 @@ def _affine_interval(e, dims, syms):
     return None
 
 
-class _Ranges:
-    """What each index of a function can be: liveness.interval, told every loop counter's range and
-    every affine.apply's, in program order so an inner bound reads an outer counter; each index's answer
-    is kept, as nothing a later op states can change it."""
+class Ranges:
+    """What each index of a function can be: liveness.interval, told every loop counter's range (`counters`, {loop:
+    (low, high)}, where it holds the loop) and every affine.apply's, in program order so an inner bound reads an outer
+    counter; each index's answer is kept, as nothing a later op states can change it."""
 
-    def __init__(self, func):
+    def __init__(self, func, counters=None):
         self.known = known_of({})
         self.got = {}
         for op in ops_named(func, *_BOUNDS, "affine.apply"):
             read = _BOUNDS.get(op.name)
             if read is not None:
-                got = read(self, op)
+                got = (counters or {}).get(op) or read(self, op)
                 if got is not None:
                     self.known[op.regions[0].blocks[0].arguments[0]] = got
             else:
@@ -367,7 +378,7 @@ class _Ranges:
         return _counter_range(lb, ub, IntegerAttr(op.attributes["step"]).value)
 
 
-_BOUNDS = {"scf.for": _Ranges.scf_for, "affine.for": _Ranges.affine_for}
+_BOUNDS = {"scf.for": Ranges.scf_for, "affine.for": Ranges.affine_for}
 
 
 def _counter_range(lb, ub, step):

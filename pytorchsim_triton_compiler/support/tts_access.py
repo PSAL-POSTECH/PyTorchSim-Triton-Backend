@@ -158,15 +158,16 @@ def build_select(mask, a, b, loc, mask_axes=None):
 
 
 def get_mask_window(access_op, sizes):
-    """Per axis the (low, high) of the access's static mask, whole axis where it has none."""
+    """Per axis the [low, high) of the access's static mask, whole axis where it has none; an end that is no number yet
+    is KDYN. The access itself states a low and an extent."""
     if "static_mask_dims" not in access_op.attributes:
         return [(0, n) for n in sizes]
-    hi = int_array(access_op.attributes["static_mask_dims"])
-    lo = (int_array(access_op.attributes["static_mask_lows"])
-          if "static_mask_lows" in access_op.attributes else [0] * len(hi))
-    if len(hi) != len(sizes) or len(lo) != len(sizes):
+    dims = int_array(access_op.attributes["static_mask_dims"])
+    lows = (int_array(access_op.attributes["static_mask_lows"])
+            if "static_mask_lows" in access_op.attributes else [0] * len(dims))
+    if len(dims) != len(sizes) or len(lows) != len(sizes):
         return [(0, n) for n in sizes]
-    return list(zip(lo, hi))
+    return [(low, KDYN if KDYN in (low, n) else low + n) for low, n in zip(lows, dims)]
 
 
 def get_gather_ptr_facts(gs_op):

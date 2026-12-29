@@ -49,11 +49,10 @@ input queue, a result larger than the output queue. One form is NOT modelled and
 error, not a guess): the LOAD push (field [4:3] = 3, loads()), which puts no element in and forgets no slot; the
 compiler's XLU_FIELDS has none today.
 What an order of the unit ops may change (bind; the scheduler keeps program order's):
-  - how many slots a push forgets (a non-move result popped in part: the slots no pop took yet). The count, not
-    only whether it forgets: a push placed before a pop that program order gives the result forgets that pop's
-    slots too, and the pop then takes the next result's instead (a wrong value, with no fault and the same pop
-    count). As many forgotten slots as in program order means every pop of the result that came before the push
-    still does;
+  - how many slots a push forgets (a non-move result popped in part: the slots no pop took yet), and of which
+    result: how many closed ones wait behind it. A push placed before a pop that program order gives the result
+    forgets that pop's slots too, and one placed among an earlier result's pops forgets that one's, maybe as many;
+    a pop then takes the next result's instead (a wrong value, with no fault and the same pop count);
   - a push of an exchange that would join a tile that is not its own (an exchange's result depends on the whole
     tile), or of a fold (elementwise -- a fold folds element k over the lanes -- but its slots are forgotten by the
     next push: a merged tile's later push would forget the earlier tile's slots). A move is elementwise (its shuffle
@@ -277,7 +276,7 @@ def _step(op, role, state, tok, c):
         # a push forgets what the pops' result has left unless it is a move's (push(): left_ && !keep_)
         forgets = left if (left and not keep) else 0
         joins = n > 0
-        bind = (forgets, joins and (not elementwise or kind != mine))
+        bind = (forgets, forgets and len(closed), joins and (not elementwise or kind != mine))
         nbox = box + ((tok, vl),)
         if tok is None and box and box[-1][0] is None:
             nbox = box[:-1] + ((None, box[-1][1] + vl),)

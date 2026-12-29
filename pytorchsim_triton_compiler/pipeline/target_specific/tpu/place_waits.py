@@ -1,17 +1,25 @@
 """place_waits: every transfer, async since convert-tts-to-pytorchsim made it, takes its
 semaphore and its wait where the tile is first needed (whole-tile loads started together: where the first is),
 among the final readers (once the target's ops are its unit ops, before the descriptor cuts a transfer);
-a store in flight is waited before a buffer of it is freed. A wait names every buffer its transfers touch
-(verify_wait_buffers)."""
+a store in flight is waited before a buffer of it is freed. What needs a transfer is looked up by the buffer, through
+every view of it, and in the order the ops run: later in its trip, then in the next trips of the loops around it; what
+writes other bytes of a store's tile does not need it (_lie_apart).
+A wait names every buffer its transfers touch (verify_wait_buffers)."""
 
 import math
+from collections import namedtuple
 
+from ....contract import machine
 from ....dialect import pytorchsim
-from ....support.ir_utils import ends_lifetime, is_memref, name_of, op_of, reads_through_this_operand, trip_count
-from ....support.ir_utils import walk, writes_through_this_operand
+from ....support.descriptor import read_subview
+from ....support.ir_utils import ends_lifetime, is_memref, loop_bounds, name_of, op_of, reads_through_this_operand
+from ....support.ir_utils import trip_count, walk, writes_through_this_operand
+from ...common.verify_scratchpad_containment import Ranges, get_span
 
 _LOOP_OPS = ("scf.for", "affine.for", "scf.while")
 _BRANCH_OPS = ("scf.if", "scf.index_switch")
+
+_Use = namedtuple("_Use", "at op buffer reads writes")    # an op's place in program order, and what it does to a buffer
 
 
 def run(module, **_):
@@ -34,9 +42,9 @@ def run(module, **_):
         with InsertionPoint.at_block_begin(entry):
             return arith.ConstantOp(IndexType.get(), IntegerAttr.get(IndexType.get(), n)).result
 
-    users = {}
-    anchors = [_first_need(op.operation.opview, at, order, users) for at, op in transfers]
-    carried = [_next_trip_need(op, at, order, users, anchor) for (at, op), anchor in zip(transfers, anchors)]
+    uses = _Uses(order)
+    anchors = [_first_need(op, at, uses) for at, op in transfers]
+    carried = [_next_trip_need(op, uses, anchor) for (_, op), anchor in zip(transfers, anchors)]
     anchors = _join_whole_loads(transfers, [None if c else a for a, c in zip(anchors, carried)], order)
     anchors = [c or a for a, c in zip(anchors, carried)]
     for (at, op), slot, anchor in zip(transfers, slots, anchors):
@@ -45,41 +53,113 @@ def run(module, **_):
         slot_v = index(slot)
         op.operands[pytorchsim.operand_number(op, "semaphore")] = slot_v
         moved = math.prod(pytorchsim.moved_shape(tx))
-        if anchor is None and not pytorchsim.is_load(tx):
-            _wait_before_the_free(op, tx, at, order, slot_v, moved, index)
-            continue
-        if anchor is None:
-            continue
-        _wait_at(op, anchor, slot_v, moved, index, tx)
+        if not pytorchsim.is_load(tx):
+            waits = _place_store_waits(op, anchor, uses)
+        else:
+            waits = [] if anchor is None else [_place_wait(op, anchor)]
+        for where, trips in waits:
+            if trips:
+                num = index(moved * trips)
+                with InsertionPoint(where):
+                    pytorchsim.WaitOp(slot_v, num, pytorchsim.transfer_buffers(tx))
 
 
-def _first_need(tx, at, order, users):
-    """The first op after the transfer at `at` that reads its tile (a load) or writes it (a store), the buffer's
-    where the tile is a window of it; `users` holds each tile's users in program order, walked once a tile."""
-    mvin, tile = pytorchsim.is_load(tx), _get_tile(tx)
-    found = users.get(tile)
-    if found is None:
-        found = users.setdefault(tile, _find_tile_users(tile, -1, order))
-    return next((user for i, user, use in found if i > at
-                 and (reads_through_this_operand if mvin else writes_through_this_operand)(user, use)), None)
+class _Uses:
+    """Who uses each buffer, and which bytes of it; each is looked up once."""
+
+    def __init__(self, order):
+        self.order, self.users, self.ranges, self.spans = order, {}, {}, {}
+
+    def of(self, value):
+        """The _Uses of the buffer `value` views, through any view of it, in program order."""
+        buffer = pytorchsim.view_root(value)
+        if buffer not in self.users:
+            self.users[buffer] = _find_users(buffer, self.order)
+        return self.users[buffer]
+
+    def lie_apart(self, op, use):
+        """Whether the transfer `op` and `use` touch other bytes of `use`'s buffer, whatever trips of the loops around
+        them they are in."""
+        return _lie_apart(self._get_span(op, use.buffer), self._get_span(use.op, use.buffer))
+
+    def meet_later(self, op, use, loop):
+        """Whether `use` in a later trip of `loop` may touch the bytes of its buffer that the transfer `op` touches
+        in an earlier one: the bytes of each trip against those of all behind it."""
+        trips = trip_count(loop)
+        if trips is None:
+            return True
+        first, _, step = loop_bounds(loop)
+        last = first + (trips - 1) * step
+        return not all(_lie_apart(self._get_span(op, use.buffer, loop, (at, at)),
+                                  self._get_span(use.op, use.buffer, loop, (at + step, last)))
+                       for at in range(first, last, step))
+
+    def _get_span(self, op, buffer, loop=None, counter=None):
+        """get_span of `op` in `buffer`, with the counter of `loop` in the range `counter`."""
+        key = (_get_func(op), loop, counter)
+        if key not in self.ranges:
+            self.ranges[key] = Ranges(key[0], {loop: counter})
+        if (op, buffer, key) not in self.spans:
+            self.spans[op, buffer, key] = get_span(op, buffer, self.ranges[key], machine.VECTORLANE_SIZE)
+        return self.spans[op, buffer, key]
 
 
-def _get_tile(tx):
-    """The value `tx`'s tile is read through: the buffer, where its sram is a window cut out of one."""
-    return pytorchsim.view_root(tx.sram) if name_of(op_of(tx.sram.owner)) == "memref.reinterpret_cast" else tx.sram
+def _lie_apart(a, b):
+    return None not in (a, b) and (a[1] <= b[0] or b[1] <= a[0])
 
 
-def _next_trip_need(op, at, order, users, anchor):
-    """The end of the loop's body for a load whose tile the loop's next trip reads before anything else fills it,
-    no later op of this trip reading it (a tile loaded ahead for the next trip); None for any other transfer."""
-    loop = _get_loop(op)
+def _first_need(op, at, uses):
+    """The first op after the transfer `op`, at `at`, that conflicts with it (_get_conflicts). An op of another arm of a
+    branch around the transfer never runs after it in one trip."""
+    behind = (u.op for u in _get_conflicts(op, uses) if u.at > at)
+    return next((o for o in behind if not _is_in_another_arm(o, op)), None)
+
+
+def _get_conflicts(op, uses):
+    """The uses, in program order, by other ops than the transfer `op` that read or write what it fills (a load; another
+    piece of the tile is no conflict, _fill_apart) or write what it reads (_get_writers)."""
     tx = op.operation.opview
-    if loop is None or not pytorchsim.is_load(tx) or (anchor is not None and _is_inside(anchor, loop)):
-        return None
-    first = next(((i, user, use) for i, user, use in users[_get_tile(tx)] if _is_inside(user, loop)), None)
-    if first is None or first[0] >= at or not reads_through_this_operand(*first[1:]):
-        return None
-    return _get_body_end(loop, op)
+    filled = [u for u in uses.of(tx.sram)
+              if (u.reads or u.writes) and not _fill_apart(op, u, uses)] if pytorchsim.is_load(tx) else []
+    return sorted((u for u in filled + _get_writers(op, uses) if u.op != op), key=lambda u: u.at)
+
+
+def _fill_apart(load, use, uses):
+    """Whether `use` is a load too, of a part of `load`'s buffer that shares no element with `load`'s: another piece
+    of its tile (their subviews) or other bytes of the buffer."""
+    if name_of(use.op) != pytorchsim.TransferOp.OPERATION_NAME or not pytorchsim.is_load(use.op):
+        return False
+    a, b = read_subview(load.operation) or {}, read_subview(use.op) or {}
+    pieces = load.operation.opview.sram == use.op.opview.sram and any(
+        a[d][1] <= b[d][0] or b[d][1] <= a[d][0] for d in a.keys() & b.keys())
+    return pieces or uses.lie_apart(load, use)
+
+
+def _get_writers(op, uses):
+    """The uses, in program order, that may write what the transfer `op` reads in the scratchpad: a store's tile, a
+    gather's or a scatter's indices."""
+    tx = op.operation.opview
+    read = [] if pytorchsim.is_load(tx) else [tx.sram]
+    if tx.gather_indices is not None:
+        read.append(tx.gather_indices)
+    return sorted((u for v in read for u in uses.of(v) if u.writes and not uses.lie_apart(op, u)), key=lambda u: u.at)
+
+
+def _next_trip_need(op, uses, anchor):
+    """The end of the body of the innermost loop with an op that conflicts with the load `op`, none behind it in this
+    trip: the next trip comes to one with the load in flight (a tile loaded ahead, or read in another arm of a branch
+    than `op`'s). None for any other transfer."""
+    loop = _get_loop(op) if pytorchsim.is_load(op.operation.opview) else None
+    while loop is not None and (anchor is None or not _is_inside(anchor, loop)):
+        if _get_first_later(op, _get_conflicts(op, uses), loop, uses):
+            return _get_body_end(loop, op)
+        loop = _get_loop(loop)
+    return None
+
+
+def _get_first_later(op, conflicts, loop, uses):
+    """The first op of `conflicts` that a later trip of `loop` may come to with the transfer `op` in flight."""
+    return next((u.op for u in conflicts if _is_inside(u.op, loop) and uses.meet_later(op, u, loop)), None)
 
 
 def _join_whole_loads(transfers, anchors, order):
@@ -100,7 +180,7 @@ def _join_whole_loads(transfers, anchors, order):
         tx = op.operation.opview
         if not pytorchsim.is_load(tx) or tx.chunk_sizes is not None or anchors[i] is None:
             continue
-        if group and (op.operation.parent != transfers[group[0]][1].operation.parent
+        if group and (op.operation.block != transfers[group[0]][1].operation.block
                       or at >= min(order[anchors[j]] for j in group)):
             close()
         group.append(i)
@@ -108,38 +188,29 @@ def _join_whole_loads(transfers, anchors, order):
     return out
 
 
-def _wait_at(op, anchor, slot_v, moved, index, tx):
-    from mlir.ir import InsertionPoint
-    where, trips = _place_wait(op, anchor)
-    if trips:
-        num = index(moved * trips)
-        with InsertionPoint(where):
-            pytorchsim.WaitOp(slot_v, num, pytorchsim.transfer_buffers(tx))
-
-
-def _wait_before_the_free(op, tx, at, order, slot_v, moved, index):
-    """A store no later writer waits for: the next trip's writer waits for the trip before, and a wait
-    before the first free of a buffer it touches takes what is left in flight; past a loop of no constant
-    trip count, each trip's store is waited at the end of that loop's body instead, as a load's wait is
-    (_place_wait)."""
-    from mlir.ir import InsertionPoint
-    buffers = pytorchsim.transfer_buffers(tx)
-    frees = [op_of(u.owner) for b in buffers for u in b.uses if ends_lifetime(op_of(u.owner), b)]
-    free = min(frees, key=lambda o: order[o], default=None)
-    if free is not None and _trips_until(op, free) is None:
-        _wait_at(op, free, slot_v, moved, index, tx)
-        return
-    loop = _get_loop(op)
-    war = _find_earlier_writer(tx.sram, at, order, loop) if loop is not None else None
-    if war is not None:
-        _wait_at(op, war, slot_v, moved, index, tx)
-    if free is None:
-        return
-    trips = _trips_until(op, free)
-    if trips:
-        num = index(moved if war is not None else moved * trips)
-        with InsertionPoint(free):
-            pytorchsim.WaitOp(slot_v, num, buffers)
+def _place_store_waits(op, anchor, uses):
+    """Where the waits for the store `op` stand and how many of its trips each takes: before `anchor`, its _first_need,
+    else before the first free of a buffer it touches; and, in each loop around it that does not hold that op, before
+    the op of the loop's body that writes what it reads first or holds the one that does (a branch: the next trip may
+    take any arm), so that only the last trip's store is left behind the loop. In a loop of no constant trip count it is
+    waited at the end of each trip instead, as a load is (_place_wait)."""
+    if anchor is None:
+        frees = [op_of(u.owner) for b in pytorchsim.transfer_buffers(op) for u in b.uses
+                 if ends_lifetime(op_of(u.owner), b)]
+        anchor = min(frees, key=lambda o: uses.order[o], default=None)
+    writers = _get_writers(op, uses)
+    waits, trips, loop = [], 1, _get_loop(op)
+    while loop is not None and (anchor is None or not _is_inside(anchor, loop)):
+        n = trip_count(loop)
+        if n is None:
+            return waits + [(_get_body_end(loop, op), trips)]
+        writer = _get_first_later(op, writers, loop, uses)
+        if writer is not None:
+            waits.append((_get_op_of(loop, writer), trips))
+        else:
+            trips *= n
+        loop = _get_loop(loop)
+    return waits + ([] if anchor is None else [(_out_of_loops_without(anchor, op), trips)])
 
 
 def verify_wait_buffers(module):
@@ -165,30 +236,19 @@ def verify_wait_buffers(module):
                                    f"the transfer: {transfer}")
 
 
-def _trips_until(op, free):
-    """How many times `op` runs before `free`: the product of the trip counts of the loops around
-    it and not around `free`; None where one of them is not a constant."""
-    trips, loop = 1, _get_loop(op)
-    while loop is not None and not _is_inside(free, loop):
-        n = trip_count(loop)
-        if n is None:
-            return None
-        trips *= n
-        loop = _get_loop(loop)
-    return trips
-
-
 def _place_wait(op, anchor):
     """Where the wait for `op` stands and how many of its trips it covers: before `anchor` at `op`'s own loop
-    depth when every loop around `op` and not around `anchor` is counted, else at the end of the innermost
-    uncounted one's body -- the wait farthest out whose amount is a constant."""
-    trips, loop = 1, _get_loop(op)
-    while loop is not None and not _is_inside(anchor, loop):
-        n = trip_count(loop)
-        if n is None:
-            return _get_body_end(loop, op), trips
-        trips *= n
-        loop = _get_loop(loop)
+    depth when every loop around `op` and not around `anchor` is counted and no branch is, else at the end of the
+    innermost uncounted one's body, or of the branch's arm: no other arm started the load -- the wait farthest out whose
+    amount is a constant."""
+    trips, around = 1, op.operation.parent
+    while name_of(around) != "func.func" and not _is_inside(anchor, around):
+        if name_of(around) in _LOOP_OPS + _BRANCH_OPS:
+            n = trip_count(around) if name_of(around) in _LOOP_OPS else None
+            if n is None:
+                return _get_body_end(around, op), trips
+            trips *= n
+        around = around.parent
     return _out_of_loops_without(anchor, op), trips
 
 
@@ -205,14 +265,31 @@ def _out_of_loops_without(where, op):
 
 
 def _get_body_end(loop, op):
+    return list(_get_op_of(loop, op).block.operations)[-1]
+
+
+def _get_op_of(around, op):
+    """The op of `around`'s own regions that is `op` or holds it."""
     o = op.operation
-    while o.parent != loop:
+    while o.parent != around:
         o = o.parent
-    return list(o.block.operations)[-1]
+    return o
 
 
-def _find_tile_users(tile, after, order):
-    seen, front, hits = set(), [tile], []
+def _is_in_another_arm(user, op):
+    """Whether `user` stands in another arm of a branch around `op`, of which one trip runs only one, or in the body of
+    a while whose condition holds `op`: the condition runs once more than the body."""
+    p = op.operation.parent
+    while p is not None:
+        if name_of(p) in (*_BRANCH_OPS, "scf.while") and _is_inside(user, p):
+            return _get_op_of(p, user).block != _get_op_of(p, op).block
+        p = p.parent
+    return False
+
+
+def _find_users(buffer, order):
+    """A _Use for every op that takes `buffer` or a view of it, in program order."""
+    seen, front, hits = set(), [buffer], []
     while front:
         for use in front.pop().uses:
             o = op_of(use.owner)
@@ -222,16 +299,9 @@ def _find_tile_users(tile, after, order):
                         seen.add(r)
                         front.append(r)
                 continue
-            i = order.get(o)
-            if i is not None and i > after:
-                hits.append((i, o, use))
-    return sorted(hits, key=lambda h: h[0])
-
-
-def _find_earlier_writer(tile, at, order, loop):
-    got = [(i, user) for i, user, use in _find_tile_users(tile, -1, order)
-           if i < at and _is_inside(user, loop) and writes_through_this_operand(user, use)]
-    return min(got, key=lambda g: g[0])[1] if got else None
+            hits.append(_Use(order[o], o, buffer, reads_through_this_operand(o, use),
+                             writes_through_this_operand(o, use)))
+    return sorted(hits, key=lambda u: u.at)
 
 
 def _get_func(op):

@@ -138,6 +138,29 @@ def an_array_with_no_static_capacity_is_left_unrecorded():
         raise AssertionError("no refusal at tog")
 
 
+def a_value_that_a_while_reads_anew_is_left_unrecorded():
+    """Breaks if a branch in a while loop whose condition rests on a float read before the loop and on one read in it
+    stops lower: no record can hold either, and the ELF needs none; only the TOG is refused."""
+    load = _mvin("%x", "memref<4096xf32>", "%p", "%fb", "memref<f32, 1>", 1)
+    m = _module(
+        f"  %fb = memref.alloc() : memref<f32, 1>\n  %z = arith.constant 0.0 : f32\n  {load}\n"
+        "  %f0 = memref.load %fb[] : memref<f32, 1>\n"
+        "  %r:2 = scf.while (%i = %c0, %f = %f0) : (index, f32) -> (index, f32) {\n"
+        "    %go = arith.cmpi slt, %i, %c4 : index\n    scf.condition(%go) %i, %f : index, f32\n"
+        "  } do {\n  ^bb0(%i: index, %f: f32):\n    %up = arith.cmpf ogt, %f, %z : f32\n"
+        f"    %g = scf.if %up -> (f32) {{\n      {load}\n      %h = memref.load %fb[] : memref<f32, 1>\n"
+        "      scf.yield %h : f32\n    } else {\n      scf.yield %f : f32\n    }\n"
+        "    %n = arith.addi %i, %c1 : index\n    scf.yield %n, %g : index, f32\n  }")
+    mark.run(m, grid=(4,))
+    assert not _recs(m), _recs(m)
+    try:
+        mark.refuse_unrecorded(m)
+    except Refused as e:
+        assert e.reason is Reason.RUNTIME_ATTRIBUTE and "no trip to be indexed by" in str(e), str(e)
+    else:
+        raise AssertionError("no refusal at tog")
+
+
 def a_chased_pointer_is_refused():
     """Breaks if an address resting on what an earlier trip read is recorded: no record of the run
     states where the next trip goes before the program has read it."""
@@ -412,7 +435,8 @@ CASES = [a_read_reaching_an_address_outside_loops_is_one_scalar_record,
          an_in_loop_read_is_an_array_record_before_its_loop_and_a_read_at_it,
          a_data_trip_count_takes_its_capacity_from_the_tensor,
          a_large_launch_of_records_is_not_refused,
-         an_array_with_no_static_capacity_is_left_unrecorded, a_chased_pointer_is_refused, a_two_level_read_in_one_trip_is_refused, a_float_offset_is_refused,
+         an_array_with_no_static_capacity_is_left_unrecorded, a_value_that_a_while_reads_anew_is_left_unrecorded,
+         a_chased_pointer_is_refused, a_two_level_read_in_one_trip_is_refused, a_float_offset_is_refused,
          a_compute_loop_whose_trip_count_is_data_is_replayed, a_branch_on_a_float_read_records_its_condition,
          a_compute_only_branch_cuts_a_compute_node_per_arm, a_scalar_record_lowers_to_one_write_from_a_stack_temporary,
          an_array_record_writes_its_sizes_and_values_from_the_staging_buffer, a_snapshot_record_is_one_trip_row,

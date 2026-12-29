@@ -123,6 +123,10 @@ struct MaskState {
   // defining operation and Value type
   LogicalResult parse(Value operand, const Location loc, OpBuilder &builder);
 
+  // `parse` of the whole mask of a load or a store. One condition for every element (`pid < n`) is parsed to
+  // `scalar`: it becomes the extent of the first axis, all of it or none.
+  LogicalResult parseMask(Value mask, const Location loc, OpBuilder &builder);
+
   // A compare of a linear index over two or more axes against a scalar: recorded as `half`, or refused.
   LogicalResult parseHalfSpace(arith::CmpIOp cmpOp, const Location loc,
                                OpBuilder &builder);

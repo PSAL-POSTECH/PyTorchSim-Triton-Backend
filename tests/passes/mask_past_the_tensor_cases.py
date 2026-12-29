@@ -27,7 +27,8 @@ func.func @f(%x: memref<*xf32>, %m: memref<64x128xi1>) {{
       sizes = array<i64: 64, 128>, static_offsets = array<i64: 0, 0>, static_shape = array<i64: 0, 0>,
       static_strides = array<i64: 128, 1>}}> : (!tt.ptr<f32>, index) -> memref<64x128xf32>
   %r = "tts.load"(%t, %z, %m) <{{operandSegmentSizes = array<i32: 1, 0, 0, 1, 1>,
-      static_mask_dims = array<i64: 64, 128>{lows}}}> : (memref<64x128xf32>, f32, memref<64x128xi1>) -> memref<64x128xf32>
+      static_mask_dims = array<i64: {rows}, 128>{lows}}}>
+      : (memref<64x128xf32>, f32, memref<64x128xi1>) -> memref<64x128xf32>
   return
 }}
 """
@@ -38,10 +39,11 @@ def _ends(rows, grid, start=0, low=0):
     lows = f", static_mask_lows = array<i64: {low}, 0>" if low else ""
     with ir.Context() as ctx, ir.Location.unknown():
         ctx.allow_unregistered_dialects = True
-        module = ir.Module.parse(_MOD.format(start=start, lows=lows))
+        module = ir.Module.parse(_MOD.format(start=start, rows=64 - low, lows=lows))
         resolve_masks._rewrite_subviews_into_their_tensors(module, {0: rows * 128}, (grid, 1, 1))
         load = next(o for o in walk(module.operation) if o.name == "tts.load")
-        return list(int_array(load.attributes["static_mask_dims"]))
+        dims = int_array(load.attributes["static_mask_dims"])
+        return [low + dims[0], dims[1]]
 
 
 def a_window_of_one_program_ends_at_the_tensor():

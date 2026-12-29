@@ -10,11 +10,8 @@ SIBLING: tests/cases/mask_2d_cmp_expand.py parses a SINGLE mask. Read it first
 if `dims` and `masks` are not yet distinct in your head.
 
 ONE AXIS IS DESCRIBED BY ONE OF THE TWO, NEVER BOTH, and that invariant is what
-the arms below are really about. MaskAnalysis states it outright when an axis
-takes an i1:
-
-    // Recover dims for unstructured mask dim to allow other dim to be processed.
-    dims[dim] = builder.getIndexAttr(srcType.getShape()[dim]);
+the arms below are really about: an axis that takes an i1 has its whole extent in
+`dims`.
 
 COVERS (4)   lib/AnalysisStructured/MaskAnalysis.cpp
   and-unstructured-vs-full-structured    MaskAnalysis.cpp:404   [load 1]

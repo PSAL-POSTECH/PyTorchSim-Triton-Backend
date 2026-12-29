@@ -123,16 +123,17 @@ def run_time_sized_axes(transfer, dims, lead):
 
 
 def _reaches_waits(value, semaphore, load):
-    """Whether `value` is a constant or sits in a block holding every wait and transfer on `semaphore` outside
-    `load`'s own block, so a barrier there may recompute what `load` ran from it; the semaphore's number is a
-    constant other ops may share."""
+    """Whether `value` is a constant or sits in a block holding every wait on `semaphore` outside `load`'s own block,
+    so a barrier there may recompute what `load` ran from it; ops on other semaphores may read the constant too."""
+    from ..dialect.pytorchsim import WAIT_OPS
     from .ir_utils import const_int
     if const_int(value) is not None:
         return True
     owner = value.owner
     home = owner if hasattr(owner, "operations") else owner.operation.block
-    users = [u.owner.operation for u in semaphore.uses]
-    outside = [o.block for o in users if o.block != load.block and o.name.rsplit(".", 1)[-1] in ("transfer", "wait")]
+    waits = [u.owner.operation for u in semaphore.uses
+             if u.owner.name in WAIT_OPS and u.owner.operation.opview.semaphore == semaphore]
+    outside = [w.block for w in waits if w.block != load.block]
     return not outside or (home != load.block and all(block_within(b, home) for b in outside))
 
 

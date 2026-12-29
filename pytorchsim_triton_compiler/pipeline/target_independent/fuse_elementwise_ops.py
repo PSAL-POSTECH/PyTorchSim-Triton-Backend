@@ -321,6 +321,8 @@ def _producer_into_reduce(red):
     pbody, rbody = prod.regions[0].blocks[0], red.regions[0].blocks[0]
     if list(pbody.arguments[n_in].uses):
         return None                     # the producer reads its own init
+    if not _walks(maps[:n_in], rank - 1):
+        return None                     # nothing left would bound the loop of the reduced dim
     kept = AffineMap.get(rank, 0, [AffineDimExpr.get(d) for d in range(rank - 1)])
     out_ty = RankedTensorType(red.results[0].type)
     with InsertionPoint(red):
@@ -493,12 +495,19 @@ def _dominates(v, op):
     return False
 
 
+def _walks(maps, dim):
+    """One of `maps` has the dim `dim` for an axis, which bounds its loop."""
+    from mlir.ir import AffineDimExpr
+    return any(isinstance(e, AffineDimExpr) and e.position == dim for m in maps for e in m.results)
+
+
 def _after_or_at(user, anchor):
-    """`user`, or the op of `anchor`'s block that holds it, is `anchor` or comes after it."""
-    o = user.operation
-    while o is not None and o.block != anchor.operation.block:
+    """`user`, or the op of `anchor`'s block that holds it, is `anchor` or comes after it; false where no op of that
+    block holds it, as when `anchor` is in an arm and `user` behind the branch."""
+    o, block = user.operation, anchor.operation.block
+    while o.name != "func.func" and o.block != block:
         o = o.parent
-    return o is not None and (o == anchor.operation or anchor.operation.is_before_in_block(o))
+    return o.name != "func.func" and (o == anchor.operation or anchor.operation.is_before_in_block(o))
 
 
 def _is_empty(v):
@@ -635,6 +644,9 @@ def _reduce_reader_into(g):
             if red.operands[1] in list(g.operands)[g_in:]:
                 continue
             gmaps = [AffineMapAttr(m).value for m in ArrayAttr(g.attributes["indexing_maps"])]
+            read_on = [m for m, x in zip(gmaps[g_in:], g.results) if any(op_of(u.owner) != red for u in x.uses)]
+            if not _walks(gmaps[:g_in] + read_on, rank - 1):
+                continue                # nothing left would bound the loop of the reduced dim
             kept = AffineMap.get(rank, 0, [AffineDimExpr.get(d) for d in range(rank - 1)])
             with InsertionPoint(red):
                 new, blk = _generic(

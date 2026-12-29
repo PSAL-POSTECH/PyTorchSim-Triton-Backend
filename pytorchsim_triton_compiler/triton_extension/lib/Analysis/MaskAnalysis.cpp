@@ -66,6 +66,17 @@ LogicalResult MaskState::parse(Value operand, const Location loc,
   }
 }
 
+LogicalResult MaskState::parseMask(Value mask, const Location loc,
+                                   OpBuilder &builder) {
+  if (failed(parse(mask, loc, builder)))
+    return failure();
+  if (scalar && !dims.empty()) {
+    dims[0] = selectOFRs(scalar, dims[0], builder.getIndexAttr(0), loc, builder);
+    scalar = OpFoldResult();
+  }
+  return success();
+}
+
 tensor::ExtractSliceOp MaskState::getExtractSlice(Value source,
                                                   const Location loc,
                                                   OpBuilder &builder) const {
@@ -421,28 +432,6 @@ LogicalResult MaskState::parseAdd(arith::AddIOp addOp, const Location loc,
   return this->addStates(lhsState, rhsState, loc, builder);
 }
 
-// Whether `state` can say anything about dimension `dim`.
-//
-// `parseAnd`'s bool arm below deliberately tolerates a FAILED parse of either
-// side -- an i1 mask is merged element-wise, so one side being unanalysable is
-// not by itself fatal. What it left unsaid is that such a state describes
-// nothing: `isMask()` is false for it (no dims) and its `scalar` is null, so
-// the ternary that picks one of the two reads a null OpFoldResult and
-// `getIntAttr` dereferences it.
-//
-//     PtrAnalysis::rewriteLoadOp -> MaskState::parse -> parseAnd
-//     -> getIntAttr -> OpFoldResultUtils.cpp:23, segfault
-//
-// Measured on DeepSeek-V4-Flash-Base, whose softmax kernel masks with an `and`
-// of a comparison this analysis does not model. Refusing here is the same
-// answer the analysis gives for any mask it cannot describe: the load stays on
-// the unstructured path.
-static bool describesDim(const MaskState &state, unsigned dim) {
-  if (state.isMask())
-    return dim < state.dims.size() && static_cast<bool>(state.dims[dim]);
-  return static_cast<bool>(state.scalar);
-}
-
 static LogicalResult andDigits(MaskState &out, const MaskState &lhs,
                                const MaskState &rhs, ArrayRef<int64_t> shape,
                                OpBuilder &builder);
@@ -450,124 +439,75 @@ static LogicalResult andDigits(MaskState &out, const MaskState &lhs,
 LogicalResult MaskState::parseAnd(arith::AndIOp andOp, const Location loc,
                                   OpBuilder &builder) {
   assert(this->isEmpty());
-  bool isBoolOp = false;
-  unsigned rank = 1;
-  if (auto shapedType = dyn_cast<ShapedType>(andOp.getType())) {
-    isBoolOp = shapedType.getElementType().isInteger(1);
-    rank = shapedType.getRank();
-  }
+  // An `and` of integers is no range.
+  auto andType = dyn_cast<RankedTensorType>(andOp.getType());
+  if (!andType || !andType.getElementType().isInteger(1))
+    return failure();
+  const unsigned rank = andType.getRank();
+  // Both sides or neither: a side that failed has no extents, so what the other one says would stand for both.
   MaskState lhsState(false, allowHalf);
-  LogicalResult lResult = lhsState.parse(andOp.getLhs(), loc, builder);
-  if (failed(lResult) && !isBoolOp) {
+  if (failed(lhsState.parse(andOp.getLhs(), loc, builder)))
     return failure();
-  }
-
   MaskState rhsState(false, allowHalf);
-  LogicalResult rResult = rhsState.parse(andOp.getRhs(), loc, builder);
-  if (failed(rResult) && !isBoolOp) {
+  if (failed(rhsState.parse(andOp.getRhs(), loc, builder)))
     return failure();
-  }
+  // Digits beside a mask along one axis have no form here. Refused ahead of `masks`, which parseExpandDims reads after
+  // a failure too.
   bool anyDigits = lhsState.hasDigits() || rhsState.hasDigits();
-  if (anyDigits && (failed(lResult) || failed(rResult)))
+  if (anyDigits && (!lhsState.getUnstructuredMasks().empty() || !rhsState.getUnstructuredMasks().empty()))
     return failure();
   if (lhsState.half || rhsState.half) {
-    if ((lhsState.half && rhsState.half) || anyDigits || failed(lResult) ||
-        failed(rResult) || !lhsState.isMask() || !rhsState.isMask())
+    if ((lhsState.half && rhsState.half) || anyDigits || !lhsState.isMask() || !rhsState.isMask())
       return failure();
     half = lhsState.half ? lhsState.half : rhsState.half;
     anyDigits = false;
   }
 
-  if (isBoolOp) {
-    if (lhsState.masks.size() != rank) {
-      return failure();
+  if (lhsState.masks.size() != rank || rhsState.masks.size() != rank)
+    return failure();
+  assert(andType.hasStaticShape());
+  // What a box says of axis `dim`, as a mask along it: from its low to its end. Null for the whole axis. It takes the
+  // layout of the mask it stands in for (the and's own), sliced to the axis -- the same layout parseCmp gives the mask
+  // it is and-ed with.
+  auto structuredMaskToUnstructuredMask = [&](const MaskState &state, unsigned dim) -> Value {
+    int64_t size = andType.getDimSize(dim);
+    OpFoldResult low = state.lowAt(dim, builder);
+    OpFoldResult end = state.isMask() ? addOFRs(low, state.dims[dim], loc, builder) : state.scalar;
+    auto laneType =
+        RankedTensorType::get({size}, builder.getI32Type(), triton::axisEncoding(andType.getEncoding(), rank, dim));
+    auto lanes = [&](arith::CmpIPredicate pred, OpFoldResult bound) -> Value {
+      Value lane = triton::MakeRangeOp::create(builder, loc, laneType, 0, size);
+      Value to = ofrToIndexValue(bound, loc, builder);
+      to = arith::IndexCastUIOp::create(builder, loc, builder.getI32Type(), to);
+      to = triton::SplatOp::create(builder, loc, laneType, to);
+      return arith::CmpIOp::create(builder, loc, pred, lane, to);
+    };
+    Value mask;
+    if (getIntAttr(end) != size)
+      mask = lanes(arith::CmpIPredicate::ult, end);
+    if (getIntAttr(low) != 0) {
+      Value from = lanes(arith::CmpIPredicate::uge, low);
+      mask = mask ? Value(arith::AndIOp::create(builder, loc, from, mask)) : from;
     }
-
-    if (lhsState.masks.size() != rhsState.masks.size()) {
-      return failure();
-    }
-
-    // merge the masks.
-    if (lhsState.masks.size() == rhsState.masks.size()) {
-      auto shapedType = cast<ShapedType>(andOp.getType());
-      assert(shapedType.hasStaticShape());
-      for (size_t i = 0; i < lhsState.masks.size(); i++) {
-        Value lhsV = lhsState.masks[i];
-        Value rhsV = rhsState.masks[i];
-        if (!lhsV && !rhsV) {
-          masks.push_back(nullptr);
-        } else {
-          uint32_t size = shapedType.getShape()[i];
-          // The mask rebuilt here takes the layout of the mask it stands in
-          // for (the and's own), sliced to the dim it runs along -- the same
-          // layout parseCmp gives the mask it is and-ed with.
-          auto andType = cast<RankedTensorType>(andOp.getType());
-          auto structuredMaskToUnstructuredMask = [&](MaskState state,
-                                                      unsigned dim,
-                                                      uint32_t size,
-                                                      OpBuilder &builder,
-                                                      Location loc) {
-            OpFoldResult ofr = state.isMask() ? state.dims[dim] : state.scalar;
-            if (auto intV = getIntAttr(ofr)) {
-              if (intV == size) {
-                // Full mask.
-                return Value();
-              }
-            }
-            Attribute enc = triton::axisEncoding(andType.getEncoding(),
-                                                 andType.getRank(), dim);
-            auto targetTensorType =
-                RankedTensorType::get({size}, builder.getI32Type(), enc);
-            Value range = triton::MakeRangeOp::create(builder, loc,
-                                                      targetTensorType, 0, size)
-                              .getResult();
-            Value v = ofrToIndexValue(ofr, loc, builder);
-            v = arith::IndexCastUIOp::create(builder, loc, builder.getI32Type(),
-                                             v)
-                    .getResult();
-            v = triton::SplatOp::create(builder, loc, targetTensorType, v)
-                    .getResult();
-            return arith::CmpIOp::create(builder, loc,
-                                         arith::CmpIPredicate::ult, range, v)
-                .getResult();
-          };
-          if (!lhsV) {
-            if (!describesDim(lhsState, i)) {
-              return failure();
-            }
-            lhsV = structuredMaskToUnstructuredMask(lhsState, i, size, builder,
-                                                    loc);
-          } else if (!rhsV) {
-            if (!describesDim(rhsState, i)) {
-              return failure();
-            }
-            rhsV = structuredMaskToUnstructuredMask(rhsState, i, size, builder,
-                                                    loc);
-          }
-          if (!lhsV) {
-            masks.push_back(rhsV);
-            continue;
-          } else if (!rhsV) {
-            masks.push_back(lhsV);
-            continue;
-          }
-          // And the mask.
-          masks.push_back(arith::AndIOp::create(builder, loc, lhsV, rhsV));
-        }
-      }
-      // Only support one unstructured mask.
-      if (getUnstructuredMasks().size() > 1) {
-        return failure();
-      }
-    }
+    return mask;
+  };
+  for (unsigned i = 0; i < rank; i++) {
+    Value lhsV = lhsState.masks[i], rhsV = rhsState.masks[i];
+    if (lhsV && !rhsV)
+      rhsV = structuredMaskToUnstructuredMask(rhsState, i);
+    else if (rhsV && !lhsV)
+      lhsV = structuredMaskToUnstructuredMask(lhsState, i);
+    masks.push_back(lhsV && rhsV ? Value(arith::AndIOp::create(builder, loc, lhsV, rhsV)) : lhsV ? lhsV : rhsV);
   }
+  // Only support one unstructured mask.
+  if (getUnstructuredMasks().size() > 1)
+    return failure();
 
   if (anyDigits) {
-    auto shape = cast<ShapedType>(andOp.getType()).getShape();
     if (!lhsState.isMask() || !rhsState.isMask() ||
         failed(this->minStates(lhsState, rhsState, loc, builder)))
       return failure();
-    return andDigits(*this, lhsState, rhsState, shape, builder);
+    return andDigits(*this, lhsState, rhsState, andType.getShape(), builder);
   }
   if (!lhsState.isMask() || !rhsState.isMask()) {
     return this->minStateScalar(lhsState, rhsState, loc, builder);
@@ -1159,6 +1099,16 @@ LogicalResult MaskState::parseCmp(arith::CmpIOp cmpOp, const Location loc,
   if (failed(lhsState.parse(lhsValue, loc, builder)))
     return failure();
 
+  // An unsigned `<` is the signed one from 0 on, for a constant bound that is no negative number itself.
+  const bool isUnsigned = !lhsState.scalar && cmpOp.getPredicate() == arith::CmpIPredicate::ult;
+  if (isUnsigned && rhsState.scalar) {
+    unsigned bits = getElementTypeOrSelf(lhsValue.getType()).getIntOrFloatBitWidth();
+    if (auto bound = getConstantIntValue(rhsState.scalar); bound && !llvm::isUIntN(bits - 1, *bound))
+      return failure();
+  }
+  const bool mayBeNegative =
+      isUnsigned && !(lhsState.start && isNonNegativeMultipleOf(lhsState.start, 1));
+
   int32_t cmpDim = lhsState.scalar && rhsState.scalar ? 0 : -1;
   for (int32_t i = 0; i < lhsState.getRank(); i++) {
     auto dimIntAttr = getIntAttr(lhsState.dims[i]);
@@ -1178,7 +1128,7 @@ LogicalResult MaskState::parseCmp(arith::CmpIOp cmpOp, const Location loc,
   // it admitted sge, but its arms bind as (cmpDim != -1) || (slt) || (ult), so
   // a lower bound with no sized axis has always aborted here; refused instead.
   if (cmpDim == -1 && (cmpOp.getPredicate() == arith::CmpIPredicate::sge ||
-                       cmpOp.getPredicate() == arith::CmpIPredicate::sgt)) {
+                       cmpOp.getPredicate() == arith::CmpIPredicate::sgt || mayBeNegative)) {
     LLVM_DEBUG({
       InFlightDiagnostic diag =
           emitRemark(loc, "Unsupported cmpi lower bound with no sized axis");
@@ -1191,6 +1141,14 @@ LogicalResult MaskState::parseCmp(arith::CmpIOp cmpOp, const Location loc,
        cmpOp.getPredicate() == arith::CmpIPredicate::ult) &&
           "Unexpected case where no dimension has size larger than 1");
 
+  // The first lane whose value reaches `bound`, the axis' length where none does.
+  auto firstLaneFrom = [&](OpFoldResult bound) {
+    OpFoldResult start = lhsState.start ? lhsState.start
+                                        : OpFoldResult(builder.getIndexAttr(0));
+    OpFoldResult lo = subOFRs(bound, start, loc, builder);
+    lo = maxOFRs(lo, builder.getIndexAttr(0), loc, builder);
+    return minOFRs(lo, lhsState.dims[cmpDim], loc, builder);
+  };
   OpFoldResult newDim, newLow;
   if (lhsState.scalar) {
     assert(rhsState.scalar && "Unexpected case where rhs is not a scalar");
@@ -1219,9 +1177,17 @@ LogicalResult MaskState::parseCmp(arith::CmpIOp cmpOp, const Location loc,
     //
     // The correct formula is to optionally move `newDim` back to `start` using
     // max(newEnd, start).
-    auto newEnd = minOFRs(lhsState.end, rhsState.scalar, loc, builder);
+    OpFoldResult bound = rhsState.scalar;
+    // A bound that is a negative number at run time is past every index when read unsigned.
+    if (isUnsigned && !isNonNegativeMultipleOf(bound, 1))
+      bound = compareOFRs(bound, builder.getIndexAttr(0), arith::CmpIPredicate::slt, lhsState.end, bound, loc, builder);
+    auto newEnd = minOFRs(lhsState.end, bound, loc, builder);
     newEnd = maxOFRs(newEnd, lhsState.start, loc, builder);
     newDim = subOFRs(newEnd, lhsState.start, loc, builder);
+    if (mayBeNegative) {
+      newLow = firstLaneFrom(builder.getIndexAttr(0));
+      newDim = maxOFRs(subOFRs(newDim, newLow, loc, builder), builder.getIndexAttr(0), loc, builder);
+    }
   } else {
     // A LOWER BOUND ON THE VALUE IS A LOWER BOUND ON THE LANE only after the
     // range's own start is taken out: lane l holds start + l, so `value >= c`
@@ -1239,11 +1205,7 @@ LogicalResult MaskState::parseCmp(arith::CmpIOp cmpOp, const Location loc,
     OpFoldResult bound = rhsState.scalar;
     if (cmpOp.getPredicate() == arith::CmpIPredicate::sgt)
       bound = addOFRs(bound, builder.getIndexAttr(1), loc, builder);
-    OpFoldResult start = lhsState.start ? lhsState.start
-                                        : OpFoldResult(builder.getIndexAttr(0));
-    OpFoldResult lo = subOFRs(bound, start, loc, builder);
-    lo = maxOFRs(lo, builder.getIndexAttr(0), loc, builder);
-    lo = minOFRs(lo, lhsState.dims[cmpDim], loc, builder);
+    OpFoldResult lo = firstLaneFrom(bound);
     // A LOW OF ZERO IS NO LOW, and saying so keeps every mask that folded to
     // always-true spelled exactly as it was before this arm could carry one.
     if (auto c = getConstantIntValue(lo); c && *c == 0) {
@@ -1575,12 +1537,11 @@ LogicalResult MaskState::parseExpandDims(triton::ExpandDimsOp expandDimsOp,
         if (unstructuredMasks.size() > 1) {
           return failure();
         }
-        auto [dim, mask] = unstructuredMasks.front();
-        // Recover dims for unstructured mask dim to allow other dim to be
-        // processed.
-        dims[dim] = builder.getIndexAttr(srcType.getShape()[dim]);
-        if (hasLows())
-          lows[dim] = builder.getIndexAttr(0);
+        // Recover the dims, whole: the one mask is a compare along its axis, all it says, and the compare left none.
+        dims.clear();
+        lows.clear();
+        for (int64_t n : srcType.getShape())
+          dims.push_back(builder.getIndexAttr(n));
       }
       masks.insert(masks.begin() + axis, nullptr);
     }

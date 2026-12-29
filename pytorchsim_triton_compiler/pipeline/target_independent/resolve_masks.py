@@ -7,9 +7,10 @@ import itertools
 import math
 
 from ...contract.stop import Reason, Refusal
+from ...support.indexing_maps import maps_of
 from ...support.ir_utils import (
-    GATHER_MASK, GATHER_OTHER, GATHER_OFF, GATHER_PTR, GS_MASK_SEG, attr_int, const_int, elem_type, funcs, int_array,
-    name_of, op_of, operand_segments, splat, walk, zero_of)
+    GATHER_MASK, GATHER_OTHER, GATHER_OFF, GATHER_PTR, GS_MASK_SEG, attr_int, const_int, elem_bytes, elem_type, funcs,
+    int_array, name_of, op_of, operand_segments, producer, splat, walk, zero_of)
 from ...support.tts_access import (
     GATHER_PTR_OP, KDYN, MAX_WRAP_CHUNKS, Fatal, build_read_masked_offset, build_select, get_base_offset, get_descriptor,
     get_dram_arg, get_dram_strides, get_flat_shape, get_gather_ptr_facts, get_mask_window,
@@ -117,9 +118,10 @@ def _get_ends_known(static, values, grid, least):
 
 def _rewrite_subviews_into_their_tensors(module, arg_numels, grid):
     for func in funcs(module):
+        tensor_args = [a for a in func.operation.regions[0].blocks[0].arguments if is_buffer(a.type)]
         for op in walk(func.operation):
             if name_of(op) == "tts.load" and _has_element_mask(op):
-                _fold_the_argument_into_the_subview(op, arg_numels, grid)
+                _fold_the_argument_into_the_subview(op, arg_numels, tensor_args, grid)
 
 
 def _rewrite_read_masks(module, loc):
@@ -204,7 +206,7 @@ def _has_element_mask(access_op):
     return len(seg) >= 5 and bool(seg[4])
 
 
-def _fold_the_argument_into_the_subview(load_op, arg_numels, grid):
+def _fold_the_argument_into_the_subview(load_op, arg_numels, tensor_args, grid):
     """End the subview of an element-masked load at its tensor's last element, along its outermost moving axis,
     where it starts at one address over the grid; a start that moves with the program is left as it is."""
     from mlir.ir import DenseI64ArrayAttr
@@ -213,41 +215,47 @@ def _fold_the_argument_into_the_subview(load_op, arg_numels, grid):
     if ptr.name != "tts.make_tptr":
         return False
     sizes, strides, offsets, wrap = get_descriptor(ptr)
-    if any(not isinstance(x, int) for x in list(wrap) + list(sizes)) or any(get_steps(ptr)):
+    if (any(not isinstance(x, int) for x in list(wrap) + list(sizes)) or any(get_steps(ptr))
+            or get_flat_shape(ptr) is not None):
         return False
     dstride = get_dram_strides(sizes, strides)
     if any(not isinstance(d, int) or d < 0 for d in dstride):
         return False
-    numel, window = arg_numels.get(_get_argument_index(ptr)), get_mask_window(load_op, sizes)
+    try:
+        numel = _get_argument_numel(ptr, elem_type(load_op.results[0]), arg_numels, tensor_args)
+    except Fatal:
+        return False
+    window = get_mask_window(load_op, sizes)
     base = get_base_offset(ptr)
     starts = [x if isinstance(x, int) else constant_over_grid(x, grid)
               for x in list(offsets) + ([] if base is None else [base])]
     cands = [a for a in range(len(sizes)) if not wrap[a] and dstride[a] > 0 and sizes[a] > 1]
-    if numel is None or None in starts or not cands or any(lo == KDYN for lo, _ in window):
+    if None in starts or not cands or any(lo == KDYN for lo, _ in window):
+        return False
+    lanes = [range(lo, size if hi == KDYN else min(hi, size)) for size, (lo, hi) in zip(sizes, window)]
+    if not all(lanes):
         return False
     axis = max(cands, key=lambda a: dstride[a])
-    first = sum(starts) + sum(lo * d for (lo, _), d, w in zip(window, dstride, wrap) if not w)
+    first = sum(starts[len(sizes):]) + sum(map(_get_least_offset, starts, strides, wrap, lanes))
     low, high = window[axis]
     fits = low + -(-(numel - first) // dstride[axis])
     if first < 0 or not low < fits < high:
         return False
-    ends = list(int_array(load_op.attributes["static_mask_dims"]))
-    ends[axis] = fits
-    load_op.attributes["static_mask_dims"] = DenseI64ArrayAttr.get(ends)
+    dims = list(int_array(load_op.attributes["static_mask_dims"]))
+    dims[axis] = fits - low
+    load_op.attributes["static_mask_dims"] = DenseI64ArrayAttr.get(dims)
     return True
 
 
-def _get_argument_index(ptr_op):
-    blk = op_of(ptr_op).parent
-    while blk is not None and name_of(blk) != "func.func":
-        blk = op_of(blk).parent
-    if blk is None:
-        return None
-    tensors = [a for a in blk.regions[0].blocks[0].arguments if is_buffer(a.type)]
-    try:
-        return get_dram_arg(ptr_op.operands[0], tensors)[1]
-    except Fatal:
-        return None
+def _get_least_offset(start, stride, wrap, lanes):
+    """The least that `lanes` of an axis add to the address; an axis that wraps may reach it in any lane."""
+    return min((start + lane * stride) % wrap if wrap else start + lane * stride for lane in lanes)
+
+
+def _get_argument_numel(ptr_op, elem, arg_numels, tensor_args):
+    """How many elements of type `elem`, the pointer's, fit in the tensor behind it, whose own type may be another."""
+    arg, index = get_dram_arg(ptr_op.operands[0], tensor_args)
+    return arg_numels[index] * elem_bytes(elem_type(arg)) // elem_bytes(elem)
 
 
 def _rewrite_gather(op, loc):
@@ -373,25 +381,25 @@ def _rewrite_store_elem_mask(arg_numels, tensor_args, store_op, loc):
     if get_flat_shape(ptr_op) is not None:
         return False
     sizes, strides, offsets, wrap = get_descriptor(ptr_op)
+    steps, ops = get_steps(ptr_op), list(store_op.operands)
+    value, mask = ops[seg[0]], ops[-1]
     window = get_mask_window(store_op, sizes)
-    wraps = _get_wraps(sizes, strides, wrap, window)
+    wraps = _get_wraps(sizes, strides, wrap, steps, window, _get_varying_axes(mask, {}))
     if wraps is None:
         return False
-    bounds = _get_tile_bounds(sizes, strides, offsets, wrap,
-                          get_base_offset(ptr_op))
-    arg_index = get_dram_arg(ptr_op.operands[0], tensor_args)[1]
-    if bounds is None or not (0 <= bounds[0]
-                              and bounds[1] < arg_numels[arg_index]):
-        return False
-    ops = list(store_op.operands)
+    bounds = _get_tile_bounds(sizes, strides, offsets, wrap, steps, get_base_offset(ptr_op))
     subview = ops[seg[0] + seg[1]:seg[0] + seg[1] + seg[2] + seg[3]]
-    value, mask = ops[seg[0]], ops[-1]
+    numel = _get_argument_numel(ptr_op, elem_type(value), arg_numels, tensor_args)
+    if bounds is None or not (0 <= bounds[0] and bounds[1] < numel):
+        return False
     with InsertionPoint(store_op):
         for one_wrap in wraps:
             keep = {n: store_op.attributes[n] for n in _MASK_SUBVIEW if n in store_op.attributes}
             if one_wrap:
-                keep = {"static_mask_dims": _get_wrap_attr(store_op, "static_mask_dims", sizes, one_wrap, 1),
-                        "static_mask_lows": _get_wrap_attr(store_op, "static_mask_lows", sizes, one_wrap, 0)}
+                keep = {"static_mask_dims": _get_wrap_attr(store_op, "static_mask_dims", sizes,
+                                                           {d: high - low for d, (low, high) in one_wrap.items()}),
+                        "static_mask_lows": _get_wrap_attr(store_op, "static_mask_lows", [0] * len(sizes),
+                                                           {d: low for d, (low, _) in one_wrap.items()})}
             held = Operation.create(
                 "tts.load", results=[value.type], operands=ops[:seg[0]] + subview,
                 attributes=dict({"operandSegmentSizes": DenseI32ArrayAttr.get(
@@ -405,10 +413,31 @@ def _rewrite_store_elem_mask(arg_numels, tensor_args, store_op, loc):
     return True
 
 
-def _get_wraps(sizes, strides, wrap, window):
-    """Each repeating axis (stride 0, or a wrap of period W/gcd(W, stride) shorter than its window) split
-    into one-period wraps, one subview per combination in program order; [{}] when nothing repeats. None
-    where the wraps are runtime, too many, or a wrap still shares an address."""
+def _get_varying_axes(tile, known):
+    """The axes along which the elements of `tile` may differ. A linalg.generic's do along those its body reads the
+    index of, or an input that differs along them; a fill's do nowhere. `known`: the answers so far, by the tile."""
+    from mlir.ir import ShapedType
+    if tile in known:
+        return known[tile]
+    op, axes = producer(tile), {d for d, n in enumerate(ShapedType(tile.type).shape) if n != 1}
+    if op is not None and op.name == "linalg.fill":
+        axes = set()
+    elif op is not None and op.name == "linalg.generic" and len(op.results) == 1:
+        maps = maps_of(op)
+        dims = {attr_int(o, "dim") for o in walk(op) if o.name == "linalg.index"}
+        for v, of, read in zip(op.operands, maps, op.regions[0].blocks[0].arguments):
+            if len(list(read.uses)):
+                dims |= {of[d] for d in _get_varying_axes(v, known)}
+        if None not in dims:
+            axes = {d for d in axes if maps[-1][d] is None or maps[-1][d] in dims}
+    known[tile] = axes
+    return axes
+
+
+def _get_wraps(sizes, strides, wrap, steps, window, varying):
+    """Each axis of `varying`, those the mask differs along, that repeats an address (stride 0, a step, or a wrap of
+    period W/gcd(W, stride) shorter than its window) split into one-period wraps, one subview per combination in program
+    order; [{}] when nothing repeats. None where the wraps are runtime, too many, or a wrap still shares an address."""
     runs, spans = [], []
     for d, n in enumerate(sizes):
         st = const_int(strides[d])
@@ -418,8 +447,13 @@ def _get_wraps(sizes, strides, wrap, window):
             return None
         dyn = KDYN in window[d]
         lo, hi = (0, n) if dyn else (max(window[d][0], 0), min(window[d][1], n))
-        period = (W // math.gcd(W, abs(st)) if st else 1) if W else (1 if st == 0 else n + 1)
-        if hi - lo > period:
+        if st == 0 or (steps[d] and d in varying):
+            period = 1
+        elif steps[d]:
+            period = (hi - 1) // steps[d] - lo // steps[d] + 1
+        else:
+            period = W // math.gcd(W, abs(st)) if W else n + 1
+        if hi - lo > period and d in varying:
             if dyn:
                 return None
             runs.append((d, [(a, min(a + period, hi)) for a in range(lo, hi, period)]))
@@ -442,16 +476,16 @@ def _get_wraps(sizes, strides, wrap, window):
             for combo in itertools.product(*[c for _, c in runs])]
 
 
-def _get_wrap_attr(access_op, attr, sizes, one_wrap, end):
-    """`attr` with the wrap's axes replaced by its (low, high)[`end`]; the others keep what the access said."""
+def _get_wrap_attr(access_op, attr, whole, of_wrap):
+    """`attr` with the wrap's axes as `of_wrap` says them; the others keep what the access said, or `whole`."""
     from mlir.ir import DenseI64ArrayAttr
     old = int_array(access_op.attributes[attr]) if attr in access_op.attributes else []
-    if len(old) != len(sizes):
-        old = list(sizes) if end else [0] * len(sizes)
-    return DenseI64ArrayAttr.get([one_wrap[d][end] if d in one_wrap else v for d, v in enumerate(old)])
+    if len(old) != len(whole):
+        old = whole
+    return DenseI64ArrayAttr.get([of_wrap.get(d, v) for d, v in enumerate(old)])
 
 
-def _get_tile_bounds(sizes, strides, offsets, wrap, base):
+def _get_tile_bounds(sizes, strides, offsets, wrap, steps, base):
     lo = hi = 0
     if base is not None:
         o = const_int(base)
@@ -474,7 +508,7 @@ def _get_tile_bounds(sizes, strides, offsets, wrap, base):
             return None
         lo += off
         hi += off
-        span = (n - 1) * st
+        span = (n - 1) // (steps[d] or 1) * st
         hi += span if span >= 0 else 0
         lo += span if span < 0 else 0
     return lo, hi
@@ -515,18 +549,14 @@ def _get_wraps_past_the_mask(access_op, sizes, strides, offsets, wrap, wdims):
     wider than H * D)."""
     if "static_mask_dims" not in access_op.attributes:
         return set()
-    hi = int_array(access_op.attributes["static_mask_dims"])
-    lo = (int_array(access_op.attributes["static_mask_lows"])
-          if "static_mask_lows" in access_op.attributes else [0] * len(hi))
-    if len(hi) != len(sizes) or len(lo) != len(sizes):
-        return set()
-    past = set()
+    window, past = get_mask_window(access_op, sizes), set()
     for d in wdims:
         n, st = const_int(sizes[d]), const_int(strides[d])
         W, o = const_int(wrap[d]), const_int(offsets[d])
-        if None in (n, st, W, o) or W <= 0 or st < 0 or KDYN in (lo[d], hi[d]):
+        low, high = window[d]
+        if None in (n, st, W, o) or W <= 0 or st < 0 or KDYN in (low, high):
             continue
-        first, last = max(lo[d], 0), min(hi[d], n) - 1
+        first, last = max(low, 0), min(high, n) - 1
         if first <= last and 0 <= o + first * st and o + last * st < W:
             past.add(d)
     return past

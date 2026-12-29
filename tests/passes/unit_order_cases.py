@@ -10,8 +10,9 @@ from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
-from pytorchsim_triton_compiler.contract import machine  # noqa: E402
+from pytorchsim_triton_compiler.contract import machine, target  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import schedule_unit_instructions  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu.generic_sched import order, scheduler  # noqa: E402
 from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
@@ -116,6 +117,40 @@ def a_loop_s_last_transfer_is_in_flight_behind_it_and_at_its_next_trip():
     assert g.keeps("w", "write")
 
 
+def a_wait_for_what_began_before_the_block_is_behind_none_of_its_ops():
+    """Breaks if such a wait stays behind an op of the block that touches what its transfer does, or if it stands for
+    that op: one behind both then no longer keeps its order with it."""
+    g = _Order(loop="affine.for %i = 0 to 4 {\n" + "\n".join((
+        _write("%a", "%c16"), _wait("%a"), _read("r", "%a", "%c16"), _transfer("%a", "%c0"))) + "\n}",
+        inside=("part", "w", "read", "t"))
+    assert not g.keeps("part", "w") and g.keeps("w", "read") and g.keeps("part", "read")
+
+
+def _each(k, buffer, *made):
+    """A loop over `buffer`, 16 elements a trip: %p`k` is `made` from %r`k`, what it reads, and written over that."""
+    at = f"{buffer}[%j{k}]"
+    return "\n".join((f"affine.for %j{k} = 0 to 64 step 16 {{",
+                      f"%r{k} = vector.transfer_read {at}, %z {{in_bounds = [true]}} : {BUF}, vector<16xf32>", *made,
+                      f"vector.transfer_write %p{k}, {at} {{in_bounds = [true]}} : vector<16xf32>, {BUF}", "}"))
+
+
+def a_load_starts_ahead_with_the_wait_for_the_last_trip_s_store():
+    """Breaks if, on the v6e, whose EUP the first loop needs, the load of a tile the last trip stores starts behind the
+    wait for the trip's other load: a round trip to the DRAM later."""
+    body = (_transfer("%b", "%c0", "%c16"), _wait("%b", "%c16"),
+            _each(1, "%b", '"pytorchsim_tpu.eup.push"(%r1) {fn = "tanh"} : (vector<16xf32>) -> ()',
+                  '%p1 = "pytorchsim_tpu.eup.pop"() : () -> vector<16xf32>'),
+            _wait("%a", "%c0"), _transfer("%a", "%c0"), _wait("%a"),
+            _each(2, "%a", "%p2 = arith.addf %r2, %r2 : vector<16xf32>"),
+            _transfer("%a", "%c64", "%c0", "store"))
+    m = ir.Module.parse("\n".join((f"func.func @k(%d: {DRAM}, %n: index) {{\n{HEAD}affine.for %i = 0 to %n {{", *body,
+                                   "}", _wait("%a", "%c0"), "return\n}")))
+    schedule_unit_instructions.schedule(m, target.load("tpuv6e"))
+    names = [o.name for o in walk(m.operation)]
+    ahead = names[:names.index("vector.transfer_read")]
+    assert ahead.count("pytorchsim.transfer") == 2, ahead
+
+
 def a_negative_stride_reaches_below_the_offset():
     """Breaks if a transfer's bytes are read off its stride's magnitude: from 128 down it moves 65 to 128."""
     g = _Order(t=_transfer("%a", "%c128", stride=-1), w=_wait("%a"), within=_write("%d", "%c64", DRAM),
@@ -170,6 +205,8 @@ def a_scalable_vector_reaches_past_its_least_length():
 CASES = [a_load_s_wait_holds_what_the_load_touches_and_nothing_else, a_store_in_flight_is_read_from_and_not_written,
          a_wait_takes_every_transfer_since_the_wait_before_it,
          a_loop_s_last_transfer_is_in_flight_behind_it_and_at_its_next_trip,
+         a_wait_for_what_began_before_the_block_is_behind_none_of_its_ops,
+         a_load_starts_ahead_with_the_wait_for_the_last_trip_s_store,
          a_negative_stride_reaches_below_the_offset, a_semaphore_of_no_constant_may_be_any,
          an_op_of_unknown_effects_is_passed_by_values_alone,
          an_undeclared_unit_op_that_states_it_touches_nothing_is_a_value, an_asm_s_constraints_are_read_beside_its_flag,

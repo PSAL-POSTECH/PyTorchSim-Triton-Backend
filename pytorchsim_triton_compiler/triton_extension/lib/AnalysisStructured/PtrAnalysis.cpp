@@ -2284,16 +2284,33 @@ static void carryThroughDiv(llvm::DenseMap<Value, int64_t> &bound,
 }
 
 // Every value `op` carries `value` into, or nullopt if it cannot be crossed.
-// scf.for binds init operands[3+j], block args[1+j] and results[j] at one j;
-// any other region is crossed only when it holds no access of its own.
+// scf.for binds init operands[3+j], block args[1+j] and results[j] at one j, and
+// its yield's operands[j] to the same two; a branch's yield binds results[j]. A
+// loop's bound is read by the loop itself. Any other region is crossed only when
+// it holds no access of its own.
 static std::optional<SmallVector<Value>> forwardsInto(Operation *op,
                                                       Value value) {
   SmallVector<Value> out;
   if (auto forOp = dyn_cast<scf::ForOp>(op)) {
+    if (llvm::is_contained(op->getOperands().take_front(forOp.getNumControlOperands()), value))
+      return std::nullopt;
     for (auto [j, init] : llvm::enumerate(forOp.getInitArgs()))
       if (init == value) {
         out.push_back(forOp.getRegionIterArgs()[j]);
         out.push_back(forOp.getResult(j));
+      }
+    return out;
+  }
+  if (op->hasTrait<OpTrait::IsTerminator>()) {
+    Operation *parent = op->getParentOp();
+    auto forOp = dyn_cast<scf::ForOp>(parent);
+    if (!forOp && !isa<scf::IfOp>(parent))
+      return std::nullopt;
+    for (auto [j, handedOn] : llvm::enumerate(op->getOperands()))
+      if (handedOn == value) {
+        if (forOp)
+          out.push_back(forOp.getRegionIterArgs()[j]);
+        out.push_back(parent->getResult(j));
       }
     return out;
   }
@@ -4171,7 +4188,7 @@ void PtrAnalysis::noteUnsplittableAxes(triton::AddPtrOp op) {
     mlir::triton::MaskState mstate(useUnsafeMaskForRun);
     // A MASK NOBODY CAN READ CONSTRAINS NOTHING HERE because the access is
     // refused on it anyway; one that is not a box leaves no grain at all.
-    if (mstate.parse(mask, op.getLoc(), scratchBuilder).failed())
+    if (mstate.parseMask(mask, op.getLoc(), scratchBuilder).failed())
       continue;
     for (uint64_t i = 0; i < maskGrain.size(); i++) {
       if (!mstate.getUnstructuredMasks().empty() || i >= mstate.dims.size()) {
@@ -5229,7 +5246,7 @@ LogicalResult PtrAnalysis::rewriteLoadOp(triton::LoadOp op,
   // are moving.
   if (mask) {
     bool carry = canCarryUnparsedMask(ptr, mask, op.getType());
-    bool parsed = !wholeMask && mstate.parse(mask, loc, builder).succeeded();
+    bool parsed = !wholeMask && mstate.parseMask(mask, loc, builder).succeeded();
     bool partial = false;
     if (!parsed && !wholeMask && carry) {
       auto valueTy = dyn_cast<RankedTensorType>(op.getType());
@@ -5501,7 +5518,7 @@ LogicalResult PtrAnalysis::rewriteStoreOp(triton::StoreOp op,
   // are moving.
   if (mask) {
     bool carry = canCarryUnparsedMask(ptr, mask, val.getType());
-    bool parsed = !wholeMask && mstate.parse(mask, loc, builder).succeeded();
+    bool parsed = !wholeMask && mstate.parseMask(mask, loc, builder).succeeded();
     if (!parsed && !wholeMask && carry) {
       auto valueTy = dyn_cast<RankedTensorType>(val.getType());
       Value box = valueTy ? findBoxConjunct(mask, useUnsafeMask, loc, builder, valueTy.getShape(), false)
