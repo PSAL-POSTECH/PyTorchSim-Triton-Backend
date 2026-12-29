@@ -194,6 +194,7 @@ def main():
     ap.add_argument("--attention", default=os.path.join(HERE, "tpu_v6e_attention_torchxla.csv"))
     ap.add_argument("--rpa3", default=os.path.join(HERE, "tpu_v6e_rpa3_kv.csv"))
     ap.add_argument("--rpa3-prefill", default=os.path.join(HERE, "tpu_v6e_rpa3_prefill.csv"))
+    ap.add_argument("--rpa3-decode", default=os.path.join(HERE, "tpu_v6e_rpa3_decode.csv"))
     ap.add_argument("--device", default=os.path.join(os.path.dirname(HERE), "gemm", "tpu_v6e.yaml"))
     ap.add_argument("--commit", default="unknown")
     ap.add_argument("--commit-url")
@@ -208,7 +209,7 @@ def main():
         results = json.load(fh)
     with open(args.device) as fh:
         device = yaml.safe_load(fh)
-    real = measured(args.attention, args.rpa3, args.rpa3_prefill)
+    real = measured(args.attention, args.rpa3, args.rpa3_prefill, args.rpa3_decode)
     rows = join_rows(args.shapes, real, results)
     gemm_report().attach_baseline(rows, args.baseline, ("kind", "Hq", "Hkv", "S"))
     chips = count_chips(rows)

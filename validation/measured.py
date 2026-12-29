@@ -49,6 +49,8 @@ RPA3_TOKENS = 128 * 1024
 #: The same kernel's prefill step from an empty cache, at Llama-3.1-70B's heads: the archive's run and the copy here.
 RPA3_PREFILL_RUN = "v6e/layer/llama3_layer/2026-12-23_jax_vllm"
 RPA3_PREFILL = (f"runs/{RPA3_PREFILL_RUN}/rows.jsonl", "attention/tpu_v6e_rpa3_prefill.csv")
+#: That run's decode step, over a cache of as many tokens: the copy here.
+RPA3_DECODE = (RPA3_PREFILL[0], "attention/tpu_v6e_rpa3_decode.csv")
 
 
 def rpa3_rows(path):
@@ -72,21 +74,25 @@ def rpa3_rows(path):
     return rows
 
 
-def rpa3_prefill_rows(path):
-    """The attention report's rows of the prefill run at `path`: one prompt of S tokens, the time its attention kernel's
-    (the RPAm op, median of the steps), not the module's, which also copies its operands' layouts."""
+def rpa3_step_rows(path, step):
+    """The attention report's rows of the run at `path`, its prefill of a prompt of S tokens or its decode of one token
+    over S: the time is the attention kernel's (the RPAm or RPAd op, median of the steps), not the module's, which also
+    copies its operands' layouts."""
     with open(path) as fh:
         points = [json.loads(line) for line in fh]
     rows, hq, hkv, d = [], 64, 8, 128
     for p in points:
-        if not p["point"].startswith("attn:70b:prefill:"):
+        if not p["point"].startswith(f"attn:70b:{step}:"):
             continue
         S = int(p["point"].split(":")[3])
-        op, us = next((o, v[1]) for o, v in p["ops_us"].items() if o.startswith("RPAm"))
+        op, us = next((o, v[1]) for o, v in p["ops_us"].items() if o.startswith({"prefill": "RPAm", "decode": "RPAd"}[step]))
+        kind, flops, size = {
+            "prefill": ("rpa3_bf16_prefill", 4 * hq * d * S * (S + 1) // 2, 2 * d * S * (2 * hq + 2 * hkv)),
+            "decode": ("rpa3_bf16_1seq", 4 * hq * d * S, 2 * d * (2 * hq + 2 * hkv * S))}[step]
         rows.append({"device": "v6e", "framework": "pallas", "op": "attention", "run_id": RPA3_PREFILL_RUN,
-                     "dtype_in": "bf16", "dtype_out": "bf16", "kind": "rpa3_bf16_prefill", "Hq": hq, "Hkv": hkv,
+                     "dtype_in": "bf16", "dtype_out": "bf16", "kind": kind, "Hq": hq, "Hkv": hkv,
                      "S": S, "latency_ns": round(us * 1000), "kernel": op, "kernel_us": us, "step_us": p["median_us"],
-                     "flops": 4 * hq * d * S * (S + 1) // 2, "bytes": 2 * d * S * (2 * hq + 2 * hkv),
+                     "flops": flops, "bytes": size,
                      "status": p["status"], "trace": p["trace"]})
     return sorted(rows, key=lambda r: r["S"])
 
@@ -100,7 +106,8 @@ def copy_archive(archive):
             rows = [dict(r, archive_repo=ARCHIVE_REPO, archive_commit=commit) for r in rd if keep(r)]
             cols = rd.fieldnames + ["archive_repo", "archive_commit"]
         write(rows, cols, src, commit, dst)
-    for (src, dst), read in ((RPA3, rpa3_rows), (RPA3_PREFILL, rpa3_prefill_rows)):
+    for (src, dst), read in ((RPA3, rpa3_rows), (RPA3_PREFILL, lambda p: rpa3_step_rows(p, "prefill")),
+                             (RPA3_DECODE, lambda p: rpa3_step_rows(p, "decode"))):
         rows = [dict(r, archive_repo=ARCHIVE_REPO, archive_commit=commit) for r in read(os.path.join(archive, src))]
         write(rows, list(rows[0]), src, commit, dst)
 
