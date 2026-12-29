@@ -425,6 +425,30 @@ def a_divide_and_a_root_stay_on_a_machine_that_does_not_say():
     assert svs.PUSH not in names and "arith.divf" in names and "math.sqrt" in names, names
 
 
+def one_over_a_root_uses_rsqrt_directly():
+    """Reconstructing the root and taking its reciprocal can change a group norm's bf16 output."""
+    with ir.Context() as ctx, ir.Location.unknown():
+        ctx.allow_unregistered_dialects = True
+        m = ir.Module.parse('''module { func.func @f(%x: vector<16xf32>, %y: vector<16xf32>)
+    -> (vector<16xf32>, vector<16xf32>, vector<16xf32>) {
+  %one = arith.constant dense<1.0> : vector<16xf32>
+  %root = math.sqrt %x : vector<16xf32>
+  %inv = arith.divf %one, %root : vector<16xf32>
+  %shared = math.sqrt %y : vector<16xf32>
+  %other = arith.divf %one, %shared : vector<16xf32>
+  return %inv, %other, %shared : vector<16xf32>, vector<16xf32>, vector<16xf32>
+} }''')
+        machine = _Machine({svs.QUEUE_KEY: 16, svs.LATENCY_KEY: 10, lower_divide.FP_DIVIDE_KEY: 0})
+        lower_divide.run(m, subtarget=machine)
+        assert m.operation.verify()
+        ops = list(walk(m.operation))
+        pushed = [ir.StringAttr(o.attributes[lvf.EUP_FUNCTION]).value for o in ops if o.name == svs.PUSH]
+        assert set(pushed) == {"rsqrt"}, pushed
+        inv, other, shared = next(o for o in ops if o.name == "func.return").operands
+        assert producer(inv).name == producer(other).name == svs.POP, m
+        assert producer(shared).name == "arith.select" and sum(o.name == "arith.mulf" for o in ops) == 1, m
+
+
 def _exp_of_a_difference(b_in_loop):
     """The ops' names after lowering exp(a - b) in a loop, b made outside it or (`b_in_loop`) in each trip."""
     with ir.Context() as ctx, ir.Location.unknown():
@@ -510,6 +534,7 @@ def a_read_of_what_a_trip_stored_stays_after_the_store():
 CASES = [an_exp_goes_to_the_eup_on_a_machine_that_states_it,
          a_divide_and_a_root_go_to_the_eup_on_a_machine_that_has_none,
          a_divide_and_a_root_stay_on_a_machine_that_does_not_say,
+         one_over_a_root_uses_rsqrt_directly,
          an_exp_of_a_difference_the_loop_does_not_make_is_one_fma_and_no_subtraction,
          an_exp_of_a_difference_the_loop_makes_keeps_the_subtraction_and_the_product,
          an_exp_stays_on_vcix_v_iv_on_a_machine_that_does_not_and_says_why,

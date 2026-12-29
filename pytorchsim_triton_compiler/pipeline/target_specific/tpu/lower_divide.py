@@ -1,6 +1,7 @@
 """lower_divide: the f32 divides and square roots of a machine whose vector unit has neither (FP_DIVIDE_KEY 0) on its
 EUP, which computes 1 / x and 1 / sqrt(x) (lower_math.push_and_pop): a / b is a * (1 / b), sqrt(x) is x * (1 / sqrt(x))
-with an infinity and a zero kept as they are. The quotient is within an ulp of a / b where b and 1 / b are normal,
+with an infinity and a zero kept as they are. A source 1 / sqrt(x) uses the EUP's rsqrt directly.
+The quotient is within an ulp of a / b where b and 1 / b are normal,
 not the nearest float to it: floor(a / b) of an exact multiple can be one less. A
 lane value's broadcast is computed of the lane value, and what a loop does not change before the loop. It runs ahead
 of lower_lane_broadcast, which leaves no such broadcast to be seen. An f64 or f16 one, and a scalar one, stay the core's."""
@@ -112,6 +113,20 @@ def _quotient(op, made):
         return arith.MulFOp(a, inverse).result
 
 
+def _fold_rsqrt(op):
+    """Use the native 1 / sqrt(x) before expanding sqrt to x * rsqrt(x) would introduce extra rounding."""
+    from mlir.dialects.math import RsqrtOp
+    from mlir.ir import InsertionPoint
+    root = producer(op.operands[1])
+    if root is None or root.name != "math.sqrt" or _splat(op.operands[0]) != 1.0:
+        return op
+    with InsertionPoint(op):
+        inv = RsqrtOp(root.operands[0])
+    op.results[0].replace_all_uses_with(inv.result)
+    op.erase()
+    return inv.operation
+
+
 def run(module, *, subtarget, **_):
     """Every f32 vector divide, square root and reciprocal square root on the EUP, on a machine whose vector unit has
     none."""
@@ -122,8 +137,12 @@ def run(module, *, subtarget, **_):
     if ops and eup_registers(subtarget) is None:
         raise MathUnlowered(f"{ops[0].name} on {subtarget.name}: its vector unit has none ({FP_DIVIDE_KEY} 0), and it "
                             f"states no EUP ({QUEUE_KEY}, {LATENCY_KEY}) to compute it")
+    ops = [_fold_rsqrt(op) if op.name == "arith.divf" else op for op in ops]
     made = {}
     for op in ops:
+        if op.name == "math.sqrt" and not list(op.results[0].uses):
+            op.erase()
+            continue
         new = _quotient(op, made) if op.name == "arith.divf" else \
             _function_of(op.name.split(".")[1], op.operands[0], op, made)
         op.results[0].replace_all_uses_with(new)
