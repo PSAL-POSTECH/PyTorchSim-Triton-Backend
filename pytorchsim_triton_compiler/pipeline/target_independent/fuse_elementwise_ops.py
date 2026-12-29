@@ -955,8 +955,8 @@ def _has_contiguous_access(op):
 
 
 def _fuse_reduction_consumer(g):
-    """Fuses into the producer `g` a linalg.reduce over the trailing dims of one of its results, if all other users
-    of `g` follow it: one generic at the reduce, with the outputs of `g` and the reduction's."""
+    """Fuses into the producer `g` a linalg.reduce over the trailing dims of one of its results whose init can be
+    computed before `g`: one generic in the place of `g`, with the outputs of `g` and the reduction's."""
     from mlir.dialects import linalg
     from mlir.ir import AffineDimExpr, AffineMap, AffineMapAttr, ArrayAttr, Attribute, InsertionPoint
     rank = rank_of(g.results[0])
@@ -965,7 +965,13 @@ def _fuse_reduction_consumer(g):
             last = _count_trailing_reduced_dims(red) if name_of(red) == "linalg.reduce" and red.operands[0] == r else 0
             if not last:
                 continue
-            if not all(_is_at_or_after(op_of(u.owner), red) for x in g.results for u in x.uses):
+            if red.block != g.block:
+                continue
+            ops = [o.operation for o in g.block.operations]
+            between = ops[ops.index(g) + 1:ops.index(red)]
+            init_slice = _get_backward_slice(red, set(between))
+            if any(not o.name.startswith(_SPECULATABLE) or g in [producer_op(v) for v in _get_used_values(o)]
+                   for o in init_slice):
                 continue
             g_in = len(g.operands) - len(g.results)
             if red.operands[1] in list(g.operands)[g_in:]:
@@ -975,7 +981,9 @@ def _fuse_reduction_consumer(g):
             if not _are_dims_bounded(gmaps[:g_in] + read_on, range(rank - last, rank)):
                 continue                # nothing left would bound the loop of a reduced dim
             kept = AffineMap.get(rank, 0, [AffineDimExpr.get(d) for d in range(rank - last)])
-            with InsertionPoint(red):
+            for o in [o for o in between if o in init_slice]:
+                o.move_before(g)
+            with InsertionPoint(g):
                 new, blk = _generic(
                     list(g.operands)[:g_in], list(g.operands)[g_in:] + [red.operands[1]],
                     gmaps + [kept],
