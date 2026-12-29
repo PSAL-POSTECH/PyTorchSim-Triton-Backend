@@ -22,15 +22,14 @@ FORBIDS = (GatherOp.OPERATION_NAME,)
 MARKERS = FORBIDS
 
 
-def run(module, *, subtarget, lmul=None, **_):
-    """Every gather lowered where it stands, a push or a pop a group of `lmul` registers at most."""
-    from ....contract.machine import ISA_MAX_LMUL
+def run(module, *, subtarget, **_):
+    """Every gather lowered where it stands: along the lanes a push or a pop a register at most, in a lane's bank on the
+    register group that holds the row an index reaches over."""
     queue = int(subtarget.cp[QUEUE_KEY]) if QUEUE_KEY in subtarget.cp else None
-    lmul = ISA_MAX_LMUL if lmul is None else lmul
     groups = _gather_groups(module)
     cap = output_entries(subtarget) if groups else None
     for group in groups:
-        _lower_gather(group, subtarget.vector_lanes, subtarget.vlen_bits, cap, queue, lmul)
+        _lower_gather(group, subtarget.vector_lanes, subtarget.vlen_bits, cap, queue)
     return module
 
 
@@ -122,9 +121,9 @@ def _consumer_rows(group, rows_per_lane):
     return loop, loads, stored, step, ivs
 
 
-def _lower_gather(group, lanes, vlen, cap, queue=None, lmul=1):
+def _lower_gather(group, lanes, vlen, cap, queue=None):
     """Gathers on buffers that share one index (_gather_groups). Along the lane axis (axis 0 of the
-    banks): each register group of rows, the index rows set once as the pattern (xlu_set_pattern),
+    banks): each register of rows, the index rows set once as the pattern (xlu_set_pattern),
     every gather's source rows pushed with the shuffle before ARBITRARY, every push before the first
     pop, each pop into its destination's rows -- lane l of row r takes lane index[l, r] of source row
     r, as the v6e's vset.pattern + a vperm per register. When the next loop reads the destinations a
@@ -135,11 +134,12 @@ def _lower_gather(group, lanes, vlen, cap, queue=None, lmul=1):
     before the next is pushed, and no consumer pops them. An axis longer than the lanes is refused: an
     index along it may name an element of another row."""
     from mlir.dialects import arith
+    from ....contract.machine import ISA_MAX_LMUL
     op = group[0]
     index = op.operands[1]
     axis = ir.IntegerAttr(op.attributes["axis"]).value
     if axis != 0:
-        return lower_gather_in_bank(op, lanes, vlen, lmul)
+        return lower_gather_in_bank(op, lanes, vlen, ISA_MAX_LMUL)
     for g in group:
         bits = elem_bits(ir.MemRefType(g.operands[0].type).element_type)
         if not crossings_of(bits)[0]:
@@ -152,8 +152,8 @@ def _lower_gather(group, lanes, vlen, cap, queue=None, lmul=1):
         return refuse("gather", op, "its sources, index and destinations are not one bank shape")
     i64, i32 = ir.IntegerType.get_signless(64), ir.IntegerType.get_signless(32)
     ielt = ir.MemRefType(index.type).element_type
-    w = min([rows_per_lane, lmul * vlen // 64] + [lmul * vlen // register_bits(ir.MemRefType(g.operands[0].type).element_type)
-                                          for g in group])
+    w = min([rows_per_lane, vlen // 64] + [vlen // register_bits(ir.MemRefType(g.operands[0].type).element_type)
+                                           for g in group])
     # The elements a row of every member pushes: a push of each word of the element.
     per_row = sum(crossings_of(elem_bits(ir.MemRefType(g.operands[0].type).element_type))[0] for g in group)
     consumer = _consumer_rows(group, rows_per_lane) if queue is not None and rows_per_lane * per_row <= cap else None

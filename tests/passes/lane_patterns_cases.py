@@ -226,7 +226,7 @@ def _legalized(text):
     ctx.allow_unregistered_dialects = True
     with ctx, ir.Location.unknown():
         m = ir.Module.parse(text)
-        legalize_vectors.run(m, lanes=T.vector_lanes, vlen=T.vlen_bits, lmul=8)
+        legalize_vectors.run(m, lanes=T.vector_lanes, vlen=T.vlen_bits)
         assert m.operation.verify()
         return str(m), _count(m, vector.ReductionOp)
 
@@ -285,7 +285,7 @@ def a_kind_with_no_rvv_reduction_keeps_the_halving_tree():
         comb = COMBINER[COMBINE[kind][0 if elem[0] in "fb" else 1]]
         m = _parsed(_row(kind, elem))
         with m.context, ir.Location.unknown():
-            legalize_vectors.run(m, lanes=T.vector_lanes, vlen=T.vlen_bits, lmul=8)
+            legalize_vectors.run(m, lanes=T.vector_lanes, vlen=T.vlen_bits)
             lower_reduction.run(m, subtarget=T)
             assert m.operation.verify()
             assert _count(m, vector.ReductionOp) == 0, (kind, elem, m)

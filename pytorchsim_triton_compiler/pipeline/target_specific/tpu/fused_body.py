@@ -1,17 +1,14 @@
 """The body of a pytorchsim.fused_dot on the rows the matrix unit pops (tpu-lower-dot), one vector register an
-instruction: a value of 32-bit elements is two vectors where one of 16-bit elements is one, and a cast between bf16
-and f32 is the unit's unpack or pack."""
+instruction (register_parts)."""
 import mlir.ir as ir
 
 from ....support.bank_layout import bank_layout, bank_view
-from ....support.ir_utils import attrs_of, const_index, elem_bits, name_of, operand_segments, producer, transfer_read
+from ....support.ir_utils import attrs_of, const_index, name_of, operand_segments, producer, transfer_read
 from ....support.ir_utils import transfer_write, zero_of
 from ....support.matmul import ArrayRefusal
 from ....support.vector_loops import REDUCE_KIND, build_slice, build_two_shuffle, get_identity
 from . import pack as lib_pack
-from .pytorchsim_tpu import MiscPackOp, MiscUnpackHiOp, MiscUnpackLoOp
-
-_CASTS = ("arith.extf", "arith.truncf")
+from .register_parts import INDEX_CASTS, build_in_parts, build_steps, count_parts, get_element, is_bf16_cast
 
 
 class Row:
@@ -25,8 +22,9 @@ class FusedBody:
     """The body of `op`, its operands viewed at the insertion point; `rows` rows of the product at a time, in vectors
     of the size of `word`, the product's `c` as its pops are added into it."""
 
-    def __init__(self, op, lanes, rows, word, vl):
-        self.op, self.rows, self.word, self.vl = op, rows, word, vl
+    def __init__(self, op, lanes, rows, word):
+        self.op, self.rows, self.word = op, rows, word
+        self.vlen = lib_pack.WORD_BITS * ir.VectorType(word).shape[0]
         block = op.regions[0].blocks[0]
         _, _, _, n_out, n_in, _ = operand_segments(op)
         outs, ins = list(op.operands)[3:3 + n_out], list(op.operands)[3 + n_out:3 + n_out + n_in]
@@ -41,22 +39,8 @@ class FusedBody:
         self.reductions = [(producer(v), acc, out, m) for v, acc, out, m in results if m != whole]
         self.outputs = outs
         self.ops = [o for o in ops[:-1] if all(o != r[0] for r in self.reductions)]
-        self.parts = self._get_parts(args, ops[:-1])
+        self.parts = count_parts(ops[:-1], args + [r for o in ops[:-1] for r in o.results], rows, self.vlen)
         self.uniform = self._get_uniform_values()
-
-    def _get_parts(self, args, ops):
-        """{value: the vectors its `rows` elements take}: as many for all the values ops join but the two sides of a
-        cast between bf16 and f32, as the widest of them take."""
-        group = {v: [v] for v in args + [r for o in ops for r in o.results]}
-        for o in ops:
-            joined = [v for v in [*o.operands, *o.results] if v in group]
-            for v in joined[1:] if not _is_bf16_cast(o) else ():
-                if group[v] is not group[joined[0]]:
-                    group[joined[0]] += group[v]
-                    for x in group[v]:
-                        group[x] = group[joined[0]]
-        width = lib_pack.WORD_BITS * ir.VectorType(self.word).shape[0]
-        return {v: max(1, self.rows * max(elem_bits(_element(x.type)) for x in g) // width) for v, g in group.items()}
 
     def _get_uniform_values(self):
         """The values that are the same all along a row: of its lane index, its scalars and what is outside the body."""
@@ -98,7 +82,7 @@ class FusedBody:
             if all(r in self.uniform for r in o.results):
                 self._build(o, values)
         accs = [arith.ConstantOp(self._vector(acc), ir.DenseElementsAttr.get_splat(
-            self._vector(acc), get_identity(combiner.name, _element(acc.type)))).result
+            self._vector(acc), get_identity(combiner.name, get_element(acc)))).result
             for combiner, acc, _, _ in self.reductions]
         return Row(index, values, accs)
 
@@ -121,15 +105,13 @@ class FusedBody:
         values[self.sum] = [_widen(s, ir.VectorType(self.word).shape[0]) for s in sums]
         values[self.sum] += values[self.sum][-1:] * (self.parts[self.sum] - len(sums))
         for a, tile in self.tiles:
-            casts = all(_is_bf16_cast(u.owner) for u in a.uses)
+            casts = all(is_bf16_cast(u.owner) for u in a.uses)
             values[a] = tile.load(self._vector(a), self.parts[a], live, at, self.word if casts else None)
         if list(self.column.uses):
             ty = self._vector(self.column)
             first = vector.BroadcastOp(ty, arith.IndexCastOp(ty.element_type, column()).result).result
-            step = vector.StepOp(ir.VectorType.get(ty.shape, ir.IndexType.get())).result
-            first = arith.AddIOp(first, arith.IndexCastOp(ty, step).result).result
-            values[self.column] = [first] + [arith.AddIOp(first, _constant(ty, k * ty.shape[0])).result
-                                             for k in range(1, self.parts[self.column])]
+            values[self.column] = [arith.AddIOp(first, step).result
+                                   for step in build_steps(self.rows, self.parts[self.column])]
         for o in self.ops:
             if not all(r in self.uniform for r in o.results):
                 self._build(o, values)
@@ -143,13 +125,13 @@ class FusedBody:
                 if own <= 0:
                     break
                 if own < size:
-                    x = _pad(x, own, get_identity(combiner.name, _element(acc.type)))
+                    x = _pad(x, own, get_identity(combiner.name, get_element(acc)))
                 operands = [row.accs[n], x] if not k else [x, row.accs[n]]
                 row.accs[n] = ir.Operation.create(combiner.name, results=[x.type], operands=operands,
                                                   attributes=attrs_of(combiner)).results[0]
 
     def _vector(self, v):
-        return ir.VectorType.get([self.rows // self.parts[v]], _element(v.type))
+        return ir.VectorType.get([self.rows // self.parts[v]], get_element(v))
 
     def _set(self, values, v, vector):
         values[v] = [vector] * self.parts[v]
@@ -161,33 +143,17 @@ class FusedBody:
         """`v`, a scalar from outside the body, as `parts` vectors."""
         from mlir.dialects import arith, vector
         if (v, parts) not in values:
-            elem = _element(v.type)
+            elem = get_element(v)
             x = arith.IndexCastOp(elem, v).result if isinstance(v.type, ir.IndexType) else v
             values[v, parts] = [vector.BroadcastOp(ir.VectorType.get([self.rows // parts], elem), x).result] * parts
 
     def _build(self, o, values):
         """The op `o` of the body on `values`, an index as an i32."""
-        from mlir.dialects import vector
-        result, parts = o.results[0], self.parts[o.results[0]]
+        parts = self.parts[o.results[0]]
+        if o.name in INDEX_CASTS and get_element(o.operands[0]) != get_element(o.results[0]):
+            raise ArrayRefusal(f"an index of more than 32 bits in the body of a fused dot: {o}")
         operands = [self._get(values, v, parts) for v in o.operands]
-        if _is_bf16_cast(o) and len(operands[0]) != parts:
-            words = [vector.BitCastOp(self.word, x).result for x in operands[0]]
-            if o.name == "arith.extf":
-                words = [made(self.word, w, self.vl).result for w in words for made in (MiscUnpackLoOp, MiscUnpackHiOp)]
-            else:
-                words = [MiscPackOp(self.word, *words[k:k + 2]).result for k in range(0, len(words), 2)]
-            values[result] = [vector.BitCastOp(self._vector(result), w).result for w in words]
-            return
-        if o.name in ("arith.index_cast", "arith.index_castui"):
-            if _element(o.operands[0].type) != _element(result.type):
-                raise ArrayRefusal(f"an index of more than 32 bits in the body of a fused dot: {o}")
-            values[result] = operands[0]
-            return
-        made = [ir.Operation.create(o.name, results=[self._vector(r) for r in o.results],
-                                    operands=[x[k] for x in operands], attributes=attrs_of(o))
-                for k in range(1 if result in self.uniform else parts)]
-        for n, r in enumerate(o.results):
-            values[r] = [m.results[n] for m in made] * (parts // len(made))
+        values.update(zip(o.results, build_in_parts(o, operands, parts, self.rows, self.vlen)))
 
 
 class _Tile:
@@ -227,23 +193,6 @@ class _Tile:
                 continue
             x = x if own == size else build_slice(x, 0, own, self.elem, None)
             transfer_write(x, self.view, at(k * size, 1), True)
-
-
-def _is_bf16_cast(o):
-    if name_of(o) not in _CASTS:
-        return False
-    a, b = _element(o.operands[0].type), _element(o.results[0].type)
-    return any(isinstance(x, ir.BF16Type) and isinstance(y, ir.F32Type) for x, y in ((a, b), (b, a)))
-
-
-def _element(ty):
-    """The element type of the body's vectors of the scalar type `ty`: an index is an i32."""
-    return ir.IntegerType.get_signless(32) if isinstance(ty, ir.IndexType) else ty
-
-
-def _constant(ty, value):
-    from mlir.dialects import arith
-    return arith.ConstantOp(ty, ir.DenseElementsAttr.get_splat(ty, ir.IntegerAttr.get(ty.element_type, value))).result
 
 
 def _widen(x, size):

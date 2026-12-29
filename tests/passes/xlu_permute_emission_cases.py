@@ -152,10 +152,10 @@ def an_i64_partial_round_joins_its_high_word_under_the_mask():
 
 def a_partial_round_moves_a_register_of_rows():
     """ptr_div_only_axis_split's partial round runs its rows on at step 1 and writes some lanes of a
-    row, so a push and a pop carry as many as a register group of the i64 lane numbers that pick
-    those lanes holds (ISA_MAX_LMUL * VLEN / 64). Breaks if it goes row by row, or stops at LMUL 1."""
+    row, so a push and a pop carry as many as a register of the i64 lane numbers that pick those
+    lanes holds (VLEN / 64). Breaks if it goes row by row."""
     from pytorchsim_triton_compiler.contract import machine
-    per_reg = machine.ISA_MAX_LMUL * machine.VLEN_BITS // 64
+    per_reg = machine.VLEN_BITS // 64
     with ir.Context() as ctx, ir.Location.unknown():
         ctx.allow_unregistered_dialects = True
         m = ir.Module.parse(_after_cross_lane(SPLIT))

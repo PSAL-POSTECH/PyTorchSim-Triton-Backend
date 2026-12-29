@@ -1,7 +1,7 @@
 """lower_math: every pytorchsim.math op onto the model's units (to_vcix writes them as VCIX). An f32 function
 goes to the EUP, pushed (eup.push, its EUP_FUNCTION) and popped (eup.pop), exp as the v6e computes it, the 2^x
 of x * log2(e); an f64 one, or any without an EUP, to its sfu.<function>. An f32 rank-1 vector minimum or maximum
-no wider than a register group goes to the Misc unit's minimum / maximum, one instruction that carries a NaN as
+no wider than a register goes to the Misc unit's minimum / maximum, one instruction that carries a NaN as
 the v6e's vmin.f32 / vmax.f32 do, where RISC-V's vfmin / vfmax drop it and LLVM adds a compare and merge to each.
 A conversion between vectors of f32 and bf16 goes to the Misc unit's pack or unpack, on 32-bit words: the vector
 configuration stays that of the f32 ops around it, where vfncvtbf16 and vfwcvtbf16 ask one of 16 bits.
@@ -44,13 +44,12 @@ def run(module, *, subtarget, **_):
     vcix.v.iv, and the function says why on EUP_PIPELINE. A standard math op left that the base ISA has no
     instruction for is refused."""
     from mlir.ir import StringAttr
-    from ....contract.machine import ISA_MAX_LMUL
     from .schedule_unit_instructions import EUP_PIPELINE, LATENCY_KEY, QUEUE_KEY, eup_registers
     vlen = subtarget.vlen_bits
     has_eup = eup_registers(subtarget) is not None
     for op in [o for o in walk(module.operation) if o.name in STANDARD]:
         if op.name in MISC_EXTREMES:
-            _rewrite_extreme(op, vlen * ISA_MAX_LMUL)
+            _rewrite_extreme(op, vlen)
             continue
         if op.name not in SFU_FUNCTIONS:
             _rewrite_standard(op)
@@ -67,9 +66,9 @@ def run(module, *, subtarget, **_):
                     f"the subtarget states no {QUEUE_KEY} and {LATENCY_KEY}: {STANDARD[op.name]} stays on the "
                     f"SFU's vcix.v.iv")
         _rewrite_transcendental(op, vlen, SFU_FUNCTIONS[op.name])
-    for op in [o for o in walk(module.operation) if _is_misc_conversion(o, vlen * ISA_MAX_LMUL)]:
+    for op in [o for o in walk(module.operation) if _is_misc_conversion(o, vlen)]:
         if op.name == TRUNCATE:
-            _rewrite_truncate(op, vlen)
+            _rewrite_truncate(op)
         else:
             _rewrite_extend(op)
     math = unlowered_math(ops_held(module))
@@ -115,25 +114,22 @@ def _is_misc_conversion(op, bits):
             and unit_vector(wide[0]) * 32 <= bits)
 
 
-def _rewrite_truncate(op, vlen):
-    """The f32 -> bf16 `op` as a pack of the two halves of its value, or of the value twice within one register."""
+def _rewrite_truncate(op):
+    """The f32 -> bf16 `op` as the lower half of a pack of its value with itself."""
     from mlir.dialects import vector
     from mlir.ir import BF16Type, InsertionPoint, VectorType
     n = get_vector(op.results[0])[0]
     width = unit_vector(n)
     with InsertionPoint(op), op.location:
-        low = high = _resize(bitcast(op.operands[0], _words(n)), 0, width)
-        if width * 32 > vlen:
-            width //= 2
-            low, high = _resize(low, 0, width), _resize(low, width, width)
-        packed = MiscPackOp(_words(width), low, high, vl=_vl(min(n, width))).result
+        words = _resize(bitcast(op.operands[0], _words(n)), 0, width)
+        packed = MiscPackOp(_words(width), words, words, vl=_vl(n)).result
         halves = vector.BitCastOp(VectorType.get([2 * width], BF16Type.get()), packed).result
         op.results[0].replace_all_uses_with(_resize(halves, 0, n))
     op.erase()
 
 
 def _rewrite_extend(op):
-    """The bf16 -> f32 `op` as an unpack of the lower half of a register group."""
+    """The bf16 -> f32 `op` as an unpack of the lower half of a register."""
     from mlir.dialects import vector
     from mlir.ir import InsertionPoint
     n = get_vector(op.results[0])[0]
@@ -172,7 +168,6 @@ def _rewrite_standard(op):
 
 def _rewrite_transcendental(op, vlen, unit_op):
     from mlir.ir import InsertionPoint, VectorType
-    from ....contract.machine import ISA_MAX_LMUL
     try:
         vt = VectorType(op.results[0].type)
     except (TypeError, ValueError):
@@ -182,9 +177,8 @@ def _rewrite_transcendental(op, vlen, unit_op):
     if len(vt.shape) != 1 or not sew:
         raise NotImplementedError(f"{op.name} on {vt}: the unit takes a rank-1 vector of "
                                   f"f32 or f64: {op}")
-    if vt.shape[0] * sew > vlen * ISA_MAX_LMUL:
-        raise NotImplementedError(f"{vt} is wider than one register group at LMUL "
-                                  f"{ISA_MAX_LMUL}; legalize caps it: {op}")
+    if vt.shape[0] * sew > vlen:
+        raise NotImplementedError(f"{vt} is wider than a register; legalize caps it: {op}")
     with InsertionPoint(op):
         new = _build_viv_padded(op.operands[0], vt, unit_op)
     op.results[0].replace_all_uses_with(new)
@@ -256,7 +250,7 @@ def _times_log2e(v, scale, vt):
 
 
 def push_and_pop(x, function):
-    """The EUP's `function` (to_vcix.EUP_ENCODINGS) of `x`, a rank-1 vector of f32 no wider than a register group, at the
+    """The EUP's `function` (to_vcix.EUP_ENCODINGS) of `x`, a rank-1 vector of f32 no wider than a register, at the
     current point: its push and its pop, at the next power of two of its length."""
     from mlir.ir import StringAttr, VectorType
     vt = VectorType(x.type)
@@ -272,13 +266,11 @@ def push_and_pop(x, function):
 def _rewrite_eup(op, vlen):
     """`op`, an f32 function of SFU_FUNCTIONS, as the push of its operand (exp's times log2(e)) and its pop."""
     from mlir.ir import DenseElementsAttr, F32Type, FloatAttr, InsertionPoint, Operation, VectorType
-    from ....contract.machine import ISA_MAX_LMUL
     vt = VectorType(op.results[0].type)
     if len(vt.shape) != 1:
         raise NotImplementedError(f"{op.name} on {vt}: the EUP takes a rank-1 vector of f32: {op}")
-    if vt.shape[0] * 32 > vlen * ISA_MAX_LMUL:
-        raise NotImplementedError(f"{vt} is wider than one register group at LMUL {ISA_MAX_LMUL}; "
-                                  f"legalize caps it: {op}")
+    if vt.shape[0] * 32 > vlen:
+        raise NotImplementedError(f"{vt} is wider than a register; legalize caps it: {op}")
     exp = op.name == FUNCTIONS["math.exp"]
     with InsertionPoint(op):
         x = op.operands[0]
@@ -300,27 +292,6 @@ def _shuffle(v, ty, mask):
     from mlir.ir import DenseI64ArrayAttr, Operation
     return Operation.create("vector.shuffle", results=[ty], operands=[v, v],
                             attributes={"mask": DenseI64ArrayAttr.get(mask)}).results[0]
-
-
-def max_lmul(loop):
-    """The widest LMUL a vector loop whose own body holds an f32 function the EUP computes may take: the widest
-    whose MIN_DEPTH + 1 groups the EUP holds while schedule_unit_instructions pipelines it (eup_registers), or None when
-    every LMUL fits, the machine does not say what the EUP holds, or the loop holds no such function."""
-    from ....contract import machine
-    from .schedule_unit_instructions import eup_registers
-    return eup_lmul(eup_registers(machine.subtarget())) if is_eup_loop(loop, _divides()) else None
-
-
-def carried_lmul(loop):
-    """The widest LMUL of what a vector loop whose trips the scheduler can overlap (trips_overlap) carries, a sum: what
-    the vector ALU takes in a cycle (issue_slots.issue_lmul), as it stands in registers through all the trips,
-    and wider trips overlap no more. None for another loop."""
-    from ....contract import machine
-    from .generic_sched.issue_slots import ARITHMETIC, issue_lmul
-    from .generic_sched.scheduler import issue_model
-    if not len(loop.results) or not trips_overlap(loop):
-        return None
-    return issue_lmul(issue_model(machine.subtarget()), ARITHMETIC)
 
 
 def is_eup_loop(loop, divides=()):
@@ -363,12 +334,3 @@ def trips_overlap(loop):
         if reads or _goes_to_the_eup(o, divides):
             behind.update(o.results)
     return True
-
-
-def eup_lmul(holds):
-    """The widest LMUL whose MIN_DEPTH + 1 groups an EUP holding `holds` registers takes, or None when every LMUL
-    fits or `holds` is unsaid (None)."""
-    from ....contract.machine import ISA_MAX_LMUL
-    from .schedule_unit_instructions import MIN_DEPTH
-    fits = [1 << k for k in range(ISA_MAX_LMUL.bit_length()) if (MIN_DEPTH + 1) * (1 << k) <= (holds or 0)]
-    return fits[-1] if fits and fits[-1] != ISA_MAX_LMUL else None

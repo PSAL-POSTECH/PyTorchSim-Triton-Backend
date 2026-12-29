@@ -20,7 +20,7 @@ SUM, MIN, MAX, SUB = (f"%y = arith.{op} : f32" for op in (
     "addf %a0, %o", "minnumf %a0, %o", "maxnumf %a0, %o", "subf %o, %a0"))
 TIMES_INDEX = ("%i = linalg.index {} : index\n    %n = arith.index_cast %i : index to i32\n"
                "    %f = arith.sitofp %n : i32 to f32\n    %y = arith.mulf %a0, %f : f32")
-LANE_DIM, INNER_DIM = 2, 64
+LANE_DIM, INNER_DIM, REGISTER = 2, 64, 8
 SOURCE_SHAPE, COLLAPSED_SHAPE, REASSOCIATION = (LANE_DIM, 3, INNER_DIM), (LANE_DIM, 3 * INNER_DIM), [[0], [1, 2]]
 REDUCTION_ITERATORS = ["parallel", "reduction", "reduction"]
 
@@ -139,9 +139,9 @@ def _get_unsunk_reshapes():
     p = _program((LANE_DIM, 8, INNER_DIM), [[0, 1], [2]])
     p.walk("l", (LANE_DIM * 8, INNER_DIM), NEG, "j")
     yield "the lane dim is collapsed", p
-    p = _program((LANE_DIM, 8, INNER_DIM // 2))
+    p = _program((LANE_DIM, 8, REGISTER // 2))
     p.fold("l", "j", [1], SUM)
-    yield "the inner dim is shorter than a register group", p
+    yield "the inner dim is shorter than a register", p
     p = _program(f=COLLAPSED_SHAPE)
     p.walk("q", COLLAPSED_SHAPE, NEG, "f")
     p.walk("l", COLLAPSED_SHAPE, ADD, "j", "q")

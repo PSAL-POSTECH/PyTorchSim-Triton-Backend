@@ -26,7 +26,6 @@ NAME = pass_name(__name__)
 EUP_PIPELINE = "pytorchsim.eup_pipeline"
 QUEUE_KEY, LATENCY_KEY = "tpu_sfu_queue_registers", "tpu_sfu_latency_cycles"
 PUSH, POP = "pytorchsim_tpu.eup.push", "pytorchsim_tpu.eup.pop"
-MIN_DEPTH = 1
 MXU_PREFIX = "pytorchsim_tpu.mxu."
 
 

@@ -14,7 +14,7 @@ from pytorchsim_triton_compiler.pipeline.target_specific.tpu import legalize_vec
 from pytorchsim_triton_compiler.support.ir_utils import loop_bounds, walk  # noqa: E402
 
 LANES, VLEN = 128, 256
-TILE, ROW = "memref<128x3x2x88xf32, 1>", "memref<128xf32, 1>"
+TILE, ROW = "memref<128x3x2x91xf32, 1>", "memref<128xf32, 1>"
 ID, KEPT = "affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>", "affine_map<(d0, d1, d2, d3) -> (d0)>"
 SUM = f"""func.func @f(%t: {TILE}, %r: {ROW}) {{
   %z = arith.constant 0.0 : f32
@@ -75,8 +75,8 @@ def _widths(m, name, k):
 def one_loop_per_reduced_dim_and_one_horizontal_reduction():
     """Fails if a reduction over several dims is refused, or has a vector.reduction per iteration of an outer loop."""
     m = _vectorized(SUM)
-    want = "vector<88xf32>"
-    assert _get_loop_carried_types(m) == [((0, 3, 1), want), ((0, 2, 1), want), ((0, 88, 88), want)], str(m)
+    want = "vector<91xf32>"
+    assert _get_loop_carried_types(m) == [((0, 3, 1), want), ((0, 2, 1), want), ((0, 91, 91), want)], str(m)
     assert len(_widths(m, "vector.reduction", 0)) == 1, str(m)
 
 
@@ -87,31 +87,36 @@ def elementwise_output_is_stored_in_the_innermost_loop():
     assert len(inner) == 1 and len(_get_loop_carried_types(m)) == 3, str(m)
     assert [o.name for o in walk(inner[0]) if o.name.startswith("affine.vector")] == [
         "affine.vector_load", "affine.vector_store"], str(m)
-    assert _widths(m, "affine.vector_store", 0) == ["vector<88xf32>", "vector<1xf32>"], str(m)
+    assert _widths(m, "affine.vector_store", 0) == ["vector<91xf32>", "vector<1xf32>"], str(m)
 
 
 def enclosing_loops_carry_the_legalized_vector_width():
-    """Fails if the enclosing loops keep the width before legalization: 88 elements are two iterations of 32 and a
-    remainder of 24, whose accumulators the next iteration of the outer loops takes."""
+    """Fails if the enclosing loops keep the width before legalization: 91 elements are eleven iterations of 8 and
+    a remainder of 3, whose accumulators the next iteration of the outer loops takes."""
     m = _vectorized(SUM)
-    legalize_vectors.run(m, lanes=LANES, vlen=VLEN, lmul=4)
+    legalize_vectors.run(m, lanes=LANES, vlen=VLEN)
     assert m.operation.verify()
-    v32, v24 = "vector<32xf32>", "vector<24xf32>"
+    v8, v3 = "vector<8xf32>", "vector<3xf32>"
     assert _get_loop_carried_types(m) == [
-        ((0, 3, 1), v32), ((0, 2, 1), v32), ((0, 64, 32), v32), ((64, 88, 24), v24)], str(m)
-    assert "vector<88xf32>" not in str(m), str(m)
+        ((0, 3, 1), v8), ((0, 2, 1), v8), ((0, 88, 8), v8), ((88, 91, 3), v3)], str(m)
+    assert "vector<91xf32>" not in str(m), str(m)
 
 
 def split_accumulators_are_combined_before_the_outer_yield():
     """Fails if the enclosing loop carries the split accumulators separately, or drops one of them."""
     m = _vectorized(LEAST_AND_MOST)
-    legalize_vectors.run(m, lanes=LANES, vlen=VLEN, lmul=8)
+    legalize_vectors.run(m, lanes=LANES, vlen=VLEN)
     assert m.operation.verify()
     outer, inner = [o for o in walk(m.operation) if o.name == "affine.for" and o.results]
-    assert [(loop_bounds(o), len(o.results)) for o in (outer, inner)] == [((0, 3, 1), 2), ((0, 128, 64), 4)], str(m)
+    sets = len(inner.results) // 2
+    assert sets > 1 and (loop_bounds(outer), len(outer.results)) == ((0, 3, 1), 2), str(m)
+    assert loop_bounds(inner) == (0, 128, sets * VLEN // 32) and len(inner.results) == 2 * sets, str(m)
     around = [o.operation for o in outer.regions[0].blocks[0].operations]
-    assert [o.name for o in around] == ["affine.for", "arith.minnumf", "arith.maxnumf", "affine.yield"], str(m)
-    assert [list(o.operands) for o in around[1:3]] == [list(inner.results)[::2], list(inner.results)[1::2]], str(m)
+    assert [o.name for o in around] == [
+        "affine.for", *["arith.minnumf"] * (sets - 1), *["arith.maxnumf"] * (sets - 1), "affine.yield"], str(m)
+    for k, ops in enumerate((around[1:sets], around[sets:-1])):
+        taken = [v for o in ops for v in o.operands]
+        assert all(taken.count(r) == 1 for r in list(inner.results)[k::2]), str(m)
 
 
 CASES = [one_loop_per_reduced_dim_and_one_horizontal_reduction, elementwise_output_is_stored_in_the_innermost_loop,

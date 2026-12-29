@@ -31,13 +31,9 @@ MARKERS = FORBIDS
 XLU_PIPELINE = "pytorchsim.xlu_pipeline"
 
 
-def run(module, *, subtarget, lmul=None, **_opts):
-    """Each convert, in the order it stands, onto its carrier, a push or a pop a group of `lmul` registers
-    at most: the kernel's LMUL. A pop of an exchange takes what issues in a cycle."""
-    from ....contract.machine import ISA_MAX_LMUL
+def run(module, *, subtarget, **_opts):
+    """Each convert, in the order it stands, onto its carrier, a push or a pop a register at most."""
     from ....support.ir_utils import LANES_ATTR, lanes_of_module
-    from .generic_sched.issue_slots import POP, issue_lmul
-    from .generic_sched.scheduler import issue_model
     lanes = subtarget.vector_lanes
     per_cycle = lanes_of_module(module) if LANES_ATTR in module.operation.attributes else None
     queue = int(subtarget.cp[QUEUE_KEY]) if QUEUE_KEY in subtarget.cp else None
@@ -46,22 +42,19 @@ def run(module, *, subtarget, lmul=None, **_opts):
     cap = output_entries(subtarget) if converts else None
     units = int(subtarget.cp.get(UNITS_KEY, 1))
     ahead = exchanges_ahead(subtarget) if converts else 1
-    lmul = ISA_MAX_LMUL if lmul is None else lmul
-    pop_lmul = min(lmul, issue_lmul(issue_model(subtarget), POP))
     for op in converts:
-        _rewrite(op, lanes, subtarget.vlen_bits, per_cycle, cap, queue, lmul, units, ahead, pop_lmul)
+        _rewrite(op, lanes, subtarget.vlen_bits, per_cycle, cap, queue, units, ahead)
     return module
 
 
-def _rewrite(op, lanes, vlen, per_cycle, cap, queue, lmul, units=1, ahead=1, pop_lmul=1):
+def _rewrite(op, lanes, vlen, per_cycle, cap, queue, units=1, ahead=1):
     """A convert from a UNIFORM buffer, which every lane holds, is each lane's copy from its own bank
     when it writes each destination row it writes in every lane the destination holds there; any
     other convert is one move of the cross-lane unit."""
-    from ....contract.machine import ISA_MAX_LMUL
     from .xlu import XLU_PERMUTE, choose_mode
     if not _is_packed(op.operands[1]):
         _convert_through_a_buffer(op, lanes, vlen)
-    if lower_in_bank(op, lanes, ISA_MAX_LMUL * vlen):
+    if lower_in_bank(op, lanes, vlen):
         return
     kind = kind_of(op)
     src, dst = op.operands[0], op.operands[1]
@@ -76,8 +69,7 @@ def _rewrite(op, lanes, vlen, per_cycle, cap, queue, lmul, units=1, ahead=1, pop
             op, _move_cost(chosen, src, dst, lanes, len(pairs), per_cycle)):
         return
     mode, plan = chosen
-    _lower_one_xlu_move(op.operation, mode, [tuple(r) for r in plan], lanes, vlen, cap, queue, lmul, units, ahead,
-                        pop_lmul)
+    _lower_one_xlu_move(op.operation, mode, [tuple(r) for r in plan], lanes, vlen, cap, queue, units, ahead)
 
 
 def _is_packed(v):
@@ -92,7 +84,6 @@ def _convert_through_a_buffer(op, lanes, vlen):
     """`op`, whose destination is a strided view, converts into a buffer of its shape, and each lane copies its rows of
     that into the view, a register group at a time."""
     from mlir.dialects import affine
-    from ....contract.machine import ISA_MAX_LMUL
     func, dst = op.operation, op.operands[1]
     while name_of(func) != "func.func":
         func = op_of(func.parent)
@@ -101,7 +92,7 @@ def _convert_through_a_buffer(op, lanes, vlen):
     op.operation.operands[1] = buffer
     trips = [-(-ty.shape[0] // lanes), *ty.shape[1:]]
     run = trips[-1] if len(trips) > 1 and strides_and_offset(dst)[0][-1] == 1 else 1
-    width = math.gcd(run, ISA_MAX_LMUL * vlen // register_bits(ty.element_type))
+    width = math.gcd(run, vlen // register_bits(ty.element_type))
     identity = ir.AffineMapAttr.get(ir.AffineMap.get_identity(len(trips)))
 
     def copy(at):
@@ -218,27 +209,27 @@ def _operation(x):
     return getattr(x, "operation", x)
 
 
-def _lower_one_xlu_move(move, mode, plan, lanes, vlen, cap, queue=None, lmul=1, units=1, ahead=1, pop_lmul=1):
+def _lower_one_xlu_move(move, mode, plan, lanes, vlen, cap, queue=None, units=1, ahead=1):
     """`move`, a convert_layout, as the pushes and pops of the XLU move `mode` that carries it, by `plan`'s rounds.
     A permute is a move, its tile's result a slot an element pushed, so its tiles are bounded by `cap` (the
     output queue's slots, OUTPUT_KEY), and on the first XLU alone, which xlu_set_pattern sets; a gather's or a
     transpose's is an exchange, whose result is a slot a lane: its tiles take the machine's `units` XLUs in turn,
-    at most `ahead` on each pushed and not popped. A pop takes `pop_lmul` registers of it, the XLUs popped together
-    in turn: one part is stored while they give the next."""
+    at most `ahead` on each pushed and not popped. A pop takes a register of it, the XLUs popped together in turn:
+    one part is stored while they give the next."""
     if mode == XLU_GATHER:
-        return _xlu_all_gather(move, mode, plan, lanes, vlen, pop_lmul, units, ahead)
+        return _xlu_all_gather(move, mode, plan, lanes, vlen, units, ahead)
     if mode == XLU_PERMUTE:
-        return _xlu_permute(move, mode, plan, lanes, vlen, cap, queue, lmul)
+        return _xlu_permute(move, mode, plan, lanes, vlen, cap, queue)
     src, dst = move.operands[0], move.operands[1]
     if not _xlu_end_is_contiguous(src, lanes) or not _xlu_end_is_contiguous(
             dst, lanes):
         return refuse(
             mode, move, "a lane's rows of one end of this move are not evenly "
             "spaced, so the bank has no single step to walk")
-    return _xlu_row_passes(move, lanes, vlen, mode, plan, lmul, units, ahead, pop_lmul)
+    return _xlu_row_passes(move, lanes, vlen, mode, plan, units, ahead)
 
 
-def _xlu_all_gather(move, mode, plan, lanes, vlen, lmul=1, units=1, ahead=1):
+def _xlu_all_gather(move, mode, plan, lanes, vlen, units=1, ahead=1):
     """Every pass reads row j < rounds of the source, one tile a word of the element, and takes `per` rows of its
     result, `step` apart, `chunk` at a time, lap after lap: in the destination when the last one ends inside it."""
     from mlir.dialects import arith
@@ -247,7 +238,7 @@ def _xlu_all_gather(move, mode, plan, lanes, vlen, lmul=1, units=1, ahead=1):
     crossings, why = crossings_of(bits)
     if not crossings:
         return refuse(mode, move, why)
-    got = _xlu_all_gather_shape(src, dst, lanes, vlen * lmul // register_bits(ir.MemRefType(src.type).element_type))
+    got = _xlu_all_gather_shape(src, dst, lanes, vlen // register_bits(ir.MemRefType(src.type).element_type))
     if got is None:
         return refuse(mode, move, "the shapes are not the unit's")
     n, per, chunk, elt = got
@@ -295,11 +286,10 @@ def _xlu_all_gather(move, mode, plan, lanes, vlen, lmul=1, units=1, ahead=1):
 
 def _copy_first_lane_round(bank, lane_round, lane_rounds, elt, vlen):
     """Every lane round of a gathered destination past the first is the first again: each lane
-    copies its own first `lane_round` rows `laps - 1` times deeper, a register group at a time; `w`
+    copies its own first `lane_round` rows `laps - 1` times deeper, a register at a time; `w`
     divides `lane_round`, so no access leaves the bank."""
     import math
-    from ....contract.machine import ISA_MAX_LMUL
-    w = math.gcd(lane_round, ISA_MAX_LMUL * vlen // register_bits(elt))
+    w = math.gcd(lane_round, vlen // register_bits(elt))
     ty = ir.VectorType.get([w], elt)
 
     def rows(i):
@@ -339,7 +329,7 @@ def _xlu_all_gather_shape(src, dst, lanes, per_reg):
     return n, per, chunk, elt
 
 
-def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None, lmul=1):
+def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
     """The move's rounds, each a push of rows and the pop that answers it, every push before the
     first pop: the unit's input queue drains into its stages with no pop, and it answers in order.
     The pushes before a pop are one tile, its result a slot an element pushed, so when they are more
@@ -511,8 +501,8 @@ def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None, lmul=1):
             got = element_from_words(got, h, bits, wide_w, there)
             transfer_write(cast(got, wide), dst_bank, [const_index(0), di], True, mask)
 
-        per_reg = lmul * vlen // register_bits(elt)
-        lane_reg = lmul * vlen // 64
+        per_reg = vlen // register_bits(elt)
+        lane_reg = vlen // 64
         plan, by_map = [], {}
         for pattern, (s0, ss, d0, ds, n), w, part in permute_runs(rounds, row, per_reg, lane_reg):
             if pattern[0] == MAPPED:
@@ -714,8 +704,8 @@ def _get_sweeps(plan):
         entries = folded
 
 
-def _xlu_row_passes(move, lanes, vlen, mode, passes, lmul=1, units=1, ahead=1, pop_lmul=1):
-    """A tile a pass and word of the element: the pass's rows pushed and the lanes' popped, a register group each;
+def _xlu_row_passes(move, lanes, vlen, mode, passes, units=1, ahead=1):
+    """A tile a pass and word of the element: the pass's rows pushed and the lanes' popped, a register each;
     the passes in a loop where each is the one before it a step on."""
     from mlir.dialects import arith
     src, dst = move.operands[0], move.operands[1]
@@ -740,19 +730,19 @@ def _xlu_row_passes(move, lanes, vlen, mode, passes, lmul=1, units=1, ahead=1, p
     with ir.InsertionPoint(move):
         src_bank, dst_bank, pad = bank_view(src, lanes), bank_view(dst, lanes), zero_of(elt)
 
-        def group(n, lmul):
-            """The most of `n` rows `lmul` registers take, `n` a whole number of them, and that count as a value."""
-            w = math.gcd(n, lmul * per_reg)
+        def register(n):
+            """The most of `n` rows a register takes, `n` a whole number of them, and that count as a value."""
+            w = math.gcd(n, per_reg)
             return ir.VectorType.get([w], elt), arith.ConstantOp(i64, a64(w)).result
 
         def push(i, unit, h):
             at, by, _, _, rows, _ = pass_of(i)
-            build_push_rows(src_bank, at, by, rows, *group(rows, lmul), h, bits,
+            build_push_rows(src_bank, at, by, rows, *register(rows), h, bits,
                             lambda w, n, last: _push(w, n, mode, unit, last), pad)
 
         def pop(tiles, h):
             by, wide = first[3], first[5]
-            build_pop_rows(dst_bank, [(pass_of(i)[2], unit) for i, unit in tiles], by, wide, *group(wide, pop_lmul),
+            build_pop_rows(dst_bank, [(pass_of(i)[2], unit) for i, unit in tiles], by, wide, *register(wide),
                            h, bits, crossings, lambda t, n, unit: _pop(t, n, mode, unit), pad)
         _exchanges(len(passes), crossings, units, ahead if first[5] == lanes else 1, push, pop, even)
     move.erase()

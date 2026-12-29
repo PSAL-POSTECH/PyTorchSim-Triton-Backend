@@ -94,7 +94,7 @@ def _refuse_fp8_unstated(subtarget, op):
                           f"operand: {op}")
 
 
-def run(module, *, subtarget, grid=(), lmul=None, **_):
+def run(module, *, subtarget, grid=(), **_):
     """Every matmul in `module` lowered in place, in three steps over the whole function.
 
     1. Shape: a loop around a dot (Inductor's mm template walks K in blocks) gives its first trip apart
@@ -104,31 +104,23 @@ def run(module, *, subtarget, grid=(), lmul=None, **_):
        operands' data, a C known to be zero, a zero fill every later write covers -- and a value
        is used where it is made -- a fused dot's body at the last pops, a panel the unit still holds.
     3. Each dot rewritten as a stream of its own; the fills step 2 found dead go.
-    `grid` is the launch grid, which bounds the program ids a masked load's bounds are made of. A
-    dot's inputs and its pops each take a group of registers (_groups_of): at the most the kernel's LMUL,
-    `lmul`, and of a pop what the arithmetic on it is done with in a cycle (issue_slots.issue_lmul)."""
-    from ....contract.machine import ISA_MAX_LMUL
+    `grid` is the launch grid, which bounds the program ids a masked load's bounds are made of. An
+    input and a pop are one register each."""
     from ....support.ir_utils import walk
-    from .generic_sched.issue_slots import ARITHMETIC, issue_lmul
-    from .generic_sched.scheduler import issue_model
     vectorlane, vlen = subtarget.vector_lanes, subtarget.vlen_bits
     queue_entries, delay = _stated(subtarget)
     shape = _shape(subtarget)
     _peel_first_trips(module)
     dots = [o for o in walk(module.operation) if o.name in mm.MATMUL_OPS]
-    lmul = ISA_MAX_LMUL if lmul is None else lmul
-    pop_lmul = issue_lmul(issue_model(subtarget), ARITHMETIC)
     arrays = int(subtarget.cp.get(UNITS_KEY, 1))
-    lmuls = [_groups_of(o, vectorlane, vlen, queue_entries, lmul, pop_lmul, shape.registers, arrays) for o in dots]
-    facts = [_facts(o, dots[i - 1] if i else None, vectorlane, vlen * w, grid)
-             for i, (o, (w, _)) in enumerate(zip(dots, lmuls))]
+    facts = [_facts(o, dots[i - 1] if i else None, vectorlane, vlen, grid) for i, o in enumerate(dots)]
     dead = mxu.dead_initializers([f.init for f in facts if f.init is not None])
     dead += [nest for o, f in zip(dots, facts) for nest in _fills_past_live(o, f.live[1], vectorlane)]
     units = []
     zeroed = [o.operation for o, f in zip(dots, facts) if f.init is not None]
-    for o, (w, popped), f in zip(dots, lmuls, facts):
+    for o, f in zip(dots, facts):
         _refuse_fp8_unstated(subtarget, o)
-        units.append(_prepare(o, vectorlane, vlen * w, vlen * popped, queue_entries, f, shape.registers, arrays,
+        units.append(_prepare(o, vectorlane, vlen, queue_entries, f, shape.registers, arrays,
                               bool(int(subtarget.cp.get(SINGLES_KEY, 0))), zeroed))
     held = None
     for o, u, f in zip(dots, units, facts):
@@ -155,48 +147,6 @@ def _walk_batch(u, ip):
                                         for n in (u.M // u.pack, u.K // u.wt.pack, u.M))
     u.wt.b_base = u.b_base
     return inner
-
-
-def _groups_of(op, lanes, vlen, queue, lmul, pop_lmul, regs, arrays):
-    """(The LMUL of `op`'s inputs, that of its pops): the widest up to `lmul` the unit and M take whose stream (a tile's
-    inputs, a push as wide, a tile's pops) fits the vector registers, with the widest pops up to `pop_lmul` that take
-    an input's rows in whole parts. A dot of one panel is `arrays` arrays' work as two inputs or more (_Unit.half): no
-    input takes all its rows. A fused dot's are one register each, as its body's instructions are."""
-    from ....contract.machine import VECTOR_REGISTERS
-    if op.name == FUSED_DOT_OP:
-        return 1, 1
-    A, C = op.operands[0], op.operands[2]
-    elt, acc_elt = ir.MemRefType(A.type).element_type, ir.MemRefType(C.type).element_type
-    M, N, K = mm.get_mnk(op)
-    pack = _operand(op, 0)[1] or 1
-    pop_lmul = min(pop_lmul, lmul)
-    upper = regs - 1
-    staged, taken = (1 + upper * (K > lanes)) + 1, 1 + upper * (N > lanes)
-    one_panel = arrays > 1 and max(K, N) <= regs * lanes
-
-    def with_pops(got):
-        """(got, the LMUL of the pops) of the widest pops that fit beside `got`."""
-        popped = min(pop_lmul, got * pack)
-        while popped >= min(pop_lmul, got):
-            if got * staged + popped * taken <= VECTOR_REGISTERS:
-                return got, popped
-            popped //= 2
-        return None
-
-    got = lmul
-    while got:
-        rows = vlen * got // 32 * pack
-        full = rows if one_panel else rows // 2
-        if rows <= lanes and rows <= queue and full < M:
-            try:
-                _refuse(op, M, K, rows, pack, queue, elt, acc_elt)
-                fits = with_pops(got)
-                if fits is not None:
-                    return fits
-            except mm.ArrayRefusal:
-                pass
-        got //= 2
-    return with_pops(1) or (1, 1)
 
 
 # What step 2 decides of a dot: its _zero_init proof (or None), the (N, K) lane tiles it computes,
@@ -480,8 +430,8 @@ def _batch_of(op, M, K, pack):
     return nb
 
 
-def _prepare(op, lanes, vlen, popped, queue, facts, regs, arrays=1, singles=False, zeroed=()):
-    """The _Unit `op`'s stream is built from (_build_dot), an input `vlen` bits wide in a lane and a pop `popped`.
+def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, singles=False, zeroed=()):
+    """The _Unit `op`'s stream is built from (_build_dot), an input and a pop `vlen` bits wide in a lane.
     Short dimensions take the whole last tile, as the v6e pads; lane tiles past the operands' data
     (facts.live) are not computed. `singles`: the unit takes them."""
     from mlir.dialects import arith
@@ -506,7 +456,6 @@ def _prepare(op, lanes, vlen, popped, queue, facts, regs, arrays=1, singles=Fals
 
     i32 = ir.IntegerType.get_signless(32)
     word_ty = ir.VectorType.get([words], i32)
-    pop_rows = popped // 32
     inputs = -(-M // rows)
     k_tiles = -(-K // lanes)
     n_live, k_live = facts.live
@@ -514,8 +463,7 @@ def _prepare(op, lanes, vlen, popped, queue, facts, regs, arrays=1, singles=Fals
     k_rows = _tail(K, lanes) if k_live == k_tiles else lanes
     u = _Unit(lanes=lanes, regs=regs, words=words, rows=rows, pack=pack, fmt=fmt, M=M, K=K, N=N, bt=bt,
               k_step=(N if bt else lanes) // pack_b, word=word_ty,
-              pop_rows=pop_rows, pop=ir.VectorType.get([pop_rows], i32),
-              acc=ir.VectorType.get([pop_rows], acc_elt), inputs=inputs,
+              acc=ir.VectorType.get([words], acc_elt), inputs=inputs,
               last_rows=_tail(M, rows), k_rows=k_rows, live=None, batch=_batch_of(op, M, K, pack),
               a_base=None, b_base=None, c_base=None, k_bound=None)
     u.singles = singles and isinstance(elt, ir.F32Type)
@@ -523,7 +471,6 @@ def _prepare(op, lanes, vlen, popped, queue, facts, regs, arrays=1, singles=Fals
     ip = ir.InsertionPoint(op)
     with ip:
         u.rvl = arith.ConstantOp(ir.IntegerType.get_signless(64), a64(words)).result
-        u.pop_rvl = arith.ConstantOp(ir.IntegerType.get_signless(64), a64(pop_rows)).result
         u.zero = arith.ConstantOp(word_ty, ir.DenseElementsAttr.get_splat(
             word_ty, ir.IntegerAttr.get(i32, 0))).result
         u.a, u.b, u.c = (bank_view(x, lanes) for x in (A, B, C))
@@ -554,7 +501,7 @@ def _prepare(op, lanes, vlen, popped, queue, facts, regs, arrays=1, singles=Fals
     u.body = None
     if op.name == FUSED_DOT_OP:
         with ip:
-            u.body = FusedBody(op, lanes, rows, word_ty, u.rvl)
+            u.body = FusedBody(op, lanes, rows, word_ty)
     # The product's last write to C is left out when nothing after the dot reads C: its body takes it at the pops.
     u.c_read_after = u.body is None or _read_after(op, C, zeroed)
     u.n_parts, u.k_parts = n_parts, k_parts
@@ -1109,24 +1056,13 @@ def _on(op, array, add=False):
 
 
 def _live_lanes(word_ty, rows):
-    """Which lanes of a register group hold one of a short last K tile's `rows`. A lane's number is
-    the same in each of its elements, and the unit writes it as 64 bits: it is made as wide as one
-    instruction reaches at 64 bits, as 32 bits, and repeated across the group."""
+    """Which lanes hold one of a short last K tile's `rows`, in each element of a `word_ty`."""
     from mlir.dialects import arith, vector
     from ....contract import machine
     from ....dialect.pytorchsim import LaneIdOp
-    words = ir.VectorType(word_ty).shape[0]
-    made = min(words, machine.VLEN_BITS * machine.ISA_MAX_LMUL // 64)
-    i32 = ir.IntegerType.get_signless(32)
-    lane = LaneIdOp(ir.VectorType.get([made], ir.IndexType.get()), machine.VECTORLANE_SIZE).result
-    lane = arith.IndexCastOp(ir.VectorType.get([made], i32), lane).result
-    if made < words:
-        lane = ir.Operation.create(
-            "vector.shuffle", results=[ir.VectorType.get([words], i32)], operands=[lane, lane],
-            attributes={"mask": ir.DenseI64ArrayAttr.get([i % made for i in range(words)])}).results[0]
-    return arith.CmpIOp(arith.CmpIPredicate.ult, lane,
-                        vector.BroadcastOp(ir.VectorType.get([words], i32),
-                                           arith.ConstantOp(i32, rows).result).result).result
+    lane = LaneIdOp(word_ty, machine.VECTORLANE_SIZE).result
+    rows = arith.ConstantOp(ir.VectorType(word_ty).element_type, rows).result
+    return arith.CmpIOp(arith.CmpIPredicate.ult, lane, vector.BroadcastOp(word_ty, rows).result).result
 
 
 def _open_rows(u, ip, n_tile, upper, trip=None):
@@ -1390,7 +1326,7 @@ def _build_input(u, k_tile, m_idx, k_upper, k_rows, latch, m_rows, arrays=(0,)):
 
 
 def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False, array=0):
-    """One vmatmul's rows of `array`, `u.pop_rows` f32 (of an int8 dot, int32) at a time (the lower N tile, then
+    """One vmatmul's rows of `array`, `u.words` f32 (of an int8 dot, int32) at a time (the lower N tile, then
     the upper at R 2 when the pair has one: else its weights held no upper columns, so its vmatmul left none),
     added into C, the epilogue at the last; rows past `m_rows` are dropped. `dual`: arrays 0 and 1 hold the two K
     pairs' sums, which an int32 vpop adds as it takes them (vpop.add) and singles are popped from each and added
@@ -1398,17 +1334,17 @@ def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False
     from mlir.dialects import arith, vector
     int32 = u.fmt == FORMAT_INT8
     sums = {}
-    for row in range(0, u.rows, u.pop_rows):
-        live = max(0, min(u.pop_rows, m_rows - row))
+    for row in range(0, u.rows, u.words):
+        live = max(0, min(u.words, m_rows - row))
         for upper in (False, True)[:u.regs if n_upper else 1]:
             fmt = FORMAT_INT8 if int32 else POP_SINGLES
-            got = bitcast(_on(MxuPopOp(u.pop, u.pop_rvl, upper, fmt), array, dual and int32).result, u.acc)
+            got = bitcast(_on(MxuPopOp(u.word, u.rvl, upper, fmt), array, dual and int32).result, u.acc)
             if dual and not int32:
-                more = bitcast(_on(MxuPopOp(u.pop, u.pop_rvl, upper, fmt), 1).result, u.acc)
+                more = bitcast(_on(MxuPopOp(u.word, u.rvl, upper, fmt), 1).result, u.acc)
                 got = arith.AddFOp(got, more).result
             if not live:
                 continue
-            if live < u.pop_rows:
+            if live < u.words:
                 got = vector.ExtractStridedSliceOp(ir.VectorType.get([live], u.acc.element_type), got,
                                                  [0], [live], [1]).result
             at = _at(n_tile, upper, u.c_ext, m_idx, u.rows, row, u.c_base)
@@ -1422,7 +1358,7 @@ def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False
                 transfer_write(total, u.c, at, True)
             if last and u.body is not None:
                 sums.setdefault(upper, []).append(total)
-                if row + u.pop_rows >= m_rows:
+                if row + u.words >= m_rows:
                     u.body.build(sums[upper], u.open[n_at + upper], m_rows,
                                  lambda k, each: _at(n_tile, upper, u.c_ext // each, m_idx, u.rows // each, k),
                                  lambda: arith.MulIOp(m_idx, const_index(u.rows)).result)

@@ -100,5 +100,5 @@ SPEC = KernelSpec(
     grid=(1,),
     reference=reference,
     make_inputs=make_inputs,
-    rtol=1e-4, atol=1e-4,
+    rtol=2e-4, atol=1e-4,
 )

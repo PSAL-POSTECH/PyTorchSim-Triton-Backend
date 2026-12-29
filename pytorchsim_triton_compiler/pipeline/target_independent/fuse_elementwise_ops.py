@@ -279,7 +279,7 @@ def _preserves_vector_length(reshape):
         return False
     splits_inner_dim = name_of(reshape) == _COLLAPSE and len(groups[-1]) > 1
     inner_bits = source_type.shape[-1] * elem_bytes(source_type.element_type) * 8
-    return not splits_inner_dim or inner_bits % (machine.VLEN_BITS * machine.ISA_MAX_LMUL) == 0
+    return not splits_inner_dim or inner_bits % machine.VLEN_BITS == 0
 
 
 def _sink_reshape(consumer, reshape, preserve_fusion):

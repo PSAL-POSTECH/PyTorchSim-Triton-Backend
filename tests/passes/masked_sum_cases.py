@@ -14,7 +14,7 @@ from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402,F401
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import legalize_vectors  # noqa: E402
 from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
-VLEN, LMUL = 256, 8
+VLEN = 256
 
 SUM = """func.func @f(%m: memref<1024x2048xf32, 1>, %o: memref<1024xf32, 1>) {{
   %z = arith.constant dense<{init}> : vector<2048xf32>
@@ -54,7 +54,7 @@ def _run(at="r", init="0.0", fill="0.0", fold=FILLED, op="addf", kind="add"):
     ctx.allow_unregistered_dialects = True
     with ctx, ir.Location.unknown():
         m = legalize_vectors.run(ir.Module.parse(SUM.format(
-            at=at, init=init, fill=fill, kind=kind, fold=fold.format(op=op))), vlen=VLEN, lmul=LMUL)
+            at=at, init=init, fill=fill, kind=kind, fold=fold.format(op=op))), vlen=VLEN)
         loop = next(o for o in walk(m.operation) if o.name == "affine.for" and len(o.results))
         inside = [o for o in walk(loop) if o.name == "arith.select"]
         outside = [ir.VectorType(o.results[0].type).shape[0] for o in walk(m.operation)
@@ -62,33 +62,39 @@ def _run(at="r", init="0.0", fill="0.0", fold=FILLED, op="addf", kind="add"):
         return len(inside), outside, ir.VectorType(loop.results[0].type).shape[0]
 
 
+def _stays(**how):
+    """Whether the mask is applied in the loop, by each of its partial sums, and nowhere else."""
+    inside, outside, _ = _run(**how)
+    return inside > 0 and not outside
+
+
 def a_row_mask_leaves_the_loop():
-    assert _run() == (0, [1], VLEN * LMUL // 32), _run()
+    assert _run() == (0, [1], VLEN // 32), _run()
 
 
 def a_masked_max_leaves_the_loop():
     low = dict(init="0xFF800000", fill="0xFF800000", op="maxnumf", kind="maxnumf")
-    assert _run(**low) == (0, [1], VLEN * LMUL // 32), _run(**low)
+    assert _run(**low) == (0, [1], VLEN // 32), _run(**low)
 
 
 def a_kept_partial_leaves_the_loop():
-    assert _run(fold=KEPT) == (0, [1], VLEN * LMUL // 32), _run(fold=KEPT)
+    assert _run(fold=KEPT) == (0, [1], VLEN // 32), _run(fold=KEPT)
 
 
 def a_fill_of_the_other_zero_stays():
-    assert _run(fill="-0.0")[:2] == (1, []), _run(fill="-0.0")
+    assert _stays(fill="-0.0"), _run(fill="-0.0")
 
 
 def a_mask_of_the_summed_axis_stays():
-    assert _run(at="c")[:2] == (1, []), _run(at="c")
+    assert _stays(at="c"), _run(at="c")
 
 
 def a_fill_that_is_no_zero_stays():
-    assert _run(fill="1.0")[:2] == (1, []), _run(fill="1.0")
+    assert _stays(fill="1.0"), _run(fill="1.0")
 
 
 def an_init_that_is_no_zero_stays():
-    assert _run(init="1.0")[:2] == (1, []), _run(init="1.0")
+    assert _stays(init="1.0"), _run(init="1.0")
 
 
 CASES = [a_row_mask_leaves_the_loop, a_masked_max_leaves_the_loop, a_kept_partial_leaves_the_loop,

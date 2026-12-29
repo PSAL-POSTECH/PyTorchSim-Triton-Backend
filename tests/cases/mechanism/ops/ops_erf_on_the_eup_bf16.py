@@ -3,7 +3,7 @@ pops. Breaks if erf goes back to its sf.vc.v.iv (the counts), or the push's fiel
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 N = 32768
-EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 8, '"llvm.riscv.sf.vc.v.x.se"': 8, "pytorchsim.eup_pipeline": 0}
+EUP_COUNTS = {'"llvm.riscv.sf.vc.vv.se"': 32, '"llvm.riscv.sf.vc.v.x.se"': 32, "pytorchsim.eup_pipeline": 0}
 
 
 def kernel():

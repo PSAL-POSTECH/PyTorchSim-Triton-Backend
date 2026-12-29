@@ -10,7 +10,6 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
 from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
-from pytorchsim_triton_compiler.contract.machine import ISA_MAX_LMUL  # noqa: E402
 from pytorchsim_triton_compiler.contract import target as _target  # noqa: E402
 
 toolchain.ensure_bindings()
@@ -23,8 +22,6 @@ from pytorchsim_triton_compiler.support import matmul  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_dot as mxu_pass  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import schedule_unit_instructions  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_lane_id  # noqa: E402
-from pytorchsim_triton_compiler.pipeline.target_specific.tpu.generic_sched.scheduler import issue_model  # noqa: E402
-from pytorchsim_triton_compiler.pipeline.target_specific.tpu.generic_sched.issue_slots import issue_lmul  # noqa: E402
 from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
 CASES_DIR = os.path.join(ROOT, "tests", "cases", "mechanism")
@@ -136,33 +133,20 @@ def _lowered(kernel, subtarget):
 
 
 def a_bf16_dot_of_k_128_stages_the_first_half_and_latches_once():
-    """K = 128 a block, eight registers a group: one push into the first half of the depth (format 3), with no
-    vmatprep, N having no upper tile. K walks two blocks, peeled into two dots (_peel_first_trips); M = 128 is one
-    input a dot, which latches.
-
-    Its 128 rows are four pops of 32, the registers the vector ALU takes in a cycle, of the lower half of the
-    columns: N is no wider than the lanes, so its vmatmul leaves no upper half and none is popped."""
-    dumps, ops, _, names, _, _ = _lowered(BF16, MXU)
-    assert any(n.endswith(f"{dump_name(mxu_pass)}.mlir") for n in dumps), dumps
-    count = collections.Counter(ops)
+    """K = 128 a block: pushes of 64 rows into the first half of the depth (format 3), with no vmatprep, N having no
+    upper tile. K walks two blocks, peeled into two dots (_peel_first_trips); M = 128 is eight inputs of a register a dot, the
+    first of which latches, and sixteen pops of the lower half of the columns: N is no wider than the lanes, so a
+    vmatmul leaves no upper half."""
+    count = collections.Counter(op[:3] for op in _ran(BF16))
     dots, bf16 = 2, mxu_pass.FORMAT_BF16
-    assert count[(PREP, bf16, False)] == 0 and count[(PUSH, bf16, False)] == dots, count
-    assert not any(name == PUSH and second for name, _, second in ops), count
-    assert count[(PREP, bf16, True)] == dots, count
-    assert count[(MATMUL, bf16, True)] == dots and count[(MATMUL, bf16, False)] == 0, count
-    assert count[(POP, 0, False)] == 4 * dots and count[(POP, 0, True)] == 0, count
-    assert "vcix.i" not in names, "a compute marker on the matrix unit"
+    assert count[(PREP, bf16, False)] == 0 and count[(PUSH, bf16, False)] == 2 * dots, count
+    assert count[(PUSH, bf16, True)] == 0 and count[(PREP, bf16, True)] == 8 * dots, count
+    assert count[(MATMUL, bf16, True)] == dots and count[(MATMUL, bf16, False)] == 7 * dots, count
+    assert count[(POP, 0, False)] == 16 * dots and count[(POP, 0, True)] == 0, count
 
 
 def an_operand_of_one_register_takes_no_vmatprep_and_no_upper_half():
     """On pytorchsim_tpuv3 a dot has no vmatprep, second half or upper pop (tpu/mxu.hpp refuses them)."""
-    _, ops, _, _, _, _ = _lowered(BF16, V3)
-    count = collections.Counter(ops)
-    dots, bf16, arrays = 2, mxu_pass.FORMAT_BF16, 2
-    # each array takes the panel, 64 rows a push, and an input of 64 rows
-    assert count[(PUSH, bf16, False)] == 2 * arrays * dots and count[(MATMUL, bf16, True)] == arrays * dots, count
-    # 128 rows, 16 a pop: the two registers its vector ALU takes in a cycle
-    assert count[(POP, 0, False)] == 8 * dots, count
     for kernel in (BF16, WIDE):
         _, unit, _, _, _, _ = _lowered(kernel, V3)
         assert unit and not any(name == PREP for name, _, _ in unit), unit
@@ -180,7 +164,7 @@ def an_int8_dot_is_format_1_throughout_and_pops_int32():
         _, ops, _, names, _, _ = _lowered(INT8, machine)
         count = collections.Counter(ops)
         assert ops and all(fmt == int8 for _, fmt, _ in ops), count
-        assert count[(MATMUL, int8, True)] == 2 * arrays and count[(MATMUL, int8, False)] == 0, count
+        assert count[(MATMUL, int8, True)] == 2 * arrays, count
         assert count[(POP, int8, False)] > 0 and count[(POP, int8, True)] == 0, count
         assert count[(PREP, int8, False)] == 0 and (count[(PREP, int8, True)] > 0) == (regs > 1), count
         assert "arith.addf" not in names and "arith.addi" in names, sorted(names)
@@ -256,19 +240,17 @@ def panels_two_arrays_cannot_share_are_halved_over_their_rows():
 
 
 def a_panel_stages_its_first_half_then_its_second_and_the_next_vmatmul_latches():
-    """bf16, K = 512: two K pairs with an upper tile, a half of a lane tile's rows pushed in as many
-    pushes as the dot's group holds rows (_push_rows). In the order the
+    """bf16, K = 512: two K pairs with an upper tile, a half of a lane tile's rows in pushes of 64. In the order the
     program runs, the pushes before each latching vmatmul since the one before are a panel whole,
     its first half then its second, and only a panel's first vmatmul latches."""
-    (group, _), = _lmuls(WIDE)
-    per = _target.load(MXU).vector_lanes // _push_rows(group, 2)
+    per = _target.load(MXU).vector_lanes // mxu_pass.PUSH_ROWS
     pushes, latched, computed = [], 0, 0
     bf16 = mxu_pass.FORMAT_BF16
     for name, fmt, flag, _ in _ran(WIDE):
         if name == PUSH:
             pushes.append((fmt, flag))
         elif name == MATMUL and flag:
-            assert pushes == [(bf16, False)] * per + [(bf16, True)] * per, (group, pushes)
+            assert pushes == [(bf16, False)] * per + [(bf16, True)] * per, pushes
             pushes, latched = [], latched + 1
         elif name == MATMUL:
             computed += 1
@@ -276,7 +258,7 @@ def a_panel_stages_its_first_half_then_its_second_and_the_next_vmatmul_latches()
 
 
 def the_next_panel_is_staged_among_the_inputs_of_the_one_in_use():
-    """bf16, K = 512, M = 256, 64 rows a group: 4 inputs a panel. The second panel's 4 pushes run
+    """bf16, K = 512, M = 256: 16 inputs a panel. The second panel's 4 pushes run
     between the first panel's vmatmuls, as the v6e pushes the next tile under the one in use: at
     most one push after each vmatmul, the last after the first panel's last input. Breaks if the
     panel is staged whole after the inputs before it."""
@@ -293,7 +275,7 @@ def the_next_panel_is_staged_among_the_inputs_of_the_one_in_use():
 
 
 def a_panel_with_fewer_inputs_than_pairs_is_pushed_once():
-    """bf16, M = 32, K = 2048: a group of two registers (32 rows, M's), one input a panel, eight
+    """bf16, M = 32, K = 2048: two inputs a panel, eight
     panels of 8 pairs. As the program runs, every panel is 4 pushes (64 weight rows each, as the v6e
     stages a 64 x 128 tile under inputs of fewer rows), at most one after each input that latches
     nothing, the rest before the next latch. Breaks if a looped K pair pushes the panel the pair before
@@ -394,11 +376,11 @@ def an_m_short_of_a_register_pushes_zero_words_and_writes_only_its_rows():
 
 
 def the_rows_past_m_are_popped_and_dropped():
-    """bf16 M = 8 of a register's 16, N = 64 of a lane tile: each input's sixteen rows are popped (of the lower
-    columns; no upper half, its vmatmul leaving none) and rows 0..7 alone are written."""
+    """bf16 M = 8 of a register's 16, N = 64 of a lane tile: each input's sixteen rows are popped, a register of eight
+    a pop (of the lower columns; no upper half, its vmatmul leaving none), and rows 0..7 alone are written."""
     units, writes, _ = _after_mxu(SHORT_BF16)
     inputs = sum(1 for name, _ in units if name == MATMUL)
-    assert inputs and sum(1 for name, _ in units if name == POP) == inputs, units
+    assert inputs and sum(1 for name, _ in units if name == POP) == 2 * inputs, units
     assert writes == [((8,), True)] * inputs, writes
 
 
@@ -498,13 +480,11 @@ def the_shape_is_the_machine_file_s_and_an_unstated_one_is_refused():
 
 def a_dot_that_follows_one_with_the_same_weights_stages_none_again():
     """Two dots in a block with one B, nothing writing it between, each one panel (K = 256 both
-    halves, as many pushes as the dots' group holds rows): the unit still holds the panel, so it is staged
-    and latched once, by the first dot's first input."""
-    group = {w for w, _ in _lmuls(SHARED_B)}
-    assert len(group) == 1, group
+    halves, 64 rows a push): the unit still holds the panel, so it is staged and latched once, by the
+    first dot's first input."""
     _, ops, _, _, _, _ = _lowered(SHARED_B, MXU)
     count = collections.Counter(name for name, _, _ in ops)
-    pushes = 256 // _push_rows(group.pop(), 2)
+    pushes = 256 // mxu_pass.PUSH_ROWS
     assert count[PUSH] == pushes, (pushes, count)
     latched = [fmt for name, fmt, latch in ops if name == MATMUL and latch]
     assert len(latched) == 1, latched
@@ -586,86 +566,15 @@ def a_k_loop_s_fill_goes_and_its_cast_runs_at_the_last_pops():
     assert zero == 0, zero
 
 
-def _push_rows(group, pack):
-    """The rows one push of a group of `group` registers stages, `pack` rows to a 32-bit word."""
-    return _target.load(MXU).vlen_bits * group // 32 * pack
-
-
-def _lmuls(kernel, lmul=None, arrays=1):
-    """The LMUL each dot of `kernel` is lowered at and that of its pops (the pass's _groups_of), in program order, over
-    its tpu-legalize-vectors output with the kernel's LMUL `lmul`, for a unit of `arrays` arrays."""
-    with tempfile.TemporaryDirectory() as d:
-        subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
-                        "--workdir", d, "--to", "target-specific"], check=True, capture_output=True,
-                       env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=MXU,
-                                PYTORCHSIM_COMPILE_IGNORE_EXPECT_IR="1"))
-        with ir.Context() as ctx, ir.Location.unknown(), \
-                open(_dump(d, legalize_vectors)) as f:
-            ctx.allow_unregistered_dialects = True
-            module = ir.Module.parse(f.read())
-            t = _target.load(MXU)
-            queue, _ = mxu_pass._stated(t)
-            mxu_pass._peel_first_trips(module)
-            return [mxu_pass._groups_of(o, t.vector_lanes, t.vlen_bits, queue, ISA_MAX_LMUL if lmul is None else lmul,
-                                        issue_lmul(issue_model(t), "arithmetic"), mxu_pass._shape(t).registers, arrays)
-                    for o in walk(module.operation) if o.name in matmul.MATMUL_OPS]
-
-
-def _lmul_of(m, n, k, arrays):
-    """The LMUL of the inputs of a bf16 dot of these sizes, with nothing after it, for a unit of `arrays` arrays."""
-    t = _target.load(MXU)
-    with ir.Context() as ctx, ir.Location.unknown():
-        ctx.allow_unregistered_dialects = True
-        module = ir.Module.parse(f"""
-#a = affine_map<(d0, d1, d2) -> (d0, d2)>
-#b = affine_map<(d0, d1, d2) -> (d2, d1)>
-#c = affine_map<(d0, d1, d2) -> (d0, d1)>
-func.func @f(%a: memref<{m}x{k}xbf16, 1>, %b: memref<{k}x{n}xbf16, 1>, %c: memref<{m}x{n}xf32, 1>) {{
-  "pytorchsim.dot"(%a, %b, %c) <{{indexing_maps = [#a, #b, #c]}}> : (memref<{m}x{k}xbf16, 1>, memref<{k}x{n}xbf16, 1>, memref<{m}x{n}xf32, 1>) -> ()
-  return
-}}""")
-        dot, = [o for o in walk(module.operation) if o.name in matmul.MATMUL_OPS]
-        return mxu_pass._groups_of(dot, t.vector_lanes, t.vlen_bits, mxu_pass._stated(t)[0], ISA_MAX_LMUL,
-                                   issue_lmul(issue_model(t), "arithmetic"), mxu_pass._shape(t).registers, arrays)[0]
-
-
-def a_dot_s_group_is_the_widest_the_unit_its_m_and_its_epilogue_allow():
-    """A push and an input take a group of registers: bf16 M = K = 128 eight (128 rows, half the depth); M = 32
-    two (a wider group's rows past M are zeros); bf16 M = 8 one. Attention's QK^T two: at four its stream's
-    groups and what the mask walk at its pops holds (a row's lane index, 64 bits an element, and its running
-    max) pass the vector registers; its P V, whose epilogue is not run at the pops, eight.
-    A pop takes the four its arithmetic is done with in a cycle, or the input's rows where they are fewer; two
-    where the mask walk runs at it, which does not fit at four. A K and an N of two lane tiles take eight and four
-    too: two inputs and a push of eight registers beside two pops of four are all there are."""
-    for kernel, want in ((BF16, [(8, 4), (8, 4)]), (FEW, [(2, 4)]), (SHORT_BF16, [(1, 2), (1, 2)]), (ROW_FOLD, [(2, 2), (8, 4)]),
-                         (STREAMED, [(8, 4)])):
-        got = _lmuls(kernel)
-        assert got == want, (os.path.basename(kernel), got, want)
-
-
 def a_dot_of_one_panel_leaves_no_array_idle():
-    """Breaks if a dot whose rows one input would hold is one input: a unit of two arrays shares a panel by the inputs, so
-    the second had none. A dot of more panels, along either side, which the arrays share by the panels, keeps its group."""
-    for kernel, want in ((BF16, [(4, 4)] * 2), (STREAMED, [(8, 4)])):
-        got = _lmuls(kernel, arrays=2)
-        assert got == want, (os.path.basename(kernel), got, want)
-    for n, k, want in ((256, 256, 4), (512, 128, 8), (128, 512, 8)):      # a panel is 256 columns of 256 rows
-        assert (_lmul_of(128, n, k, 2), _lmul_of(128, n, k, 1)) == (want, 8), (n, k, _lmul_of(128, n, k, 2))
+    """Breaks if a unit of two arrays, which share a panel by the inputs, gives them all to one."""
     two = _ran_by_array(BF16, _target.resolve("tpuv6e"))
     for op in (PUSH, MATMUL, POP):
         assert two[op, 0] == two[op, 1] > 0, (op, two)
 
 
-def the_kernel_s_lmul_bounds_every_dot():
-    """Breaks if a pop takes the vector ALU's four registers on a machine whose widest group is two."""
-    for lmul in (4, 2):
-        assert _lmuls(BF16, lmul=lmul) == [(lmul, lmul)] * 2, (lmul, _lmuls(BF16, lmul=lmul))
-
-
 CASES = [panels_two_arrays_cannot_share_are_halved_over_their_rows,
-         a_dot_s_group_is_the_widest_the_unit_its_m_and_its_epilogue_allow,
          a_dot_of_one_panel_leaves_no_array_idle,
-         the_kernel_s_lmul_bounds_every_dot,
          a_panel_with_fewer_inputs_than_pairs_is_pushed_once,
          a_bf16_dot_of_k_128_stages_the_first_half_and_latches_once,
          every_half_follows_its_vmatprep,

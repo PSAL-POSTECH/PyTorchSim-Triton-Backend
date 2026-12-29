@@ -1,4 +1,4 @@
-"""lower_convert_layout: a pop of an exchange takes as many registers as the scratchpad takes of a store in a cycle, and
+"""lower_convert_layout: a pop of an exchange takes one register, and
 those of two cross-lane units (tpuv6e) take turns: one part is stored while the units give the next.
     python3 tests/passes/xlu_pop_width_cases.py        exit 0 iff every case holds"""
 import os
@@ -30,24 +30,24 @@ def _pops(src, dst, dims):
             for o in walk(m.operation) if o.name == XluPopOp.OPERATION_NAME]
 
 
-def a_transposes_tiles_are_popped_two_registers_at_a_time():
+def a_transposes_tiles_are_popped_a_register_at_a_time():
     """Tiles of 128 bf16 rows, a register 16 of them: four tiles, two a turn, and one alone. Breaks if a pop takes a
     tile's eight registers at once."""
     got = _pops("128x128x4xbf16", "128x128x4xbf16",
                 "dst_perm = array<i64: 1, 2, 0>, src_perm = array<i64: 2, 1, 0>")
-    assert got == [(0, 32), (1, 32)] * 2, got
+    assert got == [(0, 16), (1, 16)] * 2, got
     got = _pops("128x128xbf16", "128x128xbf16", "dst_perm = array<i64: 1, 0>, src_perm = array<i64: 0, 1>")
-    assert got == [(0, 32)], got
+    assert got == [(0, 16)], got
 
 
-def an_all_gathers_tiles_are_popped_two_registers_at_a_time():
+def an_all_gathers_tiles_are_popped_a_register_at_a_time():
     """512 f32 values, four in each lane: four tiles of 128 rows, a register 8 of them."""
     got = _pops("512xf32", "1x512xf32",
                 "added_dims = array<i64: 0>, dst_perm = array<i64: 0, 1>, src_perm = array<i64: 0>")
-    assert got == [(0, 16), (1, 16)] * 2, got
+    assert got == [(0, 8), (1, 8)] * 2, got
 
 
-CASES = [a_transposes_tiles_are_popped_two_registers_at_a_time, an_all_gathers_tiles_are_popped_two_registers_at_a_time]
+CASES = [a_transposes_tiles_are_popped_a_register_at_a_time, an_all_gathers_tiles_are_popped_a_register_at_a_time]
 
 
 def main():
