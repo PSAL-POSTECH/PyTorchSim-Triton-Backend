@@ -255,7 +255,7 @@ class Once:
     digest of the bundle directory holding its spec, its Triton source and its recorded inputs, which make_inputs
     reads with a fixed seed, so the same digest is the same ELF, Spike run and TOG -- the outcome the first workload
     to reach it left (kernel_outcome), which any other waits for. A workload holds no kernel while it waits for
-    another, so no two wait on each other."""
+    another, or its kernels run in a pool that waits for nothing, so no two wait on each other."""
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -293,11 +293,23 @@ def keep_ir(wd, dest):
             shutil.copyfile(src, os.path.join(dest, name))
 
 
-def simulate_shape(shape, work, logs, timeout, machine, keys=KEYS, reuse=None, once=None):
-    """Every kernel a workload launches through both steps on `machine`'s target, its cycles counted once per
-    launch (or taken from `reuse`, see reusable, or from the workload of this run that simulated the same kernel,
-    see Once); the first kernel to fail ends it, and anything raised on the way is that workload's failure, never
-    lost."""
+def logged_outcome(pending, launch, wd, *args):
+    """Set `pending` to kernel_outcome, or to what it raised; the text of its log, a file of its own beside `wd`."""
+    os.makedirs(os.path.dirname(wd), exist_ok=True)
+    with open(wd + ".log", "w+", errors="replace") as fh:
+        try:
+            pending.set_result(kernel_outcome(launch, wd, fh, *args))
+        except BaseException as e:
+            pending.set_exception(e)
+        fh.seek(0)
+        return fh.read()
+
+
+def simulate_shape(shape, work, logs, timeout, machine, keys=KEYS, reuse=None, once=None, pool=None):
+    """Every kernel a workload launches through both steps on `machine`'s target, at once in `pool` where given, its
+    cycles counted once per launch (or taken from `reuse`, see reusable, or from the workload of this run that simulated
+    the same kernel, see Once); the first kernel to fail ends it, and anything raised on the way is that workload's
+    failure, never lost."""
     kernel = shape["kernel"]
     log = os.path.join(logs, kernel + ".log")
     env = dict(os.environ, PYTORCHSIM_COMPILE_TARGET=machine["target_file"], PYTHONDONTWRITEBYTECODE="1")
@@ -306,16 +318,28 @@ def simulate_shape(shape, work, logs, timeout, machine, keys=KEYS, reuse=None, o
                log=os.path.relpath(log, os.path.dirname(logs)), kernels=[])
     t0 = time.monotonic()
     step = "codegen"
+
+    def start(launch):
+        """Once's (outcome, owner, mine) of a launch, and where it is mine its log's text, both from `pool`."""
+        pending, owner, mine = once.take(digest([os.path.dirname(launch["spec"])]), f"{kernel}/{launch['dir']}")
+        wd = os.path.join(work, kernel, launch["dir"])
+        return pending, owner, mine, (pool.submit(logged_outcome, pending, launch, wd, timeout, env, machine, reuse)
+                                      if mine else None)
+
     try:
         with open(log, "w") as fh:
-            for launch in shape["dirs"]:
+            started = [(launch, *start(launch)) for launch in shape["dirs"]] if pool else None
+            for launch, *taken in started or ((la,) for la in shape["dirs"]):
                 wd = os.path.join(work, kernel, launch["dir"])
                 me = f"{kernel}/{launch['dir']}"
                 if once is None:
                     out, owner, mine = kernel_outcome(launch, wd, fh, timeout, env, machine, reuse), me, True
                 else:
-                    pending, owner, mine = once.take(digest([os.path.dirname(launch["spec"])]), me)
-                    if mine:
+                    pending, owner, mine, text = taken or (*once.take(digest([os.path.dirname(launch["spec"])]), me), None)
+                    if text:
+                        fh.write(text.result())
+                        fh.flush()
+                    elif mine:
                         try:
                             pending.set_result(kernel_outcome(launch, wd, fh, timeout, env, machine, reuse))
                         except BaseException as e:
@@ -537,15 +561,19 @@ def main(here=HERE, keys=KEYS, doc=__doc__, rank=None, in_ci=None, own_kernels=N
     reuse = reusable(args.reuse) if args.reuse and os.path.isfile(args.reuse) else None
     if args.reuse:
         print(f"--reuse {args.reuse}: {len(reuse or {})} kernels' timing to take where the key matches", flush=True)
+    # A few workloads leave processors free: their kernels run at once, in a pool of their own.
+    few = len(shapes) < args.jobs
     # TOGSim's DRAM threads spin while they wait (its docs/running.md), so more than its default 2 pay only while
     # processors are free.
-    if 2 * len(shapes) <= args.jobs:
+    if 2 * (sum(len(s["dirs"]) for s in shapes) if few else len(shapes)) <= args.jobs:
         os.environ.setdefault("TOGSIM_DRAM_THREADS", "4")
     done = []
     once = Once()
     write_results(results, args, machine, done, len(shapes), keys, part)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        futures = [pool.submit(simulate_shape, s, work, logs, args.timeout, machine, keys, reuse, once)
+    with (concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as kernels,
+          concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool):
+        futures = [pool.submit(simulate_shape, s, work, logs, args.timeout, machine, keys, reuse, once,
+                               kernels if few else None)
                    for s in shapes]
         for fut in concurrent.futures.as_completed(futures):
             r = fut.result()
