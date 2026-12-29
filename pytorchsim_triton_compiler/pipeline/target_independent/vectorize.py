@@ -27,8 +27,8 @@ _Plan = namedtuple(
     "memrefs n_in body lane_dim rows_per_lane active_lanes bounds steps vec_len vec_ty pos vec_dim bcast "
     "index_of strided reduce merged")
 
-# `outer`: the sizes of the reduced dims in front of `dim`, a loop each around `dim`'s own.
-_Reduce = namedtuple("_Reduce", "dim extent along kinds seeds rows outer")
+# `outer_sizes`: the sizes of the reduced dims outside `dim`, one loop each.
+_Reduce = namedtuple("_Reduce", "dim extent along kinds seeds rows outer_sizes")
 
 _ABSORBED = "pytorchsim.absorbed_into_reduce"
 
@@ -309,7 +309,8 @@ def _coalesced_reduce(op, memrefs, maps, n_in, red, vec_dim, bounds, lane_dim):
     input reads them as one run (stride the vector's length, then 1), the run fits one register group
     and the dim is a power of two long, so it folds in halves: ((dim, extent), (vec_dim, length))."""
     n, w = red.extent, bounds[-1]
-    if (red.kinds is None or red.outer or len(red.rows) != len(maps) - n_in or vec_dim is None or red.dim == lane_dim
+    if (red.kinds is None or red.outer_sizes or len(red.rows) != len(maps) - n_in or vec_dim is None
+            or red.dim == lane_dim
             or n < 2 or n & (n - 1) or not _fits_register_group(n * w, memrefs)):
         return ()
     for v, m in zip(memrefs[:n_in], maps[:n_in]):
@@ -525,7 +526,7 @@ def _build_body(op, plan, nest):
         return
     _verify_contract(not tiles or not any(list(plan.body.arguments[k].uses) for k in tiles),
                     "a tile written beside a reduce is never read by its body", op)
-    # A vector of partials folded at the end starts from the combiner's identity when the init is
+    # A vector of accumulators folded at the end starts from the combiner's identity when the init is
     # not a seeded fill: broadcast across it, the init would be folded in once per element (an add
     # counts it vec_len times). The init then joins once, as the fold's accumulator.
     late = {k: nest.load_splat(k) for k in outs
@@ -539,12 +540,12 @@ def _build_body(op, plan, nest):
         _build_folded_reduce(op, plan, nest, outs, seeds)
         return
 
-    def build_step(partials):
-        made = vector_body(dict(zip([plan.body.arguments[k] for k in outs], partials)))
+    def build_body(accumulators):
+        made = vector_body(dict(zip([plan.body.arguments[k] for k in outs], accumulators)))
         for k in tiles:
             nest.store(made[k - plan.n_in], k)
         return [made[k - plan.n_in] for k in outs]
-    for k, got in zip(outs, _build_reduce_loops(nest, [*red.outer, red.extent], red.along, seeds, build_step)):
+    for k, got in zip(outs, _build_reduction_nest(nest, [*red.outer_sizes, red.extent], red.along, seeds, build_body)):
         if red.along:
             elem = VectorType(got.type).element_type
             got = vector.BroadcastOp(VectorType.get([1], elem),
@@ -554,22 +555,22 @@ def _build_body(op, plan, nest):
         nest.store(got, k)
 
 
-def _build_reduce_loops(nest, sizes, along, partials, build_step):
-    """What `build_step` makes of a row's `partials`, step by step: a loop over each of its reduced dims, the last one
-    the vector's when `along`, hands them on."""
+def _build_reduction_nest(nest, sizes, along, accumulators, build_body):
+    """Builds one loop per size in `sizes`, outermost first, that carries `accumulators` through `build_body`; the
+    innermost is the vector loop if `along`. Returns the final accumulators."""
     from mlir.ir import InsertionPoint, UnitAttr
     from mlir.dialects import affine
     if not sizes:
-        return build_step(partials)
+        return build_body(accumulators)
     size, *inner = sizes
-    rides = along and not inner
-    loop = affine.AffineForOp(0, size, size if rides else 1, iter_args=partials)
-    if rides:
+    is_vector_loop = along and not inner
+    loop = affine.AffineForOp(0, size, size if is_vector_loop else 1, iter_args=accumulators)
+    if is_vector_loop:
         loop.operation.attributes[VECTOR_LOOP] = UnitAttr.get()
         loop.operation.attributes[REDUCE_LOOP] = UnitAttr.get()
     with InsertionPoint(loop.body):
         nest.ivs.append(loop.induction_variable)
-        affine.AffineYieldOp(_build_reduce_loops(nest, inner, along, list(loop.inner_iter_args), build_step))
+        affine.AffineYieldOp(_build_reduction_nest(nest, inner, along, list(loop.inner_iter_args), build_body))
         nest.ivs.pop()
     return list(loop.results)
 

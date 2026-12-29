@@ -8,7 +8,7 @@ from ...support.ir_utils import (
     DOT_OP, elem_bits, elementwise_generic, funcs, indexing_maps, name_of, op_of, producer, rank_of, reassoc_groups,
     walk)
 from ...support.vector_loops import REDUCE_KIND
-from .fuse_elementwise_ops import _count_last_dims, _inline_body, _is_cast, _is_parallel_maker
+from .fuse_elementwise_ops import _count_trailing_reduced_dims, _inline_body, _is_cast, _is_elementwise_producer
 from .merge_dot_rows import reassociation
 
 _JOIN = "tensor.collapse_shape"
@@ -30,7 +30,7 @@ def _rewrite_readers(join):
     tiles it reads: the reshapes then behind the elementwise ones. Of two reduces neither joins the loop that makes the
     tile, so there is one at most."""
     tile, groups = join.operands[0], reassoc_groups(join)
-    if not _is_parallel_maker(producer(tile)) or groups[:1] != [[0]] or not _has_whole_register_groups(tile):
+    if not _is_elementwise_producer(producer(tile)) or groups[:1] != [[0]] or not _has_whole_register_groups(tile):
         return []
     readers = list(dict.fromkeys(op_of(u.owner) for u in join.results[0].uses))
     reduces, made = [r for r in readers if name_of(r) == "linalg.reduce"], [x for r in readers for x in r.results]
@@ -61,7 +61,7 @@ def _has_whole_register_groups(tile):
 def _get_own_dims(red, join, groups):
     """The axes of `join`'s tile the reduce `red` folds, when it folds that tile alone by one op, over its last axes
     with every joined one among them; else None."""
-    first = len(groups) - _count_last_dims(red)
+    first = len(groups) - _count_trailing_reduced_dims(red)
     body = [o.operation.name for o in red.regions[0].blocks[0].operations]
     if red.operands[0] != join.results[0] or first == len(groups) or any(len(g) > 1 for g in groups[:first]) \
             or len(body) != 2 or body[0] not in REDUCE_KIND:
@@ -74,7 +74,7 @@ def _get_own_inputs(reader, join, groups, made=()):
     tile of `join`'s shape: a tile joined as that one is, or one of `made`, which will be, is read over those too,
     another is expanded to them if it is stored anyway, but not along the lanes; else None."""
     from mlir.ir import AffineDimExpr
-    if not _is_parallel_maker(reader) or len(reader.results) != 1 or rank_of(reader.results[0]) != len(groups) \
+    if not _is_elementwise_producer(reader) or len(reader.results) != 1 or rank_of(reader.results[0]) != len(groups) \
             or any(o.name == "linalg.index" for o in walk(reader)):
         return None
     got = []

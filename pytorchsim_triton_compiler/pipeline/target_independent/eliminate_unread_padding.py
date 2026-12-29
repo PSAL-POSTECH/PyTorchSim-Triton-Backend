@@ -13,7 +13,7 @@ from ...support.ir_utils import (
     op_of, operand_segments, parallel_iterator, producer, reassoc_groups, walk)
 from ...support.liveness import interval, known_of, program_ids
 from ...support.math_ops import EXTREMES
-from .fuse_elementwise_ops import CASTS, folds_lanes
+from .fuse_elementwise_ops import CASTS, reduces_lane_dim
 from .materialize_layouts import divisor
 from ...support.passes import pass_name
 from ...support.scratchpad_arguments import argument_slots, is_scratchpad_access, slot_of
@@ -796,7 +796,7 @@ class _Live:
             for r, k in uses:
                 if r.name not in ("linalg.generic", "linalg.reduce") or k >= _n_ins(r):
                     return keep(f"a cast it makes would go into a {r.name} that does not walk it")
-                if r.name == "linalg.reduce" and folds_lanes(r):
+                if r.name == "linalg.reduce" and reduces_lane_dim(r):
                     return keep("a cast it makes would go into a fold across the lanes")
         for r, k in uses:
             r.operands[k] = _view_again(r.operands[k], made, src, r)

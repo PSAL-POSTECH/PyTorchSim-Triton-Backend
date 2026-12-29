@@ -1,6 +1,6 @@
 """pytorchsim-fuse-elementwise-ops's reader-into-producer joins on IR no kernel reaches: the order readers
 join in is the order of the tile's uses, whatever addresses the ops landed at, a reduce over several last dims joins as
-one over the last dim does, a tile is not stored beside its cast, and two of one type are made in one walk.
+one over the last dim does, a materialized cast is not duplicated, and outputs of equal type are fused.
     python3 tests/passes/fuse_readers_cases.py        exit 0 iff every case holds"""
 import os
 import sys
@@ -44,7 +44,7 @@ def _case(fn):
 
 
 @_case
-def two_elementwise_readers_join_in_the_order_of_the_tiles_uses():
+def elementwise_consumers_are_fused_in_use_order():
     kept, seen = [], set()
     for k in range(32):
         m = ir.Module.parse(TWO_READERS)
@@ -55,7 +55,7 @@ def two_elementwise_readers_join_in_the_order_of_the_tiles_uses():
         p = [o for o in walk(m.operation) if o.name == "linalg.generic"][0].results[0]
         first = op_of(next(iter(p.uses)).owner)
         want = [y, w] if first.operands[1] == y else [w, y]
-        fuse_elementwise_ops._rewrite_readers_into_producers(func)
+        fuse_elementwise_ops._fuse_consumers_into_producers(func)
         assert m.operation.verify()
         (g,) = [o for o in walk(m.operation) if o.name == "linalg.generic"]
         outs = list(g.operands)[len(g.operands) - len(g.results):]
@@ -83,12 +83,13 @@ ONE_REDUCE = f"""func.func @f(%x: {ROW}, %z: {ROW}) -> {ROW} {{
 
 
 @_case
-def a_reduce_stays_out_of_an_op_nothing_else_bounds_its_dim_in():
-    """A reduce over an axis only an index has: the tile it reads is what bounds the axis, so neither join takes it."""
+def reduction_with_unbounded_dim_is_not_fused():
+    """A reduction over a dim that only linalg.index uses: its operand is what bounds the loop, so neither rewrite
+    fuses it."""
     m = ir.Module.parse(ONE_REDUCE)
     func = [o for o in walk(m.operation) if o.name == "func.func"][0]
-    fuse_elementwise_ops._rewrite_producers_into_reduces(func)
-    fuse_elementwise_ops._rewrite_readers_into_producers(func)
+    fuse_elementwise_ops._fuse_producers_into_reductions(func)
+    fuse_elementwise_ops._fuse_consumers_into_producers(func)
     assert [o.name for o in walk(func) if o.name.startswith("linalg.r")] == ["linalg.reduce"], "the reduce is gone"
 
 
@@ -107,11 +108,11 @@ REDUCE_IN_AN_ARM = (f"func.func @f(%x: {T}, %z: {ROW}, %c: i1) -> ({ROW}, {T}) {
 
 
 @_case
-def a_tile_read_behind_the_branch_too_stays_out_of_a_reduce_in_its_arm():
-    """The search for the reader's place among the ops of the arm ended past the module, and the process with it."""
+def conditional_reduction_is_not_fused_with_shared_producer():
+    """Fails (it crashed) if the search for the user's ancestor in the block of the reduction runs past the module."""
     m = ir.Module.parse(REDUCE_IN_AN_ARM)
     func = [o for o in walk(m.operation) if o.name == "func.func"][0]
-    fuse_elementwise_ops._rewrite_readers_into_producers(func)
+    fuse_elementwise_ops._fuse_consumers_into_producers(func)
     assert [o.name for o in walk(func) if o.name.startswith("linalg.r")] == ["linalg.reduce"], "the reduce is gone"
 
 
@@ -121,9 +122,9 @@ FOLDED = ["parallel", "reduction", "reduction"]
 
 
 @_case
-def a_reduce_over_several_last_dims_joins_its_maker():
-    """Breaks if only a reduce over the last dim joins, alone or beside another reader: its tile is then stored. Or if
-    one joins an op that repeats a value along one of its dims: the loop of that dim then has no bound."""
+def reduction_over_trailing_dims_is_fused_into_its_producer():
+    """Fails if only a reduction over the last dim is fused, alone or beside another consumer, or if a reduction is
+    fused into a producer that broadcasts along a reduced dim, whose loop would have no bound."""
     p = Program(x=WIDE)
     p.walk("p", WIDE, "%y = arith.negf %a0 : f32", "x")
     p.fold("l", "p", [1, 2], SUM)
@@ -138,8 +139,8 @@ def a_reduce_over_several_last_dims_joins_its_maker():
 
 
 @_case
-def two_reduces_are_one_walk_when_they_fold_the_same_last_dims():
-    """Breaks if a tile is walked once for each of them, or if a reduce of fewer dims is taken into the walk."""
+def sibling_reductions_over_equal_dims_are_fused():
+    """Fails if each of them has its own loop, or if a reduction over fewer dims is fused with them."""
     p = Program(x=WIDE)
     p.fold("lo", "x", [1, 2], LEAST, 9.0)
     p.fold("hi", "x", [1, 2], MOST, -9.0)
@@ -173,9 +174,8 @@ def _stored(p, *returned):
 
 
 @_case
-def a_tile_stored_rounded_is_read_rounded():
-    """Breaks if a reader that repeats it, or makes a tile of its type, rounds the f32 tile again, which is then stored
-    too."""
+def materialized_cast_is_not_duplicated():
+    """Fails if a consumer recomputes the cast from the f32 source, which is then materialized as well."""
     p = _rounded(z=WIDE)
     p.walk("r", WIDE, "%b = arith.extf %a0 : bf16 to f32\n    %y = arith.mulf %b, %a1 : f32", ("c", [0, 2]), "z")
     p.fold("l", "r", [1, 2], SUM)
@@ -186,9 +186,9 @@ def a_tile_stored_rounded_is_read_rounded():
 
 
 @_case
-def a_tile_stored_rounded_is_rounded_in_the_loop_that_makes_it():
-    """Breaks if that loop does not take the cast for a tile of the cast's type that it makes too: the f32 tile is then
-    stored for the cast."""
+def cast_is_fused_into_its_producer():
+    """Fails if a producer with another output of the cast's result type does not fuse the cast: the f32 source is then
+    materialized."""
     p = _rounded()
     p.walk("p", ROWS, SCALED, "w", "x")
     p.walk("q", ROWS, ROUND, "p", elem="bf16")
@@ -197,9 +197,9 @@ def a_tile_stored_rounded_is_rounded_in_the_loop_that_makes_it():
 
 
 @_case
-def two_tiles_of_one_type_are_made_in_one_walk():
-    """Breaks if a reader stays a walk of its own because its maker makes a tile of the same type: the maker's tile, and
-    what both read, is then loaded again."""
+def outputs_of_equal_type_are_fused():
+    """Fails if a consumer is not fused because its producer has an output of the same type: the intermediate result and
+    the shared operand are then loaded again."""
     p = Program(x=ROWS, z=ROWS)
     p.walk("m", ROWS, "%y = arith.maxnumf %a0, %a1 : f32", "x", "z")
     p.walk("l", ROWS, "%y = arith.subf %a0, %a1 : f32", "x", "m")
@@ -208,9 +208,9 @@ def two_tiles_of_one_type_are_made_in_one_walk():
 
 
 @_case
-def a_walk_in_one_run_and_one_that_goes_row_by_row_stay_two():
-    """Breaks if one of them joins the other, whichever makes what the other reads: the first goes row by row then. They
-    do become one where a lane has one row, or where the reader is a cast."""
+def contiguous_and_row_wise_loops_are_not_fused():
+    """Fails if a contiguous loop is fused with a row-wise one, in either order. They are fused where a lane holds a
+    single row, or where the consumer is a cast."""
     row = ("r", [0])
     for rounds in (1, 2):
         shape = (rounds * machine.VECTORLANE_SIZE, 4)
@@ -224,9 +224,9 @@ def a_walk_in_one_run_and_one_that_goes_row_by_row_stay_two():
 
 
 @_case
-def a_walk_writes_no_more_than_a_lane_holds():
-    """Breaks if a stored tile's stored reader joins the walk that makes it whatever they take: both are live at once
-    there, where apart the reader can be written over the tile."""
+def fusion_respects_scratchpad_capacity():
+    """Fails if fusion makes two outputs live at once that exceed the scratchpad; unfused, the consumer can reuse the
+    buffer of its operand."""
     most = machine.subtarget().spad_budget // 8
     for cols, made_in in ((most, 1), (most + 1, 2)):
         shape = (machine.VECTORLANE_SIZE, cols)
@@ -237,16 +237,16 @@ def a_walk_writes_no_more_than_a_lane_holds():
         assert len(walks(m)) == made_in, m
 
 
-CASES = [two_elementwise_readers_join_in_the_order_of_the_tiles_uses,
-         a_reduce_stays_out_of_an_op_nothing_else_bounds_its_dim_in,
-         a_tile_read_behind_the_branch_too_stays_out_of_a_reduce_in_its_arm,
-         a_reduce_over_several_last_dims_joins_its_maker,
-         two_reduces_are_one_walk_when_they_fold_the_same_last_dims,
-         a_tile_stored_rounded_is_read_rounded,
-         a_tile_stored_rounded_is_rounded_in_the_loop_that_makes_it,
-         two_tiles_of_one_type_are_made_in_one_walk,
-         a_walk_in_one_run_and_one_that_goes_row_by_row_stay_two,
-         a_walk_writes_no_more_than_a_lane_holds]
+CASES = [elementwise_consumers_are_fused_in_use_order,
+         reduction_with_unbounded_dim_is_not_fused,
+         conditional_reduction_is_not_fused_with_shared_producer,
+         reduction_over_trailing_dims_is_fused_into_its_producer,
+         sibling_reductions_over_equal_dims_are_fused,
+         materialized_cast_is_not_duplicated,
+         cast_is_fused_into_its_producer,
+         outputs_of_equal_type_are_fused,
+         contiguous_and_row_wise_loops_are_not_fused,
+         fusion_respects_scratchpad_capacity]
 
 
 def main():
