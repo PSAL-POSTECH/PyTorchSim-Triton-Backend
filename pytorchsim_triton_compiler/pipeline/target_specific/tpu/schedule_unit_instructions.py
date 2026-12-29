@@ -14,7 +14,7 @@ import mlir.ir as ir  # noqa: E402
 
 from ....dialect.pytorchsim import LaneIdOp, effects_list  # noqa: E402
 from ....support.ir_utils import (  # noqa: E402
-    const_index, const_int, loop_bounds, producer, trip_count, view_source, walk)
+    const_index, const_int, linear as _linear, loop_bounds, producer, trip_count, view_source, walk)
 from ....support.matmul import KEPT_APART  # noqa: E402
 from ....support.passes import pass_name  # noqa: E402
 from .pack import PACK_OP  # noqa: E402
@@ -250,33 +250,6 @@ def _merge_repeats(block):
                 break
         else:
             held.setdefault(key, []).append((attrs, o))
-
-
-def _linear(v, memo):
-    """`v` as ({leaf: coefficient}, constant) over arith's integer add, sub and multiply by a constant; any other
-    value is a leaf of its own."""
-    if v in memo:
-        return memo[v]
-    c = const_int(v)
-    got = ({}, c) if c is not None else None
-    owner = v.owner if not isinstance(v, ir.BlockArgument) else None
-    name = owner.name if got is None and isinstance(owner, (ir.Operation, ir.OpView)) else None
-    if name in ("arith.addi", "arith.subi"):
-        (a, ca), (b, cb) = (_linear(x, memo) for x in owner.operands)
-        s = 1 if name == "arith.addi" else -1
-        terms = dict(a)
-        for k, n in b.items():
-            terms[k] = terms.get(k, 0) + s * n
-        got = ({k: n for k, n in terms.items() if n}, ca + s * cb)
-    elif name == "arith.muli":
-        (a, ca), (b, cb) = (_linear(x, memo) for x in owner.operands)
-        if not a or not b:
-            (t, ct), k = ((a, ca), cb) if not b else ((b, cb), ca)
-            got = ({x: n * k for x, n in t.items() if n * k}, ct * k)
-    if got is None:
-        got = ({v: 1}, 0)
-    memo[v] = got
-    return got
 
 
 def _access(op):
