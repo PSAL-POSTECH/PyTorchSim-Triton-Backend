@@ -614,9 +614,9 @@ def const_int(v):
         return None
 
 
-def linear(v, memo):
-    """`v` as ({leaf: coefficient}, constant) over arith's integer add, sub and multiply by a constant; any other
-    value is a leaf of its own."""
+def linear(v, memo, casts=False):
+    """`v` as ({leaf: coefficient}, constant) over arith's integer add, sub and multiply by a constant, and with `casts`
+    over its signed casts; any other value is a leaf of its own."""
     if v in memo:
         return memo[v]
     c = const_int(v)
@@ -624,21 +624,27 @@ def linear(v, memo):
     owner = v.owner if not isinstance(v, BlockArgument) else None
     name = owner.name if got is None and isinstance(owner, (Operation, ir.OpView)) else None
     if name in ("arith.addi", "arith.subi"):
-        (a, ca), (b, cb) = (linear(x, memo) for x in owner.operands)
-        s = 1 if name == "arith.addi" else -1
-        terms = dict(a)
-        for k, n in b.items():
-            terms[k] = terms.get(k, 0) + s * n
-        got = ({k: n for k, n in terms.items() if n}, ca + s * cb)
+        a, b = (linear(x, memo, casts) for x in owner.operands)
+        got = add_linear(a, b, 1 if name == "arith.addi" else -1)
     elif name == "arith.muli":
-        (a, ca), (b, cb) = (linear(x, memo) for x in owner.operands)
-        if not a or not b:
-            (t, ct), k = ((a, ca), cb) if not b else ((b, cb), ca)
-            got = ({x: n * k for x, n in t.items() if n * k}, ct * k)
+        a, b = (linear(x, memo, casts) for x in owner.operands)
+        if not a[0] or not b[0]:
+            form, k = (a, b[1]) if not b[0] else (b, a[1])
+            got = add_linear(({}, 0), form, k)
+    elif casts and name in ("arith.index_cast", "arith.extsi"):
+        got = linear(owner.operands[0], memo, casts)
     if got is None:
         got = ({v: 1}, 0)
     memo[v] = got
     return got
+
+
+def add_linear(form, other, times=1):
+    """The sum of `form` and `times` times `other`, two of linear()'s."""
+    terms = dict(form[0])
+    for v, k in other[0].items():
+        terms[v] = terms.get(v, 0) + times * k
+    return {v: k for v, k in terms.items() if k}, form[1] + times * other[1]
 
 
 def eval_affine(e, dims, syms):

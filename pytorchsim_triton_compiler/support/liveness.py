@@ -5,7 +5,7 @@ masked tile reaches (pytorchsim-eliminate-unread-padding, the matrix unit's lowe
 from mlir.dialects import arith
 
 from ..dialect.pytorchsim import native
-from .ir_utils import const_int, op_of, producer
+from .ir_utils import add_linear, const_int, linear, op_of, producer
 
 _CASTS = (arith.IndexCastOp, arith.IndexCastUIOp, arith.ExtSIOp, arith.ExtUIOp)
 
@@ -16,6 +16,32 @@ def interval(v, known):
     min, max, and div and rem of non-negatives by positives make of them. An over-estimate: the
     two sides of an op are taken apart, so `x - x` is not 0."""
     return native().interval(v, known)
+
+
+def highest(form, known):
+    """The most `form`, one of ir_utils.linear's, can be, or None. A min, max or select among its leaves is taken with
+    the rest of the form added to each side, so what a bound takes off its start cancels, one made from another leaf
+    before that leaf; every other leaf by interval()."""
+    made = {v: op.opview for v, op in ((v, producer(v)) for v in form[0]) if op is not None}
+    choices = [v for v, op in made.items() if isinstance(op, (arith.MinSIOp, arith.MaxSIOp, arith.SelectOp))]
+    if not choices:
+        ranges = {v: interval(v, known) for v in form[0]}
+        return None if None in ranges.values() else form[1] + sum(k * ranges[v][k > 0] for v, k in form[0].items())
+    heights = {}
+    v = max(choices, key=lambda x: _height(x, heights))
+    k, rest = form[0][v], ({x: n for x, n in form[0].items() if x != v}, form[1])
+    sides = [highest(add_linear(rest, linear(x, {}, casts=True), k), known) for x in list(made[v].operands)[-2:]]
+    if isinstance(made[v], arith.MinSIOp if k > 0 else arith.MaxSIOp):
+        return min((x for x in sides if x is not None), default=None)
+    return None if None in sides else max(sides)
+
+
+def _height(v, heights):
+    """The most ops on a way from `v` back through what makes it: more than that of any value it is made from."""
+    if v not in heights:
+        op = producer(v)
+        heights[v] = 0 if op is None else 1 + max((_height(x, heights) for x in op.operands), default=0)
+    return heights[v]
 
 
 def known_of(ranges, known=None):

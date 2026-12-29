@@ -14,8 +14,9 @@ from ...support.ir_utils import (
 from ...support.liveness import interval, known_of, program_ids
 from ...support.math_ops import EXTREMES
 from .fuse_elementwise_ops import CASTS, folds_lanes
+from .materialize_layouts import divisor
 from ...support.passes import pass_name
-from ...support.scratchpad_arguments import is_scratchpad_access
+from ...support.scratchpad_arguments import argument_slots, is_scratchpad_access, slot_of
 
 NAME = pass_name(__name__)
 LOG = logging.getLogger(__name__)
@@ -54,7 +55,7 @@ def run(module, grid=(), **_opts):
         _Live(func, grid, lanes).fit()
         if any(o.name == _TRANSFER and is_scratchpad_access(o) for o in walk(func.operation)):
             with Location.unknown():
-                _Live(func, grid, lanes, exact=True).drop_unread_bounds()
+                _Live(func, grid, lanes, exact=True).drop_unread_bounds(argument_slots(module))
     return module
 
 
@@ -259,8 +260,10 @@ class _Live:
                 break
         self._trim(self._sizes())
 
-    def drop_unread_bounds(self):
-        """The bounds of each read of a scratchpad argument that start at 0 and end where its readers do, or past."""
+    def drop_unread_bounds(self, slots):
+        """The bounds of each read of a scratchpad argument that start at 0 and end where its readers do, or past: gone
+        where the tile without them is the tensor's too (ScratchpadLayout.strides); else kept without their pad, where
+        the whole tile lies in its slot of `slots`: a bounded read with no pad holds anything past its bounds."""
         for _ in range(64):
             if not self._sweep():
                 break
@@ -268,13 +271,23 @@ class _Live:
             ref = self.ref_at(o, _sram_slot(o))
             if ref is None or not _whole_tile(o, self.known):
                 continue
-            need, unread = self._need(ref[0]), []
+            need, unread, shape = self._need(ref[0]), [], _shape(o.operands[_sram_slot(o)])
+            ends = list(shape)
             for a, (lo, hi) in _bounds(o).items():
                 at, end = ref[1][a], interval(hi, self.known)
                 if isinstance(at, int) and interval(lo, self.known) == (0, 0) and end is not None and need[at] <= end[0]:
                     unread.append(a)
-            if unread:
+                    ends[a] = min(shape[a], end[1])
+            if not unread:
+                continue
+            layout, steps = slots[slot_of(o.operands[0])], list(int_array(o.opview.dram_strides))
+            start = const_int(o.operands[1]), divisor(o.operands[1])
+            if layout.strides(shape, steps, shape, *start) is not None:
                 _without_bounds(o, unread)
+            elif len(unread) == len(_bounds(o)):
+                strides = layout.strides(shape, steps, ends, *start)
+                if strides is not None and layout.holds(shape, strides, *start):
+                    _without_bounds(o, (), pad=False)
 
     def _sweep(self):
         changed = False
@@ -1046,8 +1059,8 @@ def _bounds(tx):
     return {a: (bounds[2 * i], bounds[2 * i + 1]) for i, a in enumerate(axes)}
 
 
-def _without_bounds(tx, axes):
-    """`tx` made again without its bounds on tile axes `axes`, and with no pad when none is left."""
+def _without_bounds(tx, axes, pad=True):
+    """`tx` made again without its bounds on tile axes `axes`, and with no pad when none is left or `pad` is off."""
     from ...dialect.pytorchsim import TransferOp
     from mlir.ir import AttrBuilder, DenseI32ArrayAttr, InsertionPoint, Operation
     left = {a: b for a, b in _bounds(tx).items() if a not in axes}
@@ -1057,10 +1070,12 @@ def _without_bounds(tx, axes):
     if left:
         attrs["bounded_dims"] = AttrBuilder.get("I64ArrayAttr")(list(left), context=None)
     else:
-        del attrs["bounded_dims"], operands[at:at + seg[7]]
+        del attrs["bounded_dims"]
+    seg[6] = 2 * len(left)
+    if not left or not pad:
+        del operands[at + seg[6]:at + seg[6] + seg[7]]
         attrs.pop("pad", None)
         seg[7] = 0
-    seg[6] = 2 * len(left)
     attrs["operandSegmentSizes"] = DenseI32ArrayAttr.get(seg)
     with InsertionPoint(tx), tx.location:
         new = Operation.create(TransferOp.OPERATION_NAME, results=[r.type for r in tx.results], operands=operands,

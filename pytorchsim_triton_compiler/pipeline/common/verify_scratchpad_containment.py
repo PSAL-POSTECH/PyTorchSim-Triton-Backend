@@ -324,12 +324,12 @@ def _affine_interval(e, dims, syms):
 
 
 class Ranges:
-    """What each index of a function can be: liveness.interval, told every loop counter's range (`counters`, {loop:
-    (low, high)}, where it holds the loop) and every affine.apply's, in program order so an inner bound reads an outer
-    counter; each index's answer is kept, as nothing a later op states can change it."""
+    """What each index of a function can be: liveness.interval, told what `known` holds, every loop counter's range
+    (`counters`, {loop: (low, high)}, where it holds the loop) and every affine.apply's, in program order so an inner
+    bound reads an outer counter; each index's answer is kept, as nothing a later op states can change it."""
 
-    def __init__(self, func, counters=None):
-        self.known = known_of({})
+    def __init__(self, func, counters=None, known=None):
+        self.known = known_of({}, known)
         self.got = {}
         for op in ops_named(func, *_BOUNDS, "affine.apply"):
             read = _BOUNDS.get(op.name)
