@@ -4,6 +4,7 @@
 // cat's result.
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
@@ -263,6 +264,81 @@ void anchorDot(DotOp dot, unsigned lanes, bool turned) {
   auto back = ConvertLayoutOp::create(b, loc, dot.getType(), product.getResult());
   dot.replaceAllUsesWith(back.getResult());
   dot.erase();
+}
+
+// The one axis every dot `load` reaches wants on the lanes, in the load's own axes: through elementwise ops of its
+// shape, conversions, rank-2 transposes and the values a loop or a branch carries. None where no dot is reached or
+// two of them differ.
+std::optional<int> axisDotsWant(LoadOp load) {
+  auto shape = cast<RankedTensorType>(load.getType()).getShape();
+  int last = shape.size() - 1;
+  std::optional<int> axis;
+  bool clash = false;
+  SmallVector<std::pair<Value, int>> todo{{load.getResult(), 0}};
+  DenseSet<std::pair<Value, int>> seen;
+  auto visit = [&](Value x, int turned) {
+    auto t = dyn_cast<RankedTensorType>(x.getType());
+    SmallVector<int64_t> want(shape);
+    if (turned)
+      std::reverse(want.begin(), want.end());
+    if (t && t.getShape() == ArrayRef<int64_t>(want) && seen.insert({x, turned}).second)
+      todo.push_back({x, turned});
+  };
+  while (!todo.empty() && !clash) {
+    auto [x, turned] = todo.pop_back_val();
+    for (OpOperand &use : x.getUses()) {
+      Operation *user = use.getOwner();
+      if (isa<::pytorchsim::DotOp>(user)) {
+        SmallVector<int> on = laneDims(cast<RankedTensorType>(x.getType()));
+        if (on.size() != 1)
+          continue;
+        int at = turned ? last - on.front() : on.front();
+        clash |= axis && *axis != at;
+        axis = at;
+      } else if (auto loop = dyn_cast<scf::ForOp>(user)) {
+        if (use.getOperandNumber() >= loop.getNumControlOperands()) {
+          visit(loop.getTiedLoopRegionIterArg(&use), turned);
+          visit(loop.getTiedLoopResult(&use), turned);
+        }
+      } else if (isa<scf::YieldOp>(user)) {
+        Operation *parent = user->getParentOp();
+        if (isa<scf::ForOp, scf::IfOp>(parent))
+          visit(parent->getResult(use.getOperandNumber()), turned);
+        if (auto loop = dyn_cast<scf::ForOp>(parent))
+          visit(loop.getRegionIterArg(use.getOperandNumber()), turned);
+      } else if (auto trans = dyn_cast<TransOp>(user)) {
+        if (last == 1)
+          visit(trans.getResult(), !turned);
+      } else if (user->hasTrait<OpTrait::Elementwise>() || isa<ConvertLayoutOp>(user)) {
+        for (Value r : user->getResults())
+          visit(r, turned);
+      }
+    }
+  }
+  return clash ? std::nullopt : axis;
+}
+
+// A tile is loaded in the layout the dots it reaches want: a DMA writes a tile in any layout at one cost, so what
+// stands between the load and the dot -- a select, a loop that carries the tile to its next trip -- is laid the
+// same and nothing moves across the lanes. No DMA loads a scratchpad argument, whose layout is the tensor's
+// (anchorScratchpadAccess).
+void anchorLoad(LoadOp load, unsigned lanes) {
+  auto old = dyn_cast<RankedTensorType>(load.getType());
+  if (!old || old.getRank() < 2 || load->use_empty() || scratchpadArgumentOf(load))
+    return;
+  std::optional<int> axis = axisDotsWant(load);
+  if (!axis)
+    return;
+  Attribute enc = laneLayoutOf(old, *axis, lanes);
+  OpBuilder b(load);
+  for (OpOperand &o : load->getOpOperands())
+    if (isa<RankedTensorType>(o.get().getType()))
+      o.set(convertTo(b, load.getLoc(), o.get(), enc));
+  load.getResult().setType(old.cloneWithEncoding(enc));
+  b.setInsertionPointAfter(load);
+  Value held = pin(b, load.getLoc(), load.getResult(), enc);
+  Value back = convertTo(b, load.getLoc(), held, old.getEncoding());
+  load.getResult().replaceUsesWithIf(back, [&](OpOperand &o) { return !held.getDefiningOp()->isAncestor(o.getOwner()); });
 }
 
 // The layout an anchor already fixed for v: the product of a pytorchsim.dot that reaches v through
@@ -904,6 +980,7 @@ public:
     for (Operation *op : accesses)
       anchorScratchpadAccess(op, lanes);
     SmallVector<DotOp> dots;
+    SmallVector<LoadOp> loads;
     SmallVector<ReduceOp> reduces;
     SmallVector<ReshapeOp> reshapes;
     SmallVector<ScanOp> scans;
@@ -919,6 +996,8 @@ public:
         cats.push_back(c);
       if (auto sc = dyn_cast<ScanOp>(op); sc && isa<RankedTensorType>(sc.getOperand(0).getType()))
         scans.push_back(sc);
+      if (auto l = dyn_cast<LoadOp>(op))
+        loads.push_back(l);
       if (auto d = dyn_cast<DotOp>(op))
         dots.push_back(d);
       else if (auto r = dyn_cast<ReduceOp>(op);
@@ -936,6 +1015,8 @@ public:
     DenseSet<Operation *> turned = turnedDots(dots, lanes);
     for (DotOp d : dots)
       anchorDot(d, lanes, turned.contains(d));
+    for (LoadOp l : loads)
+      anchorLoad(l, lanes);
     for (ReshapeOp s : reshapes)
       anchorReorderReshape(s);
     for (CatOp c : cats)

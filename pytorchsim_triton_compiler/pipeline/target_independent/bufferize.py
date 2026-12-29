@@ -356,6 +356,8 @@ class _YieldedTiles:
         """`v` is made in `tile`, from here on if not before: False where none of the ops it comes from, one after the
         other in one tile, may make it there."""
         steps, end = self.get_steps(v, tile)
+        if end != tile and any(self.rewrite_to_trade_tiles(producer(made), slot, tile) for made, slot, _, _ in steps):
+            steps, end = self.get_steps(v, tile)
         if end != tile:
             free = [n for n, (made, slot, reads_init, _) in enumerate(steps)
                     if self.may_make_in(made, slot, reads_init, tile, block)]
@@ -366,6 +368,20 @@ class _YieldedTiles:
             producer(made).operands[slot] = _build_reshaped_back(tile, reshapes)
         self.placed += [(producer(made), slot) for made, slot, _, _ in steps]
         return True
+
+    def rewrite_to_trade_tiles(self, op, slot, tile):
+        """`op`, where it makes another result in the buffer of `tile`, makes that one in the tile it takes in its operand
+        `slot` and the one of `slot` there, reading neither: whether it does."""
+        maps, unread = indexing_maps(op), unread_destinations(op)
+        if maps is None or slot not in unread or (op, slot) in self.placed:
+            return False
+        held = self.get_values_in(tile, op)
+        for k in sorted(unread - {slot}):
+            if (op.operands[k] in held and (op, k) not in self.placed and maps[k] == maps[slot]
+                    and op.operands[k].type == op.operands[slot].type):
+                op.operands[k], op.operands[slot] = op.operands[slot], op.operands[k]
+                return True
+        return False
 
     def may_make_in(self, made, slot, reads_init, tile, block):
         """The op of `block` that makes `made` in its operand `slot` may make it in `tile`: it reads nothing of the

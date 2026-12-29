@@ -1,5 +1,5 @@
 """pytorchsim-fuse-elementwise-ops: collapse the elementwise linalg chain into one op after the layouts are
-decided, a broadcast included; a cast is re-made at each reader, an op only a reduce reads goes into the
+decided; a cast, a copy or a broadcast is re-made at each reader, an op only a reduce reads goes into the
 reduce's body, and two reduces of one tile are one walk, so no made tile is written to the scratchpad and read
 back and no tile is read twice for a reduce."""
 
@@ -35,11 +35,11 @@ def run(module, **_opts):
             _rewrite_casts_into_readers(f.operation)
             PassManager.parse("func.func(linalg-fuse-elementwise-ops)").run(f.operation)
             _erase_fences(f.operation)
+            _rewrite_index_makers_into_readers(f.operation)
             _rewrite_loop_partials_into_rows(f.operation)
             _rewrite_producers_into_reduces(f.operation)
             _rewrite_sibling_reduces(f.operation)
             _rewrite_readers_into_producers(f.operation)
-            _rewrite_index_makers_into_readers(f.operation)
     _clean_up(module)
     return module
 
@@ -486,19 +486,16 @@ def _is_parallel_maker(op):
 
 
 def _dominates(v, op):
-    """`v` is available where `op` is: a value of an earlier op of its block, or an argument of a
-    block that holds it."""
+    """`v` is available where `op` is: a value of an earlier op of a block that holds `op`, or an argument of one."""
     owner = getattr(v, "owner", None)
-    blk = op.operation.block
-    if hasattr(owner, "name") or hasattr(owner, "operation"):
-        o = op_of(owner)
-        return o.operation.block == blk and o.operation.is_before_in_block(op.operation)
-    b = blk
-    while b is not None:
-        if b == owner:
+    made = op_of(owner).operation if hasattr(owner, "name") or hasattr(owner, "operation") else None
+    at = op.operation
+    while at.parent is not None:
+        if made is None and at.block == owner:
             return True
-        parent = b.owner if hasattr(b, "owner") else None
-        b = parent.block if parent is not None and hasattr(parent, "block") else None
+        if made is not None and at.block == made.block:
+            return made.is_before_in_block(at)
+        at = at.parent
     return False
 
 
@@ -737,14 +734,14 @@ def _drop_unread_outputs(g):
 
 
 def _rewrite_casts_into_readers(func):
-    """A cast-only generic leaves no tile of its own: a reduce reading it takes the cast into its
-    body, and every elementwise reader gets a copy of its own, which upstream then fuses. One that is
-    stored in place of its source is read as it is."""
+    """A generic that only casts, copies or broadcasts leaves no tile of its own: every elementwise reader gets one of
+    its own, which upstream then fuses, and a reduce takes a cast into its body. Readers first, so a chain follows. One
+    that is stored in place of its source is read as it is."""
     from mlir.ir import InsertionPoint
-    for cast in [o for o in walk(func) if _is_cast(o) and not _is_stored_for_its_source(o)]:
+    for cast in reversed([o for o in walk(func) if _is_cast(o) and not _is_stored_for_its_source(o)]):
         for owner, n in [(op_of(u.owner), u.operand_number) for u in cast.results[0].uses]:
             if name_of(owner) == "linalg.reduce" and len(owner.operands) == 2 and n == 0:
-                if not folds_lanes(owner):
+                if not folds_lanes(owner) and not _is_broadcast(cast):
                     _rewrite_reduce_over_cast(owner, cast)
             elif name_of(owner) == "linalg.generic" and n < len(owner.operands) - len(owner.results):
                 owner.operands[n] = cast.clone(ip=InsertionPoint(owner)).results[0]
@@ -765,8 +762,9 @@ def _rewrite_index_makers_into_readers(func):
     is -- leaves no tile of its own: each generic reading it makes the element itself, from its
     own indices through its map of that operand. A mask the reduces of a softmax share is then a
     compare on the index in each reduce, where eliminate-unread-padding sees how far the reduce needs to
-    read."""
-    for mk in [o for o in walk(func) if _is_index_maker(o)]:
+    read. A reader left with no tile of its own is such a generic itself."""
+    left = set()
+    while mk := next((o for o in walk(func) if hash(o) not in left and _is_index_maker(o)), None):
         done = []
         while True:
             uses = [(op_of(u.owner), u.operand_number) for u in mk.results[0].uses]
@@ -777,7 +775,9 @@ def _rewrite_index_makers_into_readers(func):
             owner, n = todo[0]
             if not _index_maker_into(owner, n, mk):
                 done.append((owner, n))
-        if not any(True for _ in mk.results[0].uses):
+        if any(True for _ in mk.results[0].uses):
+            left.add(hash(mk))
+        else:
             mk.erase()
 
 
@@ -855,12 +855,12 @@ def _index_maker_into(reader, n, mk):
 
 
 def _is_cast(op):
-    """An elementwise generic of one tile whose body is casts of its element and nothing else."""
+    """A parallel generic of one tile, read whole or broadcast, whose body is casts of its element or a bare yield."""
     from mlir.ir import AffineMapAttr, ArrayAttr
     if name_of(op) != "linalg.generic" or len(op.operands) != 2 or len(op.results) != 1:
         return False
     maps = [AffineMapAttr(m).value for m in ArrayAttr(op.attributes["indexing_maps"])]
-    if any(m != maps[0] or not m.is_permutation for m in maps):
+    if not maps[1].is_permutation or maps[0] != maps[1] and not _is_broadcast(op):
         return False
     blk = op.regions[0].blocks[0]
     cur, steps = blk.arguments[0], [i.operation for i in blk.operations]
@@ -868,7 +868,13 @@ def _is_cast(op):
         if st.name not in CASTS or st.operands[0] != cur:
             return False
         cur = st.results[0]
-    return len(steps) > 1 and steps[-1].name == "linalg.yield" and steps[-1].operands[0] == cur
+    return steps[-1].name == "linalg.yield" and steps[-1].operands[0] == cur
+
+
+def _is_broadcast(op):
+    """Whether a generic of one tile reads it through fewer dims than it writes, each at most once."""
+    m = indexing_maps(op)[0]
+    return m.is_projected_permutation and len(m.results) < m.n_dims
 
 
 def _rewrite_reduce_over_cast(red, cast):
