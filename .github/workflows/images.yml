@@ -109,11 +109,12 @@ jobs:
             echo "suites=$(sed '/^#/d; s/ .*//' validation/quick.txt | sort -u | xargs)"; echo partial=true; echo quick=true
           else echo "suites=${all[*]}"; echo partial=false; fi | tee -a "$GITHUB_OUTPUT"
       # The simulate matrix: SHARDS parts of every suite this run times.
+      # In a quick run the longest attention workload is a part of its own.
       - id: shards
         shell: bash
         env:
           SUITES: ${{ steps.suites.outputs.suites }}
-          SHARDS: ${{ steps.suites.outputs.quick != 'true' && env.SHARDS || '' }}
+          SHARDS: ${{ steps.suites.outputs.quick != 'true' && env.SHARDS || 'attention=2' }}
         run: |
           set -euo pipefail
           declare -A n=(); for kv in $SHARDS; do n[${kv%%=*}]=${kv#*=}; done
