@@ -2,11 +2,13 @@
 # From main's newest images run, by a push or by pts-kernels.yml's dispatch, with every suite of SUITES:
 # OUT/<suite>/results.json (and that of each suite of NEWER it has: a suite main's runs have not timed yet has no
 # baseline), OUT/commit and OUT/error-targets.json. Leaves OUT empty when main has none yet, and never fails the job.
-#   GH_TOKEN=... REPO=owner/name .github/validation_baseline.sh OUT
+# Given SUITE, of the same run that suite's results alone.
+#   GH_TOKEN=... REPO=owner/name .github/validation_baseline.sh OUT [SUITE]
 set -uo pipefail
 : "${GH_TOKEN:?a token that reads the actions of this repository}"
 : "${REPO:?owner/name}"
 OUT=${1:?the directory to write}
+ONLY=${2:-}
 SUITES="gemm vector attention layer"
 NEWER="qwen3_8b resnet50"
 mkdir -p "$OUT"
@@ -26,6 +28,7 @@ for run in $(jq -r --arg me "${GITHUB_RUN_ID:-0}" '.workflow_runs[] | select((.i
   done
   [ "$have" = 1 ] || continue
   for s in $SUITES $NEWER; do
+    [ "${ONLY:-$s}" = "$s" ] || continue
     case " $NEWER " in *" $s "*)
       jq -e --arg n "$s-validation-$SHA" '.artifacts[] | select(.name == $n and (.expired|not))' <<<"$ARTS" >/dev/null || continue ;;
     esac
@@ -38,7 +41,7 @@ for run in $(jq -r --arg me "${GITHUB_RUN_ID:-0}" '.workflow_runs[] | select((.i
   done
   if [ "$have" = 1 ]; then
     id=$(jq -r '.artifacts[] | select(.name == "error-targets" and (.expired|not)) | .id' <<<"$ARTS" | head -1)
-    if [ -n "$id" ] && api -o "$OUT/et.zip" "https://api.github.com/repos/$REPO/actions/artifacts/$id/zip"; then
+    if [ -z "$ONLY" ] && [ -n "$id" ] && api -o "$OUT/et.zip" "https://api.github.com/repos/$REPO/actions/artifacts/$id/zip"; then
       python3 -c 'import sys, zipfile; open(sys.argv[2], "wb").write(zipfile.ZipFile(sys.argv[1]).read("error-targets.json"))' \
         "$OUT/et.zip" "$OUT/error-targets.json" || rm -f "$OUT/error-targets.json"
       rm -f "$OUT/et.zip"

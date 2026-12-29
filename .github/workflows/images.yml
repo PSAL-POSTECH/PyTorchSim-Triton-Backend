@@ -199,7 +199,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-        run: rm -rf baseline && .github/validation_baseline.sh baseline
+        run: |
+          case $SUITE in layer_moe_ops) s=layer ;; *) s=${SUITE%_ops} ;; esac
+          rm -rf baseline && .github/validation_baseline.sh baseline "$s"
       - name: simulate
         timeout-minutes: 100
         shell: bash
