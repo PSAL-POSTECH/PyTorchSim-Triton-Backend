@@ -1,6 +1,6 @@
 // What pipeline/codegen/riscv/order_allocated.py says of llc's MIR behind its vectors' registers, done.
 #include "PyTorchSim/OrderAllocated.h"
-#include "PyTorchSim/AddressesAtReaders.h"
+#include "PyTorchSim/AddressRematerialization.h"
 
 #include <algorithm>
 
@@ -63,10 +63,10 @@ std::string orderAllocated(const std::string &mir, int vlen, const CoreIssue &co
   return withFunctions(mir, [&](std::string_view before, std::string_view body, const std::string &name) {
     MirFunction f = readFunction(before, body, text);
     std::string changed = splitSlots(before, f, text, together);
-    nameAddresses(f, text);
+    foldAddresses(f, text);
     orderInstructions(f, text, core, units(unitBlocks(f)));
     changed = shareSlots(changed, f, text);
-    makeAddresses(f, text, name, ahead);
+    materializeAddresses(f, text, name, ahead);
     return std::make_pair(changed, writeFunction(f));
   });
 }

@@ -7,7 +7,7 @@
 // address gets such an ADDI of its own, and a block one base for each 4 KB it reads. The ADDI stands as many micro-ops
 // before its reader as the core issues while its result gets ready: the reader does not wait for it, and it holds its
 // register no longer than that. An address whose register is written twice stays, and so does one a branch reads.
-#include "PyTorchSim/AddressesAtReaders.h"
+#include "PyTorchSim/AddressRematerialization.h"
 
 #include <algorithm>
 #include <map>
@@ -135,7 +135,7 @@ private:
 
 } // namespace
 
-void nameAddresses(MirFunction &f, MirText &text) {
+void foldAddresses(MirFunction &f, MirText &text) {
   std::unordered_map<int, MirScalar> addresses = addressesOf(f, text);
   for (MirBlock &b : f.blocks)
     for (MirInstruction &i : b.instructions) {
@@ -153,7 +153,7 @@ void nameAddresses(MirFunction &f, MirText &text) {
   dropUnread(f, text);
 }
 
-void makeAddresses(MirFunction &f, MirText &text, const std::string &function, int ahead) {
+void materializeAddresses(MirFunction &f, MirText &text, const std::string &function, int ahead) {
   Writer writer(text, function, ahead);
   for (MirBlock &b : f.blocks)
     b.instructions = writer.write(b.instructions);

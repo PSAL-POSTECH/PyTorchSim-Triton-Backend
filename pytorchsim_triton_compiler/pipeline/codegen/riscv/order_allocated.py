@@ -1,7 +1,7 @@
 """llc's instructions once its vectors have their registers (PASS), on their way through its rest: put in the order the
 core is through with them soonest (OrderRun.cpp), what llc spilled there laid out (SpillSlots.cpp), and each address
-made just before what reads it (AddressesAtReaders.cpp). The scalars are virtual there still, and llc has put in no
-vsetvli: both come after, for the instructions as they are left here.
+made just before what reads it (AddressRematerialization.cpp). The scalars are virtual there still, and llc has put in
+no vsetvli: both come after, for the instructions as they are left here.
 
 The work is dialect/src/lib/OrderAllocated.cpp's, and holds no Python lock but to ask the units' declarations; what the
 machine states is read here."""
