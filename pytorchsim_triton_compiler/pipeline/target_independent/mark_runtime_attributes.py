@@ -14,6 +14,7 @@ from ...dialect.togsim import (
     RuntimeAttributeArrayOp, RuntimeAttributeElementOp, RuntimeAttributeIndexOp, RuntimeAttributeScalarOp)
 from ...support.ir_utils import const_int, funcs, is_memref, walk
 from ...support.passes import pass_name
+from ...support.scratchpad_arguments import held_argument
 
 NAME = pass_name(__name__)
 
@@ -382,8 +383,8 @@ class _Marker:
         return out
 
     def buffer_sources(self, mem, seen):
-        """The function arguments the contents of `mem` come from: the argument its view rests on, else
-        what every op writing that buffer reads (a load its DRAM view and address)."""
+        """The function arguments the contents of `mem` come from: the argument its view, or the slot or the scalar
+        copy it is a view of, rests on, else what every op writing that buffer reads (a load its DRAM view and address)."""
         ir = self.ir
         root = view_root(mem)
         if _in(root, seen):
@@ -391,6 +392,9 @@ class _Marker:
         seen.append(root)
         if isinstance(root, ir.BlockArgument) and _same(root.owner.owner, self.func):
             return {root.arg_number}
+        held = held_argument(self.func, root)
+        if held is not None:
+            return {held}
         out = set()
         for o in self.writers_of(root):
             out |= self.read_sources(o, seen)

@@ -133,7 +133,7 @@ LogicalResult verifyWait(T op) {
 
 template <typename T>
 MutableOperandRange transferDpsInits(T op) {
-  if (op.getDirection() == Direction::store)
+  if (op.getDirection() != Direction::load)
     return MutableOperandRange(op.getOperation(), 0, 0);
   return op.getSramMutable();
 }

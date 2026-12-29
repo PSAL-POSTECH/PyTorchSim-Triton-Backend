@@ -110,6 +110,25 @@ def argument_symbol(k):
     return f"scratchpad_argument{k}"
 
 
+def scalar_symbol(k):
+    """The global that is the scalar instructions' copy of tensor argument `k`, which the scratchpad holds, in every
+    IR and in the ELF: its elements in memory order."""
+    return f"scalar_argument{k}"
+
+
+def argument_of_symbol(symbol):
+    """The `k` that `symbol` is the argument_symbol or the scalar_symbol of; None for any other name."""
+    for prefix in (argument_symbol(""), scalar_symbol("")):
+        if symbol.startswith(prefix) and symbol[len(prefix):].isdigit():
+            return int(symbol[len(prefix):])
+    return None
+
+
+PROLOGUE = "pytorchsim_prologue"
+"""The function a launch runs once before its programs, in every IR and in the ELF, where the kernel has one: it moves
+each argument the scalar instructions read from its slot to its scalar_symbol."""
+
+
 def row_major_strides(sizes):
     """The strides of a dense tensor of `sizes`, its last dimension stepping one element."""
     return tuple(math.prod(sizes[d + 1:]) for d in range(len(sizes)))

@@ -9,6 +9,7 @@ from ..target_independent.mark_runtime_attributes import PLUMBING, RECORDS, eras
 from ...support.ir_utils import bounds_lives_only, is_view, loop_bounds
 from ...contract.gem5_samples import SAMPLE_CLOSE, SAMPLE_OPEN
 from ...contract.kernel_object import CYCLE_CALL_GLOBAL
+from ...contract.scratchpad import PROLOGUE
 from ...dialect import togsim as ts
 from ...support.ir_utils import attr_i64_array, attr_int
 TRANSFER, WAIT = RECORD_TRANSFER, RECORD_WAIT
@@ -512,12 +513,20 @@ def _insert_compute_markers(builder, ids):
 
 
 def _find_kernel(module):
-    funcs = [op for op in module.body.operations
-             if op.operation.name == "func.func"]
+    funcs = [op for op in module.body.operations if op.operation.name == "func.func" and _symbol(op) != PROLOGUE]
     for op in funcs:
-        if ir.StringAttr(op.operation.attributes["sym_name"]).value == "kernel":
+        if _symbol(op) == "kernel":
             return op
     return funcs[0] if len(funcs) == 1 else None
+
+
+def find_prologue(module):
+    """The function a launch runs once before its programs (tpu-fill-scalar-memory), or None."""
+    return next((op for op in module.body.operations if op.operation.name == "func.func" and _symbol(op) == PROLOGUE), None)
+
+
+def _symbol(op):
+    return ir.StringAttr(op.operation.attributes["sym_name"]).value
 
 
 def cuts(op, func):
@@ -619,7 +628,10 @@ def _build(module, builder):
 def build_tog_and_mutate(module):
     """Cut the post-vcix IR to one sample tile in place: every replayed loop makes one trip, every
     branch runs each region, and the runtime attribute records the timed binary does not make are
-    erased first; each compute node is bracketed by markers carrying its stamped tile id."""
+    erased first; each compute node is bracketed by markers carrying its stamped tile id. The prologue, which the timed
+    binary does not run, goes."""
+    if (prologue := find_prologue(module)) is not None:
+        prologue.operation.erase()
     erase_records(module)
     builder = TogBuilder()
     _build(module, builder)

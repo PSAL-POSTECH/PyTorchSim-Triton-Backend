@@ -25,6 +25,7 @@ SOURCE = os.path.join(HERE, "tog_record.cpp")
 #: What one element of each manifest dtype costs, for the `elem_bits` a dma
 #: carries. The contract states it in bytes; absent means "do not check".
 ELEM_BITS = {k: v * 8 for k, v in ITEMSIZE.items()}
+SCALAR = 2      # a dma's `dir`: to the memory the scalar instructions read
 
 #: Enumerating a transfer's element footprint is how coverage is checked; past this many elements
 #: the arg is left unjudged. Set when a footprint cost seconds, and kept so no verdict moves.
@@ -103,7 +104,8 @@ def ir_transfers(workdir):
     import mlir.ir as ir
     from pytorchsim_triton_compiler.dialect import pytorchsim
     from pytorchsim_triton_compiler.support.descriptor import read_subview
-    from pytorchsim_triton_compiler.support.ir_utils import elem_bits, walk
+    from pytorchsim_triton_compiler.support.bank_layout import lane_row_bytes
+    from pytorchsim_triton_compiler.support.ir_utils import elem_bits, elem_bytes, lanes_of_module, walk
     ctx = ir.Context()
     # The post-vcix IR may carry ops of a dialect this LLVM does not register
     # -- the same flag pipeline.py parses it with.
@@ -116,6 +118,11 @@ def ir_transfers(workdir):
                 continue
             attrs = op.attributes
             if "direction" not in attrs or "dram_arg" not in attrs:
+                continue
+            if pytorchsim.direction_of(op) == pytorchsim.Direction.scalar:
+                elem = ir.MemRefType(op.operation.opview.sram.type).element_type
+                out.append({"dir": SCALAR, "bytes": lane_row_bytes(pytorchsim.moved_shape(op), elem_bytes(elem),
+                                                                   lanes_of_module(module))})
                 continue
             tx = op.operation.opview
             spad = ir.MemRefType(tx.sram.type)
@@ -304,7 +311,7 @@ def _handed_sizes(workdir, manifest, types, axes, grid, events):
     for shape in [grid] + ([[g + 1 for g in grid]] if names and not keyed else []):
         evs = events if shape == grid else record(workdir, kernel_object.shape_args(manifest, grid=shape))
         want = [shape[axes.index(a)] for a in names] + [value[n] for n in scalars]
-        got = [e["iv"][len(grid):] for e in evs if e["op"] == "dispatch"]
+        got = [e["iv"][len(grid):] for e in _split_prologue(evs)[1] if e["op"] == "dispatch"]
         odd = [t for t in got if t != want]
         if odd:
             bad.append(f"run on the grid {shape}, a work-item is handed {odd[0]} after its ids; "
@@ -329,8 +336,11 @@ def check(workdir):
     grid = kernel_object.launch_shape(manifest)
     bad, notes = [], []
 
-    events = record(workdir, kernel_object.shape_args(manifest))
-    transfers = ir_transfers(workdir) or []
+    prologue, events = _split_prologue(record(workdir, kernel_object.shape_args(manifest)))
+    moves = ir_transfers(workdir)
+    transfers = [t for t in moves or [] if t["dir"] != SCALAR]
+    if moves is not None:
+        bad += _prologue_problems([t["bytes"] for t in moves if t["dir"] == SCALAR], prologue)
     held = {i for i, a in enumerate(args) if a["memory"] == "scratchpad"}
     bad += [f"the TOG moves arg {e['arg']}, which is in the scratchpad" for e in events
             if e["op"] == "dma" and e["arg"] in held]
@@ -521,7 +531,7 @@ def semaphore_problems(item):
     nothing at the end. What a call reads is not in the record: togsim-verify-reads judges it at compile time."""
     held, waited, bad = {}, set(), []
     for e in item:
-        if e["op"] == "dma" and e["dir"] == 0:
+        if e["op"] == "dma" and e["dir"] != 1:
             held[e["sem"]] = held.get(e["sem"], 0) + e["bytes"]
         elif e["op"] == "barrier":
             s, n, c = e["sem"], e["bytes"], e["consume"]
@@ -671,6 +681,30 @@ def scratchpad_problems(manifest, events, want, who):
     bad = [f"{who} dispatches with .spad {s} bytes/lane, not the {want} it holds" for s in said if s != want]
     bad += [f"{who} dispatches with .spad {s} bytes/lane, more than a lane's {lane}" for s in said if s > lane]
     return bad
+
+
+def _split_prologue(events):
+    """(the calls of the work-item before the barrier between dispatches, all the others)."""
+    ops = [e["op"] for e in events]
+    if "dispatch_barrier" not in ops:
+        return [], events
+    first, end = ops.index("dispatch"), ops.index("dispatch_barrier")
+    return events[first:end], events[:first] + events[end + 1:]
+
+
+def _prologue_problems(want, item):
+    """What is wrong with `item`, the calls of the work-item that fills the scalar instructions' memory, none without
+    one, where the IR's prologue moves `want` bytes by its transfers: it makes the same ones and one wait, for them all,
+    and holds no scratchpad."""
+    if not want and not item:
+        return []
+    bad = [f"the prologue makes the call {e}" for e in item
+           if e["op"] not in ("dispatch", "dma", "barrier") or e["op"] == "dma" and e["dir"] != SCALAR]
+    moved, waits = [e["bytes"] for e in item if e["op"] == "dma"], sum(e["op"] == "barrier" for e in item)
+    if sorted(moved) != sorted(want) or waits != 1:
+        bad.append(f"the prologue makes transfers of {moved} bytes and {waits} waits, not the IR's of {want} and one")
+    bad += [f"the prologue is dispatched with .spad {e['spad']}" for e in item if e["op"] == "dispatch" and e["spad"]]
+    return bad + [f"the prologue: {p}" for p in semaphore_problems(item)]
 
 
 def _programs(events):

@@ -1,6 +1,6 @@
 """The tensor arguments a kernel finds, or leaves, in the scratchpad: what the attributes of the function's arguments
 state of each (frontend.annotate_arguments), and the global that is its slot."""
-from ..contract.scratchpad import argument_symbol, scratchpad_layout
+from ..contract.scratchpad import argument_of_symbol, argument_symbol, scalar_symbol, scratchpad_layout
 from ..contract.stop import Reason, Refusal
 from .bank_layout import SPAD_SPACE, in_scratchpad
 from .ir_utils import (
@@ -33,6 +33,27 @@ def argument_slots(module):
         return {}
     lanes = lanes_of_module(module)
     return {argument_symbol(k): v for func in funcs(module) for k, v in scratchpad_arguments(func, lanes).items()}
+
+
+def scalar_copies(module):
+    """{k: the memref.global} of every scratchpad argument of `module` that the scalar instructions read."""
+    from mlir.ir import StringAttr
+    named = {StringAttr(o.operation.attributes["sym_name"]).value: o.operation for o in module.body.operations
+             if o.operation.name == "memref.global"}
+    if LANES_ATTR not in module.operation.attributes:
+        return {}
+    lanes = lanes_of_module(module)
+    return {k: named[scalar_symbol(k)] for func in funcs(module) for k in scratchpad_arguments(func, lanes)
+            if scalar_symbol(k) in named}
+
+
+def held_argument(func, v):
+    """The number, among the arguments of `func`, of the one whose slot or whose scalar copy `v` is a view of; None for
+    any other value."""
+    k = argument_of_symbol(slot_of(v) or "")
+    if k is None:
+        return None
+    return [a.arg_number for a in op_of(func).regions[0].blocks[0].arguments if is_buffer(a.type)][k]
 
 
 def slot_type(layout, elem):

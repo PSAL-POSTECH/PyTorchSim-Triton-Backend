@@ -8,6 +8,7 @@ from ....contract import machine
 from ... import toolchain
 from ....contract import kernel_object
 from ....contract.kernel_spec import SCRATCHPAD
+from ....contract.scratchpad import PROLOGUE
 from ....contract.stage_error import SpadOverflow, StageError
 from ...stage import lapper, run_tool
 from . import dead_stores, lane_moves, order_allocated, pack_predicates
@@ -220,6 +221,7 @@ def _write_wrapper(ctx, stage, tag, lowered, wrap_c, single_program):
     takes."""
     from . import reserve_scratchpad
     toolchain.ensure_bindings()
+    from ....support.ir_utils import module_facts
     poisoned = reserve_scratchpad.poisoned(lowered)
     table = None if single_program else c_driver.runtime_attribute_table(lowered)
     override = wrapper.find_override(ctx.kernel_path)
@@ -237,6 +239,12 @@ def _write_wrapper(ctx, stage, tag, lowered, wrap_c, single_program):
             stage,
             f"{os.path.basename(override)} is a hand-written wrapper, and the kernel records runtime "
             f"attributes into a record file it does not open.", artifact=override)
+    prologue = PROLOGUE in module_facts(lowered)[1]
+    if override and prologue:
+        raise StageError(
+            stage,
+            f"{os.path.basename(override)} is a hand-written wrapper, and it does not run {PROLOGUE}, which moves "
+            f"the arguments the kernel's scalar instructions read to their memory.", artifact=override)
     if override and poisoned:
         raise StageError(
             stage,
@@ -253,7 +261,7 @@ def _write_wrapper(ctx, stage, tag, lowered, wrap_c, single_program):
         return False
     with open(wrap_c, "w") as f:
         f.write(wrapper.generate(ctx.spec, machine.subtarget(), single_program=single_program,
-                                 poisoned=poisoned, runtime_attributes=table))
+                                 poisoned=poisoned, runtime_attributes=table, prologue=prologue))
     ctx.log(f"[{tag}] generated wrapper (see {os.path.basename(wrap_c)} "
             f"for the assumed ABI)" + (", refilling the .spad poison" if poisoned else ""))
     return bool(table)

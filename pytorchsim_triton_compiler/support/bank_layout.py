@@ -1,6 +1,7 @@
 """bank_layout: what a LANE's bank holds for a value."""
 
 import functools
+import math
 
 from ..dialect.pytorchsim import BankViewOp, effects_on, is_bank_view, ops_that, view_root
 from .ir_utils import (
@@ -28,6 +29,11 @@ def need_per_lane(numel, lane_size, vectorlane):
         return lane_rounds(lane_size, vectorlane) * (numel // lane_size)
     used = lane_size or vectorlane
     return -(-numel // max(used, 1))
+
+
+def lane_row_bytes(shape, elem_bytes, vectorlane):
+    """The bytes of the lane rows, whole ones, a tile of `shape` lies in."""
+    return need_per_lane(math.prod(shape), lanes_of_shape(shape), vectorlane) * vectorlane * elem_bytes
 
 
 def lane_rounds(extent, vectorlane):

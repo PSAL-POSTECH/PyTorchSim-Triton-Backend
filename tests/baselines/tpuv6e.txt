@@ -155,6 +155,7 @@ PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_accumulated.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_copied.py  0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_loaded_by_dma.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_off_lane_0.py refused by design -- a tile that starts in lane 64 of a scratchpad argument is no view of its slot
+PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_read_by_scalars.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_read_then_stored.py 0 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_reduced_into.py 1.43051e-05  [1 UNIFORM]
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_reshaped_in_a_loop.py 2.67029e-05  [1 UNIFORM]
@@ -286,6 +287,7 @@ PASS  tests/cases/workloads/sliding_window.py                        1.19209e-07
 PASS  tests/cases/workloads/softmax.py                               4.47035e-08
 PASS  tests/cases/workloads/softmax_causal.py                        5.96046e-08
 PASS  tests/cases/workloads/sparse_attention.py                      5.96046e-08
+PASS  tests/cases/workloads/sparse_mla.py                            0.0078125  [17 UNIFORM]
 PASS  tests/cases/workloads/spec_decode_verify.py                    0 0 0
 PASS  tests/cases/workloads/squeeze_excite.py                        2.38419e-07 5.96046e-08  [2 UNIFORM]
 PASS  tests/cases/workloads/ssd_chunk.py                             7.15256e-07 3.57628e-07  [1 UNIFORM]
