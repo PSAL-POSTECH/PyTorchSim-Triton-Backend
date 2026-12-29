@@ -291,6 +291,7 @@ PASS  tests/cases/mechanism/ops/ops_dot.py                           0
 PASS  tests/cases/mechanism/ops/ops_dot_3d.py                        0
 PASS  tests/cases/mechanism/ops/ops_dot_constexpr_k.py               0
 PASS  tests/cases/mechanism/ops/ops_dot_cut_to_numel.py              0.03125
+PASS  tests/cases/mechanism/ops/ops_dot_f32_outer_product.py         0
 PASS  tests/cases/mechanism/ops/ops_dot_fp8_weights.py               0 0
 PASS  tests/cases/mechanism/ops/ops_dot_int8_product_added.py        0
 PASS  tests/cases/mechanism/ops/ops_dot_k_bound_fp8_weights.py       0
