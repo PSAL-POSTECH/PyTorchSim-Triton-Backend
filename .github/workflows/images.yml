@@ -287,6 +287,7 @@ jobs:
               -v "$PWD/shards:/shards:ro" -v "$PWD/$s-validation:/out" -w /workspace/pytorchsim-triton-compiler \
               "$IMAGE" python3 "validation/${dir[$s]:-$s}/simulate_shapes.py" --merge "${parts[@]}" --out /out \
               || { echo "::warning::$s: not every shard left results"; rc=1; }
+            [ -f "$s-validation/results.json" ] || continue
             jq -r --arg s "$s" '[.shapes[].kernels[]?] | "\($s): \(map(select(.reused)) | length) of \(length) kernels reused the baseline timing"' \
               "$s-validation/results.json"
           done
