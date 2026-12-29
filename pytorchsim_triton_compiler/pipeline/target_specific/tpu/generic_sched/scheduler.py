@@ -13,7 +13,7 @@ What it knows about the hardware:
           "machines" names the machine description's accelerator extension, its isa entry pytorchsim_<model>).
   CORE    the core's clock (the cost of an op, of a push / pop, of a vtype change, the load-to-use distance, VLEN,
           the vector registers): one table, read from the machine description where it has the key.
-  LOADS, NO_INSTRUCTION, ACCUMULATES   what an ordinary op costs, by its name. What an op touches is read from its
+  NO_INSTRUCTION, ACCUMULATES   what an ordinary op costs, by its name. What an op touches is read from its
           stated effects and its unit's declaration alone (order.py), never from its name.
   OPAQUE  a unit op no declaration of the run names is not refused. By the effects it states it is an ordinary op
           that touches what it says, or, its effects unknown, opaque (Sched.opaque, OPAQUE_DOC): it keeps program
@@ -44,6 +44,7 @@ from .....contract.stop import Reason, Refusal
 from .....dialect.pytorchsim import native, ops_that
 from .encoding import FIELDS, Encoding, decoded, encoding, find, name_of, values_of
 from . import split_groups
+from .issue_slots import ARITHMETIC, LOADS, STORES, UNIT_SLOT_KEYS, issue_lmul, issue_slot
 from .order import SEMAPHORE, STATE_CELL, UNIT, Effects, graph, in_flight_conflicts, merged
 
 LOG = logging.getLogger(__name__)
@@ -185,12 +186,14 @@ def issue_model(machine):
     """What the in-order issue clock reads of the gem5 block beyond the width: {"valu_slots": VALU micro-ops a
     cycle or None (unsaid: the width alone), "vset_cycles": cycles from a vsetvli's issue to the next vector
     instruction's, 0 its own cycle, or None (unsaid: the vsetvli is one slot), "valu_stages": cycles a VALU
-    micro-op is in its unit, which takes another each, "source": the keys}."""
+    micro-op is in its unit, which takes another each, "unit_slots": the slots a cycle all units share of each kind
+    (issue_slots.UNIT_SLOT_KEYS), "source": the keys}."""
     g = getattr(machine, "gem5", None)
     g = g if isinstance(g, dict) else {}
     valu = g.get(VALU_KEY)
     out = {"valu_slots": int(valu) if valu else None, "vset_cycles": None, "spad_ports": None, "mem_issue": None,
            "store_buffer": None, "scalar_ints": None, "load_commit": None, "source": {},
+           "unit_slots": {kind: int(g[key]) for kind, key in UNIT_SLOT_KEYS.items() if g.get(key)},
            "valu_stages": int(g.get(VALU_ARITH_KEY) or g.get(VALU_LATENCY_KEY) or 1)}
     if all(g.get(k) is not None for k in SCALAR_INT_KEYS):
         out["scalar_ints"] = 2 * int(g[SCALAR_INT_KEYS[0]]) + int(g[SCALAR_INT_KEYS[1]])
@@ -382,9 +385,8 @@ UNIT_OPTIONAL["cells"] = (
     "the declaration: any order that keeps the cells' orders, the pairs, the limits and every op's bind, with no "
     "fault, gives every pop the same data. Absent: one cell for every role, so the unit's ops keep program order")
 UNIT_OPTIONAL["slots"] = (
-    "{Encoding: key}: the unit's instructions that take slots of the core's vector ALU (VALU_KEY) beside the unit, and "
-    "the coprocessor-block key that states how many for each register the instruction writes, or reads when it writes "
-    "none. One with no entry, or whose key the machine does not state, takes a slot of the issue width alone")
+    "{Encoding: kind}: the kind of issue slot (issue_slots.py) an instruction of the unit takes beside the unit, one "
+    "for each register it writes, or reads when it writes none. One with no entry: a slot of the issue width alone")
 UNIT_OPTIONAL["starts"] = (
     "f(op, role, c) -> {part: (cycles, ahead)}: the parts of the unit (hashables) the op takes to start, beside what "
     "its Step holds: each starts nothing else for `cycles` (0: nor before the op), and the op may be issued `ahead` "
@@ -826,7 +828,6 @@ ACCUMULATES = {"arith.addi": "addi", "arith.mulf": "mulf", "arith.andi": "and", 
                "arith.xori": "xor", "arith.maximumf": "maxf", "arith.maxnumf": "maxf", "arith.minimumf": "minf",
                "arith.minnumf": "minf"}
 SCALAR_ACCUMULATES = {"arith.muli": "muli"}
-LOADS = {"vector.transfer_read", "affine.vector_load"}   # ordinary ops whose result takes the load-to-use distance
 
 class Transformed(RuntimeError):
     """A failure after a loop transformation started to change the IR: never a skip, the compile must stop."""
@@ -1105,12 +1106,11 @@ class Sched:
 
     @_fact
     def vtype(self, op):
+        """The vector configuration of an ordinary op, (element bits, registers, elements): its result's, or what it
+        reads has where that is a mask or it has none (a compare, a store, a reduction); None without one."""
         if op.name in NO_INSTRUCTION or self.names_registers(op):
             return None         # it moves no data: it asks no vector configuration
-        vals = [r.type for r in op.results]
-        if op.name == "vector.transfer_write":
-            vals.append(op.operands[0].type)
-        for t in vals:
+        for t in [v.type for v in [*op.results, *op.operands]]:
             v = self.vec(t)
             if v and v[0] > 1:
                 # the vector configuration is the element width AND the element count (vl): a 4-element
@@ -1121,7 +1121,7 @@ class Sched:
                 return (v[0], v[1], n)
         return None
 
-    VMEM = LOADS | {"vector.transfer_write", "vector.store", "affine.vector_store"}
+    VMEM = LOADS | STORES
 
     def take_slot(self, st, cls, k=1):
         """In-order issue (issue_width stated): `k` micro-ops of class `cls` ("vmem", "valu", or any other) issued
@@ -1173,8 +1173,8 @@ class Sched:
 
     @_fact
     def micro_ops(self, op):
-        """The micro-ops an ordinary vector op issues as (gem5's cracking): the registers of its value, or of the
-        value a store writes (vtype's); 1 for any other op."""
+        """The micro-ops an ordinary vector op issues as (gem5's cracking): the registers of its result, or of what it
+        reads where that is a mask or it has none (vtype's); 1 for any other op."""
         vt = self.vtype(op)
         return vt[1] if vt else 1
 
@@ -1229,14 +1229,12 @@ class Sched:
     @_fact
     def issued_as(self, op):
         """The issue class and the micro-ops of an op's instruction: a unit's takes the vector ALU slots its unit
-        states (UNIT_OPTIONAL "slots"), else one slot of the width."""
-        unit = role_of(op) or pure_role(op)
-        if not unit:
+        declares (issue_slots.issue_slot), else one slot of the width."""
+        if not (role_of(op) or pure_role(op)):
             return self.slot_class(op), self.micro_ops(op)
-        slots = UNITS[unit[0]]["slots"]
-        key = next((slots[e] for e in slots if any(i.within(e) for i in instructions_of(op))), None)
-        k = self.ctx.key(key, 0) * self.ctx.register_group([*op.results, *op.operands][0]) if key else 0
-        return ("valu", k) if k else ("unit", 1)
+        if issue_slot(op) != ARITHMETIC:
+            return "unit", 1
+        return "valu", self.ctx.register_group([*op.results, *op.operands][0])
 
     def cost(self, op):
         if self.width:
@@ -1298,7 +1296,17 @@ class Sched:
         if bad:
             raise ValueError("generic_sched: unit %r: the step of %s states use %r, which the unit does not declare "
                              "(%s)" % (r[0], op.name, bad[0], sorted(have, key=repr)))
+        out["slots"] = self.unit_slots(op)
         return out
+
+    @_fact
+    def unit_slots(self, op):
+        """(its kind, how many a cycle has, how many it takes) of the slots all units share that a unit's op takes, one
+        for each register; None: none the machine states."""
+        kind = issue_slot(op)
+        a_cycle = self.issue.get("unit_slots", {}).get(kind)
+        moved = next((v for v in (*op.results, *op.operands) if self.vec(v.type)), None)
+        return (kind, a_cycle, self.ctx.register_group(moved)) if a_cycle and moved is not None else None
 
     def rates(self, unit):
         """{rate: capacity a cycle} of the unit (declared "rates"), once."""
@@ -1308,11 +1316,14 @@ class Sched:
         return self._rates[unit]
 
     def held_rates(self, unit, stp):
-        """[(key in State.rate, capacity a cycle, amount)] an op's Step takes: its `use`, and its interval as the
-        rate of capacity one of its port (the unit's, with no port)."""
+        """[(key in State.rate, capacity a cycle, amount)] an op's Step takes: its `use`, its interval as the rate of
+        capacity one of its port (the unit's, with no port), and the slots it takes of those all units share."""
         out = [((unit, k), self.rates(unit)[k], a) for k, a in stp["use"].items() if a]
         if stp["interval"]:
             out.append(((unit, ("port", stp["port"])), 1.0, stp["interval"]))
+        if stp["slots"]:
+            kind, a_cycle, taken = stp["slots"]
+            out.append((("slots", kind), a_cycle, taken))
         return out
 
     def room(self, unit, stp, st, t):
@@ -1660,7 +1671,7 @@ class Sched:
         each on what the vector ALU takes in a cycle."""
         ops, widest = self.u.walk(loop), self.max_group
         carried = max((self.group_regs((self.vec(r.type) or (0, 0))[1]) for r in loop.results), default=0)
-        narrowed = carried == split_groups.arithmetic_group(self.issue) and any(role_of(o) for o in ops)
+        narrowed = carried == issue_lmul(self.issue, ARITHMETIC) and any(role_of(o) for o in ops)
         return (self.u.trip_count(loop) or 0) * len(ops) * (carried if narrowed else widest) // widest
 
     def unroll_all(self, module):

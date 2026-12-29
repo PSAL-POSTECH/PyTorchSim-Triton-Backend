@@ -23,8 +23,6 @@ from runtime.mir_text import (CALL, CFG, HALF, STATE, WAIT, add, exchange, excha
                               store, tanh, text, weights, work)
 
 V6E = target.load("tpuv6e")             # the cases are about its core and its units
-for price in ("tpu_misc_valu_slots", "tpu_sfu_push_valu_slots"):
-    V6E.cp.pop(price, None)             # what a unit's instruction takes of the vector ALUs, one case states itself
 V3 = target.load("tpuv3")               # its vector instruction waits a cycle for a vsetvli
 ARGUMENTS = ["%1:gpr = COPY $x10", "%2:gpr = COPY $x11"]
 LENGTH = CFG.replace("-1 /* vl=VLMAX */", "%3 /* vl */")
@@ -296,14 +294,12 @@ def a_pure_units_instruction_is_no_pop():
 def a_units_instruction_takes_the_slots_its_unit_states():
     """Breaks if one that gives the vector ALUs work beside its unit is issued as if it gave them none."""
     allocated_units.facts("", V6E)
-    priced = target.load("tpuv6e")
-    priced.cp["tpu_misc_valu_slots"] = 1
     lines = [load(14), lane_index(10), *map(splat, (12, 16, 18, 20)), load(8, 64, 1), store(8, registers=1),
              "PseudoRET"]
-    with mock.patch.dict(scheduler.UNITS["misc"], slots={encoding("vcix.v.i", 0): "tpu_misc_valu_slots"}):
-        taken = _block(*lines, machine=priced)
+    with mock.patch.dict(scheduler.UNITS["misc"], slots={}):
+        none = _block(*lines)
     last = f"renamable {group(20)} = PseudoVMV_V_I"
-    return _is_before(taken, "VL1RE32", last) and _is_before(_block(*lines), last, "VL1RE32")
+    return _is_before(_block(*lines), "VL1RE32", last) and _is_before(none, last, "VL1RE32")
 
 
 def two_units_pass_each_other():
@@ -428,10 +424,23 @@ def _starts(told, then=()):
 
 def a_unit_starts_no_more_a_cycle_than_it_states():
     """Breaks if one that finds its unit taken goes before arithmetic, which then waits for it."""
+    allocated_units.facts("", V6E)
+    kept = {unit: scheduler.UNITS[unit]["slots"] for unit in scheduler.UNITS}
+    try:
+        for unit in kept:
+            scheduler.UNITS[unit]["slots"] = {}
+        return _starts_by_the_units_rates()
+    finally:
+        for unit, slots in kept.items():
+            scheduler.UNITS[unit]["slots"] = slots
+
+
+def _starts_by_the_units_rates():
     both = [prep(8, array, inputs) for inputs in (False, True) for array in (0, 1)]
     array = [prep(8), prep(8, inputs=True), weights(8), matmul(8)]
     told = [([exp(8)] * 4, 3), ([exp(8, 8)] * 3, 8), ([exp(8, 8), tanh(2, 8)], 8), ([prep(8), weights(8)] * 2, 9),
-            (array, 8), ([*both, weights(8), weights(8, 1)], 2), ([lane_index(2)] * 4, 1)]
+            (array, 8), ([*both, weights(8), weights(8, 1)], 2),
+            ([lane_index(2)] * 4, 4 // int(V6E.cp["tpu_misc_issue_width"]) - 1)]
     special = [tanh(2, 8), exp(8)]
     pops = _block(splat(8), *array, product(10), product(12), *[add(10, 10, 10)] * 4, *_sums(8), *KEPT)
     return (all(_starts(lines) == cycle for lines, cycle in told) and _starts(special, then=special) == 2

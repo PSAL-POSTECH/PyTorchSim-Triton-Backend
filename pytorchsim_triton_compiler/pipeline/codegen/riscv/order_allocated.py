@@ -10,6 +10,7 @@ import math
 
 from ....dialect.pytorchsim import native
 from ...target_specific.tpu.generic_sched import allocated_units
+from ...target_specific.tpu.generic_sched.issue_slots import STORE, issue_lmul
 from ...target_specific.tpu.generic_sched.scheduler import core_model, issue_model, latency_model
 
 PASS = "virtregrewriter,0"
@@ -33,14 +34,8 @@ def applies(machine):
     return None not in _core(machine).values()
 
 
-def stored_at_once(machine):
-    """The registers of the widest group (1, 2, 4 or 8) the scratchpad's ports store in one cycle."""
-    ports = issue_model(machine)["spad_ports"]
-    return max(g for g in (1, 2, 4, 8) if g <= max(1, ports[1])) if ports else 8
-
-
 def order(mir, machine):
     """The MIR text `mir` as this pass leaves it, for a machine it applies to."""
     classes = {c: cycles or 0 for c, (cycles, _) in latency_model(machine).items()}     # one not stated: ready at once
-    return native().order_allocated(mir, machine.vlen_bits, **_core(machine), together=stored_at_once(machine),
-                                    classes=classes, units=functools.partial(allocated_units.facts, machine=machine))
+    return native().order_allocated(mir, machine.vlen_bits, **_core(machine),
+                                    together=issue_lmul(issue_model(machine), STORE), classes=classes, units=functools.partial(allocated_units.facts, machine=machine))

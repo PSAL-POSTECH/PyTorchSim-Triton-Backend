@@ -11,54 +11,27 @@ in every element, one register copied) is made once."""
 import mlir.ir as ir
 
 from .....support.ir_utils import attrs_of, const_index, const_int, elem_bits, producer, walk
+from .issue_slots import ARITHMETIC, LOAD, LOADS, STORE, STORES, is_queued, issue_lmul, issue_slot
 
 PART = "pytorchsim.part"
-LOADS = {"affine.vector_load", "vector.transfer_read"}
-STORES = {"affine.vector_store", "vector.transfer_write"}
-ARITHMETIC = {"math.absf", "math.fma"} | {"arith." + x for x in (
-    "addf", "subf", "mulf", "divf", "negf", "maximumf", "minimumf", "maxnumf", "minnumf", "addi", "subi", "muli",
-    "maxsi", "minsi", "maxui", "minui", "andi", "ori", "xori", "shli", "shrsi", "shrui", "select", "extf", "truncf",
-    "extsi", "extui", "trunci", "sitofp", "uitofp", "fptosi", "fptoui")}
-QUEUED = {"pytorchsim_tpu.eup.push", "pytorchsim_tpu.eup.pop"}
-UNMASKED = {"arith.extf", "arith.truncf"} | QUEUED      # instructions of other units, which have no form under a mask
-
-
-def largest_group(served):
-    """The widest register group (a power of two) of which a unit that serves `served` registers a cycle takes all in
-    one."""
-    return 1 << (int(served).bit_length() - 1)
-
-
-def arithmetic_group(issue):
-    """The widest register group the vector ALU of `issue` (scheduler.issue_model) takes in a cycle, None when the
-    machine does not say."""
-    return largest_group(issue["valu_slots"]) if issue.get("valu_slots") else None
-
-
-def store_group(issue):
-    """The widest register group the scratchpad of `issue` (scheduler.issue_model) takes of a store in a cycle, None when
-    the machine does not say."""
-    if not issue.get("spad_ports"):
-        return None
-    _, stores, both = issue["spad_ports"]
-    return largest_group(min(stores, both))
+UNMASKED = {"arith.extf", "arith.truncf"}      # instructions of other units, which have no form under a mask
 
 
 def run(module, vlen, issue):
     """Every block of `module` with its ops cut to what the units of `issue` (scheduler.issue_model) serve a cycle:
     loads and stores the scratchpad's ports, arithmetic, and what it gives the exp unit and takes from it, the vector
     ALU's slots. {op name: ops cut}."""
-    most = {}
-    if issue.get("spad_ports"):
-        loads, _, both = issue["spad_ports"]
-        most.update(dict.fromkeys(LOADS, largest_group(min(loads, both))))
-        most.update(dict.fromkeys(STORES, store_group(issue)))
-    if arithmetic_group(issue):
-        most.update(dict.fromkeys(ARITHMETIC | QUEUED, arithmetic_group(issue)))
+    most = {slot: issue_lmul(issue, slot) for slot in (LOAD, STORE, ARITHMETIC)}
     count = {}
     for block in [b for o in walk(module.operation) for r in o.regions for b in r.blocks]:
         _Cut(vlen, most, count).run(block)
     return count
+
+
+def is_elementwise(op):
+    """Whether `op` makes each element of its one result of its operands' elements in the same place."""
+    from .scheduler import NO_INSTRUCTION
+    return op.name.startswith(("arith.", "math.")) and op.name not in NO_INSTRUCTION and len(op.results) == 1
 
 
 def get_vector(v):
@@ -70,7 +43,7 @@ def get_vector(v):
 
 
 class _Cut:
-    """The ops of one block cut; `most`: op name -> registers, `count`: op name -> ops cut so far."""
+    """The ops of one block cut; `most`: slot -> the registers it issues in a cycle, `count`: op name -> ops cut so far."""
 
     def __init__(self, vlen, most, count):
         self.vlen, self.most, self.count = vlen, most, count
@@ -106,9 +79,11 @@ class _Cut:
         """The elements a part of `op` takes, None when it stays whole: it is on no more registers than its unit serves
         (a conversion counted where it is wider), holds a mask or another form of vector, is one instruction with the
         select that reads it, or its parts could not be joined two by two."""
-        most = self.most.get(op.name)
+        if not is_elementwise(op) and op.name not in LOADS | STORES and not is_queued(op):
+            return None
+        most = self.most[ARITHMETIC if is_queued(op) else issue_slot(op)]
         types = [get_vector(v) for v in (*op.operands, *op.results) if isinstance(v.type, ir.VectorType)]
-        if not most or not types or None in types or self.takes_a_mask(op):
+        if not types or None in types or self.takes_a_mask(op):
             return None
         n, bits = types[0][0], [elem_bits(e) for _, e in types]
         per = most * self.vlen // max(bits)
@@ -118,7 +93,8 @@ class _Cut:
     @staticmethod
     def takes_a_mask(op):
         """Whether a select alone reads what `op` makes, and takes it where its mask holds."""
-        uses = list(op.results[0].uses) if len(op.results) == 1 and op.name not in UNMASKED else []
+        masked = len(op.results) == 1 and op.name not in UNMASKED and not is_queued(op)
+        uses = list(op.results[0].uses) if masked else []
         reader = uses[0].owner.operation if len(uses) == 1 else None
         return reader is not None and reader.name == "arith.select" and uses[0].operand_number == 1 \
             and isinstance(reader.operands[0].type, ir.VectorType)
@@ -140,7 +116,7 @@ class _Cut:
             operands, moved = self.move(op, at) if op.name in LOADS | STORES else (list(op.operands), {})
             operands = [self.get(v, at, per) if isinstance(v.type, ir.VectorType) else v for v in operands]
             types = [ir.VectorType.get([per], get_vector(r)[1]) for r in op.results]
-            if op.name in ARITHMETIC:
+            if is_elementwise(op):
                 parts.append(self.make(op.name, operands, types[0], attrs))
             else:
                 parts += list(ir.Operation.create(op.name, results=types, operands=operands, loc=self.loc, ip=self.ip,

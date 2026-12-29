@@ -8,8 +8,8 @@ queue, or stays at the pipeline's head while the output queue is full (72-74), a
 Coprocessor include/cp/pipeline.hpp Pipeline: blocked() = the head is finished; no row ages and none enters while
 blocked.
 sfu_pop takes a push's registers back in push order (113-123). Both queues are tpu_sfu_queue_registers registers
-(configure, 50-58). A push also takes slots of the core's vector ALU, tpu_sfu_push_valu_slots for each of its registers;
-a pop takes none (one and none on a TPU v6e: tpu-perf-archive runs/v6e/hw/vector_slots/2026-12-28_pallas).
+(configure, 50-58). A push and a special function also take a vector ALU slot of the core for each register (as on a
+TPU v6e: tpu-perf-archive runs/v6e/hw/vector_slots/2026-12-28_pallas), a pop one of the results'.
 
 The special functions (verf, vtanh, vsin / vcos / vlog / vatan, vexp: sf.vc.v.iv 0, 1, 2 with the field at 19:15 0..3,
 3; sfu.hpp:36-42) are one instruction each: at the head of the unit's in-order queue its group's registers enter the
@@ -22,7 +22,7 @@ holds is bounded by what the unit is GUARANTEED to hold whatever the timing ("re
 a stateless guard: a push or pop whose elements are not 32 bits is a fault (sfu.hpp head(): supported()). A special
 function reads the FIFO and leaves it as it was (_special)."""
 
-QUEUE, LATENCY, SLOTS = "tpu_sfu_queue_registers", "tpu_sfu_latency_cycles", "tpu_sfu_push_valu_slots"
+QUEUE, LATENCY = "tpu_sfu_queue_registers", "tpu_sfu_latency_cycles"
 WIDTH = "tpu_sfu_issue_width"       # instructions a cycle, one push of them at most
 EUP_POPS = "pytorchsim_tpu.eup_pops"   # lower_math.EUP_POPS
 
@@ -157,6 +157,7 @@ def _encodings():
 def declare(g):
     from .. import unitkit
     from ..encoding import encoding
+    from ..issue_slots import ARITHMETIC, POP
     start, step = unitkit.fifo(
         _amount,
         # one pop takes one push's registers back, as the lowering pops them; or as many pops as the push states
@@ -181,7 +182,7 @@ def declare(g):
         # beside them the special functions sf.vc.v.iv 0..3 (to_vcix._sfu; sfu.hpp VERF .. VEXP)
         "encodings": (push, pop) + _encodings(),
         "ops": ops,
-        "slots": {push: SLOTS},
+        "slots": {**dict.fromkeys((push, *_encodings()), ARITHMETIC), pop: POP},
         "resources": _resources,
         "start": start,
         "step": step2,

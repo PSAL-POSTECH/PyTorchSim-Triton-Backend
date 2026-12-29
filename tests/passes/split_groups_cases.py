@@ -10,7 +10,7 @@ from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
-from pytorchsim_triton_compiler.pipeline.target_specific.tpu.generic_sched import split_groups  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu.generic_sched import scheduler, split_groups  # noqa: E402
 from pytorchsim_triton_compiler.support.ir_utils import const_int, producer, walk  # noqa: E402
 
 VLEN = 512
@@ -321,6 +321,7 @@ CASES = [an_op_takes_the_registers_its_unit_serves_in_a_cycle,
 
 
 def main():
+    scheduler.load_units(scheduler.machine_units("pytorchsim_tpuv6e"))
     pytorchsim.register()
     failed = 0
     with ir.Context() as ctx, ir.Location.unknown():

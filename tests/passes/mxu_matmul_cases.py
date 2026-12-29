@@ -24,7 +24,7 @@ from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_dot as
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import schedule_unit_instructions  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_lane_id  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu.generic_sched.scheduler import issue_model  # noqa: E402
-from pytorchsim_triton_compiler.pipeline.target_specific.tpu.generic_sched.split_groups import arithmetic_group  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu.generic_sched.issue_slots import issue_lmul  # noqa: E402
 from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
 CASES_DIR = os.path.join(ROOT, "tests", "cases", "mechanism")
@@ -610,7 +610,7 @@ def _lmuls(kernel, lmul=None, arrays=1):
             queue, _ = mxu_pass._stated(t)
             mxu_pass._peel_k_loops(module)
             return [mxu_pass._groups_of(o, t.vector_lanes, t.vlen_bits, queue, ISA_MAX_LMUL if lmul is None else lmul,
-                                        arithmetic_group(issue_model(t)), mxu_pass._shape(t).registers, arrays)
+                                        issue_lmul(issue_model(t), "arithmetic"), mxu_pass._shape(t).registers, arrays)
                     for o in walk(module.operation) if o.name in matmul.MATMUL_OPS]
 
 
@@ -629,7 +629,7 @@ func.func @f(%a: memref<{m}x{k}xbf16, 1>, %b: memref<{k}x{n}xbf16, 1>, %c: memre
 }}""")
         dot, = [o for o in walk(module.operation) if o.name in matmul.MATMUL_OPS]
         return mxu_pass._groups_of(dot, t.vector_lanes, t.vlen_bits, mxu_pass._stated(t)[0], ISA_MAX_LMUL,
-                                   arithmetic_group(issue_model(t)), mxu_pass._shape(t).registers, arrays)[0]
+                                   issue_lmul(issue_model(t), "arithmetic"), mxu_pass._shape(t).registers, arrays)[0]
 
 
 def a_dot_s_group_is_the_widest_the_unit_its_m_and_its_epilogue_allow():

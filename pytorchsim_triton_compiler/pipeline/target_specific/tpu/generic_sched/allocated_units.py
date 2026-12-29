@@ -7,6 +7,7 @@ import math
 
 from . import scheduler
 from .encoding import find, values_of
+from .issue_slots import ARITHMETIC
 
 EVERY_CHAIN = (1 << 32) - 1     # an instruction no unit declares may touch any's state
 UNTIMED = ((), 1, False)        # what a unit in a state that is not known makes of one (OrderRun.h, UnitFacts)
@@ -29,6 +30,7 @@ class _Ctx(scheduler.Ctx):
     def __init__(self, machine):
         super().__init__(None, lambda length: length, lambda: machine.vlen_bits, machine)
         self.keep_reads(True)
+        self.unit_slots = scheduler.issue_model(machine)["unit_slots"]
 
     def registers(self, value):
         return value[0]
@@ -84,15 +86,20 @@ def facts(blocks, machine):
             walks = [_walk(unit, instructions, held, room, c)[0] for held in ways]
             for (number, i), walked in zip(instructions, zip(*walks)):
                 steps, behind = zip(*walked)
-                out[number] = (_chains(unit, i, steps, chains), sorted(set().union(*behind)), _slots(unit, i, machine),
+                out[number] = (_chains(unit, i, steps, chains), sorted(set().union(*behind)), _slots(unit, i),
                                *(_times(unit, i, steps[0], parts, c) if steps[0] else UNTIMED))
     return out
 
 
-def _slots(unit, i, machine):
+def _slots(unit, i):
     """The vector ALU slots `i` takes, for each register it makes, or reads where it makes none."""
-    key = find(unit.get("slots", {}), i.name, i.attributes)
-    return int(machine.cp.get(key) or 0) * (i.results + i.operands)[0][0]
+    taken = find(unit.get("slots", {}), i.name, i.attributes) == ARITHMETIC
+    return _registers(i) if taken else 0
+
+
+def _registers(i):
+    """Those `i` makes, or reads where it makes none."""
+    return (i.results + i.operands)[0][0]
 
 
 def _entered(unit, blocks, successors, room, c):
@@ -169,5 +176,8 @@ def _times(unit, i, step, parts, c):
              **{("start", part): held for part, held in starts.items()}}
     holds = [(parts.setdefault((i.unit, *part), len(parts)), float(cycles), ahead)
              for part, (cycles, ahead) in taken.items() if cycles or part[0] == "start"]
+    kind = find(unit["slots"], i.name, i.attributes)
+    if a_cycle := c.unit_slots.get(kind):      # which all units share
+        holds.append((parts.setdefault(("slots", kind), len(parts)), _registers(i) / a_cycle, 0))
     delay = math.ceil(max([step.get("delay", 0), i.role != "push", *used.values()]))
     return holds, delay, all(push is not None for push, _, _ in step.get("src", ()))
