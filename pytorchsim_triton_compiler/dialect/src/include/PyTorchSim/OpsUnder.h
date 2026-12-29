@@ -51,23 +51,23 @@ struct ScratchpadBuffer {
 };
 std::optional<ScratchpadBuffer> scratchpadBufferOf(mlir::Value v);
 
-/// Where an op stands in its function: its position in program order, and the first and last position of its life there,
-/// every loop that holds it whole.
-struct Place {
-  int at, first, last;
+/// A scratchpad global a transfer in flight touches, until `wait`, or to the function's end when nothing waits for it.
+struct BufferInFlight {
+  std::string global;
+  mlir::Operation *transfer, *wait;
 };
 
 /// The lives of a function's scratchpad globals.
 struct ScratchpadLives {
-  std::string untold;                                       ///< the first op whose buffer cannot be told, or empty
-  std::map<std::string, std::pair<int, int>> lives;         ///< global -> the first and last position it is touched at
-  std::vector<std::pair<mlir::Operation *, Place>> places;  ///< every op named in `asked`, in program order
-  int ops = 0;                                              ///< how many ops there are, `func` counted
+  std::string untold;                               ///< the first op whose buffer cannot be told, or empty
+  std::map<std::string, std::pair<int, int>> lives; ///< global -> the first and last position, in program order, of its life
 };
 
-/// What `func`'s ops touch, one op at a time: a view, a get_global and an op that only bounds a buffer's life touch
-/// nothing. `asked`: the names of the ops whose place is wanted.
-ScratchpadLives scratchpadLives(mlir::Operation *func, const std::vector<std::string> &asked);
+/// From the first to the last of what touches each global of `func`: its ops, one at a time, and the waits of `held`. A
+/// view, a get_global and an op that only bounds a buffer's life touch nothing. A touch in a loop is the whole loop's,
+/// since the next trip may read what this one left, up to the loop whose trip makes the buffer (`pytorchsim.made_in_loop`,
+/// bufferize.py) when all that touches it is in that loop's trip.
+ScratchpadLives scratchpadLives(mlir::Operation *func, const std::vector<BufferInFlight> &held);
 
 } // namespace pytorchsim
 

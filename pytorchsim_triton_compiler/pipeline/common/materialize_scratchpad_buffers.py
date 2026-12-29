@@ -1,13 +1,13 @@
 """pytorchsim-materialize-scratchpad-buffers: each scratchpad alloc becomes a memref.global in space 1, which
 riscv-reserve-scratchpad reserves in .spad, read by a get_global where the alloc stood (its dealloc goes;
 the globals keep the module order pytorchsim-bufferize gave them, the last minted first); then buffers of one
-type whose lives do not
-overlap share one, a scratchpad argument's slot, which is the graph's, with none."""
+type whose lives do not overlap share one, a scratchpad argument's slot, which is the graph's, with none, a buffer each
+trip of a loop makes (MADE_IN_LOOP) living within the trip."""
 
 from ...dialect import pytorchsim
 from ...dialect.pytorchsim import effects_on, native, ops_named, ops_that
-from ...support.bank_layout import in_scratchpad, scratchpad_lives_left
-from ...support.ir_utils import bounds_lives_only, funcs, is_global, op_of
+from ...support.bank_layout import MADE_IN_LOOP, in_scratchpad, scratchpad_lives_left
+from ...support.ir_utils import bounds_lives_only, const_int, funcs, is_global, op_of
 from ...support.passes import pass_name
 from ...support.scratchpad_arguments import argument_slots
 from . import verify_scratchpad_containment
@@ -94,9 +94,17 @@ def _materialize(module, op, taken, count):
         got = memref.GetGlobalOp(v.type, name).result
     for e in ends:
         e.erase()
+    if MADE_IN_LOOP in op.attributes:
+        got.owner.attributes[MADE_IN_LOOP] = op.attributes[MADE_IN_LOOP]
     v.replace_all_uses_with(got)
     op.erase()
     return count + 1
+
+
+def _semaphore(v):
+    """What tells the semaphore `v` names from others: its number, or `v` where that is no constant."""
+    n = const_int(v)
+    return v if n is None else n
 
 
 def _share(func, top, arguments):
@@ -106,25 +114,17 @@ def _share(func, top, arguments):
     of its type takes it."""
     from mlir.dialects.memref import GetGlobalOp
     from mlir.ir import BoolAttr, FlatSymbolRefAttr, StringAttr, TypeAttr
-    # (position, first, last of its life) of an op: every loop that holds it whole
-    untold, lives, places, count = native().scratchpad_lives(func, [*pytorchsim.TRANSFER_OPS, *pytorchsim.WAIT_OPS])
+    held = []       # (global, transfer in flight that touches it, a wait for it or None)
+    waits = ops_named(func, *pytorchsim.WAIT_OPS)
+    for o in ops_named(func, *pytorchsim.TRANSFER_OPS):
+        if "async" in o.attributes and BoolAttr(o.attributes["async"]).value:
+            touched = [native().scratchpad_global(b) for b in pytorchsim.transfer_buffers(o) if in_scratchpad(b.type)]
+            semaphore = _semaphore(o.operands[pytorchsim.operand_number(o, "semaphore")])
+            mine = [w for w in waits if _semaphore(w.operands[0]) == semaphore]
+            held += [(g, o, w) for g in touched if g is not None for w in mine or [None]]
+    untold, lives = native().scratchpad_lives(func, held)
     if untold:
         return f"{untold} holds a scratchpad value whose buffer is not a global's view"
-
-    def touch(g, lo, hi):
-        old = lives.get(g)
-        lives[g] = (lo, hi) if old is None else (min(old[0], lo), max(old[1], hi))
-
-    waits = [(o, life) for o, _, *life in places if o.name in pytorchsim.WAIT_OPS]
-    for o, at, *_ in places:
-        if o.name in pytorchsim.TRANSFER_OPS and "async" in o.attributes \
-                and BoolAttr(o.attributes["async"]).value:
-            touched = [native().scratchpad_global(b) for b in pytorchsim.transfer_buffers(o) if in_scratchpad(b.type)]
-            semaphore = o.operands[pytorchsim.operand_number(o, "semaphore")]
-            mine = [life for w, life in waits if w.operands[0] == semaphore]
-            for g in touched:
-                for life in mine or [(at, count - 1)]:
-                    touch(g, *life)
     globals_ = {StringAttr(o.operation.attributes["sym_name"]).value: o.operation
                 for o in top.operations if is_global(o)
                 and StringAttr(o.operation.attributes["sym_name"]).value not in arguments}

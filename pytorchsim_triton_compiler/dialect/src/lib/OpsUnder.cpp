@@ -151,40 +151,44 @@ std::optional<ScratchpadBuffer> scratchpadBufferOf(Value v) {
   return std::nullopt;
 }
 
-ScratchpadLives scratchpadLives(Operation *func, const std::vector<std::string> &asked) {
+ScratchpadLives scratchpadLives(Operation *func, const std::vector<BufferInFlight> &held) {
   ScratchpadLives out;
-  llvm::StringSet<> wanted;
-  for (const std::string &name : asked)
-    wanted.insert(name);
   auto isLoop = [](Operation *op) {
     return isa<affine::AffineForOp, affine::AffineParallelOp, scf::ForOp, scf::WhileOp, scf::ParallelOp>(op);
   };
-  llvm::DenseMap<Operation *, std::pair<int, int>> loops; // -> its position and that of the last op inside it
+  llvm::DenseMap<Operation *, int> at;                   // an op -> its position
+  llvm::DenseMap<Operation *, int> last;                 // a loop -> the position of the last op inside it
+  llvm::DenseMap<int64_t, SmallVector<Operation *>> numbered; // a loop's number -> the loops that have it
+  int count = 0;
   func->walk<WalkOrder::PreOrder>([&](Operation *op) {
-    int at = out.ops++;
+    int here = at[op] = count++;
     if (op == func)
       return;
-    if (isLoop(op))
-      loops[op] = {at, at};
+    if (isLoop(op)) {
+      last[op] = here;
+      if (auto number = op->getAttrOfType<IntegerAttr>("pytorchsim.loop_number"))
+        numbered[number.getInt()].push_back(op);
+    }
     for (Operation *p = op->getParentOp(); p && p != func; p = p->getParentOp())
       if (isLoop(p))
-        loops[p].second = at;
+        last[p] = here;
   });
-  int at = 0;
+
+  std::map<std::string, Operation *> home; // a global -> the one loop whose trip makes it, or null
+  std::map<std::string, std::vector<Operation *>> touches;
   func->walk<WalkOrder::PreOrder>([&](Operation *op) {
-    int here = at++;
     if (op == func)
       return WalkResult::advance();
-    auto place = [&] {
-      Place got{here, here, here};
-      for (Operation *p = op->getParentOp(); p && p != func; p = p->getParentOp())
-        if (auto it = loops.find(p); it != loops.end()) {
-          got.first = std::min(got.first, it->second.first);
-          got.last = std::max(got.last, it->second.second);
-        }
-      return got;
-    };
-    bool touches = !isa<ViewLikeOpInterface, memref::GetGlobalOp>(op) && !boundsLivesOnly(op);
+    if (auto global = dyn_cast<memref::GetGlobalOp>(op)) {
+      Operation *loop = nullptr;
+      if (auto number = op->getAttrOfType<IntegerAttr>("pytorchsim.made_in_loop"))
+        if (auto it = numbered.find(number.getInt()); it != numbered.end() && it->second.size() == 1)
+          loop = it->second.front();
+      auto [it, fresh] = home.try_emplace(global.getName().str(), loop);
+      if (!fresh && it->second != loop)
+        it->second = nullptr;
+    }
+    bool touching = !isa<ViewLikeOpInterface, memref::GetGlobalOp>(op) && !boundsLivesOnly(op);
     auto touch = [&](Value v) {
       if (!inScratchpad(v.getType()))
         return true;
@@ -193,20 +197,39 @@ ScratchpadLives scratchpadLives(Operation *func, const std::vector<std::string> 
         out.untold = op->getName().getStringRef().str();
         return false;
       }
-      if (!touches || buffer->allocated)
-        return true;
-      Place p = place();
-      auto [it, fresh] = out.lives.try_emplace(buffer->global, p.first, p.last);
-      if (!fresh)
-        it->second = {std::min(it->second.first, p.first), std::max(it->second.second, p.last)};
+      if (touching && !buffer->allocated)
+        touches[buffer->global].push_back(op);
       return true;
     };
-    if (!llvm::all_of(op->getOperands(), touch) || !llvm::all_of(op->getResults(), touch))
-      return WalkResult::interrupt();
-    if (wanted.contains(op->getName().getStringRef()))
-      out.places.push_back({op, place()});
-    return WalkResult::advance();
+    return llvm::all_of(op->getOperands(), touch) && llvm::all_of(op->getResults(), touch) ? WalkResult::advance()
+                                                                                          : WalkResult::interrupt();
   });
+  if (!out.untold.empty())
+    return out;
+  for (const BufferInFlight &b : held) {
+    if (b.wait)
+      touches[b.global].push_back(b.wait);
+    // in flight past the end of its trip: nothing waits for it, or the next trip does
+    if (!b.wait || at[b.wait] < at[b.transfer])
+      home[b.global] = nullptr;
+  }
+
+  for (auto &[global, ops] : touches) {
+    Operation *loop = home[global];
+    if (loop && !llvm::all_of(ops, [&](Operation *op) { return loop->isProperAncestor(op); }))
+      loop = nullptr;
+    int from = count, to = -1;
+    for (Operation *op : ops) {
+      from = std::min(from, at[op]), to = std::max(to, at[op]);
+      for (Operation *p = op->getParentOp(); p && p != func && p != loop; p = p->getParentOp())
+        if (isLoop(p))
+          from = std::min(from, at[p]), to = std::max(to, last[p]);
+    }
+    out.lives[global] = {from, to};
+  }
+  for (const BufferInFlight &b : held)
+    if (!b.wait)
+      out.lives[b.global].second = count - 1;
   return out;
 }
 

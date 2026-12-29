@@ -11,11 +11,13 @@
 #include "mlir/CAPI/IR.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
 
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
@@ -321,19 +323,19 @@ NB_MODULE(_pytorchsim_ext, m) {
       nb::arg("value"), "The name of the global whose buffer `value` views, or None.");
   m.def(
       "scratchpad_lives",
-      [](MlirOperation func, const std::vector<std::string> &asked) {
-        pytorchsim::ScratchpadLives got = pytorchsim::scratchpadLives(unwrap(func), asked);
+      [](MlirOperation func, const std::vector<std::tuple<std::string, MlirOperation, std::optional<MlirOperation>>> &held) {
+        std::vector<pytorchsim::BufferInFlight> inFlight;
+        for (auto &[global, transfer, wait] : held)
+          inFlight.push_back({global, unwrap(transfer), wait ? unwrap(*wait) : nullptr});
+        pytorchsim::ScratchpadLives got = pytorchsim::scratchpadLives(unwrap(func), inFlight);
         nb::dict lives;
         for (auto &[global, life] : got.lives)
           lives[global.c_str()] = nb::make_tuple(life.first, life.second);
-        nb::list places;
-        for (auto &[op, p] : got.places)
-          places.append(nb::make_tuple(wrap(op), p.at, p.first, p.last));
-        return nb::make_tuple(got.untold, lives, places, got.ops);
+        return nb::make_tuple(got.untold, lives);
       },
-      nb::arg("func"), nb::arg("asked"),
-      "(the first op whose scratchpad buffer cannot be told or \"\", {global: (first, last) position touched}, "
-      "[(op, position, first, last of its life)] of the ops named in `asked`, how many ops).");
+      nb::arg("func"), nb::arg("held"),
+      "(the first op whose scratchpad buffer cannot be told or \"\", {global: (first, last) position of its life}); `held`: "
+      "(global, a transfer in flight that touches it, a wait for it or None).");
   m.def(
       "micro_ops",
       [](const std::string &name, int vlen) { return pytorchsim::MirText(vlen, {}).operation(name).microOps; },
