@@ -47,6 +47,14 @@ numel_limit() {
     || { echo "triton's numel limit is not where setup/triton.sh expects it" >&2; exit 1; }
 }
 
+# tl.exp refuses bf16 in Triton's frontend, though its math.exp takes any float and the EUP computes it in bf16.
+bf16_exponential() {
+  local py="$TRITON_ROOT/python/triton/language/math.py"
+  sed -i -E '/^@_check_dtype/{N;/"exponential"/s/\["fp32"/["bf16", "fp32"/}' "$py"
+  grep -B1 '"exponential"' "$py" | grep -q '"bf16"' \
+    || { echo "tl.exp's dtypes are not where setup/triton.sh expects them" >&2; exit 1; }
+}
+
 # The nvidia backend compiles a GSan CUDA runtime with clang++; nothing here runs it, so a stub
 # that writes an empty module stands in for the clang++ the LLVM asset does not ship.
 gsan_clangxx() {
@@ -93,6 +101,7 @@ if want triton; then
   fi
   json
   numel_limit
+  bf16_exponential
 
   # -Wno-error=attributes: gluon_ir.cc's pybind11 fields warn under EXT=ON and the build is -Werror.
   LD="-B$LLVM_INSTALL/bin -fuse-ld=lld"

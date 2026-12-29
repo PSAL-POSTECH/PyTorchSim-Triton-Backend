@@ -19,8 +19,8 @@ vd and completes the instruction. Role "sync": its result is a register, no pop.
 
 State machine: one FIFO of registers (unitkit.fifo): pushes add their registers, pops take the oldest. What it
 holds is bounded by what the unit is GUARANTEED to hold whatever the timing ("resources"). Beside it (unitkit.beside)
-a stateless guard: a push or pop whose elements are not 32 bits is a fault (sfu.hpp head(): supported()). A special
-function reads the FIFO and leaves it as it was (_special)."""
+a stateless guard: a push or pop whose elements are not 16 or 32 bits is a fault (sfu.hpp head(): supported()). A
+special function reads the FIFO and leaves it as it was (_special)."""
 
 QUEUE, LATENCY = "tpu_sfu_queue_registers", "tpu_sfu_latency_cycles"
 WIDTH = "tpu_sfu_issue_width"       # instructions a cycle, one push of them at most
@@ -54,15 +54,15 @@ def _resources(c, sizes):
 
 
 def _width(op, role, gs, c):
-    """sfu_push and sfu_pop take 32-bit elements only: sfu.hpp head() faults on any other SEW (supported(): push
-    and pop `in.sew_bits == 32`) -- in every state, so the guard keeps no state."""
+    """sfu_push and sfu_pop take f32 and bf16: sfu.hpp head() faults on any other SEW (supported()) in every state, so
+    the guard keeps no state."""
     value = op.operands[0] if role == "push" else op.results[0]
     return gs, _width_why(c, value, role)
 
 
 def _width_why(c, value, role):
     from .. import unitkit
-    return unitkit.width_fault(c, value, (32,), "sfu_" + role)
+    return unitkit.width_fault(c, value, (16, 32), "sfu_" + role)
 
 
 # The special functions by (opcode, field at 19:15): the compiler's own table (to_vcix.SFU_ENCODINGS, the model's
