@@ -401,6 +401,7 @@ PASS  tests/cases/mechanism/ops/ops_xlu_crossing_past_one_pass_i64.py 0
 PASS  tests/cases/mechanism/ops/ops_xlu_gather_across_rows_refused.py refused by design -- a lane gather whose axis is longer than the lanes: the pattern names a lane, not
 PASS  tests/cases/mechanism/ops/ops_xlu_gather_lane_xor.py           1.90735e-06
 PASS  tests/cases/mechanism/ops/ops_xlu_gather_rows_consumed.py      2.28882e-05
+PASS  tests/cases/mechanism/ops/ops_xlu_half_the_lanes_left_by_each_transpose.py 0 0 0  [1 UNIFORM]
 PASS  tests/cases/mechanism/ops/ops_xlu_permute_by_index.py          1.90735e-06 1.90735e-06
 PASS  tests/cases/mechanism/ops/ops_xlu_permute_i64.py               0
 PASS  tests/cases/mechanism/ops/ops_xlu_permute_lane_axis_longer_than_the_machine.py 0

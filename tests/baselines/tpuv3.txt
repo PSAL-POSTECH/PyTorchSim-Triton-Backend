@@ -314,6 +314,7 @@ PASS  tests/cases/mechanism/ops/ops_xlu_crossing_carried_row_longer_than_the_mac
 PASS  tests/cases/mechanism/ops/ops_xlu_crossing_lane_axis_longer_than_the_machine.py not exercised -- this file pins the timing stage, which this run did not reach (--timing)
 PASS  tests/cases/mechanism/ops/ops_xlu_crossing_past_one_pass.py    0
 PASS  tests/cases/mechanism/ops/ops_xlu_crossing_past_one_pass_i64.py 0
+PASS  tests/cases/mechanism/ops/ops_xlu_half_the_lanes_left_by_each_transpose.py 0 0 0  [1 UNIFORM]
 PASS  tests/cases/mechanism/ops/ops_xlu_permute_by_index.py          1.90735e-06 1.90735e-06
 PASS  tests/cases/mechanism/ops/ops_xlu_permute_i64.py               0
 PASS  tests/cases/mechanism/ops/ops_xlu_permute_lane_axis_longer_than_the_machine.py 0
