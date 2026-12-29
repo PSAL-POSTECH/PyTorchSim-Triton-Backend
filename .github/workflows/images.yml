@@ -287,7 +287,7 @@ jobs:
               "$IMAGE" python3 "validation/${dir[$s]:-$s}/simulate_shapes.py" --merge "${parts[@]}" --out /out \
               || { echo "::warning::$s: not every shard left results"; rc=1; }
             jq -r --arg s "$s" '[.shapes[].kernels[]?] | "\($s): \(map(select(.reused)) | length) of \(length) kernels reused the baseline timing"' \
-              "$s-validation/results.json" | tee -a "$GITHUB_STEP_SUMMARY"
+              "$s-validation/results.json"
           done
           exit $rc
       # main's last results, which each report sets this run against (none on main's first run of them).
@@ -319,7 +319,6 @@ jobs:
                 --commit-url "${{ github.server_url }}/${{ github.repository }}/commit/$HEAD_SHA" \
                 --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
                 --artifact "$r-validation-$HEAD_SHA" || rc=1
-            if [ -f "$r-validation/summary.md" ]; then cat "$r-validation/summary.md" >> "$GITHUB_STEP_SUMMARY"; fi
           done
           exit $rc
       - name: error targets
@@ -333,16 +332,15 @@ jobs:
           SHA: ${{ env.HEAD_SHA }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          prev=(); [ -f baseline/error-targets.json ] && prev=(--previous baseline/error-targets.json)
+          args=(); [ ! -f baseline/error-targets.json ] || args+=(--previous baseline/error-targets.json)
+          [ ! -f baseline/commit ] || args+=(--main "$(cat baseline/commit)")
           LABEL="this run"; [ "$EVENT" != pull_request ] || LABEL="this PR"
           declare -A dir=([qwen3_8b_ops]=qwen3_8b [layer_moe_ops]=layer)
           suites=(); for s in $SUITES; do suites+=(--suite "${dir[$s]:-$s}=$s-validation"); done
-          { if [ "$PARTIAL" = true ]; then
-              if [ "$QUICK" = true ]; then echo "**Quick run**: the workloads of validation/quick.txt; the label ci:full times them all."
-              else echo "**Partial run** (ci:<suite> labels): only $SUITES timed; the other suites' groups are not measured."; fi
-              echo
-            fi
-            python3 validation/error_targets.py "${suites[@]}" "${prev[@]}" --json error-targets.json --label "$LABEL"
+          if [ "$QUICK" = true ]; then args+=(--note 'A quick run: the workloads of validation/quick.txt; the label `ci:full` times them all.')
+          elif [ "$PARTIAL" = true ]; then args+=(--note "A partial run (\`ci:<suite>\` labels): only $SUITES."); fi
+          { python3 validation/error_targets.py "${suites[@]}" "${args[@]}" --json error-targets.json --label "$LABEL"
+            printf '\n%s\n' "Per-suite reports: \`report.html\` in [this run's artifacts]($RUN_URL#artifacts)."
           } > error-targets.md
           export PREV_SHA=$(cat baseline/commit 2>/dev/null)
           cat error-targets.md >> "$GITHUB_STEP_SUMMARY"
