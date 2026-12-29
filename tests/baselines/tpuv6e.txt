@@ -352,7 +352,7 @@ PASS  tests/passes/reuse_input_as_init_cases.py                      pass cases
 PASS  tests/passes/runtime_attribute_cases.py                        pass cases
 PASS  tests/passes/share_spad_buffers_cases.py                       pass cases
 PASS  tests/passes/side_effect_resource_identity_cases.py            pass cases
-PASS  tests/passes/sink_joined_axes_cases.py                         pass cases
+PASS  tests/passes/sink_reshapes_cases.py                            pass cases
 PASS  tests/passes/spad_alloc_lifetimes_cases.py                     pass cases
 PASS  tests/passes/spad_containment_cases.py                         pass cases
 PASS  tests/passes/spad_poison_cases.py                              pass cases

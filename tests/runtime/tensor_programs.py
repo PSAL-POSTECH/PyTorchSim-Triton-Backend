@@ -61,6 +61,12 @@ class Program:
         self.types[name] = tuple(int(np.prod([shape[k] for k in g])) for g in groups), elem
         self.body += f"  %{name} = tensor.collapse_shape %{v} {groups} : {self.ty(v)} into {self.ty(name)}\n"
 
+    def split(self, name, v, groups, shape):
+        """`v` expanded to `shape`: its axis k as those of `groups[k]`."""
+        self.types[name] = tuple(shape), self.types[v][1]
+        self.body += (f"  %{name} = tensor.expand_shape %{v} {groups} output_shape {list(shape)}"
+                      f" : {self.ty(v)} into {self.ty(name)}\n")
+
     def fold(self, name, v, dims, body, start=0.0):
         """`v` folded over its axes `dims`: `body` makes %y of the element %a0 and the result so far %o, at first
         `start`, a number or a tile."""

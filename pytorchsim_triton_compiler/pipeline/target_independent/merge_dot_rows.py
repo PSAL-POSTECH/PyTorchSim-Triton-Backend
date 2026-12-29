@@ -17,7 +17,7 @@ def run(module, **_opts):
         for f in funcs(module):
             for dot in [o for o in walk(f.operation) if name_of(o) == DOT_OP]:
                 _merge(dot)
-            _sink_reshapes(f.operation)
+            _sink_reshapes(f.operation, (DOT_OP,))
             erase_unused(f.operation)
     return module
 

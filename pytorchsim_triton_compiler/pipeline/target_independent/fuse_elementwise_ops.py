@@ -2,6 +2,7 @@
 reductions once the layouts are decided; casts are rematerialized at their consumers. Intermediate results are then
 not stored in the scratchpad."""
 
+import itertools
 import math
 
 from ...support.bank_layout import is_uniform_shape, lane_rounds
@@ -15,7 +16,9 @@ FORBIDS = (FENCE,)
 
 _ARRAY_OPS = ("pytorchsim.dot",)
 
-_RESHAPES = ("tensor.collapse_shape", "tensor.expand_shape", "tensor.reshape")
+_COLLAPSE = "tensor.collapse_shape"
+_REASSOCIATIONS = (_COLLAPSE, "tensor.expand_shape")
+_RESHAPES = (*_REASSOCIATIONS, "tensor.reshape")
 
 
 CASTS = ("arith.extf", "arith.truncf", "arith.sitofp", "arith.uitofp", "arith.fptosi",
@@ -29,6 +32,7 @@ def run(module, **_opts):
     with Location.unknown():
         for f in funcs(module):
             _rewrite_broadcasts_to_generics(f.operation)
+            _sink_reshapes(f.operation)
             _rewrite_array_fences(f.operation)
             _rewrite_reshape_fences(f.operation)
             _rematerialize_casts(f.operation)
@@ -43,71 +47,154 @@ def run(module, **_opts):
     return module
 
 
-def _sink_reshapes(func):
-    """Sinks a tensor.expand_shape of a dot's result below its elementwise consumers: they iterate over the dims of
-    the dot, so they can be fused with its pops, and their results are expanded instead."""
-    for g in [o for o in walk(func) if name_of(o) == "linalg.generic"]:
-        for v in list(g.operands)[:-len(g.results)]:
-            x = op_of(getattr(v, "owner", None))
-            if (name_of(x) == "tensor.expand_shape"
-                    and name_of(op_of(getattr(x.operands[0], "owner", None))) in _ARRAY_OPS):
-                if _sink_reshape(g, v, reassoc_groups(x)):
-                    break
+def _sink_reshapes(func, producers=None):
+    """Sinks each reshape of an elementwise producer's result, or each expansion of a result of `producers`, below its
+    elementwise consumers and reductions: these then iterate over the dims of the producer and can be fused with it."""
+    worklist = [o for o in walk(func) if name_of(o) in _REASSOCIATIONS]
+    while worklist:
+        reshape = worklist.pop(0)
+        producer = producer_op(reshape.operands[0])
+        if (name_of(producer) in producers and name_of(reshape) != _COLLAPSE if producers
+                else _is_elementwise_producer(producer) and _preserves_vector_length(reshape)):
+            for consumer in [o for o in walk(func) if reshape.results[0] in list(o.operands)]:
+                worklist += _sink_reshape(consumer, reshape, preserve_fusion=not producers)
 
 
-def _sink_reshape(g, v, groups):
-    """Rewrites the elementwise `g`, a consumer of the expanded `v`, over the dims of `v` before the expansion
-    (`groups`) and expands its results. False if a map splits a group or the body uses linalg.index."""
+def _preserves_vector_length(reshape):
+    """Whether iterating over the operand of `reshape` instead of its result splits neither the lane dim nor the vector
+    loop into partial register groups."""
+    from mlir.ir import RankedTensorType
+    from ...contract import machine
+    source_type, groups = RankedTensorType(reshape.operands[0].type), reassoc_groups(reshape)
+    if groups[:1] != [[0]] or not all(RankedTensorType(v.type).has_static_shape
+                                      for v in (reshape.operands[0], reshape.results[0])):
+        return False
+    splits_inner_dim = name_of(reshape) == _COLLAPSE and len(groups[-1]) > 1
+    inner_bits = source_type.shape[-1] * elem_bytes(source_type.element_type) * 8
+    return not splits_inner_dim or inner_bits % (machine.VLEN_BITS * machine.ISA_MAX_LMUL) == 0
+
+
+def _sink_reshape(consumer, reshape, preserve_fusion):
+    """Rewrites `consumer` over the dims of the operand of `reshape`; returns the reshapes of its results. Left as is if
+    an indexing map splits a reassociation group, the body uses linalg.index, or (`preserve_fusion`) another operand
+    could then not be fused."""
+    from mlir.dialects import linalg
+    from mlir.ir import AffineDimExpr, AffineMap, InsertionPoint
+    reshaped, groups, collapse = reshape.results[0], reassoc_groups(reshape), name_of(reshape) == _COLLAPSE
+    if name_of(consumer) == "linalg.reduce":
+        _sink_reshape_below_reduction(consumer, reshape)
+        return []
+    if not _is_elementwise_producer(consumer) or any(name_of(o) == "linalg.index" for o in walk(consumer)):
+        return []
+    rank, n_in = len(groups) if collapse else rank_of(reshaped), len(consumer.operands) - len(consumer.results)
+    maps = indexing_maps(consumer)
+    if rank_of(consumer.results[0]) != rank or AffineMap.get_identity(rank) not in [
+            indexing_map for operand, indexing_map in zip(consumer.operands, maps) if operand == reshaped]:
+        return []
+    source_dims = []
+    for k, (operand, indexing_map) in enumerate(zip(consumer.operands, maps)):
+        axes = [e.position if isinstance(e, AffineDimExpr) else None for e in indexing_map.results]
+        if None in axes:
+            return []
+        operand_dims = [groups[d] for d in axes] if collapse else _match_reassociation(indexing_map, groups)
+        if operand_dims is None:
+            return []
+        lane_dims = operand_dims[0] if collapse else groups[operand_dims[0]] if operand_dims else []
+        is_reshaped = (any(len(r) > 1 for r in (operand_dims if collapse else [groups[d] for d in operand_dims]))
+                       and _get_equal_reshape_source(operand, reshape) is None)
+        if preserve_fusion and (len(lane_dims) > 1
+                                or k < n_in and is_reshaped and _is_fusible_into_consumer(operand)):
+            return []
+        source_dims.append(operand_dims)
+    source_rank = rank_of(reshape.operands[0])
+    with InsertionPoint(consumer):
+        operands = [_reshape_operand(operand, reshape, t) for operand, t in zip(consumer.operands, source_dims)]
+        new_maps = [AffineMap.get(source_rank, 0, [AffineDimExpr.get(d) for d in (sum(t, []) if collapse else t)])
+                    for t in source_dims]
+        new, new_body = _generic(operands[:n_in], operands[n_in:], new_maps, [parallel_iterator()] * source_rank,
+                                 consumer.location)
+        body = consumer.regions[0].blocks[0]
+        with InsertionPoint(new_body):
+            linalg.YieldOp(_inline_body(body, dict(zip(body.arguments, new_body.arguments))))
+        result_reshapes = [_create_reshape(r, a.type, groups, collapse) for a, r in zip(consumer.results, new.results)]
+    for a, r in zip(consumer.results, result_reshapes):
+        a.replace_all_uses_with(r)
+    op_of(consumer).erase()
+    return [op_of(r.owner) for r in result_reshapes]
+
+
+def _sink_reshape_below_reduction(reduction, reshape):
+    """Rewrites `reduction`, which reduces whole reassociation groups of `reshape`, over the dims of the operand of
+    `reshape`."""
+    from mlir.ir import DenseI64ArrayAttr
+    from ...support.vector_loops import REDUCE_KIND
+    groups, collapse = reassoc_groups(reshape), name_of(reshape) == _COLLAPSE
+    if reduction.operands[0] != reshape.results[0] or not _count_trailing_reduced_dims(reduction):
+        return
+    num_parallel_dims = rank_of(reduction.operands[0]) - _count_trailing_reduced_dims(reduction)
+    parallel_groups = groups[:num_parallel_dims] if collapse else [r for r in groups if r[0] < num_parallel_dims]
+    reduced_dims = list(range(len(parallel_groups), rank_of(reshape.operands[0])))
+    block = reduction.regions[0].blocks[0]
+    combiner, acc = producer_op([o.operation for o in block.operations][-1].operands[0]), block.arguments[1]
+    if any(len(r) > 1 for r in parallel_groups) or name_of(combiner) not in REDUCE_KIND \
+            or acc not in list(combiner.operands) or len(list(acc.uses)) != 1:
+        return
+    reduction.operands[0] = reshape.operands[0]
+    reduction.attributes["dimensions"] = DenseI64ArrayAttr.get(reduced_dims)
+
+
+def _get_equal_reshape_source(value, reshape):
+    """The operand of the op that defines `value`, if that op is a reshape equal to `reshape`; else None."""
+    producer = producer_op(value)
+    is_equal = (name_of(producer) == name_of(reshape) and reassoc_groups(producer) == reassoc_groups(reshape)
+                and producer.operands[0].type.shape == reshape.operands[0].type.shape)
+    return producer.operands[0] if is_equal else None
+
+
+def _is_fusible_into_consumer(value):
+    """Whether `value` is fused into its consumer and never stored: the result of an elementwise op or a dot with a
+    single use, or of a cast, broadcast or fill, which are rematerialized. A reshape between them would prevent that."""
+    producer = producer_op(value)
+    if name_of(producer) in ("arith.constant", "linalg.fill") or _is_cast(producer):
+        return True
+    if name_of(producer) != "linalg.generic":
+        return name_of(producer) in _ARRAY_OPS and len(list(value.uses)) == 1
+    is_broadcast = [o.name for o in walk(producer)] == ["linalg.yield"]
+    return is_broadcast or len(list(value.uses)) == 1
+
+
+def _reshape_operand(operand, reshape, operand_dims):
+    """`operand` reshaped by the inverse of `reshape`: expanded where `reshape` collapses. `operand_dims`: for each dim
+    of `operand` the dims it is expanded to, or the reassociation groups its dims are collapsed to."""
     from mlir.dialects import tensor
-    from mlir.ir import AffineDimExpr, AffineMap, ArrayAttr, InsertionPoint, IntegerAttr, IntegerType, RankedTensorType
-    maps, rank = indexing_maps(g), rank_of(v)
-    axes = [e.position if isinstance(e, AffineDimExpr) else None
-            for e in next(m for x, m in zip(g.operands, maps) if x == v).results]
-    if sorted(a for a in axes if a is not None) != list(range(rank)) \
-            or len(list(ArrayAttr(g.attributes["iterator_types"]))) != rank \
-            or any(t != parallel_iterator() for t in ArrayAttr(g.attributes["iterator_types"])) \
-            or any(name_of(o) == "linalg.index" for o in walk(g)) or len(list(v.uses)) != 1:
-        return False
-    taken = [_match_reassociation(m, [[axes[a] for a in r] for r in groups]) for m in maps]
-    n_in = len(g.operands) - len(g.results)
-    if None in taken or any(t != list(range(len(groups))) for t in taken[n_in:]):
-        return False
-    i64 = IntegerType.get_signless(64)
+    from mlir.ir import RankedTensorType
+    groups, collapse = reassoc_groups(reshape), name_of(reshape) == _COLLAPSE
+    operand_type, source = RankedTensorType(operand.type), _get_equal_reshape_source(operand, reshape)
+    covers_all_dims = operand_dims == (groups if collapse else list(range(len(groups))))
+    if covers_all_dims and source is not None:
+        return source
+    operand_groups = operand_dims if collapse else [groups[k] for k in operand_dims]
+    if all(len(r) == 1 for r in operand_groups):
+        return operand
+    ends = list(itertools.accumulate(len(r) for r in operand_groups))
+    reassociation = [list(range(e - len(r), e)) for e, r in zip(ends, operand_groups)]
+    if collapse:
+        source_shape = RankedTensorType(reshape.operands[0].type).shape
+        shape = [source_shape[d] for r in operand_dims for d in r]
+    else:
+        shape = [math.prod(operand_type.shape[d] for d in r) for r in reassociation]
+    if _is_empty(operand):
+        return tensor.EmptyOp(shape, operand_type.element_type).result
+    return _create_reshape(operand, RankedTensorType.get(shape, operand_type.element_type), reassociation, not collapse)
 
-    def collapsed(x, t):
-        shape, at, re = RankedTensorType(x.type).shape, 0, []
-        for k in t:
-            re.append(list(range(at, at + len(groups[k]))))
-            at += len(groups[k])
-        if all(len(r) == 1 for r in re):
-            return x
-        dims = []
-        for r in re:
-            n = 1
-            for d in r:
-                n *= shape[d]
-            dims.append(n)
-        ty = RankedTensorType.get(dims, RankedTensorType(x.type).element_type)
-        if name_of(op_of(getattr(x, "owner", None))) == "tensor.empty":
-            return tensor.EmptyOp(dims, ty.element_type).result
-        attr = ArrayAttr.get([ArrayAttr.get([IntegerAttr.get(i64, d) for d in r]) for r in re])
-        return tensor.CollapseShapeOp(ty, x, attr).result
 
-    with InsertionPoint(g):
-        ins = [op_of(v.owner).operands[0] if x == v else collapsed(x, t) for x, t in zip(g.operands[:n_in], taken)]
-        outs = [collapsed(x, t) for x, t in zip(g.operands[n_in:], taken[n_in:])]
-        new_maps = [AffineMap.get(len(groups), 0, [AffineDimExpr.get(k) for k in t]) for t in taken]
-        new, blk = _generic(ins, outs, new_maps, [parallel_iterator()] * len(groups), g.location)
-        old = g.regions[0].blocks[0]
-        with InsertionPoint(blk):
-            from mlir.dialects import linalg
-            linalg.YieldOp(_inline_body(old, dict(zip(old.arguments, blk.arguments))))
-        attr = ArrayAttr.get([ArrayAttr.get([IntegerAttr.get(i64, d) for d in r]) for r in groups])
-        for a, b in zip(g.results, new.results):
-            shape = list(RankedTensorType(a.type).shape)
-            a.replace_all_uses_with(tensor.ExpandShapeOp(a.type, b, attr, [], shape).result)
-    op_of(g).erase()
-    return True
+def _create_reshape(value, result_type, groups, collapse):
+    """`value` collapsed, or expanded, to `result_type` with the reassociation `groups`."""
+    from mlir.dialects import tensor
+    from .merge_dot_rows import reassociation
+    if collapse:
+        return tensor.CollapseShapeOp(result_type, value, reassociation(groups)).result
+    return tensor.ExpandShapeOp(result_type, value, reassociation(groups), [], list(result_type.shape)).result
 
 
 def _match_reassociation(m, groups):
