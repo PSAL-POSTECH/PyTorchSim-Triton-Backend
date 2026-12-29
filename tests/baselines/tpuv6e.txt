@@ -918,6 +918,7 @@ PASS  tests/passes/uniform_root_cases.py                             pass cases
 PASS  tests/passes/unit_instruction_cases.py                         pass cases
 PASS  tests/passes/unit_order_cases.py                               pass cases
 PASS  tests/passes/unit_slots_cases.py                               pass cases
+PASS  tests/passes/unroll_cases.py                                   pass cases
 PASS  tests/passes/verify_reads_cases.py                             pass cases
 PASS  tests/passes/xlu_gather_consumer_pop_cases.py                  pass cases
 PASS  tests/passes/xlu_permute_emission_cases.py                     pass cases

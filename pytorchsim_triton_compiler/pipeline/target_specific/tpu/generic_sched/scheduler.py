@@ -915,7 +915,7 @@ def _fact(f):
 
 class Sched:
     # Fixed limits of the search (implementation limits, not timing values): the most ops a loop's unrolled body
-    # may hold, the most a pop-first loop's lag is of its trips (trips // KEEP_DIV).
+    # may hold (a longer loop is unrolled in part), the most a pop-first loop's lag is of its trips (trips // KEEP_DIV).
     UNROLL_MAX = 6000
     KEEP_DIV = 4
 
@@ -1657,7 +1657,7 @@ class Sched:
         holds a unit's instruction (a conversion pack_conversions gives a unit is one), and one that holds none when
         all its ops touch is buffers they name (order.py): one that signals or waits on a semaphore or records a
         runtime attribute stays, as the loops of the kernel's transfers do
-        (schedule_unit_instructions._open_single_trips)."""
+        (schedule_unit_instructions._open_single_trips). An innermost one too long for that is unrolled in part."""
         u = self.u
         n = 0
 
@@ -1670,12 +1670,17 @@ class Sched:
 
         def fits(o):
             return 0 < self.unrolled_ops(o) <= self.UNROLL_MAX
+
+        def opens(o):
+            return not self.is_kept(o) and (any(unit(x) for x in u.walk(o)) or plain(o))
+
+        def loops():
+            return [o for f in driven for o in u.walk(f) if o.name == "affine.for"]
         driven = [f for f in u.walk(module.operation) if f.name == "func.func" and any(unit(x) for x in u.walk(f))]
         while True:
             inner, around = [], set()       # around: the ops a loop of `inner` is under
-            for o in reversed([o for f in driven for o in u.walk(f) if o.name == "affine.for"]):
-                if (o in around or self.is_kept(o) or not fits(o)
-                        or not (any(unit(x) for x in u.walk(o)) or plain(o))):
+            for o in reversed(loops()):
+                if o in around or not fits(o) or not opens(o):
                     continue
                 inner.append(o)
                 up = o.parent
@@ -1683,7 +1688,8 @@ class Sched:
                     around.add(getattr(up, "operation", up))
                     up = up.parent
             if not inner:
-                return n
+                innermost = [o for o in loops() if not any(x.name == "affine.for" for x in u.walk(o) if x != o)]
+                return n + sum(self.unroll_in_part(o) for o in innermost if opens(o))
             for loop in reversed(inner):
                 self.unroll(loop)
                 n += 1
@@ -2546,6 +2552,30 @@ class Sched:
         for r, f in zip(loop.results, values):
             r.replace_all_uses_with(f)
         loop.erase()
+
+    def unroll_in_part(self, loop):
+        """`loop` with as many of its trips in one as UNROLL_MAX allows, a divisor of them all; whether that is more than
+        one."""
+        ir, u = self.ir, self.u
+        trips, held = u.trip_count(loop) or 0, self.unrolled_ops(loop)
+        factor = max((f for f in range(2, trips) if trips % f == 0 and held * f <= self.UNROLL_MAX * trips), default=1)
+        body, step = loop.regions[0].blocks[0], u.loop_bounds(loop)[2]
+        *ops, term = [o.operation for o in body.operations]
+        iv, carried = body.arguments[0], list(body.arguments[1:])
+        yielded = values = list(term.operands)
+        ip = ir.InsertionPoint(term)
+        with ip, loop.location:
+            for k in range(1, factor):
+                later = ir.AffineMap.get(1, 0, [ir.AffineExpr.get_dim(0) + k * step])
+                at = ir.Operation.create("affine.apply", results=[ir.IndexType.get()], operands=[iv],
+                                         attributes={"map": ir.AffineMapAttr.get(later)}).results[0]
+                m = {iv: at, **dict(zip(carried, values))}
+                u.clone_ops(ops, m, ip)
+                values = [m.get(v, v) for v in yielded]
+        for i, v in enumerate(values):
+            term.operands[i] = v
+        loop.attributes["step"] = ir.IntegerAttr.get(ir.IndexType.get(), step * factor)
+        return factor > 1
 
     # ---- dependencies -------------------------------------------------------------------------
     def affine_eval(self, e, dims, syms):
