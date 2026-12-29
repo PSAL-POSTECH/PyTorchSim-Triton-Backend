@@ -43,7 +43,7 @@ import os
 from .....contract.stop import Reason, Refusal
 from .....dialect.pytorchsim import native, ops_that
 from .encoding import FIELDS, Encoding, decoded, encoding, find, name_of, values_of
-from . import pack_conversions, split_groups
+from . import split_groups
 from .order import SEMAPHORE, STATE_CELL, UNIT, Effects, graph, in_flight_conflicts, merged
 
 LOG = logging.getLogger(__name__)
@@ -1009,12 +1009,28 @@ class Sched:
         cells = UNITS[unit]["cells"]
         return (STATE_CELL,) if cells is None or unit in self.serial else cells[role]
 
+    def names_registers(self, op):
+        """Whether `op` only names registers that hold its value already: the first of a scalable group or a fixed one,
+        a run of a vector's elements from a register's first on, or two vectors of whole registers end to end."""
+        if op.name in ("llvm.intr.vector.insert", "llvm.intr.vector.extract"):
+            return self.ir.IntegerAttr(op.attributes["pos"]).value == 0
+        if op.name != "vector.shuffle":
+            return False
+        mask, vector = list(self.ir.DenseI64ArrayAttr(op.attributes["mask"])), self.ir.VectorType(op.operands[0].type)
+        used = len(mask) - next((i for i, m in enumerate(reversed(mask)) if m >= 0), len(mask))
+        if not used or mask[0] < 0 or vector.rank != 1 or mask[:used] != list(range(mask[0], mask[0] + used)):
+            return False
+        length, first, bits = vector.shape[0], mask[0], _elem_bits(vector.element_type, self.ir)
+        if first < length < first + used:
+            return first == 0 and op.operands[0] != op.operands[1] and length * bits % self.vlen == 0
+        return first % length * bits % self.vlen == 0
+
     @_fact
     def no_instruction(self, op):
-        """Whether `op` is no instruction of the core: it moves no data (NO_INSTRUCTION, split_groups.same_registers), or
+        """Whether `op` is no instruction of the core: it moves no data (NO_INSTRUCTION, names_registers), or
         all it does is begin or end buffers' lives, name a buffer, or act on semaphores, transfers in flight and
         runtime records."""
-        if op.name in NO_INSTRUCTION or split_groups.same_registers(op):
+        if op.name in NO_INSTRUCTION or self.names_registers(op):
             return True
         return not len(op.regions) and self.effects.whole(op).quiet
 
@@ -1089,7 +1105,7 @@ class Sched:
 
     @_fact
     def vtype(self, op):
-        if op.name in NO_INSTRUCTION or split_groups.same_registers(op):
+        if op.name in NO_INSTRUCTION or self.names_registers(op):
             return None         # it moves no data: it asks no vector configuration
         vals = [r.type for r in op.results]
         if op.name == "vector.transfer_write":
@@ -1650,7 +1666,7 @@ class Sched:
     def unroll_all(self, module):
         """Every constant-trip affine.for of a function that drives a unit, whose ops are the block's then, placed
         with the rest instead of standing as one region in it -- innermost first, replaced by its trips: one that
-        holds a unit's instruction (a conversion pack_conversions gives a unit is one), and one that holds none when
+        holds a unit's instruction, and one that holds none when
         all its ops touch is buffers they name (order.py): one that signals or waits on a semaphore or records a
         runtime attribute stays, as the loops of the kernel's transfers do
         (schedule_unit_instructions._open_single_trips). An innermost one too long for that is unrolled in part."""
@@ -1658,7 +1674,7 @@ class Sched:
         n = 0
 
         def unit(x):
-            return role_of(x) or pure_of(x) or pack_conversions.is_converted(x, PURE)
+            return role_of(x) or pure_of(x)
 
         def plain(o):
             t = self.effects.touches(o)
@@ -3263,8 +3279,6 @@ class Sched:
         tick = self.clock("carrying", tick)
         split = split_groups.run(module, self.vlen, self.issue)
         tick = self.clock("splitting", tick)
-        conversions = pack_conversions.run(module, self.vlen, self.issue, PURE)
-        tick = self.clock("conversions", tick)
         self.static_vtype_changes = self.count_vtype_changes(module)     # reported; decides nothing
         st = State()
         self.unit_now, self.ustate, self.bind_seen, self.entry_sm = {}, {}, None, {}
@@ -3311,7 +3325,6 @@ class Sched:
             "fell_back": fell_back, "policy": self.policy,
             "est_cycles": round(st.t, 1), "est_wait": round(st.wait, 1), "est_vset": st.nvset,
             "peak_live_regs": st.peak, "unrolled": unrolled, "pipelined": list(self.piped), "split": split,
-            "conversions": conversions,
             # the declarations as this run read them: the units it met an op of, and the core's timing model
             "units": {u_: {"budget": {res: self.budget(u_, res) for res in self.resources(u_)},
                            "push_sizes": {k[1]: v for k, v in self.push_sizes.items() if k[0] == u_},

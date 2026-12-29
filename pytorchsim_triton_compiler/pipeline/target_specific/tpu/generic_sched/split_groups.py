@@ -44,14 +44,6 @@ def store_group(issue):
     return largest_group(min(stores, both))
 
 
-def same_registers(op):
-    """Whether `op` only names registers that hold its value already: parts of a group joined or taken (PART), the first
-    registers of a group under a scalable type or a fixed one."""
-    if op.name in ("llvm.intr.vector.insert", "llvm.intr.vector.extract"):
-        return ir.IntegerAttr(op.attributes["pos"]).value == 0
-    return PART in op.attributes
-
-
 def run(module, vlen, issue):
     """Every block of `module` with its ops cut to what the units of `issue` (scheduler.issue_model) serve a cycle:
     loads and stores the scratchpad's ports, arithmetic, and what it gives the exp unit and takes from it, the vector

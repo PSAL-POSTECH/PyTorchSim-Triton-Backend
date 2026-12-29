@@ -3,6 +3,8 @@ goes to the EUP, pushed (eup.push, its EUP_FUNCTION) and popped (eup.pop), exp a
 of x * log2(e); an f64 one, or any without an EUP, to its sfu.<function>. An f32 rank-1 vector minimum or maximum
 no wider than a register group goes to the Misc unit's minimum / maximum, one instruction that carries a NaN as
 the v6e's vmin.f32 / vmax.f32 do, where RISC-V's vfmin / vfmax drop it and LLVM adds a compare and merge to each.
+A conversion between vectors of f32 and bf16 goes to the Misc unit's pack or unpack, on 32-bit words: the vector
+configuration stays that of the f32 ops around it, where vfncvtbf16 and vfwcvtbf16 ask one of 16 bits.
 What no unit takes is the standard op again, for the base ISA, and a standard math op left that the base ISA has
 no instruction for is refused."""
 
@@ -10,9 +12,10 @@ from ....support.ir_utils import defined_outside, ops_held, walk
 from ....support.math_ops import EXTREMES, FUNCTIONS, STANDARD, MathUnlowered, reissue, unlowered_math
 
 from .pytorchsim_tpu import (
-    EupPopOp, EupPushOp, MiscMaximumOp, MiscMinimumOp, SfuAtanOp, SfuCosOp, SfuErfOp, SfuExpOp, SfuLogOp, SfuSinOp,
-    SfuTanhOp)
-from ....support.vcix import bitcast, from_unit, to_unit, unit_vector
+    EupPopOp, EupPushOp, MiscMaximumOp, MiscMinimumOp, MiscPackOp, MiscUnpackLoOp, SfuAtanOp, SfuCosOp, SfuErfOp,
+    SfuExpOp, SfuLogOp, SfuSinOp, SfuTanhOp)
+from ....support.vcix import bitcast, from_unit, i64, to_unit, unit_vector
+from ....support.vector_loops import build_shuffle, get_vector
 from ....support.passes import pass_name  # noqa: E402
 
 NAME = pass_name(__name__)
@@ -29,6 +32,8 @@ EUP_FUNCTIONS = {FUNCTIONS["math." + fn]: "exp2" if fn == "exp" else fn for fn i
 
 # The Misc unit's op each extreme becomes.
 MISC_EXTREMES = {EXTREMES["arith.minimumf"]: MiscMinimumOp, EXTREMES["arith.maximumf"]: MiscMaximumOp}
+
+TRUNCATE, EXTEND = "arith.truncf", "arith.extf"
 
 FORBIDS = tuple(STANDARD)
 
@@ -62,6 +67,11 @@ def run(module, *, subtarget, **_):
                     f"the subtarget states no {QUEUE_KEY} and {LATENCY_KEY}: {STANDARD[op.name]} stays on the "
                     f"SFU's vcix.v.iv")
         _rewrite_transcendental(op, vlen, SFU_FUNCTIONS[op.name])
+    for op in [o for o in walk(module.operation) if _is_misc_conversion(o, vlen * ISA_MAX_LMUL)]:
+        if op.name == TRUNCATE:
+            _rewrite_truncate(op, vlen)
+        else:
+            _rewrite_extend(op)
     math = unlowered_math(ops_held(module))
     if math:
         raise MathUnlowered(
@@ -91,6 +101,68 @@ def _rewrite_extreme(op, bits):
         got = bitcast(from_unit(MISC_EXTREMES[op.name](unit, lhs, rhs, vl).result, n), vt)
     op.results[0].replace_all_uses_with(got)
     op.erase()
+
+
+def _is_misc_conversion(op, bits):
+    """Whether `op` converts between rank-1 vectors of f32 and bf16, its f32 vector padded to a power of two within
+    `bits`, in the default rounding mode."""
+    from mlir.ir import BF16Type, F32Type
+    if op.name not in (TRUNCATE, EXTEND) or "roundingmode" in op.attributes:
+        return False
+    source, result = get_vector(op.operands[0]), get_vector(op.results[0])
+    wide, narrow = (source, result) if op.name == TRUNCATE else (result, source)
+    return (None not in (source, result) and isinstance(wide[1], F32Type) and isinstance(narrow[1], BF16Type)
+            and unit_vector(wide[0]) * 32 <= bits)
+
+
+def _rewrite_truncate(op, vlen):
+    """The f32 -> bf16 `op` as a pack of the two halves of its value, or of the value twice within one register."""
+    from mlir.dialects import vector
+    from mlir.ir import BF16Type, InsertionPoint, VectorType
+    n = get_vector(op.results[0])[0]
+    width = unit_vector(n)
+    with InsertionPoint(op), op.location:
+        low = high = _resize(bitcast(op.operands[0], _words(n)), 0, width)
+        if width * 32 > vlen:
+            width //= 2
+            low, high = _resize(low, 0, width), _resize(low, width, width)
+        packed = MiscPackOp(_words(width), low, high, vl=_vl(min(n, width))).result
+        halves = vector.BitCastOp(VectorType.get([2 * width], BF16Type.get()), packed).result
+        op.results[0].replace_all_uses_with(_resize(halves, 0, n))
+    op.erase()
+
+
+def _rewrite_extend(op):
+    """The bf16 -> f32 `op` as an unpack of the lower half of a register group."""
+    from mlir.dialects import vector
+    from mlir.ir import InsertionPoint
+    n = get_vector(op.results[0])[0]
+    width = unit_vector(n)
+    with InsertionPoint(op), op.location:
+        words = vector.BitCastOp(_words(width), _resize(op.operands[0], 0, 2 * width)).result
+        wide = MiscUnpackLoOp(_words(width), words, _vl(n)).result
+        op.results[0].replace_all_uses_with(bitcast(_resize(wide, 0, n), op.results[0].type))
+    op.erase()
+
+
+def _resize(v, offset, size):
+    """The `size` elements of `v` from `offset`, undefined past its end."""
+    from mlir.ir import Location
+    length, element = get_vector(v)
+    if length == size:
+        return v
+    return build_shuffle(v, element, [i if i < length else -1 for i in range(offset, offset + size)], Location.current)
+
+
+def _words(n):
+    from mlir.ir import IntegerType, VectorType
+    return VectorType.get([n], IntegerType.get_signless(32))
+
+
+def _vl(n):
+    from mlir.dialects import arith
+    from mlir.ir import IntegerType
+    return arith.ConstantOp(IntegerType.get_signless(64), i64(n)).result
 
 
 def _rewrite_standard(op):
