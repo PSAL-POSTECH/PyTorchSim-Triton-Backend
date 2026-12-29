@@ -33,7 +33,8 @@ def _poison_decl(subtarget):
 
 def _slot_decl(spec, subtarget):
     """copy_slot(): a scratchpad argument's tensor from its DRAM image into its slot, or back, element by element where
-    its ScratchpadLayout puts each; lane 0's part of the slot is the symbol, each lane's a bank further."""
+    its ScratchpadLayout puts each, a tensor of one element into every lane; lane 0's part of the slot is the symbol,
+    each lane's a bank further."""
     held = [k for k, a in enumerate(spec.args) if a.memory == SCRATCHPAD]
     return [] if not held else [
         *(f"extern char {argument_symbol(k)}[];" for k in held),
@@ -44,7 +45,8 @@ def _slot_decl(spec, subtarget):
         f"      char *s = slot + c % {subtarget.vector_lanes} * {subtarget.spad_size}LL",
         f"                     + (c / {subtarget.vector_lanes} * pitch + r) * (int64_t)width;",
         "      char *d = image + (r * columns + c) * (int64_t)width;",
-        "      memcpy(into ? s : d, into ? d : s, width);",
+        f"      for (int lane = 0; lane < (into && rows * columns == 1 ? {subtarget.vector_lanes} : 1); ++lane)",
+        f"        memcpy(into ? s + lane * {subtarget.spad_size}LL : d, into ? d : s, width);",
         "    }",
         "}",
     ]

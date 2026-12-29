@@ -983,16 +983,15 @@ def _rewrite_unstructured(cx, access_op, kind):
 
 
 def _rewrite_scalar(cx, access_op, is_gather):
-    """A scalar read or write is a one-element transfer through the scratchpad, as every DRAM access is; a scratchpad
-    argument's is read or written in its slot."""
+    """A scalar read or write is a one-element transfer through the scratchpad, as every DRAM access is. The scalar core
+    writes one lane alone, so what is written to a scratchpad argument is a tile every lane fills, masked off with the
+    element it held."""
     from mlir.ir import InsertionPoint, IndexType, RankedTensorType
-    from mlir.dialects import arith, bufferization, tensor
+    from mlir.dialects import arith, bufferization, linalg, tensor
     mask = (None if is_gather or len(access_op.operands) <= 3
             else access_op.operands[3])
 
     dram_arg, arg_index = cx.base_memref(access_op.operands[0])
-    if mask is not None:
-        _refuse_scratchpad(cx, arg_index, "a masked scalar write", access_op)
     from mlir.ir import ShapedType
     want = (access_op.results[0].type if is_gather
             else access_op.operands[2].type)
@@ -1019,8 +1018,12 @@ def _rewrite_scalar(cx, access_op, is_gather):
             # A write mask bounds the one element, [0, mask ? 1 : 0), as a tile's mask bounds its
             # axes: masked off, the transfer moves nothing -- no read of the element, no write past
             # the buffer -- and the TOG still sees one transfer, as it has no branch.
-            scratchpad = tensor.InsertOp(access_op.operands[2],
-                                   bufferization.AllocTensorOp(scalar, []).result, []).result
+            value, tile = access_op.operands[2], bufferization.AllocTensorOp(scalar, []).result
+            if arg_index in cx.held:
+                value = value if mask is None else arith.SelectOp(mask, value, read()).result
+                scratchpad, mask = linalg.fill(value, outs=[tile]), None
+            else:
+                scratchpad = tensor.InsertOp(value, tile, []).result
             attrs, masked = cx.base_attrs(Direction.store, [1], arg_index), ()
             if mask is not None:
                 one = arith.SelectOp(mask, cx.const(1), cx.const(0)).result
