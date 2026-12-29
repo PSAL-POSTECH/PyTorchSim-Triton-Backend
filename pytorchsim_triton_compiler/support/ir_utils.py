@@ -614,6 +614,33 @@ def const_int(v):
         return None
 
 
+def linear(v, memo):
+    """`v` as ({leaf: coefficient}, constant) over arith's integer add, sub and multiply by a constant; any other
+    value is a leaf of its own."""
+    if v in memo:
+        return memo[v]
+    c = const_int(v)
+    got = ({}, c) if c is not None else None
+    owner = v.owner if not isinstance(v, BlockArgument) else None
+    name = owner.name if got is None and isinstance(owner, (Operation, ir.OpView)) else None
+    if name in ("arith.addi", "arith.subi"):
+        (a, ca), (b, cb) = (linear(x, memo) for x in owner.operands)
+        s = 1 if name == "arith.addi" else -1
+        terms = dict(a)
+        for k, n in b.items():
+            terms[k] = terms.get(k, 0) + s * n
+        got = ({k: n for k, n in terms.items() if n}, ca + s * cb)
+    elif name == "arith.muli":
+        (a, ca), (b, cb) = (linear(x, memo) for x in owner.operands)
+        if not a or not b:
+            (t, ct), k = ((a, ca), cb) if not b else ((b, cb), ca)
+            got = ({x: n * k for x, n in t.items() if n * k}, ct * k)
+    if got is None:
+        got = ({v: 1}, 0)
+    memo[v] = got
+    return got
+
+
 def eval_affine(e, dims, syms):
     """The value of affine expression `e` at these dim and symbol values."""
     if isinstance(e, ir.AffineConstantExpr):
