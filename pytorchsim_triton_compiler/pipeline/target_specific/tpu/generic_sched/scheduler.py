@@ -43,7 +43,7 @@ import os
 from .....contract.stop import Reason, Refusal
 from .....dialect.pytorchsim import native, ops_that
 from .encoding import FIELDS, Encoding, decoded, encoding, find, name_of, values_of
-from . import fuse_products, pack_conversions, split_groups
+from . import pack_conversions, split_groups
 from .order import SEMAPHORE, STATE_CELL, UNIT, Effects, graph, in_flight_conflicts, merged
 
 LOG = logging.getLogger(__name__)
@@ -130,7 +130,7 @@ for _stem, _names in {
                 "arith.shli", "arith.shrsi", "arith.shrui", "math.absf", "math.absi", "math.copysign"),
         "compare": ("arith.cmpf", "arith.cmpi", "arith.select"),
         "move": ("vector.broadcast", "vector.splat"),
-        "mul": ("arith.mulf", "arith.muli", "math.fma", "vector.fma", "math.sqrt", fuse_products.MACC),
+        "mul": ("arith.mulf", "arith.muli", "math.fma", "vector.fma", "math.sqrt"),
         "div": ("arith.divf", "arith.divsi", "arith.divui", "arith.remf", "arith.remsi", "arith.remui",
                 "arith.ceildivsi", "arith.floordivsi"),
         "reduce": ("vector.reduction", "vector.multi_reduction"),
@@ -151,9 +151,7 @@ NO_INSTRUCTION = {"arith.bitcast", "vector.bitcast", "vector.shape_cast", "arith
 # instruction of the core's issue (a slot of the width), a vector ALU one also one of the VALU slots of its cycle
 # (gem5.vpu_valu_slots, vliw_pool's MinorVALUs), a vector load or store one also one of the LSQ's requests
 # (lsq_request_entries). A unit's (VCIX) instruction is one instruction; the one that gives the core's vector ALU work
-# beside its unit (UNIT_OPTIONAL "slots") takes the VALU slots of as many micro-ops, its unit gets it with the last. A
-# widening multiply-accumulate (bf16.macc) is one micro-op per register of its f32 result, under the vector
-# configuration of its bf16 factors.
+# beside its unit (UNIT_OPTIONAL "slots") takes the VALU slots of as many micro-ops, its unit gets it with the last.
 # A vtype change: gem5 applies a vset whose new vtype and vl decode resolves (vsetivli; vsetvli with rs1 = x0) at
 # decode, and a vector instruction after it issues no earlier than the next cycle plus MinorCPU's vsetStallCycles
 # (execute.cc: vectorIssueFrom = the vset's issue cycle + 1 + vsetStallCycles). The clock takes the vsetvli as one
@@ -1096,8 +1094,6 @@ class Sched:
         vals = [r.type for r in op.results]
         if op.name == "vector.transfer_write":
             vals.append(op.operands[0].type)
-        elif op.name == fuse_products.MACC:
-            vals = [op.operands[1].type]
         for t in vals:
             v = self.vec(t)
             if v and v[0] > 1:
@@ -1163,7 +1159,7 @@ class Sched:
     def micro_ops(self, op):
         """The micro-ops an ordinary vector op issues as (gem5's cracking): the registers of its value, or of the
         value a store writes (vtype's); 1 for any other op."""
-        vt = self.vec(op.results[0].type) if op.name == fuse_products.MACC else self.vtype(op)
+        vt = self.vtype(op)
         return vt[1] if vt else 1
 
     def vset_before(self, op, st):
@@ -3267,8 +3263,6 @@ class Sched:
         tick = self.clock("carrying", tick)
         split = split_groups.run(module, self.vlen, self.issue)
         tick = self.clock("splitting", tick)
-        fused = fuse_products.run(module, self.subtarget)
-        tick = self.clock("fusing", tick)
         conversions = pack_conversions.run(module, self.vlen, self.issue, PURE)
         tick = self.clock("conversions", tick)
         self.static_vtype_changes = self.count_vtype_changes(module)     # reported; decides nothing
@@ -3317,7 +3311,6 @@ class Sched:
             "fell_back": fell_back, "policy": self.policy,
             "est_cycles": round(st.t, 1), "est_wait": round(st.wait, 1), "est_vset": st.nvset,
             "peak_live_regs": st.peak, "unrolled": unrolled, "pipelined": list(self.piped), "split": split,
-            "fused": fused,
             "conversions": conversions,
             # the declarations as this run read them: the units it met an op of, and the core's timing model
             "units": {u_: {"budget": {res: self.budget(u_, res) for res in self.resources(u_)},
