@@ -983,14 +983,16 @@ def _rewrite_unstructured(cx, access_op, kind):
 
 
 def _rewrite_scalar(cx, access_op, is_gather):
-    """A scalar read or write is a one-element transfer through the scratchpad, as every DRAM access is."""
+    """A scalar read or write is a one-element transfer through the scratchpad, as every DRAM access is; a scratchpad
+    argument's is read or written in its slot."""
     from mlir.ir import InsertionPoint, IndexType, RankedTensorType
     from mlir.dialects import arith, bufferization, tensor
     mask = (None if is_gather or len(access_op.operands) <= 3
             else access_op.operands[3])
 
     dram_arg, arg_index = cx.base_memref(access_op.operands[0])
-    _refuse_scratchpad(cx, arg_index, "a scalar read or write", access_op)
+    if mask is not None:
+        _refuse_scratchpad(cx, arg_index, "a masked scalar write", access_op)
     from mlir.ir import ShapedType
     want = (access_op.results[0].type if is_gather
             else access_op.operands[2].type)
