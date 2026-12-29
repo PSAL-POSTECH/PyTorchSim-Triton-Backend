@@ -1879,8 +1879,15 @@ public:
 
     cleanupConvertOps();
 
+    auto conversions = [&] {
+      int64_t n = 0;
+      m.walk([&](ConvertLayoutOp) { ++n; });
+      return n;
+    };
     bool changed = false;
+    int64_t left = conversions(), found;
     do {
+      found = left;
       changed = false;
       // 2. For remaining convert ops, try to rematerialize the slice of
       // producer operation to avoid having to convert -- after the accesses
@@ -1894,7 +1901,10 @@ public:
 
       // Cleanup dummy converts created during backward remat.
       cleanupConvertOps();
-    } while (changed);
+      left = conversions();
+      // A round that leaves as many conversions as it found has carried one
+      // more copy of a tile around a loop, and so would every round after it.
+    } while (changed && left < found);
     // 3. For remaining converts, try to hoist them above cast generating larger
     // size types in order to reduce the cost of the convert op.
     hoistConvert(m);

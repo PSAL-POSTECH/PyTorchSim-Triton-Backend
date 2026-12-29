@@ -28,6 +28,7 @@ PASS  tests/cases/mechanism/loops/loop_of_two_trips_around_a_loop_over_k.py 5.72
 PASS  tests/cases/mechanism/loops/loop_one_load_yielded_as_two_tiles.py 0
 PASS  tests/cases/mechanism/loops/loop_starts_from_a_row_sum_over_every_row.py 4.76837e-07  [1 UNIFORM]
 PASS  tests/cases/mechanism/loops/loop_starts_from_a_tile_updated_in_another_shape.py 0 0 0 0
+PASS  tests/cases/mechanism/loops/loop_turns_its_tile_in_every_trip.py 0
 PASS  tests/cases/mechanism/loops/loop_while_accumulates_a_matmul_an_update_reads.py 0
 PASS  tests/cases/mechanism/loops/loop_while_branches_on_a_float_it_reads_anew.py 0
 PASS  tests/cases/mechanism/loops/loop_while_swaps_two_carried_tiles.py 0
