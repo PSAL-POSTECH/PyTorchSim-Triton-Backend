@@ -174,6 +174,7 @@ PASS  tests/cases/mechanism/mask/mask_store_aliases_refuses_rmw.py   0
 PASS  tests/cases/mechanism/mask/mask_store_rmw_keeps_the_destination.py 0
 PASS  tests/cases/mechanism/mask/mask_structured_dims.py             0
 PASS  tests/cases/mechanism/mask/mask_tail_row_address_out_of_range.py 4.29153e-06
+PASS  tests/cases/mechanism/mask/mask_tog_one_condition_holds_in_no_work_item.py 0
 PASS  tests/cases/mechanism/mask/mask_two_ends_across_a_wrap.py      0 0
 PASS  tests/cases/mechanism/mask/mask_unit_axis_last_bare_mention.py 4.76837e-07
 PASS  tests/cases/mechanism/mask/mask_unparsed_to_gather.py          0
