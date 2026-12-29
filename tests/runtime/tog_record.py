@@ -139,6 +139,7 @@ def ir_transfers(workdir):
                 "arg": ir.IntegerAttr(attrs["dram_arg"]).value,
                 "dims": tuple(dims),
                 "strides": tuple(strides),
+                "lane_dim": ir.IntegerAttr(tx.lane_dim).value,
                 "elem_bits": elem_bits(spad.element_type),
                 "masked": "bounded_dims" in attrs,
                 "clamped_axes": tuple(lead + a for a in sized),
@@ -286,7 +287,7 @@ def _key(t):
     """
     indirect = bool(t["indirect"] if "indirect" in t else "offsets" in t)
     return (t["dir"], t["arg"], tuple(t["dims"]), () if indirect else tuple(t["strides"]),
-            t["elem_bits"], indirect)
+            t["elem_bits"], indirect, t["lane_dim"])
 
 
 def _handed_sizes(workdir, manifest, types, axes, grid, events):
@@ -357,8 +358,8 @@ def check(workdir):
     # 2. the TOG names the same transfers the IR does. A bounded axis may be sized at run
     # time, so there a dma matches a transfer whose size is at least its own.
     def matches(t, k):
-        d, a, dims, strides, bits, indirect = k
-        if ((d, a, strides, bits, indirect) != _key(t)[:2] + _key(t)[3:]
+        d, a, dims, *rest = k
+        if ((d, a, *rest) != _key(t)[:2] + _key(t)[3:]
                 or len(dims) != len(t["dims"])):
             return False
         return all(1 <= x <= y if i in t["clamped_axes"] else x == y

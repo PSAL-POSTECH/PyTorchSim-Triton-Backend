@@ -117,20 +117,22 @@ def the_footprint_of_a_copied_row_is_one_lanes_row():
 
 
 def the_walk_a_tog_states_is_the_descriptors_lane_copies_included():
-    """walk() states the descriptor's dims and DRAM strides, its leading unit pads dropped."""
-    for kind, t, stride, masked, want in (("load", "memref<1x16xf32, 1>", [0, 1], None, [LANES, 1, 1, 16]),
-                                          ("store", "memref<1x16xf32, 1>", [0, 1], None, [1, 16]),
-                                          ("load", "memref<128x16xf32, 1>", [16, 1], None, [128, 16]),
-                                          ("load", "memref<1x1x4x16xf32, 1>", [0, 0, 16, 1], [0],
-                                           [1, LANES, 4, 16])):
+    """walk() states the descriptor's dims and DRAM strides, its leading unit pads dropped, and the dim the lanes
+    ride; of a tile stored from one lane, a dim of one element."""
+    for kind, t, stride, masked, want, lane in (
+            ("load", "memref<1x16xf32, 1>", [0, 1], None, [LANES, 1, 1, 16], 0),
+            ("store", "memref<1x16xf32, 1>", [0, 1], None, [1, 16], 0),
+            ("load", "memref<128x16xf32, 1>", [16, 1], None, [128, 16], 0),
+            ("load", "memref<1x1x4x16xf32, 1>", [0, 0, 16, 1], [0], [1, LANES, 4, 16], 1)):
         text = _module(kind, t, stride, masked=masked)
         m = ir.Module.parse(text)
         (tx,) = [o for o in walk(m.operation) if o.name == "pytorchsim.transfer"]
-        dims, strides, lead = lower_dma.walk(tx, LANES)
-        shape4, dram4, _scratchpad4, _vsa = _descriptor(_lowered(text))
+        dims, strides, lead, lane_dim = lower_dma.walk(tx, LANES)
+        shape4, dram4, _scratchpad4, vsa = _descriptor(_lowered(text))
         cut = len(shape4) - len(dims)
         assert dims == want == shape4[cut:] and strides == dram4[cut:], (kind, t, dims, strides, shape4, dram4)
-        assert lead == len(dims) - len(stride), (kind, t, lead)
+        assert lead == len(dims) - len(stride) and lane_dim == lane, (kind, t, lead, lane_dim)
+        assert kind == "store" or lane_dim == vsa - cut, (kind, t, lane_dim, vsa, cut)
 
 
 CASES = [a_uniform_row_is_copied_into_every_lane, a_scalar_is_copied_into_every_lane,

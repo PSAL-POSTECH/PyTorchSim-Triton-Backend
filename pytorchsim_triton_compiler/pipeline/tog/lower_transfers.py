@@ -165,6 +165,7 @@ def _build_dma(ctx, dma_node, dram_index, semaphore, read_bufs, write_bufs, exte
         ts.ATTR_IS_ASYNC: ir.BoolAttr.get(bool(dma_node.is_async)),
         ts.ATTR_ARG_ID: i32(_arg_id_of(dma_node.base_addr)),
         ts.ATTR_INDIRECT: i32(int(dma_node.indirect_mode)),
+        ts.ATTR_LANE_DIM: i32(dma_node.lane_dim),
         "base": str_attr(dma_node.base_addr),
         ts.ATTR_READ_BUFS: i64_array(read_bufs),
         ts.ATTR_WRITE_BUFS: i64_array(write_bufs),
@@ -205,7 +206,7 @@ def _gather_axis(op, node, row_rank):
         d = ir.IntegerAttr(d).value if d is not None else next(
             (k for k, e in enumerate(tile) if e != 1), len(tile) - 1)
         return node.lead + d
-    if node.lead:
+    if any(n != 1 for n in node.tile_size[:node.lead]):
         raise Refused(Reason.RUNTIME_ATTRIBUTE,
                       f"a gather of one index per element walked over {node.tile_size[:node.lead]} lane "
                       f"copies: its snapshot states one row for the whole walk ({op.operation})")

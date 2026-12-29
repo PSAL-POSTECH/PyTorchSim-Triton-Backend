@@ -1,5 +1,5 @@
 """emit_cpp (C4): skeleton+API MLIR -> EmitC -> the TOG's C++, written against TOGSim's
-togsim.hpp (TOGSim 2.2.0) with the same types and calls a hand-written TOG uses.
+togsim.hpp (TOGSim 2.4.0) with the same types and calls a hand-written TOG uses.
 
 A program's calls issue in the order the body makes them, which is the order of the skeleton's ops: every
 load signals a semaphore, every barrier is the full wait on it (togsim::Wait(semaphore): it waits for and consumes
@@ -641,7 +641,8 @@ def _desc(ctx, op):
     """togsim::Desc of a skeleton DMA: its argument, element type, offset and dims (its dyn_dims sized at run
     time), then where its elements sit: its strides, or for a gather or scatter no strides and the
     togsim::Offsets of its positions -- the runtime attribute the host writes the positions into
-    (kernel_object.GATHER_POSITIONS), the trip it reads them at and the tile's first entry in the trip's box."""
+    (kernel_object.GATHER_POSITIONS), the trip it reads them at and the tile's first entry in the trip's box --
+    then the dim the lanes ride."""
     i64t = ir.IntegerType.get_signless(64)
     dram, _semaphore, *extents = op.operation.operands
     n_dyn = len(attr_i64_array(op, ts.ATTR_DYN_DIMS, []))
@@ -652,10 +653,12 @@ def _desc(ctx, op):
                          for k, d in enumerate(dims)])
     args = [ir.IntegerAttr.get(ir.IntegerType.get_signless(32), attr_int(op, ts.ATTR_ARG_ID)),
             _opaque(ctx, _elem(op)), _idx(0), _idx(1), _idx(2)]
+    lane_dim = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), attr_int(op, ts.ATTR_LANE_DIM))
     gather = attr_i64_array(op, ts.ATTR_GATHER)
     if not gather:
         strides_v = _dims(ctx, [int(s) for s in attr_i64_array(op, ts.ATTR_STRIDES)])
-        return _call(ctx, "togsim::Desc", [dram, dims_v, strides_v], "togsim::Desc", args)
+        return _call(ctx, "togsim::Desc", [dram, dims_v, strides_v], "togsim::Desc",
+                     args + [_opaque(ctx, "std::nullopt"), lane_dim])
     gid, n_at, n_from = gather
     tail = [ir.Operation.create("arith.index_cast", results=[i64t], operands=[v]).results[0]
             for v in extents[n_dyn:n_dyn + n_at + n_from]]
@@ -665,7 +668,8 @@ def _desc(ctx, op):
         o_args.append(_idx(1))
         o_ops.append(_dims(ctx, tail[n_at:]))
     offsets = _call(ctx, "togsim::Offsets", o_ops, "togsim::Offsets", o_args)
-    return _call(ctx, "togsim::Desc", [dram, dims_v, _dims(ctx, []), offsets], "togsim::Desc", args + [_idx(3)])
+    return _call(ctx, "togsim::Desc", [dram, dims_v, _dims(ctx, []), offsets], "togsim::Desc",
+                 args + [_idx(3), lane_dim])
 
 
 def _semaphore_slot(op):

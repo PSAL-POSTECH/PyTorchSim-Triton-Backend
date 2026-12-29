@@ -19,7 +19,7 @@ from alloc_twin import to_allocs  # noqa: E402
 _T = "memref<8x8xf32, 1>"
 _MVIN = ('"togsim.transfer"(%d, %c0, {buf}, %c0, %c0) <{{direction = #pytorchsim<direction load>, '
          'dram_arg = 0 : i64, '
-         'dram_strides = [8, 1], dims = [8, 8], strides = [8, 1], lead = 0 : i64, '
+         'dram_strides = [8, 1], dims = [8, 8], strides = [8, 1], lead = 0 : i64, lane_dim = 0 : i64, '
          'operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}> ({{\n^bb0:\n}}) '
          ': (memref<64xf32>, index, ' + _T + ', index, index) -> ()')
 _MVOUT = (_MVIN.replace('direction = #pytorchsim<direction load>', 'direction = #pytorchsim<direction store>')

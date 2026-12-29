@@ -265,7 +265,7 @@ class TogBuilder:
         dma_node = TOGDMANode(address, tile_size, tile_stride, element_size, is_write, dma_async,
                               f["offset"] is not None)
         dma_node.op = op
-        dma_node.lead = lead
+        dma_node.lead, dma_node.lane_dim = lead, attr_int(oper, ts.ATTR_LANE_DIM)
         dma_node.element_type = str(et)
         self.dma_nodes.append(dma_node)
         node.add_child(dma_node)

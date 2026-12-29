@@ -58,7 +58,7 @@ def _bounds(*spec):
 def _traced(*spec):
     def dma(args, val):
         record = togsim.TransferOp(None, args[0], val(0), args[1], val(0), val(0), [], [],
-                                   pytorchsim.direction_attr(pytorchsim.Direction.load), 0, [8, 1], [8], [1], 0,
+                                   pytorchsim.direction_attr(pytorchsim.Direction.load), 0, [8, 1], [8], [1], 0, 0,
                                    async_=True)
         record.regions[0].blocks.append()
 

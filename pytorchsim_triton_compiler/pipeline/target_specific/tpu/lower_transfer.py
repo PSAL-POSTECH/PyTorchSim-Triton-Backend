@@ -1,6 +1,6 @@
 """tpu-lower-transfer: every pytorchsim.transfer replaced by the togsim.transfer record the TOG reads, which holds the
-TPU's DMA (lower_dma) the transfer is written as, and the dims, DRAM strides and lead its descriptor walks. After it
-no pytorchsim.transfer is left."""
+TPU's DMA (lower_dma) the transfer is written as, and the dims, DRAM strides, lead and lane dim its descriptor
+walks. After it no pytorchsim.transfer is left."""
 from ....dialect.pytorchsim import TransferOp
 from ....support.passes import pass_name
 from ....support.descriptor import TransferFacts
@@ -36,9 +36,9 @@ def run(module, vectorlane=None, **_):
     written = []
     for op in transfers:
         attrs = {op.attributes[i].name: op.attributes[i].attr for i in range(len(op.attributes))}
-        dims, strides, lead = lower_dma.walk(op, vectorlane)
+        dims, strides, lead, lane_dim = lower_dma.walk(op, vectorlane)
         attrs.update(dims=ArrayAttr.get([i64(d) for d in dims]), strides=ArrayAttr.get([i64(d) for d in strides]),
-                     lead=i64(lead))
+                     lead=i64(lead), lane_dim=i64(lane_dim))
         record = Operation.create("togsim.transfer", results=[r.type for r in op.results], operands=list(op.operands),
                                   attributes=attrs, regions=1, loc=op.location, ip=InsertionPoint(op))
         written.append((op, record.regions[0].blocks.append()))

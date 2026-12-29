@@ -17,7 +17,7 @@ from pytorchsim_triton_compiler.pipeline.tog import emit_cpp as l2e  # noqa: E40
 from pytorchsim_triton_compiler.pipeline.tog.tog_builder import ir  # noqa: E402
 from runtime import tog_record  # noqa: E402
 
-LOAD = """"togsim.dma"(%i, {semaphore}) {{dir = 0 : i32, arg_id = 0 : i32, dims = array<i64: {n}>,
+LOAD = """"togsim.dma"(%i, {semaphore}) {{dir = 0 : i32, arg_id = 0 : i32, dims = array<i64: {n}>, lane_dim = 0 : i32,
           strides = array<i64: 1>, elem = "f32", is_async = true, indirect = 0 : i32}} : (index, index) -> ()"""
 SKELETON = """
 module {
@@ -35,7 +35,7 @@ module {
     }
     "togsim.memory_barrier"(%s0) : (index) -> ()
     "togsim.compute"() {tile_id = 0 : i64, compute_type = 0 : i32} : () -> ()
-    "togsim.dma"(%c0, %s0) {dir = 1 : i32, arg_id = 0 : i32, dims = array<i64: 256>,
+    "togsim.dma"(%c0, %s0) {dir = 1 : i32, arg_id = 0 : i32, dims = array<i64: 256>, lane_dim = 0 : i32,
         strides = array<i64: 1>, elem = "f32", is_async = false, indirect = 0 : i32} : (index, index) -> ()
     return
   }
