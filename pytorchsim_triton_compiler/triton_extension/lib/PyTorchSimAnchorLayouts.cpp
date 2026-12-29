@@ -534,7 +534,7 @@ Attribute scratchpadLayoutOf(RankedTensorType t, Value ptr, int64_t columns, uns
     if (n == 1)
       continue;
     std::optional<int64_t> step = strideOf(ptr, d);
-    if (!step || *step <= 0 || !llvm::isPowerOf2_64(n))
+    if (!step || *step < 0 || !llvm::isPowerOf2_64(n))
       return {};
     for (int64_t bit = 1; bit < n; bit *= 2) {
       int64_t at = *step * bit;

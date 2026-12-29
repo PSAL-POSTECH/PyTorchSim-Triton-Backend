@@ -30,6 +30,58 @@ class ScratchpadLayout(NamedTuple):
         row, column = divmod(element, self.columns)
         return column % self.lanes, column // self.lanes * self.padded_rows + row
 
+    def strides(self, shape, steps, ends, start, multiple=0, last_column=None):
+        """The step in a lane's slot of each axis of a tile of `shape` whose index i is the tensor's element `start` + i
+        times `steps`: 0 along an axis that stays on one element, a lane round's along the lane axis, axis 0. None when
+        an element at an index below `ends` is not where these steps put it, in the lane the tile holds it in. A `start`
+        of None is any multiple of `multiple`, from which the elements reach no column past `last_column` of their row,
+        where that is known."""
+        columns, lanes, pitch = self.columns, self.lanes, self.padded_rows
+        in_one_run = self.rows == 1 or columns == lanes
+        if in_one_run:
+            multiple = 0 if self.rows == 1 and multiple % columns == 0 else multiple
+            columns, pitch = lanes, 1
+        first = math.gcd(multiple, columns) % columns if start is None else start % columns
+        if first % lanes or (not shape or shape[0] == 1) and self.rows * self.columns != 1:
+            return None
+        column = columns - (first or columns) if start is None else first
+        row = 0 if start is None else self.position(start)[1]
+        out, run = [], 1
+        for a in reversed(range(len(shape))):
+            n, last = shape[a], max(ends[a], 1) - 1
+            rows, across = divmod(steps[a], columns)
+            if n == 1 or a and last == 0:
+                stride = run
+            elif a == 0:
+                stride = self.rows_per_lane if n <= lanes else pitch
+                if last and steps[a] != 1 or n > lanes and max(out, default=0) > stride:
+                    return None
+                column += last
+                row += last // lanes * stride
+            else:
+                stride = rows + across // lanes * pitch
+                if across % lanes:
+                    return None
+                column += last * across
+                row += last * stride
+            out.insert(0, stride)
+            run = stride * n or run
+        column = column if last_column is None else min(column, last_column)
+        return out if (in_one_run or column < columns) and row < self.rows_per_lane else None
+
+    def holds(self, shape, strides, start, multiple=0):
+        """Whether the whole of a tile whose axes lie `strides` apart in a lane, from element `start` on (None: any
+        multiple of `multiple` in a row), lies in the slot, the padding and the last round's idle lanes included."""
+        first = self.columns - math.gcd(multiple, self.columns) if start is None else start
+        rows = [-(-shape[0] // self.lanes), *shape[1:]]
+        return self.position(first)[1] + sum((n - 1) * s for n, s in zip(rows, strides)) < self.rows_per_lane
+
+    def is_cut_short(self, n, column):
+        """Whether the lanes a run of `n` elements from `column` on leaves idle in its last lane round hold elements of
+        the tensor: an op that writes the run writes those too."""
+        end = n % self.lanes if self.columns == self.lanes else column + n
+        return n % self.lanes != 0 and end < self.columns
+
     @property
     def rows_per_lane(self):
         """The elements of one lane's slot, padding included."""
