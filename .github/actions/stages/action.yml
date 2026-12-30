@@ -28,11 +28,15 @@ runs:
     - shell: bash
       run: |
         repo="${TRITON#ghcr.io/}"; tag="${{ steps.tag.outputs.triton }}-${{ inputs.arch }}"
-        code=$(curl -sI --retry 3 -o /dev/null -w '%{http_code}' \
+        code=$(curl -sSI --retry 3 -o /dev/null -w '%{http_code}' \
           -H "Authorization: Bearer $(printf %s "${{ inputs.token }}" | base64 -w0)" \
           -H "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
-          "https://ghcr.io/v2/$repo/manifests/$tag")
-        [ "$code" = 200 ] || { echo "::error::no $TRITON:$tag ($code): run the triton-image workflow on this branch"; exit 1; }
+          "https://ghcr.io/v2/$repo/manifests/$tag") || true
+        case "$code" in
+          200) ;;
+          404) echo "::error::no $TRITON:$tag: merge main into the branch, then run the triton-image workflow on it"; exit 1 ;;
+          *)   echo "::error::the registry says $code for $TRITON:$tag"; exit 1 ;;
+        esac
     - uses: ./.github/actions/image
       with:
         image: ${{ env.BASE }}

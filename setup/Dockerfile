@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # Six stages, each running steps of the scripts beside this file; each is FROM the one before but toolchain (FROM
 # triton) and prebuilt (FROM base, with what it builds in the toolchain). All but system and compiler are images of
-# their own, tagged by setup/image_tag.sh with a hash of what they are built from, and built when it changes:
+# their own, tagged by setup/image_tag.sh with a hash of what they are built from:
 #   system     FROM the Coprocessor environment image (QEMU, gem5, RISC-V toolchain):
 #              the distribution layer (setup/system.sh)
 #   triton     LLVM 23 downloaded, triton v3.8.0 built (setup/triton.sh), by .github/workflows/triton-image.yml alone
@@ -38,9 +38,9 @@ FROM ${SYSTEM_IMAGE} AS triton
 ARG JOBS=24
 WORKDIR /workspace
 
-COPY setup/versions.env setup/toolchain.sh setup/triton.sh /workspace/pytorchsim-triton-compiler/setup/
+COPY setup/versions.env setup/triton.sh /workspace/pytorchsim-triton-compiler/setup/
 
-RUN /workspace/pytorchsim-triton-compiler/setup/toolchain.sh -j ${JOBS} llvm triton
+RUN /workspace/pytorchsim-triton-compiler/setup/triton.sh -j ${JOBS} llvm triton
 
 # ================================================================= base ======
 # What of the triton image the compiler runs on, and PyTorchSim's torch: 1 GB that a new TOGSim, model or dialect leaves

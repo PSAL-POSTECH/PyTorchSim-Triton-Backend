@@ -1,7 +1,7 @@
 name: triton-image
 
 # The LLVM and Triton image that every other image is built on, for both architectures. Run by hand on the branch that
-# moves an LLVM or Triton pin of setup/versions.env, or setup/triton.sh or setup/system.sh: images.yml takes the image
+# changes what it is built from (setup/image_tag.sh): images.yml takes the image
 # from the registry and stops when it is not there. LLVM itself is a release of PSAL-POSTECH/llvm-project.
 #   gh workflow run triton-image.yml --ref BRANCH
 on:
@@ -38,6 +38,7 @@ jobs:
         with:
           image: ${{ env.TRITON }}
           tag: ${{ steps.tag.outputs.tag }}-${{ matrix.arch }}
+          also_tag: latest-${{ matrix.arch }}
           target: triton
           build_args: --build-arg COPROCESSOR_ENV_IMAGE=${{ steps.tag.outputs.env_image }} --build-arg JOBS=8
           token: ${{ secrets.GITHUB_TOKEN }}

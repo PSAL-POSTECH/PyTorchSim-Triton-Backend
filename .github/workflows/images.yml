@@ -10,7 +10,7 @@ name: images
 # base, whose layers stay as they are. The triton image, LLVM and Triton, is not built here: triton-image.yml does, by
 # hand, when one of their pins moves, and the build jobs stop when it is missing.
 #
-# One job builds the five (.github/actions/stages): each job more waits for a runner of its own, and a node that did
+# One job builds the four (.github/actions/stages): each job more waits for a runner of its own, and a node that did
 # not build an image pulls it back from the registry. The compiler image is pushed as <sha>-<arch> and under its
 # branch's tag, and a pull request builds none. It is also tagged <sha>-runtime, which PyTorchSim's CI pulls: its
 # torch is the one PyTorchSim states (validation/pytorchsim/bundle.json), so there is nothing to take out of it.
