@@ -102,8 +102,8 @@ RUN /workspace/pytorchsim-triton-compiler/setup/togsim.sh -j ${JOBS}
 
 # ============================================================= prebuilt ======
 # What the compiler builds and does not change per push: the accelerator model, the pytorchsim dialect and the
-# extension, from only what toolchain.sh's vcix, dialect and ext steps read (setup/prebuilt_tag.sh hashes the same
-# list). Their builds are outside the checkout; ext links two names in triton-src into it, which the compiler
+# extension, from only what toolchain.sh's vcix, dialect and ext steps read (setup/prebuilt_tag.sh reads the
+# list here). Their builds are outside the checkout; ext links two names in triton-src into it, which the compiler
 # stage's copy fills. The vcix step imports the package for target.models(), hence its files.
 FROM ${TOOLCHAIN_IMAGE} AS prebuilt-build
 
@@ -150,6 +150,7 @@ COPY --from=prebuilt-build /built/ /
 ENV PYTORCHSIM_COMPILE_TARGET=tpuv6e
 
 # ============================================================= compiler ======
+# CI times the kernels in the prebuilt image, the tree laid over it: what a run depends on, an ENV say, goes there.
 FROM ${PREBUILT_IMAGE} AS compiler
 WORKDIR /workspace
 

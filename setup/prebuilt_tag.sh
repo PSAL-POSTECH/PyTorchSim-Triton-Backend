@@ -10,9 +10,10 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 code() { grep -hvE '^\s*(#|$)' "$@"; }
 stages=$(sed -n '/^# =* prebuilt =*$/,/^# =* compiler =*$/p' setup/Dockerfile)
 [ -n "$stages" ] || { echo "prebuilt_tag.sh: setup/Dockerfile has no prebuilt section" >&2; exit 1; }
-# What the stages' COPY lines take from the tree; setup/ and third_party/ are taken below, by what decides them.
+# What the stages' COPY lines take from the tree, but for the three that are taken below by what decides them.
 copied=$(sed -e ':a' -e '/\\$/{N;s/\\\n//;ta' -e '}' <<<"$stages" |
-  awk '$1 == "COPY" && $2 !~ /^--from/ {for (i = 2; i < NF; i++) print $i}' | grep -vE '^(setup|third_party)/')
+  awk '$1 == "COPY" && $2 !~ /^--from/ {for (i = 2; i < NF; i++) print $i}' |
+  grep -vxE 'setup/(versions\.env|toolchain\.sh)|third_party/Coprocessor')
 { setup/base_tag.sh
   setup/toolchain_tag.sh
   code setup/toolchain.sh setup/versions.env
