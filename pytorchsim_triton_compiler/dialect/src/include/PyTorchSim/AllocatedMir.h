@@ -81,8 +81,10 @@ struct MirAccess {
   int64_t bytes; // -1: not said
 };
 
-struct MirScalar { // the address of a global or a stack object, or a constant (symbol -1), and a byte from there
-  int symbol;
+// The address of a global or a stack object, or what a virtual register holds, and a byte from there; a constant: the
+// byte, its symbol -1.
+struct MirScalar {
+  int symbol; // of MirText::objects, a register by its name
   int64_t byte;
 };
 
