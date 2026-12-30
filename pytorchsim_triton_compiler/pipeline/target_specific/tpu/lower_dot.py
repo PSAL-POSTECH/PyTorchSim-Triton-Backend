@@ -277,22 +277,17 @@ def _read_after(op, buf, zeroed):
     root = mxu.buffer_root(buf)
     scope = producer(root).block if isinstance(root, ir.Value) and is_a_scratchpad_alloc(root) else None
     readers = [u.op for u in buffer_users(buf) if u.reads and not (u.operand_number == 2 and u.op in zeroed)]
-
-    def reads(ops):
-        """Whether one of `ops`, all of one block, is or holds a reader."""
-        hosts = [h for h in (get_op_in_block(r, ops[0].block) for r in readers) if h is not None] if ops else []
-        return any(h in ops for h in hosts)
     o = op.operation
     while o is not None and o.name != "func.func":
-        ops = [x.operation for x in o.block.operations]
-        at = next(i for i, x in enumerate(ops) if x == o)
-        if reads(ops[at + 1:]):
+        hosts = [get_op_in_block(r, o.block) for r in readers]
+        if any(h is not None and o.is_before_in_block(h) for h in hosts):
             return True
         if o.block == scope:
             return False
         o = mxu._parent(o)
         o = o.operation if o is not None and hasattr(o, "operation") else o
-        if o is not None and o.name in ("scf.for", "scf.while", "affine.for") and reads([o]):
+        loops = ("scf.for", "scf.while", "affine.for")
+        if o is not None and o.name in loops and any(mxu.within(r, o) for r in readers):
             return True
     return False
 

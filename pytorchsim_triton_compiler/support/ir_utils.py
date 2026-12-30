@@ -255,6 +255,23 @@ def get_op_in_block(op, block):
     return op
 
 
+def places_in_walk(ops):
+    """Per op of `ops`, all of one function, a key that orders them as a walk of it meets them: where it, and first each
+    op around it, stands in its region, block and block's ops."""
+    around, of_block = [], {}
+    for op in ops:
+        around.append([])
+        while op.name != "func.func":
+            around[-1].append((op.block, len(of_block.setdefault(op.block, []))))
+            of_block[op.block].append(op)
+            op = op_of(op.parent)
+    at = {}
+    for block, held in of_block.items():
+        blocks = [b for region in op_of(block.owner).regions for b in region.blocks]
+        at[block] = [(blocks.index(block), k) for k in native().positions(held)]
+    return [tuple(at[block][k] for block, k in reversed(chain)) for chain in around]
+
+
 def operand_segments(op):
     """`operandSegmentSizes` as a plain list of ints -- which operands are `ins` and which are
     `outs`, on every linalg op."""
