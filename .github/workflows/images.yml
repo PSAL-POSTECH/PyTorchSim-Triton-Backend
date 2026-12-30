@@ -82,7 +82,6 @@ jobs:
       partial: ${{ steps.suites.outputs.partial }}
       quick: ${{ steps.suites.outputs.quick }}
       shards: ${{ steps.shards.outputs.shards }}
-      node: ${{ steps.node.outputs.node }}
       runner: ${{ steps.node.outputs.runner }}
       prebuilt: ${{ steps.node.outputs.prebuilt }}
     steps:
@@ -307,15 +306,15 @@ jobs:
 
   # Each suite's shards merged into one run's results (simulate_shapes --merge), then the reports, the error targets
   # and the uploads, each report set against the results main's last run left.
-  # Nothing is simulated here, so it runs on GitHub's own runners, of an architecture whose image is up.
+  # Nothing is compiled or simulated here, so it runs on GitHub's own runners, from this commit's tree and two packages.
   report:
     needs: [ready, simulate]
     if: ${{ !cancelled() && needs.ready.result == 'success' }}
-    runs-on: ${{ needs.ready.outputs.node == 'x86_64' && 'ubuntu-latest' || 'ubuntu-24.04-arm' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
-    permissions: {contents: read, packages: read, actions: read, issues: write, pull-requests: write}
+    permissions: {contents: read, actions: read, issues: write, pull-requests: write}
     env:
-      CONTAINER: rep-${{ github.run_id }}-${{ github.run_attempt }}
+      PYTHONPATH: ${{ github.workspace }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       REF: ${{ github.head_ref || github.ref_name }}
       SUITES: ${{ needs.ready.outputs.suites }}
@@ -324,16 +323,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with: {fetch-depth: 1}
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: pull
+      - name: packages
         shell: bash
         run: |
-          case $(uname -m) in aarch64) a=arm64 ;; *) a=x64 ;; esac
-          echo "IMAGE=$IMAGE:${{ github.sha }}-$a" >> "$GITHUB_ENV"; docker pull "$IMAGE:${{ github.sha }}-$a"
+          python3 -m venv "$RUNNER_TEMP/venv" && "$RUNNER_TEMP/venv/bin/pip" install -q numpy pyyaml
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@v4
         with:
           pattern: shard-*
@@ -347,11 +341,9 @@ jobs:
           declare -A dir=([qwen3_8b_ops]=qwen3_8b [layer_moe_ops]=layer)
           for s in $SUITES; do
             rm -rf "$s-validation"; mkdir -p "$s-validation"
-            parts=(); for p in shards/shard-"$s"-*/results.json; do [ -f "$p" ] && parts+=("/shards/${p#shards/}"); done
+            parts=(); for p in shards/shard-"$s"-*/results.json; do [ -f "$p" ] && parts+=("$p"); done
             if [ ${#parts[@]} = 0 ]; then echo "::warning::$s: no shard left results"; rc=1; continue; fi
-            docker run --rm --name "$CONTAINER-$s-merge" -u "$(id -u):$(id -g)" -e HOME=/tmp \
-              -v "$PWD/shards:/shards:ro" -v "$PWD/$s-validation:/out" -w /workspace/pytorchsim-triton-compiler \
-              "$IMAGE" python3 "validation/${dir[$s]:-$s}/simulate_shapes.py" --merge "${parts[@]}" --out /out \
+            python3 "validation/${dir[$s]:-$s}/simulate_shapes.py" --merge "${parts[@]}" --out "$PWD/$s-validation" \
               || { echo "::warning::$s: not every shard left results"; rc=1; }
             [ -f "$s-validation/results.json" ] || continue
             jq -r --arg s "$s" '[.shapes[].kernels[]?] | "\($s): \(map(select(.reused)) | length) of \(length) kernels reused the baseline timing"' \
@@ -377,16 +369,15 @@ jobs:
             if [ ! -f "$r-validation/results.json" ]; then echo "::warning::$r left no results.json"; rc=1; continue; fi
             base=()
             if [ -f "baseline/${dir[$r]:-$r}/results.json" ]; then
-              base=(--baseline /out/baseline.json --baseline-commit "$(cat baseline/commit)")
+              base=(--baseline "$PWD/$r-validation/baseline.json" --baseline-commit "$(cat baseline/commit)")
               cp "baseline/${dir[$r]:-$r}/results.json" "$r-validation/baseline.json"
             fi
-            docker run --rm --name "$CONTAINER-$r-report" -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD/$r-validation:/out" \
-              -w /workspace/pytorchsim-triton-compiler "$IMAGE" \
-              python3 "validation/${dir[$r]:-$r}/emit_report.py" --results /out/results.json --out /out "${base[@]}" \
-                --shapes /out/generated/shapes.csv --commit "$HEAD_SHA" --ref "$REF" \
-                --commit-url "${{ github.server_url }}/${{ github.repository }}/commit/$HEAD_SHA" \
-                --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
-                --artifact "$r-validation-$HEAD_SHA" || rc=1
+            out=$PWD/$r-validation
+            python3 "validation/${dir[$r]:-$r}/emit_report.py" --results "$out/results.json" --out "$out" "${base[@]}" \
+              --shapes "$out/generated/shapes.csv" --commit "$HEAD_SHA" --ref "$REF" \
+              --commit-url "${{ github.server_url }}/${{ github.repository }}/commit/$HEAD_SHA" \
+              --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+              --artifact "$r-validation-$HEAD_SHA" || rc=1
           done
           exit $rc
       - name: error targets
@@ -557,15 +548,9 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
           overwrite: true
-      - if: always()
-        shell: bash
-        run: |
-          for s in gemm vector attention layer qwen3_8b resnet50 quant qwen3_8b_ops layer_moe_ops; do
-            docker rm -f "$CONTAINER-$s-merge" "$CONTAINER-$s-report" >/dev/null 2>&1 || true
-          done
 
-  # tests/run.py on a node of its own from the image the compiler job pushed: every kernel of tests/cases compiled,
-  # run on QEMU and its outputs compared with its reference (the qemu and verify stages), then tests/passes and
+  # tests/run.py on a node of its own from the prebuilt image and this commit's tree: every kernel of tests/cases
+  # compiled, run on QEMU and its outputs compared with its reference (the qemu and verify stages), then tests/passes and
   # tests/runtime. The judgement is run.py's exit code, against the committed tests/baselines/<target>.txt, which has to
   # hold a line for every kernel and case (--all-recorded). The
   # report is uploaded whatever the verdict. Not a need of manifest: a red sweep does not hold back the image.
