@@ -265,9 +265,6 @@ def _results(op, name, v, env):
             if not more:
                 return v
             v = _run(bodies[1], v, env)
-    if name == "memref.dealloc":
-        v[0][...] = np.nan
-        return []
     if name == "memref.copy":
         v[1][...] = v[0]
         return []

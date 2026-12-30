@@ -8,7 +8,7 @@ from collections import namedtuple
 from ...support.bank_layout import (
     DISTRIBUTED_REDUCTION_OP, bank_strides, in_scratchpad, is_uniform, lane_split)
 from ...support.ir_utils import (
-    attr_is, build_vector_body, const_index, elem_bits, ends_lifetime, funcs, int_array, is_memref, is_view,
+    attr_is, build_vector_body, const_index, elem_bits, funcs, int_array, is_memref, is_view,
     name_of, op_of, walk)
 from ...support.math_ops import is_elementwise
 from ...support.vector_loops import REDUCE_KIND, VECTOR_LOOP, build_shuffle, build_slice
@@ -154,7 +154,7 @@ def _find_seeding_fills(module):
             if any(d in maps[k] for d in reduced):
                 continue        # a tile written beside the reduce, not one it combines into
             dst = red.operands[k]
-            users = [op_of(u.owner) for u in dst.uses if not ends_lifetime(op_of(u.owner), dst)]
+            users = [op_of(u.owner) for u in dst.uses]
             if any(u.operation.block != red.operation.block or is_view(u) for u in users):
                 continue
             before = [u for u in users if u.operation.is_before_in_block(red.operation)]

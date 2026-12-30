@@ -127,8 +127,7 @@ def a_reissued_scalar_chain_retires_only_values_of_ops_still_there():
 
 
 def _legalized_ops(text, as_allocs):
-    """The op names tpu-legalize-vectors leaves, but a buffer's own (get_global, alloc, dealloc,
-    global)."""
+    """The op names tpu-legalize-vectors leaves, but a buffer's own (get_global, alloc, global)."""
     from alloc_twin import to_allocs
     ctx = ir.Context()
     ctx.allow_unregistered_dialects = True
@@ -138,7 +137,7 @@ def _legalized_ops(text, as_allocs):
             to_allocs(m)
         legalize_vectors.run(m, lanes=T.vector_lanes, vlen=T.vlen_bits, lmul=8)
         assert m.operation.verify()
-        life = ("memref.get_global", "memref.alloc", "memref.dealloc", "memref.global")
+        life = ("memref.get_global", "memref.alloc", "memref.global")
         return [o.name for o in walk(m.operation) if o.name not in life]
 
 

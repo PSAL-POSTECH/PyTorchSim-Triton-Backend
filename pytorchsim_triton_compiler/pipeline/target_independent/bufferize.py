@@ -1,8 +1,8 @@
 """pytorchsim-bufferize: tensor -> memref, and the repair of what that leaves behind. First an all-parallel
 linalg op whose body never reads its init takes as init an input of the same type read through the same map,
 so bufferize may write where it reads (one-shot-bufferize's conflict analysis decides whether it does), and what
-the regions of loops and branches yield is given one tile each. Last, the static lifetimes of what it allocated
-are checked."""
+the regions of loops and branches yield is given one tile each. Last, each buffer it allocated is checked to be a
+static one of the scratchpad that nothing frees: the block that holds its memref.alloc says how long it lives."""
 
 from ...dialect.pytorchsim import TransferOp, effects_on, view_root
 from ...support.bank_layout import SPAD_SPACE, in_scratchpad
@@ -20,12 +20,6 @@ BUFFERIZE_OPTIONS = "bufferize-function-boundaries=true use-encoding-for-memory-
 
 BUFFERIZE_PIPELINE = "builtin.module(one-shot-bufferize{" + BUFFERIZE_OPTIONS + "})"
 
-DEALLOC_PIPELINE = (
-    "builtin.module("
-    "ownership-based-buffer-deallocation,canonicalize,buffer-deallocation-simplification,"
-    "bufferization-lower-deallocations,cse,canonicalize)"
-)
-
 _WIDTH_AGNOSTIC = ("arith.andi", "arith.ori", "arith.xori")
 
 class _Fatal(Exception):
@@ -34,8 +28,7 @@ class _Fatal(Exception):
 
 def run(module, **_opts):
     """Reuse unread inits as inputs, settle the tile of each yielded value, bufferize, repair what it leaves,
-    make every buffer a scratchpad alloc at its function's entry, then let the upstream dealloc pipeline free
-    each, and refuse a life that is not that static span."""
+    make every buffer a scratchpad alloc at its function's entry, and refuse one that is not static or is freed."""
     from mlir.ir import Location
     from mlir.passmanager import PassManager
     PassManager.parse("builtin.module(inline)", module.context).run(module.operation)
@@ -63,10 +56,8 @@ def run(module, **_opts):
             _rewrite_i1_buffers_to_i8(func)
         _place_allocs_at_entry(module)
     PassManager.parse(
-        "builtin.module(func.func(canonicalize,cse))").run(module.operation)
-    symbols = _get_symbols(module)
-    PassManager.parse(DEALLOC_PIPELINE, module.context).run(module.operation)
-    _verify_static_lifetimes(module, symbols)
+        "builtin.module(canonicalize,cse,canonicalize)").run(module.operation)
+    _verify_scratchpad_allocs(module)
     return module
 
 
@@ -1003,67 +994,28 @@ def _get_allocs(func):
 
 
 def _refuse_a_hoist(op):
-    """Moving an alloc to the entry is legal when nothing it needs is computed later (no dynamic
-    size) and no op frees it yet: a free left in a loop would end the hoisted buffer on trip one."""
+    """Moving an alloc to the entry is legal when nothing it needs is computed later (no dynamic size)."""
     if len(op.operands):
         raise _Fatal(f"dynamically sized alloc cannot be scratchpad: {op}")
-    v = op.results[0]
-    freed = [u.owner for u in v.uses if "free" in effects_on(op_of(u.owner), v)]
-    if freed:
-        raise _Fatal(f"an alloc is freed before pytorchsim-bufferize gives it its life, so moving it to the "
-                     f"entry would leave that free inside its old scope: {op_of(freed[0])}")
 
 
-def _get_symbols(module):
-    from mlir.ir import StringAttr
-    return {StringAttr(o.operation.attributes["sym_name"]).value
-            for o in module.operation.regions[0].blocks[0].operations
-            if "sym_name" in o.operation.attributes}
-
-
-def _verify_static_lifetimes(module, symbols):
-    """Each scratchpad buffer is one static-shape alloc at its function's entry, freed once, by an
-    unconditional dealloc in that same block; the pipeline left no runtime ownership (a helper
-    function, a bufferization op) and no buffer outside the scratchpad."""
+def _verify_scratchpad_allocs(module):
+    """Every buffer allocated is one of the scratchpad, of static shape, that no op frees: its block's end ends its
+    life."""
     from mlir.ir import MemRefType, ShapedType
-    made = sorted(_get_symbols(module) - symbols)
-    if made:
-        raise _Fatal(f"the dealloc pipeline made @{made[0]}: a buffer's owner is decided at run "
-                     f"time, and a static scratchpad layout cannot follow it")
     for func in funcs(module):
-        entry = func.operation.regions[0].blocks[0]
-        frees = {}
-        for op in walk(func.operation):
-            if op.name.split(".", 1)[0] == "bufferization":
-                raise _Fatal(f"the dealloc pipeline left {op.name}, a life it did not decide: {op}")
-            for r in op.results:
-                if not is_memref(r) or "allocate" not in effects_on(op, r):
-                    continue
-                mt = MemRefType(r.type)
-                if not in_scratchpad(r.type):
-                    raise _Fatal(f"an alloc outside the scratchpad (memory space {mt.memory_space}) "
-                                 f"survived pytorchsim-bufferize; nothing places it: {op}")
-                if any(d == ShapedType.get_dynamic_size() for d in mt.shape):
-                    raise _Fatal(f"a scratchpad alloc of dynamic shape has no static slot: {op}")
-                if op.operation.block != entry:
-                    raise _Fatal(f"a scratchpad alloc stands outside its function's entry block: {op}")
-                frees.setdefault(r, [])
-            for v in op.operands:
-                if not is_memref(v) or "free" not in effects_on(op, v):
-                    continue
-                if op.operation.block != entry:
-                    host = op.operation.parent
-                    raise _Fatal(
-                        f"a scratchpad buffer is freed inside {host.name}, not where it is allocated: "
-                        f"its life would depend on which way the program goes: {op}")
-                if v not in frees:
-                    raise _Fatal(f"a dealloc frees a value no alloc before it in its block makes, "
-                                 f"so which buffer's life ends is not stated: {op}")
-                frees[v].append(op)
-        for r, ends in frees.items():
-            if len(ends) != 1:
-                raise _Fatal(f"a scratchpad buffer is freed {len(ends)} times, not once: "
-                             f"{op_of(r.owner)}")
+        for op in _get_allocs(func):
+            v = op.results[0]
+            freed = [op_of(u.owner) for u in v.uses if "free" in effects_on(op_of(u.owner), v)]
+            if freed:
+                raise _Fatal(f"a buffer lives to the end of the block that allocates it, and this op frees one: "
+                             f"{freed[0]}")
+            mt = MemRefType(v.type)
+            if not in_scratchpad(v.type):
+                raise _Fatal(f"an alloc outside the scratchpad (memory space {mt.memory_space}) "
+                             f"survived pytorchsim-bufferize; nothing places it: {op}")
+            if any(d == ShapedType.get_dynamic_size() for d in mt.shape):
+                raise _Fatal(f"a scratchpad alloc of dynamic shape has no static slot: {op}")
 
 
 def _verify_aliases_are_views(value):

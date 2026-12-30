@@ -300,13 +300,13 @@ def _lowered_ops(transformed, as_allocs):
         if as_allocs:
             to_allocs(m)
         lower_dot.run(m, subtarget=machine.subtarget())
-        life = ("memref.get_global", "memref.alloc", "memref.dealloc", "memref.global")
+        life = ("memref.get_global", "memref.alloc", "memref.global")
         return [o.name for o in walk(m.operation) if o.name not in life]
 
 
 def allocated_buffers_lower_as_their_globals_do():
-    """Breaks if lower_dot takes the dealloc of an allocated C (#230) for a read after the dot:
-    the sum's last write to C, left out on globals (nothing but the epilogue reads it), stays."""
+    """Breaks if lower_dot answers a dot into an allocated C (#230) differently from one into a global: the sum's last
+    write to C, left out where nothing but the epilogue reads it, stays."""
     with tempfile.TemporaryDirectory() as d:
         _compile(AT_POP, d, "target-specific")
         text = open(_before_target(d)).read()

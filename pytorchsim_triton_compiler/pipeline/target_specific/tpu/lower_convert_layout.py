@@ -179,8 +179,6 @@ def _absorbed_into_its_load(op, move_cost):
         new.erase()
         return False
     alloc = producer(src)
-    for u in [_operation(u.owner) for u in src.uses if name_of(u.owner) == "memref.dealloc"]:
-        u.erase()
     load.operation.erase()
     op.operation.erase()
     if not list(alloc.results[0].uses):
@@ -200,8 +198,7 @@ def _sole_plain_load(op):
         return None
     users = [_operation(u.owner) for u in src.uses]
     loads = [u for u in users if name_of(u) == pytorchsim.TransferOp.OPERATION_NAME]
-    rest = [u for u in users if name_of(u) not in (pytorchsim.TransferOp.OPERATION_NAME,
-                                                     "memref.dealloc")]
+    rest = [u for u in users if name_of(u) != pytorchsim.TransferOp.OPERATION_NAME]
     if len(loads) != 1 or len(rest) != 1 or rest[0] != op.operation:
         return None
     load = loads[0]

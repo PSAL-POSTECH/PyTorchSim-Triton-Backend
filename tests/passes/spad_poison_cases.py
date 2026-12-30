@@ -32,10 +32,6 @@ _KINDS = """module {
     vector.store %vh, %g[%c0] : memref<4xbf16, 1>, vector<1xbf16>
     vector.store %vn, %i[%c0] : memref<4xi32, 1>, vector<1xi32>
     %l = memref.load %p[%c0] : memref<4xi1, 1>
-    memref.dealloc %p : memref<4xi1, 1>
-    memref.dealloc %i : memref<4xi32, 1>
-    memref.dealloc %g : memref<4xbf16, 1>
-    memref.dealloc %a : memref<4xf32, 1>
     return
   }
 }"""

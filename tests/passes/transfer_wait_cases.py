@@ -117,7 +117,6 @@ module {{
           operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}}>
           : (memref<65536xf32>, index, memref<8x16xf32, 1>, index, index) -> ()
     {loop_close}
-    memref.dealloc %s : memref<8x16xf32, 1>
     return
   }}
 }}
@@ -140,8 +139,8 @@ def _amount(wait):
     return IntegerAttr(wait.opview.amount.owner.attributes["value"]).value
 
 
-def a_looped_store_waits_before_the_next_trips_writer_and_once_more_before_its_free():
-    """Breaks if the store's last trip is still in flight when its buffer is freed (no tail wait),
+def a_looped_store_waits_before_the_next_trips_writer_and_once_more_before_the_return():
+    """Breaks if the store's last trip is still in flight when the function returns (no tail wait),
     or if the wait before the next trip's writer is lost."""
     _m, ops, waits = _looped(_COUNTED)
     loop = [o for o in ops if o.name == "affine.for"][0]
@@ -152,25 +151,25 @@ def a_looped_store_waits_before_the_next_trips_writer_and_once_more_before_its_f
     assert len(tail) == 1, waits
     after = list(tail[0].block.operations)
     i = after.index(tail[0])
-    assert after[i + 1].name == "memref.dealloc", after[i + 1]
+    assert after[i + 1].name == "func.return", after[i + 1]
     assert _amount(tail[0]) == 4 * 16 == _amount(inner[0]), (_amount(tail[0]), _amount(inner[0]))
     store = [o for o in ops if o.name == TransferOp.OPERATION_NAME][0].opview
     assert list(tail[0].opview.in_flight_buffers) == [store.sram, store.dram]
 
 
-def a_store_no_writer_follows_waits_before_its_buffers_free():
-    """Breaks if an async store nothing writes after keeps no wait: its free would end the buffer
-    with the transfer still reading it."""
+def a_store_no_writer_follows_waits_before_the_return():
+    """Breaks if an async store nothing writes after keeps no wait: the buffer's life would end with the transfer still
+    reading it."""
     _m, ops, waits = _looped(("", ""))
     assert len(waits) == 1, waits
     after = list(waits[0].block.operations)
-    assert after[after.index(waits[0]) + 1].name == "memref.dealloc"
+    assert after[after.index(waits[0]) + 1].name == "func.return"
     assert _amount(waits[0]) == 64
 
 
 def a_store_in_an_uncounted_loop_waits_at_the_end_of_each_trip():
     """Breaks if pytorchsim-legalize-transfers states a tail wait whose batch is not a constant, or leaves a
-    store in flight at its buffer's free: past a loop of no constant trip count each trip's store is waited at
+    store in flight at the return: past a loop of no constant trip count each trip's store is waited at
     the body's end."""
     _m, ops, waits = _looped(("%c1 = arith.constant 1 : index\n    %u = \"test.n\"() : () -> index\n"
                               "    scf.for %i = %c0 to %u step %c1 {", "}"))
@@ -547,9 +546,6 @@ module {
     %i = memref.alloc() : memref<8xi64, 1>
     %v = memref.subview %s[0, 0] [8, 16] [1, 1] : memref<8x16xf32, 1> to memref<8x16xf32, strided<[16, 1]>, 1>
     BODY
-    memref.dealloc %s : memref<8x16xf32, 1>
-    memref.dealloc %h : memref<8x16xbf16, 1>
-    memref.dealloc %i : memref<8xi64, 1>
     return
   }
 }
@@ -605,8 +601,8 @@ def _place(*body):
 
 
 def _get_unwaited(*body):
-    """(op, transfer) for each op of the program that touches, with the transfer in flight, what it writes, or writes or
-    frees what it reads, and each wait for a load that comes with none in flight, on any way through the program."""
+    """(op, transfer) for each op of the program that touches, with the transfer in flight, what it writes, or writes
+    what it reads, and each wait for a load that comes with none in flight, on any way through the program."""
     module, found = _place(*body), []
     loads = {op.opview.semaphore for op in ir_utils.walk(module.operation)
              if op.name == TransferOp.OPERATION_NAME and pytorchsim.is_load(op)}
@@ -658,11 +654,11 @@ def _touches(op, transfer):
         if not ir_utils.is_memref(value):
             continue
         use, root = SimpleNamespace(operand_number=i), pytorchsim.view_root(value)
-        ends = ir_utils.ends_lifetime(op, value) or ir_utils.writes_through_this_operand(op, use)
-        if root in read and ends:
+        writes = ir_utils.writes_through_this_operand(op, use)
+        if root in read and writes:
             return True
         if written is not None and root == pytorchsim.view_root(written) \
-                and (ends or ir_utils.reads_through_this_operand(op, use)):
+                and (writes or ir_utils.reads_through_this_operand(op, use)):
             return True
     return False
 
@@ -825,7 +821,7 @@ def nested_loops_wait_a_store_once_each():
     module = _place(_loop(_loop(_write("%s"), _move("store", "%s"))))
     behind = [ir_utils.op_of(o).name for op in ir_utils.walk(module.operation) if op.name == WaitOp.OPERATION_NAME
               for o in [list(op.block.operations)[[ir_utils.op_of(x) for x in op.block.operations].index(op) + 1]]]
-    assert sorted(behind) == ["affine.for", "linalg.fill", "memref.dealloc"], behind
+    assert sorted(behind) == ["affine.for", "func.return", "linalg.fill"], behind
 
 
 CASES = [a_whole_transfer_takes_one_wait_before_the_loop_that_reads_it,
@@ -841,8 +837,8 @@ CASES = [a_whole_transfer_takes_one_wait_before_the_loop_that_reads_it,
          a_load_into_a_window_nothing_reads_takes_no_wait,
          a_subtiled_transfer_takes_its_semaphore_and_one_wait_for_what_it_signals,
          a_subtiled_transfers_wait_lands_in_the_buffer_its_tile_views,
-         a_looped_store_waits_before_the_next_trips_writer_and_once_more_before_its_free,
-         a_store_no_writer_follows_waits_before_its_buffers_free,
+         a_looped_store_waits_before_the_next_trips_writer_and_once_more_before_the_return,
+         a_store_no_writer_follows_waits_before_the_return,
          a_store_in_an_uncounted_loop_waits_at_the_end_of_each_trip,
          a_transfer_is_waited_before_what_it_reads_is_written_through_any_view,
          a_store_in_a_loop_is_waited_before_a_next_trip_of_any_loop_around_it_writes_its_buffer,

@@ -1,5 +1,5 @@
-"""pytorchsim-vectorize seeds a reduce with the fill just before it in its block (a dealloc elsewhere is no
-reader of that init), and leaves a scalar store into a banked scratchpad buffer for its check to refuse.
+"""pytorchsim-vectorize seeds a reduce with the fill just before it in its block, and leaves a scalar store into a
+banked scratchpad buffer for its check to refuse.
     python3 tests/passes/reduce_seed_cases.py        exit 0 iff every case holds"""
 import os
 import sys
@@ -15,9 +15,8 @@ from pytorchsim_triton_compiler.pipeline.target_independent import vectorize  # 
 pytorchsim.register()
 
 
-def a_fill_seeds_the_reduce_in_its_loop_though_the_buffer_is_freed_at_the_entry():
-    """The reduce's init is the fill just before it in the loop's block; the buffer's dealloc stands in
-    the entry block, ending its life, and is no reader of the init."""
+def a_fill_seeds_the_reduce_in_its_loop():
+    """The reduce's init is the fill just before it in the loop's block."""
     with ir.Context() as ctx, ir.Location.unknown():
         ctx.allow_unregistered_dialects = True
         m = ir.Module.parse("""module {
@@ -35,8 +34,6 @@ def a_fill_seeds_the_reduce_in_its_loop_though_the_buffer_is_freed_at_the_entry(
           linalg.yield %s : f32
         }
     }
-    memref.dealloc %t : memref<128x64xf32, 1>
-    memref.dealloc %r : memref<128xf32, 1>
     return
   }
 }""")
@@ -64,7 +61,7 @@ def a_scalar_written_into_a_banked_buffer_is_still_refused():
     raise AssertionError("not refused")
 
 
-CASES = [a_fill_seeds_the_reduce_in_its_loop_though_the_buffer_is_freed_at_the_entry,
+CASES = [a_fill_seeds_the_reduce_in_its_loop,
          a_scalar_written_into_a_banked_buffer_is_still_refused]
 
 

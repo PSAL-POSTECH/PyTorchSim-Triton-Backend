@@ -3,7 +3,7 @@ tile read is a view of the slot and one stored is written there by the op or lay
 access of the slot comes between; else the tile is copied from or to that view by a linalg.generic."""
 from ...dialect.pytorchsim import ConvertLayoutOp, TransferOp, effects_on, is_load
 from ...support.ir_utils import (
-    add_linear, const_index, const_int, ends_lifetime, funcs, indexing_maps, int_array, is_view, iterator_types, linear,
+    add_linear, const_index, const_int, funcs, indexing_maps, int_array, is_view, iterator_types, linear,
     name_of, op_of, operand_segments, parallel_iterator, producer, reassoc_groups, walk)
 from ...support.layout_convert import kind_of, perm_of
 from ...support.liveness import highest, program_ids
@@ -229,11 +229,6 @@ class _Access:
         return not self._is_cut_short()
 
 
-def _users(buffer):
-    """The uses of `buffer` but the one that frees it."""
-    return [u for u in buffer.uses if not ends_lifetime(op_of(u.owner), buffer)]
-
-
 def _may_write(op, use):
     """Whether `op` states that it writes the buffer it takes at `use`, or states nothing it does to it."""
     effects = effects_on(op, op.operands[use.operand_number])
@@ -261,7 +256,7 @@ def _direct_writer(a, accesses, at):
     tile and only `a` reads it, in one block, and the slot is not accessed from there to `a`; else None."""
     if not _is_alloc(a.tile) or a.region()[2] or not a.fills_its_padding() or a.boxes:
         return None
-    users = [u for u in _users(a.tile) if op_of(u.owner) != a.op]
+    users = [u for u in a.tile.uses if op_of(u.owner) != a.op]
     if len(users) != 1:
         return None
     writer, slot = op_of(users[0].owner), users[0].operand_number
@@ -287,7 +282,7 @@ def _converting_writer(a, accesses, at):
         if [op_of(u.owner) for u in a.tile.uses] != [a.op]:
             return None
     axes = _axes_without_units(list(a.tile.type.shape), list(buffer.type.shape))
-    writers = [op_of(u.owner) for u in _users(buffer) if op_of(u.owner) != last]
+    writers = [op_of(u.owner) for u in buffer.uses if op_of(u.owner) != last]
     if not _is_alloc(buffer) or axes is None or len(writers) != 1:
         return None
     convert = writers[0]
@@ -338,8 +333,6 @@ def _convert_into_the_slot(a):
     with InsertionPoint(convert):
         convert.operands[0] = _part(source, {k: (0, n) for k, n in enumerate(sizes)}, list(source.type.shape))
     convert.operands[1] = view
-    for o in [op_of(u.owner) for u in buffer.uses if ends_lifetime(op_of(u.owner), buffer)]:
-        o.erase()
 
 
 def _writes_unread(op, k, a):
@@ -367,7 +360,7 @@ def _reads_a_view(a, stores, at):
     if not same and _reshapes_of(a.tile, a.view.type) is None:
         return False
     last, readers = at[a.op], []
-    for u in _users(a.tile):
+    for u in a.tile.uses:
         o = op_of(u.owner)
         if o == a.op:
             continue
@@ -397,7 +390,7 @@ def _reshapes_of(v, ty):
     """[(reshape, the type of its result)] of every view of `v` when `v` is of type `ty`; None when one is no reshape or
     has no strided type there."""
     out = []
-    for o in [op_of(u.owner) for u in _users(v)]:
+    for o in [op_of(u.owner) for u in v.uses]:
         if is_view(o):
             to = _reshaped_type(o, ty)
             rest = _reshapes_of(o.results[0], to) if to is not None else None
@@ -433,7 +426,7 @@ def _reshaped_type(o, ty):
 
 def _through_views(v):
     out = []
-    for u in _users(v):
+    for u in v.uses:
         o = op_of(u.owner)
         out += _through_views(o.results[0]) if is_view(o) else [u]
     return out
@@ -452,13 +445,10 @@ def _in_place(op, k, store, load):
 
 
 def _drop_buffer(buffer, instead):
-    """Every use of the alloc `buffer` made one of `instead`, its life gone; the transfer about to be erased keeps
-    it."""
+    """Every use of the alloc `buffer` made one of `instead`; the transfer about to be erased keeps it."""
     for u in list(buffer.uses):
         o = op_of(u.owner)
-        if ends_lifetime(o, buffer):
-            o.erase()
-        elif o.name != TransferOp.OPERATION_NAME or not is_scratchpad_access(o) or u.operand_number != 2:
+        if o.name != TransferOp.OPERATION_NAME or not is_scratchpad_access(o) or u.operand_number != 2:
             o.operands[u.operand_number] = instead
 
 
