@@ -48,9 +48,11 @@ BUNDLE = os.path.join(os.path.dirname(HERE), "pytorchsim")
 IR_KEPT = ("2-target-independent.mlir", "togsim.json")
 KEYS = ("M", "K", "N")
 SHAPE_COLS = ("kernel", "kernels", "launches", "cost", "ci", "picked")
-#: What times a kernel besides its own object: the harness that runs the timing step (tests/runtime, the driver,
-#: this file); plan_machine adds the simulators, the model and the machine files it plans on.
-HARNESS = (os.path.join(REPO, "tests", "runtime"), DRIVER, os.path.abspath(__file__))
+#: What times a kernel besides its own object: the harness that runs the timing step (tests/runtime, what of the
+#: compiler it reads the object and gem5's samples with, the driver, this file); plan_machine adds the simulators,
+#: the model and the machine files it plans on.
+HARNESS = (os.path.join(REPO, "tests", "runtime"), os.path.join(REPO, "pytorchsim_triton_compiler", "contract"),
+           os.path.join(REPO, "pytorchsim_triton_compiler", "runtime"), DRIVER, os.path.abspath(__file__))
 #: The artifacts the timing step reads (gem5 the cycle ELF, TOGSim the TOG and its tile types, both the machine
 #: config); the others (the functional ELF, the .ll with its workdir path) do not decide the cycles.
 TIMING_READS = ("cycle_elf", "machine_config", "tile_types", "tog_so")
@@ -76,9 +78,10 @@ def plan_machine(said):
     machine.update(read_machine(t.file))
     with open(t.file) as fh:  # the DRAM's file and the network's, which TOGSim reads beside the machine's
         cfg = yaml.safe_load(fh)
-    named = [os.path.join(_target.configs_dir(), v) for k, v in cfg.items() if k.endswith("_config_path")]
+    named = [os.path.join(os.path.dirname(t.file), v) for k, v in cfg.items() if k.endswith("_config_path")]
+    # gem5's machine is a script of examples/ that reads others there
     machine["timing_tools"] = digest(HARNESS + (config.GEM5, config.TOGSIM, model, t.file,
-                                                cp_model.gem5_script(t.accel), *named))
+                                                os.path.join(cp_model.COPROCESSOR_DIR, "examples"), *named))
     return machine
 
 
