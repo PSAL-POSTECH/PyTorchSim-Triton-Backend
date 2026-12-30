@@ -1,0 +1,16 @@
+{
+ "workload": "attention_sparsemla_e4m3_1seq_64x1x2048_bf16",
+ "suite": "attention",
+ "kind": "sparsemla_e4m3_1seq",
+ "Hq": 64,
+ "Hkv": 1,
+ "S": 2048,
+ "dtype": "bf16",
+ "launches": [
+  {
+   "kernel": "_sparse_mla_kernel",
+   "dir": "00__sparse_mla_kernel"
+  }
+ ],
+ "externs": []
+}

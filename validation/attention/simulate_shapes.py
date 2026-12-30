@@ -13,7 +13,9 @@ KEYS = ("kind", "Hq", "Hkv", "S")
 def score_elements(w):
     """The attention scores a workload computes: causal prefill the lower triangle per query head, decode one
     row, a decode step of a paged kernel (kind <kernel>_<KV type>_<n>seq) one row a sequence, a prefill step of its
-    last T tokens (kind <kernel>_<KV type>_prefill<T>) their rows."""
+    last T tokens (kind <kernel>_<KV type>_prefill<T>) their rows; SparseMLA the 512 entries it is given for a token."""
+    if w["kind"].startswith("sparsemla"):
+        return int(w["kind"].split("_")[2].removeprefix("prefill").removesuffix("seq")) * w["Hq"] * 512
     if w["kind"].endswith("seq"):
         return int(w["kind"].split("_")[2].removesuffix("seq")) * w["Hq"] * w["S"]
     if "prefill" in w["kind"]:

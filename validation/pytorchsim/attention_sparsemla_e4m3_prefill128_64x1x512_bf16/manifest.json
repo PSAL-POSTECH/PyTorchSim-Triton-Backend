@@ -1,0 +1,20 @@
+{
+ "workload": "attention_sparsemla_e4m3_prefill128_64x1x512_bf16",
+ "suite": "attention",
+ "kind": "sparsemla_e4m3_prefill128",
+ "Hq": 64,
+ "Hkv": 1,
+ "S": 512,
+ "dtype": "bf16",
+ "launches": [
+  {
+   "kernel": "_sparse_mla_kernel",
+   "dir": "00__sparse_mla_kernel"
+  },
+  {
+   "kernel": "_sparse_mla_kernel",
+   "dir": "01__sparse_mla_kernel"
+  }
+ ],
+ "externs": []
+}
