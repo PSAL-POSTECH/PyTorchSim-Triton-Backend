@@ -47,13 +47,13 @@ on:
         type: string
         default: ""
 
-# A newer commit on a pull request cancels that pull request's older run, whole. Merging or closing it
-# starts a run in the same group that cancels the running one and then skips every job of its own. A push to main or
-# develop is never cancelled: every commit there publishes its own image, which pins name. Adding or removing any
+# A newer commit on a pull request cancels that pull request's older run, whole. Merging or closing it starts a run in
+# the same group that cancels the running one and then skips every job of its own. A push to main or develop cancels
+# that branch's older run too: only its newest commit is sure to have an image and a timing. Adding or removing any
 # other label starts a run that does nothing, in a group of its own, so it cancels nothing either.
 concurrency:
-  group: images-${{ github.event_name == 'pull_request' && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["ci:full","ci:gemm","ci:vector","ci:attention","ci:layer","ci:qwen3_8b","ci:resnet50","ci:quant","ci:qwen3_8b_ops","ci:layer_moe_ops"]'), github.event.label.name)) && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: images-${{ github.event_name == 'pull_request' && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["ci:full","ci:gemm","ci:vector","ci:attention","ci:layer","ci:qwen3_8b","ci:resnet50","ci:quant","ci:qwen3_8b_ops","ci:layer_moe_ops"]'), github.event.label.name)) && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && github.ref_name || github.run_id }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 env:
   TRITON: ghcr.io/psal-postech/pytorchsim-triton-backend-triton
@@ -80,7 +80,6 @@ jobs:
       quick: ${{ steps.suites.outputs.quick }}
       shards: ${{ steps.shards.outputs.shards }}
       node: ${{ steps.node.outputs.node }}
-      timed: ${{ steps.timed.outputs.timed }}
     steps:
       - uses: actions/checkout@v5
         with: {fetch-depth: 1}
@@ -140,17 +139,6 @@ jobs:
             esac
           done
           echo "compiler and compiler-x64: $built"; echo "node=$node" | tee -a "$GITHUB_OUTPUT"
-      # A push that a newer one has followed by now is not timed: the newer one's run times what both changed. A rerun is.
-      - id: timed
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          tip=$GITHUB_SHA
-          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_RUN_ATTEMPT" = 1 ]; then
-            tip=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha) || tip=$GITHUB_SHA
-          fi
-          if [ "$tip" = "$GITHUB_SHA" ]; then echo timed=true; else echo timed=false; fi | tee -a "$GITHUB_OUTPUT"
 
   # The arm64 images, built on this node, smoke-tested (the Dockerfile's doctor + smoke) and pushed, so the simulate shards,
   # the kernels and the report pull them.
@@ -214,7 +202,6 @@ jobs:
   # request reuses main's timing of every kernel whose timing key main's last run holds (--reuse, from the baseline).
   simulate:
     needs: [ready]
-    if: ${{ needs.ready.outputs.timed == 'true' }}
     name: simulate ${{ matrix.suite }} ${{ matrix.k }}/${{ matrix.n }}
     strategy:
       fail-fast: false
@@ -297,7 +284,7 @@ jobs:
   # Nothing is simulated here, so it runs on GitHub's own runners, of an architecture whose image is up.
   report:
     needs: [ready, simulate]
-    if: ${{ !cancelled() && needs.ready.result == 'success' && needs.ready.outputs.timed == 'true' }}
+    if: ${{ !cancelled() && needs.ready.result == 'success' }}
     runs-on: ${{ needs.ready.outputs.node == 'x86_64' && 'ubuntu-latest' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 30
     permissions: {contents: read, packages: read, actions: read, issues: write, pull-requests: write}
