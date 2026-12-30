@@ -2102,9 +2102,16 @@ def _rewrite_reshapes(perms, fixes, shapes):
 
 
 def _rewrite_reshape_shape(op):
+    """A reshape of a permuted tile takes the shape of its permuted result, or is the tile itself where that has the
+    shape already; a reader addressing it by index was given the result's order, and keeps the reshape."""
     from mlir.dialects import arith
     from mlir.ir import Attribute, InsertionPoint
-    dst = list(op.results[0].type.shape)
+    src, res = op.operands[0], op.results[0]
+    dst = list(res.type.shape)
+    if dst == list(src.type.shape) and not any(name_of(op_of(u.owner)) in kSlice + kElement for u in res.uses):
+        res.replace_all_uses_with(src)
+        op.operation.erase()
+        return
     ty = op.operands[1].type
     with InsertionPoint(op):
         op.operands[1] = arith.ConstantOp(ty, Attribute.parse(
