@@ -128,6 +128,8 @@ jobs:
           arch: arm64
           push_also: ${{ github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/heads/claude/') }}
           token: ${{ secrets.GITHUB_TOKEN }}
+          local_user: ${{ secrets.LOCAL_REGISTRY_USER }}
+          local_password: ${{ secrets.LOCAL_REGISTRY_PASSWORD }}
       # The layer reports' own checks (an incomplete workload is in no verdict; Qwen3-8B's layer against all its ops,
       # --where), in the image they run in.
       - name: validation tests
@@ -166,6 +168,8 @@ jobs:
           arch: x64
           push_also: ${{ github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/heads/claude/') }}
           token: ${{ secrets.GITHUB_TOKEN }}
+          local_user: ${{ secrets.LOCAL_REGISTRY_USER }}
+          local_password: ${{ secrets.LOCAL_REGISTRY_PASSWORD }}
 
   # One shard of one suite's report (validation/<suite>/simulate_shapes.py --shard K/N, the largest workloads spread
   # over the shards first; SHARDS says how many a suite has), on a node of its own from the image the compiler job

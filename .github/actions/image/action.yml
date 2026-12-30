@@ -12,6 +12,8 @@ inputs:
   push:       {description: "push what was built", default: "true"}
   push_also:  {description: "push the also_tag tags too, not only tag", default: "true"}
   token:      {description: "GITHUB_TOKEN", required: true}
+  local_user:     {description: "who writes to the runners' own registry, or empty", default: ""}
+  local_password: {description: "its password, or empty", default: ""}
 outputs:
   built:
     description: "true if this run built the image"
@@ -66,3 +68,19 @@ runs:
         if [ "${{ inputs.push_also }}" = true ]; then
           for t in ${{ inputs.also_tag }}; do docker push "${{ inputs.image }}:$t"; done
         fi
+
+    # Our runners look in a registry of their own cluster before ghcr.io, so what is pushed there is pulled without
+    # leaving it. ghcr.io has the image already: a failure here fails nothing.
+    - if: steps.build.outputs.built == 'true' && inputs.push == 'true' && inputs.local_password != ''
+      continue-on-error: true
+      shell: bash
+      env:
+        LOCAL_USER: ${{ inputs.local_user }}
+        LOCAL_PASSWORD: ${{ inputs.local_password }}
+      run: |
+        set -euo pipefail
+        [ -n "${GHR_REGISTRY_LOCAL:-}" ] || { echo "this runner has no registry of its own"; exit 0; }
+        image="${{ inputs.image }}"; to="$GHR_REGISTRY_LOCAL/ci/${image##*/}:${{ inputs.tag }}"
+        docker login "$GHR_REGISTRY_LOCAL" -u "$LOCAL_USER" --password-stdin <<<"$LOCAL_PASSWORD"
+        docker tag "$image:${{ inputs.tag }}" "$to"
+        docker push "$to"
