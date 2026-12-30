@@ -1,0 +1,15 @@
+{
+ "workload": "moe_gmm2_down_kimi_prefill_1024",
+ "suite": "moe",
+ "kind": "down",
+ "llm": "kimi",
+ "phase": "prefill",
+ "tokens": 1024,
+ "launches": [
+  {
+   "kernel": "_gmm_v2_kernel",
+   "dir": "00__gmm_v2_kernel"
+  }
+ ],
+ "externs": []
+}

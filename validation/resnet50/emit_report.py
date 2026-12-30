@@ -59,9 +59,9 @@ def tables(rows, results, keys):
 
 
 def main(name="ResNet-50", keys=("images",), measured=os.path.join(HERE, "tpu_v6e_resnet50_jax.csv"), doc=__doc__,
-         what="PyTorchSim's for torchvision's model"):
-    """Command line: where results.json is, where the page goes, and what this run was. validation/quant is reported by it
-    as well, with a name, workload columns, measured table and kernels of its own."""
+         what="PyTorchSim's for torchvision's model", measured_is="the module's"):
+    """Command line: where results.json is, where the page goes, and what this run was. validation/quant and
+    validation/moe are reported by it as well, with a name, workload columns, measured table and kernels of its own."""
     ap = argparse.ArgumentParser(description=doc)
     ap.add_argument("--results", required=True)
     ap.add_argument("--out", required=True, help="report.html, summary.md and results.csv go here")
@@ -78,7 +78,7 @@ def main(name="ResNet-50", keys=("images",), measured=os.path.join(HERE, "tpu_v6
     gemm.attach_baseline(rows, args.baseline, keys)
     head = f"{name} validation: TOGSim vs TPU v6e @ {args.commit[:12]}"
     note = (f"Ran on {gemm.ran_on(results['machine'])}. The kernels are {what}, each timed "
-            "alone; the measured time is the module's.")
+            f"alone; the measured time is {measured_is}.")
     failed = [f"{r['kernel']}: {r['failed_step'] or 'not run'}, rc {r['rc']}, {r['log']}" for r in rows if not r["sim_us"]]
     md, page = [f"### {head}", "", note, ""], [f"<h1>{html.escape(head)}</h1><p>{html.escape(note)}</p>"]
     md += [f"- Failed: {f}" for f in failed] + [""] * bool(failed)

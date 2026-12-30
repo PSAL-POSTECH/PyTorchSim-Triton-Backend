@@ -12,8 +12,8 @@ set -uo pipefail
 OUT=${1:?the directory to write}
 ONLY=${2:-}
 SUITES="gemm vector attention layer"
-NEWER="qwen3_8b resnet50 quant"
-[ "${QUICK:-}" = true ] || { SUITES="$SUITES qwen3_8b"; NEWER="resnet50 quant"; }
+NEWER="qwen3_8b resnet50 quant moe"
+[ "${QUICK:-}" = true ] || { SUITES="$SUITES qwen3_8b"; NEWER="resnet50 quant moe"; }
 mkdir -p "$OUT"
 
 api() { curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$@"; }

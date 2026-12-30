@@ -1,0 +1,15 @@
+{
+ "workload": "moe_gmm2_down_v4_decode_512",
+ "suite": "moe",
+ "kind": "down",
+ "llm": "v4",
+ "phase": "decode",
+ "tokens": 512,
+ "launches": [
+  {
+   "kernel": "_gmm_v2_kernel",
+   "dir": "00__gmm_v2_kernel"
+  }
+ ],
+ "externs": []
+}
