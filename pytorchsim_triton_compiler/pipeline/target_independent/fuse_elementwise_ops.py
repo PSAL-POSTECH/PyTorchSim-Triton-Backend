@@ -20,6 +20,7 @@ _ARRAY_OPS = (DOT_OP,)
 _COLLAPSE = "tensor.collapse_shape"
 _REASSOCIATIONS = (_COLLAPSE, "tensor.expand_shape")
 _RESHAPES = (*_REASSOCIATIONS, "tensor.reshape")
+_CONVERSIONS = ("pytorchsim.convert_layout",)
 
 _SPECULATABLE = ("linalg.", "arith.", "tensor.")
 
@@ -45,8 +46,8 @@ def run(module, **_opts):
             _erase_fences(f.operation)
             PassManager.parse("func.func(canonicalize)").run(f.operation)
             _fuse_index_producers(f.operation)
-            _hoist_expansions(f.operation)
             _rewrite_loop_carried_reductions(f.operation)
+            _hoist_expansions(f.operation)
             _fuse_producers_into_reductions(f.operation)
             _fuse_sibling_reductions(f.operation)
             _fuse_consumers_into_producers(f.operation)
@@ -554,109 +555,103 @@ _COMBINERS = {"arith.addf": 0.0, "arith.addi": 0, "arith.maxnumf": float("-inf")
 
 
 def _rewrite_loop_carried_reductions(func):
-    """Rewrites a loop that accumulates a [rows, R0] tensor elementwise, reduced over R0 after the loop by the same
-    op and from its identity: each iteration reduces its own R0 and the loop carries [rows]. Inductor emits this
-    form."""
+    """Rewrites a loop that accumulates a tensor elementwise, reduced after the loop by the same op and from its
+    identity, over the lanes or not: each iteration reduces its own tensor into the result, which the loop carries."""
     for loop in [o for o in walk(func) if name_of(o) == "scf.for"]:
-        _rewrite_loop_carried_reduction(loop)
+        for i in range(len(loop.results)):
+            while _rewrite_loop_carried_reduction(loop, i):
+                pass
 
 
-def _rewrite_loop_carried_reduction(loop):
-    from mlir.ir import (
-        AffineDimExpr, AffineMap, AffineMapAttr, ArrayAttr, Attribute, DenseI32ArrayAttr, InsertionPoint,
-        Operation, RankedTensorType)
+def _rewrite_loop_carried_reduction(loop, i):
+    """Moves the reduction of result `i` of `loop` into it; whether there is one to move."""
+    from mlir.ir import InsertionPoint
     body = loop.regions[0].blocks[0]
-    n_iv = 1
-    inits = list(loop.operands[3:])
-    yields = [x.operation for x in body.operations][-1]
-    for i, (init, res) in enumerate(zip(inits, loop.results)):
-        carry = body.arguments[n_iv + i]
-        uses = list(carry.uses)
-        if len(uses) != 1 or len(list(res.uses)) != 1:
-            continue
-        gen = op_of(uses[0].owner)
-        red = op_of(next(iter(res.uses)).owner)
-        fill = op_of(getattr(init, "owner", None))
-        if name_of(gen) != "linalg.generic" or name_of(red) != "linalg.reduce" \
-                or name_of(fill) != "linalg.fill" or yields.operands[i] != gen.results[0]:
-            continue
-        if len(gen.results) != 1 or len(red.operands) != 2 or len(list(gen.results[0].uses)) != 1:
-            continue
-        rank = rank_of(carry)
-        if list(int_array(red.attributes["dimensions"])) != [rank - 1]:
-            continue
-        maps = [AffineMapAttr(m).value for m in ArrayAttr(gen.attributes["indexing_maps"])]
-        if any(m != AffineMap.get_identity(rank) for m in maps) or any(
-                t != parallel_iterator() for t in ArrayAttr(gen.attributes["iterator_types"])):
-            continue
-        n_in = len(gen.operands) - 1
-        k = uses[0].operand_number
-        if k >= n_in:
-            continue
-        gbody, rbody = gen.regions[0].blocks[0], red.regions[0].blocks[0]
-        gsteps = [x.operation for x in gbody.operations]
-        rsteps = [x.operation for x in rbody.operations]
-        comb = producer_op(gsteps[-1].operands[0])
-        if comb is None or len(rsteps) != 2 or rsteps[0].name != getattr(comb, "name", None) \
-                or comb.name not in _COMBINERS or gbody.arguments[k] not in list(comb.operands):
-            continue
-        if list(gbody.arguments[n_in].uses) or len(list(gbody.arguments[k].uses)) != 1:
-            continue
-        ident = _COMBINERS[comb.name]
-        if _const_number(fill.operands[0]) != ident or _const_number(
-                op_of(getattr(red.operands[1], "owner", None)).operands[0]
-                if name_of(op_of(getattr(red.operands[1], "owner", None))) == "linalg.fill"
-                else None) != ident:
-            continue
-        row_ty = RankedTensorType(red.results[0].type)
-        # the carry starts from the reduce's own init, made ahead of the loop
-        rinit = red.operands[1]
-        rfill = op_of(rinit.owner)
-        rempty = op_of(getattr(rfill.operands[1], "owner", None))
-        with InsertionPoint(loop):
-            e = rempty.clone() if rempty is not None else None
-            f = rfill.clone()
-        if e is not None:
-            f.operands[1] = e.results[0]
-        loop.operands[3 + i] = f.results[0]
-        carry.set_type(row_ty)
-        res.set_type(row_ty)
-        ins = [v for j, v in enumerate(gen.operands[:n_in]) if j != k]
-        kept = AffineMap.get(rank, 0, [AffineDimExpr.get(d) for d in range(rank - 1)])
-        with InsertionPoint(gen):
-            new = Operation.create(
-                "linalg.generic", results=[row_ty], operands=ins + [carry],
-                attributes={
-                    "indexing_maps": ArrayAttr.get(
-                        [AffineMapAttr.get(AffineMap.get_identity(rank))] * len(ins)
-                        + [AffineMapAttr.get(kept)]),
-                    "iterator_types": ArrayAttr.get(
-                        [parallel_iterator()] * (rank - 1)
-                        + [Attribute.parse("#linalg.iterator_type<reduction>")]),
-                    "operandSegmentSizes": DenseI32ArrayAttr.get([len(ins), 1])},
-                regions=1, loc=gen.location)
-        blk = new.regions[0].blocks.append(
-            *[gbody.arguments[j].type for j in range(n_in) if j != k], row_ty.element_type)
-        env = {}
-        it = iter(blk.arguments[:len(ins)])
-        for j in range(n_in):
-            if j != k:
-                env[gbody.arguments[j]] = next(it)
-        env[gbody.arguments[k]] = blk.arguments[len(ins)]
-        with InsertionPoint(blk):
-            for inner in gbody.operations:
-                o = inner.operation
-                got = Operation.create(o.name, results=[r.type for r in o.results],
-                                       operands=[env.get(v, v) for v in o.operands],
-                                       attributes=dict(o.attributes.items()), loc=o.location)
-                env.update(zip(o.results, got.results))
-        yields.operands[i] = new.results[0]
-        gen.erase()
-        red.results[0].replace_all_uses_with(res)
-        red.erase()
-        for dead in (rfill, rempty, fill):
-            if dead is not None and not any(list(r.uses) for r in dead.results):
-                dead.erase()
+    terminator, carry, result = _get_terminator(body), body.arguments[1 + i], loop.results[i]
+    accumulate, reads = _get_single_user(carry), []
+    user = _get_single_user(result)
+    while name_of(user) in _REASSOCIATIONS + _CONVERSIONS:
+        reads.append(user)
+        user = _get_single_user(user.results[0])
+    reduction, yielded = user, terminator.operands[i]
+    destinations = [producer_op(v) for read in reads for v in list(read.operands)[1:]]
+    if name_of(reduction) != "linalg.reduce" or len(reduction.operands) != 2 \
+            or name_of(accumulate) not in ("linalg.generic", "linalg.reduce") or len(accumulate.results) != 1 \
+            or yielded != accumulate.results[0] or len(list(yielded.uses)) != 1 \
+            or any(o is None or len(o.operands) for o in destinations):
+        return False
+    combiner = [name_of(o) for o in reduction.regions[0].blocks[0].operations][:-1]
+    inits = [producer_op(loop.operands[3 + i]), producer_op(reduction.operands[1])]
+    if len(combiner) != 1 or combiner[0] not in _COMBINERS or any(
+            name_of(o) != "linalg.fill" or _const_number(o.operands[0]) != _COMBINERS[combiner[0]]
+            or not _is_empty(o.operands[1]) for o in inits):
+        return False
+    with InsertionPoint(accumulate):
+        value = _build_contribution(accumulate, carry, combiner[0], inits[0])
+    if value is None:
+        return False
+    with InsertionPoint(loop):
+        init = _clone_with(inits[1], [producer_op(v).clone().results[0] for v in inits[1].operands])
+    with InsertionPoint(terminator):
+        for read in reads:
+            made = [producer_op(v).clone().results[0] for v in list(read.operands)[1:]]
+            value = _clone_with(read, [value, *made])
+        terminator.operands[i] = _clone_with(reduction, [value, carry])
+    loop.operands[3 + i] = init
+    for v in (carry, result):
+        v.set_type(reduction.results[0].type)
+    reduction.results[0].replace_all_uses_with(result)
+    for dead in [reduction, *reversed(reads), accumulate, *inits, *destinations]:
+        if not any(list(r.uses) for r in dead.results):
+            dead.erase()
+    return True
+
+
+def _get_single_user(value):
+    uses = list(value.uses)
+    return op_of(uses[0].owner) if len(uses) == 1 else None
+
+
+def _clone_with(op, operands):
+    """The result of a clone of `op` that takes `operands`."""
+    new = op.operation.clone()
+    for k, v in enumerate(operands):
+        new.operands[k] = v
+    return new.results[0]
+
+
+def _build_contribution(accumulate, carry, combiner, init):
+    """What the generic `accumulate` combines with `carry` by the op `combiner`, alone: from the clone of `init` where
+    it reduces into `carry`. None where it reads `carry` otherwise."""
+    n_in, k = len(accumulate.operands) - 1, next(k for k, v in enumerate(accumulate.operands) if v == carry)
+    block = accumulate.regions[0].blocks[0]
+    acc, combine = block.arguments[k], producer_op(_get_terminator(block).operands[0])
+    if name_of(combine) != combiner or len(list(acc.uses)) != 1 or acc not in list(combine.operands) \
+            or len(list(combine.results[0].uses)) != 1:
+        return None
+    if k == n_in:
+        start = _clone_with(init, [init.operands[0], producer_op(init.operands[1]).clone().results[0]])
+        return _clone_with(accumulate, [*list(accumulate.operands)[:k], start])
+    if name_of(accumulate) != "linalg.generic" or list(block.arguments[n_in].uses):
+        return None
+    maps = indexing_maps(accumulate)
+    if maps[k] != maps[n_in]:
+        return None
+    combine.results[0].replace_all_uses_with(combine.operands[1 - list(combine.operands).index(acc)])
+    combine.erase()
+    kept = [j for j in range(n_in + 1) if j != k]
+    new, body = _generic([accumulate.operands[j] for j in kept[:-1]], [accumulate.operands[n_in]],
+                         [maps[j] for j in kept], list(_get_iterators(accumulate)), accumulate.location)
+    from mlir.dialects import linalg
+    from mlir.ir import InsertionPoint
+    with InsertionPoint(body):
+        linalg.YieldOp(_inline_body(block, {block.arguments[j]: a for j, a in zip(kept, body.arguments)}))
+    return new.results[0]
+
+
+def _get_iterators(generic):
+    from mlir.ir import ArrayAttr
+    return ArrayAttr(generic.attributes["iterator_types"])
 
 
 def producer_op(v):
