@@ -118,6 +118,22 @@ def resnet50_rows(path):
              "images": n, "latency_ns": round(float(got[f"stock_b{n}"]["device_us"]) * 1000)} for n in RESNET50_IMAGES]
 
 
+#: torchao's W8A8 Linears as XLA compiles them, written in jax op for op: the archive's run and the copy here.
+W8A8_RUN = "v6e/op/gemm_int8/2026-11-13_jax_torchao"
+W8A8 = (f"runs/{W8A8_RUN}/ao_bench.txt", "quant/tpu_v6e_w8a8_jax.csv")
+
+
+def w8a8_rows(path):
+    """The quant report's rows of the run at `path`: the module's device time of each W8A8 program, whose input and output
+    are bf16. The bench prints its csv between a comment and the profiler's lines, so a row is a line of a shape family."""
+    with open(path) as fh:
+        lines = [x for x in fh if x.startswith(("family,", "probe,", "test,", "qwen3_8b,"))]
+    return [{"device": "v6e", "framework": "jax", "op": "linear", "run_id": W8A8_RUN, "dtype_in": "bf16",
+             "program": r["program"].removeprefix("ao_"), "M": r["M"], "K": r["K"], "N": r["N"],
+             "latency_ns": round(float(r["module_us"]) * 1000)}
+            for r in csv.DictReader(lines) if r["program"].startswith("ao_w8a8_")]
+
+
 def mla_rows(path):
     """The attention report's rows of the MLA v2 run at `path`: S is the context after the step, whose last T tokens are the
     step's own, and the time is the attention kernel's (the MLA-d op of a decode, the MLA-m op of a prefill, median of the
@@ -149,7 +165,8 @@ def copy_archive(archive):
             cols = rd.fieldnames + ["archive_repo", "archive_commit"]
         write(rows, cols, src, commit, dst)
     for (src, dst), read in ((RPA3, rpa3_rows), (RPA3_PREFILL, lambda p: rpa3_step_rows(p, "prefill")),
-                             (RPA3_DECODE, lambda p: rpa3_step_rows(p, "decode")), (RESNET50, resnet50_rows), (MLA, mla_rows)):
+                             (RPA3_DECODE, lambda p: rpa3_step_rows(p, "decode")), (RESNET50, resnet50_rows), (W8A8, w8a8_rows),
+                             (MLA, mla_rows)):
         rows = [dict(r, archive_repo=ARCHIVE_REPO, archive_commit=commit) for r in read(os.path.join(archive, src))]
         write(rows, list(rows[0]), src, commit, dst)
 

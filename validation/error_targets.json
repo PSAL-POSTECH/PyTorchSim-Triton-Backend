@@ -36,6 +36,7 @@
     {"name": "Qwen3-8B layer op norm", "suite": "qwen3_8b", "match": {"section": ["op"], "name": ["rmsnorm", "q_norm", "k_norm"]}},
     {"name": "Qwen3-8B layer op rope", "suite": "qwen3_8b", "match": {"section": ["op"], "name": ["rope_q", "rope_k"]}},
     {"name": "Qwen3-8B layer op elementwise", "suite": "qwen3_8b", "match": {"section": ["op"], "name": ["silu_mul", "residual"]}},
-    {"name": "ResNet-50 inference", "suite": "resnet50", "rest": true}
+    {"name": "ResNet-50 inference", "suite": "resnet50", "rest": true},
+    {"name": "W8A8 Linear", "suite": "quant", "rest": true}
   ]
 }
