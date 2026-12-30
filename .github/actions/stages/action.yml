@@ -4,6 +4,7 @@ description: >
   in the registry, and one built here is what the next is built from, with no pull. The workflow's env names the images.
 inputs:
   arch:      {description: "the tags' suffix, x64 or arm64: the runner's own architecture", required: true}
+  compiler:  {description: "build the compiler image too; the prebuilt one is the last if not", required: true}
   push_also: {description: "push the compiler image's branch and -runtime tags too", required: true}
   token:     {description: "GITHUB_TOKEN", required: true}
   local_user:     {description: "the image action's", default: ""}
@@ -68,7 +69,8 @@ runs:
         token: ${{ inputs.token }}
         local_user: ${{ inputs.local_user }}
         local_password: ${{ inputs.local_password }}
-    - uses: ./.github/actions/image
+    - if: inputs.compiler == 'true'
+      uses: ./.github/actions/image
       with:
         image: ${{ env.IMAGE }}
         tag: ${{ github.sha }}-${{ inputs.arch }}
