@@ -118,8 +118,8 @@ jobs:
           for s in $SUITES; do
             for ((k = 0; k < ${n[$s]:-1}; k++)); do jq -nc --arg s "$s" --argjson k "$k" --argjson n "${n[$s]:-1}" '{suite: $s, k: $k, n: $n}'; done
           done | jq -sc . | sed 's/^/shards=/' | tee -a "$GITHUB_OUTPUT"
-      # x86_64 once the x64 images are up: glocal runs those, and the small runners that wait for it are x86_64 ones, which
-      # must not be held before the x64 build has had its node. aarch64 if there will be no x64 images.
+      # The shards wait for the x64 images, which glocal runs: on any-arch (a Mac Studio node when one is free) if the
+      # arm64 ones are up too. aarch64 if there will be no x64 images.
       - id: node
         shell: bash
         env:
@@ -130,9 +130,10 @@ jobs:
             built=$(gh api "$JOBS_URL" --jq '. as $r | [("compiler", "compiler-x64") as $n
               | first($r.jobs[] | select(.name == $n) | .conclusion // empty) // "none"] | join(" ")') || built=none
             case $built in
-              *" success") node=x86_64;  break ;;
-              *none*)      sleep 20 ;;
-              "success "*) node=aarch64; break ;;
+              "success success") node=any-arch; break ;;
+              *" success")       node=x86_64;   break ;;
+              *none*)            sleep 20 ;;
+              "success "*)       node=aarch64;  break ;;
               *) echo "::error::no image: compiler and compiler-x64 ended as $built"; exit 1 ;;
             esac
           done
@@ -206,7 +207,7 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.ready.outputs.shards) }}
-    runs-on: [self-hosted, slurm, small, "${{ needs.ready.outputs.node }}"]
+    runs-on: [self-hosted, slurm, med, "${{ needs.ready.outputs.node }}"]
     timeout-minutes: 150
     permissions: {contents: read, packages: read, actions: read}
     env:
@@ -538,7 +539,7 @@ jobs:
   # report is uploaded whatever the verdict. Not a need of manifest: a red sweep does not hold back the image.
   kernels:
     needs: [ready]
-    runs-on: [self-hosted, slurm, small, "${{ needs.ready.outputs.node }}"]
+    runs-on: [self-hosted, slurm, med, "${{ needs.ready.outputs.node }}"]
     timeout-minutes: 150
     permissions: {contents: read, packages: read}
     env:

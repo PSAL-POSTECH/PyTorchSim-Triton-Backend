@@ -13,8 +13,8 @@ start of its top layer's diff id; the layers the compiler image has above it, ~5
 """
 import io, json, os, platform, re, shlex, subprocess, sys, tarfile, tempfile, time, urllib.request
 
-CPUS, MEM_GB, MINUTES = 32, 128, 100
-IMAGE_WAIT, SLOT_WAIT, PENDING_WAIT = 1800, 600, 180  # seconds
+CPUS, MEM_GB, MINUTES = 16, 32, 60
+IMAGE_WAIT, START_WAIT = 1800, 60  # seconds
 CHECKOUT = "/workspace/pytorchsim-triton-compiler"
 ACCEPT = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
 
@@ -96,7 +96,8 @@ def on_glocal(rid, ref, out, baseline, command):
         if gate(f"put {rid}", stdin=zstd.stdout) is None or zstd.wait() or tar.wait():
             raise NotTaken("the files could not be sent")
 
-    submit, end = f"submit {rid} ptb-base-{ids[base][7:19]}.sif {CPUS} {MEM_GB} {MINUTES} run.sh", time.time() + SLOT_WAIT
+    submit = f"submit {rid} ptb-base-{ids[base][7:19]}.sif {CPUS} {MEM_GB} {MINUTES} run.sh"
+    end = time.time() + START_WAIT
     while not (job := re.findall(r"\d+", text(submit) or "")):
         if time.time() > end:
             raise NotTaken("no slot")
@@ -110,12 +111,12 @@ def on_glocal(rid, ref, out, baseline, command):
         silent = 0 if s else silent + 1
         if silent > 20:
             raise NotTaken("the gate stopped answering")
-        if "PENDING" in s and time.time() - began > PENDING_WAIT:
+        if "PENDING" in s and time.time() - began > START_WAIT:
             raise NotTaken("the job did not start")
         time.sleep(10)
     print(f"glocal: {s}", flush=True)
     state, code = s.split("|")[:2]
-    if state not in ("COMPLETED", "FAILED", "TIMEOUT", "OUT_OF_MEMORY"):
+    if state not in ("COMPLETED", "FAILED"):  # cancelled, or out of the time or the memory asked for
         raise NotTaken(f"the job ended as {state}")
     with tempfile.TemporaryDirectory() as back:
         got = gate(f"fetch {rid}")
