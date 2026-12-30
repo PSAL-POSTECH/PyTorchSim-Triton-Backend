@@ -167,26 +167,18 @@ def _flat_over(walk, weights, base, np):
 
 
 def _rows_of(shape):
-    """The rows per lane positions_of gives a buffer of `shape`: its axes after the first."""
+    """The rows an index on the first axis of a buffer of `shape` holds: its axes after the first."""
     return math.prod(shape[1:]) if shape else 1
 
 
 def held_by(dst, lanes):
-    """Every `(lane, row)` the destination holds, on the machine's lanes: a UNIFORM one in every
-    lane."""
+    """The lanes and the rows, an array each, of every `(lane, row)` the destination holds, on the machine's lanes: a
+    UNIFORM one in every lane."""
+    import numpy as np
     shape = list(dst.type.shape)
-    at = positions_of(shape)
-    if is_uniform(dst):
-        return [(lane, t[1]) for t in at for lane in range(lanes)]
-    return [t for _f, t in fold_onto_lanes([((0, 0), t) for t in at], [], shape, lanes)]
-
-
-def positions_of(shape):
-    """Each element's (index on the first axis, its row-major row over the rest), in row-major order."""
-    if not shape:
-        return [(0, 0)]
     rows = _rows_of(shape)
-    return [(a, r) for a in range(shape[0]) for r in range(rows)]
+    lane, row = np.divmod(np.arange(lanes * rows if is_uniform(dst) else math.prod(shape), dtype=np.int64), rows)
+    return lane % lanes, lane // lanes * rows + row
 
 
 def perm_of(op, name):
@@ -235,21 +227,30 @@ def collapse_groups(s_shape, d_shape):
 
 def rows_written(op, lanes):
     """The offsets of a lane's bank the copy `op` writes in every lane that holds them."""
+    import numpy as np
     src, dst = op.operands[0], op.operands[1]
-    written = {at for _, at in fold_onto_lanes(pairs_of(op, kind_of(op), lanes), list(src.type.shape),
-                                               list(dst.type.shape), lanes)}
-    return {row for _, row in written} - {at[1] for at in held_by(dst, lanes) if at not in written}
+    _, _, d_lane, d_row = fold_onto_lanes(pairs_of(op, kind_of(op), lanes), list(src.type.shape),
+                                          list(dst.type.shape), lanes).cols
+    if not d_row.size:
+        return set()
+    lane, row = held_by(dst, lanes)
+    written = np.zeros((lanes, max(d_row.max(), row.max()) + 1), dtype=bool)
+    written[d_lane, d_row] = True
+    return set(d_row.tolist()) - set(row[~written[lane, row]].tolist())
 
 
 def in_bank_rows(pairs, held, s_shape, d_shape, lanes):
     """Each destination row (its offset in a lane's bank) and the source row it takes, or None when
     a row does not take the same source row in every lane, or the copy leaves a lane's part of a row
     it writes unwritten: a copy from each lane's own bank writes the row in every lane."""
-    rows, written = {}, set()
-    for (_sl, sd), at in fold_onto_lanes(pairs, s_shape, d_shape, lanes):
-        if rows.setdefault(at[1], sd) != sd:
-            return None
-        written.add(at)
-    if any(at[1] in rows and at not in written for at in held):
+    import numpy as np
+    _, s_row, d_lane, d_row = fold_onto_lanes(pairs, s_shape, d_shape, lanes).cols
+    lane, row = held
+    if not d_row.size:
+        return {}
+    source = np.full(max(d_row.max(), row.max()) + 1, -1)
+    written = np.zeros((lanes, source.size), dtype=bool)
+    source[d_row], written[d_lane, d_row] = s_row, True
+    if (source[d_row] != s_row).any() or ((source[row] >= 0) & ~written[lane, row]).any():
         return None
-    return rows
+    return {r: int(source[r]) for r in np.flatnonzero(source >= 0).tolist()}
