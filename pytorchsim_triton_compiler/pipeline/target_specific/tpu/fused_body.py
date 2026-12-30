@@ -111,7 +111,7 @@ class FusedBody:
             ty = self._vector(self.column)
             first = vector.BroadcastOp(ty, arith.IndexCastOp(ty.element_type, column()).result).result
             values[self.column] = [arith.AddIOp(first, step).result
-                                   for step in build_steps(self.rows, self.parts[self.column])]
+                                   for step in build_steps(self.rows, self.parts[self.column], ty.element_type)]
         for o in self.ops:
             if not all(r in self.uniform for r in o.results):
                 self._build(o, values)
@@ -151,7 +151,7 @@ class FusedBody:
         """The op `o` of the body on `values`, an index as an i32."""
         parts = self.parts[o.results[0]]
         if o.name in INDEX_CASTS and get_element(o.operands[0]) != get_element(o.results[0]):
-            raise ArrayRefusal(f"an index of more than 32 bits in the body of a fused dot: {o}")
+            raise ArrayRefusal(f"an index of another width than its readers' in the body of a fused dot: {o}")
         operands = [self._get(values, v, parts) for v in o.operands]
         values.update(zip(o.results, build_in_parts(o, operands, parts, self.rows, self.vlen)))
 

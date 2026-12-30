@@ -1722,7 +1722,7 @@ class Sched:
                     up = up.parent
             if not inner:
                 for block in self.sms._driving_blocks(module) if n else ():
-                    self.sms._merge_repeats(block)
+                    self.sms._merge_repeats(block, self.subtarget.vlen_bits)
                 return n
             parents = {}
             for loop in reversed(inner):
@@ -2779,11 +2779,13 @@ class Sched:
         from mlir.passmanager import PassManager
         from .copies import read_originals
         from .lanes import take_sides
+        from .spread_masks import spread_masks
         fold = PassManager.parse(FOLDED, module.context)
         fold.run(module.operation)
         for step in (take_sides, read_originals):
             if step(self, module):
                 fold.run(module.operation)
+        spread_masks(self, module)
 
     def run(self, module):
         import time
