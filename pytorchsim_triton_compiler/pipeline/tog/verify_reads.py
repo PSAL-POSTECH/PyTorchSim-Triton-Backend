@@ -13,12 +13,8 @@ _BRANCHES = ("scf.if", "affine.if", "scf.index_switch")
 class _Call:
     """One togsim op: the buffers it reads, those it fills, and for a load the slot it signals and what it fills."""
 
-    def __init__(self, op, reads, fills, slot=None, loads=()):
-        self.op, self.reads, self.fills, self.slot, self.loads = op, reads, fills, slot, loads
-
-    def text(self):
-        """The op for a refusal alone: str() of it numbers its whole function."""
-        return str(self.op).splitlines()[0][:160]
+    def __init__(self, text, reads, fills, slot=None, loads=()):
+        self.text, self.reads, self.fills, self.slot, self.loads = text, reads, fills, slot, loads
 
 
 class _Wait:
@@ -84,15 +80,16 @@ def _read_block(block):
         if op.name == ts.MEMORY_BAR:
             out.append(_Wait(_slot(op.operands[0])))
         elif op.name in (ts.DMA, ts.COMPUTE):
+            text = str(op).splitlines()[0][:160]
             reads, writes = _ids(op, ts.ATTR_READ_BUFS), _ids(op, ts.ATTR_WRITE_BUFS)
             if op.name == ts.COMPUTE:
-                out.append(_Call(op, reads, writes))
+                out.append(_Call(text, reads, writes))
             elif _never_runs(op):
-                out.append(_Call(op, [], writes))
+                out.append(_Call(text, [], writes))
             elif attr_int(op, ts.ATTR_DIR) == ts.DIR_LOAD:
-                out.append(_Call(op, reads, writes, _slot(op.operands[1]), writes))
+                out.append(_Call(text, reads, writes, _slot(op.operands[1]), writes))
             else:
-                out.append(_Call(op, reads, []))
+                out.append(_Call(text, reads, []))
         elif not regions:
             continue
         elif op.name in _BRANCHES:
@@ -145,7 +142,7 @@ def _refuse_never_filled(flow, filled, labels):
         for b in call.reads:
             if b not in filled:
                 raise RuntimeError(f"the TOG reads buffer {labels[b]}, which no load or compute of the kernel "
-                                   f"fills and no argument is: {call.text()}")
+                                   f"fills and no argument is: {call.text}")
 
 
 def _run(flow, pending, labels):
@@ -159,7 +156,7 @@ def _run(flow, pending, labels):
                 if b in step.reads:
                     raise RuntimeError(
                         f"the TOG reads buffer {labels[b]} before the wait on semaphore {slot}, which a load "
-                        f"filling it signals: on some path no wait on it stands between that load and {step.text()}")
+                        f"filling it signals: on some path no wait on it stands between that load and {step.text}")
             pending = pending | {(step.slot, b) for b in step.loads}
         elif isinstance(step, _Branch):
             after = [_run(arm, pending, labels) for arm in step.arms]
