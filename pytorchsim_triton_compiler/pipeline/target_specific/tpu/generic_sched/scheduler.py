@@ -41,7 +41,7 @@ import logging
 import os
 
 from .....contract.stop import Reason, Refusal
-from .....dialect.pytorchsim import native
+from .....dialect.pytorchsim import native, ops_that
 from .encoding import FIELDS, Encoding, decoded, encoding, find, name_of, values_of
 from . import fuse_products, pack_conversions, split_groups
 from .order import SEMAPHORE, STATE_CELL, UNIT, Effects, graph, in_flight_conflicts, merged
@@ -2809,26 +2809,36 @@ class Sched:
         return f.name == "func.func" and f.regions[0].blocks[0] == block
 
     def holdings(self, block, g):
-        """What the block's order holds of a finite pool (critical.FIELDS lives, pools, amounts), the scratchpad: a
-        buffer from the first op that touches it to the last, as materialize_scratchpad_buffers shares globals --
-        among the buffers of one type -- against the bytes a kernel may claim (Subtarget.spad_budget). Of a
-        function's entry block; in any other, a buffer lives through the loop around it and the order does not
-        change it."""
-        if not self.is_entry(block):
-            return {"lives": [], "pools": {}, "amounts": {}}
+        """What the block's order holds of a finite pool (critical.FIELDS lives, pools, amounts), the scratchpad: each
+        buffer the block allocates, from the first op that touches it to the last (scratchpad_lives.get_life), and at a
+        region op the slots of those allocated under it; against the bytes a kernel may claim (Subtarget.spad_budget)
+        less what the blocks around it hold while it runs."""
         from .....support.bank_layout import in_scratchpad
+        from .....support.ir_utils import op_of
+        from .....support.scratchpad_lives import get_life, get_slots
         spans, lives, amounts = {}, [], {}
         for i, mem in enumerate(g.mem):
             if g.touch[i].life is None:
                 for root in {a.root for a in mem}:
                     spans.setdefault(root, []).append(i)
-        spad = {root for root in spans if isinstance(root, self.ir.Value) and in_scratchpad(root.type)}
-        for root, at in spans.items():
-            if root in spad and self.is_allocation(root):
-                kind = str(root.type)
-                amounts[("scratchpad", kind)] = self.bytes_a_lane(root)
-                lives.append(("scratchpad", kind, at))
-        return {"lives": lives, "amounts": amounts, "pools": {"scratchpad": self.subtarget.spad_budget}}
+        held = [(root, at) for root, at in spans.items() if isinstance(root, self.ir.Value)
+                and in_scratchpad(root.type) and self.is_allocation(root) and op_of(root.owner).block == block]
+        held += [(slot[0], [i]) for i, op in enumerate(block.operations) if len(op.regions) for slot in get_slots(op)]
+        if not held:
+            return {"lives": [], "pools": {}, "amounts": {}}
+        for buffer, at in held:
+            kind = str(buffer.type)
+            amounts[("scratchpad", kind)] = self.bytes_a_lane(buffer)
+            lives.append(("scratchpad", kind, at))
+        room, op = self.subtarget.spad_budget, op_of(block.owner)
+        while op.name != "func.func":
+            for buffer in [r for o in ops_that(op.parent, "BOUNDS_SCRATCHPAD") if o.block == op.block
+                           for r in o.results]:
+                first, last = get_life(buffer) or (None, None)
+                if first is not None and not op.is_before_in_block(first) and not last.is_before_in_block(op):
+                    room -= self.bytes_a_lane(buffer)
+            op = op_of(op.parent)
+        return {"lives": lives, "amounts": amounts, "pools": {"scratchpad": room}}
 
     def bytes_a_lane(self, buffer):
         """How many bytes of a lane the scratchpad buffer `buffer` takes."""
