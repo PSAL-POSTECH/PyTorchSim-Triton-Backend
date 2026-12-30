@@ -150,18 +150,14 @@ def row_major(shape):
 
 def build_a_scratchpad_alloc(func, shape, elem):
     """A scratchpad buffer of `shape` x `elem`: a memref.alloc in space 1 at the top of `func`'s entry
-    block, freed just before its terminator -- the whole function's life, as pytorchsim-bufferize leaves every
-    buffer."""
+    block, so that it lives as long as the function runs."""
     from mlir.ir import InsertionPoint, IntegerAttr, IntegerType, MemRefType
     from mlir.dialects import memref
     ty = MemRefType.get(list(shape), elem,
                         memory_space=IntegerAttr.get(IntegerType.get_signless(64), SPAD_SPACE))
     entry = func.regions[0].blocks[0]
     with InsertionPoint.at_block_begin(entry):
-        buf = memref.AllocOp(ty, [], []).result
-    with InsertionPoint.at_block_terminator(entry):
-        memref.DeallocOp(buf)
-    return buf
+        return memref.AllocOp(ty, [], []).result
 
 
 def scratchpad_lives_left(module):

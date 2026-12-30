@@ -29,8 +29,6 @@ module attributes {{"ttg.threads-per-warp" = 128 : i32}} {{
         : (memref<{n}xf32>, index, memref<{kv}x{g}x{d}xf32, 1>, index, index) -> ()
     "pytorchsim.convert_layout"(%b, %c) <{{dst_perm = array<i64: 0, 1>, src_perm = array<i64: 0, 1, 2>}}>
         : (memref<{kv}x{g}x{d}xf32, 1>, memref<128x{d}xf32, 1>) -> ()
-    memref.dealloc %b : memref<{kv}x{g}x{d}xf32, 1>
-    memref.dealloc %c : memref<128x{d}xf32, 1>
     return
   }}
 }}"""

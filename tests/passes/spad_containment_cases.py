@@ -28,9 +28,8 @@ def _ctx():
 
 def _func(args, body, allocs, extra=""):
     decl = "\n".join(f"    %{n} = memref.alloc() : {t}" for n, t in allocs)
-    free = "\n".join(f"    memref.dealloc %{n} : {t}" for n, t in reversed(allocs))
     return (f"module {{\n{extra}  func.func @f({args}) {{\n    %c0 = arith.constant 0 : index\n"
-            f"    %c1 = arith.constant 1 : index\n{decl}\n{body}\n{free}\n    return\n  }}\n}}")
+            f"    %c1 = arith.constant 1 : index\n{decl}\n{body}\n    return\n  }}\n}}")
 
 
 def _lowered(text, **kw):

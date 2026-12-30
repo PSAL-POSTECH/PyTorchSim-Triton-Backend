@@ -42,7 +42,6 @@ def a_dealloc_ends_a_life_and_neither_reads_nor_writes():
                 f"  memref.dealloc %a : {BUF}\n  return\n}}")
     free = _op(m, "memref.dealloc")
     assert pytorchsim.effects_on(free, free.operands[0]) == {"free"}
-    assert ir_utils.ends_lifetime(free, free.operands[0])
     assert _neither(free)
     alloc = _op(m, "memref.alloc")
     assert pytorchsim.effects_on(alloc, alloc.results[0]) == {"allocate"}
@@ -56,7 +55,6 @@ def a_waits_in_flight_buffers_are_neither_read_nor_written():
     w = _op(m, pytorchsim.WaitOp.OPERATION_NAME)
     assert list(w.opview.in_flight_buffers) == [w.operands[2]]
     assert pytorchsim.effects_on(w, w.operands[2]) == {"sync"}
-    assert not ir_utils.ends_lifetime(w, w.operands[2])
     assert _neither(w, 2)
 
 

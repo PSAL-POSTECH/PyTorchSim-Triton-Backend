@@ -1,13 +1,12 @@
 """pytorchsim-materialize-scratchpad-buffers: each scratchpad alloc becomes a memref.global in space 1, which
-riscv-reserve-scratchpad reserves in .spad, read by a get_global where the alloc stood (its dealloc goes;
-the globals keep the module order pytorchsim-bufferize gave them, the last minted first); then buffers of one
-type whose lives do not
+riscv-reserve-scratchpad reserves in .spad, read by a get_global where the alloc stood (the globals keep the
+module order pytorchsim-bufferize gave them, the last minted first); then buffers of one type whose lives do not
 overlap share one, a scratchpad argument's slot, which is the graph's, with none."""
 
 from ...dialect import pytorchsim
 from ...dialect.pytorchsim import effects_on, native, ops_named, ops_that
 from ...support.bank_layout import in_scratchpad, scratchpad_lives_left
-from ...support.ir_utils import bounds_lives_only, funcs, is_global, op_of
+from ...support.ir_utils import funcs, is_global
 from ...support.passes import pass_name
 from ...support.scratchpad_arguments import argument_slots
 from . import verify_scratchpad_containment
@@ -78,11 +77,6 @@ def _materialize(module, op, taken, count):
     from mlir.ir import InsertionPoint, StringAttr, TypeAttr, Operation
     from mlir.dialects import memref
     v = op.results[0]
-    ends = [op_of(u.owner) for u in v.uses]
-    ends = [e for e in ends if "free" in effects_on(e, v)]
-    if any(not bounds_lives_only(e) for e in ends):
-        raise ScratchpadAllocRefused(f"an op frees a scratchpad buffer and does more, so it cannot simply "
-                               f"go: {ends[0]}")
     while f"spad{count}" in taken:
         count += 1
     name = f"spad{count}"
@@ -92,8 +86,6 @@ def _materialize(module, op, taken, count):
                          attributes={"sym_name": StringAttr.get(name), "type": TypeAttr.get(v.type)})
     with InsertionPoint(op):
         got = memref.GetGlobalOp(v.type, name).result
-    for e in ends:
-        e.erase()
     v.replace_all_uses_with(got)
     op.erase()
     return count + 1

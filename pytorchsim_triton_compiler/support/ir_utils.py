@@ -255,12 +255,6 @@ def unread_destinations(op):
             if not list(body.arguments[k].uses)}
 
 
-def ends_lifetime(op, value):
-    """Does `op` only free `value` -- its buffer's life ends there, and no element is read or
-    written?"""
-    return effects_on(op, value) == frozenset({"free"})
-
-
 def bounds_lives_only(op):
     """Does `op` only begin or end buffers' lives: no region, and all it states of each memref it
     takes or makes is an allocate, or all of it a free?"""
@@ -269,7 +263,7 @@ def bounds_lives_only(op):
 
 def touches_data(o, use):
     """Is the buffer `o` takes at this operand something `o` may read or write? Not when all `o`
-    states of it is a free (ends_lifetime) or its transfers in flight (a wait's landing)."""
+    states of it is a free or its transfers in flight (a wait's landing)."""
     return effects_on(o, o.operands[use.operand_number]) not in (frozenset({"free"}),
                                                                  frozenset({"sync"}))
 

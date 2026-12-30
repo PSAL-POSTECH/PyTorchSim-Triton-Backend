@@ -2,7 +2,7 @@
 from ...dialect import pytorchsim
 from ...dialect.pytorchsim import RECORD_ACCESS, RECORD_TRANSFER, is_load
 from ...support.bank_layout import in_scratchpad, is_a_scratchpad_buffer
-from ...support.ir_utils import ends_lifetime, is_memref
+from ...support.ir_utils import is_memref
 from .tog_builder import ir
 
 
@@ -101,11 +101,6 @@ def buffer_of(memref_val):
     return None
 
 
-def _skips(op, mrefs):
-    """Does `op` only end the lives of the buffers it takes (ends_lifetime), touching no data?"""
-    return all(ends_lifetime(op, v) for v in mrefs)
-
-
 _LOAD_OPS = {"vector.transfer_read", "affine.vector_load", "vector.load", "vector.maskedload",
              "memref.load", "affine.load"}
 _STORE_OPS = {"vector.transfer_write", "affine.vector_store", "vector.store", "vector.maskedstore",
@@ -173,7 +168,7 @@ def _rw_buffers_of_compute(cn):
                 if is_memref(v):
                     rd(v)
                     wr(v)
-        elif name in _IGNORE_OPS or _skips(op, mrefs):
+        elif name in _IGNORE_OPS:
             continue
         else:
             raise RuntimeError(

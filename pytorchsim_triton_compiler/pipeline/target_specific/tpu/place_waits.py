@@ -2,7 +2,7 @@
 semaphore and its wait where the tile is first needed (whole-tile loads started together: where the first is),
 among the final readers (once the target's ops are its unit ops, before the descriptor cuts a transfer);
 of loads started one after another, one needed sooner starts before those no smaller than it;
-a store in flight is waited before a buffer of it is freed. What needs a transfer is looked up by the buffer, through
+a store in flight is waited before its function returns. What needs a transfer is looked up by the buffer, through
 every view of it, and in the order the ops run: later in its trip, then in the next trips of the loops around it; what
 writes other bytes of a store's tile does not need it (_lie_apart).
 A wait names every buffer its transfers touch (verify_wait_buffers)."""
@@ -13,7 +13,7 @@ from collections import namedtuple
 from ....contract import machine
 from ....dialect import pytorchsim
 from ....support.descriptor import read_subview
-from ....support.ir_utils import elem_bytes, ends_lifetime, is_memref, loop_bounds, name_of, op_of
+from ....support.ir_utils import elem_bytes, is_memref, loop_bounds, name_of, op_of
 from ....support.ir_utils import reads_through_this_operand, trip_count, walk, writes_through_this_operand
 from ...common.verify_scratchpad_containment import Ranges, get_span
 
@@ -24,8 +24,8 @@ _Use = namedtuple("_Use", "at op buffer reads writes")    # an op's place in pro
 
 
 def run(module, **_):
-    """Each transfer's semaphore, and its wait where the tile is first needed (or, for a store, before the first
-    free of a buffer it touches), naming the buffers the transfer touches."""
+    """Each transfer's semaphore, and its wait where the tile is first needed (or, for a store, before its function
+    returns), naming the buffers the transfer touches."""
     from mlir.dialects import arith
     from mlir.ir import IndexType, InsertionPoint, IntegerAttr
     uses, transfers, anchors, carried = _get_needs(module)
@@ -250,17 +250,14 @@ def _join_whole_loads(transfers, anchors, order):
 
 def _place_store_waits(op, anchor, uses):
     """Where the waits for the store `op` stand and how many of its trips each takes: before `anchor`, its _first_need,
-    else before the first free of a buffer it touches; and, in each loop around it that does not hold that op, before
-    the op of the loop's body that writes what it reads first or holds the one that does (a branch: the next trip may
-    take any arm), so that only the last trip's store is left behind the loop. In a loop of no constant trip count it is
-    waited at the end of each trip instead, as a load is (_place_wait)."""
-    if anchor is None:
-        frees = [op_of(u.owner) for b in pytorchsim.transfer_buffers(op) for u in b.uses
-                 if ends_lifetime(op_of(u.owner), b)]
-        anchor = min(frees, key=lambda o: uses.order[o], default=None)
+    else before its function returns; and, in each loop around it that does not hold that op, before the op of the
+    loop's body that writes what it reads first or holds the one that does (a branch: the next trip may take any arm),
+    so that only the last trip's store is left behind the loop. In a loop of no constant trip count it is waited at the
+    end of each trip instead, as a load is (_place_wait)."""
+    anchor = anchor or _get_body_end(_get_func(op), op)
     writers = _get_writers(op, uses)
     waits, trips, loop = [], 1, _get_loop(op)
-    while loop is not None and (anchor is None or not _is_inside(anchor, loop)):
+    while loop is not None and not _is_inside(anchor, loop):
         n = trip_count(loop)
         if n is None:
             return waits + [(_get_body_end(loop, op), trips)]
@@ -270,7 +267,7 @@ def _place_store_waits(op, anchor, uses):
         else:
             trips *= n
         loop = _get_loop(loop)
-    return waits + ([] if anchor is None else [(_out_of_loops_without(anchor, op), trips)])
+    return waits + [(_out_of_loops_without(anchor, op), trips)]
 
 
 def verify_wait_buffers(module):
