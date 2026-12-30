@@ -28,7 +28,7 @@ REDUCTION_ITERATORS = ["parallel", "reduction", "reduction"]
 class Broadcasts:
     """What fuse-elementwise-ops does ahead of the rewrite."""
     @staticmethod
-    def run(m):
+    def run(m, **_opts):
         for o in m.body.operations:
             fuse_elementwise_ops._rewrite_broadcasts_to_generics(o.operation)
 
@@ -36,7 +36,7 @@ class Broadcasts:
 class SinkReshapes:
     """The rewrite of fuse-elementwise-ops alone."""
     @staticmethod
-    def run(m):
+    def run(m, **_opts):
         for o in m.body.operations:
             fuse_elementwise_ops._rewrite_broadcasts_to_generics(o.operation)
             fuse_elementwise_ops._sink_reshapes(o.operation)

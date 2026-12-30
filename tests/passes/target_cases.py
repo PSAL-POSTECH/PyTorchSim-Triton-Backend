@@ -137,7 +137,7 @@ def a_target_s_lane_reduces_are_stated_once_and_the_anchor_reads_them_by_its_dia
     from pytorchsim_triton_compiler.support.math_ops import EXTREMES
     assert xlu.XLU_FOLDS == {EXTREMES.get(name, name): f.fold for name, f in folds.items()}, xlu.XLU_FOLDS
     assert xlu.XLU_FOLDS_DROPPING_NAN == {"arith.maxnumf", "arith.minnumf"}, xlu
-    assert frontend.anchor_options() == f"target={pytorchsim_tpu.DIALECT}"
+    assert f"target={pytorchsim_tpu.DIALECT}" in frontend.anchor_options().split()
     try:
         pytorchsim.cross_lane_folds("pytorchsim_notarget")
     except ValueError:

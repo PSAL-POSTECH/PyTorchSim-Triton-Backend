@@ -176,18 +176,18 @@ Meets meetsOf(Value v) {
   return met;
 }
 
-// The dots turned around: each whose product or operand a row reduce meets, when its M rows fill
-// as many lanes as its N columns would and turning breaks no other layout the dot's values meet --
+// The dots turned around: each whose product or operand a row reduce meets, when the matrix unit, `columns`
+// wide, takes no more rows for N by M than for M by N and turning breaks no other layout the dot's values meet --
 // no reduce over a first axis (it wants that axis off the lanes turning puts there) and no dot
 // left as it is (it keeps the other axis on the lanes). Then the turn only removes the reduce's
 // crossing; where it would trade it for another, the dot stays as it is.
-DenseSet<Operation *> turnedDots(ArrayRef<DotOp> dots, unsigned lanes) {
-  auto filled = [&](int64_t n) { return std::min<int64_t>(n, lanes); };
+DenseSet<Operation *> turnedDots(ArrayRef<DotOp> dots, unsigned columns) {
+  auto rowsIn = [&](int64_t m, int64_t n) { return m * int64_t(llvm::divideCeil(n, columns)); };
   DenseMap<Operation *, SetVector<Operation *>> peers;
   DenseSet<Operation *> turned;
   for (DotOp dot : dots) {
     auto ct = cast<RankedTensorType>(dot.getC().getType());
-    if (ct.getRank() != 2 || filled(ct.getShape()[0]) < filled(ct.getShape()[1]))
+    if (ct.getRank() != 2 || rowsIn(ct.getShape()[1], ct.getShape()[0]) > rowsIn(ct.getShape()[0], ct.getShape()[1]))
       continue;
     Meets all;
     for (Value v : {dot.getA(), dot.getB(), dot.getD()}) {
@@ -349,21 +349,43 @@ void anchorLoad(LoadOp load, unsigned lanes) {
   load.getResult().replaceUsesWithIf(back, [&](OpOperand &o) { return !held.getDefiningOp()->isAncestor(o.getOwner()); });
 }
 
-// The layout an anchor already fixed for v: the product of a pytorchsim.dot that reaches v through
-// elementwise ops of v's shape, when exactly one such layout does. With `reshapes`, through a tt.reshape
-// too, in the layout the reshape carries the product's to.
-Attribute anchoredLayout(Value v, bool reshapes = false) {
+// The values `v` is one of: what a loop carries into it or an scf.if yields; none for any other value.
+SmallVector<Value> carriedInto(Value v) {
+  if (auto arg = dyn_cast<BlockArgument>(v)) {
+    auto loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp());
+    if (!loop || arg == loop.getInductionVar())
+      return {};
+    return {loop.getTiedLoopInit(arg)->get(), loop.getTiedLoopYieldedValue(arg)->get()};
+  }
+  auto res = cast<OpResult>(v);
+  if (auto loop = dyn_cast<scf::ForOp>(res.getOwner()))
+    return carriedInto(loop.getTiedLoopRegionIterArg(res));
+  if (auto branch = dyn_cast<scf::IfOp>(res.getOwner()))
+    return {branch.thenYield().getOperand(res.getResultNumber()), branch.elseYield().getOperand(res.getResultNumber())};
+  return {};
+}
+
+// The layout an anchor already fixed for v: that of the product of a pytorchsim.dot or of a tile loaded for one
+// (anchorLoad) that reaches v through elementwise ops of v's shape, loops and branches, when exactly one such layout
+// does. With `reshapes`, through a tt.reshape too, in the layout the reshape carries the product's to. `seen`: the
+// values already looked at.
+Attribute anchoredLayout(Value v, bool reshapes, DenseSet<Value> &seen) {
   auto shape = cast<RankedTensorType>(v.getType()).getShape();
   Attribute found;
   bool clash = false;
   SmallVector<Value> work{v};
-  llvm::SmallPtrSet<Operation *, 16> seen;
   while (!work.empty() && !clash) {
-    Operation *def = work.pop_back_val().getDefiningOp();
-    if (!def || !seen.insert(def).second)
+    Value x = work.pop_back_val();
+    if (!seen.insert(x).second)
+      continue;
+    SmallVector<Value> carried = carriedInto(x);
+    work.append(carried);
+    Operation *def = x.getDefiningOp();
+    if (!def || !carried.empty())
       continue;
     if (auto cvt = dyn_cast<ConvertLayoutOp>(def)) {
-      if (cvt.getSrc().getDefiningOp<::pytorchsim::DotOp>()) {
+      auto held = cvt.getSrc().getDefiningOp<::pytorchsim::external::LayoutConstraintOp>();
+      if (cvt.getSrc().getDefiningOp<::pytorchsim::DotOp>() || (held && held.getSrc().getDefiningOp<LoadOp>())) {
         Attribute enc = cvt.getSrc().getType().getEncoding();
         clash = found && found != enc;
         found = enc;
@@ -373,7 +395,7 @@ Attribute anchoredLayout(Value v, bool reshapes = false) {
       continue;
     }
     if (auto view = dyn_cast<ReshapeOp>(def); view && reshapes && !view.getAllowReorder()) {
-      Attribute src = anchoredLayout(view.getSrc(), reshapes), enc;
+      Attribute src = anchoredLayout(view.getSrc(), reshapes, seen), enc;
       auto *infer = src ? dyn_cast<DialectInferLayoutInterface>(&src.getDialect()) : nullptr;
       if (!infer || failed(infer->inferReshapeOpEncoding(view.getSrc().getType().getShape(), src, shape, enc,
                                                          /*allowReorder=*/false, std::nullopt)))
@@ -389,6 +411,11 @@ Attribute anchoredLayout(Value v, bool reshapes = false) {
         work.push_back(o);
   }
   return clash ? Attribute() : found;
+}
+
+Attribute anchoredLayout(Value v, bool reshapes = false) {
+  DenseSet<Value> seen;
+  return anchoredLayout(v, reshapes, seen);
 }
 
 // A reduce whose input an anchor laid along the reduced axis, on lanes, over more elements than
@@ -1174,7 +1201,7 @@ public:
     for (::pytorchsim::external::VcixOp v : vcixes)
       if (failed(anchorVcix(v, lanes)))
         return signalPassFailure();
-    DenseSet<Operation *> turned = turnedDots(dots, lanes);
+    DenseSet<Operation *> turned = arrayColumns ? turnedDots(dots, arrayColumns) : DenseSet<Operation *>();
     for (DotOp d : dots)
       anchorDot(d, lanes, turned.contains(d));
     for (LoadOp l : loads)
