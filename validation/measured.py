@@ -162,6 +162,31 @@ def mla_rows(path):
     return rows
 
 
+#: vLLM TPU's gmm_v2 (tokamax) over routings of real requests, one chip of 8: the archive's run and the copy here.
+GMM_RUN = "v6e/kernel/moe/2026-12-23_pallas_trace"
+GMM = (f"runs/{GMM_RUN}", "moe/tpu_v6e_gmm_v2.csv")
+#: The points of that run that are compared: (the part of the run, the matmul, the phase, the step's tokens).
+GMM_POINTS = (("v4", "down", "decode", 512), ("v4", "gate_up", "decode", 64), ("kimi", "down", "prefill", 1024))
+
+
+def gmm_rows(path):
+    """The moe report's rows of the gmm_v2 run at `path`. A point was run over several steps' routings; the row is the one
+    whose step time is the median, on the chip the run names, and the time is the kernel's op (median of 7 executions), not
+    the step's."""
+    rows = []
+    for model, kind, phase, tokens in GMM_POINTS:
+        with open(os.path.join(path, f"gmm_{model}", "rows.jsonl")) as fh:
+            p = next(q for q in map(json.loads, fh) if q["point"] == f"gmm:{model}:{kind}:{phase}:{tokens}")
+        timed = sorted((s for s in p["samples"] if "median_us" in s), key=lambda s: s["median_us"])
+        got = timed[len(timed) // 2]
+        op, us = next((o, v[1]) for o, v in got["ops_us"].items() if o.startswith("gmm_v2-"))
+        rows.append({"device": "v6e", "framework": "pallas", "op": "gmm_v2", "run_id": GMM_RUN, "dtype_in": "bf16",
+                     "kind": kind, "llm": model, "phase": phase, "tokens": tokens,
+                     "rows": got["chip_rows"][got["chip"]], "experts": got["active_experts"], "layer": got["layer"],
+                     "latency_ns": round(us * 1000), "kernel": op, "status": p["status"]})
+    return rows
+
+
 def sparse_mla_rows(path):
     """The attention report's rows of the SparseMLA run at `path`: S is the context after the step, and the time is the
     SparseMLA kernel's, one call for every 64 tokens, not the step's, which also gathers the entries. A call's is the median
@@ -195,7 +220,7 @@ def copy_archive(archive):
         write(rows, cols, src, commit, dst)
     for (src, dst), read in ((RPA3, rpa3_rows), (RPA3_PREFILL, lambda p: rpa3_step_rows(p, "prefill")),
                              (RPA3_DECODE, lambda p: rpa3_step_rows(p, "decode")), (RESNET50, resnet50_rows), (W8A8, w8a8_rows),
-                             (MLA, mla_rows), (SPARSE_MLA, sparse_mla_rows)):
+                             (MLA, mla_rows), (SPARSE_MLA, sparse_mla_rows), (GMM, gmm_rows)):
         rows = [dict(r, archive_repo=ARCHIVE_REPO, archive_commit=commit) for r in read(os.path.join(archive, src))]
         write(rows, list(rows[0]), src, commit, dst)
 

@@ -39,6 +39,7 @@
     {"name": "Qwen3-8B layer op rope", "suite": "qwen3_8b", "match": {"section": ["op"], "name": ["rope_q", "rope_k"]}},
     {"name": "Qwen3-8B layer op elementwise", "suite": "qwen3_8b", "match": {"section": ["op"], "name": ["silu_mul", "residual"]}},
     {"name": "ResNet-50 inference", "suite": "resnet50", "rest": true},
-    {"name": "W8A8 Linear", "suite": "quant", "rest": true}
+    {"name": "W8A8 Linear", "suite": "quant", "rest": true},
+    {"name": "MoE gmm_v2, fp8 weights", "suite": "moe", "rest": true}
   ]
 }

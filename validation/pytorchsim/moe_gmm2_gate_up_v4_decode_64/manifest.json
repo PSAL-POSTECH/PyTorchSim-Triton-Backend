@@ -1,0 +1,15 @@
+{
+ "workload": "moe_gmm2_gate_up_v4_decode_64",
+ "suite": "moe",
+ "kind": "gate_up",
+ "llm": "v4",
+ "phase": "decode",
+ "tokens": 64,
+ "launches": [
+  {
+   "kernel": "_gmm_v2_kernel",
+   "dir": "00__gmm_v2_kernel"
+  }
+ ],
+ "externs": []
+}

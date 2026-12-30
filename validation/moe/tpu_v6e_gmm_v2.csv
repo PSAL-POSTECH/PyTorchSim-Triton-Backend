@@ -1,0 +1,4 @@
+device,framework,op,run_id,dtype_in,kind,llm,phase,tokens,rows,experts,layer,latency_ns,kernel,status,archive_repo,archive_commit
+v6e,pallas,gmm_v2,v6e/kernel/moe/2026-12-23_pallas_trace,bf16,down,v4,decode,512,490,32,12,182346,gmm_v2-g_32-m_3072-k_2048-act_None-n_4096-tm_512-tk_2048-tn_4096-rhsbuf_3.1,ok,https://github.com/PSAL-POSTECH/tpu-perf-archive,2f3bdbd
+v6e,pallas,gmm_v2,v6e/kernel/moe/2026-12-23_pallas_trace,bf16,gate_up,v4,decode,64,67,24,3,270039,gmm_v2-g_32-m_384-k_4096-act_silu_and_mul_with_clamp-n_4096-tm_384-tk_4096-tn_2048-rhsbuf_3.1,ok,https://github.com/PSAL-POSTECH/tpu-perf-archive,2f3bdbd
+v6e,pallas,gmm_v2,v6e/kernel/moe/2026-12-23_pallas_trace,bf16,down,kimi,prefill,1024,1328,48,58,479023,gmm_v2-g_48-m_8192-k_2048-act_None-n_7168-tm_512-tk_2048-tn_7168-rhsbuf_3.1,ok,https://github.com/PSAL-POSTECH/tpu-perf-archive,2f3bdbd

@@ -229,6 +229,7 @@ PASS  tests/cases/workloads/fused_moe_expert_mlp.py                  2.77162e-06
 PASS  tests/cases/workloads/fused_rope_kv_write.py                   0 0 0
 PASS  tests/cases/workloads/gated_delta_rule.py                      3.57628e-07 2.98023e-08  [4 UNIFORM]
 PASS  tests/cases/workloads/gemma_softcap.py                         3.57628e-07 2.98023e-07
+PASS  tests/cases/workloads/gmm_v2.py                                0
 PASS  tests/cases/workloads/gptoss_clamped_glu.py                    3.8147e-06
 PASS  tests/cases/workloads/gptq_actorder_gather.py                  0 0.00816298  [1 UNIFORM]
 PASS  tests/cases/workloads/gqa_repeat_kv.py                         2.38419e-07
