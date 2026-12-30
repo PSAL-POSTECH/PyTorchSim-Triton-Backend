@@ -10,6 +10,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/Hashing.h"
 
+#include <algorithm>
 #include <map>
 #include <unordered_map>
 
@@ -82,6 +83,61 @@ private:
   const CleanQuery &query;
   std::unordered_map<int, OpFacts> said;
   llvm::DenseMap<Value, Buffers> named;
+};
+
+/// What the ops of a block wait for of a unit's results: per queue, the registers of results it has given with the last
+/// one the op waits for.
+class Awaited {
+public:
+  Awaited(Asked &asked, const CleanQuery &query) {
+    Latest given;
+    for (auto [i, op] : llvm::enumerate(asked.ops)) {
+      Latest latest;
+      op->walk([&](Operation *under) {
+        for (Value v : under->getOperands())
+          for (auto [queue, registers] : of(v.getDefiningOp()))
+            latest[queue] = std::max(latest[queue], registers);
+      });
+      if (int popped = asked.facts(i).popped)
+        for (int queue : query.queues(op))
+          latest[queue] = given[queue] += popped;
+      if (!latest.empty())
+        byOp.try_emplace(op, std::move(latest));
+    }
+  }
+
+  /// Whether what reads `read` waits for a result that comes more than `registers` registers behind the last one of its
+  /// queue that `value` waits for.
+  bool outlasts(Value value, Value read, int registers) const {
+    const Latest &made = of(value.getDefiningOp());
+    if (made.empty())
+      return false;
+    SmallVector<Value> waiting{read}; // `read`, and what is made of it and awaits no result
+    llvm::DenseSet<Operation *> seen;
+    while (!waiting.empty())
+      for (Operation *user : waiting.pop_back_val().getUsers()) {
+        if (!seen.insert(user).second)
+          continue;
+        const Latest &latest = of(user);
+        for (auto [queue, given] : latest)
+          if (auto it = made.find(queue); it != made.end() && given - it->second > registers)
+            return true;
+        if (latest.empty())
+          llvm::append_range(waiting, user->getResults());
+      }
+    return false;
+  }
+
+private:
+  using Latest = std::map<int, int64_t>;
+
+  const Latest &of(Operation *op) const {
+    static const Latest none;
+    auto it = byOp.find(op);
+    return it == byOp.end() ? none : it->second;
+  }
+
+  llvm::DenseMap<Operation *, Latest> byOp;
 };
 
 /// The elements an access takes: `length` from `start` on along the line of one variable address and element type.
@@ -177,7 +233,7 @@ std::vector<Operation *> mergeRepeats(Block &block, const CleanQuery &query) {
   return unused;
 }
 
-Forwarded forwardStores(Block &block, const CleanQuery &query) {
+Forwarded forwardStores(Block &block, const CleanQuery &query, int registers) {
   /// The stores held of one buffer, all of one line, no two of which meet, by start.
   struct Held {
     decltype(Run::line) line;
@@ -185,6 +241,7 @@ Forwarded forwardStores(Block &block, const CleanQuery &query) {
     size_t since;
   };
   Asked asked(block, query);
+  Awaited awaited(asked, query);
   Sums sums;
   std::unordered_map<int, Held> held;
   Forwarded out;
@@ -201,7 +258,8 @@ Forwarded forwardStores(Block &block, const CleanQuery &query) {
     Held &of = held.try_emplace(run->buffer, Held{run->line, {}, i}).first->second;
     if (op->getNumResults()) {
       auto it = of.line == run->line ? of.stores.find(run->start) : of.stores.end();
-      if (it != of.stores.end() && it->second.first == run->type) {
+      if (it != of.stores.end() && it->second.first == run->type &&
+          !awaited.outlasts(it->second.second, op->getResult(0), registers)) {
         op->getResult(0).replaceAllUsesWith(it->second.second);
         out.unused.push_back(op);
       }

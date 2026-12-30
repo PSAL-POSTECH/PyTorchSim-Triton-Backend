@@ -48,8 +48,8 @@ static pytorchsim::CleanQuery cleanQuery(nb::object asked) {
   pytorchsim::CleanQuery query;
   query.facts = [=](mlir::Operation *op) {
     pytorchsim::OpFacts f;
-    std::tie(f.value, f.merges, f.reads, f.writes, f.writesArguments, f.view, f.rank, f.whole) =
-        nb::cast<std::tuple<bool, bool, std::vector<int>, std::optional<std::vector<int>>, bool, int, int, bool>>(
+    std::tie(f.value, f.merges, f.reads, f.writes, f.writesArguments, f.view, f.rank, f.whole, f.popped) =
+        nb::cast<std::tuple<bool, bool, std::vector<int>, std::optional<std::vector<int>>, bool, int, int, bool, int>>(
             asked.attr("facts")(wrap(op)));
     return f;
   };
@@ -60,6 +60,7 @@ static pytorchsim::CleanQuery cleanQuery(nb::object asked) {
   query.writtenUnder = [=](mlir::Operation *op) {
     return nb::cast<std::optional<std::vector<int>>>(asked.attr("written_under")(wrap(op)));
   };
+  query.queues = [=](mlir::Operation *op) { return nb::cast<std::vector<int>>(asked.attr("queues")(wrap(op))); };
   return query;
 }
 
@@ -293,13 +294,13 @@ NB_MODULE(_pytorchsim_ext, m) {
       "The ops of `block` that repeat an earlier one, each replaced by it, for the caller to erase (CleanBlock.h).");
   m.def(
       "forward_stores",
-      [](MlirBlock block, nb::object asked) {
-        pytorchsim::Forwarded got = pytorchsim::forwardStores(*unwrap(block), cleanQuery(asked));
+      [](MlirBlock block, nb::object asked, int registers) {
+        pytorchsim::Forwarded got = pytorchsim::forwardStores(*unwrap(block), cleanQuery(asked), registers);
         return nb::make_tuple(listed(got.unused), got.buffers);
       },
-      nb::arg("block"), nb::arg("asked"),
-      "(the reads of `block` replaced by the value a store before them wrote, for the caller to erase; the numbers of "
-      "the buffers with runs read or written) (CleanBlock.h).");
+      nb::arg("block"), nb::arg("asked"), nb::arg("registers"),
+      "(the reads of `block` replaced by the value a store before them wrote, where `registers` hold it until then, "
+      "for the caller to erase; the numbers of the buffers with runs read or written) (CleanBlock.h).");
   bindBlockGraph(m);
   bindOrderBlock(m);
   m.def(

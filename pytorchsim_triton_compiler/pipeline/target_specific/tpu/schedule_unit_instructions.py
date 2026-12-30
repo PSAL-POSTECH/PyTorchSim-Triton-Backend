@@ -274,10 +274,10 @@ def _is_one_element(op):
 
 class _Asked:
     """What the native walks that clean a block ask of it (CleanBlock.h, CleanQuery): the buffers by a number each,
-    0 for None (_get_buffers)."""
+    0 for None (_get_buffers), and so the queues of a unit's results an op pops (get_queues)."""
 
-    def __init__(self):
-        self.numbers = {None: 0}
+    def __init__(self, get_queues=lambda op: ()):
+        self.numbers, self.get_queues = {None: 0}, get_queues
 
     def number(self, buffers):
         return [self.numbers.setdefault(x, len(self.numbers)) for x in buffers]
@@ -290,17 +290,24 @@ class _Asked:
         written = _written([op, *ops_that(op, "TOUCHES")])
         return None if written is None else self.number(written)
 
+    def queues(self, op):
+        return self.number(self.get_queues(op))
+
     def facts(self, op):
         """What the form of `op` says of it (CleanBlock.h, OpFacts). A lane number is not merged: it would live from the
         first nest that reads it to the last."""
+        from ....contract.machine import VLEN_BITS
+        from .generic_sched.scheduler import _vec
         value = _is_value(op)
         merges = op.name != LaneIdOp.OPERATION_NAME if value else _is_one_element(op)
         named = [*op.operands, *op.results]
         written, any_argument = (None, False) if len(op.regions) else _get_written_values(op) or (None, False)
         base, rank, run, writes = _access_form(op) or (-1, 0, None, False)
+        popped = [r.type for r in op.results if isinstance(r.type, ir.VectorType)] if self.get_queues(op) else ()
         return (value, merges, [named.index(v) for v in _get_read_values(op)],
                 None if written is None else [named.index(v) for v in written], any_argument,
-                -1 if run is None else base, rank, writes and len(op.operands) == 2 + rank)
+                -1 if run is None else base, rank, writes and len(op.operands) == 2 + rank,
+                sum(_vec(t, ir, VLEN_BITS)[1] for t in popped))
 
 
 def _merge_repeats(block):
@@ -311,11 +318,13 @@ def _merge_repeats(block):
         o.erase()
 
 
-def _forward_stores(block):
+def _forward_stores(block, get_queues):
     """Store-to-load forwarding: a read of `block` of a vector that a store before it wrote whole, with no write of
-    those elements between, takes the stored value; an allocation then only written goes, with its stores."""
-    asked = _Asked()
-    unused, held = native().forward_stores(block, asked)
+    those elements between, takes the stored value where the registers can hold it until then (CleanBlock.h); an
+    allocation then only written goes, with its stores. get_queues(op): the queues of a unit's results `op` pops."""
+    from ....contract.machine import VECTOR_REGISTERS
+    asked = _Asked(get_queues)
+    unused, held = native().forward_stores(block, asked, VECTOR_REGISTERS)
     for o in unused:
         o.erase()
     buffers = list(asked.numbers)

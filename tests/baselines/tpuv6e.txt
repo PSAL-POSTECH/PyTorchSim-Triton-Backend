@@ -349,6 +349,7 @@ PASS  tests/passes/epilogue_at_pop_cases.py                          pass cases
 PASS  tests/passes/eup_pipeline_cases.py                             pass cases
 PASS  tests/passes/expect_ir_on_cases.py                             pass cases
 PASS  tests/passes/fit_transfers_cases.py                            pass cases
+PASS  tests/passes/forward_stores_cases.py                           pass cases
 PASS  tests/passes/fuse_readers_cases.py                             pass cases
 PASS  tests/passes/generator_per_write_cases.py                      pass cases
 PASS  tests/passes/grid_bound_cases.py                               pass cases

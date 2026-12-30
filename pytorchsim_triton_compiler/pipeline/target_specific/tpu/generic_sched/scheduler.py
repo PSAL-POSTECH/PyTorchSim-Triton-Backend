@@ -1010,6 +1010,11 @@ class Sched:
         k = self.instance(op, unit)
         return cells[role] if k is None else tuple((c_, k) for c_ in cells[role])
 
+    def get_popped_queues(self, op):
+        """The queues of its unit that `op` takes results of: each gives them in the order of its pops."""
+        r = role_of(op)
+        return [(r[0], cell) for cell in self.cells(op, r[0], "pop")] if r and r[1] == "pop" else []
+
     def names_registers(self, op):
         """Whether `op` only names registers that hold its value already: the first of a scalable group or a fixed one,
         a run of a vector's elements from a register's first on, or two vectors of whole registers end to end."""
@@ -1702,7 +1707,7 @@ class Sched:
             if not inner:
                 for block in self.sms._driving_blocks(module) if n else ():
                     self.sms._merge_repeats(block)
-                    self.sms._forward_stores(block)
+                    self.sms._forward_stores(block, self.get_popped_queues)
                 return n
             parents = {}
             for loop in reversed(inner):
