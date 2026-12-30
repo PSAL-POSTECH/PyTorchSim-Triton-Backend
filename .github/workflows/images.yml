@@ -83,6 +83,7 @@ jobs:
       quick: ${{ steps.suites.outputs.quick }}
       shards: ${{ steps.shards.outputs.shards }}
       node: ${{ steps.node.outputs.node }}
+      runner: ${{ steps.node.outputs.runner }}
     steps:
       - uses: actions/checkout@v5
         with: {fetch-depth: 1}
@@ -134,8 +135,9 @@ jobs:
               done
             done
           done | jq -sc . | sed 's/^/shards=/' | tee -a "$GITHUB_OUTPUT"
-      # The shards wait for the x64 images, which glocal runs: on any-arch (a Mac Studio node when one is free) if the
-      # arm64 ones are up too. aarch64 if there will be no x64 images.
+      # The shards are made when the first of the two builds is up. After arm64's they are any-arch (a Mac Studio node when
+      # one is free): an x86_64 runner waits for its image. After x64's they are x86_64; aarch64 if there will be no x64
+      # images. `glocal`: the runner may be one that has its resources there, whichever cluster gives them first.
       - id: node
         shell: bash
         env:
@@ -146,14 +148,16 @@ jobs:
             built=$(gh api "$JOBS_URL" --jq '. as $r | [("compiler", "compiler-x64") as $n
               | first($r.jobs[] | select(.name == $n) | .conclusion // empty) // "none"] | join(" ")') || built=none
             case $built in
-              "success success") node=any-arch; break ;;
-              *" success")       node=x86_64;   break ;;
-              *none*)            sleep 20 ;;
-              "success "*)       node=aarch64;  break ;;
+              "success success" | "success none") node=any-arch; break ;;
+              "success "*)                        node=aarch64;  break ;;
+              *" success")                        node=x86_64;   break ;;
+              *none*)                             sleep 20 ;;
               *) echo "::error::no image: compiler and compiler-x64 ended as $built"; exit 1 ;;
             esac
           done
           echo "compiler and compiler-x64: $built"; echo "node=$node" | tee -a "$GITHUB_OUTPUT"
+          jq -nc --arg n "$node" '["self-hosted", "slurm", "med", $n] + (if $n == "aarch64" then [] else ["glocal"] end)' |
+            sed 's/^/runner=/' | tee -a "$GITHUB_OUTPUT"
 
   # The arm64 images, built on this node, smoke-tested (the Dockerfile's doctor + smoke) and pushed, so the simulate shards,
   # the kernels and the report pull them.
@@ -223,7 +227,7 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.ready.outputs.shards) }}
-    runs-on: [self-hosted, slurm, med, "${{ needs.ready.outputs.node }}"]
+    runs-on: ${{ fromJSON(needs.ready.outputs.runner) }}
     timeout-minutes: 150
     permissions: {contents: read, packages: read, actions: read}
     env:
@@ -250,22 +254,22 @@ jobs:
         run: |
           case $SUITE in layer_moe_ops) s=layer ;; *) s=${SUITE%_ops} ;; esac
           rm -rf baseline && .github/validation_baseline.sh baseline "$s"
-      # On glocal, this runner only waiting for it, or on this runner if glocal does not take it (.github/in_image.py).
+      # On glocal if that is where this runner was given its resources, else on the runner (.github/in_image.py).
       - name: simulate
         timeout-minutes: 140
         shell: bash
         env: &glocal
-          GLOCAL_TARGET: ${{ needs.ready.outputs.node != 'aarch64' && secrets.GLOCAL_CI_TARGET || '' }}
+          GLOCAL_TARGET: ${{ secrets.GLOCAL_CI_TARGET }}
           GLOCAL_KEY: ${{ secrets.GLOCAL_CI_KEY }}
           GLOCAL_KNOWN_HOSTS: ${{ secrets.GLOCAL_CI_KNOWN_HOSTS }}
         run: |
           set -uo pipefail
-          # Each step of a kernel may run 900 s, an attention one 1200 s (its S 8192 prefills), a layer one 1800 s
-          # (its gate/up grouped_mm).
+          # Each step of a kernel may run 900 s, an attention one 1200 s (its S 8192 prefills), a layer or qwen3_8b one
+          # 1800 s (gate/up's grouped_mm, a fused mm of the 4096 prefill).
           declare -A cap=([gemm]=--ci [vector]="" [attention]="" [layer]=--ci [qwen3_8b]=--ci [resnet50]="" [quant]=""
                           [qwen3_8b_ops]="--where section=op"
                           [layer_moe_ops]="--ci --where section=op name=dispatch name=combine name=router_post")
-          declare -A budget=([attention]=1200 [layer]=1800)
+          declare -A budget=([attention]=1200 [layer]=1800 [qwen3_8b]=1800)
           declare -A dir=([qwen3_8b_ops]=qwen3_8b [layer_moe_ops]=layer); d=${dir[$SUITE]:-$SUITE}
           only=(); [ "$QUICK" != true ] || only=(--only $(sed -n "s/^$SUITE //p" validation/quick.txt))
           base=(); reuse=()
@@ -555,7 +559,7 @@ jobs:
   # report is uploaded whatever the verdict. Not a need of manifest: a red sweep does not hold back the image.
   kernels:
     needs: [ready]
-    runs-on: [self-hosted, slurm, med, "${{ needs.ready.outputs.node }}"]
+    runs-on: ${{ fromJSON(needs.ready.outputs.runner) }}
     timeout-minutes: 150
     permissions: {contents: read, packages: read}
     env:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a command in the compiler image, on whichever machine takes it: glocal, else the runner itself.
+"""Run a command in the compiler image, where the runner was given its resources: on glocal, else on the runner itself.
 
     in_image.py ID IMAGE:COMMIT OUT [BASELINE] -- COMMAND...
     in_image.py stop ID      (what a cancelled job left behind)
@@ -7,20 +7,27 @@
 COMMAND starts in the compiler's checkout and writes to /out, which is OUT here; BASELINE is at /baseline, and {cpus} in
 an argument is the number of CPUs it has. It exits as COMMAND does, wherever that ran.
 
-glocal is an x86 cluster that takes jobs through a gate over ssh (GLOCAL_TARGET, GLOCAL_KEY, GLOCAL_KNOWN_HOSTS). Its
-nodes have no internet. The gate keeps the base image (setup/Dockerfile's base) as ptb-base-<key>.sif, key being the
-start of its top layer's diff id; the layers the compiler image has above it, ~50 MB, go with the job as its overlay.
+glocal is an x86 cluster that takes requests through a gate over ssh (GLOCAL_TARGET, GLOCAL_KEY, GLOCAL_KNOWN_HOSTS). A
+runner started because glocal had room has GHR_GLOCAL_JOB, a job that holds GHR_GLOCAL_CPUS CPUs and GHR_GLOCAL_MEM_G GB
+there and waits for the command; the runner itself is too small to run it. glocal's nodes have no internet. The gate
+keeps the base image (setup/Dockerfile's base) as ptb-base-<key>.sif, key being the start of its top layer's diff id;
+the layers the compiler image has above it, ~50 MB, go with the command as its overlay.
 """
-import io, json, os, platform, re, shlex, subprocess, sys, tarfile, tempfile, time, urllib.request
+import io, json, os, platform, shlex, subprocess, sys, tarfile, tempfile, time, urllib.request
 
-CPUS, MEM_GB, MINUTES = 16, 32, 60
-IMAGE_WAIT, START_WAIT = 1800, 60  # seconds
+WAIT = 1800  # seconds, for what another machine makes
+MINUTES = 60
 CHECKOUT = "/workspace/pytorchsim-triton-compiler"
 ACCEPT = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
 
 
-class NotTaken(Exception):
-    pass
+def wait_for(what, get):
+    end = time.time() + WAIT
+    while (got := get()) is None:
+        if time.time() > end:
+            sys.exit(f"no {what} after {WAIT} s")
+        time.sleep(15)
+    return got
 
 
 def jobfile(rid):
@@ -34,7 +41,8 @@ def gate(request, **kw):
                 h.write(os.environ[v].strip() + "\n")
         kw.setdefault("stdin", subprocess.DEVNULL)
         ssh = ["ssh", "-i", f"{d}/key", "-o", f"UserKnownHostsFile={d}/known_hosts"]
-        for o in ("IdentitiesOnly=yes", "StrictHostKeyChecking=yes", "BatchMode=yes", "ConnectTimeout=20", "LogLevel=ERROR"):
+        for o in ("IdentitiesOnly=yes", "StrictHostKeyChecking=yes", "BatchMode=yes", "ConnectTimeout=20",
+                  "LogLevel=ERROR"):
             ssh += ["-o", o]
         r = subprocess.run([*ssh, os.environ["GLOCAL_TARGET"], request], capture_output=True, **kw)
     if r.returncode == 0:
@@ -55,78 +63,69 @@ def image(ref):
     url = f"http://{os.environ['GHR_REGISTRY_LOCAL']}/v2/ci/{name.rsplit('/', 1)[-1]}"
 
     def get(path):
-        return urllib.request.urlopen(urllib.request.Request(f"{url}/{path}", headers={"Accept": ACCEPT}), timeout=120).read()
+        r = urllib.request.Request(f"{url}/{path}", headers={"Accept": ACCEPT})
+        return urllib.request.urlopen(r, timeout=120).read()
 
-    end = time.time() + IMAGE_WAIT
-    while True:
+    def manifest():
         try:
-            m = json.loads(get(f"manifests/{tag}"))
-            break
-        except OSError as e:
-            if time.time() > end:
-                raise NotTaken(f"no {tag} in the runners' registry ({e})")
-            time.sleep(15)
+            return json.loads(get(f"manifests/{tag}"))
+        except OSError:
+            return None
+
+    m = wait_for(f"{tag} in the runners' registry", manifest)
     return json.loads(get(f"blobs/{m['config']['digest']}")), lambda n: get(f"blobs/{m['layers'][n]['digest']}")
 
 
 def on_glocal(rid, ref, out, baseline, command):
-    if not (os.environ.get("GLOCAL_TARGET") and os.environ.get("GHR_REGISTRY_LOCAL")):
-        raise NotTaken("not set up for this job")
-    sifs = text("sifs")
-    if sifs is None:
-        raise NotTaken("the gate does not answer")
+    job, cpus, mem = (os.environ[f"GHR_GLOCAL_{v}"] for v in ("JOB", "CPUS", "MEM_G"))
     config, layer = image(f"{ref}-x64")
-    ids = config["rootfs"]["diff_ids"]
-    base = next((n for n, d in enumerate(ids) if f"ptb-base-{d[7:19]}.sif" in sifs), None)
-    if base is None:
-        raise NotTaken("it does not have this image's base")
+    sifs = [f"ptb-base-{d[7:19]}.sif" for d in config["rootfs"]["diff_ids"]]
 
+    def find():
+        kept = text("sifs") or ""
+        return next((n for n, f in enumerate(sifs) if f in kept), None)
+
+    base = wait_for("base image of this one on glocal", find)
     with tempfile.TemporaryDirectory() as work:
         over = f"{work}/overlay"
         os.mkdir(over)
-        for n in range(base + 1, len(ids)):
+        for n in range(base + 1, len(sifs)):
             blob = layer(n)
             with tarfile.open(fileobj=io.BytesIO(blob)) as t:
                 if any("/.wh." in f"/{m.name}" for m in t):
-                    raise NotTaken("a layer deletes files of the base")
+                    sys.exit("a layer deletes files of the base image, which its overlay on glocal cannot")
             subprocess.run(["tar", "-xz", "--no-same-owner", "-C", over], input=blob, check=True)
         if baseline:
             subprocess.run(["cp", "-r", baseline, f"{over}/baseline"], check=True)
         env = "".join(f"export {shlex.quote(e)}\n" for e in config["config"].get("Env", []))
         with open(f"{work}/run.sh", "w") as f:
-            f.write(f"#!/bin/bash\n{env}export HOME=/tmp\ncd {CHECKOUT}\nexec {shlex.join(command(CPUS))}\n")
+            f.write(f"#!/bin/bash\n{env}export HOME=/tmp\ncd {CHECKOUT}\nexec {shlex.join(command(cpus))}\n")
         os.chmod(f"{work}/run.sh", 0o755)
         tar = subprocess.Popen(["tar", "-c", "-C", work, "."], stdout=subprocess.PIPE)
         zstd = subprocess.Popen(["zstd", "-qc"], stdin=tar.stdout, stdout=subprocess.PIPE)
         if gate(f"put {rid}", stdin=zstd.stdout) is None or zstd.wait() or tar.wait():
-            raise NotTaken("the files could not be sent")
+            sys.exit("the files could not be sent to glocal")
 
-    submit = f"submit {rid} ptb-base-{ids[base][7:19]}.sif {CPUS} {MEM_GB} {MINUTES} run.sh"
-    end = time.time() + START_WAIT
-    while not (job := re.findall(r"\d+", text(submit) or "")):
-        if time.time() > end:
-            raise NotTaken("no slot")
-        time.sleep(20)
-    with open(jobfile(rid), "w") as f:
-        f.write(job[-1])
-    print(f"glocal: job {job[-1]}", flush=True)
+    run = f"{rid} {sifs[base]} run.sh"
+    if text(f"run {job} {run}") is None:  # it waited too long for this: another of its size
+        job = wait_for("place on glocal", lambda: text(f"hold {rid} {cpus} {mem} {MINUTES} 600") or None).split()[-1]
+        with open(jobfile(rid), "w") as f:
+            f.write(job)
+        wait_for("node on glocal", lambda: text(f"run {job} {run}"))
+    print(f"glocal: job {job}, {cpus} CPUs, {mem} GB", flush=True)
 
-    began, silent = time.time(), 0
-    while "|" not in (s := text(f"status {job[-1]}") or ""):
+    silent = 0
+    while "|" not in (s := text(f"status {job}") or ""):
         silent = 0 if s else silent + 1
         if silent > 20:
-            raise NotTaken("the gate stopped answering")
-        if "PENDING" in s and time.time() - began > START_WAIT:
-            raise NotTaken("the job did not start")
+            sys.exit("the gate of glocal stopped answering")
         time.sleep(10)
     print(f"glocal: {s}", flush=True)
     state, code = s.split("|")[:2]
-    if state not in ("COMPLETED", "FAILED"):  # cancelled, or out of the time or the memory asked for
-        raise NotTaken(f"the job ended as {state}")
     with tempfile.TemporaryDirectory() as back:
         got = gate(f"fetch {rid}")
         if got is None:
-            raise NotTaken("the results could not be fetched")
+            sys.exit("the results could not be fetched from glocal")
         got = subprocess.run(["zstd", "-dqc"], input=got, stdout=subprocess.PIPE, check=True).stdout
         subprocess.run(["tar", "-x", "--no-same-owner", "-C", back], input=got, check=True)
         subprocess.run(["cp", "-r", f"{back}/out/.", out], check=True)
@@ -138,24 +137,26 @@ def on_glocal(rid, ref, out, baseline, command):
 
 def here(rid, ref, out, baseline, command):
     ref += "-arm64" if platform.machine() == "aarch64" else "-x64"
-    end = time.time() + IMAGE_WAIT
-    while subprocess.run(["docker", "pull", ref]).returncode:
-        if time.time() > end:
-            sys.exit(f"no {ref}")
-        time.sleep(20)
-    mounts = ["-v", f"{os.path.abspath(out)}:/out"] + (["-v", f"{os.path.abspath(baseline)}:/baseline:ro"] if baseline else [])
+    wait_for(ref, lambda: None if subprocess.run(["docker", "pull", ref]).returncode else ref)
+    mounts = ["-v", f"{os.path.abspath(out)}:/out"]
+    if baseline:
+        mounts += ["-v", f"{os.path.abspath(baseline)}:/baseline:ro"]
     n = len(os.sched_getaffinity(0))
-    return subprocess.run(["docker", "run", "--rm", "--name", rid, "--cpus", str(n), "-u", f"{os.getuid()}:{os.getgid()}",
-                           "-e", "HOME=/tmp", *mounts, "-w", CHECKOUT, ref, *command(n)]).returncode
+    user = f"{os.getuid()}:{os.getgid()}"
+    return subprocess.run(["docker", "run", "--rm", "--name", rid, "--cpus", str(n), "-u", user, "-e", "HOME=/tmp",
+                           *mounts, "-w", CHECKOUT, ref, *command(n)]).returncode
 
 
 def stop(rid):
     subprocess.run(["docker", "rm", "-f", rid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if os.environ.get("GLOCAL_TARGET"):
+    if job := os.environ.get("GHR_GLOCAL_JOB"):
+        jobs = [job]
         if os.path.exists(jobfile(rid)):
             with open(jobfile(rid)) as f:
-                text(f"cancel {f.read()}")
-            os.remove(jobfile(rid))
+                jobs.append(f.read())
+        for job in jobs:
+            if "|" not in (text(f"status {job}") or ""):  # not ended
+                text(f"cancel {job}")
         text(f"clean {rid}")
 
 
@@ -164,15 +165,10 @@ def main():
         return stop(sys.argv[2])
     cut = sys.argv.index("--")
     rid, ref, out, *baseline = sys.argv[1:cut]
-    a = rid, ref, out, baseline[0] if baseline else None, lambda n: [w.replace("{cpus}", str(n)) for w in sys.argv[cut + 1:]]
     os.makedirs(out, exist_ok=True)
-    try:
-        code = on_glocal(*a)
-    except (NotTaken, OSError, subprocess.CalledProcessError, ValueError) as e:
-        print(f"glocal: {e}; running on {platform.node()}", flush=True)
-        stop(rid)
-        code = here(*a)
-    sys.exit(code)
+    run = on_glocal if os.environ.get("GHR_GLOCAL_JOB") else here
+    sys.exit(run(rid, ref, out, baseline[0] if baseline else None,
+                 lambda n: [w.replace("{cpus}", str(n)) for w in sys.argv[cut + 1:]]))
 
 
 if __name__ == "__main__":
