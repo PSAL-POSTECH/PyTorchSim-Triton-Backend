@@ -22,16 +22,28 @@ holds is bounded by what the unit is GUARANTEED to hold whatever the timing ("re
 a stateless guard: a push or pop whose elements are not 16 or 32 bits is a fault (sfu.hpp head(): supported()). A
 special function reads the FIFO and leaves it as it was (_special)."""
 
+from collections import namedtuple
+
 QUEUE, LATENCY = "tpu_sfu_queue_registers", "tpu_sfu_latency_cycles"
 WIDTH = "tpu_sfu_issue_width"       # instructions a cycle, one push of them at most
 EUP_POPS = "pytorchsim_tpu.eup_pops"   # lower_math.EUP_POPS
 
 
-def _amount(op, role, c):
-    # the registers an instruction moves are its register group (cp::group_size; sfu.hpp:95, 105-118)
-    if role == "push":
-        return {"registers": c.register_group(op.operands[0])}
-    return {"registers": -c.register_group(op.results[0])}
+# What a push or a pop states: the registers it moves, its register group (cp::group_size; sfu.hpp:95, 105-118), why the
+# unit does not take their elements, None when it does, and the pops that take a push's registers back.
+_Moved = namedtuple("_Moved", "group why pops")
+
+
+def _moved(op, c):
+    pop = len(op.results) > 0
+    value = op.results[0] if pop else op.operands[0]
+    # one pop takes one push's registers back, as the lowering pops them; or as many pops as the push states
+    return _Moved(c.register_group(value), _width_why(c, value, "pop" if pop else "push"),
+                  c.int_attr(op, EUP_POPS) if c.has_attr(op, EUP_POPS) else 1)
+
+
+def _amount(moved, role, c):
+    return {"registers": moved.group if role == "push" else -moved.group}
 
 
 def _resources(c, sizes):
@@ -53,11 +65,10 @@ def _resources(c, sizes):
     return {"registers": (2 * q, 0)}
 
 
-def _width(op, role, gs, c):
+def _width(moved, role, gs, c):
     """sfu_push and sfu_pop take f32 and bf16: sfu.hpp head() faults on any other SEW (supported()) in every state, so
     the guard keeps no state."""
-    value = op.operands[0] if role == "push" else op.results[0]
-    return gs, _width_why(c, value, role)
+    return gs, moved.why
 
 
 def _width_why(c, value, role):
@@ -159,16 +170,14 @@ def declare(g):
     from ..encoding import encoding
     from ..issue_slots import ARITHMETIC, POP
     start, step = unitkit.fifo(
-        _amount,
-        # one pop takes one push's registers back, as the lowering pops them; or as many pops as the push states
-        lambda op, c: c.int_attr(op, EUP_POPS) if c.has_attr(op, EUP_POPS) else 1,
+        _amount, lambda moved, c: moved.pops,
         # its last register enters c.registers cycles after its first (one a cycle), then the stages
-        lambda op, c: c.key(LATENCY) + c.register_group(op.operands[0]))
+        lambda moved, c: c.key(LATENCY) + moved.group)
     # the element width check beside the FIFO (unitkit.beside; a guard with no state)
     start, step = unitkit.beside(start, step, lambda c: (), _width)
 
     def step2(op, role, state, tok, c):
-        return _special(op, state, c) if role == "sync" else step(op, role, state, tok, c)
+        return _special(op, state, c) if role == "sync" else step(c.read(_moved, op), role, state, tok, c)
     # sfu_push: sf.vc.vv 3; sfu_pop: sf.vc.v.x 3 (to_vcix._eup_push / _eup_pop)
     push, pop = encoding("vcix.vv", 3), encoding("vcix.v.x", 3)
     ops = {"pytorchsim_tpu.eup.push": "push", "pytorchsim_tpu.eup.pop": "pop", push: "push", pop: "pop"}

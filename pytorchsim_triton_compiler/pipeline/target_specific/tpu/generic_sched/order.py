@@ -102,15 +102,18 @@ class Effects:
                                 # taken for one gone
         self.still = {}         # Sched.forms' number -> the Touch of an op of that form, when it states it touches nothing
         self.roots = {}         # buffer value -> its root, while `kept`
+        self.senders = {}       # function -> its ops that signal, while `kept`: ops move, and none is made or erased
 
     # ---- what an op touches --------------------------------------------------------------------
-    def touches(self, op, memo=None):
+    def touches(self, op, memo=None, form=None):
         """The Touch of `op`; a region op's is its own effects and those of every op under it, the buffers whole,
-        those allocated under it left out. `memo`: the linear forms read so far (ir_view._linear)."""
-        still = self.still.get(self.s.forms.get(op))
+        those allocated under it left out. `memo`: the linear forms read so far (ir_view._linear); `form`: the op's
+        number in Sched.forms, where the caller has it."""
+        form = self.s.forms.get(op) if form is None else form
+        still = self.still.get(form)
         if still is not None:
             return still
-        own = self.own(op, {} if memo is None else memo)
+        own = self.own(op, {} if memo is None else memo, form)
         if self.kept is not None and op not in self.kept:
             self.kept[op] = own.whole()
         if not len(op.regions):
@@ -124,22 +127,23 @@ class Effects:
 
     def whole(self, op):
         """own() of `op` with its buffers whole. It is shared: read it, do not change it."""
-        got = None if self.kept is None else self.still.get(self.s.forms.get(op)) or self.kept.get(op)
+        form = self.s.forms.get(op)
+        got = None if self.kept is None else self.still.get(form) or self.kept.get(op)
         if got is None:
-            got = self.own(op, None)
+            got = self.own(op, None, form)
             if self.kept is not None:
                 self.kept[op] = got
         return got
 
-    def own(self, op, memo):
-        """touches() of `op` without its regions. memo None: no range is read."""
+    def own(self, op, memo, form):
+        """touches() of `op`, whose number in Sched.forms is `form` (None: it has none), without its regions. memo None:
+        no range is read."""
         effects_list, is_buffer = self.effects_list, self.is_buffer
         t = Touch()
         stated = effects_list(op)
         declared = self.s.declared(op)
         if declared is None and stated == []:       # a value of its operands
             t.quiet = not len(op.regions) and all(is_buffer(r.type) for r in op.results)
-            form = self.s.forms.get(op)
             if form is not None and not len(op.regions):
                 self.still[form] = t
             return t
@@ -305,7 +309,12 @@ class Effects:
     def signalled(self, func):
         """{semaphore (None: not a constant): the accesses, whole, of every transfer on it in `func`}."""
         out = {}
-        for x in self.s.u.walk(func):
+        senders = self.senders.get(func)
+        if senders is None:
+            senders = [x for x in self.s.u.walk(func) if self.s.signals(x)]
+            if self.kept is not None:
+                self.senders[func] = senders
+        for _, x in sorted(zip(self.s.u.places_in_walk(senders), senders), key=lambda at: at[0]):
             for key, mem in self.whole(x).signals:
                 out.setdefault(key, []).extend(mem)
         return {k: list(dict.fromkeys(mem)) for k, mem in out.items()}
@@ -382,11 +391,12 @@ class Graph:
                 else "unit" if any(f[0] == UNIT and k is not None for f, k, _ in t.keyed) else "access")
 
 
-def graph(effects, ops, entry, unit_edges=None):
+def graph(effects, ops, entry, unit_edges=None, forms=None):
     """The Graph of a block's `ops`. entry: whether the block is its function's first (nothing is in flight before
     it; else every transfer of the function may be). unit_edges(i): the ops i stays behind by what its unit's Steps say
     beyond the cells, asked for each op in program order; None: the units' own order is left out (its caller walks
-    the state machines), what a unit's op does to anything else is not.
+    the state machines), what a unit's op does to anything else is not. forms: the ops' numbers in Sched.forms, where
+    the caller has them.
     Cost: each access meets only the accesses of its buffer and of those that may be the same memory, by position
     within one line of bytes; a write of a whole buffer stands for every access before it."""
     s = effects.s
@@ -398,6 +408,7 @@ def graph(effects, ops, entry, unit_edges=None):
     pending = {}            # semaphore -> [(transfer of the block or None, its accesses)] since its last wait
     outside = None if not entry else {}
     last_unknown, since, scalars = None, [], []
+    forms = [s.forms.get(op) for op in ops] if forms is None else forms
 
     def in_flight(key):
         """What a wait on `key` takes. Before the block's first wait on it, the transfers of other blocks and of the
@@ -424,7 +435,7 @@ def graph(effects, ops, entry, unit_edges=None):
         return partners[root]
 
     for i, op in enumerate(ops):
-        t = effects.touches(op, memo)
+        t = effects.touches(op, memo, forms[i])
         g.touch.append(t)
         reads = set(uses[i])
         g.reads.append(reads)
