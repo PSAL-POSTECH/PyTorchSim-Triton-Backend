@@ -1,7 +1,7 @@
 """schedule_unit_instructions: the order of every block's instructions, which llc keeps. The blocks that drive a unit
 are cleaned (repeats merged, accesses rebased, loop invariants hoisted) and the unit scheduler (generic_sched: each
 unit a declaration, one placement for all of them) unrolls the loops of a function that drives a unit and places every
-block of it. The reading of the IR here (_root, _access, _linear) is the scheduler's too
+block of it. The reading of the IR here (_root, _access_form) is the scheduler's too
 (generic_sched.ir_view)."""
 import functools
 import sys
@@ -344,16 +344,11 @@ def _access(op):
     """(buffer, indices, length, writes) of a one-dimensional vector transfer, length None where the access is not
     one run of the buffer's last dimension of a length the type says (a scalable vector's is its registers'); None for
     any other op."""
-    return _access_as(op, _access_form(op))
-
-
-def _access_as(op, form):
-    """_access(op), whose _access_form is `form`."""
+    form = _access_form(op)
     if form is None:
         return None
     base, rank, run, writes = form
-    operands = op.operands
-    return operands[base], [operands[base + 1 + d] for d in range(rank)], run, writes
+    return op.operands[base], [op.operands[base + 1 + d] for d in range(rank)], run, writes
 
 
 def _access_form(op):
