@@ -76,7 +76,7 @@ def facts(blocks, machine):
             i = known.get(told) or known.setdefault(told, _Instruction(*told))
             if i.unit:
                 of_unit[i.unit][b].append((len(out), i))
-            out.append((EVERY_CHAIN, (), 0, *UNTIMED))
+            out.append((EVERY_CHAIN, (), (), 0, *UNTIMED))
     for name, mine in of_unit.items():
         if not any(mine):
             continue
@@ -85,8 +85,9 @@ def facts(blocks, machine):
         for instructions, ways in zip(mine, _entered(unit, mine, [to for _, to in blocks], room, c)):
             walks = [_walk(unit, instructions, held, room, c)[0] for held in ways]
             for (number, i), walked in zip(instructions, zip(*walks)):
-                steps, behind = zip(*walked)
-                out[number] = (_chains(unit, i, steps, chains), sorted(set().union(*behind)), _slots(unit, i),
+                steps, behind, takes = zip(*walked)
+                out[number] = (_chains(unit, i, steps, chains), sorted(set().union(*behind)),
+                               sorted(set().union(*takes)), _slots(unit, i),
                                *(_times(unit, i, steps[0], parts, c) if steps[0] else UNTIMED))
     return out
 
@@ -118,12 +119,13 @@ def _entered(unit, blocks, successors, room, c):
 
 
 def _walk(unit, instructions, held, room, c):
-    """([(its Step, the numbers of those it stays behind)] of a block's instructions, each (its number, _Instruction),
-    what `unit` holds behind them): its state and {a resource: the amount}, `held` in front of them. None, for a Step
-    too: it is not known, from the first instruction on that the unit does not take."""
+    """([(its Step, the numbers of those it stays behind, of the pushes among them whose data it takes)] of a block's
+    instructions, each (its number, _Instruction), what `unit` holds behind them): its state and {a resource: the
+    amount}, `held` in front of them. None, for a Step too: it is not known, from the first instruction on that the
+    unit does not take."""
     out, pops = [], {r: [] for r in room}
     for number, i in instructions:
-        step, behind = None, []
+        step, behind, takes = None, [], []
         if held:
             try:
                 step = unit["step"](i, i.role, held[0], number if i.role == "push" else None, c)
@@ -136,12 +138,13 @@ def _walk(unit, instructions, held, room, c):
             held = step and (step["state"], amounts)
         if step:
             behind = [push for push, _, _ in step.get("src", ()) if push is not None]
+            takes = [push for push, _, share in step.get("src", ()) if push is not None and share]
             for r, by in changes.items():
                 if by > 0:
                     behind += _makes_room(pops[r], amounts[r], room[r])
                 elif by < 0:
                     pops[r].append((number, -by))
-        out.append((step, behind))
+        out.append((step, behind, takes))
     return out, held
 
 

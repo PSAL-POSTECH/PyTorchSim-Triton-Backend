@@ -138,7 +138,7 @@ int RunClock::does(const RunInstruction &i) const {
   if (!i.unit)
     return at;
   for (auto [from, when] : data)
-    if (has(i.unit->behind, from))
+    if (has(i.unit->takes, from))
       at = std::max(at, when);
   for (const UnitHold &h : i.unit->holds)
     at = std::max(at, (int)parts[h.part] - h.ahead);
@@ -269,7 +269,7 @@ bool staysBehind(const RunInstruction &later, const RunInstruction &earlier) {
 
 // The cycles `later`, which stays behind `earlier`, goes after it at the least.
 int apart(const RunInstruction &later, const RunInstruction &earlier) {
-  if (later.unit && earlier.unit && has(later.unit->behind, earlier.of->unitInstruction))
+  if (later.unit && earlier.unit && has(later.unit->takes, earlier.of->unitInstruction))
     return earlier.unit->delay;
   return share(earlier.of->defs, later.of->uses) ? earlier.latency : 0;
 }

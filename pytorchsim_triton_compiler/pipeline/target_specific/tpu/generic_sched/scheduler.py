@@ -354,15 +354,6 @@ UNIT_OPTIONAL["state_faults"] = (
     "came before it -- an operand staged, a setting made). Absent or False: a push the starting state refuses is "
     "refused in every state, and check_declared reports it as such before any scheduling. Either way verify() "
     "walks every op from the state the code gives it")
-UNIT_OPTIONAL["forgotten"] = (
-    "f(state, c) -> {resource: amount}: of what the unit holds in `state`, the part its model throws away before "
-    "any later op can read it (results that the next op of the unit discards unread). The exit check asks each "
-    "resource to be back to that amount instead of nothing: a function may end holding only what is forgotten. "
-    "It rests on two facts, both the declaration's and both checked offline against the C++ model "
-    "(a state whose holdings are all forgotten behaves as `start` for every op sequence the declaration "
-    "accepts from `start`): every function's walk starts from `start`, and the forgotten part is unobservable "
-    "from there on. Absent: nothing is forgotten (every holding must be taken by a pop). Unlike results_may_stay "
-    "it excuses only what the state says is forgotten, not any holding")
 UNIT_OPTIONAL["rates"] = (
     "f(c) -> {name: capacity a cycle}: the unit's RATES (capacity.py) -- a port, a bus, an issue width, the bytes "
     "an output gives a cycle -- in whatever measure the Steps' `use` counts. The ops of one cycle share a rate's "
@@ -396,7 +387,7 @@ UNIT_OPTIONAL["instance"] = (
     "f(op, c) -> which of several identical units behind one declaration a push, pop or sync is for, when none reads "
     "or changes another's state: the cells are each instance's own, so the ops of two instances keep no order between "
     "them, and one is issued while the other's result is awaited. Absent: one unit")
-_OPTIONAL_DEFAULT = {"results_may_stay": False, "state_faults": False, "forgotten": None, "rates": None,
+_OPTIONAL_DEFAULT = {"results_may_stay": False, "state_faults": False, "rates": None,
                      "ordering": None, "cells": None, "slots": {}, "starts": None, "instance": None}
 
 # What a Step (the value of a unit's "step") may state; a key it leaves out takes the default here.
@@ -424,7 +415,8 @@ STEP_KEYS = {
              "`port` is the case of a rate of capacity one: the op holds the port that many cycles",
     "parts": "a push: the parts of its data a pop's src names (the share of each is counted apart)",
     "src":   "a pop: [(tok, part, share)] -- the pushes whose data it takes and the share of each; [] when what it "
-             "takes is out of the unit already (it waits for no push). Its producer is the latest such push",
+             "takes is out of the unit already (it waits for no push). It stays behind each of them; its producer, "
+             "whose delay it waits for, is the latest with a share: one of share 0 is an order alone",
     "takes": "a pop: entries of the unpaired clock's ready FIFO it waits for",
     "limit": "{resource: the most the unit may hold of it when the op is issued}: an op behind it that adds to the "
              "resource stays behind it (one moved ahead could take the unit past the limit, with no pop of the block "
@@ -1869,7 +1861,7 @@ class Sched:
         for f in [o for o in u.walk(module.operation) if o.name == "func.func"]:
             for block in f.regions[0].blocks:
                 walk_block(block)
-            left = self.left_at_exit(held, f, states)
+            left = self.left_at_exit(held, f)
             if left:
                 bad.append(left)
         if record is not None:
@@ -1902,29 +1894,19 @@ class Sched:
                 for j, x in in_flight_conflicts(self.effects, g, sorted(range(len(ops)), key=at.__getitem__))]
         return out
 
-    def left_at_exit(self, held, f, states=None):
+    def left_at_exit(self, held, f):
         """Why the walk leaves a unit holding something at the exit of function `f`, or None: what each unit holds
         (`held`, the sum of every Step's delta over the walk) must be back to nothing, unless the unit's declaration
         says its results may stay (results_may_stay). A push whose results no pop ever takes leaves them in the unit
-        (and on the next kernel's way); the rule reads only the declarations, the same for every unit.
-        `states` (unit -> its state at the exit): a unit that declares "forgotten" must be back to exactly the
-        part its exit state forgets (what no later op can read), not to nothing."""
-        states = states or {}
-        dead = {}
-        for u_, st_ in states.items():
-            fg = UNITS[u_].get("forgotten")
-            if fg:
-                for h_, v_ in (fg(st_, self.ctx) or {}).items():
-                    dead[(u_, h_)] = v_
-        over = ((k, held.get(k, 0) - dead.get(k, 0)) for k in set(held) | set(dead))
-        left = sorted((k, v) for k, v in over if abs(v) > 1e-9 and not UNITS[k[0]]["results_may_stay"])
+        (and on the next kernel's way); the rule reads only the declarations, the same for every unit."""
+        left = sorted((k, v) for k, v in held.items() if abs(v) > 1e-9 and not UNITS[k[0]]["results_may_stay"])
         if not left:
             return None
         name = f.attributes["sym_name"] if "sym_name" in f.attributes else "?"
         return Problem(Problem.LEFT_AT_EXIT,
                        "unit %s is left holding %s at the exit of function %s (it started with nothing): a push whose "
                        "results no pop takes, or a pop of what no push gave (the unit's declaration does not say "
-                       "results_may_stay, and its exit state does not forget it)"
+                       "results_may_stay)"
                        % (left[0][0][0], ", ".join("%s of %s" % (v, self.label(*k)) for k, v in left), name))
 
     def binds_differ(self, want, got):
@@ -2120,7 +2102,8 @@ class Sched:
     def unit_edges(self, ops, role, steps, producer_of):
         """f(i): the ops of the block that op i stays behind by what its unit's Steps (`steps`, program order's) say
         beyond the cells; asked for each of `ops` in program order (order.graph):
-          a pop     the last push it takes from (`producer_of`: with the cells' order it is behind every one);
+          a pop     the last push it takes from (`producer_of`) and the last its src names: with the cells' order it
+                    is behind every one;
           an op that adds to a resource     the unit's ops before it whose Step limits the resource;
           an op that holds a port of its unit (its Step's interval)     the unit's last op of its role that holds it.
                     The cells already order the two, through ops of other ports, which wait for nothing: the wait is
@@ -2141,6 +2124,7 @@ class Sched:
                 limits[(r[0], res)] = [(j, c_) for j, c_ in before if not c_ & mine] + [(i, mine)]
             if i in producer_of:
                 out.append(producer_of[i])
+            out += sorted({t_ for t_, _, _ in step["src"] if t_ is not None})[-1:]
             if step["interval"]:
                 key = (r[0], r[1], step["port"])
                 if key in ports:
@@ -2166,7 +2150,7 @@ class Sched:
         program order, from each state the block is entered with (`walks`: program_order's Steps of each); the Steps of
         the pops say whose data they take (src). Loops of the block are walked by their trips: what their pops
         take of the block's pushes is no pop of the block's. Returns
-          producer_of  pop -> the LAST of the block's pushes it takes from (over every entry state): with the
+          producer_of  pop -> the LAST of the block's pushes it takes a share from (over every entry state): with the
                        pushes kept in order, the pop is behind every push it takes from once it is behind this one
           pops_of      push -> how many pops it is the producer of (they can go once its result is ready)
           unpopped     push -> the share of its data no pop of the block takes (over its parts, the largest; over
@@ -2193,7 +2177,7 @@ class Sched:
                 for t_, part, share in stp["src"]:
                     if t_ is not None:
                         taken[(t_, part)] = taken.get((t_, part), 0) + share
-                        last = t_ if last is None or t_ > last else last
+                        last = t_ if share and (last is None or t_ > last) else last
                 if last is not None and (i not in producer_of or last > producer_of[i]):
                     producer_of[i] = last
             here = {}

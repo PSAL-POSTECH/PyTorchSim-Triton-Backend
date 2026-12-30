@@ -17,7 +17,7 @@ from .lower_in_bank import lower_in_bank
 from .units import lane_number
 from .xlu import (
     MAPPED, OUTPUT_KEY, QUEUE_KEY, UNITS_KEY, XLU_GATHER, XLU_PERMUTE, build_pop_rows, build_push_rows, build_row_loop,
-    build_tiles, crossing_vector, crossing_words, crossings_of, element_from_words,
+    build_tiles, crossing_vector, crossing_width, crossing_words, crossings_of, element_from_words,
     exchanges_ahead, lane_runs, output_entries, permute_runs, refuse, register_bits, round_rows, row_at,
     tile_row)
 
@@ -281,8 +281,7 @@ def _copy_first_lane_round(bank, lane_round, lane_rounds, elt, vlen):
 
 
 def _exchanges(n, crossings, units, ahead, push, pop, loop=True):
-    """A move's `n` tiles, one word of the element after another, each word's by push(i, unit, h) and pop(tiles, h).
-    `ahead` is 1 where a tile's pops leave some of its result, a slot a lane: the push after a pop forgets the rest."""
+    """A move's `n` tiles, one word of the element after another, each word's by push(i, unit, h) and pop(tiles, h)."""
     for h in range(crossings):
         build_tiles(n, units, ahead, lambda i, unit: push(i, unit, h), lambda tiles: pop(tiles, h), loop)
 
@@ -674,7 +673,8 @@ def _get_sweeps(plan):
 
 def _xlu_row_passes(move, lanes, vlen, mode, passes, units=1, ahead=1):
     """A tile a pass and word of the element: the pass's rows pushed and the lanes' popped, a register each;
-    the passes in a loop where each is the one before it a step on."""
+    the passes in a loop where each is the one before it a step on. The XLU keeps the slots no pop takes for its next
+    pops, and an exchange makes one a lane: those past a pass's rows are popped unread."""
     from mlir.dialects import arith
     src, dst = move.operands[0], move.operands[1]
     elt = ir.MemRefType(src.type).element_type
@@ -683,7 +683,7 @@ def _xlu_row_passes(move, lanes, vlen, mode, passes, units=1, ahead=1):
     if not crossings:
         return refuse(mode, move, why)
     i64 = ir.IntegerType.get_signless(64)
-    per_reg = vlen // register_bits(elt)
+    per_reg, a_pop = vlen // register_bits(elt), vlen // crossing_width(bits)
     first, step = passes[0], [b - a for a, b in zip(passes[0], passes[1 % len(passes)])]
     if any((p[1], *p[3:]) != (first[1], *first[3:]) for p in passes):
         return refuse(mode, move, "its passes differ in their steps or their rows")
@@ -712,4 +712,8 @@ def _xlu_row_passes(move, lanes, vlen, mode, passes, units=1, ahead=1):
             by, wide = first[3], first[5]
             build_pop_rows(dst_bank, [(pass_of(i)[2], unit) for i, unit in tiles], by, wide, *register(wide),
                            h, bits, crossings, lambda t, n, unit: _pop(t, n, mode, unit), pad)
-        _exchanges(len(passes), crossings, units, ahead if first[5] == lanes else 1, push, pop, even)
+            for at in range(wide, lanes, a_pop):
+                n = min(a_pop, lanes - at)
+                for _, unit in tiles:
+                    _pop(crossing_vector(n, bits), arith.ConstantOp(i64, a64(n)).result, mode, unit)
+        _exchanges(len(passes), crossings, units, ahead, push, pop, even)

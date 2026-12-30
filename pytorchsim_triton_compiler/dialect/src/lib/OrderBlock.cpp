@@ -588,8 +588,8 @@ struct Graph {
 //
 // The reference's FIFO-room hazard: 'a push that would overflow goes after the pop that frees the entry' [N 2 edge 3: that
 // it is made while the graph is built is I; question A3]. It is exact when a unit's adders keep their order and its takers
-// theirs (the chains) AND the amounts do not depend on how the two interleave. A unit whose amounts do (a push that forgets
-// what a pop did not take) is held to its budget by the caller's walk of the produced order, not by these edges.
+// theirs (the chains) AND the amounts do not depend on how the two interleave. A unit whose amounts do is
+// held to its budget by the caller's walk of the produced order, not by these edges.
 int addCapacityEdges(const BlockModel &m, Graph &g) {
   struct Of {
     std::vector<std::pair<int, Amount>> adds, takes;

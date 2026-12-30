@@ -1,6 +1,6 @@
 """x[4, 32, 64] int32 summed over its first axis, then read whole by every lane: s[None] * w[:, :, None], summed twice.
-The read gathers s one of its 64 values a trip, and a gather makes 128 slots where the trip pops 32: the push of every
-trip but the first forgets 96. Breaks if the scheduler refuses a loop entered with the units in more than one state."""
+The read gathers s one of its 64 values a trip, and a gather makes 128 slots where the trip needs 32: the XLU keeps the
+other 96 for its next pops. Breaks if a trip leaves them there, and the next reads them for its own."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 R, C, D, Y = 4, 32, 64, 128
