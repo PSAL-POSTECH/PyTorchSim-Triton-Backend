@@ -5,8 +5,8 @@ it in .spad, and an access whose range is not static is counted unknown, never r
 from collections import namedtuple
 
 from ...dialect.pytorchsim import StridedLoadOp, StridedStoreOp, effects_on, ops_named, ops_that, view_root
-from ...support.bank_layout import in_scratchpad, is_uniform_shape, lane_size, need_per_lane
-from ...support.ir_utils import elem_bytes, funcs, op_of, producer, strides_and_offset
+from ...support.bank_layout import in_scratchpad, is_a_scratchpad_alloc, is_uniform_shape, lane_size, need_per_lane
+from ...support.ir_utils import elem_bytes, funcs, producer, strides_and_offset
 from ...support.descriptor import sram_footprints
 from ...support.liveness import interval, known_of
 from ...support.passes import pass_name
@@ -84,13 +84,6 @@ def _footprints(op, vectorlane, interval_of):
         return [(v, None) for v in op.operands if in_scratchpad(v.type)]
 
 
-def _is_allocated(root):
-    from mlir.ir import BlockArgument
-    if isinstance(root, BlockArgument):
-        return False
-    return in_scratchpad(root.type) and "allocate" in effects_on(op_of(root.owner), root)
-
-
 def _elem(v):
     from mlir.ir import MemRefType
     return MemRefType(v.type).element_type
@@ -103,7 +96,7 @@ def _slot_bytes(root, vectorlane, arguments):
     mt = MemRefType(root.type)
     if slot_of(root) in arguments:
         return arguments[slot_of(root)].rows_per_lane * elem_bytes(mt.element_type)
-    if not _is_allocated(root):
+    if not is_a_scratchpad_alloc(root):
         return None
     numel = 1
     for d in mt.shape:

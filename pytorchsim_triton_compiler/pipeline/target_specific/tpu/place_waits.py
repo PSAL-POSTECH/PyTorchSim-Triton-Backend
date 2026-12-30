@@ -12,6 +12,7 @@ from collections import namedtuple
 
 from ....contract import machine
 from ....dialect import pytorchsim
+from ....support.bank_layout import allocate_in, is_a_scratchpad_alloc
 from ....support.descriptor import read_subview
 from ....support.ir_utils import elem_bytes, get_op_in_block, is_memref, loop_bounds, name_of, op_of
 from ....support.ir_utils import reads_through_this_operand, trip_count, walk, writes_through_this_operand
@@ -25,7 +26,8 @@ _Use = namedtuple("_Use", "at op buffer reads writes")    # an op's place in pro
 
 def run(module, **_):
     """Each transfer's semaphore, and its wait where the tile is first needed, or before the function returns where
-    nothing needs it, naming the buffers the transfer touches."""
+    nothing needs it, naming the buffers the transfer touches; one allocated in a block the wait stands outside of is
+    allocated in the wait's, as the transfer is in flight past the end of its own."""
     from mlir.dialects import arith
     from mlir.ir import IndexType, InsertionPoint, IntegerAttr
     uses, transfers, anchors, carried = _get_needs(module)
@@ -56,6 +58,9 @@ def run(module, **_):
             waits = [_place_wait(op, anchor)]
         for where, trips in waits:
             if trips:
+                for buffer in pytorchsim.transfer_buffers(tx):
+                    if is_a_scratchpad_alloc(buffer) and not _is_inside(where, op_of(buffer.owner).parent):
+                        allocate_in(buffer, op_of(where).block)
                 num = index(moved * trips)
                 with InsertionPoint(where):
                     pytorchsim.WaitOp(slot_v, num, pytorchsim.transfer_buffers(tx))

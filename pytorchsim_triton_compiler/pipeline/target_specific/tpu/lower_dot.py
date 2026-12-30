@@ -19,7 +19,7 @@ from .legalize_float_types import FP8_OPERAND_ATTRS  # noqa: E402
 from .pytorchsim_tpu import (  # noqa: E402
     MiscPackOp, MiscUnpackHiOp, MiscUnpackLoOp, MxuMatmulOp, MxuPopOp, MxuPrepMskOp, MxuPrepOp, MxuPushOp,
     MxuPushXposeOp)
-from ....support.bank_layout import bank_layout, bank_view  # noqa: E402
+from ....support.bank_layout import allocate_in, bank_layout, bank_view, is_a_scratchpad_alloc  # noqa: E402
 from ....support.ir_utils import array_kind, build_trip_loop, const_index, elem_bits, transfer_read, transfer_write, zero_of
 from ....support.vcix import bitcast, i64 as a64  # noqa: E402
 from ....support.passes import pass_name  # noqa: E402
@@ -228,7 +228,7 @@ def _peel_k_loops(module):
     before the loop and one after it. The first takes a C its fill proves zero as it is, and the
     fill goes; the last has the cast after the loop as its epilogue, run at its pops; and the K
     offset of each is a constant, so how far its operands' data reaches is known (_live_tiles).
-    The trips between stay a loop."""
+    The trips between stay a loop. Each buffer allocated under the loop stays one: its alloc goes ahead of them all."""
     from mlir.dialects import arith
     from ....support.ir_utils import loop_bounds, trip_count, walk
     loops = [o for o in walk(module.operation) if o.name == "scf.for"
@@ -240,6 +240,8 @@ def _peel_k_loops(module):
         lb, _, step = loop_bounds(loop)
         ops = [o.operation for o in loop.block.operations]
         after = ops[next(k for k, o in enumerate(ops) if o == loop.operation) + 1]
+        for buffer in [r for o in walk(loop) for r in o.results if is_a_scratchpad_alloc(r)]:
+            allocate_in(buffer, loop.block)
         _clone_trip(loop, lb, ir.InsertionPoint(loop))
         _clone_trip(loop, lb + (trips - 1) * step, ir.InsertionPoint(after))
         if trips == 2:
@@ -339,9 +341,11 @@ def _ends_in_bf16_cast(epi):
 def _read_after(op, buf, skip, zeroed):
     """Whether an op after `op` -- later in its block, then in each block around it, a loop around
     it too (its next trip) -- reads `buf`'s buffer, `skip` (an op, with what it holds) aside, and the
-    dots `zeroed`, which add to a zero that is filled in ahead of each."""
-    from ....support.ir_utils import reads_through_this_operand, walk
+    dots `zeroed`, which add to a zero that is filled in ahead of each. Nothing does past the end of the block
+    that allocates it."""
+    from ....support.ir_utils import producer, reads_through_this_operand, walk
     root = mxu.buffer_root(buf)
+    scope = producer(root).block if isinstance(root, ir.Value) and is_a_scratchpad_alloc(root) else None
 
     def reads(o):
         for x in [o] + [y for y in walk(o) if y != o]:
@@ -358,6 +362,8 @@ def _read_after(op, buf, skip, zeroed):
         at = next(i for i, x in enumerate(ops) if x == o)
         if any(reads(x) for x in ops[at + 1:]):
             return True
+        if o.block == scope:
+            return False
         o = mxu._parent(o)
         o = o.operation if o is not None and hasattr(o, "operation") else o
         if o is not None and o.name in ("scf.for", "scf.while", "affine.for") and reads(o):
@@ -506,7 +512,6 @@ def _prepare(op, lanes, vlen, popped, queue, facts, regs, arrays=1, hoisted=(), 
     (fmt, pack, elt), (fmt_b, pack_b, b_elt) = _operand(op, 0), _operand(op, 1)
     M, N, K = mm.get_mnk(op)
     _refuse_formats(op, acc_elt)
-    mm.refuse_accumulator_in_its_loop(op)
     words = vlen // 32
     rows = words * pack
     _refuse(op, M, K, rows, pack, queue, elt, acc_elt)
