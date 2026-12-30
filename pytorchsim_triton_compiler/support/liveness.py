@@ -36,6 +36,12 @@ def highest(form, known):
     return None if None in sides else max(sides)
 
 
+def lowest(form, known):
+    """The least `form` can be, or None: what highest() says of it with its sign turned."""
+    most = highest(add_linear(({}, 0), form, -1), known)
+    return None if most is None else -most
+
+
 def _height(v, heights):
     """The most ops on a way from `v` back through what makes it: more than that of any value it is made from."""
     if v not in heights:
