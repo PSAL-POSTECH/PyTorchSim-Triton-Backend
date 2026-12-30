@@ -50,5 +50,5 @@ SPEC = KernelSpec(
     constexprs={"N": N, "R": R, "C": C},
     args=[Arg("x", IN, "float32", (N, R, C)), Arg("o", OUT, "float32", (N, R))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=1e-3, atol=1e-3,
-    expect_ir={"2-target-independent.mlir": {"pytorchsim.distributed_reduction": 8}},
+    expect_ir={"2-target-independent.mlir": {"pytorchsim.distributed_reduction": 4, "pytorchsim.convert_layout": 8}},
 )

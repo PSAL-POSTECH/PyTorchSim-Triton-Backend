@@ -713,11 +713,11 @@ Attribute reduceAcrossRows(Attribute enc, RankedTensorType t, int axis, unsigned
 // A reduce the lanes fold (foldsAcrossLanes) keeps its axis on the lanes when every lane rides it, in its
 // input's layout (an axis longer than the lanes is split by splitLaneReduce first); any other reduce takes
 // the axis off the lanes. As XLA lays the operand of a reduce, the lanes take its innermost dim in memory where a load
-// says which that is.
+// says which that is; rows that fill the lanes are then transposed onto them, but for a result every lane reads.
 void anchorReduce(ReduceOp red, unsigned lanes, unsigned groupBits,
                   const ::pytorchsim::CrossLaneFolds &unit) {
   int innermost = -1;
-  bool across = false;
+  bool across = false, transposed = false;
   // Rows that leave lanes idle, for a reduce the lanes do not fold: its axis goes onto the lanes all
   // the same, each lane reduces what it holds of the axis first, and only the lanes' partials leave
   // them -- a few rows of the whole axis would otherwise sit in a few lanes, or one.
@@ -732,10 +732,13 @@ void anchorReduce(ReduceOp red, unsigned lanes, unsigned groupBits,
     if (t.getShape()[axis] != 1)
       innermost = innermostMemoryDim(red.getOperand(0));
     across = innermost == axis && foldsAcrossLanes(red, unit);
+    int row = rank - 1 - (axis == rank - 1);
+    transposed = across && rank > 1 && t.getShape()[row] >= int64_t(lanes) &&
+                 !reaches(red.getResult().front(), [](Operation *op) { return isa<BroadcastOp>(op); });
     if (across)
       pinYields(red.getOperand(0), onLanes);
     bool idle = !foldsAcrossLanes(red, unit) && rows < int64_t(lanes) && t.getShape()[axis] > int64_t(lanes);
-    splitLaneReduce(red, lanes, idle ? onLanes : Attribute());
+    splitLaneReduce(red, lanes, transposed || idle ? onLanes : Attribute());
   }
   auto t = cast<RankedTensorType>(red.getOperand(0).getType());
   int rank = t.getRank(), axis = red.getAxis();
@@ -764,6 +767,13 @@ void anchorReduce(ReduceOp red, unsigned lanes, unsigned groupBits,
     enc = axisOnLanes(red.getContext(), rank, axis, lanes);
     on = {axis};
     keep = true;
+    if (transposed) {
+      int row = rank - 1 - (axis == rank - 1);
+      OpBuilder b(red);
+      red->setOperand(0, pin(b, red.getLoc(), red.getOperand(0), enc));
+      enc = axisOnLanes(red.getContext(), rank, row, lanes);
+      on = {row};
+    }
   }
   bool moves = innermost >= 0 && innermost != axis && !(on.size() == 1 && on[0] == innermost);
   if (!keep && !moves && foldsAcrossLanes(red, unit)) {
