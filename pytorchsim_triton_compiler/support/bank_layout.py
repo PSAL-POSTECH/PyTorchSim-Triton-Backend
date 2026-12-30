@@ -3,7 +3,8 @@
 import functools
 
 from ..dialect.pytorchsim import BankViewOp, effects_on, is_bank_view, ops_that, view_root
-from .ir_utils import int_array, is_get_global, is_global, is_view, name_of, op_of, strides_and_offset, view_source
+from .ir_utils import (
+    int_array, is_get_global, is_global, is_view, name_of, op_of, producer, strides_and_offset, view_source)
 
 SPAD_SPACE = 1
 
@@ -102,7 +103,7 @@ def bank_offset(value):
 
 def bank_cast(value, offset, shape, strides):
     """`value` retyped to `(offset, shape, strides)` by a pytorchsim.bank_view, made ONCE
-    beside a buffer the whole function can see; the result type is all the view states."""
+    beside a scratchpad alloc or a buffer the whole function can see; the result type is all the view states."""
     from mlir.ir import InsertionPoint, MemRefType, StridedLayoutAttr
     mt = MemRefType(value.type)
     shape, strides = list(shape), list(strides)
@@ -114,7 +115,8 @@ def bank_cast(value, offset, shape, strides):
         return Operation.create(BankViewOp.OPERATION_NAME, results=[ty], operands=[value]).results[0]
 
     owner = op_of(getattr(value, "owner", None))
-    if name_of(getattr(getattr(owner, "operation", None), "parent", None)) != "func.func":
+    if name_of(getattr(getattr(owner, "operation", None), "parent", None)) != "func.func" \
+            and not is_a_scratchpad_alloc(value):
         return mint()
     got = _cast_beside(owner, value, ty)
     if got is None:
@@ -160,6 +162,14 @@ def build_a_scratchpad_alloc(func, shape, elem):
         return memref.AllocOp(ty, [], []).result
 
 
+def allocate_in(buffer, block):
+    """The scratchpad alloc of `buffer` moved to the head of `block`, which holds the block it stood in: all that runs
+    between the two then has one buffer."""
+    op, first = op_of(buffer.owner), op_of(block.operations[0])
+    if op != first:
+        op.move_before(first)
+
+
 def scratchpad_lives_left(module):
     """Every op under `module` that allocates or frees a scratchpad buffer (its effects, never its
     name): what finalize-memref-to-llvm would turn into a malloc or a free."""
@@ -185,15 +195,14 @@ def in_scratchpad(ty):
 
 
 def is_a_scratchpad_buffer(v):
-    """Is `v` a buffer itself, not a view of one: what a memref.get_global names, or a scratchpad
-    memref the op making it states it allocates (its effects, never its name)?"""
-    from mlir.ir import BlockArgument
-    if v is None or isinstance(v, BlockArgument):
-        return False
-    o = op_of(v.owner)
-    if is_get_global(o):
-        return True
-    return in_scratchpad(v.type) and "allocate" in effects_on(o, v)
+    """Is `v` a buffer itself, not a view of one: what a memref.get_global names, or a scratchpad alloc's?"""
+    return v is not None and (is_get_global(producer(v)) or is_a_scratchpad_alloc(v))
+
+
+def is_a_scratchpad_alloc(v):
+    """Is `v` a scratchpad memref the op making it states it allocates (its effects, never its name)?"""
+    o = producer(v)
+    return o is not None and in_scratchpad(v.type) and "allocate" in effects_on(o, v)
 
 
 def lanes_of_a_buffer(op):
