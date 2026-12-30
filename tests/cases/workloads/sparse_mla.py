@@ -2,10 +2,10 @@
 sparse_mla.py, _attention_kernel): every query token attends to the K latent entries gathered for it, whose 8-bit floats
 take a scale for every 64 of them, and goes on with the softmax state (max, sum, accumulator) the sliding window left.
 
-One program of four tokens at the kernel's own sizes: 64 heads, 512 entries of 448 + 64 dims. The entries are in DRAM
-and everything else in the scratchpad, where the TPU has them in a call of 64 tokens: the counts and the token range are
-read by scalar instructions. One token attends to all of its entries, one to a part of them, one to one, and one to
-none.
+One program of four tokens at the kernel's own sizes: 64 heads, 512 entries of 448 + 64 dims. The entries' codes are in
+DRAM and everything else in the scratchpad, where the TPU has them in the first call of a long prefill: the counts and
+the token range are read by scalar instructions, and an entry's last 64 dims lie on lanes 0 to 63, not on those after
+its first 448. One token attends to all of its entries, one to a part of them, one to one, and one to none.
 
 torch equivalent: s = q @ kv.T * scale over the first n entries; m2 = max(m, s.max(-1)); p = exp(s - m2); e = exp(m - m2);
 o = (e * acc + p @ kv) / (e * l + p.sum(-1) + exp(sink - m2))."""
@@ -62,9 +62,9 @@ def kernel():
         r8, rw = tl.arange(0, 8), tl.arange(0, RW)
         row = ((r0 + rb).to(tl.int64)[:, None] * K + rk[None, :])[:, :, None]
         head = ((t0 + rb)[:, None] * H + rh[None, :])[:, :, None]
-        batch = (tl.load(nope_ptr + row * NW + rd[None, None, :]), tl.load(nope_ptr + row * NW + DN + r8[None, None, :]),
-                 tl.load(rope_ptr + row * RW + ((rw + RW - DN % RW) % RW)[None, None, :]),
-                 tl.load(q_ptr + head * D + rd[None, None, :]), tl.load(acc_ptr + head * D + rd[None, None, :]))
+        batch = (tl.load(q_ptr + head * D + rd[None, None, :]), tl.load(acc_ptr + head * D + rd[None, None, :]),
+                 tl.load(nope_ptr + row * NW + rd[None, None, :]), tl.load(nope_ptr + row * NW + DN + r8[None, None, :]),
+                 tl.load(rope_ptr + row * RW + ((rw + RW - DN % RW) % RW)[None, None, :]))
         # each cut into its tokens' tiles: the columns over the lanes, a lane's rows one column after another and the token
         # outermost, so that a cut moves nothing
         of = ()
@@ -74,14 +74,14 @@ def kernel():
                 halves = ()
                 for i in tl.static_range(1 << s):
                     if s + 1 < LB:
-                        if x == 1 or x == 2:
+                        if x > 2:
                             y = tl.permute(tl.reshape(cut[i], (2, B >> (s + 1), K, batch[x].shape[2])), (1, 2, 3, 0))
                             a, z = tl.split(layout_constraint(y, lane_layout((2, 1, 0, 3))))
                         else:
                             y = tl.permute(tl.reshape(cut[i], (2, B >> (s + 1), batch[x].shape[1], D // LANES, LANES)), (1, 2, 3, 4, 0))
                             a, z = tl.split(layout_constraint(y, lane_layout((3, 1, 2, 0, 4))))
                     else:
-                        if x == 1 or x == 2:
+                        if x > 2:
                             y = tl.permute(tl.reshape(cut[i], (2, K, batch[x].shape[2])), (1, 2, 0))
                             a, z = tl.split(layout_constraint(y, lane_layout((1, 0, 2))))
                         else:
@@ -93,7 +93,7 @@ def kernel():
             for i in tl.static_range(B):
                 tiles = tiles + (tl.reshape(cut[i], (batch[x].shape[1], batch[x].shape[2])),)
             of = of + (tiles,)
-        codes, e8s, ropes, qs, accs = of
+        qs, accs, codes, e8s, ropes = of
         sinks = tl.load(sink_ptr + rh)
         expand = (r8[:, None] == (rd // 64)[None, :]).to(tl.bfloat16)
         ps, kvs, es, ls, outs = (), (), (), (), ()
@@ -152,7 +152,7 @@ SPEC = KernelSpec(
     constexprs=CONSTEXPRS,
     args=[Arg("q", IN, "bfloat16", (B, H, D), SCRATCHPAD), Arg("acc", IN, "bfloat16", (B, H, D), SCRATCHPAD),
           Arg("l", IN, "float32", (B, LANES), SCRATCHPAD), Arg("m", IN, "float32", (B, LANES), SCRATCHPAD),
-          Arg("nope", IN, "uint8", (B, K, NW)), Arg("rope", IN, "bfloat16", (B, K, RW)),
+          Arg("nope", IN, "uint8", (B, K, NW)), Arg("rope", IN, "bfloat16", (B, K, RW), SCRATCHPAD),
           Arg("sink", IN, "float32", (H,), SCRATCHPAD), Arg("cnt", IN, "int32", (B,), SCRATCHPAD),
           Arg("seq", IN, "int32", (2,), SCRATCHPAD), Arg("o", OUT, "bfloat16", (B, H, D), SCRATCHPAD)],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=0.0, atol=2.0 ** -6, expect="pass")
