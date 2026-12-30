@@ -1,15 +1,16 @@
 name: images
 
-# Five images, on every push and pull request -- setup/Dockerfile's stages on the Coprocessor environment image:
+# Four images and the one they stand on, on every push and pull request -- setup/Dockerfile's stages on the Coprocessor environment image:
 # triton -> toolchain, triton -> base -> prebuilt -> compiler. All but compiler are tagged by a hash of what
 # decides them and skipped when that tag is in the registry. base is what the compiler runs on of the triton image, and
 # torch (~1 GB against the toolchain's ~3 GB); prebuilt adds TOGSim, the accelerator model, the dialect and the
 # extension, built in the toolchain image (~40 MB): the one image an ordinary commit pulls, on runners that cache none,
 # and what its timing and tests run on, its tree laid over. So an ordinary commit builds no C++ and its timing waits for
 # no image; a change to the dialect, the extension or the model rebuilds prebuilt from a pull of the toolchain and the
-# base, whose layers stay as they are; and a moved pin the images above it (~25 min).
+# base, whose layers stay as they are. The triton image, LLVM and Triton, is not built here: triton-image.yml does, by
+# hand, when one of their pins moves, and the build jobs stop when it is missing.
 #
-# One job builds the five (.github/actions/stages): each job more waits for a runner of its own, and a node that did
+# One job builds the four (.github/actions/stages): each job more waits for a runner of its own, and a node that did
 # not build an image pulls it back from the registry. The compiler image is pushed as <sha>-<arch> and under its
 # branch's tag, and a pull request builds none. It is also tagged <sha>-runtime, which PyTorchSim's CI pulls: its
 # torch is the one PyTorchSim states (validation/pytorchsim/bundle.json), so there is nothing to take out of it.
@@ -34,7 +35,7 @@ on:
   workflow_dispatch:
     inputs:
       jobs:
-        description: parallel jobs for the triton, TOGSim and model builds (the med runner has 8 CPUs)
+        description: parallel jobs for the TOGSim and model builds (the med runner has 8 CPUs)
         type: number
         default: 8
       report_jobs:
@@ -94,7 +95,7 @@ jobs:
           X64_BUILDS: ${{ vars.X64_BUILDS }}
         run: |
           set -euo pipefail
-          tag=$(setup/prebuilt_tag.sh)
+          tag=$(setup/image_tag.sh prebuilt)
           up() {  # for one architecture; x64's is not used while its nodes cannot run jobs
             [ "$1 $X64_BUILDS" != "x64 off" ] && [ 200 = "$(curl -sI --retry 3 -o /dev/null -w '%{http_code}' \
               -H "Authorization: Bearer $(printf %s "$GH_TOKEN" | base64 -w0)" \

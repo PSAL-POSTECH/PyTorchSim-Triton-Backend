@@ -1,0 +1,46 @@
+name: triton-image
+
+# The LLVM and Triton image that every other image is built on, for both architectures. Run by hand on the branch that
+# changes what it is built from (setup/image_tag.sh): images.yml takes the image
+# from the registry and stops when it is not there. LLVM itself is a release of PSAL-POSTECH/llvm-project.
+#   gh workflow run triton-image.yml --ref BRANCH
+on:
+  workflow_dispatch:
+
+env:
+  TRITON: ghcr.io/psal-postech/pytorchsim-triton-backend-triton
+
+jobs:
+  build:
+    # A dispatch on claude/* runs unreviewed code: it waits for the `probe` environment's approval.
+    environment: ${{ startsWith(github.ref, 'refs/heads/claude/') && 'probe' || '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: arm64, node: aarch64}
+          - {arch: x64, node: x86_64}
+    name: build ${{ matrix.arch }}
+    runs-on: [self-hosted, slurm, med, "${{ matrix.node }}"]
+    timeout-minutes: 600
+    permissions: {contents: read, packages: write}
+    steps:
+      - uses: actions/checkout@v5
+        with: {fetch-depth: 1, submodules: recursive}
+      - id: tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          . setup/versions.env
+          tag=$(setup/image_tag.sh triton)
+          { echo "tag=$tag"; echo "env_image=$COPROCESSOR_ENV_IMAGE"; } | tee -a "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/image
+        with:
+          image: ${{ env.TRITON }}
+          tag: ${{ steps.tag.outputs.tag }}-${{ matrix.arch }}
+          also_tag: latest-${{ matrix.arch }}
+          target: triton
+          build_args: --build-arg COPROCESSOR_ENV_IMAGE=${{ steps.tag.outputs.env_image }} --build-arg JOBS=8
+          token: ${{ secrets.GITHUB_TOKEN }}
+          local_user: ${{ secrets.LOCAL_REGISTRY_USER }}
+          local_password: ${{ secrets.LOCAL_REGISTRY_PASSWORD }}
