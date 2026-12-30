@@ -67,9 +67,8 @@ env:
 
 # The med self-hosted runner (8 CPUs, 32 GB): `docker build` wants the host's docker, and the images are ~10 GB each.
 jobs:
-  # What this run times, and the nodes it is timed on: those of the images that are up first. A job's node is settled
-  # when the job is made, and `needs` waits for every job it names: so this one watches the two builds and ends with
-  # the first.
+  # What this run times, and the nodes it is timed on. A job's node is settled when the job is made, and `needs` waits for
+  # every job it names: so this one watches the two builds and ends when the images the timing needs are up.
   ready:
     if: ${{ github.event.action != 'closed' && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["ci:full","ci:gemm","ci:vector","ci:attention","ci:layer","ci:qwen3_8b","ci:resnet50","ci:quant","ci:qwen3_8b_ops","ci:layer_moe_ops"]'), github.event.label.name)) }}
     runs-on: ubuntu-latest
@@ -119,9 +118,8 @@ jobs:
           for s in $SUITES; do
             for ((k = 0; k < ${n[$s]:-1}; k++)); do jq -nc --arg s "$s" --argjson k "$k" --argjson n "${n[$s]:-1}" '{suite: $s, k: $k, n: $n}'; done
           done | jq -sc . | sed 's/^/shards=/' | tee -a "$GITHUB_OUTPUT"
-      # any-arch (a Mac Studio node when one is free, else an x86_64 one) once the arm64 images are up: there are few Mac
-      # Studio nodes, and a job that gets an x86_64 one waits there for the x64 image (its pull step). x86_64 if the x64
-      # images are up first, aarch64 if there will be none.
+      # x86_64 once the x64 images are up: glocal runs those, and the small runners that wait for it are x86_64 ones, which
+      # must not be held before the x64 build has had its node. aarch64 if there will be no x64 images.
       - id: node
         shell: bash
         env:
@@ -132,10 +130,9 @@ jobs:
             built=$(gh api "$JOBS_URL" --jq '. as $r | [("compiler", "compiler-x64") as $n
               | first($r.jobs[] | select(.name == $n) | .conclusion // empty) // "none"] | join(" ")') || built=none
             case $built in
-              "success success" | "success none") node=any-arch; break ;;
-              "success "*)                        node=aarch64;  break ;;
-              *" success")                        node=x86_64;   break ;;
-              *none*)                             sleep 20 ;;
+              *" success") node=x86_64;  break ;;
+              *none*)      sleep 20 ;;
+              "success "*) node=aarch64; break ;;
               *) echo "::error::no image: compiler and compiler-x64 ended as $built"; exit 1 ;;
             esac
           done
