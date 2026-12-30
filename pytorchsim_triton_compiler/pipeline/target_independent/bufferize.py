@@ -5,7 +5,7 @@ the regions of loops and branches yield is given one tile each. Last, each buffe
 static one of the scratchpad that nothing frees: the block that holds its memref.alloc says how long it lives."""
 
 from ...dialect.pytorchsim import TransferOp, effects_on, view_root
-from ...support.bank_layout import SPAD_SPACE, in_scratchpad
+from ...support.bank_layout import SPAD_SPACE, allocate_in, in_scratchpad
 from ...support.ir_utils import (
     CONDITION_VALUES, DOT_OP, FOR_ARGS, FOR_INITS, funcs, get_condition_forwarded, get_uses_through_views,
     indexing_maps, is_memref, is_view, iterator_types, view_source, name_of, op_of, operand_segments,
@@ -28,7 +28,7 @@ class _Fatal(Exception):
 
 def run(module, **_opts):
     """Reuse unread inits as inputs, settle the tile of each yielded value, bufferize, repair what it leaves,
-    make every buffer a scratchpad alloc at its function's entry, and refuse one that is not static or is freed."""
+    make every buffer a scratchpad alloc at the head of its block, and refuse one that is not static or is freed."""
     from mlir.ir import Location
     from mlir.passmanager import PassManager
     PassManager.parse("builtin.module(inline)", module.context).run(module.operation)
@@ -54,7 +54,7 @@ def run(module, **_opts):
             entry = func.operation.regions[0].blocks[0]
             _rewrite_copies_to_bankable_form(func, entry)
             _rewrite_i1_buffers_to_i8(func)
-        _place_allocs_at_entry(module)
+        _place_allocs_at_block_begin(module)
     PassManager.parse(
         "builtin.module(canonicalize,cse,canonicalize)").run(module.operation)
     _verify_scratchpad_allocs(module)
@@ -258,8 +258,8 @@ def _clone_generator(g, ip):
 
 
 class _YieldedTiles:
-    """What a loop or a branch yields ends in one buffer known beforehand, because each buffer is placed once, at the
-    function's entry: that of the tile the loop carries, or of one both arms of the branch write. First each op that
+    """What a loop or a branch yields ends in one buffer known beforehand, because each buffer has one
+    static slot: that of the tile the loop carries, or of one both arms of the branch write. First each op that
     would write over what something still needs takes a tile of its own: from there on what an op makes is in the
     buffer of the tile it takes. An op whose tile holds nothing takes a new one where a transfer moves what is made in
     that buffer: the next op to write there would wait for the transfer. Then the op that makes a yielded value makes
@@ -961,16 +961,14 @@ def _apply_scratchpad_encoding(module):
             FunctionType.get([encoded(t) for t in ft.inputs], [encoded(t) for t in ft.results]))
 
 
-def _place_allocs_at_entry(module):
-    """Every buffer bufferize allocated at the top of its function's entry block, each one moved ahead of the
-    last: the one storage each had as a global, in the order those had; every alias of one a view."""
+def _place_allocs_at_block_begin(module):
+    """Every buffer bufferize allocated at the head of the block it allocated it in, each one moved ahead of the last: a
+    trip of a loop has its own. Every alias of one is a view."""
     for func in funcs(module):
-        entry = func.operation.regions[0].blocks[0]
         for op in _get_allocs(func):
-            _refuse_a_hoist(op)
-            first = entry.operations[0].operation
-            if first != op:
-                op.move_before(first)
+            if len(op.operands):
+                raise _Fatal(f"dynamically sized alloc cannot be scratchpad: {op}")
+            allocate_in(op.results[0], op.block)
             _verify_aliases_are_views(op.results[0])
 
 
@@ -978,12 +976,6 @@ def _get_allocs(func):
     """Each op of `func` stating it allocates a memref (its effects, not its name)."""
     return [o for o in walk(func.operation)
             if any(is_memref(r) and "allocate" in effects_on(o, r) for r in o.results)]
-
-
-def _refuse_a_hoist(op):
-    """Moving an alloc to the entry is legal when nothing it needs is computed later (no dynamic size)."""
-    if len(op.operands):
-        raise _Fatal(f"dynamically sized alloc cannot be scratchpad: {op}")
 
 
 def _verify_scratchpad_allocs(module):

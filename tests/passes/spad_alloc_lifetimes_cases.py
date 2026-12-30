@@ -79,7 +79,8 @@ def materialize_keeps_the_order_p04_once_gave_the_globals():
     assert not left, left
 
 
-def an_alloc_in_a_loop_moves_to_the_entry():
+def an_alloc_in_a_loop_stays_at_the_head_of_its_body():
+    """Breaks if a buffer a trip makes is given the life of the whole function."""
     with _ctx(), ir.Location.unknown():
         m = ir.Module.parse("""module {
   func.func @f(%x: f32, %d: memref<64xf32>) {
@@ -97,10 +98,10 @@ def an_alloc_in_a_loop_moves_to_the_entry():
 }""")
         bufferize.run(m)
         assert m.operation.verify()
-        fn = [o for o in walk(m.operation) if o.name == "func.func"][0]
-        entry = [o.operation for o in fn.regions[0].blocks[0].operations]
+        loop = [o for o in walk(m.operation) if o.name == "scf.for"][0]
+        body = [o.operation for o in loop.regions[0].blocks[0].operations]
         allocs = [o for o in walk(m.operation) if o.name == "memref.alloc"]
-        assert len(allocs) == 1 and allocs[0] in entry, [str(o) for o in entry]
+        assert allocs == body[:1], [str(o) for o in body]
         assert ir.IntegerAttr(ir.MemRefType(allocs[0].results[0].type).memory_space).value == 1
 
 
@@ -153,7 +154,7 @@ def a_buffer_freed_under_an_if_is_refused_by_p04():
 
 CASES = [a_scratchpad_alloc_reaching_llvm_lowering_is_a_scratchpad_global_not_a_malloc,
          materialize_keeps_the_order_p04_once_gave_the_globals,
-         an_alloc_in_a_loop_moves_to_the_entry,
+         an_alloc_in_a_loop_stays_at_the_head_of_its_body,
          an_alloc_bufferize_did_not_make_from_a_tensor_is_refused_not_retyped,
          a_buffer_freed_under_an_if_is_refused_by_p04]
 
