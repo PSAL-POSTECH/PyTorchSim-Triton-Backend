@@ -896,11 +896,16 @@ def _fact(f):
     return fact
 
 
+RUNS = {"affine.load": 0, "affine.store": 1, "affine.vector_load": 0, "affine.vector_store": 1, "memref.load": 0,
+        "memref.store": 1, "vector.load": 0, "vector.store": 1}
+"""op name -> the operand that is the buffer, its indices behind it (Sched.accessed_run)."""
+
+
 class Sched:
     def __init__(self, subtarget, report):
         import mlir.ir as ir
         from .....support import ir_utils
-        # how schedule_unit_instructions reads the IR (_root, _access, _linear): the one reading both use
+        # how schedule_unit_instructions reads the IR (_root, _access_form): the one reading both use
         from . import ir_view as sms
         self.ir, self.sms, self.u = ir, sms, ir_utils
         self.subtarget = subtarget
@@ -990,6 +995,10 @@ class Sched:
         """Which of the units behind the declaration `unit` the op is for (declared "instance"), or None."""
         f = UNITS[unit]["instance"]
         return f(op, self.ctx) if f else None
+
+    def is_one_unit(self, unit):
+        """Whether the declaration `unit` is of one unit, so that its cells are the same for every op of a role."""
+        return not UNITS[unit]["instance"]
 
     def cells(self, op, unit, role):
         """The cells of `unit` that `op`, of `role`, uses (declared "cells"), those of its instance."""
@@ -2117,31 +2126,22 @@ class Sched:
                 return None if a is None or b is None else f(a, b)
         return None
 
-    def affine_access(self, op):
-        """(buffer, constant indices, length, writes) of an affine load or store, of an element or a vector, whose
-        indices are all constants (as they are once its loops are unrolled); None otherwise."""
+    @_fact
+    def accessed_run(self, op):
+        """(the buffer's operand, elements) of an op that reads or writes a run of consecutive elements, or one, from
+        the indices behind the buffer's operand on; None for another op, or a run of a length its type does not say."""
         ir = self.ir
-        if op.name in ("affine.vector_load", "affine.load"):
-            base, rest, vec, writes = op.operands[0], list(op.operands)[1:], op.results[0].type, False
-        elif op.name in ("affine.vector_store", "affine.store"):
-            base, rest, vec, writes = op.operands[1], list(op.operands)[2:], op.operands[0].type, True
-        else:
+        form = self.sms._access_form(op)
+        if form is not None:
+            return None if form[2] is None else (form[0], form[2])
+        if op.name not in RUNS:
             return None
-        try:
-            amap = ir.AffineMapAttr(op.attributes["map"]).value
-            vals = [self.u.const_int(v) for v in rest]
-            if any(v is None for v in vals):
-                return None
-            dims, syms = vals[:amap.n_dims], vals[amap.n_dims:]
-            idx = [self.affine_eval(e, dims, syms) for e in amap.results]
-            shape = ir.VectorType(vec).shape if isinstance(vec, ir.VectorType) else [1]
-            if isinstance(vec, ir.VectorType) and ir.VectorType(vec).scalable:
-                return None     # its length is its registers'
-        except (KeyError, IndexError, ValueError, TypeError):
-            return None         # not an access this reads
-        if any(i is None for i in idx) or len(shape) != 1:
-            return None
-        return base, idx, shape[0], writes
+        at = RUNS[op.name]
+        value = op.operands[0].type if at else op.results[0].type
+        if not isinstance(value, ir.VectorType):
+            return at, 1
+        vector = ir.VectorType(value)
+        return None if len(vector.shape) != 1 or vector.scalable else (at, vector.shape[0])
 
     def unit_edges(self, ops, role, steps, producer_of):
         """f(i): the ops of the block that op i stays behind by what its unit's Steps (`steps`, program order's) say
@@ -2293,7 +2293,7 @@ class Sched:
                 self.unknown_met[t.unknown] = self.unknown_met.get(t.unknown, 0) + 1
         # what an op waits for: the results it reads and the transfers it completes (order.py)
         asyn = [r is not None for r in self.each(async_role, ops, forms)]
-        needs = [list(reads[i]) + sorted(j for j in g.completes[i] if j not in reads[i]) for i in range(n)]
+        needs = [reads[i] + sorted(j for j in g.completes[i] if j not in reads[i]) for i in range(n)]
         tick = self.clock("block: dependencies", tick)
         users = [[] for _ in range(n)]
         for i in range(n):
@@ -2406,8 +2406,8 @@ class Sched:
         modelled, pure = self.each(self.modelled, ops, f["forms"]), self.each(self.pure, ops, f["forms"])
         m.update({k: [x[-1][k] for x in modelled] for k in modelled[0][-1]})
         m.update(region=[x[0] for x in modelled], regs=f["regs"], escapes=f["escapes"], asyn=f["asyn"],
-                 life=[t.life for t in g.touch], preds=[sorted(x) for x in f["preds"]],
-                 reads=[sorted(x) for x in f["reads"]], completes=[sorted(x) for x in g.completes],
+                 life=[t.life for t in g.touch], preds=f["preds"], reads=f["reads"],
+                 completes=[sorted(x) for x in g.completes],
                  producer=[f["producer_of"].get(i) for i in range(n)], amt=[amt.get(i, []) for i in range(n)])
         for i, o in enumerate(ops):
             r = role.get(i)
@@ -2719,7 +2719,7 @@ class Sched:
                          "vt": vt(i), "role": list(role[i][:2]) if role.get(i) else None,
                          "amt": [list(a) for a in amt.get(i, [])], "regs": regs[i], "escapes": escapes[i],
                          "load": ops[i].name in LOADS,
-                         "preds": sorted(preds[i]), "reads": list(reads[i]),
+                         "preds": preds[i], "reads": reads[i],
                          "async": async_role(ops[i]) is not None,
                          "unit": unit.get(i), "region": region.get(i),
                          # an opaque op, or a region holding one (OPAQUE_DOC): "cost" is the ordinary op's
@@ -2779,7 +2779,7 @@ class Sched:
         self.unit_now, self.ustate, self.bind_seen, self.entry_sm = {}, {}, None, {}
         tick = time.perf_counter()
         # from here on ops move and none is made or erased
-        self.effects.kept, self.effects.still, self.effects.roots, self.facts = {}, {}, {}, {}
+        self.effects.kept, self.effects.alike, self.effects.roots, self.facts = {}, {}, {}, {}
         self.effects.senders = {}
         all_ops = self.u.walk(module.operation)
         self.forms = dict(zip(all_ops, native().op_forms(all_ops)))

@@ -25,20 +25,20 @@ is the whole buffer's.
 Only the edge from a transfer to the wait that takes it is a COMPLETION (it carries the transfer's time); every other
 edge is order. A transfer no wait of the block takes completes at each op that depends on it."""
 
-import bisect
-from collections import namedtuple
+from collections import defaultdict, namedtuple
 
 from .....dialect.pytorchsim import native
 
 MEMORY, SEMAPHORE, IN_FLIGHT = "", "pytorchsim::Semaphore", "pytorchsim::InFlight"
 RECORD, UNIT_STATE = "pytorchsim::RuntimeAttribute", "pytorchsim::UnitState"
 UNIT = "unit"                                       # the family (UNIT, unit) of a unit's cells
-READ, SIGNAL, ALONE = "read", "signal", "alone"     # READ-READ and SIGNAL-SIGNAL commute
+READ, SIGNAL, ALONE = 0, 1, 2                       # BlockGraph::Mode: READ-READ and SIGNAL-SIGNAL commute
+TRANSFER = "pytorchsim.transfer"
 ANY = "any buffer"                                  # the root of an access whose buffer no operand names
 STATE_CELL = "state"                                # the one cell of a unit that declares none
 RECORD_KEYS = ("runtime_attribute", "id")           # a gather's name of its record; a record's own
 
-Access = namedtuple("Access", "root span writes")   # span: ((base, terms), first byte, bytes), None: the whole buffer
+Access = namedtuple("Access", "root span writes")   # span: (line, first byte, bytes) (native Spans), None: all of it
 
 
 class Touch:
@@ -70,7 +70,7 @@ class Touch:
 
 
 def apart(a, b):
-    """Whether two spans of one buffer share no byte: both known, counted from one value with one variable part."""
+    """Whether two spans of one buffer share no byte: both known, on one line."""
     return a is not None and b is not None and a[0] == b[0] and (a[1] + a[2] <= b[1] or b[1] + b[2] <= a[1])
 
 
@@ -100,20 +100,20 @@ class Effects:
         self.s, self.effects_list, self.is_buffer = sched, effects_list, is_buffer
         self.kept = None        # op -> whole(op); None: not kept, as ops are made and erased and a new one may be
                                 # taken for one gone
-        self.still = {}         # Sched.forms' number -> the Touch of an op of that form, when it states it touches nothing
+        self.alike = {}         # (Sched.forms' number, Sched.serial) -> the Touch of every op of that form (own)
         self.roots = {}         # buffer value -> its root, while `kept`
         self.senders = {}       # function -> its ops that signal, while `kept`: ops move, and none is made or erased
 
     # ---- what an op touches --------------------------------------------------------------------
-    def touches(self, op, memo=None, form=None):
+    def touches(self, op, spans=None, form=None):
         """The Touch of `op`; a region op's is its own effects and those of every op under it, the buffers whole,
-        those allocated under it left out. `memo`: the linear forms read so far (ir_view._linear); `form`: the op's
-        number in Sched.forms, where the caller has it."""
+        those allocated under it left out. `spans`: the native Spans of the block; `form`: the op's number
+        in Sched.forms, where the caller has it."""
         form = self.s.forms.get(op) if form is None else form
-        still = self.still.get(form)
-        if still is not None:
-            return still
-        own = self.own(op, {} if memo is None else memo, form)
+        alike = self.alike.get((form, self.s.serial))
+        if alike is not None:
+            return alike
+        own = self.own(op, native().Spans() if spans is None else spans, form)
         if self.kept is not None and op not in self.kept:
             self.kept[op] = own.whole()
         if not len(op.regions):
@@ -128,16 +128,17 @@ class Effects:
     def whole(self, op):
         """own() of `op` with its buffers whole. It is shared: read it, do not change it."""
         form = self.s.forms.get(op)
-        got = None if self.kept is None else self.still.get(form) or self.kept.get(op)
+        got = None if self.kept is None else self.alike.get((form, self.s.serial)) or self.kept.get(op)
         if got is None:
             got = self.own(op, None, form)
             if self.kept is not None:
                 self.kept[op] = got
         return got
 
-    def own(self, op, memo, form):
-        """touches() of `op`, whose number in Sched.forms is `form` (None: it has none), without its regions. memo None:
-        no range is read."""
+    def own(self, op, spans, form):
+        """touches() of `op`, whose number in Sched.forms is `form` (None: it has none), without its regions. spans
+        None: no range is read. One that its form alone says -- it names no buffer, no semaphore, no unit of several --
+        is kept for the ops of that form."""
         effects_list, is_buffer = self.effects_list, self.is_buffer
         t = Touch()
         stated = effects_list(op)
@@ -145,7 +146,7 @@ class Effects:
         if declared is None and stated == []:       # a value of its operands
             t.quiet = not len(op.regions) and all(is_buffer(r.type) for r in op.results)
             if form is not None and not len(op.regions):
-                self.still[form] = t
+                self.alike[form, self.s.serial] = t
             return t
         if declared is None:
             if stated is None:
@@ -156,7 +157,7 @@ class Effects:
                 t.unknown = "a unit op that does not state what it does to a buffer it takes"
             t.keyed += [((UNIT, declared[0]), c, ALONE) for c in self.s.cells(op, *declared)]
         modes, results, lives, work = {}, list(op.results), set(), False
-        spans = None
+        span = None
         for mode, resource, value in stated or ():
             if mode == "allocate" and value is not None and value in results:
                 lives.add("first")                  # its users read the value: nothing else can name the buffer yet
@@ -180,10 +181,10 @@ class Effects:
                 elif not is_buffer(value.type):
                     t.mem.append(Access(ANY, None, writes))
                 else:
-                    if spans is None:
-                        spans = {} if memo is None else self.spans(op, memo)
+                    if span is None:
+                        span = {} if spans is None else self.spans(op, spans)
                     whole = mode in ("free", "allocate")
-                    t.mem.append(Access(self.root(value), None if whole else spans.get(value), writes))
+                    t.mem.append(Access(self.root(value), None if whole else span.get(value), writes))
         if SEMAPHORE in modes:
             self._semaphore(op, t, modes[SEMAPHORE] == {"write"}, stated)
         if RECORD in modes:
@@ -194,6 +195,10 @@ class Effects:
             t.life = lives.pop() if len(t.mem) == sum(m == "free" for m, _, _ in stated) else None
         t.quiet = (t.unknown is None and declared is None and not len(op.regions) and not work
                    and all(is_buffer(r.type) for r in op.results))
+        if (form is not None and t.unknown is None and not t.mem and SEMAPHORE not in modes and not len(op.regions)
+                and (declared is None or self.s.is_one_unit(declared[0]))
+                and not any(is_buffer(v.type) for v in op.operands)):
+            self.alike[form, self.s.serial] = t
         return t
 
     def root(self, value):
@@ -223,71 +228,37 @@ class Effects:
             t.mem += [Access(r, None, True) for r in named]
 
     # ---- range readers: the bytes of an access, by the form of the ops that have one ------------------------------
-    def spans(self, op, memo):
+    def spans(self, op, spans):
         """{buffer operand: span} of the accesses of `op` a reader knows the form of; an operand left out is touched
         whole. A reader states every byte the op may touch, never fewer."""
-        read = _READERS.get(op.name)
-        if read is None:
-            return {}
-        try:
-            v, span = read(self, op, memo)
-        except (KeyError, IndexError, ValueError, TypeError):
-            return {}                               # not the form the reader knows
-        return {} if span is None else {v: span}
+        if op.name == TRANSFER:
+            v, span = self._dram_run(op, spans)
+            return {} if span is None else {v: span}
+        run = self.s.accessed_run(op)
+        span = None if run is None else spans.of(op, *run)
+        return {} if span is None else {op.operands[run[0]]: span}
 
-    def _run(self, acc, memo):
-        """The span of ir_view._access's (buffer, indices, length, writes); an index may be an int."""
-        got = self.s.sms._span(acc, memo)
-        return acc[0], None if got is None else ((got[0], got[1]), got[2], got[3])
-
-    def _transfer_run(self, op, memo):
-        form = self.s.forms.get(op)
-        if form is None:
-            return self._run(self.s.sms._access(op), memo)
-        key = (self.s.sms._access_form, form)
-        if key not in memo:
-            memo[key] = self.s.sms._access_form(op)
-        return self._run(self.s.sms._access_as(op, memo[key]), memo)
-
-    def _affine_run(self, op, memo):
-        got = self.s.affine_access(op)
-        return (None, None) if got is None else self._run(got, memo)
-
-    def _element_run(self, op, memo):
-        at = 1 if op.name.endswith("store") else 0
-        value = op.operands[0] if at else op.results[0]
-        n = 1
-        if isinstance(value.type, self.s.ir.VectorType):
-            shape = self.s.ir.VectorType(value.type).shape
-            if len(shape) != 1 or self.s.ir.VectorType(value.type).scalable:
-                return None, None               # a scalable vector's length is its registers'
-            n = shape[0]
-        return self._run((op.operands[at], list(op.operands)[at + 1:], n, bool(at)), memo)
-
-    def _dram_run(self, op, memo):
+    def _dram_run(self, op, spans):
         """The DRAM side of a transfer: from its offset, every element its moved shape reaches by its strides, a
         negative stride below the offset. A mask of it (`bounds`) moves fewer; a gather, a stride known only at run
         time or a delinearized axis is not read."""
         from .....dialect.pytorchsim import moved_shape
         s, tx = self.s, op.opview
         v = tx.dram
-        got = s.sms._layout_bytes(v.type)
-        if (got is None or got[1] != 0 or tx.gather_indices is not None or "delinearize" in op.attributes
-                or len(list(tx.dyn_strides)) or tx.dyn_offset_stride is not None):
+        layout, width = s.u.strides_and_offset(v), getattr(s.ir.MemRefType(v.type).element_type, "width", None)
+        if (layout is None or layout[1] != 0 or not width or width % 8 or tx.gather_indices is not None
+                or "delinearize" in op.attributes or len(list(tx.dyn_strides)) or tx.dyn_offset_stride is not None):
             return v, None
-        width = got[2]
+        width //= 8
         if s.u.elem_bytes(s.ir.ShapedType(tx.sram.type).element_type) != width:
             return v, None
         shape = list(moved_shape(op))
         strides = [s.ir.IntegerAttr(x).value for x in s.ir.ArrayAttr(op.attributes["dram_strides"])]
         if len(shape) != len(strides) or any(n <= 0 for n in shape):
             return v, None
-        terms, start = s.sms._linear(tx.dram_offset, memo)
         reach = [(n - 1) * k for n, k in zip(shape, strides)]
         low, high = sum(min(0, r) for r in reach), sum(max(0, r) for r in reach)
-        base, _ = s.sms._byte_base(v)
-        return v, ((base, frozenset((k, c * width) for k, c in terms.items() if c)), (start + low) * width,
-                   (high - low + 1) * width)
+        return v, spans.at(v, tx.dram_offset, low, high - low + 1, width)
 
     # ---- conflicts -----------------------------------------------------------------------------
     def may_alias(self, a, b):
@@ -320,67 +291,14 @@ class Effects:
         return {k: list(dict.fromkeys(mem)) for k, mem in out.items()}
 
 
-_READERS = {"vector.transfer_read": Effects._transfer_run, "vector.transfer_write": Effects._transfer_run,
-            "affine.vector_load": Effects._affine_run, "affine.vector_store": Effects._affine_run,
-            "affine.load": Effects._affine_run, "affine.store": Effects._affine_run,
-            "memref.load": Effects._element_run, "memref.store": Effects._element_run,
-            "vector.load": Effects._element_run, "vector.store": Effects._element_run,
-            "pytorchsim.transfer": Effects._dram_run}
-
-
-class _Resource:
-    """One keyed resource's last uses: the group of its mode and the group before it."""
-    __slots__ = ("mode", "group", "before")
-
-    def __init__(self, group):
-        self.mode, self.group, self.before = None, group, ()
-
-
-class _Buffer:
-    """The accesses of one buffer since the last write of all of it: every one by kind (reads, writes), those of no
-    known range, and per (base, terms) the runs on that one line, sorted by first byte, with the longest length."""
-    __slots__ = ("all", "whole", "lines")
-
-    def __init__(self):
-        self.all, self.whole, self.lines = ([], []), ([], []), {}
-
-    def meet(self, span, writes, out):
-        """Add to `out` the ops whose access an access (span, writes) of this buffer keeps order with."""
-        for kind in ((0, 1) if writes else (1,)):
-            if span is None:
-                out.update(self.all[kind])
-                continue
-            out.update(self.whole[kind])
-            for line, per in self.lines.items():
-                runs, members, longest = per[kind]
-                if line != span[0]:
-                    out.update(members)
-                    continue
-                start, end = span[1], span[1] + span[2]
-                lo = bisect.bisect_right(runs, (start - longest[0], float("inf"), 0))
-                for c, j, n in runs[lo:bisect.bisect_left(runs, (end, -1, 0))]:
-                    if c + n > start:
-                        out.add(j)
-
-    def add(self, i, span, writes):
-        self.all[writes].append(i)
-        if span is None:
-            self.whole[writes].append(i)
-            return
-        per = self.lines.setdefault(span[0], (([], [], [0]), ([], [], [0])))
-        runs, members, longest = per[writes]
-        bisect.insort(runs, (span[1], i, span[2]))
-        members.append(i)
-        longest[0] = max(longest[0], span[2])
-
-
 class Graph:
     """The order of one block: per op its Touch (`touch`), its accesses with those it takes from transfers (`mem`),
     the ops it depends on (`preds`, all earlier), of them those whose result it reads (`reads`) and the transfers
-    whose completion it waits for (`completes`); `taken`: {transfer: the wait or region that takes it}."""
+    whose completion it waits for (`completes`); `taken`: {transfer: the wait or region that takes it}. `preds` and
+    `reads` ascend."""
 
-    def __init__(self, n):
-        self.touch, self.mem, self.preds, self.reads = [], [[] for _ in range(n)], [], []
+    def __init__(self, n, reads):
+        self.touch, self.mem, self.preds, self.reads = [], [[] for _ in range(n)], None, reads
         self.completes, self.taken = [set() for _ in range(n)], {}
 
     def kind(self, i):
@@ -397,17 +315,18 @@ def graph(effects, ops, entry, unit_edges=None, forms=None):
     beyond the cells, asked for each op in program order; None: the units' own order is left out (its caller walks
     the state machines), what a unit's op does to anything else is not. forms: the ops' numbers in Sched.forms, where
     the caller has them.
-    Cost: each access meets only the accesses of its buffer and of those that may be the same memory, by position
-    within one line of bytes; a write of a whole buffer stands for every access before it."""
+    The dependences are native (BlockGraph.h); here is what each op touches, and what a wait takes. Cost: each access
+    meets only the accesses of its buffer and of those that may be the same memory, by position within one line of
+    bytes; a write of a whole buffer stands for every access before it."""
     s = effects.s
     n = len(ops)
-    g = Graph(n)
-    uses = native().reads_within(ops)
-    memo = {}
-    keyed, buffers, partners, loose = {}, {}, {ANY: [ANY]}, [ANY]
+    g = Graph(n, native().reads_within(ops))
+    order, spans = native().BlockGraph(g.reads), native().Spans()
+    numbers, used = _numbers(), {}          # used: Touch -> its keyed resources, by numbers
+    roots, loose = {ANY: 0}, [ANY]          # roots: the buffers met so far -> their numbers
     pending = {}            # semaphore -> [(transfer of the block or None, its accesses)] since its last wait
     outside = None if not entry else {}
-    last_unknown, since, scalars = None, [], []
+    scalars = []
     forms = [s.forms.get(op) for op in ops] if forms is None else forms
 
     def in_flight(key):
@@ -422,27 +341,24 @@ def graph(effects, ops, entry, unit_edges=None, forms=None):
             got = pending[key] = [(None, outside[key])] if key in outside else []
         return got
 
-    def meet(root):
-        """The buffers met so far that may be `root`'s memory, itself among them."""
-        if root not in partners:
+    def number(root):
+        """The number of the buffer `root` in `order`, which learns of a new one which of those met so far may be its
+        memory."""
+        got = roots.get(root)
+        if got is None:
             fresh = s.is_fresh(root)
-            mine = [r for r in (loose if fresh else list(partners)) if effects.may_alias(root, r)]
-            for r in mine:
-                partners[r].append(root)
-            partners[root] = [root] + mine
+            others = [roots[r] for r in (loose if fresh else roots) if effects.may_alias(root, r)]
+            got = roots[root] = len(roots)
+            order.root(got, others)
             if not fresh:
                 loose.append(root)
-        return partners[root]
+        return got
 
     for i, op in enumerate(ops):
-        t = effects.touches(op, memo, forms[i])
+        t = effects.touches(op, spans, forms[i])
         g.touch.append(t)
-        reads = set(uses[i])
-        g.reads.append(reads)
-        preds = set(reads)
-        g.preds.append(preds)
         if len(op.regions):
-            preds.update(scalars)       # a later pass may read a scalar of the block where the region op stands
+            order.behind(i, scalars)    # a later pass may read a scalar of the block where the region op stands
         elif t.nothing and s.scalar(op):
             scalars.append(i)
         mem = g.mem[i] = list(t.mem)
@@ -452,60 +368,42 @@ def graph(effects, ops, entry, unit_edges=None, forms=None):
                 began &= j is None
                 mem += accesses
                 if j is not None:
-                    preds.add(j)
                     g.completes[i].add(j)
                     g.taken[j] = i
             if not len(op.regions):
                 pending[key] = []       # a region may run no trip, or signal again after its wait
+        if g.completes[i]:
+            order.behind(i, list(g.completes[i]))
         for key, accesses in t.signals:
             if key is not None:
                 in_flight(key)
             pending.setdefault(key, []).append((None if len(op.regions) else i, accesses))
         if t.nothing:
             continue
-        if last_unknown is not None:
-            preds.add(last_unknown)
         if t.unknown is not None:
-            preds.update(since)
-            last_unknown, since, keyed, buffers = i, [], {}, {}
+            order.unknown(i)
             continue
-        for family, key, mode in t.keyed:
-            if family[0] == UNIT and unit_edges is None:
-                continue
-            every, of = keyed.setdefault(family, ([], {}))
-            if key is None:
-                preds.update(every)
-                for r in of.values():
-                    preds.update(r.group)
-                keyed[family] = ([i], {})
-                continue
-            r = of.get(key)
-            if r is None:
-                r = of[key] = _Resource(list(every))
-            if r.mode != mode or mode == ALONE:
-                r.mode, r.before, r.group = mode, r.group, []
-            preds.update(r.before)
-            r.group.append(i)
-        if unit_edges is not None:
-            preds.update(unit_edges(i))
-        mem = list(dict.fromkeys(mem))
-        for a in mem:
-            for root in meet(a.root):
-                b = buffers.get(root)
-                if b is not None:
-                    b.meet(a.span if root == a.root else None, a.writes, set() if began else preds)
-        for a in mem:
-            if a.writes and a.span is None and not began:
-                if a.root is ANY:
-                    buffers.clear()
-                buffers[a.root] = _Buffer()
-            buffers.setdefault(a.root, _Buffer()).add(i, a.span, a.writes)
-        preds.discard(i)
-        since.append(i)
-    for i in range(n):
-        g.completes[i].update(j for j in g.preds[i]
-                              if j not in g.taken and g.touch[j].signals and not len(ops[j].regions))
+        uses = used.get(t)
+        if uses is None:
+            uses = used[t] = [(numbers[family], -1 if key is None else numbers[family, key], mode)
+                              for family, key, mode in t.keyed if family[0] != UNIT or unit_edges is not None]
+        behind = () if unit_edges is None else unit_edges(i)
+        if behind:
+            order.behind(i, behind)
+        order.touch(i, uses, [(number(a.root), a.span, a.writes) for a in (dict.fromkeys(mem) if t.waits else mem)],
+                    began)
+    g.preds = order.take()
+    open_ = {j for j, t in enumerate(g.touch) if t.signals and j not in g.taken and not len(ops[j].regions)}
+    if open_:
+        for completes, preds in zip(g.completes, g.preds):
+            completes.update(open_.intersection(preds))
     return g
+
+
+def _numbers():
+    """A dict that numbers its keys in the order they are asked for."""
+    numbers = defaultdict(lambda: len(numbers))
+    return numbers
 
 
 def in_flight_conflicts(effects, g, order):

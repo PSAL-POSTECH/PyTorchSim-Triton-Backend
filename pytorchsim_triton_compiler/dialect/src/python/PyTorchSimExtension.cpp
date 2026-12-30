@@ -27,6 +27,7 @@
 namespace nb = nanobind;
 
 extern "C" void pytorchsimAttachInterfaces(MlirDialectRegistry registry);
+void bindBlockGraph(nb::module_ &m); // BlockGraph.cpp
 void bindOrderBlock(nb::module_ &m); // OrderBlock.cpp
 
 static nb::object pythonInt(pytorchsim::Integer n) {
@@ -299,6 +300,7 @@ NB_MODULE(_pytorchsim_ext, m) {
       nb::arg("block"), nb::arg("asked"),
       "(the reads of `block` replaced by the value a store before them wrote, for the caller to erase; the numbers of "
       "the buffers with runs read or written) (CleanBlock.h).");
+  bindBlockGraph(m);
   bindOrderBlock(m);
   m.def(
       "ops_named",
