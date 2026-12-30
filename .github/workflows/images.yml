@@ -209,12 +209,12 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.ready.outputs.shards) }}
-    runs-on: [self-hosted, slurm, med, "${{ needs.ready.outputs.node }}"]
+    runs-on: [self-hosted, slurm, small, "${{ needs.ready.outputs.node }}"]
     timeout-minutes: 150
     permissions: {contents: read, packages: read, actions: read}
     env:
       CONTAINER: sim-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.suite }}-${{ matrix.k }}
-      REPORT_JOBS: ${{ inputs.report_jobs || 0 }}
+      REPORT_JOBS: ${{ inputs.report_jobs || '{cpus}' }}
       REPORT_TARGET: ${{ inputs.report_target || 'tpuv6e' }}
       SUITE: ${{ matrix.suite }}
       SHARD: ${{ matrix.k }}/${{ matrix.n }}
@@ -227,12 +227,6 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: pull
-        shell: bash
-        run: |
-          case $(uname -m) in aarch64) a=arm64 ;; *) a=x64 ;; esac
-          echo "IMAGE=$IMAGE:${{ github.sha }}-$a" >> "$GITHUB_ENV"
-          until docker pull "$IMAGE:${{ github.sha }}-$a"; do [ $SECONDS -lt 1800 ] || exit 1; sleep 20; done
       - name: baseline
         if: github.event_name == 'pull_request'
         shell: bash
@@ -242,13 +236,16 @@ jobs:
         run: |
           case $SUITE in layer_moe_ops) s=layer ;; *) s=${SUITE%_ops} ;; esac
           rm -rf baseline && .github/validation_baseline.sh baseline "$s"
+      # On glocal, this runner only waiting for it, or on this runner if glocal does not take it (.github/in_image.py).
       - name: simulate
-        timeout-minutes: 100
+        timeout-minutes: 140
         shell: bash
+        env: &glocal
+          GLOCAL_TARGET: ${{ needs.ready.outputs.node != 'aarch64' && secrets.GLOCAL_CI_TARGET || '' }}
+          GLOCAL_KEY: ${{ secrets.GLOCAL_CI_KEY }}
+          GLOCAL_KNOWN_HOSTS: ${{ secrets.GLOCAL_CI_KNOWN_HOSTS }}
         run: |
           set -uo pipefail
-          hostname; uname -m; nproc; free -g
-          [ "$REPORT_JOBS" -gt 0 ] || REPORT_JOBS=$(nproc)
           # Each step of a kernel may run 900 s, an attention one 1200 s (its S 8192 prefills), a layer one 1800 s
           # (its gate/up grouped_mm).
           declare -A cap=([gemm]=--ci [vector]="" [attention]="" [layer]=--ci [qwen3_8b]=--ci [resnet50]="" [quant]=""
@@ -256,19 +253,15 @@ jobs:
                           [layer_moe_ops]="--ci --where section=op name=dispatch name=combine name=router_post")
           declare -A budget=([attention]=1200 [layer]=1800)
           declare -A dir=([qwen3_8b_ops]=qwen3_8b [layer_moe_ops]=layer); d=${dir[$SUITE]:-$SUITE}
-          reuse=(); mounts=()
-          if [ -f "baseline/$d/results.json" ]; then
-            reuse=(--reuse /baseline/results.json); mounts=(-v "$PWD/baseline/$d:/baseline:ro")
-          fi
           only=(); [ "$QUICK" != true ] || only=(--only $(sed -n "s/^$SUITE //p" validation/quick.txt))
-          rm -rf out; mkdir -p out
-          t0=$SECONDS
-          docker run --rm --name "$CONTAINER" --cpus "$REPORT_JOBS" -u "$(id -u):$(id -g)" -e HOME=/tmp \
-            -v "$PWD/out:/out" "${mounts[@]}" -w /workspace/pytorchsim-triton-compiler "$IMAGE" \
+          base=(); reuse=()
+          if [ -f "baseline/$d/results.json" ]; then base=("baseline/$d"); reuse=(--reuse /baseline/results.json); fi
+          rm -rf out; t0=$SECONDS
+          python3 .github/in_image.py "$CONTAINER" "$IMAGE:${{ github.sha }}" out "${base[@]}" -- \
             python3 "validation/$d/simulate_shapes.py" --out /out --work /tmp/work --jobs "$REPORT_JOBS" \
               --timeout "${budget[$SUITE]:-900}" --target "$REPORT_TARGET" --shard "$SHARD" ${cap[$SUITE]} "${reuse[@]}" "${only[@]}"
           rc=$?
-          echo "$SUITE shard $SHARD exit $rc after $((SECONDS - t0)) s on $(hostname)"
+          echo "$SUITE shard $SHARD exit $rc after $((SECONDS - t0)) s"
           exit $rc
       - if: ${{ !cancelled() && hashFiles('out/results.json') != '' }}
         uses: actions/upload-artifact@v4
@@ -278,8 +271,9 @@ jobs:
           if-no-files-found: error
           retention-days: 3
       - if: always()
+        env: *glocal
         shell: bash
-        run: docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+        run: timeout 120 python3 .github/in_image.py stop "$CONTAINER" || true
 
   # Each suite's shards merged into one run's results (simulate_shapes --merge), then the reports, the error targets
   # and the uploads, each report set against the results main's last run left.
@@ -547,34 +541,29 @@ jobs:
   # report is uploaded whatever the verdict. Not a need of manifest: a red sweep does not hold back the image.
   kernels:
     needs: [ready]
-    runs-on: [self-hosted, slurm, med, "${{ needs.ready.outputs.node }}"]
-    timeout-minutes: 90
+    runs-on: [self-hosted, slurm, small, "${{ needs.ready.outputs.node }}"]
+    timeout-minutes: 150
     permissions: {contents: read, packages: read}
     env:
       CONTAINER: ker-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
+      - uses: actions/checkout@v5
+        with: {fetch-depth: 1}
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: pull
-        shell: bash
-        run: |
-          case $(uname -m) in aarch64) a=arm64 ;; *) a=x64 ;; esac
-          echo "IMAGE=$IMAGE:${{ github.sha }}-$a" >> "$GITHUB_ENV"
-          until docker pull "$IMAGE:${{ github.sha }}-$a"; do [ $SECONDS -lt 1800 ] || exit 1; sleep 20; done
       - name: run.py
-        timeout-minutes: 45
+        timeout-minutes: 120
         shell: bash
+        env: *glocal
         run: |
           set -uo pipefail
-          hostname; uname -m; nproc; free -g
           rm -rf out; mkdir -p out
           t0=$SECONDS
-          docker run --rm --name "$CONTAINER" --cpus "$(nproc)" -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD/out:/out" \
-            -w /workspace/pytorchsim-triton-compiler "$IMAGE" \
-            python3 tests/run.py -j "$(nproc)" --all-recorded --workdir /tmp/work -o /out/report.txt | tee out/run.txt
+          python3 .github/in_image.py "$CONTAINER" "$IMAGE:${{ github.sha }}" out -- \
+            python3 tests/run.py -j '{cpus}' --all-recorded --workdir /tmp/work -o /out/report.txt | tee out/run.txt
           rc=$?
           echo "tests/run.py exit $rc after $((SECONDS - t0)) s on $(hostname)"
           { echo '```'; sed -n '/ passing$/,$p' out/run.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
@@ -586,8 +575,9 @@ jobs:
           path: out/
           retention-days: 30
       - if: always()
+        env: *glocal
         shell: bash
-        run: docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+        run: timeout 120 python3 .github/in_image.py stop "$CONTAINER" || true
 
   # Each image's per-architecture pair joined under the unsuffixed tag -- the tag the next stage's FROM, PyTorchSim's
   # pin and anyone pulling it name -- so it resolves to the build of the host. imagetools works on the registry and
