@@ -118,8 +118,9 @@ jobs:
           for s in $SUITES; do
             for ((k = 0; k < ${n[$s]:-1}; k++)); do jq -nc --arg s "$s" --argjson k "$k" --argjson n "${n[$s]:-1}" '{suite: $s, k: $k, n: $n}'; done
           done | jq -sc . | sed 's/^/shards=/' | tee -a "$GITHUB_OUTPUT"
-      # aarch64 (the Mac Studio nodes) or x86_64, whichever build is done; any-arch, a Mac Studio node when one is free,
-      # else an x86_64 one, if both are.
+      # any-arch (a Mac Studio node when one is free, else an x86_64 one) once the arm64 images are up: there are few Mac
+      # Studio nodes, and a job that gets an x86_64 one waits there for the x64 image (its pull step). x86_64 if the x64
+      # images are up first, aarch64 if there will be none.
       - id: node
         shell: bash
         env:
@@ -130,11 +131,11 @@ jobs:
             built=$(gh api "$JOBS_URL" --jq '. as $r | [("compiler", "compiler-x64") as $n
               | first($r.jobs[] | select(.name == $n) | .conclusion // empty) // "none"] | join(" ")') || built=none
             case $built in
-              "success success") node=any-arch; break ;;
-              "success "*)       node=aarch64;  break ;;
-              *" success")       node=x86_64;   break ;;
-              *none*)            sleep 20 ;;
-              *)                 echo "::error::no image: compiler and compiler-x64 ended as $built"; exit 1 ;;
+              "success success" | "success none") node=any-arch; break ;;
+              "success "*)                        node=aarch64;  break ;;
+              *" success")                        node=x86_64;   break ;;
+              *none*)                             sleep 20 ;;
+              *) echo "::error::no image: compiler and compiler-x64 ended as $built"; exit 1 ;;
             esac
           done
           echo "compiler and compiler-x64: $built"; echo "node=$node" | tee -a "$GITHUB_OUTPUT"
@@ -203,7 +204,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.ready.outputs.shards) }}
     runs-on: [self-hosted, slurm, med, "${{ needs.ready.outputs.node }}"]
-    timeout-minutes: 120
+    timeout-minutes: 150
     permissions: {contents: read, packages: read, actions: read}
     env:
       CONTAINER: sim-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.suite }}-${{ matrix.k }}
@@ -224,7 +225,8 @@ jobs:
         shell: bash
         run: |
           case $(uname -m) in aarch64) a=arm64 ;; *) a=x64 ;; esac
-          echo "IMAGE=$IMAGE:${{ github.sha }}-$a" >> "$GITHUB_ENV"; docker pull "$IMAGE:${{ github.sha }}-$a"
+          echo "IMAGE=$IMAGE:${{ github.sha }}-$a" >> "$GITHUB_ENV"
+          until docker pull "$IMAGE:${{ github.sha }}-$a"; do [ $SECONDS -lt 1800 ] || exit 1; sleep 20; done
       - name: baseline
         if: github.event_name == 'pull_request'
         shell: bash
@@ -540,7 +542,7 @@ jobs:
   kernels:
     needs: [ready]
     runs-on: [self-hosted, slurm, med, "${{ needs.ready.outputs.node }}"]
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions: {contents: read, packages: read}
     env:
       CONTAINER: ker-${{ github.run_id }}-${{ github.run_attempt }}
@@ -554,7 +556,8 @@ jobs:
         shell: bash
         run: |
           case $(uname -m) in aarch64) a=arm64 ;; *) a=x64 ;; esac
-          echo "IMAGE=$IMAGE:${{ github.sha }}-$a" >> "$GITHUB_ENV"; docker pull "$IMAGE:${{ github.sha }}-$a"
+          echo "IMAGE=$IMAGE:${{ github.sha }}-$a" >> "$GITHUB_ENV"
+          until docker pull "$IMAGE:${{ github.sha }}-$a"; do [ $SECONDS -lt 1800 ] || exit 1; sleep 20; done
       - name: run.py
         timeout-minutes: 45
         shell: bash
