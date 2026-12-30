@@ -83,6 +83,7 @@ jobs:
       partial: ${{ steps.suites.outputs.partial }}
       quick: ${{ steps.suites.outputs.quick }}
       shards: ${{ steps.shards.outputs.shards }}
+      node: ${{ steps.node.outputs.node }}
     steps:
       - uses: actions/checkout@v5
         with: {fetch-depth: 1, submodules: recursive}
@@ -137,6 +138,17 @@ jobs:
             docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -w /workspace/pytorchsim-triton-compiler \
               "$IMAGE:${{ github.sha }}-arm64" python3 "$t" || exit 1
           done
+      # The nodes the simulate shards and the kernels run on: any-arch (a Mac Studio node when one is free, else an x86_64
+      # one) if the x64 image is up by now, else a Mac Studio node. compiler-x64 is not waited for.
+      - id: node
+        shell: bash
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' -I --max-time 30 \
+            -H "Authorization: Bearer $(printf %s "${{ secrets.GITHUB_TOKEN }}" | base64 -w0)" \
+            -H "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+            "https://ghcr.io/v2/${IMAGE#ghcr.io/}/manifests/${{ github.sha }}-x64") || true
+          echo "registry says $code for the x64 image"
+          if [ "$code" = 200 ]; then echo node=any-arch; else echo node=aarch64; fi | tee -a "$GITHUB_OUTPUT"
 
   # The same images for x64. Set the repository variable X64_BUILDS to off when the x86_64 nodes cannot run jobs: every
   # job then runs on arm64, which alone is joined under the unsuffixed tags.
@@ -162,15 +174,14 @@ jobs:
   # suite's dispatch, combine and router_post ops). A pull
   # request reuses main's timing of every kernel whose timing key main's last run holds (--reuse, from the baseline).
   simulate:
-    needs: [compiler, compiler-x64]
+    needs: [compiler]
     if: ${{ !cancelled() && needs.compiler.result == 'success' }}
     name: simulate ${{ matrix.suite }} ${{ matrix.k }}/${{ matrix.n }}
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.compiler.outputs.shards) }}
-    # any-arch: a Mac Studio node when one is free, else an x86_64 one. Without the x64 images, a Mac Studio node.
-    runs-on: ${{ fromJSON(needs.compiler-x64.result == 'success' && '["self-hosted", "slurm", "med", "any-arch"]' || '["self-hosted", "slurm", "med", "aarch64"]') }}
+    runs-on: [self-hosted, slurm, med, "${{ needs.compiler.outputs.node }}"]
     timeout-minutes: 120
     permissions: {contents: read, packages: read, actions: read}
     env:
@@ -243,11 +254,11 @@ jobs:
 
   # Each suite's shards merged into one run's results (simulate_shapes --merge), then the reports, the error targets
   # and the uploads, each report set against the results main's last run left.
-  # Nothing is simulated here, so it runs on GitHub's own runners, of the architecture whose image was built.
+  # Nothing is simulated here, so it runs on GitHub's own runners, arm64 ones: that image is always there.
   report:
-    needs: [compiler, compiler-x64, simulate]
+    needs: [compiler, simulate]
     if: ${{ !cancelled() && needs.compiler.result == 'success' }}
-    runs-on: ${{ needs.compiler-x64.result == 'success' && 'ubuntu-latest' || 'ubuntu-24.04-arm' }}
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     permissions: {contents: read, packages: read, actions: read, issues: write, pull-requests: write}
     env:
@@ -506,9 +517,9 @@ jobs:
   # hold a line for every kernel and case (--all-recorded). The
   # report is uploaded whatever the verdict. Not a need of manifest: a red sweep does not hold back the image.
   kernels:
-    needs: [compiler, compiler-x64]
+    needs: [compiler]
     if: ${{ !cancelled() && needs.compiler.result == 'success' }}
-    runs-on: ${{ fromJSON(needs.compiler-x64.result == 'success' && '["self-hosted", "slurm", "med", "any-arch"]' || '["self-hosted", "slurm", "med", "aarch64"]') }}
+    runs-on: [self-hosted, slurm, med, "${{ needs.compiler.outputs.node }}"]
     timeout-minutes: 60
     permissions: {contents: read, packages: read}
     env:
