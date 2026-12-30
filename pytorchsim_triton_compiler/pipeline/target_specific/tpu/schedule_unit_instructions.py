@@ -15,7 +15,8 @@ import mlir.ir as ir  # noqa: E402
 from ....dialect.pytorchsim import LaneIdOp, effects_list  # noqa: E402
 from ....support.carried_buffers import get_reaching_values  # noqa: E402
 from ....support.ir_utils import (  # noqa: E402
-    const_index, const_int, funcs, linear as _linear, loop_bounds, producer, trip_count, walk)
+    add_linear, const_index, const_int, funcs, is_view, linear as _linear, loop_bounds, producer, strides_and_offset,
+    trip_count, walk)
 from ....support.matmul import KEPT_APART  # noqa: E402
 from ....support.passes import pass_name  # noqa: E402
 from .pack import PACK_OP  # noqa: E402
@@ -287,6 +288,73 @@ def _merge_repeats(block):
             held.setdefault(key, []).append((attrs, o))
             for buffer in read or ():
                 reading.setdefault(buffer, set()).add(key)
+
+
+def _forward_stores(block):
+    """Store-to-load forwarding: a read of `block` of a vector that a store before it wrote whole, with no write of
+    those elements between, takes the stored value; an allocation then only written goes, with its stores."""
+    held, memo = {}, {}                 # {buffer: {(terms, start, type): the value stored there}}
+    for o in [x.operation for x in block.operations]:
+        if _is_value(o):
+            continue
+        at = _get_stored_range(o, memo)
+        if at is None:
+            written = _written([o, *walk(o)])
+            for buffer in list(held) if written is None else written:
+                held.pop(buffer, None)
+            continue
+        buffer, terms, start, vec = at
+        stored = held.setdefault(buffer, {})
+        if o.results:
+            value = stored.get((terms, start, vec))
+            if value is not None:
+                o.results[0].replace_all_uses_with(value)
+                o.erase()
+            continue
+        end = start + vec.shape[0]
+        for key in [k for k in stored if k[2].element_type != vec.element_type or k[0] != terms
+                    or k[1] < end and start < k[1] + k[2].shape[0]]:
+            del stored[key]
+        if len(o.operands) == 2 + len(ir.MemRefType(o.operands[1].type).shape):     # no mask
+            stored[terms, start, vec] = o.operands[0]
+    for buffer in held:
+        _erase_unread(buffer)
+
+
+def _get_stored_range(op, memo):
+    """(buffer, the terms and the constant of the address in it, vector type) of a read or write of consecutive elements
+    of one allocation, or None."""
+    form = _access_form(op)
+    if form is None or form[2] is None:
+        return None
+    base, rank, _, writes = form
+    view, buffers = op.operands[base], _get_buffers(op.operands[base])
+    layout = strides_and_offset(view)
+    if len(buffers) != 1 or None in buffers or layout is None or layout[0][-1] != 1 \
+            or any(x == ir.ShapedType.get_dynamic_stride_or_offset() for x in [*layout[0], layout[1]]):
+        return None
+    address = ({}, layout[1])
+    for index, stride in zip(op.operands[base + 1:base + 1 + rank], layout[0]):
+        address = add_linear(address, _linear(index, memo), stride)
+    return next(iter(buffers)), frozenset(address[0].items()), address[1], ir.VectorType(
+        (op.operands[0] if writes else op.results[0]).type)
+
+
+def _erase_unread(buffer):
+    """Erases the allocation `buffer`, its views and its stores where nothing else uses it."""
+    ops, names = [], [buffer]
+    if isinstance(buffer, tuple):
+        return
+    for name in names:
+        for use in name.uses:
+            user = getattr(use.owner, "operation", use.owner)
+            if is_view(user):
+                names.extend(user.results)
+            elif user.name != "memref.dealloc" and (user.name != "vector.transfer_write" or use.operand_number != 1):
+                return
+            ops.append(user)
+    for op in reversed(dict.fromkeys([producer(buffer), *ops])):
+        op.erase()
 
 
 def _access(op):
