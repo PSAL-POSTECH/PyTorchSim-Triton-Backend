@@ -1,6 +1,6 @@
 name: stages
 description: >
-  setup/Dockerfile's five images for one architecture, one after another on this node: each is skipped when its tag is
+  setup/Dockerfile's images above triton for one architecture, one after another on this node: each is skipped when its tag is
   in the registry, and one built here is what the next is built from, with no pull. The workflow's env names the images.
 inputs:
   arch:      {description: "the tags' suffix, x64 or arm64: the runner's own architecture", required: true}
@@ -21,21 +21,18 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        . setup/versions.env
-        { echo "env_image=$COPROCESSOR_ENV_IMAGE"
-          for i in triton base toolchain prebuilt; do t=$(setup/image_tag.sh $i); echo "$i=$t"; done
+        { for i in triton base toolchain prebuilt; do t=$(setup/image_tag.sh $i); echo "$i=$t"; done
           echo "ref=$(printf %s '${{ github.ref_name }}' | tr '/' '-')"
         } | tee -a "$GITHUB_OUTPUT"
-    - uses: ./.github/actions/image
-      with:
-        image: ${{ env.TRITON }}
-        tag: ${{ steps.tag.outputs.triton }}-${{ inputs.arch }}
-        also_tag: latest-${{ inputs.arch }}
-        target: triton
-        build_args: --build-arg COPROCESSOR_ENV_IMAGE=${{ steps.tag.outputs.env_image }} --build-arg JOBS=${{ env.JOBS }}
-        token: ${{ inputs.token }}
-        local_user: ${{ inputs.local_user }}
-        local_password: ${{ inputs.local_password }}
+    # LLVM and Triton are not built here: .github/workflows/triton-image.yml does, once per pin.
+    - shell: bash
+      run: |
+        repo="${TRITON#ghcr.io/}"; tag="${{ steps.tag.outputs.triton }}-${{ inputs.arch }}"
+        code=$(curl -sI --retry 3 -o /dev/null -w '%{http_code}' \
+          -H "Authorization: Bearer $(printf %s "${{ inputs.token }}" | base64 -w0)" \
+          -H "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+          "https://ghcr.io/v2/$repo/manifests/$tag")
+        [ "$code" = 200 ] || { echo "::error::no $TRITON:$tag ($code): run the triton-image workflow on this branch"; exit 1; }
     - uses: ./.github/actions/image
       with:
         image: ${{ env.BASE }}

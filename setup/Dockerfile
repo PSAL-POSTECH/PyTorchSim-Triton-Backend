@@ -4,7 +4,7 @@
 # their own, tagged by setup/image_tag.sh with a hash of what they are built from, and built when it changes:
 #   system     FROM the Coprocessor environment image (QEMU, gem5, RISC-V toolchain):
 #              the distribution layer (setup/system.sh)
-#   triton     LLVM 23 downloaded, triton v3.8.0 built (setup/triton.sh)
+#   triton     LLVM 23 downloaded, triton v3.8.0 built (setup/triton.sh), by .github/workflows/triton-image.yml alone
 #   base       the triton image less what only builds, and PyTorchSim's torch, in five layers
 #   toolchain  TOGSim, the third_party/TOGSim submodule (setup/togsim.sh)
 #   prebuilt   the base with TOGSim, the accelerator model, the dialect and the extension
@@ -38,9 +38,9 @@ FROM ${SYSTEM_IMAGE} AS triton
 ARG JOBS=24
 WORKDIR /workspace
 
-COPY setup/versions.env setup/triton.sh /workspace/pytorchsim-triton-compiler/setup/
+COPY setup/versions.env setup/toolchain.sh setup/triton.sh /workspace/pytorchsim-triton-compiler/setup/
 
-RUN /workspace/pytorchsim-triton-compiler/setup/triton.sh -j ${JOBS} llvm triton
+RUN /workspace/pytorchsim-triton-compiler/setup/toolchain.sh -j ${JOBS} llvm triton
 
 # ================================================================= base ======
 # What of the triton image the compiler runs on, and PyTorchSim's torch: 1 GB that a new TOGSim, model or dialect leaves
