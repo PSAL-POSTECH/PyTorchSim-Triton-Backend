@@ -42,13 +42,15 @@ void bindBlockGraph(nb::module_ &m) {
       .def(
           "touch",
           [](BlockGraph &graph, int i, const std::vector<std::tuple<int, int, int>> &uses,
-             const std::vector<std::tuple<int, std::optional<SpanTuple>, bool>> &accesses, bool began) {
+             const std::vector<std::tuple<int, std::optional<SpanTuple>, bool, std::optional<BlockGraph::Lanes>>>
+                 &accesses,
+             bool began) {
             std::vector<BlockGraph::Use> used;
             for (auto [family, key, mode] : uses)
               used.push_back({family, key, BlockGraph::Mode(mode)});
             std::vector<BlockGraph::Access> accessed;
-            for (const auto &[root, span, writes] : accesses) {
-              accessed.push_back({root, std::nullopt, writes});
+            for (const auto &[root, span, writes, lanes] : accesses) {
+              accessed.push_back({root, std::nullopt, writes, lanes});
               if (span)
                 accessed.back().span = Span{std::get<0>(*span), std::get<1>(*span), std::get<2>(*span)};
             }

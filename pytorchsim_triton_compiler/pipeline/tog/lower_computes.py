@@ -30,10 +30,11 @@ def _build_computes(ctx, builder, bufs, ids):
     for tile_id, cn in zip(ids, builder.compute_nodes, strict=True):
         reads, writes = dep.compute_buffers(cn)
         _build_compute(ctx, cn, tile_id, COMPUTE_TYPE_NAME[cn.compute_type],
-                      sorted(bufs.of(b) for b in reads),
-                      sorted(bufs.of(b) for b in writes))
+                      sorted(i for b, lanes in reads.items() for i in bufs.within(b, lanes)),
+                      sorted(i for b in writes for i in bufs.within(b)))
     return len(ids)
 
 
 def run(module, state, **_):
+    state.bufs.parts = dep.lane_parts(state.block)
     _build_computes(module.context, state.builder, state.bufs, tile_ids(state.builder, _find_kernel(module)))

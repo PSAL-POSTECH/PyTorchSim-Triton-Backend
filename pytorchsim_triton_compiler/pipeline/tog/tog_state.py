@@ -11,9 +11,11 @@ def _said(value):
 
 
 class BufferIds:
+    """The numbers of the buffers. A tile that several loads fill by lanes has one for each of its `parts`, {buffer:
+    [(first lane, past the last)]}: what uses one part waits for the load of that one."""
 
     def __init__(self):
-        self._ids, self._labels = {}, []
+        self._ids, self._labels, self.parts = {}, [], {}
 
     def of(self, name):
         """The id of buffer_of's key `name` (a global's symbol, an allocated value), given in the order
@@ -22,8 +24,15 @@ class BufferIds:
             return -1
         if name not in self._ids:
             self._ids[name] = len(self._ids)
-            self._labels.append(name if isinstance(name, str) else _said(name))
+            value, *part = name if isinstance(name, tuple) else (name,)
+            text = value if isinstance(value, str) else _said(value)
+            self._labels.append(text + "".join(f", its lanes {lo} to {hi - 1}" for lo, hi in part))
         return self._ids[name]
+
+    def within(self, name, lanes=None):
+        """The ids of buffer `name`, or of those of its parts that have one of `lanes` (None: every lane)."""
+        return [self.of(name if part is None else (name, part)) for part in self.parts.get(name, [None])
+                if part is None or lanes is None or (part[0] < lanes[1] and lanes[0] < part[1])]
 
     def labels(self):
         """Each name as text for a message, in id order: a global's symbol, or the op allocating the value."""

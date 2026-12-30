@@ -56,10 +56,12 @@ public:
     int family, key; ///< key -1: every key of the family
     Mode mode;
   };
+  using Lanes = std::vector<uint64_t>; ///< a set of lanes, as the bits of its words, the lowest first
   struct Access {
     int root;
     std::optional<Span> span; ///< none: the whole buffer
     bool writes;
+    std::optional<Lanes> lanes; ///< those of the tile it touches; none: every one, or that is not known
   };
   static constexpr int Any = 0; ///< the root of an access whose buffer is not known
 
@@ -90,13 +92,15 @@ private:
     std::vector<std::tuple<int64_t, int, int64_t>> sorted; ///< (start, op, length)
     int64_t longest = 0;
   };
-  /// The accesses of one buffer since the last write of all of it; reads at 0, writes at 1.
+  /// The accesses of one buffer since the last write of all of it; reads at 0, writes at 1. The writes of some lanes
+  /// alone are kept apart from the others.
   struct Buffer {
     std::vector<int> all[2], whole[2];
     std::map<int, std::array<Runs, 2>> lines;
+    std::vector<std::pair<int, Lanes>> parts;
 
-    void meet(const std::optional<Span> &span, bool writes, std::vector<int> &out) const;
-    void add(int i, const std::optional<Span> &span, bool writes);
+    void meet(const Access &a, std::vector<int> &out) const;
+    void add(int i, const Access &a);
   };
 
   std::vector<std::vector<int>> preds;
