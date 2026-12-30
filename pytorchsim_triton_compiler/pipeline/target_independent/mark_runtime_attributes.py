@@ -310,17 +310,14 @@ class _Marker:
         if loop is not None:
             _, init, yielded = loop.iter_args[list(op.results).index(value)]
             return self.reads_of(init, seen) + (self.reads_of(yielded, seen) if yielded is not None else [])
-        out = []
-        for v in op.operands:
-            if not is_memref(v):
-                out += self.reads_of(v, seen)
-        k = list(op.results).index(value)
-        for region in op.regions:
-            for block in region.blocks:
-                term = list(block.operations)[-1].operation
-                if k < len(term.operands):
-                    out += self.reads_of(term.operands[k], seen)
-        return out
+        inputs = region_inputs(value)
+        if inputs is None:
+            k = list(op.results).index(value)
+            terminators = [list(block.operations)[-1].operation for region in op.regions for block in region.blocks]
+            inputs = list(op.operands) + [t.operands[k] for t in terminators if k < len(t.operands)]
+        else:
+            inputs += branch_controls(op) or []
+        return [r for v in inputs if not is_memref(v) for r in self.reads_of(v, seen)]
 
     def mark(self):
         """Record every sink resting on a read -- a branch's condition outside every loop as itself, any

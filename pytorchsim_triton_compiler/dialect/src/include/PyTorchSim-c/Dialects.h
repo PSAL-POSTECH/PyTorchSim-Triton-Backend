@@ -42,7 +42,7 @@ int pytorchsimLoopIterArgs(MlirOperation op, MlirValue *args, MlirValue *inits, 
 bool pytorchsimIsBranch(MlirOperation op);
 int pytorchsimBranchControls(MlirOperation op, MlirValue *out, int cap);
 bool pytorchsimIsLoop(MlirOperation op);
-int pytorchsimRegionInputs(MlirValue arg, MlirValue *out, int cap);
+int pytorchsimRegionInputs(MlirValue value, MlirValue *out, int cap);
 int pytorchsimTerminatorControls(MlirOperation op, MlirValue *out, int cap);
 /* Every target's dialect (the build's registration list, Targets.h.inc) into `registry`. */
 void pytorchsimInsertTargetDialects(MlirDialectRegistry registry);
