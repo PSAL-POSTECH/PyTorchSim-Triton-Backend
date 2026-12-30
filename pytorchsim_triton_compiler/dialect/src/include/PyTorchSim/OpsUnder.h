@@ -22,7 +22,8 @@ enum class OpKind {
   BankView,        ///< it declares BankView
   RetypedView,     ///< it declares RetypedView
   TakesScratchpad, ///< an operand is a memref of the scratchpad's space
-  BoundsScratchpad ///< it states it allocates a scratchpad result or frees a scratchpad operand
+  BoundsScratchpad, ///< it states it allocates a scratchpad result or frees a scratchpad operand
+  Touches ///< it states an effect of its own, or nothing at all (pytorchsimEffectsList)
 };
 
 /// The ops under `op`, not itself, in pre-order, of kind `kind`.

@@ -35,6 +35,9 @@ extern "C" void pytorchsimOpForms(const MlirOperation *ops, int n, int *forms) {
       Operation *maker = v.getDefiningOp();
       form.push_back(v.getType().getAsOpaquePointer());
       form.push_back(maker ? maker->getName().getAsOpaquePointer() : nullptr);
+      // the first operand that is the same value
+      form.push_back(reinterpret_cast<const void *>(
+          std::distance(op->operand_begin(), llvm::find(op->getOperands(), v))));
     }
     form.push_back(nullptr); // no type: the results follow
     for (Type t : op->getResultTypes())
