@@ -197,6 +197,14 @@ def found_per_lane(module):
     return sum(bytes_per_lane(ty) for ty in held if in_scratchpad(ty))
 
 
+def fits_unshared(func, subtarget, added=0):
+    """Whether a lane's scratchpad holds the buffers of `func`, and `added` bytes of others, when no two of them share a
+    place: in the bytes a kernel may claim, and in what the tensors it finds there leave."""
+    made = [r.type for o in scratchpad_lives_left(func) for r in o.results]
+    room = subtarget.spad_size - found_per_lane(func.operation.parent)
+    return added + sum(bytes_per_lane(ty) for ty in made if in_scratchpad(ty)) <= min(subtarget.spad_budget, room)
+
+
 def bytes_per_lane(ty):
     """The bytes of a lane a scratchpad buffer of type `ty` takes, as reserve_scratchpad.py reserves them: an axis 0 of
     more rows than the machine has lanes goes round them, and every buffer starts on a vector register's boundary."""
