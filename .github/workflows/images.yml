@@ -20,9 +20,12 @@ name: images
 # host. A pull request joins nothing: the unsuffixed tags are shared.
 
 on:
+  # A push or a pull request times the workloads of validation/quick.txt; the daily run, a dispatch and a pull request
+  # labelled ci:full time them all.
   push:
     branches: [develop, main]
-  # A pull request times the workloads of validation/quick.txt; labelled ci:full it times them all.
+  schedule:
+    - cron: "0 18 * * *"  # 03:00 in Korea; of main
   # A pull request labelled ci:<suite> times only the labelled suites; adding or removing one of those labels reruns it.
   # ci:qwen3_8b_ops times the qwen3_8b suite's ops alone (its layers left out), as a dispatch's suites input can.
   # ci:layer_moe_ops times the layer suite's MoE ops that Qwen3-8B does not have (dispatch, combine, router_post).
@@ -106,7 +109,7 @@ jobs:
           done
           for s in "${named[@]}"; do has "$s" && sel+=("$s"); done
           if [ ${#sel[@]} != 0 ]; then echo "suites=${sel[*]}"; echo partial=true
-          elif [ "$EVENT" = pull_request ] && ! has full; then
+          elif [[ "$EVENT" = pull_request || "$EVENT" = push ]] && ! has full; then
             echo "suites=$(sed '/^#/d; s/ .*//' validation/quick.txt | sort -u | xargs)"; echo partial=true; echo quick=true
           else echo "suites=${all[*]}"; echo partial=false; fi | tee -a "$GITHUB_OUTPUT"
       # The simulate matrix: SHARDS parts of every suite this run times, or of each of its kernels SHARDS names
@@ -395,7 +398,7 @@ jobs:
           LABEL="this run"; [ "$EVENT" != pull_request ] || LABEL="this PR"
           declare -A dir=([qwen3_8b_ops]=qwen3_8b [layer_moe_ops]=layer)
           suites=(); for s in $SUITES; do suites+=(--suite "${dir[$s]:-$s}=$s-validation"); done
-          if [ "$QUICK" = true ]; then args+=(--note 'A quick run: the workloads of validation/quick.txt; the label `ci:full` times them all.')
+          if [ "$QUICK" = true ]; then args+=(--note 'A quick run: the workloads of validation/quick.txt; the daily run of main and the label `ci:full` time them all.')
           elif [ "$PARTIAL" = true ]; then args+=(--note "A partial run (\`ci:<suite>\` labels): only $SUITES."); fi
           { python3 validation/error_targets.py "${suites[@]}" "${args[@]}" --json error-targets.json --label "$LABEL"
             printf '\n%s\n' "Per-suite reports: \`report.html\` in [this run's artifacts]($RUN_URL#artifacts)."
