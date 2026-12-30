@@ -19,10 +19,9 @@ MARKERS = (TransferOp.OPERATION_NAME,)
 _LOOPS, _EMPTY = ("scf.for", "scf.while"), ("tensor.empty", "bufferization.alloc_tensor")
 
 
-def run(module, **_opts):
+def run(module, *, subtarget, **_opts):
     from mlir.ir import Location, MemRefType, RankedTensorType
     from mlir.passmanager import PassManager
-    from ...contract import machine
     changed = False
     for func in funcs(module):
         transfers = [o for o in walk(func.operation) if o.name == TransferOp.OPERATION_NAME]
@@ -44,8 +43,8 @@ def run(module, **_opts):
                 table = RankedTensorType.get([1, ty.shape[0]], ty.element_type)
                 taken = _get_bytes(table)
                 if room is None:
-                    t = machine.subtarget()
-                    room = min(t.spad_budget, t.spad_size - found_per_lane(module.operation)) - _get_most_held(func)
+                    room = min(subtarget.spad_budget, subtarget.spad_size - found_per_lane(module.operation))
+                    room -= _get_most_held(func)
                 if taken <= room:
                     room -= taken
                     _read_whole(reads, table)

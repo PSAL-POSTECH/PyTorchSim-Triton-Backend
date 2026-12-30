@@ -73,7 +73,7 @@ def step(ctx):
         module = Module.parse(text)
         _set_grid_bound(ctx, module)
         opts = dict(arg_numels={i: a.numel for i, a in enumerate(ctx.spec.args)}, grid=ctx.grid_bound,
-                    lanes=machine.VECTORLANE_SIZE)
+                    lanes=machine.VECTORLANE_SIZE, subtarget=ctx.subtarget)
         _verify_no_zero_stride("input", module, os.path.join(pass_dir, "input.mlir"))
         _refuse_other_lane_count(module, src)
         _refuse_unsupported_dtypes(module)
