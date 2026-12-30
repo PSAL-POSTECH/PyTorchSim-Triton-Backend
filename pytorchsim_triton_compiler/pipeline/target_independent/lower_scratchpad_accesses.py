@@ -3,8 +3,8 @@ tile read is a view of the slot and one stored is written there by the op or lay
 access of the slot comes between; else the tile is copied from or to that view by a linalg.generic."""
 from ...dialect.pytorchsim import ConvertLayoutOp, TransferOp, effects_on, is_load
 from ...support.ir_utils import (
-    add_linear, const_index, const_int, funcs, indexing_maps, int_array, is_view, iterator_types, linear,
-    name_of, op_of, operand_segments, parallel_iterator, producer, reassoc_groups, walk)
+    add_linear, const_index, const_int, funcs, get_op_in_block, indexing_maps, int_array, is_view, iterator_types,
+    linear, name_of, op_of, operand_segments, parallel_iterator, producer, reassoc_groups, walk)
 from ...support.layout_convert import kind_of, perm_of
 from ...support.liveness import highest, program_ids
 from ...support.passes import pass_name
@@ -235,13 +235,6 @@ def _may_write(op, use):
     return "write" in effects or not effects
 
 
-def _in_block(op, block):
-    """`op`, or the op of `block` it is inside; None when it is outside."""
-    while op is not None and op.block != block:
-        op = op_of(op.parent) if op.parent is not None and op.parent.name != "func.func" else None
-    return op
-
-
 def _end(op, at):
     """The place of the last op `op`, a loop or a branch, holds; any other op's own."""
     return max(at[o] for o in walk(op) if o in at) if op.name.startswith("scf.") else at[op]
@@ -366,7 +359,7 @@ def _reads_a_view(a, stores, at):
             continue
         for r in _through_views(o.results[0]) if is_view(o) else [u]:
             reader = op_of(r.owner)
-            host = _in_block(reader, a.op.block)
+            host = get_op_in_block(reader, a.op.block)
             if host is None or at[host] < at[a.op] or _may_write(reader, r) or \
                     reader.name in ("scf.for", "scf.while", "scf.yield") or not same and not (
                     reader.name.startswith("linalg.") or reader.name == TransferOp.OPERATION_NAME):

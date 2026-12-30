@@ -2,10 +2,10 @@
 semaphore and its wait where the tile is first needed (whole-tile loads started together: where the first is),
 among the final readers (once the target's ops are its unit ops, before the descriptor cuts a transfer);
 of loads started one after another, one needed sooner starts before those no smaller than it;
-a store in flight is waited before its function returns. What needs a transfer is looked up by the buffer, through
+one nothing needs is waited before its function returns. What needs a transfer is looked up by the buffer, through
 every view of it, and in the order the ops run: later in its trip, then in the next trips of the loops around it; what
 writes other bytes of a store's tile does not need it (_lie_apart).
-A wait names every buffer its transfers touch (verify_wait_buffers)."""
+A wait names every buffer its transfers touch, and one runs behind every transfer (verify_waits)."""
 
 import math
 from collections import namedtuple
@@ -13,7 +13,7 @@ from collections import namedtuple
 from ....contract import machine
 from ....dialect import pytorchsim
 from ....support.descriptor import read_subview
-from ....support.ir_utils import elem_bytes, is_memref, loop_bounds, name_of, op_of
+from ....support.ir_utils import elem_bytes, get_op_in_block, is_memref, loop_bounds, name_of, op_of
 from ....support.ir_utils import reads_through_this_operand, trip_count, walk, writes_through_this_operand
 from ...common.verify_scratchpad_containment import Ranges, get_span
 
@@ -24,8 +24,8 @@ _Use = namedtuple("_Use", "at op buffer reads writes")    # an op's place in pro
 
 
 def run(module, **_):
-    """Each transfer's semaphore, and its wait where the tile is first needed (or, for a store, before its function
-    returns), naming the buffers the transfer touches."""
+    """Each transfer's semaphore, and its wait where the tile is first needed, or before the function returns where
+    nothing needs it, naming the buffers the transfer touches."""
     from mlir.dialects import arith
     from mlir.ir import IndexType, InsertionPoint, IntegerAttr
     uses, transfers, anchors, carried = _get_needs(module)
@@ -49,10 +49,11 @@ def run(module, **_):
         slot_v = index(slot)
         op.operands[pytorchsim.operand_number(op, "semaphore")] = slot_v
         moved = math.prod(pytorchsim.moved_shape(tx))
+        anchor = anchor or _get_body_end(_get_func(op), op)
         if not pytorchsim.is_load(tx):
             waits = _place_store_waits(op, anchor, uses)
         else:
-            waits = [] if anchor is None else [_place_wait(op, anchor)]
+            waits = [_place_wait(op, anchor)]
         for where, trips in waits:
             if trips:
                 num = index(moved * trips)
@@ -249,12 +250,11 @@ def _join_whole_loads(transfers, anchors, order):
 
 
 def _place_store_waits(op, anchor, uses):
-    """Where the waits for the store `op` stand and how many of its trips each takes: before `anchor`, its _first_need,
-    else before its function returns; and, in each loop around it that does not hold that op, before the op of the
-    loop's body that writes what it reads first or holds the one that does (a branch: the next trip may take any arm),
-    so that only the last trip's store is left behind the loop. In a loop of no constant trip count it is waited at the
-    end of each trip instead, as a load is (_place_wait)."""
-    anchor = anchor or _get_body_end(_get_func(op), op)
+    """Where the waits for the store `op` stand and how many of its trips each takes: before `anchor`, its _first_need
+    or its function's return; and, in each loop around it that does not hold that op, before the op of the loop's body
+    that writes what it reads first or holds the one that does (a branch: the next trip may take any arm), so that only
+    the last trip's store is left behind the loop. In a loop of no constant trip count it is waited at the end of each
+    trip instead, as a load is (_place_wait)."""
     writers = _get_writers(op, uses)
     waits, trips, loop = [], 1, _get_loop(op)
     while loop is not None and not _is_inside(anchor, loop):
@@ -270,11 +270,13 @@ def _place_store_waits(op, anchor, uses):
     return waits + [(_out_of_loops_without(anchor, op), trips)]
 
 
-def verify_wait_buffers(module):
+def verify_waits(module):
     """A RuntimeError for the first wait that leaves out a buffer a transfer on its semaphore touches
-    (transfer_buffers): an op on that buffer would be free to pass the wait with the transfer in flight."""
+    (transfer_buffers): an op on that buffer would be free to pass the wait with the transfer in flight; and for the
+    first async transfer no wait on its semaphore runs behind (_runs_behind): its buffers' lives would end with it in
+    flight. One in a loop of no trip never starts."""
     from ....support.ir_utils import const_int
-    signalled, waits = {}, []
+    signalled, waits, transfers = {}, [], []
     for op in walk(module.operation):
         if name_of(op) not in pytorchsim.TRANSFER_OPS + pytorchsim.WAIT_OPS:
             continue
@@ -285,12 +287,31 @@ def verify_wait_buffers(module):
             waits.append((key, op))
         else:
             signalled.setdefault(key, {}).update((b, op) for b in pytorchsim.transfer_buffers(op))
+            transfers.append((key, op))
     for key, op in waits:
         named = {pytorchsim.view_root(b) for b in op.opview.in_flight_buffers}
         for b, transfer in signalled.get(key, {}).items():
             if b not in named:
                 raise RuntimeError(f"a wait does not name {b}, which a transfer on its semaphore touches: {op}; "
                                    f"the transfer: {transfer}")
+    for key, op in transfers:
+        if pytorchsim.is_async(op) and not _is_in_a_loop_of_no_trip(op) \
+                and not any(_runs_behind(wait, op) for k, wait in waits if k == key):
+            raise RuntimeError(f"no wait runs behind an async transfer wherever it ran: {op}")
+
+
+def _runs_behind(wait, op):
+    """Whether `wait` runs after `op` whenever that ran: `op`, or an op that holds it, stands before `wait` in its
+    block."""
+    op = get_op_in_block(op, wait.block)
+    return op is not None and op.is_before_in_block(wait)
+
+
+def _is_in_a_loop_of_no_trip(op):
+    loop = _get_loop(op)
+    while loop is not None and trip_count(loop) != 0:
+        loop = _get_loop(loop)
+    return loop is not None
 
 
 def _place_wait(op, anchor):
