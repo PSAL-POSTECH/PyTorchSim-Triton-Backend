@@ -311,7 +311,7 @@ def writes_through_this_operand(o, use):
         return False
     nm = o.name
     i = use.operand_number
-    if nm in ("affine.vector_store", "memref.store", "memref.copy"):
+    if nm in ("affine.vector_store", "vector.store", "memref.store", "memref.copy"):
         return i == 1
     if nm in TRANSFER_OPS:
         into = "sram" if is_load(o) else "dram"
@@ -349,7 +349,7 @@ def reads_through_this_operand(o, use):
         return use.operand_number == 2
     if nm == "linalg.generic":
         return any(True for _ in o.regions[0].blocks[0].arguments[use.operand_number].uses)
-    return nm not in ("affine.vector_store", "memref.store", "memref.copy", "linalg.transpose",
+    return nm not in ("affine.vector_store", "vector.store", "memref.store", "memref.copy", "linalg.transpose",
                       "linalg.copy", "linalg.fill", "linalg.broadcast", "linalg.map",
                       *TRANSFER_OPS)
 
