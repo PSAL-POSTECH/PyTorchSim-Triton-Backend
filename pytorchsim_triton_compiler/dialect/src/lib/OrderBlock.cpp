@@ -64,6 +64,58 @@ public:
   bool has(int x) const { return at[x] == now; }
 };
 
+// A set of numbers from 0 on that finds the next one in it, or the next or last one in none of several sets, a word of
+// 64 a step.
+class Bits {
+  std::vector<uint64_t> words;
+
+public:
+  uint64_t word(size_t w) const { return w < words.size() ? words[w] : 0; }
+  bool has(int x) const { return word(x / 64) >> (x % 64) & 1; }
+  void clear() { words.clear(); }
+  void set(int x, bool in) {
+    if ((size_t)x / 64 >= words.size()) {
+      if (!in)
+        return;
+      words.resize(std::max<size_t>(x / 64 + 1, words.size() * 2), 0);
+    }
+    uint64_t bit = uint64_t(1) << (x % 64);
+    words[x / 64] = in ? words[x / 64] | bit : words[x / 64] & ~bit;
+  }
+  // The first one >= x, or `end`.
+  int next(int x, int end) const {
+    for (; x < end; x = (x / 64 + 1) * 64)
+      if (uint64_t left = word(x / 64) >> (x % 64))
+        return std::min(end, x + __builtin_ctzll(left));
+    return end;
+  }
+};
+
+// Sets a number has to be in none of.
+struct NoneOf {
+  const Bits *of[8];
+  int n = 0;
+  void add(const Bits &b) { of[n++] = &b; }
+  uint64_t in(size_t w) const {
+    uint64_t any = 0;
+    for (int k = 0; k < n; ++k)
+      any |= of[k]->word(w);
+    return any;
+  }
+  int next(int x) const {
+    for (;; x = (x / 64 + 1) * 64)
+      if (uint64_t left = ~in(x / 64) >> (x % 64))
+        return x + __builtin_ctzll(left);
+  }
+  // The last one <= x and >= 0, or -1.
+  int last(int x) const {
+    for (; x >= 0; x = x / 64 * 64 - 1)
+      if (uint64_t left = ~in(x / 64) << (63 - x % 64))
+        return x - __builtin_clzll(left);
+    return -1;
+  }
+};
+
 // ---- the calendar (the reference's SlotTracker [P 2.4]) ------------------------------------------------------------
 
 // What one op needs, placed at its first cycle b (Calendar::need):
@@ -136,6 +188,8 @@ class Calendar {
   bool earlier, apart;
   int top = -1;            // the latest cycle anything was ever added to (findAfter's end)
   std::vector<double> use; // cycle x key
+  std::vector<double> most; // key -> what a cycle has of it; 0: its users say different amounts
+  std::vector<Bits> full;   // key -> the cycles that have none of it left (kWaits: those the core waits in)
   Taken scratch;
 
   double used(int c, int key) const {
@@ -145,7 +199,11 @@ class Calendar {
   void count(int c, int key, double by) {
     if ((size_t)(c + 1) * keys > use.size())
       use.resize(std::max<size_t>((size_t)(c + 1) * keys, use.size() * 2), 0.0);
-    use[(size_t)c * keys + key] += by;
+    double now = use[(size_t)c * keys + key] += by;
+    if (key == kWaits)
+      full[key].set(c, now);
+    else if (most[key])
+      full[key].set(c, key < kPools ? most[key] - now + kEps < 1 : now >= most[key] - kEps);
   }
 
   Limits limits(OpClass cls) const {
@@ -296,6 +354,24 @@ class Calendar {
     }
   }
 
+  // The keys a cycle must have some of for takes() to place r there first (`floor`: takes()'s).
+  NoneOf asks(const Need &r, int floor) const {
+    NoneOf out;
+    bool memory = apart && r.memory;
+    if (memory || r.span == 1 || !(earlier && floor >= 0)) {
+      Limits of = limits(r.cls);
+      for (int k = 0; k < of.n; ++k)
+        out.add(full[of.of[k].pool]);
+      if (!memory)
+        out.add(full[kWaits]);
+    }
+    if (!memory)
+      for (const Room &room : *r.room)
+        if (most[kPools + room.rate] && out.n < 8)
+          out.add(full[kPools + room.rate]);
+    return out;
+  }
+
   [[noreturn]] void fitsNowhere(const Need &r) const {
     throw Unorderable("calendar: a requirement of " + std::to_string(r.microOps) + " micro-op(s) of class " +
                       className(r.cls) + " fits no empty cycle");
@@ -304,10 +380,29 @@ class Calendar {
 public:
   Calendar(const BlockModel &m, const BlockSettings &st)
       : m(m), keys(kPools + m.rates), memoryIssue(st.memoryIssueAndService ? m.memoryIssue : 0),
-        earlier(st.microOpsTakeEarlierSlots), apart(memoryIssue && m.storeBuffer && m.ports) {}
+        earlier(st.microOpsTakeEarlierSlots), apart(memoryIssue && m.storeBuffer && m.ports), most(keys, 0),
+        full(keys) {
+    for (OpClass cls : {OpClass::Op, OpClass::Valu, OpClass::Load, OpClass::Store, OpClass::Unit}) {
+      Limits of = limits(cls);
+      for (int k = 0; k < of.n; ++k)
+        most[of.of[k].pool] = of.of[k].most;
+    }
+    std::vector<char> differ(keys, false);
+    for (const BlockOp &o : m.ops)
+      for (const Room &room : o.room) {
+        double &now = most[kPools + room.rate];
+        differ[kPools + room.rate] |= now && now != room.capacity;
+        now = room.capacity;
+      }
+    for (int k = 0; k < keys; ++k)
+      if (differ[k])
+        most[k] = 0;
+  }
 
   void clear() {
     use.clear();
+    for (Bits &b : full)
+      b.clear();
     top = -1;
   }
 
@@ -352,7 +447,8 @@ public:
   int findAfter(const Need &r, int t, int floor) {
     if (!r.any)
       return t;
-    for (; !takes(r, t, floor, false, scratch); ++t)
+    NoneOf asked = asks(r, floor);
+    for (t = asked.next(t); !takes(r, t, floor, false, scratch); t = asked.next(t + 1))
       if (t > top + 1)
         fitsNowhere(r);
     return t;
@@ -360,8 +456,11 @@ public:
 
   // The last cycle in [lo, t] where r fits, or -1.
   int findBefore(const Need &r, int t, int lo, int floor) {
-    for (; t >= lo; --t)
-      if (!r.any || takes(r, t, floor, false, scratch))
+    if (!r.any)
+      return t >= lo ? t : -1;
+    NoneOf asked = asks(r, floor);
+    for (t = asked.last(t); t >= lo; t = asked.last(t - 1))
+      if (takes(r, t, floor, false, scratch))
         return t;
     return -1;
   }
@@ -981,18 +1080,9 @@ Ops Ordering::stage1(const Ops &nodes, int sid, SegmentFacts &facts) {
   Ops order;
   order.reserve(nodes.size());
   Waiting ready(n), notReady(n), M(n);
-  int first = nodes.front(), last = nodes.back();
-  std::vector<int> next(n + 1); // an op -> the next one not yet emitted (path-compressed), for the window
-  for (int x = 0; x <= n; ++x)
-    next[x] = x + 1;
-  auto unemittedFrom = [&](int x) {
-    int start = x;
-    while (x <= last && (done[x] || seg[x] != sid))
-      x = next[x];
-    while (start != x)
-      start = std::exchange(next[start], x);
-    return x;
-  };
+  Bits free; // the ops not yet emitted that have no anchor or one that is, for the window
+  for (int x : nodes)
+    free.set(x, anchor[x] < 0);
   auto emit = [&](int x, bool eraseReady) {
     if (done[x])
       return;
@@ -1002,6 +1092,10 @@ Ops Ordering::stage1(const Ops &nodes, int sid, SegmentFacts &facts) {
     }
     done[x] = true;
     order.push_back(x);
+    free.set(x, false);
+    if (rank[x] >= 0)
+      for (int y : members[rank[x]])
+        free.set(y, !done[y]);
     for (const To &s : g.out[x]) {
       if (seg[s.op] != sid)
         continue;
@@ -1067,13 +1161,9 @@ Ops Ordering::stage1(const Ops &nodes, int sid, SegmentFacts &facts) {
       if (!done[x] && !addWithAncestors(x))
         notReady.put(x);
     int k = untaken(rank[c]); // 4: the window since the critical op before
-    int x = unemittedFrom(k ? inProgram[k - 1] + 1 : first);
     before[rank[c] + 1] = k;
-    while (x < c) {
-      if (anchor[x] < 0 || (anchor[x] != c && done[anchor[x]]))
-        M.put(x);
-      x = unemittedFrom(x + 1);
-    }
+    for (int x = free.next(k ? inProgram[k - 1] + 1 : nodes.front(), c); x < c; x = free.next(x + 1, c))
+      M.put(x);
     M.drain([&](int x) { emit(x, true); }); // 5
   }
   for (int x : nodes) // the rest, in program order
