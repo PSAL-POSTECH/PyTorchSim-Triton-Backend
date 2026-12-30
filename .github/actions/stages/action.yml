@@ -6,6 +6,8 @@ inputs:
   arch:      {description: "the tags' suffix, x64 or arm64: the runner's own architecture", required: true}
   push_also: {description: "push the compiler image's branch and -runtime tags too", required: true}
   token:     {description: "GITHUB_TOKEN", required: true}
+  local_user:     {description: "the image action's", default: ""}
+  local_password: {description: "the image action's", default: ""}
 outputs:
   triton:    {description: "the triton image's tag, without the architecture", value: "${{ steps.tag.outputs.triton }}"}
   toolchain: {description: "the toolchain image's", value: "${{ steps.tag.outputs.toolchain }}"}
@@ -32,6 +34,8 @@ runs:
         target: triton
         build_args: --build-arg COPROCESSOR_ENV_IMAGE=${{ steps.tag.outputs.env_image }} --build-arg JOBS=${{ env.JOBS }}
         token: ${{ inputs.token }}
+        local_user: ${{ inputs.local_user }}
+        local_password: ${{ inputs.local_password }}
     - uses: ./.github/actions/image
       with:
         image: ${{ env.TOOLCHAIN }}
@@ -40,6 +44,8 @@ runs:
         target: toolchain
         build_args: --build-arg TRITON_IMAGE=${{ env.TRITON }}:${{ steps.tag.outputs.triton }}-${{ inputs.arch }} --build-arg JOBS=${{ env.JOBS }}
         token: ${{ inputs.token }}
+        local_user: ${{ inputs.local_user }}
+        local_password: ${{ inputs.local_password }}
     - uses: ./.github/actions/image
       with:
         image: ${{ env.PREBUILT }}
@@ -48,6 +54,8 @@ runs:
         target: prebuilt
         build_args: --build-arg TOOLCHAIN_IMAGE=${{ env.TOOLCHAIN }}:${{ steps.tag.outputs.toolchain }}-${{ inputs.arch }} --build-arg JOBS=${{ env.JOBS }}
         token: ${{ inputs.token }}
+        local_user: ${{ inputs.local_user }}
+        local_password: ${{ inputs.local_password }}
     - uses: ./.github/actions/image
       with:
         image: ${{ env.IMAGE }}
@@ -60,3 +68,5 @@ runs:
         push_also: ${{ inputs.push_also }}
         build_args: --build-arg PREBUILT_IMAGE=${{ env.PREBUILT }}:${{ steps.tag.outputs.prebuilt }}-${{ inputs.arch }}
         token: ${{ inputs.token }}
+        local_user: ${{ inputs.local_user }}
+        local_password: ${{ inputs.local_password }}
