@@ -941,6 +941,9 @@ LogicalResult LayoutRematerialization::getConvertBackwardSlice(
                                        stopPropagation, getExistingConversion);
 }
 
+// The slice behind \p root when it can be made again in the new layouts. A convert in it whose source takes a layout
+// that is neither the source's own nor the convert's new one would be made again, as costly as the one to remove:
+// such a slice is refused.
 LogicalResult LayoutRematerialization::getRematerializableSlice(
     OpOperand &root, Attribute rootEncoding, SetVector<Value> &sliceArg,
     DenseMap<Value, Attribute> &layoutArg,
@@ -959,6 +962,12 @@ LogicalResult LayoutRematerialization::getRematerializableSlice(
   // Check if all the operations in the slice can be rematerialized.
   for (Value v : slice) {
     if (Operation *op = v.getDefiningOp()) {
+      if (auto convert = dyn_cast<ConvertLayoutOp>(op)) {
+        Attribute source = layout.lookup(convert.getSrc());
+        if (source && source != convert.getSrc().getType().getEncoding() &&
+            source != layout.lookup(convert.getResult()))
+          return failure();
+      }
       auto type = dyn_cast<RankedTensorType>(v.getType());
       if (scratchpadArgumentOf(op) && type ? !takesLayout(op, type, layout.lookup(v)) : !canBeRemat(op))
         return failure();
