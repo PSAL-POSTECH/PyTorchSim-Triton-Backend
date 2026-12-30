@@ -1,6 +1,6 @@
 """x @ w's transpose, w in the scratchpad (Arg.memory) read 256 of its 512 rows and of its 1024 columns a trip. Breaks if
 the slot is copied to a tile each trip, or if a trip's rows are taken to be a lane round of the slot long: the loads are
-x's, w's, the running sums' and the two of the sum over them."""
+x's, w's, the running sums' and those of the sum of a lane's rounds, which the lanes then fold."""
 from pytorchsim_triton_compiler.contract.kernel_spec import IN, OUT, SCRATCHPAD, Arg, KernelSpec
 
 R, C, B = 512, 1024, 256
@@ -40,5 +40,5 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "float32", (C,), SCRATCHPAD), Arg("w", IN, "float32", (R, C), SCRATCHPAD),
           Arg("y", OUT, "float32", (R,), SCRATCHPAD)],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=1e-4, atol=1e-4,
-    expect_ir={"2-target-independent.mlir": {"pytorchsim.transfer": 0, "affine.vector_load": 5}},
+    expect_ir={"2-target-independent.mlir": {"pytorchsim.transfer": 0, "affine.vector_load": 4}},
 )

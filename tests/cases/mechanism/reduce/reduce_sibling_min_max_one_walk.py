@@ -41,6 +41,6 @@ SPEC = KernelSpec(
     constexprs={"M": M, "N": N},
     args=[Arg("x", IN, "bfloat16", (M, N)), Arg("mn", OUT, "float32", (M,)), Arg("mx", OUT, "float32", (M,))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=0, atol=0,
-    # ONE WALK IS THE CLAIM: a single loop carries an accumulator (one iter_args, holding both).
-    expect_ir={"2-target-independent.mlir": {"iter_args": 1}},
+    # ONE WALK IS THE CLAIM: the tile is widened in one place, for both.
+    expect_ir={"2-target-independent.mlir": {"arith.extf": 1}},
 )

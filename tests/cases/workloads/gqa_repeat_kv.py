@@ -47,11 +47,8 @@ torch equivalent: kk = k.repeat_interleave(G, 0); s = (q*kk).sum(-1);
 
 LLaMA: repeat_kv -- a broadcast along the HEAD axis, with the heads deliberately on the lanes, from a computed rather than loaded index.
 
-WHICH CARRIER, BY COST. Each kv tile reaches its [128, 64] layout as its load in 32 DMA pieces rather than
-as one XLU move (202 cycles by the target's cp keys): lower-convert-layout prices both, and the v6e's machine
-file charges a load's pieces nothing past its ready cycles (dma_load_latency_cycles 0), so expect_ir holds no
-move and the two loads' 32 pieces each. tests/passes/lower_convert_cost_cases.py pins the choice at a piece's
-27 cycles.
+WHERE THE REDUCE LIES. The sum over D takes its operand's innermost dim in memory on the lanes, as XLA lays a
+reduce out, so the two kv tiles load whole: expect_ir holds no piece of a load.
 """
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
@@ -120,6 +117,5 @@ SPEC = KernelSpec(
     reference=reference,
     make_inputs=make_inputs,
     rtol=1e-4, atol=1e-4,
-    expect_ir={"passes/3-target-specific/05-tpu-lower-convert-layout.mlir": {"pytorchsim_tpu.xlu.pop": 0},
-               "3-target-specific.mlir": {"subview": 64}},
+    expect_ir={"3-target-specific.mlir": {"subview": 0}},
 )

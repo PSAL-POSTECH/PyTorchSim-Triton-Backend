@@ -1,14 +1,14 @@
-"""Rows read in runs of K by `row // K`, beside a reduce over each row: held K to a lane, the run's
-table row is the lane's own, and nothing crosses the lanes.
+"""Rows read in runs of K by `row // K`, beside a reduce over each row: with the columns on the lanes, each lane
+loads its own column of the table, and only the sums cross the lanes.
 
 WHAT IT IS. Qwen3's q_norm + rope + transpose fused into one kernel: rows are (token, head), the
 norm reduces each row's 128 columns, and rope reads the token's cos row at `row // H`. With the
-rows across the lanes one each (the reduce's anchor), the H rows of a token sat in H lanes, the
-table was loaded into the few lanes its row index fills and spread over the rest through the XLU
--- 150k cycles a tile in the layer. anchorReduce now holds a lane's rows as a run when every
-address quotient on the row axis divides the rows a lane holds (rowsPerLane).
+rows across the lanes one each, the H rows of a token sat in H lanes, the table was loaded into the
+few lanes its row index fills and spread over the rest through the XLU -- 150k cycles a tile in the
+layer. The lanes take the reduce's innermost dim in memory, the columns: a table row lies across them.
 
-Here R = 512 rows on 128 lanes, K = 4: four rows to a lane, one table row each.
+Here R = 512 rows of 128 columns, K = 4: a lane holds one column, and the only convert_layout is each
+lane's copy of the sums, which the fold leaves in every lane.
 """
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
@@ -57,5 +57,5 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "float32", (R * D,)), Arg("c", IN, "float32", (R // K * D,)),
           Arg("o", OUT, "float32", (R * D,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    expect_ir={"2-target-independent.mlir": {"pytorchsim.distributed_reduction": 0}},
+    expect_ir={"2-target-independent.mlir": {"pytorchsim.distributed_reduction": 1, "pytorchsim.convert_layout": 1}},
 )
