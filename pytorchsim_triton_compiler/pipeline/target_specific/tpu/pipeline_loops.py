@@ -185,14 +185,15 @@ def _get_level(trips, need, subtarget):
     return 2
 
 
-def _get_free_bytes(func, subtarget):
-    """The bytes of a lane `func`'s scratchpad arguments and the slots its buffers share (get_slots) leave."""
+def get_scratchpad_usage(func, subtarget):
+    """The bytes of a lane the slots `func`'s scratchpad buffers share take (get_slots), and the most they may: the
+    budget of one kernel, and what its scratchpad arguments leave."""
     from mlir.ir import FlatSymbolRefAttr
     arguments = {FlatSymbolRefAttr(o.attributes["name"]).value: o.results[0] for o in walk(func)
                  if is_get_global(o) and in_scratchpad(o.results[0].type)}
     slots = [buffers[0] for buffers in get_slots(func)]
     held, used = (sum(_get_lane_bytes(v, subtarget) for v in vs) for vs in (arguments.values(), slots))
-    return min(subtarget.spad_budget, subtarget.spad_size - held) - used
+    return used, min(subtarget.spad_budget, subtarget.spad_size - held)
 
 
 def _get_lane_bytes(tile, subtarget):
@@ -371,8 +372,8 @@ def _pipeline_loop(func, loop, subtarget):
     first, shared = _get_first_wait(before, tiles)
     last = _get_last_starts(loop, after, tiles)
     keep = not shared and not last
-    free, size = _get_free_bytes(func, subtarget), sum(_get_lane_bytes(t, subtarget) for t in tiles)
-    level = min(_get_level(trips, _estimate_vmem(loop, tiles), subtarget), trips, max(free, 0) // size + keep)
+    (used, most), size = get_scratchpad_usage(func, subtarget), sum(_get_lane_bytes(t, subtarget) for t in tiles)
+    level = min(_get_level(trips, _estimate_vmem(loop, tiles), subtarget), trips, max(most - used, 0) // size + keep)
     if level < 2:
         return
     _name_semaphores(body, loads)
@@ -444,11 +445,11 @@ def _pipeline_nest(func, outer, inner, subtarget):
                    for t in tiles for o in (op_of(u.owner) for u in t.uses))):
         return False
     size, row_size = (sum(_get_lane_bytes(t, subtarget) for t in ts) for ts in (tiles, row_tiles))
-    free = _get_free_bytes(func, subtarget)
+    used, most = get_scratchpad_usage(func, subtarget)
     level = min(_get_level(rows * cols, _estimate_vmem(outer, tiles + row_tiles), subtarget), rows * cols)
     while level > 1:
         held = 1 + (cols + level - 2) // cols if per_row else 0       # outer trips whose own tiles are in flight
-        if (level - 1) * size + max(held - 1, 0) * row_size <= free:
+        if (level - 1) * size + max(held - 1, 0) * row_size <= most - used:
             break
         level -= 1
     else:
