@@ -10,7 +10,7 @@ import math
 from ...support.bank_layout import is_uniform_shape
 from ...support.ir_utils import (
     CONDITION_VALUES, FOR_ARGS, FOR_INITS, const_int, funcs, indexing_maps, int_array, lanes_of_module,
-    op_of, operand_segments, parallel_iterator, producer, reassoc_groups, walk)
+    linear, op_of, operand_segments, parallel_iterator, producer, reassoc_groups, walk)
 from ...support.liveness import interval, known_of, program_ids
 from ...support.math_ops import EXTREMES
 from .fuse_elementwise_ops import CASTS, reduces_lane_dim
@@ -1226,8 +1226,8 @@ def _index_dim(v):
 
 
 def _mask_trim(cond, d):
-    """C when `cond` is false for every index past C along dim `d`: `linalg.index d < C`, or an
-    `and` with such a compare on one side."""
+    """The size along dim `d` past which `cond` is false: of a compare of a linear function of the indices, none with a
+    negative coefficient, with a constant, or of an `and` with such a compare on one side; else None."""
     from mlir.ir import IntegerAttr
     o = producer(cond)
     if o is None:
@@ -1239,6 +1239,9 @@ def _mask_trim(cond, d):
     if o.name != "arith.cmpi":
         return None
     pred = IntegerAttr(o.attributes["predicate"]).value
-    if pred not in _FOLD_LT or _index_dim(o.operands[0]) != d:
+    bound, (terms, offset) = _int_const(o.operands[1]), linear(o.operands[0], {}, casts=True)
+    coefficients = {_index_dim(v): c for v, c in terms.items()}
+    if pred not in _FOLD_LT or bound is None or d not in coefficients or None in coefficients or offset < 0 \
+            or min(coefficients.values()) < 0:
         return None
-    return _int_const(o.operands[1])
+    return max(0, -((offset - bound) // coefficients[d]))
