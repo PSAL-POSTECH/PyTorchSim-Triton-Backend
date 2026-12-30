@@ -102,8 +102,8 @@ RUN /workspace/pytorchsim-triton-compiler/setup/togsim.sh -j ${JOBS}
 
 # ============================================================= prebuilt ======
 # What the compiler builds and does not change per push: the accelerator model, the pytorchsim dialect and the
-# extension, from only what toolchain.sh's vcix, dialect and ext steps read (setup/prebuilt_tag.sh hashes the same
-# list). Their builds are outside the checkout; ext links two names in triton-src into it, which the compiler
+# extension, from only what toolchain.sh's vcix, dialect and ext steps read (setup/prebuilt_tag.sh reads the
+# list here). Their builds are outside the checkout; ext links two names in triton-src into it, which the compiler
 # stage's copy fills. The vcix step imports the package for target.models(), hence its files.
 FROM ${TOOLCHAIN_IMAGE} AS prebuilt-build
 
@@ -146,16 +146,16 @@ RUN /workspace/pytorchsim-triton-compiler/setup/toolchain.sh -j ${JOBS} vcix dia
 # Over the base, only what the toolchain stage and the one above built, and the two links ext makes in triton-src.
 FROM ${BASE_IMAGE} AS prebuilt
 COPY --from=prebuilt-build /built/ /
+# The tree is the compiler's defaults (/opt/pytorchsim, /opt/coprocessor-env); the machine is a choice.
+ENV PYTORCHSIM_COMPILE_TARGET=tpuv6e
 
 # ============================================================= compiler ======
+# CI times the kernels in the prebuilt image, the tree laid over it: what a run depends on, an ENV say, goes there.
 FROM ${PREBUILT_IMAGE} AS compiler
 WORKDIR /workspace
 
 COPY . /workspace/pytorchsim-triton-compiler
 RUN cd /workspace/pytorchsim-triton-compiler && python3 -m pip install --no-deps -e .
-
-# The tree is the compiler's defaults (/opt/pytorchsim, /opt/coprocessor-env); the machine is a choice.
-ENV PYTORCHSIM_COMPILE_TARGET=tpuv6e
 
 # doctor: everything is where the compiler looks. smoke/: the route runs down each lowering --
 # elementwise (add, mul, relu), the matrix unit (gemm, bmm, int8 gemm and its dequantizing

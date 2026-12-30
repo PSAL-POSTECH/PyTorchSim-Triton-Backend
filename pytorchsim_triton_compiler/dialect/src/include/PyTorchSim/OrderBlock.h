@@ -59,10 +59,10 @@ struct BlockOp { // critical.FIELDS
   int unit;                               // -1: no op of a unit with state
   int microOps, latency, asyncLatency, pushDelay, ahead;
   int producer;                           // -1: none
-  int registers, registersAsOperand;
+  int registers;
   int configuration;                      // of BlockModel::configurations; -1: none
   int accumulates;                        // -1: of no class
-  std::vector<int> preds, reads, completes, stands, cells; // preds, reads, completes: ascending
+  std::vector<int> preds, reads, completes, cells; // preds, reads, completes: ascending
   std::vector<Hold> holds;                // those of an amount above 0
   std::vector<Room> room;
   std::vector<Change> amounts;
@@ -87,7 +87,7 @@ struct BlockModel {
   int width, valu, memory, memoryIssue, storeBuffer; // 0: not stated
   int vsetCycles; // from a vsetvli to the next vector instruction; 0: the same cycle
   std::optional<std::array<int, 3>> ports;                       // load, store, both
-  int registers, widestGroup;
+  int registers;
   struct Pool {
     std::string name;
     int64_t size;
@@ -105,7 +105,7 @@ struct BlockSettings { // critical.SETTINGS
   int hoistRangeForRegisterProducers, longLiveRangeThreshold, maxMaskLiveRange, maxLoadLiveRange,
       roomForRegisterDependency, denseRatio, anchorDistanceCap, orderEdgeLatency, anchorMinEdgeLatency;
   bool asyncOpsLead, accumulationWeight, microOpsTakeEarlierSlots, memoryIssueAndService, loadsIssueAtTheirReader,
-      withinRegisters, configurationsAdjacent, stage2;
+      configurationsAdjacent, stage2;
 };
 
 struct SegmentFacts { // stage 1's, and the last cycle stage 2 placed an op of it in

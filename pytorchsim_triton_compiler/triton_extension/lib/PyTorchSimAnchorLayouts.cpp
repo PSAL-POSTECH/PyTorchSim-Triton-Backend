@@ -519,7 +519,8 @@ int64_t columnsOf(BlockArgument arg) {
 
 // The layout a tile of type `t` at `ptr` has in a scratchpad argument `columns` long in its last dimension
 // (contract.scratchpad.ScratchpadLayout): the bits that step under a lane count of columns over the lanes, a lane's
-// rows first among its registers, then its lane rounds; null where the tile is no view of that layout.
+// rows first among its registers, then its lane rounds; null where the tile is no view of that layout. What an axis along
+// the columns has past the last one, where another axis has the next row, is masked: it is held outside the rows.
 Attribute scratchpadLayoutOf(RankedTensorType t, Value ptr, int64_t columns, unsigned lanes) {
   MLIRContext *ctx = t.getContext();
   int rank = t.getRank();
@@ -527,7 +528,7 @@ Attribute scratchpadLayoutOf(RankedTensorType t, Value ptr, int64_t columns, uns
   auto bases = ll.getBases();
   auto &lane = bases[StringAttr::get(ctx, "lane")];
   lane.assign(lane.size(), {std::vector<int32_t>(rank, 0)});
-  SmallVector<std::pair<int64_t, std::vector<int32_t>>> rows, rounds;
+  SmallVector<std::pair<int64_t, std::vector<int32_t>>> rows, rounds, past;
   bool banked = columns == 1;
   for (int d = 0; d < rank; ++d) {
     int64_t n = t.getShape()[d];
@@ -558,11 +559,20 @@ Attribute scratchpadLayoutOf(RankedTensorType t, Value ptr, int64_t columns, uns
   if (!banked)
     return {};
   auto steps = [](auto &a, auto &b) { return a.first < b.first; };
+  for (int d = 0; d < rank; ++d) {
+    auto ofAxis = [&](auto &a) { return a.second[d] != 0; };
+    if (t.getShape()[d] == 1 || *strideOf(ptr, d) >= columns || !llvm::any_of(rows, [&](auto &a) {
+          return ofAxis(a) && llvm::any_of(rows, [&](auto &b) { return b.first == a.first && !ofAxis(b); });
+        }))
+      continue;
+    llvm::copy_if(rows, std::back_inserter(past), ofAxis);
+    llvm::erase_if(rows, ofAxis);
+  }
   llvm::stable_sort(rows, steps);
   llvm::stable_sort(rounds, steps);
   auto &regs = bases[StringAttr::get(ctx, "register")];
   regs.clear();
-  for (auto *held : {&rows, &rounds})
+  for (auto *held : {&rows, &rounds, &past})
     for (auto &[at, base] : *held)
       regs.push_back(base);
   return LinearEncodingAttr::get(ctx, LinearLayout(std::move(bases), ll.getOutDims(), /*requireSurjective=*/true));

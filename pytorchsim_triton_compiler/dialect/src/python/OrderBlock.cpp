@@ -84,7 +84,7 @@ struct Block {
              mops = field("mops"), lat = field("lat"), role = field("role"), cell = field("cells"),
              async = field("asyn"), asyncLat = field("async_lat"), pushDelay = field("push_delay"),
              holds = field("holds"), room = field("room"), ahead = field("ahead"), producer = field("producer"),
-             amt = field("amt"), regs = field("regs"), asOperand = field("regs_as_operand"), stands = field("stands"),
+             amt = field("amt"), regs = field("regs"),
              escapes = field("escapes"), vt = field("vt"), load = field("load"), store = field("store"),
              mask = field("mask"), vector = field("vector"), result = field("result"), assoc = field("assoc");
     int n = whole(model["n"]);
@@ -128,7 +128,6 @@ struct Block {
       o.ahead = whole(ahead[i]);
       o.producer = p.is_none() ? -1 : whole(p);
       o.registers = whole(regs[i]);
-      o.registersAsOperand = whole(asOperand[i]);
       o.accumulates = a.is_none() ? -1 : classes(a);
       o.configuration = -1;
       if (!v.is_none()) {
@@ -139,7 +138,6 @@ struct Block {
       o.preds = ints(preds[i]);
       o.reads = ints(reads[i]);
       o.completes = ints(completes[i]);
-      o.stands = ints(stands[i]);
       for (nb::handle key : nb::object(cell[i]))
         o.cells.push_back(cells(nb::tuple(key)));
       for (nb::handle h : nb::object(holds[i]))
@@ -166,7 +164,6 @@ struct Block {
     m.storeBuffer = wholeOr0(model["store_buffer"]);
     m.vsetCycles = model["vset_cycles"].is_none() ? 1 : whole(model["vset_cycles"]);
     m.registers = whole(model["registers"]);
-    m.widestGroup = whole(model["widest_group"]);
     if (nb::object ports = model["ports"]; !ports.is_none())
       m.ports = {whole(ports[0]), whole(ports[1]), whole(ports[2])};
     for (auto [name, size] : nb::cast<nb::dict>(model["pools"])) {
@@ -211,7 +208,6 @@ BlockSettings readSettings(nb::dict st) {
   out.microOpsTakeEarlierSlots = flag("micro_ops_take_earlier_slots");
   out.memoryIssueAndService = flag("memory_issue_and_service");
   out.loadsIssueAtTheirReader = flag("loads_issue_at_their_reader");
-  out.withinRegisters = flag("within_registers");
   out.configurationsAdjacent = flag("configurations_adjacent");
   out.stage2 = flag("stage2");
   return out;

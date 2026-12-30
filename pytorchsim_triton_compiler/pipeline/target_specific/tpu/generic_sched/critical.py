@@ -1,6 +1,5 @@
 """The ordering policy `generic-critical` (compiler.unit_scheduler): a block's order chosen in two stages, as the
-reference compiler's instruction scheduler chooses it -- no ready list, no clock, no register count -- and then placed
-once more within the vector register file.
+reference compiler's instruction scheduler chooses it -- no ready list, no clock, no register count.
 
   stage 1  only the CRITICAL ops (a unit's pushes, pops and sync ops, and the async ops) are sorted, by their
            latency-weighted longest path to the end of their segment; every other op is emitted when a critical op
@@ -8,8 +7,10 @@ once more within the vector register file.
   stage 2  that order is placed as soon as possible, in the order given, on a calendar of the core's per-cycle
            limits (Calendar); the ops whose result is a register are then moved toward their users; the order is
            the ops sorted by (virtual cycle, stage-1 position).
-  last     where the vector registers do not hold its values, that order is placed once more with them as a resource
-           (Ordering::fewRegisters, within).
+
+The registers are not counted: the register allocator behind stores what they do not hold, and its code is ordered
+again with those stores and loads in it (OrderAllocated.cpp), as the reference allocates after this scheduler and orders
+again.
 
 The stages are C++ (dialect/src/lib/OrderBlock.cpp, dialect/src/include/PyTorchSim/OrderBlock.h); here are what they read --
 a block's model and the settings -- and what the names in them mean.
@@ -103,8 +104,6 @@ FIELDS = {
     "producer": "per op: a pop's last push of the block it takes data from, else None",
     "amt": "per op: [(unit, resource, change)] of what its unit holds, in program order's state",
     "regs": "per op: the registers its result holds (its register group); 0 for a scalar",
-    "regs_as_operand": "per op: the registers a vector constant takes for the readers in `stands`; 0 for any other",
-    "stands": "per op: a vector constant's readers that need it in registers (the others' instructions hold it)",
     "escapes": "per op: its result is live past the block",
     "vt": "per op: its vector configuration (element bits, registers, elements) or None",
     "load": "per op: a vector load", "store": "per op: a vector store",
@@ -122,8 +121,7 @@ FIELDS = {
     "store_buffer": "store micro-ops the store buffer holds (None: not stated)",
     "vset_cycles": "cycles from a vsetvli's issue to the next vector instruction's (0: the same cycle; None or 1: the next)",
     "on_demand": "the units whose ops are no seeds of the critical order (their declaration's `ordering`)",
-    "registers": "vector registers of the core (what the last stage places within)",
-    "widest_group": "the registers of the widest register group (LMUL)",
+    "registers": "vector registers of the core",
     "lives": "[(pool, kind, [ops])]: something held of a finite pool from the first of the ops to the last; things of "
              "one kind that are not held at once share a place",
     "amounts": "{(pool, kind): what one place takes of the pool}",
@@ -198,12 +196,6 @@ SETTINGS = {
                                     "far as registers are free for it (Ordering::loadsLeadReaders; the reference's "
                                     "loads stand some bundles ahead of their readers). Off: the load keeps "
                                     "the place of its cycle"),
-    "within_registers": (
-        True, "where the core's vector registers do not hold the values of stage 2's order, it is placed once more with "
-              "them a resource (Ordering::within): what makes no register keeps the order stage 2 gave it, a value is "
-              "made when it is needed, or earlier as far as registers are free. The reference allocates registers after "
-              "this scheduler and orders again with the spills in; the register allocator behind this one orders "
-              "nothing. False: stage 2's order, its loads at their readers (loads_issue_at_their_reader)"),
     "configurations_adjacent": (
         True, "the ops stage 2 gave one virtual cycle are ordered by vector configuration: those of the "
               "configuration in force first, those of the configuration the next cycle begins with last "
