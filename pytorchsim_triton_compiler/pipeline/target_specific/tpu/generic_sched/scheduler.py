@@ -392,8 +392,12 @@ UNIT_OPTIONAL["starts"] = (
     "its Step holds: each starts nothing else for `cycles` (0: nor before the op), and the op may be issued `ahead` "
     "cycles before it is free. Read by the order behind llc (allocated_units), whose clock knows what the core issues "
     "in each cycle, and by no placement. Absent: none")
+UNIT_OPTIONAL["instance"] = (
+    "f(op, c) -> which of several identical units behind one declaration a push, pop or sync is for, when none reads "
+    "or changes another's state: the cells are each instance's own, so the ops of two instances keep no order between "
+    "them, and one is issued while the other's result is awaited. Absent: one unit")
 _OPTIONAL_DEFAULT = {"results_may_stay": False, "state_faults": False, "forgotten": None, "rates": None,
-                     "ordering": None, "cells": None, "slots": {}, "starts": None}
+                     "ordering": None, "cells": None, "slots": {}, "starts": None, "instance": None}
 
 # What a Step (the value of a unit's "step") may state; a key it leaves out takes the default here.
 STEP_KEYS = {
@@ -979,12 +983,20 @@ class Sched:
         an opaque one."""
         return bool(role_of(op) or pure_of(op)) or self.opaque(op)
 
-    def cells(self, unit, role):
-        """The cells of `unit` an op of `role` uses (declared "cells")."""
+    def instance(self, op, unit):
+        """Which of the units behind the declaration `unit` the op is for (declared "instance"), or None."""
+        f = UNITS[unit]["instance"]
+        return f(op, self.ctx) if f else None
+
+    def cells(self, op, unit, role):
+        """The cells of `unit` that `op`, of `role`, uses (declared "cells"), those of its instance."""
         if role in ("pure", "async"):
             return ()
         cells = UNITS[unit]["cells"]
-        return (STATE_CELL,) if cells is None or unit in self.serial else cells[role]
+        if cells is None or unit in self.serial:
+            return (STATE_CELL,)
+        k = self.instance(op, unit)
+        return cells[role] if k is None else tuple((c_, k) for c_ in cells[role])
 
     def names_registers(self, op):
         """Whether `op` only names registers that hold its value already: the first of a scalable group or a fixed one,
@@ -2079,9 +2091,9 @@ class Sched:
             return None
         return base, idx, shape[0], writes
 
-    def unit_edges(self, role, steps, producer_of):
+    def unit_edges(self, ops, role, steps, producer_of):
         """f(i): the ops of the block that op i stays behind by what its unit's Steps (`steps`, program order's) say
-        beyond the cells; asked for each op in program order (order.graph):
+        beyond the cells; asked for each of `ops` in program order (order.graph):
           a pop     the last push it takes from (`producer_of`: with the cells' order it is behind every one);
           an op that adds to a resource     the unit's ops before it whose Step limits the resource;
           an op that holds a port of its unit (its Step's interval)     the unit's last op of its role that holds it.
@@ -2093,7 +2105,7 @@ class Sched:
             r = role.get(i)
             if not r:
                 return ()
-            out, step, mine = [], steps[i], set(self.cells(r[0], r[1]))
+            out, step, mine = [], steps[i], set(self.cells(ops[i], *r[:2]))
             for res, d in step["delta"].items():
                 if d > 0:
                     out += [j for j, _ in limits.get((r[0], res), ())]
@@ -2215,7 +2227,7 @@ class Sched:
         # block.
         self.serial = frozenset(unknown)
         entry = self.is_entry(block)
-        g = graph(self.effects, ops, entry, self.unit_edges(role, ref, producer_of))
+        g = graph(self.effects, ops, entry, self.unit_edges(ops, role, ref, producer_of))
         self.graphs.append((block, ops, g))
         preds, reads = g.preds, g.reads
         for t in g.touch:
@@ -2420,7 +2432,8 @@ class Sched:
         (a, b), a before b in program order, for every op of the unit the order put on its other side -- and, as
         what the unit does from that op on depends on how its ops are mixed, the unit's ops from that op on are
         held to program order among themselves (each to the next). When no op of the unit is on that op's other
-        side, the mix of the unit's ops before it differs: all the unit's ops are held to program order. Returns
+        side, the mix of the unit's ops before it differs: all the unit's ops are held to program order. The unit is
+        one instance of its declaration: what one of them asks holds none of the others' ops. Returns
         the edges; the caller orders the block again with the new ones. A unit whose op is found with all the
         unit's ops in program order cannot be ordered. Every edge is of program order and at least one of them
         is new (one the order did not keep), so this ends."""
@@ -2431,27 +2444,27 @@ class Sched:
         of_unit = {}
         for j in sorted(role):
             if role[j]:
-                of_unit.setdefault(role[j][0], []).append(j)
+                of_unit.setdefault((role[j][0], self.instance(ops[j], role[j][0])), []).append(j)
         for start, ref in refs:
             states, held, first = dict(start), dict(held0), {}
 
             def seen(k, o, r, stp):
-                i = order[k]
-                if r[0] in first:
+                i, of = order[k], (r[0], self.instance(o, r[0]))
+                if of in first:
                     return
                 over = any(d_ > 0 and held.get((u_, h_), 0) > self.budget(u_, h_) + 1e-9
                            for u_, h_, d_ in self.deltas(r, stp))
                 if stp["fault"] or stp["bind"] != ref[i]["bind"] or over:
-                    first[r[0]] = (i, "faults (%s)" % stp["fault"] if stp["fault"] else "is over the unit's budget"
-                                   if over else "binds %r, not %r" % (stp["bind"], ref[i]["bind"]))
+                    first[of] = (i, "faults (%s)" % stp["fault"] if stp["fault"] else "is over the unit's budget"
+                                 if over else "binds %r, not %r" % (stp["bind"], ref[i]["bind"]))
             self.run_unit_ops(seq, states, held, tok=lambda k, o: order[k], on_step=seen)
-            for unit, (i, what) in first.items():
-                mine = of_unit[unit]
+            for of, (i, what) in first.items():
+                mine = of_unit[of]
                 got = {(min(i, j), max(i, j)) for j in mine if j != i and (j < i) != (pos[j] < pos[i])}
                 chain = mine if not got else [j for j in mine if j >= i]
                 if not got and all(pos[a] < pos[b] for a, b in zip(chain, chain[1:])):
                     raise Unorderable("unit %s: %s (op %d) %s although the unit's ops are in program order"
-                                      % (unit, op_key(ops[i]), i, what))
+                                      % (of[0], op_key(ops[i]), i, what))
                 edges |= got | set(zip(chain, chain[1:]))
         return edges
 
