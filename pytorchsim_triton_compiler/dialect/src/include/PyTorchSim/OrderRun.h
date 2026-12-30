@@ -36,12 +36,13 @@ struct UnitHold {
 // What its unit's declaration says of an instruction (generic_sched/allocated_units.py).
 struct UnitFacts {
   uint32_t chains; // a bit for each it is one of: those of one keep their order. 0: its result is its operands' alone
-  std::vector<int> behind; // those it stays behind too (MirInstruction::unitInstruction): the pushes whose data it
-                           // takes, or the pops that make room for what it gives
+  std::vector<int> behind; // those it stays behind too (MirInstruction::unitInstruction): the pushes of the result it
+                           // takes of, or the pops that make room for what it gives
+  std::vector<int> takes;  // of those, the pushes whose data it waits for
   int slots; // it takes of the vector ALUs, before its unit gets it
   std::vector<UnitHold> holds;
   int delay;  // cycles from when it holds them until its result is there, or what it gives its unit for others
-  bool timed; // whether its result waits for nothing else than what those in `behind` give
+  bool timed; // whether its result waits for nothing else than what those in `takes` give
 };
 
 // An instruction as the clock and the order see it.

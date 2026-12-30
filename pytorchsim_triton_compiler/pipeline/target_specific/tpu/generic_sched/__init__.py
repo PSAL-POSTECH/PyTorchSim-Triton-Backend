@@ -25,7 +25,7 @@ Design. The body (scheduler.py) names no unit. A unit is a declaration (units/<n
   cells                 the parts of its state each role uses, one op at a time (a FIFO's two ends:
                         unitkit.FIFO_CELLS); a unit that declares none is one cell, its ops in program order;
   instance              which of several identical units behind the declaration an op is for: each has its own cells;
-  optional: results_may_stay, state_faults, forgotten, the unit's rates (a capacity a cycle the ops of a
+  optional: results_may_stay, state_faults, the unit's rates (a capacity a cycle the ops of a
                         cycle share, by the amount each uses: capacity.py), and the slots of the core's vector ALU its
                         instructions take beside it -- scheduler.UNIT_OPTIONAL.
 Principle: two ops keep their order when one reads the other's result or both touch one resource -- a buffer, a cell of
@@ -34,8 +34,8 @@ data it takes, as the Steps pair them. So work that shares nothing with a load p
 hold more than its budget. The ordinary ops and the unit ops are placed together by critical.py's two stages (critical
 path first on the core's in-order issue clock, a vtype change charged its vsetvli, then values moved toward their
 users), within each unit's room. Before any placement the program order is walked through the declarations: a fault, a
-budget passed or a unit left holding results at a function's exit (less what `forgotten` says the model throws away) is
-a compile error; the placed order is walked again (verify) under the same rules.
+budget passed or a unit left holding results at a function's exit is a compile error; the placed
+order is walked again (verify) under the same rules.
 
 The body names no op of a unit and no unit: what an op touches is what it states through MLIR's memory effects, and
 its unit's declaration.
@@ -63,7 +63,7 @@ Limits.
     and vpop.add are not covered by it.
   - verify() walks the units' states, not the values: an order that leaves every state, fault and bind as program
     order's is taken as the same program. A declaration whose bind misses what an order changes in a unit's data
-    compiles a wrong value with no error (the XLU's forgotten slots were such a miss: units/xlu.py binds their count).
+    compiles a wrong value with no error.
 """
 
 

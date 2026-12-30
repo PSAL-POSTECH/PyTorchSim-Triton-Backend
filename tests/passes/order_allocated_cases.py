@@ -403,9 +403,9 @@ def a_special_function_finds_the_unit_as_it_was():
 
 
 def an_exchange_gets_no_more_values_than_it_got():
-    """Breaks if a push goes before a pop of the exchange in front, with the work the pop comes behind: it would be one
-    more of its values."""
-    out = _block(splat(8), splat(14), exchange(8), load(16), *[add(16, 16, 16)] * 24, exchanged(10), exchange(14),
+    """Breaks if a push goes before the pop that ends the exchange in front, while that pop's result is on its way: it
+    would be one more of its values."""
+    out = _block(splat(8), splat(14), exchange(8), exchanged(10), *[work("XOR", 10, 10, 10)] * 6, exchange(14),
                  exchanged(12), *KEPT)
     return out.index("SF_VC_V_I") < out.rindex("SF_VC_IV")
 

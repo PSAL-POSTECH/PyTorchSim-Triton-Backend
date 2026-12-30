@@ -1,7 +1,7 @@
-"""A transpose out of 32 of the 128 lanes: each tile's pops take 32 slots of a result of one a lane.
+"""A transpose out of 32 of the 128 lanes: a tile reads 32 slots of a result of one a lane.
 
-WHAT IT PINS. The push after a pop forgets the slots left, so no tile is pushed on an XLU ahead of the pops of the
-one before it there.
+WHAT IT PINS. The XLU keeps the slots a pop leaves, so the 96 a tile does not read are popped too: left there, the next
+tile's pops would take them.
 
 torch equivalent: x * 2.
 """
@@ -40,5 +40,5 @@ SPEC = KernelSpec(
     constexprs={"HEADS": HEADS, "ROWS": ROWS, "COLS": COLS},
     args=[Arg("x", IN, "float32", (HEADS, ROWS, COLS)), Arg("o", OUT, "float32", (HEADS, ROWS, COLS))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=0, atol=0,
-    expect_ir={"3-target-specific.mlir": {'rs2 = 1 : i64': 32}},
+    expect_ir={"3-target-specific.mlir": {'rs2 = 1 : i64': 128}},
 )

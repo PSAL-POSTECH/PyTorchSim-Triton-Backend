@@ -327,9 +327,10 @@ NB_MODULE(_pytorchsim_ext, m) {
           }
           std::vector<pytorchsim::UnitFacts> out;
           using Holds = std::vector<std::tuple<int, double, int>>;
-          for (const auto &[chains, behind, slots, holds, delay, timed] :
-               nb::cast<std::vector<std::tuple<uint32_t, std::vector<int>, int, Holds, int, bool>>>(units(asked))) {
-            out.push_back({chains, behind, slots, {}, delay, timed});
+          using Facts = std::tuple<uint32_t, std::vector<int>, std::vector<int>, int, Holds, int, bool>;
+          for (const auto &[chains, behind, takes, slots, holds, delay, timed] :
+               nb::cast<std::vector<Facts>>(units(asked))) {
+            out.push_back({chains, behind, takes, slots, {}, delay, timed});
             for (auto [part, cycles, ahead] : holds)
               out.back().holds.push_back({part, cycles, ahead});
           }
