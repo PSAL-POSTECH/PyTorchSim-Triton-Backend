@@ -33,10 +33,15 @@ def gate(request, **kw):
             with open(os.open(f"{d}/{f}", os.O_WRONLY | os.O_CREAT, 0o600), "w") as h:
                 h.write(os.environ[v].strip() + "\n")
         kw.setdefault("stdin", subprocess.DEVNULL)
-        r = subprocess.run(["ssh", "-i", f"{d}/key", "-o", "IdentitiesOnly=yes", "-o", f"UserKnownHostsFile={d}/known_hosts",
-                            "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20",
-                            os.environ["GLOCAL_TARGET"], request], stdout=subprocess.PIPE, **kw)
-    return r.stdout if r.returncode == 0 else None
+        ssh = ["ssh", "-i", f"{d}/key", "-o", f"UserKnownHostsFile={d}/known_hosts"]
+        for o in ("IdentitiesOnly=yes", "StrictHostKeyChecking=yes", "BatchMode=yes", "ConnectTimeout=20", "LogLevel=ERROR"):
+            ssh += ["-o", o]
+        r = subprocess.run([*ssh, os.environ["GLOCAL_TARGET"], request], capture_output=True, **kw)
+    if r.returncode == 0:
+        return r.stdout
+    # The last line is the refusal; the cluster's login banner stands ahead of it.
+    print(f"glocal: {request.split()[0]}:", *r.stderr.decode(errors="replace").strip().splitlines()[-1:], flush=True)
+    return None
 
 
 def text(request):
