@@ -1,8 +1,7 @@
 """tpu-inference's SparseMLA (kernels/experimental/deepseek_v4/core_attention/sparse_mla.py), one call over 64 tokens in
 4 programs of 16, in DeepSeek-V4-Flash's shape: 64 heads of 512 dims over the 512 entries gathered for each token,
 whose first 448 dims are E4M3 codes with a scale for every 64 of them. The entries are in DRAM and the rest in the
-scratchpad, as on the TPU, but that the TPU has the entries' last dims in the scratchpad in the first of a prefill's two
-calls."""
+scratchpad, where the TPU has them."""
 import importlib.util
 import os
 

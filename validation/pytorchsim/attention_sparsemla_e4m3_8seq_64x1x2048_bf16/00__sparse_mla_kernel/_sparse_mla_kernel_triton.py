@@ -24,11 +24,11 @@ def _sparse_mla_kernel(q_ptr, acc_ptr, l_ptr, m_ptr, nope_ptr, rope_ptr, sink_pt
     # fetch_bq_batch, fetch_swa_batch, fetch_bkv_batch
     row = ((r0 + rb).to(tl.int64)[:, None] * K + rk[None, :])[:, :, None]
     head = ((t0 + rb)[:, None] * H + rh[None, :])[:, :, None]
-    batch = (tl.load(nope_ptr + row * NW + rd[None, None, :]),
+    batch = (tl.load(q_ptr + head * D + rd[None, None, :]),
+             tl.load(acc_ptr + head * D + rd[None, None, :]),
+             tl.load(nope_ptr + row * NW + rd[None, None, :]),
              tl.load(nope_ptr + row * NW + DN + r8[None, None, :]),
-             tl.load(rope_ptr + row * RW + ((rw + RW - DN % RW) % RW)[None, None, :]),
-             tl.load(q_ptr + head * D + rd[None, None, :]),
-             tl.load(acc_ptr + head * D + rd[None, None, :]))
+             tl.load(rope_ptr + row * RW + ((rw + RW - DN % RW) % RW)[None, None, :]))
     # each cut into its tokens' tiles: the columns over the lanes as the arguments have them, a lane's rows one column after
     # another and the token outermost, so that a cut moves nothing
     of = ()
@@ -38,14 +38,14 @@ def _sparse_mla_kernel(q_ptr, acc_ptr, l_ptr, m_ptr, nope_ptr, rope_ptr, sink_pt
             halves = ()
             for i in tl.static_range(1 << s):
                 if s + 1 < LB:
-                    if x == 1 or x == 2:
+                    if x > 2:
                         y = tl.permute(tl.reshape(cut[i], (2, B >> (s + 1), K, batch[x].shape[2])), (1, 2, 3, 0))
                         a, z = tl.split(pytorchsim.layout_constraint(y, pytorchsim.lane_layout((2, 1, 0, 3))))
                     else:
                         y = tl.permute(tl.reshape(cut[i], (2, B >> (s + 1), batch[x].shape[1], D // 128, 128)), (1, 2, 3, 4, 0))
                         a, z = tl.split(pytorchsim.layout_constraint(y, pytorchsim.lane_layout((3, 1, 2, 0, 4))))
                 else:
-                    if x == 1 or x == 2:
+                    if x > 2:
                         y = tl.permute(tl.reshape(cut[i], (2, K, batch[x].shape[2])), (1, 2, 0))
                         a, z = tl.split(pytorchsim.layout_constraint(y, pytorchsim.lane_layout((1, 0, 2))))
                     else:
@@ -57,7 +57,7 @@ def _sparse_mla_kernel(q_ptr, acc_ptr, l_ptr, m_ptr, nope_ptr, rope_ptr, sink_pt
         for i in tl.static_range(B):
             tiles = tiles + (tl.reshape(cut[i], (batch[x].shape[1], batch[x].shape[2])),)
         of = of + (tiles,)
-    codes, e8s, ropes, qs, accs = of
+    qs, accs, codes, e8s, ropes = of
     sinks = tl.load(sink_ptr + rh)
     expand = (r8[:, None] == (rd // 64)[None, :]).to(tl.bfloat16)   # _make_dsv4_fp8_scale_expand_matrix
     ps, kvs, es, lo, outs = (), (), (), (), ()

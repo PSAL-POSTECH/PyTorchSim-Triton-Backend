@@ -1,11 +1,13 @@
 """pytorchsim-lower-scratchpad-accesses: a transfer whose DRAM side is a scratchpad argument's slot moves nothing: a
 tile read is a view of the slot and one stored is written there by the op or layout conversion that makes it, where no
 access of the slot comes between; else the tile is copied from or to that view by a linalg.generic. A tile the slot
-holds in other lanes is a convert_layout's, from or to a view of the slot's lane rounds."""
+holds in other lanes is a convert_layout's, from or to a view of the slot's lane rounds; one whose address wraps at the
+lanes' count is one conversion's, which turns the view over the lanes."""
 import math
 
 from ...dialect.pytorchsim import ConvertLayoutOp, TransferOp, effects_on, is_load
 from ...support.bank_layout import allocate_in, build_a_scratchpad_alloc, get_rows_per_lane
+from ...support.descriptor import read_delinearization
 from ...support.ir_utils import (
     add_linear, const_index, const_int, funcs, get_op_in_block, indexing_maps, int_array, is_view, iterator_types,
     linear, name_of, op_of, operand_segments, parallel_iterator, producer, reassoc_groups, walk)
@@ -46,7 +48,9 @@ def _lower(func, layouts, grid):
     loads = [a for a in accesses if a.load]
     views = [a.strides is not None and _reads_a_view(a, stores, at) for a in loads]
     for a, reads_view in zip(loads, views):
-        if reads_view:
+        if a.lane_shift:
+            _turn_over_the_lanes(a, func)
+        elif reads_view:
             for s in stores:
                 s.tile = a.view if s.tile == a.tile else s.tile
             reshapes = _reshapes_of(a.tile, a.view.type) if a.view.type != a.tile.type else []
@@ -89,6 +93,9 @@ class _Access:
         self.ends = [self._get_end(a, known) for a in range(len(self.shape))]
         self.lows = [self._get_low(a) for a in range(len(self.shape))]
         self.start, self.constant = _split_constant(op.operands[1])
+        self.lane_shift = self._get_lane_shift()
+        if self.lane_shift:         # the view starts at the element on lane 0 beside the tile's first
+            self.constant, self.ends[0] = self.constant - self.lane_shift, self.layout.lanes
         self.empty = any(a in self.boxes or self.ends[a] == 0 for a in self.bounds)
         self.repeated = [a for a, step in enumerate(self.steps) if step == 0 and self.ends[a] > 1]
         self.strides = self._get_strides(known) if not self.empty else [0] * len(self.shape)
@@ -114,6 +121,18 @@ class _Access:
             return 0
         low, high = map(const_int, self.bounds[a])
         return 0 if None in (low, high) else low
+
+    def _get_lane_shift(self):
+        """How many lanes further on, around, the slot has the elements of a load whose address along axis 0 wraps at
+        the lanes' count; 0 for any other access."""
+        wraps, lanes = read_delinearization(self.op), self.layout.lanes
+        if not wraps:
+            return 0
+        shift = wraps[0][0].phase if 0 in wraps else 0
+        if not self.load or self.bounds or self.boxes or self.layout.columns % lanes or self.shape[0] > lanes \
+                or list(wraps) != [0] or tuple(wraps[0]) != ((0, 1, lanes, shift),):
+            self.refuse("whose address wraps, but not as one lane round of the slot turned over the lanes")
+        return shift
 
     def first(self, *axes):
         """The constant past `start` of the tensor's element the tile has where what moves starts along `axes`."""
@@ -145,9 +164,11 @@ class _Access:
         column and the bounds' ends add up to. A range of each alone would put the longest run at the farthest start."""
         columns, none = self.layout.columns, ({}, 0)
         terms, constant = linear(self.op.operands[1], {}, casts=True)
+        constant -= self.lane_shift
         last = {v: k for v, k in terms.items() if k % columns}, constant % columns      # the other terms pick the row
         below = highest(add_linear(none, last, -1), known)
         for a, n in enumerate(self.shape):
+            n = self.layout.lanes if self.lane_shift and a == 0 else n
             end = linear(self.bounds[a][1], {}, casts=True) if a in self.bounds else ({}, n)
             last = add_linear(last, add_linear(end, ({}, 1), -1), self.steps[a] % columns)
         return None if below is None or below > 0 else highest(last, known)
@@ -353,6 +374,22 @@ def _convert_round(a, func, known, k, first, lane, box, masked):
         if size[k] < min(a.layout.lanes, a.layout.columns):
             mask.append((0, const_index(lane), const_index(lane + size[k])))
         _build_masked_copy(end, view, range(len(shape)), mask, None)
+
+
+def _turn_over_the_lanes(a, func):
+    """The tile of load `a`, whose elements the slot has `a.lane_shift` lanes further on, by one convert_layout of the
+    view; of a copy of it where the tile repeats elements the view has once."""
+    from mlir.ir import InsertionPoint, MemRefType
+    if a.strides is None:
+        a.refuse("that leaves its row of the tensor or of the slot")
+    view, ty, axes = a.view, MemRefType(a.tile.type), list(range(len(a.shape)))
+    if a.repeated:
+        view = build_a_scratchpad_alloc(func, list(ty.shape), ty.element_type)
+        allocate_in(view, a.op.block)
+        with InsertionPoint(a.op):
+            _build_masked_copy(a.view, view, a.kept_axes, [], None)
+    with InsertionPoint(a.op):
+        ConvertLayoutOp(None, view, a.tile, axes, axes, lane_shift=a.lane_shift)
 
 
 def _may_write(op, use):
