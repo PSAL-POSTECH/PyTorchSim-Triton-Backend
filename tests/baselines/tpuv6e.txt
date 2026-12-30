@@ -154,6 +154,7 @@ PASS  tests/cases/mechanism/tile/tile_row_read_as_two_dims.py        0.00616455 
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_accumulated.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_by_halves.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_copied.py  0
+PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_half_rows_swapped.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_half_rows_swapped_by_programs.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_loaded_by_dma.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_off_lane_0.py 0
