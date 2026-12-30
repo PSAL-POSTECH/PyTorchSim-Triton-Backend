@@ -517,6 +517,18 @@ def set_indexing_maps(op, maps):
         [AffineMapAttr.get(m) for m in maps])
 
 
+def rename_loops(op, place):
+    """Loop k of the linalg op `op`, all its loops parallel, is its loop `place`[k] from here on: in its maps and in
+    what its body reads of the loops' indices."""
+    turned = AffineMap.get_permutation(place)
+    set_indexing_maps(op, [AffineMap.get(m.n_dims, m.n_symbols, [e.compose(turned) for e in m.results])
+                           for m in indexing_maps(op)])
+    for o in walk(op):
+        if o.name == "linalg.index":
+            dim = IntegerAttr(o.attributes["dim"])
+            o.attributes["dim"] = IntegerAttr.get(dim.type, place[dim.value])
+
+
 BRANCH_OPS = ("scf.if", "affine.if", "scf.index_switch")
 """The ops whose regions are the arms of a branch: control passes one of them, or none."""
 

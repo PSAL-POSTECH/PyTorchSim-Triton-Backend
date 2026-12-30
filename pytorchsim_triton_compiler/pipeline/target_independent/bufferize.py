@@ -9,8 +9,7 @@ from ...support.bank_layout import SPAD_SPACE, allocate_in, in_scratchpad
 from ...support.ir_utils import (
     CONDITION_VALUES, DOT_OP, DOT_OPS, FOR_ARGS, FOR_INITS, FUSED_DOT_OP, funcs, get_condition_forwarded,
     get_uses_through_views, indexing_maps, is_memref, is_view, iterator_types, view_source, name_of, op_of,
-    operand_segments, parallel_iterator, producer, set_indexing_maps, unread_destinations, walk,
-    writes_through_this_operand)
+    operand_segments, parallel_iterator, producer, rename_loops, unread_destinations, walk, writes_through_this_operand)
 from ...support.scratchpad_arguments import is_scratchpad_access
 
 TRANSFER = "pytorchsim.transfer"
@@ -348,6 +347,8 @@ class _YieldedTiles:
         """`v` is made in `tile`, from here on if not before: False where none of the ops it comes from, one after the
         other in one tile, may make it there."""
         steps, end = self.get_steps(v, tile)
+        if end != tile and any(self.rewrite_to_trade_tiles(producer(made), slot, tile) for made, slot, _, _ in steps):
+            steps, end = self.get_steps(v, tile)
         if end != tile:
             free = [n for n, (made, slot, reads_init, _) in enumerate(steps)
                     if self.may_make_in(made, slot, reads_init, tile, block)]
@@ -358,6 +359,20 @@ class _YieldedTiles:
             producer(made).operands[slot] = _build_reshaped_back(tile, reshapes)
         self.placed += [(producer(made), slot) for made, slot, _, _ in steps]
         return True
+
+    def rewrite_to_trade_tiles(self, op, slot, tile):
+        """`op`, where it makes another result in the buffer of `tile`, makes that one in the tile it takes in its operand
+        `slot` and the one of `slot` there, reading neither: whether it does."""
+        maps, unread = indexing_maps(op), unread_destinations(op)
+        if maps is None or slot not in unread or (op, slot) in self.placed:
+            return False
+        held = self.get_values_in(tile, op)
+        for k in sorted(unread - {slot}):
+            if (op.operands[k] in held and (op, k) not in self.placed and maps[k] == maps[slot]
+                    and op.operands[k].type == op.operands[slot].type):
+                op.operands[k], op.operands[slot] = op.operands[slot], op.operands[k]
+                return True
+        return False
 
     def may_make_in(self, made, slot, reads_init, tile, block):
         """The op of `block` that makes `made` in its operand `slot` may make it in `tile`: it reads nothing of the
@@ -400,7 +415,6 @@ class _YieldedTiles:
     def rewrite_to_write_where_it_reads(self, op, slot):
         """`op`, where it reads the tile it makes a value in, in the form in which one-shot-bufferize lets it: over the
         very value it reads, its loops in the order of the tile's axes, which makes the map the identity."""
-        from mlir.ir import AffineMap, IntegerAttr
         maps, reads = indexing_maps(op), self.get_other_reads(op, slot, op.operands[slot])
         if maps is None or not reads:
             return
@@ -409,14 +423,7 @@ class _YieldedTiles:
         if not _is_turned(op, slot):
             return
         order = _get_order(op, slot)
-        place = [order.index(k) for k in range(len(order))]
-        turned = AffineMap.get_permutation(place)
-        set_indexing_maps(op, [AffineMap.get(m.n_dims, m.n_symbols, [e.compose(turned) for e in m.results])
-                               for m in maps])
-        for o in walk(op):
-            if o.name == "linalg.index":
-                dim = IntegerAttr(o.attributes["dim"])
-                o.attributes["dim"] = IntegerAttr.get(dim.type, place[dim.value])
+        rename_loops(op, [order.index(k) for k in range(len(order))])
 
     def may_write_over(self, op, slot, tile):
         """`op` may write what it makes in its operand `slot` over `tile`, no constant: nothing needs what that holds
