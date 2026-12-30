@@ -148,7 +148,7 @@ def _is_fusible_into_dot(consumer, dot, result):
     each element as it is produced, in any order: the other operands are indexed by both axes, the lanes' or none, and
     an output by both or it is a reduction along the last, from its identity, by a combiner of any order."""
     from mlir.ir import AffineMap
-    from ...support.fp8 import get_fp8_sew
+    from ...support.fp8 import has_fp8
     from ...support.indexing_maps import MATMUL_N, matmul_axis
     from ...support.vector_loops import is_identity_fill, order_independent_combiner
     if (name_of(consumer) not in ("linalg.generic", "linalg.reduce") or list(consumer.operands).count(result) != 1
@@ -158,7 +158,7 @@ def _is_fusible_into_dot(consumer, dot, result):
     n_in, maps = len(consumer.operands) - len(consumer.results), _get_maps_over(consumer, slot)
     body = consumer.regions[0]
     if (slot >= n_in or maps is None or any(m != identity and not _drops_last_dim(m) for m in maps)
-            or any(get_fp8_sew(_elem_type(v)) is not None for v in consumer.operands)):
+            or any(has_fp8(o) for o in walk(consumer))):
         return False
     results = [o.operation for o in body.blocks[0].operations][-1].operands
     for k in range(n_in, len(maps)):
