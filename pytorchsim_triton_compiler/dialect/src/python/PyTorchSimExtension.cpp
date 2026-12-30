@@ -313,28 +313,6 @@ NB_MODULE(_pytorchsim_ext, m) {
       "uses_memref", [](MlirOperation op) { return pytorchsim::usesMemRef(unwrap(op)); }, nb::arg("op"),
       "Whether an operand of `op` is a ranked memref and no result is.");
   m.def(
-      "scratchpad_global",
-      [](MlirValue v) -> nb::object {
-        std::optional<pytorchsim::ScratchpadBuffer> got = pytorchsim::scratchpadBufferOf(unwrap(v));
-        return got && !got->allocated ? nb::object(nb::str(got->global.c_str())) : nb::none();
-      },
-      nb::arg("value"), "The name of the global whose buffer `value` views, or None.");
-  m.def(
-      "scratchpad_lives",
-      [](MlirOperation func, const std::vector<std::string> &asked) {
-        pytorchsim::ScratchpadLives got = pytorchsim::scratchpadLives(unwrap(func), asked);
-        nb::dict lives;
-        for (auto &[global, life] : got.lives)
-          lives[global.c_str()] = nb::make_tuple(life.first, life.second);
-        nb::list places;
-        for (auto &[op, p] : got.places)
-          places.append(nb::make_tuple(wrap(op), p.at, p.first, p.last));
-        return nb::make_tuple(got.untold, lives, places, got.ops);
-      },
-      nb::arg("func"), nb::arg("asked"),
-      "(the first op whose scratchpad buffer cannot be told or \"\", {global: (first, last) position touched}, "
-      "[(op, position, first, last of its life)] of the ops named in `asked`, how many ops).");
-  m.def(
       "micro_ops",
       [](const std::string &name, int vlen) { return pytorchsim::MirText(vlen, {}).operation(name).microOps; },
       nb::arg("name"), nb::arg("vlen"),
