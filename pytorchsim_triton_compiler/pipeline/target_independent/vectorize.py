@@ -714,8 +714,8 @@ class _Nest:
             base = vector.BroadcastOp(idx_ty, self.ivs[p.pos.get(dim, -1)]).result
             return arith.AddIOp(base, step).result
         if dim != p.lane_dim:
-            iv = self.ivs[p.pos[dim]] if dim in p.pos else const_index(0)
-            return vector.BroadcastOp(idx_ty, iv).result
+            at = vector.BroadcastOp(idx_ty, self.ivs[p.pos[dim]] if dim in p.pos else const_index(0)).result
+            return arith.AddIOp(at, vector.StepOp(idx_ty).result).result if dim == p.vec_dim else at
         lane = LaneIdOp(idx_ty, machine.VECTORLANE_SIZE).result
         if p.rows_per_lane > 1:
             slot = vector.BroadcastOp(idx_ty, self.ivs[p.pos[p.lane_dim]]).result
