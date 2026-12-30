@@ -1,6 +1,6 @@
 """pytorchsim-fuse-elementwise-ops: producer-consumer and sibling fusion of elementwise ops, broadcasts and
-reductions once the layouts are decided; casts are rematerialized at their consumers. Intermediate results are then
-not stored in the scratchpad."""
+reductions once the layouts are decided; casts and broadcasts are rematerialized at their consumers. Intermediate
+results are then not stored in the scratchpad."""
 
 import itertools
 import math
@@ -40,7 +40,7 @@ def run(module, **_opts):
             _sink_accumulator_inits(f.operation)
             _rewrite_array_fences(f.operation)
             _rewrite_reshape_fences(f.operation)
-            _rematerialize_casts(f.operation)
+            _rematerialize_casts_and_broadcasts(f.operation)
             PassManager.parse("func.func(linalg-fuse-elementwise-ops)").run(f.operation)
             _erase_fences(f.operation)
             PassManager.parse("func.func(canonicalize)").run(f.operation)
@@ -469,12 +469,9 @@ def _is_fusible_into_consumer(value):
     """Whether `value` is fused into its consumer and never stored: the result of an elementwise op or a dot with a
     single use, or of a cast, broadcast or fill, which are rematerialized. A reshape between them would prevent that."""
     producer = producer_op(value)
-    if name_of(producer) in ("arith.constant", "linalg.fill") or _is_cast(producer):
+    if name_of(producer) in ("arith.constant", "linalg.fill") or _is_cast(producer) or _is_broadcast(producer):
         return True
-    if name_of(producer) != "linalg.generic":
-        return name_of(producer) in _ARRAY_OPS and len(list(value.uses)) == 1
-    is_broadcast = [o.name for o in walk(producer)] == ["linalg.yield"]
-    return is_broadcast or len(list(value.uses)) == 1
+    return name_of(producer) in ("linalg.generic", *_ARRAY_OPS) and len(list(value.uses)) == 1
 
 
 def _reshape_operand(operand, reshape, operand_dims):
@@ -1136,27 +1133,37 @@ def _remove_unused_outputs(g):
     g.erase()
 
 
-def _rematerialize_casts(func):
-    """Rematerializes each cast at its consumers, so that its result is not stored: fused into a reduction, cloned
-    for an elementwise consumer, with which upstream fuses it. A materialized cast is not duplicated."""
+def _rematerialize_casts_and_broadcasts(func):
+    """Rematerializes each cast and broadcast at its consumers, the last first, so that its result is not stored: a cast
+    is fused into a reduction, either is cloned for an elementwise consumer, with which upstream fuses it. A
+    materialized one is not duplicated."""
     from mlir.ir import InsertionPoint
-    for cast in [o for o in walk(func) if _is_cast(o) and not _is_materialized_cast(o)]:
-        for owner, n in [(op_of(u.owner), u.operand_number) for u in cast.results[0].uses]:
+    for op in reversed([o for o in walk(func) if (_is_cast(o) or _is_broadcast(o)) and not _is_materialized(o)]):
+        for owner, n in [(op_of(u.owner), u.operand_number) for u in op.results[0].uses]:
             if name_of(owner) == "linalg.reduce" and len(owner.operands) == 2 and n == 0:
-                if not reduces_lane_dim(owner):
-                    _fuse_cast_into_reduction(owner, cast)
+                if _is_cast(op) and not reduces_lane_dim(owner):
+                    _fuse_cast_into_reduction(owner, op)
             elif name_of(owner) == "linalg.generic" and n < len(owner.operands) - len(owner.results):
-                owner.operands[n] = cast.clone(ip=InsertionPoint(owner)).results[0]
-        if not any(True for _ in cast.results[0].uses):
-            cast.erase()
+                owner.operands[n] = op.clone(ip=InsertionPoint(owner)).results[0]
+        if not any(True for _ in op.results[0].uses):
+            op.erase()
 
 
-def _is_materialized_cast(cast):
-    """Whether the result of `cast` is written to the scratchpad in any case (it has a user other than a linalg.generic
-    or linalg.reduce) while its source, an elementwise result with no other use, need not be."""
-    source = cast.operands[0]
+def _is_materialized(op):
+    """Whether the result of the cast or broadcast `op` is written to the scratchpad in any case (it has a user other
+    than a linalg.generic or linalg.reduce) while its source, an elementwise result with no other use, need not be."""
+    source = op.operands[0]
     return _is_elementwise_producer(producer_op(source)) and len(list(source.uses)) == 1 and any(
-        name_of(op_of(u.owner)) not in ("linalg.generic", "linalg.reduce") for u in cast.results[0].uses)
+        name_of(op_of(u.owner)) not in ("linalg.generic", "linalg.reduce") for u in op.results[0].uses)
+
+
+def _is_broadcast(op):
+    """Whether `op` is an elementwise linalg.generic that only copies or broadcasts its one input."""
+    from mlir.ir import AffineConstantExpr, AffineDimExpr
+    return (_is_elementwise_producer(op) and len(op.operands) == 2
+            and [name_of(o) for o in walk(op)] == ["linalg.yield"]
+            and op.regions[0].blocks[0].arguments[0] == _get_terminator(op.regions[0].blocks[0]).operands[0]
+            and all(isinstance(e, (AffineDimExpr, AffineConstantExpr)) for e in indexing_maps(op)[0].results))
 
 
 def _fuse_index_producers(func):
