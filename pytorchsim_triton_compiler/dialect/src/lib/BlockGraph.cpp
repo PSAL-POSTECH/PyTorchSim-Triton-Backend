@@ -107,8 +107,16 @@ Span Spans::at(Value view, Value offset, int64_t first, int64_t count, int64_t w
   return Span{lineOf(byteBase(view), address), address.constant + first * width, count * width};
 }
 
-void BlockGraph::Buffer::meet(const std::optional<Span> &span, bool writes, std::vector<int> &out) const {
-  for (int kind = writes ? 0 : 1; kind < 2; ++kind) {
+static bool isCommon(const std::optional<BlockGraph::Lanes> &a, const BlockGraph::Lanes &b) {
+  return !a || llvm::any_of(llvm::zip(*a, b), [](auto words) { return std::get<0>(words) & std::get<1>(words); });
+}
+
+void BlockGraph::Buffer::meet(const Access &a, std::vector<int> &out) const {
+  const std::optional<Span> &span = a.span;
+  for (const auto &[i, lanes] : parts)
+    if (isCommon(a.lanes, lanes))
+      out.push_back(i);
+  for (int kind = a.writes ? 0 : 1; kind < 2; ++kind) {
     if (!span) {
       out.insert(out.end(), all[kind].begin(), all[kind].end());
       continue;
@@ -128,7 +136,12 @@ void BlockGraph::Buffer::meet(const std::optional<Span> &span, bool writes, std:
   }
 }
 
-void BlockGraph::Buffer::add(int i, const std::optional<Span> &span, bool writes) {
+void BlockGraph::Buffer::add(int i, const Access &a) {
+  const auto &[root, span, writes, lanes] = a;
+  if (writes && lanes) {
+    parts.emplace_back(i, *lanes);
+    return;
+  }
   all[writes].push_back(i);
   if (!span) {
     whole[writes].push_back(i);
@@ -192,14 +205,14 @@ void BlockGraph::touch(int i, const std::vector<Use> &uses, const std::vector<Ac
     for (const Access &a : accesses)
       for (int root : partners.at(a.root))
         if (auto it = buffers.find(root); it != buffers.end())
-          it->second.meet(root == a.root ? a.span : std::nullopt, a.writes, preds.at(i));
+          it->second.meet(root == a.root ? a : Access{root, std::nullopt, a.writes, std::nullopt}, preds.at(i));
   for (const Access &a : accesses) {
-    if (a.writes && !a.span && !began) {
+    if (a.writes && !a.span && !a.lanes && !began) {
       if (a.root == Any)
         buffers.clear();
       buffers[a.root] = Buffer();
     }
-    buffers[a.root].add(i, a.span, a.writes);
+    buffers[a.root].add(i, a);
   }
   since.push_back(i);
 }

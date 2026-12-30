@@ -14,7 +14,7 @@ from ....contract import machine
 from ....dialect import pytorchsim
 from ....support.bank_layout import allocate_in, is_a_scratchpad_alloc
 from ....support.descriptor import read_subview
-from ....support.ir_utils import elem_bytes, get_op_in_block, is_memref, loop_bounds, name_of, op_of
+from ....support.ir_utils import const_int, elem_bytes, get_op_in_block, is_memref, loop_bounds, name_of, op_of
 from ....support.ir_utils import reads_through_this_operand, trip_count, walk, writes_through_this_operand
 from ...common.verify_scratchpad_containment import Ranges, get_span
 
@@ -28,8 +28,7 @@ def run(module, **_):
     """Each transfer's semaphore, and its wait where the tile is first needed, or before the function returns where
     nothing needs it, naming the buffers the transfer touches; one allocated in a block the wait stands outside of is
     allocated in the wait's, as the transfer is in flight past the end of its own."""
-    from mlir.dialects import arith
-    from mlir.ir import IndexType, InsertionPoint, IntegerAttr
+    from mlir.ir import InsertionPoint
     uses, transfers, anchors, carried = _get_needs(module)
     if _start_in_order_of_need(transfers, [c or a for a, c in zip(anchors, carried)], uses.order):
         uses, transfers, anchors, carried = _get_needs(module)
@@ -39,16 +38,11 @@ def run(module, **_):
         slots.append(per_func.get(key, 0))
         per_func[key] = slots[-1] + 1
 
-    def index(n):
-        with InsertionPoint.at_block_begin(entry):
-            return arith.ConstantOp(IndexType.get(), IntegerAttr.get(IndexType.get(), n)).result
-
     anchors = _join_whole_loads(transfers, [None if c else a for a, c in zip(anchors, carried)], uses.order)
     anchors = [c or a for a, c in zip(anchors, carried)]
     for (at, op), slot, anchor in zip(transfers, slots, anchors):
         tx = op.operation.opview
-        entry = _get_func(op).regions[0].blocks[0]
-        slot_v = index(slot)
+        slot_v = _build_index(_get_func(op), slot)
         op.operands[pytorchsim.operand_number(op, "semaphore")] = slot_v
         moved = math.prod(pytorchsim.moved_shape(tx))
         anchor = anchor or _get_body_end(_get_func(op), op)
@@ -61,9 +55,36 @@ def run(module, **_):
                 for buffer in pytorchsim.transfer_buffers(tx):
                     if is_a_scratchpad_alloc(buffer) and not _is_inside(where, op_of(buffer.owner).parent):
                         allocate_in(buffer, op_of(where).block)
-                num = index(moved * trips)
+                num = _build_index(_get_func(op), moved * trips)
                 with InsertionPoint(where):
                     pytorchsim.WaitOp(slot_v, num, pytorchsim.transfer_buffers(tx))
+
+
+def wait_for_each(chunks, whole):
+    """The transfers `chunks` of one load, of `whole` elements, each on a semaphore of its own, and in the place of a wait
+    for the load one for each: what reads the lanes that one of them moves needs no other."""
+    from mlir.ir import InsertionPoint
+    func, slot = _get_func(chunks[0]), const_int(chunks[0].opview.semaphore)
+    ops = [o for o in walk(func) if name_of(o) in (pytorchsim.TransferOp.OPERATION_NAME, pytorchsim.WaitOp.OPERATION_NAME)]
+    number = 1 + max(const_int(o.opview.semaphore) for o in ops)
+    for k, chunk in enumerate(chunks[1:]):
+        chunk.operands[pytorchsim.operand_number(chunk, "semaphore")] = _build_index(func, number + k)
+    for wait in ops:
+        if name_of(wait) != pytorchsim.WaitOp.OPERATION_NAME or const_int(wait.opview.semaphore) != slot:
+            continue
+        trips = const_int(wait.opview.amount) // whole
+        for chunk in chunks:
+            amount = _build_index(func, trips * math.prod(pytorchsim.moved_shape(chunk)))
+            with InsertionPoint(wait):
+                pytorchsim.WaitOp(chunk.opview.semaphore, amount, list(wait.opview.in_flight_buffers))
+        wait.erase()
+
+
+def _build_index(func, n):
+    from mlir.dialects import arith
+    from mlir.ir import IndexType, InsertionPoint, IntegerAttr
+    with InsertionPoint.at_block_begin(func.regions[0].blocks[0]):
+        return arith.ConstantOp(IndexType.get(), IntegerAttr.get(IndexType.get(), n)).result
 
 
 def _get_needs(module):
@@ -280,7 +301,6 @@ def verify_waits(module):
     (transfer_buffers): an op on that buffer would be free to pass the wait with the transfer in flight; and for the
     first async transfer no wait on its semaphore runs behind (_runs_behind): its buffers' lives would end with it in
     flight. One in a loop of no trip never starts."""
-    from ....support.ir_utils import const_int
     signalled, waits, transfers = {}, [], []
     for op in walk(module.operation):
         if name_of(op) not in pytorchsim.TRANSFER_OPS + pytorchsim.WAIT_OPS:
