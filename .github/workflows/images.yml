@@ -63,7 +63,10 @@ env:
   IMAGE: ghcr.io/psal-postech/pytorchsim-triton-backend
   JOBS: ${{ inputs.jobs || 8 }}
   # How many nodes each suite's report is split over (the simulate matrix); a suite not named takes one.
-  SHARDS: "gemm=3 vector=3 attention=4 layer=3"
+  SHARDS: >-
+    gemm=3 vector=3 layer=3
+    attention:attention_decode=1 attention:attention_prefill=2 attention:attention_rpa3=3 attention:attention_mla2=1
+    attention:attention_sparsemla=1
 
 # The med self-hosted runner (8 CPUs, 32 GB): `docker build` wants the host's docker, and the images are ~10 GB each.
 jobs:
@@ -105,18 +108,31 @@ jobs:
           elif [ "$EVENT" = pull_request ] && ! has full; then
             echo "suites=$(sed '/^#/d; s/ .*//' validation/quick.txt | sort -u | xargs)"; echo partial=true; echo quick=true
           else echo "suites=${all[*]}"; echo partial=false; fi | tee -a "$GITHUB_OUTPUT"
-      # The simulate matrix: SHARDS parts of every suite this run times.
-      # In a quick run the longest attention workload is a part of its own, and the rest are two parts.
+      # The simulate matrix: SHARDS parts of every suite this run times, or of each of its kernels SHARDS names
+      # (<suite>:<the start of its workloads' names>) that this run has workloads of. A quick run has one part of each,
+      # and two of RPA, whose longest prefill is then a part of its own.
       - id: shards
         shell: bash
         env:
           SUITES: ${{ steps.suites.outputs.suites }}
-          SHARDS: ${{ steps.suites.outputs.quick != 'true' && env.SHARDS || 'attention=3' }}
+          QUICK: ${{ steps.suites.outputs.quick }}
         run: |
           set -euo pipefail
-          declare -A n=(); for kv in $SHARDS; do n[${kv%%=*}]=${kv#*=}; done
+          if [ "$QUICK" = true ]; then have=$(sed '/^#/d; s/.* //' validation/quick.txt); else have=$(ls validation/pytorchsim); fi
           for s in $SUITES; do
-            for ((k = 0; k < ${n[$s]:-1}; k++)); do jq -nc --arg s "$s" --argjson k "$k" --argjson n "${n[$s]:-1}" '{suite: $s, k: $k, n: $n}'; done
+            parts=()
+            for kv in $SHARDS; do
+              part=${kv%%=*}; n=${kv#*=}; name=${part#*:}
+              [ "${part%%:*}" = "$s" ] || continue
+              [ "$name" = "$s" ] || grep -q "^${name}_" <<<"$have" || continue
+              if [ "$QUICK" = true ]; then n=1; [ "$name" != attention_rpa3 ] || n=2; fi
+              parts+=("$name=$n")
+            done
+            for p in "${parts[@]:-$s=1}"; do
+              for ((k = 0; k < ${p#*=}; k++)); do
+                jq -nc --arg s "$s" --arg p "${p%=*}" --argjson k "$k" --argjson n "${p#*=}" '{suite: $s, part: $p, k: $k, n: $n}'
+              done
+            done
           done | jq -sc . | sed 's/^/shards=/' | tee -a "$GITHUB_OUTPUT"
       # The shards wait for the x64 images, which glocal runs: on any-arch (a Mac Studio node when one is free) if the
       # arm64 ones are up too. aarch64 if there will be no x64 images.
@@ -202,7 +218,7 @@ jobs:
   # request reuses main's timing of every kernel whose timing key main's last run holds (--reuse, from the baseline).
   simulate:
     needs: [ready]
-    name: simulate ${{ matrix.suite }} ${{ matrix.k }}/${{ matrix.n }}
+    name: simulate ${{ matrix.part }} ${{ matrix.k }}/${{ matrix.n }}
     strategy:
       fail-fast: false
       matrix:
@@ -211,11 +227,11 @@ jobs:
     timeout-minutes: 150
     permissions: {contents: read, packages: read, actions: read}
     env:
-      CONTAINER: sim-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.suite }}-${{ matrix.k }}
+      CONTAINER: sim-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.part }}-${{ matrix.k }}
       REPORT_JOBS: ${{ inputs.report_jobs || '{cpus}' }}
       REPORT_TARGET: ${{ inputs.report_target || 'tpuv6e' }}
       SUITE: ${{ matrix.suite }}
-      SHARD: ${{ matrix.k }}/${{ matrix.n }}
+      SHARD: ${{ matrix.part != matrix.suite && format('{0}:', matrix.part) || '' }}${{ matrix.k }}/${{ matrix.n }}
       QUICK: ${{ needs.ready.outputs.quick }}
     steps:
       - uses: actions/checkout@v5
@@ -264,7 +280,7 @@ jobs:
       - if: ${{ !cancelled() && hashFiles('out/results.json') != '' }}
         uses: actions/upload-artifact@v4
         with:
-          name: shard-${{ matrix.suite }}-${{ matrix.k }}-of-${{ matrix.n }}
+          name: shard-${{ matrix.suite }}-${{ matrix.part }}-${{ matrix.k }}-of-${{ matrix.n }}
           path: out/
           if-no-files-found: error
           retention-days: 3
