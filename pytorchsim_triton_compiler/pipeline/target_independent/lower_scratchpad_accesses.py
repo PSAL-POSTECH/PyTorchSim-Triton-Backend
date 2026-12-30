@@ -1,6 +1,9 @@
 """pytorchsim-lower-scratchpad-accesses: a transfer whose DRAM side is a scratchpad argument's slot moves nothing: a
 tile read is a view of the slot and one stored is written there by the op or layout conversion that makes it, where no
-access of the slot comes between; else the tile is copied from or to that view by a linalg.generic."""
+access of the slot comes between; else the tile is copied from or to that view by a linalg.generic. A tile read that
+has its elements in other lanes than the slot is a convert_layout's."""
+import math
+
 from ...dialect.pytorchsim import ConvertLayoutOp, TransferOp, effects_on, is_load
 from ...support.ir_utils import (
     add_linear, const_index, const_int, funcs, get_op_in_block, indexing_maps, int_array, is_view, iterator_types,
@@ -41,7 +44,9 @@ def _lower(func, layouts, grid):
     loads = [a for a in accesses if a.load]
     views = [_reads_a_view(a, stores, at) for a in loads]
     for a, reads_view in zip(loads, views):
-        if reads_view:
+        if a.moved:
+            _move_lanes(a)
+        elif reads_view:
             for s in stores:
                 s.tile = a.view if s.tile == a.tile else s.tile
             reshapes = _reshapes_of(a.tile, a.view.type) if a.view.type != a.tile.type else []
@@ -79,6 +84,7 @@ class _Access:
         self.ends = [self._get_end(a, known) for a in range(len(self.shape))]
         self.empty = any(a in self.boxes or self.ends[a] == 0 for a in self.bounds)
         self.repeated = [a for a, step in enumerate(self.steps) if step == 0 and self.ends[a] > 1]
+        self.moved = self._get_moved_lanes()
         self.strides = self._get_strides(known) if not self.empty else [0] * len(self.shape)
         self._view = None
 
@@ -96,11 +102,32 @@ class _Access:
         left -= sum(min(0, (n - 1) * s) for n, s in zip(self.shape, self.steps))        # an axis may step backwards
         return max(0, min(self.shape[a], *([end] if end is not None else []), *([-(-left // step)] if step > 0 else [])))
 
+    def _get_moved_lanes(self):
+        """(low, lane, width, start) of a load whose elements that move, `width` lanes of one lane round, are from lane
+        `low` on in the tile and from lane `lane` on in the slot, one of them 0; the round starts at `start`, a linear()
+        form. None for any other access."""
+        bounds = {a: tuple(const_int(v) for v in b) for a, b in self.bounds.items()}
+        if not self.load or not self.shape or self.empty or self.boxes or self.repeated or self.steps[0] != 1 or \
+                any(None in b for b in bounds.values()):
+            return None
+        (low, high), columns, lanes = bounds.get(0, (0, self.shape[0])), self.layout.columns, self.layout.lanes
+        terms, first = linear(self.op.operands[1], {}, casts=True)
+        column, width = (first + low) % columns, high - low
+        lane = column % lanes
+        if first + low < 0 or _multiple_of(terms) % (lanes if self.layout.rows == 1 else columns) or lane == low or \
+                lane and low or max(lane, low) + width > lanes or column + width > columns:
+            return None
+        return low, lane, width, (terms, first + low - lane)
+
     def _get_strides(self, known):
         """The step in a lane's slot of each tile axis (ScratchpadLayout.strides), 0 for a repeated one."""
         start, strides = self.op.operands[1], None
         first = const_int(start)
-        if all(const_int(lo) == 0 for lo, _ in self.bounds.values()) if first is None else first >= 0:
+        if self.moved:
+            terms, first = self.moved[3]
+            strides = self.layout.strides(self.shape, self.steps, [1, *self.ends[1:]], None if terms else first,
+                                          math.gcd(first, _multiple_of(terms)))
+        elif all(const_int(lo) == 0 for lo, _ in self.bounds.values()) if first is None else first >= 0:
             strides = self.layout.strides(self.shape, self.steps, self.ends, first, divisor(start),
                                           None if first is not None else self._get_last_column(known))
         if strides is None or not self.load and self.repeated:
@@ -129,6 +156,10 @@ class _Access:
         columns, lanes, pitch = layout.columns, layout.lanes, layout.padded_rows
         if layout.rows * columns == 1:
             return 0
+        if self.moved and not self.moved[3][0]:
+            return self.layout.position(self.moved[3][1])[1]
+        if self.moved:
+            start = arith.AddIOp(start, const_index(self.moved[0] - self.moved[1])).result
         if const_int(start) is not None:
             return self.layout.position(const_int(start))[1]
         over = lambda op, v, n: v if n == 1 and op is arith.DivUIOp else op(v, const_index(n)).result
@@ -227,6 +258,32 @@ class _Access:
                     (column + n * step - 1) // self.layout.lanes >= self.layout.rows_per_lane // self.layout.padded_rows:
                 return False
         return not self._is_cut_short()
+
+
+def _multiple_of(terms):
+    """A number every value of `terms`, {value: coefficient}, adds up to a multiple of."""
+    return math.gcd(*(k * divisor(v) for v, k in terms.items()))
+
+
+def _move_lanes(a):
+    """The tile of load `a`, whose elements the slot has in other lanes, by a convert_layout; the rest is the pad."""
+    from mlir.dialects import linalg
+    from mlir.ir import InsertionPoint
+    low, lane, width, _ = a.moved
+    box = {k: tuple(const_int(v) for v in a.bounds.get(k, ())) or (0, n) for k, n in enumerate(a.shape) if k}
+    with InsertionPoint(a.op):
+        if a.bounds:
+            linalg.fill(_pad_of(a), outs=[a.tile])
+        shape = [width if low else lane + width, *a.shape[1:]]
+        slot, tile = a.build_cast(a.offset, shape, a.strides), a.tile
+        if low:
+            slot = _part(slot, box, shape)
+        else:
+            tile = _part(tile, {0: (0, width), **box}, a.shape)
+        axes = list(range(len(shape)))
+        ConvertLayoutOp(None, slot, tile, axes, axes, static_offsets=[low or lane, *(lo for lo, _ in box.values())],
+                        static_sizes=[width, *(hi - lo for lo, hi in box.values())], static_strides=[1] * len(shape),
+                        into_window=bool(low))
 
 
 def _may_write(op, use):
