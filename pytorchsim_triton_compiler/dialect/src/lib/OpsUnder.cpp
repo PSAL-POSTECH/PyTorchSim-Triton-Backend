@@ -7,7 +7,6 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
-#include "llvm/ADT/StringSet.h"
 
 using namespace mlir;
 
@@ -85,8 +84,6 @@ static bool is(Operation *op, OpKind kind) {
     return pytorchsimIsBankView(wrap(op));
   case OpKind::RetypedView:
     return pytorchsimIsRetypedView(wrap(op));
-  case OpKind::TakesMemRef:
-    return llvm::any_of(op->getOperandTypes(), [](Type t) { return isa<MemRefType>(t); });
   case OpKind::TakesScratchpad:
     return llvm::any_of(op->getOperandTypes(), inScratchpad);
   case OpKind::BoundsScratchpad:
@@ -102,17 +99,6 @@ static bool is(Operation *op, OpKind kind) {
 
 std::vector<Operation *> opsThat(Operation *op, OpKind kind) {
   return collect(op, [&](Operation *o) { return is(o, kind); });
-}
-
-std::vector<Operation *> opsUnread(Operation *op, const std::vector<std::string> &keep) {
-  llvm::StringSet<> kept;
-  for (const std::string &name : keep)
-    kept.insert(name);
-  return collect(op, [&](Operation *o) {
-    bool holds = llvm::any_of(o->getRegions(),
-                              [](Region &r) { return llvm::any_of(r, [](Block &b) { return !b.empty(); }); });
-    return !holds && o->use_empty() && !kept.contains(o->getName().getStringRef());
-  });
 }
 
 bool boundsLivesOnly(Operation *op) {

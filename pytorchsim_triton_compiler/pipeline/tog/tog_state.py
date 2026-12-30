@@ -1,6 +1,6 @@
 """What the T layer's passes (pipeline.py) share beyond the module: the TogBuilder togsim-build-compute-nodes
-builds, the buffer ids in the order the passes ask them (what togsim-verify-reads judges the reads by), the gathers'
-records and the originals the dead code elimination erases."""
+builds, the buffer ids in the order the passes ask them (what togsim-verify-reads judges the reads by) and the gathers'
+records."""
 from ...support.ir_utils import producer
 
 
@@ -40,4 +40,3 @@ class TogState:
         self.bufs = BufferIds()
         self.gathers = {}
         self.unsignalled = set()
-        self.originals = []

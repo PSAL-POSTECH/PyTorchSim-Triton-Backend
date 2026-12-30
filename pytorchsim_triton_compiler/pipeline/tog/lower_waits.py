@@ -49,4 +49,3 @@ def run(module, state, **_):
     for op in ops_named(state.block.owner, WAIT):
         if not _signalled_only_by(op.opview.semaphore, state.unsignalled):
             _build_one_wait(module.context, op)
-        state.originals.append(op)

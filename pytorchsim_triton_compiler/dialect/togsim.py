@@ -16,6 +16,7 @@ DMA    = "togsim.dma"
 COMPUTE = "togsim.compute"
 MEMORY_BAR = "togsim.memory_barrier"
 ATTRIBUTE = "togsim.attribute_read"
+DATA_VALUE = "togsim.data_value"
 
 OP_NAMES = (DMA, COMPUTE, MEMORY_BAR)
 
