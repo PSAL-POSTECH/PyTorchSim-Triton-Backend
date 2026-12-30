@@ -64,6 +64,11 @@ def a_pass_in_place_takes_the_row_in_registers():
     assert _lowered(COPY + _pass(1, "%t", "%t") + _pass(2, "%t", "%o")) == ([2], None)
 
 
+def a_half_written_again_leaves_the_other_half_to_who_reads_behind_it():
+    left, why = _lowered(COPY + _pass(1, "%o", "%t").replace("0 to 2", "0 to 1") + _pass(2, "%t", "%o"))
+    assert left == [1, 2] and "written over it since" in str(why), (left, why)
+
+
 def a_loop_that_updates_the_tile_reads_the_tile():
     """From the second trip on the load takes what the trip before stored."""
     left, why = _lowered(COPY + "\n  scf.for %k = %c0 to %c3 step %c1 {" + _pass(1, "%t", "%t") + "\n  }")
@@ -92,7 +97,7 @@ def a_copy_in_one_arm_is_not_what_the_other_arm_reads():
     take."""
     left, why = _lowered("\n  scf.if %taken {" + COPY + "\n  } else {" + _pass(1, "%t", "%t") + "\n  }"
                          + _pass(2, "%t", "%o"))
-    assert left == [1, 2] and "written again" in str(why), (left, why)
+    assert left == [1, 2] and "outside the copy's block" in str(why), (left, why)
     left, why = _lowered("\n  scf.if %taken {" + COPY + "\n  } else {" + _pass(1, "%t", "%o") + "\n  }"
                          + _pass(2, "%o", "%t"))
     assert left == [1, 2] and "outside the copy's block" in str(why), (left, why)
@@ -106,7 +111,8 @@ def a_copy_in_a_loop_is_read_in_its_trip():
     assert left == [1, 2] and "before the copy" in str(why), (left, why)
 
 
-CASES = [a_pass_in_place_takes_the_row_in_registers, a_loop_that_updates_the_tile_reads_the_tile,
+CASES = [a_pass_in_place_takes_the_row_in_registers, a_half_written_again_leaves_the_other_half_to_who_reads_behind_it,
+         a_loop_that_updates_the_tile_reads_the_tile,
          a_loop_that_may_run_no_trip_leaves_the_row_to_who_reads_behind_it,
          an_arm_not_taken_leaves_the_row_to_who_reads_behind_it,
          a_loop_of_unknown_trips_that_only_reads_takes_the_row_in_registers,

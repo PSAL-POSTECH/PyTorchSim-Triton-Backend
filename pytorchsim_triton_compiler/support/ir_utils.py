@@ -320,8 +320,8 @@ def writes_through_this_operand(o, use):
 
 
 def reads_through_this_operand(o, use):
-    """Does `o` read the buffer it takes at this operand?"""
-    if not touches_data(o, use):
+    """Does `o` read the buffer it takes at this operand? Not when all `o` states of it is a write."""
+    if not touches_data(o, use) or effects_on(o, o.operands[use.operand_number]) == frozenset({"write"}):
         return False
     if not writes_through_this_operand(o, use):
         return True
