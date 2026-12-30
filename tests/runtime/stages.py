@@ -195,6 +195,9 @@ def stage_togcheck(ctx):
     """
     from . import tog_record
 
+    if tog_record.waits_for_a_run(ctx.workdir):
+        ctx.log("[togcheck] the TOG reads runtime attributes and no run has left them: not checked before one does")
+        return ctx.workdir
     problems, notes = tog_record.check(ctx.workdir)
     for note in notes:
         ctx.warn(f"[togcheck] {note}")

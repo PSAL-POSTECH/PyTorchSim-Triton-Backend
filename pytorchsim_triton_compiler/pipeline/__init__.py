@@ -342,9 +342,10 @@ def _plan(from_stage, to_stage, tog):
     first = STEPS_OF.get(from_stage, [from_stage])[0]
     last = STEPS_OF.get(to_stage, [to_stage])[-1] if to_stage else chain[-1]
     todo = chain[chain.index(first):chain.index(last) + 1]
-    if tog and "codegen" in todo:
+    if tog:
         here = [t for t in TOG_STAGES if TOG_AFTER.get(t) not in todo]
-        todo = todo[:todo.index("codegen") + 1] + here + todo[todo.index("codegen") + 1:]
+        if "codegen" in todo:
+            todo = todo[:todo.index("codegen") + 1] + here + todo[todo.index("codegen") + 1:]
         for t in (t for t in TOG_STAGES if t not in here):
             todo.insert(todo.index(TOG_AFTER[t]) + 1, t)
     return todo, first == chain[0] and to_stage is None

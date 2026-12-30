@@ -322,6 +322,13 @@ def _handed_sizes(workdir, manifest, types, axes, grid, events):
     return bad
 
 
+def waits_for_a_run(workdir):
+    """Whether the TOG in `workdir` reads runtime attributes that no functional run has left there yet."""
+    with open(os.path.join(workdir, "kernel.json")) as fh:
+        needs = json.load(fh).get("runtime_attributes")
+    return bool(needs) and not os.path.isdir(attributes_of(os.path.join(workdir, "runtime")))
+
+
 def check(workdir):
     """(problems, notes) for the TOG in `workdir`. Empty problems is a pass.
 
