@@ -1,5 +1,5 @@
 """schedule_unit_instructions keeps the matrix unit's issues and its pops each in the order the lowering gave them
-and places the rest around them, a read of C ahead of a write it cannot alias.
+and places the rest around them, a read of C ahead of a write it cannot alias; a loop's invariants are hoisted.
     python3 tests/passes/mxu_schedule_cases.py"""
 import os
 import subprocess
@@ -381,6 +381,42 @@ def a_loop_is_walked_until_its_trips_repeat():
     assert got == [*_PAIRED, ["push", "prep", "matmul", "pop"]], got
 
 
+_NESTED_READS = """
+func.func @f(%c: memref<64xf32, 1>) {
+  %x = memref.alloc() : memref<2xf32, 1>
+  %one = arith.constant dense<1.0> : vector<2xf32>
+  %zero = arith.constant 0 : index
+  affine.vector_store %one, %x[%zero] : memref<2xf32, 1>, vector<2xf32>
+  %vl = arith.constant 8 : i64
+  %lane = "pytorchsim_tpu.misc.lane_idx"(%vl) : (i64) -> vector<8xi32>
+  affine.for %r = 0 to 64 step 8 {
+    affine.for %k = 0 to 2 {
+      %e = affine.vector_load %x[%k] : memref<2xf32, 1>, vector<1xf32>
+      %s = vector.shuffle %e, %e [0, 0, 0, 0, 0, 0, 0, 0] : vector<1xf32>, vector<1xf32>
+      %a = affine.vector_load %c[%r] : memref<64xf32, 1>, vector<8xf32>
+      %b = arith.addf %a, %s : vector<8xf32>
+      affine.vector_store %b, %c[%r] : memref<64xf32, 1>, vector<8xf32>
+    }
+  }
+  return
+}
+"""
+
+
+def a_nested_loops_read_is_made_once_for_the_loop_around_it():
+    """No matrix unit, two values read and splatted in a loop inside the rows': unrolled, each is read and
+    splatted once, not once a row block."""
+    ctx, m = _parse(_NESTED_READS)
+    with ctx, ir.Location.unknown():
+        sched.schedule(m, _target.load(MXU))
+        assert m.operation.verify()
+        body = [x.operation for x in m.body.operations[0].regions[0].blocks[0].operations]
+        names = [o.name for o in body]
+        assert "affine.for" not in names, names
+        reads = [o for o in body if o.name == "affine.vector_load" and str(o.results[0].type) == "vector<1xf32>"]
+        assert (len(reads), names.count("vector.shuffle"), names.count("arith.addf")) == (2, 2, 16), names
+
+
 CASES = [the_units_issues_and_pops_each_keep_the_lowerings_order,
          a_matmul_pushes_its_weights_ahead_of_the_pops_of_the_one_before,
          matmuls_beside_a_loop_of_constant_trips_are_ordered_as_without_it,
@@ -390,7 +426,8 @@ CASES = [the_units_issues_and_pops_each_keep_the_lowerings_order,
          the_first_weights_are_used_while_the_next_are_loaded,
          a_read_of_c_moves_ahead_of_a_write_it_cannot_alias,
          a_read_of_c_stays_behind_a_write_that_overlaps_it,
-         each_pops_lane_number_stays_its_own]
+         each_pops_lane_number_stays_its_own,
+         a_nested_loops_read_is_made_once_for_the_loop_around_it]
 
 if __name__ == "__main__":
     failed = 0

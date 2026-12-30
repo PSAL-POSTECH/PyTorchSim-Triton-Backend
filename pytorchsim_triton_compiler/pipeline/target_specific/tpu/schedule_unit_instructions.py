@@ -13,8 +13,9 @@ toolchain.activate_bindings(sys.path)
 import mlir.ir as ir  # noqa: E402
 
 from ....dialect.pytorchsim import LaneIdOp, effects_list  # noqa: E402
+from ....support.carried_buffers import get_reaching_values  # noqa: E402
 from ....support.ir_utils import (  # noqa: E402
-    const_index, const_int, linear as _linear, loop_bounds, producer, trip_count, view_source, walk)
+    const_index, const_int, linear as _linear, loop_bounds, producer, trip_count, walk)
 from ....support.matmul import KEPT_APART  # noqa: E402
 from ....support.passes import pass_name  # noqa: E402
 from .pack import PACK_OP  # noqa: E402
@@ -26,7 +27,6 @@ NAME = pass_name(__name__)
 EUP_PIPELINE = "pytorchsim.eup_pipeline"
 QUEUE_KEY, LATENCY_KEY = "tpu_sfu_queue_registers", "tpu_sfu_latency_cycles"
 PUSH, POP = "pytorchsim_tpu.eup.push", "pytorchsim_tpu.eup.pop"
-MXU_PREFIX = "pytorchsim_tpu.mxu."
 
 
 def eup_registers(subtarget):
@@ -45,24 +45,22 @@ def run(module, subtarget=None, **opts):
 
 
 def schedule(module, subtarget, report=None, **opts):
-    """run's work on the machine `subtarget`: in a module that drives the matrix unit, the blocks that drive a unit with
-    their repeats merged and accesses rebased, and the invariants of their functions' loops hoisted; then the unit
-    scheduler over the module (generic_sched.run: the loops that drive a unit unrolled, every block that holds a unit op
-    placed by its critical path on the machine's declared units). `report`: a dict the scheduler's model of the run is
-    appended to under "models" (None: not kept)."""
+    """run's work on the machine `subtarget`: the blocks that drive a unit with their repeats merged and accesses
+    rebased, and the invariants of their functions' loops hoisted; then the unit scheduler over the module
+    (generic_sched.run). `report`: a dict the scheduler's model of the run is appended to under "models" (None: not
+    kept)."""
     from . import generic_sched
     _reasons_to_functions(module)
     _open_single_trips(module)
-    matmul = any(o.name.startswith(MXU_PREFIX) for o in walk(module.operation))
-    for block in _driving_blocks(module) if matmul else ():
+    for block in _driving_blocks(module):
         _merge_repeats(block)
         _rebase(block)
     # every loop of a function that drives a unit, as the scheduler unrolls those that hold no unit op too: what a loop
     # does not change is then read once, not once a trip
-    driven = [f for f in walk(module.operation) if matmul and f.name == "func.func" and _drives(f)]
+    driven = [f for f in walk(module.operation) if f.name == "func.func" and _drives(f)]
     for loop in reversed([o for f in driven for o in walk(f) if o.name == "affine.for"]):
         _hoist_invariants(loop)
-    for block in _driving_blocks(module) if matmul else ():
+    for block in _driving_blocks(module):
         _merge_repeats(block)
     generic_sched.run(module, subtarget, {"models": []} if report is None else report, **opts)
     return module
@@ -163,59 +161,61 @@ def _defined_inside(op):
     return inside
 
 
-def _allocation(v):
-    """The memref.alloc `v` names, through its views; None for any other buffer (an argument, a global)."""
-    while not isinstance(v, ir.BlockArgument):
-        src = view_source(v.owner)
-        if src is None:
-            return v if v.owner.name == "memref.alloc" else None
-        v = src
-    return None
+def _get_buffers(v):
+    """The buffers `v` may name, through its views and the loops that carry it (get_reaching_values): each a
+    memref.alloc or a global (mxu.buffer_root), None an argument."""
+    roots = [mxu.buffer_root(x) for x in get_reaching_values(v)]
+    return {x if isinstance(x, tuple) or getattr(producer(x), "name", None) == "memref.alloc" else None for x in roots}
 
 
-def _written(loop):
-    """The allocations an op under `loop` may write, by the effects it states; a unit op that states none writes the
-    buffers it takes. None: any -- an op of unknown effects, or one that writes memory it does not name."""
+def _written(ops):
+    """The buffers (_get_buffers; None in it: an argument, which may name any global) `ops` may write, by the effects
+    they state; a unit op that states none writes the buffers it takes, one of the transfers' graph any but an
+    allocation. None: any -- an op of unknown effects, or one that writes memory it does not name."""
     out = set()
-    for o in walk(loop):
+    for o in ops:
         stated = effects_list(o)
         if stated is None:
             if o.name not in _unit_ops():
                 return None
             stated = [("write", "", v) for v in o.operands if _is_memref(v.type)]
+        if _in_the_graph(o):
+            out.add(None)
         for mode, resource, v in stated:
             if mode == "read":
                 continue
             if v is not None and _is_memref(v.type):
-                out.add(_allocation(v))
+                out |= _get_buffers(v)
             elif resource == "":
                 return None
     return out
 
 
 def _reads(op):
-    """The allocations (None: another buffer) `op` reads when that is all it does, else ()."""
+    """The buffers (_get_buffers; with None: a global, which an argument may name) `op` reads when that is all it does
+    and none is an argument, else ()."""
     stated = effects_list(op) or ()
     if op.regions or not all(mode == "read" and resource == "" and v is not None for mode, resource, v in stated):
         return ()
-    return {_allocation(v) for _, _, v in stated}
+    read = {x for _, _, v in stated for x in _get_buffers(v)}
+    return () if None in read else read | {None} if any(isinstance(x, tuple) for x in read) else read
 
 
 def _hoist_invariants(loop):
-    """Each value op of `loop`'s body whose operands come from outside it, moved before it, each read of an
-    allocation nothing under the loop writes, at indices from outside it, and the lane numbers, read once for
-    every read of one width; a loop that runs at least once, so
-    nothing is computed that the program would not."""
+    """What `loop`'s body makes the same every trip, moved before it (a loop that runs at least once): value ops, reads
+    of an allocation, or of one element of a global, that nothing under the loop writes, and the lane numbers, read once
+    a width. The vectors stay where what they hold over the loop takes more registers than the core has."""
+    from ....contract.machine import VECTOR_REGISTERS, VLEN_BITS
+    from .generic_sched.scheduler import _vec
     if not (trip_count(loop) or 0):
         return
     inside = _defined_inside(loop)
-    written, lanes = None, {}
+    written, lanes, moved = None, {}, []
     body = loop.regions[0].blocks[0]
     for o in [x.operation for x in body.operations]:
         if any(v in inside for v in o.operands):
             continue
         if o.name == MiscLaneIdxOp.OPERATION_NAME:
-            # the lane numbers: the same every trip and in every read of one width, so one read before the loop
             first = lanes.setdefault((tuple(o.operands), o.results[0].type), o)
             if first is not o:
                 o.results[0].replace_all_uses_with(first.results[0])
@@ -223,22 +223,45 @@ def _hoist_invariants(loop):
                 continue
         elif not _is_value(o):
             read = _reads(o)
-            if not read or None in read:
+            if not read or None in read and not _is_one_element(o):
                 continue
-            written = [_written(loop)] if written is None else written
+            written = [_written(walk(loop))] if written is None else written
             if written[0] is None or read & written[0]:
                 continue
-        o.move_before(loop)
+        moved.append(o)
         inside.difference_update(o.results)
+    ops = set(moved)
+    held = [r.type for o in moved for r in o.results if isinstance(r.type, ir.VectorType)
+            and any(getattr(use.owner, "operation", use.owner) not in ops for use in r.uses)]
+    fits = sum(_vec(t, ir, VLEN_BITS)[1] for t in held) <= VECTOR_REGISTERS
+    for o in moved:
+        if fits or not any(isinstance(r.type, ir.VectorType) for r in o.results):
+            o.move_before(loop)
+
+
+def _is_one_element(op):
+    """Whether what `op` gives is a vector of one element: a lane's scalar."""
+    return [ir.VectorType(r.type).shape for r in op.results if isinstance(r.type, ir.VectorType)] == [[1]]
 
 
 def _merge_repeats(block):
-    """A value op of `block` that repeats an earlier one -- same op, operands, attributes and types -- replaced by
-    it; a lane number stays its own, which merged would live from the first nest that reads it to the last."""
-    held = {}
+    """A value op of `block`, or a read of one element, that repeats an earlier one (op, operands, attributes, types,
+    what it reads not written between) replaced by it. Not one made of scalars alone, which llc makes where it is read,
+    nor a lane number, which merged would live from the first nest that reads it to the last."""
+    held, reading, splats = {}, {}, set()          # reading: the keys of the reads held, by buffer
     for o in [x.operation for x in block.operations]:
-        if not _is_value(o) or o.name == LaneIdOp.OPERATION_NAME:
+        read = _is_one_element(o) and _reads(o)
+        if not read and (not _is_value(o) or o.name == LaneIdOp.OPERATION_NAME):
+            written = _written([o, *walk(o)])
+            for buffer in list(reading) if written is None else written:
+                for key in reading.pop(buffer, ()):
+                    held.pop(key, None)
             continue
+        if not read and all(v in splats or not isinstance(v.type, ir.VectorType) for v in o.operands):
+            made = [r for r in o.results if isinstance(r.type, ir.VectorType)]
+            splats.update(made)
+            if made and len(o.operands):
+                continue
         attrs = tuple((a.name, a.attr) for a in (o.attributes[k] for k in range(len(o.attributes))))
         key = (o.name, tuple(o.operands), tuple(r.type for r in o.results))
         for prev_attrs, prev in held.get(key, ()):
@@ -249,6 +272,8 @@ def _merge_repeats(block):
                 break
         else:
             held.setdefault(key, []).append((attrs, o))
+            for buffer in read or ():
+                reading.setdefault(buffer, set()).add(key)
 
 
 def _access(op):
