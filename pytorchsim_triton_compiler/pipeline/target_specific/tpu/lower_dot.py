@@ -128,8 +128,7 @@ def run(module, *, subtarget, grid=(), lmul=None, **_):
     for o, (w, popped), f, h in zip(dots, lmuls, facts, hoisted):
         _refuse_fp8_unstated(subtarget, o)
         units.append(_prepare(o, vectorlane, vlen * w, vlen * popped, queue_entries, f, shape.registers, arrays, h,
-                              bool(int(subtarget.cp.get(SINGLES_KEY, 0))), zeroed,
-                              [x.split.store for x in units if x.split is not None]))
+                              bool(int(subtarget.cp.get(SINGLES_KEY, 0))), zeroed))
     held = None
     for o, u, f in zip(dots, units, facts):
         held = _build_dot(u, _walk_batch(u, ir.InsertionPoint(o.operation)), u.n_parts, u.k_parts, u.half or u.inputs,
@@ -500,7 +499,7 @@ def _batch_of(op, M, K, pack):
     return nb
 
 
-def _prepare(op, lanes, vlen, popped, queue, facts, regs, arrays=1, hoisted=(), singles=False, zeroed=(), moved=()):
+def _prepare(op, lanes, vlen, popped, queue, facts, regs, arrays=1, hoisted=(), singles=False, zeroed=()):
     """The _Unit `op`'s stream is built from (_build_dot), an input `vlen` bits wide in a lane and a pop `popped`;
     the loads `hoisted` in front of it go back before the loop after it when that loop does not run at the
     pops. Short dimensions take the whole last tile, as the v6e pads; lane tiles past the operands' data
@@ -599,13 +598,7 @@ def _prepare(op, lanes, vlen, popped, queue, facts, regs, arrays=1, hoisted=(), 
                 u.dpack = lib_pack.pack(u.epi.d.value, op)
                 u.unpacks = [(loaded, lib_pack.pack(x.value, op)) for loaded, x in mxu.widened_inputs(u.epi)
                              if lib_pack.whole_words(x.value)]
-    # The store of what the dot made goes out an N pair at a time, as each pair's last pops land; that of a walk
-    # which maps each row goes out whole, for cut into one an N pair it ran slower.
-    u.split = _SplitStore.of(op, u.epi.d.value if u.epi is not None and u.epi.d is not None
-                             else C, u.epi, lanes, moved)
-    if u.epi is not None and u.epi.reduce is None and u.epi.prelude:
-        u.split = None
-    u.n_parts, u.k_parts, u.n_live = n_parts, k_parts, n_live
+    u.n_parts, u.k_parts = n_parts, k_parts
     # A dot of one panel leaves an array idle: both take the panel, array 1 the second half of the inputs.
     u.half = 0
     if (arrays > 1 and inputs > 1 and pairs_total == 1
@@ -657,10 +650,7 @@ def _k_bound(op):
 
 
 def _finish(op, u):
-    """`op` gone once its stream is built: its store covered by the N pairs', its epilogue run at
-    its pops."""
-    if u.split is not None:
-        u.split.done(u.n_live)
+    """`op` gone once its stream is built, its epilogue run at its pops."""
     if u.open:
         raise RuntimeError(f"{NAME}: the epilogue's rows {sorted(u.open)} were never closed")
     if u.epi is not None:
@@ -682,13 +672,13 @@ def _hoist_epilogue_loads(op):
     return loads
 
 
-# Ops with no effect a store's operands may be made of: moved before the dot, they are the same.
+# Ops with no effect a transfer's operands may be made of: moved before the dot, they are the same.
 _PURE = ("arith.", "index.", "affine.apply", "memref.reinterpret_cast", "memref.cast",
          "memref.subview", "memref.get_global")
 
 
-def _hoist_operands(store, dot, after):
-    """Whether every value `store` takes is defined before `dot` once the ops among `after` (the
+def _hoist_operands(transfer, dot, after):
+    """Whether every value `transfer` takes is defined before `dot` once the ops among `after` (the
     ops after `dot`, in order) that only compute them are moved in front of it; moves them."""
     later = {o: i for i, o in enumerate(after)}
     need, seen = [], set()
@@ -705,112 +695,11 @@ def _hoist_operands(store, dot, after):
             return False
         need.append(o)
         return True
-    if not all(visit(v) for v in store.operands):
+    if not all(visit(v) for v in transfer.operands):
         return False
     for o in sorted(need, key=lambda o: later[o]):
         o.move_before(dot)
     return True
-
-
-class _SplitStore:
-    """The one store of a dot's result -- the epilogue's buffer, or C -- cut into one store an N
-    pair: emitted where the pair's last pops have written its columns, it drains them while the
-    stream goes on, as the v6e writes results back while it computes. A store that moves its whole
-    tile, after the dot in its block with nothing between that uses the buffer or must stay ahead of
-    the store (mxu.conflict); one the descriptor already cuts, gathers or strides at run time is left as it is."""
-
-    def __init__(self, store, lanes):
-        from ....support.bank_layout import bank_strides
-        self.store, self.lanes = store, lanes
-        tx = store.opview
-        self.shape = list(ir.MemRefType(tx.sram.type).shape)
-        self.stride0 = bank_strides(tx.sram)[0]
-        self.dram_stride0 = ir.IntegerAttr(ir.ArrayAttr(tx.dram_strides)[0]).value
-        self.masked = ([] if tx.bounded_dims is None
-                       else [ir.IntegerAttr(a).value for a in ir.ArrayAttr(tx.bounded_dims)])
-        self.emitted = []
-
-    @classmethod
-    def of(cls, op, out, epi, lanes, moved=()):
-        """The _SplitStore of the dot `op`, whose result is in `out`, or None. `moved`: the stores that go to dots before
-        it, so ahead of it."""
-        from ....dialect.pytorchsim import TransferOp, is_load
-        from ....support.ir_utils import walk
-        root, passed = mxu.buffer_root(out), []
-        ops = [o.operation for o in op.operation.block.operations]
-        at = next(i for i, o in enumerate(ops) if o == op.operation)
-        for o in ops[at + 1:]:
-            if epi is not None and mxu.within(o, epi.nest) or any(o == x for x in moved):
-                continue
-            touches = [v for x in [o] + [y for y in walk(o) if y != o] for v in x.operands
-                       if isinstance(v.type, ir.MemRefType) and mxu.buffer_root(v) == root]
-            if not touches:
-                passed.append(o)
-                continue
-            if o.name != TransferOp.OPERATION_NAME or is_load(o):
-                return None
-            tx = o.opview
-            if (mxu.buffer_root(tx.sram) != root or tx.gather_indices is not None or len(tx.dyn_strides)
-                    or tx.dyn_offset_stride is not None or tx.dyn_pad is not None
-                    or any(a in o.attributes for a in ("chunk_sizes", "delinearize", "gather_dim"))):
-                return None
-            split = cls(o, lanes)
-            if len(split.shape) != 2 or split.shape[0] % lanes or not set(split.masked) <= {0, 1}:
-                return None
-            if mxu.conflict(mxu.touched_by(passed), mxu.touched_by([o])):
-                return None
-            if not _hoist_operands(o, op.operation, ops[at + 1:]):
-                return None
-            return split
-        return None
-
-    def emit(self, ip, tile, width, tiles=None):
-        """The store of lane tiles tile .. tile + width - 1 (axis 0 of the buffer), at `ip`. Inside a
-        loop over N pairs `tile` is the trip's index value and `tiles` the first tile of each trip."""
-        from mlir.dialects import arith
-        w = width * self.lanes
-        if isinstance(tile, int):
-            n0, dram_off, row_offset = tile * self.lanes, None, None
-        else:
-            with ip:
-                n0 = arith.MulIOp(tile, const_index(self.lanes)).result
-                dram_off = arith.MulIOp(tile, const_index(self.lanes * self.dram_stride0)).result
-                row_offset = arith.MulIOp(tile, const_index(self.stride0)).result
-        tx = self.store.opview
-        bounds = list(tx.bounds)
-        first = len(list(self.store.operands)) - len(bounds) - len(list(tx.dyn_strides)) \
-            - (tx.dyn_pad is not None) - (tx.dyn_offset_stride is not None)
-        with ip:
-            # The operands first, then the store that takes them.
-            dram_offset = arith.AddIOp(tx.dram_offset, const_index(n0 * self.dram_stride0)
-                                    if dram_off is None else dram_off).result
-            # Axis 0 rides the lanes: a lane tile further on is one row of axis 0 further in a bank.
-            sram_offset = arith.AddIOp(tx.sram_offset, const_index(tile * self.stride0)
-                                    if row_offset is None else row_offset).result
-            if 0 in self.masked:
-                k = self.masked.index(0)
-                for j in (2 * k, 2 * k + 1):
-                    v = arith.SubIOp(bounds[j], const_index(n0) if isinstance(n0, int) else n0).result
-                    v = arith.MaxSIOp(v, const_index(0)).result
-                    bounds[j] = arith.MinSIOp(v, const_index(w)).result
-            new = self.store.clone(ip=ip)
-            new = new.operation if hasattr(new, "operation") else new
-            new.operands[1] = dram_offset
-            new.operands[3] = sram_offset
-            for j, v in enumerate(bounds):
-                new.operands[first + j] = v
-            i64 = ir.IntegerType.get_signless(64)
-            new.attributes["chunk_sizes"] = ir.ArrayAttr.get(
-                [ir.IntegerAttr.get(i64, w)] + [ir.IntegerAttr.get(i64, d) for d in self.shape[1:]])
-        self.emitted.extend((t, width) for t in (tiles if tiles is not None else [tile]))
-
-    def done(self, n_tiles):
-        """Every lane tile the dot computes stored once, and the whole store gone."""
-        covered = sorted(t + j for t, w in self.emitted for j in range(w))
-        if covered != list(range(n_tiles)):
-            raise RuntimeError(f"{NAME}: the N pairs' stores cover lane tiles {covered}, "
-                               f"not 0..{n_tiles - 1}: {self.store}")
-        self.store.erase()
 
 
 def _lag(lanes, rows, queue, delay, shape, inputs, rate):
@@ -885,19 +774,10 @@ def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None):
                 segments.append([v, v + 1, key, pop])
         return tuple((lo, hi, pop) for lo, hi, _, pop in segments)
 
-    def store(at, pair, tile=None, tiles=None):
-        """N pair `pair`'s columns stored at `at`, its last pops behind it, and its epilogue's rows closed;
-        inside a loop over N pairs, at `tile` (a value), for every trip's first tile `tiles`."""
-        if u.split is not None:
-            u.split.emit(at, n_tile_of(pair) if tile is None else tile,
-                         (1 + n_upper_of(pair)) * (2 if n_dual_of(pair) else 1), tiles)
+    def close_pair(at, pair):
+        """The epilogue's rows of N pair `pair` closed at `at`, its last pops behind it."""
         for _, off in _n_offsets(u, n_dual_of(pair)):
             _close_rows(u, at, n_tile_of(pair) + off, n_upper_of(pair))
-
-    def ends(pl):
-        """Whether a plan's pops finish an N pair of a dot: its last K pair's last input popped."""
-        return any(pop is not None and pop.last and pop.row + (hi - lo) == inputs
-                   for lo, hi, pop in pl)
 
     def ahead_of(q, n_tile, n_upper, n_index):
         """The panel staged under the inputs of K pair `q`, past its part's last pair: the
@@ -921,7 +801,7 @@ def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None):
             return not epilogue_at(i, q - 1)
         return n_index > 0 and not epilogue_at(i - 1, pt - 1)
 
-    def build_n(n_ip, i, n_tile, n_upper, n_index, step=None, trips=1):
+    def build_n(n_ip, i, n_tile, n_upper, n_index, step=None):
         """The K pairs of N pair `i`, numbered `n_index`. A loop of K pairs stages each next one; a part's
         last pair is emitted on its own, as what it stages is another part's, another N pair's or none.
         With `step`, `n_tile` is the index value of a loop over N pairs `step` tiles apart (_n_runs), and
@@ -939,12 +819,7 @@ def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None):
             return n_tile_of(n_index - dn), n_upper_of(n_index - dn), n_dual_of(n_index - dn)
 
         def finished(at, dn):
-            if step is None:
-                store(at, n_index - dn)
-                return
-            with at:
-                tile = target(dn)[0] if dn else n_tile
-            store(at, n_index - dn, tile, [n_tile_of(n_index + t - dn) for t in range(trips)])
+            close_pair(at, n_index - dn)
         before = 0
         n_dual = n_dual_of(n_index)
         for k_first, part_pairs, k_upper, k_rows, dual in k_parts:
@@ -954,13 +829,11 @@ def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None):
             while q < end:
                 pl, hi = plan(i, q), q + 1
                 kept = reuse and n_index == 0 and q == 0    # its panel is in the unit already
-                # A K pair whose pops finish an N pair is its own code: the store goes after it once.
-                single = kept or (u.split is not None and ends(pl))
                 staged_before = staged_by_before(i, q, n_index)
                 apart = epilogue_at(i, q)
                 # A loop's trips share one body: a pair whose panel the one before staged is not
                 # looped with one that stages its own.
-                while (not single and not apart and q + 1 < end and hi + 1 < end
+                while (not kept and not apart and q + 1 < end and hi + 1 < end
                        and plan(i, hi) == pl and staged_by_before(i, hi, n_index) == staged_before):
                     hi += 1
                 if hi - q > 1 and u.epi is not None and any(pop is not None and pop.last for _, _, pop in pl):
@@ -1011,10 +884,9 @@ def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None):
 
     # N pairs alike but for their tiles, those tiles a step apart, are one loop: the stream of a wide N
     # tile was otherwise its N pairs' code over again, tens of thousands of instructions in one block
-    # that llc's scheduler spent minutes on. A split stores at the trip's tile and records every trip's;
-    # a dot with an epilogue loops where each trip closes every row it opens (rows_close_within) and none
-    # is open as the loop starts, a row's state being the trace's (u.open), one trip's. The first pair
-    # may reuse the panel the dot before left.
+    # that llc's scheduler spent minutes on. A dot with an epilogue loops where each trip closes every row
+    # it opens (rows_close_within) and none is open as the loop starts, a row's state being the trace's
+    # (u.open), one trip's. The first pair may reuse the panel the dot before left.
     keeps_rows = u.epi is not None
     i = 0
     while i < n_count:
@@ -1027,7 +899,7 @@ def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None):
                 j += 1
         if j - i > 1:
             loop_ip, tile = _trip_loop(ip, n_tile_of(i), j - i, step)
-            build_n(loop_ip, i, tile, n_upper_of(i), i, step, j - i)
+            build_n(loop_ip, i, tile, n_upper_of(i), i, step)
         else:
             build_n(ip, i, const_index_at(ip, n_tile_of(i)), n_upper_of(i), i)
         i = j
@@ -1048,7 +920,7 @@ def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None):
                             k_pairs[k_b][3], array)
         close()
         if k_b == last_k and b_hi % inputs == 0:
-            store(ip, n_b)
+            close_pair(ip, n_b)
     return staged(n_count - 1, last_k)
 
 
