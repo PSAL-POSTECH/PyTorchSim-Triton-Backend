@@ -1,6 +1,6 @@
 """pytorchsim-mark-runtime-attributes: every TOG-side quantity whose backward slice reaches a
-memory read is given a runtime attribute record -- a scalar at a read outside every loop (a branch's condition
-there a scalar as itself), an array before the loop nest with an element at a read inside one -- or is refused by name."""
+memory read is given a runtime attribute record: the value itself, recorded where the program reads it at the trips of
+the loops around the read (a branch's condition outside every loop as itself), or it is refused by name."""
 import hashlib
 import json
 import math
@@ -8,26 +8,23 @@ from collections import namedtuple
 
 from ...contract.stop import Reason, Refused
 from ...dialect.pytorchsim import (
-    TransferOp, branch_controls, effects_on, is_load, is_loop, loop_like, moved_shape, ops_named, region_inputs,
-    terminator_controls, view_root)
-from ...dialect.togsim import (
-    RuntimeAttributeArrayOp, RuntimeAttributeElementOp, RuntimeAttributeIndexOp, RuntimeAttributeScalarOp)
+    TransferOp, branch_controls, effects_on, is_loop, loop_like, moved_shape, ops_named, region_inputs,
+    terminator_controls)
+from ...dialect.togsim import RuntimeAttributeIndexOp, RuntimeAttributeValueOp
+from ...support.buffer_users import buffer_root, buffer_users
 from ...support.ir_utils import const_int, funcs, is_memref, walk
 from ...support.passes import pass_name
 from ...support.scratchpad_arguments import held_argument
 
 NAME = pass_name(__name__)
 
-SCALAR, ARRAY, ELEMENT, INDEX = (op.OPERATION_NAME for op in (
-    RuntimeAttributeScalarOp, RuntimeAttributeArrayOp, RuntimeAttributeElementOp, RuntimeAttributeIndexOp))
-RECORDS = (SCALAR, ARRAY, ELEMENT, INDEX)
+VALUE, INDEX = RuntimeAttributeValueOp.OPERATION_NAME, RuntimeAttributeIndexOp.OPERATION_NAME
+RECORDS = (VALUE, INDEX)
 PLUMBING = "togsim.runtime_attribute_plumbing"
 """Stamped on every op this pass makes besides the records: what feeds a record alone, which the TOG
 does not compute node and the ELF and the sample erase with the records."""
 
 MAX_RANK = 8
-
-_CASTS = ("arith.index_cast", "arith.index_castui", "arith.extsi", "arith.extui", "arith.trunci")
 
 SOURCES = "togsim.runtime_attribute_sources"
 """Stamped on every record: the function arguments its value is read from, by argument number -- what a
@@ -37,16 +34,14 @@ RECORD_ID = "runtime_attribute"
 """A gather transfer's own attribute: the id of the index record its indices are snapshotted in."""
 
 UNRECORDED = "togsim.runtime_attribute_unrecorded"
-"""Stamped on a gather or a read whose record has no static capacity, with the refusal: the ELF runs
-without it, and the TOG, which would read it, is refused there."""
+"""Stamped on a gather whose record has no static capacity, or a read in a loop whose trips cannot be counted, with the
+refusal: the ELF runs without it, and the TOG, which would read it, is refused there."""
 
 TABLE_STAMP = "togsim.runtime_attribute_table"
 """On the module, once marked: the attribute table of its records, as JSON ({"table_hash", "attributes"}), which
 the lowering of the records and the TOG build find again in the records they read."""
 
-Read = namedtuple("Read", "op value loops")
 Sink = namedtuple("Sink", "op value kind")
-Dim = namedtuple("Dim", "loop stride lb ub step")
 
 
 def refuse(message):
@@ -54,15 +49,15 @@ def refuse(message):
     return Refused(Reason.RUNTIME_ATTRIBUTE, "runtime attribute: " + message)
 
 
-class NoCapacity(Refused):
-    """A record no static capacity bounds: what the TOG cannot read, while the ELF needs no record."""
+class NoRecord(Refused):
+    """A record no static capacity bounds or no trip indexes: what the TOG cannot read, while the ELF needs none."""
 
     def __init__(self, message):
         super().__init__(Reason.RUNTIME_ATTRIBUTE, "runtime attribute: " + message)
 
 
 def refuse_unrecorded(module):
-    """The refusal of the first gather or read of `module` left unrecorded for want of a capacity."""
+    """The refusal of the first gather or read of `module` left unrecorded (NoRecord)."""
     import mlir.ir as ir
     for o in ops_named(module, f"*[{UNRECORDED}]"):
         raise refuse(ir.StringAttr(o.attributes[UNRECORDED]).value.removeprefix("runtime attribute: "))
@@ -86,7 +81,7 @@ def records(module):
 
 
 def erase_records(module):
-    """The module as if this pass had not run: every record erased, a scalar and an element by their value, then
+    """The module as if this pass had not run: every record erased, a value's by the value, then
     every op it made for them that no other op came to read, and every stamp it left but theirs."""
     if TABLE_STAMP in module.operation.attributes:
         del module.operation.attributes[TABLE_STAMP]
@@ -144,9 +139,8 @@ def attribute_table(recs):
         if SOURCES not in o.attributes:
             raise RuntimeError(f"runtime attribute {i} has a record that states no {SOURCES}")
         got["sources"] = sorted(set(got["sources"]) | set(ir.DenseI64ArrayAttr(o.attributes[SOURCES])))
-        if o.name in (ARRAY, INDEX):
-            got["capacity"] = list(ir.DenseI64ArrayAttr(o.attributes["capacity"]))
         if o.name == INDEX:
+            got["capacity"] = list(ir.DenseI64ArrayAttr(o.attributes["capacity"]))
             got["fill"] = len(list(o.opview.extents))
             got["elem_bits"] = ir.IntegerType(ir.MemRefType(o.opview.source.type).element_type).width
     if sorted(by_id) != list(range(len(by_id))):
@@ -214,8 +208,6 @@ class _Marker:
         self.ir = ir
         self.func = func
         self._ops = None
-        self._writers = None
-        self.values = []
 
     @property
     def ops(self):
@@ -228,24 +220,17 @@ class _Marker:
         """`op`'s place in program order: the key it is known by here."""
         return next(k for k, o in enumerate(self.ops) if _same(o, op))
 
-    def vkey(self, v):
-        """The key value `v` is known by here."""
-        for k, x in enumerate(self.values):
-            if x == v:
-                return k
-        self.values.append(v)
-        return len(self.values) - 1
-
     def loops_of(self, op):
         """The loops enclosing `op` inside the function, outermost first; no record is indexed by the
-        trips of a loop with no iv."""
+        trips of a loop with no iv, or with one that starts at no one value."""
         out, p = [], _parent_op(op)
         while p is not None and not _same(p, self.func):
-            if loop_like(p) is not None:
+            loop = loop_like(p)
+            if loop is not None and len(loop.ivs) == len(loop.lbs) == len(loop.steps):
                 out.append(p)
             elif is_loop(p):
-                raise NoCapacity(f"attribute of {_short(op)} has no trip to be indexed by in {_short(p)}, "
-                                 f"a loop with no iv")
+                raise NoRecord(f"attribute of {_short(op)} has no trip to be indexed by in {_short(p)}, "
+                               f"a loop with no iv or none that starts at one value")
             p = _parent_op(p)
         return out[::-1]
 
@@ -335,24 +320,19 @@ class _Marker:
                 continue
             reached += [r for r in got if not _in(r, reached)]
         gathers = [o for o in self.ops if o.name == TransferOp.OPERATION_NAME and o.opview.gather_indices is not None]
-        reads = [Read(r, self.result_of(r), self.loops_of(r)) for r in reached]
-        reads += [Read(c.owner.operation, c, []) for c in conditions]
-        plans = [(self.at(r.op), "read", r, self.planned(r.op, lambda r=r: self.array_plan(r)) if r.loops
-                  else None) for r in reads]
-        plans += [(self.at(g), "gather", g, self.planned(g, lambda g=g: self.snapshot_of(g))) for g in gathers]
+        plans = [(self.at(r), r, self.result_of(r), None) for r in reached]
+        plans += [(self.at(c.owner), c.owner.operation, c, None) for c in conditions]
+        plans += [(self.at(g), g, None, self.planned(g, lambda g=g: self.snapshot_of(g))) for g in gathers]
         plans = [p for p in sorted(plans, key=lambda p: p[0]) if p[3] is not False]
-        for i, (_, kind, what, plan) in enumerate(plans):
+        for i, (_, op, value, plan) in enumerate(plans):
             seen = []
-            src = self.buffer_sources(what.opview.gather_indices, seen) if kind == "gather" else \
-                self.read_sources(what.op, seen)
-            if kind == "gather":
-                made = self.record_snapshot(what, plan, i)
-            elif plan is None:
-                made = self.record_scalar(what, i)
+            if value is None:
+                src = self.buffer_sources(op.opview.gather_indices, seen)
+                rec = self.record_snapshot(op, plan, i)
             else:
-                made = self.record_array(what, plan, i)
-            for rec in made:
-                rec.attributes[SOURCES] = self.ir.DenseI64ArrayAttr.get(sorted(src))
+                src = self.read_sources(op, seen)
+                rec = self.record_value(op, value, i)
+            rec.attributes[SOURCES] = self.ir.DenseI64ArrayAttr.get(sorted(src))
 
     def outside_loops(self, value):
         """Whether `value` is an op's result with no loop around that op inside the function."""
@@ -373,60 +353,39 @@ class _Marker:
         return out
 
     def read_sources(self, op, seen):
-        """The function arguments what `op` reads comes from: its buffers' and its other operands'."""
+        """The function arguments what `op` reads comes from: its buffers' and its other operands'. `seen`: the ops and
+        the buffers already followed, as a value may rest on itself a trip ago."""
+        if _in(op, seen):
+            return set()
+        seen.append(op)
         out = set()
         for v in op.operands:
             out |= self.buffer_sources(v, seen) if is_memref(v) else self.value_sources(v, seen)
         return out
 
     def buffer_sources(self, mem, seen):
-        """The function arguments the contents of `mem` come from: the argument its view, or the slot or the scalar
-        copy it is a view of, rests on, else what every op writing that buffer reads (a load its DRAM view and address)."""
+        """The function arguments the contents of `mem` come from: the argument it, or the slot or the scalar copy, is a
+        view of, and what every op writing that buffer reads (a load its DRAM view and address)."""
         ir = self.ir
-        root = view_root(mem)
+        root = buffer_root(mem)
         if _in(root, seen):
             return set()
         seen.append(root)
-        if isinstance(root, ir.BlockArgument) and _same(root.owner.owner, self.func):
-            return {root.arg_number}
-        held = held_argument(self.func, root)
-        if held is not None:
-            return {held}
-        out = set()
-        for o in self.writers_of(root):
-            out |= self.read_sources(o, seen)
+        of_func = isinstance(root, ir.BlockArgument) and _same(root.owner.owner, self.func)
+        held = root.arg_number if of_func else held_argument(self.func, mem)
+        out = set() if held is None else {held}
+        for u in buffer_users(mem):
+            if u.writes:
+                out |= self.read_sources(u.op, seen)
         return out
 
-    def writers_of(self, root):
-        """The ops that write a view of buffer `root`, in program order: grouped by root once for the
-        function, as every buffer_sources call would otherwise scan every op's operands again."""
-        if self._writers is None:
-            self._writers = []
-            for o in self.ops:
-                for v in o.operands:
-                    if not (is_memref(v) and "write" in effects_on(o, v)):
-                        continue
-                    r = view_root(v)
-                    group = next((g for k, g in self._writers if _same(k, r)), None)
-                    if group is None:
-                        group = []
-                        self._writers.append((r, group))
-                    if not group or not _same(group[-1], o):
-                        group.append(o)
-        return next((g for k, g in self._writers if _same(k, root)), [])
-
     def planned(self, op, plan):
-        """`plan()`, or False with `op` stamped UNRECORDED when no static capacity bounds its record."""
+        """`plan()`, or False with `op` stamped UNRECORDED when it raises NoRecord."""
         try:
             return plan()
-        except NoCapacity as e:
+        except NoRecord as e:
             op.attributes[UNRECORDED] = self.ir.StringAttr.get(str(e))
             return False
-
-    def array_plan(self, read):
-        """array_of(read) and the capacity of each of its dims."""
-        source, outer, const, dims = self.array_of(read)
-        return source, outer, const, dims, self.capacity(source, dims, read)
 
     def snapshot_of(self, op):
         """(loops, row shape, capacity) of the index snapshot an indirect transfer takes: a row of its
@@ -464,8 +423,8 @@ class _Marker:
             if step is None or step <= 0:
                 raise refuse(f"the step of {_short(loop)} rests on a value that is no positive constant")
             if lb is None or ub is None:
-                raise NoCapacity(f"attribute of the index snapshot of {_short(op)} has no static capacity "
-                                 f"on dim {len(caps)}")
+                raise NoRecord(f"attribute of the index snapshot of {_short(op)} has no static capacity "
+                               f"on dim {len(caps)}")
             caps.append(max(1, -(-(ub - lb) // step)))
         return loops, shape, caps
 
@@ -475,40 +434,59 @@ class _Marker:
         from mlir.dialects import arith
         ir = self.ir
         loops, shape, caps = plan
-        idx = ir.IndexType.get()
-        made = []
-
-        def keep(v):
-            made.append(v.owner.operation)
-            return v
-
-        def cst(k):
-            return keep(arith.ConstantOp(idx, ir.IntegerAttr.get(idx, k)).result)
-
-        def index(v):
-            if isinstance(v, int):
-                return cst(v)
-            return v if isinstance(v.type, ir.IndexType) else keep(arith.IndexCastOp(idx, v).result)
-
         with ir.InsertionPoint(op), op.location:
             trips, extents = [], []
             for loop in loops:
                 got = loop_like(loop)
-                step = got.steps[0] if isinstance(got.steps[0], int) else const_int(got.steps[0])
-                t = keep(arith.SubIOp(index(got.ivs[0]), index(got.lbs[0])).result)
-                trips.append(keep(arith.DivSIOp(t, cst(step)).result) if step != 1 else t)
-                span = keep(arith.SubIOp(index(got.ubs[0]), index(got.lbs[0])).result)
-                extents.append(keep(arith.MaxSIOp(keep(arith.CeilDivSIOp(span, cst(step)).result),
-                                                  cst(0)).result))
+                trips.append(self.trip(got.ivs[0], got.lbs[0], got.steps[0]))
+                span = self.plumb(arith.SubIOp(self.index(got.ubs[0]), self.index(got.lbs[0])).result)
+                step = self.index(got.steps[0])
+                extents.append(self.plumb(arith.MaxSIOp(self.plumb(arith.CeilDivSIOp(span, step).result),
+                                                        self.index(0)).result))
             bounds = list(op.opview.bounds)
             attrs = self.attrs(i, len(loops) + len(shape), capacity=caps + shape)
             op.attributes[RECORD_ID] = attrs["id"]
             attrs["operandSegmentSizes"] = ir.DenseI32ArrayAttr.get([1, len(trips), len(extents), len(bounds)])
-            rec = ir.Operation.create(INDEX, results=[], attributes=attrs,
-                                      operands=[op.opview.gather_indices] + trips + extents + bounds)
-        for o in made:
-            o.attributes[PLUMBING] = ir.UnitAttr.get()
-        return [rec]
+            return ir.Operation.create(INDEX, results=[], attributes=attrs,
+                                       operands=[op.opview.gather_indices] + trips + extents + bounds)
+
+    def plumb(self, v):
+        """`v`, the op that makes it stamped as what feeds a record alone."""
+        v.owner.operation.attributes[PLUMBING] = self.ir.UnitAttr.get()
+        return v
+
+    def index(self, v):
+        """The bound or step `v`, an integer value or an int, as an index."""
+        from mlir.dialects import arith
+        idx = self.ir.IndexType.get()
+        c = v if isinstance(v, int) else const_int(v)
+        if c is not None:
+            return self.plumb(arith.ConstantOp(idx, self.ir.IntegerAttr.get(idx, c)).result)
+        return v if isinstance(v.type, self.ir.IndexType) else self.plumb(arith.IndexCastOp(idx, v).result)
+
+    def trip(self, iv, lb, step):
+        """How many steps the loop counter `iv` is past `lb`."""
+        from mlir.dialects import arith
+        t = self.plumb(arith.SubIOp(self.index(iv), self.index(lb)).result)
+        one = (step if isinstance(step, int) else const_int(step)) == 1
+        return t if one else self.plumb(arith.DivSIOp(t, self.index(step)).result)
+
+    def record_value(self, op, value, i):
+        """The record of `value` right behind `op`, which reads it, at the trips of the loops around it; every other use
+        takes what the record yields."""
+        ir = self.ir
+        around = [b for loop in map(loop_like, self.loops_of(op)) for b in zip(loop.ivs, loop.lbs, loop.steps)]
+        if len(around) > MAX_RANK:
+            raise refuse(f"the record of {_short(op)} would have rank {len(around)}, above {MAX_RANK}")
+        with ir.InsertionPoint(self.next_op(op)), op.location:
+            trips = [self.trip(*b) for b in around]
+            rec = ir.Operation.create(VALUE, results=[value.type], operands=[value] + trips,
+                                      attributes=self.attrs(i, len(trips)))
+        for use in list(value.uses):
+            owner = getattr(use.owner, "operation", use.owner)
+            if not _same(owner, rec):
+                owner.operands[use.operand_number] = rec.results[0]
+        return rec
 
     def result_of(self, op):
         """The scalar integer `op` reads, or a refusal naming why no record holds it."""
@@ -529,272 +507,8 @@ class _Marker:
         out.update({k: ir.DenseI64ArrayAttr.get(list(v)) for k, v in arrays.items()})
         return out
 
-    def yield_record(self, read, rec):
-        """Every use of the read value but `rec`'s own takes what `rec` yields."""
-        for use in list(read.value.uses):
-            owner = use.owner.operation if hasattr(use.owner, "operation") else use.owner
-            if not _same(owner, rec):
-                owner.operands[use.operand_number] = rec.results[0]
-
-    def record_scalar(self, read, i):
-        ir = self.ir
-        with ir.InsertionPoint(self.next_op(read.op)), read.op.location:
-            rec = ir.Operation.create(SCALAR, results=[read.value.type], operands=[read.value],
-                                      attributes=self.attrs(i, 0))
-        self.yield_record(read, rec)
-        return [rec]
-
     @staticmethod
     def next_op(op):
         """The op after `op` in its block: its block's terminator follows every non-terminator."""
         ops = [o.operation for o in op.block.operations]
         return ops[next(k for k, o in enumerate(ops) if _same(o, op)) + 1]
-
-    def array_of(self, read):
-        """(source, outer terms, constant, dims) of the DRAM elements an in-loop read takes over every
-        trip of the loops it moves with, refused where the address is no affine function of their trips
-        and of values defined above the nest."""
-        source, address = self.dram_address(read)
-        root = view_root(source)
-        if any(is_memref(v) and _same(view_root(v), root) and "write" in effects_on(o, v)
-               for o in self.ops for v in o.operands):
-            raise refuse(f"{_short(read.op)} reads {_short(source.owner)}, which the kernel also writes")
-        terms, const = self.affine(address, read)
-        dims = []
-        for loop in read.loops:
-            stride = terms.pop(("trip", self.at(loop)), 0)
-            if stride:
-                lb, ub, step = self.bounds_of(loop, read)
-                dims.append(Dim(loop, stride, lb, ub, step))
-        if len(dims) > MAX_RANK:
-            raise refuse(f"the record of {_short(read.op)} would have rank {len(dims)}, above {MAX_RANK}")
-        return source, [(self.values[k], c) for (_, k), c in terms.items()], const, dims
-
-    def dram_address(self, read):
-        """(the DRAM memref, the element index into it) of what `read` reads: its own index when it
-        reads DRAM, else the address the one load transfer filling its scratchpad element in the same
-        trip reads; a tile anything else writes is a value the kernel computed."""
-        op = read.op
-        mem = next(v for v in op.operands if is_memref(v))
-        root = view_root(mem)
-        if self.ir.MemRefType(root.type).memory_space is None:
-            idx = [v for v in op.operands if not is_memref(v)]
-            if self.ir.MemRefType(mem.type).rank != 1 or len(idx) != 1:
-                raise refuse(f"{_short(op)} reads DRAM through a memref of other than one dim")
-            return mem, idx[0]
-        writers = []
-        for o in self.ops:
-            if any(is_memref(v) and _same(view_root(v), root) and "write" in effects_on(o, v)
-                   for v in o.operands) and not _in(o, writers):
-                writers.append(o)
-        if len(writers) != 1 or writers[0].name != TransferOp.OPERATION_NAME or not is_load(writers[0]):
-            raise refuse(f"a TOG-side value rests on {_short(op)}, a value the kernel computed inside "
-                         f"{_short(read.loops[-1])}")
-        w = writers[0]
-        if [self.at(x) for x in self.loops_of(w)] != [self.at(x) for x in read.loops]:
-            raise refuse(f"{_short(op)} reads a tile {_short(w)} fills in another trip")
-        tx = w.opview
-        if (tx.gather_indices is not None or tx.bounded_dims is not None or "subview" in w.attributes
-                or "delinearize" in w.attributes):
-            raise refuse(f"{_short(op)} reads a tile {_short(w)} fills by a gather, a mask or in pieces")
-        n = 1
-        for d in moved_shape(w):
-            n *= d
-        if n != 1 or self.ir.MemRefType(tx.dram.type).rank != 1:
-            raise refuse(f"{_short(op)} reads one element of a {n}-element tile {_short(w)}")
-        return tx.dram, tx.dram_offset
-
-    def bounds_of(self, loop, read):
-        """(lb, ub, step) of a loop an in-loop read moves with: bounds defined above the loop nest, a
-        step that is a positive constant."""
-        got = loop_like(loop)
-        lb, ub, step = got.lbs[0], got.ubs[0], got.steps[0]
-        step = step if isinstance(step, int) else const_int(step)
-        if step is None or step <= 0:
-            raise refuse(f"the step of {_short(loop)} rests on a value that is no positive constant")
-        for b in (lb, ub):
-            if not isinstance(b, int) and not self.above(b, read.loops[0]):
-                raise refuse(f"the base, or trip count of {_short(loop)}, of {_short(read.op)} is "
-                             f"defined inside the loop nest")
-        return lb, ub, step
-
-    def above(self, v, loop):
-        """Whether `v` is defined outside `loop`."""
-        o = v.owner.owner if isinstance(v, self.ir.BlockArgument) else v.owner
-        o = None if o is None else o.operation
-        while o is not None:
-            if _same(o, loop):
-                return False
-            o = _parent_op(o)
-        return True
-
-    def affine(self, v, read, stack=()):
-        """`v` as ({term: coefficient}, constant): a term a loop's trip ("trip", at(loop)) or a value
-        defined above the nest ("value", vkey(v)). Refused when it rests on a read, a non-affine op or
-        an iter_arg that is no induction."""
-        c = const_int(v)
-        if c is not None:
-            return {}, c
-        if self.above(v, read.loops[0]):
-            return {("value", self.vkey(v)): 1}, 0
-        if isinstance(v, self.ir.BlockArgument):
-            owner = v.owner.owner.operation
-            loop = loop_like(owner)
-            if loop is not None and any(iv == v for iv in loop.ivs):
-                lb, _, step = self.bounds_of(owner, read)
-                terms, const = ({}, lb) if isinstance(lb, int) else ({("value", self.vkey(lb)): 1}, 0)
-                terms[("trip", self.at(owner))] = step
-                return terms, const
-            if loop is not None:
-                return self.induction(v, owner, loop, read, stack)
-            raise refuse(f"the address of {_short(read.op)} rests on a block argument of {_short(owner)}")
-        op = v.owner.operation
-        if self.is_read(op):
-            raise refuse(f"the address of {_short(read.op)} rests on {_short(op)}, read earlier in the "
-                         f"same trip (two-level indirection)")
-        if _in(op, stack):
-            raise refuse(f"the address of {_short(read.op)} is not affine in the trips of its loops")
-        ops = list(op.operands)
-        stack = stack + (op,)
-        if op.name in _CASTS:
-            return self.affine(ops[0], read, stack)
-        if op.name in ("arith.addi", "arith.subi"):
-            (ta, ca), (tb, cb) = self.affine(ops[0], read, stack), self.affine(ops[1], read, stack)
-            sign = 1 if op.name == "arith.addi" else -1
-            out = dict(ta)
-            for t, k in tb.items():
-                out[t] = out.get(t, 0) + sign * k
-            return {t: k for t, k in out.items() if k}, ca + sign * cb
-        if op.name == "arith.muli":
-            (ta, ca), (tb, cb) = self.affine(ops[0], read, stack), self.affine(ops[1], read, stack)
-            if ta and tb:
-                raise refuse(f"the address of {_short(read.op)} moves with a trip by a non-constant "
-                             f"{_short(op)}")
-            (t, c), k = ((ta, ca), cb) if not tb else ((tb, cb), ca)
-            return {x: y * k for x, y in t.items() if y * k}, c * k
-        if self.rests_on_a_read(v):
-            raise refuse(f"the address of {_short(read.op)} rests on {_short(op)}, read earlier in the "
-                         f"same trip (two-level indirection)")
-        raise refuse(f"the address of {_short(read.op)} is not affine in the trips of its loops: "
-                     f"{_short(op)}")
-
-    def rests_on_a_read(self, v):
-        try:
-            return bool(self.reads_of(v))
-        except Refused:
-            return True
-
-    def induction(self, v, owner, loop, read, stack):
-        """An iter_arg as its init plus a constant per trip when its yield is itself plus one; refused
-        as a chase or an accumulation when its yield rests on a read."""
-        _, init, yielded = next(t for t in loop.iter_args if t[0] == v)
-        step = self.self_step(yielded, v) if yielded is not None else None
-        if step is not None:
-            terms, const = self.affine(init, read, stack)
-            terms = dict(terms)
-            key = ("trip", self.at(owner))
-            terms[key] = terms.get(key, 0) + step
-            return {t: k for t, k in terms.items() if k}, const
-        got = self.reads_of(yielded) if yielded is not None else []
-        if got and self.passes_through(yielded, got[0]):
-            raise refuse(f"the address of {_short(read.op)} rests on {_short(got[0])}, which an earlier "
-                         f"trip of {_short(owner)} read (pointer chasing)")
-        if got:
-            raise refuse(f"the address of {_short(read.op)} rests on an iter_arg, which accumulates data "
-                         f"read in {_short(owner)}")
-        raise refuse(f"the address of {_short(read.op)} rests on an iter_arg of {_short(owner)} that is "
-                     f"no induction")
-
-    def self_step(self, yielded, arg):
-        """The constant `yielded` adds to `arg` each trip, or None when it is not `arg` plus one."""
-        v, step = yielded, 0
-        while v != arg:
-            if isinstance(v, self.ir.BlockArgument):
-                return None
-            op = v.owner.operation
-            ops = list(op.operands)
-            if op.name in _CASTS:
-                v = ops[0]
-            elif op.name in ("arith.addi", "arith.subi") and const_int(ops[1]) is not None:
-                step += const_int(ops[1]) * (1 if op.name == "arith.addi" else -1)
-                v = ops[0]
-            elif op.name == "arith.addi" and const_int(ops[0]) is not None:
-                step += const_int(ops[0])
-                v = ops[1]
-            else:
-                return None
-        return step
-
-    def passes_through(self, v, op):
-        """Whether `v` is the result of `op` but for integer casts."""
-        while not isinstance(v, self.ir.BlockArgument):
-            o = v.owner.operation
-            if _same(o, op):
-                return True
-            if o.name not in _CASTS:
-                return False
-            v = o.operands[0]
-        return False
-
-    def capacity(self, source, dims, read):
-        """Each dim's bound on its size: its loop's trip count when its bounds are constants, else
-        how many elements of `source` its stride reaches; refused when neither is static."""
-        ir = self.ir
-        ty = ir.MemRefType(source.type)
-        numel = ty.shape[0] if ty.shape[0] != ir.ShapedType.get_dynamic_size() else None
-        out = []
-        for d, dim in enumerate(dims):
-            lb = dim.lb if isinstance(dim.lb, int) else const_int(dim.lb)
-            ub = dim.ub if isinstance(dim.ub, int) else const_int(dim.ub)
-            if lb is not None and ub is not None:
-                out.append(max(1, -(-(ub - lb) // dim.step)))
-            elif numel is not None:
-                out.append((numel - 1) // abs(dim.stride) + 1)
-            else:
-                raise NoCapacity(f"attribute of {_short(read.op)} has no static capacity on dim {d}")
-        return out
-
-    def record_array(self, read, plan, i):
-        """The array record before the outermost loop, its base and sizes made there; the element at the read,
-        its trips made beside it."""
-        from mlir.dialects import arith
-        ir = self.ir
-        source, outer, const, dims, cap = plan
-        idx = ir.IndexType.get()
-        made = []
-
-        def keep(v):
-            made.append(v.owner.operation)
-            return v
-
-        def cst(n):
-            return keep(arith.ConstantOp(idx, ir.IntegerAttr.get(idx, n)).result)
-
-        def index(v):
-            if isinstance(v, int):
-                return cst(v)
-            return v if isinstance(v.type, ir.IndexType) else keep(arith.IndexCastOp(idx, v).result)
-
-        with ir.InsertionPoint(read.loops[0]), read.op.location:
-            base = cst(const)
-            for v, k in outer:
-                base = keep(arith.AddIOp(base, keep(arith.MulIOp(index(v), cst(k)).result)).result)
-            extents = []
-            for d in dims:
-                span = keep(arith.SubIOp(index(d.ub), index(d.lb)).result)
-                trips = keep(arith.CeilDivSIOp(span, cst(d.step)).result)
-                extents.append(keep(arith.MaxSIOp(trips, cst(0)).result))
-            whole = ir.Operation.create(ARRAY, results=[], operands=[source, base] + extents,
-                                        attributes=self.attrs(i, len(dims), strides=[d.stride for d in dims],
-                                                              capacity=cap))
-        with ir.InsertionPoint(self.next_op(read.op)), read.op.location:
-            trips = []
-            for d in dims:
-                t = keep(arith.SubIOp(index(loop_like(d.loop).ivs[0]), index(d.lb)).result)
-                trips.append(keep(arith.DivSIOp(t, cst(d.step)).result) if d.step != 1 else t)
-            rec = ir.Operation.create(ELEMENT, results=[read.value.type], operands=[read.value] + trips,
-                                      attributes=self.attrs(i, len(dims)))
-        self.yield_record(read, rec)
-        for o in made:
-            o.attributes[PLUMBING] = ir.UnitAttr.get()
-        return [whole, rec]

@@ -114,7 +114,7 @@ def _manifest_states_the_machine_once():
         run = ko.run_options(back, d, config.COPROCESSOR_BUILD, got)
         yml = open(run["machine_config"]).read()
         machine_config = run["machine_config"].replace(d, "<d>")
-    ok = (got["format"] == ko.FORMAT == 18 and "run" not in got and back.file == t.file
+    ok = (got["format"] == ko.FORMAT == 19 and "run" not in got and back.file == t.file
           and "qemu_cpu" not in run
           and yml.splitlines()[0] == "isa: rv64gcv_zfh_zvfh_zvfbfmin_zvfbfa"
           and f"vpu_vector_length_bits: {t.vlen_bits}" in yml.splitlines()

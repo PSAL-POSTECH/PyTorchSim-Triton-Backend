@@ -1,5 +1,6 @@
-"""What the target's lower-runtime-attributes passes share: each record a call of the wrapper's write with its sizes
-and values, staged in one buffer the largest record fits; the table and its hash on the module as TABLE, which
+"""What the target's lower-runtime-attributes passes share: each record a call of the wrapper's write -- a value behind
+the trips it is read at, from a stack temporary; an index tile's row behind its sizes, staged in one buffer the largest
+fits; the table and its hash on the module as TABLE, which
 the codegen step writes into the manifest and the wrapper into the record file's header. The target states only how
 an element of a gather's index tile is read at its coordinate (read_entry)."""
 import math
@@ -8,7 +9,7 @@ from ...contract.kernel_object import RUNTIME_ATTRIBUTE_WRITE
 from ...dialect.pytorchsim import moved_shape
 from ...support.ir_utils import walk
 from ..target_independent.mark_runtime_attributes import (
-    ARRAY, INDEX, PLUMBING, SCALAR, attribute_table, verify_table, erase_records, gather_pairs, records, table_text)
+    MAX_RANK, PLUMBING, VALUE, attribute_table, verify_table, erase_records, gather_pairs, records, table_text)
 
 TABLE = "togsim.runtime_attributes"
 """The module attribute stating the table: {"table_hash", "attributes": [{id, rank, capacity, fill,
@@ -35,15 +36,13 @@ def lower(module, name, read_entry, *, timing=False, subtarget=None):
 
 
 def record_bytes(a):
-    """The most bytes one record of attribute `a` writes: its sizes, then its values -- a scalar or array
-    record its capacity of i64, an index record one trip's row of `elem_bits` entries."""
-    rows = a["capacity"][a["fill"]:] if a["fill"] is not None else a["capacity"]
-    return 8 * a["rank"] + -(-math.prod(rows) * a["elem_bits"] // 64) * 8
+    """The bytes one record of index attribute `a` writes: its sizes, then one trip's row of `elem_bits` entries."""
+    return 8 * a["rank"] + -(-math.prod(a["capacity"][a["fill"]:]) * a["elem_bits"] // 64) * 8
 
 
 def staging_bytes(attributes):
-    """The staging buffer's size: the largest record any attribute writes."""
-    return max(record_bytes(a) for a in attributes)
+    """The staging buffer's size: the largest record any index attribute writes."""
+    return max((record_bytes(a) for a in attributes if a["fill"] is not None), default=0)
 
 
 class _Lowering:
@@ -62,10 +61,11 @@ class _Lowering:
         self.temps = {}
         self.gathers = {}
         with ir.InsertionPoint.at_block_begin(module.body), ir.Location.unknown():
-            ir.Operation.create("memref.global", attributes={
-                "sym_name": ir.StringAttr.get(STAGING), "sym_visibility": ir.StringAttr.get("private"),
-                "type": ir.TypeAttr.get(self.bytes_type), "initial_value": ir.UnitAttr.get(),
-                "alignment": ir.IntegerAttr.get(self.i64, 64)})
+            if nbytes:
+                ir.Operation.create("memref.global", attributes={
+                    "sym_name": ir.StringAttr.get(STAGING), "sym_visibility": ir.StringAttr.get("private"),
+                    "type": ir.TypeAttr.get(self.bytes_type), "initial_value": ir.UnitAttr.get(),
+                    "alignment": ir.IntegerAttr.get(self.i64, 64)})
             ir.Operation.create("func.func", regions=1, attributes={
                 "sym_name": ir.StringAttr.get(RUNTIME_ATTRIBUTE_WRITE), "sym_visibility": ir.StringAttr.get("private"),
                 "function_type": ir.TypeAttr.get(ir.FunctionType.get([self.i32, self.i64, self.i64], []))})
@@ -76,12 +76,7 @@ class _Lowering:
         for o in recs:
             slot = self.table[self.ir.IntegerAttr(o.attributes["id"]).value]
             with self.ir.InsertionPoint(o), o.location:
-                if o.name == SCALAR:
-                    self.scalar(o, slot)
-                elif o.name == ARRAY:
-                    self.array(o, slot)
-                elif o.name == INDEX:
-                    self.snapshot(o, slot)
+                self.value(o, slot) if o.name == VALUE else self.snapshot(o, slot)
             if len(o.results):
                 o.results[0].replace_all_uses_with(o.operands[0])
             o.erase()
@@ -126,7 +121,7 @@ class _Lowering:
             attributes={"callee": self.ir.FlatSymbolRefAttr.get(RUNTIME_ATTRIBUTE_WRITE)})
 
     def temp(self, o):
-        """The i64 stack temporary of `o`'s function, made at its entry."""
+        """The stack temporary of `o`'s function, made at its entry: the i64 words of any value record."""
         from mlir.dialects import memref
         f = o.parent
         while f.name != "func.func":
@@ -135,57 +130,17 @@ class _Lowering:
         if str(key) not in self.temps:
             entry = f.regions[0].blocks[0]
             with self.ir.InsertionPoint.at_block_begin(entry):
-                self.temps[str(key)] = memref.AllocaOp(self.ir.MemRefType.get([1], self.i64), [], []).result
+                self.temps[str(key)] = memref.AllocaOp(
+                    self.ir.MemRefType.get([MAX_RANK + 1], self.i64), [], []).result
         return self.temps[str(key)]
 
-    def scalar(self, o, slot):
-        """The value stored to the stack temporary and written: rank 0, so no sizes."""
-        t = self.temp(o)
-        self.store(t, 0, self.as_i64(o.operands[0]))
-        self.write(slot, t, 8)
-
-    def array(self, o, slot):
-        """The sizes staged, then each element of `source[base + sum(t_d * strides_d)]` below the
-        capacity packed row-major by those sizes, and the record written: as many values as the
-        sizes hold, at most the capacity, which the conversion holds the sizes to."""
-        from mlir.dialects import arith, memref, scf
-        ir = self.ir
-        rec = o.opview
-        strides = list(ir.DenseI64ArrayAttr(o.attributes["strides"]))
-        cap = math.prod(slot["capacity"])
-        extents = list(rec.extents)
-        row = self.words(slot["rank"] + cap)
-        for d, e in enumerate(extents):
-            self.store(row, d, arith.IndexCastOp(self.i64, e).result)
-        values = slot["rank"]
-
-        def body(trips):
-            lin, at = self.cst(0), rec.base
-            for t, e, s in zip(trips, extents, strides):
-                lin = arith.AddIOp(arith.MulIOp(lin, e).result, t).result
-                at = arith.AddIOp(at, arith.MulIOp(t, self.cst(s)).result).result
-            guard = scf.IfOp(arith.CmpIOp(arith.CmpIPredicate.slt, lin, self.cst(cap)).result)
-            with ir.InsertionPoint(guard.then_block):
-                v = memref.LoadOp(rec.source, [at]).result
-                self.store(row, arith.AddIOp(lin, self.cst(values)).result, self.as_i64(v))
-                scf.YieldOp([])
-
-        def nest(k, trips):
-            if k == len(extents):
-                body(trips)
-                return
-            loop = scf.ForOp(self.cst(0), extents[k], self.cst(1))
-            with ir.InsertionPoint(loop.body):
-                nest(k + 1, trips + [loop.induction_variable])
-                scf.YieldOp([])
-
-        nest(0, [])
-        count = self.cst(1)
-        for e in extents:
-            count = arith.MulIOp(count, e).result
-        count = arith.MinSIOp(count, self.cst(cap)).result
-        nbytes = arith.MulIOp(arith.AddIOp(count, self.cst(values)).result, self.cst(8)).result
-        self.write(slot, row, arith.IndexCastOp(self.i64, nbytes).result)
+    def value(self, o, slot):
+        """The trips the value is read at, then the value, stored to the stack temporary and written."""
+        t, rec = self.temp(o), o.opview
+        words = list(rec.trips) + [rec.value]
+        for k, v in enumerate(words):
+            self.store(t, k, self.as_i64(v))
+        self.write(slot, t, 8 * len(words))
 
     def snapshot(self, o, slot):
         """At every trip of the loops around a gather, one record: the sizes (the trips', then the

@@ -1,15 +1,15 @@
-"""togsim-lower-runtime-attributes: every runtime attribute record as the TOG has it -- a scalar or element a
-togsim.attribute_read, an array or index nothing -- and each gather with the index record whose id it states."""
+"""togsim-lower-runtime-attributes: every runtime attribute record as the TOG has it -- a value a togsim.attribute_read,
+an index tile nothing -- and each gather with the index record whose id it states."""
 from ...dialect import togsim as ts
 from .tog_builder import _find_kernel, ir
 
 
 def _pop_records(module):
-    """Every runtime attribute record as the TOG has it -- a scalar or element a togsim.attribute_read, an array
-    or index nothing; returns {transfer: (id, trips, rank)} for each gather that states an index record
+    """Every runtime attribute record as the TOG has it -- a value a togsim.attribute_read, an index tile
+    nothing; returns {transfer: (id, trips, rank)} for each gather that states an index record
     (gather_pairs)."""
     from ..target_independent.mark_runtime_attributes import (
-        ELEMENT, INDEX, SCALAR, TABLE_STAMP, attribute_table, verify_table, gather_pairs, records)
+        INDEX, TABLE_STAMP, VALUE, attribute_table, verify_table, gather_pairs, records)
     recs = records(module)
     if recs:
         table = attribute_table(recs)
@@ -21,7 +21,7 @@ def _pop_records(module):
         i, rank = rec.id.value, rec.rank.value
         if ranks.setdefault(i, rank) != rank:
             raise RuntimeError(f"runtime attribute {i} is recorded at ranks {ranks[i]} and {rank}")
-        if o.name in (SCALAR, ELEMENT):
+        if o.name == VALUE:
             with ir.InsertionPoint(o), o.location:
                 read = ir.Operation.create(ts.ATTRIBUTE, results=[o.results[0].type],
                                            operands=list(o.operands)[1:],
