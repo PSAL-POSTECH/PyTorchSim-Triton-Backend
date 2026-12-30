@@ -11,7 +11,7 @@ toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_independent import vectorize  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import legalize_vectors  # noqa: E402
-from pytorchsim_triton_compiler.support.ir_utils import loop_bounds, walk  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import loop_bounds, op_of, walk  # noqa: E402
 
 LANES, VLEN = 128, 256
 TILE, ROW = "memref<128x3x2x91xf32, 1>", "memref<128xf32, 1>"
@@ -49,6 +49,23 @@ LEAST_AND_MOST = f"""func.func @f(%t: {WIDE}, %l: {ROW}, %m: {ROW}) {{
     %x = arith.minnumf %a, %o : f32
     %y = arith.maxnumf %a, %p : f32
     linalg.yield %x, %y : f32, f32
+  }}
+  return
+}}
+"""
+ROUNDS, ROWS = "memref<128x8x32xf32, 1>", "memref<128x32xf32, 1>"
+MOST_OF_LIVE_ROWS = f"""func.func @f(%t: {ROUNDS}, %r: {ROWS}) {{
+  %n = arith.constant 28 : index
+  %z = arith.constant 0.0 : f32
+  linalg.generic {{indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d1, d2)>, affine_map<(d0, d1, d2) -> (d0, d2)>],
+                  iterator_types = ["parallel", "reduction", "parallel"]}}
+      ins(%t : {ROUNDS}) outs(%r : {ROWS}) {{
+  ^bb0(%a: f32, %o: f32):
+    %i = linalg.index 2 : index
+    %c = arith.cmpi slt, %i, %n : index
+    %x = arith.select %c, %a, %z : f32
+    %y = arith.maxnumf %x, %o : f32
+    linalg.yield %y : f32
   }}
   return
 }}
@@ -119,9 +136,18 @@ def split_accumulators_are_combined_before_the_outer_yield():
         assert all(taken.count(r) == 1 for r in list(inner.results)[k::2]), str(m)
 
 
+def an_index_of_the_vector_dim_starts_at_its_own_loop():
+    """Fails if the row number of a vector beside a reduced dim starts at the reduce's loop: a mask on the rows then
+    moves up by one row an iteration."""
+    m = _vectorized(MOST_OF_LIVE_ROWS)
+    start = [o.operands[0] for o in walk(m.operation) if o.name == "vector.broadcast"
+             and any(op_of(u.owner).name == "arith.addi" for u in o.results[0].uses)]
+    assert [loop_bounds(v.owner.owner) for v in start] == [(0, 32, 32)], str(m)
+
+
 CASES = [one_loop_per_reduced_dim_and_one_horizontal_reduction, elementwise_output_is_stored_in_the_innermost_loop,
          enclosing_loops_carry_the_legalized_vector_width,
-         split_accumulators_are_combined_before_the_outer_yield]
+         split_accumulators_are_combined_before_the_outer_yield, an_index_of_the_vector_dim_starts_at_its_own_loop]
 
 
 def main():
