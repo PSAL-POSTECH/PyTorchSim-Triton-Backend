@@ -23,6 +23,7 @@ PASS  tests/cases/mechanism/loops/loop_carried_tile_read_then_loaded_anew.py 0
 PASS  tests/cases/mechanism/loops/loop_if_arm_reads_a_tile_made_before_it.py 0 0 0
 PASS  tests/cases/mechanism/loops/loop_if_puts_a_row_in_every_row_in_one_arm.py 0  [1 UNIFORM]
 PASS  tests/cases/mechanism/loops/loop_nested_yields_what_the_outer_trip_reads.py 0 0
+PASS  tests/cases/mechanism/loops/loop_nests_pipelined.py 0 0 0 0
 PASS  tests/cases/mechanism/loops/loop_of_no_trips_over_a_row_in_every_row.py 0 0  [1 UNIFORM]
 PASS  tests/cases/mechanism/loops/loop_of_two_trips_around_a_loop_over_k.py 5.72205e-06
 PASS  tests/cases/mechanism/loops/loop_one_load_yielded_as_two_tiles.py 0
@@ -301,6 +302,7 @@ PASS  tests/passes/register_parts_cases.py                           pass cases
 PASS  tests/passes/sink_accumulator_inits_cases.py                   pass cases
 PASS  tests/passes/address_rematerialization_cases.py                pass cases
 PASS  tests/passes/block_order_cases.py                              pass cases
+PASS  tests/passes/carried_buffers_cases.py                          pass cases
 PASS  tests/passes/buffer_effects_cases.py                           pass cases
 PASS  tests/passes/buffer_roots_cases.py                             pass cases
 PASS  tests/passes/clamp_divisor_cases.py                            pass cases

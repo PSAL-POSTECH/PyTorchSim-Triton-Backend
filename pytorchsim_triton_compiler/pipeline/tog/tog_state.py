@@ -1,6 +1,7 @@
 """What the T layer's passes (pipeline.py) share beyond the module: the TogBuilder togsim-build-compute-nodes
 builds, the buffer ids in the order the passes ask them (what togsim-verify-reads judges the reads by), the gathers'
 records and the originals the dead code elimination erases."""
+from ...support.ir_utils import producer
 
 
 class BufferIds:
@@ -15,7 +16,7 @@ class BufferIds:
             return -1
         if name not in self._ids:
             self._ids[name] = len(self._ids)
-            self._labels.append(name if isinstance(name, str) else str(name.owner).splitlines()[0][:120])
+            self._labels.append(name if isinstance(name, str) else str(producer(name) or name).splitlines()[0][:120])
         return self._ids[name]
 
     def labels(self):

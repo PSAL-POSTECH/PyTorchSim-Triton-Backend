@@ -1656,9 +1656,24 @@ class Sched:
 
     # ---- which buffers may name the same memory ------------------------------------------------
     def is_fresh(self, root):
+        """Whether `root` is a buffer only its own loop's or buffer's names name: an iter_arg of a loop that carries
+        such buffers in turn too (carried_buffers), which its reaching buffers alone may be."""
         if root not in self._fresh:
-            self._fresh[root] = bool(_is_fresh(root))
+            from .....support.carried_buffers import are_carried_apart, get_carried
+            if isinstance(root, tuple) or get_carried(root) is None:
+                self._fresh[root] = bool(_is_fresh(root))
+            else:
+                self._fresh[root] = are_carried_apart(root, self.is_fresh)
         return self._fresh[root]
+
+    def _share_a_buffer(self, a, b):
+        """Whether the fresh roots `a` and `b` may be one buffer: two iter_args of one loop never are."""
+        from .....support.carried_buffers import get_carried, get_reaching_values
+        of = [None if isinstance(r, tuple) else get_carried(r) for r in (a, b)]
+        if of == [None, None] or (None not in of and a.owner == b.owner):
+            return False
+        a, b = ({r} if isinstance(r, tuple) else set(get_reaching_values(r)) for r in (a, b))
+        return bool(a & b)
 
     def is_allocation(self, root):
         """Whether `root` is memory an op of this function allocates: a fresh root that is an IR value (the op
@@ -1681,7 +1696,7 @@ class Sched:
     def may_alias(self, a, b):
         """Whether two buffer roots may name the same memory. Two different roots are APART only when that is
         proven:
-          both fresh (a global, or an allocation the op making it states);
+          both fresh (a global, or an allocation the op making it states) and, of what a loop carries, never one;
           one allocation made by this function (`is_allocation`, never a global) and one argument of the
             function: the argument's memory existed before the allocation was made, and a root is never a view
             of another root;
@@ -1694,7 +1709,7 @@ class Sched:
             return True
         fa, fb = self.is_fresh(a), self.is_fresh(b)
         if fa and fb:
-            return False
+            return self._share_a_buffer(a, b)
         if (self.is_allocation(a) and self.is_argument(b)) or (self.is_allocation(b) and self.is_argument(a)):
             return False
         if self.is_argument(a) and self.is_argument(b) and (
@@ -2248,6 +2263,7 @@ class Sched:
         less what the blocks around it hold while it runs."""
         from .....support.bank_layout import in_scratchpad
         from .....support.ir_utils import op_of
+        from .....support.carried_buffers import get_carried
         from .....support.scratchpad_lives import get_life, get_slots
         spans, lives, amounts = {}, [], {}
         for i, mem in enumerate(g.mem):
@@ -2255,7 +2271,8 @@ class Sched:
                 for root in {a.root for a in mem}:
                     spans.setdefault(root, []).append(i)
         held = [(root, at) for root, at in spans.items() if isinstance(root, self.ir.Value)
-                and in_scratchpad(root.type) and self.is_allocation(root) and op_of(root.owner).block == block]
+                and in_scratchpad(root.type) and self.is_allocation(root) and get_carried(root) is None
+                and op_of(root.owner).block == block]
         held += [(slot[0], [i]) for i, op in enumerate(block.operations) if len(op.regions) for slot in get_slots(op)]
         if not held:
             return {"lives": [], "pools": {}, "amounts": {}}
