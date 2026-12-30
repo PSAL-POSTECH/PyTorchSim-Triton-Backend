@@ -27,7 +27,8 @@ edge is order. A transfer no wait of the block takes completes at each op that d
 
 from collections import defaultdict, namedtuple
 
-from .....dialect.pytorchsim import native
+from .....dialect.pytorchsim import TRANSFER_OPS, native, ops_named
+from . import lanes
 
 MEMORY, SEMAPHORE, IN_FLIGHT = "", "pytorchsim::Semaphore", "pytorchsim::InFlight"
 RECORD, UNIT_STATE = "pytorchsim::RuntimeAttribute", "pytorchsim::UnitState"
@@ -38,7 +39,8 @@ ANY = "any buffer"                                  # the root of an access whos
 STATE_CELL = "state"                                # the one cell of a unit that declares none
 RECORD_KEYS = ("runtime_attribute", "id")           # a gather's name of its record; a record's own
 
-Access = namedtuple("Access", "root span writes")   # span: (line, first byte, bytes) (native Spans), None: all of it
+Access = namedtuple("Access", "root span writes lanes", defaults=(None,))
+# span: (line, first byte, bytes) (native Spans), None: the whole buffer; lanes: the tile's, as bits, None: every one
 
 
 def cells_of(unit, op, role, c):
@@ -72,7 +74,7 @@ class Touch:
     def whole(self):
         """This Touch with its buffers whole."""
         def all_of(mem):
-            return [a if a.span is None else a._replace(span=None) for a in mem]
+            return [a if a.span is None and a.lanes is None else a._replace(span=None, lanes=None) for a in mem]
         t = Touch()
         t.unknown, t.life, t.quiet, t.keyed, t.waits = self.unknown, self.life, self.quiet, self.keyed, self.waits
         t.mem, t.signals = all_of(self.mem), [(k, all_of(mem)) for k, mem in self.signals]
@@ -82,6 +84,11 @@ class Touch:
 def apart(a, b):
     """Whether two spans of one buffer share no byte: both known, on one line."""
     return a is not None and b is not None and a[0] == b[0] and (a[1] + a[2] <= b[1] or b[1] + b[2] <= a[1])
+
+
+def lanes_apart(a, b):
+    """Whether two accesses of one buffer are of no common lane."""
+    return a.lanes is not None and b.lanes is not None and not a.lanes & b.lanes
 
 
 def merged(touches):
@@ -113,6 +120,8 @@ class Effects:
         self.alike = {}         # (Sched.forms' number, Sched.serial) -> the Touch of every op of that form (own)
         self.roots = {}         # buffer value -> its root, while `kept`
         self.senders = {}       # function -> its ops that signal, while `kept`: ops move, and none is made or erased
+        self.parted = {}        # the root of each tile that transfers move by lanes -> its lanes
+        self.by_lane = {}       # integer value -> what it is in each lane (lanes.py)
 
     # ---- what an op touches --------------------------------------------------------------------
     def touches(self, op, spans=None, form=None):
@@ -194,7 +203,8 @@ class Effects:
                     if span is None:
                         span = {} if spans is None else self.spans(op, spans)
                     whole = mode in ("free", "allocate")
-                    t.mem.append(Access(self.root(value), None if whole else span.get(value), writes))
+                    t.mem.append(Access(self.root(value), None if whole else span.get(value), writes,
+                                        None if spans is None else self.lanes(op, value, writes)))
         if SEMAPHORE in modes:
             self._semaphore(op, t, modes[SEMAPHORE] == {"write"}, stated)
         if RECORD in modes:
@@ -219,6 +229,34 @@ class Effects:
         if got is None:
             got = self.roots[value] = self.s.sms._root(value)
         return got
+
+    def note_parted(self, module):
+        """Reads from here on the lanes of the tiles that transfers of `module` move by lanes: of those of one lane
+        round, an element of axis 0 is one lane's."""
+        tiles = [o.opview.sram for o in ops_named(module, *TRANSFER_OPS) if lanes.moved(o) is not None]
+        width = {self.root(v): self.s.ir.MemRefType(v.type).shape[0] for v in tiles}
+        self.parted = {root: n for root, n in width.items() if n <= self.s.subtarget.vector_lanes}
+        self.by_lane = {}
+
+    def state_used_lanes(self, ops):
+        """On each of `ops` that loads some lanes alone of such a tile, which ones: what the waits' places are judged by
+        (pipeline/tog/verify_reads.py)."""
+        from .....support.bank_layout import USED_LANES
+        for op in ops if self.parted else ():
+            run = self.s.accessed_run(op)
+            bits = self.lanes(op, op.operands[run[0]], False) if run is not None and len(op.results) else None
+            if bits is not None:
+                first = (bits & -bits).bit_length() - 1 if bits else 0
+                op.attributes[USED_LANES] = self.s.ir.DenseI64ArrayAttr.get([first, bits.bit_length()])
+
+    def lanes(self, op, value, writes):
+        """The lanes of the tile `value` that `op` touches (lanes.py)."""
+        if op.name in TRANSFER_OPS:
+            return lanes.moved(op) if value == op.opview.sram else None
+        if writes or not self.parted or self.root(value) not in self.parted or self.s.accessed_run(op) is None:
+            return None
+        held = lanes.used(op.results[0], self.s.subtarget.vector_lanes, self.by_lane)
+        return None if held is None else held & (1 << self.parted[self.root(value)]) - 1
 
     def _semaphore(self, op, t, signals, stated):
         """The semaphore part of `op`'s Touch: a signal keeps its accesses in flight; a wait on a semaphore that is no
@@ -282,7 +320,7 @@ class Effects:
         for x in a.mem:
             for y in b.mem:
                 if ((x.writes or y.writes) and self.may_alias(x.root, y.root)
-                        and not (ranges and x.root == y.root and apart(x.span, y.span))):
+                        and not (ranges and x.root == y.root and (apart(x.span, y.span) or lanes_apart(x, y)))):
                     return True
         return any(f == g and f[0] != UNIT and (None in (j, k) or j == k) and (ALONE in (m, n) or m != n)
                    for f, j, m in a.keyed for g, k, n in b.keyed)
@@ -400,14 +438,19 @@ def graph(effects, ops, entry, unit_edges=None, forms=None):
         behind = () if unit_edges is None else unit_edges(i)
         if behind:
             order.behind(i, behind)
-        order.touch(i, uses, [(number(a.root), a.span, a.writes) for a in (dict.fromkeys(mem) if t.waits else mem)],
-                    began)
+        order.touch(i, uses, [(number(a.root), a.span, a.writes, _words(a.lanes))
+                              for a in (dict.fromkeys(mem) if t.waits else mem)], began)
     g.preds = order.take()
     open_ = {j for j, t in enumerate(g.touch) if t.signals and j not in g.taken and not len(ops[j].regions)}
     if open_:
         for completes, preds in zip(g.completes, g.preds):
             completes.update(open_.intersection(preds))
     return g
+
+
+def _words(bits):
+    """The bits of an int in 64-bit words, the lowest first (BlockGraph::Lanes); None: None."""
+    return None if bits is None else [bits >> k & (1 << 64) - 1 for k in range(0, max(bits.bit_length(), 1), 64)]
 
 
 def _numbers():
@@ -437,7 +480,8 @@ def in_flight_conflicts(effects, g, order):
             for r in roots:
                 for j, accesses in (flying.get(r) or {}).items():
                     if j not in met and semaphore.get(x, ()) != semaphore[j] and any(
-                            (a.writes or b.writes) and not (r == a.root and apart(a.span, b.span)) for b in accesses):
+                            (a.writes or b.writes)
+                            and not (r == a.root and (apart(a.span, b.span) or lanes_apart(a, b))) for b in accesses):
                         met.add(j)
         out += [(j, x) for j in sorted(met)]
         if x in semaphore and pos[g.taken[x]] > pos[x]:

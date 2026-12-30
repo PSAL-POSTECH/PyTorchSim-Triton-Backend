@@ -2777,8 +2777,13 @@ class Sched:
     def simplify(self, module):
         """What is known of `module` only once its loops are unrolled."""
         from mlir.passmanager import PassManager
+        from .copies import read_originals
+        from .lanes import take_sides
         fold = PassManager.parse(FOLDED, module.context)
         fold.run(module.operation)
+        for step in (take_sides, read_originals):
+            if step(self, module):
+                fold.run(module.operation)
 
     def run(self, module):
         import time
@@ -2806,6 +2811,7 @@ class Sched:
         self.effects.kept, self.effects.alike, self.effects.roots, self.facts = {}, {}, {}, {}
         self.effects.senders = {}
         all_ops = self.u.walk(module.operation)
+        self.effects.note_parted(module)
         self.forms = dict(zip(all_ops, native().op_forms(all_ops)))
         self.ctx.keep_reads(True)
         self.entries = self.entry_states(module)
@@ -2816,6 +2822,7 @@ class Sched:
             for block in f.regions[0].blocks:
                 self.block(block, st)
         tick = self.clock("blocks (all)", tick)
+        self.effects.state_used_lanes(all_ops)
         peak, bad = self.verify(module)
         bad += self.out_of_order()
         tick = self.clock("capacity check", tick)

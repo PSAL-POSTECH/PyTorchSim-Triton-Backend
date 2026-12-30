@@ -15,6 +15,8 @@ SPAD_SPACE = 1
 DISTRIBUTED_REDUCTION_OP = "pytorchsim.distributed_reduction"
 #: On one: what the destination held is not read, it takes the reduction alone.
 REDUCTION_ALONE = "pytorchsim.reduction_alone"
+#: On a load of a scratchpad tile: the lanes [first, past the last) it uses what it loads in; every one without it.
+USED_LANES = "pytorchsim.used_lanes"
 
 
 def reduction_by(op):
