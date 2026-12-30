@@ -21,20 +21,21 @@ def gemm_report():
     return mod
 
 
-def join_rows(shapes_csv, table, results):
-    """One row per workload: its measured and its simulated time, and what ran it."""
+def join_rows(shapes_csv, table, results, keys):
+    """One row per workload, named by `keys`: its measured and its simulated time, and what ran it."""
     with open(table, newline="") as fh:
-        real = {int(r["images"]): r for r in csv.DictReader(fh)}
+        real = {tuple(r[k] for k in keys): r for r in csv.DictReader(fh)}
     sim, rows = {r["kernel"]: r for r in results["shapes"]}, []
     with open(shapes_csv, newline="") as fh:
         for s in csv.DictReader(fh):
-            images = int(s["images"])
-            if images not in real:
-                raise SystemExit(f"no measurement for {images} images")
-            t, got = real[images], sim.get(s["kernel"], {})
+            key = tuple(s[k] for k in keys)
+            if key not in real:
+                raise SystemExit(f"no measurement for {s['kernel']}")
+            t, got = real[key], sim.get(s["kernel"], {})
             real_us = int(t["latency_ns"]) / 1000
             sim_us = got.get("us") if got.get("rc") == 0 else None
-            rows.append({"images": images, "kernel": s["kernel"], "kernels": int(s["kernels"]),
+            rows.append({**{k: int(s[k]) if s[k].isdigit() else s[k] for k in keys},
+                         "kernel": s["kernel"], "kernels": int(s["kernels"]),
                          "launches": int(s["launches"]), "real_us": real_us, "sim_us": sim_us,
                          "ratio": None if sim_us is None else sim_us / real_us,
                          "total_cycles": got.get("total_cycles"), "wall_s": got.get("wall_s"),
@@ -43,44 +44,46 @@ def join_rows(shapes_csv, table, results):
     return rows
 
 
-def tables(rows, results):
+def tables(rows, results, keys):
     """(title, header, rows of cells) of the workloads, then of each one's kernels by their cycles."""
     def cell(v):
         return "–" if v is None else f"{v:,.3f}"
-    yield ("Whole model", ["images", "kernels", "launches", "measured µs", "TOGSim µs", "TOGSim ÷ measured", "÷ main"],
-           [[r["images"], r["kernels"], r["launches"]] + [cell(r[c]) for c in ("real_us", "sim_us", "ratio", "vs_main")]
-            for r in rows])
+    yield ("Workloads", [*keys, "kernels", "launches", "measured µs", "TOGSim µs", "TOGSim ÷ measured", "÷ main"],
+           [[*(r[k] for k in keys), r["kernels"], r["launches"]]
+            + [cell(r[c]) for c in ("real_us", "sim_us", "ratio", "vs_main")] for r in rows])
     for r, s in ((r, s) for r in rows for s in results["shapes"] if s["kernel"] == r["kernel"] and r["sim_us"]):
         cost = sorted(((k["total_cycles"] * k["launches"], k) for k in s["kernels"]), key=lambda c: -c[0])
-        yield (f"{r['images']} images, by kernel", ["kernel", "launches", "cycles a launch", "share of the model"],
+        yield (f"{r['kernel']}, by kernel", ["kernel", "launches", "cycles a launch", "share"],
                [[k["dir"], k["launches"], f"{k['total_cycles']:,}", f"{total / r['total_cycles']:.1%}"]
                 for total, k in cost])
 
 
-def main():
-    """Command line: where results.json is, where the page goes, and what this run was."""
-    ap = argparse.ArgumentParser(description=__doc__)
+def main(name="ResNet-50", keys=("images",), measured=os.path.join(HERE, "tpu_v6e_resnet50_jax.csv"), doc=__doc__,
+         what="PyTorchSim's for torchvision's model"):
+    """Command line: where results.json is, where the page goes, and what this run was. validation/quant is reported by it
+    as well, with a name, workload columns, measured table and kernels of its own."""
+    ap = argparse.ArgumentParser(description=doc)
     ap.add_argument("--results", required=True)
     ap.add_argument("--out", required=True, help="report.html, summary.md and results.csv go here")
     ap.add_argument("--shapes", required=True, help="the shapes.csv simulate_shapes generated (OUT/generated)")
-    ap.add_argument("--measured", default=os.path.join(HERE, "tpu_v6e_resnet50_jax.csv"))
+    ap.add_argument("--measured", default=measured)
     ap.add_argument("--baseline", help="main's results.json, to set each workload against")
-    for name in ("commit", "commit-url", "ref", "run-url", "artifact", "baseline-commit"):
-        ap.add_argument(f"--{name}", default="")
+    for option in ("commit", "commit-url", "ref", "run-url", "artifact", "baseline-commit"):
+        ap.add_argument(f"--{option}", default="")
     args = ap.parse_args()
     with open(args.results) as fh:
         results = json.load(fh)
     gemm = gemm_report()
-    rows = join_rows(args.shapes, args.measured, results)
-    gemm.attach_baseline(rows, args.baseline, ("images",))
-    head = f"ResNet-50 validation: TOGSim vs TPU v6e @ {args.commit[:12]}"
-    note = (f"Ran on {gemm.ran_on(results['machine'])}. The kernels are PyTorchSim's for torchvision's model, each timed "
+    rows = join_rows(args.shapes, args.measured, results, keys)
+    gemm.attach_baseline(rows, args.baseline, keys)
+    head = f"{name} validation: TOGSim vs TPU v6e @ {args.commit[:12]}"
+    note = (f"Ran on {gemm.ran_on(results['machine'])}. The kernels are {what}, each timed "
             "alone; the measured time is the module's.")
     failed = [f"{r['kernel']}: {r['failed_step'] or 'not run'}, rc {r['rc']}, {r['log']}" for r in rows if not r["sim_us"]]
     md, page = [f"### {head}", "", note, ""], [f"<h1>{html.escape(head)}</h1><p>{html.escape(note)}</p>"]
     md += [f"- Failed: {f}" for f in failed] + [""] * bool(failed)
     page += [f"<p>Failed: {html.escape(f)}</p>" for f in failed]
-    for n, (title, header, cells) in enumerate(tables(rows, results)):
+    for n, (title, header, cells) in enumerate(tables(rows, results, keys)):
         page.append(f"<h2>{html.escape(title)}</h2><table><tr>" + "".join(f"<th>{h}</th>" for h in header) + "</tr>"
                     + "".join("<tr>" + "".join(f"<td>{html.escape(str(c))}</td>" for c in row) + "</tr>"
                               for row in cells) + "</table>")
@@ -92,7 +95,7 @@ def main():
     with open(os.path.join(args.out, "summary.md"), "w") as fh:
         fh.write("\n".join(md) + "\n")
     with open(os.path.join(args.out, "report.html"), "w") as fh:
-        fh.write('<!doctype html><html lang="en"><meta charset="utf-8"><title>TOGSim vs TPU v6e ResNet-50</title>'
+        fh.write(f'<!doctype html><html lang="en"><meta charset="utf-8"><title>TOGSim vs TPU v6e {name}</title>'
                  "<style>body{font:15px system-ui;margin:2em}td,th{padding:3px 10px;text-align:right}</style>"
                  + "".join(page) + "</html>")
     with open(os.path.join(args.out, "results.csv"), "w", newline="") as fh:

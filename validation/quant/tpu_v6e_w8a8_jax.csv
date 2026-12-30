@@ -1,0 +1,15 @@
+device,framework,op,run_id,dtype_in,program,M,K,N,latency_ns,archive_repo,archive_commit
+v6e,jax,linear,v6e/op/gemm_int8/2026-11-13_jax_torchao,bf16,w8a8_dynamic,1024,512,1024,7147,https://github.com/PSAL-POSTECH/tpu-perf-archive,0122005
+v6e,jax,linear,v6e/op/gemm_int8/2026-11-13_jax_torchao,bf16,w8a8_static,1024,512,1024,6246,https://github.com/PSAL-POSTECH/tpu-perf-archive,0122005
+v6e,jax,linear,v6e/op/gemm_int8/2026-11-13_jax_torchao,bf16,w8a8_dynamic,1024,1024,1024,8344,https://github.com/PSAL-POSTECH/tpu-perf-archive,0122005
+v6e,jax,linear,v6e/op/gemm_int8/2026-11-13_jax_torchao,bf16,w8a8_static,1024,1024,1024,8140,https://github.com/PSAL-POSTECH/tpu-perf-archive,0122005
+v6e,jax,linear,v6e/op/gemm_int8/2026-11-13_jax_torchao,bf16,w8a8_dynamic,1024,2048,1024,14065,https://github.com/PSAL-POSTECH/tpu-perf-archive,0122005
+v6e,jax,linear,v6e/op/gemm_int8/2026-11-13_jax_torchao,bf16,w8a8_static,1024,2048,1024,11021,https://github.com/PSAL-POSTECH/tpu-perf-archive,0122005
+v6e,jax,linear,v6e/op/gemm_int8/2026-11-13_jax_torchao,bf16,w8a8_dynamic,64,512,256,2568,https://github.com/PSAL-POSTECH/tpu-perf-archive,0122005
+v6e,jax,linear,v6e/op/gemm_int8/2026-11-13_jax_torchao,bf16,w8a8_static,64,512,256,2993,https://github.com/PSAL-POSTECH/tpu-perf-archive,0122005
+v6e,jax,linear,v6e/op/gemm_int8/2026-11-13_jax_torchao,bf16,w8a8_dynamic,1,4096,4096,16571,https://github.com/PSAL-POSTECH/tpu-perf-archive,0122005
+v6e,jax,linear,v6e/op/gemm_int8/2026-11-13_jax_torchao,bf16,w8a8_static,1,4096,4096,15308,https://github.com/PSAL-POSTECH/tpu-perf-archive,0122005
+v6e,jax,linear,v6e/op/gemm_int8/2026-11-13_jax_torchao,bf16,w8a8_dynamic,128,4096,4096,18886,https://github.com/PSAL-POSTECH/tpu-perf-archive,0122005
+v6e,jax,linear,v6e/op/gemm_int8/2026-11-13_jax_torchao,bf16,w8a8_static,128,4096,4096,18115,https://github.com/PSAL-POSTECH/tpu-perf-archive,0122005
+v6e,jax,linear,v6e/op/gemm_int8/2026-11-13_jax_torchao,bf16,w8a8_dynamic,1024,4096,4096,48712,https://github.com/PSAL-POSTECH/tpu-perf-archive,0122005
+v6e,jax,linear,v6e/op/gemm_int8/2026-11-13_jax_torchao,bf16,w8a8_static,1024,4096,4096,39879,https://github.com/PSAL-POSTECH/tpu-perf-archive,0122005

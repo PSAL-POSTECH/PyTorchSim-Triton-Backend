@@ -1,0 +1,20 @@
+{
+ "workload": "quant_w8a8_static_1024x2048x1024_bf16",
+ "suite": "quant",
+ "program": "w8a8_static",
+ "M": 1024,
+ "K": 2048,
+ "N": 1024,
+ "dtype": "bf16",
+ "launches": [
+  {
+   "kernel": "triton_unk_fused__to_copy_clamp_mul_reciprocal_round_0",
+   "dir": "00_triton_unk_fused__to_copy_clamp_mul_reciprocal_round_0"
+  },
+  {
+   "kernel": "triton_tem_fused__to_copy_add_clamp_mm_mul_reciprocal_round_t_1",
+   "dir": "01_triton_tem_fused__to_copy_add_clamp_mm_mul_reciprocal_round_t_1"
+  }
+ ],
+ "externs": []
+}
