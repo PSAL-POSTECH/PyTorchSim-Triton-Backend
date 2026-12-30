@@ -23,10 +23,7 @@ runs:
         set -euo pipefail
         . setup/versions.env
         { echo "env_image=$COPROCESSOR_ENV_IMAGE"
-          echo "triton=$(setup/triton_tag.sh)"
-          echo "base=$(setup/base_tag.sh)"
-          echo "toolchain=$(setup/toolchain_tag.sh)"
-          echo "prebuilt=$(setup/prebuilt_tag.sh)"
+          for i in triton base toolchain prebuilt; do t=$(setup/image_tag.sh $i); echo "$i=$t"; done
           echo "ref=$(printf %s '${{ github.ref_name }}' | tr '/' '-')"
         } | tee -a "$GITHUB_OUTPUT"
     - uses: ./.github/actions/image

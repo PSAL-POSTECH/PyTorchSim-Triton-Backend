@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # The toolchain image's one step: TOGSim, the third_party/TOGSim submodule, built in its own tree
 # (its CMake writes to build/) with the distribution's cmake + conan.
-# setup/toolchain_tag.sh hashes this and the submodule's tree.
 #     setup/togsim.sh [-j N]
 set -euo pipefail
 

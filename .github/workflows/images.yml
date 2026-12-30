@@ -91,7 +91,7 @@ jobs:
           X64_BUILDS: ${{ vars.X64_BUILDS }}
         run: |
           set -euo pipefail
-          tag=$(setup/prebuilt_tag.sh)
+          tag=$(setup/image_tag.sh prebuilt)
           up() {  # for one architecture; x64's is not used while its nodes cannot run jobs
             [ "$1 $X64_BUILDS" != "x64 off" ] && [ 200 = "$(curl -sI --retry 3 -o /dev/null -w '%{http_code}' \
               -H "Authorization: Bearer $(printf %s "$GH_TOKEN" | base64 -w0)" \

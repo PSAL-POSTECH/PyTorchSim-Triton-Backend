@@ -1,14 +1,13 @@
 # syntax=docker/dockerfile:1.7
 # Six stages, each a step list of setup/toolchain.sh; each is FROM the one before but toolchain (FROM triton) and
-# prebuilt (FROM base, with what it builds in the toolchain):
+# prebuilt (FROM base, with what it builds in the toolchain). All but system and compiler are images of their own,
+# tagged by setup/image_tag.sh with a hash of what they are built from, and built when it changes:
 #   system     FROM the Coprocessor environment image (QEMU, gem5, RISC-V toolchain):
 #              the distribution layer (setup/system.sh)
-#   triton     LLVM 23 downloaded, triton v3.8.0 built -- tagged by setup/triton_tag.sh, built once per pin
-#   base       the triton image less what only builds, and PyTorchSim's torch, in five layers -- tagged by
-#              setup/base_tag.sh
-#   toolchain  TOGSim, the third_party/TOGSim submodule (setup/togsim.sh) -- tagged by setup/toolchain_tag.sh
-#   prebuilt   the base with TOGSim, the accelerator model, the dialect and the extension -- tagged by
-#              setup/prebuilt_tag.sh
+#   triton     LLVM 23 downloaded, triton v3.8.0 built (setup/triton.sh)
+#   base       the triton image less what only builds, and PyTorchSim's torch, in five layers
+#   toolchain  TOGSim, the third_party/TOGSim submodule (setup/togsim.sh)
+#   prebuilt   the base with TOGSim, the accelerator model, the dialect and the extension
 #   compiler   the compiler's checkout over the prebuilt image; doctor + smoke -- every push. It is also what
 #              PyTorchSim's CI pulls (<sha>-runtime): its torch is the one PyTorchSim states.
 # Locally: docker build -f setup/Dockerfile --target compiler \
@@ -39,9 +38,9 @@ FROM ${SYSTEM_IMAGE} AS triton
 ARG JOBS=24
 WORKDIR /workspace
 
-COPY setup/versions.env setup/toolchain.sh setup/triton.sh /workspace/pytorchsim-triton-compiler/setup/
+COPY setup/versions.env setup/triton.sh /workspace/pytorchsim-triton-compiler/setup/
 
-RUN /workspace/pytorchsim-triton-compiler/setup/toolchain.sh -j ${JOBS} llvm triton
+RUN /workspace/pytorchsim-triton-compiler/setup/triton.sh -j ${JOBS} llvm triton
 
 # ================================================================= base ======
 # What of the triton image the compiler runs on, and PyTorchSim's torch: 1 GB that a new TOGSim, model or dialect leaves
@@ -102,8 +101,8 @@ RUN /workspace/pytorchsim-triton-compiler/setup/togsim.sh -j ${JOBS}
 
 # ============================================================= prebuilt ======
 # What the compiler builds and does not change per push: the accelerator model, the pytorchsim dialect and the
-# extension, from only what toolchain.sh's vcix, dialect and ext steps read (setup/prebuilt_tag.sh reads the
-# list here). Their builds are outside the checkout; ext links two names in triton-src into it, which the compiler
+# extension, from only what toolchain.sh's vcix, dialect and ext steps read (setup/image_tag.sh takes the
+# list from here). Their builds are outside the checkout; ext links two names in triton-src into it, which the compiler
 # stage's copy fills. The vcix step imports the package for target.models(), hence its files.
 FROM ${TOOLCHAIN_IMAGE} AS prebuilt-build
 
