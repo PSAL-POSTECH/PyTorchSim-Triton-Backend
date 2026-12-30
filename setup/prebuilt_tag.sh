@@ -10,17 +10,14 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 code() { grep -hvE '^\s*(#|$)' "$@"; }
 stages=$(sed -n '/^# =* prebuilt =*$/,/^# =* compiler =*$/p' setup/Dockerfile)
 [ -n "$stages" ] || { echo "prebuilt_tag.sh: setup/Dockerfile has no prebuilt section" >&2; exit 1; }
-P=pytorchsim_triton_compiler
+# What the stages' COPY lines take from the tree, but for the three that are taken below by what decides them.
+copied=$(sed -e ':a' -e '/\\$/{N;s/\\\n//;ta' -e '}' <<<"$stages" |
+  awk '$1 == "COPY" && $2 !~ /^--from/ {for (i = 2; i < NF; i++) print $i}' |
+  grep -vxE 'setup/(versions\.env|toolchain\.sh)|third_party/Coprocessor')
 { setup/base_tag.sh
   setup/toolchain_tag.sh
   code setup/toolchain.sh setup/versions.env
   code <<<"$stages"
   git -C third_party/Coprocessor rev-parse 'HEAD^{tree}'
-  for path in $P/__init__.py $P/pipeline/__init__.py $P/pipeline/toolchain.py $P/pipeline/stage.py \
-              $P/pipeline/stats.py $P/pipeline/timer.py $P/pipeline/parallel_stage.py $P/contract/__init__.py \
-              $P/contract/machine.py \
-              $P/contract/target.py $P/contract/failure.py $P/contract/stage_error.py $P/contract/stop.py \
-              $P/dialect/src $P/targets $P/triton_extension/CMakeLists.txt $P/triton_extension/include $P/triton_extension/lib; do
-    git rev-parse "HEAD:$path"
-  done
+  for path in $copied; do git rev-parse "HEAD:$path"; done
 } | sha256sum | cut -c1-12

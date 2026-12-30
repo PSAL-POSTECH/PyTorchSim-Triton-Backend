@@ -4,15 +4,15 @@ name: images
 # triton -> toolchain, triton -> base -> prebuilt -> compiler. All but compiler are tagged by a hash of what
 # decides them and skipped when that tag is in the registry. base is what the compiler runs on of the triton image, and
 # torch (~1 GB against the toolchain's ~3 GB); prebuilt adds TOGSim, the accelerator model, the dialect and the
-# extension, built in the toolchain image (~10 MB): the one image an ordinary commit pulls, on runners that cache none.
-# So an ordinary commit costs that pull and the compiler stage, which builds no C++; a change to the dialect, the
-# extension or the model rebuilds prebuilt from a pull of the toolchain and the base, whose layers stay as they are; and
-# a moved pin the images above it (~25 min).
+# extension, built in the toolchain image (~40 MB): the one image an ordinary commit pulls, on runners that cache none,
+# and what its timing and tests run on, its tree laid over. So an ordinary commit builds no C++ and its timing waits for
+# no image; a change to the dialect, the extension or the model rebuilds prebuilt from a pull of the toolchain and the
+# base, whose layers stay as they are; and a moved pin the images above it (~25 min).
 #
-# One job builds the five (.github/actions/stages): each job more waits for a runner of its own, and a node that did not
-# build an image pulls it back from the registry. The compiler image is pushed as <sha>-<arch>, for the jobs that time and
-# test it; its branch tag for pushes only, not pull requests. It is also tagged <sha>-runtime, which PyTorchSim's CI
-# pulls: its torch is the one PyTorchSim states (validation/pytorchsim/bundle.json), so there is nothing to take out of it.
+# One job builds the five (.github/actions/stages): each job more waits for a runner of its own, and a node that did
+# not build an image pulls it back from the registry. The compiler image is pushed as <sha>-<arch> and under its
+# branch's tag, and a pull request builds none. It is also tagged <sha>-runtime, which PyTorchSim's CI pulls: its
+# torch is the one PyTorchSim states (validation/pytorchsim/bundle.json), so there is nothing to take out of it.
 #
 # The stages are built natively on the med runner of each host architecture, by compiler (arm64 on aarch64, the Mac Studio
 # nodes) and compiler-x64 (x64 on x86_64), and pushed as <tag>-arm64 and <tag>-x64. The other jobs run on the build of
@@ -70,10 +70,44 @@ env:
 
 # The med self-hosted runner (8 CPUs, 32 GB): `docker build` wants the host's docker, and the images are ~10 GB each.
 jobs:
-  # What this run times, and the nodes it is timed on. A job's node is settled when the job is made, and `needs` waits for
-  # every job it names: so this one watches the two builds and ends when the images the timing needs are up.
-  ready:
+  # The prebuilt image's tag, and whether each architecture has it. The timing and the kernels run this commit's tree
+  # over that image (.github/in_image.py), so a commit that changes nothing of it waits for no build.
+  prebuilt:
     if: ${{ github.event.action != 'closed' && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["ci:full","ci:gemm","ci:vector","ci:attention","ci:layer","ci:qwen3_8b","ci:resnet50","ci:quant","ci:qwen3_8b_ops","ci:layer_moe_ops"]'), github.event.label.name)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {contents: read, packages: read}
+    outputs:
+      tag: ${{ steps.up.outputs.tag }}
+      arm64: ${{ steps.up.outputs.arm64 }}
+      x64: ${{ steps.up.outputs.x64 }}
+    steps:
+      - uses: actions/checkout@v5
+        with: {fetch-depth: 1, submodules: true}
+      - id: up
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          X64_BUILDS: ${{ vars.X64_BUILDS }}
+        run: |
+          set -euo pipefail
+          tag=$(setup/prebuilt_tag.sh)
+          up() {  # for one architecture; x64's is not used while its nodes cannot run jobs
+            [ "$1 $X64_BUILDS" != "x64 off" ] && [ 200 = "$(curl -sI --retry 3 -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer $(printf %s "$GH_TOKEN" | base64 -w0)" \
+              -H "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+              "https://ghcr.io/v2/${PREBUILT#ghcr.io/}/manifests/$tag-$1")" ] && echo up || echo no
+          }
+          { echo "tag=$tag"; echo "arm64=$(up arm64)"; echo "x64=$(up x64)"; } | tee -a "$GITHUB_OUTPUT"
+
+  # What this run times, and the nodes it is timed on. A job's node is settled when the job is made, and `needs` waits
+  # for every job it names: so this one watches the two builds and ends when both architectures have the prebuilt
+  # image, or one has it and the other will not. A runner whose image is still being built would hold its CPUs and
+  # wait. A dispatch on claude/* runs unreviewed code: this waits for the `probe` environment's approval, and the
+  # timing for this.
+  ready:
+    needs: [prebuilt]
+    environment: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/claude/') && 'probe' || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     permissions: {contents: read, actions: read}
@@ -82,7 +116,6 @@ jobs:
       partial: ${{ steps.suites.outputs.partial }}
       quick: ${{ steps.suites.outputs.quick }}
       shards: ${{ steps.shards.outputs.shards }}
-      node: ${{ steps.node.outputs.node }}
       runner: ${{ steps.node.outputs.runner }}
     steps:
       - uses: actions/checkout@v5
@@ -135,35 +168,41 @@ jobs:
               done
             done
           done | jq -sc . | sed 's/^/shards=/' | tee -a "$GITHUB_OUTPUT"
-      # The shards are made when the first of the two builds is up. After arm64's they are any-arch (a Mac Studio node when
-      # one is free): an x86_64 runner waits for its image. After x64's they are x86_64; aarch64 if there will be no x64
-      # images. `glocal`: the runner may be one that has its resources there, whichever cluster gives them first.
+      # any-arch is a Mac Studio node when one is free. `glocal`: the runner may be one that has its resources there,
+      # whichever cluster gives them first.
       - id: node
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           JOBS_URL: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?per_page=100
+          ARM64: ${{ needs.prebuilt.outputs.arm64 }}
+          X64: ${{ needs.prebuilt.outputs.x64 }}
         run: |
+          # up: in the registry before this run or built by it; wait: its job has not ended; none: it ended without.
+          state() { case "$1 $2" in "up "* | *" success") echo up ;; *" running") echo wait ;; *) echo none ;; esac; }
           while :; do
-            built=$(gh api "$JOBS_URL" --jq '. as $r | [("compiler", "compiler-x64") as $n
-              | first($r.jobs[] | select(.name == $n) | .conclusion // empty) // "none"] | join(" ")') || built=none
-            case $built in
-              "success success" | "success none") node=any-arch; break ;;
-              "success "*)                        node=aarch64;  break ;;
-              *" success")                        node=x86_64;   break ;;
-              *none*)                             sleep 20 ;;
-              *) echo "::error::no image: compiler and compiler-x64 ended as $built"; exit 1 ;;
+            ended=$(gh api "$JOBS_URL" --jq '. as $r | [("compiler", "compiler-x64") as $n
+              | first($r.jobs[] | select(.name == $n) | .conclusion // empty) // "running"] | join(" ")') ||
+              ended="running running"
+            case "$(state "$ARM64" "${ended% *}") $(state "$X64" "${ended#* }")" in
+              "up up")     node=any-arch; break ;;
+              "up none")   node=aarch64;  break ;;
+              "none up")   node=x86_64;   break ;;
+              "none none") echo "::error::no image: compiler and compiler-x64 ended as $ended"; exit 1 ;;
             esac
+            sleep 20
           done
-          echo "compiler and compiler-x64: $built"; echo "node=$node" | tee -a "$GITHUB_OUTPUT"
+          echo "in the registry: arm64 $ARM64, x64 $X64; compiler and compiler-x64: $ended; node: $node"
           jq -nc --arg n "$node" '["self-hosted", "slurm", "med", $n] + (if $n == "aarch64" then [] else ["glocal"] end)' |
             sed 's/^/runner=/' | tee -a "$GITHUB_OUTPUT"
 
-  # The arm64 images, built on this node, smoke-tested (the Dockerfile's doctor + smoke) and pushed, so the simulate shards,
-  # the kernels and the report pull them.
+  # The arm64 images, built on this node and pushed; the compiler image smoke-tested (the Dockerfile's doctor +
+  # smoke). A pull request builds none of its own, as nothing reads it, and has this job only if it needs a new
+  # prebuilt image.
   compiler:
     # A dispatch on claude/* runs unreviewed code: it waits for the `probe` environment's approval.
-    if: ${{ github.event.action != 'closed' && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["ci:full","ci:gemm","ci:vector","ci:attention","ci:layer","ci:qwen3_8b","ci:resnet50","ci:quant","ci:qwen3_8b_ops","ci:layer_moe_ops"]'), github.event.label.name)) }}
+    needs: [prebuilt]
+    if: ${{ github.event_name != 'pull_request' || needs.prebuilt.outputs.arm64 != 'up' }}
     environment: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/claude/') && 'probe' || '' }}
     runs-on: [self-hosted, slurm, med, aarch64]
     timeout-minutes: 600
@@ -180,25 +219,17 @@ jobs:
         uses: ./.github/actions/stages
         with:
           arch: arm64
+          compiler: ${{ github.event_name != 'pull_request' }}
           push_also: ${{ github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/heads/claude/') }}
           token: ${{ secrets.GITHUB_TOKEN }}
           local_user: ${{ secrets.LOCAL_REGISTRY_USER }}
           local_password: ${{ secrets.LOCAL_REGISTRY_PASSWORD }}
-      # The layer reports' own checks (an incomplete workload is in no verdict; Qwen3-8B's layer against all its ops,
-      # --where), in the image they run in.
-      - name: validation tests
-        shell: bash
-        run: |
-          for t in validation/layer/test_incomplete.py validation/layer/test_cap.py validation/qwen3_8b/test_report.py \
-                   validation/test_cycle_gap.py; do
-            docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -w /workspace/pytorchsim-triton-compiler \
-              "$IMAGE:${{ github.sha }}-arm64" python3 "$t" || exit 1
-          done
 
   # The same images for x64. Set the repository variable X64_BUILDS to off when the x86_64 nodes cannot run jobs: every
   # job then runs on arm64, which alone is joined under the unsuffixed tags.
   compiler-x64:
-    if: ${{ vars.X64_BUILDS != 'off' && github.event.action != 'closed' && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["ci:full","ci:gemm","ci:vector","ci:attention","ci:layer","ci:qwen3_8b","ci:resnet50","ci:quant","ci:qwen3_8b_ops","ci:layer_moe_ops"]'), github.event.label.name)) }}
+    needs: [prebuilt]
+    if: ${{ vars.X64_BUILDS != 'off' && (github.event_name != 'pull_request' || needs.prebuilt.outputs.x64 != 'up') }}
     environment: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/claude/') && 'probe' || '' }}
     runs-on: [self-hosted, slurm, med, x86_64]
     timeout-minutes: 600
@@ -209,19 +240,20 @@ jobs:
       - uses: ./.github/actions/stages
         with:
           arch: x64
+          compiler: ${{ github.event_name != 'pull_request' }}
           push_also: ${{ github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/heads/claude/') }}
           token: ${{ secrets.GITHUB_TOKEN }}
           local_user: ${{ secrets.LOCAL_REGISTRY_USER }}
           local_password: ${{ secrets.LOCAL_REGISTRY_PASSWORD }}
 
   # One shard of one suite's report (validation/<suite>/simulate_shapes.py --shard K/N, the largest workloads spread
-  # over the shards first; SHARDS says how many a suite has), on a node of its own from the image the compiler job
-  # pushed: every workload of vector, attention, resnet50 and quant, and those of gemm, layer and qwen3_8b under their CI caps (--ci;
+  # over the shards first; SHARDS says how many a suite has), on a node of its own from the prebuilt image and this
+  # commit's tree: every workload of vector, attention, resnet50 and quant, and those of gemm, layer and qwen3_8b under their CI caps (--ci;
   # qwen3_8b's cap is its layers; qwen3_8b_ops the ops a bundle holds, --where section=op; layer_moe_ops the layer
   # suite's dispatch, combine and router_post ops). A pull
   # request reuses main's timing of every kernel whose timing key main's last run holds (--reuse, from the baseline).
   simulate:
-    needs: [ready]
+    needs: [prebuilt, ready]
     name: simulate ${{ matrix.part }} ${{ matrix.k }}/${{ matrix.n }}
     strategy:
       fail-fast: false
@@ -277,7 +309,7 @@ jobs:
           base=(); reuse=()
           if [ -f "baseline/$d/results.json" ]; then base=("baseline/$d"); reuse=(--reuse /baseline/results.json); fi
           rm -rf out; t0=$SECONDS
-          python3 .github/in_image.py "$CONTAINER" "$IMAGE:${{ github.sha }}" out "${base[@]}" -- \
+          python3 .github/in_image.py "$CONTAINER" "$PREBUILT:${{ needs.prebuilt.outputs.tag }}" out "${base[@]}" -- \
             python3 "validation/$d/simulate_shapes.py" --out /out --work /tmp/work --jobs "$REPORT_JOBS" \
               --timeout "${budget[$SUITE]:-900}" --target "$REPORT_TARGET" --shard "$SHARD" ${cap[$SUITE]} "${reuse[@]}" "${only[@]}"
           rc=$?
@@ -297,15 +329,15 @@ jobs:
 
   # Each suite's shards merged into one run's results (simulate_shapes --merge), then the reports, the error targets
   # and the uploads, each report set against the results main's last run left.
-  # Nothing is simulated here, so it runs on GitHub's own runners, of an architecture whose image is up.
+  # Nothing is compiled or simulated here, so it runs on GitHub's own runners, from this commit's tree and two packages.
   report:
     needs: [ready, simulate]
     if: ${{ !cancelled() && needs.ready.result == 'success' }}
-    runs-on: ${{ needs.ready.outputs.node == 'x86_64' && 'ubuntu-latest' || 'ubuntu-24.04-arm' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
-    permissions: {contents: read, packages: read, actions: read, issues: write, pull-requests: write}
+    permissions: {contents: read, actions: read, issues: write, pull-requests: write}
     env:
-      CONTAINER: rep-${{ github.run_id }}-${{ github.run_attempt }}
+      PYTHONPATH: ${{ github.workspace }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       REF: ${{ github.head_ref || github.ref_name }}
       SUITES: ${{ needs.ready.outputs.suites }}
@@ -314,16 +346,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with: {fetch-depth: 1}
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: pull
+      - name: packages
         shell: bash
         run: |
-          case $(uname -m) in aarch64) a=arm64 ;; *) a=x64 ;; esac
-          echo "IMAGE=$IMAGE:${{ github.sha }}-$a" >> "$GITHUB_ENV"; docker pull "$IMAGE:${{ github.sha }}-$a"
+          python3 -m venv "$RUNNER_TEMP/venv" && "$RUNNER_TEMP/venv/bin/pip" install -q numpy pyyaml
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@v4
         with:
           pattern: shard-*
@@ -337,11 +364,9 @@ jobs:
           declare -A dir=([qwen3_8b_ops]=qwen3_8b [layer_moe_ops]=layer)
           for s in $SUITES; do
             rm -rf "$s-validation"; mkdir -p "$s-validation"
-            parts=(); for p in shards/shard-"$s"-*/results.json; do [ -f "$p" ] && parts+=("/shards/${p#shards/}"); done
+            parts=(); for p in shards/shard-"$s"-*/results.json; do [ -f "$p" ] && parts+=("$p"); done
             if [ ${#parts[@]} = 0 ]; then echo "::warning::$s: no shard left results"; rc=1; continue; fi
-            docker run --rm --name "$CONTAINER-$s-merge" -u "$(id -u):$(id -g)" -e HOME=/tmp \
-              -v "$PWD/shards:/shards:ro" -v "$PWD/$s-validation:/out" -w /workspace/pytorchsim-triton-compiler \
-              "$IMAGE" python3 "validation/${dir[$s]:-$s}/simulate_shapes.py" --merge "${parts[@]}" --out /out \
+            python3 "validation/${dir[$s]:-$s}/simulate_shapes.py" --merge "${parts[@]}" --out "$PWD/$s-validation" \
               || { echo "::warning::$s: not every shard left results"; rc=1; }
             [ -f "$s-validation/results.json" ] || continue
             jq -r --arg s "$s" '[.shapes[].kernels[]?] | "\($s): \(map(select(.reused)) | length) of \(length) kernels reused the baseline timing"' \
@@ -367,16 +392,15 @@ jobs:
             if [ ! -f "$r-validation/results.json" ]; then echo "::warning::$r left no results.json"; rc=1; continue; fi
             base=()
             if [ -f "baseline/${dir[$r]:-$r}/results.json" ]; then
-              base=(--baseline /out/baseline.json --baseline-commit "$(cat baseline/commit)")
+              base=(--baseline "$PWD/$r-validation/baseline.json" --baseline-commit "$(cat baseline/commit)")
               cp "baseline/${dir[$r]:-$r}/results.json" "$r-validation/baseline.json"
             fi
-            docker run --rm --name "$CONTAINER-$r-report" -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD/$r-validation:/out" \
-              -w /workspace/pytorchsim-triton-compiler "$IMAGE" \
-              python3 "validation/${dir[$r]:-$r}/emit_report.py" --results /out/results.json --out /out "${base[@]}" \
-                --shapes /out/generated/shapes.csv --commit "$HEAD_SHA" --ref "$REF" \
-                --commit-url "${{ github.server_url }}/${{ github.repository }}/commit/$HEAD_SHA" \
-                --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
-                --artifact "$r-validation-$HEAD_SHA" || rc=1
+            out=$PWD/$r-validation
+            python3 "validation/${dir[$r]:-$r}/emit_report.py" --results "$out/results.json" --out "$out" "${base[@]}" \
+              --shapes "$out/generated/shapes.csv" --commit "$HEAD_SHA" --ref "$REF" \
+              --commit-url "${{ github.server_url }}/${{ github.repository }}/commit/$HEAD_SHA" \
+              --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+              --artifact "$r-validation-$HEAD_SHA" || rc=1
           done
           exit $rc
       - name: error targets
@@ -547,20 +571,15 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
           overwrite: true
-      - if: always()
-        shell: bash
-        run: |
-          for s in gemm vector attention layer qwen3_8b resnet50 quant qwen3_8b_ops layer_moe_ops; do
-            docker rm -f "$CONTAINER-$s-merge" "$CONTAINER-$s-report" >/dev/null 2>&1 || true
-          done
 
-  # tests/run.py on a node of its own from the image the compiler job pushed: every kernel of tests/cases compiled,
-  # run on QEMU and its outputs compared with its reference (the qemu and verify stages), then tests/passes and
-  # tests/runtime. The judgement is run.py's exit code, against the committed tests/baselines/<target>.txt, which has to
-  # hold a line for every kernel and case (--all-recorded). The
-  # report is uploaded whatever the verdict. Not a need of manifest: a red sweep does not hold back the image.
+  # The compiler's doctor and the layer reports' own checks (an incomplete workload is in no verdict; Qwen3-8B's layer
+  # against all its ops, --where), then tests/run.py, on a node of its own from the prebuilt image and this commit's
+  # tree: every kernel of tests/cases compiled, run on QEMU and its outputs compared with its reference (the qemu and
+  # verify stages), then tests/passes and tests/runtime. The judgement is run.py's exit code, against the committed
+  # tests/baselines/<target>.txt, which has to hold a line for every kernel and case (--all-recorded). The report is
+  # uploaded whatever the verdict. Not a need of manifest: a red sweep does not hold back the image.
   kernels:
-    needs: [ready]
+    needs: [prebuilt, ready]
     runs-on: ${{ fromJSON(needs.ready.outputs.runner) }}
     timeout-minutes: 150
     permissions: {contents: read, packages: read}
@@ -582,8 +601,11 @@ jobs:
           set -uo pipefail
           rm -rf out; mkdir -p out
           t0=$SECONDS
-          python3 .github/in_image.py "$CONTAINER" "$IMAGE:${{ github.sha }}" out -- \
-            python3 tests/run.py -j '{cpus}' --all-recorded --workdir /tmp/work -o /out/report.txt | tee out/run.txt
+          python3 .github/in_image.py "$CONTAINER" "$PREBUILT:${{ needs.prebuilt.outputs.tag }}" out -- bash -c '
+            python3 pytorchsim-triton-compiler doctor || exit 1
+            for t in validation/layer/test_incomplete.py validation/layer/test_cap.py validation/qwen3_8b/test_report.py \
+                     validation/test_cycle_gap.py; do python3 "$t" || exit 1; done
+            exec python3 tests/run.py -j {cpus} --all-recorded --workdir /tmp/work -o /out/report.txt' | tee out/run.txt
           rc=$?
           echo "tests/run.py exit $rc after $((SECONDS - t0)) s on $(hostname)"
           { echo '```'; sed -n '/ passing$/,$p' out/run.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
