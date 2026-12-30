@@ -3,6 +3,7 @@ are cleaned (repeats merged, accesses rebased, loop invariants hoisted) and the 
 unit a declaration, one placement for all of them) unrolls the loops of a function that drives a unit and places every
 block of it. The reading of the IR here (_root, _access, _linear) is the scheduler's too
 (generic_sched.ir_view)."""
+import bisect
 import functools
 import sys
 
@@ -12,7 +13,7 @@ toolchain.activate_bindings(sys.path)
 
 import mlir.ir as ir  # noqa: E402
 
-from ....dialect.pytorchsim import LaneIdOp, effects_list  # noqa: E402
+from ....dialect.pytorchsim import LaneIdOp, effects_list, native  # noqa: E402
 from ....support.carried_buffers import get_reaching_values  # noqa: E402
 from ....support.ir_utils import (  # noqa: E402
     add_linear, const_index, const_int, funcs, is_view, linear as _linear, loop_bounds, producer, strides_and_offset,
@@ -258,15 +259,43 @@ def _is_one_element(op):
     return [ir.VectorType(r.type).shape for r in op.results if isinstance(r.type, ir.VectorType)] == [[1]]
 
 
+class _Forms:
+    """The ops of `block` and what their forms alone say of them (native op_forms: ops alike share a number), read
+    once a form. The ops may be erased and their operands replaced by values of the same types; none is made."""
+
+    def __init__(self, block):
+        self.ops = [x.operation for x in block.operations]
+        self.numbers = native().op_forms(self.ops)
+        self.said = {}
+
+    def ask(self, fact, form, op):
+        """fact(op), `op` of number `form`."""
+        key = fact, form
+        if key not in self.said:
+            self.said[key] = fact(op)
+        return self.said[key]
+
+    def written(self, form, op):
+        """_written of `op` and every op under it."""
+        return () if self.ask(_writes_nothing, form, op) else _written([op, *walk(op)] if len(op.regions) else [op])
+
+
+def _writes_nothing(op):
+    """Whether `op` has no regions and _written of it is empty: its operands say which buffers it writes."""
+    return not len(op.regions) and _written([op]) == set()
+
+
 def _merge_repeats(block):
     """A value op of `block`, or a read of one element, that repeats an earlier one (op, operands, attributes, types,
     what it reads not written between) replaced by it. Not one made of scalars alone, which llc makes where it is read,
     nor a lane number, which merged would live from the first nest that reads it to the last."""
     held, reading, splats = {}, {}, set()          # reading: the keys of the reads held, by buffer
-    for o in [x.operation for x in block.operations]:
-        read = _is_one_element(o) and _reads(o)
-        if not read and (not _is_value(o) or o.name == LaneIdOp.OPERATION_NAME):
-            written = _written([o, *walk(o)])
+    forms = _Forms(block)
+    for form, o in zip(forms.numbers, forms.ops):
+        value = forms.ask(_is_value, form, o)
+        read = not value and forms.ask(_is_one_element, form, o) and _reads(o)
+        if not read and (not value or o.name == LaneIdOp.OPERATION_NAME):
+            written = forms.written(form, o)
             for buffer in list(reading) if written is None else written:
                 for key in reading.pop(buffer, ()):
                     held.pop(key, None)
@@ -276,47 +305,53 @@ def _merge_repeats(block):
             splats.update(made)
             if made and len(o.operands):
                 continue
-        attrs = tuple((a.name, a.attr) for a in (o.attributes[k] for k in range(len(o.attributes))))
-        key = (o.name, tuple(o.operands), tuple(r.type for r in o.results))
-        for prev_attrs, prev in held.get(key, ()):
-            if prev_attrs == attrs:
-                for new, old in zip(o.results, prev.results):
-                    new.replace_all_uses_with(old)
-                o.erase()
-                break
-        else:
-            held.setdefault(key, []).append((attrs, o))
-            for buffer in read or ():
-                reading.setdefault(buffer, set()).add(key)
+        key = form, tuple(o.operands)       # the form: op, attributes, types
+        prev = held.setdefault(key, o)
+        if prev is not o:
+            for new, old in zip(o.results, prev.results):
+                new.replace_all_uses_with(old)
+            o.erase()
+            continue
+        for buffer in read or ():
+            reading.setdefault(buffer, set()).add(key)
 
 
 def _forward_stores(block):
     """Store-to-load forwarding: a read of `block` of a vector that a store before it wrote whole, with no write of
     those elements between, takes the stored value; an allocation then only written goes, with its stores."""
-    held, memo = {}, {}                 # {buffer: {(terms, start, type): the value stored there}}
-    for o in [x.operation for x in block.operations]:
-        if _is_value(o):
+    # {buffer: (the terms and element type of the stores held, their starts, ascending, {start: (type, value)})}: a
+    # store leaves of those before it the ones of its terms and element type that it does not meet: no two of them meet
+    held, memo = {}, {}
+    forms = _Forms(block)
+    for form, o in zip(forms.numbers, forms.ops):
+        if forms.ask(_is_value, form, o):
             continue
-        at = _get_stored_range(o, memo)
+        at = _get_stored_range(o, memo) if forms.ask(_access_form, form, o) else None
         if at is None:
-            written = _written([o, *walk(o)])
+            written = forms.written(form, o)
             for buffer in list(held) if written is None else written:
                 held.pop(buffer, None)
             continue
         buffer, terms, start, vec = at
-        stored = held.setdefault(buffer, {})
+        kind = terms, vec.element_type
+        of, starts, stored = held.setdefault(buffer, (kind, [], {}))
         if o.results:
-            value = stored.get((terms, start, vec))
-            if value is not None:
+            of_type, value = stored.get(start, (None, None)) if of == kind else (None, None)
+            if of_type == vec:
                 o.results[0].replace_all_uses_with(value)
                 o.erase()
             continue
-        end = start + vec.shape[0]
-        for key in [k for k in stored if k[2].element_type != vec.element_type or k[0] != terms
-                    or k[1] < end and start < k[1] + k[2].shape[0]]:
-            del stored[key]
+        if of != kind:
+            held[buffer] = _, starts, stored = kind, [], {}
+        first, end = bisect.bisect_left(starts, start), bisect.bisect_left(starts, start + vec.shape[0])
+        if first and starts[first - 1] + stored[starts[first - 1]][0].shape[0] > start:
+            first -= 1
+        for met in starts[first:end]:
+            del stored[met]
+        starts[first:end] = []
         if len(o.operands) == 2 + len(ir.MemRefType(o.operands[1].type).shape):     # no mask
-            stored[terms, start, vec] = o.operands[0]
+            starts.insert(first, start)
+            stored[start] = vec, o.operands[0]
     for buffer in held:
         _erase_unread(buffer)
 
