@@ -64,7 +64,7 @@ def schedule(module, subtarget, report=None, **opts):
         _hoist_invariants(loop)
     for block in _driving_blocks(module):
         _merge_repeats(block)
-    generic_sched.run(module, subtarget, {"models": []} if report is None else report, **opts)
+    generic_sched.run(module, subtarget, report, **opts)
     return module
 
 
