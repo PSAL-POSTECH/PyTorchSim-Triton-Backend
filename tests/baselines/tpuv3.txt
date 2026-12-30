@@ -73,6 +73,7 @@ PASS  tests/cases/mechanism/ptr/ptr_batch_index_from_num_programs.py not exercis
 PASS  tests/cases/mechanism/ptr/ptr_batch_index_from_num_programs_outermost_z.py not exercised -- this file pins the togcheck stage, which this run did not reach (--tog)
 PASS  tests/cases/mechanism/ptr/ptr_broadcast_address_tile.py        0
 PASS  tests/cases/mechanism/ptr/ptr_div_only_axis_split.py           0
+PASS  tests/cases/mechanism/ptr/ptr_div_rem_row_program_of_groups.py 0
 PASS  tests/cases/mechanism/ptr/ptr_masked_gather_uniform_other.py   0
 PASS  tests/cases/mechanism/ptr/ptr_masked_scatter.py                0 0
 PASS  tests/cases/mechanism/ptr/ptr_masked_scatter_one_base.py       0
