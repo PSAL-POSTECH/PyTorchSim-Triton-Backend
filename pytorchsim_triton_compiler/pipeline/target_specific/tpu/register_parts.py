@@ -3,7 +3,7 @@ of as many elements, 32-bit ones take two parts where 16-bit ones take one, and 
 Misc unit's unpack or pack."""
 import mlir.ir as ir
 
-from ....support.ir_utils import attrs_of, elem_bits, name_of
+from ....support.ir_utils import attrs_of, elem_bits, name_of, op_of
 from ....support.vector_loops import get_vector
 from .pytorchsim_tpu import MiscPackOp, MiscUnpackHiOp, MiscUnpackLoOp
 
@@ -11,10 +11,16 @@ INDEX_CASTS = ("arith.index_cast", "arith.index_castui")
 
 
 def get_element(v):
-    """The element type the parts of `v`, a scalar or a vector, have: an index is an i32."""
+    """The element type the parts of `v`, a scalar or a vector, have: an index is an i32, or the narrower integer that
+    all its readers cast it to."""
     got = get_vector(v)
     elem = got[1] if got else v.type
-    return ir.IntegerType.get_signless(32) if isinstance(elem, ir.IndexType) else elem
+    if not isinstance(elem, ir.IndexType):
+        return elem
+    readers = [op_of(u.owner) for u in v.uses]
+    casts = {get_element(o.results[0]) if o.name in INDEX_CASTS else None for o in readers}
+    narrow = casts.pop() if len(casts) == 1 else None
+    return narrow if narrow is not None and elem_bits(narrow) < 32 else ir.IntegerType.get_signless(32)
 
 
 def is_bf16_cast(op):
@@ -61,11 +67,11 @@ def build_in_parts(op, operands, parts, elements, vlen):
     return [[m.results[n] for m in made] * (parts // len(made)) for n in range(len(op.results))]
 
 
-def build_steps(elements, parts):
-    """0, 1, ... of `elements` elements as `parts` vectors of i32, at the insertion point."""
+def build_steps(elements, parts, elem):
+    """0, 1, ... of `elements` elements as `parts` vectors of the integer `elem`, at the insertion point."""
     from mlir.dialects import arith, vector
-    size, i32 = elements // parts, ir.IntegerType.get_signless(32)
-    ty = ir.VectorType.get([size], i32)
+    size = elements // parts
+    ty = ir.VectorType.get([size], elem)
     first = arith.IndexCastOp(ty, vector.StepOp(ir.VectorType.get([size], ir.IndexType.get())).result).result
     return [first] + [arith.AddIOp(first, arith.ConstantOp(ty, ir.DenseElementsAttr.get_splat(
-        ty, ir.IntegerAttr.get(i32, k * size))).result).result for k in range(1, parts)]
+        ty, ir.IntegerAttr.get(elem, k * size))).result).result for k in range(1, parts)]

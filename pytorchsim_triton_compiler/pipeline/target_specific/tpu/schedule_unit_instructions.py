@@ -4,6 +4,7 @@ unit a declaration, one placement for all of them) unrolls the loops of a functi
 block of it. The reading of the IR here (_root, _access_form) is the scheduler's too
 (generic_sched.ir_view)."""
 import functools
+import math
 import sys
 
 from ... import toolchain
@@ -54,7 +55,7 @@ def schedule(module, subtarget, report=None, **opts):
     _reasons_to_functions(module)
     _open_single_trips(module)
     for block in _driving_blocks(module):
-        _merge_repeats(block)
+        _merge_repeats(block, subtarget.vlen_bits)
         _rebase(block)
     # every loop of a function that drives a unit, as the scheduler unrolls those that hold no unit op too: what a loop
     # does not change is then read once, not once a trip
@@ -62,7 +63,7 @@ def schedule(module, subtarget, report=None, **opts):
     for loop in reversed([o for f in driven for o in walk(f) if o.name == "affine.for"]):
         _hoist_invariants(loop)
     for block in _driving_blocks(module):
-        _merge_repeats(block)
+        _merge_repeats(block, subtarget.vlen_bits)
     generic_sched.run(module, subtarget, report, **opts)
     return module
 
@@ -274,10 +275,10 @@ def _is_one_element(op):
 
 class _Asked:
     """What the native walks that clean a block ask of it (CleanBlock.h, CleanQuery): the buffers by a number each,
-    0 for None (_get_buffers)."""
+    0 for None (_get_buffers). `register`: the bits a vector register has in a lane."""
 
-    def __init__(self):
-        self.numbers = {None: 0}
+    def __init__(self, register=0):
+        self.numbers, self.register = {None: 0}, register
 
     def number(self, buffers):
         return [self.numbers.setdefault(x, len(self.numbers)) for x in buffers]
@@ -292,9 +293,10 @@ class _Asked:
 
     def facts(self, op):
         """What the form of `op` says of it (CleanBlock.h, OpFacts). A lane number is not merged: it would live from the
-        first nest that reads it to the last."""
+        first nest that reads it to the last. Nor is a mask no dearer than its copy."""
         value = _is_value(op)
-        merges = op.name != LaneIdOp.OPERATION_NAME if value else _is_one_element(op)
+        merges = _is_one_element(op) if not value else \
+            op.name != LaneIdOp.OPERATION_NAME and not _compares_a_register(op, self.register)
         named = [*op.operands, *op.results]
         written, any_argument = (None, False) if len(op.regions) else _get_written_values(op) or (None, False)
         base, rank, run, writes = _access_form(op) or (-1, 0, None, False)
@@ -303,11 +305,11 @@ class _Asked:
                 -1 if run is None else base, rank, writes and len(op.operands) == 2 + rank)
 
 
-def _merge_repeats(block):
+def _merge_repeats(block, register):
     """A value op of `block`, or a read of one element, that repeats an earlier one (op, operands, attributes, types,
     what it reads not written between) replaced by it. Not one made of scalars alone, which llc makes where it is read,
     nor a lane number (_Asked.facts)."""
-    for o in native().merge_repeats(block, _Asked()):
+    for o in native().merge_repeats(block, _Asked(register)):
         o.erase()
 
 
@@ -338,6 +340,17 @@ def _erase_unread(buffer):
             ops.append(user)
     for op in reversed(dict.fromkeys([producer(buffer), *ops])):
         op.erase()
+
+
+def _compares_a_register(o, register):
+    """Whether `o` is a compare of what one register of `register` bits holds. A merge reads its mask in the one mask
+    register, v0: a mask several merges share is held in another register between them and copied to v0 for each, one
+    op, as this compare is."""
+    if o.name not in ("arith.cmpi", "arith.cmpf") or not isinstance(o.results[0].type, ir.VectorType):
+        return False
+    of = ir.VectorType(o.operands[0].type)
+    return isinstance(of.element_type, (ir.IntegerType, ir.FloatType)) \
+        and math.prod(of.shape) * of.element_type.width <= register
 
 
 def _access(op):
