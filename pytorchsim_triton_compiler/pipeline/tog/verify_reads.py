@@ -2,8 +2,9 @@
 and no op reads a buffer nothing fills; TOGSim is told no buffer, so the compiler judges this from the read
 and written buffers each togsim op states, before a DMA or a barrier is guarded."""
 from ...dialect import togsim as ts
+from ...dialect.pytorchsim import ops_named
 from ...contract.scratchpad import scalar_symbol
-from ...support.carried_buffers import FOR_LOOPS, get_inits, get_yielded
+from ...support.carried_buffers import FOR_LOOPS, get_carried, get_inits, get_yielded
 from ...support.ir_utils import attr_i64_array, attr_int, const_int, trip_count
 from ...support.scratchpad_arguments import argument_slots, scalar_copies
 
@@ -49,7 +50,7 @@ _INIT, _ARG, _YIELDED, _RESULT = range(4)
 def run(module, state, **_):
     """Refuse the TOG of `state.block` when an op may read a buffer before the wait on the load filling it, or reads
     one that no load or compute fills and is no scratchpad argument's slot or scalar copy."""
-    flow = _read_block(state.block)
+    flow = _read_block(state.block, _get_semaphores(state.block))
     labels, slots = state.bufs.labels(), {*argument_slots(module), *map(scalar_symbol, scalar_copies(module))}
     _refuse_never_filled(flow, {b for b, label in enumerate(labels) if label in slots}, labels)
     _run(flow, frozenset(), labels)
@@ -59,6 +60,18 @@ def _slot(semaphore):
     """A semaphore operand's slot: its constant, as emit_cpp takes it, else the value itself."""
     c = const_int(semaphore)
     return semaphore if c is None else c
+
+
+def _get_semaphores(block):
+    """Each value a DMA or a barrier of `block` names as its semaphore, and each the for loops hand on to one."""
+    seen, todo = set(), [o.operands[0 if o.name == ts.MEMORY_BAR else 1]
+                         for o in ops_named(block.owner, ts.MEMORY_BAR, ts.DMA)]
+    while todo:
+        v = todo.pop()
+        if v not in seen:
+            seen.add(v)
+            todo += (get_carried(v) or ())[1:]
+    return seen
 
 
 def _ids(op, key):
@@ -72,11 +85,11 @@ def _never_runs(dma):
     return any(e is not None and e <= 0 for e in map(const_int, list(dma.operands)[2:2 + n]))
 
 
-def _read_block(block):
-    """`block` as a list of _Call, _Wait, _Branch and _Loop, in program order."""
+def _read_block(block, semaphores):
+    """`block` as a list of _Call, _Wait, _Branch and _Loop, in program order; `semaphores` of _get_semaphores."""
     out = []
     for op in [o.operation for o in block.operations]:
-        regions = [[_read_block(b) for b in r.blocks] for r in op.regions]
+        regions = [[_read_block(b, semaphores) for b in r.blocks] for r in op.regions]
         if op.name == ts.MEMORY_BAR:
             out.append(_Wait(_slot(op.operands[0])))
         elif op.name in (ts.DMA, ts.COMPUTE):
@@ -97,16 +110,18 @@ def _read_block(block):
             out.append(_Branch(arms, len(arms) < len(regions)))
         else:
             out.append(_Loop([_region(blocks) for blocks in regions], op.name == "scf.while" or bool(trip_count(op)),
-                             _get_carried(op)))
+                             _get_handed_on(op, semaphores)))
     return out
 
 
-def _get_carried(op):
-    """_Loop's `carried` of a for loop: its iter_args, and the buffers it states (ts.ATTR_CARRIED_BUFS)."""
+def _get_handed_on(op, semaphores):
+    """_Loop's `carried` of a for loop: the iter_args among `semaphores` (a counter may start at one's constant), and
+    the buffers it states (ts.ATTR_CARRIED_BUFS)."""
     if op.name not in FOR_LOOPS:
         return (), ()
     args = list(op.regions[0].blocks[0].arguments)[1:]
-    slots = [tuple(map(_slot, of)) for of in zip(get_inits(op), args, get_yielded(op), op.results)]
+    slots = [tuple(map(_slot, of)) for of in zip(get_inits(op), args, get_yielded(op), op.results)
+             if of[_ARG] in semaphores or of[_RESULT] in semaphores]
     ids = attr_i64_array(op, ts.ATTR_CARRIED_BUFS, [])
     return slots, [tuple(ids[i:i + 4]) for i in range(0, len(ids), 4)]
 
