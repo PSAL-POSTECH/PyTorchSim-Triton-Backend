@@ -63,6 +63,14 @@ runs:
       run: |
         set -euo pipefail
         docker push "${{ inputs.image }}:${{ inputs.tag }}"
+        # Our runners pull through a cache that answers the first request for an image once it has fetched the whole of it,
+        # and fetches on when the client is gone. So it is asked here, not first by the job that needs the image.
+        if [ -n "${GHR_REGISTRY_MIRROR:-}" ]; then
+          repo="${{ inputs.image }}"
+          curl -s -o /dev/null --max-time 5 \
+            -H "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+            "http://$GHR_REGISTRY_MIRROR/v2/${repo#ghcr.io/}/manifests/${{ inputs.tag }}" || true
+        fi
         if [ "${{ inputs.push_also }}" = true ]; then
           for t in ${{ inputs.also_tag }}; do docker push "${{ inputs.image }}:$t"; done
         fi
