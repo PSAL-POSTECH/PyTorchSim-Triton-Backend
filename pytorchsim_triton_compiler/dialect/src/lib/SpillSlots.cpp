@@ -80,12 +80,13 @@ int layOut(std::map<int, Slot> &slots) {
   int most = 0;
   for (auto [size, n] : largestFirst) {
     Slot &slot = slots.at(n);
+    std::vector<char> taken(most + slot.registers); // the registers of those it is held with
+    for (int o : slot.heldWith)
+      if (const Slot &other = slots.at(o); other.at >= 0)
+        std::fill_n(taken.begin() + other.at, other.registers, true);
     int at = 0;
-    auto taken = [&](int o) {
-      const Slot &other = slots.at(o);
-      return other.at >= 0 && other.at < at + slot.registers && at < other.at + other.registers;
-    };
-    while (std::any_of(slot.heldWith.begin(), slot.heldWith.end(), taken))
+    while (at < most && std::any_of(taken.begin() + at, taken.begin() + std::min(at + slot.registers, most),
+                                    [](char is) { return is; }))
       at += slot.registers;
     slot.at = at;
     most = std::max(most, at + slot.registers);
