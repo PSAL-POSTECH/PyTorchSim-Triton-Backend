@@ -6,12 +6,13 @@ import math
 from collections import namedtuple
 
 from ...support.bank_layout import (
-    DISTRIBUTED_REDUCTION_OP, bank_strides, in_scratchpad, is_uniform, lane_split)
+    DISTRIBUTED_REDUCTION_OP, REDUCTION_ALONE, bank_strides, in_scratchpad, is_uniform, lane_split)
 from ...support.ir_utils import (
     attr_is, build_vector_body, const_index, elem_bits, funcs, int_array, is_memref, is_view,
-    name_of, op_of, walk)
+    name_of, op_of, producer, walk)
 from ...support.math_ops import is_elementwise
 from ...support.vector_loops import REDUCE_KIND, VECTOR_LOOP, build_shuffle, build_slice
+from .eliminate_unread_padding import _IDENTITY
 
 LANE_LOOP = "pytorchsim.lane_loop"
 
@@ -67,10 +68,11 @@ def run(module, lanes, **_):
 def _rewrite_lane_folds(module):
     """A reduce whose input rides the lanes and whose result sits in one bank folds the lanes away: it
     is no nest but a DISTRIBUTED_REDUCTION_OP for the machine's lowering, which combines its result with the
-    destination's by the body's one op, as its combiner region. The anchor keeps a reduce on
+    destination's by the body's one op, as its combiner region; with nothing where that holds a fill
+    that adds nothing. The anchor keeps a reduce on
     the lanes only when the machine folds it, so only the lane axis is reduced and the body is that
     combine alone; anything else broke that promise."""
-    from mlir.ir import InsertionPoint, Operation
+    from mlir.ir import InsertionPoint, Operation, UnitAttr
     for red in [o for o in walk(module.operation) if o.name == "linalg.reduce"]:
         if len(red.operands) != 2 or not all(is_memref(v) for v in red.operands):
             continue
@@ -86,6 +88,7 @@ def _rewrite_lane_folds(module):
         _verify_contract(comb is not None and set(comb.operands) == set(args)
                         and list(body[1].operands) == [comb.results[0]],
                         "a reduce across the lanes is one combine of its element and its init", red)
+        fill = _seeding_fill(red, 1)
         with InsertionPoint(red):
             dist = Operation.create(DISTRIBUTED_REDUCTION_OP, operands=[src, dst], regions=1)
             blk = dist.regions[0].blocks.append(*[a.type for a in reversed(args)])
@@ -95,7 +98,33 @@ def _rewrite_lane_folds(module):
                                        operands=[env[v] for v in comb.operands],
                                        attributes=dict(comb.attributes.items()))
                 Operation.create("pytorchsim.yield", operands=[new.results[0]])
+        if fill is not None and _adds_nothing(comb.name, fill.operands[0]):
+            dist.attributes[REDUCTION_ALONE] = UnitAttr.get()
+            fill.erase()
         red.erase()
+
+
+def _adds_nothing(comb, seed):
+    """Whether the scalar `seed` is a constant that the op `comb` combines with a value into that value."""
+    at = producer(seed)
+    return comb in _IDENTITY and name_of(at) == "arith.constant" and _IDENTITY[comb](at.attributes["value"].value)
+
+
+def _seeding_fill(red, k):
+    """The linalg.fill that writes the buffer the reduce `red` combines into, its operand `k`, last before it; or
+    None."""
+    dst = red.operands[k]
+    users = [op_of(u.owner) for u in dst.uses]
+    if any(u.operation.block != red.operation.block for u in users):
+        return None
+    before = [u for u in users if u.operation.is_before_in_block(red.operation)]
+    if not before or any(is_view(u) for u in before):
+        return None
+    last = before[0]
+    for u in before[1:]:
+        if last.operation.is_before_in_block(u.operation):
+            last = u
+    return last if last.name == "linalg.fill" and last.operands[1] == dst else None
 
 
 def _find_seeding_fills(module):
@@ -113,18 +142,10 @@ def _find_seeding_fills(module):
         for k in range(n, len(red.operands)):
             if any(d in maps[k] for d in reduced):
                 continue        # a tile written beside the reduce, not one it combines into
-            dst = red.operands[k]
-            users = [op_of(u.owner) for u in dst.uses]
-            if any(u.operation.block != red.operation.block or is_view(u) for u in users):
-                continue
-            before = [u for u in users if u.operation.is_before_in_block(red.operation)]
-            last = before[0] if before else None
-            for u in before[1:]:
-                if last.operation.is_before_in_block(u.operation):
-                    last = u
-            if name_of(last) == "linalg.fill" and last.operands[1] == dst:
-                seeds[k] = last.operands[0]
-                last.operation.attributes[_ABSORBED] = UnitAttr.get()
+            fill = _seeding_fill(red, k)
+            if fill is not None:
+                seeds[k] = fill.operands[0]
+                fill.operation.attributes[_ABSORBED] = UnitAttr.get()
         if seeds:
             out.append((red, seeds))
     return out
@@ -714,8 +735,8 @@ class _Nest:
             base = vector.BroadcastOp(idx_ty, self.ivs[p.pos.get(dim, -1)]).result
             return arith.AddIOp(base, step).result
         if dim != p.lane_dim:
-            iv = self.ivs[p.pos[dim]] if dim in p.pos else const_index(0)
-            return vector.BroadcastOp(idx_ty, iv).result
+            at = vector.BroadcastOp(idx_ty, self.ivs[p.pos[dim]] if dim in p.pos else const_index(0)).result
+            return arith.AddIOp(at, vector.StepOp(idx_ty).result).result if dim == p.vec_dim else at
         lane = LaneIdOp(idx_ty, machine.VECTORLANE_SIZE).result
         if p.rows_per_lane > 1:
             slot = vector.BroadcastOp(idx_ty, self.ivs[p.pos[p.lane_dim]]).result

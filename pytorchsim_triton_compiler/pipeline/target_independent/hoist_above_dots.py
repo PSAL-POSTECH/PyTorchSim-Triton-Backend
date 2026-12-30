@@ -4,7 +4,7 @@ array's results stream into their readers with no load to wait for in between. A
 A load another dot takes stays: it would hold the scratchpad through the dots before its own."""
 
 from ...dialect import pytorchsim
-from ...support.ir_utils import DOT_OP, funcs, name_of, op_of, walk
+from ...support.ir_utils import DOT_OP, funcs, name_of, op_of, producer, walk
 from ...support.passes import pass_name
 
 NAME = pass_name(__name__)
@@ -55,7 +55,7 @@ def _hoist(block):
             load = name_of(o) == _TRANSFER and pytorchsim.is_load(o.opview)
             if load and _reaches_dot(o):
                 continue
-            if (load or _is_narrow_value(o)) and _can_move(o, anchor, at):
+            if (load or _is_narrow_value(o) and _is_made_from_a_load(o)) and _can_move(o, anchor, at):
                 todo.append((o, anchor, load))
     for o, a, _ in todo:
         _move(o, a, at)
@@ -98,6 +98,23 @@ def _is_narrow_value(o):
         return False
     uses = [op_of(u.owner) for u in o.results[0].uses]
     return bool(uses) and any(name_of(u) == "linalg.broadcast" for u in uses)
+
+
+def _is_made_from_a_load(o):
+    """Whether a load, or a tile a loop carries, is among what `o` is made from. One made from indices and constants alone
+    each reader makes for itself (fuse-elementwise-ops)."""
+    from mlir.ir import RankedTensorType
+    seen, todo = {o}, [o]
+    while todo:
+        x = todo.pop()
+        for v in [v for y in [x, *walk(x)] for v in y.operands]:
+            p = producer(v)
+            if name_of(p) == _TRANSFER or p is None and isinstance(v.type, RankedTensorType):
+                return True
+            if p is not None and p not in seen:
+                seen.add(p)
+                todo.append(p)
+    return False
 
 
 def _computes(o):
