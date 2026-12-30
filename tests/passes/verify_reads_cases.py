@@ -97,12 +97,12 @@ def a_buffer_nothing_fills_is_read_only_when_the_graph_fills_it():
 
 
 def a_buffer_a_loop_hands_on_is_read_once_its_own_load_is_waited():
-    """Breaks if the buffers of a rotating buffer are taken for one, whose next load is always in flight, or if a trip
-    may read the one a later trip waits for."""
+    """Breaks if the buffers of a rotating buffer are taken for one, whose next load is always in flight, if a trip may
+    read the one a later trip waits for, or if %n, which starts at %now's constant, counts as a semaphore."""
     now, following = (_load("%s0", 0) + """
-      %r:2 = scf.for %i = %c0 to %c4 step %c1 iter_args(%now = %s0, %next = %s1) -> (index, index) {
+      %r:3 = scf.for %i = %c0 to %c4 step %c1 iter_args(%now = %s0, %next = %s1, %n = %c0) -> (index, index, index) {
       """ + _load("%next", 3) + "\n" + WAIT.format(sem="%now") + "\n" + READ.format(bufs=read) + """
-        scf.yield %next, %now : index, index
+        scf.yield %next, %now, %i : index, index, index
       } {carried_bufs = [0, 2, 3, 0, 1, 3, 2, 1]}""" for read in (2, 3))
     assert _refusal(now) is None
     why = _refusal(following)
