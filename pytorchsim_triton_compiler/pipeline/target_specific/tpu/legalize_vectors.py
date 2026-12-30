@@ -273,9 +273,10 @@ def _is_built_in_parts(op, step):
     numbers alone, which index casts to 32 bits take."""
     from mlir.ir import IndexType
     from ....dialect.pytorchsim import LaneIdOp
+    from .pytorchsim_tpu import MiscUnpackB11Op
     wide = [v for v in (*op.operands, *op.results) if _is_wide(v, step)]
     if not wide or op.name in ("affine.vector_load", "affine.vector_store", "vector.broadcast", "vector.step",
-                               LaneIdOp.OPERATION_NAME):
+                               LaneIdOp.OPERATION_NAME, MiscUnpackB11Op.OPERATION_NAME):
         return op.name != "vector.broadcast" or not isinstance(get_vector(op.results[0])[1], IndexType)
     if op.name == "arith.constant":
         return _is_splat(op) and not isinstance(get_vector(op.results[0])[1], IndexType)
@@ -363,7 +364,7 @@ def _split_into_parts(w, vlen):
             elif o.name == "vector.broadcast":
                 env[wide] = [vector.BroadcastOp(ty, whole.get(o.operands[0], o.operands[0])).result] * n
             elif o.name == "vector.step":
-                env[wide] = register_parts.build_steps(elements, n)
+                env[wide] = register_parts.build_steps(elements, n, ty.element_type)
             elif o.name == LaneIdOp.OPERATION_NAME:
                 x = clone(o).results[0]
                 x.set_type(ty)

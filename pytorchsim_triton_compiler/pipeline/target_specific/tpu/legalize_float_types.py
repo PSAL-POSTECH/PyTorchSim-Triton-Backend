@@ -1,6 +1,10 @@
 """tpu-legalize-float-types, the target's first pass: every convert to or from an 8-bit float as explicit ops, each
 dot's 8-bit float operands named on it for lower_dot, then every fp8 left in a type retyped to i8. The vector unit
-only converts fp8: arithmetic on it is refused. A bf16 vector subtracted from a scalar is computed in f32."""
+only converts fp8: arithmetic on it is refused. A bf16 vector subtracted from a scalar is computed in f32, and a
+test of bf16 for one value is a test of its bits."""
+import math
+import struct
+
 from ....support import fp8
 from ....support.fp8 import Fp8Refused
 
@@ -12,8 +16,10 @@ _FORMATS = {"e8": "e4m3", "e8alt": "e5m2"}
 
 
 def run(module, *, subtarget, **_):
-    """Lower every fp8 op in `module` in place, and each bf16 subtraction from a scalar."""
+    """Lower in place every fp8 op in `module`, the tests of bf16 for one value, and each bf16 subtraction from a
+    scalar."""
     from ....support.ir_utils import walk
+    _compare_bf16_bits(module)
     _subtract_from_scalars_in_f32(module)
     if not any(fp8.has_fp8(o) for o in walk(module.operation)):
         return module
@@ -27,6 +33,48 @@ def run(module, *, subtarget, **_):
             op.results[0].replace_all_uses_with(op.operands[0])
             op.erase()
     return module
+
+
+def _compare_bf16_bits(module):
+    """Each test of bf16 values, widened for it, for being one constant that is neither zero nor a NaN, as the test for
+    its bits: those alone are equal to it, and a register holds twice as many of them."""
+    import mlir.ir as ir
+    from mlir.dialects import arith
+    from ....support.ir_utils import name_of, producer, walk
+    from ....support.vcix import bitcast
+    tests = {arith.CmpFPredicate.OEQ: arith.CmpIPredicate.eq, arith.CmpFPredicate.UNE: arith.CmpIPredicate.ne}
+    for op in [o for o in walk(module.operation) if o.name == "arith.cmpf"]:
+        test = tests.get(arith.CmpFPredicate(ir.IntegerAttr(op.attributes["predicate"]).value))
+        wide, value = producer(op.operands[0]), _splat_value(op.operands[1])
+        if (None in (test, value) or name_of(wide) != "arith.extf"
+                or not isinstance(wide.operands[0].type, ir.VectorType)
+                or not isinstance(ir.VectorType(wide.results[0].type).element_type, ir.F32Type)):
+            continue
+        x = wide.operands[0]
+        vt = ir.VectorType(x.type)
+        bits = struct.unpack("<I", struct.pack("<f", value))[0]
+        if not isinstance(vt.element_type, ir.BF16Type) or bits & 0xFFFF or not value or math.isnan(value):
+            continue
+        with ir.InsertionPoint(op), op.location:
+            vi = ir.VectorType.get(vt.shape, ir.IntegerType.get_signless(16))
+            same = arith.CmpIOp(test, bitcast(x, vi), _splat(vi, bits >> 16)).result
+        op.results[0].replace_all_uses_with(same)
+        op.erase()
+
+
+def _splat_value(v):
+    """The float that every element of the constant `v` is, None of any other value."""
+    import mlir.ir as ir
+    from ....support.ir_utils import name_of, producer
+    made = producer(v)
+    if name_of(made) == "vector.broadcast":
+        made = producer(made.operands[0])
+    if name_of(made) != "arith.constant":
+        return None
+    value = made.attributes["value"]
+    if isinstance(value, ir.DenseElementsAttr) and value.is_splat:
+        value = value.get_splat_value()
+    return ir.FloatAttr(value).value if isinstance(value, ir.FloatAttr) else None
 
 
 def _subtract_from_scalars_in_f32(module):
@@ -144,6 +192,13 @@ def _splat(vt, value):
     return vector.BroadcastOp(vt, arith.ConstantOp(elt, attr).result).result
 
 
+def _is_nan(mag):
+    """Whether the f32 of the bits `mag`, its sign cleared, is a NaN: one compare. llc makes two and an OR of their
+    masks of an f32 compared with itself."""
+    from mlir.dialects import arith
+    return arith.CmpIOp(arith.CmpIPredicate.ugt, mag, _splat(mag.type, 0x7F800000)).result
+
+
 def _widen_e4m3(bits, f32):
     """E4M3FN bytes as the v6e widens them: the Misc unit's E4M3B11FNUZ unpack (y), then y * 16, -0 where y is a
     NaN (0x80), and a NaN where |y| > 29 (0x7F, 0xFF)."""
@@ -153,10 +208,10 @@ def _widen_e4m3(bits, f32):
     from .pytorchsim_tpu import MiscUnpackB11Op
     vi = ir.VectorType.get(ir.VectorType(f32).shape, ir.IntegerType.get_signless(32))
     y = MiscUnpackB11Op(f32, bits).result
-    mag = bitcast(arith.AndIOp(bitcast(y, vi), _splat(vi, 0x7FFFFFFF)).result, f32)
-    nan = arith.CmpFOp(arith.CmpFPredicate.UNE, y, y).result
+    mag = arith.AndIOp(bitcast(y, vi), _splat(vi, 0x7FFFFFFF)).result
+    nan = _is_nan(mag)
     z = arith.MulFOp(y, _splat(f32, 16.0)).result
-    big = arith.CmpFOp(arith.CmpFPredicate.OGT, mag, _splat(f32, 29.0)).result
+    big = arith.CmpFOp(arith.CmpFPredicate.OGT, bitcast(mag, f32), _splat(f32, 29.0)).result
     z = arith.SelectOp(nan, _splat(f32, -0.0), z).result
     return arith.SelectOp(big, _splat(f32, float("nan")), z).result
 
@@ -174,7 +229,7 @@ def _narrow_e4m3(x, i8):
     m = arith.AndIOp(a, _splat(vi, 0x7FFFFFFF)).result
     high = arith.ShRUIOp(a, _splat(vi, 20)).result
     sign = arith.AndIOp(a, _splat(vi, 0x80000000)).result
-    nan = arith.CmpFOp(arith.CmpFPredicate.UNE, x, x).result
+    nan = _is_nan(m)
     sub = arith.AddFOp(bitcast(m, vf), _splat(vf, 16384.0)).result
     lsb = arith.AndIOp(high, _splat(vi, 1)).result
     normal = arith.AddIOp(m, _splat(vi, 0xC407FFFF)).result
