@@ -585,24 +585,28 @@ static Value indexAlongAxis(OpBuilder &builder, Location loc,
 // is usually a loop's own offset or a program id times a block, and what a
 // division has to ask of it is divisibility, not constancy. 1 is "nothing
 // known", never a guess.
-static int64_t knownDivisorOf(Value v, unsigned depth = 0) {
-  if (auto c = getConstantIntValue(v))
-    return *c < 0 ? -*c : *c;
-  if (depth > 8 || !v)
-    return 1;
+static int64_t knownDivisorOf(Value v, llvm::DenseMap<Value, int64_t> &known);
+
+static int64_t knownDivisorOf(Value v) {
+  llvm::DenseMap<Value, int64_t> known;
+  return knownDivisorOf(v, known);
+}
+
+// What `v`'s own definition says of its divisor; `ask` answers for the values it reads.
+static int64_t divisorByDefinition(Value v,
+                                   llvm::function_ref<int64_t(Value)> ask) {
   if (auto arg = dyn_cast<BlockArgument>(v)) {
     auto forOp = dyn_cast_or_null<scf::ForOp>(arg.getOwner()->getParentOp());
     // THE INDUCTION VARIABLE ONLY. An iter-arg is whatever the body yields and
     // this walk does not follow a back edge.
     if (!forOp || arg != forOp.getInductionVar())
       return 1;
-    return std::gcd(knownDivisorOf(forOp.getLowerBound(), depth + 1),
-                    knownDivisorOf(forOp.getStep(), depth + 1));
+    return std::gcd(ask(forOp.getLowerBound()), ask(forOp.getStep()));
   }
   Operation *def = v.getDefiningOp();
   if (!def)
     return 1;
-  auto of = [&](unsigned i) { return knownDivisorOf(def->getOperand(i), depth + 1); };
+  auto of = [&](unsigned i) { return ask(def->getOperand(i)); };
   // A PRODUCT TAKES BOTH FACTORS, a sum, a difference and a choice between two
   // values only what both sides share -- `min(a, b)` is one of them. Only a
   // cast that keeps the value carries divisibility: one that moves it by 2^N
@@ -625,6 +629,19 @@ static int64_t knownDivisorOf(Value v, unsigned depth = 0) {
     return a == 0 ? 0 : (a % *c == 0 ? a / *c : 1);
   }
   return 1;
+}
+
+static int64_t knownDivisorOf(Value v, llvm::DenseMap<Value, int64_t> &known) {
+  if (auto c = getConstantIntValue(v))
+    return *c < 0 ? -*c : *c;
+  if (!v)
+    return 1;
+  if (auto it = known.find(v); it != known.end())
+    return it->second;
+  int64_t d = divisorByDefinition(
+      v, [&](Value o) { return knownDivisorOf(o, known); });
+  known[v] = d;
+  return d;
 }
 
 // DOES `k` DIVIDE THIS VALUE -- the question every caller asks of the number
@@ -690,13 +707,13 @@ static Value rowStarts(OpBuilder &builder, Location loc, OpFoldResult off,
   return arith::DivSIOp::create(builder, loc, v, constant(k)).getResult();
 }
 
-// THE LARGEST NUMBER THIS VALUE CANNOT GO BELOW, structurally. Reaching the
-// depth guard answers "unknown", never a bound. `isNonNegative` is this asked
-// at zero, and that question is the whole soundness argument for reading a bit
-// mask as a wrap -- `-3 & 7` is 5 and `-3 rem 8` is -3.
-static std::optional<int64_t> lowerBoundOf(Value v, unsigned depth = 8) {
-  if (!v || depth == 0)
-    return std::nullopt;
+// THE LARGEST NUMBER THIS VALUE CANNOT GO BELOW, structurally, where its own
+// definition says one; `ask` answers for the values it reads. `isNonNegative`
+// is this asked at zero, and that question is the whole soundness argument for
+// reading a bit mask as a wrap -- `-3 & 7` is 5 and `-3 rem 8` is -3.
+static std::optional<int64_t>
+boundByDefinition(Value v,
+                  llvm::function_ref<std::optional<int64_t>(Value)> ask) {
   if (auto c = triton::constantIntOrSplat(v))
     return c;
   if (auto arg = dyn_cast<BlockArgument>(v)) {
@@ -704,12 +721,12 @@ static std::optional<int64_t> lowerBoundOf(Value v, unsigned depth = 8) {
     auto step = forOp ? getConstantIntValue(forOp.getStep()) : std::nullopt;
     if (!forOp || arg != forOp.getInductionVar() || !step || *step <= 0)
       return std::nullopt;
-    return lowerBoundOf(forOp.getLowerBound(), depth - 1);
+    return ask(forOp.getLowerBound());
   }
   Operation *def = v.getDefiningOp();
   if (!def)
     return std::nullopt;
-  auto of = [&](unsigned i) { return lowerBoundOf(def->getOperand(i), depth - 1); };
+  auto of = [&](unsigned i) { return ask(def->getOperand(i)); };
   // A LANE INDEX AND A PROGRAM ID SAY IT THEMSELVES.
   if (auto range = dyn_cast<triton::MakeRangeOp>(def))
     return int64_t(range.getStart());
@@ -780,6 +797,23 @@ static std::optional<int64_t> lowerBoundOf(Value v, unsigned depth = 8) {
           triton::ReshapeOp>(def))
     return of(0);
   return std::nullopt;
+}
+
+static std::optional<int64_t>
+lowerBoundOf(Value v, llvm::DenseMap<Value, std::optional<int64_t>> &known) {
+  if (!v)
+    return std::nullopt;
+  if (auto it = known.find(v); it != known.end())
+    return it->second;
+  auto lo =
+      boundByDefinition(v, [&](Value o) { return lowerBoundOf(o, known); });
+  known[v] = lo;
+  return lo;
+}
+
+static std::optional<int64_t> lowerBoundOf(Value v) {
+  llvm::DenseMap<Value, std::optional<int64_t>> known;
+  return lowerBoundOf(v, known);
 }
 
 static bool isNonNegative(Value v) {
