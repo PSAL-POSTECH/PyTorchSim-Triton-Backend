@@ -5,7 +5,7 @@ them into the destination; no lane sends anything (lower_convert_layout tries it
 from ....support.bank_layout import bank_layout, is_uniform
 from ....support.buffer_users import buffer_root, buffer_users
 from ....support.layout_convert import held_by, in_bank_rows, kind_of, pairs_of, rows_written
-from ....support.ir_utils import name_of, op_of, walk
+from ....support.ir_utils import name_of, op_of, places_in_walk
 
 
 def lower_in_bank(op, lanes, vector_bits):
@@ -69,13 +69,10 @@ def _get_loads_of_this_copy(op, dst, rows, lanes):
     or also takes, or may take, what was written since, when the buffer is read before `op` inside a loop around `op`,
     or when an op in a loop or a branch that `op` is not in writes the buffer while it still holds rows of `op`: a read
     ahead of it may take what it wrote a trip ago, and one behind it what `op` wrote."""
-    func = op.operation
-    while name_of(func) != "func.func":
-        func = func.parent
-    order = {op_of(x).operation: k for k, x in enumerate(walk(func))}
-    at, loops = order[op.operation], _get_enclosing_loops(op.operation)
+    users, loops = buffer_users(dst), _get_enclosing_loops(op.operation)
+    at, *places = places_in_walk([op.operation] + [u.op.operation for u in users])
     left, unknown, out = set(rows), None, []
-    for k, o, reads, writes in sorted(((order[u.op.operation], u.op, u.reads, u.writes) for u in buffer_users(dst)),
+    for k, o, reads, writes in sorted(((k, u.op, u.reads, u.writes) for k, u in zip(places, users)),
                                       key=lambda user: user[0]):
         if k < at and reads and any(_is_inside(o, lp) for lp in loops):
             return f"the result is read before the copy in a loop around it: {name_of(o)}"

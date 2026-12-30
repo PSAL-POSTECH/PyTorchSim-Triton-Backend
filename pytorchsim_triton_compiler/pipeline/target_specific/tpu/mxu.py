@@ -29,12 +29,9 @@ def dead_initializers(inits):
             fills.append(i.fill)
     for fill, runs in fills:
         users = _block_users(_access_buffer(_nest(fill)[1][0]), fill.block)
-        for o in _ops_after(fill):
-            if not _among(o, users):
-                continue
-            if any(o == i.dot and i.fill[0] == fill and covers(i.runs, runs) for i in inits):
-                dead.append(fill)
-            break
+        o = _first_of(o for o in users if fill.is_before_in_block(o))
+        if any(o == i.dot and i.fill[0] == fill and covers(i.runs, runs) for i in inits):
+            dead.append(fill)
     return dead
 
 
@@ -45,44 +42,40 @@ def is_plain(v):
 
 def _block_users(v, block, writes=False):
     """The ops of `block` that hold a user of `v`'s buffer (`writes`: one writing it)."""
-    out = []
+    out = {}
     for o, _, _, written in buffer_users(v):
         if writes and not written:
             continue
         while o is not None and o.name != "func.func" and o.block != block:
             o = _parent(o)
-        if o is not None and o.name != "func.func" and not _among(o, out):
-            out.append(o)
-    return out
+        if o is not None and o.name != "func.func":
+            out[o] = True
+    return list(out)
 
 
-def _among(o, ops):
-    return any(o == x for x in ops)
-
-
-def _ops_after(op):
-    ops = [o.operation for o in op.block.operations]
-    return ops[next(i for i, o in enumerate(ops) if o == op) + 1:]
+def _first_of(ops):
+    """The one of `ops`, all of one block, that stands first in it, or None."""
+    first = None
+    for o in ops:
+        if first is None or o.is_before_in_block(first):
+            first = o
+    return first
 
 
 def last_writer(op, buf):
     """The last op before `op` in its block that writes `buf`'s buffer, or None."""
-    ops = [o.operation for o in op.block.operations]
-    writers = _block_users(buf, op.block, True)
-    for o in reversed(ops[:next(i for i, o in enumerate(ops) if o == op)]):
-        if _among(o, writers):
-            return o
-    return None
+    last = None
+    for o in _block_users(buf, op.block, True):
+        if o.is_before_in_block(op) and (last is None or last.is_before_in_block(o)):
+            last = o
+    return last
 
 
 def used_between(buf, a, b, writes=False, first=1):
     """The first op of the block from `a` (`first` = 0) or past it (1) up to, not at, `b` that uses
     (`writes`: writes) `buf`'s buffer, or None."""
-    ops = [o.operation for o in a.block.operations]
-    lo = next(i for i, o in enumerate(ops) if o == a)
-    hi = next(i for i, o in enumerate(ops) if o == b)
-    users = _block_users(buf, a.block, writes)
-    return next((o for o in ops[lo + first:hi] if _among(o, users)), None)
+    return _first_of(o for o in _block_users(buf, a.block, writes) if o.is_before_in_block(b)
+                     and (a.is_before_in_block(o) or (o == a and not first)))
 
 
 def _nest(loop):
