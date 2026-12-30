@@ -34,7 +34,7 @@ def _stale(workdir):
 def _scratchpad_overflow():
     with tempfile.TemporaryDirectory() as d:
         got = _compile(os.path.join(ROOT, "tests/cases/mechanism/tile/tile_spad_over_budget.py"), d)
-    ok = (got is not None and (got["stage"], got["kind"]) == ("codegen", "spad-overflow")
+    ok = (got is not None and (got["stage"], got["kind"]) == ("target-specific", "spad-overflow")
           and isinstance(got["usage"], int) and isinstance(got["budget"], int)
           and got["usage"] > got["budget"] > 0)
     return ok, got and {k: v for k, v in got.items() if k != "message"}
