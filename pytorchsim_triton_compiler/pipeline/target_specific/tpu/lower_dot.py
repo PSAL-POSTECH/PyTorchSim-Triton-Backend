@@ -54,9 +54,6 @@ SINGLES_KEY = "tpu_mxu_single_inputs"
 # Arrays of the unit: with two, a dot's K pairs go to them by twos and one pop takes both sums, or its N pairs by
 # twos where that leaves each array less of the dot (_spread), as the v6e gives each array half the panels.
 UNITS_KEY = "tpu_mxu_units"
-# The fewest rows a vmatpush stages: the v6e's is a 64 x 128 tile (its LLO of the vLLM decode attention pushes 512
-# a unit for 4 Mi elements of K or V, bf16 and E4M3 alike), whatever the rows of the inputs under it.
-PUSH_ROWS = 64
 # The array a unit op is for (rd[3:0], a vpop's rs2) and a vpop that adds the next array's rows ([3]).
 ARRAY_ATTR, ADD_ATTR = "array", "add"
 Shape = namedtuple("Shape", "registers")
@@ -523,14 +520,12 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, singles=False, zeroe
 
 
 def _weights_unit(u, fmt_b, pack_b, lanes, vlen, depth):
-    """`u` as the weights' pushes see it: a push of up to PUSH_ROWS rows (a power of two no more than B's `depth`,
-    the lanes and a group the ISA has) in B's own words -- four a word for 8-bit float weights under bf16 inputs."""
+    """`u` as the weights' pushes see it: a push of the rows one register holds (a power of two no more than B's `depth`
+    and the lanes), whatever the inputs', in B's own words -- four a word for 8-bit float weights under bf16 inputs."""
     from mlir.dialects import arith
-    from ....contract.machine import ISA_MAX_LMUL
-    rows = u.rows
-    cap = min(PUSH_ROWS, lanes, depth, vlen * ISA_MAX_LMUL // 32 * pack_b)
-    if rows < PUSH_ROWS and cap >= pack_b:
-        rows = max(rows, 1 << (cap.bit_length() - 1))
+    register = vlen // 32 * pack_b
+    cap = min(register, lanes, depth)
+    rows = 1 << (cap.bit_length() - 1) if cap >= pack_b else min(u.rows, register)
     i32 = ir.IntegerType.get_signless(32)
     words = rows // pack_b
     word = ir.VectorType.get([words], i32)
