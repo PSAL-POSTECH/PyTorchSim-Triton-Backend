@@ -10,12 +10,14 @@ WORD_BITS = 32
 
 
 def whole_words(bank):
-    """Whether `bank`, a `[1, depth]` bank view, is one run of whole words, which pack takes."""
-    from mlir.ir import MemRefType
+    """Whether `bank`, a `[1, depth]` bank view, is one run of whole words from a start its type states: what pack
+    takes."""
+    from mlir.ir import MemRefType, ShapedType
     mt = MemRefType(bank.type)
     each = WORD_BITS // elem_bits(mt.element_type)
     strides, offset = strides_and_offset(mt)
-    return list(mt.shape[:-1]) == [1] and strides[-1] == 1 and not offset % each and not mt.shape[-1] % each
+    return (list(mt.shape[:-1]) == [1] and strides[-1] == 1 and offset != ShapedType.get_dynamic_stride_or_offset()
+            and not offset % each and not mt.shape[-1] % each)
 
 
 def pack(bank, why):
@@ -26,7 +28,7 @@ def pack(bank, why):
     each = WORD_BITS // elem_bits(mt.element_type)
     strides, offset = strides_and_offset(mt)
     depth = mt.shape[-1]
-    if list(mt.shape[:-1]) != [1] or strides[-1] != 1 or offset % each or depth % each:
+    if not whole_words(bank):
         raise NotImplementedError(
             f"{PACK_OP}: {mt} from element {offset} is not one run of whole words of {each} "
             f"elements: {why}")

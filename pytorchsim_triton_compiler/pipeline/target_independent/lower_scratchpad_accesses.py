@@ -5,7 +5,7 @@ holds in other lanes is a convert_layout's, from or to a view of the slot's lane
 import math
 
 from ...dialect.pytorchsim import ConvertLayoutOp, TransferOp, effects_on, is_load
-from ...support.bank_layout import allocate_in, build_a_scratchpad_alloc
+from ...support.bank_layout import allocate_in, build_a_scratchpad_alloc, get_rows_per_lane
 from ...support.ir_utils import (
     add_linear, const_index, const_int, funcs, get_op_in_block, indexing_maps, int_array, is_view, iterator_types,
     linear, name_of, op_of, operand_segments, parallel_iterator, producer, reassoc_groups, walk)
@@ -471,7 +471,8 @@ def _writes_unread(op, k, a):
 def _reads_a_view(a, stores, at):
     """Whether every op that reads the tile of load `a`, or a view of it, may read the slot instead: the load is the
     tile's one writer and whole, its readers follow it in its block, and none comes after a write of the slot but one
-    that writes in place. Where the slot's view is of another type than the tile, only reshapes stand between."""
+    that writes in place. Where the slot's view is of another type than the tile, only reshapes stand between, and a
+    fold of the lanes takes it only where each lane's elements are one run."""
     box, masked, empty = a.region()
     if not _is_alloc(a.tile) or box or masked or empty or a.repeated:
         return False
@@ -488,7 +489,8 @@ def _reads_a_view(a, stores, at):
             host = get_op_in_block(reader, a.op.block)
             if host is None or at[host] < at[a.op] or _may_write(reader, r) or \
                     reader.name in ("scf.for", "scf.while", "scf.yield") or not same and not (
-                    reader.name.startswith("linalg.") or reader.name == TransferOp.OPERATION_NAME):
+                    reader.name.startswith("linalg.") or reader.name == TransferOp.OPERATION_NAME) or \
+                    _folds_the_lanes(reader) and get_rows_per_lane(a.view, a.layout.lanes) is None:
                 return False
             readers.append((reader, r.operand_number, host))
             last = max(last, _end(host, at))
@@ -503,6 +505,11 @@ def _reads_a_view(a, stores, at):
                 or last > at[wrote]:
             return False
     return True
+
+
+def _folds_the_lanes(op):
+    """Whether `op` reduces the lane axis of what it reads, which takes each lane's elements as one run."""
+    return op.name == "linalg.reduce" and 0 in int_array(op.attributes["dimensions"])
 
 
 def _reshapes_of(v, ty):
