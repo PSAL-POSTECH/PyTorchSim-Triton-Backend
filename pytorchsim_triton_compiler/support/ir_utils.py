@@ -146,6 +146,19 @@ def is_view(o):
     return view_source(o) is not None
 
 
+def get_uses_through_views(v):
+    """The uses of `v` and of every view of it by an op that is no view."""
+    out, todo = [], [v]
+    while todo:
+        for u in todo.pop().uses:
+            o = op_of(u.owner)
+            if is_view(o):
+                todo.extend(o.results)
+            else:
+                out.append(u)
+    return out
+
+
 def is_get_global(o):
     """Is `o` a memref.get_global, the name a function gives a module's memref.global? None is none."""
     return o is not None and op_of(o).name == memref.GetGlobalOp.OPERATION_NAME
