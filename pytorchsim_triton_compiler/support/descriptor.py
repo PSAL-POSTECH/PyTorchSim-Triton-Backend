@@ -109,42 +109,12 @@ def get_bounded_dims(transfer):
 
 def run_time_sized_axes(transfer, dims, lead):
     """The bounded dims the TOG's DMA sizes from its bounds, its descriptor walking `dims` after `lead` pads, a
-    gather's as a plain transfer's; none of a fill chunk, nor of an async load a barrier outside its
-    block follows by bounds defined inside that block (the barrier could not test what ran)."""
-    from ..dialect.pytorchsim import is_async, is_load, moved_shape
-    tx, o = transfer.operation.opview, transfer.operation
-    masked, bounds, moved = get_bounded_dims(transfer), list(tx.bounds), moved_shape(o)
-    if not masked or is_pad_chunk(o) or any(dims[lead + a] != moved[a] for a in masked):
-        return []
-    if is_load(o) and is_async(o) and not all(_reaches_waits(bounds[2 * i + k], tx.semaphore, o)
-                                              for i in range(len(masked)) for k in (0, 1)):
+    gather's as a plain transfer's; none of a fill chunk."""
+    from ..dialect.pytorchsim import moved_shape
+    masked, moved = get_bounded_dims(transfer), moved_shape(transfer.operation)
+    if is_pad_chunk(transfer) or any(dims[lead + a] != moved[a] for a in masked):
         return []
     return masked
-
-
-def _reaches_waits(value, semaphore, load):
-    """Whether `value` is a constant or sits in a block holding every wait on `semaphore` outside `load`'s own block,
-    so a barrier there may recompute what `load` ran from it; ops on other semaphores may read the constant too."""
-    from ..dialect.pytorchsim import WAIT_OPS
-    from .ir_utils import const_int
-    if const_int(value) is not None:
-        return True
-    owner = value.owner
-    home = owner if hasattr(owner, "operations") else owner.operation.block
-    waits = [u.owner.operation for u in semaphore.uses
-             if u.owner.name in WAIT_OPS and u.owner.operation.opview.semaphore == semaphore]
-    outside = [w.block for w in waits if w.block != load.block]
-    return not outside or (home != load.block and all(block_within(b, home) for b in outside))
-
-
-def block_within(block, home):
-    """Whether `block` is `home` or sits inside an op of `home`."""
-    while block is not None:
-        if block == home:
-            return True
-        op = block.owner.operation
-        block = op.block if op.parent is not None else None
-    return False
 
 
 DMA_DIMS = 4
