@@ -3,12 +3,8 @@
 #include "PyTorchSim-c/Dialects.h"
 
 #include "mlir/CAPI/IR.h"
-#include "mlir/Dialect/Affine/IR/AffineOps.h"
-#include "mlir/Dialect/MemRef/IR/MemRef.h"
-#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
-#include "mlir/Interfaces/ViewLikeInterface.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringSet.h"
@@ -136,78 +132,6 @@ bool boundsLivesOnly(Operation *op) {
 bool usesMemRef(Operation *op) {
   auto ranked = [](Type t) { return isa<MemRefType>(t); };
   return llvm::any_of(op->getOperandTypes(), ranked) && llvm::none_of(op->getResultTypes(), ranked);
-}
-
-std::optional<ScratchpadBuffer> scratchpadBufferOf(Value v) {
-  while (Operation *op = v.getDefiningOp()) {
-    if (auto global = dyn_cast<memref::GetGlobalOp>(op))
-      return ScratchpadBuffer{global.getName().str(), Value()};
-    if (inScratchpad(v.getType()) && states(op, v, PYTORCHSIM_EFFECT_ALLOCATE))
-      return ScratchpadBuffer{"", v};
-    if (!isa<ViewLikeOpInterface>(op))
-      return std::nullopt;
-    v = op->getOperand(0);
-  }
-  return std::nullopt;
-}
-
-ScratchpadLives scratchpadLives(Operation *func, const std::vector<std::string> &asked) {
-  ScratchpadLives out;
-  llvm::StringSet<> wanted;
-  for (const std::string &name : asked)
-    wanted.insert(name);
-  auto isLoop = [](Operation *op) {
-    return isa<affine::AffineForOp, affine::AffineParallelOp, scf::ForOp, scf::WhileOp, scf::ParallelOp>(op);
-  };
-  llvm::DenseMap<Operation *, std::pair<int, int>> loops; // -> its position and that of the last op inside it
-  func->walk<WalkOrder::PreOrder>([&](Operation *op) {
-    int at = out.ops++;
-    if (op == func)
-      return;
-    if (isLoop(op))
-      loops[op] = {at, at};
-    for (Operation *p = op->getParentOp(); p && p != func; p = p->getParentOp())
-      if (isLoop(p))
-        loops[p].second = at;
-  });
-  int at = 0;
-  func->walk<WalkOrder::PreOrder>([&](Operation *op) {
-    int here = at++;
-    if (op == func)
-      return WalkResult::advance();
-    auto place = [&] {
-      Place got{here, here, here};
-      for (Operation *p = op->getParentOp(); p && p != func; p = p->getParentOp())
-        if (auto it = loops.find(p); it != loops.end()) {
-          got.first = std::min(got.first, it->second.first);
-          got.last = std::max(got.last, it->second.second);
-        }
-      return got;
-    };
-    bool touches = !isa<ViewLikeOpInterface, memref::GetGlobalOp>(op) && !boundsLivesOnly(op);
-    auto touch = [&](Value v) {
-      if (!inScratchpad(v.getType()))
-        return true;
-      std::optional<ScratchpadBuffer> buffer = scratchpadBufferOf(v);
-      if (!buffer) {
-        out.untold = op->getName().getStringRef().str();
-        return false;
-      }
-      if (!touches || buffer->allocated)
-        return true;
-      Place p = place();
-      auto [it, fresh] = out.lives.try_emplace(buffer->global, p.first, p.last);
-      if (!fresh)
-        it->second = {std::min(it->second.first, p.first), std::max(it->second.second, p.last)};
-      return true;
-    };
-    if (!llvm::all_of(op->getOperands(), touch) || !llvm::all_of(op->getResults(), touch))
-      return WalkResult::interrupt();
-    if (wanted.contains(op->getName().getStringRef()))
-      out.places.push_back({op, place()});
-    return WalkResult::advance();
-  });
-  return out;
 }
 
 } // namespace pytorchsim

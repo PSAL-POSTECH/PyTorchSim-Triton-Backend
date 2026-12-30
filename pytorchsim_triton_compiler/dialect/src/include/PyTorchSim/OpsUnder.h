@@ -4,10 +4,7 @@
 #include "mlir/IR/Operation.h"
 #include "llvm/ADT/StringRef.h"
 
-#include <map>
-#include <optional>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace pytorchsim {
@@ -42,32 +39,6 @@ bool boundsLivesOnly(mlir::Operation *op);
 
 /// Whether `op` touches a memref it is given and makes none: an operand is a ranked memref and no result is.
 bool usesMemRef(mlir::Operation *op);
-
-/// The scratchpad buffer a value views, through every ViewLikeOpInterface op: its global's name, or the value an op
-/// allocates it as.
-struct ScratchpadBuffer {
-  std::string global;
-  mlir::Value allocated;
-};
-std::optional<ScratchpadBuffer> scratchpadBufferOf(mlir::Value v);
-
-/// Where an op stands in its function: its position in program order, and the first and last position of its life there,
-/// every loop that holds it whole.
-struct Place {
-  int at, first, last;
-};
-
-/// The lives of a function's scratchpad globals.
-struct ScratchpadLives {
-  std::string untold;                                       ///< the first op whose buffer cannot be told, or empty
-  std::map<std::string, std::pair<int, int>> lives;         ///< global -> the first and last position it is touched at
-  std::vector<std::pair<mlir::Operation *, Place>> places;  ///< every op named in `asked`, in program order
-  int ops = 0;                                              ///< how many ops there are, `func` counted
-};
-
-/// What `func`'s ops touch, one op at a time: a view, a get_global and an op that only bounds a buffer's life touch
-/// nothing. `asked`: the names of the ops whose place is wanted.
-ScratchpadLives scratchpadLives(mlir::Operation *func, const std::vector<std::string> &asked);
 
 } // namespace pytorchsim
 
