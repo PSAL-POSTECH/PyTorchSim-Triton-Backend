@@ -405,8 +405,7 @@ def merge(paths, out, keys=KEYS):
     kernels = [s["kernel"] for r in parts for s in r["shapes"]]
     if len(kernels) != len(set(kernels)):
         raise SystemExit("shards overlap: " + ", ".join(sorted({k for k in kernels if kernels.count(k) > 1})))
-    n = first["shard"]["of"]
-    seen = sorted(r["shard"]["index"] for r in parts)
+    total, held = first["shard"]["total"], sum(r["expected"] for r in parts)
     gens = [os.path.join(os.path.dirname(os.path.abspath(p)), "generated") for p in paths]
     if any(not filecmp.cmp(os.path.join(g, "bundle.json"), os.path.join(gens[0], "bundle.json"), shallow=False)
            for g in gens):
@@ -422,9 +421,9 @@ def merge(paths, out, keys=KEYS):
     class Args:
         jobs, timeout = first["jobs"], first["timeout_s"]
     write_results(os.path.join(out, "results.json"), Args, machine,
-                  [s for r in parts for s in r["shapes"]], first["shard"]["total"], keys)
-    if seen != list(range(n)):
-        print(f"merged shards {seen} of {n}: the rest left no results", flush=True)
+                  [s for r in parts for s in r["shapes"]], total, keys)
+    if held != total:
+        print(f"the merged shards hold {held} of {total} workloads: the rest left no results", flush=True)
         return 1
     return 0
 
@@ -511,7 +510,8 @@ def main(here=HERE, keys=KEYS, doc=__doc__, rank=None, in_ci=None, own_kernels=N
     ap.add_argument("--ci", action="store_true", help="only the workloads under the suite's CI cap, where it has one")
     ap.add_argument("--where", nargs="+", metavar="COL=VALUE",
                     help="only the workloads whose columns hold these values (a column given twice takes either)")
-    ap.add_argument("--shard", help="K/N: time part K (0-based) of N disjoint parts of the set")
+    ap.add_argument("--shard", help="[NAME:]K/N: time part K (0-based) of N disjoint parts of the set, or of its "
+                                    "workloads named NAME_*")
     ap.add_argument("--merge", nargs="+", metavar="RESULTS",
                     help="join these shard results.json (and their logs/) into OUT and exit")
     ap.add_argument("--reuse", metavar="RESULTS",
@@ -546,12 +546,13 @@ def main(here=HERE, keys=KEYS, doc=__doc__, rank=None, in_ci=None, own_kernels=N
         print(f"--ci: {len(shapes)} shapes, {len(skipped)} over the CI cap left out: {' '.join(skipped)}", flush=True)
     part = None
     if args.shard:
-        k, n = (int(x) for x in args.shard.split("/"))
+        name, _, kn = args.shard.rpartition(":")
+        k, n = (int(x) for x in kn.split("/"))
         if not 0 <= k < n:
             raise SystemExit(f"--shard {args.shard}: K must be in 0..N-1")
         part = {"index": k, "of": n, "total": len(shapes)}
-        shapes = shard(shapes, k, n, keys)
-        print(f"shard {k}/{n}: {len(shapes)} of {part['total']} shapes", flush=True)
+        shapes = shard([s for s in shapes if not name or s["kernel"].startswith(f"{name}_")], k, n, keys)
+        print(f"shard {args.shard}: {len(shapes)} of {part['total']} shapes", flush=True)
     work = os.path.abspath(args.work or os.path.join(out, "work"))
     logs = os.path.join(out, "logs")
     os.makedirs(work, exist_ok=True)
