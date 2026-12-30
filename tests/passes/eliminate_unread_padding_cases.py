@@ -15,7 +15,7 @@ from pytorchsim_triton_compiler.pipeline.target_independent import eliminate_unr
 from pytorchsim_triton_compiler.pipeline.target_independent import bufferize  # noqa: E402
 from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
-# reduce_bf16_tile_cast_in_its_readers at eliminate-unread-padding's input: a 384-row tile on 512-row tiles
+# a bf16 softmax at eliminate-unread-padding's input: a 384-row tile on 512-row tiles
 _REDUCE = """#map = affine_map<(d0, d1) -> (d1, d0)>
 module attributes {"ttg.global-access-any-layout", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "pytorchsim:0", "ttg.threads-per-warp" = 128 : i32} {
   func.func @reduce_bf16_tile_cast_in_its_readers_kernel(%arg0: memref<*xbf16>, %arg1: memref<*xbf16>, %arg2: i32, %arg3: i32, %arg4: i32, %arg5: i32, %arg6: i32, %arg7: i32) {

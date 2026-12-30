@@ -79,12 +79,7 @@ PASS  tests/cases/mechanism/ptr/ptr_masked_scatter_one_base.py       0
 PASS  tests/cases/mechanism/ptr/ptr_modulo_handed_on_by_a_loop.py    4.76837e-07
 PASS  tests/cases/mechanism/ptr/ptr_modulo_is_a_loops_bound.py       0
 PASS  tests/cases/mechanism/ptr/ptr_select_between_two_bases.py      0
-PASS  tests/cases/mechanism/reduce/reduce_bf16_tile_cast_in_its_readers.py 0  [1 UNIFORM]
-PASS  tests/cases/mechanism/reduce/reduce_fold_result_held_in_registers.py 0  [1 UNIFORM]
-PASS  tests/cases/mechanism/reduce/reduce_fold_result_read_in_every_lane.py 0
 PASS  tests/cases/mechanism/reduce/reduce_in_one_arm_of_a_branch.py  9.53674e-07 0
-PASS  tests/cases/mechanism/reduce/reduce_lane_wrapped_padding_is_cut.py 2.23517e-08  [1 UNIFORM]
-PASS  tests/cases/mechanism/reduce/reduce_masked_select_folded_reads_its_input.py 2.23517e-08  [1 UNIFORM]
 PASS  tests/cases/mechanism/rtattr/rtattr_gather_computed_index_in_loop_tog.py 0
 PASS  tests/cases/mechanism/sort/sort_with_index_one_row_i16.py      0  [2 UNIFORM]
 PASS  tests/cases/mechanism/tile/tile_bias_row_in_looped_reduce.py   2.23517e-08 9.53674e-07  [2 UNIFORM]

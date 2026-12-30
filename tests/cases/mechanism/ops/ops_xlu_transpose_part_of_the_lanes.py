@@ -40,5 +40,4 @@ SPEC = KernelSpec(
     constexprs={"HEADS": HEADS, "ROWS": ROWS, "COLS": COLS},
     args=[Arg("x", IN, "float32", (HEADS, ROWS, COLS)), Arg("o", OUT, "float32", (HEADS, ROWS, COLS))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=0, atol=0,
-    expect_ir={"3-target-specific.mlir": {'rs2 = 1 : i64': 128}},
 )

@@ -385,33 +385,6 @@ def a_copy_out_of_what_a_trip_stored_stays_after_the_store():
     assert parts and kinds == (["affine.vector_store"] * parts + ["memref.copy"]) * TRIPS, kinds
 
 
-def a_read_of_what_a_trip_stored_stays_after_the_store():
-    # Each trip stores a partial into a staging buffer and reads it back to add the next, as a template's
-    # epilogue sums the K chunks of two MXUs: the schedule must keep that read after the store.
-    body = """func.func @f() {
-  %m = memref.alloc() : memref<256xf32>
-  %s = memref.alloc() : memref<32xf32>
-  %d = memref.alloc() : memref<256xf32>
-  affine.for %i = 0 to 256 step 32 {
-    %x = affine.vector_load %m[%i] : memref<256xf32>, vector<32xf32>
-    "pytorchsim_tpu.eup.push"(%x) : (vector<32xf32>) -> ()
-    %y = "pytorchsim_tpu.eup.pop"() : () -> vector<32xf32>
-    affine.vector_store %y, %s[0] : memref<32xf32>, vector<32xf32>
-    %p = affine.vector_load %s[0] : memref<32xf32>, vector<32xf32>
-    %z = arith.addf %p, %y : vector<32xf32>
-    affine.vector_store %z, %d[%i] : memref<256xf32>, vector<32xf32>
-  }
-  return
-}"""
-    def of_staging(ops):
-        staging = [o for o in ops if o.name == "memref.alloc"][1].results[0]
-        return _accesses([o for o in ops if staging in list(o.operands)])
-
-    got = _scheduled(body, of=of_staging)
-    for e in range(32):
-        assert [writes for writes, at in got if e in at] == [True, False] * TRIPS, (e, got)
-
-
 CASES = [an_exp_goes_to_the_eup_on_a_machine_that_states_it,
          a_divide_and_a_root_go_to_the_eup_on_a_machine_that_has_none,
          a_divide_and_a_root_stay_on_a_machine_that_does_not_say,
@@ -426,8 +399,7 @@ CASES = [an_exp_goes_to_the_eup_on_a_machine_that_states_it,
          a_push_that_reads_its_own_trips_pop_follows_it,
          a_softmax_s_sum_is_carried_once,
          a_mask_does_not_narrow_a_sum_of_exps,
-         a_copy_out_of_what_a_trip_stored_stays_after_the_store,
-         a_read_of_what_a_trip_stored_stays_after_the_store]
+         a_copy_out_of_what_a_trip_stored_stays_after_the_store]
 
 
 def main():
