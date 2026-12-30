@@ -36,38 +36,12 @@ static LogicalResult checkRecord(Operation *op, int64_t id, int64_t rank) {
   return success();
 }
 
-/// A capacity of one positive entry per dim.
-static LogicalResult checkCapacity(Operation *op, DenseI64ArrayAttr cap, int64_t rank) {
-  if (!cap || (int64_t)cap.size() != rank || llvm::any_of(cap.asArrayRef(), [](int64_t c) { return c < 1; }))
-    return op->emitOpError("an array record states a positive capacity per dim");
-  return success();
-}
-
-/// A scalar record is of rank 0.
-LogicalResult RuntimeAttributeScalarOp::verify() {
+/// One trip per dim of the record it is an element of.
+LogicalResult RuntimeAttributeValueOp::verify() {
   if (failed(checkRecord(*this, getId(), getRank())))
     return failure();
-  if (getRank() != 0)
-    return emitOpError("a scalar record is of rank 0");
-  return success();
-}
-
-/// One extent and one stride per dim, and a positive capacity per dim.
-LogicalResult RuntimeAttributeArrayOp::verify() {
-  int64_t rank = getRank();
-  if (failed(checkRecord(*this, getId(), rank)))
-    return failure();
-  if ((int64_t)getExtents().size() != rank || (int64_t)getStrides().size() != rank)
-    return emitOpError("an array record reads `source` from `base` at one extent and stride per dim");
-  return checkCapacity(*this, getCapacityAttr(), rank);
-}
-
-/// One index per dim of the record it reads.
-LogicalResult RuntimeAttributeElementOp::verify() {
-  if (failed(checkRecord(*this, getId(), getRank())))
-    return failure();
-  if ((int64_t)getIndices().size() != getRank())
-    return emitOpError("an element yields its value at one index per dim of its record");
+  if ((int64_t)getTrips().size() != getRank())
+    return emitOpError("records a value at one trip per dim of its record");
   return success();
 }
 
@@ -80,7 +54,10 @@ LogicalResult RuntimeAttributeIndexOp::verify() {
     return emitOpError("an index record snapshots `source` at one trip index per leading extent");
   if (getBounds().size() % 2)
     return emitOpError("a bounded dim of its gather takes a low and a high");
-  return checkCapacity(*this, getCapacityAttr(), rank);
+  ArrayRef<int64_t> capacity = getCapacity();
+  if ((int64_t)capacity.size() != rank || llvm::any_of(capacity, [](int64_t c) { return c < 1; }))
+    return emitOpError("an index record states a positive capacity per dim");
+  return success();
 }
 
 MutableOperandRange TransferOp::getDpsInitsMutable() { return pytorchsim::transferDpsInits(*this); }

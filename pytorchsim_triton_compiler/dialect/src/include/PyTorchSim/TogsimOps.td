@@ -6,7 +6,7 @@ include "PyTorchSim/PyTorchSimTransferOps.td"
 
 // Two kinds of ops: the records the compiler's target-specific step leaves for the TOG -- a transfer holding the DMA
 // the target wrote for it, a wait, and an access the target lowered (transfer, wait, access) -- and each value the program reads from data
-// (runtime_attribute.scalar, array, element, index) -- and the TOGSim API calls (togsim.hpp) the TOG passes make from them
+// (runtime_attribute.value, index) -- and the TOGSim API calls (togsim.hpp) the TOG passes make from them
 // (dma, compute, attribute_read, memory_barrier) and lower_to_emitc writes as C++. data_value is neither: the TOG passes
 // alone see it.
 def Togsim_Dialect : Dialect {
@@ -79,34 +79,14 @@ class Togsim_RuntimeAttributeOp<string mnemonic, list<Trait> traits = []>
   let hasVerifier = 1;
 }
 
-def Togsim_RuntimeAttributeScalarOp : Togsim_RuntimeAttributeOp<"scalar",
+def Togsim_RuntimeAttributeValueOp : Togsim_RuntimeAttributeOp<"value",
     [MemoryEffects<[MemWrite<PyTorchSim_RuntimeAttribute>]>, AllTypesMatch<["value", "result"]>]> {
-  let summary = "A value the program reads from data and its TOG must know, recorded outside every loop.";
+  let summary = "A value the program reads from data and its TOG must know, recorded where it is read.";
   let description = [{
-    Records `value` as record `id` (of rank 0), read outside every loop, and yields it.
+    Records `value`, as the program has it here, as the element of record `id` (of `rank` dims) at `trips`: one per
+    dim, the trips the loops around it are at. Yields the value.
   }];
-  let arguments = (ins AnySignlessIntegerOrIndex:$value, I32Attr:$id, I32Attr:$rank);
-  let results = (outs AnySignlessIntegerOrIndex:$result);
-}
-
-def Togsim_RuntimeAttributeArrayOp : Togsim_RuntimeAttributeOp<"array",
-    [MemoryEffects<[MemWrite<PyTorchSim_RuntimeAttribute>]>]> {
-  let summary = "An array of values the program reads from data, recorded before the loop nest that reads them.";
-  let description = [{
-    Records, as record `id` (of `rank` dims), the elements `source[base + sum(t_d * strides_d)]`
-    for every trip `t` below `extents`, each dim of the record bounded by `capacity`.
-  }];
-  let arguments = (ins Arg<AnyMemRef, "", [MemRead]>:$source, Index:$base, Variadic<Index>:$extents,
-                       I32Attr:$id, I32Attr:$rank, DenseI64ArrayAttr:$strides, DenseI64ArrayAttr:$capacity);
-}
-
-def Togsim_RuntimeAttributeElementOp : Togsim_RuntimeAttributeOp<"element",
-    [MemoryEffects<[MemRead<PyTorchSim_RuntimeAttribute>]>, AllTypesMatch<["value", "result"]>]> {
-  let summary = "An element of an array record, where the loop reads it.";
-  let description = [{
-    Yields `value`, element `indices` (trips) of record `id`, an array record.
-  }];
-  let arguments = (ins AnySignlessIntegerOrIndex:$value, Variadic<Index>:$indices, I32Attr:$id, I32Attr:$rank);
+  let arguments = (ins AnySignlessIntegerOrIndex:$value, Variadic<Index>:$trips, I32Attr:$id, I32Attr:$rank);
   let results = (outs AnySignlessIntegerOrIndex:$result);
 }
 

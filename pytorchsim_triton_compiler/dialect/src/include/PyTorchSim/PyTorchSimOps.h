@@ -32,7 +32,7 @@ struct Semaphore : public mlir::SideEffects::Resource::Base<Semaphore> {
 struct InFlight : public mlir::SideEffects::Resource::Base<InFlight> {
   llvm::StringRef getName() const final { return "pytorchsim::InFlight"; }
 };
-/// What a runtime attribute record writes and its read point reads: the run's record of a value
+/// What a runtime attribute record writes and a gather or the TOG's read of it reads: the run's record of a value
 /// the TOG takes, not memory of the program.
 struct RuntimeAttribute : public mlir::SideEffects::Resource::Base<RuntimeAttribute> {
   llvm::StringRef getName() const final { return "pytorchsim::RuntimeAttribute"; }

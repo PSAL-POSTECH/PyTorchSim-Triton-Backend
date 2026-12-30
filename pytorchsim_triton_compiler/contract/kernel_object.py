@@ -7,7 +7,7 @@ from . import cp_model
 
 MANIFEST = "kernel.json"
 
-FORMAT = 18
+FORMAT = 19
 """The kernel.json format this compiler reads and writes: a manifest of another format is refused."""
 
 GATHER_POSITIONS = "gather_positions"
@@ -159,8 +159,8 @@ RUNTIME_ATTRIBUTE_DIR = "runtime_attribute"
 TOG's attributes read."""
 
 RUNTIME_ATTRIBUTE_WRITE = "pytorchsim_runtime_attribute_write"
-"""The wrapper's function a record is written by: (uint32 id, data, uint64 nbytes), data the record's
-sizes (rank i64) then its values row-major."""
+"""The wrapper's function a record is written by: (uint32 id, data, uint64 nbytes), data the trips
+a value is read at (rank i64) then the value (i64), or an index tile's sizes (rank i64) then its values row-major."""
 
 RUNTIME_ATTRIBUTE_TABLE_HASH = "pytorchsim_runtime_attribute_table_hash"
 """The wrapper's uint64 the record file's header states: the hash of the lowered module's attribute table."""

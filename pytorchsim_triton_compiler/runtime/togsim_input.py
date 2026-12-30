@@ -50,16 +50,16 @@ def _read_records(manifest, path):
 
 
 def _values(a, key, body):
-    """(sizes, values as int64) of one record of attribute `a` for `key`: its sizes, then as many
-    values of `elem_bits` as they hold -- for a G record, one trip's row."""
-    rank, bits = a["rank"], a.get("elem_bits", 64)
+    """(sizes, values as int64) of one record of index attribute `a` for `key`: its sizes, then one trip's row of
+    `elem_bits` entries."""
+    rank, bits = a["rank"], a["elem_bits"]
     if len(body) < 8 * rank:
         raise ko.ObjectError(f"key {key} attribute {a['id']}: {len(body)} bytes cannot hold its {rank} extents")
     extents = [int(e) for e in np.frombuffer(body[:8 * rank], dtype=np.int64)]
     if any(e < 0 for e in extents) or any(e > c for e, c in zip(extents, a["capacity"])):
         raise ko.ObjectError(f"key {key} attribute {a['id']} extents {extents} exceed its static capacity "
                              f"{a['capacity']}")
-    count = math.prod(extents[a["fill"]:] if a.get("fill") is not None else extents)
+    count = math.prod(extents[a["fill"]:])
     if len(body) != 8 * rank + count * bits // 8:
         raise ko.ObjectError(f"key {key} attribute {a['id']}: {len(body)} bytes, its extents {extents} of "
                              f"{bits}-bit values need {8 * rank + count * bits // 8}")
@@ -67,10 +67,33 @@ def _values(a, key, body):
     return extents, np.frombuffer(body[8 * rank:], dtype=dtype).astype(np.int64)
 
 
+def _place_values(a, key, bodies):
+    """(sizes, values) of value attribute `a` for `key`, whose records are each the trips a value was read at, then the
+    value: the array that holds each at its trips, as large as they reach, 0 where the run read none."""
+    rank = a["rank"]
+    if any(len(b) != 8 * (rank + 1) for b in bodies):
+        raise ko.ObjectError(f"key {key} attribute {a['id']}: a record of {sorted({len(b) for b in bodies})} bytes, "
+                             f"not {rank} trips and a value")
+    rows = np.frombuffer(b"".join(bodies), dtype=np.int64).reshape(-1, rank + 1)
+    trips = rows[:, :rank]
+    if (trips < 0).any():
+        raise ko.ObjectError(f"key {key} attribute {a['id']}: a trip below 0")
+    extents = [int(e) + 1 for e in trips.max(axis=0)]
+    at = np.zeros(len(rows), dtype=np.int64)
+    for k, e in enumerate(extents):
+        at = at * e + trips[:, k]
+    if len(np.unique(at)) != len(at):
+        raise ko.ObjectError(f"key {key} recorded attribute {a['id']} twice at one trip")
+    values = np.zeros(math.prod(extents), dtype=np.int64)
+    values[at] = rows[:, rank]
+    return extents, values
+
+
 def collect_records(manifest, runtime, workers):
     """The record files of `workers` under `runtime`, read and checked against manifest["runtime_attributes"]
     (magic, version, table hash, each record's sizes and size, the program markers), grouped per program key
-    and attribute, a G attribute's trip rows stacked; ObjectError on any mismatch. The files stay where they are."""
+    and attribute, a value put at its trips and an index attribute's trip rows stacked; ObjectError on any mismatch.
+    The files stay where they are."""
     got = manifest["runtime_attributes"]
     by_id = {a["id"]: a for a in got["attributes"]}
     keys, grouped, nbytes = set(), {}, 0
@@ -98,18 +121,17 @@ def collect_records(manifest, runtime, workers):
     files = {}
     for (key, i), bodies in sorted(grouped.items()):
         a = by_id[i]
+        if a["fill"] is None:
+            files[key, i] = _place_values(a, key, bodies)
+            continue
         parsed = [_values(a, key, b) for b in bodies]
         extents = parsed[0][0]
-        if a.get("fill") is None:
-            if len(parsed) != 1:
-                raise ko.ObjectError(f"key {key} recorded attribute {i} {len(parsed)} times")
-        else:
-            if any(e != extents for e, _ in parsed):
-                raise ko.ObjectError(f"key {key} attribute {i}: its records' extents differ, "
-                                     f"{sorted({tuple(e) for e, _ in parsed})}")
-            if len(parsed) != math.prod(extents[:a["fill"]]):
-                raise ko.ObjectError(f"key {key} attribute {i} filled {len(parsed)} of "
-                                     f"{math.prod(extents[:a['fill']])} trip rows")
+        if any(e != extents for e, _ in parsed):
+            raise ko.ObjectError(f"key {key} attribute {i}: its records' extents differ, "
+                                 f"{sorted({tuple(e) for e, _ in parsed})}")
+        if len(parsed) != math.prod(extents[:a["fill"]]):
+            raise ko.ObjectError(f"key {key} attribute {i} filled {len(parsed)} of "
+                                 f"{math.prod(extents[:a['fill']])} trip rows")
         files[key, i] = (extents, np.concatenate([v for _, v in parsed]).astype(np.int64))
     return Records(files, keys, nbytes)
 

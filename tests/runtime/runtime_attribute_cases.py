@@ -16,7 +16,7 @@ HASH = 0x0123456789ABCDEF
 PROGRAM = ko.RUNTIME_ATTRIBUTE_PROGRAM_ID
 MANIFEST = {"runtime_attributes": {"table_hash": HASH, "attributes": [
     {"id": 0, "rank": 0, "capacity": [], "fill": None, "elem_bits": 64},
-    {"id": 1, "rank": 1, "capacity": [4], "fill": None, "elem_bits": 64},
+    {"id": 1, "rank": 1, "capacity": [], "fill": None, "elem_bits": 64},
     {"id": 2, "rank": 2, "capacity": [2, 3], "fill": 1, "elem_bits": 32}]}}
 
 
@@ -69,15 +69,16 @@ def _attr(out, name):
     return list(np.frombuffer(b[:16], np.uint32)), list(np.frombuffer(b[16:], np.int64))
 
 
-S7, A7 = (0, _body([], [42])), (1, _body([3], [5, 6, 7]))
+S7, A7 = (0, _body([], [42])), [(1, _body([0], [5])), (1, _body([2], [7]))]
 G7 = [(2, _body([2, 3], [1, 2, 3], 32)), (2, _body([2, 3], [4, 5, 6], 32))]
 
 
 def records_are_one_file_per_key_and_id(out):
-    """Breaks if a record moves out of attr_<key>_<id>.bin, its header, its sizes or its values, a G
-    record's trips stop stacking in file order, programs.bin stops naming the marked keys, or a worker's
-    record file is left beside them (TOGSim refuses any other file there)."""
-    keys = _convert(out, _file(_program(7, S7, A7, *G7)), _file(_program(9, (1, _body([0], [])))))
+    """Breaks if a record moves out of attr_<key>_<id>.bin, its header, its sizes or its values, a
+    value leaves the trip it was read at (none at trip 1: 0), a G record's trips stop stacking in file order,
+    programs.bin stops naming the marked keys, or a worker's record file is left beside them (TOGSim refuses any
+    other file there)."""
+    keys = _convert(out, _file(_program(7, S7, *A7, *G7)), _file(_program(9, (1, _body([0], [8])))))
     assert keys == [7, 9]
     d = os.path.join(out, ko.RUNTIME_ATTRIBUTE_DIR)
     assert sorted(os.listdir(d)) == ["attr_7_0.bin", "attr_7_1.bin", "attr_7_2.bin", "attr_9_1.bin",
@@ -86,14 +87,8 @@ def records_are_one_file_per_key_and_id(out):
     assert list(np.frombuffer(b[:8], np.uint32)) == [0x50415354, 0x20500]
     assert list(np.frombuffer(b[8:], np.uint64)) == [2, 7, 9]
     assert _attr(out, "attr_7_0.bin") == ([0x41525354, 0x20500, 0, 0], [7, 42])
-    assert _attr(out, "attr_7_1.bin") == ([0x41525354, 0x20500, 1, 1], [7, 3, 5, 6, 7])
+    assert _attr(out, "attr_7_1.bin") == ([0x41525354, 0x20500, 1, 1], [7, 3, 5, 0, 7])
     assert _attr(out, "attr_7_2.bin") == ([0x41525354, 0x20500, 2, 2], [7, 2, 3, 1, 2, 3, 4, 5, 6])
-
-
-def an_array_of_no_trips_is_present_and_empty(out):
-    """Breaks if a record of size 0 is dropped: 0 trips is not a missing record."""
-    _convert(out, _file(_program(0, (1, _body([0], [])))))
-    assert _attr(out, "attr_0_1.bin")[1] == [0, 0]
 
 
 def a_header_of_another_magic_version_or_table_is_refused(out):
@@ -108,22 +103,22 @@ def an_unknown_id_is_refused(out):
 
 def bytes_that_do_not_follow_the_sizes_are_refused(out):
     """Breaks if a record whose byte count is not its rank's sizes and the values they hold, at the
-    attribute's element width, is read: S of 16 bytes, A of 3 sizes holding 2, G of a short row."""
+    attribute's element width, is read: a value of 16 bytes at rank 0, one of a trip and no value, a short row."""
     got = [_refused(out, _file(_program(0, rec))) for rec in (
-        (0, bytes(16)), (1, _body([3], [5, 6])), (2, _body([1, 3], [1, 2], 32)), (1, b""))]
-    assert "16 bytes, its extents [] of 64-bit values need 8" in got[0], got[0]
-    assert "its extents [3] of 64-bit values need 32" in got[1], got[1]
+        (0, bytes(16)), (1, bytes(8)), (2, _body([1, 3], [1, 2], 32)), (2, b""))]
+    assert "a record of [16] bytes, not 0 trips and a value" in got[0], got[0]
+    assert "a record of [8] bytes, not 1 trips and a value" in got[1], got[1]
     assert "its extents [1, 3] of 32-bit values need 28" in got[2], got[2]
-    assert "cannot hold its 1 extents" in got[3], got[3]
+    assert "cannot hold its 2 extents" in got[3], got[3]
 
 
-def two_records_of_one_s_or_a_id_are_refused(out):
-    assert "recorded attribute 0 2 times" in _refused(out, _file(_program(3, S7, S7)))
-    assert "recorded attribute 1 2 times" in _refused(out, _file(_program(3, A7, A7)))
+def two_records_at_one_trip_are_refused(out):
+    assert "recorded attribute 0 twice at one trip" in _refused(out, _file(_program(3, S7, S7)))
+    assert "recorded attribute 1 twice at one trip" in _refused(out, _file(_program(3, *A7, A7[1])))
 
 
 def sizes_past_capacity_are_refused(out):
-    assert "exceed its static capacity [4]" in _refused(out, _file(_program(0, (1, _body([5], range(5))))))
+    assert "exceed its static capacity [2, 3]" in _refused(out, _file(_program(0, (2, _body([3, 3], [1, 2, 3], 32)))))
 
 
 def snapshot_records_of_other_sizes_are_refused(out):
@@ -168,13 +163,14 @@ extern uint64_t pytorchsim_runtime_attribute_key;
 void pytorchsim_runtime_attribute_write(uint32_t id, const void *data, uint64_t nbytes);
 void pytorchsim_runtime_attribute_close(void);
 int main(int argc, char **argv) {
-  int64_t s[1] = {42}, a[4] = {3, 5, 6, 7};
+  int64_t s[1] = {42}, a[4] = {0, 5, 2, 7};
   struct { int64_t e[2]; int32_t v[3]; } g = {{2, 3}, {1, 2, 3}};
   pytorchsim_runtime_attribute_open(argv[1]);
   pytorchsim_runtime_attribute_key = 7;
   pytorchsim_runtime_attribute_write(0xffffffffu, 0, 0);
   pytorchsim_runtime_attribute_write(0, s, 8);
-  pytorchsim_runtime_attribute_write(1, a, 32);
+  pytorchsim_runtime_attribute_write(1, a, 16);
+  pytorchsim_runtime_attribute_write(1, a + 2, 16);
   pytorchsim_runtime_attribute_write(2, &g, 28);
   g.v[0] = 4; g.v[1] = 5; g.v[2] = 6;
   pytorchsim_runtime_attribute_write(2, &g, 28);
@@ -202,7 +198,7 @@ def the_c_runtime_writes_what_the_conversion_reads(out):
     os.makedirs(os.path.join(out, ko.RUNTIME_ATTRIBUTE_DIR))
     path = os.path.join(out, ko.record_file(0))
     subprocess.run([exe, path], check=True)
-    assert open(path, "rb").read() == _file(_program(7, S7, A7, *G7))
+    assert open(path, "rb").read() == _file(_program(7, S7, *A7, *G7))
     assert _prepared(MANIFEST, out, [0]) == [7]
     assert _attr(out, "attr_7_2.bin")[1] == [7, 2, 3, 1, 2, 3, 4, 5, 6]
 
@@ -267,9 +263,8 @@ def a_missing_record_names_the_program_as_togsim_does(out):
         (p.returncode, p.stderr)
 
 
-CASES = [records_are_one_file_per_key_and_id, an_array_of_no_trips_is_present_and_empty,
-         a_header_of_another_magic_version_or_table_is_refused, an_unknown_id_is_refused,
-         bytes_that_do_not_follow_the_sizes_are_refused, two_records_of_one_s_or_a_id_are_refused,
+CASES = [records_are_one_file_per_key_and_id, a_header_of_another_magic_version_or_table_is_refused,
+         an_unknown_id_is_refused, bytes_that_do_not_follow_the_sizes_are_refused, two_records_at_one_trip_are_refused,
          sizes_past_capacity_are_refused, snapshot_records_of_other_sizes_are_refused,
          an_unfilled_snapshot_is_refused, a_record_with_no_program_marker_is_refused,
          a_second_program_marker_is_refused, a_missing_or_unopened_worker_file_is_refused,

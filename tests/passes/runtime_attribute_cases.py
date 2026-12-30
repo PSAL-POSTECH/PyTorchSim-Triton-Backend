@@ -52,7 +52,7 @@ def _loop_body(ub="%c4"):
             f"    {_mvin('%x', 'memref<4096xf32>', '%oi', '%t', 'memref<16xf32, 1>', 1)}\n  }}")
 
 
-FORM = dict(zip(mark.RECORDS, "SARG"))
+FORM = {mark.VALUE: "V", mark.INDEX: "G"}
 
 
 def _recs(m):
@@ -62,80 +62,44 @@ def _recs(m):
 def _refused(body, args=None):
     m = _module(body, **({"args": args} if args else {}))
     try:
-        mark.run(m, grid=(4,))
+        mark.run(m)
     except Refused as e:
         assert e.reason is Reason.RUNTIME_ATTRIBUTE, e.reason
         return str(e)
     return "no refusal"
 
 
-def a_read_reaching_an_address_outside_loops_is_one_scalar_record():
-    """Breaks if the read feeding a DMA address is not recorded as S where it is read, or the address
-    stops resting on what S yields (the TOG would read the static 0)."""
-    m = _module(_scalar_body())
-    mark.run(m, grid=(4,))
-    assert _recs(m) == [("S", 0, 0)], _recs(m)
-    s = mark.records(m)[0]
-    assert any(u.owner.name == "arith.muli" for u in s.results[0].uses)
+def a_read_reaching_an_address_is_recorded_where_it_is_read():
+    """Breaks if the read feeding a DMA address is not recorded where it is read, at the trip of the loop around it, or
+    the address stops resting on what the record yields (the TOG would read the static 0)."""
+    for body, rank, around in ((_scalar_body(), 0, "func.func"), (_loop_body(), 1, "scf.for")):
+        m = _module(body)
+        mark.run(m)
+        assert _recs(m) == [("V", 0, rank)], _recs(m)
+        s = mark.records(m)[0]
+        assert s.parent.name == around and len(list(s.opview.trips)) == rank, m
+        assert any(u.owner.name == "arith.muli" for u in s.results[0].uses)
 
 
 def a_function_no_read_reaches_is_left_as_it_was():
     """Breaks if marking touches a kernel whose TOG reads no data: its 3-target-specific.mlir would move."""
     m = _module(_scalar_body(feeds=False))
     before = str(m)
-    mark.run(m, grid=(4,))
+    mark.run(m)
     assert str(m) == before
 
 
-def an_in_loop_read_is_an_array_record_before_its_loop_and_a_read_at_it():
-    """Breaks if an in-loop read is not one A before the loop (stride 1, the loop's 4 trips as capacity)
-    and R at the read indexed by the trip."""
-    m = _module(_loop_body())
-    mark.run(m, grid=(4,))
-    assert _recs(m) == [("A", 0, 1), ("R", 0, 1)], _recs(m)
-    a, r = mark.records(m)
-    assert list(a.opview.strides) == [1] and list(a.opview.capacity) == [4], (a.opview.strides, a.opview.capacity)
-    assert a.parent.name == "func.func" and r.parent.name == "scf.for"
-
-
-def a_data_trip_count_takes_its_capacity_from_the_tensor():
-    """Breaks if a loop bound read from data leaves the array record with no static capacity: the
-    32 elements of the table its stride 1 reaches."""
-    m = _module(f"  {_mvin('%ids', 'memref<32xi32>', '%p', '%buf', 'memref<i32, 1>', 0)}\n"
-                f"  %n = memref.load %buf[] : memref<i32, 1>\n  %ni = arith.index_cast %n : i32 to index\n"
-                f"  %u = memref.alloc() : memref<i32, 1>\n"
-                + _loop_body("%ni").replace("%buf", "%u"))
-    mark.run(m, grid=(4,))
-    assert _recs(m) == [("S", 0, 0), ("A", 1, 1), ("R", 1, 1)], _recs(m)
-    assert list(mark.records(m)[1].opview.capacity) == [32]
-
-
-def a_large_launch_of_records_is_not_refused():
-    """Breaks if marking refuses a launch by the size of its records: 65536 programs of a 4096-trip
-    array record write 2 GiB of records, which the wrapper streams to its record file."""
-    m = _module("  %c4096 = arith.constant 4096 : index\n" + _loop_body("%c4096"))
-    mark.run(m, grid=(1 << 16,))
-    assert _recs(m) == [("A", 0, 1), ("R", 0, 1)], _recs(m)
-    assert list(mark.records(m)[0].opview.capacity) == [4096]
-
-
-def an_array_with_no_static_capacity_is_left_unrecorded():
-    """Breaks if a record whose trip count is data and whose table has no static size is recorded (its
-    row could not be sized) or stops lower (the ELF needs no record); only the TOG is refused."""
+def a_read_in_a_loop_of_no_static_trip_count_is_recorded():
+    """Breaks if a read whose loop runs as often as the data says, over a table of no static size, takes no record."""
     m = _module(
         f"  {_mvin('%ids', 'memref<?xi32>', '%p', '%buf', 'memref<i32, 1>', 0)}\n"
         "  %n = memref.load %buf[] : memref<i32, 1>\n  %ni = arith.index_cast %n : i32 to index\n"
         "  %u = memref.alloc() : memref<i32, 1>\n"
         + _loop_body("%ni").replace("%buf", "%u").replace("memref<32xi32>", "memref<?xi32>"),
         args="%ids: memref<?xi32>, %x: memref<4096xf32>, %pid: i32")
-    mark.run(m, grid=(4,))
-    assert not any(r[0] == "A" for r in _recs(m)), _recs(m)
-    try:
-        mark.refuse_unrecorded(m)
-    except Refused as e:
-        assert e.reason is Reason.RUNTIME_ATTRIBUTE and "no static capacity on dim 0" in str(e), str(e)
-    else:
-        raise AssertionError("no refusal at tog")
+    mark.run(m)
+    mark.refuse_unrecorded(m)
+    assert _recs(m) == [("V", 0, 0), ("V", 1, 1)], _recs(m)
 
 
 def a_value_that_a_while_reads_anew_is_left_unrecorded():
@@ -151,7 +115,7 @@ def a_value_that_a_while_reads_anew_is_left_unrecorded():
         f"    %g = scf.if %up -> (f32) {{\n      {load}\n      %h = memref.load %fb[] : memref<f32, 1>\n"
         "      scf.yield %h : f32\n    } else {\n      scf.yield %f : f32\n    }\n"
         "    %n = arith.addi %i, %c1 : index\n    scf.yield %n, %g : index, f32\n  }")
-    mark.run(m, grid=(4,))
+    mark.run(m)
     assert not _recs(m), _recs(m)
     try:
         mark.refuse_unrecorded(m)
@@ -161,32 +125,27 @@ def a_value_that_a_while_reads_anew_is_left_unrecorded():
         raise AssertionError("no refusal at tog")
 
 
-def a_chased_pointer_is_refused():
-    """Breaks if an address resting on what an earlier trip read is recorded: no record of the run
-    states where the next trip goes before the program has read it."""
-    got = _refused(
-        "  %h = arith.index_cast %pid : i32 to index\n"
-        "  %r = scf.for %j = %c0 to %c4 step %c1 iter_args(%cur = %h) -> (index) {\n"
-        f"    {_mvin('%ids', 'memref<32xi32>', '%cur', '%buf', 'memref<i32, 1>', 0)}\n"
-        "    %e = memref.load %buf[] : memref<i32, 1>\n    %ei = arith.index_cast %e : i32 to index\n"
-        f"    {_mvin('%x', 'memref<4096xf32>', '%ei', '%t', 'memref<16xf32, 1>', 1)}\n"
-        "    scf.yield %ei : index\n  }")
-    assert "pointer chasing" in got, got
-
-
-def a_two_level_read_in_one_trip_is_refused():
-    """Breaks if `remap[bt[j]]` is recorded as one array: its second level depends on the first in the
-    same trip."""
-    got = _refused(
-        "  %v = memref.alloc() : memref<i32, 1>\n"
-        "  scf.for %j = %c0 to %c4 step %c1 {\n"
-        f"    {_mvin('%ids', 'memref<32xi32>', '%j', '%buf', 'memref<i32, 1>', 0)}\n"
-        "    %e = memref.load %buf[] : memref<i32, 1>\n    %ei = arith.index_cast %e : i32 to index\n"
-        f"    {_mvin('%rm', 'memref<32xi32>', '%ei', '%v', 'memref<i32, 1>', 2)}\n"
-        "    %f = memref.load %v[] : memref<i32, 1>\n    %fi = arith.index_cast %f : i32 to index\n"
-        f"    {_mvin('%x', 'memref<4096xf32>', '%fi', '%t', 'memref<16xf32, 1>', 1)}\n  }}",
-        args="%ids: memref<32xi32>, %x: memref<4096xf32>, %rm: memref<32xi32>, %pid: i32")
-    assert "two-level indirection" in got, got
+def a_read_at_an_address_read_before_is_recorded():
+    """Breaks if a read whose own address rests on data -- on what the trip before read, or on another read of the same
+    trip -- takes no record: the program records what it read, wherever that was."""
+    for reads, body, args in (
+            (1, "  %h = arith.index_cast %pid : i32 to index\n"
+                "  %r = scf.for %j = %c0 to %c4 step %c1 iter_args(%cur = %h) -> (index) {\n"
+                f"    {_mvin('%ids', 'memref<32xi32>', '%cur', '%buf', 'memref<i32, 1>', 0)}\n"
+                "    %e = memref.load %buf[] : memref<i32, 1>\n    %ei = arith.index_cast %e : i32 to index\n"
+                f"    {_mvin('%x', 'memref<4096xf32>', '%ei', '%t', 'memref<16xf32, 1>', 1)}\n"
+                "    scf.yield %ei : index\n  }", "%ids: memref<32xi32>, %x: memref<4096xf32>, %pid: i32"),
+            (2, "  %v = memref.alloc() : memref<i32, 1>\n"
+                "  scf.for %j = %c0 to %c4 step %c1 {\n"
+                f"    {_mvin('%ids', 'memref<32xi32>', '%j', '%buf', 'memref<i32, 1>', 0)}\n"
+                "    %e = memref.load %buf[] : memref<i32, 1>\n    %ei = arith.index_cast %e : i32 to index\n"
+                f"    {_mvin('%rm', 'memref<32xi32>', '%ei', '%v', 'memref<i32, 1>', 2)}\n"
+                "    %f = memref.load %v[] : memref<i32, 1>\n    %fi = arith.index_cast %f : i32 to index\n"
+                f"    {_mvin('%x', 'memref<4096xf32>', '%fi', '%t', 'memref<16xf32, 1>', 1)}\n  }}",
+             "%ids: memref<32xi32>, %x: memref<4096xf32>, %rm: memref<32xi32>, %pid: i32")):
+        m = _module(body, args=args)
+        mark.run(m)
+        assert _recs(m) == [("V", k, 1) for k in range(reads)], _recs(m)
 
 
 def a_float_offset_is_refused():
@@ -213,8 +172,8 @@ def a_compute_loop_whose_trip_count_is_data_is_replayed():
     m = _module(f"  {_mvin('%ids', 'memref<32xi32>', '%p', '%buf', 'memref<i32, 1>', 0)}\n"
                 "  %n = memref.load %buf[] : memref<i32, 1>\n  %ni = arith.index_cast %n : i32 to index\n"
                 "  scf.for %j = %c0 to %ni step %c1 {\n    %z = arith.addi %j, %c1 : index\n  }")
-    mark.run(m, grid=(4,))
-    assert _recs(m) == [("S", 0, 0)], _recs(m)
+    mark.run(m)
+    assert _recs(m) == [("V", 0, 0)], _recs(m)
     b = _cut(m)
     assert [n.op.operation.name for n in b.loop_nodes] == ["scf.for"], b.loop_nodes
     inner = [c for c in b.compute_nodes if c.operations[0].operation.parent.name == "scf.for"]
@@ -233,8 +192,8 @@ def a_branch_on_a_float_read_records_its_condition():
                 f"  {_mvin('%x', 'memref<4096xf32>', '%p', '%fb', 'memref<f32, 1>', 1)}\n"
                 + _branch("  %f = memref.load %fb[] : memref<f32, 1>\n  %z = arith.constant 0.0 : f32\n"
                           "  %c = arith.cmpf ogt, %f, %z : f32"))
-    mark.run(m, grid=(4,))
-    assert _recs(m) == [("S", 0, 0)], _recs(m)
+    mark.run(m)
+    assert _recs(m) == [("V", 0, 0)], _recs(m)
     rec = mark.records(m)[0]
     assert rec.operands[0].owner.name == "arith.cmpf" and list(ir.DenseI64ArrayAttr(rec.attributes[mark.SOURCES])) == [1]
     assert any(u.owner.name == "scf.if" for u in rec.results[0].uses)
@@ -244,7 +203,7 @@ def a_compute_only_branch_cuts_a_compute_node_per_arm():
     """Breaks if a branch whose arms only compute is folded into the compute node around it: the TOG must
     hold it, each arm its own compute node, so that it picks the arm a program runs (here by its id)."""
     m = _module(_branch("  %c = arith.cmpi eq, %pid, %c16 : i32"))
-    mark.run(m, grid=(4,))
+    mark.run(m)
     b = _cut(m)
     assert [n.op.operation.name for n in b.branch_nodes] == ["scf.if"], b.branch_nodes
     arms = [[o.operation.name for o in c.operations] for c in b.compute_nodes]
@@ -252,7 +211,7 @@ def a_compute_only_branch_cuts_a_compute_node_per_arm():
 
 
 def a_record_names_the_arguments_it_is_read_from():
-    """Breaks if a record does not state the function arguments its value comes from (S, A and R read
+    """Breaks if a record does not state the function arguments its value comes from (each reads
     %ids, argument 0; a buffer copied from one %ids filled reads it too): a run on other values there
     records another routing than the launch's."""
     got = []
@@ -261,57 +220,42 @@ def a_record_names_the_arguments_it_is_read_from():
                                         "  memref.copy %buf, %cp : memref<i32, 1> to memref<i32, 1>\n"
                                         "  %e = memref.load %cp[]")):
         m = _module(body)
-        mark.run(m, grid=(4,))
+        mark.run(m)
         got.append([(FORM[o.name], list(ir.DenseI64ArrayAttr(o.attributes[mark.SOURCES])))
                     for o in mark.records(m)])
-    assert got == [[("S", [0])], [("A", [0]), ("R", [0])], [("S", [0])]], got
+    assert got == [[("V", [0])]] * 3, got
 
 
 def _calls(m):
     return [o for o in walk(m.operation) if o.name == "func.call"]
 
 
-def a_scalar_record_lowers_to_one_write_from_a_stack_temporary():
-    """Breaks if the ELF lowering leaves a record, writes S from anything but an entry-block stack
-    temporary of 8 bytes, or states a table with a row's layout or without its hash."""
-    from pytorchsim_triton_compiler.contract import kernel_object as ko
-    m = _module(_scalar_body())
-    mark.run(m, grid=(4,))
-    with ir.Location.unknown():
-        lower.run(m)
-    assert not mark.records(m)
-    calls = _calls(m)
-    assert len(calls) == 1 and ir.FlatSymbolRefAttr(calls[0].attributes["callee"]).value == ko.RUNTIME_ATTRIBUTE_WRITE
-    assert ir.IntegerAttr(calls[0].operands[2].owner.attributes["value"]).value == 8
-    alloca = [o for o in walk(m.operation) if o.name == "memref.alloca"]
-    assert len(alloca) == 1 and alloca[0].parent.name == "func.func", alloca
+def a_value_record_lowers_to_one_write_where_it_is_read():
+    """Breaks if the ELF lowering leaves a record, writes a value elsewhere than where it is read, from anything but an
+    entry-block stack temporary, or in other bytes than its trips and itself, or states a table without its hash."""
     import json
-    table = json.loads(ir.StringAttr(m.operation.attributes[lowering.TABLE]).value)
-    attributes = [{"id": 0, "rank": 0, "capacity": [], "fill": None, "elem_bits": 64, "sources": [0]}]
-    assert table == {"table_hash": mark.table_hash(attributes), "attributes": attributes}, table
-
-
-def an_array_record_writes_its_sizes_and_values_from_the_staging_buffer():
-    """Breaks if A stops writing from the one staging buffer, sized for its rank and capacity of i64,
-    or writes a byte count that does not follow its sizes."""
-    m = _module(_loop_body())
-    mark.run(m, grid=(4,))
-    with ir.Location.unknown():
-        lower.run(m)
-    calls = _calls(m)
-    assert len(calls) == 1 and calls[0].parent.name == "func.func", calls
-    g = [o for o in walk(m.operation) if o.name == "memref.global"]
-    assert len(g) == 1 and ir.StringAttr(g[0].attributes["sym_name"]).value == lowering.STAGING
-    assert ir.MemRefType(ir.TypeAttr(g[0].attributes["type"]).value).shape == [8 * (1 + 4)]
-    assert calls[0].operands[2].owner.name == "arith.index_cast", calls[0].operands[2].owner
+    from pytorchsim_triton_compiler.contract import kernel_object as ko
+    for body, rank, around in ((_scalar_body(), 0, "func.func"), (_loop_body(), 1, "scf.for")):
+        m = _module(body)
+        mark.run(m)
+        with ir.Location.unknown():
+            lower.run(m)
+        assert not mark.records(m)
+        calls = _calls(m)
+        assert len(calls) == 1 and calls[0].parent.name == around, m
+        assert ir.FlatSymbolRefAttr(calls[0].attributes["callee"]).value == ko.RUNTIME_ATTRIBUTE_WRITE
+        assert ir.IntegerAttr(calls[0].operands[2].owner.attributes["value"]).value == 8 * (rank + 1)
+        alloca = [o for o in walk(m.operation) if o.name == "memref.alloca"]
+        assert len(alloca) == 1 and alloca[0].parent.name == "func.func", alloca
+        table = json.loads(ir.StringAttr(m.operation.attributes[lowering.TABLE]).value)
+        attributes = [{"id": 0, "rank": rank, "capacity": [], "fill": None, "elem_bits": 64, "sources": [0]}]
+        assert table == {"table_hash": mark.table_hash(attributes), "attributes": attributes}, table
 
 
 def a_snapshot_record_is_one_trip_row():
     """Breaks if a G record is sized for more than its sizes and one trip's row of its element width:
     a 2-trip snapshot of 8 i32 entries writes 2 sizes and 32 bytes."""
     assert lowering.record_bytes({"rank": 2, "capacity": [2, 8], "fill": 1, "elem_bits": 32}) == 16 + 32
-    assert lowering.record_bytes({"rank": 1, "capacity": [3], "fill": None, "elem_bits": 64}) == 8 + 24
-    assert lowering.record_bytes({"rank": 0, "capacity": [], "fill": None, "elem_bits": 64}) == 8
 
 
 def _record(i, bounds=""):
@@ -359,7 +303,7 @@ def the_timed_binary_erases_every_record():
     TOG never states."""
     m = _module(_loop_body())
     before = str(m)
-    mark.run(m, grid=(4,))
+    mark.run(m)
     with ir.Location.unknown():
         lower.run(m, timing=True)
     assert str(m) == before
@@ -430,16 +374,13 @@ def a_while_is_read_off_its_interfaces():
     assert pytorchsim.terminator_controls(ops["scf.yield"]) == [] and pytorchsim.terminator_controls(cmp) is None
 
 
-CASES = [a_read_reaching_an_address_outside_loops_is_one_scalar_record,
+CASES = [a_read_reaching_an_address_is_recorded_where_it_is_read,
          a_function_no_read_reaches_is_left_as_it_was,
-         an_in_loop_read_is_an_array_record_before_its_loop_and_a_read_at_it,
-         a_data_trip_count_takes_its_capacity_from_the_tensor,
-         a_large_launch_of_records_is_not_refused,
-         an_array_with_no_static_capacity_is_left_unrecorded, a_value_that_a_while_reads_anew_is_left_unrecorded,
-         a_chased_pointer_is_refused, a_two_level_read_in_one_trip_is_refused, a_float_offset_is_refused,
+         a_read_in_a_loop_of_no_static_trip_count_is_recorded, a_value_that_a_while_reads_anew_is_left_unrecorded,
+         a_read_at_an_address_read_before_is_recorded, a_float_offset_is_refused,
          a_compute_loop_whose_trip_count_is_data_is_replayed, a_branch_on_a_float_read_records_its_condition,
-         a_compute_only_branch_cuts_a_compute_node_per_arm, a_scalar_record_lowers_to_one_write_from_a_stack_temporary,
-         an_array_record_writes_its_sizes_and_values_from_the_staging_buffer, a_snapshot_record_is_one_trip_row,
+         a_compute_only_branch_cuts_a_compute_node_per_arm, a_value_record_lowers_to_one_write_where_it_is_read,
+         a_snapshot_record_is_one_trip_row,
          a_record_names_the_arguments_it_is_read_from, a_gather_pairs_with_the_last_record_of_its_id_before_it,
          a_gather_whose_record_does_not_precede_it_is_refused, the_timed_binary_erases_every_record,
          the_skeleton_keeps_an_iter_arg_a_dma_address_runs_by,
