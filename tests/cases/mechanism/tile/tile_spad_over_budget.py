@@ -1,5 +1,5 @@
 """x*y*z over 16 rows of 65536 f32: three 262144-byte tiles per lane against a 524288 budget, so the
-binary refuses with a SpadOverflow and failure.json keeps usage and budget (tests/runtime/failure_cases).
+scheduler refuses with a SpadOverflow and failure.json keeps usage and budget (tests/runtime/failure_cases).
 Breaks if the refusal stops being a SpadOverflow, or if the tile stops riding one row per lane."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
@@ -48,7 +48,7 @@ SPEC = KernelSpec(
           Arg("o", OUT, "float32", (M, N))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
     expect="blocked",
-    expect_stop=Stop("codegen", Reason.SPAD_OVERFLOW),
+    expect_stop=Stop("target-specific", Reason.SPAD_OVERFLOW),
     expect_why="three 262144-byte/lane tiles against a double-buffer budget of "
                "half the scratchpad: the tile is bigger than the machine, and "
                "the refusal leaves its usage and budget in failure.json for the "

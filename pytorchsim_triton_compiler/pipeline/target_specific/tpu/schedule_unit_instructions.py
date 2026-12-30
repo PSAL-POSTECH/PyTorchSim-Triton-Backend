@@ -15,7 +15,7 @@ import mlir.ir as ir  # noqa: E402
 from ....dialect.pytorchsim import LaneIdOp, effects_list  # noqa: E402
 from ....support.carried_buffers import get_reaching_values  # noqa: E402
 from ....support.ir_utils import (  # noqa: E402
-    const_index, const_int, linear as _linear, loop_bounds, producer, trip_count, walk)
+    const_index, const_int, funcs, linear as _linear, loop_bounds, producer, trip_count, walk)
 from ....support.matmul import KEPT_APART  # noqa: E402
 from ....support.passes import pass_name  # noqa: E402
 from .pack import PACK_OP  # noqa: E402
@@ -50,6 +50,7 @@ def schedule(module, subtarget, report=None, **opts):
     (generic_sched.run). `report`: a dict the scheduler's model of the run is appended to under "models" (None: not
     kept)."""
     from . import generic_sched
+    _refuse_overfull(module, subtarget)
     _reasons_to_functions(module)
     _open_single_trips(module)
     for block in _driving_blocks(module):
@@ -64,6 +65,18 @@ def schedule(module, subtarget, report=None, **opts):
         _merge_repeats(block)
     generic_sched.run(module, subtarget, {"models": []} if report is None else report, **opts)
     return module
+
+
+def _refuse_overfull(module, subtarget):
+    """Refuse a kernel whose buffers do not fit the scratchpad in program order: the scheduler holds an order to what
+    program order takes, not to less, and scheduling and generating the code of a tile too big takes minutes."""
+    from ....contract.stage_error import SpadOverflow
+    from .pipeline_loops import get_scratchpad_usage
+    for func in funcs(module):
+        usage, budget = get_scratchpad_usage(func, subtarget)
+        if usage > budget:
+            raise SpadOverflow("target-specific", f"scratchpad overflow: the kernel's tiles take {usage} bytes/lane, "
+                               f"over the {budget} it may. Shrink the tile.", usage=usage, budget=budget)
 
 
 def _is_vcix(op):
