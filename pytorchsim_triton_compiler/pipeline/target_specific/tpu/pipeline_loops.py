@@ -268,16 +268,18 @@ def _get_next_semaphore(func):
 
 class _RotatingBuffer:
     """What a pipelined loop's trips load the tiles of `loads` ({load: tile}) into: `count` sets of their buffers and
-    semaphores (`sets`, each {what the loop's ops name: the set's}, made before `loop`), which the loop carries and
-    each trip hands on moved up by one. The first set is the tiles themselves when `keep`; the other semaphores are
-    numbered from `number`."""
+    semaphores (`sets`, each {what the loop's ops name: the set's}), which `loop` carries and each trip hands on moved
+    up by one. Each buffer and view is made beside the tile's own, ahead of `first`, the op the first loads start
+    before. The first set is the tiles themselves when `keep`; the other semaphores are numbered from `number`."""
 
-    def __init__(self, func, loads, count, loop, keep, number):
+    def __init__(self, func, loads, count, loop, keep, number, first=None):
         from mlir.ir import InsertionPoint
-        inside = walk(loop)
+        inside, first = walk(loop), first or loop
+        behind = [o.operation for o in first.block.operations]
+        behind = behind[behind.index(first):]
         for tile in loads.values():
-            if op_of(tile.owner) in inside:
-                op_of(tile.owner).move_before(loop)
+            if op_of(tile.owner) in inside or op_of(tile.owner) in behind:
+                op_of(tile.owner).move_before(first)
         semaphores = list(dict.fromkeys(o.opview.semaphore for o in loads))
         self.carried, self.views = [*loads.values(), *semaphores], []
         for tile in loads.values():
@@ -285,9 +287,8 @@ class _RotatingBuffer:
         self.sets = [{v: v for v in self.carried + [r for o in self.views for r in o.results]}] if keep else []
         while len(self.sets) < count:
             own = {}
-            clone_ops([op_of(t.owner) for t in loads.values()], own, InsertionPoint(op_of(self.carried[0].owner)))
-            for view in self.views:
-                clone_ops([view], own, InsertionPoint(view))
+            for made in [op_of(t.owner) for t in loads.values()] + self.views:
+                clone_ops([made], own, InsertionPoint(made))
             with InsertionPoint.at_block_begin(func.regions[0].blocks[0]):
                 own.update((v, _build_constant(v.type, number + k)) for k, v in enumerate(semaphores))
             number += len(semaphores)
@@ -375,17 +376,18 @@ def _pipeline_loop(func, loop, subtarget):
     if level < 2:
         return
     _name_semaphores(body, loads)
-    buffers = _RotatingBuffer(func, loads, level, loop, keep, _get_next_semaphore(func))
     allocs = [op_of(t.owner) for t in tiles]
     rest = [o for o in body if o not in loads and o not in waits and o not in allocs]
     ty, ahead, end = loop.operands[0].type, level - 1, start + trips * step
-    iv, ip, early = loop.regions[0].blocks[0].arguments[0], InsertionPoint(loop), starts
+    iv, start_op, early = loop.regions[0].blocks[0].arguments[0], loop, starts
     if first is not None:
         passed = before[before.index(first):]
         touched, reads = [_touches(o) for o in passed], set().union(*(_touches(o)[0] for o in loads))
         moved = _get_backward_slice(passed + starts, starts, tiles)
         if None not in touched and moved is not None and not any(reads & w for _, w in touched):
-            ip, early = InsertionPoint(first), moved
+            start_op, early = first, moved
+    buffers = _RotatingBuffer(func, loads, level, loop, keep, _get_next_semaphore(func), start_op)
+    ip = InsertionPoint(start_op)
     for t in range(ahead):
         with ip:
             at = _build_constant(ty, start + t * step)
