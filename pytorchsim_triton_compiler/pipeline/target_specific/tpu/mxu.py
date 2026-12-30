@@ -40,6 +40,12 @@ def is_plain(v):
     return isinstance(v.type, ir.MemRefType) and (p is None or not is_view(p))
 
 
+def is_whole(view, buf):
+    """Whether `view`, of `buf`'s buffer, holds what `buf` does, axis for axis."""
+    return (list(ir.MemRefType(view.type).shape) == list(ir.MemRefType(buf.type).shape)
+            and bank_layout(view) == bank_layout(buf))
+
+
 def _block_users(v, block, writes=False):
     """The ops of `block` that hold a user of `v`'s buffer (`writes`: one writing it)."""
     out = {}
@@ -178,9 +184,7 @@ def _banked_alike(x, C):
     if any(is_view(p) and not (is_bank_view(p) or is_retyped_view(p) or _reshapes_in_lanes(p))
            for p in (producer(v) for v in (x, C)) if p is not None):
         return False
-    tx, tc = ir.MemRefType(x.type), ir.MemRefType(C.type)
-    return (list(tx.shape) == list(tc.shape) and bank_layout(x) == bank_layout(C)
-            and lane_size(x) == lane_size(C) and lane_size(C) is not None)
+    return is_whole(x, C) and lane_size(x) == lane_size(C) and lane_size(C) is not None
 
 
 def _parent(o):
@@ -374,7 +378,7 @@ def read_only_within(op, buf, axis, columns, known, depth=0):
             axes = [] if tx.bounded_dims is None else list(int_array(tx.bounded_dims))
             high = (interval(list(tx.bounds)[2 * axes.index(axis) + 1], known) if axis in axes
                     else None)
-            if high is None or high[1] > columns:
+            if high is None or high[1] > columns or not is_whole(tx.sram, buf):
                 return False
             continue
         to = _carried_to(o, buf, op)

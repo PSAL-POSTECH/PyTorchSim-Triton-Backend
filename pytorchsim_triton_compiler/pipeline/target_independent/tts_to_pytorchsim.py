@@ -1421,20 +1421,14 @@ _SLT, _SGT = 2, 4
 def _take_dot_operands(dot):
     """The dot's B as the tile it is made of: an 8-bit float tile widened to A's element (an extf, through a transpose
     too) as that tile, and a tile selected by k + offset < bound along K, zeros elsewhere, as that tile with the dot's
-    k_bound (bound - offset); the ops left erased when nothing else reads them."""
+    k_bound (bound - offset), unless something but such dots reads the selected tile, which is then made whichever way
+    the dot reads it; the ops left erased when nothing else reads them."""
     from mlir.dialects import arith
     from mlir.ir import InsertionPoint, Operation
-    from ...support.indexing_maps import MATMUL_K, matmul_axis
     _take_narrow_b(dot)
-    if len(dot.operands) != 3:
-        return
-    try:
-        k_axis = matmul_axis(dot, 1, MATMUL_K)
-    except ValueError:
-        return
+    got = _bounded_b(dot)
     select = producer(dot.operands[1])
-    got = _rows_selected(select, k_axis)
-    if got is None or _k_on_lanes(dot.operands[1].type, k_axis):
+    if got is None or any(u.operand_number != 1 or _bounded_b(op_of(u.owner)) is None for u in select.results[0].uses):
         return
     tile, bound, offset, broadcast = got
     d = op_of(dot)
@@ -1449,6 +1443,18 @@ def _take_dot_operands(dot):
     for o in (select, broadcast):
         if all(not list(r.uses) for r in o.results):
             o.erase()
+
+
+def _bounded_b(op):
+    """What _rows_selected says of the B of `op`, a dot without a k_bound; None when it is no such dot or no such B."""
+    from ...support.indexing_maps import MATMUL_K, matmul_axis
+    if name_of(op) != _DOT or len(op.operands) != 3:
+        return None
+    try:
+        k_axis = matmul_axis(op, 1, MATMUL_K)
+    except ValueError:
+        return None
+    return None if _k_on_lanes(op.operands[1].type, k_axis) else _rows_selected(producer(op.operands[1]), k_axis)
 
 
 def _take_narrow_b(dot):

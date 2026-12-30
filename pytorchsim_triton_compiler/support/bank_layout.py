@@ -13,6 +13,8 @@ SPAD_SPACE = 1
 #: one bank, each column combined over it by the region's one elementwise op with what the destination held.
 #: vectorize mints it from a reduce that leaves one bank; the target's LOWER_PASSES lower it.
 DISTRIBUTED_REDUCTION_OP = "pytorchsim.distributed_reduction"
+#: On one: what the destination held is not read, it takes the reduction alone.
+REDUCTION_ALONE = "pytorchsim.reduction_alone"
 
 
 def reduction_by(op):

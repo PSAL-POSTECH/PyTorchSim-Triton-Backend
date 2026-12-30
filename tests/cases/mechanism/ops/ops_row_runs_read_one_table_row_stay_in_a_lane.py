@@ -7,8 +7,8 @@ rows across the lanes one each, the H rows of a token sat in H lanes, the table 
 few lanes its row index fills and spread over the rest through the XLU -- 150k cycles a tile in the
 layer. The lanes take the reduce's innermost dim in memory, the columns: a table row lies across them.
 
-Here R = 512 rows of 128 columns, K = 4: a lane holds one column, and the only convert_layout is each
-lane's copy of the sums, which the fold leaves in every lane.
+Here R = 512 rows of 128 columns, K = 4: a lane holds one column, and there is no convert_layout: the
+fold leaves the sums in every lane, where each reads them.
 """
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
@@ -57,5 +57,5 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "float32", (R * D,)), Arg("c", IN, "float32", (R // K * D,)),
           Arg("o", OUT, "float32", (R * D,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    expect_ir={"2-target-independent.mlir": {"pytorchsim.distributed_reduction": 1, "pytorchsim.convert_layout": 1}},
+    expect_ir={"2-target-independent.mlir": {"pytorchsim.distributed_reduction": 1, "pytorchsim.convert_layout": 0}},
 )
