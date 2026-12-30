@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <future>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -273,6 +274,28 @@ int apart(const RunInstruction &later, const RunInstruction &earlier) {
   return share(earlier.of->defs, later.of->uses) ? earlier.latency : 0;
 }
 
+// Of each instruction, (one that stays behind it, the cycles between).
+using Followers = std::vector<std::vector<std::pair<int, int>>>;
+
+// The cycles its slowest instruction gets ready in, as micro-ops the core issues meanwhile.
+int issuedMeanwhile(const std::vector<RunInstruction> &run, const CoreIssue &core) {
+  int most = 0;
+  for (const RunInstruction &i : run)
+    if (!i.unit && i.of->kind != MirKind::store)
+      most = std::max(most, core.width * ((i.of->op->microOps - 1) / core.slots(i.of->kind) + i.latency));
+  return most;
+}
+
+// Those of the `ahead` next to each of `run` that stay behind it for more than what stands in a vector register.
+Followers followersIn(const std::vector<RunInstruction> &run, int ahead) {
+  Followers out(run.size());
+  for (int j = 0, n = run.size(); j < n; ++j)
+    for (int k = j + 1; k < n && k - j <= ahead; ++k)
+      if (staysBehind(run[k], run[j]))
+        out[j].push_back({k, apart(run[k], run[j])});
+  return out;
+}
+
 // What stands in one place: the result of an instruction, with those another reads together with it as one group and
 // those made by reading it in place.
 struct Value {
@@ -284,10 +307,11 @@ struct Value {
 
 class Ordering {
 public:
-  // The names of `run` change as the order is made. It looks `times` as far ahead as the core issues while the slowest
-  // gets ready; of those that can start in one cycle the one with the longest way to the run's end behind it goes
+  // The names of `run` change as the order is made. It looks `window` instructions ahead, and of `followers` takes
+  // those so near; of those that can start in one cycle the one with the longest way to the run's end behind it goes
   // first where `farthest`, else the oldest.
-  Ordering(std::vector<RunInstruction> &run, uint32_t readBehind, const CoreIssue &core, int times, bool farthest);
+  Ordering(std::vector<RunInstruction> &run, uint32_t readBehind, const Followers &followers, int window,
+           bool farthest);
   std::vector<int> order(RunClock &clock);
 
 private:
@@ -310,29 +334,26 @@ private:
   const uint32_t readBehind;
   const int n;
   const bool farthest;
-  int window = 0;
-  std::vector<int> open;                                // of each, how many not placed it stays behind
-  std::vector<std::vector<std::pair<int, int>>> behind; // of each, (one that stays behind it, the cycles between)
-  std::vector<int> way;                                 // of each, the cycles from it to the run's end at the least
-  std::vector<Value> values;                            // by the first instruction that makes it
-  std::vector<int> joined;                              // of each, one before it that makes the same value, or itself
+  const int window;
+  std::vector<int> open;     // of each, how many not placed it stays behind
+  Followers behind;          // those so near, and those that read what it leaves in a vector register
+  std::vector<int> way;      // of each, the cycles from it to the run's end at the least
+  std::vector<Value> values; // by the first instruction that makes it
+  std::vector<int> joined;   // of each, one before it that makes the same value, or itself
   // of each register, those not placed that name it: it only writes
   std::array<std::map<int, bool>, kVectors> naming;
 };
 
-Ordering::Ordering(std::vector<RunInstruction> &run, uint32_t readBehind, const CoreIssue &core, int times,
+Ordering::Ordering(std::vector<RunInstruction> &run, uint32_t readBehind, const Followers &followers, int window,
                    bool farthest)
-    : run(run), readBehind(readBehind), n(run.size()), farthest(farthest), open(n), behind(n), way(n), values(n),
-      joined(n) {
-  for (const RunInstruction &i : run)
-    if (!i.unit && i.of->kind != MirKind::store)
-      window = std::max(window, times * core.width * ((i.of->op->microOps - 1) / core.slots(i.of->kind) + i.latency));
+    : run(run), readBehind(readBehind), n(run.size()), farthest(farthest), window(window), open(n), behind(n), way(n),
+      values(n), joined(n) {
   findValues();
   for (int k = 0; k < n; ++k) {
     note(k);
-    for (int j = std::max(0, k - window); j < k; ++j)
-      if (staysBehind(run[k], run[j]))
-        follows(k, j, apart(run[k], run[j]));
+    for (auto [later, cycles] : followers[k])
+      if (later - k <= window)
+        follows(later, k, cycles);
   }
   for (int k = n; k--;)
     for (auto [later, cycles] : behind[k])
@@ -538,17 +559,32 @@ std::vector<int> orderRun(std::vector<RunInstruction> &run, uint32_t readBehind,
   RunClock behind = clock;
   for (const RunInstruction &i : run)
     behind.issue(i);
+  const int window = issuedMeanwhile(run, core);
+  const Followers followers = followersIn(run, 4 * window);
+  struct Tried {
+    std::vector<RunInstruction> run;
+    RunClock clock;
+    std::vector<int> order;
+  };
+  auto order = [&](int times, bool farthest) {
+    Tried out{run, clock, {}};
+    out.order = Ordering(out.run, readBehind, followers, times * window, farthest).order(out.clock);
+    return out;
+  };
+  // in parallel, for none reads what another makes; a short run is through before a thread starts
+  const std::launch how = run.size() < 1000 ? std::launch::deferred : std::launch::async;
+  std::vector<std::future<Tried>> tried;
   for (int times : {1, 2, 4})
-    for (bool farthest : {false, true}) {
-      std::vector<RunInstruction> renamed = run;
-      RunClock then = clock;
-      std::vector<int> order = Ordering(renamed, readBehind, core, times, farthest).order(then);
-      if (then.end() >= behind.end())
-        continue;
-      best = std::move(order);
-      names = std::move(renamed);
-      behind = std::move(then);
-    }
+    for (bool farthest : {false, true})
+      tried.push_back(std::async(how, order, times, farthest));
+  for (std::future<Tried> &t : tried) {
+    Tried got = t.get();
+    if (got.clock.end() >= behind.end())
+      continue;
+    best = std::move(got.order);
+    names = std::move(got.run);
+    behind = std::move(got.clock);
+  }
   if (best != given)
     prove(run, names, given, best, readBehind);
   clock = std::move(behind);
