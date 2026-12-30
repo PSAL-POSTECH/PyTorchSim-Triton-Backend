@@ -3,7 +3,8 @@
 each column's lane reduce. The tiles take the machine's first two XLUs in turn, as the v6e's folds do."""
 
 from .pytorchsim_tpu import XluPopOp, XluPushReduceOp
-from ....support.bank_layout import DISTRIBUTED_REDUCTION_OP, bank_view, get_rows_per_lane, reduction_by, view_lanes
+from ....support.bank_layout import (
+    DISTRIBUTED_REDUCTION_OP, REDUCTION_ALONE, bank_view, get_rows_per_lane, reduction_by, view_lanes)
 from ....support.ir_utils import const_index, transfer_read, transfer_write, walk_ops, zero_of
 from ....support.vcix import bitcast, i64 as a64
 from .units import lane_number
@@ -95,10 +96,11 @@ def _xlu_lane_reduce(move, lanes, vlen, cap, units, first):
                 taken = [XluPopOp(words, rvl, "reduce", unit=(first + unit) % units or None).result
                          for _, unit in tiles]
                 for (i, _), got in zip(tiles, taken):
-                    at = bank_row(i)
-                    there = transfer_read(ty, dst_bank, at, pad, True)
-                    combined = ir.Operation.create(by, results=[ty], operands=[bitcast(got, ty), there]).results[0]
-                    transfer_write(combined, dst_bank, at, True)
+                    at, got = bank_row(i), bitcast(got, ty)
+                    if REDUCTION_ALONE not in move.attributes:
+                        there = transfer_read(ty, dst_bank, at, pad, True)
+                        got = ir.Operation.create(by, results=[ty], operands=[got, there]).results[0]
+                    transfer_write(got, dst_bank, at, True)
             build_tiles(len(starts), units, cap // step, push, pop)
     move.erase()
     return True

@@ -7,9 +7,9 @@ import math
 
 from ...support.bank_layout import is_uniform_shape, lane_rounds
 from ...support.ir_utils import (
-    DOT_OP, FUSED_DOT_OP, attrs_of, elem_bytes, elementwise_generic, funcs, indexing_maps, int_array, name_of, op_of,
-    parallel_iterator, rank_of, reassoc_groups, set_indexing_maps, walk, zero_of)
-from ...support.math_ops import EXTREMES
+    DOT_OP, FUSED_DOT_OP, attrs_of, clone_ops, elem_bytes, elementwise_generic, funcs, indexing_maps, int_array,
+    iterator_types, name_of, op_of, parallel_iterator, rank_of, reassoc_groups, set_indexing_maps, walk, zero_of)
+from ...support.math_ops import EXTREMES, FUNCTIONS
 
 FENCE = "pytorchsim.fusion_fence"
 
@@ -41,8 +41,12 @@ def run(module, **_opts):
             _sink_accumulator_inits(f.operation)
             _rewrite_array_fences(f.operation)
             _rewrite_reshape_fences(f.operation)
+            _rewrite_broadcast_fences(f.operation)
             _rematerialize_casts_and_broadcasts(f.operation)
-            PassManager.parse("func.func(linalg-fuse-elementwise-ops)").run(f.operation)
+            fusion = PassManager.parse("func.func(linalg-fuse-elementwise-ops)")
+            fusion.run(f.operation)
+            while _fuse_index_producers(f.operation):
+                fusion.run(f.operation)
             _erase_fences(f.operation)
             PassManager.parse("func.func(canonicalize)").run(f.operation)
             _fuse_index_producers(f.operation)
@@ -93,7 +97,8 @@ def _has_elementwise_backward_slice(value):
 def fuse_consumers_into_dots(func):
     """Fuses into each dot of two axes the first elementwise consumer over the axes of its result whose other operands
     can be computed before the dot (pytorchsim.fused_dot), wherever in the block it is; for a dot a loop accumulates
-    in, into that of the last iteration, which is peeled."""
+    in, into that of the last iteration, which is peeled. What a consumer decodes from 8-bit floats is computed before
+    the dot too: its tile takes the place of the dot's result, which is then not stored."""
     for loop in [o for o in walk(func) if name_of(o) == "scf.for"]:
         if any(_is_fusible_into_dot(op_of(u.owner), dot, r) for dot, r in get_accumulating_dots(loop) for u in r.uses):
             _peel_last_iteration(loop)
@@ -106,7 +111,7 @@ def fuse_consumers_into_dots(func):
                    for o in operand_slice):
                 for o in [o for o in following if o in operand_slice]:
                     o.move_before(dot)
-                _fuse_into_dot(dot, consumer)
+                _fuse_into_dot(dot, _split_fp8_decodes(dot, consumer))
                 break
 
 
@@ -152,7 +157,6 @@ def _is_fusible_into_dot(consumer, dot, result):
     each element as it is produced, in any order: the other operands are indexed by both axes, the lanes' or none, and
     an output by both or it is a reduction along the last, from its identity, by a combiner of any order."""
     from mlir.ir import AffineMap
-    from ...support.fp8 import has_fp8
     from ...support.indexing_maps import MATMUL_N, matmul_axis
     from ...support.vector_loops import is_identity_fill, order_independent_combiner
     if (name_of(consumer) not in ("linalg.generic", "linalg.reduce") or list(consumer.operands).count(result) != 1
@@ -162,7 +166,7 @@ def _is_fusible_into_dot(consumer, dot, result):
     n_in, maps = len(consumer.operands) - len(consumer.results), _get_maps_over(consumer, slot)
     body = consumer.regions[0]
     if (slot >= n_in or maps is None or any(m != identity and not _drops_last_dim(m) for m in maps)
-            or any(has_fp8(o) for o in walk(consumer))):
+            or _get_fp8_decodes(consumer, result) is None):
         return False
     results = [o.operation for o in body.blocks[0].operations][-1].operands
     for k in range(n_in, len(maps)):
@@ -175,6 +179,62 @@ def _is_fusible_into_dot(consumer, dot, result):
         if combiner is None or not is_identity_fill(producer_op(consumer.operands[k]), combiner):
             return False
     return True
+
+
+def _get_fp8_decodes(consumer, result):
+    """The values that the body of `consumer` converts from 8-bit floats and computes from its inputs other than
+    `result`; None if they are wider in all than an element of `result`, or another op has an 8-bit float."""
+    from ...support.fp8 import get_fp8_sew, has_fp8
+    block, n_in = consumer.regions[0].blocks[0], len(consumer.operands) - len(consumer.results)
+    dependent = {a for k, a in enumerate(block.arguments) if k >= n_in or consumer.operands[k] == result}
+    decodes = []
+    for o in walk(consumer):
+        if any(v in dependent for v in o.operands):
+            dependent.update(o.results)
+        if has_fp8(o):
+            if o.block != block or any(r in dependent for r in o.results):
+                return None
+            decodes += [r for r in o.results if get_fp8_sew(r.type) is None]
+    return decodes if sum(elem_bytes(v.type) for v in decodes) <= elem_bytes(_elem_type(result)) else None
+
+
+def _split_fp8_decodes(dot, consumer):
+    """`consumer` of `dot` without its _get_fp8_decodes, which a linalg.generic before the dot computes, in tiles laid
+    out as the dot's result."""
+    from mlir.dialects import linalg, tensor
+    from mlir.ir import InsertionPoint, RankedTensorType
+    result, decodes = dot.results[0], _get_fp8_decodes(consumer, dot.results[0])
+    if not decodes:
+        return consumer
+    n_in, maps = len(consumer.operands) - len(consumer.results), indexing_maps(consumer)
+    block, axes = consumer.regions[0].blocks[0], maps[list(consumer.operands).index(result)]
+
+    def build(values, tiles, outs, out_maps, iterators):
+        """The linalg.generic that computes `values` of the body, given `tiles` of some, {value: tile}."""
+        needed, ops = set(values) - set(tiles), []
+        for o in reversed([o.operation for o in block.operations][:-1]):
+            if any(r in needed for r in o.results):
+                ops.insert(0, o)
+                needed |= set(_get_used_values(o)) - set(tiles)
+        ins = [k for k in range(n_in) if block.arguments[k] in needed]
+        in_maps = [maps[k] for k in ins] + [axes] * len(tiles)
+        generic, body = _generic([*(consumer.operands[k] for k in ins), *tiles.values()], outs, in_maps + out_maps,
+                                 iterators, consumer.location)
+        env = dict(zip([*(block.arguments[k] for k in ins), *tiles, *list(block.arguments)[n_in:]], body.arguments))
+        with InsertionPoint(body), consumer.location:
+            clone_ops(ops, env, InsertionPoint(body))
+            linalg.YieldOp([env.get(v, v) for v in values])
+        return generic
+    with InsertionPoint(dot), consumer.location:
+        outs = [tensor.EmptyOp(RankedTensorType(result.type).shape, v.type).result for v in decodes]
+        tiles = build(decodes, {}, outs, [axes] * len(outs), [parallel_iterator()] * axes.n_dims).results
+    with InsertionPoint(consumer):
+        new = build(list(block.operations[len(block.operations) - 1].operands), dict(zip(decodes, tiles)),
+                    list(consumer.operands)[n_in:], maps[n_in:], iterator_types(consumer))
+    for old, r in zip(consumer.results, new.results):
+        old.replace_all_uses_with(r)
+    consumer.erase()
+    return new
 
 
 def _get_maps(op):
@@ -378,7 +438,9 @@ def _interchange_to_result_order(func):
 
 def _hoist_expansions(func):
     """Hoists each tensor.expand_shape that a fusible linalg.reduce reads above the elementwise op that computes its
-    operand: the op then iterates over the dims of the reduction and can be fused with it."""
+    operand: the op then iterates over the dims of the reduction and can be fused with it. The other elementwise
+    consumers are fused into the op before its dims part from theirs. An op that a dot can take keeps the dims of the
+    dot, which hands it each element as it is popped."""
     from mlir.ir import RankedTensorType
     collapses = []
     for expand in [o for o in walk(func) if name_of(o) == "tensor.expand_shape"]:
@@ -387,8 +449,10 @@ def _hoist_expansions(func):
         if not any(name_of(o) == "linalg.reduce" and _get_fusible_reduced_dims(o) for o in users):
             continue
         producer, result_type = producer_op(expand.operands[0]), RankedTensorType(result.type)
-        if (_is_elementwise_producer(producer) and result_type.has_static_shape
+        if (_is_elementwise_producer(producer) and not _reads_dot(producer) and result_type.has_static_shape
                 and _keeps_lane_dim(groups[0], result_type.shape)):
+            while _fuse_elementwise_consumer(producer):
+                producer = producer_op(expand.operands[0])
             collapses += _expand_dims(producer, groups, result_type.shape)
             producer = producer_op(expand.operands[0])
         if producer in collapses and producer.operands[0].type == result.type and reassoc_groups(producer) == groups:
@@ -397,6 +461,18 @@ def _hoist_expansions(func):
     for collapse in collapses:
         if not list(collapse.results[0].uses):
             collapse.erase()
+
+
+def _reads_dot(op):
+    """Whether `op` can be fused into a dot of two axes that computes one of its operands (fuse_consumers_into_dots)."""
+    for value in op.operands:
+        producer = producer_op(value)
+        dots = [(producer, value)] if name_of(producer) == DOT_OP and rank_of(value) == 2 else []
+        if name_of(producer) == "scf.for":
+            dots = get_accumulating_dots(producer)
+        if any(r == value and _is_fusible_into_dot(op, dot, r) for dot, r in dots):
+            return True
+    return False
 
 
 def _keeps_lane_dim(group, shape):
@@ -1164,7 +1240,10 @@ def _is_broadcast(op):
 
 def _fuse_index_producers(func):
     """Fuses a generic without inputs, computed from its indices and constants (such as a mask), into every generic
-    that consumes it. A mask is then a comparison in the consumer, where eliminate-unread-padding can read its bound."""
+    that consumes it, unless that _narrows_vectors. A mask is then a comparison in the consumer, where
+    eliminate-unread-padding can read its bound.
+    Returns whether any was fused: its consumer may be such a generic then, or have one use fewer to wait for."""
+    fused = False
     for producer in [o for o in walk(func) if _is_index_producer(o)]:
         done = []
         while True:
@@ -1174,10 +1253,23 @@ def _fuse_index_producers(func):
             if not todo:
                 break
             owner, n = todo[0]
-            if not _fuse_index_producer(owner, n, producer):
+            if not _narrows_vectors(owner, n) and _fuse_index_producer(owner, n, producer):
+                fused = True
+            else:
                 done.append((owner, n))
         if not any(True for _ in producer.results[0].uses):
             producer.erase()
+    return fused
+
+
+def _narrows_vectors(consumer, n):
+    """Whether computing operand `n` of `consumer` from its indices, which are wider, shortens the vectors of a loop
+    over 8-bit elements for a value that is the same along each row."""
+    from mlir.ir import AffineDimExpr
+    read = indexing_maps(consumer)[n]
+    last = AffineDimExpr.get(read.n_dims - 1)
+    tiles = [v for k, v in enumerate(consumer.operands) if k != n and rank_of(v)]
+    return read.n_dims > 1 and last not in list(read.results) and all(elem_bytes(_elem_type(v)) == 1 for v in tiles)
 
 
 def _is_index_producer(op):
@@ -1200,13 +1292,17 @@ def _is_index_producer(op):
 
 def _fuse_index_producer(consumer, n, producer):
     """Rewrites `consumer` with the body of `producer` in place of operand `n`, indices mapped by that operand's map.
-    False if the map is no projection onto dims, a captured value is unavailable, or a dim would lose its loop bound."""
+    False if the map has a result that is no dim and not 0, a captured value is unavailable, or a dim would lose its
+    loop bound."""
+    from mlir.dialects import arith
     from mlir.ir import (
-        AffineDimExpr, AffineMapAttr, ArrayAttr, InsertionPoint, IntegerAttr, IntegerType, Operation)
+        AffineConstantExpr, AffineDimExpr, AffineMapAttr, ArrayAttr, InsertionPoint, IntegerAttr, IntegerType,
+        Operation)
     maps = [AffineMapAttr(m).value for m in ArrayAttr(consumer.attributes["indexing_maps"])]
     made_by = AffineMapAttr(ArrayAttr(producer.attributes["indexing_maps"])[0]).value
     try:
-        at = [AffineDimExpr(e).position for e in maps[n].results]
+        at = [None if isinstance(e, AffineConstantExpr) and e.value == 0 else AffineDimExpr(e).position
+              for e in maps[n].results]
         # the maker's dim d is the tile's dim i where its (permutation) map puts d
         own = [AffineDimExpr(e).position for e in made_by.results]
         dims = [at[own.index(d)] for d in range(len(own))]
@@ -1235,8 +1331,11 @@ def _fuse_index_producer(consumer, n, producer):
                 break
             attrs = dict(o.attributes.items())
             if o.name == "linalg.index":
-                attrs["dim"] = IntegerAttr.get(IntegerType.get_signless(64),
-                                               dims[IntegerAttr(o.attributes["dim"]).value])
+                dim = dims[IntegerAttr(o.attributes["dim"]).value]
+                if dim is None:
+                    env[o.results[0]] = arith.ConstantOp.create_index(0).result
+                    continue
+                attrs["dim"] = IntegerAttr.get(IntegerType.get_signless(64), dim)
             got = Operation.create(o.name, results=[r.type for r in o.results],
                                    operands=[env.get(v, v) for v in o.operands],
                                    attributes=attrs, loc=o.location)
@@ -1313,6 +1412,32 @@ def _rewrite_reshape_fences(func):
     for op in [o for o in walk(func) if name_of(o) in _RESHAPES]:
         _rewrite_operand_fenced(op, 0)
         _rewrite_result_fenced(op.results[0])
+
+
+def _rewrite_broadcast_fences(func):
+    """Fences the operand of each broadcast that repeats an element within a lane, if a division or a math function
+    computes it: fused into the broadcast's consumers, that would be computed again for every repetition."""
+    for op in [o for o in walk(func) if name_of(o) == "linalg.generic" and len(o.operands) == 2]:
+        if ([o.name for o in walk(op)] == ["linalg.yield"]
+                and _count_lane_elements(op.operands[0]) < _count_lane_elements(op.results[0])
+                and _is_computed_by_function(op.operands[0])):
+            _rewrite_operand_fenced(op, 0)
+
+
+def _count_lane_elements(value):
+    """The number of elements of the tile `value` that a lane holds."""
+    from ...contract import machine
+    shape = value.type.shape if rank_of(value) else [1]
+    return lane_rounds(shape[0], machine.VECTORLANE_SIZE) * math.prod(shape[1:])
+
+
+def _is_computed_by_function(value):
+    """Whether a division or a math function computes `value`, in the elementwise ops that are fused into one."""
+    producer = producer_op(value)
+    if name_of(producer) != "linalg.generic" or not _is_fusible_into_consumer(value):
+        return False
+    return (any(o.name == "arith.divf" or o.name in FUNCTIONS.values() for o in walk(producer))
+            or any(_is_computed_by_function(v) for v in list(producer.operands)[:-len(producer.results)]))
 
 
 def _rewrite_operand_fenced(op, k):

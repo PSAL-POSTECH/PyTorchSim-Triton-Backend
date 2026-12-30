@@ -4,13 +4,13 @@ so bufferize may write where it reads (one-shot-bufferize's conflict analysis de
 the regions of loops and branches yield is given one tile each. Last, each buffer it allocated is checked to be a
 static one of the scratchpad that nothing frees: the block that holds its memref.alloc says how long it lives."""
 
-from ...dialect.pytorchsim import TransferOp, effects_on, view_root
+from ...dialect.pytorchsim import TransferOp, effects_on, operand_number, view_root
 from ...support.bank_layout import SPAD_SPACE, allocate_in, in_scratchpad
 from ...support.ir_utils import (
     CONDITION_VALUES, DOT_OP, DOT_OPS, FOR_ARGS, FOR_INITS, FUSED_DOT_OP, funcs, get_condition_forwarded,
     get_uses_through_views, indexing_maps, is_memref, is_view, iterator_types, view_source, name_of, op_of,
-    operand_segments, parallel_iterator, producer, set_indexing_maps, unread_destinations, walk,
-    writes_through_this_operand)
+    operand_segments, parallel_iterator, producer, reads_through_this_operand, set_indexing_maps, unread_destinations,
+    walk, writes_through_this_operand)
 from ...support.scratchpad_arguments import is_scratchpad_access
 
 TRANSFER = "pytorchsim.transfer"
@@ -696,6 +696,7 @@ def _is_tensor(v):
 def _rewrite_copies_to_bankable_form(func, entry):
     """Each copy written as a linalg.generic, but that of a tile which is loaded in place instead."""
     _rewrite_joins_to_load_in_place(func, entry)
+    _rewrite_subview_copies_to_read_in_place(func, entry)
     for cp, src, dst in _get_copies(func):
         _rewrite_copy_to_linalg_generic(cp, src, dst)
 
@@ -748,6 +749,69 @@ def _rewrite_joins_to_load_in_place(func, entry):
         cp.erase()
 
 
+def _rewrite_subview_copies_to_read_in_place(func, entry):
+    """A buffer one copy fills, whole, with one run of each lane of a tile that nothing writes there while the copied
+    values are read (a cut one-shot-bufferize copies to regroup its axes): each reader made to read the tile's run, a
+    bank view, and the copy gone. An op may take the buffer for its own values: what reads it later reads those. A
+    gather's indices stay copied: a transfer reads them from the start of a buffer."""
+    from ...support.bank_layout import bank_cast, is_a_scratchpad_buffer, row_major
+    from mlir.ir import MemRefType
+
+    for cp, *_ in _get_copies(func):
+        src, dst = cp.operands          # a copy before may have been of what this one copies
+        ops = [o.operation for o in entry.operations]
+        tile, cut, at = view_root(src), view_root(dst), _get_index(ops, cp)
+        if at is None or tile == cut or not all(is_a_scratchpad_buffer(v) for v in (tile, cut)):
+            continue
+        run, filled = _run_per_lane(src), _run_per_lane(dst)
+        if run is None or filled != (0, run[1] - run[0]) or filled != _run_per_lane(cut):
+            continue
+        uses = [(op_of(u.owner), u) for u in get_uses_through_views(cut) if op_of(u.owner) != cp]
+        writes = [(_get_index(ops, o), k) for k, (o, u) in enumerate(uses) if writes_through_this_operand(o, u)]
+        if writes:
+            # the first to write the buffer writes all of it and reads none of it there: the copy's readers end with it
+            if any(i is None for i, _ in writes):
+                continue
+            first, k = min(writes)
+            o, u = uses[k]
+            if (o.name != "linalg.generic" or not indexing_maps(o)[u.operand_number].is_permutation
+                    or reads_through_this_operand(o, u) or _run_per_lane(o.operands[u.operand_number]) != filled):
+                continue
+            uses = [(o, u) for o, u in uses if not writes_through_this_operand(o, u)
+                    and (_get_top_index(ops, o) is None or _get_top_index(ops, o) <= first)]
+        if any("read" not in effects_on(o, o.operands[u.operand_number]) or _is_gather_index(o, u.operand_number)
+               for o, u in uses):
+            continue
+        reads = [(o, u.operand_number) for o, u in uses]
+        parts = [_run_per_lane(o.operands[k]) for o, k in reads]
+        until = [_get_top_index(ops, o) for o, _ in reads]
+        if (not reads or None in parts or None in until or min(until) < at
+                or any(MemRefType(o.operands[k].type).element_type != MemRefType(tile.type).element_type
+                       for o, k in reads)):
+            continue
+
+        def spoils(u):
+            o = op_of(u.owner)
+            place = _get_top_index(ops, o)
+            if not writes_through_this_operand(o, u) or place is not None and not at < place <= max(until):
+                return False
+            there = _run_per_lane(o.operands[u.operand_number])
+            return there is None or there[0] < run[1] and run[0] < there[1]
+
+        if any(spoils(u) for u in get_uses_through_views(tile)):
+            continue
+        for (o, k), part in zip(reads, parts):
+            shape, first = list(MemRefType(o.operands[k].type).shape), run[0] + part[0]
+            whole = first == 0 and shape == list(MemRefType(tile.type).shape)
+            o.operands[k] = tile if whole else bank_cast(tile, first, shape, row_major(shape))
+        cp.erase()
+
+
+def _is_gather_index(o, k):
+    """Whether operand `k` of `o` is the tile of indices a transfer gathers or scatters by."""
+    return o.name == TRANSFER and o.opview.gather_indices is not None and k == operand_number(o, "gather_indices")
+
+
 def _run_per_lane(v):
     """(first, past the last) element a lane holds of the scratchpad view `v`, when they are one run in the
     order of `v`'s axes, its lane axis whole; None when they are not."""
@@ -779,6 +843,11 @@ def _get_index(ops, target):
         if o == target:
             return i
     return None
+
+
+def _get_top_index(ops, target):
+    """Where in `ops` `target` is, or the one of them that holds it."""
+    return next((i for i in (_get_index(ops, o) for o in _get_holders(target)) if i is not None), None)
 
 
 def _rewrite_copy_to_linalg_generic(cp, src, dst):
