@@ -74,8 +74,11 @@ def plan_machine(said):
     model = config.COPROCESSOR_MODEL or cp_model.find(config.COPROCESSOR_BUILD, t.accel)
     machine = {"target_file": t.file, "target": t.name, "accel": t.accel, "model": model}
     machine.update(read_machine(t.file))
+    with open(t.file) as fh:  # the DRAM's file and the network's, which TOGSim reads beside the machine's
+        cfg = yaml.safe_load(fh)
+    named = [os.path.join(_target.configs_dir(), v) for k, v in cfg.items() if k.endswith("_config_path")]
     machine["timing_tools"] = digest(HARNESS + (config.GEM5, config.TOGSIM, model, t.file,
-                                                cp_model.gem5_script(t.accel)))
+                                                cp_model.gem5_script(t.accel), *named))
     return machine
 
 
