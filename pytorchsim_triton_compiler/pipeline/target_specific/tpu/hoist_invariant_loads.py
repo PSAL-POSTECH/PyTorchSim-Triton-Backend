@@ -17,7 +17,7 @@ def run(module, **_):
 
 def _hoist(loop):
     """The invariant loads of `loop`'s own body and the ops taking only what is made outside it moved before it."""
-    from .mxu import buffer_root
+    from ....support.buffer_users import buffer_root
     from ....support.math_ops import is_elementwise
     inside, written = _made_and_written(loop)
     for o in [x.operation for x in loop.regions[0].blocks[0].operations]:
@@ -32,7 +32,7 @@ def _hoist(loop):
 
 def _made_and_written(loop):
     """The values made inside `loop`, its counter and what it carries among them, and the buffers its ops write."""
-    from .mxu import _Use, buffer_root
+    from ....support.buffer_users import Operand, buffer_root
     from ....support.ir_utils import is_memref, walk, writes_through_this_operand
     inside, written = set(), set()
     for o in [loop] + [x for x in walk(loop) if x != loop]:
@@ -42,5 +42,5 @@ def _made_and_written(loop):
             for block in region.blocks:
                 inside.update(block.arguments)
         written.update(buffer_root(v) for i, v in enumerate(o.operands)
-                       if is_memref(v) and writes_through_this_operand(o, _Use(i)))
+                       if is_memref(v) and writes_through_this_operand(o, Operand(i)))
     return inside, written

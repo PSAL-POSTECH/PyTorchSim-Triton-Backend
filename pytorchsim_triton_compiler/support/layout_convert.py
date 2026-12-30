@@ -233,6 +233,14 @@ def collapse_groups(s_shape, d_shape):
     return groups if k == len(s_shape) else None
 
 
+def rows_written(op, lanes):
+    """The offsets of a lane's bank the copy `op` writes in every lane that holds them."""
+    src, dst = op.operands[0], op.operands[1]
+    written = {at for _, at in fold_onto_lanes(pairs_of(op, kind_of(op), lanes), list(src.type.shape),
+                                               list(dst.type.shape), lanes)}
+    return {row for _, row in written} - {at[1] for at in held_by(dst, lanes) if at not in written}
+
+
 def in_bank_rows(pairs, held, s_shape, d_shape, lanes):
     """Each destination row (its offset in a lane's bank) and the source row it takes, or None when
     a row does not take the same source row in every lane, or the copy leaves a lane's part of a row

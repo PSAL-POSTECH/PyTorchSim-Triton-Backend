@@ -2,8 +2,9 @@
 its own store -- the readers take the rows straight from the source in registers, or each bank spreads
 them into the destination; no lane sends anything (lower_convert_layout tries it before the XLU)."""
 
-from ....support.bank_layout import is_uniform
-from ....support.layout_convert import held_by, in_bank_rows, kind_of, pairs_of
+from ....support.bank_layout import bank_layout, is_uniform
+from ....support.buffer_users import buffer_root, buffer_users
+from ....support.layout_convert import held_by, in_bank_rows, kind_of, pairs_of, rows_written
 from ....support.ir_utils import name_of, op_of, walk
 
 
@@ -39,7 +40,7 @@ def _build_register_reads(op, src, dst, rows, lanes):
     the copy's result reaches must be one."""
     from ....support.bank_layout import bank_view
     from mlir.ir import InsertionPoint
-    loads = _get_loads_of_this_copy(op, dst)
+    loads = _get_loads_of_this_copy(op, dst, rows, lanes)
     if isinstance(loads, str):
         return loads
     plans = []
@@ -62,57 +63,54 @@ def _build_register_reads(op, src, dst, rows, lanes):
     return None
 
 
-def _get_loads_of_this_copy(op, dst):
-    """The vector loads that read what `op` writes into `dst`'s buffer: every read of the buffer
-    whose last writer before it is `op`, in `op`'s block or nested in an op after it there; why not
-    when the buffer is read any other way, or before `op` inside a loop around `op`, or when the next
-    writer stands in a loop or a branch that `op` is not in: a read ahead of it may take what it wrote
-    a trip ago, and one behind it what `op` wrote."""
-    from ....dialect.pytorchsim import view_root
-    from ....support.ir_utils import is_memref, reads_through_this_operand, writes_through_this_operand
-    from ....support.scratchpad_arguments import slot_of
-    if slot_of(dst) is not None:
-        return "the result is a scratchpad argument, which a later kernel reads"
-    root = view_root(dst)
-    uses, work = [], [root]
-    while work:
-        v = work.pop()
-        for u in v.uses:
-            o = op_of(u.owner)
-            views = [r for r in o.results if is_memref(r) and r != root and view_root(r) == root]
-            if views and u.operand_number == 0:
-                work.extend(views)
-            else:
-                uses.append((o, u))
+def _get_loads_of_this_copy(op, dst, rows, lanes):
+    """The vector loads that take what `op` writes into `dst`'s buffer, the offsets of a bank in `rows`: every read
+    behind `op` of an offset no op has written since. Why not, when one is no vector load, stands outside `op`'s block
+    or also takes, or may take, what was written since, when the buffer is read before `op` inside a loop around `op`,
+    or when an op in a loop or a branch that `op` is not in writes the buffer while it still holds rows of `op`: a read
+    ahead of it may take what it wrote a trip ago, and one behind it what `op` wrote."""
     func = op.operation
     while name_of(func) != "func.func":
         func = func.parent
-    ops = [op_of(x).operation for x in walk(func)]
-    place = {o: k for k, o in enumerate(ops)}
-
-    def order(o):
-        return place[o.operation]
-    at = order(op)
-    writes = sorted(order(o) for o, u in uses if writes_through_this_operand(o, u))
-    upto = next((k for k in writes if k > at), len(ops))
-    if upto < len(ops) and _is_run_apart(ops[upto], op.operation):
-        return f"the result is written again in a loop or a branch: {name_of(ops[upto])}"
-    loops = _get_enclosing_loops(op.operation)
-    out = []
-    for o, u in uses:
-        k = order(o)
-        if not reads_through_this_operand(o, u) or o.operation == op.operation:
-            continue
-        if k < at and any(_is_inside(o.operation, lp) for lp in loops):
+    order = {op_of(x).operation: k for k, x in enumerate(walk(func))}
+    at, loops = order[op.operation], _get_enclosing_loops(op.operation)
+    left, unknown, out = set(rows), None, []
+    for k, o, reads, writes in sorted(((order[u.op.operation], u.op, u.reads, u.writes) for u in buffer_users(dst)),
+                                      key=lambda user: user[0]):
+        if k < at and reads and any(_is_inside(o, lp) for lp in loops):
             return f"the result is read before the copy in a loop around it: {name_of(o)}"
-        if not at < k < upto:
+        if k <= at or not left:
             continue
-        if name_of(o) not in _READS:
+        touched = _get_offsets(o, op.operation, dst, lanes)
+        if reads and name_of(o) not in _READS:
             return f"the result is read by other than a vector load: {name_of(o)}"
-        if _get_ancestor_in(o.operation, op.operation.block) is None:
-            return f"the result is read outside the copy's block: {name_of(o)}"
-        out.append(o)
+        if reads and (touched is None or touched & left):
+            if _get_ancestor_in(o, op.operation.block) is None:
+                return f"the result is read outside the copy's block: {name_of(o)}"
+            if len(left) < len(rows) and (touched is None or not touched <= left):
+                return f"the result is read with what is written over it since: {name_of(o)}"
+            if unknown is not None:
+                return f"the result is read behind a write at offsets not known here: {name_of(unknown)}"
+            out.append(o)
+        if writes:
+            if _is_run_apart(o, op.operation):
+                return f"the result is written again in a loop or a branch: {name_of(o)}"
+            unknown = o if touched is None else unknown
+            left -= touched or set()
     return out or "nothing reads the result"
+
+
+def _get_offsets(o, op, dst, lanes):
+    """The offsets of a bank of `dst`'s buffer the vector load or store `o` takes, or the copy `o` into it writes in
+    every lane; None for another op, and where they cannot be listed."""
+    from .mxu import get_bank_offsets
+    if name_of(o) != name_of(op):
+        return get_bank_offsets(o, op, dst)
+    into = o.operands[1]
+    if buffer_root(into) != buffer_root(dst) or bank_layout(into) != bank_layout(dst) \
+            or into.type.element_type != dst.type.element_type:
+        return None
+    return rows_written(o, lanes)
 
 
 def _get_enclosing_loops(o):
@@ -162,7 +160,6 @@ def _get_rows_every_iteration(ld, rows):
     loops around it; else why not."""
     import itertools
     from mlir.ir import AffineMapAttr, BlockArgument, VectorType
-    from ....support.bank_layout import bank_layout
     from ....support.ir_utils import const_int, eval_affine, loop_bounds
     vt = VectorType(ld.results[0].type)
     if len(vt.shape) != 1:

@@ -80,12 +80,13 @@ void FusedDotOp::getEffects(EffectList &effects) {
     addOnBuffer(effects, MemoryEffects::Write::get(), o);
 }
 
-/// Occupies the unit that carries it in every form; on buffers reads `src` and writes part of
-/// `dst`, which it also reads since a window or broadcast leaves the rest of `dst` as it was.
+/// Occupies the unit that carries it in every form; on buffers reads `src` and writes `dst`, which
+/// it also reads `into_window`, where it leaves the rest of `dst` as it was.
 void ConvertLayoutOp::getEffects(EffectList &effects) {
   effects.emplace_back(MemoryEffects::Write::get(), UnitState::get());
   addOnBuffer(effects, MemoryEffects::Read::get(), getSrcMutable());
-  addOnBuffer(effects, MemoryEffects::Read::get(), getDstMutable());
+  if (getIntoWindow())
+    addOnBuffer(effects, MemoryEffects::Read::get(), getDstMutable());
   addOnBuffer(effects, MemoryEffects::Write::get(), getDstMutable());
 }
 

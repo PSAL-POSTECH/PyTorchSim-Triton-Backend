@@ -272,28 +272,27 @@ def _read_after(op, buf, zeroed):
     """Whether an op after `op` -- later in its block, then in each block around it, a loop around
     it too (its next trip) -- reads `buf`'s buffer, but the dots `zeroed`, which add to a zero that is filled in
     ahead of each. Nothing does past the end of the block that allocates it."""
-    from ....support.ir_utils import producer, reads_through_this_operand, walk
+    from ....support.buffer_users import buffer_users
+    from ....support.ir_utils import get_op_in_block, producer
     root = mxu.buffer_root(buf)
     scope = producer(root).block if isinstance(root, ir.Value) and is_a_scratchpad_alloc(root) else None
+    readers = [u.op for u in buffer_users(buf) if u.reads and not (u.operand_number == 2 and u.op in zeroed)]
 
-    def reads(o):
-        for x in [o] + [y for y in walk(o) if y != o]:
-            for k, v in enumerate(list(x.operands)):
-                if isinstance(v.type, ir.MemRefType) and mxu.buffer_root(v) == root \
-                        and reads_through_this_operand(x, mxu._Use(k)) and not (k == 2 and x in zeroed):
-                    return True
-        return False
+    def reads(ops):
+        """Whether one of `ops`, all of one block, is or holds a reader."""
+        hosts = [h for h in (get_op_in_block(r, ops[0].block) for r in readers) if h is not None] if ops else []
+        return any(h in ops for h in hosts)
     o = op.operation
     while o is not None and o.name != "func.func":
         ops = [x.operation for x in o.block.operations]
         at = next(i for i, x in enumerate(ops) if x == o)
-        if any(reads(x) for x in ops[at + 1:]):
+        if reads(ops[at + 1:]):
             return True
         if o.block == scope:
             return False
         o = mxu._parent(o)
         o = o.operation if o is not None and hasattr(o, "operation") else o
-        if o is not None and o.name in ("scf.for", "scf.while", "affine.for") and reads(o):
+        if o is not None and o.name in ("scf.for", "scf.while", "affine.for") and reads([o]):
             return True
     return False
 

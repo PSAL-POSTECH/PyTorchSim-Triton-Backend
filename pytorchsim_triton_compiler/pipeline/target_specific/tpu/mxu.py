@@ -11,9 +11,9 @@ import mlir.ir as ir  # noqa: E402
 
 from ....dialect.pytorchsim import TransferOp, is_bank_view, is_retyped_view, is_load
 from ....support.bank_layout import bank_layout, lane_size  # noqa: E402
+from ....support.buffer_users import buffer_root, buffer_users  # noqa: E402
 from ....support.ir_utils import (
-    eval_affine, int_array, is_get_global, is_view, loop_bounds, op_of, producer, touches_data, view_source,
-    writes_through_this_operand)
+    eval_affine, int_array, is_view, loop_bounds, op_of, producer)
 from ....support.liveness import interval, program_ids  # noqa: E402,F401
 from ....support.matmul import KEPT_APART  # noqa: E402
 from ....support.math_ops import is_elementwise  # noqa: E402
@@ -38,56 +38,16 @@ def dead_initializers(inits):
     return dead
 
 
-def buffer_root(v):
-    """The buffer `v` names: a global by its symbol, else the value under its view ops -- an
-    allocated buffer itself."""
-    while True:
-        p = producer(v)
-        if is_get_global(p):
-            return ("global", ir.FlatSymbolRefAttr(p.attributes["name"]).value)
-        if p is None or not is_view(p):
-            return v
-        v = view_source(p)
-
-
 def is_plain(v):
     p = producer(v)
     return isinstance(v.type, ir.MemRefType) and (p is None or not is_view(p))
 
 
-_Use = namedtuple("_Use", "operand_number")
-
-
-def _users(v):
-    """(op, operand number) of every op that may read or write `v`'s buffer (touches_data), past
-    view ops, off the use-lists of each value naming it -- for a global, its every get_global."""
-    from ....support.ir_utils import walk
-    root = buffer_root(v)
-    names = [root]
-    if isinstance(root, tuple):
-        func = producer(v)
-        while not is_get_global(func):
-            func = producer(func.operands[0])
-        while func.name != "func.func":
-            func = func.parent
-        names = [o.results[0] for o in walk(func) if is_get_global(o)
-                 and ir.FlatSymbolRefAttr(o.attributes["name"]).value == root[1]]
-    out = []
-    while names:
-        for use in names.pop().uses:
-            o = op_of(use.owner)
-            if is_view(o):
-                names.extend(o.results)
-            elif touches_data(o, use):
-                out.append((o, use.operand_number))
-    return out
-
-
 def _block_users(v, block, writes=False):
     """The ops of `block` that hold a user of `v`'s buffer (`writes`: one writing it)."""
     out = []
-    for o, k in _users(v):
-        if writes and not writes_through_this_operand(o, _Use(k)):
+    for o, _, _, written in buffer_users(v):
+        if writes and not written:
             continue
         while o is not None and o.name != "func.func" and o.block != block:
             o = _parent(o)
@@ -274,27 +234,45 @@ def _index_value(v, env):
 def unread_stores(op, buf, lo):
     """The nests in the dot `op`'s block that do nothing but one store to `buf`'s buffer, every element of it at `lo`
     or past it in its bank, where `op` reads nothing and no other op reads the buffer at all."""
-    users = _users(buf)
-    if any(o != op.operation and not writes_through_this_operand(o, _Use(k)) for o, k in users):
+    if any(u.reads and u.op != op.operation for u in buffer_users(buf)):
         return []
     out = []
     for nest in _block_users(buf, op.operation.block, True):
         inner = _nest(nest)[1] if nest.name == "affine.for" else []
         if len(inner) != 1 or inner[0].name not in _STORES or not _one_vector(inner[0].operands[0].type):
             continue
-        loops = _nest(nest)[0]
-        bounds = [loop_bounds(lp) for lp in loops]
-        if any(b is None or None in b or b[2] <= 0 for b in bounds):
-            continue
-        strides, offset = bank_layout(_access_buffer(inner[0]))
-        try:
-            starts = _consumer_starts(_access(inner[0]), bounds,
-                                      [lp.regions[0].blocks[0].arguments[0] for lp in loops], strides)
-        except _KeptApart:
-            continue
-        if starts and offset + min(starts) >= lo:
+        offsets = get_bank_offsets(inner[0], op.operation, buf)
+        if offsets and min(offsets) >= lo:
             out.append(nest)
     return out
+
+
+def get_bank_offsets(o, op, buf):
+    """The offsets of a bank the vector load or store `o` of `buf`'s buffer takes, over the affine loops around it that
+    are not around `op`; None when `o` is another op or its offsets cannot be listed."""
+    if o.name not in _LOADS + _STORES:
+        return None
+    mem, vector = _access_buffer(o), (o.operands[0] if o.name in _STORES else o.results[0]).type
+    strides, offset = bank_layout(mem)
+    if (not _one_vector(vector) or strides[-1] != 1
+            or ir.MemRefType(mem.type).element_type != ir.MemRefType(buf.type).element_type):
+        return None
+    around = [op]
+    while around[-1].name != "func.func":
+        around.append(_parent(around[-1]))
+    loops, at = [], o
+    while not any(at.block == a.block for a in around[:-1]):
+        at = _parent(at)
+        if at.name == "affine.for":
+            loops.append(at)
+    bounds = [loop_bounds(lp) for lp in loops]
+    if any(b is None or None in b or b[2] <= 0 for b in bounds):
+        return None
+    try:
+        starts = _consumer_starts(_access(o), bounds, [lp.regions[0].blocks[0].arguments[0] for lp in loops], strides)
+    except _KeptApart:
+        return None
+    return {offset + s + k for s in starts for k in range(ir.VectorType(vector).shape[0])}
 
 
 def runs_of(starts, width):
@@ -392,11 +370,11 @@ def _carried_to(load, buf, op):
 
 def read_only_within(op, buf, axis, columns, known, depth=0):
     """Whether nothing reads `buf` past its first `columns` along `axis` but what cannot tell:
-    every user is the dot `op`, a write, a store to memory that bounds the axis within the
-    columns, or a loop that moves the buffer element for element to another of which the same
+    every user is the dot `op`, an op that only writes, a store to memory that bounds the axis within
+    the columns, or a loop that moves the buffer element for element to another of which the same
     holds (_carried_to: the same indices, so the same axis)."""
-    for o, k in _users(buf):
-        if o == op.operation or writes_through_this_operand(o, _Use(k)):
+    for o, _, reads, _ in buffer_users(buf):
+        if o == op.operation or not reads:
             continue
         if o.name == TransferOp.OPERATION_NAME and not is_load(o):
             tx = o.opview
