@@ -2816,7 +2816,7 @@ class Sched:
         change it."""
         if not self.is_entry(block):
             return {"lives": [], "pools": {}, "amounts": {}}
-        from .....support.bank_layout import in_scratchpad, lanes_of_shape
+        from .....support.bank_layout import in_scratchpad
         spans, lives, amounts = {}, [], {}
         for i, mem in enumerate(g.mem):
             if g.touch[i].life is None:
@@ -2825,14 +2825,16 @@ class Sched:
         spad = {root for root in spans if isinstance(root, self.ir.Value) and in_scratchpad(root.type)}
         for root, at in spans.items():
             if root in spad and self.is_allocation(root):
-                t = self.ir.MemRefType(root.type)
-                size = self.u.elem_bytes(t.element_type)
-                for d in t.shape:
-                    size *= d
                 kind = str(root.type)
-                amounts[("scratchpad", kind)] = size // max(1, lanes_of_shape(list(t.shape)))
+                amounts[("scratchpad", kind)] = self.bytes_a_lane(root)
                 lives.append(("scratchpad", kind, at))
         return {"lives": lives, "amounts": amounts, "pools": {"scratchpad": self.subtarget.spad_budget}}
+
+    def bytes_a_lane(self, buffer):
+        """How many bytes of a lane the scratchpad buffer `buffer` takes."""
+        from .....support.bank_layout import get_rows_per_lane
+        elem = self.ir.MemRefType(buffer.type).element_type
+        return get_rows_per_lane(buffer, self.subtarget.vector_lanes) * self.u.elem_bytes(elem)
 
     # ---- the placement generic-critical (critical.py) -----------------------------------------------------------
     # The most times a block is ordered again for what the walk of its unit ops found (unit_walk_edges): an
