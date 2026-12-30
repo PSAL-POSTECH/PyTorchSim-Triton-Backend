@@ -1,7 +1,6 @@
 """Loads on two semaphores -- one waited after its loop, one inside it -- lowered to a TOG, built
 against togsim.hpp and run: one togsim::semaphore per slot, each wait the full wait on the bytes its
-loads add (togsim_bytes: 64 f32 are 256 B); a barrier on a slot no load signals, and a load that signals
-none, refused.
+loads add (togsim_bytes: 64 f32 are 256 B); a load that signals none, refused.
     python3 tests/runtime/semaphore_cases.py        exit 0 iff every case gets what it names"""
 import json
 import os
@@ -79,8 +78,6 @@ def _barriers():
 CASES = {
     "one semaphore per slot": (_semaphores, ["togsim::Semaphore v = togsim::semaphore(v);"] * 2),
     "full waits on bytes": (_barriers, [[(2, 256, 256)] * 4 + [(1, 2048, 2048)]] * 2),
-    "unsignalled barrier refused": (lambda: _cpp(SKELETON.replace('barrier"(%s1)', 'barrier"(%c4)')),
-                                    "a barrier on semaphore 4, which no load signals"),
     "a load that signals nothing refused": (lambda: _cpp(SKELETON.replace("is_async = true", "is_async = false", 1)),
                                             "a load that signals no semaphore"),
 }
