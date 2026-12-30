@@ -5,10 +5,8 @@ from ...dialect import togsim as ts
 from ...dialect.pytorchsim import ops_named
 from ...contract.scratchpad import scalar_symbol
 from ...support.carried_buffers import FOR_LOOPS, get_carried, get_inits, get_yielded
-from ...support.ir_utils import attr_i64_array, attr_int, const_int, trip_count
+from ...support.ir_utils import BRANCH_OPS, attr_i64_array, attr_int, const_int, trip_count
 from ...support.scratchpad_arguments import argument_slots, scalar_copies
-
-_BRANCHES = ("scf.if", "affine.if", "scf.index_switch")
 
 
 class _Call:
@@ -105,7 +103,7 @@ def _read_block(block, semaphores):
                 out.append(_Call(text, reads, []))
         elif not regions:
             continue
-        elif op.name in _BRANCHES:
+        elif op.name in BRANCH_OPS:
             arms = [_region(blocks) for blocks in regions if blocks]
             out.append(_Branch(arms, len(arms) < len(regions)))
         else:

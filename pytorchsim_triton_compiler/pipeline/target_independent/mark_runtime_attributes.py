@@ -12,7 +12,7 @@ from ...dialect.pytorchsim import (
     terminator_controls)
 from ...dialect.togsim import RuntimeAttributeIndexOp, RuntimeAttributeValueOp
 from ...support.buffer_users import buffer_root, buffer_users
-from ...support.ir_utils import const_int, funcs, is_memref, walk
+from ...support.ir_utils import const_int, funcs, is_memref, next_op, walk
 from ...support.passes import pass_name
 from ...support.scratchpad_arguments import held_argument
 
@@ -478,7 +478,7 @@ class _Marker:
         around = [b for loop in map(loop_like, self.loops_of(op)) for b in zip(loop.ivs, loop.lbs, loop.steps)]
         if len(around) > MAX_RANK:
             raise refuse(f"the record of {_short(op)} would have rank {len(around)}, above {MAX_RANK}")
-        with ir.InsertionPoint(self.next_op(op)), op.location:
+        with ir.InsertionPoint(next_op(op)), op.location:
             trips = [self.trip(*b) for b in around]
             rec = ir.Operation.create(VALUE, results=[value.type], operands=[value] + trips,
                                       attributes=self.attrs(i, len(trips)))
@@ -506,9 +506,3 @@ class _Marker:
         out = {"id": ir.IntegerAttr.get(i32, i), "rank": ir.IntegerAttr.get(i32, rank)}
         out.update({k: ir.DenseI64ArrayAttr.get(list(v)) for k, v in arrays.items()})
         return out
-
-    @staticmethod
-    def next_op(op):
-        """The op after `op` in its block: its block's terminator follows every non-terminator."""
-        ops = [o.operation for o in op.block.operations]
-        return ops[next(k for k, o in enumerate(ops) if _same(o, op)) + 1]

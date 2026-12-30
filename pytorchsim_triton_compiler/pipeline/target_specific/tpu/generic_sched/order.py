@@ -22,8 +22,9 @@ its order with the ops behind it alone: it may come as early as in the block's f
 Names appear in the range readers alone (Effects.spans): a reader narrows an access to its bytes, and an op none reads
 is the whole buffer's.
 
-Only the edge from a transfer to the wait that takes it is a COMPLETION (it carries the transfer's time); every other
-edge is order. A transfer no wait of the block takes completes at each op that depends on it."""
+Only the edge from a transfer the work-item waits for (Effects.is_waited_for: a load) to the wait that takes it is a
+COMPLETION (it carries the transfer's time); every other edge is order. Such a transfer no wait of the block takes
+completes at each op that depends on it."""
 
 from collections import defaultdict, namedtuple
 
@@ -290,16 +291,26 @@ class Effects:
                 out.setdefault(key, []).extend(mem)
         return {k: list(dict.fromkeys(mem)) for k, mem in out.items()}
 
+    def is_waited_for(self, op):
+        """Whether the work-item ever waits for the transfer `op`: for a load the TOG holds. A store's wait orders what
+        follows it and is no barrier of the TOG (tog/place_barriers.py)."""
+        from .....dialect.pytorchsim import TRANSFER_OPS
+        return op.name in TRANSFER_OPS and self.s.ctx.is_load(op)
+
+    def waited_for(self, func):
+        """The semaphores (None: not a constant) that a transfer of `func` the work-item waits for signals."""
+        return {key for x in self.s.u.walk(func) for key, _ in self.whole(x).signals if self.is_waited_for(x)}
+
 
 class Graph:
     """The order of one block: per op its Touch (`touch`), its accesses with those it takes from transfers (`mem`),
     the ops it depends on (`preds`, all earlier), of them those whose result it reads (`reads`) and the transfers
-    whose completion it waits for (`completes`); `taken`: {transfer: the wait or region that takes it}. `preds` and
-    `reads` ascend."""
+    whose completion it waits for (`completes`); `taken`: {transfer: the wait or region that takes it}; `barriers`: the
+    waits that a transfer the work-item waits for signals. `preds` and `reads` ascend."""
 
     def __init__(self, n, reads):
         self.touch, self.mem, self.preds, self.reads = [], [[] for _ in range(n)], None, reads
-        self.completes, self.taken = [set() for _ in range(n)], {}
+        self.completes, self.taken, self.barriers = [set() for _ in range(n)], {}, set()
 
     def kind(self, i):
         """'unknown' (its effects), 'unit' (it reads or changes a unit's state), 'access', or 'value' (it touches
@@ -326,6 +337,7 @@ def graph(effects, ops, entry, unit_edges=None, forms=None):
     roots, loose = {ANY: 0}, [ANY]          # roots: the buffers met so far -> their numbers
     pending = {}            # semaphore -> [(transfer of the block or None, its accesses)] since its last wait
     outside = None if not entry else {}
+    waited_for = None       # the semaphores of the transfers the work-item waits for
     scalars = []
     forms = [s.forms.get(op) for op in ops] if forms is None else forms
 
@@ -363,17 +375,25 @@ def graph(effects, ops, entry, unit_edges=None, forms=None):
             scalars.append(i)
         mem = g.mem[i] = list(t.mem)
         began = bool(t.waits) and not len(op.regions)   # a wait whose transfers all began before the block
+        taken = []
         for key in t.waits:
             for j, accesses in in_flight(key) + pending.get(None, []):
                 began &= j is None
                 mem += accesses
                 if j is not None:
-                    g.completes[i].add(j)
+                    taken.append(j)
                     g.taken[j] = i
+                    if effects.is_waited_for(ops[j]):
+                        g.completes[i].add(j)
             if not len(op.regions):
                 pending[key] = []       # a region may run no trip, or signal again after its wait
-        if g.completes[i]:
-            order.behind(i, list(g.completes[i]))
+        if taken:
+            order.behind(i, taken)
+        if t.waits or (not t.signals and t.stated(SEMAPHORE)):
+            if waited_for is None:
+                waited_for = effects.waited_for(s.function_of(op))
+            if waited_for and (not t.waits or not waited_for.isdisjoint([None, *t.waits])):
+                g.barriers.add(i)
         for key, accesses in t.signals:
             if key is not None:
                 in_flight(key)
@@ -393,7 +413,8 @@ def graph(effects, ops, entry, unit_edges=None, forms=None):
         order.touch(i, uses, [(number(a.root), a.span, a.writes) for a in (dict.fromkeys(mem) if t.waits else mem)],
                     began)
     g.preds = order.take()
-    open_ = {j for j, t in enumerate(g.touch) if t.signals and j not in g.taken and not len(ops[j].regions)}
+    open_ = {j for j, t in enumerate(g.touch) if t.signals and j not in g.taken and not len(ops[j].regions)
+             and effects.is_waited_for(ops[j])}
     if open_:
         for completes, preds in zip(g.completes, g.preds):
             completes.update(open_.intersection(preds))

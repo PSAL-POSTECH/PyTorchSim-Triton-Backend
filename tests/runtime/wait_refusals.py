@@ -8,7 +8,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import pytorchsim_triton_compiler  # noqa: E402,F401
 from pytorchsim_triton_compiler.dialect import pytorchsim, togsim  # noqa: E402
-from pytorchsim_triton_compiler.pipeline.tog import lower_waits  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.tog import place_barriers  # noqa: E402
 
 
 def _kernel(body, check):
@@ -49,8 +49,9 @@ def _verify(module):
 
 
 def _skeleton_wait(module, wait):
+    transfers = pytorchsim.ops_named(module.operation, pytorchsim.RECORD_TRANSFER)
     try:
-        lower_waits._build_one_wait(module.context, wait)
+        place_barriers._find_dropped(transfers, [wait.operation])
     except RuntimeError as e:
         return str(e)
     return None

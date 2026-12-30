@@ -1,10 +1,11 @@
 """convert-eliminate-togsim-records: every togsim.transfer, togsim.wait and togsim.access erased, the records the TOG
 reads (a pytorchsim transfer or wait never gets here: convert-pytorchsim-extern-to-vcix refuses it). A transfer's code is moved out to
-where it stood; timing=True erases it with the record instead and keeps what its stores read, for the one-tile binary
-gem5 times. A wait leaves a barrier to memory accesses. A module global nothing reads after them goes too, but the slot
-of a scratchpad argument, which the driver reads."""
+where it stood; timing=True erases it with the record instead and keeps what its stores read, and its address and sizes,
+for the one-tile binary gem5 times. A wait leaves a barrier to memory accesses. A module global nothing reads after them
+goes too, but the slot of a scratchpad argument, which the driver reads."""
 from ....dialect.pytorchsim import RECORD_ACCESS, RECORD_TRANSFER, RECORD_WAIT, is_load, ops_named
 from ....support.descriptor import TransferFacts
+from ....support.ir_utils import const_int
 from ....support.scratchpad_arguments import argument_slots
 
 
@@ -16,6 +17,7 @@ def run(module, timing=False, **_):
     for op in transfers:
         if timing:
             _keep_read(op)
+            _keep_operands(op)
         else:
             for code in list(op.regions[0].blocks[0].operations):
                 code.operation.move_before(op)
@@ -49,6 +51,19 @@ def _keep_read(op):
             at = memref.ExtractAlignedPointerAsIndexOp(buf).result
             llvm.InlineAsmOp(None, [arith.IndexCastOp(IntegerType.get_signless(64), at).result], "",
                              "r,~{memory}", has_side_effects=True, asm_dialect=0)
+
+
+def _keep_operands(op):
+    """Each offset and size of a transfer the kernel computes handed to an empty asm where the transfer stood: the core
+    computes them for the DMA, and with the DMA alone gone nothing else would."""
+    from mlir.dialects import arith, llvm
+    from mlir.ir import IndexType, InsertionPoint, IntegerType
+    i64 = IntegerType.get_signless(64)
+    with InsertionPoint(op):
+        for v in dict.fromkeys(op.operands):
+            if const_int(v) is None and isinstance(v.type, (IndexType, IntegerType)):
+                v = arith.IndexCastOp(i64, v).result if isinstance(v.type, IndexType) else v
+                llvm.InlineAsmOp(None, [v], "", "r", has_side_effects=True, asm_dialect=0)
 
 
 def _erase_globals_nothing_reads(top, kept=()):

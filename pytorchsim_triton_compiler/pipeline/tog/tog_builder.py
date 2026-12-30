@@ -26,6 +26,10 @@ TILE_ID = "pytorchsim.tile_id"
 the TOG and the cycle binary (tile_ids), so the two walks name each compute node the same tile."""
 
 
+NOT_STATED = "togsim.not_stated"
+"""On a wait the TOG has no barrier for: it cuts nothing, and tells the one-tile binary how long its buffer is held."""
+
+
 class TOGNode:
     """A node of the walk: the op it stands for and the nodes under it, in program order."""
 
@@ -98,6 +102,13 @@ SKIP_OPS = {
 }
 
 
+def holds_no_work(op):
+    """Whether `op` is no work of a tile: a name, a view, the end of a life, or what only the TOG reads."""
+    name = _op_name(op)
+    return (name in SKIP_OPS or is_view(op) or bounds_lives_only(op.operation)
+            or name in RECORDS or PLUMBING in op.operation.attributes or NOT_STATED in op.operation.attributes)
+
+
 class Segments:
     """Compute grouped by boundaries alone: a compute node is what one core runs between two ops that cut
     (cuts). Every compute node is COMPUTE_NODE_TYPE."""
@@ -137,8 +148,7 @@ class TogBuilder:
     def visit_operation(self, op, node):
         """Walk `op` and attach the nodes it produces under `node`."""
         name = _op_name(op)
-        if (name in SKIP_OPS or is_view(op) or bounds_lives_only(op.operation)
-                or name in RECORDS or PLUMBING in op.operation.attributes):
+        if holds_no_work(op):
             return
 
         if not len(op.operation.regions) and not cuts(op, self.func):
@@ -533,13 +543,17 @@ def cuts(op, func):
     """Whether `op` of `func` ends the compute node before it: a DMA, a wait, a branch, a loop whose control
     rests on data (rests_on_data), or an op whose regions hold one. The one test of a compute node's end."""
     if not len(op.operation.regions):       # neither a loop nor a branch, and it holds nothing
-        return _op_name(op) in (TRANSFER, WAIT)
+        return _is_dma(op)
     return _is_boundary(op, func) or _holds(op, lambda o: _is_boundary(o, func))
+
+
+def _is_dma(op):
+    return _op_name(op) in (TRANSFER, WAIT) and NOT_STATED not in op.operation.attributes
 
 
 def _is_boundary(op, func):
     o = op.operation
-    if o.name in (TRANSFER, WAIT) or branch_controls(o) is not None:
+    if _is_dma(o) or branch_controls(o) is not None:
         return True
     return is_loop(o) and any(rests_on_data(v, func) for v in _controls(o))
 

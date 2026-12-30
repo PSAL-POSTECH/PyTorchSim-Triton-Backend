@@ -311,7 +311,7 @@ def writes_through_this_operand(o, use):
         return False
     nm = o.name
     i = use.operand_number
-    if nm in ("affine.vector_store", "memref.store", "memref.copy"):
+    if nm in ("affine.vector_store", "vector.store", "memref.store", "memref.copy"):
         return i == 1
     if nm in TRANSFER_OPS:
         into = "sram" if is_load(o) else "dram"
@@ -329,7 +329,7 @@ def writes_through_this_operand(o, use):
         except Exception:
             return True
         return i >= n_in
-    if nm in ("affine.vector_load", "memref.load", "affine.load"):
+    if nm in ("affine.vector_load", "vector.load", "vector.transfer_read", "memref.load", "affine.load"):
         return False
     if nm in ("scf.yield", "scf.condition", "func.return"):
         return False
@@ -349,7 +349,7 @@ def reads_through_this_operand(o, use):
         return use.operand_number == 2
     if nm == "linalg.generic":
         return any(True for _ in o.regions[0].blocks[0].arguments[use.operand_number].uses)
-    return nm not in ("affine.vector_store", "memref.store", "memref.copy", "linalg.transpose",
+    return nm not in ("affine.vector_store", "vector.store", "memref.store", "memref.copy", "linalg.transpose",
                       "linalg.copy", "linalg.fill", "linalg.broadcast", "linalg.map",
                       *TRANSFER_OPS)
 
@@ -515,6 +515,23 @@ def set_indexing_maps(op, maps):
     """Write `maps` (AffineMaps) back as `op`'s indexing_maps."""
     op.attributes["indexing_maps"] = ArrayAttr.get(
         [AffineMapAttr.get(m) for m in maps])
+
+
+BRANCH_OPS = ("scf.if", "affine.if", "scf.index_switch")
+"""The ops whose regions are the arms of a branch: control passes one of them, or none."""
+
+
+def within(op, nest):
+    """Whether the op `op` is `nest` or inside it."""
+    while op is not None and op != nest:
+        op = op_of(op).parent
+    return op is not None
+
+
+def next_op(op):
+    """The op after `op` in its block: its block's terminator follows every non-terminator."""
+    ops = [o.operation for o in op.block.operations]
+    return ops[ops.index(op_of(op)) + 1]
 
 
 def defined_outside(v, body):

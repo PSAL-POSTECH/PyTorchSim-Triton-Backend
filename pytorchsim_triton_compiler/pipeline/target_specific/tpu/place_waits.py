@@ -5,7 +5,8 @@ of loads started one after another, one needed sooner starts before those no sma
 one nothing needs is waited before its function returns. What needs a transfer is looked up by the buffer, through
 every view of it, and in the order the ops run: later in its trip, then in the next trips of the loops around it; what
 writes other bytes of a store's tile does not need it (_lie_apart).
-A wait names every buffer its transfers touch, and one runs behind every transfer (verify_waits)."""
+A wait names every buffer its transfers touch, and one runs behind every transfer (verify_waits). The scheduler orders
+each block by these waits; the TOG puts those for loads anew in the order it made (tog/place_barriers.py)."""
 
 import math
 from collections import namedtuple
@@ -14,12 +15,12 @@ from ....contract import machine
 from ....dialect import pytorchsim
 from ....support.bank_layout import allocate_in, is_a_scratchpad_alloc
 from ....support.descriptor import read_subview
-from ....support.ir_utils import elem_bytes, get_op_in_block, is_memref, loop_bounds, name_of, op_of
+from ....support.ir_utils import (
+    BRANCH_OPS, elem_bytes, get_op_in_block, is_memref, loop_bounds, name_of, op_of, within)
 from ....support.ir_utils import reads_through_this_operand, trip_count, walk, writes_through_this_operand
 from ...common.verify_scratchpad_containment import Ranges, get_span
 
 _LOOP_OPS = ("scf.for", "affine.for", "scf.while")
-_BRANCH_OPS = ("scf.if", "scf.index_switch")
 
 _Use = namedtuple("_Use", "at op buffer reads writes")    # an op's place in program order, and what it does to a buffer
 
@@ -59,7 +60,7 @@ def run(module, **_):
         for where, trips in waits:
             if trips:
                 for buffer in pytorchsim.transfer_buffers(tx):
-                    if is_a_scratchpad_alloc(buffer) and not _is_inside(where, op_of(buffer.owner).parent):
+                    if is_a_scratchpad_alloc(buffer) and not within(where, op_of(buffer.owner).parent):
                         allocate_in(buffer, op_of(where).block)
                 num = index(moved * trips)
                 with InsertionPoint(where):
@@ -216,7 +217,7 @@ def _next_trip_need(op, uses, anchor):
     trip: the next trip comes to one with the load in flight (a tile loaded ahead, or read in another arm of a branch
     than `op`'s). None for any other transfer."""
     loop = _get_loop(op) if pytorchsim.is_load(op.operation.opview) else None
-    while loop is not None and (anchor is None or not _is_inside(anchor, loop)):
+    while loop is not None and (anchor is None or not within(anchor, loop)):
         if _get_first_later(op, _get_conflicts(op, uses), loop, uses):
             return _get_body_end(loop, op)
         loop = _get_loop(loop)
@@ -225,7 +226,7 @@ def _next_trip_need(op, uses, anchor):
 
 def _get_first_later(op, conflicts, loop, uses):
     """The first op of `conflicts` that a later trip of `loop` may come to with the transfer `op` in flight."""
-    return next((u.op for u in conflicts if _is_inside(u.op, loop) and uses.meet_later(op, u, loop)), None)
+    return next((u.op for u in conflicts if within(u.op, loop) and uses.meet_later(op, u, loop)), None)
 
 
 def _join_whole_loads(transfers, anchors, order):
@@ -262,7 +263,7 @@ def _place_store_waits(op, anchor, uses):
     trip instead, as a load is (_place_wait)."""
     writers = _get_writers(op, uses)
     waits, trips, loop = [], 1, _get_loop(op)
-    while loop is not None and not _is_inside(anchor, loop):
+    while loop is not None and not within(anchor, loop):
         n = trip_count(loop)
         if n is None:
             return waits + [(_get_body_end(loop, op), trips)]
@@ -325,8 +326,8 @@ def _place_wait(op, anchor):
     innermost uncounted one's body, or of the branch's arm: no other arm started the load -- the wait farthest out whose
     amount is a constant."""
     trips, around = 1, op.operation.parent
-    while name_of(around) != "func.func" and not _is_inside(anchor, around):
-        if name_of(around) in _LOOP_OPS + _BRANCH_OPS:
+    while name_of(around) != "func.func" and not within(anchor, around):
+        if name_of(around) in _LOOP_OPS + BRANCH_OPS:
             n = trip_count(around) if name_of(around) in _LOOP_OPS else None
             if n is None:
                 return _get_body_end(around, op), trips
@@ -341,7 +342,7 @@ def _out_of_loops_without(where, op):
     reads, or the program's end, unwaited."""
     p = where.parent
     while p is not None and name_of(p) != "func.func":
-        if name_of(p) in _LOOP_OPS + _BRANCH_OPS and not _is_inside(op.operation, p):
+        if name_of(p) in _LOOP_OPS + BRANCH_OPS and not within(op.operation, p):
             where = p
         p = p.parent
     return where
@@ -364,7 +365,7 @@ def _is_in_another_arm(user, op):
     a while whose condition holds `op`: the condition runs once more than the body."""
     p = op.operation.parent
     while p is not None:
-        if name_of(p) in (*_BRANCH_OPS, "scf.while") and _is_inside(user, p):
+        if name_of(p) in (*BRANCH_OPS, "scf.while") and within(user, p):
             return _get_op_of(p, user).block != _get_op_of(p, op).block
         p = p.parent
     return False
@@ -399,10 +400,3 @@ def _get_loop(op):
     while p is not None and name_of(p) not in _LOOP_OPS:
         p = p.parent
     return p
-
-
-def _is_inside(op, loop):
-    p = op
-    while p is not None and p != loop:
-        p = p.parent
-    return p is not None
