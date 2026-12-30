@@ -101,19 +101,23 @@ extern "C" int pytorchsimBranchControls(MlirOperation c_op, MlirValue *out, int 
 /// Whether `op` is a LoopLikeOpInterface loop, whether or not it states ivs.
 extern "C" bool pytorchsimIsLoop(MlirOperation c_op) { return isa<LoopLikeOpInterface>(unwrap(c_op)); }
 
-/// The values that flow into block argument `c_arg` of a region entry block of a RegionBranchOpInterface
-/// op -- from the op's entry and from every terminator of its regions that branches there -- into `out`
-/// (at most `cap`): their count, or -1 when `c_arg` is no such argument.
-extern "C" int pytorchsimRegionInputs(MlirValue c_arg, MlirValue *out, int cap) {
-  auto arg = dyn_cast<BlockArgument>(unwrap(c_arg));
-  if (!arg)
+/// The values that flow into `c_value`, a block argument of a region or a result of a
+/// RegionBranchOpInterface op -- from the op's entry and from every terminator of its regions that branches
+/// there -- into `out` (at most `cap`): their count, or -1 when nothing is forwarded into `c_value`.
+extern "C" int pytorchsimRegionInputs(MlirValue c_value, MlirValue *out, int cap) {
+  Value value = unwrap(c_value);
+  auto arg = dyn_cast<BlockArgument>(value);
+  Region *region = arg ? arg.getOwner()->getParent() : nullptr;
+  auto br = dyn_cast_or_null<RegionBranchOpInterface>(arg ? region->getParentOp() : value.getDefiningOp());
+  if (!br)
     return -1;
-  Region *region = arg.getOwner()->getParent();
-  auto br = dyn_cast_or_null<RegionBranchOpInterface>(region->getParentOp());
-  if (!br || arg.getOwner() != &region->front())
+  RegionSuccessor into = arg ? RegionSuccessor(region) : RegionSuccessor::parent();
+  ValueRange inputs = br.getSuccessorInputs(into);
+  auto at = llvm::find(inputs, value);
+  if (at == inputs.end())
     return -1;
   SmallVector<Value> got;
-  br.getPredecessorValues(RegionSuccessor(region), arg.getArgNumber(), got);
+  br.getPredecessorValues(into, std::distance(inputs.begin(), at), got);
   for (int i = 0; i < (int)got.size() && i < cap; ++i)
     out[i] = wrap(got[i]);
   return got.size();

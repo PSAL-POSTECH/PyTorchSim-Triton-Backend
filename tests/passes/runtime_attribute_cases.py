@@ -425,7 +425,7 @@ def a_while_is_read_off_its_interfaces():
     assert pytorchsim.is_loop(w) and pytorchsim.loop_like(w) is None and not pytorchsim.is_loop(cmp)
     before, after = (r.blocks[0].arguments[0] for r in w.regions)
     assert pytorchsim.region_inputs(before) == [list(w.operands)[0], add.results[0]], pytorchsim.region_inputs(before)
-    assert pytorchsim.region_inputs(after) == [before]
+    assert pytorchsim.region_inputs(after) == [before] and pytorchsim.region_inputs(w.results[0]) == [before]
     assert pytorchsim.terminator_controls(cond) == [cmp.results[0]]
     assert pytorchsim.terminator_controls(ops["scf.yield"]) == [] and pytorchsim.terminator_controls(cmp) is None
 

@@ -227,10 +227,10 @@ def is_loop(op):
     return bool(_ext[0].is_loop(getattr(op, "operation", op)))
 
 
-def region_inputs(arg):
-    """The values that flow into `arg`, a block argument of a region of a RegionBranchOpInterface op,
-    from the op's entry and its terminators; None when `arg` is no such argument."""
-    got = _ext[0].region_inputs(arg)
+def region_inputs(value):
+    """The values that flow into `value`, a block argument of a region or a result of a RegionBranchOpInterface op,
+    from the op's entry and its terminators; None when nothing is forwarded into it (a loop's iv)."""
+    got = _ext[0].region_inputs(value)
     return None if got is None else list(got)
 
 

@@ -202,9 +202,9 @@ NB_MODULE(_pytorchsim_ext, m) {
       "Whether `op` is a LoopLikeOpInterface loop, ivs or not.");
   m.def(
       "region_inputs",
-      [](MlirValue arg) -> nb::object {
+      [](MlirValue value) -> nb::object {
         MlirValue v[64];
-        int n = pytorchsimRegionInputs(arg, v, 64);
+        int n = pytorchsimRegionInputs(value, v, 64);
         if (n < 0 || n > 64)
           return nb::none();
         nb::list out;
@@ -212,7 +212,7 @@ NB_MODULE(_pytorchsim_ext, m) {
           out.append(nb::cast(v[k]));
         return out;
       },
-      nb::arg("arg"), "What flows into a region's block argument from its op and terminators, or None.");
+      nb::arg("value"), "What flows into a region op's block argument or result, or None.");
   m.def(
       "terminator_controls",
       [](MlirOperation op) -> nb::object {
