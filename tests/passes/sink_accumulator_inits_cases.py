@@ -24,7 +24,7 @@ ADD_AND_ROUND = ("%x = arith.extf %a1 : bf16 to f32\n    %z = arith.addf %a0, %x
 class Broadcasts:
     """What fuse-elementwise-ops does ahead of the rewrite."""
     @staticmethod
-    def run(m):
+    def run(m, **_opts):
         for o in m.body.operations:
             fuse_elementwise_ops._rewrite_broadcasts_to_generics(o.operation)
 
@@ -32,7 +32,7 @@ class Broadcasts:
 class SinkInits:
     """The rewrite of fuse-elementwise-ops alone."""
     @staticmethod
-    def run(m):
+    def run(m, **_opts):
         Broadcasts.run(m)
         for o in m.body.operations:
             fuse_elementwise_ops._sink_accumulator_inits(o.operation)
