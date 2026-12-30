@@ -1,12 +1,11 @@
 """tpu-inference's SparseMLA (kernels/experimental/deepseek_v4/core_attention/sparse_mla.py), one call over 4 tokens in
 one program, in DeepSeek-V4-Flash's shape: 64 heads of 512 dims over the 512 entries gathered for each token, whose
-first 448 dims are E4M3 codes with a scale for every 64 of them. The entries are in DRAM and the rest in the
-scratchpad. The TPU has the entries in the scratchpad too; the compiler refuses them there, as the kernel reads their
-scales and their last dims from lane 64 on."""
+first 448 dims are E4M3 codes with a scale for every 64 of them. Every argument is in the scratchpad, where the TPU
+has it."""
 import importlib.util
 import os
 
-from pytorchsim_triton_compiler.contract.kernel_spec import DRAM, SCRATCHPAD, Arg, KernelSpec
+from pytorchsim_triton_compiler.contract.kernel_spec import SCRATCHPAD, Arg, KernelSpec
 
 TRITON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '_sparse_mla_kernel_triton.py')
 TOKENS = 4
@@ -47,8 +46,8 @@ SPEC = KernelSpec(
         Arg('acc_ptr', 'in', 'bfloat16', (TOKENS, 64, 512), SCRATCHPAD),
         Arg('l_ptr', 'in', 'float32', (TOKENS, 128), SCRATCHPAD),
         Arg('m_ptr', 'in', 'float32', (TOKENS, 128), SCRATCHPAD),
-        Arg('nope_ptr', 'in', 'uint8', (TOKENS, 512, 512), DRAM),
-        Arg('rope_ptr', 'in', 'bfloat16', (TOKENS, 512, 128), DRAM),
+        Arg('nope_ptr', 'in', 'uint8', (TOKENS, 512, 512), SCRATCHPAD),
+        Arg('rope_ptr', 'in', 'bfloat16', (TOKENS, 512, 128), SCRATCHPAD),
         Arg('sink_ptr', 'in', 'float32', (64,), SCRATCHPAD),
         Arg('cnt_ptr', 'in', 'int32', (TOKENS,), SCRATCHPAD),
         Arg('seq_ptr', 'in', 'int32', (2,), SCRATCHPAD),

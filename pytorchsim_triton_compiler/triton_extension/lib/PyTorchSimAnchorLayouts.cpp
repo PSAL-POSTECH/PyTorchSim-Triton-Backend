@@ -649,6 +649,7 @@ Attribute scratchpadLayoutOf(RankedTensorType t, Value ptr, int64_t columns, uns
   auto &lane = bases[StringAttr::get(ctx, "lane")];
   lane.assign(lane.size(), {std::vector<int32_t>(rank, 0)});
   SmallVector<std::pair<int64_t, std::vector<int32_t>>> rows, rounds, past;
+  SmallVector<int64_t> stride(rank, 0);
   bool banked = columns == 1;
   for (int d = 0; d < rank; ++d) {
     int64_t n = t.getShape()[d];
@@ -656,8 +657,11 @@ Attribute scratchpadLayoutOf(RankedTensorType t, Value ptr, int64_t columns, uns
       continue;
     int64_t wraps = 0;
     std::optional<int64_t> step = strideOf(ptr, d, &wraps);
-    if (!step || *step < 0 || !llvm::isPowerOf2_64(n) || wraps % columns)
+    // A step of one that wraps at the lanes' count goes on over the lanes, around (lower-scratchpad-accesses).
+    bool turned = step == 1 && wraps == int64_t(lanes) && n <= wraps;
+    if (!step || *step < 0 || !llvm::isPowerOf2_64(n) || (wraps % columns && !turned))
       return {};
+    stride[d] = *step;
     for (int64_t bit = 1; bit < n; bit *= 2) {
       int64_t at = *step * bit;
       std::vector<int32_t> base(rank, 0);
@@ -682,7 +686,7 @@ Attribute scratchpadLayoutOf(RankedTensorType t, Value ptr, int64_t columns, uns
   auto steps = [](auto &a, auto &b) { return a.first < b.first; };
   for (int d = 0; d < rank; ++d) {
     auto ofAxis = [&](auto &a) { return a.second[d] != 0; };
-    if (t.getShape()[d] == 1 || *strideOf(ptr, d) >= columns || !llvm::any_of(rows, [&](auto &a) {
+    if (t.getShape()[d] == 1 || stride[d] >= columns || !llvm::any_of(rows, [&](auto &a) {
           return ofAxis(a) && llvm::any_of(rows, [&](auto &b) { return b.first == a.first && !ofAxis(b); });
         }))
       continue;

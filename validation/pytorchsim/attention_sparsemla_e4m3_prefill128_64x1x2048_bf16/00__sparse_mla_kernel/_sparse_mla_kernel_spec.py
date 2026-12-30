@@ -1,8 +1,7 @@
 """tpu-inference's SparseMLA (kernels/experimental/deepseek_v4/core_attention/sparse_mla.py), one call over 64 tokens in
 4 programs of 16, in DeepSeek-V4-Flash's shape: 64 heads of 512 dims over the 512 entries gathered for each token,
-whose first 448 dims are E4M3 codes with a scale for every 64 of them. The entries are in DRAM and the rest in the
-scratchpad, as on the TPU, but that the TPU has the entries' last dims in the scratchpad in the first of a prefill's two
-calls."""
+whose first 448 dims are E4M3 codes with a scale for every 64 of them. The codes are in DRAM and everything else in
+the scratchpad, where the TPU has them in the first of a prefill's two calls."""
 import importlib.util
 import os
 
@@ -48,7 +47,7 @@ SPEC = KernelSpec(
         Arg('l_ptr', 'in', 'float32', (TOKENS, 128), SCRATCHPAD),
         Arg('m_ptr', 'in', 'float32', (TOKENS, 128), SCRATCHPAD),
         Arg('nope_ptr', 'in', 'uint8', (TOKENS, 512, 512), DRAM),
-        Arg('rope_ptr', 'in', 'bfloat16', (TOKENS, 512, 128), DRAM),
+        Arg('rope_ptr', 'in', 'bfloat16', (TOKENS, 512, 128), SCRATCHPAD),
         Arg('sink_ptr', 'in', 'float32', (64,), SCRATCHPAD),
         Arg('cnt_ptr', 'in', 'int32', (TOKENS,), SCRATCHPAD),
         Arg('seq_ptr', 'in', 'int32', (2,), SCRATCHPAD),

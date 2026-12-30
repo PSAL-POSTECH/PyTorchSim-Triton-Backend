@@ -96,7 +96,8 @@ def PyTorchSim_ConvertLayoutOp : PyTorchSim_Op<"convert_layout", [DestinationSty
   let description = [{
     What moves, never how, in LOGICAL axes (`*_perm`: the logical axis of each stored
     axis). A window of `src` (`static_*`), or of `dst` with `into_window`; `added_dims`
-    broadcasts; neither: the same elements in row-major logical order.
+    broadcasts; neither: the same elements in row-major logical order. With `lane_shift`
+    lane j of `src` is the machine's lane j + lane_shift, around.
   }];
   let arguments = (ins AnyType:$src, AnyType:$dst,
                        DenseI64ArrayAttr:$src_perm, DenseI64ArrayAttr:$dst_perm,
@@ -104,7 +105,8 @@ def PyTorchSim_ConvertLayoutOp : PyTorchSim_Op<"convert_layout", [DestinationSty
                        OptionalAttr<DenseI64ArrayAttr>:$static_sizes,
                        OptionalAttr<DenseI64ArrayAttr>:$static_strides,
                        UnitAttr:$into_window,
-                       OptionalAttr<DenseI64ArrayAttr>:$added_dims);
+                       OptionalAttr<DenseI64ArrayAttr>:$added_dims,
+                       OptionalAttr<I64Attr>:$lane_shift);
   let results = (outs Optional<AnyType>:$converted);
   let extraClassDeclaration = [{
     ::mlir::MutableOperandRange getDpsInitsMutable() {
