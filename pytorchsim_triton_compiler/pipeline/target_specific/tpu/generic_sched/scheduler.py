@@ -2013,6 +2013,9 @@ class Sched:
         return opaque
 
     def unroll(self, loop):
+        """The loop's trips in its place. What a trip computes of constants alone (a counter's offset, an address) is a
+        constant, one of a value for all trips, and the body's scalar constants are the loop's own, moved ahead of it:
+        neither is an op of every trip."""
         ir, u = self.ir, self.u
         first, _, step = u.loop_bounds(loop)
         trips = u.trip_count(loop)
@@ -2022,30 +2025,52 @@ class Sched:
         iv, carried = body.arguments[0], list(body.arguments[1:])
         values = list(loop.operands)[len(list(loop.operands)) - len(carried):] if carried else []
         yielded = list(term.operands)
-        ip = ir.InsertionPoint(loop)
+        for o in ops:
+            if (o.name == "arith.constant"
+                    and isinstance(o.results[0].type, (ir.IndexType, ir.IntegerType, ir.FloatType))):
+                o.move_before(loop)
+        ops = [o.operation for o in body.operations][:-1]
+        ip, made, known = ir.InsertionPoint(loop), {}, {}
+
+        def constant(n):
+            if n not in made:
+                made[n] = u.const_index(n)
+                known[made[n]] = n
+            return made[n]
+
+        def value(v, m):
+            v = m.get(v, v)
+            if v not in known:
+                known[v] = u.const_int(v)
+            return known[v]
         with ip, loop.location:
             for k in range(trips):
-                m = {iv: u.const_index(first + k * step)}
+                m = {iv: constant(first + k * step)}
                 m.update(zip(carried, values))
-                u.clone_ops(ops, m, ip)
-                # a counter's offset (an affine.apply of constants) is a constant index too: what reads it is an
-                # access at constant indices (affine_access)
                 for o in ops:
-                    new = m[o.results[0]].owner if o.name == "affine.apply" else None
-                    at = [u.const_int(v) for v in new.operands] if new is not None else [None]
-                    if None not in at:
-                        amap = ir.AffineMapAttr(new.attributes["map"]).value
-                        n = self.affine_eval(amap.results[0], at[:amap.n_dims], at[amap.n_dims:])
-                        if n is not None:
-                            new = getattr(new, "operation", new)
-                            m[o.results[0]] = u.const_index(n)
-                            getattr(m[o.results[0]].owner, "operation", m[o.results[0]].owner).move_before(new)
-                            new.results[0].replace_all_uses_with(m[o.results[0]])
-                            new.erase()
+                    n = self.fold_index(o, lambda v: value(v, m))
+                    if n is None:
+                        u.clone_ops([o], m, ip)
+                    else:
+                        m[o.results[0]] = constant(n)
                 values = [m.get(v, v) for v in yielded]
         for r, f in zip(loop.results, values):
             r.replace_all_uses_with(f)
         loop.erase()
+
+    def fold_index(self, op, value):
+        """The index `op` computes when `value` (of an operand: an int or None) says all it reads, else None."""
+        ir = self.ir
+        if (op.name not in ("arith.addi", "arith.muli", "affine.apply")
+                or not isinstance(op.results[0].type, ir.IndexType)):
+            return None
+        at = [value(v) for v in op.operands]
+        if None in at:
+            return None
+        if op.name == "affine.apply":
+            amap = ir.AffineMapAttr(op.attributes["map"]).value
+            return self.affine_eval(amap.results[0], at[:amap.n_dims], at[amap.n_dims:])
+        return at[0] + at[1] if op.name == "arith.addi" else at[0] * at[1]
 
     # ---- dependencies -------------------------------------------------------------------------
     def affine_eval(self, e, dims, syms):
