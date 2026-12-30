@@ -52,8 +52,9 @@ def _rewrite(op, lanes, vlen, per_cycle, cap, queue, units=1, ahead=1):
     when it writes each destination row it writes in every lane the destination holds there; any
     other convert is one move of the cross-lane unit."""
     from .xlu import XLU_PERMUTE, choose_mode
-    if not _is_packed(op.operands[1]):
-        _convert_through_a_buffer(op, lanes, vlen)
+    for k, v in enumerate((op.operands[0], op.operands[1])):
+        if not _is_packed(v, lanes if k == 0 else 0):
+            _convert_through_a_buffer(op, k, lanes, vlen)
     if lower_in_bank(op, lanes, vlen):
         return
     kind = kind_of(op)
@@ -72,39 +73,42 @@ def _rewrite(op, lanes, vlen, per_cycle, cap, queue, units=1, ahead=1):
     _lower_one_xlu_move(op.operation, mode, [tuple(r) for r in plan], lanes, vlen, cap, queue, units, ahead)
 
 
-def _is_packed(v):
-    """Whether `v` starts at a row known here and a lane's elements of it lie as a buffer of its shape has them."""
+def _is_packed(v, lanes=0):
+    """Whether `v` starts at a row known here and a lane's elements of it lie as a buffer of its shape has them, one
+    lane round of at most `lanes` whatever its step to the next."""
     shape = list(ir.MemRefType(v.type).shape)
     strides, offset = strides_and_offset(v)
     return offset != ir.ShapedType.get_dynamic_stride_or_offset() and all(
-        n == 1 or s == packed for n, s, packed in zip(shape, strides, row_major(shape)))
+        n == 1 or s == packed or k == 0 and n <= lanes for k, (n, s, packed) in enumerate(
+            zip(shape, strides, row_major(shape))))
 
 
-def _convert_through_a_buffer(op, lanes, vlen):
-    """`op`, whose destination is a strided view, converts into a buffer of its shape, and each lane copies its rows of
-    that into the view, a register group at a time."""
+def _convert_through_a_buffer(op, k, lanes, vlen):
+    """`op`, whose operand `k`, its source or destination, is a strided view, takes a buffer of its shape instead, and
+    each lane copies its rows between that and the view, a register at a time."""
     from mlir.dialects import affine
-    func, dst = op.operation, op.operands[1]
+    func, view = op.operation, op.operands[k]
     while name_of(func) != "func.func":
         func = op_of(func.parent)
-    ty = ir.MemRefType(dst.type)
+    ty = ir.MemRefType(view.type)
     buffer = build_a_scratchpad_alloc(func, list(ty.shape), ty.element_type)
-    op.operation.operands[1] = buffer
+    op.operation.operands[k] = buffer
+    src, dst = (view, buffer) if k == 0 else (buffer, view)
     trips = [-(-ty.shape[0] // lanes), *ty.shape[1:]]
-    run = trips[-1] if len(trips) > 1 and strides_and_offset(dst)[0][-1] == 1 else 1
+    run = trips[-1] if len(trips) > 1 and strides_and_offset(view)[0][-1] == 1 else 1
     width = math.gcd(run, vlen // register_bits(ty.element_type))
     identity = ir.AffineMapAttr.get(ir.AffineMap.get_identity(len(trips)))
 
     def copy(at):
         if len(at) == len(trips):
-            row = affine.AffineVectorLoadOp(ir.VectorType.get([width], ty.element_type), buffer, at, identity).result
+            row = affine.AffineVectorLoadOp(ir.VectorType.get([width], ty.element_type), src, at, identity).result
             affine.AffineVectorStoreOp(row, dst, at, identity)
             return
         loop = affine.AffineForOp(0, trips[len(at)], width if len(at) == len(trips) - 1 else 1)
         with ir.InsertionPoint(loop.body):
             copy([*at, loop.induction_variable])
             affine.AffineYieldOp([])
-    with ir.InsertionPoint.after(op.operation), op.operation.location:
+    with ir.InsertionPoint(op) if k == 0 else ir.InsertionPoint.after(op.operation), op.operation.location:
         copy([])
 
 
