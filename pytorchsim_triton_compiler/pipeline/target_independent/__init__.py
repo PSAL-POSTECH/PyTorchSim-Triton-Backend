@@ -45,9 +45,13 @@ class TargetIndependent(Stage):
 
 def _set_grid_bound(ctx, module):
     """ctx.grid_bound: the size per axis the compile assumes of a launch (liveness.grid_bound), read once
-    from the IR the passes start from and kept for the target-specific step and kernel.json."""
+    from the IR the passes start from and kept for the target-specific step and kernel.json. The launch of one program is
+    1 on the axes with no id too: the program is compiled as one with nobody beside it (Ctx.subtarget)."""
+    from ...contract.kernel_object import grid3
     from ...support.liveness import grid_bound
     ctx.grid_bound = grid_bound(module, ctx.spec.grid, ctx.spec.grid_rule)
+    if ctx.spec.grid and all((b or g) == 1 for b, g in zip(ctx.grid_bound, grid3(ctx.spec.grid))):
+        ctx.grid_bound = (1, 1, 1)
 
 
 def step(ctx):

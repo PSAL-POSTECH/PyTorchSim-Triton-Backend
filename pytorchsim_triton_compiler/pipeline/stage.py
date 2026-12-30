@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import time
 
+from ..contract import machine
 from ..contract.stage_error import StageError
 from . import timer
 
@@ -164,6 +165,12 @@ class Ctx:
         self.module = None  # the module the stage's passes ran over, while its run executes
         os.makedirs(self.workdir, exist_ok=True)
         self.log_path = os.path.join(self.workdir, "stage.log")
+
+    @property
+    def subtarget(self):
+        """The machine, as the programs of the launch the compile assumes (grid_bound) find it."""
+        t = machine.subtarget()
+        return t.for_one_program() if self.grid_bound == (1, 1, 1) else t
 
     def path(self, name):
         return os.path.join(self.workdir, name)
