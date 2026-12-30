@@ -8,7 +8,8 @@ import functools
 import mlir.ir as ir
 
 from .....support.ir_utils import producer
-from ..schedule_unit_instructions import _access, _access_as, _access_form, _linear, _root, _scalar  # noqa: F401
+from ..schedule_unit_instructions import (  # noqa: F401
+    _access, _access_as, _access_form, _driving_blocks, _hoist_invariants, _linear, _merge_repeats, _root, _scalar)
 
 _DYNAMIC = "dynamic"
 

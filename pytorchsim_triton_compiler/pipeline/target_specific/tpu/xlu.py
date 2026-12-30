@@ -30,7 +30,7 @@ QUEUE_KEY = "tpu_xlu_input_entries"
 
 # The slots of the unit's output queue. A tile's result (examples/tpu/xlu.hpp slots()) is a slot an element pushed
 # for a move or a fold, a slot a lane for an exchange; one larger than the queue faults, so the lowerings cut a
-# move's or a fold's pushes into tiles of at most this many elements, each popped before the next is pushed.
+# move's or a fold's pushes into tiles of at most this many elements.
 OUTPUT_KEY = "tpu_xlu_output_entries"
 
 # The XLUs the machine has, which a push and a pop name.
@@ -244,9 +244,9 @@ def _get_lane_runs(seen):
     return out
 
 def gather_rounds(pairs, src_shape, dst_shape, lanes, src_uniform):
-    """Every pass of a gathering move, `(source depth, destination depth, step)`, one per source row
-    of a lane round; a destination lapping the lanes takes its first lane round only, which the lowering
-    copies in-lane into the rest (lower_convert_layout._copy_first_lap)."""
+    """Every pass of a gathering move, `(source depth, destination depth, step)`, one per source row of a lane round, in
+    whatever order the destination has them; a destination of more lane rounds takes its first only, which the lowering
+    copies in-lane into the rest (lower_convert_layout._copy_first_lane_round)."""
     if pairs is None or not dst_shape or not src_shape or src_uniform:
         return None
     per = src_shape[0]
@@ -263,15 +263,14 @@ def gather_rounds(pairs, src_shape, dst_shape, lanes, src_uniform):
     if total != numel * dst_shape[0] or len(pairs) != numel * len({t[0] for _f, t in pairs}):
         return None
     rows = numel // per
-    if all(t[1] == f[1] * per + f[0] for f, t in pairs):
-        at, step = per, 1
-    elif all(t[1] == f[0] * rows + f[1] for f, t in pairs):
-        at, step = 1, rows
-    else:
+    first = {f[1]: t[1] for f, t in pairs if f[0] == 0}
+    step = next((t[1] - first.get(f[1], t[1]) for f, t in pairs if f[0] == 1), 1)
+    if sorted(first) != list(range(rows)) or step not in (1, rows) or any(
+            t[1] != first[f[1]] + step * f[0] for f, t in pairs):
         return None
     if _lane_rounds(dst_shape, lanes) is None:
         return None
-    return [(i, i * at, step) for i in range(rows)]
+    return [(i, first[i], step) for i in range(rows)]
 
 def _lane_rounds(shape, lanes):
     if shape[0] <= lanes:

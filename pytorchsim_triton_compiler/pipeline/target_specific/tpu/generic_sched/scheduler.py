@@ -31,9 +31,10 @@ count that drive a unit are unrolled, and the unit ops' order is their unit's de
 cells (of a FIFO unit: pushes keep their order, pops keep theirs) and pairing (a pop follows the pushes whose results it
 takes: Sched.pair), and a unit is never asked to hold more than its declared budget.
 
-Policy: critical.py's two stages (Sched.place_critical) order each block that drives a unit. A loop body is placed
-once, for the fullest and the emptiest its unit can be over all its trips (Sched.entry_states); verify() checks the
-result -- capacity, faults, binds and what is left at each function's exit -- and a problem is a compile error.
+Policy: critical.py's two stages (Sched.place_critical) order each block of a function that drives a unit, those that
+hold no unit op too: the core issues their vector ops in order as well. A loop body is placed once, for the fullest and
+the emptiest its unit can be over all its trips (Sched.entry_states); verify() checks the result -- capacity, faults,
+binds and what is left at each function's exit -- and a problem is a compile error.
 """
 
 import functools
@@ -391,8 +392,12 @@ UNIT_OPTIONAL["starts"] = (
     "its Step holds: each starts nothing else for `cycles` (0: nor before the op), and the op may be issued `ahead` "
     "cycles before it is free. Read by the order behind llc (allocated_units), whose clock knows what the core issues "
     "in each cycle, and by no placement. Absent: none")
+UNIT_OPTIONAL["instance"] = (
+    "f(op, c) -> which of several identical units behind one declaration a push, pop or sync is for, when none reads "
+    "or changes another's state: the cells are each instance's own, so the ops of two instances keep no order between "
+    "them, and one is issued while the other's result is awaited. Absent: one unit")
 _OPTIONAL_DEFAULT = {"results_may_stay": False, "state_faults": False, "forgotten": None, "rates": None,
-                     "ordering": None, "cells": None, "slots": {}, "starts": None}
+                     "ordering": None, "cells": None, "slots": {}, "starts": None, "instance": None}
 
 # What a Step (the value of a unit's "step") may state; a key it leaves out takes the default here.
 STEP_KEYS = {
@@ -978,12 +983,20 @@ class Sched:
         an opaque one."""
         return bool(role_of(op) or pure_of(op)) or self.opaque(op)
 
-    def cells(self, unit, role):
-        """The cells of `unit` an op of `role` uses (declared "cells")."""
+    def instance(self, op, unit):
+        """Which of the units behind the declaration `unit` the op is for (declared "instance"), or None."""
+        f = UNITS[unit]["instance"]
+        return f(op, self.ctx) if f else None
+
+    def cells(self, op, unit, role):
+        """The cells of `unit` that `op`, of `role`, uses (declared "cells"), those of its instance."""
         if role in ("pure", "async"):
             return ()
         cells = UNITS[unit]["cells"]
-        return (STATE_CELL,) if cells is None or unit in self.serial else cells[role]
+        if cells is None or unit in self.serial:
+            return (STATE_CELL,)
+        k = self.instance(op, unit)
+        return cells[role] if k is None else tuple((c_, k) for c_ in cells[role])
 
     def names_registers(self, op):
         """Whether `op` only names registers that hold its value already: the first of a scalable group or a fixed one,
@@ -1030,15 +1043,6 @@ class Sched:
                 and self.effects.whole(op).nothing
                 and all(p is not None and (p.name == "arith.constant" or p.name in UNDEFINED)
                         for p in (producer(v) for v in op.operands)))
-
-    def constant_readers(self, op, users, ops):
-        """Of the ops `users` that read `op`, those whose instruction takes it from registers, when it is a vector
-        constant: all of them, but for one value in every element only those that choose between two values -- the
-        arithmetic has forms that take a scalar."""
-        if op.name != "arith.constant" or not self.vec(op.results[0].type):
-            return []
-        one = getattr(op.attributes["value"], "is_splat", False)
-        return [u for u in users if not one or ops[u].name == "arith.select"]
 
     def group_regs(self, regs):
         """The registers a value of `regs` registers holds in the allocator: its register group (the smallest
@@ -1610,7 +1614,7 @@ class Sched:
 
     def block(self, block, st):
         ops = [o.operation for o in block.operations]
-        if self.policy != "program" and block not in self.done_blocks and any(self.drives_unit(o) for o in ops):
+        if self.policy != "program" and block not in self.done_blocks:
             self.done_blocks.add(block)
             self.text_orders.append((block, list(ops)))
             self.schedule(block, st)
@@ -1622,9 +1626,11 @@ class Sched:
     def unroll_all(self, module):
         """Every constant-trip affine.for of a function that drives a unit, whose ops are the block's then, placed
         with the rest instead of standing as one region in it -- innermost first, replaced by its trips: one that
-        holds a unit's instruction, and one that holds none when all its ops touch is buffers they name (order.py): one
-        that signals or waits on a semaphore or records a runtime attribute stays, as the loops of the kernel's
-        transfers do (schedule_unit_instructions._open_single_trips)."""
+        holds a unit's instruction, and one that holds none when all its ops touch is buffers they name (order.py):
+        one that signals or waits on a semaphore or records a runtime attribute stays, as the loops of the kernel's
+        transfers do (schedule_unit_instructions._open_single_trips). A loop whose nested ones were unrolled has its
+        invariants hoisted again, and at the end each block its repeats merged: what a nested trip read at its counter
+        is a read at a constant index then."""
         u = self.u
         n = 0
 
@@ -1649,10 +1655,18 @@ class Sched:
                     around.add(getattr(up, "operation", up))
                     up = up.parent
             if not inner:
+                for block in self.sms._driving_blocks(module) if n else ():
+                    self.sms._merge_repeats(block)
                 return n
+            parents = {}
             for loop in reversed(inner):
+                parent = getattr(loop.parent, "operation", loop.parent)
                 self.unroll(loop)
                 n += 1
+                if parent.name == "affine.for":
+                    parents[parent] = None
+            for parent in parents:
+                self.sms._hoist_invariants(parent)
 
     # ---- which buffers may name the same memory ------------------------------------------------
     def is_fresh(self, root):
@@ -1999,6 +2013,9 @@ class Sched:
         return opaque
 
     def unroll(self, loop):
+        """The loop's trips in its place. What a trip computes of constants alone (a counter's offset, an address) is a
+        constant, one of a value for all trips, and the body's scalar constants are the loop's own, moved ahead of it:
+        neither is an op of every trip."""
         ir, u = self.ir, self.u
         first, _, step = u.loop_bounds(loop)
         trips = u.trip_count(loop)
@@ -2008,30 +2025,52 @@ class Sched:
         iv, carried = body.arguments[0], list(body.arguments[1:])
         values = list(loop.operands)[len(list(loop.operands)) - len(carried):] if carried else []
         yielded = list(term.operands)
-        ip = ir.InsertionPoint(loop)
+        for o in ops:
+            if (o.name == "arith.constant"
+                    and isinstance(o.results[0].type, (ir.IndexType, ir.IntegerType, ir.FloatType))):
+                o.move_before(loop)
+        ops = [o.operation for o in body.operations][:-1]
+        ip, made, known = ir.InsertionPoint(loop), {}, {}
+
+        def constant(n):
+            if n not in made:
+                made[n] = u.const_index(n)
+                known[made[n]] = n
+            return made[n]
+
+        def value(v, m):
+            v = m.get(v, v)
+            if v not in known:
+                known[v] = u.const_int(v)
+            return known[v]
         with ip, loop.location:
             for k in range(trips):
-                m = {iv: u.const_index(first + k * step)}
+                m = {iv: constant(first + k * step)}
                 m.update(zip(carried, values))
-                u.clone_ops(ops, m, ip)
-                # a counter's offset (an affine.apply of constants) is a constant index too: what reads it is an
-                # access at constant indices (affine_access)
                 for o in ops:
-                    new = m[o.results[0]].owner if o.name == "affine.apply" else None
-                    at = [u.const_int(v) for v in new.operands] if new is not None else [None]
-                    if None not in at:
-                        amap = ir.AffineMapAttr(new.attributes["map"]).value
-                        n = self.affine_eval(amap.results[0], at[:amap.n_dims], at[amap.n_dims:])
-                        if n is not None:
-                            new = getattr(new, "operation", new)
-                            m[o.results[0]] = u.const_index(n)
-                            getattr(m[o.results[0]].owner, "operation", m[o.results[0]].owner).move_before(new)
-                            new.results[0].replace_all_uses_with(m[o.results[0]])
-                            new.erase()
+                    n = self.fold_index(o, lambda v: value(v, m))
+                    if n is None:
+                        u.clone_ops([o], m, ip)
+                    else:
+                        m[o.results[0]] = constant(n)
                 values = [m.get(v, v) for v in yielded]
         for r, f in zip(loop.results, values):
             r.replace_all_uses_with(f)
         loop.erase()
+
+    def fold_index(self, op, value):
+        """The index `op` computes when `value` (of an operand: an int or None) says all it reads, else None."""
+        ir = self.ir
+        if (op.name not in ("arith.addi", "arith.muli", "affine.apply")
+                or not isinstance(op.results[0].type, ir.IndexType)):
+            return None
+        at = [value(v) for v in op.operands]
+        if None in at:
+            return None
+        if op.name == "affine.apply":
+            amap = ir.AffineMapAttr(op.attributes["map"]).value
+            return self.affine_eval(amap.results[0], at[:amap.n_dims], at[amap.n_dims:])
+        return at[0] + at[1] if op.name == "arith.addi" else at[0] * at[1]
 
     # ---- dependencies -------------------------------------------------------------------------
     def affine_eval(self, e, dims, syms):
@@ -2077,9 +2116,9 @@ class Sched:
             return None
         return base, idx, shape[0], writes
 
-    def unit_edges(self, role, steps, producer_of):
+    def unit_edges(self, ops, role, steps, producer_of):
         """f(i): the ops of the block that op i stays behind by what its unit's Steps (`steps`, program order's) say
-        beyond the cells; asked for each op in program order (order.graph):
+        beyond the cells; asked for each of `ops` in program order (order.graph):
           a pop     the last push it takes from (`producer_of`: with the cells' order it is behind every one);
           an op that adds to a resource     the unit's ops before it whose Step limits the resource;
           an op that holds a port of its unit (its Step's interval)     the unit's last op of its role that holds it.
@@ -2091,7 +2130,7 @@ class Sched:
             r = role.get(i)
             if not r:
                 return ()
-            out, step, mine = [], steps[i], set(self.cells(r[0], r[1]))
+            out, step, mine = [], steps[i], set(self.cells(ops[i], *r[:2]))
             for res, d in step["delta"].items():
                 if d > 0:
                     out += [j for j, _ in limits.get((r[0], res), ())]
@@ -2213,7 +2252,7 @@ class Sched:
         # block.
         self.serial = frozenset(unknown)
         entry = self.is_entry(block)
-        g = graph(self.effects, ops, entry, self.unit_edges(role, ref, producer_of))
+        g = graph(self.effects, ops, entry, self.unit_edges(ops, role, ref, producer_of))
         self.graphs.append((block, ops, g))
         preds, reads = g.preds, g.reads
         for t in g.touch:
@@ -2331,7 +2370,7 @@ class Sched:
             return max([ceil(a / self.rates(unit)[k]) for k, a in stp["use"].items() if a] + [0])
         m = {k: [None] * n for k in ("kind", "region", "preds", "reads", "noinst", "cls",
                                      "mops", "lat", "role", "asyn", "async_lat", "push_delay", "holds", "room",
-                                     "ahead", "boundary", "completes", "cells", "life", "settles", "regs_as_operand", "stands",
+                                     "ahead", "boundary", "completes", "cells", "life", "settles",
                                      "producer", "amt", "regs", "escapes", "vt", "load", "store", "mask", "vector",
                                      "result", "assoc")}
         for i, o in enumerate(ops):
@@ -2375,8 +2414,6 @@ class Sched:
             m["producer"][i] = f["producer_of"].get(i)
             m["amt"][i] = [tuple(a) for a in amt.get(i, ())]
             m["regs"][i], m["escapes"][i] = f["regs"][i], f["escapes"][i]
-            m["stands"][i] = self.constant_readers(o, f["users"][i], ops)
-            m["regs_as_operand"][i] = (self.group_regs(self.vec(o.results[0].type)[1]) if m["stands"][i] else 0)
             m["vector"][i] = bool(fields["vt"]) or f["regs"][i] > 0 or stp is not None
             for k_, v_ in fields.items():
                 m[k_][i] = v_
@@ -2387,7 +2424,7 @@ class Sched:
                  mem=self.vmem, vset_cycles=self.vset_cycles, mem_issue=self.issue.get("mem_issue"),
                  store_buffer=self.issue.get("store_buffer"),
                  on_demand={u_ for u_, d_ in UNITS.items() if d_["ordering"] == "on_demand"},
-                 registers=int(self.core["vector_registers"]), widest_group=self.max_group)
+                 registers=int(self.core["vector_registers"]))
         return m
 
     def queue_first_loads(self, ops, m, b, sets):
@@ -2420,7 +2457,8 @@ class Sched:
         (a, b), a before b in program order, for every op of the unit the order put on its other side -- and, as
         what the unit does from that op on depends on how its ops are mixed, the unit's ops from that op on are
         held to program order among themselves (each to the next). When no op of the unit is on that op's other
-        side, the mix of the unit's ops before it differs: all the unit's ops are held to program order. Returns
+        side, the mix of the unit's ops before it differs: all the unit's ops are held to program order. The unit is
+        one instance of its declaration: what one of them asks holds none of the others' ops. Returns
         the edges; the caller orders the block again with the new ones. A unit whose op is found with all the
         unit's ops in program order cannot be ordered. Every edge is of program order and at least one of them
         is new (one the order did not keep), so this ends."""
@@ -2431,27 +2469,27 @@ class Sched:
         of_unit = {}
         for j in sorted(role):
             if role[j]:
-                of_unit.setdefault(role[j][0], []).append(j)
+                of_unit.setdefault((role[j][0], self.instance(ops[j], role[j][0])), []).append(j)
         for start, ref in refs:
             states, held, first = dict(start), dict(held0), {}
 
             def seen(k, o, r, stp):
-                i = order[k]
-                if r[0] in first:
+                i, of = order[k], (r[0], self.instance(o, r[0]))
+                if of in first:
                     return
                 over = any(d_ > 0 and held.get((u_, h_), 0) > self.budget(u_, h_) + 1e-9
                            for u_, h_, d_ in self.deltas(r, stp))
                 if stp["fault"] or stp["bind"] != ref[i]["bind"] or over:
-                    first[r[0]] = (i, "faults (%s)" % stp["fault"] if stp["fault"] else "is over the unit's budget"
-                                   if over else "binds %r, not %r" % (stp["bind"], ref[i]["bind"]))
+                    first[of] = (i, "faults (%s)" % stp["fault"] if stp["fault"] else "is over the unit's budget"
+                                 if over else "binds %r, not %r" % (stp["bind"], ref[i]["bind"]))
             self.run_unit_ops(seq, states, held, tok=lambda k, o: order[k], on_step=seen)
-            for unit, (i, what) in first.items():
-                mine = of_unit[unit]
+            for of, (i, what) in first.items():
+                mine = of_unit[of]
                 got = {(min(i, j), max(i, j)) for j in mine if j != i and (j < i) != (pos[j] < pos[i])}
                 chain = mine if not got else [j for j in mine if j >= i]
                 if not got and all(pos[a] < pos[b] for a, b in zip(chain, chain[1:])):
                     raise Unorderable("unit %s: %s (op %d) %s although the unit's ops are in program order"
-                                      % (unit, op_key(ops[i]), i, what))
+                                      % (of[0], op_key(ops[i]), i, what))
                 edges |= got | set(zip(chain, chain[1:]))
         return edges
 
@@ -2617,7 +2655,7 @@ class Sched:
                             # ops of unknown effects: nothing crosses them; units a loop of unknown trips drives,
                             # whose ops keep program order here
                             "unknown_effects": sum(t.unknown is not None for t in f["graph"].touch),
-                            "units_in_program_order": sorted(f["serial"]),
+                            "units_in_program_order": sorted({r[0] for r in role.values() if r} & f["serial"]),
                             "holds": {k_: list(v_) for k_, v_ in b.pools(order).items()},
                             "yielded_to_pops": 0, "lift": {self.label(*k_): v_ for k_, v_ in lift.items()},
                             "start": dict(start_held), "critical": report})

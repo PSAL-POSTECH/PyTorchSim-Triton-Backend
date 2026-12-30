@@ -11,6 +11,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, ROOT)
 from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 from pytorchsim_triton_compiler.contract import target as _target  # noqa: E402
+from pytorchsim_triton_compiler.contract.machine import VLEN_BITS  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
@@ -29,6 +30,7 @@ BF16 = os.path.join(CASES_DIR, "ops", "ops_bf16_matmul.py")          # 128 x 128
 WIDE = os.path.join(CASES_DIR, "tile", "tile_gemm_wide_tile_grid.py")  # bf16, 256 x 256 tile, K 512
 EPI = os.path.join(CASES_DIR, "tile", "tile_gemm_epilogue_at_pop.py")  # bf16 512^3, scale/relu/cast
 INT8 = os.path.join(ROOT, "tests", "cases", "smoke", "gemm_int8.py")  # int8 into int32, 128 x 128 tile, K 128 a dot
+BF16_ROWS = VLEN_BITS // 16  # the rows of bf16 weights a push takes, one register of a lane
 
 
 def _one_array(name):
@@ -133,13 +135,13 @@ def _lowered(kernel, subtarget):
 
 
 def a_bf16_dot_of_k_128_stages_the_first_half_and_latches_once():
-    """K = 128 a block: pushes of 64 rows into the first half of the depth (format 3), with no vmatprep, N having no
+    """K = 128 a block: pushes of a register into the first half of the depth (format 3), with no vmatprep, N having no
     upper tile. K walks two blocks, peeled into two dots (_peel_first_trips); M = 128 is eight inputs of a register a dot, the
     first of which latches, and sixteen pops of the lower half of the columns: N is no wider than the lanes, so a
     vmatmul leaves no upper half."""
     count = collections.Counter(op[:3] for op in _ran(BF16))
     dots, bf16 = 2, mxu_pass.FORMAT_BF16
-    assert count[(PREP, bf16, False)] == 0 and count[(PUSH, bf16, False)] == 2 * dots, count
+    assert count[(PREP, bf16, False)] == 0 and count[(PUSH, bf16, False)] == 128 // BF16_ROWS * dots, count
     assert count[(PUSH, bf16, True)] == 0 and count[(PREP, bf16, True)] == 8 * dots, count
     assert count[(MATMUL, bf16, True)] == dots and count[(MATMUL, bf16, False)] == 7 * dots, count
     assert count[(POP, 0, False)] == 16 * dots and count[(POP, 0, True)] == 0, count
@@ -240,10 +242,10 @@ def panels_two_arrays_cannot_share_are_halved_over_their_rows():
 
 
 def a_panel_stages_its_first_half_then_its_second_and_the_next_vmatmul_latches():
-    """bf16, K = 512: two K pairs with an upper tile, a half of a lane tile's rows in pushes of 64. In the order the
-    program runs, the pushes before each latching vmatmul since the one before are a panel whole,
+    """bf16, K = 512: two K pairs with an upper tile, a half of a lane tile's rows in pushes of a register. In the order
+    the program runs, the pushes before each latching vmatmul since the one before are a panel whole,
     its first half then its second, and only a panel's first vmatmul latches."""
-    per = _target.load(MXU).vector_lanes // mxu_pass.PUSH_ROWS
+    per = _target.load(MXU).vector_lanes // BF16_ROWS
     pushes, latched, computed = [], 0, 0
     bf16 = mxu_pass.FORMAT_BF16
     for name, fmt, flag, _ in _ran(WIDE):
@@ -258,7 +260,7 @@ def a_panel_stages_its_first_half_then_its_second_and_the_next_vmatmul_latches()
 
 
 def the_next_panel_is_staged_among_the_inputs_of_the_one_in_use():
-    """bf16, K = 512, M = 256: 16 inputs a panel. The second panel's 4 pushes run
+    """bf16, K = 512, M = 256: 16 inputs a panel. The second panel's 16 pushes run
     between the first panel's vmatmuls, as the v6e pushes the next tile under the one in use: at
     most one push after each vmatmul, the last after the first panel's last input. Breaks if the
     panel is staged whole after the inputs before it."""
@@ -276,16 +278,15 @@ def the_next_panel_is_staged_among_the_inputs_of_the_one_in_use():
 
 def a_panel_with_fewer_inputs_than_pairs_is_pushed_once():
     """bf16, M = 32, K = 2048: two inputs a panel, eight
-    panels of 8 pairs. As the program runs, every panel is 4 pushes (64 weight rows each, as the v6e
-    stages a 64 x 128 tile under inputs of fewer rows), at most one after each input that latches
-    nothing, the rest before the next latch. Breaks if a looped K pair pushes the panel the pair before
-    already staged."""
+    panels of 16 pairs. As the program runs, every panel is 16 pushes, a register each, at most one after each
+    input that latches nothing, the rest before the next latch. Breaks if a looped K pair pushes the panel the pair
+    before already staged."""
     ops = [(name, flag) for name, _, flag, _ in _ran(FEW) if name != POP]
     latches = [k for k, (name, latch) in enumerate(ops) if name == MATMUL and latch]
     assert len(latches) == 8, latches
     pushes = [sum(1 for name, _ in ops[a:b] if name == PUSH)
               for a, b in zip([0] + latches, latches)]
-    assert pushes == [4] * 8, pushes
+    assert pushes == [256 // BF16_ROWS] * 8, pushes
     for a, b in zip(latches, latches[1:]):
         inputs = [k for k in range(a, b) if ops[k][0] == MATMUL]
         for k, nxt in zip(inputs, inputs[1:]):
@@ -351,17 +352,16 @@ def _after_mxu(kernel):
 
 
 def a_k_short_of_a_lane_tile_pushes_zero_weights_and_zeroes_a_s_lanes_past_it():
-    """bf16 K = 32 of 128: a panel is 4 pushes of 64 rows (the v6e's 64 x 128 tile under inputs of fewer
-    rows), one reading B and the 3 past K the zero register; every input's lanes past K are selected to
-    zero (a select or its bitwise form).
+    """bf16 K = 32 of 128: a panel is 8 pushes of a register, 2 reading B and the 6 past K the zero register;
+    every input's lanes past K are selected to zero (a select or its bitwise form).
 
     K = 64 walks two such blocks, a loop whose two trips come out of it: two dots."""
     units, _, names = _after_mxu(SHORT_BF16)
     pushes = [src for name, src in units if name == PUSH]
     dots = 2
-    assert len(pushes) == 4 * dots, pushes
-    assert pushes.count("arith.constant") == 3 * dots and \
-        pushes.count("vector.transfer_read") == 1 * dots, pushes
+    assert len(pushes) == 128 // BF16_ROWS * dots, pushes
+    assert pushes.count("arith.constant") == (128 - 32) // BF16_ROWS * dots and \
+        pushes.count("vector.transfer_read") == 32 // BF16_ROWS * dots, pushes
     inputs = [src for name, src in units if name == MATMUL]
     assert inputs and all(src in ("arith.select", "arith.xori") for src in inputs), inputs
     assert names["pytorchsim_tpu.misc.lane_idx"] == dots, names
@@ -480,11 +480,11 @@ def the_shape_is_the_machine_file_s_and_an_unstated_one_is_refused():
 
 def a_dot_that_follows_one_with_the_same_weights_stages_none_again():
     """Two dots in a block with one B, nothing writing it between, each one panel (K = 256 both
-    halves, 64 rows a push): the unit still holds the panel, so it is staged and latched once, by the
+    halves, a register a push): the unit still holds the panel, so it is staged and latched once, by the
     first dot's first input."""
     _, ops, _, _, _, _ = _lowered(SHARED_B, MXU)
     count = collections.Counter(name for name, _, _ in ops)
-    pushes = 256 // mxu_pass.PUSH_ROWS
+    pushes = 256 // BF16_ROWS
     assert count[PUSH] == pushes, (pushes, count)
     latched = [fmt for name, fmt, latch in ops if name == MATMUL and latch]
     assert len(latched) == 1, latched
@@ -551,7 +551,7 @@ def a_k_loop_gives_its_first_and_last_trips_apart():
 def a_k_loop_s_fill_goes_and_its_cast_runs_at_the_last_pops():
     """No loop casts f32 to bf16 apart from the pops: every loop that casts (truncf) pops.
 
-    Three dots, each two panels of two pushes (K one lane tile, first half of the depth; M = 64): N tiles
+    Three dots, each two panels of eight pushes (K one lane tile, first half of the depth; M = 64): N tiles
     0 and 1 a pair, 2 alone with no vmatprep where tile 3 (past N) would be, so its vmatmuls write the lower
     columns alone."""
     _, _, loops, names, _, _ = _lowered(K_LOOP, MXU)
@@ -560,7 +560,7 @@ def a_k_loop_s_fill_goes_and_its_cast_runs_at_the_last_pops():
     assert not apart, [sorted(lp.names) for lp in apart]
     ran = _ran(K_LOOP, mxu_pass)
     pushes = sum(1 for name, _, _, _ in ran if name == PUSH)
-    assert pushes == 3 * 2 * 2, pushes
+    assert pushes == 3 * 2 * (128 // BF16_ROWS), pushes
     zero = sum(1 for name, _, of_input, src in ran
                if name == PREP and not of_input and src == "arith.constant")
     assert zero == 0, zero
