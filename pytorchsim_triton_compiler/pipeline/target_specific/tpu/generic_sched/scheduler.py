@@ -31,9 +31,10 @@ count that drive a unit are unrolled, and the unit ops' order is their unit's de
 cells (of a FIFO unit: pushes keep their order, pops keep theirs) and pairing (a pop follows the pushes whose results it
 takes: Sched.pair), and a unit is never asked to hold more than its declared budget.
 
-Policy: critical.py's two stages (Sched.place_critical) order each block that drives a unit. A loop body is placed
-once, for the fullest and the emptiest its unit can be over all its trips (Sched.entry_states); verify() checks the
-result -- capacity, faults, binds and what is left at each function's exit -- and a problem is a compile error.
+Policy: critical.py's two stages (Sched.place_critical) order each block of a function that drives a unit, those that
+hold no unit op too: the core issues their vector ops in order as well. A loop body is placed once, for the fullest and
+the emptiest its unit can be over all its trips (Sched.entry_states); verify() checks the result -- capacity, faults,
+binds and what is left at each function's exit -- and a problem is a compile error.
 """
 
 import functools
@@ -1601,7 +1602,7 @@ class Sched:
 
     def block(self, block, st):
         ops = [o.operation for o in block.operations]
-        if self.policy != "program" and block not in self.done_blocks and any(self.drives_unit(o) for o in ops):
+        if self.policy != "program" and block not in self.done_blocks:
             self.done_blocks.add(block)
             self.text_orders.append((block, list(ops)))
             self.schedule(block, st)
@@ -2606,7 +2607,7 @@ class Sched:
                             # ops of unknown effects: nothing crosses them; units a loop of unknown trips drives,
                             # whose ops keep program order here
                             "unknown_effects": sum(t.unknown is not None for t in f["graph"].touch),
-                            "units_in_program_order": sorted(f["serial"]),
+                            "units_in_program_order": sorted({r[0] for r in role.values() if r} & f["serial"]),
                             "holds": {k_: list(v_) for k_, v_ in b.pools(order).items()},
                             "yielded_to_pops": 0, "lift": {self.label(*k_): v_ for k_, v_ in lift.items()},
                             "start": dict(start_held), "critical": report})
