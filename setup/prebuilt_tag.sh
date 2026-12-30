@@ -20,6 +20,9 @@ P=pytorchsim_triton_compiler
               $P/pipeline/stats.py $P/pipeline/timer.py $P/pipeline/parallel_stage.py $P/contract/__init__.py \
               $P/contract/machine.py \
               $P/contract/target.py $P/contract/failure.py $P/contract/stage_error.py $P/contract/stop.py \
+              $P/pipeline/target_specific/__init__.py $P/pipeline/target_specific/tpu/__init__.py \
+              $P/pipeline/target_specific/tpu/compiler.py $P/pipeline/target_specific/host/__init__.py \
+              $P/pipeline/target_specific/host/compiler.py \
               $P/dialect/src $P/targets $P/triton_extension/CMakeLists.txt $P/triton_extension/include $P/triton_extension/lib; do
     git rev-parse "HEAD:$path"
   done

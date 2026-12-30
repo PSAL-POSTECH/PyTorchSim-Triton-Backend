@@ -146,6 +146,8 @@ RUN /workspace/pytorchsim-triton-compiler/setup/toolchain.sh -j ${JOBS} vcix dia
 # Over the base, only what the toolchain stage and the one above built, and the two links ext makes in triton-src.
 FROM ${BASE_IMAGE} AS prebuilt
 COPY --from=prebuilt-build /built/ /
+# The tree is the compiler's defaults (/opt/pytorchsim, /opt/coprocessor-env); the machine is a choice.
+ENV PYTORCHSIM_COMPILE_TARGET=tpuv6e
 
 # ============================================================= compiler ======
 FROM ${PREBUILT_IMAGE} AS compiler
@@ -153,9 +155,6 @@ WORKDIR /workspace
 
 COPY . /workspace/pytorchsim-triton-compiler
 RUN cd /workspace/pytorchsim-triton-compiler && python3 -m pip install --no-deps -e .
-
-# The tree is the compiler's defaults (/opt/pytorchsim, /opt/coprocessor-env); the machine is a choice.
-ENV PYTORCHSIM_COMPILE_TARGET=tpuv6e
 
 # doctor: everything is where the compiler looks. smoke/: the route runs down each lowering --
 # elementwise (add, mul, relu), the matrix unit (gemm, bmm, int8 gemm and its dequantizing
