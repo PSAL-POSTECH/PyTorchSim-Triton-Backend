@@ -443,17 +443,16 @@ module {
 """
 
 
-def a_masked_loads_size_reaches_its_wait_though_other_transfers_read_the_semaphores_constant():
-    """The TOG sizes a masked load by its bounds unless a wait on it sits where they are not defined: a transfer on
-    another semaphore whose offset is the same constant waits for nothing of it."""
+def a_masked_load_is_sized_by_its_bounds_wherever_its_wait_is():
+    """The TOG sizes a masked load by its bounds, its wait in a block where they are defined or not."""
     from mlir.ir import Module
     from pytorchsim_triton_compiler.support.descriptor import run_time_sized_axes
     wait = '"pytorchsim.wait"(%c0, %n, %s) : (index, index, memref<8x16xf32, 1>) -> ()'
-    for before, inside, want in ((wait, "", [0]), ("", wait, [])):
+    for before, inside in ((wait, ""), ("", wait)):
         module = Module.parse(_MASKED_LOAD.replace("BEFORE", before).replace("INSIDE", inside))
         load = next(o for o in ir_utils.walk(module.operation) if ir_utils.name_of(o) == TransferOp.OPERATION_NAME)
         got = run_time_sized_axes(load, [8, 16], 0)
-        assert got == want, (before, inside, got)
+        assert got == [0], (before, inside, got)
 
 
 _WINDOWS = """
@@ -831,7 +830,7 @@ CASES = [a_whole_transfer_takes_one_wait_before_the_loop_that_reads_it,
          a_wait_that_leaves_out_a_buffer_of_its_transfer_is_refused,
          whole_loads_started_together_are_waited_before_the_first_of_them_is_read,
          a_tile_loaded_for_the_next_trip_is_waited_at_the_end_of_this_one,
-         a_masked_loads_size_reaches_its_wait_though_other_transfers_read_the_semaphores_constant,
+         a_masked_load_is_sized_by_its_bounds_wherever_its_wait_is,
          a_load_needed_sooner_starts_before_those_no_smaller,
          loads_into_two_windows_of_a_buffer_are_waited_before_the_buffer_is_read,
          a_load_is_waited_before_one_into_a_window_that_may_hold_its_elements_starts,
