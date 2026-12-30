@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
-# Six stages, each a step list of setup/toolchain.sh; each is FROM the one before but toolchain (FROM triton) and
-# prebuilt (FROM base, with what it builds in the toolchain). All but system and compiler are images of their own,
-# tagged by setup/image_tag.sh with a hash of what they are built from, and built when it changes:
+# Six stages, each running steps of the scripts beside this file; each is FROM the one before but toolchain (FROM
+# triton) and prebuilt (FROM base, with what it builds in the toolchain). All but system and compiler are images of
+# their own, tagged by setup/image_tag.sh with a hash of what they are built from, and built when it changes:
 #   system     FROM the Coprocessor environment image (QEMU, gem5, RISC-V toolchain):
 #              the distribution layer (setup/system.sh)
 #   triton     LLVM 23 downloaded, triton v3.8.0 built (setup/triton.sh)

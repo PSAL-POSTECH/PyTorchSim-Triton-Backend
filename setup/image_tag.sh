@@ -9,7 +9,8 @@ source setup/versions.env
 die() { echo "image_tag.sh: $*" >&2; exit 1; }
 code() { grep -vE '^\s*(#|$)' "$@"; }
 
-content() {  # of a path of the tree
+content() {  # of a path of the tree; what a copy of a directory takes, .dockerignore says too
+  [ ! -d "$1" ] || code setup/Dockerfile.dockerignore
   case "$1" in
     validation/pytorchsim/bundle.json)  # its one field that the build reads; the others change with every pin of it
       python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["torch"])' "$1" ;;
@@ -23,11 +24,11 @@ content() {  # of a path of the tree
 
 tag() {  # of the image $1
   local steps from paths i
+  grep -q "^# =* $1 =*\$" setup/Dockerfile || die "setup/Dockerfile has no $1 section"
   steps=$(sed -n "/^# =* $1 =*\$/,/^# =\{9\}/p" setup/Dockerfile | code | sed -e ':a' -e '/\\$/{N;s/\\\n//;ba' -e '}')
-  ! grep -iE '^add |--mount=type=bind' <<<"$steps" >&2 || die "the $1 section reads files by other means than COPY"
-  from=$(sed -nE 's/^FROM \$\{([A-Z_]+)_IMAGE\}.*/\1/p' <<<"$steps" | sort -u)
-  paths=$(awk 'tolower($1) == "copy" && $2 !~ /^--from/ {for (i = 2; i < NF; i++) print $i}' <<<"$steps")
-  [ -n "$from" ] || die "setup/Dockerfile has no $1 section"
+  ! grep -iE '^add |--mount=' <<<"$steps" >&2 || die "the $1 section reads files by other means than COPY"
+  from=$(sed -nE 's/^FROM .*\$\{([A-Z_]+)_IMAGE\}.*/\1/Ip' <<<"$steps" | sort -u)
+  paths=$(awk 'tolower($1) == "copy" && !/ --from=/ {for (i = 2; i < NF; i++) if ($i !~ /^--/) print $i}' <<<"$steps")
   { echo "$steps"
     for i in $from; do [ "$i" = COPROCESSOR_ENV ] && echo "$COPROCESSOR_ENV_IMAGE" || tag "${i,,}"; done
     for i in $paths; do content "$i"; done
