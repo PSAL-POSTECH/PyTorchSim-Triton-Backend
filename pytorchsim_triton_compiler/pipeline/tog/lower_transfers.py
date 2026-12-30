@@ -1,6 +1,6 @@
 """togsim-lower-transfers: each togsim.transfer as a togsim.dma, with its buffers, live subview and gather
 position. The transfers stay, each with the code it holds, for
-togsim-eliminate-dead-code to erase."""
+togsim-erase-data-ops to erase."""
 import json
 
 from ...contract.stop import Reason, Refused
@@ -318,5 +318,4 @@ def run(module, state, **_):
         if node is None:
             continue
         _build_one_dma(ctx, op, node, state.bufs, live, state.gathers, positions)
-        state.originals.append(op)
     _stamp_positions(module, positions)

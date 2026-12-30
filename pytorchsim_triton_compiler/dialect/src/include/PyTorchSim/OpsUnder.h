@@ -21,17 +21,12 @@ enum class OpKind {
   ViewLike,        ///< it is a ViewLikeOpInterface op
   BankView,        ///< it declares BankView
   RetypedView,     ///< it declares RetypedView
-  TakesMemRef,     ///< an operand is a ranked memref
   TakesScratchpad, ///< an operand is a memref of the scratchpad's space
   BoundsScratchpad ///< it states it allocates a scratchpad result or frees a scratchpad operand
 };
 
 /// The ops under `op`, not itself, in pre-order, of kind `kind`.
 std::vector<mlir::Operation *> opsThat(mlir::Operation *op, OpKind kind);
-
-/// The ops under `op`, not itself, in pre-order, none of whose results is read, that hold no op in a region and whose
-/// name is none of `keep`.
-std::vector<mlir::Operation *> opsUnread(mlir::Operation *op, const std::vector<std::string> &keep);
 
 /// Whether `op` only begins or ends buffers' lives: no region, and all it states of each memref it takes or makes is
 /// an allocate, or all of it a free.

@@ -7,7 +7,8 @@ include "PyTorchSim/PyTorchSimTransferOps.td"
 // Two kinds of ops: the records the compiler's target-specific step leaves for the TOG -- a transfer holding the DMA
 // the target wrote for it, a wait, and an access the target lowered (transfer, wait, access) -- and each value the program reads from data
 // (runtime_attribute.scalar, array, element, index) -- and the TOGSim API calls (togsim.hpp) the TOG passes make from them
-// (dma, compute, attribute_read, memory_barrier) and lower_to_emitc writes as C++.
+// (dma, compute, attribute_read, memory_barrier) and lower_to_emitc writes as C++. data_value is neither: the TOG passes
+// alone see it.
 def Togsim_Dialect : Dialect {
   let name = "togsim";
   let summary = "The TOG's input and output: the transfer, wait, access and runtime attribute records of the target-specific step, and the TOGSim API calls built from them.";
@@ -39,6 +40,16 @@ def Togsim_AttributeReadOp : Togsim_Op<"attribute_read",
 def Togsim_MemoryBarrierOp : Togsim_Op<"memory_barrier", [Togsim_CallEffects]> {
   let summary = "The TOG's barrier: one togsim::wait call, waiting every load that signaled `semaphore` since its last wait.";
   let arguments = (ins Index:$semaphore);
+}
+
+def Togsim_DataValueOp : Togsim_Op<"data_value", [Pure]> {
+  let summary = "What the erased op `maker` gave, where something still reads it: a value that rests on the run's data, which the TOG has not.";
+  let description = [{
+    togsim-erase-data-ops makes them, and togsim-eliminate-dead-code leaves none: it refuses a TOG that needs one.
+    MLIR would fold a ub.poison in its place away, with the reason for the refusal.
+  }];
+  let arguments = (ins StrAttr:$maker);
+  let results = (outs AnyType:$value);
 }
 
 def Togsim_TransferOp : PyTorchSim_TransferBase<Togsim_Dialect, "transfer",

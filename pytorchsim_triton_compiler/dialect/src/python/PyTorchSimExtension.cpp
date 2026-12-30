@@ -292,20 +292,12 @@ NB_MODULE(_pytorchsim_ext, m) {
       .value("VIEW_LIKE", pytorchsim::OpKind::ViewLike)
       .value("BANK_VIEW", pytorchsim::OpKind::BankView)
       .value("RETYPED_VIEW", pytorchsim::OpKind::RetypedView)
-      .value("TAKES_MEMREF", pytorchsim::OpKind::TakesMemRef)
       .value("TAKES_SCRATCHPAD", pytorchsim::OpKind::TakesScratchpad)
       .value("BOUNDS_SCRATCHPAD", pytorchsim::OpKind::BoundsScratchpad);
   m.def(
       "ops_that",
       [](MlirOperation op, pytorchsim::OpKind kind) { return listed(pytorchsim::opsThat(unwrap(op), kind)); },
       nb::arg("op"), nb::arg("kind"), "The ops under `op` in pre-order that are of `kind`.");
-  m.def(
-      "ops_unread",
-      [](MlirOperation op, const std::vector<std::string> &keep) {
-        return listed(pytorchsim::opsUnread(unwrap(op), keep));
-      },
-      nb::arg("op"), nb::arg("keep"),
-      "The ops under `op` in pre-order that hold no op, whose results nothing reads and whose name is not in `keep`.");
   m.def(
       "bounds_lives_only", [](MlirOperation op) { return pytorchsim::boundsLivesOnly(unwrap(op)); }, nb::arg("op"),
       "Whether `op` only begins or ends buffers' lives.");
