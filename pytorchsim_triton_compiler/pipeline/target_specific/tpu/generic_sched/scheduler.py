@@ -2461,27 +2461,27 @@ class Sched:
                  registers=int(self.core["vector_registers"]), load_to_use=ceil(self.lul or 0))
         return m
 
-    def queue_first_loads(self, ops, m, b, sets):
-        """`b`, the model `m` of a function's first block as critical.py orders it, with the async ops that no work
-        stands ahead of queued: they begin together, on units idle until then, and each waits for those that the order
-        without queues puts ahead of it. (Behind work or a loop, what a unit still does is not known: an op counts
-        alone.)"""
-        import math
-        from . import critical
-        late, first, busy = [], {}, {}
-        ahead = m["boundary"].index(True) if True in m["boundary"] else len(ops)
-        for i, o in enumerate(ops[:ahead]):
+    def first_transfers(self, ops, m):
+        """The async ops that no work of the block stands ahead of, only the scalars of their addresses: a list per stretch
+        without a boundary, in program order."""
+        late, runs = [], [[]]
+        for i in range(len(ops)):
             late.append(any(late[p] or m["vector"][p] or m["settles"][p] for p in m["preds"][i]))
-            if m["asyn"][i] and not late[i]:
-                first[i] = self.async_times(o)
-        if len(first) < 2:
-            return b
-        for i in b.order(sets, [])["order"]:
-            if i in first:
-                unit, takes, delay = first[i]
-                busy[unit] = busy.get(unit, 0) + takes
-                m["async_lat"][i] = int(math.ceil(float(busy[unit] + delay) - 1e-9))
-        return critical.block(m)
+            if m["boundary"][i]:
+                runs.append([])
+            elif m["asyn"][i] and not late[i]:
+                runs[-1].append(i)
+        return runs
+
+    def queue_first_loads(self, ops, m, first):
+        """Has the `first` async ops of a function's first block wait for each other in its model `m`: they begin together,
+        on units idle until then. (Behind work or a loop, what a unit still does is not known: an op counts alone.)"""
+        import math
+        busy = {}
+        for i in first:
+            unit, takes, delay = self.async_times(ops[i])
+            busy[unit] = busy.get(unit, 0) + takes
+            m["async_lat"][i] = int(math.ceil(float(busy[unit] + delay) - 1e-9))
 
     def unit_walk_edges(self, ops, steps, order, role, refs, held0, ran):
         """What the units' Steps say of `order` that its model does not hold: the block's unit ops (`steps`) issued in
@@ -2553,12 +2553,14 @@ class Sched:
         start_held = {self.label(*k_): holds(k_) for k_ in set(self.unit_now) | set(lift) if holds(k_)}
         sets = critical.settings(self.subtarget.critical_scheduler)
         m = self.critical_model(ops, st, f, holds)
+        first = self.first_transfers(ops, m)
+        if f["entry"]:
+            self.queue_first_loads(ops, m, first[0])
         b = critical.block(m)
         tick = self.clock("block: setup", tick)
-        extra, rounds, why, res = set(), 0, None, None
+        extra, rounds, why, res = {e for run in first for e in zip(run, run[1:])}, 0, None, None
+        kept = len(extra)
         try:
-            if f["entry"]:
-                b = self.queue_first_loads(ops, m, b, sets)
             while True:
                 res = b.order(sets, sorted(extra))
                 bad, _ = b.check(res["order"])
@@ -2669,7 +2671,7 @@ class Sched:
             by[key] = by.get(key, 0) + g
         peak_here = [live["peak"], (live["at"] + 1, sorted(by.items(), key=lambda kv: -kv[1])[:8])]
         stats = (res or {}).get("stats", {})
-        report = {"settings": sets, "program_order_kept": why, "walk_rounds": rounds, "walk_edges": len(extra),
+        report = {"settings": sets, "program_order_kept": why, "walk_rounds": rounds, "walk_edges": len(extra) - kept,
                   "segments": (res or {}).get("segments", []), "forced": len((res or {}).get("forced", ())),
                   "fixed": stats.get("fixed", 0), "movable": stats.get("movable", 0), "moved": stats.get("moved", 0),
                   "held_to_frontier": stats.get("held_to_frontier", 0), "ops_over_registers": live["over"],

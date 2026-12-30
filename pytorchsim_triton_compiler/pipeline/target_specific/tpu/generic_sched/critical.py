@@ -59,6 +59,9 @@ What differs from the reference, and why (each also where it is implemented):
   - what a unit op does that depends on the interleaving (a bind, a fault, an amount) is not in the model: the
     caller walks the produced order through the declarations and hands back program-order edges
     (OrderBlock.order's `extra`), and the block is ordered again;
+  - the async ops with no work of the block ahead of them keep program order (scheduler.Sched.first_transfers, handed
+    over as `extra`), which place_waits.py made that of need: stage 1's lengths would tell them apart only by the
+    scalars of their addresses;
   - the ops of one virtual cycle are ordered by vector configuration, not by stage-1 position alone (switch
     `configurations_adjacent`: the reference has no configuration instruction, this core issues in order and a
     vsetvli ends its cycle's issue group).

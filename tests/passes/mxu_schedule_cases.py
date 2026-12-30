@@ -362,13 +362,13 @@ def _loaded(*names, **places):
 
 def the_first_weights_are_used_while_the_next_are_loaded():
     """Two weights loaded where the function starts, a matmul on each: the engine brings one behind the other. Taken to
-    come together, both are waited for before the first matmul; and so they are where the one used first is written last
-    and starts first, the other's place being computed, if the queue is the program's. In a loop, whose trip before may
-    have left the engine busy, and behind one, a load still counts alone."""
+    come together, both are waited for before the first matmul; and so they are where the one used first, its place being
+    computed, starts behind the other. In a loop, whose trip before may have left the engine busy, and behind one, a
+    load still counts alone."""
     both = _matmul("%wa") + _pop(0) + _matmul("%wb") + _pop(1)
     dots, dot = _loaded("a", "b") + both, ["push", "prep", "matmul", "pop"]
     assert _scheduled(dots) == ["wait", *dot, "wait", *dot], _scheduled(dots)
-    got = _scheduled("\n  %at = arith.muli %n, %n : index", _loaded("b", "a", b="%at"), both)
+    got = _scheduled("\n  %at = arith.muli %n, %n : index", _loaded("a", "b", a="%at"), both)
     assert got == ["wait", *dot, "wait", *dot], got
     assert _scheduled(_loop("%c2", dots)) == [["wait", "wait", *_PAIRED]], _scheduled(_loop("%c2", dots))
     got = _scheduled(_loop("%c2", _matmul("%w"), _pop(2)), dots)
