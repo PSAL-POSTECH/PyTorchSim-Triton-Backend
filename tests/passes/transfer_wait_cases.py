@@ -250,13 +250,13 @@ def a_gather_waits_after_it_starts_not_where_its_indices_are_read():
 
 
 def a_wait_that_leaves_out_a_buffer_of_its_transfer_is_refused():
-    """Breaks if a gather's wait does not name its indices, or if verify_wait_buffers takes a wait that leaves them
+    """Breaks if a gather's wait does not name its indices, or if verify_waits takes a wait that leaves them
     out: their buffer could be written with the gather still reading it."""
     from mlir.ir import Module, Operation
     module = Module.parse(_GATHER)
     _KEPT.append(module)
     place_waits.run(module)
-    place_waits.verify_wait_buffers(module)
+    place_waits.verify_waits(module)
     ops = list(ir_utils.walk(module.operation))
     gather = [o for o in ops if o.name == TransferOp.OPERATION_NAME][1].opview
     wait = [o for o in ops if o.name == WaitOp.OPERATION_NAME][1]
@@ -265,7 +265,7 @@ def a_wait_that_leaves_out_a_buffer_of_its_transfer_is_refused():
     Operation.create(wait.name, operands=list(wait.operands)[:4], ip=InsertionPoint(wait), loc=wait.location)
     wait.erase()
     try:
-        place_waits.verify_wait_buffers(module)
+        place_waits.verify_waits(module)
     except RuntimeError as e:
         assert "does not name" in str(e), e
         return
@@ -521,10 +521,11 @@ def a_load_is_waited_before_one_into_a_window_that_may_hold_its_elements_starts(
         assert got == [TransferOp.OPERATION_NAME, WaitOp.OPERATION_NAME] * 2 + ["memref.load"], got
 
 
-def a_load_into_a_window_nothing_reads_takes_no_wait():
-    """Breaks (KeyError) if the next trip's first use of a window is looked up by the window, not by its buffer."""
+def a_load_into_a_window_nothing_reads_is_waited_behind_its_loads():
+    """Breaks (KeyError) if the next trip's first use of a window is looked up by the window, not by its buffer, or if
+    loads nothing reads are left in flight at the trip's end."""
     got = _windows("%s = arith.addf %acc, %acc : f32")
-    assert got == [TransferOp.OPERATION_NAME] * 2, got
+    assert got == [TransferOp.OPERATION_NAME] * 2 + [WaitOp.OPERATION_NAME] * 2, got
 
 
 _ORDERED = """
@@ -834,7 +835,7 @@ CASES = [a_whole_transfer_takes_one_wait_before_the_loop_that_reads_it,
          a_load_needed_sooner_starts_before_those_no_smaller,
          loads_into_two_windows_of_a_buffer_are_waited_before_the_buffer_is_read,
          a_load_is_waited_before_one_into_a_window_that_may_hold_its_elements_starts,
-         a_load_into_a_window_nothing_reads_takes_no_wait,
+         a_load_into_a_window_nothing_reads_is_waited_behind_its_loads,
          a_subtiled_transfer_takes_its_semaphore_and_one_wait_for_what_it_signals,
          a_subtiled_transfers_wait_lands_in_the_buffer_its_tile_views,
          a_looped_store_waits_before_the_next_trips_writer_and_once_more_before_the_return,

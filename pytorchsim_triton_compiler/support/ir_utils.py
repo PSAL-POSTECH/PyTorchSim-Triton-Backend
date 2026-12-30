@@ -235,6 +235,13 @@ def producer(v):
     return op_of(v.owner)
 
 
+def get_op_in_block(op, block):
+    """`op`, or the op of `block` it is inside; None when it is outside."""
+    while op is not None and op.block != block:
+        op = op_of(op.parent) if op.parent is not None and op.parent.name != "func.func" else None
+    return op
+
+
 def operand_segments(op):
     """`operandSegmentSizes` as a plain list of ints -- which operands are `ins` and which are
     `outs`, on every linalg op."""

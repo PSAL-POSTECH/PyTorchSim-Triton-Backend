@@ -24,7 +24,7 @@ def run(module, **_):
     """Place the semaphores and waits, then fit the transfers to the descriptor, each piece's buffers its wait's."""
     place_waits.run(module)
     fit(module)
-    place_waits.verify_wait_buffers(module)
+    place_waits.verify_waits(module)
 
 
 def fit(module):
