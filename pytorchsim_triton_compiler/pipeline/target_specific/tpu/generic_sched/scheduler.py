@@ -1629,8 +1629,8 @@ class Sched:
         holds a unit's instruction, and one that holds none when all its ops touch is buffers they name (order.py):
         one that signals or waits on a semaphore or records a runtime attribute stays, as the loops of the kernel's
         transfers do (schedule_unit_instructions._open_single_trips). A loop whose nested ones were unrolled has its
-        invariants hoisted again, and at the end each block its repeats merged: what a nested trip read at its counter
-        is a read at a constant index then."""
+        invariants hoisted again, and at the end each block its repeats merged and its stores forwarded: what a nested
+        trip read at its counter is a read at a constant index then."""
         u = self.u
         n = 0
 
@@ -1657,6 +1657,7 @@ class Sched:
             if not inner:
                 for block in self.sms._driving_blocks(module) if n else ():
                     self.sms._merge_repeats(block)
+                    self.sms._forward_stores(block)
                 return n
             parents = {}
             for loop in reversed(inner):
