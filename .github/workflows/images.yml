@@ -222,12 +222,8 @@ jobs:
         uses: ./.github/actions/stages
         with:
           arch: arm64
-<<<<<<< HEAD
-          push_also: ${{ !contains(fromJSON('["pull_request", "schedule"]'), github.event_name) && !startsWith(github.ref, 'refs/heads/claude/') }}
-=======
           compiler: ${{ github.event_name != 'pull_request' }}
-          push_also: ${{ github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/heads/claude/') }}
->>>>>>> origin/main
+          push_also: ${{ !contains(fromJSON('["pull_request", "schedule"]'), github.event_name) && !startsWith(github.ref, 'refs/heads/claude/') }}
           token: ${{ secrets.GITHUB_TOKEN }}
           local_user: ${{ secrets.LOCAL_REGISTRY_USER }}
           local_password: ${{ secrets.LOCAL_REGISTRY_PASSWORD }}
@@ -247,12 +243,8 @@ jobs:
       - uses: ./.github/actions/stages
         with:
           arch: x64
-<<<<<<< HEAD
-          push_also: ${{ !contains(fromJSON('["pull_request", "schedule"]'), github.event_name) && !startsWith(github.ref, 'refs/heads/claude/') }}
-=======
           compiler: ${{ github.event_name != 'pull_request' }}
-          push_also: ${{ github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/heads/claude/') }}
->>>>>>> origin/main
+          push_also: ${{ !contains(fromJSON('["pull_request", "schedule"]'), github.event_name) && !startsWith(github.ref, 'refs/heads/claude/') }}
           token: ${{ secrets.GITHUB_TOKEN }}
           local_user: ${{ secrets.LOCAL_REGISTRY_USER }}
           local_password: ${{ secrets.LOCAL_REGISTRY_PASSWORD }}
