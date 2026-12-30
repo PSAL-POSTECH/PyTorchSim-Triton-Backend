@@ -42,7 +42,7 @@ SPEC = KernelSpec(
     name='triton_unk_fused__to_copy_arange_cumsum_eq_sum_unsqueeze_view_0',
     kernel=kernel,
     signature={'in_ptr0': '*i64', 'out_ptr0': '*i64', 'out_ptr1': '*i64', 'xnumel': 'i32', 'r0_numel': 'i32', 'XBLOCK': 'constexpr', 'R0_BLOCK': 'constexpr'},
-    constexprs={'R0_BLOCK': 4096, 'XBLOCK': 128},
+    constexprs={'R0_BLOCK': 8192, 'XBLOCK': 128},
     args=[
         Arg('in_ptr0', 'in', 'int64', (16384,), 'dram', (2048, 8), (8, 1)),
         Arg('out_ptr0', 'out', 'int64', (128,), 'dram', (128,), (1,)),

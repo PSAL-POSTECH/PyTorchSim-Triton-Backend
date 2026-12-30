@@ -1,5 +1,5 @@
 {
- "compiler": "86328880b339c38b0bf57bd625de10bf2fad3db3",
+ "compiler": "5c16f6c85b055646cf3c4bd883fe8a1529a0d54e",
  "machine": {
   "address_map": {
    "dram_base": 2147483648,
@@ -10,8 +10,9 @@
    "spad_scoped_kb_per_lane": 256
   },
   "coprocessor": {
-   "tpu_misc_issue_width": 2,
+   "tpu_misc_issue_width": 4,
    "tpu_misc_latency_cycles": 2,
+   "tpu_misc_valu_slots": 1,
    "tpu_mxu_delay_cycles": 187,
    "tpu_mxu_issue_slots": 2,
    "tpu_mxu_macs_per_pe": {
@@ -41,6 +42,7 @@
    },
    "tpu_sfu_issue_width": 2,
    "tpu_sfu_latency_cycles": 11,
+   "tpu_sfu_push_valu_slots": 1,
    "tpu_sfu_queue_registers": 16,
    "tpu_vpu_fp8_b11": 1,
    "tpu_vpu_fp_divide": 0,
@@ -168,7 +170,7 @@
   "vpu_spad_size_kb_per_lane": 1024,
   "vpu_vector_registers": 32
  },
- "pytorchsim": "d1f15cd73aef1752630bda775d77dd7af7b1734c",
+ "pytorchsim": "ca0d24480b8bf7a1d9b8c2b50bae26d850079108",
  "tog_abi": {
   "api": [
    "2.2.0",
