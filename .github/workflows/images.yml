@@ -65,8 +65,8 @@ env:
   # How many nodes each suite's report is split over (the simulate matrix); a suite not named takes one.
   SHARDS: >-
     gemm=3 vector=3 layer=3
-    attention:attention_decode=1 attention:attention_prefill=2 attention:attention_rpa3=3 attention:attention_mla2=1
-    attention:attention_sparsemla=1
+    attention:attention_decode=1 attention:attention_prefill=2 attention:attention_mla2=1
+    attention:attention_rpa3_bf16=4 attention:attention_rpa3_e4m3=1 attention:attention_sparsemla=1
 
 # The med self-hosted runner (8 CPUs, 32 GB): `docker build` wants the host's docker, and the images are ~10 GB each.
 jobs:
@@ -111,7 +111,7 @@ jobs:
           else echo "suites=${all[*]}"; echo partial=false; fi | tee -a "$GITHUB_OUTPUT"
       # The simulate matrix: SHARDS parts of every suite this run times, or of each of its kernels SHARDS names
       # (<suite>:<the start of its workloads' names>) that this run has workloads of. A quick run has one part of each,
-      # and two of RPA, whose longest prefill is then a part of its own.
+      # and two of RPA's bf16, whose longest prefill is then a part of its own.
       - id: shards
         shell: bash
         env:
@@ -126,7 +126,7 @@ jobs:
               part=${kv%%=*}; n=${kv#*=}; name=${part#*:}
               [ "${part%%:*}" = "$s" ] || continue
               [ "$name" = "$s" ] || grep -q "^${name}_" <<<"$have" || continue
-              if [ "$QUICK" = true ]; then n=1; [ "$name" != attention_rpa3 ] || n=2; fi
+              if [ "$QUICK" = true ]; then n=1; [ "$name" != attention_rpa3_bf16 ] || n=2; fi
               parts+=("$name=$n")
             done
             for p in "${parts[@]:-$s=1}"; do
@@ -271,6 +271,8 @@ jobs:
                           [layer_moe_ops]="--ci --where section=op name=dispatch name=combine name=router_post")
           declare -A budget=([attention]=1200 [layer]=1800 [qwen3_8b]=1800)
           declare -A dir=([qwen3_8b_ops]=qwen3_8b [layer_moe_ops]=layer); d=${dir[$SUITE]:-$SUITE}
+          # An RPA kernel takes up to 4.4 GB while it compiles, and a job has 32: four at a time.
+          case $SHARD in attention_rpa3_*) [ "$REPORT_JOBS" != '{cpus}' ] || REPORT_JOBS=4 ;; esac
           only=(); [ "$QUICK" != true ] || only=(--only $(sed -n "s/^$SUITE //p" validation/quick.txt))
           base=(); reuse=()
           if [ -f "baseline/$d/results.json" ]; then base=("baseline/$d"); reuse=(--reuse /baseline/results.json); fi
