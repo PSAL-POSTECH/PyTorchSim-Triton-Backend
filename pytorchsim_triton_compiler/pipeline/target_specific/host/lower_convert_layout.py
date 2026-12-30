@@ -1,23 +1,25 @@
 """pytorchsim-lower-convert-layout: every pytorchsim.convert_layout as loops over the tiles, each element of the walk
 (layout_convert.pairs_of's: the destination's logical shape, the window's smaller side, or the flat logical order of a
-reshape) read at its logical place in the source and written at its logical place in the destination."""
+reshape) read at its logical place in the source and written at its logical place in the destination; a shift, each row
+of the lanes the two sides fill."""
 from mlir.dialects import arith, memref
 from mlir.ir import InsertionPoint, MemRefType
 
 from ....support.passes import pass_name
 from ....support.ir_utils import walk
+from ....support.layout_convert import lane_shift_of
 from . import tiles as tl
 
 NAME = pass_name(__name__)
 CONVERT = "pytorchsim.convert_layout"
 
-def _convert_layout(op):
+def _convert_layout(op, lanes):
     """dst = src as layout_convert.pairs_of says: each element of the walk (the destination's logical shape, the
     window's smaller side, or the flat logical order of a reshape) read at its logical place in the source and
     written at its logical place in the destination."""
     from mlir.ir import DenseI64ArrayAttr
     from ....support.indexing_maps import get_kept_axes
-    src, dst = op.operands
+    src, dst = op.operands[0], op.operands[1]
     at = op.attributes
     sp, dp = list(DenseI64ArrayAttr(at["src_perm"])), list(DenseI64ArrayAttr(at["dst_perm"]))
     ss0, ds0 = list(MemRefType(src.type).shape), list(MemRefType(dst.type).shape)
@@ -31,7 +33,9 @@ def _convert_layout(op):
         def move(X, Y):
             memref.StoreOp(memref.LoadOp(src, [X[p] for p in sp]).result, dst, [Y[p] for p in dp])
 
-        if "added_dims" in at:
+        if lane_shift_of(op) is not None:
+            _shift(src, dst, lane_shift_of(op), lanes)
+        elif "added_dims" in at:
             added = set(ints("added_dims"))
             kept = [d for d in range(len(ds)) if d not in added]
             tl.loops(ds, lambda w, _: move([w[d] for d in kept], w) or [])
@@ -60,10 +64,25 @@ def _convert_layout(op):
     op.erase()
 
 
+def _shift(src, dst, by, lanes):
+    """Each lane l of `dst` takes what `src` has in lane l + `by`, around, where `src` has that lane."""
+    from mlir.dialects import scf
+    held, shape = MemRefType(src.type).shape[0], list(MemRefType(dst.type).shape)
+
+    def move(at, _):
+        lane = arith.RemUIOp(arith.AddIOp(at[0], by).result, tl.cst(lanes)).result
+        there = scf.IfOp(arith.CmpIOp(arith.CmpIPredicate.ult, lane, tl.cst(held)).result)
+        with InsertionPoint(there.then_block):
+            memref.StoreOp(memref.LoadOp(src, [lane, *at[1:]]).result, dst, at)
+            scf.YieldOp([])
+        return []
+    tl.loops(shape, move)
+
+
 MARKERS = (CONVERT,)
 
 
-def run(module, **_):
+def run(module, *, subtarget, **_):
     """Every pytorchsim.convert_layout as its loops."""
     for op in [o for o in walk(module.operation) if o.name == CONVERT]:
-        _convert_layout(op)
+        _convert_layout(op, subtarget.vector_lanes)

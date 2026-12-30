@@ -72,6 +72,8 @@ def _folds(shape, lanes):
 
 
 def kind_of(op):
+    if lane_shift_of(op) is not None:
+        return "shift"
     if "added_dims" in op.attributes:
         return "broadcast"
     if "static_offsets" in op.attributes:
@@ -89,7 +91,8 @@ def pairs_of(op, kind, lanes):
     row-major walk is a sum of per-axis weights, split into (index // the other axes' rows, index %
     them). A UNIFORM destination is held by every lane, so each of its elements is listed once for
     every lane. A convert it cannot index (dynamic dims, a kept-axis or size mismatch, an index
-    outside its buffer) is refused with NotImplementedError."""
+    outside its buffer) is refused with NotImplementedError. A shift's are every lane's own rows: its amount, known
+    at run time, is no part of them."""
     def refuse(why):
         raise NotImplementedError(f"a {kind} convert_layout whose {why}: {op}")
 
@@ -98,6 +101,11 @@ def pairs_of(op, kind, lanes):
     s_phys, d_phys = list(src.type.shape), list(dst.type.shape)
     if any(n < 0 for n in s_phys + d_phys):
         refuse("buffers have a dynamic dim")
+    if kind == "shift":
+        if s_phys[1:] != d_phys[1:] or not all(1 < n <= lanes for n in (s_phys[0], d_phys[0])):
+            refuse("lanes hold other rows on its two sides")
+        lane, row = np.divmod(np.arange(lanes * _rows_of(s_phys), dtype=np.int64), _rows_of(s_phys))
+        return PairTable(lane, row, lane, row)
     ps, pd = perm_of(op, "src_perm"), perm_of(op, "dst_perm")
     ss, ds = logical_shape(s_phys, ps), logical_shape(d_phys, pd)
     ws, wd = _flat_weights(ss, ps), _flat_weights(ds, pd)
@@ -141,10 +149,6 @@ def pairs_of(op, kind, lanes):
         refuse("element index leaves its buffer")
     s_lane, s_row = np.divmod(s_flat, _rows_of(s_phys))
     d_lane, d_row = np.divmod(d_flat, _rows_of(d_phys))
-    if "lane_shift" in op.attributes:
-        if s_phys[0] > lanes:
-            refuse("turned source is longer than the lanes")
-        s_lane = (s_lane + lane_shift_of(op)) % lanes
     if is_uniform(dst):
         s_lane, s_row = np.repeat(s_lane, lanes), np.repeat(s_row, lanes)
         d_lane, d_row = np.tile(np.arange(lanes, dtype=np.int64), d_flat.size), np.repeat(d_row, lanes)
@@ -205,9 +209,8 @@ def logical_shape(shape, perm):
 
 
 def lane_shift_of(op):
-    """How many lanes further on, around, the machine has each element of the source than its axis 0 says."""
-    from mlir.ir import IntegerAttr
-    return IntegerAttr(op.attributes["lane_shift"]).value if "lane_shift" in op.attributes else 0
+    """The index value a shift takes its source's lanes by, None for any other convert."""
+    return op.operands[2] if len(op.operands) > 2 else None
 
 
 def window_of(op):

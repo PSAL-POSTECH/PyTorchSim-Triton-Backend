@@ -54,18 +54,20 @@ def _rewrite(op, lanes, vlen, per_cycle, cap, queue, units=1, ahead=1):
     from .xlu import XLU_PERMUTE, choose_mode
     if not _is_packed(op.operands[1]):
         _convert_through_a_buffer(op, lanes, vlen)
-    if lower_in_bank(op, lanes, vlen):
-        return
     kind = kind_of(op)
+    if kind != "shift" and lower_in_bank(op, lanes, vlen):
+        return
     src, dst = op.operands[0], op.operands[1]
     s_shape, d_shape = list(src.type.shape), list(dst.type.shape)
     pairs = pairs_of(op, kind, lanes)
+    if kind == "shift":
+        s_shape[0] = d_shape[0] = lanes      # every lane pushes and pops: which hold the tile is known at run time
     src_uniform = is_uniform(src)
-    modes = {"modes": (XLU_PERMUTE,)} if "into_window" in op.attributes or lane_shift_of(op) else {}
+    modes = {"modes": (XLU_PERMUTE,)} if "into_window" in op.attributes or kind == "shift" else {}
     chosen = choose_mode(pairs, s_shape, d_shape, lanes, src_uniform, view_lanes(src), **modes)
     if chosen is None:
         raise NotImplementedError(f"a {kind} convert_layout no XLU move carries: {op}")
-    if not src_uniform and _absorbed_into_its_load(
+    if kind != "shift" and not src_uniform and _absorbed_into_its_load(
             op, _move_cost(chosen, src, dst, lanes, len(pairs), per_cycle)):
         return
     mode, plan = chosen
@@ -358,7 +360,8 @@ def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
         src_bank = bank_view(src, lanes)
         dst_bank = bank_view(dst, lanes)
     depth = ir.MemRefType(dst_bank.type).shape[1]
-    row = min(view_lanes(dst) or lanes, lanes)
+    shift = lane_shift_of(move)
+    row = min(view_lanes(dst) or lanes, lanes) if shift is None else lanes
     if not rounds or any(not 0 <= round_rows(r)[1] < depth for r in rounds):
         return refuse(
             mode, move, "no rounds, or a round writes a destination row the bank "
@@ -431,6 +434,9 @@ def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
                 idx = arith.AddIOp(idx, vec(add, w)).result
             if div != 1:
                 idx = arith.DivSIOp(idx, splat(div, w)).result
+            if shift is not None:
+                by = arith.IndexCastOp(i64, shift).result
+                idx = arith.RemUIOp(arith.AddIOp(idx, vec(by, w)).result, splat(lanes, w)).result
             set_lanes(idx, w)
 
         def set_lanes(idx, w):

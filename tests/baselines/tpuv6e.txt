@@ -152,9 +152,11 @@ PASS  tests/cases/mechanism/tile/tile_gemm_wide_tile_grid.py         5.34058e-05
 PASS  tests/cases/mechanism/tile/tile_rebank_longer_than_the_machine.py 0
 PASS  tests/cases/mechanism/tile/tile_row_read_as_two_dims.py        0.00616455  [1 UNIFORM]
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_accumulated.py 0
+PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_by_halves.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_copied.py  0
+PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_half_rows_swapped_by_programs.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_loaded_by_dma.py 0
-PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_off_lane_0.py refused by design -- a tile that starts in lane 64 of a scratchpad argument is no view of its slot
+PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_off_lane_0.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_read_by_scalars.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_read_from_lane_64.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_read_then_stored.py 0 0

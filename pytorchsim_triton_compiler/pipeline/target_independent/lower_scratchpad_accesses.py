@@ -1,8 +1,10 @@
 """pytorchsim-lower-scratchpad-accesses: a transfer whose DRAM side is a scratchpad argument's slot moves nothing: a
 tile read is a view of the slot and one stored is written there by the op or layout conversion that makes it, where no
-access of the slot comes between; else the tile is copied from or to that view by a linalg.generic. A tile read that
-has its elements on other lanes than the slot does is a layout conversion's, which turns that view over the lanes."""
+access of the slot comes between; else the tile is copied from or to that view by a linalg.generic. A tile that has
+its elements on other lanes than the slot does is copied through a buffer that has them on the slot's, and a layout
+conversion shifts them over the lanes between the two."""
 import math
+from typing import NamedTuple
 
 from ...dialect.pytorchsim import ConvertLayoutOp, TransferOp, effects_on, is_load
 from ...support.bank_layout import allocate_in, build_a_scratchpad_alloc, row_major
@@ -40,14 +42,16 @@ def _lower(func, layouts, grid):
                 if o.name == TransferOp.OPERATION_NAME and is_scratchpad_access(o)]
     stores = [a for a in accesses if not a.load]
     for a in stores:
+        if a.shift is not None:
+            continue
         a.writer = _direct_writer(a, accesses, at)
         a.converted = a.writer is None
         a.writer = a.writer or _converting_writer(a, accesses, at)
     loads = [a for a in accesses if a.load]
-    views = [_reads_a_view(a, stores, at) for a in loads]
+    views = [a.shift is None and _reads_a_view(a, stores, at) for a in loads]
     for a, reads_view in zip(loads, views):
-        if a.lane_shift:
-            _shift_the_view(a, func)
+        if a.shift is not None:
+            _load_shifted(a, func)
         elif reads_view:
             for s in stores:
                 s.tile = a.view if s.tile == a.tile else s.tile
@@ -59,13 +63,25 @@ def _lower(func, layouts, grid):
             _copy(a)
         a.op.erase()
     for a in stores:
-        if a.writer is None:
+        if a.shift is not None:
+            _store_shifted(a, func)
+        elif a.writer is None:
             _copy(a)
         elif a.converted:
             _convert_into_the_slot(a)
         else:
             _write_the_slot(a)
         a.op.erase()
+
+
+class _Shift(NamedTuple):
+    """How a tile lies beside a slot that has its elements on other lanes: the first that moves, at `low` of the tile's
+    lane axis, is in the slot's lane `lane` (None: the start's column, around the lanes) of a lane round that begins
+    `rounds[0]` elements after the start, and the `moved` from there on reach into every round of `rounds`."""
+    low: int
+    lane: int | None
+    moved: int
+    rounds: list
 
 
 class _Access:
@@ -86,8 +102,10 @@ class _Access:
         self.ends = [self._get_end(a, known) for a in range(len(self.shape))]
         self.empty = any(a in self.boxes or self.ends[a] == 0 for a in self.bounds)
         self.repeated = [a for a, step in enumerate(self.steps) if step == 0 and self.ends[a] > 1]
-        self.start, self.lane_shift = self._get_start()
+        self.shift = None
         self.strides = self._get_strides(known) if not self.empty else [0] * len(self.shape)
+        if self.strides is None:
+            self.shift, self.strides = self._get_shift(known)
         self._view = None
 
     def _get_end(self, a, known):
@@ -100,71 +118,101 @@ class _Access:
         end = highest(linear(high, {}, casts=True), known)
         if None not in (end, const_int(low)) and end <= const_int(low):
             return 0
-        left = self.layout.rows * self.layout.columns - max(const_int(self.op.operands[1]) or 0, 0)
+        left = self.layout.rows * self.layout.columns - (const_int(self.op.operands[1]) or 0)
         left -= sum(min(0, (n - 1) * s) for n, s in zip(self.shape, self.steps))        # an axis may step backwards
         return max(0, min(self.shape[a], *([end] if end is not None else []), *([-(-left // step)] if step > 0 else [])))
+
+    def _get_strides(self, known):
+        """The step in a lane's slot of each tile axis (ScratchpadLayout.strides), 0 for a repeated one; None where the
+        slot does not have the tile's elements in the tile's lanes."""
+        start = self.op.operands[1]
+        first = const_int(start)
+        if read_delinearization(self.op) or not self.load and self.repeated or not (
+                all(const_int(lo) == 0 for lo, _ in self.bounds.values()) if first is None else first >= 0):
+            return None
+        return self.layout.strides(self.shape, self.steps, self.ends, first, divisor(start),
+                                   None if first is not None else self._get_last_column(known))
+
+    def _get_shift(self, known):
+        """(_Shift, the strides of a view of one lane round) of a tile the slot has on other lanes, at most a lane round of
+        it; refused where the slot has it in no lanes that many further on, or a run-time start may split it anew."""
+        columns, lanes, wraps = self.layout.columns, self.layout.lanes, read_delinearization(self.op)
+        terms, first = linear(self.op.operands[1], {}, casts=True)
+        n = self.shape[0] if self.shape else 1
+        low = const_int(self.bounds[0][0]) or 0 if 0 in self.bounds else 0
+        period = min(columns, lanes) if self.layout.rows != 1 else lanes        # the columns a start's lane repeats after
+        step, last = math.gcd(columns, *(k * divisor(v) for v, k in terms.items())), None
+        aligned = columns % lanes == 0 or columns < lanes or self.layout.rows == 1
+        if self.boxes or not 1 < n <= lanes or not self.load and self.repeated or wraps and (
+                not self.load or self.bounds or columns % lanes or list(wraps) != [0]
+                or tuple(wraps[0]) != ((0, 1, lanes, wraps[0][0].phase),)):
+            self.refuse()
+        lows = {a: const_int(lo) for a, (lo, _) in self.bounds.items()}
+        if terms:       # what moves may start past the tile's start over the lanes alone, from a lane known here
+            inside = lows.pop(0, 0) is not None and not any(v != 0 for v in lows.values()) and (
+                not low or step % period == 0 and first + low >= 0 and low < self.ends[0])
+        else:
+            inside = 0 <= first + low < self.layout.rows * columns and low < self.ends[0]
+        if not inside:
+            self.refuse()
+        if wraps:       # every lane of one round, from `phase` lanes on
+            shift = _Shift(0, wraps[0][0].phase, lanes, [-wraps[0][0].phase])
+            end = lanes
+        elif self.steps[0] != 1:
+            self.refuse()
+        elif step % period == 0 or not terms:
+            lane, moved = (first + low) % columns % lanes, self.ends[0] - low
+            end = lane + moved
+            shift = _Shift(low, lane, moved, [low - lane + q * lanes for q in range(-(-end // lanes))])
+            if end > lanes and 0 in self.bounds and const_int(self.bounds[0][1]) is None:
+                self.refuse()       # the second round may lie past the slot where nothing of it moves
+        else:
+            step, moved = math.gcd(step, first, period), self.ends[0]
+            if moved > step or not aligned:
+                self.refuse()
+            end, shift = period - step + moved, _Shift(0, None, moved, [0])
+        if terms and not wraps:
+            last = self._get_last_column(known, low)
+        for q, by in enumerate(shift.rounds):
+            at = first + by
+            strides = self.layout.strides(
+                [lanes, *self.shape[1:]], self.steps, [min(lanes, end - q * lanes), *self.ends[1:]], None if terms else at,
+                period if shift.lane is None else math.gcd(step, at), last)
+            if strides is None:
+                self.refuse()
+        return shift, strides
 
     def refuse(self):
         raise ArgumentAccessRefused(
             f"{self.slot}, {self.layout.columns} columns by {self.layout.rows} rows over the lanes, is accessed by "
-            f"a tile whose elements it does not hold in the tile's lanes, a step apart along each axis: {self.op}")
+            f"a tile whose elements it does not hold a step apart along each axis, in the tile's lanes or as many lanes "
+            f"on from each: {self.op}")
 
-    def _get_start(self):
-        """(start, shift): the element the tile starts at, as ir_utils.linear gives an index. Where the slot has a load's
-        elements `shift` lanes further on, around -- its first is off lane 0 and its last in the same lane round, or its
-        address wraps at the lanes' count -- the start is what lies on lane 0 beside them, and `ends` counts from there."""
-        columns, lanes, wraps = self.layout.columns, self.layout.lanes, read_delinearization(self.op)
-        terms, first = linear(self.op.operands[1], {}, casts=True)
-        n, shift = self.shape[0] if self.shape else 1, 0
-        turns = self.load and 1 < n <= lanes and not self.bounds and not self.boxes
-        if wraps:
-            shift = wraps[0][0].phase if 0 in wraps else 0
-            if not turns or columns % lanes or list(wraps) != [0] or tuple(wraps[0]) != ((0, 1, lanes, shift),):
-                self.refuse()
-            self.ends[0] = lanes
-        elif turns and _multiple_of((terms, columns)) % columns % lanes == 0:
-            lane = first % columns % lanes
-            shift = lane if lane + n <= lanes else 0
-            self.ends[0] += shift
-        return (terms, first - shift), shift
-
-    def _get_strides(self, known):
-        """The step in a lane's slot of each tile axis (ScratchpadLayout.strides), 0 for a repeated one."""
-        (terms, first), strides = self.start, None
-        if all(const_int(lo) == 0 for lo, _ in self.bounds.values()) if terms else first >= 0:
-            strides = self.layout.strides(self.shape, self.steps, self.ends, None if terms else first,
-                                          _multiple_of(self.start), self._get_last_column(known) if terms else None)
-        if strides is None or not self.load and self.repeated:
-            self.refuse()
-        return strides
-
-    def _get_last_column(self, known):
+    def _get_last_column(self, known, low=0):
         """The last column of its row an element that moves has, or None where that is not known: the most the start's
         column and the bounds' ends add up to. A range of each alone would put the longest run at the farthest start."""
         columns, none = self.layout.columns, ({}, 0)
-        terms, constant = self.start
+        terms, constant = linear(self.op.operands[1], {}, casts=True)
+        constant += low
         last = {v: k for v, k in terms.items() if k % columns}, constant % columns      # the other terms pick the row
         below = highest(add_linear(none, last, -1), known)
         for a, n in enumerate(self.shape):
-            end = linear(self.bounds[a][1], {}, casts=True) if a in self.bounds else ({}, max(n, self.ends[a]))
-            last = add_linear(last, add_linear(end, ({}, 1), -1), self.steps[a] % columns)
+            end = linear(self.bounds[a][1], {}, casts=True) if a in self.bounds else ({}, n)
+            last = add_linear(last, add_linear(end, ({}, 1 + (low if a == 0 else 0)), -1), self.steps[a] % columns)
         return None if below is None or below > 0 else highest(last, known)
 
-    @property
-    def offset(self):
-        """The lane row the tile starts at, an int or an index value."""
+    def get_offset(self, by=0):
+        """The lane row of the element `by` after the tile's start, an int or an index value."""
         from mlir.dialects import arith
-        (terms, first), layout = self.start, self.layout
+        start, layout = self.op.operands[1], self.layout
         columns, lanes, pitch = layout.columns, layout.lanes, layout.padded_rows
         if layout.rows * columns == 1:
             return 0
-        if not terms:
-            return self.layout.position(first)[1]
-        start = self.op.operands[1]
-        if self.lane_shift:
-            start = arith.SubIOp(start, const_index(self.lane_shift)).result
+        if const_int(start) is not None:
+            return self.layout.position(const_int(start) + by)[1]
         over = lambda op, v, n: v if n == 1 and op is arith.DivUIOp else op(v, const_index(n)).result
-        if _multiple_of(self.start) % columns == 0:
+        multiple, start = math.gcd(divisor(start), by), _plus(start, by)
+        if multiple % columns == 0:
             return over(arith.DivUIOp, start, columns)
         if self.layout.rows == 1:
             return over(arith.DivUIOp, start, lanes)
@@ -182,13 +230,14 @@ class _Access:
     def kept_axes(self):
         return [a for a in range(len(self.shape)) if a not in self.repeated]
 
-    def build_view(self, box):
-        """The slot seen as the rectangle `box` {axis: (low, high)} of the tile; the access starts at its own boxes'."""
+    def build_view(self, box, by=0):
+        """The slot seen as the rectangle `box` {axis: (low, high)} of the tile, or of one that starts `by` elements on; the
+        access starts at its own boxes'."""
         from mlir.dialects import arith
         from mlir.ir import InsertionPoint, MemRefType
         slot = self.op.operands[0]
         with InsertionPoint(self.op):
-            offset, kept = self.offset, self.kept_axes
+            offset, kept = self.get_offset(by), self.kept_axes
             skipped = sum(box[a][0] * self.strides[a] for a in kept if a in box and a not in self.boxes)
             if skipped:
                 offset = offset + skipped if isinstance(offset, int) else \
@@ -261,9 +310,10 @@ class _Access:
         return not self._is_cut_short()
 
 
-def _multiple_of(form):
-    """A number every value of `form`, one of ir_utils.linear's, is a multiple of."""
-    return math.gcd(form[1], *(k * divisor(v) for v, k in form[0].items()))
+def _plus(v, k):
+    """The int or index value `v` with the int `k` added."""
+    from mlir.dialects import arith
+    return v + k if isinstance(v, int) else arith.AddIOp(v, const_index(k)).result if k else v
 
 
 def _may_write(op, use):
@@ -357,7 +407,7 @@ def _convert_into_the_slot(a):
         shape[k] = ends.get(k, shape[k])
         run = strides[0] * shape[k]
     with InsertionPoint(a.op):
-        view = a.build_cast(a.offset, shape, strides)
+        view = a.build_cast(a.get_offset(), shape, strides)
     _move_before(producer(view), convert)
     source, sizes = convert.operands[0], _region_of_source(convert, ends)
     with InsertionPoint(convert):
@@ -379,29 +429,95 @@ def _writes_unread(op, k, a):
     return k >= operand_segments(op)[0] and len(args) == len(op.operands) and not list(args[k].uses)
 
 
-def _shift_the_view(a, func):
-    """The tile of load `a`, whose elements the slot has `a.lane_shift` lanes further on, by a layout conversion: of the view
-    where a lane's elements of it are one run from a row known here, else of a copy that each lane makes first."""
-    from mlir.ir import InsertionPoint, MemRefType
-    view, ty = a.view, MemRefType(a.tile.type)
-    shape = list(ty.shape)
-    if a.start[0] or a.repeated or any(
-            n != 1 and mine != run for n, mine, run in list(zip(shape, a.strides, row_major(shape)))[1:]):
-        rows = build_a_scratchpad_alloc(func, shape, ty.element_type)
-        allocate_in(rows, a.op.block)
-        with InsertionPoint(a.op):
-            _build_masked_copy(view, rows, a.kept_axes, [], None)
-        view = rows
+def _load_shifted(a, func):
+    """The tile of load `a`, which the slot has on other lanes: each lane's own rows of the slot, from the lane round that
+    has them, shifted over the lanes into the tile or, where the load is masked, into a buffer the tile is read from."""
+    from mlir.ir import InsertionPoint
+    box, masked, _ = a.region()
+    lanes = a.layout.lanes
     with InsertionPoint(a.op):
-        _build_lane_shift(view, a.tile, a.lane_shift)
+        views = [a.build_view({**box, 0: (0, lanes)}, by) for by in a.shift.rounds]
+        rows, shape = views[0], list(views[0].type.shape)
+        if len(views) > 1 or not _is_one_run(rows):
+            rows = _build_buffer(a, func, shape)
+            for q, view in enumerate(views):
+                lane = a.shift.lane
+                mine = [] if len(views) == 1 else [
+                    (0, const_index(max(lane - q * lanes, 0)), const_index(min(lane + a.shift.moved - q * lanes, lanes)))]
+                _build_masked_copy(view, rows, range(len(shape)), mine, None)
+        whole = not box and not masked and not a.repeated
+        tile = a.tile if whole else _build_buffer(a, func, [a.shape[0], *shape[1:]])
+        _build_lane_shift(rows, tile, _lanes_on(a))
+    if not whole:
+        _copy(a, tile)
 
 
-def _build_lane_shift(src, dst, shift):
-    """The conversion of `src` into `dst`, whose lane l has what `src` has `shift` lanes further on, around."""
-    from mlir.ir import DenseI64ArrayAttr, IntegerAttr, IntegerType, Operation
+def _store_shifted(a, func):
+    """What store `a` moves of its tile, shifted to the lanes the slot has it on and written there by those lanes alone."""
+    from mlir.dialects import arith
+    from mlir.ir import InsertionPoint
+    box, masked, _ = a.region()
+    lanes, axes = a.layout.lanes, range(len(a.shape))
+    low, high = a.bounds.get(0, (0, a.shape[0]))
+    with InsertionPoint(a.op):
+        tile = _part(a.tile, box, a.shape)
+        shape = list(tile.type.shape)
+        if not _is_alloc(tile):
+            rows = _build_buffer(a, func, shape)
+            _build_masked_copy(tile, rows, axes, [], None)
+            tile = rows
+        turned = _build_buffer(a, func, [lanes, *shape[1:]])
+        on = _lanes_on(a)
+        _build_lane_shift(tile, turned, arith.SubIOp(const_index(lanes), on).result)
+        first = on if a.shift.lane is None else a.shift.lane - a.shift.low      # the lane of the tile's lane 0, not around
+        of = lambda bound, q: _sum(bound if const_int(bound) is None else const_int(bound), first, -q * lanes)
+        for q, by in enumerate(a.shift.rounds):
+            mine = [(0, of(low, q), of(high, q))] + [m for m in masked if m[0] != 0]
+            _build_masked_copy(turned, a.build_view({**box, 0: (0, lanes)}, by), axes,
+                               [(k, *(const_index(b) if isinstance(b, int) else b for b in ends)) for k, *ends in mine], None)
+
+
+def _sum(a, b, k):
+    """`a` + `b` + `k`, `a` and `b` each an int or an index value."""
+    from mlir.dialects import arith
+    if isinstance(b, int):
+        return _plus(a, b + k)
+    return _plus(b, a + k) if isinstance(a, int) else _plus(arith.AddIOp(a, b).result, k)
+
+
+def _lanes_on(a):
+    """How many lanes on from each of its own access `a`'s tile has its elements in the slot, an index value."""
+    from mlir.dialects import arith
+    lanes, columns = a.layout.lanes, a.layout.columns
+    if a.shift.lane is not None:
+        return const_index((a.shift.lane - a.shift.low) % lanes)
+    start = a.op.operands[1]
+    return arith.RemUIOp(start, const_index(lanes if a.layout.rows == 1 else min(columns, lanes))).result
+
+
+def _is_one_run(v):
+    """Whether a lane's elements of `v` are one run from a row known here."""
+    from mlir.ir import MemRefType, ShapedType
+    shape = list(v.type.shape)
+    strides, offset = MemRefType(v.type).get_strides_and_offset()
+    return offset != ShapedType.get_dynamic_stride_or_offset() and all(
+        n == 1 or mine == run for n, mine, run in list(zip(shape, strides, row_major(shape)))[1:])
+
+
+def _build_buffer(a, func, shape):
+    """A scratchpad buffer of `shape` that lives in the block of access `a`."""
+    from mlir.ir import MemRefType
+    buffer = build_a_scratchpad_alloc(func, shape, MemRefType(a.tile.type).element_type)
+    allocate_in(buffer, a.op.block)
+    return buffer
+
+
+def _build_lane_shift(src, dst, by):
+    """The conversion of `src` into `dst`, each of whose lanes takes the rows of the lane `by` lanes on, around."""
+    from mlir.ir import DenseI64ArrayAttr, Operation
     axes = DenseI64ArrayAttr.get(list(range(len(dst.type.shape))))
-    Operation.create(ConvertLayoutOp.OPERATION_NAME, results=[], operands=[src, dst], attributes={
-        "src_perm": axes, "dst_perm": axes, "lane_shift": IntegerAttr.get(IntegerType.get_signless(64), shift)})
+    Operation.create(ConvertLayoutOp.OPERATION_NAME, results=[], operands=[src, dst, by],
+                     attributes={"src_perm": axes, "dst_perm": axes})
 
 
 def _reads_a_view(a, stores, at):
@@ -526,9 +642,9 @@ def _move_before(op, where):
     op.move_before(where)
 
 
-def _copy(a):
-    """The region access `a` moves copied between its tile and the slot by one linalg.generic; the rest of a tile read
-    holds the pad."""
+def _copy(a, held=None):
+    """The region access `a` moves copied between its tile and the slot, or `held`, a buffer with the tile's elements from
+    its start on, by one linalg.generic; the rest of a tile read holds the pad."""
     from mlir.dialects import linalg
     from mlir.ir import InsertionPoint
     box, masked, empty = a.region()
@@ -539,7 +655,7 @@ def _copy(a):
         if empty:
             return
         tile = _part(a.tile, box, a.shape)
-        view = a.view if box == a.boxes else a.build_view(box)
+        view = held or (a.view if box == a.boxes else a.build_view(box))
         src, dst = (view, tile) if a.load else (tile, view)
         of = lambda bound: const_index(bound) if isinstance(bound, int) else bound
         _build_masked_copy(src, dst, a.kept_axes, [(k, of(lo), of(hi)) for k, lo, hi in masked], pad)
