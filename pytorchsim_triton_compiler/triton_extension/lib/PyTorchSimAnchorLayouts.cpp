@@ -506,6 +506,100 @@ std::optional<int64_t> strideOf(Value v, int d) {
   return std::nullopt;
 }
 
+// Whether `v` reaches, through elementwise ops and conversions, an op that `reads` holds for.
+bool reaches(Value v, llvm::function_ref<bool(Operation *)> reads) {
+  SmallVector<Value> worklist{v};
+  DenseSet<Value> seen{v};
+  while (!worklist.empty())
+    for (Operation *user : worklist.pop_back_val().getUsers()) {
+      if (reads(user))
+        return true;
+      if (user->hasTrait<OpTrait::Elementwise>() ||
+          isa<ConvertLayoutOp, ExpandDimsOp, ::pytorchsim::external::LayoutConstraintOp>(user))
+        for (Value result : user->getResults())
+          if (seen.insert(result).second)
+            worklist.push_back(result);
+    }
+  return false;
+}
+
+// The innermost dim in memory of the operand `v` of a reduce: the dim that the address of its widest load, through
+// elementwise ops, broadcasts and loops, steps by least. -1 where the address does not say, or a dot makes or takes
+// the tile, whose layout the matrix unit gives.
+int innermostMemoryDim(Value v) {
+  auto isDot = [](Operation *op) { return isa<DotOp, ::pytorchsim::DotOp>(op); };
+  if (reaches(v, isDot))
+    return -1;
+  auto shape = cast<RankedTensorType>(v.getType()).getShape();
+  int innermost = -1;
+  int64_t widest = 1;
+  SmallVector<Value> worklist{v};
+  DenseSet<Value> seen{v};
+  auto follow = [&](Value o) {
+    auto t = dyn_cast<RankedTensorType>(o.getType());
+    if (t && t.getRank() == int64_t(shape.size()) && seen.insert(o).second)
+      worklist.push_back(o);
+  };
+  while (!worklist.empty()) {
+    Value value = worklist.pop_back_val();
+    Operation *def = value.getDefiningOp();
+    auto arg = dyn_cast<BlockArgument>(value);
+    if (auto loop = dyn_cast_or_null<scf::ForOp>(arg ? arg.getOwner()->getParentOp() : def)) {
+      if (arg && arg.getArgNumber() < loop.getNumInductionVars())
+        continue;
+      unsigned i = arg ? arg.getArgNumber() - loop.getNumInductionVars() : cast<OpResult>(value).getResultNumber();
+      follow(loop.getInitArgs()[i]);
+      follow(loop.getYieldedValues()[i]);
+      continue;
+    }
+    if (!def)
+      continue;
+    if (isDot(def))
+      return -1;
+    if (auto load = dyn_cast<LoadOp>(def)) {
+      int64_t width = 1, least = std::numeric_limits<int64_t>::max();
+      int dim = -1;
+      bool known = true;
+      for (int d = 0, rank = shape.size(); d < rank && known; ++d) {
+        std::optional<int64_t> stride = strideOf(load.getPtr(), d);
+        known = stride.has_value();
+        if (!known || *stride == 0)
+          continue;
+        width *= shape[d];
+        if (std::abs(*stride) < least) {
+          least = std::abs(*stride);
+          dim = d;
+        }
+      }
+      if (known && width > widest) {
+        widest = width;
+        innermost = dim;
+      }
+      continue;
+    }
+    if (def->hasTrait<OpTrait::Elementwise>() ||
+        isa<ConvertLayoutOp, BroadcastOp, ::pytorchsim::external::LayoutConstraintOp>(def))
+      llvm::for_each(def->getOperands(), follow);
+  }
+  return innermost;
+}
+
+// Pins what the loop that computes `v`, if one does, yields for it to the layout `enc`: the loop carries `v` in that
+// layout, where remove-layout-conversions would keep the loop's own and convert the result.
+void pinYields(Value v, Attribute enc) {
+  while (auto cvt = v.getDefiningOp<ConvertLayoutOp>())
+    v = cvt.getSrc();
+  auto loop = v.getDefiningOp<scf::ForOp>();
+  if (!loop)
+    return;
+  Operation *yield = loop.getBody()->getTerminator();
+  OpOperand &o = yield->getOpOperand(cast<OpResult>(v).getResultNumber());
+  pinYields(o.get(), enc);
+  OpBuilder b(yield);
+  Attribute old = cast<RankedTensorType>(o.get().getType()).getEncoding();
+  o.set(convertTo(b, yield->getLoc(), pin(b, yield->getLoc(), o.get(), enc), old));
+}
+
 // The length of the last dimension, in memory order, of the tensor the attributes of scratchpad argument `arg` state.
 int64_t columnsOf(BlockArgument arg) {
   auto func = cast<FunctionOpInterface>(arg.getOwner()->getParentOp());
@@ -618,9 +712,12 @@ Attribute reduceAcrossRows(Attribute enc, RankedTensorType t, int axis, unsigned
 
 // A reduce the lanes fold (foldsAcrossLanes) keeps its axis on the lanes when every lane rides it, in its
 // input's layout (an axis longer than the lanes is split by splitLaneReduce first); any other reduce takes
-// the axis off the lanes.
+// the axis off the lanes. As XLA lays the operand of a reduce, the lanes take its innermost dim in memory where a load
+// says which that is.
 void anchorReduce(ReduceOp red, unsigned lanes, unsigned groupBits,
                   const ::pytorchsim::CrossLaneFolds &unit) {
+  int innermost = -1;
+  bool across = false;
   // Rows that leave lanes idle, for a reduce the lanes do not fold: its axis goes onto the lanes all
   // the same, each lane reduces what it holds of the axis first, and only the lanes' partials leave
   // them -- a few rows of the whole axis would otherwise sit in a few lanes, or one.
@@ -631,10 +728,14 @@ void anchorReduce(ReduceOp red, unsigned lanes, unsigned groupBits,
     for (int d = 0; d < rank; ++d)
       if (d != axis)
         rows *= t.getShape()[d];
-    if (!foldsAcrossLanes(red, unit) && rows < int64_t(lanes) && t.getShape()[axis] > int64_t(lanes))
-      splitLaneReduce(red, lanes, axisOnLanes(red.getContext(), rank, axis, lanes));
-    else
-      splitLaneReduce(red, lanes);
+    Attribute onLanes = axisOnLanes(red.getContext(), rank, axis, lanes);
+    if (t.getShape()[axis] != 1)
+      innermost = innermostMemoryDim(red.getOperand(0));
+    across = innermost == axis && foldsAcrossLanes(red, unit);
+    if (across)
+      pinYields(red.getOperand(0), onLanes);
+    bool idle = !foldsAcrossLanes(red, unit) && rows < int64_t(lanes) && t.getShape()[axis] > int64_t(lanes);
+    splitLaneReduce(red, lanes, idle ? onLanes : Attribute());
   }
   auto t = cast<RankedTensorType>(red.getOperand(0).getType());
   int rank = t.getRank(), axis = red.getAxis();
@@ -644,7 +745,7 @@ void anchorReduce(ReduceOp red, unsigned lanes, unsigned groupBits,
   bool keep = false;
   // A reduce off the dim a dot laid across the lanes reads the product as the dot made it, when that dim
   // fills as many lanes as the layout the reduce came with: each lane folds what it holds, and nothing moves.
-  if (Attribute product = anchoredLayout(red.getOperand(0), /*reshapes=*/true)) {
+  if (Attribute product = across ? Attribute() : anchoredLayout(red.getOperand(0), /*reshapes=*/true)) {
     SmallVector<int> at = laneDims(t.cloneWithEncoding(product));
     int64_t rows = 1;
     for (int d : on)
@@ -657,7 +758,15 @@ void anchorReduce(ReduceOp red, unsigned lanes, unsigned groupBits,
       keep = true;
     }
   }
-  if (!keep && foldsAcrossLanes(red, unit)) {
+  if (keep)
+    innermost = -1;
+  if (across) {
+    enc = axisOnLanes(red.getContext(), rank, axis, lanes);
+    on = {axis};
+    keep = true;
+  }
+  bool moves = innermost >= 0 && innermost != axis && !(on.size() == 1 && on[0] == innermost);
+  if (!keep && !moves && foldsAcrossLanes(red, unit)) {
     Attribute made = madeLayout(red.getOperand(0));
     for (Attribute a : {made, enc}) {
       if (!a || keep)
@@ -674,7 +783,7 @@ void anchorReduce(ReduceOp red, unsigned lanes, unsigned groupBits,
   // Rows that leave lanes idle: a reduce the lanes can fold whose other dims fill fewer lanes than
   // the machine has, and whose axis fills them, takes its axis onto the lanes -- as the v6e lays a
   // few rows' columns across its lanes and folds each row there.
-  if (!keep && foldsAcrossLanes(red, unit) && !llvm::is_contained(on, axis) &&
+  if (!keep && !moves && foldsAcrossLanes(red, unit) && !llvm::is_contained(on, axis) &&
       shape[axis] >= int64_t(lanes)) {
     int64_t rows = 1;
     for (int d : on)
@@ -694,8 +803,8 @@ void anchorReduce(ReduceOp red, unsigned lanes, unsigned groupBits,
       keep = true;
     }
   }
-  if (on.empty() || (llvm::is_contained(on, axis) && !keep)) {
-    int wide = -1;
+  if (moves || on.empty() || (llvm::is_contained(on, axis) && !keep)) {
+    int wide = moves ? innermost : -1;
     for (int d = 0; d < rank && wide < 0; ++d)
       if (d != axis && shape[d] != 1)
         wide = d;
@@ -733,6 +842,8 @@ void anchorReduce(ReduceOp red, unsigned lanes, unsigned groupBits,
       enc = BlockedEncodingAttr::get(red.getContext(), spt, tpw, bl.getWarpsPerCTA(),
                                      bl.getOrder(), bl.getCGALayout());
   }
+  if (innermost >= 0 && !across)
+    pinYields(red.getOperand(0), enc);
   OpBuilder b(red);
   for (OpOperand &o : red->getOpOperands())
     o.set(pin(b, red.getLoc(), o.get(), enc));

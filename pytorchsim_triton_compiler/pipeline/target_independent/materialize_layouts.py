@@ -1337,6 +1337,25 @@ def _delinearize_for(op):
     return list(loop.results)
 
 
+def _delinearize_if(op):
+    """A branch that gives a tile delinearized gives the cut: each arm cuts what it yields."""
+    from mlir.dialects import scf
+    from mlir.ir import InsertionPoint, RankedTensorType
+    forms = [_get_form(r.type) if isinstance(r.type, RankedTensorType) else None for r in op.results]
+    arms = [region.blocks[0] for region in op.regions]
+    for arm in arms:
+        yld = list(arm.operations)[-1].operation
+        with InsertionPoint(yld):
+            for k, form in enumerate(forms):
+                if form is not None:
+                    yld.operands[k] = _build_delinearized(yld.operands[k], form)
+    branch = scf.IfOp(op.operands[0], [v.type for v in yld.operands], hasElse=True)
+    for arm, block in zip(arms, (branch.then_block, branch.else_block)):
+        for o in list(arm.operations):
+            block.append(o.operation)
+    return list(branch.results)
+
+
 _DELINEARIZE_RULES = {
     "linalg.generic": _delinearize_generic, "linalg.reduce": _delinearize_reduce,
     "pytorchsim.transfer": _delinearize_transfer, "linalg.fill": _delinearize_fill,
@@ -1346,6 +1365,7 @@ _DELINEARIZE_RULES = {
     "tensor.expand_shape": _delinearize_reshape, "tensor.reshape": _delinearize_reshape,
     "linalg.transpose": _delinearize_transpose,
     "ttg.convert_layout": _delinearize_convert, "scf.for": _delinearize_for,
+    "scf.if": _delinearize_if,
 }
 
 
