@@ -1,6 +1,7 @@
 """A row's min and max of one bf16 tile, as torchao's activation quantization takes them (amin and amax of x):
 two reduces of one input over the same dim are walked once, one loop carrying both accumulators, as XLA's loop
-fusion takes them. Breaks if the two reduces go back to two loops, each reading and widening the row again.
+fusion takes them; the partials of each are then transposed and folded in their lanes. Breaks if the two reduces go
+back to two loops, each reading and widening the row again.
 """
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(

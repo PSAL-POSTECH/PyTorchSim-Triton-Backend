@@ -37,5 +37,5 @@ SPEC = KernelSpec(
     constexprs={"T": T, "R": R, "C": C, "K": K, "ROWS": ROWS},
     args=[Arg("x", IN, "float32", (T * R, C, K)), Arg("y", OUT, "float32", (T * R, C), SCRATCHPAD)],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=1e-4, atol=1e-4,
-    expect_ir={"2-target-independent.mlir": {"pytorchsim.distributed_reduction": 1, "affine.vector_load": 0}},
+    expect_ir={"2-target-independent.mlir": {"pytorchsim.distributed_reduction": 0, "pytorchsim.convert_layout": 1}},
 )
