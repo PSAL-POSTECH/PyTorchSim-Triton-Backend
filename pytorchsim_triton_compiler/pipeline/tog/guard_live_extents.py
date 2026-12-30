@@ -1,5 +1,6 @@
 """togsim-guard-live-extents: a sized DMA runs under `if` its sizes are positive, a barrier under `if` one of
 its loads ran since the last barrier, whichever loop trips the two are of."""
+from ...support.carried_buffers import get_reaching_values
 from ...support.ir_utils import const_int
 from ...dialect import togsim as ts
 from ...support.ir_utils import attr_i64_array, attr_int, walk_ops
@@ -15,6 +16,11 @@ def _guard_with_if(op, condition):
         end = scf.YieldOp([])
     op.move_before(end.operation)
     return guard
+
+
+def _get_slots(semaphore):
+    """The constants `semaphore` may be: one, or each a loop hands on in turn."""
+    return {const_int(v) for v in get_reaching_values(semaphore)}
 
 
 def _guard_live_sizes(block):
@@ -35,34 +41,38 @@ def _guard_live_sizes(block):
                 cond = c if cond is None else arith.AndIOp(cond, c).result
         _guard_with_if(op, cond)
         if attr_int(op, ts.ATTR_DIR) == ts.DIR_LOAD:
-            semaphores.add(const_int(op.operands[1]))
+            semaphores.update(_get_slots(op.operands[1]))
     return semaphores
 
 
 def _guard_barriers(block, semaphores):
-    """Each barrier on one of `semaphores` under `if` its flag, a variable of the program: false at entry, set by
-    each load that runs, cleared by the barrier."""
+    """Each barrier on one of `semaphores` under `if` its flag, at its semaphore in an array of the program: false at
+    entry, set by each load that runs, cleared by the barrier."""
     from mlir.dialects import arith
     i1 = ir.IntegerType.get_signless(1)
-    lvalue = ir.Type.parse("!emitc.lvalue<i1>", block.owner.context)
+    ctx = block.owner.context
+    lvalue = ir.Type.parse("!emitc.lvalue<i1>", ctx)
     ops = [o.operation for o in walk_ops(block)]
+
+    def get_flag(semaphore):
+        return ir.Operation.create("emitc.subscript", results=[lvalue], operands=[flags, semaphore]).results[0]
 
     def assign(flag, value):
         ir.Operation.create("emitc.assign", results=[], operands=[
             flag, arith.ConstantOp(i1, ir.IntegerAttr.get(i1, value)).result])
 
     with ir.InsertionPoint.at_block_begin(block), ir.Location.unknown():
-        flags = {s: ir.Operation.create("emitc.variable", results=[lvalue], attributes={
-            "value": ir.IntegerAttr.get(i1, 0)}).results[0] for s in sorted(semaphores)}
+        flags = ir.Operation.create("emitc.variable", results=[
+            ir.Type.parse(f"!emitc.array<{max(semaphores) + 1}xi1>", ctx)], attributes={
+                "value": ir.Attribute.parse('#emitc.opaque<"{}">', ctx)}).results[0]
     for op in ops:
         if op.name == ts.DMA and attr_int(op, ts.ATTR_DIR) == ts.DIR_LOAD:
-            flag = flags.get(const_int(op.operands[1]))
-            if flag is not None:
+            if _get_slots(op.operands[1]) & semaphores:
                 with ir.InsertionPoint(op), ir.Location.unknown():
-                    assign(flag, 1)
-        elif op.name == ts.MEMORY_BAR and const_int(op.operands[0]) in flags:
-            flag = flags[const_int(op.operands[0])]
+                    assign(get_flag(op.operands[1]), 1)
+        elif op.name == ts.MEMORY_BAR and _get_slots(op.operands[0]) & semaphores:
             with ir.InsertionPoint(op), ir.Location.unknown():
+                flag = get_flag(op.operands[0])
                 ran = ir.Operation.create("emitc.load", results=[i1], operands=[flag]).results[0]
             with ir.InsertionPoint(_guard_with_if(op, ran).then_block.operations[0]), ir.Location.unknown():
                 assign(flag, 0)

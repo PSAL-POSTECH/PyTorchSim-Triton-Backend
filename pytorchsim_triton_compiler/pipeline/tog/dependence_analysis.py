@@ -2,6 +2,7 @@
 from ...dialect import pytorchsim
 from ...dialect.pytorchsim import RECORD_ACCESS, RECORD_TRANSFER, is_load
 from ...support.bank_layout import in_scratchpad, is_a_scratchpad_buffer
+from ...support.carried_buffers import FOR_LOOPS, get_carried, permutes
 from ...support.ir_utils import is_memref
 from .tog_builder import ir
 
@@ -27,13 +28,10 @@ def _carried_into(arg):
     return src if src is not None and src.type == arg.type else None
 
 
-_FOR_LOOPS = ("scf.for", "affine.for")
-
-
 def _root(v, assumed=()):
     """The buffer (is_a_scratchpad_buffer) `v` names through views and a for loop's carried init,
-    in its body and out of it; else the value it stops at. `assumed`: (block argument, root) pairs
-    already resolved."""
+    in its body and out of it; an iter_arg or result of a loop that hands its buffers on in turn is one of its own;
+    else the value it stops at. `assumed`: (block argument, root) pairs already resolved."""
     while True:
         if isinstance(v, ir.BlockArgument):
             got = [r for a, r in assumed if a == v]
@@ -43,39 +41,38 @@ def _root(v, assumed=()):
             if src is None:
                 return v
             root = _root(src, assumed)
-            _refuse_another_buffer_carried_back(v, root, assumed)
-            return root
+            return v if _carries_another_buffer_back(v, root, assumed) else root
         if is_a_scratchpad_buffer(v):
             return v
         loop = v.owner.operation
-        if loop.name in _FOR_LOOPS:
+        if loop.name in FOR_LOOPS:
             k = v.result_number
             arg = loop.regions[0].blocks[0].arguments[k + 1]
             root = _root(loop.operands[len(loop.operands) - len(loop.results) + k], assumed)
-            _refuse_another_buffer_carried_back(arg, root, assumed)
-            return root
+            return v if _carries_another_buffer_back(arg, root, assumed) else root
         up = pytorchsim.view_root(v)
         if up == v:
             return v
         v = up
 
 
-def _refuse_another_buffer_carried_back(arg, root, assumed):
-    """A for loop's iter_arg that starts as one buffer is yielded back as that buffer, or the TOG
-    would key every trip by the first one's."""
+def _carries_another_buffer_back(arg, root, assumed):
+    """Whether a for loop's iter_arg that starts as buffer `root` is yielded back as another: the loop then has to
+    hand on the buffers it was handed (permutes), or the TOG would key every trip by the first one's."""
     block = arg.owner
     loop = getattr(block, "owner", None)
     loop = getattr(loop, "operation", loop)
-    if loop is None or loop.name not in _FOR_LOOPS or arg.arg_number == 0:
-        return
+    if loop is None or loop.name not in FOR_LOOPS or arg.arg_number == 0:
+        return False
     term = block.operations[len(block.operations) - 1].operation
     k = arg.arg_number - 1
     if k >= len(term.operands) or not is_memref(term.operands[k]):
-        return
+        return False
     back = _root(term.operands[k], tuple(assumed) + ((arg, root),))
-    if back != root:
+    if back != root and not permutes(loop):
         raise RuntimeError(f"dep_analysis: {loop.name} carries a scratchpad buffer in as one "
                            f"buffer and yields another back; the TOG keys a buffer per value")
+    return back != root
 
 
 def _in_function_signature(v):
@@ -93,7 +90,7 @@ def buffer_of(memref_val):
     root = _root(memref_val)
     if isinstance(root, ir.OpResult) and root.owner.operation.name == "memref.get_global":
         return ir.FlatSymbolRefAttr(root.owner.operation.attributes["name"]).value
-    if is_a_scratchpad_buffer(root):
+    if is_a_scratchpad_buffer(root) or in_scratchpad(root.type) and get_carried(root) is not None:
         return root
     if in_scratchpad(memref_val.type) and not _in_function_signature(root):
         raise RuntimeError(f"dep_analysis: a scratchpad value of {memref_val.type} reaches no "

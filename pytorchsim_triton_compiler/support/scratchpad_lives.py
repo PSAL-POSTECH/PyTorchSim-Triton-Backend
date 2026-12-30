@@ -2,17 +2,20 @@
 memref.alloc is its scope: each run of that block has it anew."""
 from ..dialect.pytorchsim import ops_that
 from .bank_layout import in_scratchpad
+from .carried_buffers import FOR_LOOPS
 from .ir_utils import get_op_in_block, get_uses_through_views, op_of, walk
 
 
 def get_life(buffer):
     """The first and the last op of the block that allocates the scratchpad buffer `buffer` that touch it, through any
-    view of it, or hold an op that does (Block::findAncestorOpInBlock); None for one nothing touches."""
+    view of it, or hold an op that does (Block::findAncestorOpInBlock); None for one nothing touches. A for loop that
+    carries it, its results unread, is where it is touched."""
     from mlir.ir import IsTerminatorTrait
     block, first, last = op_of(buffer.owner).block, None, None
     for use in get_uses_through_views(buffer):
         op = op_of(use.owner)
-        if op.has_trait(IsTerminatorTrait) or any(in_scratchpad(r.type) for r in op.results):
+        carries = op.name in FOR_LOOPS and not any(list(r.uses) for r in op.results if in_scratchpad(r.type))
+        if op.has_trait(IsTerminatorTrait) or not carries and any(in_scratchpad(r.type) for r in op.results):
             raise ValueError(f"which scratchpad buffer is behind what {op.name} hands on is not stated: {op}")
         op = get_op_in_block(op, block)
         first = op if first is None or op.is_before_in_block(first) else first

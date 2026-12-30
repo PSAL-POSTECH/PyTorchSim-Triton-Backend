@@ -2,7 +2,8 @@
 and no op reads a buffer nothing fills; TOGSim is told no buffer, so the compiler judges this from the read
 and written buffers each togsim op states, before a DMA or a barrier is guarded."""
 from ...dialect import togsim as ts
-from ...support.ir_utils import attr_i64_array, attr_int, const_int
+from ...support.carried_buffers import FOR_LOOPS, get_inits, get_yielded
+from ...support.ir_utils import attr_i64_array, attr_int, const_int, trip_count
 from ...support.scratchpad_arguments import argument_slots
 
 _BRANCHES = ("scf.if", "affine.if", "scf.index_switch")
@@ -28,10 +29,20 @@ class _Branch:
 
 
 class _Loop:
-    """Bodies run any number of times: in turn each trip when `in_turn` (scf.while), else in any order."""
+    """Bodies run any number of times: in any order, or in turn each trip and the first at least once when `in_turn`
+    (scf.while, or a loop of constant bounds that makes a trip). `carried`: the (init, iter_arg, yielded, result) of
+    each semaphore and of each buffer it hands on."""
 
-    def __init__(self, bodies, in_turn):
-        self.bodies, self.in_turn = bodies, in_turn
+    def __init__(self, bodies, in_turn, carried=((), ())):
+        self.bodies, self.in_turn, self.carried = bodies, in_turn, carried
+
+    def rename(self, pending, old, new):
+        """`pending` with what the loop names as the `old` of a carried one named as its `new`."""
+        slots, buffers = ({c[old]: c[new] for c in of} for of in self.carried)
+        return frozenset((slots.get(s, s), buffers.get(b, b)) for s, b in pending)
+
+
+_INIT, _ARG, _YIELDED, _RESULT = range(4)
 
 
 def run(module, state, **_):
@@ -84,8 +95,19 @@ def _read_block(block):
             arms = [_region(blocks) for blocks in regions if blocks]
             out.append(_Branch(arms, len(arms) < len(regions)))
         else:
-            out.append(_Loop([_region(blocks) for blocks in regions], op.name == "scf.while"))
+            out.append(_Loop([_region(blocks) for blocks in regions], op.name == "scf.while" or bool(trip_count(op)),
+                             _get_carried(op)))
     return out
+
+
+def _get_carried(op):
+    """_Loop's `carried` of a for loop: its iter_args, and the buffers it states (ts.ATTR_CARRIED_BUFS)."""
+    if op.name not in FOR_LOOPS:
+        return (), ()
+    args = list(op.regions[0].blocks[0].arguments)[1:]
+    slots = [tuple(map(_slot, of)) for of in zip(get_inits(op), args, get_yielded(op), op.results)]
+    ids = attr_i64_array(op, ts.ATTR_CARRIED_BUFS, [])
+    return slots, [tuple(ids[i:i + 4]) for i in range(0, len(ids), 4)]
 
 
 def _region(blocks):
@@ -101,9 +123,20 @@ def _calls(flow):
             yield from _calls(inner)
 
 
+def _loops(flow):
+    for step in flow:
+        if isinstance(step, _Loop):
+            yield step
+        for inner in getattr(step, "arms", None) or getattr(step, "bodies", ()):
+            yield from _loops(inner)
+
+
 def _refuse_never_filled(flow, filled, labels):
     for call in _calls(flow):
         filled.update(call.fills)
+    carried = [set(buffer) for loop in _loops(flow) for buffer in loop.carried[1]]
+    while any(filled & names and not names <= filled for names in carried):
+        filled.update(*[names for names in carried if filled & names])
     for call in _calls(flow):
         for b in call.reads:
             if b not in filled:
@@ -133,16 +166,19 @@ def _run(flow, pending, labels):
 
 
 def _run_loop(loop, pending, labels):
-    """`pending` grown to what any number of trips leave, each body judged from there."""
+    """`pending` grown to what any number of trips leave, each body judged from there; what the loop hands on is named
+    as each trip has it."""
+    before, pending = pending, loop.rename(pending, _INIT, _ARG)
     while True:
         if loop.in_turn:
             leaves = after = _run(loop.bodies[0], pending, labels)
             for body in loop.bodies[1:]:
                 after = _run(body, after, labels)
-            grown = pending | after
+            grown = pending | loop.rename(after, _YIELDED, _ARG)
         else:
-            leaves = pending
-            grown = pending.union(*[_run(body, pending, labels) for body in loop.bodies])
+            leaves = frozenset().union(*[_run(body, pending, labels) for body in loop.bodies])
+            grown = pending | loop.rename(leaves, _YIELDED, _ARG)
         if grown == pending:
-            return leaves
+            left = loop.rename(leaves, _YIELDED, _RESULT)
+            return left if loop.in_turn else left | loop.rename(before, _INIT, _RESULT)
         pending = grown

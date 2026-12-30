@@ -4,6 +4,10 @@ is one vfred*/vred* over the register group holding the row, as the LLVM dialect
 answer read at element 0; any other, a halving tree down to width 1. On a machine whose vector unit folds no register
 (REDUCE_KEY 0) one of 32-bit elements is the row's registers combined into one, then that one with itself slid by half
 its elements, by a quarter, down to one (_build_slide_tree), every op at one register's length."""
+import math
+
+from ....dialect.pytorchsim import view_root
+from ....support.bank_layout import DISTRIBUTED_REDUCTION_OP
 from ....support.ir_utils import elem_bits, enum_of, funcs, op_of, walk
 from ....support.vector_loops import (
     REDUCE_KIND, body_combine, build_reduce_tree, build_shuffle, build_slice, build_two_shuffle, get_vector)
@@ -13,6 +17,8 @@ MARKERS = ("vector.reduction", "pytorchsim.reduction")
 
 FORBIDS = MARKERS
 
+_STORES = ("affine.vector_store", "vector.transfer_write", "memref.store")
+
 _FLOAT_REDUCE = {"add": "vfredusum", "maxnumf": "vfredmax", "minnumf": "vfredmin"}
 
 _INT_REDUCE = {"add": "vredsum", "maxsi": "vredmax", "minsi": "vredmin", "maxui": "vredmaxu",
@@ -21,6 +27,9 @@ _INT_REDUCE = {"add": "vredsum", "maxsi": "vredmax", "minsi": "vredmin", "maxui"
 _FRM_DYNAMIC = 7
 
 REDUCE_KEY = "tpu_vpu_reduce"
+
+REDUCE_OUTPUT_BYTES = "ptb.reduce_output_bytes"
+"""On an scf.for: the bytes XLA counts for one trip's reduce outputs, for pytorchsim-pipeline-loops."""
 
 # The elements a register is folded over by slides: the words its sublanes are.
 _SLID_BITS = 32
@@ -187,10 +196,45 @@ def _rewrite_reductions(func, loc, subtarget):
         red.erase()
 
 
+def _get_stored(value):
+    """The buffer `value` is stored to, through ops of one result and the loops that carry it; None when to none."""
+    todo = [value]
+    while todo:
+        for use in todo.pop(0).uses:
+            o = op_of(use.owner)
+            if o.name in _STORES:
+                return view_root(o.operands[1])
+            if o.name.endswith(".yield"):
+                todo.append(op_of(o.parent).results[use.operand_number])
+            elif len(o.results) == 1 and not len(o.regions):
+                todo.append(o.results[0])
+    return None
+
+
+def _note_reduce_outputs(module, subtarget):
+    """REDUCE_OUTPUT_BYTES on each scf.for (ReduceOutput::SpillVmemInGranules): a trip's reduce outputs, each as one f32
+    window of XLA's chunks (sublanes x lanes, the reduced dim one chunk): a partial a lane for each row, whether folded
+    in the loop or, across the lanes, after it."""
+    from mlir.ir import IntegerAttr, IntegerType, MemRefType
+    lanes, sublanes = subtarget.vector_lanes, subtarget.vlen_bits // _SLID_BITS
+    ops = walk(module.operation)
+    folds = [o for o in ops if o.name == DISTRIBUTED_REDUCTION_OP]
+    for loop in [o for o in ops if o.name == "scf.for"]:
+        held = walk(loop)
+        filled = {view_root(o.operands[1]) for o in held if o.name in _STORES}
+        outputs = {view_root(o.operands[1]) for o in folds if o in held or view_root(o.operands[0]) in filled}
+        outputs |= {_get_stored(r) for o in held if o.name in MARKERS for r in o.results}
+        total = sum(-(-math.prod(MemRefType(v.type).shape) // sublanes) * lanes * sublanes * _SLID_BITS // 8
+                    for v in outputs if v is not None)
+        if total:
+            loop.attributes[REDUCE_OUTPUT_BYTES] = IntegerAttr.get(IntegerType.get_signless(64), total)
+
+
 def run(module, *, subtarget, **_):
-    """Every reduction as its fold."""
+    """Every reduction as its fold, the bytes of their outputs noted on the loops first."""
     from mlir.ir import Location
     loc = Location.unknown()
+    _note_reduce_outputs(module, subtarget)
     with loc:
         for func in funcs(module):
             _rewrite_reductions(func, loc, subtarget)

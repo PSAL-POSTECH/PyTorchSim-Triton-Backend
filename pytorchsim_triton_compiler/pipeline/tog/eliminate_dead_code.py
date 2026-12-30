@@ -3,7 +3,8 @@ TOG does not run: dead ops, loop iter_args and branch results nothing reads; ref
 the TOG has no node of."""
 from ...dialect.pytorchsim import branch_controls, native, terminator_controls
 from ...dialect import togsim as ts
-from ...support.ir_utils import walk_ops
+from ...support.carried_buffers import FOR_LOOPS, get_inits, get_yielded
+from ...support.ir_utils import i64_array, walk_ops
 from .tog_builder import _LOOP_OPS, ir
 
 
@@ -106,7 +107,6 @@ def _rebuild_loop(op, keep):
 
         oargs[0].replace_all_uses_with(nb.arguments[0])
         old_term = list(old_block.operations)[-1].operation
-        yielded = list(old_term.operands)
         for k, (ba, ini) in enumerate(zip(oargs[1:], inits)):
             if k in keep:
                 ba.replace_all_uses_with(nb.arguments[1 + keep.index(k)])
@@ -115,6 +115,7 @@ def _rebuild_loop(op, keep):
                 ba.replace_all_uses_with(ini)
                 o.results[k].replace_all_uses_with(ini)
 
+        yielded = list(old_term.operands)
         term_name = "affine.yield" if o.name == "affine.for" else "scf.yield"
         with ir.InsertionPoint(nb):
             ir.Operation.create(term_name, results=[], operands=[yielded[k] for k in keep], loc=loc)
@@ -201,8 +202,22 @@ def _verify_replayed_loops_are_sampled(block, builder):
             f"{[op.operation.name for op in orphans]}")
 
 
+def _state_carried_buffers(block, bufs):
+    """Each for loop that hands scratchpad buffers on in turn, whose memref iter_args go here, states their ids
+    (ts.ATTR_CARRIED_BUFS), [init, iter_arg, yielded, result] of each."""
+    from ...support.bank_layout import in_scratchpad
+    from .dependence_analysis import buffer_of
+    for loop in [o.operation for o in walk_ops(block) if o.operation.name in FOR_LOOPS]:
+        args = list(loop.regions[0].blocks[0].arguments)[1:]
+        ids = [bufs.of(buffer_of(v)) for values in zip(get_inits(loop), args, get_yielded(loop), loop.results)
+               if in_scratchpad(values[1].type) and buffer_of(values[1]) == values[1] for v in values]
+        if ids:
+            loop.attributes[ts.ATTR_CARRIED_BUFS] = i64_array(ids)
+
+
 def run(module, state, **_):
     block = state.block
+    _state_carried_buffers(block, state.bufs)
     for op in state.originals:
         try:
             op.operation.erase()

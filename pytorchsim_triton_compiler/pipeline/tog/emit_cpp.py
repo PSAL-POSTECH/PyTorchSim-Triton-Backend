@@ -14,6 +14,7 @@ from mlir.passmanager import PassManager
 from ...contract.kernel_object import CYCLE_CALLS
 from ...contract.stop import Reason, Refused
 from ...dialect import togsim as ts
+from ...support.carried_buffers import get_reaching_values
 from ...support.ir_utils import walk_ops, attr_int, attr_i64_array
 from .tog_builder import ir, _find_kernel
 
@@ -668,17 +669,24 @@ def _desc(ctx, op):
     return _call(ctx, "togsim::Desc", [dram, dims_v, _dims(ctx, []), offsets], "togsim::Desc", args + [_idx(3)])
 
 
-def _semaphore_slot(op):
-    semaphore = op.operation.operands[0 if op.operation.name == ts.MEMORY_BAR else 1]
-    c = _const_op(semaphore)
-    if c is None:
-        raise ValueError(f"a load or a barrier on a semaphore that is not a constant: "
-                         f"{str(op).splitlines()[0][:80]}")
-    return ir.IntegerAttr(c.attributes["value"]).value
+def _get_semaphore(op):
+    return op.operation.operands[0 if op.operation.name == ts.MEMORY_BAR else 1]
+
+
+def _get_op_slots(op):
+    """The slots of the semaphore a load or a barrier names: one, or each a loop hands on in turn to it."""
+    slots = []
+    for semaphore in get_reaching_values(_get_semaphore(op)):
+        c = _const_op(semaphore)
+        if c is None:
+            raise ValueError(f"a load or a barrier on a semaphore that is not a constant: "
+                             f"{str(op).splitlines()[0][:80]}")
+        slots.append(ir.IntegerAttr(c.attributes["value"]).value)
+    return slots
 
 
 def _get_semaphore_slots(ops):
-    """Op index -> the slot each load and barrier of the program names; every load signals one, and a barrier waits
+    """Op index -> the slots each load and barrier of the program may name; every load signals one, and a barrier waits
     on one a load before it signals."""
     slots, loaded = {}, set()
     for i, op in enumerate(ops):
@@ -689,25 +697,49 @@ def _get_semaphore_slots(ops):
                              "on it is what lets its buffer be read")
         if not is_load and name != ts.MEMORY_BAR:
             continue
-        slots[i] = _semaphore_slot(op)
+        slots[i] = _get_op_slots(op)
         if is_load:
-            loaded.add(slots[i])
-        elif slots[i] not in loaded:
+            loaded.update(slots[i])
+        elif loaded.isdisjoint(slots[i]):
             raise ValueError(f"a barrier on semaphore {slots[i]}, which no load signals")
     return slots
+
+
+def _build_element(array, at, ty):
+    return ir.Operation.create("emitc.subscript", results=[_lvalue(ty)], operands=[array, at]).results[0]
+
+
+def _build_semaphore_table(ctx, semaphores):
+    """A std::vector of `semaphores`, {slot: its togsim::Semaphore}, each at its slot."""
+    ty, table = _type(ctx, "togsim::Semaphore"), "std::vector<togsim::Semaphore>"
+    index = ir.IndexType.get()
+    made = _call(ctx, table, [next(iter(semaphores.values()))], table, [
+        ir.IntegerAttr.get(ir.IntegerType.get_signless(64), max(semaphores) + 1), _idx(0)])
+    for slot, semaphore in semaphores.items():
+        at = arith_const(ctx, index, slot, ir.Location.unknown(ctx))
+        ir.Operation.create("emitc.assign", results=[], operands=[_build_element(made, at, ty), semaphore])
+    return made
 
 
 def _rewrite_togsim_ops(ctx, tile, item):
     """Every skeleton op of the program as the togsim.hpp call it is: a load, a store, a wait or
     a compute. A togsim::Semaphore is made at entry for each slot; a load signals it and a barrier
-    waits it."""
+    waits it. One a loop hands on is read from the vector of them at its slot."""
     block = tile.regions[0].blocks[0]
     loc = ir.Location.unknown(ctx)
     ops = list(walk_ops(block))
     slots = _get_semaphore_slots(ops)
     with ir.InsertionPoint(block.operations[0]), loc:
         semaphores = {slot: _call(ctx, "togsim::semaphore", [item], "togsim::Semaphore")
-                      for slot in dict.fromkeys(slots.values())}
+                      for slot in dict.fromkeys(slot for of in slots.values() for slot in of)}
+        if any(len(of) > 1 for of in slots.values()):
+            table = _build_semaphore_table(ctx, semaphores)
+
+    def get_semaphore(i, op):
+        if len(slots[i]) == 1:
+            return semaphores[slots[i][0]]
+        return ir.Operation.create("emitc.load", results=[_type(ctx, "togsim::Semaphore")], operands=[
+            _build_element(table, _get_semaphore(op), _type(ctx, "togsim::Semaphore"))]).results[0]
 
     for i, op in enumerate(ops):
         name = op.operation.name
@@ -715,7 +747,7 @@ def _rewrite_togsim_ops(ctx, tile, item):
             continue
         with ir.InsertionPoint(op), loc:
             if name == ts.DMA and attr_int(op, ts.ATTR_DIR) == ts.DIR_LOAD:
-                load = _call(ctx, "togsim::Load", [_desc(ctx, op), semaphores[slots[i]]], "togsim::Load")
+                load = _call(ctx, "togsim::Load", [_desc(ctx, op), get_semaphore(i, op)], "togsim::Load")
                 _call(ctx, "togsim::load", [item, load])
             elif name == ts.DMA:
                 store = _call(ctx, "togsim::Store", [_desc(ctx, op)], "togsim::Store")
@@ -723,7 +755,7 @@ def _rewrite_togsim_ops(ctx, tile, item):
             elif name == ts.MEMORY_BAR:
                 # The full wait: togsim.hpp passes every byte loaded on the semaphore since its last wait as
                 # both .bytes and .consume, each load's counted as TOGSim counts it (togsim_bytes).
-                wait = _call(ctx, "togsim::Wait", [semaphores[slots[i]]], "togsim::Wait")
+                wait = _call(ctx, "togsim::Wait", [get_semaphore(i, op)], "togsim::Wait")
                 _call(ctx, "togsim::wait", [item, wait])
             else:
                 if attr_int(op, ts.ATTR_COMPUTE_TYPE):

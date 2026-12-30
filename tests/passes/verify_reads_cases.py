@@ -96,11 +96,25 @@ def a_buffer_nothing_fills_is_read_only_when_the_graph_fills_it():
     assert _refusal(READ.format(bufs="3"), held=HELD) is None
 
 
+def a_buffer_a_loop_hands_on_is_read_once_its_own_load_is_waited():
+    """Breaks if the buffers of a rotating buffer are taken for one, whose next load is always in flight, or if a trip
+    may read the one a later trip waits for."""
+    now, following = (_load("%s0", 0) + """
+      %r:2 = scf.for %i = %c0 to %c4 step %c1 iter_args(%now = %s0, %next = %s1) -> (index, index) {
+      """ + _load("%next", 3) + "\n" + WAIT.format(sem="%now") + "\n" + READ.format(bufs=read) + """
+        scf.yield %next, %now : index, index
+      } {carried_bufs = [0, 2, 3, 0, 1, 3, 2, 1]}""" for read in (2, 3))
+    assert _refusal(now) is None
+    why = _refusal(following)
+    assert why and LABELS[3] in why, why
+
+
 CASES = [loads_of_a_loop_waited_once_after_it_are_read_and_a_read_ahead_of_that_wait_is_refused,
          a_wait_in_one_arm_of_a_branch_does_not_cover_the_read_after_it,
          a_read_each_trip_of_a_buffer_reloaded_for_the_next_is_refused,
          a_fill_chunk_no_wait_covers_leaves_its_buffer_readable,
-         a_buffer_nothing_fills_is_read_only_when_the_graph_fills_it]
+         a_buffer_nothing_fills_is_read_only_when_the_graph_fills_it,
+         a_buffer_a_loop_hands_on_is_read_once_its_own_load_is_waited]
 
 
 def main():

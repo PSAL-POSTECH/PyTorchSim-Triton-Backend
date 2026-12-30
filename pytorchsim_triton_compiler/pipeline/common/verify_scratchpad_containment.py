@@ -6,6 +6,7 @@ from collections import namedtuple
 
 from ...dialect.pytorchsim import StridedLoadOp, StridedStoreOp, effects_on, ops_named, ops_that, view_root
 from ...support.bank_layout import in_scratchpad, is_a_scratchpad_alloc, is_uniform_shape, lane_size, need_per_lane
+from ...support.carried_buffers import get_reaching_values
 from ...support.ir_utils import elem_bytes, funcs, producer, strides_and_offset
 from ...support.descriptor import sram_footprints
 from ...support.liveness import interval, known_of
@@ -49,7 +50,8 @@ def audit(module, vectorlane):
             for what, v, span in _accesses(op, known, vectorlane):
                 root = view_root(v)
                 if root not in slots:
-                    slots[root] = _slot_bytes(root, vectorlane, arguments)
+                    of = {_slot_bytes(b, vectorlane, arguments) for b in get_reaching_values(root)}
+                    slots[root] = of.pop() if len(of) == 1 else None
                 slot = slots[root]
                 if span is None or slot is None:
                     unknown.append((op, what))
