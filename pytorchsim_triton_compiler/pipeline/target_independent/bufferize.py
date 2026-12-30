@@ -7,9 +7,9 @@ static one of the scratchpad that nothing frees: the block that holds its memref
 from ...dialect.pytorchsim import TransferOp, effects_on, view_root
 from ...support.bank_layout import SPAD_SPACE, in_scratchpad
 from ...support.ir_utils import (
-    CONDITION_VALUES, DOT_OP, FOR_ARGS, FOR_INITS, funcs, get_condition_forwarded, indexing_maps, is_memref, is_view,
-    iterator_types, view_source, name_of, op_of, operand_segments, parallel_iterator, producer,
-    set_indexing_maps, unread_destinations, walk, writes_through_this_operand)
+    CONDITION_VALUES, DOT_OP, FOR_ARGS, FOR_INITS, funcs, get_condition_forwarded, get_uses_through_views,
+    indexing_maps, is_memref, is_view, iterator_types, view_source, name_of, op_of, operand_segments,
+    parallel_iterator, producer, set_indexing_maps, unread_destinations, walk, writes_through_this_operand)
 from ...support.scratchpad_arguments import is_scratchpad_access
 
 TRANSFER = "pytorchsim.transfer"
@@ -709,7 +709,7 @@ def _rewrite_joins_to_load_in_place(func, entry):
         """{(op, operand): its (first, past the last) element in a lane} of `buffer`'s writers, the ops of `copies` that
         read it left out; None when one is not at the top of the body, no such op, or writes no one run."""
         out = {}
-        for u in _get_uses_through_views(buffer):
+        for u in get_uses_through_views(buffer):
             o, k = op_of(u.owner), u.operand_number
             if not writes_through_this_operand(o, u):
                 continue
@@ -734,7 +734,7 @@ def _rewrite_joins_to_load_in_place(func, entry):
         first, last = next(r for (o, _), r in into.items() if o == cp)
         if any(a[1] > b[0] for a, b in zip(ends, ends[1:])) or _run_per_lane(src) != (0, last - first):
             continue
-        uses = [(op_of(u.owner), u.operand_number) for u in _get_uses_through_views(tile)]
+        uses = [(op_of(u.owner), u.operand_number) for u in get_uses_through_views(tile)]
         if any(o != cp and ((o, k) not in parts or _get_index(ops, o) > at) for o, k in uses):
             continue
         if _get_index(ops, op_of(tile.owner)) < _get_index(ops, op_of(join.owner)):
@@ -765,19 +765,6 @@ def _run_per_lane(v):
     if shape[0] > lanes and strides[0] != run:
         return None
     return offset, offset + run * (shape[0] // lanes)
-
-
-def _get_uses_through_views(v):
-    out, todo = [], [v]
-    while todo:
-        x = todo.pop()
-        for u in x.uses:
-            o = op_of(u.owner)
-            if is_view(o):
-                todo.extend(o.results)
-            else:
-                out.append(u)
-    return out
 
 
 def _get_copies(func):

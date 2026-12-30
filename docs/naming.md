@@ -92,7 +92,6 @@ the scratchpad side of a transfer, beside `dram`.
 ## Kept
 
 - `tile id`, `tile_id`, `tile_types`: a rename to node id crosses gem5, TOGSim and PyTorchSim and is deferred.
-- `pytorchsim.spad_shared_not` and its constant `SHARED_NOT`.
 - The ELF section `.spad`, the LLVM attribute `spad-vector-memory` (`SPAD_VECTOR_MEMORY`), `SPAD_SPACE`.
 - TOGSim API names, and every public name of `contract/` that PyTorchSim reads.
 - Test case file names under `tests/cases/` and the kernels in them.

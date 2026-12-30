@@ -1,19 +1,18 @@
-"""pytorchsim-materialize-scratchpad-buffers: each scratchpad alloc becomes a memref.global in space 1, which
-riscv-reserve-scratchpad reserves in .spad, read by a get_global where the alloc stood (the globals keep the
-module order pytorchsim-bufferize gave them, the last minted first); then buffers of one type whose lives do not
-overlap share one, a scratchpad argument's slot, which is the graph's, with none."""
+"""pytorchsim-materialize-scratchpad-buffers: each slot of a function's scratchpad buffers (scratchpad_lives: buffers of
+one type whose lives do not overlap) becomes a memref.global in space 1, which riscv-reserve-scratchpad reserves in
+.spad, read by a get_global where each alloc stood. A scratchpad argument's slot, which is the graph's, is a global
+already and shared with none."""
 
-from ...dialect import pytorchsim
-from ...dialect.pytorchsim import effects_on, native, ops_named, ops_that
+import itertools
+
+from ...dialect.pytorchsim import effects_on, ops_that
 from ...support.bank_layout import in_scratchpad, scratchpad_lives_left
-from ...support.ir_utils import funcs, is_global
+from ...support.ir_utils import funcs, op_of
 from ...support.passes import pass_name
-from ...support.scratchpad_arguments import argument_slots
+from ...support.scratchpad_lives import get_slots
 from . import verify_scratchpad_containment
 
 NAME = pass_name(__name__)
-
-SHARED_NOT = "pytorchsim.spad_shared_not"
 
 
 class ScratchpadAllocRefused(Exception):
@@ -23,32 +22,23 @@ class ScratchpadAllocRefused(Exception):
 
 def run(module, **opts):
     """Every access first checked inside its buffer's slot (verify_scratchpad_containment, before anything is
-    placed, unless opts' checked is False), then every function's scratchpad allocs as globals, the entry's
-    last first, each at the module's top, then shared by their lives (share_globals)."""
+    placed, unless opts' checked is False), then every function's slots as globals, each named after its first buffer:
+    the allocs are numbered from the last to the first."""
     if opts.get("checked", True):
         verify_scratchpad_containment.run(module, **opts)
     taken = _symbols(module)
-    count = 0
+    names = (name for name in map("spad{}".format, itertools.count()) if name not in taken)
     for func in funcs(module):
-        for op in reversed(_allocs_of(func)):
-            count = _materialize(module, op, taken, count)
+        allocs = _allocs_of(func)
+        name_of = {op.results[0]: name for op, name in zip(reversed(allocs), names)}
+        slots = {slot[0]: slot for slot in get_slots(func.operation)}
+        for first, name in name_of.items():
+            if first in slots:
+                _materialize(module, name, slots[first])
     left = scratchpad_lives_left(module)
     if left:
         raise ScratchpadAllocRefused(f"a scratchpad buffer is still allocated or freed after {NAME}: {left[0]}")
-    share_globals(module)
     return module
-
-
-def share_globals(module):
-    """Every function's scratchpad buffers of one type packed by their lives onto the fewest globals; a
-    function where a buffer cannot be told shares nothing and says why on SHARED_NOT."""
-    from mlir.ir import StringAttr
-    top = module.operation.regions[0].blocks[0]
-    arguments = argument_slots(module)
-    for func in funcs(module):
-        why = _share(func.operation, top, arguments)
-        if why:
-            func.operation.attributes[SHARED_NOT] = StringAttr.get(why)
 
 
 def _symbols(module):
@@ -59,97 +49,29 @@ def _symbols(module):
 
 
 def _allocs_of(func):
-    """`func`'s scratchpad allocs (each op stating it allocates one) in the entry block's order; one
-    anywhere else, or of a size known only at run time, is refused."""
-    entry = func.operation.regions[0].blocks[0]
+    """`func`'s scratchpad allocs (each op stating it allocates one) in program order; one of a size known only at run
+    time is refused."""
     got = []
     for op in ops_that(func, "BOUNDS_SCRATCHPAD"):
         if not any(in_scratchpad(r.type) and "allocate" in effects_on(op, r) for r in op.results):
             continue
-        if op.operation.block != entry or len(op.results) != 1 or len(op.operands):
-            raise ScratchpadAllocRefused(f"a scratchpad alloc that is not one static buffer at its "
-                                   f"function's entry has no one global to stand for it: {op}")
+        if len(op.results) != 1 or len(op.operands):
+            raise ScratchpadAllocRefused(f"a scratchpad alloc that is not one static buffer has no one global to stand "
+                                         f"for it: {op}")
         got.append(op)
     return got
 
 
-def _materialize(module, op, taken, count):
+def _materialize(module, name, buffers):
+    """The allocs of `buffers`, one slot, made one global `name`."""
     from mlir.ir import InsertionPoint, StringAttr, TypeAttr, Operation
     from mlir.dialects import memref
-    v = op.results[0]
-    while f"spad{count}" in taken:
-        count += 1
-    name = f"spad{count}"
-    taken.add(name)
+    ty = buffers[0].type
     with InsertionPoint.at_block_begin(module.operation.regions[0].blocks[0]):
         Operation.create("memref.global", results=[], operands=[],
-                         attributes={"sym_name": StringAttr.get(name), "type": TypeAttr.get(v.type)})
-    with InsertionPoint(op):
-        got = memref.GetGlobalOp(v.type, name).result
-    v.replace_all_uses_with(got)
-    op.erase()
-    return count + 1
-
-
-def _share(func, top, arguments):
-    """Fold `func`'s buffers (scratchpad_lives) but the slots of `arguments` onto shared globals; why not, or None. A
-    view makes no use: what touches the buffer is what reads or writes through it, or the wait of a transfer that
-    touches it. A global no op reads or writes (a dot's C whose pops feed the epilogue alone) has no life: any global
-    of its type takes it."""
-    from mlir.dialects.memref import GetGlobalOp
-    from mlir.ir import BoolAttr, FlatSymbolRefAttr, StringAttr, TypeAttr
-    # (position, first, last of its life) of an op: every loop that holds it whole
-    untold, lives, places, count = native().scratchpad_lives(func, [*pytorchsim.TRANSFER_OPS, *pytorchsim.WAIT_OPS])
-    if untold:
-        return f"{untold} holds a scratchpad value whose buffer is not a global's view"
-
-    def touch(g, lo, hi):
-        old = lives.get(g)
-        lives[g] = (lo, hi) if old is None else (min(old[0], lo), max(old[1], hi))
-
-    waits = [(o, life) for o, _, *life in places if o.name in pytorchsim.WAIT_OPS]
-    for o, at, *_ in places:
-        if o.name in pytorchsim.TRANSFER_OPS and "async" in o.attributes \
-                and BoolAttr(o.attributes["async"]).value:
-            touched = [native().scratchpad_global(b) for b in pytorchsim.transfer_buffers(o) if in_scratchpad(b.type)]
-            semaphore = o.operands[pytorchsim.operand_number(o, "semaphore")]
-            mine = [life for w, life in waits if w.operands[0] == semaphore]
-            for g in touched:
-                for life in mine or [(at, count - 1)]:
-                    touch(g, *life)
-    globals_ = {StringAttr(o.operation.attributes["sym_name"]).value: o.operation
-                for o in top.operations if is_global(o)
-                and StringAttr(o.operation.attributes["sym_name"]).value not in arguments}
-    by_type = {}
-    for g, life in lives.items():
-        if g in globals_:
-            by_type.setdefault(TypeAttr(globals_[g].attributes["type"]).value, []).append((life, g))
-    rename, kept = {}, {}
-    for ty, members in by_type.items():
-        slots = []      # (end of its last life, global it keeps)
-        for (lo, hi), g in sorted(members):
-            k = next((k for k, (end, _) in enumerate(slots) if end < lo), None)
-            if k is None:
-                slots.append((hi, g))
-            else:
-                rename[g] = slots[k][1]
-                slots[k] = (hi, slots[k][1])
-        kept[ty] = slots[0][1]
-    reads = ops_named(func, GetGlobalOp.OPERATION_NAME)
-    named = {FlatSymbolRefAttr(o.attributes["name"]).value for o in reads}
-    for g in sorted(named - set(lives)):
-        if g in globals_ and in_scratchpad(TypeAttr(globals_[g].attributes["type"]).value):
-            ty = TypeAttr(globals_[g].attributes["type"]).value
-            if ty in kept:
-                rename[g] = kept[ty]
-            else:
-                kept[ty] = g
-    if not rename:
-        return None
-    for o in reads:
-        g = FlatSymbolRefAttr(o.attributes["name"]).value
-        if g in rename:
-            o.attributes["name"] = FlatSymbolRefAttr.get(rename[g])
-    for g in rename:
-        globals_[g].erase()
-    return None
+                         attributes={"sym_name": StringAttr.get(name), "type": TypeAttr.get(ty)})
+    for buffer in buffers:
+        op = op_of(buffer.owner)
+        with InsertionPoint(op):
+            buffer.replace_all_uses_with(memref.GetGlobalOp(ty, name).result)
+        op.erase()
