@@ -114,6 +114,8 @@ PASS  tests/cases/mechanism/ptr/ptr_batch_index_from_num_programs.py not exercis
 PASS  tests/cases/mechanism/ptr/ptr_batch_index_from_num_programs_outermost_z.py not exercised -- this file pins the togcheck stage, which this run did not reach (--tog)
 PASS  tests/cases/mechanism/ptr/ptr_broadcast_address_tile.py        0
 PASS  tests/cases/mechanism/ptr/ptr_div_only_axis_split.py           0
+PASS  tests/cases/mechanism/ptr/ptr_div_rem_part_of_a_run_beside_rows.py 0
+PASS  tests/cases/mechanism/ptr/ptr_div_rem_row_program_of_groups.py 0
 PASS  tests/cases/mechanism/ptr/ptr_masked_gather_uniform_other.py   0
 PASS  tests/cases/mechanism/ptr/ptr_masked_scatter.py                0 0
 PASS  tests/cases/mechanism/ptr/ptr_masked_scatter_one_base.py       0
@@ -156,6 +158,7 @@ PASS  tests/cases/mechanism/tile/tile_gemm_two_dots_one_b_unequal_m.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_wide_tile_grid.py         5.34058e-05
 PASS  tests/cases/mechanism/tile/tile_rebank_longer_than_the_machine.py 0
 PASS  tests/cases/mechanism/tile/tile_row_read_as_two_dims.py        0.00616455  [1 UNIFORM]
+PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_a_block_a_program.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_accumulated.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_copied.py  0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_half_rows_read_then_stored.py 0 0
