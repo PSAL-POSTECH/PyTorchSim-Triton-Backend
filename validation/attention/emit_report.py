@@ -19,7 +19,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 WORST = 10
 RPA3 = ("rpa3_bf16_prefill", "rpa3_bf16_1seq", "rpa3_bf16_8seq", "rpa3_e4m3_1seq", "rpa3_e4m3_8seq")
 MLA2 = ("mla2_e4m3_prefill128", "mla2_e4m3_1seq")
-KINDS = ("prefill", "decode") + RPA3 + MLA2
+SPARSE_MLA = ("sparsemla_e4m3_prefill128", "sparsemla_e4m3_1seq", "sparsemla_e4m3_8seq", "sparsemla_e4m3_64seq")
+KINDS = ("prefill", "decode") + RPA3 + MLA2 + SPARSE_MLA
 
 
 def gemm_report():
@@ -122,8 +123,9 @@ def emit_summary(rows, chips, meta):
     """Markdown for a job summary: the chips, the per-kind table, failures, shapes not run, the worst outliers."""
     out = [f"### Attention validation: TOGSim vs TPU v6e ({len(rows)} shapes) @ `{meta['commit'][:12]}`", "",
            f"Ran on {meta['ran_on']}. Kernels are PyTorchSim's for SDPA (causal prefill, one-token decode) and for "
-           f"vLLM's ragged paged attention v3 (rpa3: a prompt from an empty cache, or one decode step a sequence, bf16 or E4M3 KV) "
-           f"and MLA v2 (mla2: the last 128 tokens of a prompt, or one decode step, E4M3 KV); CI times every shape (validation/attention/simulate_shapes.py).", "",
+           f"vLLM's ragged paged attention v3 (rpa3: a prompt from an empty cache, or one decode step a sequence, bf16 or E4M3 KV), "
+           f"MLA v2 (mla2: the last 128 tokens of a prompt, or one decode step, E4M3 KV) and SparseMLA (sparsemla: the last 128 "
+           f"tokens of a prompt, or one decode step a sequence, over 512 gathered E4M3 entries a token); CI times every shape (validation/attention/simulate_shapes.py).", "",
            "| " + " | ".join(label for _, label, _ in chips) + " |", "|" + "---|" * len(chips),
            "| " + " | ".join(f"**{value}**" for value, _, _ in chips) + " |", "",
            "| kind | S | run | ±10% | ±20% | median abs error | ratio geomean |", "|---|---|---:|---:|---:|---:|---:|"]
@@ -198,6 +200,7 @@ def main():
     ap.add_argument("--rpa3-prefill", default=os.path.join(HERE, "tpu_v6e_rpa3_prefill.csv"))
     ap.add_argument("--rpa3-decode", default=os.path.join(HERE, "tpu_v6e_rpa3_decode.csv"))
     ap.add_argument("--mla2", default=os.path.join(HERE, "tpu_v6e_mla2.csv"))
+    ap.add_argument("--sparse-mla", default=os.path.join(HERE, "tpu_v6e_sparse_mla.csv"))
     ap.add_argument("--device", default=os.path.join(os.path.dirname(HERE), "gemm", "tpu_v6e.yaml"))
     ap.add_argument("--commit", default="unknown")
     ap.add_argument("--commit-url")
@@ -212,7 +215,7 @@ def main():
         results = json.load(fh)
     with open(args.device) as fh:
         device = yaml.safe_load(fh)
-    real = measured(args.attention, args.rpa3, args.rpa3_prefill, args.rpa3_decode, args.mla2)
+    real = measured(args.attention, args.rpa3, args.rpa3_prefill, args.rpa3_decode, args.mla2, args.sparse_mla)
     rows = join_rows(args.shapes, real, results)
     gemm_report().attach_baseline(rows, args.baseline, ("kind", "Hq", "Hkv", "S"))
     chips = count_chips(rows)
@@ -238,12 +241,12 @@ PAGE = r"""<!doctype html>
 <style>
 :root{--bg:#f4f5f3;--panel:#fff;--fg:#1c2321;--muted:#5d6864;--line:#d6dcd9;--accent:#2f6b5e;
 --roof:#1c2321;--ok:#e3efe9;--mid:#f5ecd6;--bad:#f3dcd6;--fast:#dfe7f3;--fail:#e2e2e2;--skip:#efefec;
---p0:#b5562a;--p1:#4d5fa8;--p2:#2f7d5b;--p3:#8a6d1c;--p4:#8b4a86;--p5:#3b7f93;--p6:#667079;--p7:#a8324a;--p8:#5d7a12;
+--p0:#b5562a;--p1:#4d5fa8;--p2:#2f7d5b;--p3:#8a6d1c;--p4:#8b4a86;--p5:#3b7f93;--p6:#667079;--p7:#a8324a;--p8:#5d7a12;--p9:#6a4fd0;--p10:#c2571a;--p11:#2a6fc9;--p12:#a87b00;
 --sans:system-ui,-apple-system,sans-serif;--mono:ui-monospace,Menlo,Consolas,monospace}
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#131917;--panel:#1b2220;--fg:#e3e9e6;--muted:#9aa5a1;--line:#2f3936;--accent:#74c2ad;
---roof:#e3e9e6;--ok:#1f3a31;--mid:#3a3420;--bad:#46271f;--fast:#1f2b3d;--fail:#30302e;--skip:#232a28;--p0:#e59a6c;--p1:#93a5ef;--p2:#7fcaa6;--p3:#d6b75f;--p4:#d495ce;--p5:#86c5d8;--p6:#aab4bb;--p7:#ee8a9b;--p8:#b5c46a;color-scheme:dark}}
+--roof:#e3e9e6;--ok:#1f3a31;--mid:#3a3420;--bad:#46271f;--fast:#1f2b3d;--fail:#30302e;--skip:#232a28;--p0:#e59a6c;--p1:#93a5ef;--p2:#7fcaa6;--p3:#d6b75f;--p4:#d495ce;--p5:#86c5d8;--p6:#aab4bb;--p7:#ee8a9b;--p8:#b5c46a;--p9:#8d78e0;--p10:#d9803f;--p11:#5a93e0;--p12:#b08f1e;color-scheme:dark}}
 :root[data-theme="dark"]{--bg:#131917;--panel:#1b2220;--fg:#e3e9e6;--muted:#9aa5a1;--line:#2f3936;--accent:#74c2ad;
---roof:#e3e9e6;--ok:#1f3a31;--mid:#3a3420;--bad:#46271f;--fast:#1f2b3d;--fail:#30302e;--skip:#232a28;--p0:#e59a6c;--p1:#93a5ef;--p2:#7fcaa6;--p3:#d6b75f;--p4:#d495ce;--p5:#86c5d8;--p6:#aab4bb;--p7:#ee8a9b;--p8:#b5c46a;color-scheme:dark}
+--roof:#e3e9e6;--ok:#1f3a31;--mid:#3a3420;--bad:#46271f;--fast:#1f2b3d;--fail:#30302e;--skip:#232a28;--p0:#e59a6c;--p1:#93a5ef;--p2:#7fcaa6;--p3:#d6b75f;--p4:#d495ce;--p5:#86c5d8;--p6:#aab4bb;--p7:#ee8a9b;--p8:#b5c46a;--p9:#8d78e0;--p10:#d9803f;--p11:#5a93e0;--p12:#b08f1e;color-scheme:dark}
 body{background:var(--bg);color:var(--fg);font-family:var(--sans);font-size:15px;line-height:1.6;margin:0}
 a{color:var(--accent)}
 .wrap{max-width:1240px;margin:0 auto;padding-inline:16px;padding-block:28px 56px;display:grid;gap:22px}
@@ -296,6 +299,7 @@ p,li{max-width:80ch}ul{margin:6px 0;padding-left:20px}
   <div class="scroll"><table id="heat-decode"></table></div>
   <div class="scroll" style="margin-top:12px"><table id="heat-rpa3"></table></div>
   <div class="scroll" style="margin-top:12px"><table id="heat-mla2"></table></div>
+  <div class="scroll" style="margin-top:12px"><table id="heat-sparsemla"></table></div>
   <p class="meta" style="margin-top:8px">Rows are Hq/Hkv, columns are S (prefill: Sq = Skv; decode: the KV length). Above 1 means TOGSim is slower.</p>
   <div class="legend"><span><i class="sw" style="background:var(--ok)"></i>within ±10%</span><span><i class="sw" style="background:var(--mid)"></i>±10~20%</span><span><i class="sw" style="background:var(--bad)"></i>&gt;20% slower</span><span><i class="sw" style="background:var(--fast)"></i>&gt;20% faster</span><span><i class="sw" style="background:var(--fail)"></i>failed</span><span><i class="sw" style="background:var(--skip)"></i>over the CI cap, not run</span></div></div>
 </div>
@@ -318,7 +322,7 @@ p,li{max-width:80ch}ul{margin:6px 0;padding-left:20px}
  <div class="scroll"><table id="raw"></table></div></section>
 <section class="box"><h2>Reading notes</h2><ul>
  <li>Every shape is compiled for and timed on the target in the header line; a shape that ran on anything else is a failure, not a number. Output values are not checked here (no Spike), and no constant is fitted: the ratio is the simulated time over the measured <code>latency_ns</code> as is.</li>
- <li>The measured time is the whole XLA module: besides the kernel, prefill multiplies q by 1/√D in a fusion and decode prepares RPA's metadata (<code>other_ops_us</code>, 12% and 16% at the median). The simulated kernel scales the scores in place and has no metadata.</li>
+ <li>The measured time is the whole XLA module: besides the kernel, prefill multiplies q by 1/√D in a fusion and decode prepares RPA's metadata (<code>other_ops_us</code>, 12% and 16% at the median). The simulated kernel scales the scores in place and has no metadata. SparseMLA's is its kernel's calls alone, and S changes neither them nor the simulated kernel: it attends to the 512 entries gathered for a token.</li>
  <li>The kernels and their blocks are PyTorchSim's fused SDPA kernels (pytorchsim/frontend/attention.py there), or Inductor's own kernels where PyTorchSim declines the fused route; the kernels column counts them.</li>
  <li>vs main is this run's TOGSim time divided by the one main's last report recorded for the same workload; above 1 means this run is slower.</li>
 </ul></section>
@@ -342,8 +346,8 @@ for(const k of ['prefill','decode']){const rs=R.filter(r=>r.kind===k),Hs=[...new
  let h='<tr><th>Hq/Hkv \\ S</th>'+Ss.map(s=>`<th>${s}</th>`).join('')+'</tr>';
  for(const hh of Hs)h+=`<tr><th>${hh}</th>`+Ss.map(s=>cell(rs.find(x=>x.Hq+'/'+x.Hkv===hh&&x.S===s))).join('')+'</tr>';
  document.getElementById('heat-'+k).innerHTML=rs.length?h:`<tr><td>no ${k} shapes</td></tr>`}
-for(const [f,name] of [['rpa3','RPA v3'],['mla2','MLA v2']]){const rs=R.filter(r=>r.kind.startsWith(f)),Ss=[...new Set(rs.map(r=>r.S))].sort((a,b)=>a-b);
- document.getElementById('heat-'+f).innerHTML=rs.length?`<tr><th>${name} \\ S</th>`+Ss.map(s=>`<th>${s}</th>`).join('')+'</tr>'+KINDS.filter(k=>k.startsWith(f)).map(k=>`<tr><th>${k.slice(5).replace('_',' KV, ')}</th>`+Ss.map(s=>cell(rs.find(x=>x.kind===k&&x.S===s))).join('')+'</tr>').join(''):`<tr><td>no ${name} shapes</td></tr>`}
+for(const [f,name] of [['rpa3','RPA v3'],['mla2','MLA v2'],['sparsemla','SparseMLA']]){const rs=R.filter(r=>r.kind.startsWith(f)),Ss=[...new Set(rs.map(r=>r.S))].sort((a,b)=>a-b);
+ document.getElementById('heat-'+f).innerHTML=rs.length?`<tr><th>${name} \\ S</th>`+Ss.map(s=>`<th>${s}</th>`).join('')+'</tr>'+KINDS.filter(k=>k.startsWith(f)).map(k=>`<tr><th>${k.slice(f.length+1).replace('_',' KV, ')}</th>`+Ss.map(s=>cell(rs.find(x=>x.kind===k&&x.S===s))).join('')+'</tr>').join(''):`<tr><td>no ${name} shapes</td></tr>`}
 (function(){const st=rs=>{const cap=rs.filter(r=>r.skipped).length;rs=rs.filter(r=>!r.skipped);const ok=rs.filter(r=>r.ratio!==null),e=ok.map(r=>Math.abs(r.ratio-1)).sort((a,b)=>a-b);
   return {cap,n:rs.length,d:ok.length,w10:e.filter(x=>x<=.1).length,w20:e.filter(x=>x<=.2).length,med:e.length?e[Math.floor(e.length/2)]:null,
    gm:ok.length?Math.exp(ok.reduce((s,r)=>s+Math.log(r.ratio),0)/ok.length):null}};

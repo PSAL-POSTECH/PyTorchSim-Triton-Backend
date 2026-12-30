@@ -13,6 +13,8 @@
     {"name": "RPA v3 decode, E4M3 KV", "suite": "attention", "match": {"kind": ["rpa3_e4m3_1seq", "rpa3_e4m3_8seq"]}},
     {"name": "MLA v2 prefill, E4M3 KV", "suite": "attention", "match": {"kind": ["mla2_e4m3_prefill128"]}},
     {"name": "MLA v2 decode, E4M3 KV", "suite": "attention", "match": {"kind": ["mla2_e4m3_1seq"]}},
+    {"name": "SparseMLA prefill, E4M3 KV", "suite": "attention", "match": {"kind": ["sparsemla_e4m3_prefill128"]}},
+    {"name": "SparseMLA decode, E4M3 KV", "suite": "attention", "match": {"kind": ["sparsemla_e4m3_1seq", "sparsemla_e4m3_8seq", "sparsemla_e4m3_64seq"]}},
     {"name": "vector softmax", "suite": "vector", "match": {"program": ["softmax"]}},
     {"name": "vector max", "suite": "vector", "match": {"program": ["max"]}},
     {"name": "vector sum", "suite": "vector", "match": {"program": ["sum"]}},

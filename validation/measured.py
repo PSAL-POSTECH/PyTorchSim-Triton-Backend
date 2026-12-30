@@ -57,6 +57,13 @@ MLA = (f"runs/{MLA_RUN}/mla/rows.jsonl", "attention/tpu_v6e_mla2.csv")
 #: The points of that run that are compared: a decode step, and a prefill step of the last 128 tokens, at three contexts.
 MLA_POINTS = ("mla:ci:d:1x256", "mla:k9:d:1x1024", "mla:k9:d:1x4096",
               "mla:k9:p:128x1024", "mla:k9:p:128x2048", "mla:k9:p:128x4096")
+#: vLLM TPU's SparseMLA at DeepSeek-V4-Flash's attention, over an fp8 cache: the archive's run and the copy here.
+SPARSE_MLA_RUN = "v6e/kernel/dsv4_attention/2026-12-23_pallas"
+SPARSE_MLA = (f"runs/{SPARSE_MLA_RUN}", "attention/tpu_v6e_sparse_mla.csv")
+#: The points of that run that are compared, each in the part of the run that names it: a decode step of 1, 8 and 64
+#: sequences, and a prefill step of the last 128 tokens at three contexts.
+SPARSE_MLA_POINTS = (("csa", "d:1x2048"), ("csa", "d:8x2048"), ("csa_one", "d:64x2048"),
+                     ("csa_one", "p:128x512"), ("csa_one", "p:128x2048"), ("csa_one", "p:128x8192"))
 
 
 def rpa3_rows(path):
@@ -155,6 +162,28 @@ def mla_rows(path):
     return rows
 
 
+def sparse_mla_rows(path):
+    """The attention report's rows of the SparseMLA run at `path`: S is the context after the step, and the time is the
+    SparseMLA kernel's, one call for every 64 tokens, not the step's, which also gathers the entries. A call's is the median
+    of its executions in the first of the point's three samples -- nine of them up to 8 tokens, one or two from 64 on -- since
+    the trace of a later sample may lack a call. The kernel attends to all 512 entries gathered for a token, whatever the
+    context."""
+    # The heads and their dims, the entries of a token, and what one takes: 512 bytes with its scales, 128 bf16 dims.
+    rows, h, d, entries, held = [], 64, 512, 512, 512 + 2 * 128
+    for part, name in SPARSE_MLA_POINTS:
+        with open(os.path.join(path, part, "rows.jsonl")) as fh:
+            p = next(q for q in map(json.loads, fh) if q["point"] == f"csa:{name}")
+        calls = {o: v[1] for o, v in sorted(p["samples"][0]["ops_us"].items()) if o.startswith("SparseMLA-")}
+        T, us = p["seqs"] * p["q_len"], round(sum(calls.values()), 3)
+        assert len(calls) == -(-T // 64), f"{name}: {len(calls)} calls for {T} tokens"
+        rows.append({"device": "v6e", "framework": "pallas", "op": "attention", "run_id": SPARSE_MLA_RUN, "dtype_in": "bf16",
+                     "dtype_out": "bf16", "kind": "sparsemla_e4m3_" + (f"{T}seq" if p["case"] == "d" else f"prefill{T}"),
+                     "Hq": h, "Hkv": 1, "S": p["kv_len"], "latency_ns": round(us * 1000), "kernel": " + ".join(calls),
+                     "kernel_us": us, "flops": 4 * h * d * entries * T, "bytes": T * (entries * held + 3 * 2 * h * d),
+                     "status": p["status"]})
+    return rows
+
+
 def copy_archive(archive):
     """Copy each table's compared rows out of the checkout at `archive`, naming its commit."""
     commit = subprocess.check_output(["git", "-C", archive, "rev-parse", "--short=7", "HEAD"], text=True).strip()
@@ -166,7 +195,7 @@ def copy_archive(archive):
         write(rows, cols, src, commit, dst)
     for (src, dst), read in ((RPA3, rpa3_rows), (RPA3_PREFILL, lambda p: rpa3_step_rows(p, "prefill")),
                              (RPA3_DECODE, lambda p: rpa3_step_rows(p, "decode")), (RESNET50, resnet50_rows), (W8A8, w8a8_rows),
-                             (MLA, mla_rows)):
+                             (MLA, mla_rows), (SPARSE_MLA, sparse_mla_rows)):
         rows = [dict(r, archive_repo=ARCHIVE_REPO, archive_commit=commit) for r in read(os.path.join(archive, src))]
         write(rows, list(rows[0]), src, commit, dst)
 
