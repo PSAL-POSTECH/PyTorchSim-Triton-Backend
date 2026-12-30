@@ -12,6 +12,8 @@ def TritonGPUPyTorchSimAnchorLayouts : Pass<"tritongpu-pytorchsim-anchor-layouts
   let options = [
     Option<"groupBits", "group-bits", "unsigned", "0",
            "bits of the widest vector register group (VLEN x the largest LMUL); 0 leaves reduce orders">,
+    Option<"arrayColumns", "array-columns", "unsigned", "0",
+           "columns the matrix unit computes at a time; 0 turns no dot around">,
     Option<"targetDialect", "target", "std::string", "\"\"",
            "the target's dialect, whose cross-lane folds (dialect/src/targets.cmake FOLDS) say which "
            "reduces stay on the lanes">,

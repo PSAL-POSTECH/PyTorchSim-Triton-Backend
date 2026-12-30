@@ -3,6 +3,7 @@ an op at a time (Program), and what one returns, computed from its IR in numpy, 
 import numpy as np
 
 from mlir import ir
+from pytorchsim_triton_compiler.contract import machine
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: F401  (registers pytorchsim.dot)
 from pytorchsim_triton_compiler.support.ir_utils import indexing_maps, int_array, iterator_types, walk
 
@@ -117,7 +118,7 @@ def behind(passes, program, *returned):
     m = program.module(*returned)
     want = results(m)
     for each in passes:
-        each.run(m)
+        each.run(m, subtarget=machine.subtarget())
     assert m.operation.verify()
     assert all(np.array_equal(a, b) for a, b in zip(want, results(m), strict=True)), f"other values: {m}"
     return m

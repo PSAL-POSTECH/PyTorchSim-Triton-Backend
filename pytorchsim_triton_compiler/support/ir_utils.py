@@ -511,6 +511,15 @@ def indexing_maps(op):
     return [AffineMapAttr(m).value for m in ArrayAttr(op.attributes["indexing_maps"])]
 
 
+def is_held_row(m):
+    """Whether the map `m` of two dims has the second for its last result and the constant 0 for the others, one at least:
+    a row every lane holds."""
+    from mlir.ir import AffineConstantExpr, AffineDimExpr
+    *others, last = m.results
+    return (m.n_dims == 2 and len(others) > 0 and all(isinstance(e, AffineConstantExpr) for e in others)
+            and isinstance(last, AffineDimExpr) and AffineDimExpr(last).position == 1)
+
+
 def set_indexing_maps(op, maps):
     """Write `maps` (AffineMaps) back as `op`'s indexing_maps."""
     op.attributes["indexing_maps"] = ArrayAttr.get(

@@ -7,8 +7,8 @@ import math
 
 from ...support.bank_layout import is_uniform_shape, lane_rounds
 from ...support.ir_utils import (
-    DOT_OP, FUSED_DOT_OP, attrs_of, elem_bytes, elementwise_generic, funcs, indexing_maps, int_array, name_of, op_of,
-    parallel_iterator, rank_of, reassoc_groups, set_indexing_maps, walk, zero_of)
+    DOT_OP, FUSED_DOT_OP, attrs_of, elem_bytes, elementwise_generic, funcs, indexing_maps, int_array, is_held_row,
+    iterator_types, name_of, op_of, parallel_iterator, rank_of, reassoc_groups, set_indexing_maps, walk, zero_of)
 from ...support.math_ops import EXTREMES
 
 FENCE = "pytorchsim.fusion_fence"
@@ -28,7 +28,7 @@ _SPECULATABLE = ("linalg.", "arith.", "tensor.")
 CASTS = ("arith.extf", "arith.truncf", "arith.sitofp", "arith.uitofp", "arith.fptosi",
           "arith.fptoui", "arith.extsi", "arith.extui", "arith.trunci")
 
-def run(module, **_opts):
+def run(module, *, subtarget, **_opts):
     """The table of contents: fence, let upstream fuse, unfence, lower what fusion left."""
     from mlir.ir import Location
     from mlir.passmanager import PassManager
@@ -42,6 +42,7 @@ def run(module, **_opts):
             _rewrite_array_fences(f.operation)
             _rewrite_reshape_fences(f.operation)
             _rematerialize_casts_and_broadcasts(f.operation)
+            _rewrite_later_dot_fences(f.operation)
             PassManager.parse("func.func(linalg-fuse-elementwise-ops)").run(f.operation)
             _erase_fences(f.operation)
             PassManager.parse("func.func(canonicalize)").run(f.operation)
@@ -51,7 +52,7 @@ def run(module, **_opts):
             _hoist_expansions(f.operation)
             _fuse_producers_into_reductions(f.operation)
             _fuse_sibling_reductions(f.operation)
-            _fuse_consumers_into_producers(f.operation)
+            _fuse_consumers_into_producers(f.operation, subtarget)
     _clean_up(module)
     return module
 
@@ -103,12 +104,25 @@ def fuse_consumers_into_dots(func):
         following = ops[ops.index(dot) + 1:]
         for consumer in [o for o in following if _is_fusible_into_dot(o, dot, dot.results[0])]:
             operand_slice = _get_backward_slice(consumer, set(following))
-            if all(o.name.startswith(_SPECULATABLE) and dot.results[0] not in _get_used_values(o)
-                   for o in operand_slice):
+            if all(_is_speculatable(o, dot) and dot.results[0] not in _get_used_values(o) for o in operand_slice):
                 for o in [o for o in following if o in operand_slice]:
                     o.move_before(dot)
                 _fuse_into_dot(dot, consumer)
                 break
+
+
+def _is_speculatable(op, dot):
+    """Whether `op` can be computed before `dot`, which waits for it: an elementwise op, or a move of fewer bytes than the
+    dot's product."""
+    return op.name.startswith(_SPECULATABLE) or (
+        op.name == "pytorchsim.convert_layout" and sum(map(_get_bytes, op.results)) < _get_bytes(dot.results[0]))
+
+
+def _get_bytes(v):
+    """The bytes of the tensor `v`."""
+    from mlir.ir import RankedTensorType
+    ty = RankedTensorType(v.type)
+    return math.prod(ty.shape) * elem_bytes(ty.element_type)
 
 
 def get_accumulating_dots(loop):
@@ -150,7 +164,7 @@ def _peel_last_iteration(loop):
 
 def _is_fusible_into_dot(consumer, dot, result):
     """Whether the body of `consumer`, a linalg.generic or linalg.reduce over the axes of the dot's `result`, can take
-    each element as it is produced, in any order: the other operands are indexed by both axes, the lanes' or none, and
+    each element as it is produced, in any order: the other operands are indexed by both axes, one or none, and
     an output by both or it is a reduction along the last, from its identity, by a combiner of any order."""
     from mlir.ir import AffineMap
     from ...support.fp8 import has_fp8
@@ -162,7 +176,9 @@ def _is_fusible_into_dot(consumer, dot, result):
     slot, identity = list(consumer.operands).index(result), AffineMap.get_identity(2)
     n_in, maps = len(consumer.operands) - len(consumer.results), _get_maps_over(consumer, slot)
     body = consumer.regions[0]
-    if (slot >= n_in or maps is None or any(m != identity and not _drops_last_dim(m) for m in maps)
+    if (slot >= n_in or maps is None
+            or any(m != identity and not _drops_last_dim(m) and (k >= n_in or not is_held_row(m))
+                   for k, m in enumerate(maps))
             or any(has_fp8(o) for o in walk(consumer))):
         return False
     results = [o.operation for o in body.blocks[0].operations][-1].operands
@@ -821,7 +837,7 @@ def reduces_lane_dim(red):
     return 0 in list(int_array(red.attributes["dimensions"])) and not is_uniform_shape(shape)
 
 
-def _fuse_consumers_into_producers(func):
+def _fuse_consumers_into_producers(func, subtarget):
     """Fuses into a producer its elementwise consumers over the same iteration space, as further outputs, and its
     reductions. A result stays an output only while it has another use."""
     failed = {}
@@ -830,7 +846,7 @@ def _fuse_consumers_into_producers(func):
             seen = _get_fusion_dependencies(g)
             changed = {hash(x) for x in seen + walk(g) + [x for u in seen[1:] for r in u.results
                                                           for x in _get_users(r)]}
-            if _fuse_elementwise_consumer(g) or _fuse_reduction_consumer(g):
+            if _fuse_elementwise_consumer(g, subtarget) or _fuse_reduction_consumer(g):
                 failed = {f: s for f, s in failed.items() if not s & changed}
                 break
             failed[hash(g)] = {hash(x) for x in seen}
@@ -955,7 +971,7 @@ def _generic(ins, outs, maps, iters, loc):
     return gen, blk
 
 
-def _fuse_elementwise_consumer(g):
+def _fuse_elementwise_consumer(g, subtarget):
     """Fuses into the producer `g` an elementwise consumer `e` over the same iteration space whose other operands
     dominate `g`. Not fused: a conditionally executed `e`, a contiguous access with a row-wise one (unless `e` is a
     cast), and outputs that together exceed the scratchpad."""
@@ -979,7 +995,7 @@ def _fuse_elementwise_consumer(g):
             if not all(_dominates(v, g) for v in _get_captured_values(e)):
                 continue
             kept = [v for v in g.results if any(op_of(u.owner) != e for u in v.uses)]
-            if not _fits_scratchpad(kept + list(e.results)):
+            if not _fits_scratchpad(kept + list(e.results), subtarget):
                 continue
             # Two outputs cannot be written over one tile; of an empty one each gets a buffer of its own.
             inits, outs = list(g.operands)[len(g.operands) - len(g.results):], []
@@ -1031,13 +1047,14 @@ def _is_conditionally_executed(op, before):
     return False
 
 
-def _fits_scratchpad(tiles):
-    """Whether the per-lane size of the tensors `tiles` together is within the scratchpad budget."""
+def _fits_scratchpad(tiles, subtarget):
+    """Whether the per-lane size of the tensors `tiles` together is within the scratchpad budget of a kernel on
+    `subtarget`."""
     from mlir.ir import RankedTensorType
     from ...contract import machine
     types = [RankedTensorType(v.type) for v in tiles]
     return sum(lane_rounds(t.shape[0], machine.VECTORLANE_SIZE) * math.prod(t.shape[1:]) * elem_bytes(t.element_type)
-               for t in types if t.rank) <= machine.subtarget().spad_budget
+               for t in types if t.rank) <= subtarget.spad_budget
 
 
 def _has_contiguous_access(op):
@@ -1314,6 +1331,32 @@ def _rewrite_reshape_fences(func):
     for op in [o for o in walk(func) if name_of(o) in _RESHAPES]:
         _rewrite_operand_fenced(op, 0)
         _rewrite_result_fenced(op.results[0])
+
+
+def _rewrite_later_dot_fences(func):
+    """Fences each elementwise value of a dot from its readers of a later dot of its block, one no larger than the dot's
+    product: either is in the scratchpad while the later dot runs, and it is computed as the product comes out."""
+    last_dot = {}
+    for op in walk(func):
+        operands = list(op.operands)
+        read = [last_dot[v] for v in operands if v in last_dot]
+        if name_of(op) == DOT_OP:
+            read = [op]
+        elif name_of(op) not in (FENCE, *_RESHAPES) and not (
+                name_of(op) == "linalg.generic" and all(t == parallel_iterator() for t in iterator_types(op))):
+            continue
+        read = [d for d in read if d.block == op.block]
+        if not read:
+            continue
+        latest = read[0]
+        for d in read[1:]:
+            latest = d if latest.is_before_in_block(d) else latest
+        last_dot.update((r, latest) for r in op.results)
+        for k, v in enumerate(operands):
+            dot = last_dot.get(v, latest)
+            if name_of(op) == "linalg.generic" and dot != latest and name_of(producer_op(v)) == "linalg.generic" and (
+                    _get_bytes(v) <= _get_bytes(dot.results[0])):
+                _rewrite_operand_fenced(op, k)
 
 
 def _rewrite_operand_fenced(op, k):

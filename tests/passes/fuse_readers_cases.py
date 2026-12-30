@@ -55,7 +55,7 @@ def elementwise_consumers_are_fused_in_use_order():
         p = [o for o in walk(m.operation) if o.name == "linalg.generic"][0].results[0]
         first = op_of(next(iter(p.uses)).owner)
         want = [y, w] if first.operands[1] == y else [w, y]
-        fuse_elementwise_ops._fuse_consumers_into_producers(func)
+        fuse_elementwise_ops._fuse_consumers_into_producers(func, machine.subtarget())
         assert m.operation.verify()
         (g,) = [o for o in walk(m.operation) if o.name == "linalg.generic"]
         outs = list(g.operands)[len(g.operands) - len(g.results):]
@@ -89,7 +89,7 @@ def reduction_with_unbounded_dim_is_not_fused():
     m = ir.Module.parse(ONE_REDUCE)
     func = [o for o in walk(m.operation) if o.name == "func.func"][0]
     fuse_elementwise_ops._fuse_producers_into_reductions(func)
-    fuse_elementwise_ops._fuse_consumers_into_producers(func)
+    fuse_elementwise_ops._fuse_consumers_into_producers(func, machine.subtarget())
     assert [o.name for o in walk(func) if o.name.startswith("linalg.r")] == ["linalg.reduce"], "the reduce is gone"
 
 
@@ -112,7 +112,7 @@ def conditional_reduction_is_not_fused_with_shared_producer():
     """Fails (it crashed) if the search for the user's ancestor in the block of the reduction runs past the module."""
     m = ir.Module.parse(REDUCE_IN_AN_ARM)
     func = [o for o in walk(m.operation) if o.name == "func.func"][0]
-    fuse_elementwise_ops._fuse_consumers_into_producers(func)
+    fuse_elementwise_ops._fuse_consumers_into_producers(func, machine.subtarget())
     assert [o.name for o in walk(func) if o.name.startswith("linalg.r")] == ["linalg.reduce"], "the reduce is gone"
 
 

@@ -3,8 +3,8 @@ instruction (register_parts)."""
 import mlir.ir as ir
 
 from ....support.bank_layout import bank_layout, bank_view
-from ....support.ir_utils import attrs_of, const_index, name_of, operand_segments, producer, transfer_read
-from ....support.ir_utils import transfer_write, zero_of
+from ....support.ir_utils import attrs_of, const_index, is_held_row, name_of, operand_segments, producer
+from ....support.ir_utils import transfer_read, transfer_write, zero_of
 from ....support.matmul import ArrayRefusal
 from ....support.vector_loops import REDUCE_KIND, build_slice, build_two_shuffle, get_identity
 from . import pack as lib_pack
@@ -33,7 +33,8 @@ class FusedBody:
         self.sum, self.lane, self.column = args[0], args[-2], args[-1]
         whole = ir.AffineMap.get_identity(2)
         self.tiles = [(a, _Tile(op, v, lanes)) for a, v, m in zip(args[1:], ins, maps[n_out:]) if m == whole]
-        self.scalars = [(a, v, m) for a, v, m in zip(args[1:], ins, maps[n_out:]) if m != whole]
+        self.held = [(a, _HeldRow(v, lanes)) for a, v, m in zip(args[1:], ins, maps[n_out:]) if is_held_row(m)]
+        self.scalars = [(a, v, m) for a, v, m in zip(args[1:], ins, maps[n_out:]) if m != whole and not is_held_row(m)]
         results = list(zip(ops[-1].operands, args[1 + n_in:], outs, maps))
         self.stored = [(v, _Tile(op, out, lanes)) for v, _, out, m in results if m == whole]
         self.reductions = [(producer(v), acc, out, m) for v, acc, out, m in results if m != whole]
@@ -44,7 +45,7 @@ class FusedBody:
 
     def _get_uniform_values(self):
         """The values that are the same all along a row: of its lane index, its scalars and what is outside the body."""
-        varying = {self.sum, self.column, *(a for a, _ in self.tiles), *(r[1] for r in self.reductions)}
+        varying = {self.sum, self.column, *(a for a, _ in self.tiles + self.held), *(r[1] for r in self.reductions)}
         for o in self.ops:
             if any(v in varying for v in o.operands):
                 varying.update(o.results)
@@ -107,6 +108,10 @@ class FusedBody:
         for a, tile in self.tiles:
             casts = all(is_bf16_cast(u.owner) for u in a.uses)
             values[a] = tile.load(self._vector(a), self.parts[a], live, at, self.word if casts else None)
+        for a, held in self.held:
+            first = column()
+            values[a] = held.load(self._vector(a), self.parts[a], live, lambda k, _: [
+                const_index(0), arith.AddIOp(first, const_index(k)).result], None)
         if list(self.column.uses):
             ty = self._vector(self.column)
             first = vector.BroadcastOp(ty, arith.IndexCastOp(ty.element_type, column()).result).result
@@ -193,6 +198,13 @@ class _Tile:
                 continue
             x = x if own == size else build_slice(x, 0, own, self.elem, None)
             transfer_write(x, self.view, at(k * size, 1), True)
+
+
+class _HeldRow(_Tile):
+    """An operand of the body indexed along a lane's row of the product alone, which every lane holds."""
+
+    def __init__(self, v, lanes):
+        self.view, self.elem, self.words = bank_view(v, lanes), ir.MemRefType(v.type).element_type, None
 
 
 def _widen(x, size):

@@ -315,7 +315,7 @@ def _split_fused_dot(op):
                 if v in taken:
                     mem, m = taken[v]
                     index = at(m, ivs[0], column)
-                    if m == AffineMap.get_identity(2):
+                    if any(isinstance(e, AffineDimExpr) and e.position == 1 for e in m.results):
                         return Operation.create("vector.load", results=[ty], operands=[mem, *index]).results[0]
                     return vector.BroadcastOp(ty, memref.LoadOp(mem, index).result).result
                 if v == args[-2]:
