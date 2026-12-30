@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# From main's newest images run, by a push or by pts-kernels.yml's dispatch, with every suite of SUITES:
+# From main's newest images run, by a push, daily or by pts-kernels.yml's dispatch, with every suite of SUITES:
 # OUT/<suite>/results.json (and that of each suite of NEWER it has: a suite main's runs have not timed yet has no
 # baseline), OUT/commit and OUT/error-targets.json. Leaves OUT empty when main has none yet, and never fails the job.
+# A push times the quick workloads alone, which is a baseline for a run of those (QUICK=true). Any other run needs one
+# of every workload, which is a run that has qwen3_8b: that suite has no quick workload.
 # Given SUITE, of the same run that suite's results alone.
 #   GH_TOKEN=... REPO=owner/name .github/validation_baseline.sh OUT [SUITE]
 set -uo pipefail
@@ -11,12 +13,13 @@ OUT=${1:?the directory to write}
 ONLY=${2:-}
 SUITES="gemm vector attention layer"
 NEWER="qwen3_8b resnet50 quant"
+[ "${QUICK:-}" = true ] || { SUITES="$SUITES qwen3_8b"; NEWER="resnet50 quant"; }
 mkdir -p "$OUT"
 
 api() { curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$@"; }
 
 RUNS=$(api "https://api.github.com/repos/$REPO/actions/workflows/images.yml/runs?branch=main&per_page=60" \
-  | jq '.workflow_runs |= map(select(.event == "push" or
+  | jq '.workflow_runs |= map(select(.event == "push" or .event == "schedule" or
         (.event == "workflow_dispatch" and .triggering_actor.login == "github-actions[bot]")))') \
   || { echo "::warning::could not list main's images runs: no baseline"; exit 0; }
 for run in $(jq -r --arg me "${GITHUB_RUN_ID:-0}" '.workflow_runs[] | select((.id|tostring) != $me) | .id' <<<"$RUNS"); do

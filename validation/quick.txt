@@ -1,4 +1,4 @@
-# <suite> <workload>: what a pull request times; main and the label ci:full time every workload
+# <suite> <workload>: what a push and a pull request time; main's daily run and the label ci:full time every workload
 attention attention_decode_32x8x1024_bf16
 attention attention_decode_32x8x256_bf16
 attention attention_decode_32x8x4096_bf16
