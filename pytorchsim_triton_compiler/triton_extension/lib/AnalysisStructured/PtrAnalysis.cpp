@@ -2980,6 +2980,18 @@ LogicalResult PtrAnalysis::visitOperandRemAsWrap(Operation *op, Value lhs,
                              state.axes[wrapped].stride, opShape[wrapped]))
     return success();
 
+  // NOR DOES ONE THAT TURNS ONLY BETWEEN TILES: the axis takes n steps of s
+  // with s*n | K from a multiple of s*n, so the tile lies inside one run of K
+  // and only where it starts is wrapped.
+  if (auto k = getConstantIntValue(OpFoldResult(rhsState.scalar)),
+      s = getConstantIntValue(state.axes[wrapped].stride);
+      k && s && *s > 0 && *k % (*s * opShape[wrapped]) == 0 &&
+      dividesOFR(state.axes[wrapped].offset, *s * opShape[wrapped])) {
+    state.axes[wrapped].offset = remOFRs(state.axes[wrapped].offset,
+                                         rhsState.scalar, loc, builder);
+    return success();
+  }
+
   state.axes[wrapped].shape = rhsState.scalar;
   return success();
 }
@@ -3589,22 +3601,23 @@ LogicalResult PtrAnalysis::visitOperandDiv(Operation *divOp, Value lhs,
                       dividesOFR(lhsState.baseOffset, *k);
   for (auto &ax : lhsState.axes)
     offsetsExact &= exact(ax.offset);
-  // A TILE INSIDE ONE RUN OF K: one walking axis of n at stride s with s*n | K,
-  // the base a multiple of s*n and every axis offset 0, so `(base + i*s) / K`
-  // is base / K for every i -- the quotient stands still over the tile.
-  {
-    int walking = -1, count = 0;
-    for (auto [d, ax] : llvm::enumerate(lhsState.axes))
-      if (!hasConstZero(ax.stride))
-        walking = d, count++;
-    auto s = walking >= 0 ? getConstantIntValue(lhsState.axes[walking].stride) : std::nullopt;
-    auto n = walking >= 0 ? getConstantIntValue(lhsState.axes[walking].size) : std::nullopt;
-    bool offsetsZero = llvm::all_of(lhsState.axes, [](const auto &ax) { return hasConstZero(ax.offset); });
-    if (count == 1 && s && n && *s > 0 && *n > 1 && *k % (*s * *n) == 0 && offsetsZero &&
-        hasConstZero(lhsState.axes[walking].shape) && lhsState.split.empty() &&
-        !lhsState.stepOf(walking) && lhsState.baseOffset &&
-        dividesOFR(lhsState.baseOffset, *s * *n) && nonNegativeOFR(lhsState.baseOffset)) {
-      state = lhsState;
+  // A TILE INSIDE ONE RUN OF K: besides the axes that step in whole blocks of
+  // K, one of n at stride s with s*n | K, the base a multiple of s*n and every
+  // axis offset 0, so `(base + i*s) / K` is base / K for every i -- the
+  // quotient stands still along that axis.
+  if (lhsState.baseOffset && lhsState.split.empty() &&
+      llvm::all_of(lhsState.axes,
+                   [](const auto &ax) { return hasConstZero(ax.offset); }) &&
+      llvm::any_of(lhsState.axes,
+                   [](const auto &ax) { return !hasConstZero(ax.stride); })) {
+    PtrState scaled = lhsState;
+    int walking = scaleWholeBlockAxes(scaled, *k, builder);
+    auto s = walking >= 0 ? getConstantIntValue(scaled.axes[walking].stride) : std::nullopt;
+    auto n = walking >= 0 ? getConstantIntValue(scaled.axes[walking].size) : std::nullopt;
+    if (s && n && *s > 0 && *n > 1 && *k % (*s * *n) == 0 &&
+        hasConstZero(scaled.axes[walking].shape) && !scaled.stepOf(walking) &&
+        dividesOFR(scaled.baseOffset, *s * *n)) {
+      state = scaled;
       state.axes[walking].stride = builder.getIndexAttr(0);
       state.baseOffset = divideExactly(state.baseOffset, *k, divOp->getLoc(), builder);
       return success();
