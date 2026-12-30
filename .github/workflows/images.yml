@@ -25,7 +25,7 @@ on:
   push:
     branches: [develop, main]
   schedule:
-    - cron: "0 18 * * *"  # 03:00 in Korea; of main
+    - cron: "0 18 * * *"  # 03:00 in Korea; of main. It moves no shared tag: a push may land while it runs
   # A pull request labelled ci:<suite> times only the labelled suites; adding or removing one of those labels reruns it.
   # ci:qwen3_8b_ops times the qwen3_8b suite's ops alone (its layers left out), as a dispatch's suites input can.
   # ci:layer_moe_ops times the layer suite's MoE ops that Qwen3-8B does not have (dispatch, combine, router_post).
@@ -183,7 +183,7 @@ jobs:
         uses: ./.github/actions/stages
         with:
           arch: arm64
-          push_also: ${{ github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/heads/claude/') }}
+          push_also: ${{ !contains(fromJSON('["pull_request", "schedule"]'), github.event_name) && !startsWith(github.ref, 'refs/heads/claude/') }}
           token: ${{ secrets.GITHUB_TOKEN }}
           local_user: ${{ secrets.LOCAL_REGISTRY_USER }}
           local_password: ${{ secrets.LOCAL_REGISTRY_PASSWORD }}
@@ -212,7 +212,7 @@ jobs:
       - uses: ./.github/actions/stages
         with:
           arch: x64
-          push_also: ${{ github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/heads/claude/') }}
+          push_also: ${{ !contains(fromJSON('["pull_request", "schedule"]'), github.event_name) && !startsWith(github.ref, 'refs/heads/claude/') }}
           token: ${{ secrets.GITHUB_TOKEN }}
           local_user: ${{ secrets.LOCAL_REGISTRY_USER }}
           local_password: ${{ secrets.LOCAL_REGISTRY_PASSWORD }}
@@ -609,7 +609,8 @@ jobs:
   manifest:
     needs: [compiler, compiler-x64]
     if: >-
-      ${{ !cancelled() && github.event_name != 'pull_request' && needs.compiler.result == 'success' &&
+      ${{ !cancelled() && !contains(fromJSON('["pull_request", "schedule"]'), github.event_name) &&
+          needs.compiler.result == 'success' &&
           contains(fromJSON('["success", "skipped"]'), needs.compiler-x64.result) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15

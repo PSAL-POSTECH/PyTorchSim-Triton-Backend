@@ -3,7 +3,7 @@
 # OUT/<suite>/results.json (and that of each suite of NEWER it has: a suite main's runs have not timed yet has no
 # baseline), OUT/commit and OUT/error-targets.json. Leaves OUT empty when main has none yet, and never fails the job.
 # A push times the quick workloads alone, which is a baseline for a run of those (QUICK=true). Any other run needs one
-# of every workload, which is a run that has every suite: qwen3_8b has no quick workload.
+# of every workload, which is a run that has qwen3_8b: that suite has no quick workload.
 # Given SUITE, of the same run that suite's results alone.
 #   GH_TOKEN=... REPO=owner/name .github/validation_baseline.sh OUT [SUITE]
 set -uo pipefail
@@ -13,7 +13,7 @@ OUT=${1:?the directory to write}
 ONLY=${2:-}
 SUITES="gemm vector attention layer"
 NEWER="qwen3_8b resnet50 quant"
-[ "${QUICK:-}" = true ] || { SUITES="$SUITES $NEWER"; NEWER=""; }
+[ "${QUICK:-}" = true ] || { SUITES="$SUITES qwen3_8b"; NEWER="resnet50 quant"; }
 mkdir -p "$OUT"
 
 api() { curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$@"; }
