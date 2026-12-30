@@ -9,9 +9,10 @@ name: images
 # no image; a change to the dialect, the extension or the model rebuilds prebuilt from a pull of the toolchain and the
 # base, whose layers stay as they are; and a moved pin the images above it (~25 min).
 #
-# One job builds the five (.github/actions/stages): each job more waits for a runner of its own, and a node that did not
-# build an image pulls it back from the registry. The compiler image is pushed as <sha>-<arch>; its branch
-# tag for pushes only, not pull requests. It is also tagged <sha>-runtime, which PyTorchSim's CI pulls: its torch is the one PyTorchSim states (validation/pytorchsim/bundle.json), so there is nothing to take out of it.
+# One job builds the five (.github/actions/stages): each job more waits for a runner of its own, and a node that did
+# not build an image pulls it back from the registry. The compiler image is pushed as <sha>-<arch>; its branch tag for
+# pushes only, not pull requests. It is also tagged <sha>-runtime, which PyTorchSim's CI pulls: its torch is the one
+# PyTorchSim states (validation/pytorchsim/bundle.json), so there is nothing to take out of it.
 #
 # The stages are built natively on the med runner of each host architecture, by compiler (arm64 on aarch64, the Mac Studio
 # nodes) and compiler-x64 (x64 on x86_64), and pushed as <tag>-arm64 and <tag>-x64. The other jobs run on the build of
@@ -72,8 +73,10 @@ jobs:
   # What this run times, and the nodes it is timed on. The timing and the kernels run this commit's tree over the prebuilt
   # image (.github/in_image.py), so they wait for that image alone: not at all unless the commit changes what is compiled.
   # A job's node is settled when the job is made, and `needs` waits for every job it names: so this one watches for it.
+  # A dispatch on claude/* runs unreviewed code: this waits for the `probe` environment's approval, and they for this.
   ready:
     if: ${{ github.event.action != 'closed' && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["ci:full","ci:gemm","ci:vector","ci:attention","ci:layer","ci:qwen3_8b","ci:resnet50","ci:quant","ci:qwen3_8b_ops","ci:layer_moe_ops"]'), github.event.label.name)) }}
+    environment: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/claude/') && 'probe' || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     permissions: {contents: read, actions: read, packages: read}
@@ -165,7 +168,7 @@ jobs:
               *) echo "::error::no image: compiler and compiler-x64 ended as $built"; exit 1 ;;
             esac
           done
-          echo "arm64 $arm, x64 $x64; compiler and compiler-x64: $built"; echo "node=$node" | tee -a "$GITHUB_OUTPUT"
+          echo "arm64 $arm, x64 $x64; compiler and compiler-x64: $built"; echo "node=$node"
           jq -nc --arg n "$node" '["self-hosted", "slurm", "med", $n] + (if $n == "aarch64" then [] else ["glocal"] end)' |
             sed 's/^/runner=/' | tee -a "$GITHUB_OUTPUT"
 
@@ -194,7 +197,7 @@ jobs:
           local_user: ${{ secrets.LOCAL_REGISTRY_USER }}
           local_password: ${{ secrets.LOCAL_REGISTRY_PASSWORD }}
       # The layer reports' own checks (an incomplete workload is in no verdict; Qwen3-8B's layer against all its ops,
-      # --where), in the image they run in.
+      # --where), in the compiler image.
       - name: validation tests
         shell: bash
         run: |
