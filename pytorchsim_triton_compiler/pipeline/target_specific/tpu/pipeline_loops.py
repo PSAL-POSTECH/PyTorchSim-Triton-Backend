@@ -275,7 +275,7 @@ class _RotatingBuffer:
 
     def __init__(self, func, loads, count, loop, keep, number, first=None):
         from mlir.ir import InsertionPoint
-        inside, first = walk(loop), first or loop
+        inside, first = set(walk(loop)), first or loop
         behind = [o.operation for o in first.block.operations]
         behind = behind[behind.index(first):]
         for tile in loads.values():
@@ -296,11 +296,14 @@ class _RotatingBuffer:
             self.sets.append(own)
 
     def _add_views(self, value, inside):
-        """Each view of `value`, and of it, that no op of `inside` makes."""
+        """Each view of `value`, and of it, that no op of `inside` makes but one reads, itself or through another view.
+        One that only a trip taken out of the loop reads may start at a value computed in that trip."""
         for view in dict.fromkeys(op_of(u.owner) for u in value.uses):
             if len(view.results) == 1 and is_memref(view.results[0]) and view not in inside:
-                self.views.append(view)
+                at = len(self.views)
                 self._add_views(view.results[0], inside)
+                if len(self.views) > at or any(op_of(u.owner) in inside for u in view.results[0].uses):
+                    self.views.insert(at, view)
 
     def get_inits(self):
         return [own[v] for own in self.sets for v in self.carried]

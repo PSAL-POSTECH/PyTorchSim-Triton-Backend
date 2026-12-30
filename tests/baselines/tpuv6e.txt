@@ -20,6 +20,7 @@ PASS  tests/cases/mechanism/loops/loop_08_trip_from_program_id_tog.py 0.0078125
 PASS  tests/cases/mechanism/loops/loop_carried_max_bf16.py           1.14441e-05 9.53674e-07
 PASS  tests/cases/mechanism/loops/loop_carried_part_read_ahead.py    1.52588e-05 0
 PASS  tests/cases/mechanism/loops/loop_carried_tile_read_then_loaded_anew.py 0
+PASS  tests/cases/mechanism/loops/loop_dot_row_groups_pipelined.py 0
 PASS  tests/cases/mechanism/loops/loop_dot_tiles_pipelined.py 0.25
 PASS  tests/cases/mechanism/loops/loop_if_arm_reads_a_tile_made_before_it.py 0 0 0
 PASS  tests/cases/mechanism/loops/loop_if_puts_a_row_in_every_row_in_one_arm.py 0  [1 UNIFORM]
