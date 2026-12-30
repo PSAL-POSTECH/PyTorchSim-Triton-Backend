@@ -1031,15 +1031,6 @@ class Sched:
                 and all(p is not None and (p.name == "arith.constant" or p.name in UNDEFINED)
                         for p in (producer(v) for v in op.operands)))
 
-    def constant_readers(self, op, users, ops):
-        """Of the ops `users` that read `op`, those whose instruction takes it from registers, when it is a vector
-        constant: all of them, but for one value in every element only those that choose between two values -- the
-        arithmetic has forms that take a scalar."""
-        if op.name != "arith.constant" or not self.vec(op.results[0].type):
-            return []
-        one = getattr(op.attributes["value"], "is_splat", False)
-        return [u for u in users if not one or ops[u].name == "arith.select"]
-
     def group_regs(self, regs):
         """The registers a value of `regs` registers holds in the allocator: its register group (the smallest
         power of two that holds it, at most the machine's widest group); wider than that, whole widest groups."""
@@ -2331,7 +2322,7 @@ class Sched:
             return max([ceil(a / self.rates(unit)[k]) for k, a in stp["use"].items() if a] + [0])
         m = {k: [None] * n for k in ("kind", "region", "preds", "reads", "noinst", "cls",
                                      "mops", "lat", "role", "asyn", "async_lat", "push_delay", "holds", "room",
-                                     "ahead", "boundary", "completes", "cells", "life", "settles", "regs_as_operand", "stands",
+                                     "ahead", "boundary", "completes", "cells", "life", "settles",
                                      "producer", "amt", "regs", "escapes", "vt", "load", "store", "mask", "vector",
                                      "result", "assoc")}
         for i, o in enumerate(ops):
@@ -2375,8 +2366,6 @@ class Sched:
             m["producer"][i] = f["producer_of"].get(i)
             m["amt"][i] = [tuple(a) for a in amt.get(i, ())]
             m["regs"][i], m["escapes"][i] = f["regs"][i], f["escapes"][i]
-            m["stands"][i] = self.constant_readers(o, f["users"][i], ops)
-            m["regs_as_operand"][i] = (self.group_regs(self.vec(o.results[0].type)[1]) if m["stands"][i] else 0)
             m["vector"][i] = bool(fields["vt"]) or f["regs"][i] > 0 or stp is not None
             for k_, v_ in fields.items():
                 m[k_][i] = v_
@@ -2387,7 +2376,7 @@ class Sched:
                  mem=self.vmem, vset_cycles=self.vset_cycles, mem_issue=self.issue.get("mem_issue"),
                  store_buffer=self.issue.get("store_buffer"),
                  on_demand={u_ for u_, d_ in UNITS.items() if d_["ordering"] == "on_demand"},
-                 registers=int(self.core["vector_registers"]), widest_group=self.max_group)
+                 registers=int(self.core["vector_registers"]))
         return m
 
     def queue_first_loads(self, ops, m, b, sets):
