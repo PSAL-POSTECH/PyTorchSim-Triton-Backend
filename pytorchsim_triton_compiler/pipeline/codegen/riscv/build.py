@@ -46,9 +46,9 @@ def _refuse_overlap(elf, t, stage):
 
 def _verify_scratchpad_budget(ctx, elf, stage, tag):
     """The ELF's .spad bytes per lane without its scratchpad arguments, which the graph's budget counts, held to the
-    kernel's own (Subtarget.spad_budget, the double-buffer budget), and with them to the lane's scratchpad.
+    kernel's own (Subtarget.spad_budget), and with them to the lane's scratchpad.
     (what every dispatch of its TOG states, the arguments' bytes)."""
-    t = machine.subtarget()
+    t = ctx.subtarget
     spad_size, spad_budget = machine.SPAD_SIZE, t.spad_budget
     from . import reserve_scratchpad
     usage = lane_moves.section_size(elf, reserve_scratchpad.SCRATCHPAD_SECTION)

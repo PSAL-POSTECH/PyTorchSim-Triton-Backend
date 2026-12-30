@@ -95,7 +95,7 @@ def step(ctx):
     toolchain.ensure_bindings()
 
     pass_dir = pass_dir_for(ctx, LAYER_DIR)
-    subtarget = machine.subtarget()
+    subtarget = ctx.subtarget
     try:
         stage = target(subtarget)
     except PassGateError as e:

@@ -113,6 +113,13 @@ class Subtarget:
         other is read). The compiler refuses a kernel over it; the front end sizes blocks to it."""
         return self.spad_size // self.spad_buffers
 
+    def for_one_program(self):
+        """This machine as the one program of a launch finds it: no other loads beside it, so of each buffer there is
+        one copy and the scratchpad is all its own."""
+        alone = copy.copy(self)
+        alone.spad_buffers = 1
+        return alone
+
     @property
     def resident_lane_bytes(self):
         """The bytes of a lane's scratchpad a graph may keep a buffer in across its kernels: the
