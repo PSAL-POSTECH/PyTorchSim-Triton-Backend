@@ -25,6 +25,10 @@ def _store(reg):
     return f"SD $x12, {reg}, 0 :: (store (s64) into %ir.p)"
 
 
+def _load(reg):
+    return f"renamable $v8 = VL1RE32_V {reg} :: (load (<vscale x 1 x s64>) from %ir.q, align 4)"
+
+
 def _rewritten(*blocks):
     """The instructions of each of `blocks`, bb.1 and on, once the function of them is rewritten: each goes on to the
     next or to what it names."""
@@ -81,6 +85,61 @@ def a_register_written_twice_is_no_address():
     loop = [_store("%5"), "%5:gprnox0 = ADDI %5, 64", "BNE %5, $x10, %bb.2"]
     before, out = _rewritten([*_global("%1", "@a"), "%5:gprnox0 = ADDI %1, 0"], loop)
     return out == loop and len(before) == 3
+
+
+def _loaded(block, **value):
+    """Where each load of `block` reads, by its LUIs, ADDs, ADDIs and COPYs; `value`: what the registers hold before."""
+    value, out = {f"%{r[1:]}" if r[0] == "v" else f"${r}": n for r, n in value.items()}, []
+    for i in block:
+        if m := re.match(r"(%\w+):gpr\w* = LUI (\d+)$", i):
+            value[m[1]] = (int(m[2]) << 12) - (int(m[2]) >> 19 << 32)
+        elif m := re.match(r"(%\w+):gpr\w* = COPY (\S+)$", i):
+            value[m[1]] = value.get(m[2])
+        elif m := re.match(r"(%\w+):gpr\w* = ADDI? (%\w+), (%\w+|-?\d+)$", i):
+            of = [value.get(x) if x[0] == "%" else int(x) for x in m.group(2, 3)]
+            value[m[1]] = None if None in of else sum(of)
+        elif m := re.search(r"VL1RE32_V (%\w+) ", i):
+            out.append(value.get(m[1]))
+    return out
+
+
+def what_a_loop_loads_from_a_buffer_it_passes_on_is_made_at_each_load():
+    """Breaks if an address made of a register, which a loop writes at its end, stays in a register from the first load
+    there to the last: an unrolled body has more of them than the core has registers."""
+    near, far = range(32, 32 * 20, 32), range(4096, 4096 + 32 * 20, 32)
+    made = [*(f"%{100 + b}:gpr = ADDI %5, {b}" for b in near), "%6:gpr = LUI 1", "%7:gpr = ADD %5, %6",
+            *(f"%{100 + b}:gpr = ADDI %7, {b - 4096}" for b in far if b > 4096)]
+    reads = [f"%{100 + b}" for b in (*near, *far) if b != 4096]
+    loop = [*made, *map(_load, reads), *_work(40), *map(_load, reads), "%5:gpr = COPY %8", "BNE %9, $x10, %bb.2"]
+    _, out = _rewritten(["%5:gpr = COPY $x11", "%8:gpr = COPY $x12", "%9:gpr = COPY $x13"], loop)
+    first = {m[1]: k for k, i in reversed(list(enumerate(out))) if (m := re.match(r"(%\d+):gpr", i))}
+    last = {r: k for k, i in enumerate(out) for r in re.findall(r"%\d+\b", i)}
+    alive = max(sum(first[r] < k <= last[r] for r in first) for k in range(len(out)))
+    return _loaded(out, v5=0) == [b for b in (*near, *far) if b != 4096] * 2 and alive < 31 < len(reads)
+
+
+def an_address_ends_with_the_register_it_is_made_of():
+    """Breaks if an address is made again from a register that has been written since."""
+    [out] = _rewritten(["%5:gpr = COPY $x11", "%8:gpr = COPY $x12", "%2:gpr = ADDI %5, 64", _load("%2"),
+                        "%5:gpr = COPY %8", _load("%2"), "%3:gpr = ADDI %5, 64", _load("%3")])
+    return _loaded(out, x11=0, x12=8192) == [64, 64, 8256]
+
+
+def an_address_whose_base_no_lui_makes_stays():
+    """Breaks if an address 2 GB from its register is made again: a LUI's 32 bits are signed."""
+    [out] = _rewritten(["%5:gpr = COPY $x11", "%6:gpr = LUI 524287", "%7:gpr = ADD %5, %6", "%3:gpr = ADDI %7, 2047",
+                        "%2:gpr = ADDI %3, 2047", _load("%2")])
+    return _loaded(out, x11=0) == [(524287 << 12) + 4094]
+
+
+def a_length_is_no_address():
+    """Breaks if each instruction that reads a length gets a register of its own for it: llc sets a length once for the
+    instructions that read one register."""
+    add = "renamable $v9 = PseudoVADD_VV_M1 undef renamable $v9, renamable $v8, renamable $v8, %2, 5 /* e32 */, 3"
+    store = "PseudoVSE32_V_M1 renamable $v9, %6, %2, 5 /* e32 */ :: (store unknown-size into %ir.p, align 4)"
+    [out] = _rewritten(["%5:gpr = COPY $x11", "%6:gpr = COPY $x12", "%2:gprnox0 = ADDI %5, -1", _load("%6"), add,
+                        store])
+    return "%2:gprnox0 = ADDI %5, -1" in out and out.count(add) == out.count(store) == 1
 
 
 def an_argument_is_no_address():
