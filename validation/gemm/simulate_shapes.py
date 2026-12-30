@@ -38,13 +38,11 @@ DRIVER = os.path.join(REPO, "tests", "pytorchsim-compile")
 TARGET = suite_target.NAME
 RAN_ON = ("target", "accel", "model", "togsim_config")
 
-#: The ELF and its manifest, without the TOG: togcheck records a TOG with the records of a Spike run, so whether one
-#: runs is the manifest's to say. Then the TOG and its timing alone, or, for a kernel with runtime attributes, the TOG,
-#: Spike (whose records togcheck and TOGSim read) and timing.
-BINARY = ("codegen", ["--to", "codegen"])
-STEPS = (("tog", ["--from", "codegen", "--to", "codegen", "--tog"]),
-         ("timing", ["--from", "timing", "--to", "timing", "--timing"]))
-SPIKE_THEN_TIMING = (("timing", ["--from", "codegen", "--to", "timing", "--timing"]),)
+#: The ELF, its manifest and the TOG. Then its timing alone, or, for a kernel the manifest says has runtime attributes,
+#: Spike (whose records togcheck and TOGSim read), the togcheck that waited for them and timing.
+COMPILE = ("compile", ["--to", "codegen", "--tog"])
+TIMING = ("timing", ["--from", "timing", "--to", "timing", "--timing"])
+SPIKE_THEN_TIMING = ("timing", ["--from", "qemu", "--to", "timing", "--timing"])
 BUNDLE = os.path.join(os.path.dirname(HERE), "pytorchsim")
 #: Kept per kernel in OUT/ir/<workload>/<dir>/ for the error loop's diagnosis.
 IR_KEPT = ("2-target-independent.mlir", "togsim.json")
@@ -202,25 +200,21 @@ def has_runtime_attributes(wd):
 
 
 def simulate_kernel(spec, wd, fh, timeout, env, machine=None, reuse=None):
-    """One kernel's binary, then its TOG and timing, Spike between them only for a kernel with runtime attributes;
+    """One kernel compiled with its TOG, then its timing, Spike between them only for a kernel with runtime attributes;
     (the step that failed or None, its exit code, whether Spike ran, its timing key, the `reuse` entry its timing
     was taken from)."""
     base = [sys.executable, DRIVER, spec, "--workdir", wd, "--breakdown"]
     shutil.rmtree(wd, ignore_errors=True)
-    failed, rc = _steps(base, (BINARY,), fh, timeout, env)
+    failed, rc = _steps(base, (COMPILE,), fh, timeout, env)
     if rc != 0:
         return failed, rc, False, None, None
     if has_runtime_attributes(wd):
-        return _steps(base, SPIKE_THEN_TIMING, fh, timeout, env) + (True, None, None)
-    tog, timing = STEPS
-    failed, rc = _steps(base, (tog,), fh, timeout, env)
-    if rc != 0:
-        return failed, rc, False, None, None
+        return _steps(base, (SPIKE_THEN_TIMING,), fh, timeout, env) + (True, None, None)
     key = timing_key(wd, machine) if machine is not None else None
     if key in (reuse or {}):
         fh.write(f"[simulate_shapes] timing key {key[:16]} is an earlier run's: its cycles, not timed again\n")
         return None, 0, False, key, reuse[key]
-    return _steps(base, (timing,), fh, timeout, env) + (False, key, None)
+    return _steps(base, (TIMING,), fh, timeout, env) + (False, key, None)
 
 
 def _steps(base, steps, fh, timeout, env):
@@ -317,7 +311,7 @@ def simulate_shape(shape, work, logs, timeout, machine, keys=KEYS, reuse=None, o
     got.update(rc=0, failed_step=None, workdir=os.path.join(work, kernel),
                log=os.path.relpath(log, os.path.dirname(logs)), kernels=[])
     t0 = time.monotonic()
-    step = "codegen"
+    step = COMPILE[0]
 
     def start(launch):
         """Once's (outcome, owner, mine) of a launch, and where it is mine its log's text, both from `pool`."""

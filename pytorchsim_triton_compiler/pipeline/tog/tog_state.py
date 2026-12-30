@@ -4,6 +4,12 @@ records and the originals the dead code elimination erases."""
 from ...support.ir_utils import producer
 
 
+def _said(value):
+    """What `value` is, for a refusal: its op's name and its type. str() of an op numbers its whole function."""
+    op = producer(value)
+    return f"{op.name} of {value.type}" if op else str(value)
+
+
 class BufferIds:
 
     def __init__(self):
@@ -16,7 +22,7 @@ class BufferIds:
             return -1
         if name not in self._ids:
             self._ids[name] = len(self._ids)
-            self._labels.append(name if isinstance(name, str) else str(producer(name) or name).splitlines()[0][:120])
+            self._labels.append(name if isinstance(name, str) else _said(name))
         return self._ids[name]
 
     def labels(self):

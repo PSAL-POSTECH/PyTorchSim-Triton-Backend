@@ -88,9 +88,10 @@ def _get_loads_of_this_copy(op, dst):
     while name_of(func) != "func.func":
         func = func.parent
     ops = [op_of(x).operation for x in walk(func)]
+    place = {o: k for k, o in enumerate(ops)}
 
     def order(o):
-        return next(k for k, x in enumerate(ops) if x == o.operation)
+        return place[o.operation]
     at = order(op)
     writes = sorted(order(o) for o, u in uses if writes_through_this_operand(o, u))
     upto = next((k for k in writes if k > at), len(ops))
