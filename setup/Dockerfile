@@ -1,20 +1,24 @@
 # syntax=docker/dockerfile:1.7
-# Five stages, each FROM the one before, each a step list of setup/toolchain.sh:
+# Six stages, each a step list of setup/toolchain.sh; each is FROM the one before but toolchain (FROM triton) and
+# prebuilt (FROM base, with what it builds in the toolchain):
 #   system     FROM the Coprocessor environment image (QEMU, gem5, RISC-V toolchain):
 #              the distribution layer (setup/system.sh)
 #   triton     LLVM 23 downloaded, triton v3.8.0 built -- tagged by setup/triton_tag.sh, built once per pin
+#   base       the triton image less what only builds, and PyTorchSim's torch, in five layers -- tagged by
+#              setup/base_tag.sh
 #   toolchain  TOGSim, the third_party/TOGSim submodule (setup/togsim.sh) -- tagged by setup/toolchain_tag.sh
-#   prebuilt   the accelerator model, the dialect and the extension built, PyTorchSim's torch installed, then the
-#              toolchain less what only builds them, in a few layers -- tagged by setup/prebuilt_tag.sh
+#   prebuilt   the base with TOGSim, the accelerator model, the dialect and the extension -- tagged by
+#              setup/prebuilt_tag.sh
 #   compiler   the compiler's checkout over the prebuilt image; doctor + smoke -- every push. It is also what
 #              PyTorchSim's CI pulls (<sha>-runtime): its torch is the one PyTorchSim states.
 # Locally: docker build -f setup/Dockerfile --target compiler \
 #            --build-arg COPROCESSOR_ENV_IMAGE=$(. setup/versions.env; echo $COPROCESSOR_ENV_IMAGE) .
-# CI (.github/workflows/images.yml) passes TRITON_IMAGE / TOOLCHAIN_IMAGE / PREBUILT_IMAGE to start above a stage
-# in the registry; COPROCESSOR_ENV_IMAGE=scratch then, since FROM may not be blank and `system` is never built.
+# CI (.github/workflows/images.yml) passes TRITON_IMAGE / BASE_IMAGE / TOOLCHAIN_IMAGE / PREBUILT_IMAGE to start above
+# a stage in the registry; COPROCESSOR_ENV_IMAGE=scratch then, since FROM may not be blank and `system` is never built.
 ARG COPROCESSOR_ENV_IMAGE=scratch
 ARG SYSTEM_IMAGE=system
 ARG TRITON_IMAGE=triton
+ARG BASE_IMAGE=base
 ARG TOOLCHAIN_IMAGE=toolchain
 ARG PREBUILT_IMAGE=prebuilt
 
@@ -39,6 +43,50 @@ COPY setup/versions.env setup/toolchain.sh setup/triton.sh /workspace/pytorchsim
 
 RUN /workspace/pytorchsim-triton-compiler/setup/toolchain.sh -j ${JOBS} llvm triton
 
+# ================================================================= base ======
+# What of the triton image the compiler runs on, and PyTorchSim's torch: 1 GB that a new TOGSim, model or dialect leaves
+# as it is, so none of it is pushed or pulled again with them.
+#
+# Deleted here, then copied up FROM scratch, so the deleted bytes are in no layer at all:
+#   LLVM 23's install but llc, opt, mlir-translate (toolchain.py's LLVM_BIN) and its python_packages
+#     (the MLIR bindings); lib, include, src, share are what the dialect and the extension build against
+#   the LLVM 22 (clang) the Coprocessor environment carries beside its RISC-V GCC, which is the one
+#     the route calls (toolchain.py's RISCV_*)
+#   libtriton.so's debug info (TritonRelBuildWithAsserts, setup/triton.sh)
+#   what built the images: build-tools, nlohmann-json, triton's .git, conan's packages, pip's cache
+# torch: the smoke cases take their reference values from it, and PyTorchSim runs on it.
+FROM ${TRITON_IMAGE} AS base-tree
+COPY setup/versions.env setup/toolchain.sh /workspace/pytorchsim-triton-compiler/setup/
+COPY validation/pytorchsim/bundle.json /workspace/pytorchsim-triton-compiler/validation/pytorchsim/bundle.json
+RUN /workspace/pytorchsim-triton-compiler/setup/toolchain.sh torch && rm -rf /workspace/pytorchsim-triton-compiler
+RUN I=/opt/pytorchsim/llvm-project/build/install && R=/opt/coprocessor-env/riscv && \
+    find "$I/bin" -mindepth 1 -maxdepth 1 ! -name llc ! -name opt ! -name mlir-translate -exec rm -rf {} + && \
+    rm -rf "$I/lib" "$I/include" "$I/src" "$I/share" && \
+    find "$R/bin" -mindepth 1 -maxdepth 1 \( ! -name 'riscv64-unknown-elf-*' -o -name 'riscv64-unknown-elf-clang*' \) \
+        -exec rm -rf {} + && \
+    rm -rf "$R"/lib/libclang.so* "$R"/lib/libLTO.so* "$R"/lib/libRemarks.so* "$R/lib/LLVMgold.so" \
+           "$R/lib/clang" "$R/lib/cmake" "$R/lib/libear" "$R/lib/libscanbuild" && \
+    strip --strip-debug /opt/pytorchsim/triton-src/build/libtriton.so && \
+    rm -rf /opt/pytorchsim/build-tools /opt/pytorchsim/nlohmann-json /opt/pytorchsim/triton-src/.git /root/.conan /root/.cache
+
+# The tree less its four big directories, which go up as layers of their own: no blob is most of the image,
+# and the five download side by side.
+FROM base-tree AS base-rest
+RUN rm -rf /opt/coprocessor-env /opt/pytorchsim/llvm-project /opt/pytorchsim/triton-src /usr/local/lib/python3.11/dist-packages/torch
+
+FROM scratch AS base
+COPY --from=base-rest / /
+COPY --from=base-tree /usr/local/lib/python3.11/dist-packages/torch /usr/local/lib/python3.11/dist-packages/torch
+COPY --from=base-tree /opt/coprocessor-env /opt/coprocessor-env
+COPY --from=base-tree /opt/pytorchsim/llvm-project /opt/pytorchsim/llvm-project
+COPY --from=base-tree /opt/pytorchsim/triton-src /opt/pytorchsim/triton-src
+# The triton image's config, which a copy of its tree does not carry.
+ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    COPROCESSOR_ENV_ROOT=/opt/coprocessor-env \
+    DEBIAN_FRONTEND=noninteractive
+WORKDIR /workspace
+CMD ["/bin/bash"]
+
 # ============================================================ toolchain ======
 FROM ${TRITON_IMAGE} AS toolchain
 
@@ -56,9 +104,7 @@ RUN /workspace/pytorchsim-triton-compiler/setup/togsim.sh -j ${JOBS}
 # What the compiler builds and does not change per push: the accelerator model, the pytorchsim dialect and the
 # extension, from only what toolchain.sh's vcix, dialect and ext steps read (setup/prebuilt_tag.sh hashes the same
 # list). Their builds are outside the checkout; ext links two names in triton-src into it, which the compiler
-# stage's copy fills. The vcix step imports the package for target.models(), hence its files. The torch
-# step installs the torch PyTorchSim's bundle names (validation/pytorchsim/bundle.json), here and not in the
-# system layer, so a torch PyTorchSim moves rebuilds this image alone.
+# stage's copy fills. The vcix step imports the package for target.models(), hence its files.
 FROM ${TOOLCHAIN_IMAGE} AS prebuilt-build
 
 ARG JOBS=24
@@ -91,46 +137,15 @@ COPY pytorchsim_triton_compiler/triton_extension/include \
      /workspace/pytorchsim-triton-compiler/pytorchsim_triton_compiler/triton_extension/include
 COPY pytorchsim_triton_compiler/triton_extension/lib \
      /workspace/pytorchsim-triton-compiler/pytorchsim_triton_compiler/triton_extension/lib
-COPY validation/pytorchsim/bundle.json /workspace/pytorchsim-triton-compiler/validation/pytorchsim/bundle.json
-RUN /workspace/pytorchsim-triton-compiler/setup/toolchain.sh -j ${JOBS} vcix dialect ext torch && \
-    rm -rf /workspace/pytorchsim-triton-compiler/pytorchsim_triton_compiler /workspace/pytorchsim-triton-compiler/validation
+RUN /workspace/pytorchsim-triton-compiler/setup/toolchain.sh -j ${JOBS} vcix dialect ext && \
+    mkdir /built && cd / && cp -a --parents workspace/pytorchsim-triton-compiler/third_party \
+        opt/pytorchsim/coprocessor-build opt/pytorchsim/pytorchsim-dialect-build opt/pytorchsim/pytorchsim-triton-ext-build \
+        opt/pytorchsim/triton-src/python/triton/backends/pytorchsim \
+        opt/pytorchsim/triton-src/python/triton/language/extra/pytorchsim /built
 
-# Deleted here, then copied up FROM scratch, so the deleted bytes are in no layer at all:
-#   LLVM 23's install but llc, opt, mlir-translate (toolchain.py's LLVM_BIN) and its python_packages
-#     (the MLIR bindings); lib, include, src, share are what the dialect and the extension build against
-#   the LLVM 22 (clang) the Coprocessor environment carries beside its RISC-V GCC, which is the one
-#     the route calls (toolchain.py's RISCV_*)
-#   libtriton.so's debug info (TritonRelBuildWithAsserts, setup/triton.sh)
-#   what built the images: build-tools, nlohmann-json, triton's .git, conan's packages, pip's cache
-# torch stays: the smoke cases take their reference values from it, and PyTorchSim runs on it.
-FROM prebuilt-build AS prebuilt-tree
-RUN I=/opt/pytorchsim/llvm-project/build/install && R=/opt/coprocessor-env/riscv && \
-    find "$I/bin" -mindepth 1 -maxdepth 1 ! -name llc ! -name opt ! -name mlir-translate -exec rm -rf {} + && \
-    rm -rf "$I/lib" "$I/include" "$I/src" "$I/share" && \
-    find "$R/bin" -mindepth 1 -maxdepth 1 \( ! -name 'riscv64-unknown-elf-*' -o -name 'riscv64-unknown-elf-clang*' \) \
-        -exec rm -rf {} + && \
-    rm -rf "$R"/lib/libclang.so* "$R"/lib/libLTO.so* "$R"/lib/libRemarks.so* "$R/lib/LLVMgold.so" \
-           "$R/lib/clang" "$R/lib/cmake" "$R/lib/libear" "$R/lib/libscanbuild" && \
-    strip --strip-debug /opt/pytorchsim/triton-src/build/libtriton.so && \
-    rm -rf /opt/pytorchsim/build-tools /opt/pytorchsim/nlohmann-json /opt/pytorchsim/triton-src/.git /root/.conan /root/.cache
-
-# The tree less its four big directories, which go up as layers of their own: no blob is most of the image,
-# and the five download side by side.
-FROM prebuilt-tree AS prebuilt-rest
-RUN rm -rf /opt/coprocessor-env /opt/pytorchsim/llvm-project /opt/pytorchsim/triton-src /usr/local/lib/python3.11/dist-packages/torch
-
-FROM scratch AS prebuilt
-COPY --from=prebuilt-rest / /
-COPY --from=prebuilt-tree /usr/local/lib/python3.11/dist-packages/torch /usr/local/lib/python3.11/dist-packages/torch
-COPY --from=prebuilt-tree /opt/coprocessor-env /opt/coprocessor-env
-COPY --from=prebuilt-tree /opt/pytorchsim/llvm-project /opt/pytorchsim/llvm-project
-COPY --from=prebuilt-tree /opt/pytorchsim/triton-src /opt/pytorchsim/triton-src
-# The toolchain image's config, which a copy of its tree does not carry.
-ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    COPROCESSOR_ENV_ROOT=/opt/coprocessor-env \
-    DEBIAN_FRONTEND=noninteractive
-WORKDIR /workspace
-CMD ["/bin/bash"]
+# Over the base, only what the toolchain stage and the one above built, and the two links ext makes in triton-src.
+FROM ${BASE_IMAGE} AS prebuilt
+COPY --from=prebuilt-build /built/ /
 
 # ============================================================= compiler ======
 FROM ${PREBUILT_IMAGE} AS compiler

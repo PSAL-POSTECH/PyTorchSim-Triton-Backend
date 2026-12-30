@@ -1,6 +1,6 @@
 name: stages
 description: >
-  setup/Dockerfile's four images for one architecture, one after another on this node: each is skipped when its tag is
+  setup/Dockerfile's five images for one architecture, one after another on this node: each is skipped when its tag is
   in the registry, and one built here is what the next is built from, with no pull. The workflow's env names the images.
 inputs:
   arch:      {description: "the tags' suffix, x64 or arm64: the runner's own architecture", required: true}
@@ -8,6 +8,7 @@ inputs:
   token:     {description: "GITHUB_TOKEN", required: true}
 outputs:
   triton:    {description: "the triton image's tag, without the architecture", value: "${{ steps.tag.outputs.triton }}"}
+  base:      {description: "the base image's", value: "${{ steps.tag.outputs.base }}"}
   toolchain: {description: "the toolchain image's", value: "${{ steps.tag.outputs.toolchain }}"}
   prebuilt:  {description: "the prebuilt image's", value: "${{ steps.tag.outputs.prebuilt }}"}
 runs:
@@ -20,6 +21,7 @@ runs:
         . setup/versions.env
         { echo "env_image=$COPROCESSOR_ENV_IMAGE"
           echo "triton=$(setup/triton_tag.sh)"
+          echo "base=$(setup/base_tag.sh)"
           echo "toolchain=$(setup/toolchain_tag.sh)"
           echo "prebuilt=$(setup/prebuilt_tag.sh)"
           echo "ref=$(printf %s '${{ github.ref_name }}' | tr '/' '-')"
@@ -31,6 +33,14 @@ runs:
         also_tag: latest-${{ inputs.arch }}
         target: triton
         build_args: --build-arg COPROCESSOR_ENV_IMAGE=${{ steps.tag.outputs.env_image }} --build-arg JOBS=${{ env.JOBS }}
+        token: ${{ inputs.token }}
+    - uses: ./.github/actions/image
+      with:
+        image: ${{ env.BASE }}
+        tag: ${{ steps.tag.outputs.base }}-${{ inputs.arch }}
+        also_tag: latest-${{ inputs.arch }}
+        target: base
+        build_args: --build-arg TRITON_IMAGE=${{ env.TRITON }}:${{ steps.tag.outputs.triton }}-${{ inputs.arch }}
         token: ${{ inputs.token }}
     - uses: ./.github/actions/image
       with:
@@ -46,7 +56,7 @@ runs:
         tag: ${{ steps.tag.outputs.prebuilt }}-${{ inputs.arch }}
         also_tag: latest-${{ inputs.arch }}
         target: prebuilt
-        build_args: --build-arg TOOLCHAIN_IMAGE=${{ env.TOOLCHAIN }}:${{ steps.tag.outputs.toolchain }}-${{ inputs.arch }} --build-arg JOBS=${{ env.JOBS }}
+        build_args: --build-arg TOOLCHAIN_IMAGE=${{ env.TOOLCHAIN }}:${{ steps.tag.outputs.toolchain }}-${{ inputs.arch }} --build-arg BASE_IMAGE=${{ env.BASE }}:${{ steps.tag.outputs.base }}-${{ inputs.arch }} --build-arg JOBS=${{ env.JOBS }}
         token: ${{ inputs.token }}
     - uses: ./.github/actions/image
       with:
