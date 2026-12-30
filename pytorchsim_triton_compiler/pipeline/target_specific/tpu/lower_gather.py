@@ -128,8 +128,8 @@ def _lower_gather(group, lanes, vlen, cap, queue=None):
     pop, each pop into its destination's rows -- lane l of row r takes lane index[l, r] of source row
     r, as the v6e's vset.pattern + a vperm per register. When the next loop reads the destinations a
     register group of rows a trip (_consumer_rows), the pushes go a trip's rows at a time before it
-    and each trip pops its own rows, as the v6e pops a vperm where its value is used. The pushes before
-    a pop are one tile, its result a slot an element pushed: when every push does not fit `cap` (the
+    and each trip pops its own rows, as the v6e pops a vperm where its value is used. Each push is a tile
+    of its own, its result a slot an element pushed: when the pushes do not all fit `cap` (the
     output queue's slots, OUTPUT_KEY), they go in batches of at most `cap` elements, each popped
     before the next is pushed, and no consumer pops them. An axis longer than the lanes is refused: an
     index along it may name an element of another row."""
@@ -183,7 +183,7 @@ def _lower_gather(group, lanes, vlen, cap, queue=None):
                 v = transfer_read(wide, src_bank, [const_index(0), const_index(at)], zero_of(elt), True)
                 for h in range(crossings_of(bits)[0]):
                     XluPushOp(crossing_words(bitcast(v, word_vector(wide)) if v.type != word_vector(wide)
-                                             else v, bits)[h], rvl, "permute")
+                                             else v, bits)[h], rvl, "permute", last=True)
 
         def pop(at, n):
             rvl = const(i64, a64(n))

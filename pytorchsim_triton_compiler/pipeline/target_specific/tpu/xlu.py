@@ -29,8 +29,8 @@ def xlu_fold_type():
 QUEUE_KEY = "tpu_xlu_input_entries"
 
 # The slots of the unit's output queue. A tile's result (examples/tpu/xlu.hpp slots()) is a slot an element pushed
-# for a move or a fold, a slot a lane for an exchange; one larger than the queue faults, so the lowerings cut a
-# move's or a fold's pushes into tiles of at most this many elements.
+# for a move or a fold, a slot a lane for an exchange; one larger than the queue faults, so the lowerings have at
+# most this many elements of a move or a fold pushed and not popped.
 OUTPUT_KEY = "tpu_xlu_output_entries"
 
 # The XLUs the machine has, which a push and a pop name.
@@ -214,6 +214,20 @@ MAPPED = -1
 def round_rows(r):
     """(source row, destination row) of a permute round of either form."""
     return (r[1], r[2]) if r[0] == MAPPED else (r[0], r[3])
+
+
+def in_words(rounds, each):
+    """A permute's `rounds` as rounds of the 32-bit words `each` elements make, a word's elements next to each other in a
+    lane: None where some word's do not cross together, from one word of a lane to one of a lane."""
+    of = {}
+    for r in rounds:
+        at, to = round_rows(r)
+        lanes = (r[3:],) if r[0] == MAPPED else (r[1:3], r[4:])
+        of.setdefault((to // each, at // each, r[0] == MAPPED, lanes), []).append((at % each, to % each))
+    if any(sorted(got) != [(k, k) for k in range(each)] for got in of.values()):
+        return None
+    return [(MAPPED, at, to) + lanes[0] if mapped else (at,) + lanes[0] + (to,) + lanes[1]
+            for to, at, mapped, lanes in of]
 
 
 def lane_runs(src_of):
