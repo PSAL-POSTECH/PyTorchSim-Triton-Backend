@@ -1,5 +1,6 @@
 #include "PyTorchSim-c/Dialects.h"
 #include "PyTorchSim/AllocatedMir.h"
+#include "PyTorchSim/CleanBlock.h"
 #include "PyTorchSim/Intervals.h"
 #include "PyTorchSim/LinearLayouts.h"
 #include "PyTorchSim/OpLists.h"
@@ -16,6 +17,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
@@ -40,6 +42,25 @@ static nb::list listed(const std::vector<mlir::Operation *> &ops) {
   return out;
 }
 
+/// The questions of CleanBlock.h put to `asked`, an object with a method for each.
+static pytorchsim::CleanQuery cleanQuery(nb::object asked) {
+  pytorchsim::CleanQuery query;
+  query.facts = [=](mlir::Operation *op) {
+    pytorchsim::OpFacts f;
+    std::tie(f.value, f.merges, f.reads, f.writes, f.writesArguments, f.view, f.rank, f.whole) =
+        nb::cast<std::tuple<bool, bool, std::vector<int>, std::optional<std::vector<int>>, bool, int, int, bool>>(
+            asked.attr("facts")(wrap(op)));
+    return f;
+  };
+  query.buffers = [=](mlir::Value v) {
+    auto [numbers, global] = nb::cast<std::pair<std::vector<int>, bool>>(asked.attr("buffers")(wrap(v)));
+    return pytorchsim::Buffers{std::move(numbers), global};
+  };
+  query.writtenUnder = [=](mlir::Operation *op) {
+    return nb::cast<std::optional<std::vector<int>>>(asked.attr("written_under")(wrap(op)));
+  };
+  return query;
+}
 
 NB_MODULE(_pytorchsim_ext, m) {
   m.doc() = "the pytorchsim, pytorchsim_extern and togsim dialects and every target's, "
@@ -250,8 +271,8 @@ NB_MODULE(_pytorchsim_ext, m) {
         return forms;
       },
       nb::arg("ops"),
-      "Per op a number, the same for ops alike: name, attributes, operand and result types, and the names of the ops that "
-      "make the operands. An op with regions is like no other.");
+      "Per op a number, the same for ops alike: name, attributes, operand and result types, the names of the ops that "
+      "make the operands, and which operands are one value. An op with regions is like no other.");
   m.def(
       "positions",
       [](const std::vector<MlirOperation> &ops) {
@@ -262,6 +283,22 @@ NB_MODULE(_pytorchsim_ext, m) {
       nb::arg("ops"), "Where each of `ops`, all of one block, stands in it.");
   m.def("reads_within", &pytorchsim::readsWithin, nb::arg("ops"),
         "Per op the others of `ops` (by position, ascending) whose results it, or an op in its regions, reads.");
+  m.def(
+      "merge_repeats",
+      [](MlirBlock block, nb::object asked) {
+        return listed(pytorchsim::mergeRepeats(*unwrap(block), cleanQuery(asked)));
+      },
+      nb::arg("block"), nb::arg("asked"),
+      "The ops of `block` that repeat an earlier one, each replaced by it, for the caller to erase (CleanBlock.h).");
+  m.def(
+      "forward_stores",
+      [](MlirBlock block, nb::object asked) {
+        pytorchsim::Forwarded got = pytorchsim::forwardStores(*unwrap(block), cleanQuery(asked));
+        return nb::make_tuple(listed(got.unused), got.buffers);
+      },
+      nb::arg("block"), nb::arg("asked"),
+      "(the reads of `block` replaced by the value a store before them wrote, for the caller to erase; the numbers of "
+      "the buffers with runs read or written) (CleanBlock.h).");
   bindOrderBlock(m);
   m.def(
       "ops_named",
@@ -293,7 +330,8 @@ NB_MODULE(_pytorchsim_ext, m) {
       .value("BANK_VIEW", pytorchsim::OpKind::BankView)
       .value("RETYPED_VIEW", pytorchsim::OpKind::RetypedView)
       .value("TAKES_SCRATCHPAD", pytorchsim::OpKind::TakesScratchpad)
-      .value("BOUNDS_SCRATCHPAD", pytorchsim::OpKind::BoundsScratchpad);
+      .value("BOUNDS_SCRATCHPAD", pytorchsim::OpKind::BoundsScratchpad)
+      .value("TOUCHES", pytorchsim::OpKind::Touches);
   m.def(
       "ops_that",
       [](MlirOperation op, pytorchsim::OpKind kind) { return listed(pytorchsim::opsThat(unwrap(op), kind)); },

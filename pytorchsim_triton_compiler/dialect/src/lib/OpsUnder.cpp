@@ -93,6 +93,8 @@ static bool is(Operation *op, OpKind kind) {
            llvm::any_of(op->getOperands(), [&](Value v) {
              return inScratchpad(v.getType()) && states(op, v, PYTORCHSIM_EFFECT_FREE);
            });
+  case OpKind::Touches:
+    return pytorchsimEffectsList(wrap(op), nullptr, nullptr, nullptr, 0) != 0;
   }
   return false;
 }

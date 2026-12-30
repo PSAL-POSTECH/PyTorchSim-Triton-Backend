@@ -3,7 +3,6 @@ are cleaned (repeats merged, accesses rebased, loop invariants hoisted) and the 
 unit a declaration, one placement for all of them) unrolls the loops of a function that drives a unit and places every
 block of it. The reading of the IR here (_root, _access, _linear) is the scheduler's too
 (generic_sched.ir_view)."""
-import bisect
 import functools
 import sys
 
@@ -13,11 +12,10 @@ toolchain.activate_bindings(sys.path)
 
 import mlir.ir as ir  # noqa: E402
 
-from ....dialect.pytorchsim import LaneIdOp, effects_list, native  # noqa: E402
+from ....dialect.pytorchsim import LaneIdOp, effects_list, native, ops_that  # noqa: E402
 from ....support.carried_buffers import get_reaching_values  # noqa: E402
 from ....support.ir_utils import (  # noqa: E402
-    add_linear, const_index, const_int, funcs, is_view, linear as _linear, loop_bounds, producer, strides_and_offset,
-    trip_count, walk)
+    const_index, const_int, funcs, is_view, linear as _linear, loop_bounds, producer, trip_count, walk)
 from ....support.matmul import KEPT_APART  # noqa: E402
 from ....support.passes import pass_name  # noqa: E402
 from .pack import PACK_OP  # noqa: E402
@@ -184,35 +182,50 @@ def _get_buffers(v):
 
 
 def _written(ops):
-    """The buffers (_get_buffers; None in it: an argument, which may name any global) `ops` may write, by the effects
-    they state; a unit op that states none writes the buffers it takes, one of the transfers' graph any but an
-    allocation. None: any -- an op of unknown effects, or one that writes memory it does not name."""
+    """The buffers (_get_buffers; None in it: an argument, which may name any global) `ops` may write
+    (_get_written_values). None: any."""
     out = set()
     for o in ops:
-        stated = effects_list(o)
-        if stated is None:
-            if o.name not in _unit_ops():
-                return None
-            stated = [("write", "", v) for v in o.operands if _is_memref(v.type)]
-        if _in_the_graph(o):
-            out.add(None)
-        for mode, resource, v in stated:
-            if mode == "read":
-                continue
-            if v is not None and _is_memref(v.type):
-                out |= _get_buffers(v)
-            elif resource == "":
-                return None
+        written = _get_written_values(o)
+        if written is None:
+            return None
+        values, any_argument = written
+        out.update(*(_get_buffers(v) for v in values), {None} if any_argument else ())
     return out
+
+
+def _get_written_values(op):
+    """(the memrefs `op` may write by the effects it states, whether any argument too); a unit op that states none
+    writes the buffers it takes, one of the transfers' graph any but an allocation. None: any buffer -- an op of unknown
+    effects, or one that writes memory it does not name."""
+    stated = effects_list(op)
+    if stated is None:
+        if op.name not in _unit_ops():
+            return None
+        stated = [("write", "", v) for v in op.operands if _is_memref(v.type)]
+    values = []
+    for mode, resource, v in stated:
+        if mode == "read":
+            continue
+        if v is not None and _is_memref(v.type):
+            values.append(v)
+        elif resource == "":
+            return None
+    return values, _in_the_graph(op)
+
+
+def _get_read_values(op):
+    """The memrefs `op` reads when that is all it does, else ()."""
+    stated = effects_list(op) or ()
+    if op.regions or not all(mode == "read" and resource == "" and v is not None for mode, resource, v in stated):
+        return ()
+    return [v for _, _, v in stated]
 
 
 def _reads(op):
     """The buffers (_get_buffers; with None: a global, which an argument may name) `op` reads when that is all it does
     and none is an argument, else ()."""
-    stated = effects_list(op) or ()
-    if op.regions or not all(mode == "read" and resource == "" and v is not None for mode, resource, v in stated):
-        return ()
-    read = {x for _, _, v in stated for x in _get_buffers(v)}
+    read = {x for v in _get_read_values(op) for x in _get_buffers(v)}
     return () if None in read else read | {None} if any(isinstance(x, tuple) for x in read) else read
 
 
@@ -240,7 +253,7 @@ def _hoist_invariants(loop):
             read = _reads(o)
             if not read or None in read and not _is_one_element(o):
                 continue
-            written = [_written(walk(loop))] if written is None else written
+            written = [_written(ops_that(loop, "TOUCHES"))] if written is None else written
             if written[0] is None or read & written[0]:
                 continue
         moved.append(o)
@@ -259,120 +272,55 @@ def _is_one_element(op):
     return [ir.VectorType(r.type).shape for r in op.results if isinstance(r.type, ir.VectorType)] == [[1]]
 
 
-class _Forms:
-    """The ops of `block` and what their forms alone say of them (native op_forms: ops alike share a number), read
-    once a form. The ops may be erased and their operands replaced by values of the same types; none is made."""
+class _Asked:
+    """What the native walks that clean a block ask of it (CleanBlock.h, CleanQuery): the buffers by a number each,
+    0 for None (_get_buffers)."""
 
-    def __init__(self, block):
-        self.ops = [x.operation for x in block.operations]
-        self.numbers = native().op_forms(self.ops)
-        self.said = {}
+    def __init__(self):
+        self.numbers = {None: 0}
 
-    def ask(self, fact, form, op):
-        """fact(op), `op` of number `form`."""
-        key = fact, form
-        if key not in self.said:
-            self.said[key] = fact(op)
-        return self.said[key]
+    def number(self, buffers):
+        return [self.numbers.setdefault(x, len(self.numbers)) for x in buffers]
 
-    def written(self, form, op):
-        """_written of `op` and every op under it."""
-        return () if self.ask(_writes_nothing, form, op) else _written([op, *walk(op)] if len(op.regions) else [op])
+    def buffers(self, value):
+        got = _get_buffers(value)
+        return self.number(got), any(isinstance(x, tuple) for x in got)
 
+    def written_under(self, op):
+        written = _written([op, *ops_that(op, "TOUCHES")])
+        return None if written is None else self.number(written)
 
-def _writes_nothing(op):
-    """Whether `op` has no regions and _written of it is empty: its operands say which buffers it writes."""
-    return not len(op.regions) and _written([op]) == set()
+    def facts(self, op):
+        """What the form of `op` says of it (CleanBlock.h, OpFacts). A lane number is not merged: it would live from the
+        first nest that reads it to the last."""
+        value = _is_value(op)
+        merges = op.name != LaneIdOp.OPERATION_NAME if value else _is_one_element(op)
+        named = [*op.operands, *op.results]
+        written, any_argument = (None, False) if len(op.regions) else _get_written_values(op) or (None, False)
+        base, rank, run, writes = _access_form(op) or (-1, 0, None, False)
+        return (value, merges, [named.index(v) for v in _get_read_values(op)],
+                None if written is None else [named.index(v) for v in written], any_argument,
+                -1 if run is None else base, rank, writes and len(op.operands) == 2 + rank)
 
 
 def _merge_repeats(block):
     """A value op of `block`, or a read of one element, that repeats an earlier one (op, operands, attributes, types,
     what it reads not written between) replaced by it. Not one made of scalars alone, which llc makes where it is read,
-    nor a lane number, which merged would live from the first nest that reads it to the last."""
-    held, reading, splats = {}, {}, set()          # reading: the keys of the reads held, by buffer
-    forms = _Forms(block)
-    for form, o in zip(forms.numbers, forms.ops):
-        value = forms.ask(_is_value, form, o)
-        read = not value and forms.ask(_is_one_element, form, o) and _reads(o)
-        if not read and (not value or o.name == LaneIdOp.OPERATION_NAME):
-            written = forms.written(form, o)
-            for buffer in list(reading) if written is None else written:
-                for key in reading.pop(buffer, ()):
-                    held.pop(key, None)
-            continue
-        if not read and all(v in splats or not isinstance(v.type, ir.VectorType) for v in o.operands):
-            made = [r for r in o.results if isinstance(r.type, ir.VectorType)]
-            splats.update(made)
-            if made and len(o.operands):
-                continue
-        key = form, tuple(o.operands)       # the form: op, attributes, types
-        prev = held.setdefault(key, o)
-        if prev is not o:
-            for new, old in zip(o.results, prev.results):
-                new.replace_all_uses_with(old)
-            o.erase()
-            continue
-        for buffer in read or ():
-            reading.setdefault(buffer, set()).add(key)
+    nor a lane number (_Asked.facts)."""
+    for o in native().merge_repeats(block, _Asked()):
+        o.erase()
 
 
 def _forward_stores(block):
     """Store-to-load forwarding: a read of `block` of a vector that a store before it wrote whole, with no write of
     those elements between, takes the stored value; an allocation then only written goes, with its stores."""
-    # {buffer: (the terms and element type of the stores held, their starts, ascending, {start: (type, value)})}: a
-    # store leaves of those before it the ones of its terms and element type that it does not meet: no two of them meet
-    held, memo = {}, {}
-    forms = _Forms(block)
-    for form, o in zip(forms.numbers, forms.ops):
-        if forms.ask(_is_value, form, o):
-            continue
-        at = _get_stored_range(o, memo) if forms.ask(_access_form, form, o) else None
-        if at is None:
-            written = forms.written(form, o)
-            for buffer in list(held) if written is None else written:
-                held.pop(buffer, None)
-            continue
-        buffer, terms, start, vec = at
-        kind = terms, vec.element_type
-        of, starts, stored = held.setdefault(buffer, (kind, [], {}))
-        if o.results:
-            of_type, value = stored.get(start, (None, None)) if of == kind else (None, None)
-            if of_type == vec:
-                o.results[0].replace_all_uses_with(value)
-                o.erase()
-            continue
-        if of != kind:
-            held[buffer] = _, starts, stored = kind, [], {}
-        first, end = bisect.bisect_left(starts, start), bisect.bisect_left(starts, start + vec.shape[0])
-        if first and starts[first - 1] + stored[starts[first - 1]][0].shape[0] > start:
-            first -= 1
-        for met in starts[first:end]:
-            del stored[met]
-        starts[first:end] = []
-        if len(o.operands) == 2 + len(ir.MemRefType(o.operands[1].type).shape):     # no mask
-            starts.insert(first, start)
-            stored[start] = vec, o.operands[0]
-    for buffer in held:
-        _erase_unread(buffer)
-
-
-def _get_stored_range(op, memo):
-    """(buffer, the terms and the constant of the address in it, vector type) of a read or write of consecutive elements
-    of one allocation, or None."""
-    form = _access_form(op)
-    if form is None or form[2] is None:
-        return None
-    base, rank, _, writes = form
-    view, buffers = op.operands[base], _get_buffers(op.operands[base])
-    layout = strides_and_offset(view)
-    if len(buffers) != 1 or None in buffers or layout is None or layout[0][-1] != 1 \
-            or any(x == ir.ShapedType.get_dynamic_stride_or_offset() for x in [*layout[0], layout[1]]):
-        return None
-    address = ({}, layout[1])
-    for index, stride in zip(op.operands[base + 1:base + 1 + rank], layout[0]):
-        address = add_linear(address, _linear(index, memo), stride)
-    return next(iter(buffers)), frozenset(address[0].items()), address[1], ir.VectorType(
-        (op.operands[0] if writes else op.results[0]).type)
+    asked = _Asked()
+    unused, held = native().forward_stores(block, asked)
+    for o in unused:
+        o.erase()
+    buffers = list(asked.numbers)
+    for k in held:
+        _erase_unread(buffers[k])
 
 
 def _erase_unread(buffer):
