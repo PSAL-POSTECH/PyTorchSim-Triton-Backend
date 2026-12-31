@@ -26,7 +26,8 @@ std::optional<Interval> intervalOf(Value v, const Known &known, int depth) {
   }
   if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtSIOp, arith::ExtUIOp>(op))
     return intervalOf(op->getOperand(0), known, depth + 1);
-  if (!isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::MinSIOp, arith::MaxSIOp, arith::DivSIOp, arith::RemSIOp>(op))
+  if (!isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::MinSIOp, arith::MaxSIOp, arith::DivSIOp, arith::RemSIOp,
+           arith::DivUIOp, arith::RemUIOp>(op))
     return std::nullopt;
   std::optional<Interval> a = intervalOf(op->getOperand(0), known, depth + 1);
   std::optional<Interval> b = intervalOf(op->getOperand(1), known, depth + 1);
@@ -56,7 +57,7 @@ std::optional<Interval> intervalOf(Value v, const Known &known, int depth) {
     return Interval{std::max(a->first, b->first), std::max(a->second, b->second)};
   if (a->first < 0 || b->first <= 0)
     return std::nullopt;
-  if (isa<arith::DivSIOp>(op))
+  if (isa<arith::DivSIOp, arith::DivUIOp>(op))
     return Interval{a->first / b->second, a->second / b->first};
   return Interval{0, std::min(a->second, b->second - 1)};
 }

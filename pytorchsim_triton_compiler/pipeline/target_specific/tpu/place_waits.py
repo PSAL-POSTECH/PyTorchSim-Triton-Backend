@@ -15,11 +15,12 @@ from ....dialect import pytorchsim
 from ....support.bank_layout import allocate_in, is_a_scratchpad_alloc
 from ....support.descriptor import read_subview
 from ....support.ir_utils import (
-    BRANCH_OPS, const_int, elem_bytes, get_op_in_block, is_memref, loop_bounds, name_of, op_of, within)
-from ....support.ir_utils import reads_through_this_operand, trip_count, walk, writes_through_this_operand
+    BRANCH_OPS, const_int, elem_bytes, get_op_in_block, is_memref, loop_bounds, name_of, op_of, producer,
+    reads_through_this_operand, strides_and_offset, trip_count, walk, within, writes_through_this_operand)
 from ...common.verify_scratchpad_containment import Ranges, get_span
 
 _LOOP_OPS = ("scf.for", "affine.for", "scf.while")
+_WINDOW = "memref.reinterpret_cast"
 
 _Use = namedtuple("_Use", "at op buffer reads writes")    # an op's place in program order, and what it does to a buffer
 
@@ -181,14 +182,44 @@ class _Uses:
                                   self._get_span(use.op, use.buffer, loop, (at + step, last)))
                        for at in range(first, last, step))
 
+    def lie_side_by_side(self, load, other):
+        """Whether two loads fill windows of one buffer with no column of its rows in common, whatever trips of the
+        loops around them they are in; from its first byte to its last, one may hold the other's."""
+        (steps, columns), (other_steps, other_columns) = self._get_columns(load), self._get_columns(other)
+        return steps == other_steps and _lie_apart(columns, other_columns)
+
+    def _get_columns(self, load):
+        """((the strides of the window `load` fills, its elements' width), [lo, hi) of its columns in a row, what a lane
+        holds of one round of the lanes); None for the latter where it may start in two rows or runs into the next."""
+        from mlir.ir import MemRefType, ShapedType
+        tile, at = load.operation.opview.sram, load.operation.opview.sram_offset
+        strides, start = strides_and_offset(tile) or ([], None)
+        steps, made = (strides, elem_bytes(MemRefType(tile.type).element_type)), producer(tile)
+        if not strides or strides[0] != max(strides) or const_int(at) != 0:
+            return steps, None
+        starts = (start, start)
+        if start == ShapedType.get_dynamic_stride_or_offset():
+            starts = self._get_ranges(_get_func(load)).of(made.operands[1]) if name_of(made) == _WINDOW else None
+        if starts is None or starts[0] // strides[0] != starts[1] // strides[0]:
+            return steps, None
+        first, last = (x % strides[0] for x in starts)
+        end = last + sum((n - 1) * s for n, s in zip(MemRefType(tile.type).shape[1:], strides[1:])) + 1
+        return steps, (first, end) if end <= strides[0] else None
+
+    def _get_ranges(self, func, loop=None, counter=None):
+        """What the indices of `func` can be, with the counter of `loop` in the range `counter`."""
+        key = (func, loop, counter)
+        if key not in self.ranges:
+            self.ranges[key] = Ranges(func, {loop: counter})
+        return self.ranges[key]
+
     def _get_span(self, op, buffer, loop=None, counter=None):
         """get_span of `op` in `buffer`, with the counter of `loop` in the range `counter`."""
-        key = (_get_func(op), loop, counter)
-        if key not in self.ranges:
-            self.ranges[key] = Ranges(key[0], {loop: counter})
-        if (op, buffer, key) not in self.spans:
-            self.spans[op, buffer, key] = get_span(op, buffer, self.ranges[key], machine.VECTORLANE_SIZE)
-        return self.spans[op, buffer, key]
+        key = (op, buffer, loop, counter)
+        if key not in self.spans:
+            known = self._get_ranges(_get_func(op), loop, counter)
+            self.spans[key] = get_span(op, buffer, known, machine.VECTORLANE_SIZE)
+        return self.spans[key]
 
 
 def _lie_apart(a, b):
@@ -213,13 +244,13 @@ def _get_conflicts(op, uses):
 
 def _fill_apart(load, use, uses):
     """Whether `use` is a load too, of a part of `load`'s buffer that shares no element with `load`'s: another piece
-    of its tile (their subviews) or other bytes of the buffer."""
+    of its tile (their subviews), other bytes of the buffer or other columns of its rows."""
     if name_of(use.op) != pytorchsim.TransferOp.OPERATION_NAME or not pytorchsim.is_load(use.op):
         return False
     a, b = read_subview(load.operation) or {}, read_subview(use.op) or {}
     pieces = load.operation.opview.sram == use.op.opview.sram and any(
         a[d][1] <= b[d][0] or b[d][1] <= a[d][0] for d in a.keys() & b.keys())
-    return pieces or uses.lie_apart(load, use)
+    return pieces or uses.lie_apart(load, use) or uses.lie_side_by_side(load, use.op)
 
 
 def _get_writers(op, uses):
