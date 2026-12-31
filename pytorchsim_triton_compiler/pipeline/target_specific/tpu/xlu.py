@@ -457,6 +457,18 @@ def crossing_bits(elt):
     return crossing_width(elem_bits(elt))
 
 
+def permute_rate(subtarget, elt):
+    """(the cycles a permute takes through the move stages, the `elt`s of every lane it moves a cycle) as the machine
+    states them: tpu_xlu_move_latency_cycles, else tpu_xlu_fold_latency_cycles, as the unit reads them, and
+    tpu_xlu_bytes_per_cycle over an element of every lane, the element the crossing a push carries (one a cycle
+    unsaid). None where it states no latency."""
+    if "tpu_xlu_fold_latency_cycles" not in subtarget.cp:
+        return None
+    latency = int(subtarget.cp.get("tpu_xlu_move_latency_cycles", subtarget.cp["tpu_xlu_fold_latency_cycles"]))
+    per_bytes = int(subtarget.cp.get("tpu_xlu_bytes_per_cycle", 0))
+    return latency, max(1, per_bytes // (subtarget.vector_lanes * crossing_bits(elt) // 8)) if per_bytes else 1
+
+
 def register_bits(elt):
     """The bits a row of `elt` takes in a register on its way to or from the unit: the element read
     from the bank, or the crossing it is widened to, whichever is wider."""
