@@ -1,9 +1,11 @@
 """The values of a vector loop or of a fused dot's body in register parts, one vector register and one instruction each:
-of as many elements, 32-bit ones take two parts where 16-bit ones take one, and a cast between bf16 and f32 is the
-Misc unit's unpack or pack."""
+of as many elements, 32-bit ones take two parts where 16-bit ones take one, a cast between bf16 and f32 is the
+Misc unit's unpack or pack, and a lane's 16-bit elements selected all alike are so as 32-bit words."""
 import mlir.ir as ir
 
-from ....support.ir_utils import attrs_of, elem_bits, name_of
+from ....dialect.pytorchsim import LaneIdOp
+from ....support.ir_utils import attrs_of, elem_bits, name_of, producer
+from ....support.math_ops import is_elementwise
 from ....support.vector_loops import get_vector
 from .pytorchsim_tpu import MiscPackOp, MiscUnpackHiOp, MiscUnpackLoOp
 
@@ -25,12 +27,29 @@ def is_bf16_cast(op):
     return any(isinstance(x, ir.BF16Type) and isinstance(y, ir.F32Type) for x, y in ((a, b), (b, a)))
 
 
+def _repeats_an_element(v):
+    """Whether all elements of the vector `v` are alike in a lane by what makes them: lane numbers, scalars, splats."""
+    o = producer(v)
+    if name_of(o) == "arith.constant":
+        return ir.DenseElementsAttr(o.attributes["value"]).is_splat
+    if name_of(o) == "vector.broadcast":
+        return get_vector(o.operands[0]) is None
+    return name_of(o) == LaneIdOp.OPERATION_NAME or name_of(o) is not None and (
+        is_elementwise(o.name) or o.name in INDEX_CASTS) and all(_repeats_an_element(x) for x in o.operands)
+
+
+def _selects_words(op):
+    """Whether `op` selects 16-bit elements, a lane's all alike."""
+    return name_of(op) == "arith.select" and get_vector(op.operands[0]) is not None and \
+        elem_bits(get_element(op.results[0])) == 16 and _repeats_an_element(op.operands[0])
+
+
 def count_parts(ops, values, elements, vlen):
     """{value: the registers of `vlen` bits its `elements` elements take} of `values`: as many for all that `ops` join,
-    but for the two sides of a cast between bf16 and f32, as the widest of them takes."""
+    but for the two sides of a cast between bf16 and f32 and the mask of _selects_words, as the widest of them takes."""
     group = {v: [v] for v in values}
     for o in ops:
-        joined = [v for v in [*o.operands, *o.results] if v in group]
+        joined = [v for v in [*list(o.operands)[_selects_words(o):], *o.results] if v in group]
         for v in joined[1:] if not is_bf16_cast(o) else ():
             if group[v] is not group[joined[0]]:
                 group[joined[0]] += group[v]
@@ -53,6 +72,11 @@ def build_in_parts(op, operands, parts, elements, vlen):
             words = [MiscPackOp(word, *words[k:k + 2]).result for k in range(0, len(words), 2)]
         ty = ir.VectorType.get([elements // parts], get_element(op.results[0]))
         return [[vector.BitCastOp(ty, w).result for w in words]]
+    if _selects_words(op) and len(operands[0]) != parts:
+        word, ty = (ir.VectorType.get([vlen // bits], t) for bits, t in (
+            (32, ir.IntegerType.get_signless(32)), (16, get_element(op.results[0]))))
+        arms = [vector.BitCastOp(word, x).result for (x,) in operands[1:]]
+        return [[vector.BitCastOp(ty, arith.SelectOp(operands[0][0], *arms).result).result]]
     if op.name in INDEX_CASTS:
         return [operands[0]]
     types = [ir.VectorType.get([elements // parts], get_element(r)) for r in op.results]
