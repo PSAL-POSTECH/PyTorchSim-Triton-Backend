@@ -1,10 +1,12 @@
 """convert-eliminate-togsim-records: every togsim.transfer, togsim.wait and togsim.access erased, the records the TOG
 reads (a pytorchsim transfer or wait never gets here: convert-pytorchsim-extern-to-vcix refuses it). A transfer's code is moved out to
 where it stood; timing=True erases it with the record instead and keeps what its stores read, for the one-tile binary
-gem5 times. A wait leaves a barrier to memory accesses. A module global nothing reads after them goes too, but the slot
-of a scratchpad argument, which the driver reads."""
+gem5 times. A wait leaves a barrier to memory accesses, and so does the read of one element a longer vector was stored
+over: llc would take it out of that vector, into a scalar register, which the lanes share. A module
+global nothing reads after them goes too, but the slot of a scratchpad argument, which the driver reads."""
 from ....dialect.pytorchsim import RECORD_ACCESS, RECORD_TRANSFER, RECORD_WAIT, is_load, ops_named
 from ....support.descriptor import TransferFacts
+from ....support.ir_utils import walk
 from ....support.scratchpad_arguments import argument_slots
 
 
@@ -23,12 +25,31 @@ def run(module, timing=False, **_):
         if op.name == RECORD_WAIT and not timing:
             _hold_memory(op)
         op.erase()
+    for op in _elements_of_stored_vectors(module):
+        _hold_memory(op)
     _erase_globals_nothing_reads(module.operation.regions[0].blocks[0], argument_slots(module))
 
 
+def _elements_of_stored_vectors(module):
+    """The reads of one element of a buffer that a store of a longer vector before them in their block wrote."""
+    from ...target_specific.tpu.schedule_unit_instructions import _get_stored_range
+    found, stored, memo = [], {}, {}
+    for op in walk(module.operation):
+        at = _get_stored_range(op, memo) if op.name.startswith(("vector.transfer_", "affine.vector_")) else None
+        if at is None:
+            continue
+        buffer, terms, start, vec = at
+        runs = stored.setdefault((op.block, buffer, terms), [])
+        if not op.results:
+            runs.append((start, start + vec.shape[0]))
+        elif vec.shape == [1] and any(lo <= start < hi and hi - lo > 1 for lo, hi in runs):
+            found.append(op)
+    return found
+
+
 def _hold_memory(op):
-    """An empty asm that writes memory where a wait stood: the wait is no instruction, and without it llc may read a
-    transfer's buffer before the place that waits for the transfer. The timed binary has its markers there."""
+    """An empty asm that writes memory where `op` stands. For a wait: the wait is no instruction, and without it llc
+    may read a transfer's buffer before the place that waits for it. The timed binary has its markers there."""
     from mlir.dialects import llvm
     from mlir.ir import InsertionPoint
     with InsertionPoint(op):

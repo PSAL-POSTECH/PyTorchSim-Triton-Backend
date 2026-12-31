@@ -15,8 +15,8 @@ import mlir.ir as ir  # noqa: E402
 from ....dialect.pytorchsim import LaneIdOp, effects_list  # noqa: E402
 from ....support.carried_buffers import get_reaching_values  # noqa: E402
 from ....support.ir_utils import (  # noqa: E402
-    add_linear, const_index, const_int, funcs, is_view, linear as _linear, loop_bounds, producer, strides_and_offset,
-    trip_count, walk)
+    add_linear, const_index, const_int, eval_affine, funcs, is_view, linear as _linear, loop_bounds, producer,
+    strides_and_offset, trip_count, walk)
 from ....support.matmul import KEPT_APART  # noqa: E402
 from ....support.passes import pass_name  # noqa: E402
 from .pack import PACK_OP  # noqa: E402
@@ -361,52 +361,96 @@ def _merge_repeats(block, registers=False):
                 reading.setdefault(buffer, set()).add(key)
 
 
+_AFFINE = {"affine.vector_load": 0, "affine.vector_store": 1}     # {access: the operand that is its buffer}
+
+
 def _forward_stores(block):
     """Store-to-load forwarding: a read of `block` of a vector that a store before it wrote whole, with no write of
-    those elements between, takes the stored value; an allocation then only written goes, with its stores."""
-    held, memo = {}, {}                 # {buffer: {(terms, start, type): the value stored there}}
-    for o in [x.operation for x in block.operations]:
+    those elements between, takes the stored value, unless what it is read for waits for a unit that gives its result
+    after the store: the value would be held till then. A store that a later one replaces with no read between goes, and
+    an allocation then only written, with its stores."""
+    held, unread, memo = {}, {}, {}     # {buffer: {(terms, start, type): the store's place and value, or the store}}
+    ops = [x.operation for x in block.operations]
+    place = {o: i for i, o in enumerate(ops)}
+    for i, o in enumerate(ops):
         if _is_value(o):
             continue
         at = _get_stored_range(o, memo)
         if at is None:
-            written = _written([o, *walk(o)])
+            if is_view(o):
+                continue
+            ops = [o, *walk(o)]
+            written = _written(ops)
             for buffer in list(held) if written is None else written:
                 held.pop(buffer, None)
+            named = {b for x in ops for v in x.operands if _is_memref(v.type) for b in _get_buffers(v)}
+            for buffer in list(unread) if written is None or None in written | named else named:
+                unread.pop(buffer, None)
             continue
         buffer, terms, start, vec = at
         stored = held.setdefault(buffer, {})
         if o.results:
-            value = stored.get((terms, start, vec))
-            if value is not None:
+            since, value = stored.get((terms, start, vec), (None, None))
+            if value is not None and not _waits_for_a_unit(o, place, since):
                 o.results[0].replace_all_uses_with(value)
                 o.erase()
+            else:
+                unread.pop(buffer, None)
             continue
         end = start + vec.shape[0]
         for key in [k for k in stored if k[2].element_type != vec.element_type or k[0] != terms
                     or k[1] < end and start < k[1] + k[2].shape[0]]:
             del stored[key]
-        if len(o.operands) == 2 + len(ir.MemRefType(o.operands[1].type).shape):     # no mask
-            stored[terms, start, vec] = o.operands[0]
+        if o.name in _AFFINE or len(o.operands) == 2 + len(ir.MemRefType(o.operands[1].type).shape):    # no mask
+            stored[terms, start, vec] = i, o.operands[0]
+            waiting = unread.setdefault(buffer, {})
+            if (terms, start, vec) in waiting:
+                waiting[terms, start, vec].erase()
+            waiting[terms, start, vec] = o
     for buffer in held:
         _erase_unread(buffer)
+
+
+def _waits_for_a_unit(read, place, since):
+    """Whether an op of the block that takes what `read` reads takes a unit's result too, given past place `since`."""
+    todo = [v for use in read.results[0].uses for v in getattr(use.owner, "operation", use.owner).operands
+            if v != read.results[0]]
+    seen = set()
+    while todo:
+        made = producer(todo.pop())
+        if made is None or made in seen or place.get(made, -1) <= since:
+            continue
+        seen.add(made)
+        if _is_vcix(made):
+            return True
+        if _is_value(made):
+            todo += made.operands
+    return False
 
 
 def _get_stored_range(op, memo):
     """(buffer, the terms and the constant of the address in it, vector type) of a read or write of consecutive elements
     of one allocation, or None."""
     form = _access_form(op)
-    if form is None or form[2] is None:
+    if op.name in _AFFINE:
+        base, writes = _AFFINE[op.name], op.name == "affine.vector_store"
+        amap, at = ir.AffineMapAttr(op.attributes["map"]).value, [const_int(v) for v in list(op.operands)[base + 1:]]
+        if None in at or len(ir.VectorType((op.operands[0] if writes else op.results[0]).type).shape) != 1:
+            return None
+        indices = [({}, eval_affine(e, at[:amap.n_dims], at[amap.n_dims:])) for e in amap.results]
+    elif form is None or form[2] is None:
         return None
-    base, rank, _, writes = form
+    else:
+        base, rank, _, writes = form
+        indices = [_linear(v, memo) for v in list(op.operands)[base + 1:base + 1 + rank]]
     view, buffers = op.operands[base], _get_buffers(op.operands[base])
     layout = strides_and_offset(view)
     if len(buffers) != 1 or None in buffers or layout is None or layout[0][-1] != 1 \
             or any(x == ir.ShapedType.get_dynamic_stride_or_offset() for x in [*layout[0], layout[1]]):
         return None
     address = ({}, layout[1])
-    for index, stride in zip(op.operands[base + 1:base + 1 + rank], layout[0]):
-        address = add_linear(address, _linear(index, memo), stride)
+    for index, stride in zip(indices, layout[0]):
+        address = add_linear(address, index, stride)
     return next(iter(buffers)), frozenset(address[0].items()), address[1], ir.VectorType(
         (op.operands[0] if writes else op.results[0]).type)
 
@@ -421,7 +465,8 @@ def _erase_unread(buffer):
             user = getattr(use.owner, "operation", use.owner)
             if is_view(user):
                 names.extend(user.results)
-            elif user.name != "memref.dealloc" and (user.name != "vector.transfer_write" or use.operand_number != 1):
+            elif user.name != "memref.dealloc" and (
+                    user.name not in ("vector.transfer_write", "affine.vector_store") or use.operand_number != 1):
                 return
             ops.append(user)
     for op in reversed(dict.fromkeys([producer(buffer), *ops])):

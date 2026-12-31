@@ -405,9 +405,9 @@ def a_copy_out_of_what_a_trip_stored_stays_after_the_store():
     assert parts and kinds == (["affine.vector_store"] * parts + ["memref.copy"]) * TRIPS, kinds
 
 
-def a_read_of_what_a_trip_stored_stays_after_the_store():
-    # Each trip stores a partial into a staging buffer and reads it back to add the next, as a template's
-    # epilogue sums the K chunks of two MXUs: the schedule must keep that read after the store.
+def a_read_of_what_a_trip_stored_takes_the_value():
+    # Each trip stores a partial into a staging buffer and reads it back to add it to what it has: the sum takes the
+    # trip's own partial, and the buffers nothing reads go.
     body = """func.func @f() {
   %m = memref.alloc() : memref<256xf32>
   %s = memref.alloc() : memref<32xf32>
@@ -423,13 +423,12 @@ def a_read_of_what_a_trip_stored_stays_after_the_store():
   }
   return
 }"""
-    def of_staging(ops):
-        staging = [o for o in ops if o.name == "memref.alloc"][1].results[0]
-        return _accesses([o for o in ops if staging in list(o.operands)])
+    def of_sums(ops):
+        sums = [list(o.operands) for o in ops if o.name == "arith.addf"]
+        return len([o for o in ops if o.name == "memref.alloc"]), len(sums), all(a == b for a, b in sums)
 
-    got = _scheduled(body, of=of_staging)
-    for e in range(32):
-        assert [writes for writes, at in got if e in at] == [True, False] * TRIPS, (e, got)
+    buffers, sums, own = _scheduled(body, of=of_sums)
+    assert buffers == 1 and sums % TRIPS == 0 and own, (buffers, sums, own)
 
 
 CASES = [an_exp_goes_to_the_eup_on_a_machine_that_states_it,
@@ -447,7 +446,7 @@ CASES = [an_exp_goes_to_the_eup_on_a_machine_that_states_it,
          a_softmax_s_sum_is_carried_once,
          a_mask_does_not_narrow_a_sum_of_exps,
          a_copy_out_of_what_a_trip_stored_stays_after_the_store,
-         a_read_of_what_a_trip_stored_stays_after_the_store]
+         a_read_of_what_a_trip_stored_takes_the_value]
 
 
 def main():
