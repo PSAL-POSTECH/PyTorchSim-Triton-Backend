@@ -599,15 +599,26 @@ def _match_reassociation(m, groups):
 
 
 def _rewrite_broadcasts_to_generics(func):
-    from mlir.dialects import linalg
+    """Each linalg.broadcast as an elementwise op; one whose only use collapses dims of size 1 makes the collapsed
+    shape itself, which its reader can then be fused with."""
+    from mlir.dialects import linalg, tensor
     from mlir.ir import (
-        AffineDimExpr, AffineMap, AffineMapAttr, ArrayAttr, DenseI32ArrayAttr, InsertionPoint, Operation,
-        RankedTensorType)
+        AffineConstantExpr, AffineDimExpr, AffineMap, AffineMapAttr, ArrayAttr, DenseI32ArrayAttr, InsertionPoint,
+        Operation, RankedTensorType)
     for op in [o for o in walk(func) if name_of(o) == "linalg.broadcast"]:
-        src, init = op.operands[0], op.operands[1]
+        src, init, made = op.operands[0], op.operands[1], op.results[0]
         rank = rank_of(init)
         added = set(int_array(op.attributes["dimensions"]))
         kept = [AffineDimExpr.get(d) for d in range(rank) if d not in added]
+        collapse = _get_single_user(made)
+        if name_of(collapse) == _COLLAPSE and _is_empty(init):
+            shape, groups = RankedTensorType(init.type).shape, reassoc_groups(collapse)
+            if all(len(g) == 1 or all(shape[d] == 1 for d in g) for g in groups):
+                of = {d: AffineDimExpr.get(k) if len(g) == 1 else AffineConstantExpr.get(0)
+                      for k, g in enumerate(groups) for d in g}
+                kept, rank, made = [of[d] for d in range(rank) if d not in added], len(groups), collapse.results[0]
+                with InsertionPoint(op_of(op)):
+                    init = tensor.EmptyOp(RankedTensorType(made.type).shape, _elem_type(init)).result
         with InsertionPoint(op_of(op)):
             gen = Operation.create(
                 "linalg.generic", results=[init.type], operands=[src, init],
@@ -621,7 +632,9 @@ def _rewrite_broadcasts_to_generics(func):
                                            RankedTensorType(init.type).element_type)
         with InsertionPoint(blk):
             linalg.YieldOp([blk.arguments[0]])
-        op.results[0].replace_all_uses_with(gen.results[0])
+        made.replace_all_uses_with(gen.results[0])
+        if made != op.results[0]:
+            collapse.erase()
         op_of(op).erase()
 
 
