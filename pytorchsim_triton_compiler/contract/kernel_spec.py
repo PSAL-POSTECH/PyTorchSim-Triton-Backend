@@ -64,7 +64,7 @@ class Arg:
 
     def layout(self, lanes):
         """The ScratchpadLayout of the tensor over `lanes` lanes."""
-        return scratchpad_layout(self.sizes, self.strides, lanes)
+        return scratchpad_layout(self.sizes, self.strides, lanes, self.readers)
 
 
 @dataclass

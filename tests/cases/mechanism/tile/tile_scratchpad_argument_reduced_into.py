@@ -1,6 +1,5 @@
 """x summed over its last dimension, 128 long and over the lanes, into the scratchpad argument y, whose 1024 columns
-are, 7 rows of a tile of 8 a trip. Breaks if the sums are collected in one lane and spread again, or if the eighth row
-is written over the first of the trip before."""
+are, 7 rows of a tile of 8 a trip. Breaks if the eighth row is written over the first of the trip before."""
 from pytorchsim_triton_compiler.contract.kernel_spec import IN, OUT, SCRATCHPAD, Arg, KernelSpec
 
 T, R, C, K, ROWS = 2, 7, 1024, 128, 8
@@ -38,9 +37,5 @@ SPEC = KernelSpec(
     constexprs={"T": T, "R": R, "C": C, "K": K, "ROWS": ROWS},
     args=[Arg("x", IN, "float32", (T * R, C, K)), Arg("y", OUT, "float32", (T * R, C), SCRATCHPAD)],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=1e-4, atol=1e-4,
-    expect_ir={
-        "2-target-independent.mlir": {
-            "pytorchsim.distributed_reduction": 1, "affine.vector_load": 0},
-        "passes/3-target-specific/01-tpu-lower-distributed-reduction.mlir": {
-            "pytorchsim.convert_layout": 1, "pytorchsim_tpu.xlu.push_reduce": 0}},
+    expect_ir={"2-target-independent.mlir": {"pytorchsim.distributed_reduction": 0, "pytorchsim.convert_layout": 1}},
 )

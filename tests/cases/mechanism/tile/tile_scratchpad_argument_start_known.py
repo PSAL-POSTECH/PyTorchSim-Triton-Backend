@@ -1,9 +1,9 @@
-"""The rows of x, 50 columns wide and in the scratchpad (Arg.memory), but each program's first 4. Breaks if a tile's
+"""The rows of x, 98 columns wide and in the scratchpad (Arg.memory), but each program's first 4. Breaks if a tile's
 start is only taken for the multiple of a power of two it is (2 here), or its mask, which starts past its first row,
 for one of elements before the tensor: both are known from the programs, and the tile is refused."""
 from pytorchsim_triton_compiler.contract.kernel_spec import IN, OUT, SCRATCHPAD, Arg, KernelSpec
 
-P, B, C, CUT = 3, 32, 50, 4
+P, B, C, CUT = 3, 32, 98, 4
 
 
 def kernel():
@@ -34,7 +34,7 @@ SPEC = KernelSpec(
     name="tile_scratchpad_argument_start_known", kernel=kernel,
     signature={"x_ptr": "*fp32", "y_ptr": "*fp32", "B": "constexpr", "BC": "constexpr", "C": "constexpr",
                "CUT": "constexpr"},
-    constexprs={"B": B, "BC": 64, "C": C, "CUT": CUT},
+    constexprs={"B": B, "BC": 128, "C": C, "CUT": CUT},
     args=[Arg("x", IN, "float32", (P * B, C), SCRATCHPAD), Arg("y", OUT, "float32", (P * B, C))],
     grid=(P,), reference=reference, make_inputs=make_inputs, rtol=0, atol=0,
 )

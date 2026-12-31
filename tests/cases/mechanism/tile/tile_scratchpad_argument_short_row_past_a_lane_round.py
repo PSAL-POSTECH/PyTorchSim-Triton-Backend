@@ -36,7 +36,7 @@ SPEC = KernelSpec(
     name="tile_scratchpad_argument_short_row_past_a_lane_round", kernel=kernel,
     signature={"x_ptr": "*fp32", "y_ptr": "*fp32", **{k: "constexpr" for k in ("S", "H", "C", "D")}},
     constexprs={"S": S, "H": H, "C": C, "D": D},
-    args=[Arg("x", IN, "float32", (H * S, D), SCRATCHPAD), Arg("y", OUT, "float32", (S, H, C))],
+    args=[Arg("x", IN, "float32", (H * S, D), SCRATCHPAD, sizes=(H, S, D)), Arg("y", OUT, "float32", (S, H, C))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
     rtol=0, atol=0,
 )

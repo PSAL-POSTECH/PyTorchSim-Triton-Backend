@@ -38,7 +38,7 @@ SPEC = KernelSpec(
     signature={"x_ptr": "*fp32", "s_ptr": "*fp32", "y_ptr": "*fp32", "C": "constexpr", "R": "constexpr",
                "W": "constexpr", "N": "constexpr", "B": "constexpr"},
     constexprs={"C": C, "R": R, "W": W, "N": H * C, "B": 128},
-    args=[Arg("x", IN, "float32", (H * C, R, W), SCRATCHPAD), Arg("s", IN, "float32", (H * C, R)),
+    args=[Arg("x", IN, "float32", (H * C, R, W), SCRATCHPAD, sizes=(H, C, R, W)), Arg("s", IN, "float32", (H * C, R)),
           Arg("y", OUT, "float32", (H * C, R, W))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=0, atol=0,
     expect_ir={"2-target-independent.mlir": {"pytorchsim.convert_layout": 0}},

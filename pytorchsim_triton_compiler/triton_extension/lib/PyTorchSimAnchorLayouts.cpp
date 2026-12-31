@@ -957,13 +957,14 @@ Attribute slotLayoutOf(Value v) {
 }
 
 // XLA's lane dimension of a reduce's operand: the dim of lanes / 4 or more that its widest load, through elementwise ops
-// and loops, steps by least, or a slot has over the lanes behind a reshape or a transpose (slotLayoutOf); -1 where no load
-// says or a dot made it. `slot`: that load's layout in a scratchpad argument.
-// `kept`: the like dim of `lanes` or more but `axis` of a load from DRAM; -1 where a layout_constraint lays `axis` there.
+// and loops, steps by least, or has over the lanes in a slot, also behind a reshape or a transpose (slotLayoutOf); -1 where
+// no load says or a dot made it. `slot`: that load's layout in a scratchpad argument.
+// `kept`: the like dim of `lanes` or more but `axis` of a load from DRAM; -1 where a layout_constraint lays `axis` there or
+// a load repeats each of its rows in turn, which the DMA lays over the lanes only in pieces.
 int minorDim(Value v, int axis, unsigned lanes, Attribute &slot, int &kept) {
   auto shape = cast<RankedTensorType>(v.getType()).getShape();
   int minor = -1;
-  bool stated = false;
+  bool stated = false, repeats = false;
   int64_t widest = 0;
   SmallVector<Value> todo{v};
   DenseSet<Value> seen{v};
@@ -997,6 +998,7 @@ int minorDim(Value v, int axis, unsigned lanes, Attribute &slot, int &kept) {
           width *= shape[d];
           steps.push_back({std::abs(*s), d});
         }
+        repeats |= known && *s == 0 && strideOf(load.getPtr(), d, shape[d] / 2).value_or(0) != 0;
       }
       if (!known || width <= widest)
         continue;
@@ -1007,6 +1009,8 @@ int minorDim(Value v, int axis, unsigned lanes, Attribute &slot, int &kept) {
       auto t = cast<RankedTensorType>(load.getType());
       bool inSlot = bool(scratchpadArgumentOf(load));
       slot = inSlot && t.getShape() == shape ? t.getEncoding() : Attribute();
+      if (SmallVector<int> on = slot ? laneDims(t) : SmallVector<int>(); on.size() == 1 && shape[on[0]] * 4 >= int64_t(lanes))
+        minor = on[0];
       auto row = llvm::find_if(steps, [&](auto &s) { return s.second != axis && shape[s.second] >= int64_t(lanes); });
       kept = inSlot || row == steps.end() ? -1 : row->second;
       continue;
@@ -1029,7 +1033,7 @@ int minorDim(Value v, int axis, unsigned lanes, Attribute &slot, int &kept) {
         isa<ConvertLayoutOp, BroadcastOp, ::pytorchsim::external::LayoutConstraintOp>(def))
       llvm::for_each(def->getOperands(), follow);
   }
-  if (stated)
+  if (stated || repeats)
     kept = -1;
   return minor;
 }

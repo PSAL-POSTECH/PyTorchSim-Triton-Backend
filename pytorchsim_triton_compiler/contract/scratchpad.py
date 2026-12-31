@@ -58,10 +58,12 @@ def _whole_sublanes(rows):
     return -(-rows // SUBLANES) * SUBLANES
 
 
-def scratchpad_layout(sizes, strides, lanes):
+def scratchpad_layout(sizes, strides, lanes, readers=()):
     """The ScratchpadLayout of a tensor of `sizes` and `strides`, its dimensions taken in memory order and unit ones
-    left out: the last over the lanes, but one of a quarter of them or less, whose tensor takes the dimension that
-    leaves the smallest slot, as XLA lays f32[1024,32] out {0,1}. A ValueError for a tensor that is not dense."""
+    left out: the last over the lanes, but in a matrix the one that leaves the smallest slot, the last of those that tie:
+    XLA lays f32[1024,3420] out {0,1}, f32[1024,3584] {1,0} and bf16[1,16,1024,32], a query's part, {3,2,1,0}. Of two
+    that tie the first where one of the `readers` (Arg.readers) folds elements of the last that are no whole lane rounds:
+    bf16[1024,64,256] {0,2,1}, of whose last dimension a sum takes 192. A ValueError for a tensor that is not dense."""
     dims = sorted(((st, n) for n, st in zip(sizes, strides) if n != 1), reverse=True)
     dense = 1
     for stride, size in reversed(dims):
@@ -69,7 +71,10 @@ def scratchpad_layout(sizes, strides, lanes):
             raise ValueError(f"a tensor of sizes {tuple(sizes)} and strides {tuple(strides)} is not dense")
         dense *= size
     held = [ScratchpadLayout(dense // n, n, lanes, st) for st, n in reversed(dims)] or [ScratchpadLayout(1, 1, lanes)]
-    return held[0] if 4 * held[0].columns > lanes else min(held, key=lambda at: at.rows_per_lane)
+    if len(held) == 2 and held[0].rows_per_lane == held[1].rows_per_lane and any(
+            abs(step) < held[0].columns and n % lanes for r in readers for n, step in r["reduced"]):
+        return held[1]
+    return held[0] if len(held) > 2 else min(held, key=lambda at: at.rows_per_lane)
 
 
 def argument_symbol(k):

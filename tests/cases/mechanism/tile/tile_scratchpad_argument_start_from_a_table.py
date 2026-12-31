@@ -3,7 +3,7 @@ only the group's are stored. Breaks if a block that starts at a row read at run 
 for its mask, which starts past its first row, as one of elements before the tensor."""
 from pytorchsim_triton_compiler.contract.kernel_spec import IN, INOUT, SCRATCHPAD, Arg, KernelSpec
 
-B, C, ENDS = 128, 64, (0, 100, 300, 512)
+B, C, ENDS = 128, 512, (0, 100, 300, 512)
 
 
 def kernel():

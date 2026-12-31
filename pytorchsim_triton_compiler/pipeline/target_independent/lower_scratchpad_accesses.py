@@ -65,7 +65,9 @@ def _lower(func, layouts, known):
     for a in accesses:
         if not a.load:
             continue
-        if a.turned and a.starts_in_any_lane and a.start != 0 and not a.takes_rounds:
+        if a.region()[2]:
+            _copy(a)
+        elif a.turned and a.starts_in_any_lane and a.start != 0 and not a.takes_rounds:
             a._view = _build_round_across(a, func)
             _copy(a)
         elif a.turned:

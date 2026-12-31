@@ -38,6 +38,6 @@ SPEC = KernelSpec(
     constexprs={"N": N, "R": R, "C": C},
     args=[Arg("i", IN, "int64", (R,)), Arg("x", IN, "float32", (N, C), SCRATCHPAD), Arg("y", OUT, "float32", (R, C))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=0, atol=0,
-    expect="refuse", expect_stop=Stop("codegen", Reason.SPAD_OVERFLOW),
+    expect="refuse", expect_stop=Stop("target-specific", Reason.SPAD_OVERFLOW),
     expect_why="the gathered rows take 1 MB of a lane, over the 512 KB one kernel may",
 )

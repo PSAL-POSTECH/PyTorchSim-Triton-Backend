@@ -1,7 +1,7 @@
 """A rotary embedding: x, T rows of H heads of F features in DRAM, scaled by m, one value a row and head, and w, one a
 feature, the halves of F swapped, times c, one value a row and feature; m and c in the scratchpad (Arg.memory).
-Breaks if the tile takes the lanes of c, 64 of the 128 its rows fill: c, a small side, is converted, and the tile is
-not; m, 32 values a row, has its rows over the lanes as the tile has."""
+Breaks if m or c lies over its 32 heads or 64 features: both lie over the rows, as the tile does, and none is
+converted."""
 from pytorchsim_triton_compiler.contract.kernel_spec import IN, OUT, SCRATCHPAD, Arg, KernelSpec
 
 T, H, F = 256, 32, 64
@@ -53,5 +53,5 @@ SPEC = KernelSpec(
           Arg("w", IN, "float32", (F,)), Arg("c", IN, "float32", (T, F), SCRATCHPAD),
           Arg("y", OUT, "float32", (H, T, F))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=1e-5, atol=1e-6,
-    expect_ir={"2-target-independent.mlir": {"pytorchsim.convert_layout": 1}},
+    expect_ir={"2-target-independent.mlir": {"pytorchsim.convert_layout": 0}},
 )

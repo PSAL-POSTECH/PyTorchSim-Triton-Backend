@@ -1,9 +1,9 @@
-"""lo and hi, R x C rows of 64 bf16 each in the scratchpad (Arg.memory), 64 rows of C a tile, joined over the lanes and
-scaled by s, as a rotary embedding joins its halves. Breaks if either half is copied to a buffer before it is
+"""lo and hi, R x C rows of 64 bf16 each in the scratchpad (Arg.memory), H lanes and B of C a tile, joined over the
+lanes and scaled by s, as a rotary embedding joins its halves. Breaks if either half is copied to a buffer before it is
 read, or a lane's 16-bit elements are selected half a register at a time."""
 from pytorchsim_triton_compiler.contract.kernel_spec import IN, OUT, SCRATCHPAD, Arg, KernelSpec
 
-H, R, C, B = 64, 4, 1024, 256
+H, R, C, B = 64, 16, 64, 32
 
 
 def kernel():

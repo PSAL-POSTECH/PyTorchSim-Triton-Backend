@@ -8,6 +8,7 @@ from .ir_utils import (
 from .tts_access import is_buffer
 
 MEMORY, SIZES, STRIDES = "pytorchsim.memory", "pytorchsim.sizes", "pytorchsim.strides"
+READERS = "pytorchsim.readers"
 
 
 class ArgumentAccessRefused(NotImplementedError, Refusal):
@@ -23,8 +24,15 @@ def scratchpad_arguments(func, lanes):
         return {}
     stated = [DictAttr(a) for a in ArrayAttr(op.attributes["arg_attrs"])]
     tensors = [s for a, s in zip(op.regions[0].blocks[0].arguments, stated) if is_buffer(a.type)]
-    return {k: scratchpad_layout(int_array(s[SIZES]), int_array(s[STRIDES]), lanes)
+    return {k: scratchpad_layout(int_array(s[SIZES]), int_array(s[STRIDES]), lanes, _readers(s))
             for k, s in enumerate(tensors) if MEMORY in s and StringAttr(s[MEMORY]).value == "scratchpad"}
+
+
+def _readers(stated):
+    """Arg.readers' folds, of the attributes `stated` of an argument."""
+    from mlir.ir import ArrayAttr
+    folds = [list(int_array(ArrayAttr(r)[1])) for r in ArrayAttr(stated[READERS])] if READERS in stated else []
+    return [{"reduced": list(zip(f[::2], f[1::2]))} for f in folds]
 
 
 def argument_sizes(func, k):
