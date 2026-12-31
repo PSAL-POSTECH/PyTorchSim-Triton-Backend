@@ -106,11 +106,11 @@ def a_unit_over_its_room_is_reported():
 
 
 def an_exchange_of_other_values_is_reported():
-    """Breaks if a push may join the exchange in front, or forget what a pop takes of it."""
+    """Breaks if a push may join the exchange in front, or if one between its pops, which leaves it, may not pass."""
     given = [exchange(8), exchanged(10), exchanged(12), exchange(14), exchanged(16), store(10), store(12, 64),
              store(16, 128)]
     a, b, c, d, *rest = given
-    return not _found(given, given) and _found(given, [a, d, b, c, *rest]) and _found(given, [a, b, d, c, *rest])
+    return not _found(given, given) and _found(given, [a, d, b, c, *rest]) and not _found(given, [a, b, d, c, *rest])
 
 
 def another_length_or_width_is_reported():

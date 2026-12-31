@@ -24,6 +24,7 @@ EXTENSIONS = {
     "zvfbfmin": ("+zvfbfmin", None, "zvfbfmin"),
     # bf16 arithmetic (vfadd, vfmul, ... of vtype.altfmt); llc alone knows it, as the fp8 conversions below.
     "zvfbfa": ("+experimental-zvfbfa", None, "zvfbfa"),
+    "zicond": ("+zicond", "zicond", "zicond"),
     # The official fp8 conversions (vfwcvtbf16.f.f.v, vfncvtbf16.f.f.w, vfncvt.f.f.q, the format from
     # vtype.altfmt); llc only assembles them, so the C wrapper's gcc takes none.
     "zvfofp8min": ("+experimental-zvfofp8min", None, "zvfofp8min"),
