@@ -329,7 +329,7 @@ def writes_through_this_operand(o, use):
         except Exception:
             return True
         return i >= n_in
-    if nm in ("affine.vector_load", "memref.load", "affine.load"):
+    if nm in ("affine.vector_load", "vector.load", "vector.transfer_read", "memref.load", "affine.load"):
         return False
     if nm in ("scf.yield", "scf.condition", "func.return"):
         return False
@@ -515,6 +515,35 @@ def set_indexing_maps(op, maps):
     """Write `maps` (AffineMaps) back as `op`'s indexing_maps."""
     op.attributes["indexing_maps"] = ArrayAttr.get(
         [AffineMapAttr.get(m) for m in maps])
+
+
+def rename_loops(op, place):
+    """Loop k of the linalg op `op`, all its loops parallel, is its loop `place`[k] from here on: in its maps and in
+    what its body reads of the loops' indices."""
+    turned = AffineMap.get_permutation(place)
+    set_indexing_maps(op, [AffineMap.get(m.n_dims, m.n_symbols, [e.compose(turned) for e in m.results])
+                           for m in indexing_maps(op)])
+    for o in walk(op):
+        if o.name == "linalg.index":
+            dim = IntegerAttr(o.attributes["dim"])
+            o.attributes["dim"] = IntegerAttr.get(dim.type, place[dim.value])
+
+
+BRANCH_OPS = ("scf.if", "affine.if", "scf.index_switch")
+"""The ops whose regions are the arms of a branch: control passes one of them, or none."""
+
+
+def within(op, nest):
+    """Whether the op `op` is `nest` or inside it."""
+    while op is not None and op != nest:
+        op = op_of(op).parent
+    return op is not None
+
+
+def next_op(op):
+    """The op after `op` in its block: its block's terminator follows every non-terminator."""
+    ops = [o.operation for o in op.block.operations]
+    return ops[ops.index(op_of(op)) + 1]
 
 
 def defined_outside(v, body):

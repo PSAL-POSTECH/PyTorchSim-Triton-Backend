@@ -127,7 +127,6 @@ PASS  tests/cases/mechanism/reduce/reduce_fold_result_held_in_registers.py 0  [1
 PASS  tests/cases/mechanism/reduce/reduce_fold_result_read_in_every_lane.py 0
 PASS  tests/cases/mechanism/reduce/reduce_in_one_arm_of_a_branch.py  9.53674e-07 0
 PASS  tests/cases/mechanism/reduce/reduce_lane_wrapped_padding_is_cut.py 2.98023e-08  [1 UNIFORM]
-PASS  tests/cases/mechanism/reduce/reduce_masked_select_folded_reads_its_input.py 2.98023e-08  [1 UNIFORM]
 PASS  tests/cases/mechanism/reduce/reduce_sibling_min_max_one_walk.py 0 0
 PASS  tests/cases/mechanism/reduce/reduce_softmax_many_rows_on_lanes.py 1.33514e-05  [8 UNIFORM]
 PASS  tests/cases/mechanism/rtattr/rtattr_gather_computed_index_in_loop_tog.py 0

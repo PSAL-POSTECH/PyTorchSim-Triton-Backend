@@ -2366,12 +2366,11 @@ def _rewrite_broadcast_across_lanes(op):
         return
     got = _build_again_in_shape(
         src, res.type, [d for d in range(len(d_shape)) if d not in added], op)
-    if got is None and is_uniform_shape(s_shape):
-        got = _build_spread_across_lanes(op, src, op.operands[1], added)
     if got is not None:
         res.replace_all_uses_with(got)
     else:
-        _read_through_maps(op, res, _build_gathered_row(op, src, res.type, added))
+        make_row = _build_uniform_row if is_uniform_shape(s_shape) else _build_gathered_row
+        _read_through_maps(op, res, make_row(op, src, res.type, added))
     op.operation.erase()
 
 
@@ -2551,21 +2550,17 @@ def _is_cheap(op):
     return True
 
 
-def _build_spread_across_lanes(op, src, init, added):
-    """`src`, in one bank already, copied into every lane (an in-bank copy, the tpu target's lower_in_bank),
-    then broadcast over the other added dims."""
+def _build_uniform_row(op, src, ty, added):
+    """`src`, which every lane holds already (UNIFORM), as ONE row, [1] + its shape: a view, no copy; then broadcast in
+    that bank over the other added dims."""
     from mlir.dialects import tensor
-    from mlir.ir import InsertionPoint
-    s_shape, elt = list(src.type.shape), init.type.element_type
-    lane = init
-    if added != {0}:
-        with InsertionPoint(op):
-            lane = tensor.EmptyOp([init.type.shape[0]] + s_shape, elt).result
-    got = _build_copy_op(op, src, lane, list(range(len(s_shape))),
-                         list(range(len(s_shape) + 1)), added_dims=[0])
-    if added == {0}:
-        return got
-    return _build_broadcast_in_bank(op, got, init, added)
+    from mlir.ir import InsertionPoint, RankedTensorType
+    s_shape = list(src.type.shape)
+    groups = [[0, 1]] + [[d] for d in range(2, len(s_shape) + 1)] if s_shape else []
+    with InsertionPoint(op):
+        row = tensor.ExpandShapeOp(RankedTensorType.get([1] + s_shape, ty.element_type), src, groups, [],
+                                   [1] + s_shape).result
+    return _build_row_in_bank(op, row, ty, added)
 
 
 def _build_gathered_row(op, src, ty, added):
@@ -2578,11 +2573,18 @@ def _build_gathered_row(op, src, ty, added):
         row = tensor.EmptyOp([1] + s_shape, elt).result
     got = _build_copy_op(op, src, row, list(range(len(s_shape))),
                          list(range(len(s_shape) + 1)), added_dims=[0])
+    return _build_row_in_bank(op, got, ty, added)
+
+
+def _build_row_in_bank(op, row, ty, added):
+    """`row`, a UNIFORM row, broadcast in its bank over the added dims besides axis 0."""
+    from mlir.dialects import tensor
+    from mlir.ir import InsertionPoint
     if added == {0}:
-        return got
+        return row
     with InsertionPoint(op):
-        init = tensor.EmptyOp([1] + list(ty.shape)[1:], elt).result
-    return _build_broadcast_in_bank(op, got, init, added)
+        init = tensor.EmptyOp([1] + list(ty.shape)[1:], ty.element_type).result
+    return _build_broadcast_in_bank(op, row, init, added)
 
 
 def _build_broadcast_in_bank(op, got, init, added):

@@ -13,7 +13,7 @@ from ....dialect.pytorchsim import TransferOp, is_bank_view, is_retyped_view, is
 from ....support.bank_layout import bank_layout, lane_size  # noqa: E402
 from ....support.buffer_users import buffer_root, buffer_users  # noqa: E402
 from ....support.ir_utils import (
-    eval_affine, int_array, is_view, loop_bounds, op_of, producer)
+    eval_affine, int_array, is_view, loop_bounds, op_of, producer, within)
 from ....support.liveness import interval, program_ids  # noqa: E402,F401
 from ....support.matmul import KEPT_APART  # noqa: E402
 from ....support.math_ops import is_elementwise  # noqa: E402
@@ -317,16 +317,6 @@ def data_reach(op, buf, axis, known):
 
 _NEST_OPS = ("affine.for", "affine.yield", "affine.apply", "scf.for", "scf.yield",
              "vector.broadcast", "vector.splat")
-
-
-def within(o, nest):
-    """Whether the op `o` is `nest` or inside it."""
-    while o is not None and o.name != "func.func":
-        if o == nest:
-            return True
-        o = _parent(o)
-        o = op_of(o) if o is not None else None
-    return False
 
 
 def _carried_to(load, buf, op):

@@ -5,7 +5,7 @@ are listed here, a unit's are found by the instruction in its declaration (sched
 LOAD, STORE, ARITHMETIC = "load", "store", "arithmetic"
 PUSH, POP = "push", "pop"       # an input of the matrix or cross-lane units, a result of any unit: all units share them
 UNIT_SLOT_KEYS = {PUSH: "vpu_push_slots", POP: "vpu_pop_slots"}
-LOADS = {"vector.transfer_read", "affine.vector_load"}
+LOADS = {"vector.transfer_read", "affine.vector_load", "vector.load"}
 STORES = {"vector.transfer_write", "affine.vector_store", "vector.store"}
 
 

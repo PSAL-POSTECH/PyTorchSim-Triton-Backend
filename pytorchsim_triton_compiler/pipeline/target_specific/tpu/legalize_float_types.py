@@ -7,6 +7,8 @@ import struct
 
 from ....support import fp8
 from ....support.fp8 import Fp8Refused
+from ....support.ir_utils import producer
+from ....support.math_ops import FUNCTIONS
 
 # The isa extension of the official fp8 converts (Zvfofp8min); without it the v6e's E4M3FN rules hold.
 FP8_EXTENSION = "zvfofp8min"
@@ -217,28 +219,31 @@ def _widen_e4m3(bits, f32):
 
 
 def _narrow_e4m3(x, i8):
-    """The E4M3FN bytes of the f32 vector `x` as the v6e narrows, on its bits a: below 2^-6, |a| + 2^14 rounds it to a
-    subnormal code; else |a| rebiased, rounded to nearest even and shifted; a NaN, or |a| past 464, the NaN code; the
-    sign. No saturation."""
+    """The E4M3FN bytes of the f32 vector `x`, those the v6e narrows it to: rounded to nearest even, past 464 or a NaN the
+    NaN code. The adder rounds: beside 2^20 times the power of two under a value m, which for a subnormal code is 2^-6, only
+    three bits of m's fraction are left, as an integer in the sum's low bits. The code is that integer with eight times the
+    exponent, so the low byte of the sum's bits and the added power's bits >> 20, but for 104, which the power's own low bits
+    bring (an even number: a tie stays one). 480 is the NaN code's own value. The sign goes over it, unless x has none: of a
+    NaN x then, the sign is not kept."""
     import mlir.ir as ir
     from mlir.dialects import arith
     from ....support.vcix import bitcast
     vf = ir.VectorType(x.type)
     vi = ir.VectorType.get(vf.shape, ir.IntegerType.get_signless(32))
-    a = bitcast(x, vi)
-    m = arith.AndIOp(a, _splat(vi, 0x7FFFFFFF)).result
-    high = arith.ShRUIOp(a, _splat(vi, 20)).result
-    sign = arith.AndIOp(a, _splat(vi, 0x80000000)).result
-    nan = _is_nan(m)
-    sub = arith.AddFOp(bitcast(m, vf), _splat(vf, 16384.0)).result
-    lsb = arith.AndIOp(high, _splat(vi, 1)).result
-    normal = arith.AddIOp(m, _splat(vi, 0xC407FFFF)).result
-    small = arith.CmpIOp(arith.CmpIPredicate.slt, m, _splat(vi, 0x3C800000)).result
-    big = arith.CmpIOp(arith.CmpIPredicate.sge, m, _splat(vi, 0x43E80001)).result
-    sub = arith.AddIOp(bitcast(sub, vi), _splat(vi, 0xB9800000)).result
-    normal = arith.ShRUIOp(arith.AddIOp(normal, lsb).result, _splat(vi, 20)).result
-    code = arith.SelectOp(small, sub, normal).result
-    code = arith.SelectOp(big, _splat(vi, 127), code).result
-    code = arith.SelectOp(nan, _splat(vi, 127), code).result
-    code = arith.OrIOp(code, arith.ShRUIOp(sign, _splat(vi, 24)).result).result
+    a, signed = bitcast(x, vi), not _is_never_negative(x)
+    m = arith.AndIOp(a, _splat(vi, 0x7FFFFFFF)).result if signed else a
+    m = arith.MinUIOp(m, _splat(vi, 0x43F00000)).result
+    power = arith.MaxUIOp(arith.AndIOp(m, _splat(vi, 0x7F800000)).result, _splat(vi, 0x3C800000)).result
+    power = arith.AddIOp(power, _splat(vi, (20 << 23) + 256 - 104)).result
+    rounded = arith.AddFOp(bitcast(m, vf), bitcast(power, vf)).result
+    code = arith.AddIOp(bitcast(rounded, vi), arith.ShRUIOp(power, _splat(vi, 20)).result).result
+    if signed:
+        sign = arith.AndIOp(arith.ShRUIOp(a, _splat(vi, 24)).result, _splat(vi, 0x80)).result
+        code = arith.AddIOp(code, sign).result
     return arith.TruncIOp(i8, code).result
+
+
+def _is_never_negative(v):
+    """Whether no element of `v` but a NaN has its sign set, by the op that makes it."""
+    op = producer(v)
+    return op is not None and op.name in ("math.absf", "math.exp", "math.exp2", FUNCTIONS["math.exp"])

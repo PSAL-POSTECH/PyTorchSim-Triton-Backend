@@ -5,7 +5,7 @@ them into the destination; no lane sends anything (lower_convert_layout tries it
 from ....support.bank_layout import bank_layout, is_uniform
 from ....support.buffer_users import buffer_root, buffer_users
 from ....support.layout_convert import held_by, in_bank_rows, kind_of, pairs_of, rows_written
-from ....support.ir_utils import name_of, op_of, places_in_walk
+from ....support.ir_utils import name_of, op_of, places_in_walk, within
 
 
 def lower_in_bank(op, lanes, vector_bits):
@@ -74,7 +74,7 @@ def _get_loads_of_this_copy(op, dst, rows, lanes):
     left, unknown, out = set(rows), None, []
     for k, o, reads, writes in sorted(((k, u.op, u.reads, u.writes) for k, u in zip(places, users)),
                                       key=lambda user: user[0]):
-        if k < at and reads and any(_is_inside(o, lp) for lp in loops):
+        if k < at and reads and any(within(o.operation.parent, lp) for lp in loops):
             return f"the result is read before the copy in a loop around it: {name_of(o)}"
         if k <= at or not left:
             continue
@@ -117,17 +117,6 @@ def _get_enclosing_loops(o):
             out.append(p)
         p = p.parent
     return out
-
-
-def _is_inside(o, anc):
-    p = o.parent
-    while p is not None:
-        if p == anc:
-            return True
-        if name_of(p) == "func.func":
-            return False
-        p = p.parent
-    return False
 
 
 def _is_run_apart(o, op):
