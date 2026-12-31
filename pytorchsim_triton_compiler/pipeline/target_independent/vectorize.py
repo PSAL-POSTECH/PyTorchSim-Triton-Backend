@@ -339,21 +339,22 @@ def _get_loop_plan(op, lanes, seeds):
 
 
 def _contiguous_run(op, memrefs, maps, nord, bounds):
-    """How many of an elementwise nest's trailing loops walk ONE run of every operand's bank: every
-    operand maps the dims alike over one shape, the last steps 1, and each one before steps the
-    elements of the loops inside it -- one vector then covers them all, and legalize cuts it to
-    what an instruction issues. A body reading an index coalesces only what fits a register."""
+    """How many of an elementwise nest's trailing loops walk ONE run of every operand's bank: every operand
+    walks those loops, the last steps 1, and each one before steps the elements of the loops inside it -- one
+    vector then covers them all, and legalize cuts it to what an instruction issues. What an operand does over
+    the loops outside the run (a row every lane reads alike) is its own. A body reading an index coalesces only
+    what fits a register."""
+    if nord[-1] is None:
+        return 1
     from mlir.ir import MemRefType
-    shape = list(MemRefType(memrefs[-1].type).shape)
-    if nord[-1] is None or any(m != maps[-1] for m in maps) \
-            or any(list(MemRefType(v.type).shape) != shape for v in memrefs):
-        return 1
-    strides = [bank_strides(v) for v in memrefs]
-    if any(s[nord[-1]] != 1 for s in strides):
-        return 1
-    n = 1
-    while n < len(nord) and all(s[nord[-n - 1]] == math.prod(bounds[-n:]) for s in strides):
+    strides = [{d: st for d, st, size in zip(m, bank_strides(v), MemRefType(v.type).shape) if size != 1}
+               for v, m in zip(memrefs, maps)]
+    n = 0
+    while n < len(nord) and all(s.get(maps[-1][nord[-n - 1]]) == math.prod(bounds[len(bounds) - n:])
+                                for s in strides):
         n += 1
+    if n < 2:
+        return 1
     # a run is worth one vector only if it is longer than the innermost loop it replaces: loops
     # of one trip around it add no element, and merging them only rewrites the nest
     while n > 1 and bounds[-n] == 1:
