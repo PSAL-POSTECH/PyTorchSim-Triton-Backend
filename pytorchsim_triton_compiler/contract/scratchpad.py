@@ -69,12 +69,14 @@ class ScratchpadLayout(NamedTuple):
         column = column if last_column is None else min(column, last_column)
         return out if (in_one_run or column < columns) and row < self.rows_per_lane else None
 
-    def holds(self, shape, strides, start, multiple=0):
+    def holds(self, shape, strides, start, multiple=0, farthest=0):
         """Whether the whole of a tile whose axes lie `strides` apart in a lane, from element `start` on (None: any
-        multiple of `multiple` in a row), lies in the slot, the padding and the last round's idle lanes included."""
+        multiple of `multiple` up to `farthest`), lies in the slot, the padding and the last round's idle lanes
+        included."""
         first = self.columns - math.gcd(multiple, self.columns) if start is None else start
+        last = farthest // self.columns if start is None else 0
         rows = [-(-shape[0] // self.lanes), *shape[1:]]
-        return self.position(first)[1] + sum((n - 1) * s for n, s in zip(rows, strides)) < self.rows_per_lane
+        return self.position(first)[1] + last + sum((n - 1) * s for n, s in zip(rows, strides)) < self.rows_per_lane
 
     def is_cut_short(self, n, column):
         """Whether the lanes a run of `n` elements from `column` on leaves idle in its last lane round hold elements of

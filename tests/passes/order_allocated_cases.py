@@ -512,8 +512,9 @@ def a_piece_nothing_was_written_to_is_not_stored():
     half = _slots(load(8), *lines[:3], slots=(4,))
     behind = _slots(load(8), CALL, load(10), *lines[:2], lines[3], slots=(4,))
     entered = _slots(*lines, slots=(4,), entered=(group(8, 4),))
-    return ([len(_spilled(out)[0]) for out in (half, behind, entered)] == [1, 1, 2]
-            and _compiled(half) and _compiled(behind))
+    lost = _slots(load(8), load(10), "dead " + splat(10), *lines[:3], slots=(4,))
+    return ([len(_spilled(out)[0]) for out in (half, behind, entered, lost)] == [1, 1, 2, 1]
+            and _compiled(half) and _compiled(behind) and _compiled(lost))
 
 
 def a_group_held_over_a_call_is_stored():

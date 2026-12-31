@@ -63,6 +63,7 @@ struct MirVector { // a vector operand: v`first` and those behind it
   int first, registers;
   bool defines, reads; // the result; an operand whose content counts (none that is `undef`)
   bool renamable;      // any other of its class would do as well, llc says
+  bool dead;           // a result nothing reads
 };
 
 // What an instruction asks of the vector configuration (vl, vtype); 0: nothing.

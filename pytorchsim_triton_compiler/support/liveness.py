@@ -68,6 +68,19 @@ def program_ids(op, grid):
                      for o in ops_named(fn, ProgramIdOp.OPERATION_NAME) if g[o.opview.axis.value] is not None})
 
 
+def fold_lone_program_ids(module, grid):
+    """Each pytorchsim.program_id of an axis of `grid` (grid_bound's answer) with one program made its one value, 0."""
+    from mlir.ir import InsertionPoint, IntegerAttr
+    from ..dialect.pytorchsim import ProgramIdOp, ops_named
+    from .ir_utils import funcs
+    for op in [o for func in funcs(module) for o in ops_named(func, ProgramIdOp.OPERATION_NAME)]:
+        pid = op.results[0]
+        if grid[op.opview.axis.value] == 1:
+            with InsertionPoint(op):
+                pid.replace_all_uses_with(arith.ConstantOp(pid.type, IntegerAttr.get(pid.type, 0)).result)
+            op.erase()
+
+
 def grid_bound(module, grid, rule=True):
     """The size per axis (x, y, z) the compile assumes of a launch: for an axis, the largest first dead
     program among the DRAM accesses whose address moves with its id, where an access is dead once one of its

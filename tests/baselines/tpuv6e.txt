@@ -141,6 +141,10 @@ PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_shared_staging.py 0.25
 PASS  tests/cases/mechanism/tile/tile_gemm_k_loop_masked_n.py        0.0078125
 PASS  tests/cases/mechanism/tile/tile_gemm_one_panel_on_two_arrays.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_row_xor_at_pop.py         0
+PASS  tests/cases/mechanism/tile/tile_gemm_scratchpad_rows_past_by_k_steps.py 0
+PASS  tests/cases/mechanism/tile/tile_gemm_scratchpad_rows_read_again.py 0
+PASS  tests/cases/mechanism/tile/tile_gemm_scratchpad_times_a_row.py 0
+PASS  tests/cases/mechanism/tile/tile_gemm_scratchpad_weights_by_k.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_streamed_accumulator.py   5.34058e-05
 PASS  tests/cases/mechanism/tile/tile_gemm_streamed_bf16.py          5.34058e-05
 PASS  tests/cases/mechanism/tile/tile_gemm_streamed_few_inputs.py    4.57764e-05
@@ -153,6 +157,7 @@ PASS  tests/cases/mechanism/tile/tile_rebank_longer_than_the_machine.py 0
 PASS  tests/cases/mechanism/tile/tile_row_read_as_two_dims.py        0.00616455  [1 UNIFORM]
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_accumulated.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_copied.py  0
+PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_half_rows_read_then_stored.py 0 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_half_rows_swapped.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_half_rows_swapped_by_programs.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_heads_side_by_side.py 0
@@ -160,13 +165,18 @@ PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_loaded_by_dma.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_off_lane_0.py refused by design -- a tile that starts in lane 64 of a scratchpad argument is no view of its slot
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_pieces_joined.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_read_by_scalars.py 0
+PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_one_program_across.py 0
+PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_read_then_half_rows_stored.py 0 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_read_then_stored.py 0 0
+PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_rows_before_by_programs.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_reduced_into.py 1.43051e-05  [1 UNIFORM]
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_reshaped_in_a_loop.py 2.67029e-05  [1 UNIFORM]
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_scalar.py  0
+PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_spaced_rows_of_a_part.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_stored_off_lane_0.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_transposed_into_itself.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_turned.py  0
+PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_window_of_three.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_arguments_move_no_dma.py 0
 PASS  tests/cases/mechanism/tile/tile_spad_over_budget.py            blocked on the subtarget -- three 262144-byte/lane tiles against a double-buffer budget of half the scratchp
 PASS  tests/cases/mechanism/tile/tile_transpose_longer_than_the_machine.py 0.000508342
@@ -266,6 +276,14 @@ PASS  tests/cases/workloads/qk_norm.py                               0.0103495  
 PASS  tests/cases/workloads/qkv_split.py                             0
 PASS  tests/cases/workloads/quant_int4_matmul.py                     0
 PASS  tests/cases/workloads/rel_shift_attn.py                        0.0143073 0.00870585 0.000682577
+PASS  tests/cases/workloads/resnet50_average_pool.py                 5.96046e-08
+PASS  tests/cases/workloads/resnet50_conv1.py                        0.00012207
+PASS  tests/cases/workloads/resnet50_conv1x1_add.py                  0
+PASS  tests/cases/workloads/resnet50_conv3x3.py                      0.000976562
+PASS  tests/cases/workloads/resnet50_conv3x3_64_channels.py          0.00012207
+PASS  tests/cases/workloads/resnet50_conv3x3_stride2.py              0.000244141
+PASS  tests/cases/workloads/resnet50_fc.py                           1.52588e-05
+PASS  tests/cases/workloads/resnet50_max_pool.py                     0
 PASS  tests/cases/workloads/retention_chunk.py                       0.00552797 0.00543141  [1 UNIFORM]
 PASS  tests/cases/workloads/rmsnorm.py                               1.90735e-06 0  [1 UNIFORM]
 PASS  tests/cases/workloads/rmsnorm_gated.py                         1.43051e-06 4.76837e-07

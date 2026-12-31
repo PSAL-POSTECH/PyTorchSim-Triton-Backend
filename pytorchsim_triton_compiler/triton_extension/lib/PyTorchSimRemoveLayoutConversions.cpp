@@ -371,12 +371,22 @@ SmallVector<Value> LayoutPropagation::propagateToUsers(Value value,
   return changed;
 }
 
+// Whether `v` is a tile of a scratchpad argument with a unit axis: the tiles it is broadcast to have rows along that
+// axis its layout gives no place.
+bool isBroadcastFromScratchpad(Value v) {
+  auto load = v.getDefiningOp<LoadOp>();
+  auto t = dyn_cast<RankedTensorType>(v.getType());
+  return load && t && scratchpadArgumentOf(load) && t.getNumElements() > 1 && llvm::is_contained(t.getShape(), 1);
+}
+
 void LayoutPropagation::propagateLayout() {
-  SmallVector<Value> queue;
+  SmallVector<Value> queue, broadcast;
   for (auto it : layouts) {
-    queue.push_back(it.first);
+    (isBroadcastFromScratchpad(it.first) ? broadcast : queue).push_back(it.first);
   }
-  while (!queue.empty()) {
+  while (!queue.empty() || !broadcast.empty()) {
+    if (queue.empty())
+      std::swap(queue, broadcast);
     Value currentValue = queue.back();
     LayoutInfo info = layouts[currentValue];
     queue.pop_back();

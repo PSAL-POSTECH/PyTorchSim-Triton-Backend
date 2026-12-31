@@ -628,12 +628,11 @@ def main():
     else:
         workroot, _sweep_lock = args.workdir, None   # caller's call, caller's problem
 
+    cases = [] if args.globs or args.target else [p for d, pat in (("passes", "*.py"), ("runtime", "*_cases.py"))
+                                                  for p in sorted(glob.glob(os.path.join(HERE, d, pat)))]
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        lines = list(pool.map(
-            lambda p: one(p, workroot, args.timeout, args.tog, args.timing, args.target), files))
-    if not args.globs and not args.target:
-        lines += [pass_cases(p) for d, pat in (("passes", "*.py"), ("runtime", "*_cases.py"))
-                  for p in sorted(glob.glob(os.path.join(HERE, d, pat)))]
+        ran = pool.map(pass_cases, cases)       # First: the longest of them take a minute.
+        lines = [*pool.map(lambda p: one(p, workroot, args.timeout, args.tog, args.timing, args.target), files), *ran]
     for line in lines:
         print(line, flush=True)
 

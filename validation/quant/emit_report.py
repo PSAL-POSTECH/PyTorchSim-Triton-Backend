@@ -17,5 +17,5 @@ def resnet50_report():
 
 
 if __name__ == "__main__":
-    resnet50_report().main("Quantized Linear", ("program", "M", "K", "N"), os.path.join(HERE, "tpu_v6e_w8a8_jax.csv"),
+    resnet50_report().main("Quantized Linear", ("program", "M", "K", "N"), [os.path.join(HERE, "tpu_v6e_w8a8_jax.csv")],
                            __doc__, "PyTorchSim's for torchao's W8A8 Linear")

@@ -147,8 +147,8 @@ jobs:
             echo "suites=$(sed '/^#/d; s/ .*//' validation/quick.txt | sort -u | xargs)"; echo partial=true; echo quick=true
           else echo "suites=${all[*]}"; echo partial=false; fi | tee -a "$GITHUB_OUTPUT"
       # The simulate matrix: SHARDS parts of every suite this run times, or of each of its kernels SHARDS names
-      # (<suite>:<the start of its workloads' names>) that this run has workloads of. A quick run has one part of each,
-      # and two of RPA's bf16, whose longest prefill is then a part of its own.
+      # (<suite>:<the start of its workloads' names>). A quick run has the jobs of validation/quick.txt instead: each
+      # times its workloads of every suite at once.
       - id: shards
         shell: bash
         env:
@@ -156,22 +156,25 @@ jobs:
           QUICK: ${{ steps.suites.outputs.quick }}
         run: |
           set -euo pipefail
-          if [ "$QUICK" = true ]; then have=$(sed '/^#/d; s/.* //' validation/quick.txt); else have=$(ls validation/pytorchsim); fi
-          for s in $SUITES; do
-            parts=()
-            for kv in $SHARDS; do
-              part=${kv%%=*}; n=${kv#*=}; name=${part#*:}
-              [ "${part%%:*}" = "$s" ] || continue
-              [ "$name" = "$s" ] || grep -q "^${name}_" <<<"$have" || continue
-              if [ "$QUICK" = true ]; then n=1; [ "$name" != attention_rpa3_bf16 ] || n=2; fi
-              parts+=("$name=$n")
-            done
-            for p in "${parts[@]:-$s=1}"; do
-              for ((k = 0; k < ${p#*=}; k++)); do
-                jq -nc --arg s "$s" --arg p "${p%=*}" --argjson k "$k" --argjson n "${p#*=}" '{suite: $s, part: $p, k: $k, n: $n}'
+          if [ "$QUICK" = true ]; then
+            sed '/^#/d' validation/quick.txt | jq -Rnc '[inputs / " " | {suite: .[0], part: .[2]}] | group_by(.part)[]
+              | {suites: (map(.suite) | unique | join(" ")), part: .[0].part, k: 0, n: 1}'
+          else
+            for s in $SUITES; do
+              parts=()
+              for kv in $SHARDS; do
+                part=${kv%%=*}; n=${kv#*=}; name=${part#*:}
+                [ "${part%%:*}" = "$s" ] || continue
+                [ "$name" = "$s" ] || grep -q "^${name}_" <<<"$(ls validation/pytorchsim)" || continue
+                parts+=("$name=$n")
+              done
+              for p in "${parts[@]:-$s=1}"; do
+                for ((k = 0; k < ${p#*=}; k++)); do
+                  jq -nc --arg s "$s" --arg p "${p%=*}" --argjson k "$k" --argjson n "${p#*=}" '{suites: $s, part: $p, k: $k, n: $n}'
+                done
               done
             done
-          done | jq -sc . | sed 's/^/shards=/' | tee -a "$GITHUB_OUTPUT"
+          fi | jq -sc . | sed 's/^/shards=/' | tee -a "$GITHUB_OUTPUT"
       # any-arch is a Mac Studio node when one is free. `glocal`: the runner may be one that has its resources there,
       # whichever cluster gives them first.
       - id: node
@@ -254,8 +257,9 @@ jobs:
   # over the shards first; SHARDS says how many a suite has), on a node of its own from the prebuilt image and this
   # commit's tree: every workload of vector, attention, resnet50, quant and moe, and those of gemm, layer and qwen3_8b under their CI caps (--ci;
   # qwen3_8b's cap is its layers; qwen3_8b_ops the ops a bundle holds, --where section=op; layer_moe_ops the layer
-  # suite's dispatch, combine and router_post ops). A pull
-  # request reuses main's timing of every kernel whose timing key main's last run holds (--reuse, from the baseline).
+  # suite's dispatch, combine and router_post ops). In a quick run, one job of validation/quick.txt: its workloads of
+  # every suite, the suites at once. A pull request reuses main's timing of every kernel whose timing key main's last run
+  # holds (--reuse, from the baseline).
   simulate:
     needs: [prebuilt, ready]
     name: simulate ${{ matrix.part }} ${{ matrix.k }}/${{ matrix.n }}
@@ -270,8 +274,9 @@ jobs:
       CONTAINER: sim-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.part }}-${{ matrix.k }}
       REPORT_JOBS: ${{ inputs.report_jobs || '{cpus}' }}
       REPORT_TARGET: ${{ inputs.report_target || 'tpuv6e' }}
-      SUITE: ${{ matrix.suite }}
-      SHARD: ${{ matrix.part != matrix.suite && format('{0}:', matrix.part) || '' }}${{ matrix.k }}/${{ matrix.n }}
+      SUITES: ${{ matrix.suites }}
+      PART: ${{ matrix.part }}
+      SHARD: ${{ matrix.part != matrix.suites && format('{0}:', matrix.part) || '' }}${{ matrix.k }}/${{ matrix.n }}
       QUICK: ${{ needs.ready.outputs.quick }}
     steps:
       - uses: actions/checkout@v5
@@ -288,8 +293,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
-          case $SUITE in layer_moe_ops) s=layer ;; *) s=${SUITE%_ops} ;; esac
-          rm -rf baseline && .github/validation_baseline.sh baseline "$s"
+          of=$(for s in $SUITES; do case $s in layer_moe_ops) echo layer ;; *) echo "${s%_ops}" ;; esac; done)
+          rm -rf baseline && .github/validation_baseline.sh baseline $of
       # On glocal if that is where this runner was given its resources, else on the runner (.github/in_image.py).
       - name: simulate
         timeout-minutes: 140
@@ -306,23 +311,31 @@ jobs:
                           [qwen3_8b_ops]="--where section=op"
                           [layer_moe_ops]="--ci --where section=op name=dispatch name=combine name=router_post")
           declare -A budget=([attention]=1200 [layer]=1800 [qwen3_8b]=1800 [moe]=3600)
-          declare -A dir=([qwen3_8b_ops]=qwen3_8b [layer_moe_ops]=layer); d=${dir[$SUITE]:-$SUITE}
-          # An RPA kernel takes up to 4.4 GB while it compiles, and a job has 32: four at a time.
-          case $SHARD in attention_rpa3_*) [ "$REPORT_JOBS" != '{cpus}' ] || REPORT_JOBS=4 ;; esac
-          only=(); [ "$QUICK" != true ] || only=(--only $(sed -n "s/^$SUITE //p" validation/quick.txt))
-          base=(); reuse=()
-          if [ -f "baseline/$d/results.json" ]; then base=("baseline/$d"); reuse=(--reuse /baseline/results.json); fi
+          declare -A dir=([qwen3_8b_ops]=qwen3_8b [layer_moe_ops]=layer)
+          time_all=
+          for s in $SUITES; do
+            d=${dir[$s]:-$s}; shard=$SHARD; only=; reuse=; jobs=$REPORT_JOBS
+            if [ "$QUICK" = true ]; then  # the job's among the suite's: --merge counts the workloads of --only
+              only="--only $(awk -v s="$s" '$1 == s {print $2}' validation/quick.txt | xargs)"
+              shard=$(awk -v s="$s" -v p="$PART" '$1 == s && $3 == p {print $2}' validation/quick.txt | paste -sd,):0/1
+            fi
+            # An RPA kernel takes up to 4.4 GB while it compiles, and a job has 32: four at a time.
+            case $shard in *attention_rpa3_*) [ "$jobs" != '{cpus}' ] || jobs=4 ;; esac
+            [ ! -f "baseline/$d/results.json" ] || reuse="--reuse /baseline/$d/results.json"
+            time_all+="python3 validation/$d/simulate_shapes.py --out /out/$s --work /tmp/work/$s --jobs $jobs \
+              --timeout ${budget[$s]:-900} --target $REPORT_TARGET --shard $shard ${cap[$s]} $reuse $only & all+=\" \$!\"; "
+          done
+          base=(); [ ! -d baseline ] || base=(baseline)
           rm -rf out; t0=$SECONDS
           python3 .github/in_image.py "$CONTAINER" "$PREBUILT:${{ needs.prebuilt.outputs.tag }}" out "${base[@]}" -- \
-            python3 "validation/$d/simulate_shapes.py" --out /out --work /tmp/work --jobs "$REPORT_JOBS" \
-              --timeout "${budget[$SUITE]:-900}" --target "$REPORT_TARGET" --shard "$SHARD" ${cap[$SUITE]} "${reuse[@]}" "${only[@]}"
+            bash -c "$time_all rc=0; for p in \$all; do wait \$p || rc=\$?; done; exit \$rc"
           rc=$?
-          echo "$SUITE shard $SHARD exit $rc after $((SECONDS - t0)) s"
+          echo "$SUITES, $PART ${{ matrix.k }}/${{ matrix.n }}: exit $rc after $((SECONDS - t0)) s"
           exit $rc
-      - if: ${{ !cancelled() && hashFiles('out/results.json') != '' }}
+      - if: ${{ !cancelled() && hashFiles('out/*/results.json') != '' }}
         uses: actions/upload-artifact@v4
         with:
-          name: shard-${{ matrix.suite }}-${{ matrix.part }}-${{ matrix.k }}-of-${{ matrix.n }}
+          name: shard-${{ matrix.part }}-${{ matrix.k }}-of-${{ matrix.n }}
           path: out/
           if-no-files-found: error
           retention-days: 3
@@ -368,7 +381,7 @@ jobs:
           declare -A dir=([qwen3_8b_ops]=qwen3_8b [layer_moe_ops]=layer)
           for s in $SUITES; do
             rm -rf "$s-validation"; mkdir -p "$s-validation"
-            parts=(); for p in shards/shard-"$s"-*/results.json; do [ -f "$p" ] && parts+=("$p"); done
+            parts=(); for p in shards/*/"$s"/results.json; do [ -f "$p" ] && parts+=("$p"); done
             if [ ${#parts[@]} = 0 ]; then echo "::warning::$s: no shard left results"; rc=1; continue; fi
             python3 "validation/${dir[$s]:-$s}/simulate_shapes.py" --merge "${parts[@]}" --out "$PWD/$s-validation" \
               || { echo "::warning::$s: not every shard left results"; rc=1; }

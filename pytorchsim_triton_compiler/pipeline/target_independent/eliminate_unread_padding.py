@@ -11,8 +11,9 @@ from ...support.bank_layout import is_uniform_shape
 from ...support.ir_utils import (
     CONDITION_VALUES, FOR_ARGS, FOR_INITS, const_int, funcs, indexing_maps, int_array, lanes_of_module,
     linear, op_of, operand_segments, parallel_iterator, producer, reassoc_groups, walk)
-from ...support.liveness import interval, known_of, program_ids
+from ...support.liveness import highest, interval, known_of, program_ids
 from ...support.math_ops import EXTREMES
+from ..common.verify_scratchpad_containment import Ranges
 from .fuse_elementwise_ops import CASTS, reduces_lane_dim
 from .materialize_layouts import divisor
 from ...support.passes import pass_name
@@ -262,11 +263,13 @@ class _Live:
 
     def drop_unread_bounds(self, slots):
         """The bounds of each read of a scratchpad argument that start at 0 and end where its readers do, or past: gone
-        where the tile without them is the tensor's too (ScratchpadLayout.strides); else kept without their pad, where
-        the whole tile lies in its slot of `slots`: a bounded read with no pad holds anything past its bounds."""
+        where the tile without them is the tensor's too, from every start (ScratchpadLayout.strides); else kept without
+        their pad, where the whole tile lies in its slot of `slots`: a bounded read with no pad holds anything past its
+        bounds."""
         for _ in range(64):
             if not self._sweep():
                 break
+        known = Ranges(self.func, known=self.known).known
         for o in [o for o in self.ops if o.name == _TRANSFER and is_scratchpad_access(o) and _is_load(o)]:
             ref = self.ref_at(o, _sram_slot(o))
             if ref is None or not _whole_tile(o, self.known):
@@ -282,11 +285,14 @@ class _Live:
                 continue
             layout, steps = slots[slot_of(o.operands[0])], list(int_array(o.opview.dram_strides))
             start = const_int(o.operands[1]), divisor(o.operands[1])
-            if layout.strides(shape, steps, shape, *start) is not None:
+            farthest = highest(linear(o.operands[1], {}, casts=True), known)
+            strides = layout.strides(shape, steps, shape, *start)
+            if strides is not None and (start[0] is not None or farthest is not None and
+                                        layout.holds(shape, strides, *start, farthest)):
                 _without_bounds(o, unread)
-            elif len(unread) == len(_bounds(o)):
+            elif len(unread) == len(_bounds(o)) and farthest is not None:
                 strides = layout.strides(shape, steps, ends, *start)
-                if strides is not None and layout.holds(shape, strides, *start):
+                if strides is not None and layout.holds(shape, strides, *start, farthest):
                     _without_bounds(o, (), pad=False)
 
     def _sweep(self):

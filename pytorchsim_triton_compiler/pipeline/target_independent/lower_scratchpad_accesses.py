@@ -37,15 +37,14 @@ def _lower(func, layouts, grid):
     known = Ranges(func, known=program_ids(func, grid)).known
     accesses = [_Access(o, layouts, known) for o in order
                 if o.name == TransferOp.OPERATION_NAME and is_scratchpad_access(o)]
-    crossing = [a for a in accesses if a.strides is None]
-    accesses = [a for a in accesses if a.strides is not None]
     stores = [a for a in accesses if not a.load]
     for a in stores:
-        a.writer = _direct_writer(a, accesses, at)
-        a.converted = a.writer is None
-        a.writer = a.writer or _converting_writer(a, accesses, at)
+        if a.strides is not None:
+            a.writer = _direct_writer(a, accesses, at)
+            a.converted = a.writer is None
+            a.writer = a.writer or _converting_writer(a, accesses, at)
     loads = [a for a in accesses if a.load]
-    views = [_reads_a_view(a, stores, at) for a in loads]
+    views = [a.strides is not None and _reads_a_view(a, stores, at) for a in loads]
     for a, reads_view in zip(loads, views):
         if reads_view:
             for s in stores:
@@ -54,19 +53,20 @@ def _lower(func, layouts, grid):
             _drop_buffer(a.tile, a.view)
             for o, ty in reshapes:
                 o.results[0].set_type(ty)
+        elif a.strides is None:
+            _convert_across_lanes(a, func, known)
         else:
             _copy(a)
         a.op.erase()
     for a in stores:
-        if a.writer is None:
+        if a.strides is None:
+            _convert_across_lanes(a, func, known)
+        elif a.writer is None:
             _copy(a)
         elif a.converted:
             _convert_into_the_slot(a)
         else:
             _write_the_slot(a)
-        a.op.erase()
-    for a in crossing:
-        _convert_across_lanes(a, func, known)
         a.op.erase()
 
 
@@ -168,13 +168,18 @@ class _Access:
             return layout.position(first)[1]
         multiple = math.gcd(divisor(self.start), first)
         start = arith.AddIOp(self.start, const_index(first)).result if first else self.start
-        over = lambda op, v, n: v if n == 1 and op is arith.DivUIOp else op(v, const_index(n)).result
+        over = lambda op, v, n: v if n == 1 and op is not arith.RemUIOp else op(v, const_index(n)).result
+        # Rows its bounds leave out may lie before the slot, whose start is then negative.
+        early = any(const_int(lo) != 0 for lo, _ in self.bounds.values())
         if multiple % columns == 0:
-            return over(arith.DivUIOp, start, columns)
+            return over(arith.DivSIOp if early else arith.DivUIOp, start, columns)
         if layout.rows == 1:
-            return over(arith.DivUIOp, start, lanes)
-        rounds = over(arith.DivUIOp, arith.RemUIOp(start, const_index(columns)).result, lanes)
-        return arith.AddIOp(arith.MulIOp(rounds, const_index(pitch)).result, over(arith.DivUIOp, start, columns)).result
+            return over(arith.DivSIOp if early else arith.DivUIOp, start, lanes)
+        row = over(arith.FloorDivSIOp if early else arith.DivUIOp, start, columns)
+        column = arith.SubIOp(start, arith.MulIOp(row, const_index(columns)).result).result if early else \
+            arith.RemUIOp(start, const_index(columns)).result
+        rounds = over(arith.DivUIOp, column, lanes)
+        return arith.AddIOp(arith.MulIOp(rounds, const_index(pitch)).result, row).result
 
     @property
     def view(self):
@@ -235,7 +240,7 @@ class _Access:
                 if end < self.shape[a]:
                     box[a] = (0, end)
             else:
-                box[a] = (c_lo, c_hi)
+                box[a] = (c_lo, self.ends[a])
         if self._is_cut_short() and all(a != 0 for a, _, _ in masked):
             masked.append((0, 0, self.ends[0]))
         return box, masked, False
@@ -336,9 +341,9 @@ def _convert_round(a, func, known, k, first, lane, box, masked):
     low = box[0][0]
     if lane and low:
         a.refuse("that starts past lane 0, as its elements do in the slot")
-    tile = _part(a.tile, {**box, 0: (0, a.shape[0] if low else size[0])}, a.shape)
+    tile = a.tile if low else _part(a.tile, box, a.shape)
     window = {} if not lane and not low else dict(
-        static_offsets=[low if low and d == 0 else lane if d == k else 0 for d in sorted(box)],
+        static_offsets=[box[d][0] if low else lane if d == k else 0 for d in sorted(box)],
         static_sizes=[size[d] for d in sorted(box)], static_strides=[1] * len(box),
         into_window=bool(low) if a.load else bool(lane))
     ends = [(end, held), (tile, sorted(box))]

@@ -510,8 +510,8 @@ def main(here=HERE, keys=KEYS, doc=__doc__, rank=None, in_ci=None, own_kernels=N
     ap.add_argument("--ci", action="store_true", help="only the workloads under the suite's CI cap, where it has one")
     ap.add_argument("--where", nargs="+", metavar="COL=VALUE",
                     help="only the workloads whose columns hold these values (a column given twice takes either)")
-    ap.add_argument("--shard", help="[NAME:]K/N: time part K (0-based) of N disjoint parts of the set, or of its "
-                                    "workloads named NAME_*")
+    ap.add_argument("--shard", help="[NAME,..:]K/N: time part K (0-based) of N disjoint parts of the set, or of its "
+                                    "workloads named NAME or NAME_*")
     ap.add_argument("--merge", nargs="+", metavar="RESULTS",
                     help="join these shard results.json (and their logs/) into OUT and exit")
     ap.add_argument("--reuse", metavar="RESULTS",
@@ -551,7 +551,8 @@ def main(here=HERE, keys=KEYS, doc=__doc__, rank=None, in_ci=None, own_kernels=N
         if not 0 <= k < n:
             raise SystemExit(f"--shard {args.shard}: K must be in 0..N-1")
         part = {"index": k, "of": n, "total": len(shapes)}
-        shapes = shard([s for s in shapes if not name or s["kernel"].startswith(f"{name}_")], k, n, keys)
+        named = tuple(f"{one}_" for one in name.split(",") if one) or ("",)
+        shapes = shard([s for s in shapes if f"{s['kernel']}_".startswith(named)], k, n, keys)
         print(f"shard {args.shard}: {len(shapes)} of {part['total']} shapes", flush=True)
     work = os.path.abspath(args.work or os.path.join(out, "work"))
     logs = os.path.join(out, "logs")

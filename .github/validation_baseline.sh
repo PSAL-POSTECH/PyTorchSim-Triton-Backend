@@ -4,13 +4,13 @@
 # baseline), OUT/commit and OUT/error-targets.json. Leaves OUT empty when main has none yet, and never fails the job.
 # A push times the quick workloads alone, which is a baseline for a run of those (QUICK=true). Any other run needs one
 # of every workload, which is a run that has qwen3_8b: that suite has no quick workload.
-# Given SUITE, of the same run that suite's results alone.
-#   GH_TOKEN=... REPO=owner/name .github/validation_baseline.sh OUT [SUITE]
+# Given SUITEs, of the same run the results of those alone.
+#   GH_TOKEN=... REPO=owner/name .github/validation_baseline.sh OUT [SUITE..]
 set -uo pipefail
 : "${GH_TOKEN:?a token that reads the actions of this repository}"
 : "${REPO:?owner/name}"
 OUT=${1:?the directory to write}
-ONLY=${2:-}
+ONLY=${*:2}
 SUITES="gemm vector attention layer"
 NEWER="qwen3_8b resnet50 quant moe"
 [ "${QUICK:-}" = true ] || { SUITES="$SUITES qwen3_8b"; NEWER="resnet50 quant moe"; }
@@ -31,7 +31,7 @@ for run in $(jq -r --arg me "${GITHUB_RUN_ID:-0}" '.workflow_runs[] | select((.i
   done
   [ "$have" = 1 ] || continue
   for s in $SUITES $NEWER; do
-    [ "${ONLY:-$s}" = "$s" ] || continue
+    case " ${ONLY:-$s} " in *" $s "*) ;; *) continue ;; esac
     case " $NEWER " in *" $s "*)
       jq -e --arg n "$s-validation-$SHA" '.artifacts[] | select(.name == $n and (.expired|not))' <<<"$ARTS" >/dev/null || continue ;;
     esac

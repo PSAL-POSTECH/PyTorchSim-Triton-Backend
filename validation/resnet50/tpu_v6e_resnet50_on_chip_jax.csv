@@ -1,0 +1,2 @@
+device,framework,op,run_id,dtype_in,images,workload,latency_ns,archive_repo,archive_commit
+v6e,jax,resnet50,v6e/model/resnet50/2026-12-31_pallas_stem_kernels,bf16,1,resnet50_on_chip_1_bf16,40192,https://github.com/PSAL-POSTECH/tpu-perf-archive,8295edd
