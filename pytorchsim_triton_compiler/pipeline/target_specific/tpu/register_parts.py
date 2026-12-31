@@ -1,13 +1,14 @@
 """The values of a vector loop or of a fused dot's body in register parts, one vector register and one instruction each:
 of as many elements, 32-bit ones take two parts where 16-bit ones take one, a cast between bf16 and f32 is the
-Misc unit's unpack or pack, and a lane's 16-bit elements selected all alike are so as 32-bit words."""
+Misc unit's unpack or pack, a cast to bf16 and back one that rounds in place, and a lane's 16-bit elements selected all
+alike are so as 32-bit words."""
 import mlir.ir as ir
 
 from ....dialect.pytorchsim import LaneIdOp
-from ....support.ir_utils import attrs_of, elem_bits, name_of, producer
+from ....support.ir_utils import attrs_of, elem_bits, name_of, producer, walk
 from ....support.math_ops import is_elementwise
 from ....support.vector_loops import get_vector
-from .pytorchsim_tpu import MiscPackOp, MiscUnpackHiOp, MiscUnpackLoOp
+from .pytorchsim_tpu import MiscPackInterleavedOp, MiscPackOp, MiscUnpackHiOp, MiscUnpackLoOp
 
 INDEX_CASTS = ("arith.index_cast", "arith.index_castui")
 
@@ -66,8 +67,7 @@ def build_in_parts(op, operands, parts, elements, vlen):
         word = ir.VectorType.get([vlen // 32], ir.IntegerType.get_signless(32))
         words = [vector.BitCastOp(word, x).result for x in operands[0]]
         if op.name == "arith.extf":
-            vl = arith.ConstantOp(ir.IntegerType.get_signless(64), vlen // 32).result
-            words = [unpack(word, w, vl).result for w in words for unpack in (MiscUnpackLoOp, MiscUnpackHiOp)]
+            words = [half for w in words for half in _widen(w)]
         else:
             words = [MiscPackOp(word, *words[k:k + 2]).result for k in range(0, len(words), 2)]
         ty = ir.VectorType.get([elements // parts], get_element(op.results[0]))
@@ -83,6 +83,39 @@ def build_in_parts(op, operands, parts, elements, vlen):
     made = [ir.Operation.create(op.name, results=types, operands=[x[k] for x in operands], attributes=attrs_of(op))
             for k in range(1 if all(y == x[0] for x in operands for y in x) else parts)]
     return [[m.results[n] for m in made] * (parts // len(made)) for n in range(len(op.results))]
+
+
+def _widen(words):
+    """The f32 of the bf16 `words` holds, as the words of two registers: where a pack made them, what it packed rounded
+    in place, which it then packs."""
+    from mlir.dialects import arith
+    ty = words.type
+    made = producer(words)
+    while name_of(made) == "vector.bitcast":
+        made = producer(made.operands[0])
+    if name_of(made) == MiscPackOp.OPERATION_NAME:
+        with ir.InsertionPoint(made):
+            for k, x in enumerate(list(made.operands)[:2]):
+                if name_of(producer(x)) != MiscPackInterleavedOp.OPERATION_NAME:
+                    made.operands[k] = round_in_place(x)
+        return list(made.operands)[:2]
+    vl = arith.ConstantOp(ir.IntegerType.get_signless(64), ty.shape[0]).result
+    return [unpack(ty, words, vl).result for unpack in (MiscUnpackLoOp, MiscUnpackHiOp)]
+
+
+def round_in_place(words):
+    """The f32 `words` holds rounded to bf16 and widened again, as words, at the insertion point."""
+    from mlir.dialects import arith
+    ty = words.type
+    zeros = arith.ConstantOp(ty, ir.DenseElementsAttr.get_splat(ty, ir.IntegerAttr.get(ty.element_type, 0))).result
+    return MiscPackInterleavedOp(ty, words, zeros).result
+
+
+def erase_unread_packs(root):
+    """The packs under `root` all of whose readers took what they packed rounded in place (_widen), erased."""
+    for o in reversed(walk(root)):
+        if o.name in ("vector.bitcast", MiscPackOp.OPERATION_NAME) and not list(o.results[0].uses):
+            o.erase()
 
 
 def build_steps(elements, parts):

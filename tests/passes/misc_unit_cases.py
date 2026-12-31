@@ -22,6 +22,7 @@ OPS = {
     f'"pytorchsim_tpu.misc.minimum"(%w, %w, %n) : {TWO}': ("vv", 0),
     f'"pytorchsim_tpu.misc.maximum"(%w, %w, %n) : {TWO}': ("vv", 1),
     f'"pytorchsim_tpu.misc.pack"(%w, %w, %n) : {TWO}': ("vv", 2),
+    f'"pytorchsim_tpu.misc.pack_interleaved"(%w, %w, %n) : {TWO}': ("vv", 3),
     f'"pytorchsim_tpu.misc.unpack_lo"(%w, %n) : {ONE}': ("iv", 2, 8),
     f'"pytorchsim_tpu.misc.unpack_hi"(%w, %n) : {ONE}': ("iv", 2, 9),
     f'"pytorchsim_tpu.misc.unpack_b11"(%b) : (vector<32xi8>) -> {WORDS}': ("iv", 2, 10)}

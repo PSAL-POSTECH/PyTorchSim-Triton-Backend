@@ -5,7 +5,7 @@ scheduler.UNIT_FIELDS.
 The model (misc.hpp): an in-order queue of 2 x tpu_misc_issue_width instructions (configure, 51-59) of which
 tpu_misc_issue_width a cycle are taken (cycle(), 64-79: issue_.utilize(1) per instruction, set_width(width)); each
 is done tpu_misc_latency_cycles after its issue. Its compute instructions --
-vlane_idx (each lane's number), the pack and the unpacks, minimum / maximum -- read their source registers and
+vlane_idx (each lane's number), the packs and the unpacks, minimum / maximum -- read their source registers and
 write vd, and nothing else: the unit keeps no state between them (its only member besides the queue and the issue
 port is the DMA, which these never touch). None of them faults (apply() returns "" for them; only a transfer can
 fault, 64-76).
@@ -18,11 +18,11 @@ So every op here is "pure" (scheduler.ROLE_DOC): no state, no order of its own. 
 Each also takes a vector ALU slot of the core for each register it writes, as on a TPU v6e (tpu-perf-archive
 isa/v6e/v6e_isa.tsv, and runs/v6e/hw/vector_slots/2026-12-28_pallas).
 
-Encodings: the compiler's own table, to_vcix.MISC_ENCODINGS (the ops the compiler writes: vlane_idx sf.vc.v.i 0;
-minimum / maximum / pack sf.vc.v.vv 0 / 1 / 2 (the VCIX dialect's vcix.v.sv); unpack_lo / unpack_hi / unpack_b11
-sf.vc.v.iv 2 with the field at 19:15 8 / 9 / 10 -- the same form and opcode as the special-function unit's vsin ..
-vatan (units/eup.py, field 0..3): the field tells them apart (encoding.py). The DMA instructions (custom-1) are no
-VCIX instruction of the compute forms and are not declared here."""
+Encodings: the compiler's own table, to_vcix.MISC_ENCODINGS (the ops the compiler writes: vlane_idx sf.vc.v.i 0; minimum
+/ maximum / pack / pack_interleaved sf.vc.v.vv 0 / 1 / 2 / 3 (the VCIX dialect's vcix.v.sv); unpack_lo / unpack_hi /
+unpack_b11 sf.vc.v.iv 2 with the field at 19:15 8 / 9 / 10 -- the same form and opcode as the special-function unit's
+vsin .. vatan (units/eup.py, field 0..3): the field tells them apart (encoding.py). The DMA instructions (custom-1) are
+no VCIX instruction of the compute forms and are not declared here."""
 
 WIDTH, LATENCY = "tpu_misc_issue_width", "tpu_misc_latency_cycles"
 
