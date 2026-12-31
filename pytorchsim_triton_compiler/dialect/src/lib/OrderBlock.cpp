@@ -1299,7 +1299,7 @@ Ops Ordering::stage2(const Ops &order, int sid, Calendar &calendar) {
       most2 = std::max(most2, late), least2 = std::min(least2, late);
     }
     alap[k] = a;
-    if (any) {
+    if (any && !pop) { // a pop is no long value: the reference's is fixed, and never asked
       bool l1 = threshold < most1 - least1, l2 = threshold < most2 - least2;
       isLong[k] = l1 && l2; // [Q 10]
     }
@@ -1331,7 +1331,8 @@ Ops Ordering::stage2(const Ops &order, int sid, Calendar &calendar) {
         fixed[k] = true;
       anchor[k] = anc;
     }
-    if (fixed[k])
+    // a pop is an anchor though it moves: the reference's is fixed, so what adds it to a value from afar stays beside it
+    if (fixed[k] || ops[order[k]].role == UnitRole::Pop)
       anchor[k] = k;
     anyFixed += fixed[k];
   }
