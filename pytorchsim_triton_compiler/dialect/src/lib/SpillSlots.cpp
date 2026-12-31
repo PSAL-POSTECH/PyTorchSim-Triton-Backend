@@ -19,11 +19,41 @@ namespace {
 constexpr int kReach = 2048; // an ADDI's: 0 to 2047 bytes
 constexpr std::string_view kObject = "%stack.";
 
+// A set of slots' numbers, a bit each: thousands may be held at once, and then each of them together with all others.
+class SlotSet {
+public:
+  void insert(int n) {
+    if (n / 64 >= (int)words.size())
+      words.resize(n / 64 + 1);
+    words[n / 64] |= uint64_t(1) << n % 64;
+  }
+  void erase(int n) {
+    if (n / 64 < (int)words.size())
+      words[n / 64] &= ~(uint64_t(1) << n % 64);
+  }
+  template <typename F> void each(F f) const {
+    for (size_t w = 0; w < words.size(); ++w)
+      for (uint64_t left = words[w]; left; left &= left - 1)
+        f((int)w * 64 + __builtin_ctzll(left));
+  }
+
+private:
+  std::vector<uint64_t> words;
+};
+
 struct Slot {
   int registers;
-  std::set<int> heldWith; // the slots held somewhere together with it
-  int at = -1;            // its first register of those laid out
+  SlotSet heldWith; // the slots held somewhere together with it
+  int at = -1;      // its first register of those laid out
 };
+
+// `slots` by their numbers.
+std::vector<Slot *> byNumber(std::map<int, Slot> &slots) {
+  std::vector<Slot *> out(slots.empty() ? 0 : slots.rbegin()->first + 1);
+  for (auto &[n, slot] : slots)
+    out[n] = &slot;
+  return out;
+}
 
 int64_t numberBehind(std::string_view s, std::string_view name) {
   int64_t n = -1;
@@ -47,43 +77,50 @@ int accessed(const MirInstruction &i, const std::map<int, Slot> &slots, const Mi
 
 // Fills `heldWith` of each of `slots`.
 void findHeldTogether(const MirFunction &f, std::map<int, Slot> &slots, const MirText &text) {
-  std::vector<std::set<int>> held =
+  std::vector<Slot *> numbered = byNumber(slots);
+  std::vector<std::set<int>> behind =
       readBehind(f.blocks, [&](const MirInstruction &i, std::vector<int> &writes, std::vector<int> &reads) {
         if (int n = accessed(i, slots, text); n >= 0)
           (i.op->stores ? writes : reads).push_back(n);
       });
-  for (size_t b = 0; b < f.blocks.size(); ++b)
+  for (size_t b = 0; b < f.blocks.size(); ++b) {
+    SlotSet held;
+    for (int n : behind[b])
+      held.insert(n);
     for (size_t k = f.blocks[b].instructions.size(); k--;) {
       const MirInstruction &i = f.blocks[b].instructions[k];
       int n = accessed(i, slots, text);
       if (n < 0)
         continue;
       if (i.op->loads) {
-        held[b].insert(n);
+        held.insert(n);
         continue;
       }
-      held[b].erase(n);
-      for (int o : held[b]) {
-        slots.at(n).heldWith.insert(o);
-        slots.at(o).heldWith.insert(n);
-      }
+      held.erase(n);
+      held.each([&](int o) {
+        numbered[n]->heldWith.insert(o);
+        numbered[o]->heldWith.insert(n);
+      });
     }
+  }
 }
 
 // Gives each of `slots` its registers, the largest first, each the first free of all it is held with, at a multiple of
 // its size. Returns how many are laid out.
 int layOut(std::map<int, Slot> &slots) {
+  std::vector<Slot *> numbered = byNumber(slots);
   std::vector<std::pair<int, int>> largestFirst;
   for (const auto &[n, slot] : slots)
     largestFirst.push_back({-slot.registers, n});
   std::sort(largestFirst.begin(), largestFirst.end());
   int most = 0;
   for (auto [size, n] : largestFirst) {
-    Slot &slot = slots.at(n);
+    Slot &slot = *numbered[n];
     std::vector<char> taken(most + slot.registers); // the registers of those it is held with
-    for (int o : slot.heldWith)
-      if (const Slot &other = slots.at(o); other.at >= 0)
+    slot.heldWith.each([&](int o) {
+      if (const Slot &other = *numbered[o]; other.at >= 0)
         std::fill_n(taken.begin() + other.at, other.registers, true);
+    });
     int at = 0;
     while (at < most && std::any_of(taken.begin() + at, taken.begin() + std::min(at + slot.registers, most),
                                     [](char is) { return is; }))
