@@ -42,7 +42,8 @@ import logging
 import os
 
 from .....contract.stop import Reason, Refusal
-from .....dialect.pytorchsim import native, ops_that
+from .....dialect.pytorchsim import is_load, native, ops_that
+from .....support.scratchpad_arguments import argument_slots
 from .encoding import FIELDS, Encoding, decoded, encoding, find, name_of, values_of
 from .issue_slots import ARITHMETIC, LOADS, STORES, UNIT_SLOT_KEYS, issue_slot
 from .order import SEMAPHORE, STATE_CELL, UNIT, Effects, cells_of, graph, in_flight_conflicts
@@ -149,6 +150,10 @@ for _stem, _names in {
 # no vector configuration of their own
 UNDEFINED = {"llvm.mlir.poison", "llvm.mlir.undef", "ub.poison"}     # a value of no content: it holds no register
 NO_INSTRUCTION = {"arith.bitcast", "vector.bitcast", "vector.shape_cast", "arith.constant"} | UNDEFINED
+# ops whose instruction takes one of its operands from a scalar register, when it is one value in every element
+SCALAR_OPERAND = {"arith." + _n for _n in (
+    "addi", "subi", "muli", "andi", "ori", "xori", "maxsi", "minsi", "maxui", "minui", "cmpi", "addf", "subf", "mulf",
+    "divf", "maxnumf", "minnumf", "cmpf")}
 
 
 # ---- the in-order issue clock beyond the width: gem5's micro-ops and the vsetvli's stall -----------------------
@@ -942,6 +947,7 @@ class Sched:
         self.done_blocks = set()
         self.blocks = []
         self._fresh, self._argument = {}, {}            # buffer root -> is_fresh / is_argument (memo)
+        self.slots = frozenset()                        # the roots of the module's scratchpad arguments
         self.entries = {}                               # block -> (least, most) the units hold when it is entered (entry_states)
         self.times = {}                                 # phase -> seconds of this pass (reported; decides nothing)
         self.dump_dir = os.environ.get(DUMP_ENV) or None  # each placed block's model as JSON (decides nothing)
@@ -1063,6 +1069,15 @@ class Sched:
                 and self.effects.whole(op).nothing
                 and all(p is not None and (p.name == "arith.constant" or p.name in UNDEFINED)
                         for p in (producer(v) for v in op.operands)))
+
+    def is_scalar(self, op, users, ops):
+        """Whether `op` gives a scalar to every element for `users` whose instructions all take the scalar itself: it is
+        no instruction then."""
+        if op.name != "vector.broadcast" or self.vec(op.operands[0].type):
+            return False
+        v = op.results[0]
+        return all(ops[u].operands[1] == v != ops[u].operands[2] if ops[u].name == "arith.select" else
+                   ops[u].name in SCALAR_OPERAND and ops[u].operands[0] != ops[u].operands[1] for u in users)
 
     def group_regs(self, regs):
         """The registers a value of `regs` registers holds in the allocator: its register group (the smallest
@@ -2404,11 +2419,12 @@ class Sched:
         def use_cycles(unit, stp):
             # the cycles an op takes the rates it uses for (advance: its result no earlier than the end of them)
             return max([ceil(a / self.rates(unit)[k]) for k, a in stp["use"].items() if a] + [0])
-        m = {k: [None] * n for k in ("kind", "noinst", "cls", "mops", "lat", "role", "async_lat", "push_delay",
-                                     "holds", "room", "ahead", "queue", "boundary", "cells", "settles", "vector")}
+        m = {k: [None] * n for k in ("kind", "noinst", "cls", "mops", "lat", "role", "async_lat", "served", "push_delay",
+                                     "holds", "room", "ahead", "queue", "boundary", "cells", "settles", "vector", "regs")}
         modelled, pure = self.each(self.modelled, ops, f["forms"]), self.each(self.pure, ops, f["forms"])
         m.update({k: [x[-1][k] for x in modelled] for k in modelled[0][-1]})
-        m.update(region=[x[0] for x in modelled], regs=f["regs"], escapes=f["escapes"], asyn=f["asyn"],
+        m.update(region=[x[0] for x in modelled], escapes=f["escapes"], asyn=f["asyn"],
+                 asyn_load=[a and is_load(o) for a, o in zip(f["asyn"], ops)],
                  life=[t.life for t in g.touch], preds=f["preds"], reads=f["reads"],
                  completes=[sorted(x) for x in g.completes],
                  producers=[f["producers_of"].get(i, []) for i in range(n)], amt=[amt.get(i, []) for i in range(n)])
@@ -2417,6 +2433,8 @@ class Sched:
             pr = pure[i] if not r else None
             ar = f["asyn"][i]
             region, noinst, ordinary, micro_ops, load, fields = modelled[i]
+            scalar = not f["escapes"][i] and self.is_scalar(o, f["users"][i], ops)
+            noinst = noinst or scalar
             t = g.touch[i]
             # a wait issues nothing, but what it waits for has a time: it is a node of the order, of no slot
             settles = noinst and any(f_ == SEMAPHORE for f_, _, _ in t.keyed)
@@ -2440,13 +2458,15 @@ class Sched:
             m["noinst"][i] = noinst and not settles
             m["cls"][i], m["mops"][i], m["lat"][i] = cls, k, lat
             m["role"][i] = (r[0], r[1]) if r else None
-            m["async_lat"][i] = ceil(sum(self.async_times(o)[1:])) if ar else 0
+            on, takes, delay = self.async_times(o) if ar else (None, 0, 0)
+            m["async_lat"][i], m["served"][i] = ceil(takes + delay), (on, takes) if ar else None
             m["push_delay"][i] = max(ceil(stp["delay"]), use_cycles(unit, stp)) if (r and r[1] == "push") else 0
             m["holds"][i] = [(k_, c_, a_) for k_, c_, a_ in held]
             m["ahead"][i] = int(stp["ahead"]) if (r and stp["interval"]) else 0
             m["queue"][i] = (unit, ("port", stp["port"])) if m["ahead"][i] else None
             m["room"][i] = [] if stp is None else ([(k_, c_) for k_, c_, _ in held]
                                                    + [((unit, ("port", None)), 1.0)])
+            m["regs"][i] = 0 if scalar else f["regs"][i]
             m["vector"][i] = bool(fields["vt"]) or f["regs"][i] > 0 or stp is not None
         keys = sorted({(a[0], a[1]) for i in amt for a in amt[i]})
         m.update(f["holdings"])
@@ -2455,30 +2475,13 @@ class Sched:
                  mem=self.vmem, vset_cycles=self.vset_cycles, mem_issue=self.issue.get("mem_issue"),
                  store_buffer=self.issue.get("store_buffer"),
                  on_demand={u_ for u_, d_ in UNITS.items() if d_["ordering"] == "on_demand"},
-                 registers=int(self.core["vector_registers"]))
+                 registers=int(self.core["vector_registers"]), widest_group=self.max_group)
         return m
 
-    def queue_first_loads(self, ops, m, b, sets):
-        """`b`, the model `m` of a function's first block as critical.py orders it, with the async ops that no work
-        stands ahead of queued: they begin together, on units idle until then, and each waits for those that the order
-        without queues puts ahead of it. (Behind work or a loop, what a unit still does is not known: an op counts
-        alone.)"""
-        import math
-        from . import critical
-        late, first, busy = [], {}, {}
-        ahead = m["boundary"].index(True) if True in m["boundary"] else len(ops)
-        for i, o in enumerate(ops[:ahead]):
-            late.append(any(late[p] or m["vector"][p] or m["settles"][p] for p in m["preds"][i]))
-            if m["asyn"][i] and not late[i]:
-                first[i] = self.async_times(o)
-        if len(first) < 2:
-            return b
-        for i in b.order(sets, [])["order"]:
-            if i in first:
-                unit, takes, delay = first[i]
-                busy[unit] = busy.get(unit, 0) + takes
-                m["async_lat"][i] = int(math.ceil(float(busy[unit] + delay) - 1e-9))
-        return critical.block(m)
+    def argument_copies(self, g, n):
+        """Those of a block's first `n` ops that store what is read straight from a scratchpad argument."""
+        read = {i for i in range(n) if any(a.root in self.slots and not a.writes for a in g.touch[i].mem)}
+        return [i for i in range(n) if any(a.writes for a in g.touch[i].mem) and not read.isdisjoint(g.reads[i])]
 
     def unit_walk_edges(self, ops, steps, order, role, refs, held0, ran):
         """What the units' Steps say of `order` that its model does not hold: the block's unit ops (`steps`) issued in
@@ -2550,12 +2553,19 @@ class Sched:
         start_held = {self.label(*k_): holds(k_) for k_ in set(self.unit_now) | set(lift) if holds(k_)}
         sets = critical.settings(self.subtarget.critical_scheduler)
         m = self.critical_model(ops, st, f, holds)
-        b = critical.block(m)
         tick = self.clock("block: setup", tick)
-        extra, rounds, why, res = set(), 0, None, None
+        # The async ops begin in program order, however far ahead they go: a unit serves them in the order they begin in,
+        # and the program puts first what it needs first. The reference sorts by urgency, in which those that wait for no
+        # work are nearly alike, and keeps program order among equals [N 3.5, 3.6].
+        begins = [i for i in range(len(ops)) if m["asyn"][i]]
+        extra, rounds, why, res = set(zip(begins, begins[1:])), 0, None, None
+        if f["entry"]:
+            # The v6e's programs begin with what they copy of their scratchpad arguments: the next program copies while
+            # this one starts its loads, and none of its own gets between them.
+            loads = [i for i in begins if m["asyn_load"][i]]
+            extra |= {(j, i) for j in self.argument_copies(f["graph"], min(loads, default=0)) for i in loads}
+        b = critical.block(m)
         try:
-            if f["entry"]:
-                b = self.queue_first_loads(ops, m, b, sets)
             while True:
                 res = b.order(sets, sorted(extra))
                 bad, _ = b.check(res["order"])
@@ -2777,6 +2787,7 @@ class Sched:
         self.blocks, self.done_blocks, self.text_orders = [], set(), []
         self.graphs, self.unknown_met, self.serial, self.effects.kept = [], {}, frozenset(), None
         self.forms = {}
+        self.slots = frozenset(("global", s) for s in argument_slots(module))
         self.ctx.keep_reads(False)
         tick = time.perf_counter()
         self.opaque_met = self.check_declared(module)

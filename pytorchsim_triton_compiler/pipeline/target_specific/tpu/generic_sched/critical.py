@@ -7,10 +7,12 @@ reference compiler's instruction scheduler chooses it -- no ready list, no clock
   stage 2  that order is placed as soon as possible, in the order given, on a calendar of the core's per-cycle
            limits (Calendar); the ops whose result is a register are then moved toward their users; the order is
            the ops sorted by (virtual cycle, stage-1 position).
+  last     where the vector registers do not hold that order's values, the block is placed once more, tree by tree within
+           them (Trees), and the one of the two that issues in fewer cycles, its stores and reads back of what the
+           registers do not hold counted, is taken.
 
-The registers are not counted: the register allocator behind stores what they do not hold, and its code is ordered
-again with those stores and loads in it (OrderAllocated.cpp), as the reference allocates after this scheduler and orders
-again.
+The register allocator behind stores what the registers do not hold, and its code is ordered again with those stores and
+loads in it (OrderAllocated.cpp), as the reference allocates after this scheduler and orders again.
 
 The stages are C++ (dialect/src/lib/OrderBlock.cpp, dialect/src/include/PyTorchSim/OrderBlock.h); here are what they read --
 a block's model and the settings -- and what the names in them mean.
@@ -94,7 +96,10 @@ FIELDS = {
     "role": "per op: None or (unit, 'push' | 'pop' | 'sync')",
     "cells": "per op: [(unit, cell)] of its unit's state it uses alone: the ops of one cell keep program order",
     "asyn": "per op: an async op (the core issues it and goes on)",
+    "asyn_load": "per op: an async op that loads from the DRAM",
     "async_lat": "per op: an async op's cycles from its issue to the ops it completes at",
+    "served": "per op: None or (unit, cycles): an async op's unit, which serves its async ops one at a time in program "
+              "order, and the cycles it takes for this one",
     "push_delay": "per op: a push's cycles from its issue to the readiness of what it gives its pops",
     "holds": "per op: [(rate key, capacity a cycle, amount)] it takes of its unit's rates (an interval: its port)",
     "room": "per op: [(rate key, capacity a cycle)] it waits for room on (those it takes, and its unit's own port)",
@@ -122,6 +127,7 @@ FIELDS = {
     "vset_cycles": "cycles from a vsetvli's issue to the next vector instruction's (0: the same cycle; None or 1: the next)",
     "on_demand": "the units whose ops are no seeds of the critical order (their declaration's `ordering`)",
     "registers": "vector registers of the core",
+    "widest_group": "the registers of the widest register group (LMUL)",
     "lives": "[(pool, kind, [ops])]: something held of a finite pool from the first of the ops to the last; things of "
              "one kind that are not held at once share a place",
     "amounts": "{(pool, kind): what one place takes of the pool}",
@@ -165,7 +171,8 @@ SETTINGS = {
     "async_ops_lead": (
         True, "an async op (the core issues it and goes on: its time runs outside the core) is ordered ahead of the "
               "ops placed since the async op or boundary before it that it does not depend on, the scalars it reads "
-              "with it, as far as the finite pools allow (model lives). Issuing it sooner never delays it, and what "
+              "and the work only loads need to begin with it, as far as the finite pools allow (model lives). Issuing it "
+              "sooner never delays it, and what "
               "stands between two async ops is a piece of work of its own to whatever reads the order by them (the "
               "tile-operation graph makes a compute node of it): an async op the calendar gave a later cycle only "
               "for a scalar operand would cut the work it is placed in. False: it stays where its virtual cycle put "

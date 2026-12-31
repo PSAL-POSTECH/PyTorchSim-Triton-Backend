@@ -55,11 +55,13 @@ struct BlockOp { // critical.FIELDS
   OpClass cls;
   UnitRole role;
   Life life;
-  bool boundary, settles, noinst, async, escapes, load, store, mask, vector, result;
+  bool boundary, settles, noinst, async, asyncLoad, escapes, load, store, mask, vector, result;
   bool onDemand;                          // its unit's ops are no seeds of the critical order
   int unit;                               // -1: no op of a unit with state
   int microOps, latency, asyncLatency, pushDelay, ahead;
   int queue = -1;                         // the rate its unit queues it in front of (ahead); -1: none
+  int server = -1;                        // of an async op: its unit, which serves one at a time; -1: none
+  double served = 0;                      // the cycles its unit takes for it
   int registers;
   int configuration;                      // of BlockModel::configurations; -1: none
   int accumulates;                        // -1: of no class
@@ -91,7 +93,7 @@ struct BlockModel {
   int width, valu, memory, memoryIssue, storeBuffer; // 0: not stated
   int vsetCycles; // from a vsetvli to the next vector instruction; 0: the same cycle
   std::optional<std::array<int, 3>> ports;                       // load, store, both
-  int registers;
+  int registers, widestGroup;
   struct Pool {
     std::string name;
     int64_t size;
