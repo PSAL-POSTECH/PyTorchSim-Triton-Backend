@@ -486,7 +486,7 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, singles=False, zeroe
     # is settled here, pair by pair, and the loops are cut where it changes: no input tests it at
     # run time.
     n_parts, k_parts = _spread(_pairs(n_live, lanes, lanes, regs), _pairs(k_live, u.k_rows, lanes, regs), regs,
-                               arrays, k_dual=not bt)
+                               arrays)
     pairs_total = sum(part[1] for part in k_parts)
     u.zero_c = facts.init is not None
     u.body = None
@@ -992,8 +992,8 @@ def _split(parts, regs, lone=False):
     return out
 
 
-def _spread(n_pairs, k_pairs, regs, arrays, k_dual=True):
-    """(N parts, K parts) as _split's: with two arrays the K pairs by twos (unless not `k_dual`), or the N pairs
+def _spread(n_pairs, k_pairs, regs, arrays):
+    """(N parts, K parts) as _split's: with two arrays the K pairs by twos, or the N pairs
     where array 0 is then left fewer (N pair, K pair) panels; with one, none dual."""
     def plain(parts):
         return [p + (False,) for p in parts]
@@ -1003,7 +1003,7 @@ def _spread(n_pairs, k_pairs, regs, arrays, k_dual=True):
     if arrays < 2:
         return plain(n_pairs), plain(k_pairs)
     by_n, by_k = _split(n_pairs, regs), _split(k_pairs, regs, lone=True)
-    if not k_dual or trips(by_n) * trips(k_pairs) < trips(n_pairs) * trips(by_k):
+    if trips(by_n) * trips(k_pairs) < trips(n_pairs) * trips(by_k):
         return by_n, plain(k_pairs)
     return plain(n_pairs), by_k
 
