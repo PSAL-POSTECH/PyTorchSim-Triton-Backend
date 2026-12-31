@@ -54,6 +54,8 @@ SHARED_B = os.path.join(CASES_DIR, "tile", "tile_gemm_two_dots_one_b.py")
 SHARED_B_UNEQUAL = os.path.join(CASES_DIR, "tile", "tile_gemm_two_dots_one_b_unequal_m.py")
 # bf16, K = 384 walked in blocks of 128 (acc += dot), N = 384 in a block of 512, cast after the loop
 K_LOOP = os.path.join(CASES_DIR, "tile", "tile_gemm_k_loop_masked_n.py")
+# bf16 M 512, N 128, K 128, three dots into one C
+DOTS = os.path.join(CASES_DIR, "tile", "tile_gemm_dots_into_one_product.py")
 FEW = os.path.join(CASES_DIR, "tile", "tile_gemm_streamed_few_inputs.py")  # bf16 M 32, K 2048
 STREAMED = os.path.join(CASES_DIR, "tile", "tile_gemm_streamed_bf16.py")  # bf16, M = N = K = 512
 # Causal flash attention: QK^T's mask and row max walk at its pops, then P V
@@ -208,12 +210,17 @@ def _ran(kernel, dump=None):
     return _each_ran(kernel, lambda o: _unit(o) + (source(o) if len(o.operands) > 1 else None,), dump, MXU)
 
 
-def _ran_by_array(kernel, target):
-    """{(op name, array): times} of the matrix unit ops `kernel` issues on `target`."""
+def _by_array(kernel, target):
+    """(op name, array) of each matrix unit op `kernel` issues on `target`, in the order the program issues it."""
     def array(o):
         at = mxu_pass.ARRAY_ATTR
         return ir.IntegerAttr(o.attributes[at]).value if at in o.attributes else 0
-    return collections.Counter(_each_ran(kernel, lambda o: (o.name, array(o)), None, target))
+    return _each_ran(kernel, lambda o: (o.name, array(o)), None, target)
+
+
+def _ran_by_array(kernel, target):
+    """{(op name, array): times} of the matrix unit ops `kernel` issues on `target`."""
+    return collections.Counter(_by_array(kernel, target))
 
 
 def _each_ran(kernel, of, dump, target):
@@ -239,6 +246,16 @@ def panels_two_arrays_cannot_share_are_halved_over_their_rows():
             assert two[op, 0] == two[op, 1], (op, two)
         assert 2 * two[MATMUL, 0] == one[MATMUL, 0] and 2 * two[POP, 0] == one[POP, 0], (one, two)
         assert two[PUSH, 0] == one[PUSH, 0] and one[PUSH, 0] % panels == 0, (one, two)
+
+
+def two_arrays_are_pushed_fed_and_popped_in_turn():
+    """The unit starts its instructions in the order they are issued. Breaks if one array's two pushes, inputs or pops
+    stand side by side: the second waits for the first, and with it the other array's behind them."""
+    for kernel in (BF16, WIDE, EPI, STREAMED, THREE_PANELS):
+        ops = _by_array(kernel, _target.resolve("tpuv6e"))
+        for op in (PUSH, MATMUL, POP):
+            arrays = [array for name, array in ops if name == op]
+            assert all(a != b for a, b in zip(arrays, arrays[1:])), (os.path.basename(kernel), op, arrays)
 
 
 def a_panel_stages_its_first_half_then_its_second_and_the_next_vmatmul_latches():
@@ -276,6 +293,20 @@ def the_next_panel_is_staged_among_the_inputs_of_the_one_in_use():
     assert most <= 1 and between <= 1, (most, between)
 
 
+def the_next_panel_is_staged_among_an_epilogue_s_pops_too():
+    """bf16 512^3 scaled, relu'd and cast at its pops: two N pairs of two panels, 32 inputs a panel. Every panel but the
+    first is pushed between the inputs of the one before, at most one push after each. Breaks if the panel behind the
+    epilogue's pops is staged whole after them."""
+    ops = [(name, flag) for name, _, flag, _ in _ran(EPI) if name in (PUSH, MATMUL)]
+    latches = [k for k, (name, latch) in enumerate(ops) if name == MATMUL and latch]
+    assert len(latches) == 4, latches
+    most, between = 0, 0
+    for name, _ in ops[latches[0]:latches[-1]]:
+        between = between + 1 if name == PUSH else 0
+        most = max(most, between)
+    assert most == 1, most
+
+
 def a_panel_with_fewer_inputs_than_pairs_is_pushed_once():
     """bf16, M = 32, K = 2048: two inputs a panel, eight
     panels of 16 pairs. As the program runs, every panel is 16 pushes, a register each, at most one after each
@@ -307,6 +338,14 @@ def a_c_proven_zero_takes_the_first_pair_as_it_is():
 def later_pairs_are_added_into_c_and_no_input_tests_its_turn():
     _, _, _, names, _, _ = _lowered(WIDE, MXU)
     assert "scf.if" not in names and "arith.remui" not in names, "an input tests its turn at run time"
+
+
+def dots_that_add_into_one_c_are_one_stream():
+    """Three bf16 dots of a K tile each: two panels, of the first two dots' K tiles and of the third's, and C popped
+    twice, as a dot of K = 384 does. Breaks if each dot is a stream of its own: a panel and a wait for the unit each."""
+    ops = [(name, flag) for name, _, flag, _ in _ran(DOTS)]
+    latches, inputs, pops = ops.count((MATMUL, True)), *(sum(name == op for name, _ in ops) for op in (MATMUL, POP))
+    assert latches == 2 and pops == 2 * inputs, (latches, inputs, pops)
 
 
 def the_epilogue_after_a_dot_runs_at_the_last_pair_s_pops():
@@ -531,7 +570,7 @@ def _facts_of(kernel):
             ctx.allow_unregistered_dialects = True
             module = ir.Module.parse(f.read())
             mxu_pass._peel_first_trips(module)
-            dots = [o for o in walk(module.operation) if o.name in matmul.MATMUL_OPS]
+            dots = [[o] for o in walk(module.operation) if o.name in matmul.MATMUL_OPS]
             facts = [mxu_pass._facts(o, dots[i - 1] if i else None, t.vector_lanes, t.vlen_bits,
                                      (1, 1, 1)) for i, o in enumerate(dots)]
             loops = [loop_bounds(o)[:2] for o in walk(module.operation) if o.name == "scf.for"]
@@ -574,6 +613,7 @@ def a_dot_of_one_panel_leaves_no_array_idle():
 
 
 CASES = [panels_two_arrays_cannot_share_are_halved_over_their_rows,
+         two_arrays_are_pushed_fed_and_popped_in_turn,
          a_dot_of_one_panel_leaves_no_array_idle,
          a_panel_with_fewer_inputs_than_pairs_is_pushed_once,
          a_bf16_dot_of_k_128_stages_the_first_half_and_latches_once,
@@ -582,8 +622,10 @@ CASES = [panels_two_arrays_cannot_share_are_halved_over_their_rows,
          an_int8_dot_is_format_1_throughout_and_pops_int32,
          a_panel_stages_its_first_half_then_its_second_and_the_next_vmatmul_latches,
          the_next_panel_is_staged_among_the_inputs_of_the_one_in_use,
+         the_next_panel_is_staged_among_an_epilogue_s_pops_too,
          a_c_proven_zero_takes_the_first_pair_as_it_is,
          later_pairs_are_added_into_c_and_no_input_tests_its_turn,
+         dots_that_add_into_one_c_are_one_stream,
          the_epilogue_after_a_dot_runs_at_the_last_pair_s_pops,
          the_dot_is_one_stream_across_its_n_pairs,
          a_k_short_of_a_lane_tile_pushes_zero_weights_and_zeroes_a_s_lanes_past_it,
