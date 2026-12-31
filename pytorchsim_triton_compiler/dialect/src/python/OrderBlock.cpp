@@ -101,7 +101,9 @@ struct Block {
                                                {"op", OpClass::Op},
                                                {"load", OpClass::Load},
                                                {"store", OpClass::Store},
-                                               {"unit", OpClass::Unit}});
+                                               {"unit", OpClass::Unit},
+                                               {"scalar", OpClass::Scalar},
+                                               {"scalar_memory", OpClass::ScalarMemory}});
       o.life = l.is_none() ? Life::None : named<Life>(l, {{"first", Life::First}, {"last", Life::Last}});
       o.role = UnitRole::None;
       o.unit = -1;
@@ -164,6 +166,8 @@ struct Block {
     m.storeBuffer = wholeOr0(model["store_buffer"]);
     m.vsetCycles = model["vset_cycles"].is_none() ? 1 : whole(model["vset_cycles"]);
     m.registers = whole(model["registers"]);
+    if (nb::object slots = model["scalar_slots"]; !slots.is_none())
+      m.scalarSlots = whole(slots[0]), m.scalarMemory = whole(slots[1]);
     if (nb::object ports = model["ports"]; !ports.is_none())
       m.ports = {whole(ports[0]), whole(ports[1]), whole(ports[2])};
     for (auto [name, size] : nb::cast<nb::dict>(model["pools"])) {

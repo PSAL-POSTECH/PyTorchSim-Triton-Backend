@@ -320,8 +320,8 @@ NB_MODULE(_pytorchsim_ext, m) {
   m.def(
       "order_allocated",
       [](const std::string &mir, int vlen, int width, int arithmetic, int loads, int stores, int loadToUse,
-         int loadEnds, int vsetCycles, int stages, int integers, int together,
-         const std::unordered_map<std::string, int> &classes, const nb::callable &units) {
+         int loadEnds, int vsetCycles, int stages, int integers, int scalars, int scalarMemory, int scalarLoadToUse,
+         int together, const std::unordered_map<std::string, int> &classes, const nb::callable &units) {
         auto facts = [&](const std::vector<pytorchsim::UnitBlock> &blocks) {
           nb::gil_scoped_acquire held;
           auto whole = [](const auto &of) { return nb::tuple(nb::cast(of)); };
@@ -345,12 +345,13 @@ NB_MODULE(_pytorchsim_ext, m) {
         };
         return pytorchsim::orderAllocated(mir, vlen,
                                           {width, arithmetic, loads, stores, loadToUse, loadEnds, vsetCycles, stages,
-                                           integers},
+                                           integers, scalars, scalarMemory, scalarLoadToUse},
                                           together, classes, facts);
       },
       nb::arg("mir"), nb::arg("vlen"), nb::kw_only(), nb::arg("width"), nb::arg("arithmetic"), nb::arg("loads"),
       nb::arg("stores"), nb::arg("load_to_use"), nb::arg("load_ends"), nb::arg("vset_cycles"), nb::arg("stages"),
-      nb::arg("integers"), nb::arg("together"), nb::arg("classes"), nb::arg("units"),
+      nb::arg("integers"), nb::arg("scalars"), nb::arg("scalar_memory"), nb::arg("scalar_load_to_use"),
+      nb::arg("together"), nb::arg("classes"), nb::arg("units"),
       nb::call_guard<nb::gil_scoped_release>(),
       "The MIR text `mir` with every function's instructions ordered, their addresses made and its spilled vectors "
       "laid out, `together` registers a store or a load at the most (OrderAllocated.h), for a core that issues as the "
@@ -358,4 +359,18 @@ NB_MODULE(_pytorchsim_ext, m) {
       "instructions, its successors), an instruction as (form, integers, registers of each vector made, of each read, "
       "length, bits of an element): the UnitFacts of each (OrderRun.h) as (chains, behind, slots, [(part, cycles, "
       "ahead)], delay, timed).");
+  m.def(
+      "advance_reloads",
+      [](const std::string &mir, int vlen, int width, int scalars, int scalarMemory, int scalarLoadToUse) {
+        pytorchsim::CoreIssue core{};
+        core.width = width;
+        core.scalars = scalars;
+        core.scalarMemory = scalarMemory;
+        core.scalarLoadToUse = scalarLoadToUse;
+        return pytorchsim::advanceReloads(mir, vlen, core);
+      },
+      nb::arg("mir"), nb::arg("vlen"), nb::kw_only(), nb::arg("width"), nb::arg("scalars"), nb::arg("scalar_memory"),
+      nb::arg("scalar_load_to_use"), nb::call_guard<nb::gil_scoped_release>(),
+      "The MIR text `mir`, its scalars in registers, with the reloads of its spilled scalars moved ahead of their "
+      "readers (OrderAllocated.h, advanceReloads).");
 }

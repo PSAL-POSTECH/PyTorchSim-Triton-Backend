@@ -107,8 +107,8 @@ def a_store_the_scratchpad_has_no_port_for_lets_others_go():
 
 
 def an_integer_is_used_in_the_cycle_it_is_made_in():
-    """Breaks if an address that needs no more than one made in its cycle is made behind a load that waits for that."""
-    out = _block("%3:gpr = ADDI %1, 8", load(8, 0, 1).replace("%1", "%3"), "%4:gpr = ADDI %3, 8",
+    """Breaks if an integer that needs no more than one made in its cycle is made behind a load that waits for that."""
+    out = _block("%3:gpr = XORI %1, 8", load(8, 0, 1).replace("%1", "%3"), "%4:gpr = XORI %3, 8",
                  load(9, 32, 1).replace("%1", "%4"), work("ADD", 10, 8, 9, 1), store(10, registers=1), "PseudoRET")
     return _is_before(out, "%4:gpr", "VL1RE32_V %3")
 

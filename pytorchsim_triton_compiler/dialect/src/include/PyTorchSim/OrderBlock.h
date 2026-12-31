@@ -29,7 +29,7 @@ struct Amount {
   std::string str() const;
 };
 
-enum class OpClass { None, Op, Valu, Load, Store, Unit };
+enum class OpClass { None, Op, Valu, Load, Store, Unit, Scalar, ScalarMemory };
 enum class OpKind { Value, Unit, Access, Unknown };
 enum class UnitRole { None, Push, Pop, Sync };
 enum class Life { None, First, Last };
@@ -85,6 +85,7 @@ struct BlockModel {
   std::vector<Resource> resources;
   int rates = 0;
   int width, valu, memory, memoryIssue, storeBuffer; // 0: not stated
+  int scalarSlots = 0, scalarMemory = 0;             // scalar instructions, of them loads and stores; 0: not stated
   int vsetCycles; // from a vsetvli to the next vector instruction; 0: the same cycle
   std::optional<std::array<int, 3>> ports;                       // load, store, both
   int registers;

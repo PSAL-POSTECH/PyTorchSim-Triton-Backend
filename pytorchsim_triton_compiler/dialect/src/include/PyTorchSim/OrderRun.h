@@ -20,10 +20,23 @@ struct CoreIssue {
   int vsetCycles;    // cycles from a vsetvli to the next vector instruction
   int stages;        // of a vector ALU: what it does ends behind them
   int integers;      // integer units, of one stage
+  int scalars;         // scalar instructions a cycle, of every kind; 0: no slots of their own
+  int scalarMemory;    // of them loads and stores
+  int scalarLoadToUse; // cycles until a scalar load's value is there
 
   int slots(MirKind kind) const { // for micro-ops of `kind` alone
     return kind == MirKind::valu ? arithmetic : kind == MirKind::load ? loads : kind == MirKind::store ? stores : width;
   }
+};
+
+// The slot of a cycle a micro-op takes.
+struct CoreSlot {
+  CoreSlot(MirKind kind, bool scalar = false) : kind(kind), scalar(scalar) {}
+
+  bool ofScalarMemory() const { return scalar && (kind == MirKind::load || kind == MirKind::store); }
+
+  MirKind kind;
+  bool scalar; // whether it is one of CoreIssue::scalars
 };
 
 // What an instruction takes of a part of a unit, which takes nothing else meanwhile.
@@ -48,6 +61,7 @@ struct UnitFacts {
 struct RunInstruction {
   RunInstruction(const MirInstruction &of, const UnitFacts *unit, const CoreIssue &core);
 
+  CoreSlot slot() const;
   const MirVector *result() const { return !vectors.empty() && vectors[0].defines ? &vectors[0] : nullptr; }
 
   const MirInstruction *of;
@@ -81,10 +95,10 @@ public:
 
 private:
   enum Pipes { kAlus, kIntegers };
-  bool full(MirKind kind) const;                         // whether this cycle has no slot for a micro-op more
-  void go(MirKind kind, int from);                       // on to the first cycle from `from` on with a slot
-  void take(MirKind kind, int from);                     // a micro-op there
-  void take(Pipes of, MirKind kind, int from, int stages); // and with one of these units, which it ends in; 0: only its
+  bool full(CoreSlot slot) const;                        // whether this cycle has no slot for a micro-op more
+  void go(CoreSlot slot, int from);                      // on to the first cycle from `from` on with a slot
+  void take(CoreSlot slot, int from);                    // a micro-op there
+  void take(Pipes of, CoreSlot slot, int from, int stages); // and with one of these units, which it ends in; 0: only its
                                                            // slot
   int freeFrom(Pipes of, int from);                      // the first cycle from `from` on one of them takes a micro-op
   bool configured(const MirConfiguration &asks) const;   // whether it needs no vsetvli
@@ -97,6 +111,7 @@ private:
   const CoreIssue *core;
   int cycle = 0, issued = 0, ended = 0; // this cycle, the micro-ops in it
   std::array<int, 4> taken = {};        // of them of each kind
+  int scalar = 0, scalarMemory = 0;     // of them in scalar slots, and in those that access memory
   std::array<std::vector<CorePipe>, 2> pipes;
   std::array<int, 2> free = {};         // the first cycle, none before this one, that one of each takes a micro-op
   MirConfiguration configuration;

@@ -46,6 +46,10 @@ const char *className(OpClass cls) {
     return "'store'";
   case OpClass::Unit:
     return "'unit'";
+  case OpClass::Scalar:
+    return "'scalar'";
+  case OpClass::ScalarMemory:
+    return "'scalar_memory'";
   case OpClass::None:
     break;
   }
@@ -174,7 +178,7 @@ struct Taken {
 // An async op takes a slot of the width and none of its unit's rates: the core issues it and goes on, a later one queues
 // behind it in the unit, not in the core (its dependents wait its latency, an edge).
 class Calendar {
-  enum Pool { kWidth, kMemoryIssue, kValuSlots, kLoads, kStores, kMemory, kWaits, kPools }; // then the rates
+  enum Pool { kWidth, kMemoryIssue, kValuSlots, kLoads, kStores, kMemory, kScalar, kScalarMemory, kWaits, kPools }; // then the rates
   struct Limit {
     int pool, most;
   };
@@ -220,6 +224,10 @@ class Calendar {
       add(kMemory, (*m.ports)[2]);
     } else if (memory && m.memory) {
       add(kMemory, m.memory);
+    } else if (cls == OpClass::Scalar || cls == OpClass::ScalarMemory) {
+      add(kScalar, m.scalarSlots);
+      if (cls == OpClass::ScalarMemory)
+        add(kScalarMemory, m.scalarMemory);
     }
     return out;
   }
@@ -1748,7 +1756,9 @@ Ops Ordering::loadsLeadReaders(const Ops &order) const {
                                 : ops[y].microOps / (cls == OpClass::Valu    ? valu
                                                      : cls == OpClass::Load  ? loads
                                                      : cls == OpClass::Store ? stores
-                                                                             : width);
+                                                     : cls == OpClass::Scalar ? m.scalarSlots
+                                                     : cls == OpClass::ScalarMemory ? m.scalarMemory
+                                                                                    : width);
   };
   std::vector<int> held = registersHeld(order, nullptr), more(count, 0); // registers of the loads led over a position
   std::vector<Ops> before(count);

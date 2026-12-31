@@ -120,6 +120,7 @@ LATENCY_KEYS = {
     "scalar_mul":    ("vpu_scalar_int_mul_latency_cycles",),
     "scalar_div":    ("vpu_scalar_int_div_latency_cycles",),
     "scalar_fp":     ("vpu_scalar_fp_latency_cycles",),
+    "scalar_load":   ("vpu_scalar_load_latency_cycles", "vpu_scalar_int_latency_cycles"),
 }
 # operation -> its class's stem ("add", "mul", "div", "reduce", "misc", "compare", "move"); the vector or
 # scalar half from the result
@@ -178,6 +179,10 @@ MEM_ISSUE_KEYS = ("vpu_scalar_units", "vpu_memory_issue_width")
 STORE_BUFFER_KEY = "vpu_store_buffer_entries"
 # The integer units of the core's pool: two a scalar unit (vpu_config.py, _scalar_unit) and the extra ones.
 SCALAR_INT_KEYS = ("vpu_scalar_units", "vpu_extra_int_units")
+# The slots a cycle has for scalar instructions of every kind (integer, FP, branch, load, store), and of them those that
+# take a load or a store (MinorCPU's executeScalarSlots, executeScalarMemorySlots). A constant added to the address of one
+# vector load or store takes none. A machine that states none has the units above alone.
+SCALAR_SLOT_KEYS = ("vpu_scalar_slots", "vpu_scalar_memory_slots")
 # A vector load commits, and what is done behind it with it, once its unit and the scratchpad are through with it.
 LOAD_COMMIT_KEYS = ("vpu_vector_load_store_latency_cycles", "vpu_spad_latency_cycles")
 
@@ -192,12 +197,15 @@ def issue_model(machine):
     g = g if isinstance(g, dict) else {}
     valu = g.get(VALU_KEY)
     out = {"valu_slots": int(valu) if valu else None, "vset_cycles": None, "spad_ports": None, "mem_issue": None,
-           "store_buffer": None, "scalar_ints": None, "load_commit": None, "source": {},
+           "store_buffer": None, "scalar_ints": None, "scalar_slots": None, "load_commit": None, "source": {},
            "unit_slots": {kind: int(g[key]) for kind, key in UNIT_SLOT_KEYS.items() if g.get(key)},
            "valu_stages": int(g.get(VALU_ARITH_KEY) or g.get(VALU_LATENCY_KEY) or 1)}
     if all(g.get(k) is not None for k in SCALAR_INT_KEYS):
         out["scalar_ints"] = 2 * int(g[SCALAR_INT_KEYS[0]]) + int(g[SCALAR_INT_KEYS[1]])
         out["source"]["scalar_ints"] = "2 * machine.gem5.%s + machine.gem5.%s" % SCALAR_INT_KEYS
+    if all(g.get(k) for k in SCALAR_SLOT_KEYS):
+        out["scalar_slots"] = tuple(int(g[k]) for k in SCALAR_SLOT_KEYS)
+        out["source"]["scalar_slots"] = ", ".join("machine.gem5." + k for k in SCALAR_SLOT_KEYS)
     if all(g.get(k) is not None for k in LOAD_COMMIT_KEYS):
         out["load_commit"] = sum(int(g[k]) for k in LOAD_COMMIT_KEYS)
         out["source"]["load_commit"] = " + ".join("machine.gem5." + k for k in LOAD_COMMIT_KEYS)
@@ -233,6 +241,8 @@ def op_class(name, vector):
     stem = _OP_STEM.get(name, "misc" if vector else "int")
     if vector:
         return "vector_" + stem
+    if name in SCALAR_LOADS:
+        return "scalar_load"
     if name.endswith("f") or "fp" in name:
         return "scalar_fp"          # gem5's FloatAdd/FloatMult/FloatDiv/FloatCvt: the FP unit
     return {"mul": "scalar_mul", "div": "scalar_div"}.get(stem, "scalar_int")
@@ -830,6 +840,9 @@ ACCUMULATES = {"arith.addi": "addi", "arith.mulf": "mulf", "arith.andi": "and", 
                "arith.xori": "xor", "arith.maximumf": "maxf", "arith.maxnumf": "maxf", "arith.minimumf": "minf",
                "arith.minnumf": "minf"}
 SCALAR_ACCUMULATES = {"arith.muli": "muli"}
+SCALAR_LOADS = {"memref.load", "affine.load"}            # an element, into a scalar register
+SCALAR_STORES = {"memref.store", "affine.store"}
+SCALAR_CLASSES = ("scalar", "scalar_memory")             # the issue classes (Sched.slot_class) that share the scalar slots
 
 class Refused(RuntimeError, Refusal):
     """The scheduler refuses the kernel: its code, in program order, asks a declared unit for what it cannot do or
@@ -913,7 +926,7 @@ class Sched:
             raise RuntimeError("generic_sched: no unit is declared: load_units(names) comes first")
         check_tables()
         self.core = self.core_source = self.vlen = self.vset = self.vset_loop = self.lul = None
-        self.width = self.vmem = self.valu = self.vset_cycles = self.ports = None
+        self.width = self.vmem = self.valu = self.vset_cycles = self.ports = self.scalar_slots = None
         self.issue = {}                                 # issue_model: micro-op slots, the vsetvli's cost
         self.latency = {}                             # op class -> (result latency, its machine key) (LATENCY_KEYS)
         self.static_vtype_changes = None
@@ -1081,6 +1094,7 @@ class Sched:
             self.issue = issue_model(self.subtarget) if self.width else {}
             self.ports = self.issue.get("spad_ports")
             self.valu = self.issue.get("valu_slots")
+            self.scalar_slots = self.issue.get("scalar_slots")
             self.vset_cycles = self.issue.get("vset_cycles")
 
     @_fact
@@ -1110,6 +1124,9 @@ class Sched:
         clock is then that cycle plus the share of the width used so far."""
         import math
         lim = self.vmem if cls == "vmem" else self.valu if cls == "valu" else None
+        slots, memory = self.scalar_slots or (0, 0)
+        if cls == "scalar_memory":
+            lim = memory
         for _ in range(k):
             c = math.floor(st.t + 1e-9)
             if c > st.cyc:
@@ -1118,7 +1135,8 @@ class Sched:
             if frac > st.used / self.width + 1e-9:
                 # the clock was moved into this cycle by a wait: the slots before it are gone
                 st.used, st.cls = math.ceil(frac * self.width - 1e-9), {}
-            while st.used >= self.width or (lim and st.cls.get(cls, 0) >= lim):
+            while st.used >= self.width or (lim and st.cls.get(cls, 0) >= lim) or (
+                    cls in SCALAR_CLASSES and sum(st.cls.get(c_, 0) for c_ in SCALAR_CLASSES) >= slots):
                 st.cyc, st.used, st.cls = st.cyc + 1, 0, {}
             st.used += 1
             st.cls[cls] = st.cls.get(cls, 0) + 1
@@ -1198,14 +1216,34 @@ class Sched:
         c_ = op_class(op.name, any(self.vec(r.type) for r in op.results))
         return self.latency.get(c_, (None, None))[0] if c_ else None
 
-    @_fact
     def slot_class(self, op):
-        """An ordinary op's issue class: a vector load or store, a vector ALU op (a vector result), or another."""
-        if op.name in self.VMEM:
-            return "vmem"
-        return "valu" if any(self.vec(r.type) for r in op.results) else "op"
+        """An ordinary op's issue class: its form's, but another's for a constant added for one vector access."""
+        cls = self.form_class(op)
+        return "op" if cls == "scalar" and self.is_offset(op) else cls
 
     @_fact
+    def form_class(self, op):
+        """The issue class of an op's form: a vector load or store, a vector ALU op (a vector result), of the scalar
+        slots where the machine states them, or another."""
+        from .....support.tts_access import is_buffer
+        if op.name in self.VMEM:
+            return "vmem"
+        if any(self.vec(r.type) for r in op.results):
+            return "valu"
+        if not self.scalar_slots:
+            return "op"
+        if op.name in SCALAR_LOADS or op.name in SCALAR_STORES:
+            return "scalar_memory"
+        return "op" if not len(op.results) or any(is_buffer(r.type) for r in op.results) else "scalar"
+
+    def is_offset(self, op):
+        """Whether `op` adds a constant to an address of one vector load or store and has no other reader: the core takes
+        it as part of that access."""
+        if op.name != "arith.addi" or not any(getattr(v.owner, "name", "") == "arith.constant" for v in op.operands):
+            return False
+        uses = list(op.results[0].uses)
+        return len(uses) == 1 and uses[0].owner.name in self.VMEM
+
     def issued_as(self, op):
         """The issue class and the micro-ops of an op's instruction: a unit's takes the vector ALU slots its unit
         declares (issue_slots.issue_slot), else one slot of the width."""
@@ -1223,7 +1261,9 @@ class Sched:
             if len(op.regions):
                 return 1.0 / self.width
             cls, k = self.issued_as(op)
-            lim = self.mem_rate(op.name in LOADS) if cls == "vmem" else self.valu if cls == "valu" else None
+            slots, memory = self.scalar_slots or (0, 0)
+            lim = (self.mem_rate(op.name in LOADS) if cls == "vmem" else self.valu if cls == "valu" else
+                   memory if cls == "scalar_memory" else slots if cls == "scalar" else None)
             return k / min(self.width, lim or self.width)
         if op.name == "arith.constant":
             return self.core["constant"]
@@ -2348,7 +2388,7 @@ class Sched:
         """What critical_model takes from an op's form alone: whether it has regions, is no instruction; its class,
         micro-ops and load-to-use as an ordinary op; and the fields of critical.FIELDS that are the form's."""
         types = [x.type for x in o.results]
-        vt, load, c_ = self.vtype(o), o.name in LOADS, self.slot_class(o)
+        vt, load, c_ = self.vtype(o), o.name in LOADS, self.form_class(o)
         return (len(o.regions) > 0, self.no_instruction(o),
                 (("load" if load else "store") if c_ == "vmem" else c_), self.micro_ops(o), load,
                 {"vt": tuple(vt) if vt else None, "load": load, "store": o.name in self.VMEM and not load,
@@ -2393,7 +2433,7 @@ class Sched:
             elif ar:
                 cls = "op"
             else:
-                cls, k = ordinary, micro_ops
+                cls, k = "op" if ordinary == "scalar" and self.is_offset(o) else ordinary, micro_ops
                 lat = ceil(self.lul or 0) if load else int(f["rlat"][i] or 0)
             held = self.held_rates(unit, stp) if stp is not None else []
             m["kind"][i], m["boundary"][i] = g.kind(i), region or t.unknown is not None
@@ -2423,7 +2463,7 @@ class Sched:
         m.update(n=n, held0={k_: holds(k_) for k_ in keys}, budget={k_: self.budget(*k_) for k_ in keys},
                  width=int(self.width), valu=self.valu, ports=tuple(self.ports) if self.ports else None,
                  mem=self.vmem, vset_cycles=self.vset_cycles, mem_issue=self.issue.get("mem_issue"),
-                 store_buffer=self.issue.get("store_buffer"),
+                 store_buffer=self.issue.get("store_buffer"), scalar_slots=self.scalar_slots,
                  on_demand={u_ for u_, d_ in UNITS.items() if d_["ordering"] == "on_demand"},
                  registers=int(self.core["vector_registers"]))
         return m

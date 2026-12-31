@@ -87,7 +87,8 @@ FIELDS = {
     "noinst": "per op: it is no instruction (it moves no data): no slot, no latency, no vector configuration",
     "settles": "per op: it is a wait: no slot of the core, but a node, as what it waits for takes time",
     "life": "per op: 'first' / 'last' when it only begins / ends buffers' lives, else None",
-    "cls": "per op: its issue class -- None (no instruction, a region op), 'op', 'valu', 'load', 'store', 'unit'",
+    "cls": "per op: its issue class -- None (no instruction, a region op), 'op', 'valu', 'load', 'store', 'unit', 'scalar', "
+           "'scalar_memory' (the last two on a machine that states scalar_slots)",
     "mops": "per op: its micro-ops (a vector op: one a register of its group; a unit's instruction: Sched.issued_as)",
     "lat": "per op: cycles from its last micro-op's issue to its result (a load: load-to-use; an ordinary op: its "
            "class's latency; a pop, sync or pure op: its Step's delay and its time on the rates it uses)",
@@ -118,6 +119,7 @@ FIELDS = {
     "ports": "(load, store, both) micro-ops the scratchpad serves a cycle, or None",
     "mem": "vector load and store micro-ops a cycle when `ports` is None (None: the width alone)",
     "mem_issue": "vector load and store micro-ops the core issues a cycle (None: not stated)",
+    "scalar_slots": "(scalar instructions, of them loads and stores) the core issues a cycle, or None (not stated)",
     "store_buffer": "store micro-ops the store buffer holds (None: not stated)",
     "vset_cycles": "cycles from a vsetvli's issue to the next vector instruction's (0: the same cycle; None or 1: the next)",
     "on_demand": "the units whose ops are no seeds of the critical order (their declaration's `ordering`)",
@@ -271,4 +273,5 @@ def model_from_json(j):
     m["role"] = [tuple(r) if r else None for r in j["role"]]
     m["vt"] = [tuple(v) if v else None for v in j["vt"]]
     m["ports"] = tuple(j["ports"]) if j.get("ports") else None
+    m["scalar_slots"] = tuple(j["scalar_slots"]) if j.get("scalar_slots") else None
     return m
