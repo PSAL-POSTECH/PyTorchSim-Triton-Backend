@@ -276,6 +276,20 @@ def the_next_panel_is_staged_among_the_inputs_of_the_one_in_use():
     assert most <= 1 and between <= 1, (most, between)
 
 
+def the_next_panel_is_staged_among_an_epilogue_s_pops_too():
+    """bf16 512^3 scaled, relu'd and cast at its pops: two N pairs of two panels, 32 inputs a panel. Every panel but the
+    first is pushed between the inputs of the one before, at most one push after each. Breaks if the panel behind the
+    epilogue's pops is staged whole after them."""
+    ops = [(name, flag) for name, _, flag, _ in _ran(EPI) if name in (PUSH, MATMUL)]
+    latches = [k for k, (name, latch) in enumerate(ops) if name == MATMUL and latch]
+    assert len(latches) == 4, latches
+    most, between = 0, 0
+    for name, _ in ops[latches[0]:latches[-1]]:
+        between = between + 1 if name == PUSH else 0
+        most = max(most, between)
+    assert most == 1, most
+
+
 def a_panel_with_fewer_inputs_than_pairs_is_pushed_once():
     """bf16, M = 32, K = 2048: two inputs a panel, eight
     panels of 16 pairs. As the program runs, every panel is 16 pushes, a register each, at most one after each
@@ -582,6 +596,7 @@ CASES = [panels_two_arrays_cannot_share_are_halved_over_their_rows,
          an_int8_dot_is_format_1_throughout_and_pops_int32,
          a_panel_stages_its_first_half_then_its_second_and_the_next_vmatmul_latches,
          the_next_panel_is_staged_among_the_inputs_of_the_one_in_use,
+         the_next_panel_is_staged_among_an_epilogue_s_pops_too,
          a_c_proven_zero_takes_the_first_pair_as_it_is,
          later_pairs_are_added_into_c_and_no_input_tests_its_turn,
          the_epilogue_after_a_dot_runs_at_the_last_pair_s_pops,
