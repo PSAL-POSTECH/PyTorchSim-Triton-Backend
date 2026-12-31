@@ -11,7 +11,7 @@ from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402,F401
-from pytorchsim_triton_compiler.pipeline.target_specific.tpu import legalize_vectors  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import legalize_vectors, narrow_index_vectors  # noqa: E402
 from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
 VLEN = 256
@@ -29,7 +29,7 @@ SUM = """func.func @f(%m: memref<1024x2048xf32, 1>, %o: memref<1024xf32, 1>) {{
         %b = vector.broadcast %{at} : index to vector<2048xindex>
         %t = arith.muli %b, %w : vector<2048xindex>
         %i = arith.addi %t, %id : vector<2048xindex>
-        %k = arith.cmpi slt, %i, %n : vector<2048xindex>
+        {mask}
         {fold}
         affine.yield %g : vector<2048xf32>
       }} {{pytorchsim.reduce_loop, pytorchsim.vector_loop}}
@@ -42,19 +42,24 @@ SUM = """func.func @f(%m: memref<1024x2048xf32, 1>, %o: memref<1024xf32, 1>) {{
 }}"""
 
 
+INDEX = "%k = arith.cmpi slt, %i, %n : vector<2048xindex>"
+CUT = """%j = arith.index_cast %i : vector<2048xindex> to vector<2048xi32>
+        %h = arith.constant dense<1000> : vector<2048xi32>
+        %k = arith.cmpi slt, %j, %h : vector<2048xi32>"""
 FILLED = """%v = arith.select %k, %x, %fill : vector<2048xi1>, vector<2048xf32>
         %g = arith.{op} %v, %a : vector<2048xf32>"""
 KEPT = """%v = arith.addf %x, %a : vector<2048xf32>
         %g = arith.select %k, %v, %a : vector<2048xi1>, vector<2048xf32>"""
 
 
-def _run(at="r", init="0.0", fill="0.0", fold=FILLED, op="addf", kind="add"):
-    """(the selects inside the sum's loop, the widths of the selects outside it, the loop's result width)."""
+def _run(at="r", init="0.0", fill="0.0", fold=FILLED, op="addf", kind="add", mask=INDEX):
+    """(the selects inside the sum's loop, the widths of the selects outside it, the loop's result width), the index
+    vectors narrowed first as in the pipeline."""
     ctx = ir.Context()
     ctx.allow_unregistered_dialects = True
     with ctx, ir.Location.unknown():
-        m = legalize_vectors.run(ir.Module.parse(SUM.format(
-            at=at, init=init, fill=fill, kind=kind, fold=fold.format(op=op))), vlen=VLEN)
+        m = legalize_vectors.run(narrow_index_vectors.run(ir.Module.parse(SUM.format(
+            at=at, init=init, fill=fill, kind=kind, mask=mask, fold=fold.format(op=op)))), vlen=VLEN)
         loop = next(o for o in walk(m.operation) if o.name == "affine.for" and len(o.results))
         inside = [o for o in walk(loop) if o.name == "arith.select"]
         outside = [ir.VectorType(o.results[0].type).shape[0] for o in walk(m.operation)
@@ -70,6 +75,10 @@ def _stays(**how):
 
 def a_row_mask_leaves_the_loop():
     assert _run() == (0, [1], VLEN // 32), _run()
+
+
+def a_row_mask_of_narrowed_numbers_leaves_the_loop():
+    assert _run(mask=CUT) == (0, [1], VLEN // 32), _run(mask=CUT)
 
 
 def a_masked_max_leaves_the_loop():
@@ -89,6 +98,10 @@ def a_mask_of_the_summed_axis_stays():
     assert _stays(at="c"), _run(at="c")
 
 
+def a_narrowed_mask_of_the_summed_axis_stays():
+    assert _stays(at="c", mask=CUT), _run(at="c", mask=CUT)
+
+
 def a_fill_that_is_no_zero_stays():
     assert _stays(fill="1.0"), _run(fill="1.0")
 
@@ -97,9 +110,9 @@ def an_init_that_is_no_zero_stays():
     assert _stays(init="1.0"), _run(init="1.0")
 
 
-CASES = [a_row_mask_leaves_the_loop, a_masked_max_leaves_the_loop, a_kept_partial_leaves_the_loop,
-         a_fill_of_the_other_zero_stays, a_mask_of_the_summed_axis_stays, a_fill_that_is_no_zero_stays,
-         an_init_that_is_no_zero_stays]
+CASES = [a_row_mask_leaves_the_loop, a_row_mask_of_narrowed_numbers_leaves_the_loop, a_masked_max_leaves_the_loop,
+         a_kept_partial_leaves_the_loop, a_fill_of_the_other_zero_stays, a_mask_of_the_summed_axis_stays,
+         a_narrowed_mask_of_the_summed_axis_stays, a_fill_that_is_no_zero_stays, an_init_that_is_no_zero_stays]
 
 if __name__ == "__main__":
     bad = 0
