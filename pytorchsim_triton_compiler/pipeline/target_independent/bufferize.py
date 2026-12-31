@@ -86,9 +86,9 @@ def _rewrite_unread_inits_to_inputs(op):
 
 
 def _get_candidates(op, slot, n_in, maps):
-    """The inputs that can stand as the init at `slot`, best first: one nothing else uses, then operand order. An
-    input read after `op` is not one."""
-    out = op.operands[slot]
+    """The inputs that can stand as the init at `slot`, best first: one in the tile the loop around takes the result
+    in for its next trip, then one nothing else uses, then operand order. An input read after `op` is not one."""
+    out, carried = op.operands[slot], _get_carried_places(op.results[slot - n_in])
     inits = [op.operands[k] for k in range(n_in, len(op.operands))]
     ranked = []
     for k in range(n_in):
@@ -100,8 +100,14 @@ def _get_candidates(op, slot, n_in, maps):
         others = [op_of(u.owner) for u in v.uses if op_of(u.owner) != op]
         if not _is_last_read_here(v, op, others):
             continue
-        ranked.append((bool(others), k))
-    return [op.operands[k] for _, k in sorted(ranked)]
+        ranked.append((not any(p in _get_updated(v) for p in carried), bool(others), k))
+    return [op.operands[k] for *_, k in sorted(ranked)]
+
+
+def _get_carried_places(v):
+    """The arguments of the body of the scf.for around `v` that hold it on the next trip."""
+    ends = [(op_of(u.owner), u.operand_number) for u in v.uses if op_of(u.owner).name == "scf.yield"]
+    return [end.block.arguments[1 + k] for end, k in ends if name_of(op_of(end.parent)) == "scf.for"]
 
 
 def _is_slot_read(v):

@@ -17,6 +17,7 @@ from ....support.descriptor import read_subview
 from ....support.ir_utils import elem_bytes, get_op_in_block, is_memref, loop_bounds, name_of, op_of
 from ....support.ir_utils import reads_through_this_operand, trip_count, walk, writes_through_this_operand
 from ...common.verify_scratchpad_containment import Ranges, get_span
+from ...target_independent.mark_runtime_attributes import ELEMENT, SCALAR
 
 _LOOP_OPS = ("scf.for", "affine.for", "scf.while")
 _BRANCH_OPS = ("scf.if", "scf.index_switch")
@@ -30,6 +31,7 @@ def run(module, **_):
     allocated in the wait's, as the transfer is in flight past the end of its own."""
     from mlir.dialects import arith
     from mlir.ir import IndexType, InsertionPoint, IntegerAttr
+    _sink_scalar_reads(module)
     uses, transfers, anchors, carried = _get_needs(module)
     if _start_in_order_of_need(transfers, [c or a for a, c in zip(anchors, carried)], uses.order):
         uses, transfers, anchors, carried = _get_needs(module)
@@ -78,6 +80,34 @@ def _get_needs(module):
     anchors = [_first_need(op, at, uses) for at, op in transfers]
     carried = [_next_trip_need(op, uses, anchor) for (_, op), anchor in zip(transfers, anchors)]
     return uses, transfers, anchors, carried
+
+
+def _sink_scalar_reads(module):
+    """Each read of a scalar a transfer of its block loads, with the pure ops and records that rest on it, moved down
+    to the first op that needs them, for the wait to stand there, those of one op in the order they were read; a buffer
+    written twice keeps its read."""
+    ops = [op_of(o) for o in walk(module.operation)]
+    order = {o: k for k, o in enumerate(ops)}
+    loaded = [(tx, [op_of(u.owner) for u in tx.opview.sram.uses if name_of(op_of(u.owner)) == "memref.load"])
+              for tx in ops if name_of(tx) == pytorchsim.TransferOp.OPERATION_NAME]
+    for tx, reads in sorted(loaded, key=lambda each: min(map(order.get, each[1]), default=0)):
+        tile = tx.opview.sram
+        writes = [u for u in tile.uses if writes_through_this_operand(op_of(u.owner), u)]
+        if not pytorchsim.is_load(tx.opview) or len(reads) != 1 or len(writes) != 1 or reads[0].block != tx.block:
+            continue
+        ops = [o.operation for o in tx.block.operations]
+        ops, rest = ops[ops.index(reads[0]):], {reads[0]}
+        for o in ops:
+            if any(op_of(v.owner) in rest for v in o.operands if hasattr(v, "result_number")) and (
+                    name_of(o) in (SCALAR, ELEMENT) or not len(o.regions) and pytorchsim.effects_list(o) == []):
+                rest.add(o)
+        for o in reversed([o for o in ops if o in rest and o != ops[-1]]):
+            uses = {get_op_in_block(op_of(u.owner), o.block) for r in o.results for u in r.uses}
+            if not uses:
+                continue
+            first = next((x.operation for x in o.block.operations if x.operation in uses), None)
+            if first is not None:
+                o.move_before(first)
 
 
 def _start_in_order_of_need(transfers, needs, order):
@@ -231,7 +261,8 @@ def _get_first_later(op, conflicts, loop, uses):
 def _join_whole_loads(transfers, anchors, order):
     """Loads of whole tiles (no chunk_sizes) started in one block before any of them is read are one step's
     operands: each is waited where the first of them is needed. A load that is itself that first read (a gather
-    reading another's indices) starts after it, so it is no operand of that step. In a block that drives a unit
+    reading another's indices) starts after it, so it is no operand of that step, nor is one first needed in a branch
+    the first is not in. In a block that drives a unit
     schedule_unit_instructions moves each wait on to what first needs its own load."""
     out, group = list(anchors), []
 
@@ -239,7 +270,9 @@ def _join_whole_loads(transfers, anchors, order):
         if group:
             first = min((anchors[i] for i in group), key=lambda a: order[a])
             for i in group:
-                out[i] = first
+                where = _out_of_loops_without(anchors[i], transfers[i][1])
+                if name_of(where) not in _BRANCH_OPS or _is_inside(first, where):
+                    out[i] = first
         group.clear()
 
     for i, (at, op) in enumerate(transfers):

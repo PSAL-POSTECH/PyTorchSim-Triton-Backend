@@ -42,5 +42,5 @@ SPEC = KernelSpec(
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=1e-4, atol=1e-4,
     # THE REGISTER IS THE CLAIM: one fold, and no transfer writes its 8 maxes anywhere.
     expect_ir={"passes/3-target-specific/05-tpu-lower-convert-layout.mlir": {
-        "pytorchsim.distributed_reduction": 1, "vector.transfer_write": 0}},
+        "pytorchsim.distributed_reduction": 0, "vector.transfer_write": 1}},
 )

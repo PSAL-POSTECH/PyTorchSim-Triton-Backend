@@ -1,15 +1,19 @@
 """tts.{load,store,gather,scatter}, and loads and stores through a tile of pointers -> pytorchsim.transfer. One whose
-DRAM side is a scratchpad argument's slot stands for its access until pytorchsim-lower-scratchpad-accesses."""
+DRAM side is a scratchpad argument's slot stands for its access until pytorchsim-lower-scratchpad-accesses. An indexed
+store whose tensor fits in the scratchpad is a pytorchsim.scatter into the tensor's tile (_rewrite_scatter)."""
 
+import math
 from collections import namedtuple
 
 from ...contract.stop import Reason, Refusal
 from ...dialect.pytorchsim import (
-    DRAM_ARG_POINTER_TILE, PER_AXIS, POINTER_TILE_BASE, BasisElement, Direction, TransferOp, delinearization_basis, delinearization_entry,
+    DRAM_ARG_POINTER_TILE, PER_AXIS, POINTER_TILE_BASE, BasisElement, Direction, GatherOp, ScatterOp, TransferOp,
+    delinearization_basis, delinearization_entry,
     delinearized_offset, direction_attr, direction_in, is_load, is_load_kind, operand_number)
 from .resolve_masks import SUBVIEW_FLOOR, WRAPS_PAST_THE_MASK
 from ...support.ir_utils import (
-    const_int, elem_bits, elem_bytes, elementwise_generic, funcs, holds_type, indexing_maps, int_array, is_shaped,
+    const_int, elem_bits, elem_bytes, elementwise_generic, elem_type, funcs, holds_type, indexing_maps, int_array,
+    is_shaped,
     is_type, name_of,
     op_of, operand_segments, parallel_iterator, producer, rank_of, splat, walk)
 from ...support.tts_access import (
@@ -17,11 +21,18 @@ from ...support.tts_access import (
     get_dram_strides, get_flat_shape, get_gather_ptr_facts, get_mask_window, get_ptr_op, get_steps,
     is_buffer, split_access_operands, build_read_masked_offset)
 from ...contract.scratchpad import argument_symbol, scalar_symbol
+from ...support.carried_reads import read_where_taken
+from ...support.linear_layout import get_bases, spell
+from ...support.liveness import program_ids, values_of
 from ...support.scratchpad_arguments import ArgumentAccessRefused, scratchpad_arguments, slot_type
 
 FORBIDS = ("tts.*", "tt.*", "ttx.*")
 
 SUBVIEW_ACCESS = ("tts.load", "tts.store")
+_ACCESS_OPS = SUBVIEW_ACCESS + ("tts.gather", "tts.scatter", "pytorchsim.transfer")
+_ELEMENTWISE_OPS = ("linalg.generic", "linalg.fill", "linalg.broadcast", "tensor.empty")
+_ADDRESS_OPS = ("builtin.unrealized_conversion_cast", "memref.reinterpret_cast", "tts.make_tptr",
+                "tts.make_gather_scatter_tptr")
 _PTR_CARRIERS = ("linalg.fill", "linalg.generic", "tensor.empty")
 _PTR_IDENTITY = ("tptr.inttoptr", "tptr.ptrtoint")
 _ADDRESS_AGNOSTIC = ("arith.select",)
@@ -40,9 +51,10 @@ class PointerTileUnconverted(Fatal, Refusal):
     reason = Reason.POINTER_TILE_UNCONVERTED
 
 
-def run(module, arg_numels=None, lanes=None, **opts):
+def run(module, arg_numels=None, lanes=None, grid=(), **opts):
     """The table of contents, in the file's order: per function 1 tiles of pointers, 2 every access into a
-    transfer, 3 the scalar pointers left. The masks are resolved by pytorchsim-resolve-masks before."""
+    transfer, 3 the scalar pointers left, 4 the reads of a slot a loop carries.
+    The masks are resolved by pytorchsim-resolve-masks before."""
     from mlir.ir import Location
 
     if arg_numels is None:
@@ -55,7 +67,7 @@ def run(module, arg_numels=None, lanes=None, **opts):
             held = scratchpad_arguments(func, lanes)
             for dot in [o for o in walk(func.operation) if o.name == _DOT and len(o.results) == 1]:
                 _take_dot_operands(dot)
-            cx = _Ctx(func, arg_numels, held)
+            cx = _Ctx(func, arg_numels, held, lanes, grid)
             _declare_slots(module, cx, held)
             _rewrite_pointer_tiles(cx, func, loc)
             for op in _get_ordered_accesses(func):
@@ -63,6 +75,7 @@ def run(module, arg_numels=None, lanes=None, **opts):
             _declare_scalar_copies(module, cx)
             _lower_ptr_to_int(cx, func)
             _drop_dead_ptr_casts(func)
+            read_where_taken(func)
 
     from mlir.passmanager import PassManager
     PassManager.parse(
@@ -72,8 +85,10 @@ def run(module, arg_numels=None, lanes=None, **opts):
 
 class _Ctx:
 
-    def __init__(self, func, arg_numels, held):
+    def __init__(self, func, arg_numels, held, lanes, grid):
         from mlir.ir import IndexType, IntegerType
+        self.func, self.lanes, self.one_program = func, lanes, all(n in (None, 1) for n in grid or ())
+        self.known = program_ids(func, grid)
         self.arg_numels = arg_numels
         self.held = held
         self.entry = func.operation.regions[0].blocks[0]
@@ -249,8 +264,6 @@ def _declare_slots(module, cx, held):
     from mlir.ir import InsertionPoint, Operation, ShapedType, StringAttr, TypeAttr
     for k, layout in held.items():
         elem = ShapedType(cx.tensor_args[k].type).element_type
-        if elem_bits(elem) < 8:
-            raise ArgumentAccessRefused(f"scratchpad argument {k} is a tensor of {elem}, which no slot holds")
         with InsertionPoint.at_block_begin(module.operation.regions[0].blocks[0]):
             Operation.create("memref.global", results=[], operands=[], attributes={
                 "sym_name": StringAttr.get(argument_symbol(k)), "type": TypeAttr.get(slot_type(layout, elem))})
@@ -847,7 +860,7 @@ def _rewrite_partial_unstructured(cx, access_op, gs_op, kind=Direction.load):
     with InsertionPoint(access_op):
         enc = _get_access_encoding(access_op)
         if widen_idx:
-            idx_t = _broadcast_to_tile(idx_t, sizes, gather_dim, enc)
+            idx_t = _broadcast_to_tile(idx_t, sizes, [gather_dim], enc)
         if wdims:
             idx_t = _fold_wrap_into_index(sizes, strides, offsets, wrap,
                                           wdims, idx_t, ostride, enc)
@@ -873,9 +886,7 @@ def _is_flat_index_ok(idx_t, sizes, gather_dim):
         gs = op_of(use.owner)
         if name_of(gs) != "tts.make_gather_scatter_tptr":
             continue
-        if int_array(gs.attributes["sizes"]) != sizes:
-            return False
-        if IntegerAttr(gs.attributes["gather_scatter_dim"]).value != gather_dim:
+        if int_array(gs.attributes["sizes"])[IntegerAttr(gs.attributes["gather_scatter_dim"]).value] != sizes[gather_dim]:
             return False
         if "static_shape" not in gs.attributes:
             return False
@@ -962,7 +973,8 @@ def _can_widen_in_place(idx_t, sizes, gather_dim):
     return True
 
 
-def _broadcast_to_tile(v, sizes, gather_dim, encoding=None):
+def _broadcast_to_tile(v, sizes, kept, encoding=None):
+    """`v`, whose axes are the axes `kept` of a tile of `sizes`, broadcast along the others."""
     from mlir.dialects import linalg
     from mlir.ir import InsertionPoint, Operation, RankedTensorType, ShapedType
     elem = ShapedType(v.type).element_type
@@ -970,7 +982,7 @@ def _broadcast_to_tile(v, sizes, gather_dim, encoding=None):
     empty = Operation.create("tensor.empty", results=[ty]).results[0]
     bop = linalg.BroadcastOp(
         result=[ty], input=v, init=empty,
-        dimensions=[d for d in range(len(sizes)) if d != gather_dim])
+        dimensions=[d for d in range(len(sizes)) if d not in kept])
     blk = bop.regions[0].blocks.append(elem, elem)
     with InsertionPoint(blk):
         linalg.YieldOp([blk.arguments[0]])
@@ -987,7 +999,7 @@ def _get_remaining_masks(gs_mask, elem_mask, sizes, gather_dim, wdims, ostride,
                          encoding=None):
     masks = []
     if gs_mask is not None and wdims:
-        masks.append((_broadcast_to_tile(gs_mask, sizes, gather_dim, encoding), 1))
+        masks.append((_broadcast_to_tile(gs_mask, sizes, [gather_dim], encoding), 1))
     if elem_mask is not None:
         masks.append((elem_mask, ostride))
     return masks
@@ -1085,12 +1097,425 @@ def _rewrite_gather(cx, acc, idx_t, masks, rest, dstride, ostride=1,
         idx_t = _rewrite_masked_offsets(cx, idx_t, mask, acc.arg_index, acc.elem,
                                      acc.op, stride=masked_offset_stride, kind=acc.kind, base=flat)
         has_masked_offset = True
+    if not is_load_kind(acc.kind):
+        value = acc.op.operands[1] if value is None else value
+        value = value if len(acc.sizes) == 1 else _before_conversions(value)
+    get_form, rewrite = (_get_gather_form, _rewrite_slot_gather) if is_load_kind(acc.kind) \
+        else (_get_scatter_form, _rewrite_scatter)
+    form = get_form(cx, acc, idx_t, ostride, rest, dstride, None if masks else gather_dim, value)
+    if form is not None:
+        return rewrite(cx, acc, idx_t, ostride, rest, value, form)
     return _rewrite_into_transfer(cx, acc, flat, dstride,
             index=_build_index_buffer(cx, idx_t),
             ostride=ostride, value=value,
             gather_dim=None if masks else gather_dim,
             dram_bound=has_masked_offset and (not is_load_kind(acc.kind)
                                    or acc.arg_index == DRAM_ARG_POINTER_TILE))
+
+
+_WholeForm = namedtuple("_WholeForm", "axis shape extent strides bases rows loops skipped first",
+                        defaults=([], 0, None))
+"""An indexed access made in the scratchpad: the tile axis the index picks, the shape of the tile that holds the tensor
+with `extent` of that axis used, its strides in the tensor and its bases, the rows of a lane it, unless it is the slot
+itself, and the accessed tile's copy take, the loops it is carried through, the windows the access's offset skips, and
+the element the tile starts at where it holds a part of each row, else None."""
+
+
+def _get_scatter_form(cx, acc, idx_t, ostride, rest, dstride, gather_dim, value):
+    """The _WholeForm of the indexed store `acc`, or None, which leaves it an indexed DMA: programs that ran at once
+    would each write the whole tensor back, and another access in its loops would miss what is not stored yet. A mask
+    may leave out whole windows of a tensor the scratchpad holds."""
+    if acc.arg_index == DRAM_ARG_POINTER_TILE or not cx.one_program:
+        return None
+    if len(acc.sizes) > 1 and name_of(acc.op) in SUBVIEW_ACCESS and \
+            set(cx.bounds_and_pad(acc.op, acc.sizes, acc.elem)[0]) - {gather_dim if acc.arg_index in cx.held else None}:
+        return None
+    form = _get_whole_form(cx, acc, idx_t, ostride, rest, dstride, gather_dim, value)
+    loops = _get_carrying_loops(cx, acc)
+    return None if form is None or loops is None else form._replace(loops=loops)
+
+
+def _get_gather_form(cx, acc, idx_t, ostride, rest, dstride, gather_dim, _value):
+    """The form of the indexed load `acc` of a tensor the scratchpad holds, or None: one of a tile as long as its tensor,
+    or of one window per index. A tensor in DRAM is read by an indexed DMA."""
+    if acc.arg_index not in cx.held or name_of(acc.op) not in SUBVIEW_ACCESS:
+        return None
+    form = _get_whole_form(cx, acc, idx_t, ostride, rest, dstride, gather_dim, acc.op.results[0])
+    return None if form is None or len(acc.sizes) == 1 and form.shape != list(acc.sizes) else form
+
+
+def _get_whole_form(cx, acc, idx_t, ostride, rest, dstride, gather_dim, tile):
+    """The form of the indexed access `acc` of `tile` in a tile of the whole tensor, or None where none fits: a
+    SpadOverflow for a tensor the scratchpad holds, which no indexed DMA reads instead."""
+    from ...contract import machine
+    from ...contract.stage_error import SpadOverflow
+    from mlir.ir import ShapedType
+    if not isinstance(ostride, int) or elem_bits(acc.elem) < 8 or acc.elem != ShapedType(acc.dram.type).element_type:
+        return None
+    form = _get_flat_form(cx, acc, idx_t) if len(acc.sizes) == 1 \
+        else _get_window_form(cx, acc, ostride, rest, dstride, gather_dim, tile)
+    if form is None:
+        return None
+    usage, budget = _lane_bytes(cx, acc, form), machine.subtarget().spad_budget
+    if usage > budget and acc.arg_index in cx.held:
+        raise SpadOverflow("target-independent", f"the kernel's tiles take {usage} bytes of a lane, over the "
+                           f"{budget} of its budget, beside an indexed access of scratchpad argument {acc.arg_index}",
+                           usage=usage, budget=budget)
+    return form if usage <= budget else None
+
+
+def _get_flat_form(cx, acc, idx_t):
+    """The form of an access of a one-dimensional tile, laid out as TritonGPU lays one."""
+    from mlir.ir import RankedTensorType
+    enc, extent = RankedTensorType(idx_t.type).encoding, cx.arg_numels[acc.arg_index]
+    if enc is not None and get_bases(enc) != _get_flat_bases(acc.sizes[0], cx.lanes):
+        return None
+    size = 1 << (extent - 1).bit_length()
+    return _WholeForm(0, [size], extent, [1], enc and _get_flat_bases(size, cx.lanes),
+                        -(-size // cx.lanes))
+
+
+def _get_window_form(cx, acc, ostride, rest, dstride, axis, value):
+    """The form of an access of one window per index, or None unless the strides nest into the whole tensor, each window
+    whole or a part _is_in_place, and one axis is spread over the lanes, folded into rows where it is longer, so no
+    element leaves its lane. The index is the outermost axis of a lane's rows, a window's rows together."""
+    from mlir.ir import RankedTensorType
+    enc = RankedTensorType(value.type).encoding
+    minor = [d for d, n in enumerate(acc.sizes) if n > 1 and dstride[d] == 1]
+    bases = enc and get_bases(enc)
+    if bases and minor and _get_own_load(value):
+        bases = _get_minor_lane_bases(acc.sizes, minor[0], cx.lanes)
+    if axis is None or not bases or not all(isinstance(x, int) for x in dstride) \
+            or name_of(acc.op) not in SUBVIEW_ACCESS:
+        return None
+    spread = {d for basis in bases[1] for d, step in enumerate(basis) if step}
+    if len(spread) != 1 or axis in spread:
+        return None
+    steps = sorted([(ostride, axis)] + [(dstride[d], d) for d, n in enumerate(acc.sizes) if d != axis and n > 1])
+    ends = [stride for stride, _ in steps[1:]] + [cx.arg_numels[acc.arg_index]]
+    at = steps.index((ostride, axis))
+    extent = ends[at] // ostride
+    runs = [stride * (extent if d == axis else acc.sizes[d]) for stride, d in steps]
+    parts = [k for k, (run, end) in enumerate(zip(runs, ends)) if run != end]
+    skipped = sum(o if isinstance(o, int) else const_int(o) or 0 for o in rest) // ostride
+    first = cx._flat_offset(rest + [-skipped * ostride])
+    starts, lane_axis = values_of(first, cx.known), spread.pop()
+    in_rows = _is_in_rows(cx, acc, steps, lane_axis, starts, ostride - runs[at - 1])
+    shape = [1 << (extent - 1).bit_length() if d == axis else n for d, n in enumerate(acc.sizes)]
+    if steps[0][0] != 1 or parts not in ([], [at - 1]) or (parts or starts != {0}) and not in_rows or \
+            _leaves_a_row(cx, acc, steps, runs, None if shape[axis] == extent else axis):
+        return None
+    in_place = in_rows and shape[axis] == extent and (
+        cx.held[acc.arg_index].columns == cx.lanes or shape[lane_axis] <= cx.held[acc.arg_index].columns)
+    held = math.prod(acc.sizes) + (0 if in_place else math.prod(shape))
+    return _WholeForm(axis, shape, extent, [ostride if d == axis else st for d, st in enumerate(dstride)],
+                        _get_window_bases(bases, axis, shape),
+                        held // min(shape[lane_axis], cx.lanes), skipped=skipped, first=first if parts else None)
+
+
+def _is_in_rows(cx, acc, steps, lane_axis, starts, last):
+    """Whether the windows of the load `acc`, which start at one of `starts`, none past `last`, are whole rows of the
+    slot, or whole lane rounds of one from lane 0 on, along `lane_axis`, and the other `steps` whole rows."""
+    slot, n = cx.held.get(acc.arg_index) if is_load_kind(acc.kind) else None, acc.sizes[lane_axis]
+    if slot is None or slot.step != 1 or not starts or n % slot.columns and n % cx.lanes or \
+            any(step != 1 if d == lane_axis else step % slot.columns for step, d in steps):
+        return False
+    return all(0 <= v <= last and slot.position(v)[0] == 0 and (
+        v % slot.columns + n <= slot.columns or v % slot.columns == n % slot.columns == 0) for v in starts)
+
+
+def _leaves_a_row(cx, acc, steps, runs, bounded):
+    """Whether an axis that steps through a row of the slot of `acc` goes on into the next in no whole lane rounds and
+    rows, or is `bounded`. In a slot as wide as the lanes, whose rows are one run, steps of one stay in it."""
+    slot = cx.held.get(acc.arg_index)
+    return slot is not None and slot.step == 1 and any(
+        step % slot.columns and run > slot.columns and (step != 1 or slot.columns != cx.lanes) and (
+            d == bounded or not slot.runs_over_rows(max(step, cx.lanes), run // max(step, cx.lanes)))
+        for (step, d), run in zip(steps, runs))
+
+
+def _get_minor_lane_bases(sizes, minor, lanes):
+    """The bases the v6e gives a tile of `sizes`: axis `minor` over the lanes, a lane's rows the other axes, innermost
+    first, then the rounds of a `minor` longer than the lanes."""
+    bit = lambda d, b: [1 << b if k == d and 1 << b < sizes[d] else 0 for k in range(len(sizes))]
+    bits = lambda d, first=0: [bit(d, b) for b in range(first, (sizes[d] - 1).bit_length())]
+    lane_bits = lanes.bit_length() - 1
+    return ([x for d in reversed(range(len(sizes))) if d != minor for x in bits(d)] + bits(minor, lane_bits),
+            [bit(minor, b) for b in range(lane_bits)])
+
+
+def _before_conversions(v):
+    """The tile `v` is, elements and all, before any conversion of its layout."""
+    while name_of(producer(v)) == "ttg.convert_layout":
+        v = producer(v).operands[0]
+    return v
+
+
+def _get_own_load(v):
+    """The load that makes `v` for one reader, into a tile of its own: its layout is free. Else None."""
+    load = producer(v)
+    if name_of(load) != TransferOp.OPERATION_NAME:
+        return None
+    fresh = name_of(producer(load.operands[2])) == "bufferization.alloc_tensor"
+    return load if fresh and len(list(v.uses)) == len(list(load.operands[2].uses)) == 1 else None
+
+
+def _get_window_bases(bases, axis, shape):
+    """`bases` for a tile of `shape` whose axis `axis` is the outermost of a lane's rows."""
+    return ([basis for basis in bases[0] if not basis[axis]]
+            + [[1 << b if d == axis else 0 for d in range(len(shape))] for b in range(shape[axis].bit_length() - 1)],
+            bases[1])
+
+
+def _get_carrying_loops(cx, acc):
+    """The scf.for loops around `acc`, outermost first, through which its tensor's tile is carried, loaded before them
+    and stored after; None where another access in them, or a pointer this does not follow, reaches the tensor."""
+    loops, op = [], op_of(acc.op.parent)
+    while op != cx.func.operation:
+        if op.name != "scf.for":
+            return None if loops or _is_in_loop(cx, op) else []
+        loops.insert(0, op)
+        op = op_of(op.parent)
+    if not loops:
+        return []
+    todo, inside = [cx.tensor_args[acc.arg_index]], {op for op in map(op_of, walk(loops[0]))}
+    while todo:
+        for use in todo.pop().uses:
+            user = op_of(use.owner)
+            if user.name in _ADDRESS_OPS:
+                todo += list(user.results)
+            elif user != op_of(acc.op) and (user in inside or user.name not in _ACCESS_OPS):
+                return None
+    return loops
+
+
+def _is_in_loop(cx, op):
+    """Whether `op` is inside a loop of the kernel."""
+    while op != cx.func.operation:
+        if op.name in ("scf.for", "scf.while"):
+            return True
+        op = op_of(op.parent)
+    return False
+
+
+def _lane_bytes(cx, acc, form):
+    """The bytes of a lane the tile of the whole tensor, one the slot is not itself, takes with every tile the kernel
+    makes."""
+    from mlir.ir import RankedTensorType, ShapedType
+    share = lambda n, elem: -(-n // cx.lanes) * elem_bytes(elem)
+    made = [ShapedType(r.type) for op in walk(cx.func.operation) for r in op.results
+            if isinstance(r.type, RankedTensorType) and ShapedType(r.type).has_static_shape
+            and not holds_type(r, "ptr", "ptr") and not holds_type(r, "tt", "ptr") and not _is_fused_away(r)]
+    return form.rows * elem_bytes(acc.elem) + sum(share(math.prod(t.shape), t.element_type) for t in made)
+
+
+def _is_fused_away(tile):
+    """Whether `tile` takes no room of its own: a view, or what an elementwise op makes for elementwise ops alone, which
+    are one loop nest once fused."""
+    name = name_of(producer(tile))
+    return name in ("tensor.expand_shape", "tensor.collapse_shape") or (
+        name in _ELEMENTWISE_OPS and all(op_of(use.owner).name in _ELEMENTWISE_OPS for use in tile.uses))
+
+
+def _get_flat_bases(n, lanes):
+    """The (register bases, lane bases) TritonGPU gives a one-dimensional tile of `n`: element i on lane i % lanes."""
+    return ([[1 << b] for b in range(lanes.bit_length() - 1, (n - 1).bit_length())],
+            [[1 << b if 1 << b < n else 0] for b in range(lanes.bit_length() - 1)])
+
+
+def _load_whole(cx, acc, form):
+    """The tile of the tensor of `acc`, or of the part of each row its windows take, loaded."""
+    from mlir.dialects import bufferization
+    from mlir.ir import Attribute, RankedTensorType
+    whole = RankedTensorType.get(form.shape, acc.elem, form.bases and Attribute.parse(spell(form.bases)))
+    return _move_whole(cx, acc, form, Direction.load, bufferization.AllocTensorOp(whole, []).result).results[0]
+
+
+def _move_whole(cx, acc, form, kind, tile):
+    """The transfer between the tensor of `acc` and `tile`, which holds all of it or a part of each row."""
+    attrs, bounds = cx.base_attrs(kind, form.strides, acc.arg_index), ()
+    if form.shape[form.axis] != form.extent:
+        cx._runtime_attrs(attrs, [form.axis], 0, [])
+        bounds = cx.const(0), cx.const(form.extent)
+    return cx.transfer(acc.dram, cx.const(0) if form.first is None else form.first, tile, attrs, masked=bounds)
+
+
+def _rewrite_slot_gather(cx, acc, idx_t, ostride, rest, _value, form):
+    """The indexed load `acc` of a tensor the scratchpad holds, taken from its tile element by element or window by
+    window (pytorchsim.gather): nothing leaves the scratchpad. Where its mask is off it holds the pad."""
+    from mlir.dialects import bufferization
+    from mlir.ir import Attribute, InsertionPoint, IntegerAttr, RankedTensorType
+    out = acc.op.results[0]
+    ty = RankedTensorType(out.type)
+    with InsertionPoint(acc.op):
+        whole = _load_whole(cx, acc, form)
+        bases = form.bases if len(acc.sizes) == 1 else _get_window_bases(form.bases, form.axis, acc.sizes)
+        index = _build_element_index(cx, idx_t, ostride, rest, [], acc.op.location) if len(acc.sizes) == 1 \
+            else _build_window_index(cx, idx_t, form.skipped)
+        index = _clamp_index(index, form.extent, acc.op.location)
+        init = bufferization.AllocTensorOp(RankedTensorType.get(
+            acc.sizes, acc.elem, bases and Attribute.parse(spell(bases))), []).result
+        got = GatherOp(init.type, whole, index, init, IntegerAttr.get(cx.i64, form.axis)).result
+        got = _build_masked(cx, acc, got)
+        out.replace_all_uses_with(_in_layout(got, get_bases(ty.encoding)) if bases else got)
+    acc.op.operation.erase()
+    _erase_ptr_if_dead(acc.ptr)
+
+
+def _rewrite_scatter(cx, acc, idx_t, ostride, rest, value, form):
+    """The indexed store `acc` as the v6e runs a scatter: the tensor loaded whole, each element or window put at its
+    index in order (pytorchsim.scatter, whose last write of a place stays), and the tensor stored, both outside the
+    loops it is carried through."""
+    from mlir.dialects import arith, scf
+    from mlir.ir import Attribute, InsertionPoint, RankedTensorType
+    src = value
+    outside = InsertionPoint(form.loops[0]) if form.loops else InsertionPoint(acc.op)
+    with outside:
+        tile = _load_whole(cx, acc, form)
+    loops, tile = _carry_through(form.loops, tile)
+    with InsertionPoint(acc.op):
+        if len(acc.sizes) == 1:
+            index = _build_scatter_index(cx, acc, idx_t, ostride, rest)
+        else:
+            index = _build_window_index(cx, idx_t, form.skipped)
+            axes, bounds = cx.bounds_and_pad(acc.op, acc.sizes, acc.elem)[:2]
+            if axes:
+                index = elementwise_generic([index], elem_type(index), lambda i: _build_inside(
+                    cx, [(1, *bounds)], i, arith.ConstantOp(i.type, -1).result), acc.op.location)
+            bases = _get_window_bases(form.bases, form.axis, acc.sizes)
+            load = _get_own_load(src)
+            if load is not None:
+                ty = RankedTensorType(src.type)
+                ty = RankedTensorType.get(list(ty.shape), ty.element_type, Attribute.parse(spell(bases)))
+                load.operands[2].set_type(ty)
+                src.set_type(ty)
+            src = _in_layout(src, bases)
+        put = ScatterOp(tile.type, src, index, tile).result
+    for loop in reversed(loops):
+        last = op_of(list(loop.regions[0].blocks[0].operations)[-1])
+        with InsertionPoint(last):
+            scf.YieldOp(list(last.operands) + [put])
+        last.erase()
+        put = loop.results[len(loop.results) - 1]
+    with InsertionPoint.after(loops[0]) if loops else InsertionPoint(acc.op):
+        tx = _move_whole(cx, acc, form, Direction.store, put)
+    _retire_access(acc.op, acc.kind, tx, acc.ptr)
+    return tx
+
+
+def _carry_through(loops, tile):
+    """`loops`, outermost first, rebuilt to carry `tile` as their last value, and that value inside the innermost; the
+    yields are the caller's to extend."""
+    from mlir.ir import InsertionPoint, Operation
+    made = []
+    for loop in loops:
+        new = Operation.create("scf.for", results=[r.type for r in loop.results] + [tile.type],
+                               operands=list(loop.operands) + [tile], attributes=dict(loop.attributes.items()),
+                               regions=1, loc=loop.location, ip=InsertionPoint(loop))
+        old = loop.regions[0].blocks[0]
+        body = new.regions[0].blocks.append(*[a.type for a in old.arguments], tile.type)
+        for a, b in zip(old.arguments, body.arguments):
+            a.replace_all_uses_with(b)
+        for op in list(old.operations):
+            body.append(op)
+        for a, b in zip(loop.results, new.results):
+            a.replace_all_uses_with(b)
+        loop.erase()
+        made.append(new)
+        tile = body.arguments[len(body.arguments) - 1]
+    return made, tile
+
+
+def _in_layout(v, bases):
+    """`v` laid out by `bases`, converted where it is not."""
+    from mlir.ir import Attribute, Operation, RankedTensorType
+    ty = RankedTensorType(v.type)
+    if get_bases(ty.encoding) == bases:
+        return v
+    return Operation.create("ttg.convert_layout", operands=[v], results=[
+        RankedTensorType.get(list(ty.shape), ty.element_type, Attribute.parse(spell(bases)))]).results[0]
+
+
+def _clamp_index(index, extent, loc):
+    """`index` in [0, `extent`) as 32-bit integers, as XLA clamps the start indices of a gather."""
+    from mlir.dialects import arith
+    from mlir.ir import IntegerType
+    ity, i32 = elem_type(index), IntegerType.get_signless(32)
+
+    def clamp(i):
+        low = arith.MaxSIOp(i, arith.ConstantOp(ity, 0).result).result
+        i = arith.MinSIOp(low, arith.ConstantOp(ity, extent - 1).result).result
+        return arith.TruncIOp(i32, i).result if elem_bits(ity) > 32 else i
+    return elementwise_generic([index], i32 if elem_bits(ity) > 32 else ity, clamp, loc)
+
+
+def _build_window_index(cx, idx_t, shift):
+    """The window of the tensor each of `idx_t` names, `shift` past it, as one row every lane holds."""
+    from mlir.dialects import arith, tensor
+    from mlir.ir import Attribute, RankedTensorType
+    ity, n = elem_type(idx_t), idx_t.type.shape[0]
+    bits, lane_bits = range(n.bit_length() - 1), cx.lanes.bit_length() - 1
+    idx_t = _in_layout(idx_t, ([[1 << b] for b in bits], [[0]] * lane_bits))
+    row = Attribute.parse(spell(([[0, 1 << b] for b in bits], [[0, 0]] * lane_bits)))
+    idx_t = tensor.ExpandShapeOp(RankedTensorType.get([1, n], ity, row), idx_t, [[0, 1]], [], [1, n]).result
+    return idx_t if not shift else elementwise_generic(
+        [idx_t], ity, lambda i: arith.AddIOp(i, arith.ConstantOp(ity, shift).result).result, idx_t.owner.location)
+
+
+def _build_scatter_index(cx, acc, idx_t, ostride, rest):
+    """The element of the tensor each of `idx_t` names; -1, which names none, where the store's mask bounds the tile."""
+    bounds = cx.bounds_and_pad(acc.op, acc.sizes, acc.elem) if name_of(acc.op) in SUBVIEW_ACCESS else ([], [])
+    return _build_element_index(cx, idx_t, ostride, rest, _by_axis(*bounds[:2]), acc.op.location)
+
+
+def _by_axis(axes, bounds):
+    """[(axis, low, high)] of bounds given as (axes, [low, high, ...])."""
+    return [(axis, bounds[2 * k], bounds[2 * k + 1]) for k, axis in enumerate(axes)]
+
+
+def _build_element_index(cx, idx_t, ostride, rest, bounds, loc):
+    """`idx_t` * `ostride` past the offsets `rest`, -1 outside the `bounds` [(axis, low, high)]."""
+    from mlir.dialects import arith
+    if ostride == 1 and not bounds and all(isinstance(o, int) for o in rest) and not sum(rest):
+        return idx_t
+    ity, flat = elem_type(idx_t), cx._flat_offset(rest)
+
+    def place(idx):
+        at = arith.AddIOp(arith.MulIOp(idx, arith.ConstantOp(ity, ostride).result).result,
+                          arith.IndexCastOp(ity, flat).result).result
+        return _build_inside(cx, bounds, at, arith.ConstantOp(ity, -1).result) if bounds else at
+    return elementwise_generic([idx_t], ity, place, loc)
+
+
+def _build_inside(cx, bounds, x, other):
+    """In the body of an elementwise linalg.generic, `x` inside the `bounds` [(axis, low, high)] and `other` outside."""
+    from mlir.dialects import arith
+    from mlir.ir import IndexType, Operation, IntegerAttr
+    inside = None
+    for axis, low, high in bounds:
+        i = Operation.create("linalg.index", results=[IndexType.get()], operands=[],
+                             attributes={"dim": IntegerAttr.get(cx.i64, axis)}).results[0]
+        for pred, bound in ((arith.CmpIPredicate.sge, low), (arith.CmpIPredicate.slt, high)):
+            here = arith.CmpIOp(pred, i, bound).result
+            inside = here if inside is None else arith.AndIOp(inside, here).result
+    return arith.SelectOp(inside, x, other).result
+
+
+def _build_masked(cx, acc, tile):
+    """`tile` with the pad of the load `acc` where its mask is off."""
+    from mlir.dialects import arith
+    from mlir.ir import FloatType, IntegerType
+    axes, bounds, pad, fill = cx.bounds_and_pad(acc.op, acc.sizes, acc.elem)
+    if not axes:
+        return tile
+    word = IntegerType.get_signless(elem_bits(acc.elem))
+    if pad is None:
+        pad = arith.ConstantOp(word, fill - (1 << word.width) if fill >> (word.width - 1) else fill).result
+    elif word.width < 64:
+        pad = arith.TruncIOp(word, pad).result
+    pad = arith.BitcastOp(acc.elem, pad).result if isinstance(acc.elem, FloatType) else pad
+    return elementwise_generic([tile], acc.elem, lambda x: _build_inside(cx, _by_axis(axes, bounds), x, pad),
+                               acc.op.location)
 
 
 def _rewrite_masked_offsets(cx, offsets_t, mask, arg_index, tile_elem, access_op,
@@ -1249,15 +1674,19 @@ def _build_floor_bounds(cx, axes, bounds, sizes, floor, dram_offset):
     return axes, bounds
 
 
-def _build_tile_buffer(access_op, kind, sizes, elem, value=None):
+def _build_alloc(sizes, elem, encoding):
     from mlir.ir import RankedTensorType
     from mlir.dialects import bufferization
+    return bufferization.AllocTensorOp(RankedTensorType.get(sizes, elem, encoding), []).result
+
+
+def _build_tile_buffer(access_op, kind, sizes, elem, value=None):
+    from mlir.ir import RankedTensorType
     if is_load_kind(kind):
         loaded = RankedTensorType(access_op.results[0].type)
         if list(loaded.shape) != list(sizes):
             raise Fatal(f"an access whose result is not its tile {sizes}: {access_op}")
-        return bufferization.AllocTensorOp(
-            RankedTensorType.get(sizes, elem, loaded.encoding), []).result
+        return _build_alloc(sizes, elem, loaded.encoding)
     return access_op.operands[1] if value is None else value
 
 

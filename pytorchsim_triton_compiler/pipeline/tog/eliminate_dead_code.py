@@ -150,6 +150,15 @@ def _drop_branch_results(block):
     return bool(victims)
 
 
+def _drop_empty_loops(block):
+    """Every counted loop left with nothing in its body and no result read erased: a compute node ran it whole."""
+    empty = [op.operation for op in walk_ops(block) if op.operation.name in _LOOP_OPS and _results_unused(op)
+             and len(list(op.operation.regions[0].blocks[0].operations)) == 1]
+    for o in empty:
+        o.erase()
+    return bool(empty)
+
+
 def _dce(block):
     changed = True
     while changed:
@@ -224,7 +233,7 @@ def run(module, state, **_):
         except Exception:
             pass
     _dce(block)
-    while _drop_loop_iter_args(block, state.builder) or _drop_branch_results(block):
+    while _drop_loop_iter_args(block, state.builder) or _drop_branch_results(block) or _drop_empty_loops(block):
         _dce(block)
     _refuse_reads_left(block)
     _verify_replayed_loops_are_sampled(block, state.builder)

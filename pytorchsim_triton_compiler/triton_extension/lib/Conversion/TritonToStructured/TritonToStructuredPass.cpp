@@ -320,7 +320,6 @@ public:
     }
 
     auto moduleOp = getOperation();
-    mlir::tts::PtrAnalysis::dropMaskedModulo(moduleOp);
     mlir::tts::PtrAnalysis ptrAnalysis(enableMakeGatherScatterTensorPtr,
                                       splitSteppedAxes);
     ptrAnalysis.initializeMaybeStructuredArgs(moduleOp);

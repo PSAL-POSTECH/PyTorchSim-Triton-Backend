@@ -42,6 +42,12 @@ def a_transposed_tensor_is_laid_out_by_the_dimension_that_steps_one():
     assert at.position(16 + 9) == (1, 8 + 1), at.position(25)
 
 
+def a_tensor_short_in_its_last_dimension_is_laid_out_by_the_longest():
+    at = spec_from_json(_json({"memory": "scratchpad", "sizes": [32, 2], "strides": [2, 1]})).args[0].layout(16)
+    assert (at.rows, at.columns, at.step, at.lane_rounds, at.rows_per_lane) == (2, 32, 2, 2, 16), at
+    assert [at.position(at.element(k)) for k in (0, 1, 2, 33, 63)] == [(0, 0), (0, 1), (1, 0), (0, 9), (15, 9)]
+
+
 def a_field_no_table_names_is_refused():
     _refused(_json(on_chip=[0]), "on_chip")
     _refused(_json({"space": 1}), "space")
@@ -56,6 +62,7 @@ def a_scratchpad_tensor_no_slot_holds_is_refused():
 CASES = [a_tensor_states_its_memory_sizes_and_strides,
          a_tensor_that_states_none_is_a_row_of_its_storage_in_dram,
          a_transposed_tensor_is_laid_out_by_the_dimension_that_steps_one,
+         a_tensor_short_in_its_last_dimension_is_laid_out_by_the_longest,
          a_field_no_table_names_is_refused,
          a_scratchpad_tensor_no_slot_holds_is_refused]
 

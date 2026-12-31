@@ -51,13 +51,23 @@ bool isExpensiveLoadOrStoreHere(Operation *op) {
 }
 
 // Whether a load or store of a tile of `type` may access it in `enc` instead: a DMA in any layout, a scratchpad
-// argument's slot in one that keeps its lanes, whose elements each lane then walks in another order.
+// argument's slot in one that keeps its lanes and the order of each dim's bits among the registers: a lane then walks
+// the dims in another order.
 bool takesLayout(Operation *access, RankedTensorType type, Attribute enc) {
   if (!scratchpadArgumentOf(access))
     return true;
-  auto lane = StringAttr::get(type.getContext(), "lane");
-  auto lanesOf = [&](Attribute e) { return toLinearLayout(type.getShape(), e).getBases().lookup(lane); };
-  return lanesOf(type.getEncoding()) == lanesOf(enc);
+  auto basesOf = [&](Attribute e, StringRef held) {
+    return toLinearLayout(type.getShape(), e).getBases().lookup(StringAttr::get(type.getContext(), held));
+  };
+  auto rowsOf = [&](Attribute e) {
+    SmallVector<SmallVector<int32_t>> steps(type.getRank());
+    for (auto &basis : basesOf(e, "register"))
+      for (auto [d, step] : llvm::enumerate(basis))
+        if (step)
+          steps[d].push_back(step);
+    return steps;
+  };
+  return basesOf(type.getEncoding(), "lane") == basesOf(enc, "lane") && rowsOf(type.getEncoding()) == rowsOf(enc);
 }
 
 // -----------------------------------------------------------------------------
@@ -84,11 +94,12 @@ bool takesLayout(Operation *access, RankedTensorType type, Attribute enc) {
 //    analysis phase.
 class LayoutPropagation {
 public:
-  // Structure to keep track of the layout associated to a value.
+  // Structure to keep track of the layout associated to a value, and for each of
+  // its encodings the elements of the largest anchor, and of the largest seed (a
+  // store that takes any layout, a reshape), it comes from.
   struct LayoutInfo {
-    LayoutInfo(Attribute encoding) { encodings.insert(encoding); }
-    LayoutInfo() {}
     llvm::SmallSetVector<Attribute, 8> encodings;
+    llvm::SmallDenseMap<Attribute, int64_t, 4> anchorElements, seedElements;
   };
   LayoutPropagation(FuncOp F) : funcOp(F) {}
   // Find the anchor ops and set their layout in the data structure.
@@ -98,6 +109,8 @@ public:
   void propagateLayout();
   // Add layouts given in `Info` to the uses of `value`.
   SmallVector<Value> propagateToUsers(Value value, LayoutInfo &info);
+  // Add those of a larger anchor to the operands of the op that defines `value`.
+  SmallVector<Value> propagateToOperands(Value value, LayoutInfo &info);
   // Set the encoding to all the values and fill out the values with new layout
   // in `changed`.
   void setEncoding(ValueRange values, LayoutInfo &info,
@@ -252,11 +265,14 @@ bool isLayoutAnchor(Operation *op) {
 }
 
 void LayoutPropagation::initAnchorLayout() {
-  auto addAnchor = [&](Value v) {
+  auto add = [&](Value v, auto held, int64_t first = 0) {
     if (auto tensorType = dyn_cast<RankedTensorType>(v.getType())) {
-      layouts.insert({v, LayoutInfo(tensorType.getEncoding())});
+      LayoutInfo &info = layouts[v];
+      info.encodings.insert(tensorType.getEncoding());
+      (info.*held)[tensorType.getEncoding()] = tensorType.getNumElements() + first;
     }
   };
+  auto addAnchor = [&](Value v) { add(v, &LayoutInfo::anchorElements); };
 
   // Consider function args as anchors.  This makes it easier to write tests --
   // you can pass a tensor with an encoding as an arg, instead of explicitly
@@ -265,19 +281,20 @@ void LayoutPropagation::initAnchorLayout() {
     addAnchor(arg);
   }
 
-  // A target whose accesses take any layout has no coalescing to seed the
-  // propagation from, so a reshape's result -- the layout inferred from its
-  // source -- seeds it too (upstream's reshape output follows its operand).
-  // Only a seed: the reshape stays rematerializable, so a real anchor below
-  // (a dot's operand) can still pull a layout back through it.
-  bool reshapeSeeds =
+  // A target whose accesses take any layout has no coalescing to anchor the
+  // propagation at, so what a store writes, and after it a reshape's result -- the layout
+  // inferred from its source -- seed it (upstream's reshape output follows its operand).
+  bool seeds =
       funcOp->getParentOfType<ModuleOp>()->hasAttr("ttg.global-access-any-layout");
   funcOp.walk([&](Operation *op) {
-    if (isLayoutAnchor(op) || (reshapeSeeds && isa<ReshapeOp>(op))) {
-      for (auto result : op->getResults()) {
-        addAnchor(result);
-      }
-    }
+    if (isLayoutAnchor(op))
+      llvm::for_each(op->getResults(), addAnchor);
+    else if (seeds && isa<ReshapeOp>(op))
+      add(op->getResult(0), &LayoutInfo::seedElements);
+    if (auto store = dyn_cast<StoreOp>(op); store && scratchpadArgumentOf(op))
+      addAnchor(store.getValue());
+    else if (store && seeds)
+      add(store.getValue(), &LayoutInfo::seedElements, /*first=*/1);
   });
 }
 
@@ -297,8 +314,17 @@ void LayoutPropagation::setEncoding(ValueRange values, LayoutInfo &info,
       } else {
         dstEncoding = inferDstEncoding(op, encoding);
       }
-      if (dstEncoding)
-        hasChanged |= layouts[value].encodings.insert(dstEncoding);
+      if (!dstEncoding)
+        continue;
+      LayoutInfo &to = layouts[value];
+      hasChanged |= to.encodings.insert(dstEncoding);
+      for (auto held : {&LayoutInfo::anchorElements, &LayoutInfo::seedElements}) {
+        int64_t &elements = (to.*held)[dstEncoding];
+        if (int64_t from = (info.*held).lookup(encoding); from > elements) {
+          elements = from;
+          hasChanged = true;
+        }
+      }
     }
     if (hasChanged)
       changed.push_back(value);
@@ -371,6 +397,57 @@ SmallVector<Value> LayoutPropagation::propagateToUsers(Value value,
   return changed;
 }
 
+// The operands of an elementwise op take its layouts of a larger anchor than any of
+// theirs, up to their own size: the small side of a broadcast does not set the tile's. A
+// seed's goes to any but a load, which takes it with the conversion after it.
+SmallVector<Value> LayoutPropagation::propagateToOperands(Value value,
+                                                          LayoutInfo &info) {
+  SmallVector<Value> changed;
+  Operation *op = value.getDefiningOp();
+  if (!op || !(op->hasTrait<OpTrait::Elementwise>() || isa<ConvertLayoutOp>(op) ||
+               op->hasTrait<OpTrait::SameOperandsAndResultEncoding>()))
+    return changed;
+  for (Value operand : op->getOperands()) {
+    auto type = dyn_cast<RankedTensorType>(operand.getType());
+    Operation *made = operand.getDefiningOp();
+    if (type && made && type.getShape() == cast<RankedTensorType>(value.getType()).getShape() &&
+        (made->hasTrait<OpTrait::Elementwise>() || isa<ConvertLayoutOp>(made))) {
+      bool seeded = false;
+      for (auto [e, from] : info.seedElements) {
+        LayoutInfo &to = layouts[operand];
+        if (from <= to.seedElements.lookup(e))
+          continue;
+        to.encodings.insert(e);
+        to.seedElements[e] = from;
+        seeded = true;
+      }
+      if (seeded)
+        changed.push_back(operand);
+    }
+    auto it = layouts.find(operand);
+    if (it == layouts.end() || !type ||
+        type.getShape() != cast<RankedTensorType>(value.getType()).getShape())
+      continue;
+    int64_t largest = 0;
+    for (Attribute e : it->second.encodings)
+      largest = std::max(largest, it->second.anchorElements.lookup(e));
+    if (largest >= type.getNumElements())
+      continue;
+    bool hasChanged = false;
+    for (Attribute e : info.encodings) {
+      int64_t from = info.anchorElements.lookup(e);
+      if (from <= largest)
+        continue;
+      it->second.encodings.insert(e);
+      it->second.anchorElements[e] = from;
+      hasChanged = true;
+    }
+    if (hasChanged)
+      changed.push_back(operand);
+  }
+  return changed;
+}
+
 void LayoutPropagation::propagateLayout() {
   SmallVector<Value> queue;
   for (auto it : layouts) {
@@ -381,6 +458,7 @@ void LayoutPropagation::propagateLayout() {
     LayoutInfo info = layouts[currentValue];
     queue.pop_back();
     SmallVector<Value> changed = propagateToUsers(currentValue, info);
+    changed.append(propagateToOperands(currentValue, info));
 
     LLVM_DEBUG({
       DBGS() << "propagateLayout considering " << currentValue << ", which has "
@@ -394,10 +472,40 @@ void LayoutPropagation::propagateLayout() {
   }
 }
 
+// The lanes that hold elements of their own of a value of `type` in `encoding`.
+int64_t lanesFilled(RankedTensorType type, Attribute encoding) {
+  LinearLayout ll = toLinearLayout(type.getShape(), encoding);
+  StringAttr kLane = StringAttr::get(type.getContext(), "lane");
+  if (!ll.hasInDim(kLane))
+    return 1;
+  return ll.getInDimSize(kLane) >> llvm::popcount(uint32_t(ll.getFreeVariableMasks().lookup(kLane)));
+}
+
+// A layout whose anchors are all smaller than the value gives way to one of a
+// larger anchor, or to the largest seed's where that fills more lanes: the small
+// side is converted before it is broadcast. Without an anchor the seed's is taken.
 void LayoutPropagation::resolveConflicts() {
   for (auto &it : layouts) {
     Operation *op = it.first.getDefiningOp();
     LayoutInfo &info = it.second;
+    auto type = cast<RankedTensorType>(it.first.getType());
+    int64_t size = type.getNumElements();
+    int64_t largest = 0;
+    Attribute seed;
+    for (Attribute e : info.encodings) {
+      largest = std::max(largest, info.anchorElements.lookup(e));
+      if (int64_t n = info.seedElements.lookup(e); n > (seed ? info.seedElements.lookup(seed) : 0))
+        seed = e;
+    }
+    info.encodings.remove_if([&](Attribute e) {
+      return info.anchorElements.lookup(e) < std::min(size, largest);
+    });
+    if (seed && largest < size && (largest == 0 || llvm::all_of(info.encodings, [&](Attribute e) {
+                                     return lanesFilled(type, e) < lanesFilled(type, seed);
+                                   }))) {
+      info.encodings.clear();
+      info.encodings.insert(seed);
+    }
     if (info.encodings.size() <= 1)
       continue;
     // Hacky resolve, prefer block encoding.
@@ -1109,6 +1217,23 @@ static unsigned getCostFactor(Value result, Attribute rematEncoding) {
   return std::max(1u, newElemsPerThread / oldElemsPerThread);
 }
 
+// What an arithmetic op costs made again in \p layout, over making it once where it is.
+static int64_t getArithmeticCost(Operation *op, const DenseMap<Value, Attribute> &layout, bool usedOutside) {
+  // this is an arithmetic operation; we distinguish between cheap
+  // operations (such as floating point add/mul which can be fused
+  // as halves of a single-cycle FMA instruction) and expensive
+  // operations which use the special function unit and/or involve
+  // multiple instructions.
+  int64_t multiplier = isExpensiveMathOp(op) ? 8 : 1, total = 0;
+  for (Value result : op->getResults()) {
+    // If the new layout increases the amount of work that needs to happen
+    // on each thread, account for that.
+    unsigned factor = getCostFactor(result, layout.lookup(result));
+    total += multiplier * getByteCount(result) * (usedOutside ? factor : factor - 1);
+  }
+  return total;
+}
+
 // Whether every lane holds the whole tile (one bank on a lane machine): the
 // layout's lane bits are all free.
 static bool isReplicatedAcrossLanes(RankedTensorType type) {
@@ -1119,11 +1244,19 @@ static bool isReplicatedAcrossLanes(RankedTensorType type) {
   return ll.getFreeVariableMasks().lookup(kLane) == ll.getInDimSize(kLane) - 1;
 }
 
-// Whether the slice computes on data: an arithmetic, math, reduce or scan op
-// whose result is not an address (what a load or store's pointer or mask is
-// built from -- a DMA descriptor, computed by no lane).
-static bool computesOnData(const SetVector<Operation *> &sliceOps) {
-  DenseSet<Value> address;
+// The values of the slice that come from a load in it.
+static DenseSet<Value> loadedValues(const SetVector<Operation *> &sliceOps) {
+  DenseSet<Value> loaded;
+  for (Operation *op : mlir::topologicalSort(sliceOps))
+    if (isa<LoadOp>(op) || llvm::any_of(op->getOperands(), [&](Value o) { return loaded.contains(o); }))
+      loaded.insert(op->result_begin(), op->result_end());
+  return loaded;
+}
+
+// The values a load or store's pointer or mask is built from, but for those that come from loaded
+// data: a DMA descriptor holds these, and a gather's index is computed in the lanes.
+static DenseSet<Value> descriptorValues(const SetVector<Operation *> &sliceOps) {
+  DenseSet<Value> address, loaded = loadedValues(sliceOps);
   SmallVector<Value> queue;
   for (Operation *op : sliceOps)
     if (isa<LoadOp, StoreOp>(op))
@@ -1131,13 +1264,21 @@ static bool computesOnData(const SetVector<Operation *> &sliceOps) {
         queue.push_back(v);
   while (!queue.empty()) {
     Value v = queue.pop_back_val();
-    if (!address.insert(v).second)
+    if (loaded.contains(v) || !address.insert(v).second)
       continue;
     if (Operation *def = v.getDefiningOp())
       if (sliceOps.contains(def))
         for (Value o : def->getOperands())
           queue.push_back(o);
   }
+  return address;
+}
+
+// Whether the slice computes on data: an arithmetic, math, reduce or scan op
+// whose result is not an address (what a load or store's pointer or mask is
+// built from -- a DMA descriptor, computed by no lane).
+static bool computesOnData(const SetVector<Operation *> &sliceOps) {
+  DenseSet<Value> address = descriptorValues(sliceOps);
   for (Operation *op : sliceOps) {
     bool compute = (isa<arith::ArithDialect, math::MathDialect>(op->getDialect()) &&
                     !isa<arith::ConstantOp>(op)) ||
@@ -1153,24 +1294,8 @@ static bool computesOnData(const SetVector<Operation *> &sliceOps) {
 // lane it costs the load's traffic and a few vector ops, where a convert into a layout every lane holds
 // whole gathers the tensor across the lanes. Address arithmetic is not data.
 static bool isCheapLoadSlice(const SetVector<Operation *> &sliceOps) {
-  DenseSet<Value> address;
-  SmallVector<Value> queue;
-  bool loads = false;
-  for (Operation *op : sliceOps)
-    if (isa<LoadOp, StoreOp>(op)) {
-      loads |= isa<LoadOp>(op);
-      for (Value v : op->getOperands())
-        queue.push_back(v);
-    }
-  while (!queue.empty()) {
-    Value v = queue.pop_back_val();
-    if (!address.insert(v).second)
-      continue;
-    if (Operation *def = v.getDefiningOp())
-      if (sliceOps.contains(def))
-        for (Value o : def->getOperands())
-          queue.push_back(o);
-  }
+  DenseSet<Value> address = descriptorValues(sliceOps);
+  bool loads = llvm::any_of(sliceOps, [](Operation *op) { return isa<LoadOp>(op); });
   for (Operation *op : sliceOps) {
     if (isa<ReduceOp, ScanOp>(op) || isa<math::MathDialect>(op->getDialect()))
       return false;
@@ -1181,6 +1306,30 @@ static bool isCheapLoadSlice(const SetVector<Operation *> &sliceOps) {
       return false;
   }
   return loads;
+}
+
+// Whether converting \p v into its layout costs less than making it there, every lane holding it whole:
+// the arithmetic on data it comes from in \p slice, made in every lane.
+static bool convertsForLess(Value v, const SetVector<Value> &slice, const DenseMap<Value, Attribute> &layout) {
+  auto type = cast<RankedTensorType>(v.getType());
+  Attribute encoding = layout.lookup(v);
+  if (type.getNumElements() <= 1 || isa<PointerType>(type.getElementType()) ||
+      !isReplicatedAcrossLanes(type.cloneWithEncoding(encoding)))
+    return false;
+  SetVector<Operation *> above;
+  SmallVector<Value> queue{v};
+  while (!queue.empty()) {
+    Value u = queue.pop_back_val();
+    if (Operation *def = u.getDefiningOp(); def && slice.contains(u) && above.insert(def))
+      llvm::append_range(queue, def->getOperands());
+  }
+  DenseSet<Value> loaded = loadedValues(above);
+  int64_t cost = 0;
+  for (Operation *op : above)
+    if (isFloatArithmetic(op) || (isa<arith::ArithDialect>(op->getDialect()) && !isa<CastOpInterface>(op) &&
+                                  loaded.contains(op->getResult(0))))
+      cost += getArithmeticCost(op, layout, /*usedOutside=*/false);
+  return getConvertCost(v, encoding) < cost;
 }
 
 // Whether a value of the slice, in the layout rematerialization gives it, is held whole by every lane: the
@@ -1285,14 +1434,12 @@ bool isRematBeneficial(ConvertLayoutOp convertOp, const SetVector<Value> &slice,
     return false;
   }
   if (anyLayoutAccess && !cheapLoad)
-    for (Value v : slice) {
-      // Arithmetic on data, rematerialized into a layout every lane holds whole, is made in every
-      // lane: the convert moves its result once instead.
-      Operation *def = v.getDefiningOp();
-      auto ty = dyn_cast<RankedTensorType>(v.getType());
-      Attribute enc = layout.lookup(v);
-      if (def && ty && enc && isFloatArithmetic(def) && ty.getNumElements() > 1 &&
-          isReplicatedAcrossLanes(ty.cloneWithEncoding(enc))) {
+    for (Operation *op : sliceOps) {
+      // What a broadcast spreads, where every lane would make it whole, is converted instead when
+      // that costs less: the hoist above the broadcast does it.
+      if (!isa<BroadcastOp>(op) || !slice.contains(op->getOperand(0)) || !layout.lookup(op->getOperand(0)))
+        continue;
+      if (convertsForLess(op->getOperand(0), slice, layout)) {
         LDBG("  skipped rematerializing arithmetic into a replicated layout");
         return false;
       }
@@ -1309,22 +1456,7 @@ bool isRematBeneficial(ConvertLayoutOp convertOp, const SetVector<Value> &slice,
       // special-case: arith.constant has zero cost
       continue;
     } else if (isa<arith::ArithDialect, math::MathDialect>(dialect)) {
-      // this is an arithmetic operation; we distinguish between cheap
-      // operations (such as floating point add/mul which can be fused
-      // as halves of a single-cycle FMA instruction) and expensive
-      // operations which use the special function unit and/or involve
-      // multiple instructions.
-      int64_t multiplier = isExpensiveMathOp(op) ? 8 : 1;
-      for (Value result : op->getResults()) {
-        Attribute rematEncoding = layout.lookup(result);
-        int64_t cost = multiplier * getByteCount(result);
-        // If the new layout increases the amount of work that needs to happen
-        // on each thread, account for that.
-        unsigned factor = getCostFactor(result, rematEncoding);
-        if (!isOpUsedOutsideSlice)
-          factor -= 1;
-        rematerialisationCost += cost * factor;
-      }
+      rematerialisationCost += getArithmeticCost(op, layout, isOpUsedOutsideSlice);
       continue;
     }
 
@@ -1554,11 +1686,7 @@ bool LayoutRematerialization::computesReplicatedAbove(
   if (failed(getRematerializableSlice(op->getOpOperand(0), srcEncoding, above,
                                       aboveLayout, aboveRemats)))
     return false;
-  SetVector<Operation *> aboveOps;
-  for (Value v : above)
-    if (Operation *def = v.getDefiningOp())
-      aboveOps.insert(def);
-  return llvm::any_of(aboveOps, isFloatArithmetic);
+  return convertsForLess(op->getOperand(0), above, aboveLayout);
 }
 
 bool LayoutRematerialization::hoistConvertOnTopOfExtOrBroadcast(
@@ -1591,6 +1719,7 @@ bool LayoutRematerialization::hoistConvertOnTopOfExtOrBroadcast(
     return false;
 
   Operation *extOrBroadcastOp = nullptr;
+  bool anyLayoutAccess = convertOp->getParentOfType<ModuleOp>()->hasAttr("ttg.global-access-any-layout");
   unsigned sliceSize = slice.size();
   for (unsigned i = 0; i < sliceSize; i++) {
     Value v = slice[i];
@@ -1605,11 +1734,17 @@ bool LayoutRematerialization::hoistConvertOnTopOfExtOrBroadcast(
     // If we can rematerialize the rest of the ext slice we can ignore this ext
     // as it won't need a convert -- unless that rest does arithmetic on data and would
     // land replicated across the lanes, every lane making all of it: the convert
-    // then stays here, moving the data once.
+    // then stays here, moving the data once. The rest of the ext of a load stops at the
+    // next ext, looked at in its turn: the broadcast of a gather's index.
+    bool widensLoad = anyLayoutAccess && op->getOperand(0).getDefiningOp<LoadOp>();
     if (!computesReplicatedAbove(op, srcEncoding, existingRemats) &&
         succeeded(getRematerializableSlice(op->getOpOperand(0), srcEncoding,
-                                           slice, layout, existingRemats)))
+                                           slice, layout, existingRemats,
+                                           widensLoad ? isExtOrBroadcastOp : std::function<bool(Operation *)>()))) {
+      if (widensLoad)
+        sliceSize = slice.size();
       continue;
+    }
 
     // Only apply it if there is a single ext op otherwise we would have to
     // duplicate the convert.

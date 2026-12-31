@@ -1,16 +1,20 @@
-// pytorchsim-convert-triton-to-tritongpu: upstream's convert-triton-to-tritongpu (v3.8.0), copied, with
-// this machine's default layout (every thread on a tensor's first axis of extent above one), a
-// reshape's result inferred from its source, and pytorchsim_extern.vcix typed as Triton's own ops are.
+// pytorchsim-convert-triton-to-tritongpu: upstream's convert-triton-to-tritongpu (v3.8.0), copied, with this machine's
+// default layout, a reshape's result inferred from its source, pytorchsim_extern.vcix typed as Triton's ops are, and four
+// rewrites before it: remainders the masks drop, repeated elements loaded and reduced once, picked rows loaded over one axis.
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
+#include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/Triton/Transforms/FunctionTypeConversion.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "PyTorchSimExt/AnalysisStructured/PtrAnalysis.h"
 #include "PyTorchSimExt/PyTorchSimGPUConversion.h"
+#include "PyTorchSimExt/ScratchpadArguments.h"
 #include "PyTorchSim/PyTorchSimDialect.h"
 #include "PyTorchSim/PyTorchSimOps.h"
 #include "PyTorchSim/PyTorchSimExternDialect.h"
@@ -757,6 +761,309 @@ void populateCFPatterns(PyTorchSimGPUTypeConverter &typeConverter,
   patterns.add<CFCondBranchPattern, CFBranchPattern>(typeConverter, context);
 }
 
+// Whether every element of tile `v` along its dim `d` is the same value.
+bool repeatsAlong(Value v, int d) {
+  if (cast<RankedTensorType>(v.getType()).getShape()[d] == 1)
+    return true;
+  DenseElementsAttr constant;
+  if (matchPattern(v, m_Constant(&constant)))
+    return constant.isSplat();
+  Operation *def = v.getDefiningOp();
+  if (!def || isa<SplatOp>(def))
+    return def != nullptr;
+  if (auto wide = dyn_cast<BroadcastOp>(def))
+    return repeatsAlong(wide.getSrc(), d);
+  return def->hasTrait<OpTrait::Elementwise>() && def->getNumResults() == 1 &&
+         llvm::all_of(def->getOperands(), [&](Value o) {
+           return !isa<RankedTensorType>(o.getType()) || repeatsAlong(o, d);
+         });
+}
+
+// Tile `v`, which repeats along each of `dims`, with one element along each.
+Value narrowed(OpBuilder &b, Value v, ArrayRef<int> dims) {
+  auto t = cast<RankedTensorType>(v.getType());
+  SmallVector<int64_t> shape(t.getShape());
+  for (int d : dims)
+    shape[d] = 1;
+  if (ArrayRef<int64_t>(shape) == t.getShape())
+    return v;
+  auto narrow = RankedTensorType::get(shape, t.getElementType());
+  DenseElementsAttr constant;
+  if (matchPattern(v, m_Constant(&constant)))
+    return arith::ConstantOp::create(b, v.getLoc(), constant.resizeSplat(narrow));
+  Operation *def = v.getDefiningOp();
+  if (auto splat = dyn_cast<SplatOp>(def))
+    return SplatOp::create(b, v.getLoc(), narrow, splat.getSrc());
+  if (auto wide = dyn_cast<BroadcastOp>(def)) {
+    Value src = narrowed(b, wide.getSrc(), dims);
+    return src.getType() == narrow ? src : BroadcastOp::create(b, v.getLoc(), narrow, src).getResult();
+  }
+  IRMapping map;
+  for (Value o : def->getOperands())
+    if (isa<RankedTensorType>(o.getType()))
+      map.map(o, narrowed(b, o, dims));
+  Operation *made = b.clone(*def, map);
+  made->getResult(0).setType(narrow);
+  return made->getResult(0);
+}
+
+// The terms of mask `v`, a conjunction.
+void termsOf(Value v, SmallVectorImpl<Value> &out) {
+  if (auto both = v.getDefiningOp<arith::AndIOp>()) {
+    termsOf(both.getLhs(), out);
+    termsOf(both.getRhs(), out);
+  } else {
+    out.push_back(v);
+  }
+}
+
+// A load that repeats elements, its pointer the same along some dims, reads each once and is broadcast, as XLA reads a
+// broadcast's operand: the layouts then lay the elements read alone. The terms of its mask that differ along those
+// dims alone become a select, for a scratchpad argument, whose elements are there whatever they say.
+void loadRepeatedOnce(LoadOp load) {
+  auto t = dyn_cast<RankedTensorType>(load.getType());
+  if (!t || load.getIsVolatile())
+    return;
+  Value mask = load.getMask(), other = load.getOther();
+  auto repeats = [&](Value v, int d) { return !v || repeatsAlong(v, d); };
+  SmallVector<int> dims, repeated, read;
+  for (int d = 0; d < t.getRank(); ++d) {
+    if (t.getShape()[d] == 1)
+      continue;
+    (repeatsAlong(load.getPtr(), d) ? repeated : read).push_back(d);
+    if (repeated.empty() || repeated.back() != d || !repeats(mask, d) || !repeats(other, d))
+      continue;
+    dims.push_back(d);
+  }
+  OpBuilder b(load);
+  Location loc = load.getLoc();
+  Value kept = mask, chosen;
+  if (dims.size() < repeated.size() && mask && scratchpadArgumentOf(load) &&
+      llvm::all_of(repeated, [&](int d) { return repeats(other, d); })) {
+    SmallVector<Value> terms, ofRead, ofRepeats;
+    termsOf(mask, terms);
+    for (Value term : terms) {
+      if (llvm::all_of(repeated, [&](int d) { return repeatsAlong(term, d); }))
+        ofRead.push_back(term);
+      else if (llvm::all_of(read, [&](int d) { return repeatsAlong(term, d); }))
+        ofRepeats.push_back(term);
+    }
+    if (ofRead.size() + ofRepeats.size() == terms.size()) {
+      auto all = [&](ArrayRef<Value> of) {
+        Value out;
+        for (Value term : of)
+          out = out ? arith::AndIOp::create(b, loc, out, term).getResult() : term;
+        return out;
+      };
+      kept = all(ofRead);
+      chosen = all(ofRepeats);
+      dims = repeated;
+    }
+  }
+  if (dims.empty())
+    return;
+  auto once = [&](Value v) { return v ? narrowed(b, v, dims) : Value(); };
+  Value made = LoadOp::create(b, loc, once(load.getPtr()), once(kept), kept ? once(other) : Value(), load.getCache(),
+                              load.getEvict(), load.getIsVolatile());
+  Value out = BroadcastOp::create(b, loc, t, made);
+  if (chosen && other)
+    out = arith::SelectOp::create(b, loc, chosen, out, other);
+  load.replaceAllUsesWith(out);
+  load.erase();
+}
+
+// A reduction of elements repeated along other axes reduces them once and broadcasts its result, as XLA reduces a
+// broadcast's operand. The first axis stays: its elements are in different lanes, each of which has its own.
+void reduceRepeatedOnce(ReduceOp reduce) {
+  auto t = cast<RankedTensorType>(reduce.getSrcs().front().getType());
+  int axis = reduce.getAxis();
+  SmallVector<int> dims;
+  for (int d = 1; d < t.getRank(); ++d)
+    if (d != axis && t.getShape()[d] != 1 &&
+        llvm::all_of(reduce.getSrcs(), [&](Value v) { return repeatsAlong(v, d); }))
+      dims.push_back(d);
+  if (dims.empty())
+    return;
+  OpBuilder b(reduce);
+  IRMapping once;
+  for (Value v : reduce.getSrcs())
+    once.map(v, narrowed(b, v, dims));
+  Operation *made = b.clone(*reduce, once);
+  for (auto [was, now] : llvm::zip(reduce->getResults(), made->getResults())) {
+    auto wide = cast<RankedTensorType>(was.getType());
+    SmallVector<int64_t> shape(wide.getShape());
+    for (int d : dims)
+      shape[d - (d > axis)] = 1;
+    now.setType(RankedTensorType::get(shape, wide.getElementType()));
+    was.replaceAllUsesWith(BroadcastOp::create(b, reduce.getLoc(), wide, now));
+  }
+  reduce.erase();
+}
+
+// The axes longer than one that the loaded values `v` is computed from vary along: those of the rows an index picks.
+void pickedAxes(Value v, SetVector<unsigned> &axes, DenseSet<Value> &seen) {
+  Operation *def = v.getDefiningOp();
+  if (!def || !seen.insert(v).second || !isa<RankedTensorType>(v.getType()))
+    return;
+  if (isa<LoadOp>(def)) {
+    for (auto [d, n] : llvm::enumerate(cast<RankedTensorType>(v.getType()).getShape()))
+      if (n != 1)
+        axes.insert(d);
+  } else if (def->hasTrait<OpTrait::Elementwise>() || isa<BroadcastOp>(def)) {
+    for (Value o : def->getOperands())
+      pickedAxes(o, axes, seen);
+  }
+}
+
+// `v` with its axes `picked` as one, the first, and the others after it in their order: the sum, product or broadcast it
+// is made of remade so, any other value reordered and reshaped.
+Value withOneRowAxis(OpBuilder &b, Location loc, Value v, ArrayRef<unsigned> picked, ArrayRef<int64_t> tile) {
+  auto type = cast<RankedTensorType>(v.getType());
+  auto shape = type.getShape();
+  bool varies = llvm::any_of(picked, [&](unsigned d) { return shape[d] != 1; });
+  SmallVector<int32_t> order(picked.begin(), picked.end());
+  SmallVector<int64_t> flat{1};
+  for (unsigned d : picked)
+    flat[0] *= varies ? tile[d] : 1;
+  for (unsigned d = 0; d < shape.size(); ++d)
+    if (!llvm::is_contained(picked, d)) {
+      order.push_back(d);
+      flat.push_back(shape[d]);
+    }
+  auto to = RankedTensorType::get(flat, type.getElementType());
+  Operation *def = v.getDefiningOp();
+  DenseElementsAttr constant;
+  if (matchPattern(v, m_Constant(&constant)) && constant.isSplat())
+    return arith::ConstantOp::create(b, loc, constant.resizeSplat(to));
+  if (auto splat = dyn_cast_or_null<SplatOp>(def))
+    return SplatOp::create(b, loc, to, splat.getSrc());
+  if (auto wide = dyn_cast_or_null<BroadcastOp>(def)) {
+    Value src = withOneRowAxis(b, loc, wide.getSrc(), picked, tile);
+    return src.getType() == to ? src : BroadcastOp::create(b, loc, to, src).getResult();
+  }
+  if (isa_and_nonnull<AddPtrOp, BitcastOp, arith::AddIOp, arith::MulIOp, arith::ExtSIOp, arith::ExtUIOp, arith::AndIOp>(def)) {
+    SmallVector<Value> operands;
+    for (Value o : def->getOperands())
+      operands.push_back(withOneRowAxis(b, loc, o, picked, tile));
+    return b.create(loc, def->getName().getIdentifier(), operands, TypeRange{to})->getResult(0);
+  }
+  Value row = v;
+  while (auto unit = row.getDefiningOp<ExpandDimsOp>())
+    row = unit.getSrc();
+  if (row != v && !varies && cast<RankedTensorType>(row.getType()).getRank() == 1) {
+    unsigned at = llvm::find_if(flat, [](int64_t n) { return n != 1; }) - flat.begin();
+    for (unsigned d = 0; d + 1 < flat.size(); ++d)
+      row = ExpandDimsOp::create(b, loc, row, d < at ? 0 : d + 1);
+    return row;
+  }
+  SmallVector<int64_t> whole(shape);
+  for (unsigned d : picked)
+    whole[d] = varies ? tile[d] : 1;
+  if (ArrayRef<int64_t>(whole) != shape)
+    v = BroadcastOp::create(b, loc, RankedTensorType::get(whole, type.getElementType()), v);
+  if (!llvm::is_sorted(order))
+    v = TransOp::create(b, loc, v, order);
+  return ReshapeOp::create(b, loc, to, v, /*allowReorder=*/false);
+}
+
+// How many positions of the tile's axis `d`, `n` long, the mask `v` leaves from the first on, each of its terms an
+// index of a range below a constant: `n` where it holds for the whole tile; none for another term or another axis.
+std::optional<int64_t> keptAlong(Value v, unsigned d, int64_t n) {
+  Operation *def = v.getDefiningOp();
+  if (auto both = dyn_cast_or_null<arith::AndIOp>(def)) {
+    auto lhs = keptAlong(both.getLhs(), d, n), rhs = keptAlong(both.getRhs(), d, n);
+    return lhs && rhs ? std::optional(std::min(*lhs, *rhs)) : std::nullopt;
+  }
+  if (auto wide = dyn_cast_or_null<BroadcastOp>(def))
+    return keptAlong(wide.getSrc(), d, n);
+  auto below = dyn_cast_or_null<arith::CmpIOp>(def);
+  DenseElementsAttr limit;
+  if (!below || below.getPredicate() != arith::CmpIPredicate::slt ||
+      !matchPattern(below.getRhs(), m_Constant(&limit)) || !limit.isSplat())
+    return std::nullopt;
+  Value index = below.getLhs();
+  bool along = cast<RankedTensorType>(index.getType()).getDimSize(d) != 1;
+  while (auto unit = index.getDefiningOp<ExpandDimsOp>())
+    index = unit.getSrc();
+  auto range = index.getDefiningOp<MakeRangeOp>();
+  int64_t bound = limit.getSplatValue<APInt>().getSExtValue();
+  if (!range || range.getStart() != 0)
+    return std::nullopt;
+  if (int64_t(range.getEnd()) <= bound)
+    return n;
+  return along && bound > 0 ? std::optional(bound) : std::nullopt;
+}
+
+// The mask of a tile of type `like` that leaves its first `kept` rows.
+Value firstRows(OpBuilder &b, Location loc, RankedTensorType like, int64_t kept) {
+  int64_t rows = like.getDimSize(0);
+  auto type = RankedTensorType::get({rows}, b.getI32Type());
+  Value index = MakeRangeOp::create(b, loc, type, 0, rows);
+  for (int64_t d = 1; d < like.getRank(); ++d)
+    index = ExpandDimsOp::create(b, loc, index, d);
+  auto limits = DenseElementsAttr::get(cast<RankedTensorType>(index.getType()), int32_t(kept));
+  Value end = arith::ConstantOp::create(b, loc, limits);
+  Value mask = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::slt, index, end);
+  return BroadcastOp::create(b, loc, like.clone(b.getI1Type()), mask);
+}
+
+// A load whose rows an index picks along several axes of its tile, as a load of those rows along one axis and a view of
+// it: XLA's gather takes a row an index too, and the axes a view split the rows into come after it. The tile's first
+// axis, the lanes' in both, is the row axis's innermost; a mask of its outermost leaves the first rows. An index an
+// element has no rows.
+void gatherRowsOverOneAxis(ModuleOp mod) {
+  mod.walk([](LoadOp load) {
+    auto type = dyn_cast<RankedTensorType>(load.getType());
+    if (!type)
+      return;
+    SetVector<unsigned> axes;
+    DenseSet<Value> seen;
+    pickedAxes(load.getPtr(), axes, seen);
+    auto tile = type.getShape();
+    SmallVector<unsigned> picked(axes.begin(), axes.end());
+    llvm::sort(picked, std::greater<unsigned>());
+    unsigned longer = llvm::count_if(tile, [](int64_t n) { return n != 1; });
+    if (picked.size() < 2 || picked.size() == longer)
+      return;
+    int64_t outer = tile[picked.front()];
+    std::optional<int64_t> kept = load.getMask() ? keptAlong(load.getMask(), picked.front(), outer) : outer;
+    if (load.getMask() && kept == outer) {
+      load.getOtherMutable().clear();
+      load.getMaskMutable().clear();
+    }
+    OpBuilder b(load);
+    Location loc = load.getLoc();
+    IRMapping operands;
+    for (Value o : load->getOperands())
+      if (isa<RankedTensorType>(o.getType()))
+        operands.map(o, withOneRowAxis(b, loc, o, picked, tile));
+    if (Value mask = load.getMask(); mask && kept) {
+      auto like = cast<RankedTensorType>(operands.lookup(load.getPtr()).getType());
+      operands.map(mask, firstRows(b, loc, like, *kept * (like.getDimSize(0) / outer)));
+    }
+    Operation *rows = b.clone(*load, operands);
+    SmallVector<int64_t> split;
+    SmallVector<int32_t> from(tile.size());
+    for (unsigned d : picked) {
+      from[d] = split.size();
+      split.push_back(tile[d]);
+    }
+    for (unsigned d = 0; d < tile.size(); ++d)
+      if (!llvm::is_contained(picked, d)) {
+        from[d] = split.size();
+        split.push_back(tile[d]);
+      }
+    auto ptr = cast<RankedTensorType>(rows->getOperand(0).getType());
+    rows->getResult(0).setType(ptr.clone(type.getElementType()));
+    Value v = ReshapeOp::create(b, loc, RankedTensorType::get(split, type.getElementType()), rows->getResult(0),
+                                /*allowReorder=*/false);
+    if (!llvm::is_sorted(from))
+      v = TransOp::create(b, loc, v, from);
+    load.replaceAllUsesWith(v);
+    load.erase();
+  });
+}
+
 class ConvertTritonToTritonGPU
     : public triton::impl::PyTorchSimConvertTritonToTritonGPUBase<
           ConvertTritonToTritonGPU> {
@@ -773,6 +1080,14 @@ public:
 
     MLIRContext *context = &getContext();
     ModuleOp mod = getOperation();
+    mlir::tts::PtrAnalysis::dropMaskedModulo(mod);
+    SmallVector<LoadOp> loads;
+    mod.walk([&](LoadOp load) { loads.push_back(load); });
+    llvm::for_each(loads, loadRepeatedOnce);
+    SmallVector<ReduceOp> reductions;
+    mod.walk([&](ReduceOp reduce) { reductions.push_back(reduce); });
+    llvm::for_each(reductions, reduceRepeatedOnce);
+    gatherRowsOverOneAxis(mod);
     // type converter
     PyTorchSimGPUTypeConverter typeConverter(context, numWarps, threadsPerWarp,
                                          numCTAs, enableSourceRemat,

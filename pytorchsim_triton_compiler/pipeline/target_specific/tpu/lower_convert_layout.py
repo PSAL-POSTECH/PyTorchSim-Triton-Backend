@@ -1,25 +1,29 @@
-"""lower_convert_layout: every `pytorchsim.convert_layout` onto one move of the cross-lane unit (tpu::Xlu), as
-its xlu set_pattern, pushes and pops, or into the DMA load it copies when that load's chunks cost less; one from
-a buffer every lane holds is each lane's copy from its own bank (lower_in_bank). A convert no XLU op carries is
-refused -- the model has no other carrier for it."""
+"""lower_convert_layout: each `pytorchsim.convert_layout` becomes a loop over its tiles (or a lane-local copy or a DMA
+load), then the loop is fused with the nest that alone writes its source and the one that alone reads its destination
+(store-to-load forwarding), then its pushes are issued ahead of the pops over the XLUs. None fits: refused."""
 
+import itertools
 import math
 
 from ....dialect import pytorchsim
-from .pytorchsim_tpu import XluPopOp, XluPushOp, XluSetPatternOp
+from ....dialect.pytorchsim import effects_list, view_root
+from .pytorchsim_tpu import XluPushOp, XluSetPatternOp
 from ....support.bank_layout import (
-    bank_view, build_a_scratchpad_alloc, get_rows_per_lane, is_uniform, lane_size, row_major, view_lanes)
+    bank_layout, bank_offset, bank_view, build_a_scratchpad_alloc, get_rows_per_lane, is_uniform, lane_size, row_major,
+    view_lanes)
 from ....support.layout_convert import kind_of, pairs_of, physical_groups
-from ....support.ir_utils import const_index, elem_bits, funcs, name_of, op_of, strides_and_offset, transfer_read
-from ....support.ir_utils import transfer_write, walk, zero_of
+from ....support.ir_utils import (
+    clone_ops, const_index, const_int, elem_bits, eval_affine, funcs, is_memref, loop_bounds, name_of,
+    op_of, producer, strides_and_offset, transfer_read, transfer_write, trip_count, walk, zero_of)
+from ....support.scratchpad_arguments import slot_of
 from ....support.vcix import bitcast, i64 as a64, word_vector
 from .lower_in_bank import lower_in_bank
 from .units import lane_number
 from .xlu import (
-    MAPPED, OUTPUT_KEY, QUEUE_KEY, UNITS_KEY, XLU_GATHER, XLU_PERMUTE, build_pop_rows, build_push_rows, build_row_loop,
-    build_tiles, crossing_vector, crossing_words, crossings_of, element_from_words,
-    exchanges_ahead, lane_runs, output_entries, permute_runs, refuse, register_bits, round_rows, row_at,
-    tile_row)
+    OUTPUT_KEY, QUEUE_KEY, UNITS_KEY, XLU_GATHER, XLU_PATTERN, XLU_PERMUTE, XLU_SHUFFLE, as_type, build_lanes,
+    build_lane_mask, build_pop, build_pop_rows, build_push_rows, build_row_loop, build_tiles, XLU_WIDTHS,
+    crossing_width, crossing_words, element_from_words, MAPPED, crossings_of, exchanges_ahead, lane_runs, loop_period,
+    output_entries, permute_runs, refuse, register_bits, round_rows, row_at, select_lanes)
 
 import mlir.ir as ir  # noqa: E402
 
@@ -30,9 +34,12 @@ MARKERS = FORBIDS
 # why a permute's pops each wait on their own push, on the function that holds it
 XLU_PIPELINE = "pytorchsim.xlu_pipeline"
 
+FOR, LOAD, STORE, APPLY = "affine.for", "affine.vector_load", "affine.vector_store", "affine.apply"
+
 
 def run(module, *, subtarget, **_opts):
-    """Each convert, in the order it stands, onto its carrier, a push or a pop a register at most."""
+    """Each convert each bank makes from its own rows, the last first, whose readers then read the one before it; then
+    each other, in the order they stand, onto its carrier, a push or a pop a register at most."""
     from ....support.ir_utils import LANES_ATTR, lanes_of_module
     lanes = subtarget.vector_lanes
     per_cycle = lanes_of_module(module) if LANES_ATTR in module.operation.attributes else None
@@ -42,94 +49,138 @@ def run(module, *, subtarget, **_opts):
     cap = output_entries(subtarget) if converts else None
     units = int(subtarget.cp.get(UNITS_KEY, 1))
     ahead = exchanges_ahead(subtarget) if converts else 1
-    for op in converts:
-        _rewrite(op, lanes, subtarget.vlen_bits, per_cycle, cap, queue, units, ahead)
+    across = [op for op in reversed(converts) if not _lower_in_bank(op, lanes, subtarget.vlen_bits)]
+    for op in reversed(across):
+        _rewrite(op, lanes, subtarget.vlen_bits, per_cycle, cap, queue, units,
+                 ahead)
     return module
 
 
-def _rewrite(op, lanes, vlen, per_cycle, cap, queue, units=1, ahead=1):
+def _lower_in_bank(op, lanes, vlen):
     """A convert from a UNIFORM buffer, which every lane holds, is each lane's copy from its own bank
-    when it writes each destination row it writes in every lane the destination holds there; any
-    other convert is one move of the cross-lane unit."""
-    from .xlu import XLU_PERMUTE, choose_mode
-    for k, v in enumerate((op.operands[0], op.operands[1])):
-        if not _is_packed(v, lanes if k == 0 else 0):
-            _convert_through_a_buffer(op, k, lanes, vlen)
-    if lower_in_bank(op, lanes, vlen):
-        return
+    when it writes each destination row it writes in every lane the destination holds there: True, and it is gone."""
+    if not _is_packed(op.operands[1], lanes):
+        _convert_through_a_buffer(op, 1, lanes, vlen)
+    return lower_in_bank(op, lanes, vlen)
+
+
+def _rewrite(op, lanes, vlen, per_cycle, cap, queue, units, ahead):
+    """A convert that is no copy within the banks, as one move of the cross-lane unit; a buffer it leaves without users
+    goes."""
+    from .xlu import choose_mode
     kind = kind_of(op)
+    if not _is_packed(op.operands[0], lanes):
+        _convert_through_a_buffer(op, 0, lanes, vlen)
     src, dst = op.operands[0], op.operands[1]
     s_shape, d_shape = list(src.type.shape), list(dst.type.shape)
     pairs = pairs_of(op, kind, lanes)
     src_uniform = is_uniform(src)
-    modes = {"modes": (XLU_PERMUTE,)} if "into_window" in op.attributes else {}
+    modes = {"modes": (XLU_PERMUTE,)} if _is_narrow(dst, lanes) else \
+        {"modes": (XLU_PERMUTE, XLU_SHUFFLE)} if "into_window" in op.attributes else {}
     chosen = choose_mode(pairs, s_shape, d_shape, lanes, src_uniform, view_lanes(src), **modes)
     if chosen is None:
         raise NotImplementedError(f"a {kind} convert_layout no XLU move carries: {op}")
-    if not src_uniform and _absorbed_into_its_load(
-            op, _move_cost(chosen, src, dst, lanes, len(pairs), per_cycle)):
+    if not src_uniform and len(op.operands) == 2 and _absorbed_into_its_load(
+            op, _move_cost(chosen, src, dst, lanes, len(pairs), per_cycle, units)):
+        return
+    roots = {view_root(v) for v in (src, dst)}
+    if not src_uniform and len(op.operands) == 2 and not _is_narrow(dst, lanes) and lower_in_bank(op, lanes, vlen):
+        for root in roots:
+            _erase_unused(root)
         return
     mode, plan = chosen
+    if len(op.operands) > 2 and not _is_one_round_a_row(pairs):
+        raise NotImplementedError(f"a window whose rows hold a pad and take more than one round each: {op}")
     _lower_one_xlu_move(op.operation, mode, [tuple(r) for r in plan], lanes, vlen, cap, queue, units, ahead)
+    for root in roots:
+        _erase_unused(root)
 
 
-def _is_packed(v, lanes=0):
-    """Whether `v` starts at a row known here and a lane's elements of it lie as a buffer of its shape has them, one
-    lane round of at most `lanes` whatever its step to the next."""
+def _is_one_round_a_row(pairs):
+    """Whether each destination row of the PairTable `pairs` takes elements of one source row."""
+    import numpy as np
+    _, s_row, _, d_row = pairs.cols
+    return np.unique(np.stack((d_row, s_row)), axis=1).shape[1] == np.unique(d_row).size
+
+
+def _keeps_lanes(op, lanes):
+    """Whether `op` leaves lanes of the rows it writes as they were: its destination is a window, or a view of fewer lanes
+    than its buffer has."""
+    return "into_window" in op.attributes or _is_narrow(op.operands[1], lanes)
+
+
+def _is_narrow(v, lanes):
+    """Whether `v` is a view of fewer lanes than its buffer has: a permute alone masks the buffer's other lanes."""
+    return min(view_lanes(v) or lanes, lanes) < _lanes_held(v, lanes)
+
+
+def _lanes_held(v, lanes):
+    """How many of `lanes` the buffer that `v` is, or is a view of, has elements in."""
+    return min(lane_size(v) or lanes, lanes)
+
+
+def _is_packed(v, lanes):
+    """Whether `v` starts at a row known here and a lane's elements of it lie as a buffer of its shape has them: a lane
+    axis of one lane round has no step within a lane."""
     shape = list(ir.MemRefType(v.type).shape)
     strides, offset = strides_and_offset(v)
     return offset != ir.ShapedType.get_dynamic_stride_or_offset() and all(
-        n == 1 or s == packed or k == 0 and n <= lanes for k, (n, s, packed) in enumerate(
-            zip(shape, strides, row_major(shape))))
+        n <= (lanes if k == 0 else 1) or s == packed
+        for k, (n, s, packed) in enumerate(zip(shape, strides, row_major(shape))))
 
 
 def _convert_through_a_buffer(op, k, lanes, vlen):
-    """`op`, whose operand `k`, its source or destination, is a strided view, takes a buffer of its shape instead, and
-    each lane copies its rows between that and the view, a register at a time."""
-    from mlir.dialects import affine
+    """`op`, whose source (`k` 0) or destination (1) is a strided view, converts from or into a buffer of its shape, and
+    each lane copies its rows between that and the view, a register at a time; the buffer of a destination of which
+    `op` keeps lanes (_keeps_lanes) holds the view's rows first."""
+    from mlir.dialects import affine, memref
     func, view = op.operation, op.operands[k]
     while name_of(func) != "func.func":
         func = op_of(func.parent)
     ty = ir.MemRefType(view.type)
-    buffer = build_a_scratchpad_alloc(func, list(ty.shape), ty.element_type)
-    op.operation.operands[k] = buffer
-    src, dst = (view, buffer) if k == 0 else (buffer, view)
+    keeps, shape = k == 1 and _keeps_lanes(op, lanes), list(ty.shape)
+    buffer = build_a_scratchpad_alloc(func, [max(shape[0], _lanes_held(view, lanes)) if keeps else shape[0], *shape[1:]],
+                                      ty.element_type)
     trips = [-(-ty.shape[0] // lanes), *ty.shape[1:]]
     run = trips[-1] if len(trips) > 1 and strides_and_offset(view)[0][-1] == 1 else 1
     width = math.gcd(run, vlen // register_bits(ty.element_type))
     identity = ir.AffineMapAttr.get(ir.AffineMap.get_identity(len(trips)))
 
-    def copy(at):
+    def copy(held, to, at=()):
         if len(at) == len(trips):
-            row = affine.AffineVectorLoadOp(ir.VectorType.get([width], ty.element_type), src, at, identity).result
-            affine.AffineVectorStoreOp(row, dst, at, identity)
+            row = affine.AffineVectorLoadOp(ir.VectorType.get([width], ty.element_type), held, at, identity).result
+            affine.AffineVectorStoreOp(row, to, at, identity)
             return
         loop = affine.AffineForOp(0, trips[len(at)], width if len(at) == len(trips) - 1 else 1)
         with ir.InsertionPoint(loop.body):
-            copy([*at, loop.induction_variable])
+            copy(held, to, [*at, loop.induction_variable])
             affine.AffineYieldOp([])
-    with ir.InsertionPoint(op) if k == 0 else ir.InsertionPoint.after(op.operation), op.operation.location:
-        copy([])
+    with op.operation.location:
+        if k == 0 or keeps:
+            with ir.InsertionPoint(op.operation):
+                copy(view, buffer)
+        if k == 1:
+            with ir.InsertionPoint.after(op.operation):
+                copy(buffer, view)
+        with ir.InsertionPoint(op.operation):
+            op.operation.operands[k] = buffer if list(buffer.type.shape) == shape else memref.subview(
+                buffer, [0] * len(shape), shape, [1] * len(shape))
 
 
-def _move_cost(chosen, src, dst, lanes, moved, per_cycle):
-    """The unit's ideal cycles for the move, from the subtarget's cp keys and the runs the permute
-    emits (xlu.permute_runs), a permute's tile through the move stages (tpu_xlu_move_latency_cycles,
-    else tpu_xlu_fold_latency_cycles, as the unit reads them), its elements tpu_xlu_bytes_per_cycle
-    a cycle (one a cycle unsaid); another XLU op's elements over the lanes a cycle. The core's own instructions around the pushes and pops are not counted (#291). None when a
-    fact is unsaid."""
-    from mlir.ir import MemRefType
+def _move_cost(chosen, src, dst, lanes, moved, per_cycle, units):
+    """The unit's ideal cycles for the move, from the subtarget's cp keys: a tile through the move stages
+    (tpu_xlu_move_latency_cycles, else tpu_xlu_fold_latency_cycles), its elements tpu_xlu_bytes_per_cycle a cycle, a
+    shuffle's after a pattern each and its last popped; an exchange's over the lanes. None when a fact is unsaid."""
     from ....contract import machine
-    from ....support.ir_utils import elem_bits
-    from .xlu import XLU_PERMUTE, crossing_bits, crossings_of, permute_runs, register_bits
+    from .xlu import crossing_bits
     mode, plan = chosen
-    if mode != XLU_PERMUTE:
+    if mode not in (XLU_PERMUTE, XLU_SHUFFLE):
         return None if per_cycle is None else -(-moved // per_cycle)
     t = machine.subtarget()
     if "tpu_xlu_fold_latency_cycles" not in t.cp:
         return None
     latency = int(t.cp.get("tpu_xlu_move_latency_cycles", t.cp["tpu_xlu_fold_latency_cycles"]))
-    elt = MemRefType(src.type).element_type
+    elt = ir.MemRefType(src.type).element_type
     # Elements a cycle, as the unit's rate(): bytes a cycle over an element of every lane, the element
     # the crossing a push carries (crossing_bits: the element at its own width where the unit takes it,
     # a wider one as its words).
@@ -138,7 +189,12 @@ def _move_cost(chosen, src, dst, lanes, moved, per_cycle):
     crossings, _ = crossings_of(elem_bits(elt))
     if not crossings:
         return None
-    runs = permute_runs(plan, min(view_lanes(dst) or lanes, lanes), t.vlen_bits // register_bits(elt))
+    if mode == XLU_SHUFFLE:
+        rows = t.vlen_bits // max(XLU_WIDTHS[-1], register_bits(elt))
+        tiles = [min(rows, n - k) for *_, n in plan for k in range(0, n, rows)]
+        pushed = sum(1 + -(-n // width) for n in tiles)
+        return latency + 1 + crossings * -(-pushed // units) + -(-tiles[-1] // width)
+    runs = permute_runs(plan, _lanes_held(dst, lanes), t.vlen_bits // register_bits(elt))
     return latency + 1 + crossings * sum(-(-n // math.gcd(w, width)) + -(-n // w)
                                          for _, (*_, n), w, _ in runs)
 
@@ -214,12 +270,10 @@ def _operation(x):
 
 
 def _lower_one_xlu_move(move, mode, plan, lanes, vlen, cap, queue=None, units=1, ahead=1):
-    """`move`, a convert_layout, as the pushes and pops of the XLU move `mode` that carries it, by `plan`'s rounds.
-    A permute is a move, its tile's result a slot an element pushed, so its tiles are bounded by `cap` (the
-    output queue's slots, OUTPUT_KEY), and on the first XLU alone, which xlu_set_pattern sets; a gather's or a
-    transpose's is an exchange, whose result is a slot a lane: its tiles take the machine's `units` XLUs in turn,
-    at most `ahead` on each pushed and not popped. A pop takes a register of it, the XLUs popped together in turn:
-    one part is stored while they give the next."""
+    """`move`, a convert_layout, as the XLU move `mode`'s pushes and pops, by `plan`'s rounds. A permute's result, a slot
+    an element, bounds its tiles by `cap` (OUTPUT_KEY), on the first XLU, whose pattern it sets; an exchange's, a slot a
+    lane, lets each of `units` XLUs, taken in turn, run `ahead` tiles before its pops, a shuffle's, a register
+    of slots, as many as `cap` holds."""
     if mode == XLU_GATHER:
         return _xlu_all_gather(move, mode, plan, lanes, vlen, units, ahead)
     if mode == XLU_PERMUTE:
@@ -230,14 +284,22 @@ def _lower_one_xlu_move(move, mode, plan, lanes, vlen, cap, queue=None, units=1,
         return refuse(
             mode, move, "a lane's rows of one end of this move are not evenly "
             "spaced, so the bank has no single step to walk")
-    _xlu_row_passes(move, lanes, vlen, mode, plan, units, ahead)
+    if mode == XLU_SHUFFLE:
+        consumer = None if any(by[3] for _, by, *_ in plan) else find_consumer(move)
+        rows = vlen // max(
+            XLU_WIDTHS[-1], register_bits(ir.MemRefType(src.type).element_type))
+        rows = consumer.width if consumer and consumer.width <= rows else rows
+        plan = [((s + k * by[0], lane + k * by[1]), by, d + k, 1, min(rows, n - k), min(rows, n - k))
+                for (s, lane), by, d, n in plan for k in range(0, n, rows)]
+        ahead = max(1, cap // max(p[4] for p in plan))
+    _build_exchanges(move, mode, plan, lanes, vlen, units, ahead)
     move.erase()
     return True
 
 
-def _xlu_all_gather(move, mode, plan, lanes, vlen, units=1, ahead=1):
+def _xlu_all_gather(move, mode, plan, lanes, vlen, units, ahead):
     """Every pass reads a row of the source and takes the lanes' values of it, `step` apart; together they fill a lane
-    round of the destination, in whatever order it has the source's rows, and one of more lane rounds repeats it."""
+    round of the destination, and one of more lane rounds repeats it."""
     src, dst = move.operands[0], move.operands[1]
     n = None if is_uniform(src) else view_lanes(src)
     if n is None or (n > lanes and n % lanes) or lane_size(dst) is None:
@@ -257,7 +319,8 @@ def _xlu_all_gather(move, mode, plan, lanes, vlen, units=1, ahead=1):
     if rest or not lane_rounds:
         return refuse(
             mode, move, "a lane would not end up with the whole tile")
-    _xlu_row_passes(move, lanes, vlen, mode, [(s_at, 1, d_at, step, 1, per) for s_at, d_at, _ in plan], units, ahead)
+    _build_exchanges(move, mode, [(s_at, 1, d_at, step, 1, per) for s_at, d_at, _ in plan], lanes, vlen, units,
+                     ahead)
     if lane_rounds > 1:
         with ir.InsertionPoint(move):
             _copy_first_lane_round(dst_bank, lane_round, lane_rounds, elt, vlen)
@@ -280,23 +343,6 @@ def _copy_first_lane_round(bank, lane_round, lane_rounds, elt, vlen):
     build_row_loop(lane_round // w, rows)
 
 
-def _exchanges(n, crossings, units, ahead, push, pop, loop=True):
-    """A move's `n` tiles, one word of the element after another, each word's by push(i, unit, h) and pop(tiles, h).
-    `ahead` is 1 where a tile's pops leave some of its result, a slot a lane: the push after a pop forgets the rest."""
-    for h in range(crossings):
-        build_tiles(n, units, ahead, lambda i, unit: push(i, unit, h), lambda tiles: pop(tiles, h), loop)
-
-
-def _push(words, rvl, mode, unit, last):
-    """An xlu.push of `words` to XLU `unit`, the last of its tile where `last`."""
-    XluPushOp(words, rvl, mode, unit=unit or None, last=last or None)
-
-
-def _pop(ty, rvl, mode, unit):
-    """What an xlu.pop of XLU `unit` takes, as `ty`."""
-    return XluPopOp(ty, rvl, mode, unit=unit or None).result
-
-
 def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
     """The move's rounds, each a push of rows and the pop that answers it, every push before the
     first pop: the unit's input queue drains into its stages with no pop, and it answers in order.
@@ -305,7 +351,7 @@ def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
     together, else an entry's trips of a sweep, its words, its rows, each tile's pops before the next
     tile's pushes.
     Each run of rounds that shares a pattern sets it once (xlu_set_pattern) before its pushes, which
-    take it as they issue. A push takes a register group of the element; lane numbers (the pattern,
+    take it as they issue. A push takes a register of the element; lane numbers (the pattern,
     the lanes a round writes) are i64, so a group of them is as wide as `lane_reg`. With no queue
     stated each pop follows its push, and the function says why on XLU_PIPELINE."""
     from mlir.dialects import arith
@@ -325,8 +371,9 @@ def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
     with ir.InsertionPoint(move):
         src_bank = bank_view(src, lanes)
         dst_bank = bank_view(dst, lanes)
+    others = move.operands[2] if len(move.operands) > 2 else None
     depth = ir.MemRefType(dst_bank.type).shape[1]
-    row = min(view_lanes(dst) or lanes, lanes)
+    row = _lanes_held(dst, lanes)
     if not rounds or any(not 0 <= round_rows(r)[1] < depth for r in rounds):
         return refuse(
             mode, move, "no rounds, or a round writes a destination row the bank "
@@ -434,7 +481,7 @@ def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
 
         def build_mapped(src_of, runs, hs):
             """A MAPPED group: its pattern set once for every word `hs` of the element, then each
-            run's rows a register group a push and a pop."""
+            run's rows a register a push and a pop."""
             if stage[0] != "pop":
                 set_mapped(src_of, min(max(w for *_, w in runs), lane_reg))
 
@@ -445,7 +492,7 @@ def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
                     pop_round(written_mask(src_of, w), di, w, h)
             for h in hs:
                 for s0, ss, d0, ds, n, w in runs:
-                    build_row_loop(n // w, lambda i, s0=s0, ss=ss, d0=d0, ds=ds, w=w, h=h:
+                    each_row(n // w, lambda i, s0=s0, ss=ss, d0=d0, ds=ds, w=w, h=h:
                                    one(row_at(s0, i, w * ss), row_at(d0, i, w * ds), w, h))
                     if n % w:
                         k = n - n % w
@@ -456,18 +503,17 @@ def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
             wide_w = word_vector(wide)
             rvl = rvl1 if w == 1 else rvl_of(w)
             v = transfer_read(wide, src_bank, [const_index(0), si], pad, True)
-            XluPushOp(crossing_words(cast(v, wide_w), bits)[h], rvl, mode)
+            pushed[0] = XluPushOp(crossing_words(cast(v, wide_w), bits)[h], rvl, mode).operation
 
         def pop_round(mask, di, w, h):
             wide = ir.VectorType.get([w], elt)
             wide_w = word_vector(wide)
-            wide_x = crossing_vector(w, bits)
-            rvl = rvl1 if w == 1 else rvl_of(w)
-            got = XluPopOp(wide_x, rvl, mode).result
+            got = build_pop(w, bits, vlen, mode)
             there = (cast(transfer_read(wide, dst_bank, [const_index(0), di],
                                         pad, True), wide_w) if h else None)
             got = element_from_words(got, h, bits, wide_w, there)
-            transfer_write(cast(got, wide), dst_bank, [const_index(0), di], True, mask)
+            got, mask = select_lanes(mask, cast(got, wide), others)
+            transfer_write(got, dst_bank, [const_index(0), di], True, mask)
 
         per_reg = vlen // register_bits(elt)
         lane_reg = vlen // 64
@@ -522,7 +568,7 @@ def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
             if stage[0] != "pop":
                 set_pattern(mul, add, div, min(w, lane_reg))
             for h in hs:
-                build_row_loop(n // w, lambda i, h=h: one_round(
+                each_row(n // w, lambda i, h=h: one_round(
                     mul, add, div, lo, hi, every, part, row_at(si, i, w * ss), row_at(di, i, w * ds),
                     w, h))
                 if n % w:
@@ -543,7 +589,15 @@ def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
 
         sweeps = _get_sweeps(plan)
         why = f"the subtarget states no {QUEUE_KEY}" if queue is None else None
-        stage = [None]
+        stage, pushed = [None], [None]
+
+        def each_row(n, body):
+            """`body` for each of a tile's `n` registers: the last push in no loop, so that it may close the tile."""
+            if stage[0] != "push" or n < 2:
+                return build_row_loop(n, body)
+            build_row_loop(n - 1, body)
+            body(const_index(n - 1))
+
         if why:
             func = move.operation.parent
             while func is not None and func.name != "func.func":
@@ -559,30 +613,26 @@ def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
             return True
 
         def tile(build):
-            """`build`'s pushes, then its pops: one tile."""
+            """`build`'s pushes, then its pops: one tile, which its last push closes where no loop holds that push, so that
+            the next tile's pushes need not wait for these pops."""
             for st in ("push", "pop"):
                 stage[0] = st
                 build()
-
-        def at(base, i):
-            """Trip `base + i` of a loop as an index, `i` an induction variable or None (trip 0)."""
-            if i is None:
-                return const_index(base) if isinstance(base, int) else base
-            if isinstance(base, int):
-                return i if not base else arith.AddIOp(i, const_index(base)).result
-            return arith.AddIOp(base, i).result
+                if st == "push" and pushed[0].block == ir.InsertionPoint.current.block:
+                    pushed[0].attributes["last"] = ir.UnitAttr.get()
 
         def moved(now, g, steps):
             return ([i64_at(g, x, k) for x, k in zip(now[:3], steps[:3])]
                     + [sweep_at(g, x, k) for x, k in zip(now[3:], steps[3:])])
 
-        def trips(m, k, body):
-            """`m` trips of `body(g)`, `g` the trip as an index, `k` trips a tile."""
-            def chunk(base, n):
-                tile(lambda: build_row_loop(n, lambda i: body(at(base, i))))
-            build_row_loop(m // k, lambda j: chunk(row_at(0, j, k), k))
+        def trips(m, k, now, steps, body):
+            """`m` trips of `body` at the starts `now` moved `steps` a trip, `k` trips a tile: a tile's starts are made
+            once and its trips count from them, so that an unrolled trip is a constant away."""
+            def chunk(first, n):
+                tile(lambda: build_row_loop(n, lambda i: body(moved(first, i, steps))))
+            build_row_loop(m // k, lambda j: chunk(moved(now, j, [k * x for x in steps]), k))
             if m % k:
-                chunk(m - m % k, m % k)
+                chunk(moved(now, const_index(m - m % k), steps), m % k)
 
         def rows(n, w, ss, ds, s0, d0, build):
             """`n` rows from `s0` and `d0`, `ss` and `ds` apart, `w` a push, in tiles of at most `cap`
@@ -605,7 +655,7 @@ def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
             if dims:
                 (m, steps), inner = dims[0], dims[1:]
                 if size // m <= cap:
-                    return trips(m, cap // (size // m), lambda g: nest(shape, moved(now, g, steps), inner, hs))
+                    return trips(m, cap // (size // m), now, steps, lambda starts: nest(shape, starts, inner, hs))
                 return build_row_loop(m, lambda g: split(shape, moved(now, g, steps), inner, hs))
             if len(hs) > 1:
                 for h in hs:
@@ -672,9 +722,12 @@ def _get_sweeps(plan):
         entries = folded
 
 
-def _xlu_row_passes(move, lanes, vlen, mode, passes, units=1, ahead=1):
-    """A tile a pass and word of the element: the pass's rows pushed and the lanes' popped, a register each;
-    the passes in a loop where each is the one before it a step on."""
+def _build_exchanges(move, mode, passes, lanes, vlen, units, ahead):
+    """`move` as a loop over its tiles, one a pass, (source row, its step, destination row, its step, rows in, rows
+    out), and word of the element, the nests beside it fused in, its pushes `ahead` tiles ahead of the pops
+    on the XLUs in turn. An exchange's result is a slot a lane: those past a pass's rows are popped unread, so that the
+    XLU's next pops take the next tile's. A shuffle's source row and step are tuples (shuffle_runs), its result is a
+    slot a row, and its runs of as many tiles each, which differ in their steps alone, take turns."""
     from mlir.dialects import arith
     src, dst = move.operands[0], move.operands[1]
     elt = ir.MemRefType(src.type).element_type
@@ -683,33 +736,402 @@ def _xlu_row_passes(move, lanes, vlen, mode, passes, units=1, ahead=1):
     if not crossings:
         return refuse(mode, move, why)
     i64 = ir.IntegerType.get_signless(64)
-    per_reg = vlen // register_bits(elt)
-    first, step = passes[0], [b - a for a, b in zip(passes[0], passes[1 % len(passes)])]
-    if any((p[1], *p[3:]) != (first[1], *first[3:]) for p in passes):
-        return refuse(mode, move, "its passes differ in their steps or their rows")
-    even = all(
-        list(p) == [a + i * b for a, b in zip(first, step)] for i, p in enumerate(passes))
+    per_reg, a_pop = vlen // register_bits(elt), vlen // crossing_width(bits)
+    producer, consumer = _find_nests_to_fuse(move, passes, lanes, units, ahead) if crossings == 1 else (None, None)
+    shuffles, others = mode == XLU_SHUFFLE, move.operands[2] if len(move.operands) > 2 else None
 
-    def pass_of(i):
-        """Pass `i`'s source row, its step, its destination row, its step, its rows in and out."""
-        return passes[i] if isinstance(i, int) else [
-            tile_row(i, first[k], step[k]) if k in (0, 2) else first[k] for k in range(6)]
+    def group(rows, width=None):
+        """The vector `rows` rows cross at a time, `width` of them if said."""
+        return ir.VectorType.get([width or math.gcd(rows, per_reg)], elt)
 
-    with ir.InsertionPoint(move):
+    with ir.InsertionPoint(move if consumer is None else consumer.op):
         src_bank, dst_bank, pad = bank_view(src, lanes), bank_view(dst, lanes), zero_of(elt)
+        if consumer is not None and consumer.before:
+            consumer.start()
+        runs = [list(run) for _, run in itertools.groupby(passes, lambda p: (p[1], *p[3:]))]
+        if shuffles and len({(len(run), *run[0][3:]) for run in runs}) == 1:
+            runs = [[p for turn in zip(*runs) for p in turn]]
+        for run in runs:
+            _, s_step, _, d_step, rows, wide = run[0]
+            tiles, tiles_per_iteration = _get_tiles(move, run, producer, consumer, units)
+            in_ty = group(rows, rows if shuffles else producer and producer.width)
+            in_rvl = arith.ConstantOp(i64, a64(in_ty.shape[0])).result
+            alone = wide if shuffles else math.gcd(wide, a_pop) if crossings == 1 else None
+            out_ty = group(wide, consumer.width if consumer else alone)
+            masks = {k: build_lane_mask(k, wide) for k in dict.fromkeys(p[1][3] for p in run)} if shuffles else {}
+            for h in range(crossings):
+                def push(at, unit, step=s_step):
+                    def emit(words, rvl, last):
+                        XluPushOp(words, rvl, mode, unit=unit or None, last=last or None)
+                    if shuffles:
+                        XluPushOp(build_lanes(at[1], *step[1:3], rows), in_rvl, XLU_PATTERN, unit=unit or None)
+                        return build_push_rows(src_bank, at[0], step[0], rows, in_ty, in_rvl, h, bits, emit, pad)
+                    if producer is None:
+                        return build_push_rows(src_bank, at, s_step, rows, in_ty, in_rvl, h, bits, emit, pad)
+                    for k, v in enumerate(producer.forward_store(at), 1):
+                        word = crossing_words(as_type(v, word_vector(in_ty)), bits)[h]
+                        emit(word, in_rvl, k * producer.width == rows)
 
-        def register(n):
-            """The most of `n` rows a register takes, `n` a whole number of them, and that count as a value."""
-            w = math.gcd(n, per_reg)
-            return ir.VectorType.get([w], elt), arith.ConstantOp(i64, a64(w)).result
+                def pop(turn):
+                    def emit(n, unit):
+                        return build_pop(n, bits, vlen, mode, unit)
+                    if consumer is None:
+                        turn = [(at, unit, masks[step[0][3]] if step else None) for at, unit, *step in turn]
+                        build_pop_rows(dst_bank, turn, d_step, wide, out_ty, h, bits, crossings, emit, pad, others)
+                    else:
+                        for at, unit, *_ in turn:
+                            consumer.forward_pop(at, wide // consumer.width, lambda: as_type(element_from_words(
+                                emit(consumer.width, unit), h, bits, word_vector(out_ty)), out_ty))
+                    for at in range(wide, wide if shuffles else lanes, a_pop):
+                        for _, unit, *_ in turn:
+                            emit(min(a_pop, lanes - at), unit)
+                build_tiles(tiles, units, ahead, push, pop, tiles_per_iteration)
+    for nest in (producer, consumer):
+        if nest is not None:
+            nest.op.erase()
 
-        def push(i, unit, h):
-            at, by, _, _, rows, _ = pass_of(i)
-            build_push_rows(src_bank, at, by, rows, *register(rows), h, bits,
-                            lambda w, n, last: _push(w, n, mode, unit, last), pad)
 
-        def pop(tiles, h):
-            by, wide = first[3], first[5]
-            build_pop_rows(dst_bank, [(pass_of(i)[2], unit) for i, unit in tiles], by, wide, *register(wide),
-                           h, bits, crossings, lambda t, n, unit: _pop(t, n, mode, unit), pad)
-        _exchanges(len(passes), crossings, units, ahead if first[5] == lanes else 1, push, pop, even)
+def _get_tiles(move, passes, producer, consumer, units):
+    """(The tiles of `passes` in the order they run beside the nests fused, (source, destination) each; the numbers of
+    tiles an iteration of their loop may have, None for `units`)."""
+    src, dst = move.operands[0], move.operands[1]
+    rows, wide = passes[0][4:]
+    tiles, tiles_per_iteration = [(p[0], p[2], *([p[1]] if isinstance(p[1], tuple) else [])) for p in passes], None
+    if consumer is not None:
+        source_of = {d + bank_offset(dst): s for s, d, *_ in tiles}
+        taken, whole = consumer.tiles(wide)
+        tiles = [(source_of[row], at) for row, at in taken]
+        whole = math.lcm(whole, units)
+        tiles_per_iteration = range(whole, len(tiles) // 2 + 1, whole)
+    if producer is not None:
+        tiles = [(producer.counters(s + bank_offset(src), rows), d) for s, d, *_ in tiles]
+    if tiles_per_iteration is None and isinstance(tiles[0][0], tuple):
+        tiles_per_iteration = range(units, len(tiles) // 2 + 1, units)
+    return tiles, tiles_per_iteration
+
+
+def _find_nests_to_fuse(move, passes, lanes, units, ahead):
+    """(Producer of `move`'s source, Consumer of its destination) to fuse, or None each: the passes have one shape, a
+    tile pushes whole stores of the one and pops whole loads of the other in the order they run, can_fuse allows the
+    move, and tiles that make a loop alone still make one."""
+    if len({(p[1], *p[3:]) for p in passes}) != 1:
+        return None, None
+    _, s_step, _, d_step, rows, wide = passes[0]
+    producer, consumer = find_producer(move), find_consumer(move)
+    if producer is not None and (s_step != 1 or any(
+            producer.counters(p[0] + bank_offset(move.operands[0]), rows) is None for p in passes)):
+        producer = None
+    if consumer is not None:
+        dst = move.operands[1]
+        whole = not isinstance(s_step, tuple) or s_step[3] is None
+        whole = whole and d_step == 1 and wide * len(passes) == get_rows_per_lane(dst, lanes)
+        taken = consumer.tiles(wide) if whole else None
+        if taken is None or sorted(row for row, _ in taken[0]) != sorted(p[2] + bank_offset(dst) for p in passes):
+            consumer = None
+
+    def has_loop(before, after):
+        tiles, tiles_per_iteration = _get_tiles(move, passes, before, after, units)
+        return loop_period(tiles, units, ahead, tiles_per_iteration) is not None
+    return can_fuse(move, producer, consumer, has_loop if has_loop(None, None) else None)
+
+
+class Producer:
+    """The nest `op` that alone writes a buffer, by one store of `width` rows a trip: `trips` maps each first row it
+    stores to the values of the counters of the loops around the store; a loop beside the store makes a value of it."""
+
+    def __init__(self, op, store):
+        self.op, self.store, self.path, self.ivs = op, store, [], []
+        block = store.block
+        while True:
+            loop = op_of(block.owner)
+            self.path = [o for o in _ops(block) if len(o.results)] + self.path
+            self.ivs.insert(0, block.arguments[0])
+            if loop == op:
+                break
+            block = loop.block
+        depends = {iv: {k} for k, iv in enumerate(self.ivs)}
+        for o in self.path:
+            on = set().union(*(depends.get(v, ()) for x in [o, *walk(o)] for v in x.operands))
+            depends.update((r, on) for r in o.results)
+        self.depends = [depends[o.results[0]] for o in self.path]
+        self.width = ir.VectorType(store.operands[0].type).shape[0]
+        self.trips = {row: tuple(env[iv] for iv in self.ivs) for _, row, env in _accesses_run([op], {}, {store})}
+
+    def counters(self, first, rows):
+        """The counters of the trips that store the `rows` rows from `first`, one trip's after another's; None where
+        they are no whole stores."""
+        trips = [self.trips.get(first + k) for k in range(0, rows, self.width)]
+        return None if rows % self.width or None in trips else tuple(v for at in trips for v in at)
+
+    def forward_store(self, counters):
+        """The value each trip of `counters` stores, computed here; what depends on no counter that changed is
+        the last trip's."""
+        n, held, last = len(self.ivs), {}, None
+        for k in range(0, len(counters), n):
+            at = counters[k:k + n]
+            changed = {i for i in range(n) if last is None or at[i] != last[i]}
+            held.update((self.ivs[i], _index(at[i])) for i in changed)
+            clone_ops([o for o, on in zip(self.path, self.depends) if last is None or on & changed], held,
+                      ir.InsertionPoint.current)
+            last = at
+            yield held.get(self.store.operands[0], self.store.operands[0])
+
+
+class Consumer:
+    """The nest `op` that alone reads a buffer, by `loads`: `groups` has, for each trip of its outer loops that carry
+    nothing, their counters and the first row of each load in the order they run; every load reads `width` rows. What
+    stands before the inner loop of loops of one trip, `before`, runs once, ahead of the groups."""
+
+    def __init__(self, op, loads):
+        self.op, self.loads, self.ivs = op, loads, []
+        self.width = ir.VectorType(loads[0].results[0].type).shape[0]
+        body, outer, self.before, self.held = [op], [], [], {}
+        while body and body[-1].name == FOR and len(body[-1].results) == 0 and (
+                len(body) == 1 or self._runs_once(body[:-1], outer)):
+            block = body[-1].regions[0].blocks[0]
+            self.before += body[:-1]
+            outer.append(body[-1])
+            self.ivs.append(block.arguments[0])
+            body = _ops(block)
+        self.body, self.groups = body, []
+        self._collect(outer, {})
+
+    def _runs_once(self, ops, outer):
+        """Whether `ops`, in the loops `outer`, run once and only make values, of what no pop gives."""
+        return all(trip_count(o) == 1 for o in outer) and all(
+            len(o.results) and not len(o.regions) and o not in self.loads and effects_list(o) is not None
+            and all(mode == "read" for mode, _, _ in effects_list(o)) for o in ops)
+
+    def start(self):
+        """`before`, built here."""
+        self.held = {iv: _index(v) for iv, v in zip(self.ivs, self.groups[0][0])}
+        clone_ops(self.before, self.held, ir.InsertionPoint.current)
+
+    def _collect(self, outer, env):
+        if not outer:
+            rows = [row for _, row, _ in _accesses_run(self.before + self.body, dict(env), set(self.loads))]
+            self.groups.append((tuple(env[iv] for iv in self.ivs), rows))
+            return
+        for i in range(*loop_bounds(outer[0])):
+            self._collect(outer[1:], {**env, outer[0].regions[0].blocks[0].arguments[0]: i})
+
+    def tiles(self, rows):
+        """([(the first row, the counters of the groups that begin in it) of each `rows` rows, in the order they are
+        read], the tiles a group spans or 1); None where the loads do not read them a tile after another, or a group
+        neither fills whole tiles nor divides one."""
+        n, per_group = rows // self.width, len(self.groups[0][1])
+        reads = [row for _, some in self.groups for row in some]
+        if rows % self.width or any(len(some) != per_group for _, some in self.groups) or len(reads) % n \
+                or per_group % n and n % per_group or any(
+                    row != reads[k - k % n] + k % n * self.width for k, row in enumerate(reads)):
+            return None
+        return [(reads[k], tuple(v for at, _ in self.groups[-(-k // per_group):-(-(k + n) // per_group)] for v in at))
+                for k in range(0, len(reads), n)], max(1, per_group // n)
+
+    def forward_pop(self, counters, n, pop):
+        """The next `n` loads taken from pop(), the ops up to the load after them built here; `counters` are those of
+        the groups that begin with them."""
+        k = len(self.ivs)
+        if counters:
+            self.running = self._run([counters[i:i + k] for i in range(0, len(counters), k)])
+            next(self.running)
+        for _ in range(n):
+            try:
+                self.running.send(pop())
+            except StopIteration:
+                pass
+
+    def _run(self, groups):
+        for at in groups:
+            yield from _build(self.body, {**self.held, **{iv: _index(v) for iv, v in zip(self.ivs, at)}}, self.loads)
+
+
+def _build(ops, held, loads):
+    """`ops` built here with every loop among them unrolled, `held` the values that stand for theirs: a generator that
+    takes by send() the value of each of `loads` it comes to."""
+    for o in ops:
+        if o in loads:
+            held[o.results[0]] = yield
+        elif o.name == FOR:
+            block = o.regions[0].blocks[0]
+            iv, *carried = block.arguments
+            values = [held.get(v, v) for v in list(o.operands)[len(o.operands) - len(carried):]]
+            for i in range(*loop_bounds(o)):
+                held.update(zip(carried, values))
+                held[iv] = const_index(i)
+                yield from _build(_ops(block), held, loads)
+                values = [held.get(v, v) for v in block.operations[len(block.operations) - 1].operands]
+            held.update(zip(o.results, values))
+        else:
+            clone_ops([o], held, ir.InsertionPoint.current)
+
+
+def _ops(block):
+    return [o.operation for o in block.operations][:-1]
+
+
+def _index(v):
+    return const_index(v) if isinstance(v, int) else v
+
+
+def _accesses_run(ops, env, accesses):
+    """(access, its first row in a lane's bank or None, the counters' values) of each run of an op of `accesses`, in
+    order; None where the row is not known or the rows after it are not the next ones."""
+    for o in ops:
+        if o.name == FOR:
+            block = o.regions[0].blocks[0]
+            for i in range(*loop_bounds(o)):
+                env[block.arguments[0]] = i
+                yield from _accesses_run(_ops(block), env, accesses)
+        elif o.name == APPLY:
+            env[o.results[0]] = _apply(o, o.operands, env)[0]
+        elif o in accesses:
+            k = 0 if o.name == LOAD else 1
+            strides, base = bank_layout(o.operands[k])
+            at = _apply(o, list(o.operands)[k + 1:], env)
+            width = ir.VectorType((o.results[0] if o.name == LOAD else o.operands[0]).type).shape[0]
+            yield o, None if None in at or width > 1 and strides[-1] != 1 else base + sum(a * s for a, s in zip(at, strides)), dict(env)
+
+
+def _apply(op, operands, env):
+    """The results of the affine map of `op` at `operands`, None for each when an operand is not known."""
+    amap = ir.AffineMapAttr(op.attributes["map"]).value
+    at = [env[v] if v in env else const_int(v) for v in operands]
+    if None in at:
+        return [None] * len(amap.results)
+    return [eval_affine(e, at[:amap.n_dims], at[amap.n_dims:]) for e in amap.results]
+
+
+def _users_of(root):
+    """The ops that take the buffer `root` or a view of it, the views and what only frees it aside."""
+    out, work = [], [root]
+    while work:
+        v = work.pop()
+        for u in v.uses:
+            o = op_of(u.owner)
+            views = [r for r in o.results if is_memref(r) and view_root(r) == root]
+            work += views
+            if not views and o not in out:
+                out.append(o)
+    return out
+
+
+def _erase_unused(root):
+    """The buffer `root`, its views and its frees erased, when nothing else takes it."""
+    if name_of(producer(root)) != "memref.alloc" or _users_of(root):
+        return
+
+    def erase(v):
+        for o in {op_of(u.owner) for u in v.uses}:
+            for r in o.results:
+                erase(r)
+            o.erase()
+    erase(root)
+    producer(root).erase()
+
+
+def can_fuse(move, before, after, has_loop=None):
+    """(`before`, `after`), the Producer and the Consumer beside `move` or None, less those that may not run a tile at a
+    time where the fused loop will stand, at the consumer, else at `move`, or whose tiles `has_loop` refuses."""
+    options = ((before, after), (before, None), (None, after))
+    return next((o for o in options if _may_fuse(move, *o) and (has_loop is None or has_loop(*o))), (None, None))
+
+
+def _may_fuse(move, before, after):
+    """Whether the ops fused may move to where the last of them stands: none they pass writes what they read or touches
+    what they write, and the last writes nothing the first reads."""
+    moved = ([] if before is None else [before.op]) + ([] if after is None else [move])
+    if not moved:
+        return False
+    last = move if after is None else after.op
+    ops = [op_of(o) for o in move.block.operations]
+    passed = [o for o in ops[ops.index(moved[0]):ops.index(last)] if o not in moved]
+    ours, theirs, (at_last,) = ([_effects(o) for o in some] for some in (moved, passed, [last]))
+    if None in (*ours, *theirs, at_last):
+        return False
+    reads, writes = (set().union(*(e[k] for e in ours)) for k in (0, 1))
+    return not any(w & (reads | writes) or r & writes for r, w in theirs) and not ours[0][0] & at_last[1]
+
+
+def find_producer(move):
+    """The Producer of `move`'s source, a nest before it in its block with one store, whose loops have constant bounds
+    and each hold the store or make a value of it, or None."""
+    root = view_root(move.operands[0])
+    stores = [o for o in _users_of(root) if o != move]
+    if name_of(producer(root)) != "memref.alloc" or len(stores) != 1 or stores[0].name != STORE \
+            or view_root(stores[0].operands[1]) != root:
+        return None
+    nest = _nest_around(stores[0], move.block)
+    if nest is None or not nest.is_before_in_block(move):
+        return None
+    around = [o for o in _loops(nest) if stores[0] in walk(o)]
+    if any((len(o.results) > 0) == (o in around) for o in _loops(nest)):
+        return None
+    effects = _effects(nest)
+    if any(not o.results or o.regions for o in walk(nest) if o.name not in (FOR, STORE, "affine.yield")) \
+            or effects is None or effects[1] != {_key(root)} or _key(root) in effects[0]:
+        return None
+    made = Producer(nest, stores[0])
+    trips = math.prod(trip_count(o) for o in around)
+    return made if None not in made.trips and len(made.trips) == trips else None
+
+
+def find_consumer(move):
+    """The Consumer of `move`'s destination, a nest after it in its block that reads it by loads of one type and whose
+    loops have constant bounds, or None."""
+    root = view_root(move.operands[1])
+    loads = [o for o in _users_of(root) if o != move]
+    if name_of(producer(root)) != "memref.alloc" or not loads or any(o.name != LOAD for o in loads):
+        return None
+    nest = _nest_around(loads[0], move.block)
+    if nest is None or not move.is_before_in_block(nest) or len(nest.results) or _effects(nest) is None \
+            or any(around is None or around != nest for around in (_nest_around(o, move.block) for o in loads)) \
+            or any(o.results[0].type != loads[0].results[0].type for o in loads):
+        return None
+    made = Consumer(nest, loads)
+    return made if all(rows and None not in rows for _, rows in made.groups) else None
+
+
+def _nest_around(op, block):
+    """The op of `block` around `op` when it is an affine.for and every loop in it has constant bounds; else None."""
+    while op is not None and op.block != block:
+        op = None if op.name == "func.func" else op_of(op.parent)
+    if op is None or op.name != FOR or any(not trip_count(o) for o in _loops(op)):
+        return None
+    return op
+
+
+def _loops(nest):
+    return [nest] + [o for o in walk(nest) if o.name == FOR]
+
+
+def _key(v):
+    """What tells the buffer `v` names from every other: a global's symbol or an alloc's value; "" for the rest,
+    which may name each other's memory."""
+    root = view_root(v)
+    return slot_of(root) or (root if name_of(producer(root)) == "memref.alloc" else "")
+
+
+def _effects(op):
+    """(the buffers read, the buffers written) under `op`, by the effects its ops state; a unit op, which states none,
+    writes the buffers it takes. None where another op states none."""
+    from .to_vcix import TO_VCIX
+    reads, writes = set(), set()
+    for o in [op, *walk(op)]:
+        if o.name in (FOR, "affine.yield"):
+            continue
+        if o.name == "pytorchsim.convert_layout":
+            reads.add(_key(o.operands[0]))
+            writes.add(_key(o.operands[1]))
+            continue
+        stated = effects_list(o)
+        if stated is None:
+            if o.name not in TO_VCIX:
+                return None
+            stated = [("write", "", v) for v in o.operands if is_memref(v)]
+        for mode, resource, v in stated:
+            if v is not None and is_memref(v):
+                (reads if mode == "read" else writes).add(_key(v))
+            elif resource == "":
+                return None
+    return reads, writes

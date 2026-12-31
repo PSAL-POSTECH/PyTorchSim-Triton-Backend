@@ -9,11 +9,13 @@ SUBLANES = 8
 
 
 class ScratchpadLayout(NamedTuple):
-    """A dense tensor in the scratchpad, by its shape alone: its last dimension, `columns` long, over the `lanes`,
-    one lane round after another; a lane holds each round's `rows` (every other dimension, in memory order) in turn."""
+    """A dense tensor in the scratchpad, by its shape alone: one dimension, `columns` long and `step` elements a step in
+    memory, over the `lanes`, one lane round after another; a lane holds each round's `rows` (every other dimension, in
+    memory order) in turn."""
     rows: int
     columns: int
     lanes: int
+    step: int = 1
 
     @property
     def lane_rounds(self):
@@ -25,62 +27,26 @@ class ScratchpadLayout(NamedTuple):
         contiguous."""
         return self.rows if self.rows == 1 else _whole_sublanes(self.rows)
 
-    def position(self, element):
-        """(lane, lane row) of `element`, the tensor's element numbered in memory order."""
-        row, column = divmod(element, self.columns)
+    def element(self, k):
+        """The tensor's element `k`, numbered in memory order, in the order of the slot: a row of `columns` after another."""
+        outer, k = divmod(k, self.columns * self.step)
+        column, row = divmod(k, self.step)
+        return (outer * self.step + row) * self.columns + column
+
+    def is_in_a_dimension(self, step, n):
+        """Whether `n` elements, `step` apart in memory, are as evenly apart in the order of the slot: a run past the
+        end of a dimension is not."""
+        return self.step == 1 or step >= 0 and self.element(step * (n - 1)) == self.element(step) * (n - 1)
+
+    def runs_over_rows(self, step, n):
+        """Whether `n` steps of whole lane rounds go on from one row of the slot into the next, and end with a row."""
+        return self.step == 1 and 0 < step < self.columns and step % self.lanes == 0 == self.columns % step and \
+            step * n > self.columns and step * n % self.columns == 0
+
+    def position(self, k):
+        """(lane, lane row) of the element the slot orders `k`-th (element)."""
+        row, column = divmod(k, self.columns)
         return column % self.lanes, column // self.lanes * self.padded_rows + row
-
-    def strides(self, shape, steps, ends, start, multiple=0, last_column=None):
-        """The step in a lane's slot of each axis of a tile of `shape` whose index i is the tensor's element `start` + i
-        times `steps`: 0 along an axis that stays on one element, a lane round's along the lane axis, axis 0. None when
-        an element at an index below `ends` is not where these steps put it, in the lane the tile holds it in. A `start`
-        of None is any multiple of `multiple`, from which the elements reach no column past `last_column` of their row,
-        where that is known."""
-        columns, lanes, pitch = self.columns, self.lanes, self.padded_rows
-        in_one_run = self.rows == 1 or columns == lanes
-        if in_one_run:
-            multiple = 0 if self.rows == 1 and multiple % columns == 0 else multiple
-            columns, pitch = lanes, 1
-        first = math.gcd(multiple, columns) % columns if start is None else start % columns
-        if first % lanes or (not shape or shape[0] == 1) and self.rows * self.columns != 1:
-            return None
-        column = columns - (first or columns) if start is None else first
-        row = 0 if start is None else self.position(start)[1]
-        out, run = [], 1
-        for a in reversed(range(len(shape))):
-            n, last = shape[a], max(ends[a], 1) - 1
-            rows, across = divmod(steps[a], columns)
-            if n == 1 or a and last == 0:
-                stride = run
-            elif a == 0:
-                stride = self.rows_per_lane if n <= lanes else pitch
-                if last and steps[a] != 1 or n > lanes and max(out, default=0) > stride:
-                    return None
-                column += last
-                row += last // lanes * stride
-            else:
-                stride = rows + across // lanes * pitch
-                if across % lanes:
-                    return None
-                column += last * across
-                row += last * stride
-            out.insert(0, stride)
-            run = stride * n or run
-        column = column if last_column is None else min(column, last_column)
-        return out if (in_one_run or column < columns) and row < self.rows_per_lane else None
-
-    def holds(self, shape, strides, start, multiple=0):
-        """Whether the whole of a tile whose axes lie `strides` apart in a lane, from element `start` on (None: any
-        multiple of `multiple` in a row), lies in the slot, the padding and the last round's idle lanes included."""
-        first = self.columns - math.gcd(multiple, self.columns) if start is None else start
-        rows = [-(-shape[0] // self.lanes), *shape[1:]]
-        return self.position(first)[1] + sum((n - 1) * s for n, s in zip(rows, strides)) < self.rows_per_lane
-
-    def is_cut_short(self, n, column):
-        """Whether the lanes a run of `n` elements from `column` on leaves idle in its last lane round hold elements of
-        the tensor: an op that writes the run writes those too."""
-        end = n % self.lanes if self.columns == self.lanes else column + n
-        return n % self.lanes != 0 and end < self.columns
 
     @property
     def rows_per_lane(self):
@@ -94,15 +60,16 @@ def _whole_sublanes(rows):
 
 def scratchpad_layout(sizes, strides, lanes):
     """The ScratchpadLayout of a tensor of `sizes` and `strides`, its dimensions taken in memory order and unit ones
-    left out; a ValueError for a tensor that is not dense, whose elements its shape does not place."""
+    left out: the last over the lanes, but one of a quarter of them or less, whose tensor takes the dimension that
+    leaves the smallest slot, as XLA lays f32[1024,32] out {0,1}. A ValueError for a tensor that is not dense."""
     dims = sorted(((st, n) for n, st in zip(sizes, strides) if n != 1), reverse=True)
     dense = 1
     for stride, size in reversed(dims):
         if stride != dense:
             raise ValueError(f"a tensor of sizes {tuple(sizes)} and strides {tuple(strides)} is not dense")
         dense *= size
-    columns = dims[-1][1] if dims else 1
-    return ScratchpadLayout(dense // columns, columns, lanes)
+    held = [ScratchpadLayout(dense // n, n, lanes, st) for st, n in reversed(dims)] or [ScratchpadLayout(1, 1, lanes)]
+    return held[0] if 4 * held[0].columns > lanes else min(held, key=lambda at: at.rows_per_lane)
 
 
 def argument_symbol(k):
@@ -140,12 +107,6 @@ def argument_lane_bytes(subtarget, sizes, strides, elem_bytes):
     align = subtarget.vlen_bits // 8
     held = scratchpad_layout(sizes, strides, subtarget.vector_lanes).rows_per_lane * elem_bytes
     return -(-held // align) * align
-
-
-def resident_budget(subtarget):
-    """A lane's bytes the tensors kept in the scratchpad may take on `subtarget`: Subtarget.resident_lane_bytes, the
-    bank but the share the graph keeps for its kernels' own buffers."""
-    return subtarget.resident_lane_bytes
 
 
 def tile_lane_bytes(dims, elem_bytes, lanes):

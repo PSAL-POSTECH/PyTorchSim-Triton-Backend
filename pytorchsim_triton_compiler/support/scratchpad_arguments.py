@@ -4,7 +4,7 @@ from ..contract.scratchpad import argument_of_symbol, argument_symbol, scalar_sy
 from ..contract.stop import Reason, Refusal
 from .bank_layout import SPAD_SPACE, in_scratchpad
 from .ir_utils import (
-    LANES_ATTR, funcs, int_array, is_get_global, lanes_of_module, op_of, producer, view_source)
+    LANES_ATTR, elem_bits, funcs, int_array, is_get_global, lanes_of_module, op_of, producer, view_source)
 from .tts_access import is_buffer
 
 MEMORY, SIZES, STRIDES = "pytorchsim.memory", "pytorchsim.sizes", "pytorchsim.strides"
@@ -57,8 +57,10 @@ def held_argument(func, v):
 
 
 def slot_type(layout, elem):
-    """The memref type of the slot of a tensor laid out as `layout`: its columns the lane axis, then its rows."""
+    """The memref type of the slot of a tensor laid out as `layout`: its columns the lane axis, then its rows; a bool a
+    byte, as in DRAM."""
     from mlir.ir import IntegerAttr, IntegerType, MemRefType
+    elem = elem if elem_bits(elem) >= 8 else IntegerType.get_signless(8)
     return MemRefType.get([layout.columns, layout.padded_rows], elem,
                           memory_space=IntegerAttr.get(IntegerType.get_signless(64), SPAD_SPACE))
 

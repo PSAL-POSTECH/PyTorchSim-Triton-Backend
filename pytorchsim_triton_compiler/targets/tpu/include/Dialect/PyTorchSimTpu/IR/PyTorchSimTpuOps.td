@@ -140,7 +140,7 @@ def PyTorchSimTpu_XluSetPatternOp : PyTorchSimTpu_Op<"xlu.set_pattern"> {
 }
 
 def PyTorchSimTpu_XluPushOp : PyTorchSimTpu_Op<"xlu.push"> {
-  let summary = "Pushes a register of words into the XLU `unit`, else 0; `mode` is permute, gather or transpose; `last` closes its tile.";
+  let summary = "Pushes a register of words into the XLU `unit`, else 0; `mode` is permute, gather, transpose, broadcast or pattern (the lanes the next broadcast reads); `last` closes its tile.";
   let arguments = (ins AnyVectorOfAnyRank:$words, AnyTypeOf<[I32, I64]>:$vl, StrAttr:$mode,
                        OptionalAttr<I64Attr>:$unit, UnitAttr:$last);
 }
@@ -152,7 +152,7 @@ def PyTorchSimTpu_XluPushReduceOp : PyTorchSimTpu_Op<"xlu.push_reduce"> {
 }
 
 def PyTorchSimTpu_XluPopOp : PyTorchSimTpu_Op<"xlu.pop"> {
-  let summary = "Takes the oldest push's result of `unit`, else 0; `mode` is its push's (permute, gather, transpose, reduce).";
+  let summary = "Takes the oldest push's result of `unit`, else 0; `mode` is its push's (permute, gather, transpose, broadcast, reduce).";
   let arguments = (ins AnyTypeOf<[I32, I64]>:$vl, StrAttr:$mode, OptionalAttr<I64Attr>:$unit);
   let results = (outs AnyVectorOfAnyRank:$words);
 }

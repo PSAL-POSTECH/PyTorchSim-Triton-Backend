@@ -66,10 +66,10 @@ def _tiles(kernel):
 
 
 def every_buffer_is_cut_to_the_mask():
-    """The columns lie over the 128 lanes, a reduce's last dimension: 64 are one lane round, which no cut shortens, and
-    only the 48 are moved; of 512, the 384 let through leave three rounds of the four."""
+    """64 columns, no longer than the lanes, are reduced in the lanes that hold the 128 rows, and a lane holds the 48 let
+    through; 512 lie over the lanes, and the 384 let through leave three rounds of the four."""
     tiles, moved = _tiles(SHARED)
-    assert tiles and all(s == [64, 128] for s in tiles), f"tiles {tiles}, want each 64x128"
+    assert tiles and all(s == [128, 48] for s in tiles), f"tiles {tiles}, want each 128x48"
     assert moved == [48, 48], moved
     with tempfile.TemporaryDirectory() as d:
         wide = os.path.join(d, "wide.py")

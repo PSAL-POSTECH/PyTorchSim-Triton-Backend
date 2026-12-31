@@ -39,13 +39,13 @@ def _slot_decl(spec, subtarget, prologue):
     return [] if not held else [
         *(f"extern char {argument_symbol(k)}[];" for k in held),
         *([f"void {PROLOGUE}(void);"] if prologue else []),
-        "static void copy_slot(char *slot, char *image, int64_t rows, int64_t columns, int64_t pitch, size_t width,",
-        "                      int into) {",
+        "static void copy_slot(char *slot, char *image, int64_t rows, int64_t columns, int64_t step, int64_t pitch,",
+        "                      size_t width, int into) {",
         "  for (int64_t r = 0; r < rows; ++r)",
         "    for (int64_t c = 0; c < columns; ++c) {",
         f"      char *s = slot + c % {subtarget.vector_lanes} * {subtarget.spad_size}LL",
         f"                     + (c / {subtarget.vector_lanes} * pitch + r) * (int64_t)width;",
-        "      char *d = image + (r * columns + c) * (int64_t)width;",
+        "      char *d = image + ((r / step * columns + c) * step + r % step) * (int64_t)width;",
         f"      for (int lane = 0; lane < (into && rows * columns == 1 ? {subtarget.vector_lanes} : 1); ++lane)",
         f"        memcpy(into ? s + lane * {subtarget.spad_size}LL : d, into ? d : s, width);",
         "    }",
@@ -59,8 +59,8 @@ def _copy_slots(spec, subtarget, into, prologue=False):
     for k, a in enumerate(spec.args):
         if a.memory == SCRATCHPAD and (into or is_written(a)):
             at = a.layout(subtarget.vector_lanes)
-            yield (f"  copy_slot({argument_symbol(k)}, (char *)c_{a.name}, {at.rows}, {at.columns}, {at.padded_rows}, "
-                   f"sizeof *c_{a.name}, {int(into)});")
+            yield (f"  copy_slot({argument_symbol(k)}, (char *)c_{a.name}, {at.rows}, {at.columns}, {at.step}, "
+                   f"{at.padded_rows}, sizeof *c_{a.name}, {int(into)});")
     if prologue:
         yield f"  {PROLOGUE}();"
 

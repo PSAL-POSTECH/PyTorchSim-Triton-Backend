@@ -28,7 +28,7 @@ module attributes {{"ttg.threads-per-warp" = 128 : i32}} {{
 }}
 """
 LABELS = ["spad0", "spad1", "spad2", "scratchpad_argument0"]
-HELD = """ {pytorchsim.memory = "scratchpad", pytorchsim.sizes = array<i64: 64>, pytorchsim.strides = array<i64: 1>}"""
+HELD = """ {pytorchsim.memory = "scratchpad", pytorchsim.sizes = array<i64: 64>, pytorchsim.strides = array<i64: 1>, pytorchsim.lane_dimension = array<i64: 64, 1>}"""
 
 
 def _load(sem, buf, extent=None):

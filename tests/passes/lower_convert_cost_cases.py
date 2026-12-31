@@ -84,8 +84,8 @@ KERNEL = os.path.join(ROOT, "tests", "cases", "mechanism", "ops", "ops_xlu_all_g
 
 def _moves_on(rate_times):
     """(moves, cut transfers) in KERNEL's IR after lower-convert-layout, compiled for the suite's machine with
-    its loads priced (suite_target.priced_machine) and its RATE_KEY `rate_times` as high: a move is one pop of the
-    unit's, each copy of this kernel one pop."""
+    its loads priced (suite_target.priced_machine) and its RATE_KEY `rate_times` as high: a move is the
+    unit's pushes, a register each, eight tiles for each copy of this kernel."""
     import subprocess
     import tempfile
     with tempfile.TemporaryDirectory() as d:
@@ -94,8 +94,10 @@ def _moves_on(rate_times):
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), KERNEL,
                         "--workdir", w, "--to", "target-specific", "--dump-passes"], check=False,
                        capture_output=True, env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=machine))
-        ir = open(os.path.join(w, "passes", "3-target-specific", "05-tpu-lower-convert-layout.mlir")).read()
-    return ir.count("pytorchsim_tpu.xlu.pop"), ir.count("delinearize = ")
+        dumps = os.path.join(w, "passes", "3-target-specific")
+        dump = next(f for f in os.listdir(dumps) if f.endswith("lower-convert-layout.mlir"))
+        ir = open(os.path.join(dumps, dump)).read()
+    return ir.count("pytorchsim_tpu.xlu.push"), ir.count("delinearize = ")
 
 
 def a_faster_unit_keeps_the_moves_its_machine_folds_into_the_load():
@@ -103,7 +105,7 @@ def a_faster_unit_keeps_the_moves_its_machine_folds_into_the_load():
     moves once the unit is 16 times as fast. Breaks if the move's cost stops reading the rate, or if no
     rate makes a move cheaper than the chunks."""
     got = {times: _moves_on(times) for times in (1, 16)}
-    assert got == {1: (0, 3), 16: (3, 0)}, got
+    assert got == {1: (0, 3), 16: (192, 0)}, got
 
 
 CASES = [a_copy_its_load_does_in_fewer_cycles_becomes_that_load,

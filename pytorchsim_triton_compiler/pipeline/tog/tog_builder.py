@@ -5,7 +5,8 @@ import mlir.ir as ir
 from ...dialect.pytorchsim import (
     RECORD_TRANSFER, RECORD_WAIT, branch_controls, is_load, is_loop, loop_like, ops_named,
     terminator_controls)
-from ..target_independent.mark_runtime_attributes import PLUMBING, RECORDS, erase_records, rests_on_data
+from ..target_independent.mark_runtime_attributes import (
+    PLUMBING, RECORDS, TILE_LOOP, erase_records, rests_on_data)
 from ...support.ir_utils import bounds_lives_only, is_view, loop_bounds
 from ...contract.gem5_samples import SAMPLE_CLOSE, SAMPLE_OPEN
 from ...contract.kernel_object import CYCLE_CALL_GLOBAL
@@ -531,7 +532,8 @@ def _symbol(op):
 
 def cuts(op, func):
     """Whether `op` of `func` ends the compute node before it: a DMA, a wait, a branch, a loop whose control
-    rests on data (rests_on_data), or an op whose regions hold one. The one test of a compute node's end."""
+    rests on data (rests_on_data) but for the tile's own (TILE_LOOP), or an op whose regions hold one. The one test of a
+    compute node's end."""
     if not len(op.operation.regions):       # neither a loop nor a branch, and it holds nothing
         return _op_name(op) in (TRANSFER, WAIT)
     return _is_boundary(op, func) or _holds(op, lambda o: _is_boundary(o, func))
@@ -541,7 +543,7 @@ def _is_boundary(op, func):
     o = op.operation
     if o.name in (TRANSFER, WAIT) or branch_controls(o) is not None:
         return True
-    return is_loop(o) and any(rests_on_data(v, func) for v in _controls(o))
+    return is_loop(o) and TILE_LOOP not in o.attributes and any(rests_on_data(v, func) for v in _controls(o))
 
 
 def _controls(loop):

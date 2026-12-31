@@ -93,5 +93,5 @@ SPEC = KernelSpec(
     make_inputs=make_inputs,
     rtol=1e-4, atol=1e-4,
     expect_ir={"passes/2-target-independent/04-materialize-layouts.mlir": {"pytorchsim.convert_layout": 9},
-               "passes/2-target-independent/07-bufferize.mlir": {"linalg.generic": 14}},
+               "passes/2-target-independent/07-bufferize.mlir": {"linalg.generic": 15}},
 )

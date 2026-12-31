@@ -1,8 +1,7 @@
-"""pytorchsim-eliminate-unread-padding: every scratchpad tile is trimmed, by its type, to the size its readers need
-(768 of a numel-768 block of 1024), worked backwards from the stores, on tensors, so bufferize allocates the
-trimmed buffers; a mask that only trims past the new size folds to true. It runs after fuse-elementwise-ops,
-whose casts re-made at each reader show who reads a tile; run before it, it trims less. Last, the bounds of
-a scratchpad argument's read whose padding no op reads go: it is then a view of the argument's slot."""
+"""pytorchsim-eliminate-unread-padding: every scratchpad tile is trimmed, by its type, to the size its readers need,
+worked backwards from the stores, on tensors, so bufferize allocates the trimmed buffers; a mask that only trims past
+the new size folds to true. Then the reduces that waited on it (fuse-elementwise-ops runs before) are fused, and the
+bounds of a scratchpad argument's read whose padding no op reads go: it is then a view of the argument's slot."""
 
 import logging
 import math
@@ -11,10 +10,10 @@ from ...support.bank_layout import is_uniform_shape
 from ...support.ir_utils import (
     CONDITION_VALUES, FOR_ARGS, FOR_INITS, const_int, funcs, indexing_maps, int_array, lanes_of_module,
     linear, op_of, operand_segments, parallel_iterator, producer, reassoc_groups, walk)
-from ...support.liveness import interval, known_of, program_ids
+from ...support.liveness import interval, known_of, program_ids, values_of
+from ...support.layout_convert import kind_of, logical_shape, perm_of, window_of
 from ...support.math_ops import EXTREMES
-from .fuse_elementwise_ops import CASTS, reduces_lane_dim
-from .materialize_layouts import divisor
+from .fuse_elementwise_ops import CASTS, fuse_producers_into_reductions, reduces_lane_dim
 from ...support.passes import pass_name
 from ...support.scratchpad_arguments import argument_slots, is_scratchpad_access, slot_of
 
@@ -44,7 +43,7 @@ _IDENTITY = {
 # on an elementwise copy whose mask folded and that stays: why its readers do not read its input
 COPY_KEPT = "pytorchsim.copy_kept_because"
 
-# a last axis is trimmed only to a multiple of this
+# a last axis is trimmed only to a multiple of this, unless its class holds rows of other tiles (_exact_rows)
 _VECTOR_GRAIN = 8
 
 
@@ -53,8 +52,9 @@ def run(module, grid=(), **_opts):
     lanes = lanes_of_module(module)
     for func in funcs(module):
         _Live(func, grid, lanes).fit()
-        if any(o.name == _TRANSFER and is_scratchpad_access(o) for o in walk(func.operation)):
-            with Location.unknown():
+        with Location.unknown():
+            fuse_producers_into_reductions(module, func.operation, trimmed=True)
+            if any(o.name == _TRANSFER and is_scratchpad_access(o) for o in walk(func.operation)):
                 _Live(func, grid, lanes, exact=True).drop_unread_bounds(argument_slots(module))
     return module
 
@@ -260,34 +260,33 @@ class _Live:
                 break
         self._trim(self._sizes())
 
-    def drop_unread_bounds(self, slots):
-        """The bounds of each read of a scratchpad argument that start at 0 and end where its readers do, or past: gone
-        where the tile without them is the tensor's too (ScratchpadLayout.strides); else kept without their pad, where
-        the whole tile lies in its slot of `slots`: a bounded read with no pad holds anything past its bounds."""
+    def drop_unread_bounds(self, layouts):
+        """The bounds of each read of a scratchpad argument that start at 0 and end where its readers do, or past,
+        whichever of its values the end takes; not one that keeps the tile in a dimension of the tensor."""
+        launch, unread = self.known, {}
+        for o in [o for o in self.ops if o.name == _TRANSFER and is_scratchpad_access(o) and _is_load(o)]:
+            ref = self.ref_at(o, _sram_slot(o))
+            if ref is None or not _whole_tile(o, launch):
+                continue
+            for a, (lo, hi) in _bounds(o).items():
+                at, ends = ref[1][a], values_of(hi, launch)
+                step, n = int_array(o.attributes["dram_strides"])[a], _shape(o.operands[_sram_slot(o)])[a]
+                if not layouts[slot_of(o.operands[0])].is_in_a_dimension(step, n):
+                    continue
+                given = lambda e: launch if const_int(hi) is not None else known_of({hi: (e, e)}, launch)
+                if isinstance(at, int) and interval(lo, launch) == (0, 0) and ends and all(
+                        self._needed(ref[0], at, given(e)) <= max(e, 0) for e in ends):
+                    unread.setdefault(o, []).append(a)
+        for o, axes in unread.items():
+            _without_bounds(o, axes)
+
+    def _needed(self, b, axis, known):
+        """How much of tile `b`'s axis `axis` its readers need, given what is `known`."""
+        self.known, self.need = known, {}
         for _ in range(64):
             if not self._sweep():
                 break
-        for o in [o for o in self.ops if o.name == _TRANSFER and is_scratchpad_access(o) and _is_load(o)]:
-            ref = self.ref_at(o, _sram_slot(o))
-            if ref is None or not _whole_tile(o, self.known):
-                continue
-            need, unread, shape = self._need(ref[0]), [], _shape(o.operands[_sram_slot(o)])
-            ends = list(shape)
-            for a, (lo, hi) in _bounds(o).items():
-                at, end = ref[1][a], interval(hi, self.known)
-                if isinstance(at, int) and interval(lo, self.known) == (0, 0) and end is not None and need[at] <= end[0]:
-                    unread.append(a)
-                    ends[a] = min(shape[a], end[1])
-            if not unread:
-                continue
-            layout, steps = slots[slot_of(o.operands[0])], list(int_array(o.opview.dram_strides))
-            start = const_int(o.operands[1]), divisor(o.operands[1])
-            if layout.strides(shape, steps, shape, *start) is not None:
-                _without_bounds(o, unread)
-            elif len(unread) == len(_bounds(o)):
-                strides = layout.strides(shape, steps, ends, *start)
-                if strides is not None and layout.holds(shape, strides, *start):
-                    _without_bounds(o, (), pad=False)
+        return self._need(b)[axis]
 
     def _sweep(self):
         changed = False
@@ -305,7 +304,7 @@ class _Live:
             else:
                 for k, v in enumerate(o.operands):
                     if _is_tensor(v):
-                        changed |= self._ask(o, k, None)
+                        changed |= self._ask(o, k, _window_reach(o) if k == 0 else None)
         return changed
 
     def _ask(self, o, k, extents):
@@ -430,15 +429,9 @@ class _Live:
         return is_uniform_shape(self.shape[under[0]] if under else list(_shape(o.operands[k])))
 
     def _lane_trim(self, want, full):
-        """The size a lane axis is trimmed to: `want` itself when it is a whole number of rows a
-        lane, every lane full and the same depth; else the axis whole. A trim that leaves masked
-        rows (327 of 384, 3 a lane) moves its partial lanes differently from the tile it was
-        (327 of 512, 4 a lane): the masked load's rows then land in other lanes than the ops read
-        them from."""
+        """The size a lane axis is trimmed to: `want` in whole lane rounds, the ones a loop over it walks."""
         n = self.lanes
-        if not n or full <= n or want <= 0 or want % n or want >= full:
-            return full
-        return want
+        return min(-(-want // n) * n, full) if n and 0 < want < full and full > n else full
 
     def _reduced(self, o):
         if o.name == _DOT:
@@ -509,21 +502,30 @@ class _Live:
         sel = producer(x)
         if sel is None or sel.name != "arith.select":
             return full
-        value, trim = _float_const(sel.operands[2]), _mask_trim(sel.operands[0], d)
+        value, trim = _float_const(sel.operands[2]), _mask_trim(sel.operands[0], d, self.known)
         if value is None or trim is None or not _IDENTITY[comb.name](value):
             return full
         return min(trim, full)
 
-    def _padding(self, v, b, axis):
-        """(size, value): past `size` along axis `axis` of tile `b` the op that wrote `v` (through
-        views) leaves `value`: a masked load that fills, or a generic that selects."""
+    def _padding(self, v, b, axis, seen=()):
+        """(size, value): past `size` along axis `axis` of tile `b` the op that wrote `v` (through views)
+        leaves `value`: a masked load that fills, a generic that selects, either one through a relayout, or both
+        writers of a loop's carried tile."""
         while producer(v) is not None and producer(v).name in _VIEWS:
             v = producer(v).operands[0]
         w = producer(v)
+        if w is None:
+            return self._carried_padding(v, b, axis, seen)
         ref = self.root(v) if w is not None else None
         if ref is None or ref[0] != b or axis not in ref[1]:
             return None
         j = ref[1].index(axis)
+        if _is_relayout(w):
+            of, to = _maps(w)
+            src, i = self.ref_at(w, 0), of.index(to[j]) if to[j] in of else None
+            if src is None or i is None or not isinstance(src[1][i], int):
+                return None
+            return self._padding(w.operands[0], src[0], src[1][i], seen)
         if w.name == _TRANSFER:
             if not _whole_tile(w, self.known) or "pad" not in w.attributes:
                 return None
@@ -548,20 +550,39 @@ class _Live:
             if d is None or sel is None or sel.name != "arith.select":
                 return None
             value = _float_const(sel.operands[2])
-            trim = _mask_trim(sel.operands[0], d)
+            trim = _mask_trim(sel.operands[0], d, self.known)
             if value is None or trim is None:
                 return None
             return min(trim, self.shape[b][axis]), value
         return None
 
+    def _carried_padding(self, v, b, axis, seen):
+        """_padding of tile `v` an scf.for carries: that of its init and of what a trip yields, to the longer size; None
+        where they lead back to one of `seen`, the carried tiles that led here."""
+        host, ref = op_of(v.owner.owner), self.root(v)
+        if v in seen or host.name != "scf.for" or v.arg_number < FOR_ARGS or (
+                ref is None or ref[0] != b or axis not in ref[1]):
+            return None
+        k, pads = v.arg_number - FOR_ARGS, []
+        for x in (host.operands[FOR_INITS + k], _terminator(v.owner).operands[k]):
+            own = self.root(x)
+            at = own[1][ref[1].index(axis)] if own is not None and len(own[1]) == len(ref[1]) else None
+            pads.append(self._padding(x, own[0], at, (*seen, v)) if isinstance(at, int) else None)
+        if None in pads or pads[0][1] != pads[1][1]:
+            return None
+        return max(pads)
+
     # ---- trimming -----------------------------------------------------------------------------
 
     def _sizes(self):
         """{key: new shape}: axes one op walks with one dim, or a region carries as one, form a class trimmed to
-        the most any needs (a merged view axis joins by its _subview). Kept, and logged: walked with a view not
-        followed, pinned (_tie), disagreeing on size or scale, or with no subview; a lane axis: _lane_trim."""
+        the most any needs (a merged view axis joins by its _subview), a lane axis to _lane_trim's or, where only dots
+        sum over it, to what is read. Kept, and logged: walked with a view not followed, pinned (_tie), disagreeing on
+        size or scale, or with no subview."""
         from fractions import Fraction
-        parent, rel, why, clash, vectors = {}, {}, {}, [], set()
+        from mlir.ir import ShapedType
+        parent, rel, why, clash, vectors, looped = {}, {}, {}, [], set(), set()
+        alike, carried = _Union(), []
 
         def find(x):
             """(root, f): one element of `x` is f of `root`'s."""
@@ -585,6 +606,7 @@ class _Live:
                 find((b, a))
                 if self.tied.find((b, a)) != (b, a):
                     join((b, a), 1, self.tied.find((b, a)), 1)
+                    alike.join((b, a), self.tied.find((b, a)))
                 if b in self.pinned:
                     why.setdefault((b, a), []).append(self.pinned[b])
         for o in self.ops:
@@ -612,9 +634,15 @@ class _Live:
                     elif a is not None and not isinstance(a, tuple):
                         by_dim.setdefault(d, []).append(((ref[0], a), 1))
             vectors.update(k for k, _ in by_dim.get(inner, ()))
+            depth = self._reduced(o) if o.name == _DOT else ()
+            looped.update(k for d, keys in by_dim.items() if d not in depth for k, _ in keys)
             for d, keys in by_dim.items():
                 for k, sc in keys[1:]:
                     join(k, sc, *keys[0])
+                    if _is_relayout(o):
+                        carried.append((keys[0][0], k))
+                    else:
+                        alike.join(k, keys[0][0])
                 for w in kept.get(d, []):
                     why.setdefault(keys[0][0], []).append(w)
         classes, pops = {}, self._pops()
@@ -647,7 +675,13 @@ class _Live:
                                  else math.lcm(sc, min(fine, _VECTOR_GRAIN)) for b, a, sc in last))
             want = -(-need // step) * step
             if any(a == 0 and not is_uniform_shape(self.shape[b]) for b, a, _ in members):
-                want = self._lane_trim(want, full)
+                bits = min(ShapedType(b[0].type).element_type.width for b, _, _ in members)
+                exact = 0 < need < full and need * bits % 32 == 0 and not any((b, a) in looped for b, a, _ in members)
+                want = need if exact else self._lane_trim(want, full)
+            elif not grain and 0 < need < want and all(sc == 1 for _, _, sc in members):
+                for b, a in self._exact_rows([(b, a) for b, a, _ in members], alike, carried):
+                    out[b][a] = need
+                members = [m for m in members if out[m[0]][m[1]] == full]
             if 0 < want < full:
                 for b, a, sc in members:
                     out[b][a] = want // sc
@@ -669,6 +703,16 @@ class _Live:
                 out[(ref[0], len(self.shape[ref[0]]) - 1)] = rows
         return out
 
+    def _exact_rows(self, members, alike, carried):
+        """The axes of a class no dot makes, trimmed to the very rows read: each set walked alike that holds a tile's rows,
+        every one a vector of work, whichever tiles have it as their last axis. A relayout between a set of last axes alone, which
+        stays whole, and an exact one reads a window of its source, so its source is never the smaller."""
+        sets = {alike.find(m) for m in members}
+        whole = sets - {alike.find((b, a)) for b, a in members if a < len(self.shape[b]) - 1}
+        for _ in sets:
+            whole |= {alike.find(s) for s, d in carried if alike.find(d) in whole}
+        return [m for m in members if alike.find(m) not in whole]
+
     def _keep(self, members, reason):
         """Log that the class of `members` keeps its size, and why, when a member needs less."""
         if any(self._need(b)[a] < self.shape[b][a] for b, a, _ in members):
@@ -680,6 +724,7 @@ class _Live:
         are trimmed apart made again for each size but its first use's."""
         from mlir.ir import DenseI64ArrayAttr, RankedTensorType
         trim = {b: s for b, s in shapes.items() if s != self.shape[b]}
+        relayouts = [o for o in self.ops if _is_relayout(o)]
         if trim:
             whole = [(o, [d for d in window_axes(o)[0] if d < len(_shape(o.operands[1]))]) for o in self.ops
                      if window_axes(o) is not None]
@@ -709,6 +754,12 @@ class _Live:
                 sizes, now = list(int_array(o.attributes["static_sizes"])), list(_shape(o.operands[1]))
                 o.attributes["static_sizes"] = DenseI64ArrayAttr.get(
                     [now[d] if d in axes else n for d, n in enumerate(sizes)])
+            for o in relayouts:
+                src, dst = (logical_shape(list(_shape(o.operands[k])), perm_of(o, p))
+                            for k, p in enumerate(("src_perm", "dst_perm")))
+                if src != dst:
+                    for name, v in (("offsets", [0] * len(dst)), ("sizes", dst), ("strides", [1] * len(dst))):
+                        o.attributes[f"static_{name}"] = DenseI64ArrayAttr.get(v)
         self.refs = {}
         self._fold_bodies()
         self.func.operation.verify()
@@ -857,7 +908,7 @@ def _tied_operand(o, i):
     """The operand `o` writes in place for its tensor result `i`, or None."""
     if o.name in _LINALG:
         return _n_ins(o) + i
-    if o.name in (_DOT, "pytorchsim.gather", "pytorchsim.convert_layout"):
+    if o.name in (_DOT, "pytorchsim.gather", "pytorchsim.scatter", "pytorchsim.convert_layout"):
         from ...dialect.pytorchsim import operand_number
         return operand_number(o, {"pytorchsim.convert_layout": "dst"}.get(o.name, "init"))
     if o.name == _TRANSFER:
@@ -907,6 +958,19 @@ def _is_broadcast_copy(o):
     """A pytorchsim.convert_layout that broadcasts (added_dims) into the whole of its destination."""
     return (o.name == "pytorchsim.convert_layout" and "added_dims" in o.attributes
             and "into_window" not in o.attributes and "static_offsets" not in o.attributes)
+
+
+def _is_relayout(o):
+    """A pytorchsim.convert_layout of the same logical shape on both sides, whole."""
+    return o.name == "pytorchsim.convert_layout" and kind_of(o) == "relayout"
+
+
+def _window_reach(o):
+    """How far a pytorchsim.convert_layout of a window of its source reads each source axis; None for another op."""
+    if o.name != "pytorchsim.convert_layout" or "static_offsets" not in o.attributes or "into_window" in o.attributes:
+        return None
+    ends = [lo + (n - 1) * step + 1 for lo, n, step in zip(*window_of(o))]
+    return [ends[axis] for axis in perm_of(o, "src_perm")]
 
 
 def _shape(v):
@@ -1225,23 +1289,31 @@ def _index_dim(v):
     return IntegerAttr(o.attributes["dim"]).value
 
 
-def _mask_trim(cond, d):
+def _mask_trim(cond, d, known):
     """The size along dim `d` past which `cond` is false: of a compare of a linear function of the indices, none with a
-    negative coefficient, with a constant, or of an `and` with such a compare on one side; else None."""
+    negative coefficient, and of values `known` to be some least, with a constant, or of an `and` with such a compare on
+    one side; else None."""
     from mlir.ir import IntegerAttr
     o = producer(cond)
     if o is None:
         return None
     if o.name == "arith.andi":
-        trims = [c for c in (_mask_trim(o.operands[0], d), _mask_trim(o.operands[1], d))
+        trims = [c for c in (_mask_trim(x, d, known) for x in o.operands)
                 if c is not None]
         return min(trims) if trims else None
     if o.name != "arith.cmpi":
         return None
     pred = IntegerAttr(o.attributes["predicate"]).value
     bound, (terms, offset) = _int_const(o.operands[1]), linear(o.operands[0], {}, casts=True)
-    coefficients = {_index_dim(v): c for v, c in terms.items()}
-    if pred not in _FOLD_LT or bound is None or d not in coefficients or None in coefficients or offset < 0 \
-            or min(coefficients.values()) < 0:
+    if pred not in _FOLD_LT or bound is None or offset < 0 or min(terms.values(), default=0) < 0:
+        return None
+    coefficients = {}
+    for v, c in terms.items():
+        least = interval(v, known) if _index_dim(v) is None else None
+        if least is not None:
+            offset += c * least[0]
+        else:
+            coefficients[_index_dim(v)] = c
+    if d not in coefficients or None in coefficients:
         return None
     return max(0, -((offset - bound) // coefficients[d]))

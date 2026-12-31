@@ -88,7 +88,7 @@ def reduction_with_unbounded_dim_is_not_fused():
     fuses it."""
     m = ir.Module.parse(ONE_REDUCE)
     func = [o for o in walk(m.operation) if o.name == "func.func"][0]
-    fuse_elementwise_ops._fuse_producers_into_reductions(func)
+    fuse_elementwise_ops.fuse_producers_into_reductions(m, func)
     fuse_elementwise_ops._fuse_consumers_into_producers(func)
     assert [o.name for o in walk(func) if o.name.startswith("linalg.r")] == ["linalg.reduce"], "the reduce is gone"
 

@@ -20,7 +20,8 @@ from .legalize_float_types import FP8_OPERAND_ATTRS  # noqa: E402
 from .pytorchsim_tpu import (  # noqa: E402
     MxuMatmulOp, MxuPopOp, MxuPrepMskOp, MxuPrepOp, MxuPushOp,
     MxuPushXposeOp)
-from ....support.bank_layout import allocate_in, bank_layout, bank_view, is_a_scratchpad_alloc  # noqa: E402
+from ....support.bank_layout import (  # noqa: E402
+    allocate_in, bank_and_base, bank_layout, bank_strides, bank_view, is_a_scratchpad_alloc, view_of_slot)
 from ....support.ir_utils import (  # noqa: E402
     FUSED_DOT_OP, array_kind, build_trip_loop, const_index, elem_bits, transfer_read, transfer_write, zero_of)
 from ....support.vcix import bitcast, i64 as a64  # noqa: E402
@@ -133,15 +134,14 @@ def run(module, *, subtarget, grid=(), **_):
 
 
 def _walk_batch(u, ip):
-    """`ip`, or for a batched dot the point inside a loop over its batch, where the bases of A, B and C are
-    the trip's rows of each (u.a_base, u.b_base, u.c_base)."""
-    from mlir.dialects import arith
-    if u.batch == 1:
+    """`ip`, or for a batched dot of several N tiles the point inside a loop over its batch, where the bases of A, B
+    and C are the trip's rows of each (u.a_base, u.b_base, u.c_base)."""
+    if u.batch == 1 or u.a_rows:
         return ip
     iv, inner = build_trip_loop(ip, u.batch)
     with inner:
-        u.a_base, u.b_base, u.c_base = (arith.MulIOp(iv, const_index(n)).result
-                                        for n in (u.M // u.pack, u.K // u.wt.pack, u.M))
+        u.a_base, u.b_base, u.c_base = (_stepped(base, iv, n) for base, n in (
+            (u.a_base, u.M // u.pack), (u.b_base, u.K // u.wt.pack), (u.c_base, u.M)))
     u.wt.b_base = u.b_base
     return inner
 
@@ -264,6 +264,8 @@ def _follows(before, op):
         return False
     a, b = before.operands[1], op.operands[1]
     if mxu.buffer_root(a) != mxu.buffer_root(b) or a.type != b.type or mm.get_k_bound(before) != mm.get_k_bound(op):
+        return False
+    if a != b and view_of_slot(a) is not None:
         return False
     return mxu.used_between(b, before.operation, op.operation, writes=True) is None
 
@@ -454,23 +456,31 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, singles=False, zeroe
     i32 = ir.IntegerType.get_signless(32)
     word_ty = ir.VectorType.get([words], i32)
     inputs = -(-M // rows)
-    k_tiles = -(-K // lanes)
+    n_tiles, k_tiles = -(-N // lanes), -(-K // lanes)
     n_live, k_live = facts.live
+    a_step, b_step = bank_strides(A)[0], bank_strides(B)[0]
     # The last K tile computed is short only when it is K's own last tile.
     k_rows = _tail(K, lanes) if k_live == k_tiles else lanes
     u = _Unit(lanes=lanes, regs=regs, words=words, rows=rows, pack=pack, fmt=fmt, M=M, K=K, N=N, bt=bt,
-              k_step=(N if bt else lanes) // pack_b, word=word_ty,
+              k_step=(b_step if bt else lanes) // pack_b, word=word_ty,
               acc=ir.VectorType.get([words], acc_elt), inputs=inputs,
               last_rows=_tail(M, rows), k_rows=k_rows, live=None, batch=_batch_of(op, M, K, pack),
-              a_base=None, b_base=None, c_base=None, k_bound=None)
+              a_base=None, b_base=None, c_base=None, k_bound=None, a_rows=0)
     u.singles = singles and isinstance(elt, ir.F32Type)
-    u.a_ext, u.b_ext, u.c_ext = (u.batch * M // pack, u.batch * K // pack_b, u.batch * M)
+    if u.batch == 1:
+        u.a_ext, u.b_ext, u.c_ext = a_step // pack, b_step // pack_b, M
+    else:
+        u.a_ext, u.b_ext, u.c_ext = (u.batch * M // pack, u.batch * K // pack_b, u.batch * M)
+        # Matrices of one N tile lie as the N tiles of one dot do, but that each has an A of its own: one stream.
+        if n_tiles == 1:
+            u.b_ext, u.c_ext, u.a_rows = K // pack_b, M, M // pack
     ip = ir.InsertionPoint(op)
     with ip:
         u.rvl = arith.ConstantOp(ir.IntegerType.get_signless(64), a64(words)).result
         u.zero = arith.ConstantOp(word_ty, ir.DenseElementsAttr.get_splat(
             word_ty, ir.IntegerAttr.get(i32, 0))).result
-        u.a, u.b, u.c = (bank_view(x, lanes) for x in (A, B, C))
+        (u.a, u.a_base), (u.b, u.b_base) = bank_and_base(A, lanes, pack), bank_and_base(B, lanes, pack_b)
+        u.a_first, u.c = u.a_base, bank_view(C, lanes)
         u.a, u.b = (x if isinstance(e, ir.F32Type) else lib_pack.pack(x, op)
                     for x, e in ((u.a, elt), (u.b, b_elt)))
         u.word_pad = zero_of(i32)
@@ -491,8 +501,8 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, singles=False, zeroe
     # columns of C they go to, whether C is read under them and whether the epilogue runs on them,
     # is settled here, pair by pair, and the loops are cut where it changes: no input tests it at
     # run time.
-    n_parts, k_parts = _spread(_pairs(n_live, lanes, lanes, regs), _pairs(k_live, u.k_rows, lanes, regs), regs,
-                               arrays, k_dual=not bt)
+    n_pairs = [(0, u.batch, False, lanes)] if u.a_rows else _pairs(n_live, lanes, lanes, regs)
+    n_parts, k_parts = _spread(n_pairs, _pairs(k_live, u.k_rows, lanes, regs), regs, arrays)
     pairs_total = sum(part[1] for part in k_parts)
     u.zero_c = facts.init is not None
     u.body = None
@@ -505,7 +515,7 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, singles=False, zeroe
     # A dot of one panel leaves an array idle: both take the panel, array 1 the second half of the inputs.
     u.half = 0
     if (arrays > 1 and inputs > 1 and pairs_total == 1
-            and sum(part[1] for part in n_parts) == 1 and not n_parts[0][4] and not k_parts[0][4]):
+            and (u.a_rows or sum(part[1] for part in n_parts) == 1) and not n_parts[0][4] and not k_parts[0][4]):
         u.half = -(-inputs // 2)
     elif arrays > 1:
         plain = [p + (False,) for p in _pairs(k_live, u.k_rows, lanes, regs)]
@@ -552,6 +562,13 @@ def _finish(op, u):
     op.erase()
 
 
+def _stepped(base, k, n):
+    """The word `k` (an index value) times `n` past `base`, None for 0."""
+    from mlir.dialects import arith
+    at = arith.MulIOp(k, const_index(n)).result
+    return at if base is None else arith.AddIOp(base, at).result
+
+
 def _lag(lanes, rows, queue, delay, shape, inputs, rate):
     """Inputs pushed before the first pop: a panel's `inputs` as far as the R queues hold them, and never
     fewer than the delay line at an input's cycles (its `rows` at `rate` a cycle) plus two -- a pop then
@@ -576,7 +593,8 @@ def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None):
     staged again; the panel left staged is returned."""
     pt = sum(part[1] for part in k_parts)
     last_k = pt - 1
-    n_groups = [(first + u.regs * (2 if dual else 1) * t, upper, dual)
+    n_step = 1 if u.a_rows else u.regs
+    n_groups = [(first + n_step * (2 if dual else 1) * t, upper, dual)
                 for first, pairs, upper, _, dual in n_parts for t in range(pairs)]
     n_count = len(n_groups)
     total = n_count * pt * inputs
@@ -805,6 +823,9 @@ def _build_pair(u, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, targe
     from mlir.dialects import arith
     inputs = u.half or u.inputs
     st = _Staging(u, ahead, inputs) if ahead is not None else None
+    if u.a_rows:
+        with ip:
+            u.a_base = _stepped(u.a_first, n_tile, u.a_rows)
 
     def row_of(m, m_lo, p_row):
         """The row popped before input `m` (an int, or an index value) of a segment from `m_lo`."""
@@ -994,9 +1015,9 @@ def _split(parts, regs, lone=False):
     return out
 
 
-def _spread(n_pairs, k_pairs, regs, arrays, k_dual=True):
-    """(N parts, K parts) as _split's: with two arrays the K pairs by twos (unless not `k_dual`), or the N pairs
-    where array 0 is then left fewer (N pair, K pair) panels; with one, none dual."""
+def _spread(n_pairs, k_pairs, regs, arrays):
+    """(N parts, K parts) as _split's: with two arrays the K pairs by twos, or the N pairs where array 0 is
+    then left fewer (N pair, K pair) panels; with one, none dual."""
     def plain(parts):
         return [p + (False,) for p in parts]
 
@@ -1005,7 +1026,7 @@ def _spread(n_pairs, k_pairs, regs, arrays, k_dual=True):
     if arrays < 2:
         return plain(n_pairs), plain(k_pairs)
     by_n, by_k = _split(n_pairs, regs), _split(k_pairs, regs, lone=True)
-    if not k_dual or trips(by_n) * trips(k_pairs) < trips(n_pairs) * trips(by_k):
+    if trips(by_n) * trips(k_pairs) < trips(n_pairs) * trips(by_k):
         return by_n, plain(k_pairs)
     return plain(n_pairs), by_k
 
@@ -1278,6 +1299,7 @@ def _push_pair_transposed(u, n_tile, k_at, half, at, live, array, depth):
     n_at = arith.MulIOp(const_index(n_tile) if isinstance(n_tile, int) else n_tile,
                         const_index(u.lanes // u.pack)).result
     base = arith.AddIOp(k_at, n_at).result
+    base = base if u.b_base is None else arith.AddIOp(base, u.b_base).result
     base = arith.AddIOp(base, const_index(at) if isinstance(at, int) else at).result
 
     def lanes_of(words, last):
@@ -1355,5 +1377,5 @@ def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False
                 sums.setdefault(upper, []).append(total)
                 if row + u.words >= m_rows:
                     u.body.build(sums[upper], u.open[n_at + upper], m_rows,
-                                 lambda k, each: _at(n_tile, upper, u.c_ext // each, m_idx, u.rows // each, k),
+                                 lambda k, each, step, base: _at(n_tile, upper, step // each, m_idx, u.rows // each, k, base),
                                  lambda: arith.MulIOp(m_idx, const_index(u.rows)).result)

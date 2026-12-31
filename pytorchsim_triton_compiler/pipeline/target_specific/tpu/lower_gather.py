@@ -1,23 +1,31 @@
 """lower_gather: every `pytorchsim.gather` along the lanes onto the cross-lane unit (tpu::Xlu) -- the
 index rows set as its pattern, each source row pushed through ARBITRARY and popped into the
-destination; a gather inside each lane's bank is the shared vrgather lowering (gather_in_bank)."""
+destination; a gather inside each lane's bank is the shared vrgather lowering (gather_in_bank), and one of
+windows moves registers inside each lane (_lower_window_gather). And every
+`pytorchsim.scatter`, element by element, as the v6e runs one (_lower_scatter)."""
 
-from ....dialect.pytorchsim import GatherOp
-from .pytorchsim_tpu import XluPopOp, XluPushOp, XluSetPatternOp
-from ....support.bank_layout import bank_view, get_rows_per_lane
+from ....dialect.pytorchsim import GatherOp, ScatterOp, StridedLoadOp, gathers_windows
+from ...target_independent.mark_runtime_attributes import TILE_LOOP
+from .pytorchsim_tpu import XluPushOp, XluSetPatternOp
+from ....support.bank_layout import bank_and_base, bank_view, build_a_scratchpad_alloc, get_rows_per_lane
 from .gather_in_bank import lower_gather_in_bank
-from ....support.ir_utils import const_index, elem_bits, transfer_read, transfer_write, walk_ops, zero_of
+from .lower_step import build_step
+from ....support.ir_utils import (
+    build_serial_loop, build_trip_loop, const_index, elem_bits, funcs, transfer_read, transfer_write, walk, walk_ops,
+    zero_of)
 from ....support.vcix import bitcast, i64 as a64, word_vector
+from .units import lane_number
 from .xlu import (
-    OUTPUT_KEY, QUEUE_KEY, batches, crossing_vector, crossing_words, crossings_of, element_from_words, output_entries,
+    OUTPUT_KEY, QUEUE_KEY, batches, build_pop, crossing_words, crossings_of, element_from_words, output_entries,
     refuse, register_bits)
 
 import mlir.ir as ir  # noqa: E402
 from ....support.passes import pass_name  # noqa: E402
 
 NAME = pass_name(__name__)
+SCATTER_UNROLL = 16
 
-FORBIDS = (GatherOp.OPERATION_NAME,)
+FORBIDS = (GatherOp.OPERATION_NAME, ScatterOp.OPERATION_NAME)
 
 MARKERS = FORBIDS
 
@@ -30,12 +38,20 @@ def run(module, *, subtarget, **_):
     cap = output_entries(subtarget) if groups else None
     for group in groups:
         _lower_gather(group, subtarget.vector_lanes, subtarget.vlen_bits, cap, queue)
+    for func in funcs(module):
+        for op in [o for o in walk(func.operation) if gathers_windows(o)]:
+            _lower_window_gather(op, subtarget.vector_lanes, subtarget.vlen_bits)
+        for op in [o for o in walk(func.operation) if o.name == ScatterOp.OPERATION_NAME]:
+            if ir.MemRefType(op.operands[0].type).rank > 1:
+                _lower_window_scatter(func, op, subtarget.vector_lanes, subtarget.vlen_bits)
+            else:
+                _lower_scatter(func, op, subtarget.vector_lanes, subtarget.vlen_bits, output_entries(subtarget))
     return module
 
 
 def _gathers_in(module):
     return [o.operation for region in module.operation.regions for b in region.blocks
-            for o in walk_ops(b) if o.operation.name == "pytorchsim.gather"]
+            for o in walk_ops(b) if o.operation.name == "pytorchsim.gather" and not gathers_windows(o)]
 
 
 def _gather_groups(module):
@@ -183,15 +199,14 @@ def _lower_gather(group, lanes, vlen, cap, queue=None):
                 v = transfer_read(wide, src_bank, [const_index(0), const_index(at)], zero_of(elt), True)
                 for h in range(crossings_of(bits)[0]):
                     XluPushOp(crossing_words(bitcast(v, word_vector(wide)) if v.type != word_vector(wide)
-                                             else v, bits)[h], rvl, "permute")
+                                             else v, bits)[h], rvl, "permute", last=True)
 
         def pop(at, n):
-            rvl = const(i64, a64(n))
             for _src_bank, dst_bank, elt in members:
                 bits, wide = elem_bits(elt), ir.VectorType.get([n], elt)
                 wide_w = word_vector(wide)
                 for h in range(crossings_of(bits)[0]):
-                    got = XluPopOp(crossing_vector(n, bits), rvl, "permute").result
+                    got = build_pop(n, bits, vlen, "permute")
                     there = None
                     if h:
                         there = transfer_read(wide, dst_bank, [const_index(0), const_index(at)], zero_of(elt), True)
@@ -213,30 +228,28 @@ def _lower_gather(group, lanes, vlen, cap, queue=None):
                 for k in batch:
                     pop(*groups[k])
     if consumer is not None:
-        _pop_in_consumer(group, consumer)
+        _pop_in_consumer(group, consumer, vlen)
     for g in group:
         g.erase()
     return True
 
 
-def _pop_in_consumer(group, consumer):
+def _pop_in_consumer(group, consumer, vlen):
     """Each trip of the consumer loop pops its rows of every destination, in the order they were
     pushed, and reads them from the pop; they reach the destination too unless the loop stores
     its own over them."""
-    from mlir.dialects import affine, arith
+    from mlir.dialects import affine
     loop, loads, stored, n, ivs = consumer
-    i64 = ir.IntegerType.get_signless(64)
     body = loop.regions[0].blocks[0]
     popped = []
     with ir.InsertionPoint(list(body.operations)[0]), loop.location:
-        rvl = arith.ConstantOp(i64, a64(n)).result
         for g in group:
             elt = ir.MemRefType(g.operands[0].type).element_type
             bits, wide = elem_bits(elt), ir.VectorType.get([n], elt)
             wide_w = word_vector(wide)
             got = None
             for h in range(crossings_of(bits)[0]):
-                word = XluPopOp(crossing_vector(n, bits), rvl, "permute").result
+                word = build_pop(n, bits, vlen, "permute")
                 got = element_from_words(word, h, bits, wide_w, got)
             popped.append(bitcast(got, wide) if got.type != wide else got)
         for k, (g, got) in enumerate(zip(group, popped)):
@@ -246,3 +259,264 @@ def _pop_in_consumer(group, consumer):
         for o in loads[k]:
             o.results[0].replace_all_uses_with(got)
             o.erase()
+
+
+def _lower_scatter(func, op, lanes, vlen, cap):
+    """A scatter an element at a time, in order, as the v6e's XLA emits it: a value crosses to every lane, the register
+    of rows its index falls in is loaded, the lane and row it names takes the value, and the register is stored
+    (_build_private_scatter). The loop is unrolled by SCATTER_UNROLL, as XLA's is, whose crossings are pushed first, each
+    a tile of its own: its pop takes all of it."""
+    from mlir.dialects import arith, memref, vector
+    src, index, init = op.operands
+    elt = ir.MemRefType(src.type).element_type
+    bits, i32, i64 = elem_bits(elt), ir.IntegerType.get_signless(32), ir.IntegerType.get_signless(64)
+    words, why = crossings_of(bits)
+    if not words:
+        return refuse("scatter", op, why)
+    count, depth = (get_rows_per_lane(v, lanes) for v in (src, init))
+    used = min(lanes, ir.MemRefType(src.type).shape[0])
+    rows = min(vlen // 32, depth)
+    ahead = min(SCATTER_UNROLL, used, cap // (rows * words))
+    vec, ivec = ir.VectorType.get([rows], elt), ir.VectorType.get([rows], i32)
+    splat = lambda t, v: vector.BroadcastOp(t, v).result
+    cst = lambda v: arith.ConstantOp(i32, v).result
+    with ir.InsertionPoint(op), op.location:
+        src_bank, init_bank, zero = bank_view(src, lanes), bank_view(init, lanes), const_index(0)
+        rvl = arith.ConstantOp(i64, a64(rows)).result
+        steps = arith.MulIOp(build_step(rows, i32, vlen), splat(ivec, cst(lanes))).result
+        own = arith.AddIOp(steps, arith.TruncIOp(ivec, lane_number(rvl, rows)).result).result
+        chunk = min(vlen // 32, count)
+        numbers = build_a_scratchpad_alloc(func, [1, used * chunk], i32)
+        copies = bank_view(build_a_scratchpad_alloc(func, [1, ahead * rows], elt), lanes)
+        table, flags = (build_a_scratchpad_alloc(func, [1, ahead + 1], i32) for _ in range(2))
+        turn, at_chunk = build_serial_loop(ir.InsertionPoint(op), count // chunk)
+    with at_chunk, op.location:
+        first = arith.MulIOp(turn, const_index(chunk)).result
+        _build_scalar_indices(index, numbers, first, chunk, used, lanes, vlen, cap)
+        k, at_row = build_serial_loop(ir.InsertionPoint.current, chunk)
+    with at_row, op.location:
+        one = ir.VectorType.get([1], elt)
+        mine = transfer_read(one, src_bank, [zero, arith.AddIOp(first, k).result], zero_of(elt), True)
+        wide = splat(vec, mine)
+        crossing = crossing_words(bitcast(wide, word_vector(vec)) if vec != word_vector(vec) else wide, bits)
+        block, at_block = build_serial_loop(ir.InsertionPoint.current, used // ahead)
+    with at_block, op.location:
+        base = arith.MulIOp(block, const_index(ahead)).result
+        for i in range(ahead):
+            _set_source_lane(arith.AddIOp(base, const_index(i)).result)
+            for word in crossing:
+                XluPushOp(word, rvl, "permute", last=True)
+
+        def pop():
+            got = None
+            for h in range(words):
+                got = element_from_words(build_pop(rows, bits, vlen, "permute"), h, bits, word_vector(vec), got)
+            return bitcast(got, vec) if got.type != vec else got
+        first = arith.AddIOp(arith.MulIOp(base, const_index(chunk)).result, k).result
+
+        def place(i):
+            return memref.LoadOp(numbers, [zero, arith.AddIOp(first, const_index(i * chunk)).result]).result
+        _build_private_scatter(place, ahead, pop, own, init_bank, copies, table, flags, vec, lanes, depth, vlen)
+    op.erase()
+
+
+def _lower_window_gather(op, lanes, vlen):
+    """A gather of windows spread over the lanes, SCATTER_UNROLL a trip: each lane's rows of a window copied from where
+    the index says, in runs of one step where the source is a view of a slot. No element leaves its lane."""
+    from mlir.dialects import arith, memref
+    src, index, init = op.operands
+    elt, count = ir.MemRefType(src.type).element_type, ir.MemRefType(index.type).shape[-1]
+    rows, n = get_rows_per_lane(init, lanes) // count, min(SCATTER_UNROLL, count)
+    window_step, step, runs = _get_window_runs(op)
+    run = rows // len(runs)
+    part = min(run, vlen // elem_bits(elt))
+    vec, at = ir.VectorType.get([part], elt), lambda w, step, r: arith.AddIOp(
+        arith.MulIOp(w, const_index(step)).result, r).result
+    with ir.InsertionPoint(op), op.location:
+        (src, base), init, zero = bank_and_base(src, lanes), bank_view(init, lanes), const_index(0)
+        turn, at_turn = build_trip_loop(ir.InsertionPoint(op), count // n)
+    with at_turn, op.location:
+        first = arith.MulIOp(turn, const_index(n)).result
+        for i in range(n):
+            window = arith.AddIOp(first, const_index(i)).result
+            place = memref.LoadOp(index, [zero, window]).result
+            place = arith.IndexCastOp(ir.IndexType.get(), place).result
+            place = at(place, window_step, zero if base is None else base)
+            for r in range(0, rows, part):
+                row = [zero, arith.AddIOp(place, const_index(runs[r // run] + r % run * step)).result]
+                got = transfer_read(vec, src, row, zero_of(elt), True) if step == 1 \
+                    else StridedLoadOp(vec, src, row, step, part).result
+                transfer_write(got, init, [zero, at(window, rows, const_index(r))], True)
+    op.erase()
+
+
+def _get_window_runs(op):
+    """Of the source of `op`, a gather of windows: how far apart in a lane two windows are, two rows of a run, and
+    where each run of a window starts."""
+    src, axis = ir.MemRefType(op.operands[0].type), ir.IntegerAttr(op.attributes["axis"]).value
+    strides, _ = src.get_strides_and_offset()
+    inner = [(strides[k], n) for k, n in enumerate(src.shape) if k not in (0, axis) and n != 1] or [(1, 1)]
+    step, run = inner.pop()
+    while inner and inner[-1][0] == step * run:
+        run *= inner.pop()[1]
+    starts = [0]
+    for stride, n in inner:
+        starts = [start + k * stride for start in starts for k in range(n)]
+    return strides[axis], step, starts
+
+
+def _lower_window_scatter(func, op, lanes, vlen):
+    """A scatter of windows spread over the lanes, SCATTER_UNROLL a trip, as the v6e's XLA emits it: the windows go to a
+    buffer beside, each then to a copy of its own while a later one of the same place marks the earlier replaced, and
+    the copies back to their places (_build_copy_back). No element leaves its lane."""
+    from mlir.dialects import arith, memref
+    src, index, init = op.operands
+    elt, count = ir.MemRefType(src.type).element_type, ir.MemRefType(index.type).shape[-1]
+    rows, depth = get_rows_per_lane(src, lanes) // count, get_rows_per_lane(init, lanes)
+    n, part = min(SCATTER_UNROLL, count), min(rows, vlen // elem_bits(elt))
+    i32 = ir.IntegerType.get_signless(32)
+    vec, cst = ir.VectorType.get([part], elt), lambda v: arith.ConstantOp(i32, v).result
+
+    def move(source, begin, dest, to):
+        for r in range(0, rows, part):
+            here, there = ([zero, arith.AddIOp(v, const_index(r)).result] for v in (begin, to))
+            transfer_write(transfer_read(vec, source, here, zero_of(elt), True), dest, there, True)
+    with ir.InsertionPoint(op), op.location:
+        src, init, zero = bank_view(src, lanes), bank_view(init, lanes), const_index(0)
+        staged, copies = (bank_view(build_a_scratchpad_alloc(func, [1, n * rows], elt), lanes) for _ in range(2))
+        flags = build_a_scratchpad_alloc(func, [1, n + 1], i32)
+        turn, at_turn = build_serial_loop(ir.InsertionPoint(op), count // n)
+    with at_turn, op.location:
+        first = arith.MulIOp(turn, const_index(n)).result
+        for i in range(n):
+            move(src, arith.MulIOp(arith.AddIOp(first, const_index(i)).result, const_index(rows)).result,
+                 staged, const_index(i * rows))
+
+        def place(i):
+            p = memref.LoadOp(index, [zero, arith.AddIOp(first, const_index(i)).result]).result
+            return arith.TruncIOp(i32, p).result if elem_bits(p.type) > 32 else p
+        places = [place(i) for i in range(n)]
+        inside = [arith.CmpIOp(arith.CmpIPredicate.ult, p, cst(depth // rows)).result for p in places]
+        for i, last in enumerate(_build_last_writers(places, inside, flags)):
+            memref.StoreOp(cst(1), flags, [zero, last])
+            move(staged, const_index(i * rows), copies, const_index(i * rows))
+        _build_copy_back(copies, init, place, n, depth // rows, lambda p: arith.MulIOp(p, cst(rows)).result, flags, rows,
+                         depth, vlen)
+    op.erase()
+
+
+def _build_private_scatter(place, n, pop, own, init, copies, table, flags, vec, lanes, depth, vlen):
+    """One trip of XLA's unrolled scatter: element i writes its register of `init` to its own copy, from the copy of
+    the last earlier element of that register (`table` holds where) or from `init`, and `flags` that copy as replaced.
+    Each copy then goes back to `init` (_build_copy_back)."""
+    from mlir.dialects import arith, memref, vector
+    i32, index, elt = ir.IntegerType.get_signless(32), ir.IndexType.get(), vec.element_type
+    rows, zero, places = vec.shape[0], const_index(0), [place(i) for i in range(n)]
+    cst = lambda v: arith.ConstantOp(i32, v).result
+    as_index = lambda v: arith.IndexCastOp(index, v).result
+    same = lambda a, b: arith.CmpIOp(arith.CmpIPredicate.eq, a, b).result
+    size, ivec = depth * lanes, own.type
+    inside = [arith.CmpIOp(arith.CmpIPredicate.ult, p, cst(size)).result for p in places]
+    group = [arith.AndIOp(arith.ShRUIOp(p, cst(lanes.bit_length() - 1)).result, cst(-rows)).result for p in places]
+    row = [arith.AndIOp(g, cst(depth - rows)).result for g in group]
+    memref.StoreOp(cst(0), table, [zero, zero])
+    for i, last in enumerate(_build_last_writers(group, inside, flags)):
+        fresh = same(last, zero)
+        at = memref.LoadOp(table, [zero, last]).result
+        memref.StoreOp(cst(i * rows), table, [zero, const_index(i + 1)])
+        memref.StoreOp(cst(1), flags, [zero, last])
+        there, copied = (transfer_read(vec, view, [zero, as_index(start)], zero_of(elt), True)
+                         for view, start in ((init, row[i]), (copies, at)))
+        fresh = vector.BroadcastOp(ir.VectorType.get([rows], ir.IntegerType.get_signless(1)), fresh).result
+        old = arith.SelectOp(fresh, there, copied).result
+        within = arith.SubIOp(places[i], arith.MulIOp(row[i], cst(lanes)).result).result
+        named = same(own, vector.BroadcastOp(ivec, within).result)
+        transfer_write(arith.SelectOp(named, pop(), old).result, copies, [zero, const_index(i * rows)], True)
+    _build_copy_back(copies, init, place, n, size, lambda p: arith.AndIOp(
+        arith.ShRUIOp(p, cst(lanes.bit_length() - 1)).result, cst(-rows)).result, flags, rows, depth, vlen)
+
+
+def _build_last_writers(places, inside, flags):
+    """For each of `places`, one more than the number of the last earlier one that is the same and `inside`, 0 where
+    there is none: the exponent of a float whose bits say which are, as this machine selects by a branch. `flags`,
+    cleared."""
+    from mlir.dialects import arith, memref
+    i32, f32 = ir.IntegerType.get_signless(32), ir.F32Type.get()
+    cst = lambda v: arith.ConstantOp(i32, v).result
+    bit = lambda which, at: arith.ShLIOp(arith.ExtUIOp(i32, which).result, cst(at)).result
+    valid = one = cst(1)
+    for i, there in enumerate(inside[:-1]):
+        valid = arith.OrIOp(valid, bit(there, i + 1)).result
+    last = [const_index(0)]
+    for i, place in enumerate(places[1:], 1):
+        found = one
+        for e in range(i):
+            again = arith.CmpIOp(arith.CmpIPredicate.eq, place, places[e]).result
+            found = arith.OrIOp(found, bit(again, e + 1)).result
+        number = arith.SIToFPOp(f32, arith.AndIOp(found, valid).result).result
+        exponent = arith.ShRUIOp(arith.BitcastOp(i32, number).result, cst(23)).result
+        last.append(arith.IndexCastOp(ir.IndexType.get(), arith.SubIOp(exponent, cst(127)).result).result)
+    for i in range(1, len(places) + 1):
+        memref.StoreOp(cst(0), flags, [const_index(0), const_index(i)])
+    return last
+
+
+def _build_copy_back(copies, init, place, n, count, row_of, flags, rows, depth, vlen):
+    """Each of the `n` `copies`, `rows` rows apiece, stored where `row_of` puts its `place` of `count`, as XLA writes a
+    copy whose length only the run knows: a loop over the registers left past its start, which is `depth`, so none, if
+    the place is outside or its flag (`flags`, from 1) is set. A 64-bit element is two arrays there, a copy each."""
+    from mlir.dialects import arith, memref, scf
+    i32, index, elt = ir.IntegerType.get_signless(32), ir.IndexType.get(), ir.MemRefType(copies.type).element_type
+    step, zero = min(rows, vlen // elem_bits(elt)), const_index(0)
+    part, cst = ir.VectorType.get([step], elt), lambda v: arith.ConstantOp(i32, v).result
+    piece = max(step, rows // max(1, elem_bits(elt) // 32))
+    for i in range(n):
+        for begin in range(0, rows, piece):
+            replaced, at = memref.LoadOp(flags, [zero, const_index(i + 1)]).result, place(i)
+            within = arith.AndIOp(at, cst(count - 1)).result
+            outside = arith.ExtUIOp(i32, arith.CmpIOp(arith.CmpIPredicate.ne, at, within).result).result
+            gone = arith.CmpIOp(arith.CmpIPredicate.ne, arith.OrIOp(replaced, outside).result, cst(0)).result
+            start = arith.SelectOp(gone, cst(depth), row_of(within)).result
+            left = arith.MinSIOp(arith.SubIOp(cst(depth), start).result, cst(piece)).result
+            to = arith.AddIOp(arith.IndexCastOp(index, start).result, const_index(begin)).result
+            loop = scf.ForOp(zero, arith.IndexCastOp(index, left).result, const_index(step))
+            loop.operation.attributes[TILE_LOOP] = ir.UnitAttr.get()
+            with ir.InsertionPoint(loop.body):
+                here, there = (arith.AddIOp(v, loop.induction_variable).result
+                               for v in (const_index(i * rows + begin), to))
+                copy = transfer_read(part, copies, [zero, here], zero_of(elt), True)
+                transfer_write(copy, init, [zero, there], True)
+                scf.YieldOp([])
+
+
+def _set_source_lane(lane):
+    """Every lane reads lane `lane` in the permutes pushed next."""
+    from mlir.dialects import arith, vector
+    i32, i64 = ir.IntegerType.get_signless(32), ir.IntegerType.get_signless(64)
+    XluSetPatternOp(vector.BroadcastOp(ir.VectorType.get([1], i32), arith.IndexCastOp(i32, lane).result).result,
+                    arith.ConstantOp(i64, a64(1)).result)
+
+
+def _build_scalar_indices(index, numbers, first, chunk, used, lanes, vlen, cap):
+    """Rows `first` .. `first` + `chunk` of `index` copied to every lane's `numbers`, lane l's from element l * `chunk`:
+    this machine has no scalar memory, so a scalar load reads what lane 0 holds; the v6e moves them there by DMA."""
+    from mlir.dialects import arith
+    ielt, i32 = ir.MemRefType(index.type).element_type, ir.IntegerType.get_signless(32)
+    i64, zero = ir.IntegerType.get_signless(64), const_index(0)
+    narrow = ir.VectorType.get([chunk], i32)
+    v = transfer_read(ir.VectorType.get([chunk], ielt), bank_view(index, lanes), [zero, first], zero_of(ielt), True)
+    if ielt != i32:
+        v = (arith.TruncIOp if elem_bits(ielt) > 32 else arith.ExtSIOp)(narrow, v).result
+    ahead = min(SCATTER_UNROLL, used, cap // chunk)
+    block, at_block = build_trip_loop(ir.InsertionPoint.current, used // ahead)
+    with at_block:
+        base = arith.MulIOp(block, const_index(ahead)).result
+        j, at_push = build_trip_loop(ir.InsertionPoint.current, ahead)
+        with at_push:
+            _set_source_lane(arith.AddIOp(base, j).result)
+            XluPushOp(v, arith.ConstantOp(i64, a64(chunk)).result, "permute", last=True)
+        j, at_pop = build_trip_loop(ir.InsertionPoint.current, ahead)
+        with at_pop:
+            lane = arith.AddIOp(base, j).result
+            transfer_write(build_pop(chunk, 32, vlen, "permute"), numbers,
+                           [zero, arith.MulIOp(lane, const_index(chunk)).result], True)
