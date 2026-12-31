@@ -53,12 +53,23 @@ def run(module, grid=(), **_opts):
     from mlir.ir import Location
     lanes = lanes_of_module(module)
     for func in funcs(module):
+        _fill_each_tile(func)
         _Live(func, grid, lanes).fit()
         with Location.unknown():
             fuse_producers_into_reductions(module, func.operation, trimmed=True)
             if any(o.name == _TRANSFER and is_scratchpad_access(o) for o in walk(func.operation)):
                 _Live(func, grid, lanes, exact=True).drop_unread_bounds(argument_slots(module))
     return module
+
+
+def _fill_each_tile(func):
+    """A linalg.fill several ops write on into, each in place, once for each: they are different tiles, as bufferize
+    allocates them, and each is cut to its own readers."""
+    from mlir.ir import InsertionPoint
+    for o in [o for o in walk(func.operation) if o.name == "linalg.fill" and len(o.results)]:
+        into = [(op_of(u.owner), u.operand_number) for u in o.results[0].uses]
+        for user, k in [(user, k) for user, k in into if _carries(user, k)][1:]:
+            user.operands[k] = o.clone(InsertionPoint.after(o)).results[0]
 
 
 class _Live:
