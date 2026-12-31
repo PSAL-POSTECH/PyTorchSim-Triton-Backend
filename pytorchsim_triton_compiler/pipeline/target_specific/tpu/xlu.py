@@ -2,6 +2,8 @@
 a correspondence, and the push/pop rows it moves at the widths it takes (XLU_WIDTHS); no SLOT, so not a
 pass."""
 
+from dataclasses import dataclass
+
 from ....contract import machine
 from ....support.bank_layout import is_uniform_shape, need_per_lane
 from ....support.layout_convert import fold_onto_lanes
@@ -82,9 +84,29 @@ XLU_TRANSPOSE, XLU_GATHER, XLU_SHUFFLE, XLU_PERMUTE = "transpose", "gather", "sh
 XLU_MODES = (XLU_TRANSPOSE, XLU_GATHER, XLU_SHUFFLE, XLU_PERMUTE)
 
 
+@dataclass(frozen=True)
+class RunsOfRows:
+    """The rows a crossing pushes, `run` of them `step` apart and then the next run, `apart` from the last one's start:
+    those of a dimension computed in parts, which lie together a part after another."""
+    step: int
+    run: int
+    apart: int
+
+
+def _step_of(rows):
+    """What takes `rows`, a list, from the first on: a step, or the RunsOfRows they are; None where neither."""
+    steps = [b - a for a, b in zip(rows, rows[1:])] or [1]
+    run = next((k for k, step in enumerate(steps, 1) if step != steps[0]), len(rows))
+    if run == len(rows):
+        return steps[0]
+    of = RunsOfRows(steps[0], run, rows[run] - rows[0])
+    return of if not len(rows) % run and run > 1 and rows == [
+        rows[0] + k // run * of.apart + k % run * of.step for k in range(len(rows))] else None
+
+
 def crossing_passes(pairs, lanes, deep, n_lane):
-    """One crossing each, as `(source row, its step, destination row, its step, rows in, rows out)`,
-    or None wherever a pass's rows are not a RUN AT ONE STEP."""
+    """One crossing each, as `(source row, its step, destination row, its step, rows in, rows out)`, a source's step a
+    RunsOfRows where one does not take its rows, or None where none does."""
     if pairs is None:
         return None
     from ....support.layout_convert import PairTable
@@ -106,8 +128,8 @@ def crossing_passes(pairs, lanes, deep, n_lane):
     out = []
     for k in range(deep // rows):
         take = [sorted(by_lane[j])[k] for j in range(rows)]
-        step = {take[i + 1] - take[i] for i in range(rows - 1)} or {1}
-        if len(step) != 1:
+        step = _step_of(take)
+        if step is None:
             return None
         at = {}
         for l in range(lanes):
@@ -123,7 +145,7 @@ def crossing_passes(pairs, lanes, deep, n_lane):
             for l in range(lanes):
                 if where.get((l, sd)) != (j, at[0] + d_step * l):
                     return None
-        out.append((take[0], step.pop(), at[0], d_step, rows, lanes))
+        out.append((take[0], step, at[0], d_step, rows, lanes))
     return out
 
 def _one_lane_per_source_row(pairs):
@@ -649,17 +671,20 @@ def write_rows(v, bank, at, step, mask=None):
 
 
 def build_push_rows(bank, at, step, rows, in_ty, word_ty, rvl, h, bits, emit, pad):
-    """`rows` rows of `bank` from row `at`, `step` apart, pushed `in_ty` at a time as `word_ty`, of `bits` an element:
-    word `h`, each by `emit(word, rvl, whether it is the last)`."""
-    nr = in_ty.shape[0]
+    """`rows` rows of `bank` from row `at`, `step` apart or RunsOfRows, pushed `in_ty` at a time as `word_ty`, of `bits`
+    an element: word `h`, each by `emit(word, rvl, whether it is the last)`."""
+    nr, runs = in_ty.shape[0], step if isinstance(step, RunsOfRows) else RunsOfRows(step, rows, 0)
+
+    def each(n, at, apart, body, last):
+        if n > 1:
+            build_row_loop(n - 1, lambda i: body(row_at(at, i, apart), False))
+        body(_past(at, (n - 1) * apart), last)
 
     def push(row, last):
-        v = read_rows(bank, row, step, in_ty, pad)
+        v = read_rows(bank, row, runs.step, in_ty, pad)
         emit(crossing_words(as_type(v, word_ty), bits)[h], rvl, last)
-    more = rows // nr - 1
-    if more:
-        build_row_loop(more, lambda i: push(row_at(at, i, nr * step), False))
-    push(_past(at, more * nr * step), True)
+    each(rows // runs.run, at, runs.apart,
+         lambda row, last: each(runs.run // nr, row, nr * runs.step, push, last), True)
 
 
 def select_lanes(mask, v, others):

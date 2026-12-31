@@ -20,8 +20,8 @@ from ....support.vcix import bitcast, i64 as a64, word_vector
 from .lower_in_bank import lower_in_bank
 from .units import lane_number
 from .xlu import (
-    OUTPUT_KEY, QUEUE_KEY, UNITS_KEY, XLU_GATHER, XLU_PATTERN, XLU_PERMUTE, XLU_SHUFFLE, as_type, build_lanes,
-    build_lane_mask, build_pop, build_pop_rows, build_push_rows, build_row_loop, build_tiles,
+    OUTPUT_KEY, QUEUE_KEY, UNITS_KEY, RunsOfRows, XLU_GATHER, XLU_PATTERN, XLU_PERMUTE, XLU_SHUFFLE, as_type,
+    build_lanes, build_lane_mask, build_pop, build_pop_rows, build_push_rows, build_row_loop, build_tiles,
     crossing_width, crossing_words, element_from_words, MAPPED, crossings_of, exchanges_ahead, lane_runs, loop_period,
     output_entries, permute_runs, refuse, register_bits, round_rows, row_at, select_lanes,
     shuffle_tiles, shuffle_words)
@@ -753,7 +753,8 @@ def _build_exchanges(move, mode, passes, lanes, vlen, units, ahead):
         for run in runs:
             _, s_step, _, d_step, rows, wide = run[0]
             tiles, tiles_per_iteration = _get_tiles(move, run, producer, consumer, units)
-            in_ty = group(rows, rows if shuffles else producer and producer.width)
+            in_ty = group(s_step.run if isinstance(s_step, RunsOfRows) else rows,
+                          rows if shuffles else producer and producer.width)
             words = shuffle_words(rows, elt, vlen) if shuffles else rows
             crossed = bits * rows // words
 

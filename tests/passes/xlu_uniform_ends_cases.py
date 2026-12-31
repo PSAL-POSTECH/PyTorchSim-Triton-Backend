@@ -17,7 +17,7 @@ from mlir.dialects import linalg, tensor, vector  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_convert_layout  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu.xlu import (  # noqa: E402
-    XLU_TRANSPOSE, plan_of, shuffle_tiles, shuffle_words)
+    RunsOfRows, XLU_TRANSPOSE, plan_of, shuffle_tiles, shuffle_words)
 from pytorchsim_triton_compiler.contract import machine  # noqa: E402
 from pytorchsim_triton_compiler.support.ir_utils import indexing_maps, walk  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_independent import materialize_layouts  # noqa: E402
@@ -64,6 +64,12 @@ def a_column_into_a_uniform_row_is_no_crossing():
   "pytorchsim.convert_layout"(%c, %u) <{{dst_perm = array<i64: 0, 1>, src_perm = array<i64: 0>}}>
       : (memref<16xf32, 1>, {U}) -> ()""")
     assert [(k, len(r)) for k, r in moves] == [("shuffle", 1)], moves
+
+
+def rows_computed_in_parts_cross_at_once():
+    pairs = [((c, p * 8 + q), (q * 16 + p, c)) for p in range(16) for q in range(8) for c in range(LANES)]
+    assert plan_of(XLU_TRANSPOSE, pairs, [LANES, 16, 8], [LANES, LANES], LANES, False, LANES) == [
+        (0, RunsOfRows(8, 16, 1), 0, 1, LANES, LANES)]
 
 
 def a_row_picked_into_a_uniform_buffer_is_one_lane_sent_to_every_lane():
@@ -227,6 +233,7 @@ def a_gather_into_a_uniform_row_is_one_lane_round():
 
 
 CASES = [a_column_into_a_uniform_row_is_no_crossing,
+         rows_computed_in_parts_cross_at_once,
          a_row_picked_into_a_uniform_buffer_is_one_lane_sent_to_every_lane,
          a_broadcast_of_a_uniform_row_is_copied_in_lane,
          a_fold_result_also_stored_is_copied_in_lane,
