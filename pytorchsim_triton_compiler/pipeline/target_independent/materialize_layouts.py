@@ -15,6 +15,7 @@ from ...support.ir_utils import (
     FOR_ARGS, FOR_INITS, funcs, get_condition_forwarded, indexing_maps, int_array, is_reshape_shape,
     iterator_types, name_of, op_of, operand_segments, parallel_iterator, producer, reassoc_groups, set_indexing_maps,
     unread_destinations, walk, writes_through_this_operand)
+from ...support.layout_convert import kind_of
 from ...support.linear_layout import (
     compose_reshape, basis_bounds, drop_dims, get_bases, lanes_on_one_dim, physical_perm, spell)
 
@@ -65,48 +66,84 @@ def run(module, **_):
     return module
 
 
-# What a load of whole tiles from fixed strides states: no bound, index, wrap or subview of an axis.
-kOneForm = {"async", "direction", "dram_arg", "dram_strides", "operandSegmentSizes"}
+# What a load of whole tiles from fixed strides states: no index, wrap or subview of an axis; its bounds are looked at.
+kOneForm = {"async", "bounded_dims", "direction", "dram_arg", "dram_strides", "operandSegmentSizes", "pad"}
+kBounds = 6         # the operand segment of a transfer's bounds
 
 
 def _load_repeats_once(module):
-    """A load that repeats its elements along a depth dim, every reader of which is a generic that another of its tiles
-    bounds along that dim, loads them once, and the readers repeat them."""
+    """A load that repeats its elements along depth dims it does not bound, every reader of which is a generic that
+    another of its tiles bounds along those dims, loads them once, and the readers repeat them; a layout change on the
+    way moves them once."""
     from mlir.dialects import tensor
-    from mlir.ir import AffineConstantExpr, AffineMap, ArrayAttr, InsertionPoint, IntegerAttr, RankedTensorType
-    from .fuse_elementwise_ops import _are_dims_bounded
+    from mlir.ir import ArrayAttr, InsertionPoint, IntegerAttr, RankedTensorType
     transfer = pytorchsim.TransferOp.OPERATION_NAME
     for load in [o for f in funcs(module) for o in walk(f.operation) if name_of(o) == transfer]:
-        if (len(load.results) != 1 or not pytorchsim.is_load(load.opview) or any(operand_segments(load)[5:])
+        if (len(load.results) != 1 or not pytorchsim.is_load(load.opview)
+                or any(n for k, n in enumerate(operand_segments(load)) if k >= 5 and k != kBounds)
                 or set(dict(load.attributes.items())) - kOneForm or name_of(producer(load.operands[2])) not in kFresh):
             continue
         ty = RankedTensorType(load.results[0].type)
         strides = [IntegerAttr(a).value for a in ArrayAttr(load.attributes["dram_strides"])]
         repeated = {d for d in range(1, ty.rank) if strides[d] == 0 and ty.shape[d] > 1}
-        uses = [(op_of(u.owner), u.operand_number) for u in load.results[0].uses]
-        if not repeated or not uses:
+        if "bounded_dims" in load.attributes:
+            repeated -= {IntegerAttr(a).value for a in ArrayAttr(load.attributes["bounded_dims"])}
+        moves, reads = [], []
+        if not repeated or not len(list(load.results[0].uses)) or not _find_readers(
+                load.results[0], repeated, moves, reads):
             continue
-        reads = []
-        for user, k in uses:
-            if name_of(user) != "linalg.generic" or k >= operand_segments(user)[0]:
-                break
+        for op, at, axes in [(load, 2, repeated)] + moves:
+            ty = RankedTensorType(op.results[0].type)
+            narrow = [1 if d in axes else n for d, n in enumerate(ty.shape)]
+            if at is not None:
+                with InsertionPoint(op):
+                    op.operands[at] = tensor.EmptyOp(narrow, ty.element_type).result
+            op.results[0].set_type(RankedTensorType.get(narrow, ty.element_type))
+        for user, k, axes in reads:
+            _read_at_zero(user, k, axes)
+    _erase_unused(module)
+
+
+def _find_readers(v, repeated, moves, reads):
+    """Whether every reader of `v`, a tile alike along its dims `repeated`, may take one element of them: a generic
+    another of whose tiles bounds them, added to `reads`, or a layout change or a collapse of dims, added to `moves`
+    as (op, its destination operand, the dims of its result), whose own readers may."""
+    from .fuse_elementwise_ops import _are_dims_bounded
+    for user, k in [(op_of(u.owner), u.operand_number) for u in v.uses]:
+        name = name_of(user)
+        if name == "linalg.generic" and k < operand_segments(user)[0]:
             maps = indexing_maps(user)
             dims = _get_map_dims(maps[k])
             walked = dims and [dims[d] for d in repeated if dims[d] is not None]
             if not dims or not _are_dims_bounded(maps[:k] + maps[k + 1:], walked):
-                break
-            reads.append((user, k, maps))
+                return False
+            reads.append((user, k, repeated))
+            continue
+        if name == "pytorchsim.convert_layout" and k == 0 and kind_of(user) == "relayout" \
+                and name_of(producer(user.operands[1])) in kFresh:
+            src, dst = (list(int_array(user.attributes[n])) for n in ("src_perm", "dst_perm"))
+            axes, at = {dst.index(src[d]) for d in repeated}, 1
+        elif name == "tensor.collapse_shape":
+            groups, shape = reassoc_groups(user), list(v.type.shape)
+            axes, at = {g for g, ds in enumerate(groups) if repeated & set(ds)}, None
+            if any(shape[d] != 1 and d not in repeated for g in axes for d in groups[g]):
+                return False
         else:
-            narrow = RankedTensorType.get([1 if d in repeated else n for d, n in enumerate(ty.shape)], ty.element_type)
-            with InsertionPoint(load):
-                load.operands[2] = tensor.EmptyOp(list(narrow.shape), ty.element_type).result
-            load.results[0].set_type(narrow)
-            for user, k, maps in reads:
-                m = maps[k]
-                maps[k] = AffineMap.get(m.n_dims, m.n_symbols, [AffineConstantExpr.get(0) if d in repeated else e
-                                                                for d, e in enumerate(m.results)])
-                set_indexing_maps(user, maps)
-    _erase_unused(module)
+            return False
+        moves.append((user, at, axes))
+        if not _find_readers(user.results[0], axes, moves, reads):
+            return False
+    return True
+
+
+def _read_at_zero(user, k, axes):
+    """The generic `user` reads its operand `k` at 0 along `axes`."""
+    from mlir.ir import AffineConstantExpr, AffineMap
+    maps = indexing_maps(user)
+    m = maps[k]
+    maps[k] = AffineMap.get(m.n_dims, m.n_symbols, [AffineConstantExpr.get(0) if d in axes else e
+                                                    for d, e in enumerate(m.results)])
+    set_indexing_maps(user, maps)
 
 
 def _lane_major(bases, shape):

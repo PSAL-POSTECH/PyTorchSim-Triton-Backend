@@ -209,10 +209,11 @@ class _Access:
 
     def _load_a_repeated_row_once(self):
         """Makes the tile of a load one row of each axis that steps no element, as an axis the tensor is broadcast along
-        has, and repeats the rows into the tile it had, the pad past that axis's bounds."""
+        has, one that every lane holds where that is the lane axis, and repeats the rows into the tile it had, the pad past
+        that axis's bounds."""
         from mlir.dialects import memref
         from mlir.ir import InsertionPoint, MemRefType
-        again = [k for k, n in enumerate(self.shape) if k and n != 1 and self.steps[k] == 0] if self.load else []
+        again = [k for k, n in enumerate(self.shape) if n != 1 and self.steps[k] == 0] if self.load else []
         if not again:
             return
         if any(k in self.boxes for k in again):
