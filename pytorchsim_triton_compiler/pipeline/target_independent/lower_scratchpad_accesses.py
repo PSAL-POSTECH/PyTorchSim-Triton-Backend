@@ -37,15 +37,14 @@ def _lower(func, layouts, grid):
     known = Ranges(func, known=program_ids(func, grid)).known
     accesses = [_Access(o, layouts, known) for o in order
                 if o.name == TransferOp.OPERATION_NAME and is_scratchpad_access(o)]
-    crossing = [a for a in accesses if a.strides is None]
-    accesses = [a for a in accesses if a.strides is not None]
     stores = [a for a in accesses if not a.load]
     for a in stores:
-        a.writer = _direct_writer(a, accesses, at)
-        a.converted = a.writer is None
-        a.writer = a.writer or _converting_writer(a, accesses, at)
+        if a.strides is not None:
+            a.writer = _direct_writer(a, accesses, at)
+            a.converted = a.writer is None
+            a.writer = a.writer or _converting_writer(a, accesses, at)
     loads = [a for a in accesses if a.load]
-    views = [_reads_a_view(a, stores, at) for a in loads]
+    views = [a.strides is not None and _reads_a_view(a, stores, at) for a in loads]
     for a, reads_view in zip(loads, views):
         if reads_view:
             for s in stores:
@@ -54,19 +53,20 @@ def _lower(func, layouts, grid):
             _drop_buffer(a.tile, a.view)
             for o, ty in reshapes:
                 o.results[0].set_type(ty)
+        elif a.strides is None:
+            _convert_across_lanes(a, func, known)
         else:
             _copy(a)
         a.op.erase()
     for a in stores:
-        if a.writer is None:
+        if a.strides is None:
+            _convert_across_lanes(a, func, known)
+        elif a.writer is None:
             _copy(a)
         elif a.converted:
             _convert_into_the_slot(a)
         else:
             _write_the_slot(a)
-        a.op.erase()
-    for a in crossing:
-        _convert_across_lanes(a, func, known)
         a.op.erase()
 
 
