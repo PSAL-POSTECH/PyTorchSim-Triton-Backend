@@ -101,7 +101,8 @@ def run(module, *, subtarget, grid=(), **_):
        nothing is computed that nobody reads or that is known -- the lane tiles past the
        operands' data, a C known to be zero, a zero fill every later write covers -- and a value
        is used where it is made -- a fused dot's body at the last pops, a panel the unit still holds.
-    3. Each dot rewritten as a stream of its own; the fills step 2 found dead go.
+    3. Each run of dots that add into one C (_chains) rewritten as a stream of its own; the fills step 2 found dead
+       go.
     `grid` is the launch grid, which bounds the program ids a masked load's bounds are made of. An
     input and a pop are one register each."""
     from ....support.ir_utils import walk
@@ -109,25 +110,27 @@ def run(module, *, subtarget, grid=(), **_):
     queue_entries, delay = _stated(subtarget)
     shape = _shape(subtarget)
     _peel_first_trips(module)
-    dots = [o for o in walk(module.operation) if o.name in mm.MATMUL_OPS]
+    chains = _chains([o for o in walk(module.operation) if o.name in mm.MATMUL_OPS], vectorlane, grid)
     arrays = int(subtarget.cp.get(UNITS_KEY, 1))
-    facts = [_facts(o, dots[i - 1] if i else None, vectorlane, vlen, grid) for i, o in enumerate(dots)]
+    facts = [_facts(c, chains[i - 1] if i else None, vectorlane, vlen, grid) for i, c in enumerate(chains)]
     dead = mxu.dead_initializers([f.init for f in facts if f.init is not None])
-    dead += [nest for o, f in zip(dots, facts) for nest in _fills_past_live(o, f.live[1], vectorlane)]
+    dead += [nest for c, f in zip(chains, facts) if len(c) == 1
+             for nest in _fills_past_live(c[0], f.live[1], vectorlane)]
     units = []
-    zeroed = [o.operation for o, f in zip(dots, facts) if f.init is not None]
-    for o, f in zip(dots, facts):
-        _refuse_fp8_unstated(subtarget, o)
-        units.append(_prepare(o, vectorlane, vlen, queue_entries, f, shape.registers, arrays,
+    zeroed = [o.operation for c, f in zip(chains, facts) for o in (c if f.init is not None else c[1:])]
+    for c, f in zip(chains, facts):
+        _refuse_fp8_unstated(subtarget, c[-1])
+        units.append(_prepare(c, vectorlane, vlen, queue_entries, f, shape.registers, arrays,
                               bool(int(subtarget.cp.get(SINGLES_KEY, 0))), zeroed))
     held = None
-    for o, u, f in zip(dots, units, facts):
-        held = _build_dot(u, _walk_batch(u, ir.InsertionPoint(o.operation)), u.n_parts, u.k_parts, u.half or u.inputs,
+    for c, u, f in zip(chains, units, facts):
+        held = _build_dot(u, _walk_batch(u, ir.InsertionPoint(c[-1].operation)), u.n_parts, u.k_parts,
+                          u.half or u.inputs,
                           _lag(vectorlane, u.rows, queue_entries, delay, shape, u.half or u.inputs, u.pack),
                           held if f.follows else None)
         if u.batch > 1:
             held = None
-        _finish(o, u)
+        _finish(c, u)
     for nest in dead:
         nest.erase()
     return module
@@ -152,16 +155,64 @@ def _walk_batch(u, ip):
 _Facts = namedtuple("_Facts", "init live follows")
 
 
-def _facts(op, before, lanes, vlen, grid):
-    """_Facts of the dot `op`, `before` the matmul before it in program order, or None."""
+def _facts(chain, before, lanes, vlen, grid):
+    """_Facts of `chain`, `before` the one before it in program order, or None."""
+    n_live, k_live = _live(chain[-1], lanes, grid)
+    return _Facts(_zero_init(chain[0], lanes, vlen), (n_live, k_live * len(chain)),
+                  before is not None and len(before) == len(chain) == 1 and _follows(before[0], chain[0]))
+
+
+def _live(op, lanes, grid):
+    """_live_tiles of the dot `op` as far as its operands' data reach."""
     from ....support.indexing_maps import MATMUL_K, MATMUL_N, matmul_axis
     A, B = op.operands[0], op.operands[1]
     known = mxu.program_ids(op, grid)
     reach = (mxu.data_reach(op, A, matmul_axis(op, 0, MATMUL_K), known),
              mxu.data_reach(op, B, matmul_axis(op, 1, MATMUL_K), known),
              mxu.data_reach(op, B, matmul_axis(op, 1, MATMUL_N), known))
-    return _Facts(_zero_init(op, lanes, vlen), _live_tiles(op, lanes, reach, known),
-                  before is not None and _follows(before, op))
+    return _live_tiles(op, lanes, reach, known)
+
+
+def _chains(dots, lanes, grid):
+    """The dots as runs in order that each sum into one C (_adds_on): one stream over the K tiles of them all, whose
+    pops add up what a dot of their operands side by side would, with one wait for the unit instead of one a dot."""
+    out = []
+    for o in dots:
+        if out and _adds_on(out[-1], o, lanes, grid):
+            out[-1].append(o)
+        else:
+            out.append([o])
+    return out
+
+
+def _adds_on(chain, op, lanes, grid):
+    """Whether the dot `op` adds to the C the dots of `chain` leave, over K tiles all of which hold data, whole ones or
+    a short one alone, with operands of their sizes and formats that `op` writes none of, and nothing between the last
+    of them and `op` touches data."""
+    from ....dialect.pytorchsim import is_memory_effect_free
+    from ....support.buffer_users import Operand, buffer_root
+    from ....support.ir_utils import bounds_lives_only, writes_through_this_operand
+    before = chain[-1]
+    a, b = before.operation, op.operation
+    if a.block != b.block or a.operands[2] != b.operands[2] or a.name == FUSED_DOT_OP \
+            or any(mm.get_k_bound(o) is not None or array_kind(o) == "batch_matmul" for o in (before, op)):
+        return False
+    if mm.get_mnk(before) != mm.get_mnk(op) or _transposed_weights(before) != _transposed_weights(op) \
+            or [_operand(before, i) for i in (0, 1)] != [_operand(op, i) for i in (0, 1)]:
+        return False
+    _, N, K = mm.get_mnk(op)
+    read = {buffer_root(v) for o in (*chain, op) for v in list(o.operands)[:2]}
+    if K > lanes and K % lanes or any(
+            buffer_root(v) in read for k, v in enumerate(b.operands)
+            if isinstance(v.type, ir.MemRefType) and writes_through_this_operand(b, Operand(k))):
+        return False
+    if ir.MemRefType(b.operands[1].type).shape[0] > lanes and \
+            bank_strides(a.operands[1])[0] != bank_strides(b.operands[1])[0]:
+        return False        # the weights' lane rounds are walked by one pitch
+    ops = [o.operation for o in a.block.operations]
+    if not all(is_memory_effect_free(o) or bounds_lives_only(o) for o in ops[ops.index(a) + 1:ops.index(b)]):
+        return False
+    return all(_live(o, lanes, grid) == (-(-N // lanes), -(-K // lanes)) for o in (before, op))
 
 
 def _peel_first_trips(module):
@@ -422,12 +473,13 @@ def _batch_of(op, M, K, pack):
     return nb
 
 
-def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, singles=False, zeroed=()):
-    """The _Unit `op`'s stream is built from (_build_dot), an input and a pop `vlen` bits wide in a lane.
+def _prepare(chain, lanes, vlen, queue, facts, regs, arrays=1, singles=False, zeroed=()):
+    """The _Unit `chain`'s stream is built from (_build_dot), an input and a pop `vlen` bits wide in a lane.
     Short dimensions take the whole last tile, as the v6e pads; lane tiles past the operands' data
     (facts.live) are not computed. `singles`: the unit takes them."""
     from mlir.dialects import arith
 
+    op = chain[-1]
     A, B, C = op.operands[0], op.operands[1], op.operands[2]
     acc_elt = ir.MemRefType(C.type).element_type
     (fmt, pack, elt), (fmt_b, pack_b, b_elt) = _operand(op, 0), _operand(op, 1)
@@ -452,22 +504,25 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, singles=False, zeroe
     k_tiles = -(-K // lanes)
     n_live, k_live = facts.live
     # The last K tile computed is short only when it is K's own last tile.
-    k_rows = _tail(K, lanes) if k_live == k_tiles else lanes
+    k_rows = _tail(K, lanes) if k_live == k_tiles * len(chain) else lanes
     u = _Unit(lanes=lanes, regs=regs, words=words, rows=rows, pack=pack, fmt=fmt, M=M, K=K, N=N, bt=bt,
               k_step=(bank_strides(B)[0] if bt else lanes) // pack_b, word=word_ty,
               acc=ir.VectorType.get([words], acc_elt), inputs=inputs,
-              last_rows=_tail(M, rows), k_rows=k_rows, live=None, batch=_batch_of(op, M, K, pack),
-              a_base=None, b_base=None, c_base=None, k_bound=None)
+              last_rows=_tail(M, rows), k_rows=k_rows, k_lower=min(K, lanes), k_each=k_tiles, live=None,
+              batch=_batch_of(op, M, K, pack), a_base=None, b_base=None, c_base=None, k_bound=None)
     u.singles = singles and isinstance(elt, ir.F32Type)
-    u.a_ext, u.b_ext, u.c_ext = bank_strides(A)[0] // pack, bank_strides(B)[0] // pack_b, u.batch * M
+    u.b_ext, u.c_ext = bank_strides(B)[0] // pack_b, u.batch * M
     ip = ir.InsertionPoint(op)
     with ip:
         u.rvl = arith.ConstantOp(ir.IntegerType.get_signless(64), a64(words)).result
         u.zero = arith.ConstantOp(word_ty, ir.DenseElementsAttr.get_splat(
             word_ty, ir.IntegerAttr.get(i32, 0))).result
-        u.a, u.b, u.c = lane_round_view(A, lanes), lane_round_view(B, lanes), bank_view(C, lanes)
-        u.a, u.b = (x if isinstance(e, ir.F32Type) else lib_pack.pack(x, op)
-                    for x, e in ((u.a, elt), (u.b, b_elt)))
+        def bank_of(v, e):
+            bank = lane_round_view(v, lanes)
+            return bank if isinstance(e, ir.F32Type) else lib_pack.pack(bank, op)
+        u.links = [_Link(bank_of(o.operands[0], elt), bank_strides(o.operands[0])[0] // pack,
+                         bank_of(o.operands[1], b_elt)) for o in chain]
+        u.c = bank_view(C, lanes)
         u.word_pad = zero_of(i32)
         u.acc_pad = zero_of(acc_elt)
         if u.k_rows < lanes:
@@ -486,8 +541,8 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, singles=False, zeroe
     # columns of C they go to, whether C is read under them and whether the epilogue runs on them,
     # is settled here, pair by pair, and the loops are cut where it changes: no input tests it at
     # run time.
-    n_parts, k_parts = _spread(_pairs(n_live, lanes, lanes, regs), _pairs(k_live, u.k_rows, lanes, regs), regs,
-                               arrays)
+    k_pairs = _pairs(k_live, u.k_rows, u.k_lower, regs)
+    n_parts, k_parts = _spread(_pairs(n_live, lanes, lanes, regs), k_pairs, regs, arrays)
     pairs_total = sum(part[1] for part in k_parts)
     u.zero_c = facts.init is not None
     u.body = None
@@ -503,7 +558,7 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, singles=False, zeroe
             and sum(part[1] for part in n_parts) == 1 and not n_parts[0][4] and not k_parts[0][4]):
         u.half = -(-inputs // 2)
     elif arrays > 1:
-        plain = [p + (False,) for p in _pairs(k_live, u.k_rows, lanes, regs)]
+        plain = [p + (False,) for p in k_pairs]
         panels = sum(p[1] for p in plain)
         if (len(n_parts) == 1 and n_parts[0][1] == 1 and not n_parts[0][4] and panels % 2
                 and -(-inputs // 2) >= regs * lanes // u.wt.rows and panels * -(-inputs // 2) < pairs_total * inputs):
@@ -512,6 +567,11 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, singles=False, zeroe
     # last pops, closed after its last.
     u.open = {}
     return u
+
+
+# A dot of a chain: the bank of its A, the words there from one lane round to the next, and the bank of its B. K tile k
+# of the chain is tile k % _Unit.k_each of the dot of link k // _Unit.k_each.
+_Link = namedtuple("_Link", "a a_ext b")
 
 
 def _weights_unit(u, fmt_b, pack_b, lanes, vlen, depth):
@@ -544,11 +604,12 @@ def _transposed_weights(op):
     return matmul_axis(op, 1, MATMUL_K) == 0
 
 
-def _finish(op, u):
-    """`op` gone once its stream is built, its body run at its pops."""
+def _finish(chain, u):
+    """`chain`'s dots gone once their stream is built, its body run at its pops."""
     if u.open:
         raise RuntimeError(f"{NAME}: the body's rows {sorted(u.open)} were never closed")
-    op.erase()
+    for op in chain:
+        op.erase()
 
 
 def _lag(lanes, rows, queue, delay, shape, inputs, rate):
@@ -672,14 +733,14 @@ def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None):
                 staged_before = q > 0 or n_index > 0        # the pair before stages this one's panel
                 # A loop's trips share one body: a pair whose panel the one before staged is not
                 # looped with one that stages its own, nor one whose pops open the body's rows with another.
-                while (staged_before and not runs_body(pl) and q + 1 < end and hi + 1 < end
+                while (len(u.links) == 1 and staged_before and not runs_body(pl) and q + 1 < end and hi + 1 < end
                        and plan(i, hi) == pl):
                     hi += 1
-                k_ip, k_tile = _trip_loop(n_ip, k_first + kstep * (q - before), hi - q, kstep)
+                at = k_first + kstep * (q - before)
+                k_ip, k_tile = _trip_loop(n_ip, at, hi - q, kstep) if len(u.links) == 1 else (n_ip, at)
                 if q + 1 < end:
                     with k_ip:
-                        ahead = (n_tile, n_upper, n_dual, arith.AddIOp(k_tile, const_index(kstep)).result,
-                                 k_upper, k_rows, dual)
+                        ahead = (n_tile, n_upper, n_dual, _plus(k_tile, kstep), k_upper, k_rows, dual)
                 else:
                     ahead = ahead_of(q, n_tile, n_upper, n_index)
                     if step is not None and ahead is not None and q + 1 >= pt:
@@ -887,20 +948,18 @@ class _Staging:
             return None
         h, k = divmod(j, self.half)
         row = h * u.lanes + (self.half - 1 - k) * u.rows
-        return bool(h), row, max(0, min(u.rows, (u.lanes if upper else 0) + rows - row))
+        held = rows if h or not upper or u.bt else u.k_lower
+        return bool(h), row, max(0, min(u.rows, h * u.lanes + held - row))
 
     def key(self, m):
         """What input m stages but where: on each array its pair's half and how many of its rows are B's."""
         return tuple(None if p is None else (p[0], p[2]) for p in (self._pair(m, d) for d in self.depths))
 
     def _k_at(self):
-        """(array, N tile, offset of its K pair in the bank, depth) of each array the panel goes to."""
-        from mlir.dialects import arith
-        k_tile = const_index(self.k_tile) if isinstance(self.k_tile, int) else self.k_tile
+        """(array, N tile, _KPlace of its K pair, depth) of each array the panel goes to."""
         n_tile = const_index(self.n_tile) if isinstance(self.n_tile, int) else self.n_tile
-        return [(array, n, arith.MulIOp(k, const_index(self.u.k_step)).result, (upper, rows))
-                for array, n, k, upper, rows in
-                _panels(self.u, n_tile, k_tile, self.n_dual, self.dual, self.k_upper, self.k_rows)]
+        return [(array, n, _k_place(self.u, k), (upper, rows)) for array, n, k, upper, rows in
+                _panels(self.u, n_tile, self.k_tile, self.n_dual, self.dual, self.k_upper, self.k_rows)]
 
     def build(self, m, at):
         """The pair after input m, or with `at` = (index value, its value at m) after each input of
@@ -946,14 +1005,14 @@ def const_index_at(ip, v):
         return const_index(v)
 
 
-def _pairs(tiles, last, lanes, regs):
+def _pairs(tiles, last, each, regs):
     """(first tile, trips, whether each trip has an upper tile, rows of each trip's last tile) for groups of
-    `regs` tiles, then an odd last tile; a short last group (`last` < `lanes` rows) goes apart."""
+    `regs` tiles of `each` rows, then an odd last tile; a last group shorter than the others goes apart."""
     whole, odd = tiles // regs, tiles % regs
-    apart = not odd and last < lanes
+    apart = not odd and last < each
     out = []
     if whole - apart:
-        out.append((0, whole - apart, regs > 1, lanes))
+        out.append((0, whole - apart, regs > 1, each))
     if apart:
         out.append((tiles - regs, 1, regs > 1, last))
     if odd:
@@ -1151,13 +1210,13 @@ def _words(u, bank, at, rows=None):
     return vector.BitCastOp(u.word, got).result
 
 
-def _single_words(u, at):
+def _single_words(u, bank, at):
     """A whole register of an f32 A's rows at `at` as singles, not rounded: a row a word, so the words of its first
     `u.words` rows, then of the next, each its own vmatmul's."""
     from mlir.dialects import arith
     first = arith.MulIOp(at[1], const_index(u.pack)).result
     vec = ir.VectorType.get([u.words], ir.F32Type.get())
-    return [bitcast(transfer_read(vec, u.a, [at[0], arith.AddIOp(first, const_index(row)).result],
+    return [bitcast(transfer_read(vec, bank, [at[0], arith.AddIOp(first, const_index(row)).result],
                                   zero_of(ir.F32Type.get()), True), u.word)
             for row in range(0, u.rows, u.words)]
 
@@ -1203,17 +1262,30 @@ def _build_weights(u, n_tile, k_tile, n_upper, k_upper, k_rows, array=(0,)):
     """A panel staged as the v6e stages it: the first half of the depth, then the second (none with
     no upper K tile, XLA's K = 128), a push of rows at a time, deepest first; the vmatprep has the upper N tile's
     columns. Rows past the last tile's `k_rows`, or of no tile, are zeros. Transposed weights walk their columns."""
-    from mlir.dialects import arith
-    # Offsets are in the bank's elements, words where a word is `pack` of B's.
-    k_at = arith.MulIOp(k_tile, const_index(u.k_step)).result
-    upper, held = ((n_upper, (u.lanes if n_upper else 0) + u.wt.extent) if u.bt
-                   else (k_upper, (u.lanes if k_upper else 0) + k_rows))
-    for half, base in ((False, 0), (True, u.lanes)):
-        if base and not upper:
-            continue
+    k_at = _k_place(u, k_tile)
+    held = ([u.wt.extent] * (1 + bool(n_upper)) if u.bt else [u.k_lower, k_rows] if k_upper else [k_rows])
+    for half, rows in enumerate(held):
+        base = half * u.lanes
         for row in range(base + (u.wt.pushes - 1) * u.wt.rows, base - 1, -u.wt.rows):
-            _push_pair(u, n_tile, k_at, n_upper, half, row // u.wt.pack,
-                       max(0, min(u.wt.rows, held - row)), array, (k_upper, k_rows))
+            _push_pair(u, n_tile, k_at, n_upper, bool(half), row // u.wt.pack,
+                       max(0, min(u.wt.rows, base + rows - row)), array, (k_upper, k_rows))
+
+
+# Where a K tile of the weights is: its bank and its first word there; the bank of the tile after it, and how far past
+# this one's first word that one's is.
+_KPlace = namedtuple("_KPlace", "bank at next_bank next_step")
+
+
+def _k_place(u, k_tile):
+    """_KPlace of K tile `k_tile`: an index value or a number, in a chain a number, whose dot and tile there are looked
+    up."""
+    from mlir.dialects import arith
+    if len(u.links) == 1:
+        bank, k_tile = u.links[0].b, const_index(k_tile) if isinstance(k_tile, int) else k_tile
+        return _KPlace(bank, arith.MulIOp(k_tile, const_index(u.k_step)).result, bank, u.k_step)
+    (link, tile), (after, next_tile) = divmod(k_tile, u.k_each), divmod(k_tile + 1, u.k_each)
+    return _KPlace(u.links[link].b, const_index(tile * u.k_step), u.links[min(after, len(u.links) - 1)].b,
+                   (next_tile - tile) * u.k_step)
 
 
 def _push_pair(u, n_tile, k_at, n_upper, half, at, live, arrays=(0,), depth=None):
@@ -1227,13 +1299,15 @@ def _push_pair(u, n_tile, k_at, n_upper, half, at, live, arrays=(0,), depth=None
         for array in arrays:
             _push_pair_transposed(u.wt, n_tile, k_at, half, at, live, array, depth)
         return
-    w = u.wt
-    bound = _rows_live(w, k_at, at, live) if w.k_bound is not None and live else None
+    w, bank, first = u.wt, k_at.next_bank if half else k_at.bank, k_at.at
+    if half and k_at.next_step != u.k_step:     # the depth's second half is another dot's tile
+        first = arith.AddIOp(first, const_index(k_at.next_step - u.k_step)).result
+    bound = _rows_live(w, first, at, live) if w.k_bound is not None and live else None
     if w.regs > 1 and n_upper:
-        upper = _words(w, w.b, _at(n_tile, True, w.b_ext, k_at, 1, at, w.b_base), live)
+        upper = _words(w, bank, _at(n_tile, True, w.b_ext, first, 1, at, w.b_base), live)
         if bound is not None:
             left = arith.IndexCastOp(ir.IntegerType.get_signless(64), bound).result
-    lower = _words(w, w.b, _at(n_tile, False, w.b_ext, k_at, 1, at, w.b_base), live)
+    lower = _words(w, bank, _at(n_tile, False, w.b_ext, first, 1, at, w.b_base), live)
     lower = lower if bound is None else _bounded(w, lower, bound)
     for array in arrays:
         if w.regs > 1 and n_upper:
@@ -1260,18 +1334,18 @@ def _push_pair_transposed(u, n_tile, k_at, half, at, live, array, depth):
     k_upper, k_rows = depth
     n_at = arith.MulIOp(const_index(n_tile) if isinstance(n_tile, int) else n_tile,
                         const_index(u.lanes // u.pack)).result
-    base = arith.AddIOp(k_at, n_at).result
+    base = arith.AddIOp(k_at.at, n_at).result
     base = arith.AddIOp(base, const_index(at) if isinstance(at, int) else at).result
 
     def lanes_of(words, last):
-        if last and k_rows < u.lanes:
+        if (k_rows if last else u.k_lower) < u.lanes:
             return arith.SelectOp(u.live, words, u.zero).result
         return words
     if u.regs > 1:
-        upper = (lanes_of(_words(u, u.b, [const_index(0), arith.AddIOp(base, const_index(u.k_step)).result], live),
-                          True) if k_upper else u.zero)
+        upper = (lanes_of(_words(u, k_at.next_bank, [const_index(0), arith.AddIOp(
+            base, const_index(k_at.next_step)).result], live), True) if k_upper else u.zero)
         _on(MxuPrepOp(upper, u.rvl, u.fmt, False), array)
-    lower = lanes_of(_words(u, u.b, [const_index(0), base], live), not k_upper)
+    lower = lanes_of(_words(u, k_at.bank, [const_index(0), base], live), not k_upper)
     _on(MxuPushXposeOp(lower, u.rvl, u.fmt, half), array)
 
 
@@ -1280,18 +1354,23 @@ def _build_input(u, k_tile, m_idx, k_upper, k_rows, latch, m_rows, arrays=(0,)):
     of `arrays`, read once; zero past `k_rows`; `latch` makes the staged weights active. Singles (u.singles) are a
     row a word: the register is `u.pack` vmatmuls, each with its vmatprep, the first the one that latches."""
     from mlir.dialects import arith
-    size, span = u.a_ext, u.rows // u.pack
+    span = u.rows // u.pack
 
     def words_of(words, last):
-        if last and k_rows < u.lanes:
+        if (k_rows if last else u.k_lower) < u.lanes:
             return arith.SelectOp(u.live, words, u.zero).result
         return words
     single = u.singles and m_rows == u.rows
 
     def read(k_up):
-        at = _at(k_tile, k_up, size, m_idx, span, 0, u.a_base)
+        if len(u.links) == 1:
+            tile = const_index(k_tile) if isinstance(k_tile, int) else k_tile
+            bank, at = u.links[0].a, _at(tile, k_up, u.links[0].a_ext, m_idx, span, 0, u.a_base)
+        else:
+            link, tile = divmod(k_tile + k_up, u.k_each)
+            bank, at = u.links[link].a, _at(const_index(tile), False, u.links[link].a_ext, m_idx, span, 0)
         return [words_of(w, k_up == bool(k_upper)) for w in
-                (_single_words(u, at) if single else [_words(u, u.a, at, m_rows)])]
+                (_single_words(u, bank, at) if single else [_words(u, bank, at, m_rows)])]
     uppers = None
     if u.regs > 1:
         uppers = read(True) if k_upper else [u.zero] * (u.pack if single else 1)

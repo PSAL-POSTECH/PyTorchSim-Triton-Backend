@@ -54,6 +54,8 @@ SHARED_B = os.path.join(CASES_DIR, "tile", "tile_gemm_two_dots_one_b.py")
 SHARED_B_UNEQUAL = os.path.join(CASES_DIR, "tile", "tile_gemm_two_dots_one_b_unequal_m.py")
 # bf16, K = 384 walked in blocks of 128 (acc += dot), N = 384 in a block of 512, cast after the loop
 K_LOOP = os.path.join(CASES_DIR, "tile", "tile_gemm_k_loop_masked_n.py")
+# bf16 M 512, N 128, K 128, three dots into one C
+DOTS = os.path.join(CASES_DIR, "tile", "tile_gemm_dots_into_one_product.py")
 FEW = os.path.join(CASES_DIR, "tile", "tile_gemm_streamed_few_inputs.py")  # bf16 M 32, K 2048
 STREAMED = os.path.join(CASES_DIR, "tile", "tile_gemm_streamed_bf16.py")  # bf16, M = N = K = 512
 # Causal flash attention: QK^T's mask and row max walk at its pops, then P V
@@ -323,6 +325,14 @@ def later_pairs_are_added_into_c_and_no_input_tests_its_turn():
     assert "scf.if" not in names and "arith.remui" not in names, "an input tests its turn at run time"
 
 
+def dots_that_add_into_one_c_are_one_stream():
+    """Three bf16 dots of a K tile each: two panels, of the first two dots' K tiles and of the third's, and C popped
+    twice, as a dot of K = 384 does. Breaks if each dot is a stream of its own: a panel and a wait for the unit each."""
+    ops = [(name, flag) for name, _, flag, _ in _ran(DOTS)]
+    latches, inputs, pops = ops.count((MATMUL, True)), *(sum(name == op for name, _ in ops) for op in (MATMUL, POP))
+    assert latches == 2 and pops == 2 * inputs, (latches, inputs, pops)
+
+
 def the_epilogue_after_a_dot_runs_at_the_last_pair_s_pops():
     """bf16 512^3 scaled, relu'd and cast to bf16 after the dot: the cast is in a loop that pops,
     no loop is left that does not drive the unit, and nothing was kept apart."""
@@ -545,7 +555,7 @@ def _facts_of(kernel):
             ctx.allow_unregistered_dialects = True
             module = ir.Module.parse(f.read())
             mxu_pass._peel_first_trips(module)
-            dots = [o for o in walk(module.operation) if o.name in matmul.MATMUL_OPS]
+            dots = [[o] for o in walk(module.operation) if o.name in matmul.MATMUL_OPS]
             facts = [mxu_pass._facts(o, dots[i - 1] if i else None, t.vector_lanes, t.vlen_bits,
                                      (1, 1, 1)) for i, o in enumerate(dots)]
             loops = [loop_bounds(o)[:2] for o in walk(module.operation) if o.name == "scf.for"]
@@ -599,6 +609,7 @@ CASES = [panels_two_arrays_cannot_share_are_halved_over_their_rows,
          the_next_panel_is_staged_among_an_epilogue_s_pops_too,
          a_c_proven_zero_takes_the_first_pair_as_it_is,
          later_pairs_are_added_into_c_and_no_input_tests_its_turn,
+         dots_that_add_into_one_c_are_one_stream,
          the_epilogue_after_a_dot_runs_at_the_last_pair_s_pops,
          the_dot_is_one_stream_across_its_n_pairs,
          a_k_short_of_a_lane_tile_pushes_zero_weights_and_zeroes_a_s_lanes_past_it,

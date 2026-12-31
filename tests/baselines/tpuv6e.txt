@@ -135,6 +135,7 @@ PASS  tests/cases/mechanism/tile/tile_broadcast_op_row_into_reused_tile.py 0  [2
 PASS  tests/cases/mechanism/tile/tile_exp_feeds_rowsum_and_dot.py    1.49012e-07
 PASS  tests/cases/mechanism/tile/tile_gather_leaves_slots_at_each_trip.py  0
 PASS  tests/cases/mechanism/tile/tile_gemm_dots_in_program_order.py 0
+PASS  tests/cases/mechanism/tile/tile_gemm_dots_into_one_product.py  2.28882e-05
 PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_at_pop.py        0.0625
 PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_few_rows.py        0
 PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_into_operand.py  0.015625
@@ -142,6 +143,8 @@ PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_shared_staging.py 0.25
 PASS  tests/cases/mechanism/tile/tile_gemm_k_loop_masked_n.py        0.0078125
 PASS  tests/cases/mechanism/tile/tile_gemm_one_panel_on_two_arrays.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_row_xor_at_pop.py         0
+PASS  tests/cases/mechanism/tile/tile_gemm_scratchpad_chain_rounds_apart.py 0
+PASS  tests/cases/mechanism/tile/tile_gemm_scratchpad_chain_weights_apart.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_scratchpad_rows_in_tiles.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_scratchpad_rows_past_by_k_steps.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_scratchpad_rows_read_again.py 0
