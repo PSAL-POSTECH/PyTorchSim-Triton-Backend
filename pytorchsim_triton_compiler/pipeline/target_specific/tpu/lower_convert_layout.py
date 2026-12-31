@@ -287,8 +287,9 @@ def _lower_one_xlu_move(move, mode, plan, lanes, vlen, cap, queue=None, units=1,
             "spaced, so the bank has no single step to walk")
     if mode == XLU_SHUFFLE:
         elt = ir.MemRefType(src.type).element_type
-        consumer = None if any(by[3] for _, by, *_ in plan) else find_consumer(move)
-        widths = [consumer.width] if consumer else []
+        every_lane = len(move.operands) > 2 or not any(by[3] for _, by, *_ in plan)
+        beside = (find_producer(move), find_consumer(move) if every_lane else None)
+        widths = [nest.width for nest in beside if nest is not None]
         plan = [((s + k * by[0], lane + k * by[1]), by, d + k, 1, rows, rows)
                 for (s, lane), by, d, n in plan for k, rows in shuffle_tiles(n, by, elt, vlen, widths)]
         ahead = max(1, cap // max(shuffle_words(p[4], elt, vlen) for p in plan))
@@ -771,7 +772,8 @@ def _build_exchanges(move, mode, passes, lanes, vlen, units, ahead):
                     def emit(word, rvl, last):
                         XluPushOp(word, rvl, mode, unit=unit or None, last=last or None)
                     if shuffles:
-                        XluPushOp(build_lanes(at[1], *step[1:3], words), in_rvl, XLU_PATTERN, unit=unit or None)
+                        *at, lane = at
+                        XluPushOp(build_lanes(lane, *step[1:3], words), in_rvl, XLU_PATTERN, unit=unit or None)
                     if producer is None:
                         at, by = (at[0], step[0]) if shuffles else (at, step)
                         return build_push_rows(src_bank, at, by, rows, in_ty, words_of(in_ty), in_rvl, h, crossed,
@@ -788,9 +790,11 @@ def _build_exchanges(move, mode, passes, lanes, vlen, units, ahead):
                         build_pop_rows(dst_bank, turn, d_step, wide, out_ty, words_of(out_ty), h, crossed, crossings,
                                        emit, pad, others)
                     else:
+                        mask = masks[s_step[3]] if shuffles else None
                         for at, unit, *_ in turn:
-                            consumer.forward_pop(at, wide // consumer.width, lambda: as_type(element_from_words(
-                                emit(words_of(out_ty).shape[0], unit), h, crossed, words_of(out_ty)), out_ty))
+                            consumer.forward_pop(at, wide // consumer.width, lambda: as_type(select_lanes(
+                                mask, element_from_words(emit(words_of(out_ty).shape[0], unit), h, crossed,
+                                                         words_of(out_ty)), others)[0], out_ty))
                     for at in range(wide, wide if shuffles else lanes, a_pop):
                         for _, unit, *_ in turn:
                             emit(min(a_pop, lanes - at), unit)
@@ -798,6 +802,15 @@ def _build_exchanges(move, mode, passes, lanes, vlen, units, ahead):
     for nest in (producer, consumer):
         if nest is not None:
             nest.op.erase()
+
+
+def _row_of(source):
+    """The row a tile's source starts at: a row, or (a row, the lane) of a shuffle's."""
+    return source[0] if isinstance(source, tuple) else source
+
+
+def _lane_of(source):
+    return source[1:] if isinstance(source, tuple) else ()
 
 
 def _get_tiles(move, passes, producer, consumer, units):
@@ -813,7 +826,8 @@ def _get_tiles(move, passes, producer, consumer, units):
         whole = math.lcm(whole, units)
         tiles_per_iteration = range(whole, len(tiles) // 2 + 1, whole)
     if producer is not None:
-        tiles = [(producer.counters(s + bank_offset(src), rows), d) for s, d, *_ in tiles]
+        tiles = [((*producer.counters(_row_of(s) + bank_offset(src), rows), *_lane_of(s)), d, *step)
+                 for s, d, *step in tiles]
     if tiles_per_iteration is None and isinstance(tiles[0][0], tuple):
         tiles_per_iteration = range(units, len(tiles) // 2 + 1, units)
     return tiles, tiles_per_iteration
@@ -827,12 +841,13 @@ def _find_nests_to_fuse(move, passes, lanes, units, ahead):
         return None, None
     _, s_step, _, d_step, rows, wide = passes[0]
     producer, consumer = find_producer(move), find_consumer(move)
-    if producer is not None and (s_step != 1 or any(
-            producer.counters(p[0] + bank_offset(move.operands[0]), rows) is None for p in passes)):
+    run_on = s_step[:2] == (1, 0) if isinstance(s_step, tuple) else s_step == 1
+    if producer is not None and (not run_on or any(
+            producer.counters(_row_of(p[0]) + bank_offset(move.operands[0]), rows) is None for p in passes)):
         producer = None
     if consumer is not None:
         dst = move.operands[1]
-        whole = not isinstance(s_step, tuple) or s_step[3] is None
+        whole = not isinstance(s_step, tuple) or s_step[3] is None or len(move.operands) > 2
         whole = whole and d_step == 1 and wide * len(passes) == get_rows_per_lane(dst, lanes)
         taken = consumer.tiles(wide) if whole else None
         if taken is None or sorted(row for row, _ in taken[0]) != sorted(p[2] + bank_offset(dst) for p in passes):
