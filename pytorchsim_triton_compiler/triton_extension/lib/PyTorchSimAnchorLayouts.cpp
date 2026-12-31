@@ -125,18 +125,23 @@ bool isZeroSplat(Value v) {
   return false;
 }
 
+int minorDim(Value v, int axis, unsigned lanes, Attribute &slot, int &kept);
+
 // Whether `v`, a dot's operand with K its dimension `k`, has K on the lanes through layout conversions: a B that is a
-// tt.trans of a rank-2 tile, or one read from a scratchpad argument whose slot has it there. The matrix unit takes such
-// weights transposed, as they lie.
-bool isTransposedTile(Value v, int k) {
+// tt.trans of a rank-2 tile, or one computed element by element from a scratchpad argument whose slot has it there, by
+// its widest load (minorDim). The matrix unit takes such weights transposed, as they lie.
+bool isTransposedTile(Value v, int k, unsigned lanes) {
   while (auto cvt = v.getDefiningOp<ConvertLayoutOp>())
     v = cvt.getSrc();
   auto type = cast<RankedTensorType>(v.getType());
   if (type.getRank() != 2)
     return false;
-  if (auto load = v.getDefiningOp<LoadOp>())
-    return scratchpadArgumentOf(load) && type.getEncoding() && laneDims(type) == SmallVector<int>{k};
-  return k == 0 && v.getDefiningOp<TransOp>();
+  if (v.getDefiningOp<TransOp>())
+    return k == 0;
+  Attribute slot;
+  int kept;
+  minorDim(v, k, lanes, slot, kept);
+  return slot && laneDims(type.cloneWithEncoding(slot)) == SmallVector<int>{k};
 }
 
 // The array takes A with K on the lanes, B and the product with N. A turned dot is computed as C^T = B^T A^T, the array's
@@ -151,8 +156,8 @@ void anchorDot(DotOp dot, unsigned lanes, bool turned) {
     return convertTo(b, loc, v, laneLayoutOf(cast<RankedTensorType>(v.getType()), d, lanes));
   };
   auto laid = [&](Value v) { return over(v, axis); };
-  Value a = turned && isTransposedTile(dot.getA(), 1) ? over(dot.getA(), 1) : laid(dot.getA());
-  Value bv = !turned && isTransposedTile(dot.getB(), 0) ? over(dot.getB(), 0) : laid(dot.getB());
+  Value a = turned && isTransposedTile(dot.getA(), 1, lanes) ? over(dot.getA(), 1) : laid(dot.getA());
+  Value bv = !turned && isTransposedTile(dot.getB(), 0, lanes) ? over(dot.getB(), 0) : laid(dot.getB());
 
   Value c;
   if (isZeroSplat(dot.getC())) {
