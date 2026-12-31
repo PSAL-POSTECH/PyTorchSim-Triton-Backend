@@ -28,7 +28,7 @@ class _Linked(Exception):
 
 
 def _build_argv(t, links=None):
-    """The llc and gcc argv build.build_elf spells for `t`, the tools recorded instead of run (llc's halves leave the
+    """The llc and gcc argv build.build_elf spells for `t`, the tools recorded instead of run (llc's parts leave the
     file the next step reads, empty); the gcc argv whole into `links`."""
     from pytorchsim_triton_compiler.contract import machine
     from pytorchsim_triton_compiler.pipeline import toolchain
@@ -78,9 +78,9 @@ def _build_takes_isa():
     raw = dict(v6e.as_dict(), isa=[e for e in v6e.isa if e not in ("zvfbfmin", "zvfh")])
     lean = _target.parse(raw, "<no zvfbfmin, no zvfh>")
     (mattr, march), (lean_mattr, lean_march) = _build_argv(v6e), _build_argv(lean)
-    # llc runs in two halves, each told the same machine
-    ok = (mattr == [f"-mattr={v6e.llc_mattr()}"] * 2 and march == [f"-march={v6e.gcc_march()}"]
-          and lean_mattr == [f"-mattr={lean.llc_mattr()}"] * 2
+    # llc runs in three parts, each told the same machine
+    ok = (mattr == [f"-mattr={v6e.llc_mattr()}"] * 3 and march == [f"-march={v6e.gcc_march()}"]
+          and lean_mattr == [f"-mattr={lean.llc_mattr()}"] * 3
           and lean_march == ["-march=rv64gcv"] and "zvfbfmin" not in lean_mattr[0])
     return ok, {"tpuv6e": [mattr[:1], march], "lean": [lean_mattr[:1], lean_march]}
 

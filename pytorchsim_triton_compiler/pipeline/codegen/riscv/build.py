@@ -146,9 +146,10 @@ def _rewrite(text):
 
 
 def _compile(ctx, stage, common, ll, obj):
-    """LLVM IR -> object: llc until its vectors have their registers, order_allocated's work on the instructions, llc's
-    rest."""
+    """LLVM IR -> object: llc until its vectors have their registers, order_allocated's work on the instructions, llc
+    until its scalars have theirs, order_allocated's on their reloads, llc's rest."""
     allocated, ordered, rewritten = f"{obj}.allocated.mir", f"{obj}.ordered.mir", f"{obj}.rewritten.ll"
+    placed, advanced = f"{obj}.placed.mir", f"{obj}.advanced.mir"
     t = machine.subtarget()
     lap = lapper()
     with open(ll) as f, open(rewritten, "w") as to:
@@ -164,7 +165,15 @@ def _compile(ctx, stage, common, ll, obj):
     with open(ordered, "w") as f:
         f.write(mir)
     lap("order-allocated-instructions")
-    run_tool(ctx, stage, [toolchain.LLC, *common, f"-start-before={order_allocated.PASS}", ordered,
+    run_tool(ctx, stage, [toolchain.LLC, *common, f"-start-before={order_allocated.PASS}",
+                          f"-stop-before={order_allocated.PLACED}", ordered, "-o", placed])
+    lap = lapper()
+    with open(placed) as f:
+        mir = order_allocated.advance_reloads(f.read(), t)
+    with open(advanced, "w") as f:
+        f.write(mir)
+    lap("advance-scalar-reloads")
+    run_tool(ctx, stage, [toolchain.LLC, *common, f"-start-before={order_allocated.PLACED}", advanced,
                           "-filetype=obj", "-o", obj])
 
 

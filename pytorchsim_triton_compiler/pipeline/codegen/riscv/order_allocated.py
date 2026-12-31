@@ -1,7 +1,8 @@
 """llc's instructions once its vectors have their registers (PASS), on their way through its rest: put in the order the
 core is through with them soonest (OrderRun.cpp), what llc spilled there laid out (SpillSlots.cpp), and each address
 made just before what reads it (AddressRematerialization.cpp). The scalars are virtual there still, and llc has put in
-no vsetvli: both come after, for the instructions as they are left here.
+no vsetvli: both come after, for the instructions as they are left here. What llc spills of the scalars then is loaded
+back ahead of its readers once they have their registers too (PLACED, ScalarReloads.cpp).
 
 The work is dialect/src/lib/OrderAllocated.cpp's, and holds no Python lock but to ask the units' declarations; what the
 machine states is read here."""
@@ -16,6 +17,9 @@ PASS = "virtregrewriter,0"
 """The llc pass that writes the vectors' registers, the first of its name. llc stops behind it and goes on from it: it
 has nothing left to write then, but computes the live intervals by which llc sees that two instructions read one length,
 and sets that length once."""
+
+PLACED = "postmisched"
+"""The llc pass before which every register is given and the frame laid out."""
 
 
 def _core(machine):
@@ -42,6 +46,8 @@ def order(mir, machine):
     core = _core(machine)
     return native().order_allocated(mir, machine.vlen_bits, **core, together=core["stores"], classes=classes,
                                     units=functools.partial(allocated_units.facts, machine=machine))
+
+
 def advance_reloads(mir, machine):
     """The MIR text `mir`, as llc has it before PLACED, with the reloads of its spilled scalars ahead of their
     readers."""

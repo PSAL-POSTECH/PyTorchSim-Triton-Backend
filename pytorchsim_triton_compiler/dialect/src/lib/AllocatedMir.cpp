@@ -499,9 +499,12 @@ MirInstruction MirText::read(std::string_view line) {
         continue;
       }
       // the core's own: an argument's, the stack's
-      out.stays |= !regs.empty() && (r.name[0] == 'x' || r.name[0] == 'f') && isDigit(r.name[1]);
-      // a flag nothing reads binds nothing, and what a unit holds is its declaration's to say (UnitFacts)
-      if (r.name == "sf_vcix_state" || (made && r.name[0] != '%' && holds(r.flags, "dead")))
+      bool own = !regs.empty() && (r.name[0] == 'x' || r.name[0] == 'f') && isDigit(r.name[1]);
+      out.stays |= own;
+      // a flag nothing reads binds nothing, a register loses what it held all the same, and what a unit holds is its
+      // declaration's to say (UnitFacts)
+      if (r.name == "sf_vcix_state" ||
+          (made && r.name[0] != '%' && holds(r.flags, "dead") && (!own || r.name == "x0")))
         continue;
       if (made)
         out.defs.insert(out.defs.end(), regs.begin(), regs.end());
