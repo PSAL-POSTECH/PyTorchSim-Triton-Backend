@@ -169,11 +169,8 @@ def _compile(ctx, stage, common, ll, obj):
 
 
 def _vector_register_flags(t):
-    """llc's options for a core of more vector registers than RVV's 32: the word in front of an instruction that names
-    them also names the mask it reads, v0-v15, and holds the offset of a load or a store."""
-    if t.vector_registers <= 32:
-        return []
-    return [f"-riscv-vector-registers={t.vector_registers}", "-riscv-mask-registers", "-riscv-vector-offsets"]
+    """llc's option for a core of more vector registers than RVV's 32."""
+    return [f"-riscv-vector-registers={t.vector_registers}"] if t.vector_registers > 32 else []
 
 
 def build_elf(ctx, stage, tag, lowered, ll, obj, wrap_c, elf, single_program=False):
