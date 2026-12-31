@@ -145,6 +145,10 @@ for _stem, _names in {
 # no vector configuration of their own
 UNDEFINED = {"llvm.mlir.poison", "llvm.mlir.undef", "ub.poison"}     # a value of no content: it holds no register
 NO_INSTRUCTION = {"arith.bitcast", "vector.bitcast", "vector.shape_cast", "arith.constant"} | UNDEFINED
+# ops whose instruction takes one of its operands from a scalar register, when it is one value in every element
+SCALAR_OPERAND = {"arith." + _n for _n in (
+    "addi", "subi", "muli", "andi", "ori", "xori", "maxsi", "minsi", "maxui", "minui", "cmpi", "addf", "subf", "mulf",
+    "divf", "maxnumf", "minnumf", "cmpf")}
 
 
 # ---- the in-order issue clock beyond the width: gem5's micro-ops and the vsetvli's stall -----------------------
@@ -1059,6 +1063,15 @@ class Sched:
                 and self.effects.whole(op).nothing
                 and all(p is not None and (p.name == "arith.constant" or p.name in UNDEFINED)
                         for p in (producer(v) for v in op.operands)))
+
+    def is_scalar(self, op, users, ops):
+        """Whether `op` gives a scalar to every element for `users` whose instructions all take the scalar itself: it is
+        no instruction then."""
+        if op.name != "vector.broadcast" or self.vec(op.operands[0].type):
+            return False
+        v = op.results[0]
+        return all(ops[u].operands[1] == v != ops[u].operands[2] if ops[u].name == "arith.select" else
+                   ops[u].name in SCALAR_OPERAND and ops[u].operands[0] != ops[u].operands[1] for u in users)
 
     def group_regs(self, regs):
         """The registers a value of `regs` registers holds in the allocator: its register group (the smallest
@@ -2402,10 +2415,10 @@ class Sched:
             # the cycles an op takes the rates it uses for (advance: its result no earlier than the end of them)
             return max([ceil(a / self.rates(unit)[k]) for k, a in stp["use"].items() if a] + [0])
         m = {k: [None] * n for k in ("kind", "noinst", "cls", "mops", "lat", "role", "async_lat", "push_delay",
-                                     "holds", "room", "ahead", "queue", "boundary", "cells", "settles", "vector")}
+                                     "holds", "room", "ahead", "queue", "boundary", "cells", "settles", "vector", "regs")}
         modelled, pure = self.each(self.modelled, ops, f["forms"]), self.each(self.pure, ops, f["forms"])
         m.update({k: [x[-1][k] for x in modelled] for k in modelled[0][-1]})
-        m.update(region=[x[0] for x in modelled], regs=f["regs"], escapes=f["escapes"], asyn=f["asyn"],
+        m.update(region=[x[0] for x in modelled], escapes=f["escapes"], asyn=f["asyn"],
                  life=[t.life for t in g.touch], preds=f["preds"], reads=f["reads"],
                  completes=[sorted(x) for x in g.completes],
                  producers=[f["producers_of"].get(i, []) for i in range(n)], amt=[amt.get(i, []) for i in range(n)])
@@ -2414,6 +2427,8 @@ class Sched:
             pr = pure[i] if not r else None
             ar = f["asyn"][i]
             region, noinst, ordinary, micro_ops, load, fields = modelled[i]
+            scalar = not f["escapes"][i] and self.is_scalar(o, f["users"][i], ops)
+            noinst = noinst or scalar
             t = g.touch[i]
             # a wait issues nothing, but what it waits for has a time: it is a node of the order, of no slot
             settles = noinst and any(f_ == SEMAPHORE for f_, _, _ in t.keyed)
@@ -2444,6 +2459,7 @@ class Sched:
             m["queue"][i] = (unit, ("port", stp["port"])) if m["ahead"][i] else None
             m["room"][i] = [] if stp is None else ([(k_, c_) for k_, c_, _ in held]
                                                    + [((unit, ("port", None)), 1.0)])
+            m["regs"][i] = 0 if scalar else f["regs"][i]
             m["vector"][i] = bool(fields["vt"]) or f["regs"][i] > 0 or stp is not None
         keys = sorted({(a[0], a[1]) for i in amt for a in amt[i]})
         m.update(f["holdings"])
@@ -2452,7 +2468,7 @@ class Sched:
                  mem=self.vmem, vset_cycles=self.vset_cycles, mem_issue=self.issue.get("mem_issue"),
                  store_buffer=self.issue.get("store_buffer"),
                  on_demand={u_ for u_, d_ in UNITS.items() if d_["ordering"] == "on_demand"},
-                 registers=int(self.core["vector_registers"]))
+                 registers=int(self.core["vector_registers"]), widest_group=self.max_group)
         return m
 
     def queue_first_loads(self, ops, m, b, sets):

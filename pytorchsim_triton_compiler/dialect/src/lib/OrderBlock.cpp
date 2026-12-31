@@ -1,11 +1,14 @@
 #include "PyTorchSim/OrderBlock.h"
 
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <map>
+#include <numeric>
 #include <queue>
 #include <tuple>
 #include <utility>
@@ -836,6 +839,895 @@ std::vector<int> positions(const Ops &order, int n) {
   return pos;
 }
 
+// ---- the block placed tree by tree ----------------------------------------------------------------------------------
+//
+// Stages 1 and 2 place one op at a time and count no registers. Where most values are read once, that begins many
+// computations before it ends one. Here what is begun is ended too: a tree is an op and all
+// that is computed for it alone, placed whole -- each op as late before its readers as it fits, a load just ahead of what
+// reads it -- at the first cycle where every op of it finds its slots, its unit's rates and the registers of its value.
+//   order      a tree goes once all it waits for is placed, of those the one with the longest path to the block's end first;
+//              what is placed later fills what the earlier ones left free.
+//   registers  a value read in its own tree alone is held from its op to its last reader; one that others read, until the
+//              last of them is placed. What fits is what groups of each width can be packed into. A tree that asks more
+//              than there is by itself is placed as if there were more: the allocator stores some of it.
+//   window     an op stands at most as many cycles further ahead of its readers than it must as there are registers: values
+//              made one a cycle and held that long fill them.
+//   joining    a value is held for less when the trees that read it are placed as one: where they are no more than the core
+//              issues vector ALU ops a cycle, so that all may read it at once; so are trees that wait for each other. Only
+//              where what they ask of one rate lets them stand side by side, in a window; trees that wait for each other and
+//              do not are taken apart into their ops.
+//   masks      an op under a mask reads it in the mask register, which holds one. A mask made there and left until its last
+//              reader costs nothing; one with another's between is made in another register and copied there ahead of what
+//              reads it, one more vector ALU op. So a mask is placed right behind the last of what it is for.
+class Trees {
+  struct Cycle {
+    int width = 0, valu = 0, memory = 0, loads = 0, stores = 0;
+    std::array<int, 4> held{}; // registers of values of 1, 2, 4 and 8 or more
+    int mask = -1;             // the op whose mask the mask register holds
+  };
+  struct Tree {
+    Ops ops; // readers first
+    std::vector<int> in, out;
+    int length = 0;
+  };
+  struct Slots {
+    int cycle, Cycle::*of;
+    int by;
+  };
+
+  const BlockModel &m;
+  const std::vector<BlockOp> &ops;
+  const Graph &g;
+  const std::vector<int> &seg;
+  int n, registers, valu;                // valu: the vector ALU ops issued a cycle
+  std::vector<int> held, microOps, tree; // op -> the registers its value holds, its slots, its tree
+  std::vector<char> inside;              // op -> whether its value is read in its own tree alone
+  std::vector<int> under;                // op -> the op whose mask it is under, -1: none
+  std::vector<char> direct;              // op -> whether its mask is made in the mask register itself
+  std::vector<Tree> trees;
+  std::vector<int> ahead, rest; // op -> the cycles it goes before its tree's last; tree -> the longest path from its last op on
+
+  std::vector<Cycle> cycles;
+  std::vector<std::vector<double>> rates; // rate -> cycle -> what is taken of it
+  std::array<int, 4> open{};              // of the values some tree not placed yet reads
+  int horizon = 0, empty = 0;             // behind the last op placed; the first cycle nothing is taken of
+  bool stuck = false;                     // the tree does not fit where nothing else is
+
+  std::vector<int> start, served, port, unread; // served: the later cycle its unit takes it in (-1: at once); port: the first it may
+  std::vector<std::vector<int>> ready, issued;  // op -> the cycle each register of its result is there, each micro-op's
+
+  // what the tree being placed has taken
+  std::vector<Slots> slots;
+  std::vector<std::tuple<int, int, double>> parts;
+  std::vector<std::tuple<int, int, int>> spans;
+  std::vector<int> marks; // the cycles it has the mask register in
+
+  std::vector<int> inOrder; // op -> its place in an order of the graph
+  Marks seen;
+
+public:
+  Trees(const BlockModel &m, const Graph &g, const std::vector<int> &seg)
+      : m(m), ops(m.ops), g(g), seg(seg), n(m.ops.size()), registers(m.registers), valu(m.valu ? m.valu : m.width), held(n, 0),
+        microOps(n, 0), tree(n, -1), inside(n, false), under(n, -1), direct(n, false), rates(m.rates), start(n, -1), served(n, -1), port(n, 0), unread(n, 0),
+        ready(n), issued(n), inOrder(n, 0), seen(n) {
+    for (int x = 0; x < n; ++x) {
+      const BlockOp &o = ops[x];
+      if (!g.node[x])
+        continue;
+      unread[x] = g.readers[x].size();
+      held[x] = unread[x] || g.escapes[x] ? o.registers : 0;
+      if (!o.settles && o.cls != OpClass::None)
+        microOps[x] = o.cls == OpClass::Unit || o.cls == OpClass::Op ? 1 : std::max(1, o.microOps);
+    }
+    for (int x = 0; x < n; ++x)
+      if (g.node[x] && !ops[x].mask && microOps[x])
+        for (int p : g.reads[x])
+          if (ops[p].mask && held[p])
+            under[x] = p;
+    open[0] += std::any_of(under.begin(), under.end(), [](int p) { return p >= 0; }); // the mask register itself
+  }
+
+  // The nodes in their new order, `cycle`: op -> the cycle it is planned in. Empty: a tree finds no place.
+  Ops place(std::vector<int> &cycle) {
+    cut();
+    int segments = 0;
+    for (int x = 0; x < n; ++x)
+      segments = std::max(segments, seg[x] + 1);
+    std::vector<int> wants(trees.size());
+    std::vector<std::priority_queue<std::pair<int, int>>> go(segments);
+    std::vector<int> left(segments, 0);
+    auto opened = [&](int t) { go[seg[trees[t].ops[0]]].push({trees[t].length, t}); };
+    for (int t = 0; t < (int)trees.size(); ++t) {
+      if (trees[t].ops.empty())
+        continue;
+      ++left[seg[trees[t].ops[0]]];
+      if (!(wants[t] = trees[t].in.size()))
+        opened(t);
+    }
+    Ops order;
+    for (int s = 0; s < segments; ++s) {
+      int base = horizon;
+      for (; left[s]; --left[s]) {
+        if (go[s].empty())
+          return {};
+        int t = go[s].top().second;
+        go[s].pop();
+        if (!placeTree(trees[t], t, base))
+          return {};
+        settle(trees[t]);
+        order.insert(order.end(), trees[t].ops.begin(), trees[t].ops.end());
+        for (int u : trees[t].out)
+          if (!--wants[u])
+            opened(u);
+      }
+    }
+    cycle = start;
+    return inText(order);
+  }
+
+private:
+  static int kind(int regs) { return regs >= 8 ? 3 : regs >= 4 ? 2 : regs >= 2 ? 1 : 0; }
+  static int packed(const std::array<int, 4> &h) {
+    int sum = h[0];
+    for (int k = 1; k < 4; ++k)
+      sum = ceilDiv(sum, 1 << k) * (1 << k) + h[k];
+    return sum;
+  }
+  // Cycle c, and with it every one before it: behind the last of `cycles` nothing is taken, and just the open values are held.
+  Cycle &at(int c) {
+    if (c >= (int)cycles.size()) {
+      Cycle empty;
+      empty.held = open;
+      cycles.resize(c + 1, empty);
+      for (auto &r : rates)
+        r.resize(cycles.size(), 0.0);
+    }
+    return cycles[c];
+  }
+
+  // ---- the trees ----
+
+  using Asks = std::map<int, std::pair<double, double>>; // rate -> cycles of it: of all ops, the most of one
+
+  Asks asksOf(int x) const {
+    Asks out;
+    if (!ops[x].async)
+      for (const Hold &h : ops[x].holds)
+        out[h.rate] = {h.amount / h.capacity, h.amount / h.capacity};
+    return out;
+  }
+  bool sideBySide(const Asks &a, const Asks &b) const {
+    for (auto &[rate, mine] : a)
+      if (auto it = b.find(rate); it != b.end() && mine.first + it->second.first >
+                                                       std::max({(double)m.registers, mine.second, it->second.second}))
+        return false;
+    return true;
+  }
+  static void unite(Asks &a, const Asks &b) {
+    for (auto &[rate, more] : b) {
+      auto &mine = a[rate];
+      mine = {mine.first + more.first, std::max(mine.second, more.second)};
+    }
+  }
+
+  void cut() {
+    // an op belongs to the tree all its readers are of
+    int count = 0;
+    for (int x = n - 1; x >= 0; --x) {
+      if (!g.node[x])
+        continue;
+      int t = g.escapes[x] || ops[x].boundary || g.readers[x].empty() ? -1 : tree[g.readers[x][0]];
+      for (int u : g.readers[x])
+        if (t >= 0 && (tree[u] != t || seg[u] != seg[x] || ops[u].boundary))
+          t = -1;
+      tree[x] = t >= 0 ? t : count++;
+      inside[x] = t >= 0;
+    }
+    std::vector<int> alone = tree; // each op's before any are joined
+    std::vector<Asks> asks;
+    auto count1 = [&] {
+      asks.assign(count, {});
+      for (int x = 0; x < n; ++x)
+        if (g.node[x])
+          unite(asks[tree[x]], asksOf(x));
+    };
+    count1();
+    std::vector<int> into(count);
+    std::iota(into.begin(), into.end(), 0);
+    auto top = [&](int t) {
+      while (into[t] != t)
+        t = into[t] = into[into[t]];
+      return t;
+    };
+    std::vector<char> joined(n, false);
+    for (int x = 0; x < n; ++x) {
+      if (!g.node[x] || inside[x] || !held[x] || g.escapes[x])
+        continue;
+      Ops of{top(tree[x])};
+      bool may = !ops[x].boundary;
+      for (int u : g.readers[x]) {
+        may &= seg[u] == seg[x] && !ops[u].boundary;
+        if (int t = top(tree[u]); std::find(of.begin(), of.end(), t) == of.end())
+          of.push_back(t);
+      }
+      if (!may || (int)of.size() > valu + 1)
+        continue;
+      Asks sum = asks[of[0]];
+      for (size_t k = 1; may && k < of.size(); ++k)
+        if ((may = sideBySide(sum, asks[of[k]])))
+          unite(sum, asks[of[k]]);
+      if (!may)
+        continue;
+      for (int t : of)
+        into[t] = of[0];
+      asks[of[0]] = std::move(sum);
+      inside[x] = joined[x] = true;
+    }
+    for (int x = 0; x < n; ++x)
+      if (g.node[x])
+        tree[x] = top(tree[x]);
+    Ops order;
+    std::vector<int> wants(n, 0);
+    for (int x = 0; x < n; ++x)
+      if (g.node[x] && !(wants[x] = g.in[x].size()))
+        order.push_back(x);
+    for (size_t k = 0; k < order.size(); ++k) {
+      inOrder[order[k]] = k;
+      for (const To &e : g.out[order[k]])
+        if (!--wants[e.op])
+          order.push_back(e.op);
+    }
+    while (breakRings(count, alone, joined, asks))
+      count1();
+
+    trees.assign(count, {});
+    for (int x = n - 1; x >= 0; --x) {
+      if (!g.node[x])
+        continue;
+      Tree &t = trees[tree[x]];
+      t.ops.push_back(x);
+      for (const Edge &e : g.in[x])
+        if (tree[e.op] != tree[x])
+          t.in.push_back(tree[e.op]);
+    }
+    std::vector<char> met(n, false);
+    for (Tree &t : trees) {
+      Ops was;
+      was.swap(t.ops);
+      for (int x : was) {
+        if (met[x])
+          continue;
+        met[x] = true;
+        t.ops.push_back(x);
+        int p = under[x];
+        if (p >= 0 && !met[p] && inside[p] &&
+            std::all_of(g.out[p].begin(), g.out[p].end(), [&](const To &e) { return tree[e.op] != tree[p] || met[e.op]; })) {
+          met[p] = true;
+          t.ops.push_back(p);
+        }
+      }
+    }
+    for (int t = 0; t < count; ++t) {
+      auto &in = trees[t].in;
+      std::sort(in.begin(), in.end());
+      in.erase(std::unique(in.begin(), in.end()), in.end());
+      for (int p : in)
+        trees[p].out.push_back(t);
+    }
+    measure();
+  }
+
+  // The longest paths to the block's end. A tree is placed whole, each op as late before its last as it fits: what waits for one
+  // op of it waits for all that the tree waits for.
+  void measure() {
+    ahead.assign(n, 0);
+    rest.assign(trees.size(), 0);
+    Ops go;
+    std::vector<int> wants(trees.size());
+    for (int t = 0; t < (int)trees.size(); ++t)
+      if (!(wants[t] = trees[t].out.size()))
+        go.push_back(t);
+    for (; !go.empty();) {
+      int t = go.back();
+      go.pop_back();
+      for (int x : trees[t].ops)
+        for (const To &e : g.out[x])
+          if (tree[e.op] == t)
+            ahead[x] = std::max(ahead[x], ahead[e.op] + e.latency);
+      for (int x : trees[t].ops)
+        for (const To &e : g.out[x])
+          if (int u = tree[e.op]; u != t)
+            rest[t] = std::max(rest[t], e.latency - ahead[x] + ahead[e.op] + rest[u]);
+      for (int x : trees[t].ops)
+        trees[t].length = std::max(trees[t].length, ahead[x] + rest[t]);
+      for (int p : trees[t].in)
+        if (!--wants[p])
+          go.push_back(p);
+    }
+  }
+
+  // Whether what tree t, the ops `of`, makes comes back to it through other trees: then it cannot be placed whole.
+  bool comesBack(int t, const Ops &of) {
+    int last = 0;
+    for (int x : of)
+      last = std::max(last, inOrder[x]);
+    Ops todo;
+    seen.clear();
+    auto next = [&](int x) {
+      for (const To &e : g.out[x])
+        if (tree[e.op] != t && inOrder[e.op] < last && !seen.has(e.op)) {
+          seen.add(e.op);
+          todo.push_back(e.op);
+        }
+    };
+    for (int x : of)
+      next(x);
+    while (!todo.empty()) {
+      int x = todo.back();
+      todo.pop_back();
+      if (std::any_of(g.out[x].begin(), g.out[x].end(), [&](const To &e) { return tree[e.op] == t; }))
+        return true;
+      next(x);
+    }
+    return false;
+  }
+
+  // Trees that wait for each other made one, or taken apart; whether there were any. Taken apart are the joined ones that wait for
+  // themselves (comesBack), which make rings of what waits for them; where there are none, the largest.
+  bool breakRings(int &count, const std::vector<int> &alone, std::vector<char> &joined, std::vector<Asks> &asks) {
+    std::vector<Ops> out(count);
+    for (int x = 0; x < n; ++x) {
+      if (!g.node[x])
+        continue;
+      for (const Edge &e : g.in[x])
+        if (tree[e.op] != tree[x])
+          out[tree[e.op]].push_back(tree[x]);
+    }
+    for (auto &o : out) {
+      std::sort(o.begin(), o.end());
+      o.erase(std::unique(o.begin(), o.end()), o.end());
+    }
+    std::vector<int> into(count);
+    std::iota(into.begin(), into.end(), 0);
+    std::vector<char> apart(count, false), several(count, false); // several: a tree made of several
+    std::vector<Ops> members(count);
+    for (int x = 0; x < n; ++x)
+      if (g.node[x]) {
+        members[tree[x]].push_back(x);
+        several[tree[x]] |= joined[x];
+      }
+    bool any = false, merged = false;
+    // Tarjan's strongly connected components
+    std::vector<int> number(count, -1), low(count, 0), next(count, 0), path, stack;
+    std::vector<char> on(count, false);
+    int met = 0;
+    auto enter = [&](int t) {
+      number[t] = low[t] = met++;
+      path.push_back(t);
+      stack.push_back(t);
+      on[t] = true;
+    };
+    for (int r = 0; r < count; ++r) {
+      if (number[r] >= 0)
+        continue;
+      enter(r);
+      while (!path.empty()) {
+        int t = path.back();
+        if (next[t] < (int)out[t].size()) {
+          int u = out[t][next[t]++];
+          if (number[u] < 0)
+            enter(u);
+          else if (on[u])
+            low[t] = std::min(low[t], number[u]);
+          continue;
+        }
+        path.pop_back();
+        if (!path.empty())
+          low[path.back()] = std::min(low[path.back()], low[t]);
+        if (low[t] != number[t])
+          continue;
+        Ops ring;
+        do {
+          ring.push_back(stack.back());
+          on[stack.back()] = false;
+          stack.pop_back();
+        } while (ring.back() != t);
+        if (ring.size() == 1)
+          continue;
+        any = true;
+        int largest = ring[0];
+        for (int u : ring)
+          if (members[u].size() > members[largest].size())
+            largest = u;
+        Asks sum = asks[ring[0]];
+        bool may = true;
+        for (size_t k = 1; may && k < ring.size(); ++k)
+          if ((may = sideBySide(sum, asks[ring[k]])))
+            unite(sum, asks[ring[k]]);
+        if (may) {
+          for (int u : ring)
+            into[u] = ring[0];
+          merged = true;
+        } else {
+          bool found = false;
+          for (int u : ring)
+            if (several[u] && comesBack(u, members[u]))
+              apart[u] = found = true;
+          if (!found)
+            apart[largest] = true;
+        }
+      }
+    }
+    if (!any)
+      return false;
+    for (int x = 0; x < n; ++x)
+      if (g.node[x])
+        tree[x] = into[tree[x]];
+    if (merged) {
+      readInside();
+      return true;
+    }
+    // a tree made of several goes back to them; one that was never joined, to its ops
+    std::vector<char> first(count, true);
+    std::map<int, int> back;
+    int before = count;
+    for (int x = 0; x < n; ++x) {
+      if (!g.node[x] || tree[x] >= before || !apart[tree[x]])
+        continue;
+      int t = tree[x];
+      if (several[t]) {
+        joined[x] = false;
+        auto [it, fresh] = back.insert({alone[x], count});
+        count += fresh;
+        tree[x] = it->second;
+        continue;
+      }
+      if (!first[t])
+        tree[x] = count++;
+      first[t] = false;
+    }
+    readInside();
+    return true;
+  }
+
+  // Which values none but their own tree reads, by the trees as they are now.
+  void readInside() {
+    for (int x = 0; x < n; ++x)
+      inside[x] = g.node[x] && !g.escapes[x] && !g.readers[x].empty() &&
+                  std::all_of(g.readers[x].begin(), g.readers[x].end(), [&](int u) { return tree[u] == tree[x]; });
+  }
+
+  // ---- one tree ----
+
+  bool issues(int c) { return at(c).width < m.width; }
+  void take(int c, int Cycle::*of, int by) {
+    at(c).*of += by;
+    slots.push_back({c, of, by});
+  }
+  void undo(size_t slotsLeft, size_t partsLeft, size_t marksLeft) {
+    for (; slots.size() > slotsLeft; slots.pop_back())
+      cycles[slots.back().cycle].*slots.back().of -= slots.back().by;
+    for (; parts.size() > partsLeft; parts.pop_back()) {
+      auto [rate, c, by] = parts.back();
+      rates[rate][c] -= by;
+    }
+    for (; marks.size() > marksLeft; marks.pop_back())
+      cycles[marks.back()].mask = -1;
+  }
+
+  // The most cycles a micro-op of a load or a store waits for its port: a load's what the widest takes, a store's in the store
+  // buffer (0: not stated, no limit).
+  int waits(bool load) const {
+    return load ? ceilDiv(m.widestGroup, (*m.ports)[0]) - 1 : m.storeBuffer ? m.storeBuffer : INT_MAX;
+  }
+
+  // The first cycle from which x's unit takes it when it is issued at s; -1: not while it may wait in the unit's queue.
+  int serviced(int x, int s) {
+    const BlockOp &o = ops[x];
+    if (o.async)
+      return s;
+    for (int e = std::max(s, port[x]); e <= s + o.ahead; ++e) {
+      bool fits = true;
+      for (const Room &r : o.room) {
+        at(e);
+        fits &= rates[r.rate][e] < r.capacity - kEps;
+      }
+      for (const Hold &h : o.holds) {
+        int c = e;
+        for (double rest = h.amount; fits && rest > kEps; ++c) {
+          double a = std::min(rest, h.capacity);
+          at(c);
+          fits = rates[h.rate][c] + a <= h.capacity + kEps;
+          rest -= a;
+        }
+      }
+      if (fits)
+        return e;
+    }
+    return -1;
+  }
+
+  // x issued at s: what it takes, and the cycles its micro-ops go and its registers are there in (issued, ready); false: it does
+  // not fit, or a register is there later than `need` allows.
+  bool fits(int x, int s, const std::vector<int> &need) {
+    const BlockOp &o = ops[x];
+    int k = microOps[x], r = std::max(1, o.registers);
+    bool memory = o.cls == OpClass::Load || o.cls == OpClass::Store, load = o.cls == OpClass::Load;
+    bool unit = o.cls == OpClass::Unit || o.cls == OpClass::Op;
+    int a = memory && m.memoryIssue ? m.memoryIssue : !memory && !unit ? valu : m.width; // its class's slots a cycle
+    int Cycle::*of = memory ? &Cycle::memory : unit ? &Cycle::width : &Cycle::valu;
+    if (k && (!issues(s) || cycles[s].*of >= a))
+      return false;
+    std::vector<int> &at1 = issued[x], &there = ready[x];
+    at1.clear();
+    there.assign(r, s);
+    auto late = [&] {
+      for (size_t i = 0; i < need.size(); ++i)
+        if (there[std::min<int>(i, r - 1)] > need[i])
+          return true;
+      return false;
+    };
+    size_t slotsWere = slots.size(), partsWere = parts.size(), marksWere = marks.size();
+    auto no = [&] {
+      undo(slotsWere, partsWere, marksWere);
+      return false;
+    };
+    if (!k)
+      return !late();
+    if (unit) {
+      there.assign(r, s + o.latency);
+      if (late())
+        return false;
+      int e = o.cls == OpClass::Unit ? serviced(x, s) : s;
+      if (e < 0)
+        return false;
+      take(s, &Cycle::width, 1);
+      if (!o.async)
+        for (const Hold &h : o.holds) {
+          int c = e;
+          for (double rest = h.amount; rest > kEps; ++c) {
+            double a = std::min(rest, h.capacity);
+            rates[h.rate][c] += a;
+            parts.push_back({h.rate, c, a});
+            rest -= a;
+          }
+        }
+      served[x] = e > s ? e : -1;
+      at1.push_back(s);
+      return true;
+    }
+    int c = s, last = s + ceilDiv(k, std::min(a, m.width)); // a cycle more than it needs at the least
+    for (int j = 0; j < k; ++j) {
+      while (c <= last && (!issues(c) || cycles[c].*of >= a))
+        ++c;
+      if (c > last || (!j && c > s))
+        return no();
+      take(c, of, 1);
+      take(c, &Cycle::width, 1);
+      at1.push_back(c);
+      int d = c, i = std::min(r - 1, j * r / k);
+      if (memory && m.ports) {
+        auto [loads, stores, both] = *m.ports;
+        for (const Cycle *t = &at(d); t->loads + t->stores >= both || (load ? t->loads >= loads : t->stores >= stores); t = &at(d))
+          if (++d - c > waits(load))
+            return no();
+        take(d, load ? &Cycle::loads : &Cycle::stores, 1);
+      }
+      there[i] = std::max(there[i], d + o.latency);
+    }
+    if (!memory && o.mask && k > 1) { // a compare's masks are merged once all are there
+      int merge = there[0];
+      while (merge < there[0] + 2 && (!issues(merge) || cycles[merge].valu >= a))
+        ++merge;
+      if (!issues(merge) || at(merge).valu >= a)
+        return no();
+      take(merge, &Cycle::valu, 1);
+      take(merge, &Cycle::width, 1);
+      at1.push_back(merge);
+      there[0] = merge + 1;
+    }
+    return (!late() && masked(x, s)) || no();
+  }
+
+  // The mask register holds p's mask in the cycles (from, to]; false: another's in one of them.
+  bool mask(int p, int from, int to) {
+    for (int c = from + 1; c <= to; ++c)
+      if (at(c).mask >= 0 && cycles[c].mask != p)
+        return false;
+    for (int c = from + 1; c <= to; ++c)
+      if (cycles[c].mask < 0) {
+        cycles[c].mask = p;
+        marks.push_back(c);
+      }
+    return true;
+  }
+
+  // p's mask, in a register of its own from cycle `there` on, read in the mask register from cycle s on: it stands there still from
+  // an earlier reader, or is copied there, as late as a slot is free. False: there is no cycle for the copy.
+  bool copied(int p, int s, int there) {
+    int c = s - 1;
+    while (c >= there && at(c).mask < 0)
+      --c;
+    if (c >= there && cycles[c].mask == p)
+      return mask(p, c, s - 1);
+    for (int k = s - 1; k >= std::max(c, there); --k)
+      if (issues(k) && cycles[k].valu < valu) {
+        take(k, &Cycle::valu, 1);
+        take(k, &Cycle::width, 1);
+        return mask(p, k, s - 1);
+      }
+    return false;
+  }
+
+  // x, issued from s on, and the mask register: what it reads of it, or its own mask in it.
+  bool masked(int x, int s) {
+    if (int p = under[x]; p >= 0)
+      return mask(p, s - 1, issued[x].back()) && (start[p] < 0 || copied(p, s, ready[p][0]));
+    if (!ops[x].mask || !held[x] || !inside[x])
+      return true;
+    Ops of;
+    int last = s;
+    for (int u : g.readers[x]) {
+      if (under[u] == x)
+        of.push_back(u);
+      last = std::max(last, issued[u].empty() ? start[u] : issued[u].back());
+    }
+    direct[x] = !of.empty() && mask(x, s, last);
+    std::sort(of.begin(), of.end(), [&](int a, int b) { return start[a] > start[b]; });
+    return direct[x] || std::all_of(of.begin(), of.end(), [&](int u) { return copied(x, start[u], ready[x][0]); });
+  }
+
+  bool hold(int from, int to, int regs) {
+    at(std::max(from, to - 1));
+    int k = kind(regs);
+    for (int c = from; c < to; ++c) {
+      auto h = cycles[c].held;
+      h[k] += regs;
+      if (packed(h) > registers)
+        return false;
+    }
+    for (int c = from; c < to; ++c)
+      cycles[c].held[k] += regs;
+    spans.push_back({from, to, regs});
+    return true;
+  }
+
+  void giveUp(const Tree &t) {
+    undo(0, 0, 0);
+    for (auto [from, to, regs] : spans)
+      for (int c = from; c < to; ++c)
+        cycles[c].held[kind(regs)] -= regs;
+    for (int x : t.ops)
+      start[x] = served[x] = -1;
+  }
+
+  // The first cycle each op of the tree may be issued in, and the first its port may take it (port).
+  std::vector<int> earliest(const Tree &t, int id, int base) {
+    std::vector<int> from(t.ops.size(), base);
+    std::map<int, int> index;
+    for (size_t k = 0; k < t.ops.size(); ++k)
+      index[t.ops[k]] = k;
+    for (size_t k = t.ops.size(); k--;) {
+      int x = t.ops[k], &lo = from[k], queue = 0;
+      const BlockOp &o = ops[x];
+      for (const Edge &e : g.in[x]) {
+        int p = e.op;
+        bool value = e.reads && !o.takesFrom(p) && held[p];
+        if (tree[p] == id) {
+          int l = value ? (microOps[p] ? std::max(1, ops[p].latency) : 0) : e.unported >= 0 && o.ahead ? e.unported : e.latency;
+          lo = std::max(lo, from[index[p]] + l);
+          continue;
+        }
+        if (value) { // register by register: a late one is needed by a late micro-op
+          int s = ready[p].size(), mine = std::max(1, microOps[x]);
+          for (int i = 0; i < s; ++i)
+            lo = std::max(lo, ready[p][i] - (mine > valu ? i * mine / s / valu : 0));
+          continue;
+        }
+        int c = served[p] >= 0 && (e.unported >= 0 || o.takesFrom(p)) ? served[p] : start[p], l = e.latency;
+        if (o.ahead && e.unported >= 0) {
+          queue = std::max(queue, c + l);
+          c = start[p];
+          l = e.unported;
+        }
+        lo = std::max(lo, c + l);
+      }
+      if (o.ahead)
+        lo = std::max(lo, queue - o.ahead);
+      port[x] = queue;
+    }
+    return from;
+  }
+
+  // The tree with its last op at `end`, or as late before it as it fits but not before `lowest`; every other as late as it fits.
+  bool placeAt(const Tree &t, int id, int lowest, int end, const std::vector<int> &from) {
+    slots.clear();
+    parts.clear();
+    spans.clear();
+    marks.clear();
+    std::vector<int> need;
+    int first = end; // the first cycle an op of the tree stands in so far
+    auto no = [&](int s) { // it finds no place from cycle s on
+      stuck = std::min(first, s) >= empty;
+      giveUp(t);
+      return false;
+    };
+    for (size_t k = 0; k < t.ops.size(); ++k) {
+      int x = t.ops[k], to = INT_MAX, r = std::max(1, ops[x].registers);
+      need.clear();
+      for (const To &e : g.out[x]) {
+        int u = e.op;
+        if (tree[u] != id)
+          continue;
+        if (e.reads && !ops[u].takesFrom(x) && held[x]) { // micro-op j reads the registers that are its part
+          if (need.empty())
+            need.assign(r, INT_MAX);
+          int parts = std::max<int>(1, (int)issued[u].size() - (ops[u].mask && issued[u].size() > 1)); // a compare's last merges its masks
+          for (int j = 0; j < parts; ++j) {
+            int a = parts == 1 ? 0 : std::min(r - 1, j * r / parts);
+            int b = parts == 1 ? r - 1 : std::min(r - 1, std::max(a, (j + 1) * r / parts - 1));
+            for (int i = a; i <= b; ++i)
+              need[i] = std::min(need[i], issued[u].empty() ? start[u] : issued[u][j]);
+          }
+          to = std::min(to, start[u] - (microOps[x] ? std::max(1, ops[x].latency) : 0));
+          continue;
+        }
+        const Edge *edge = g.edge(x, u);
+        to = std::min(to, start[u] - (edge->unported >= 0 && ops[u].ahead ? edge->unported : e.latency));
+      }
+      if (to == INT_MAX || !k)
+        to = end;
+      int s = to, least = std::max(k ? from[k] : lowest, to - m.registers);
+      while (s >= least && !fits(x, s, need))
+        --s;
+      if (s < least && !k && lowest > empty)
+        return stuck = true, giveUp(t), false; // the last op itself, behind a cycle nothing is taken of: no later one takes it
+      if (s < least)
+        return no(least > to - m.registers ? -1 : least); // -1: with its last op later there are more cycles to stand in
+      start[x] = s;
+      first = std::min(first, s);
+      if (held[x] && inside[x]) {
+        int until = s;
+        for (int u : g.readers[x])
+          until = std::max(until, start[u]);
+        if (!direct[x] && !hold(s, until, held[x]))
+          return no(s);
+      }
+    }
+    for (int x : t.ops)
+      at(start[x]);
+    for (int x : t.ops)
+      if (held[x] && !inside[x] && !hold(start[x], cycles.size(), held[x]))
+        return no(start[x]);
+    return true;
+  }
+
+  // A cycle the tree has no place with its last op before: from the first an op of it may be issued in, too few slots are free.
+  int roomFrom(const Tree &t, const std::vector<int> &from) {
+    std::array<int, 4> asked{}; // slots of the width, of the vector ALUs and of memory, and loads
+    int longest = 0;
+    for (int x : t.ops) {
+      const BlockOp &o = ops[x];
+      bool load = o.cls == OpClass::Load, memory = load || o.cls == OpClass::Store;
+      int k = microOps[x];
+      asked[0] += k;
+      asked[1] += memory || o.cls == OpClass::Unit || o.cls == OpClass::Op ? 0 : k;
+      asked[2] += memory ? k : 0;
+      asked[3] += load && m.ports ? k : 0;
+      longest = std::max(longest, k + (load && m.ports ? waits(true) : 0));
+    }
+    int c = *std::min_element(from.begin(), from.end());
+    for (; *std::max_element(asked.begin(), asked.end()) > 0; ++c) {
+      const Cycle &taken = at(c);
+      asked[0] -= m.width - taken.width;
+      asked[1] -= valu - taken.valu;
+      asked[2] -= (m.memoryIssue ? m.memoryIssue : m.width) - taken.memory;
+      asked[3] -= m.ports ? (*m.ports)[0] - taken.loads : 0;
+    }
+    return c - longest; // the last op's own slots go on past the cycle it is issued in
+  }
+
+  // The first cycle after `end`, at most `empty`, from which on the registers hold, beside what stands, the values the tree leaves
+  // to other trees. These are held from their ops on, and no op stands behind the tree's end: with an earlier one it has no place.
+  int registersFrom(const Tree &t, int end) const {
+    std::array<int, 4> more{};
+    for (int x : t.ops)
+      if (held[x] && !inside[x])
+        more[kind(held[x])] += held[x];
+    if (more == std::array<int, 4>{})
+      return 0;
+    for (int c = cycles.size(); --c > end;) {
+      std::array<int, 4> h = cycles[c].held;
+      for (int k = 0; k < 4; ++k)
+        h[k] += more[k];
+      if (packed(h) > registers)
+        return std::min(c + 1, empty);
+    }
+    return 0;
+  }
+
+  bool placeTree(const Tree &t, int id, int base) {
+    std::vector<int> from = earliest(t, id, base);
+    int had = registers, end = from[0], lowest = end; // lowest: with its last op before it the tree was found not to fit
+    int room = -1, holds = -1;                        // the same by its slots, by its registers; -1: not asked yet
+    while (!placeAt(t, id, lowest, end, from)) {
+      if (room < 0)
+        room = std::max(0, roomFrom(t, from));
+      if (stuck) { // nothing takes it, or it asks more registers than there are
+        if (registers > had + 8 * m.registers)
+          return false;
+        registers += registers < had + m.registers ? std::max(1, m.widestGroup) : 8 * m.registers;
+        end = std::max(std::max(from[0], horizon) + 1, room);
+        lowest = std::max(from[0], room);
+        holds = -1;
+        continue;
+      }
+      if (holds < 0)
+        holds = registersFrom(t, end);
+      end = lowest = std::max({end + 1, room, holds});
+    }
+    registers = had;
+    return true;
+  }
+
+  // The tree stands: its values other trees read are open, those it read last end.
+  void settle(const Tree &t) {
+    for (const Slots &s : slots)
+      empty = std::max(empty, s.cycle + 1);
+    for (auto [rate, c, by] : parts)
+      empty = std::max(empty, c + 1);
+    for (int x : t.ops) {
+      horizon = std::max(horizon, start[x] + 1);
+      if (held[x] && !inside[x])
+        open[kind(held[x])] += held[x];
+    }
+    for (int x : t.ops)
+      for (int p : g.reads[x]) {
+        if (inside[p] || !held[p] || --unread[p] || g.escapes[p])
+          continue;
+        int last = start[p];
+        for (int u : g.readers[p])
+          last = std::max(last, start[u]);
+        for (int c = last; c < (int)cycles.size(); ++c)
+          cycles[c].held[kind(held[p])] -= held[p];
+        open[kind(held[p])] -= held[p];
+      }
+  }
+
+  // `order` by cycle; of one cycle what an op of it waits for first, then what frees registers, and what goes on past it last.
+  Ops inText(Ops order) {
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return start[a] < start[b]; });
+    auto key = [&](int x) {
+      int more = held[x];
+      for (int p : g.reads[x])
+        more -= held[p];
+      return std::make_tuple(!issued[x].empty() && issued[x].back() > start[x], more, microOps[x], x);
+    };
+    Ops out;
+    std::map<int, int> wants;
+    for (size_t a = 0, b; a < order.size(); a = b) {
+      wants.clear();
+      for (b = a; b < order.size() && start[order[b]] == start[order[a]]; ++b)
+        wants[order[b]] = 0;
+      for (auto &[x, k] : wants)
+        for (const Edge &e : g.in[x])
+          k += wants.count(e.op);
+      while (!wants.empty()) {
+        int best = -1;
+        for (auto &[x, k] : wants)
+          if (!k && (best < 0 || key(x) < key(best)))
+            best = x;
+        out.push_back(best);
+        wants.erase(best);
+        for (const To &e : g.out[best])
+          if (auto it = wants.find(e.op); it != wants.end())
+            --it->second;
+      }
+    }
+    return out;
+  }
+};
+
 // ---- the block ------------------------------------------------------------------------------------------------------
 
 class Ordering {
@@ -939,7 +1831,7 @@ class Ordering {
   Ops stage1(const Ops &nodes, int sid, SegmentFacts &facts);
   Ops stage2(const Ops &order, int sid, Calendar &calendar);
   std::vector<int> registersHeld(const Ops &order, std::vector<std::pair<bool, int>> *spilled, std::vector<int> *where = nullptr) const;
-  int issueCycles(const Ops &order, size_t *moved, bool *covered = nullptr) const;
+  int issueCycles(const Ops &order, size_t *moved = nullptr, bool *covered = nullptr) const;
   int configuration(int i) const;
   Ops configurationsAdjacent(const Ops &order) const;
   template <class Which> Ops atFirstNeed(const Ops &order, Which which, bool last) const;
@@ -947,6 +1839,7 @@ class Ordering {
   Ops loadsLeadReaders(const Ops &order) const;
   Ops withNonInstructions(const Ops &real) const;
   Ops settledTogether(const Ops &order) const;
+  Ops treeByTree(std::vector<int> &cycle) const;
 
   std::vector<int> scratch[4];
 
@@ -1851,7 +2744,8 @@ int Ordering::issueCycles(const Ops &order, size_t *moved, bool *covered) const 
   std::vector<std::pair<bool, int>> spilled;
   std::vector<int> where, cycle(n, -1), taken(n, -1);
   registersHeld(order, &spilled, &where);
-  *moved = spilled.size();
+  if (moved)
+    *moved = spilled.size();
   int now = 0, configNow = -1, wait = 0, done = 0; // done: when the results of what the units were given are there
   bool here = false;
   size_t next = 0;
@@ -1962,6 +2856,31 @@ Ops Ordering::settledTogether(const Ops &order) const {
   return covered && joinedCycles < cycles && joinedMoved <= moved ? joined : order;
 }
 
+// The block placed tree by tree (class Trees), the no-instruction ops put back; empty when that cannot be done or holds more of a
+// finite pool than may be. A load goes to its reader, so what reads it goes before what overwrites its memory.
+Ops Ordering::treeByTree(std::vector<int> &cycle) const {
+  Graph late = g;
+  for (int i = 0; i < n; ++i) {
+    if (!g.node[i] || ops[i].load || ops[i].boundary)
+      continue;
+    for (const Edge &e : g.in[i])
+      if (!e.reads && ops[e.op].load && ops[e.op].registers)
+        for (int u : g.readers[e.op])
+          if (u < i && !late.edge(u, i)) {
+            late.in[i].push_back({u, 0, -1, false, false});
+            late.out[u].push_back({i, 0, false});
+          }
+  }
+  Ops order = Trees(m, late, seg).place(cycle);
+  if (order.empty())
+    return {};
+  order = withNonInstructions(order);
+  for (auto [held, may] : poolsHeld(m, order))
+    if (held > may)
+      return {};
+  return order;
+}
+
 BlockOrder Ordering::run() {
   std::vector<Segment> segments = cutSegments(m, g);
   for (size_t sid = 0; sid < segments.size(); ++sid)
@@ -1996,6 +2915,18 @@ BlockOrder Ordering::run() {
   Ops order = withNonInstructions(real);
   if (st.loadsIssueAtTheirReader)
     order = loadsLeadReaders(atFirstNeed(order, [](const BlockOp &o) { return o.load; }, false));
+  std::vector<std::pair<bool, int>> spilled;
+  registersHeld(order, &spilled);
+  if (!spilled.empty()) {
+    std::vector<int> cycle;
+    if (Ops trees = treeByTree(cycle); !trees.empty() && issueCycles(trees) < issueCycles(order)) {
+      order = std::move(trees);
+      out.virtualCycles = 0;
+      for (int x = 0; x < n; ++x)
+        if (cycle[x] >= 0)
+          out.virtualCycles = std::max(out.virtualCycles, B[x] = cycle[x]);
+    }
+  }
   order = atFirstNeed(order, [](const BlockOp &o) { return o.settles; }, true);
   order = settledTogether(order);
   if (st.asyncOpsLead)

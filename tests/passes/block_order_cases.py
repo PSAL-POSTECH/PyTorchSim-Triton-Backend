@@ -1,4 +1,4 @@
-"""The order generic_sched gives a block (critical.py, OrderBlock.cpp): stage 2's, whatever registers its values take.
+"""The order generic_sched gives a block (critical.py, OrderBlock.cpp).
     python3 tests/passes/block_order_cases.py        exit 0 iff every case holds"""
 import os
 import sys
@@ -44,7 +44,7 @@ def _model(ops):
     preds = [sorted({*r, *o.get("behind", [])}) for r, o in zip(reads, ops)]
     return dict(fields, n=len(ops), reads=reads, preds=preds, **{k: [o.get(k, []) for o in ops] for k in LISTS}, held0={}, budget={},
                 width=WIDTH, valu=SLOTS["valu"], ports=(SLOTS["load"], SLOTS["store"], 4), mem=None, mem_issue=None,
-                store_buffer=None, vset_cycles=None, on_demand=set(), registers=REGISTERS, lives=[],
+                store_buffer=None, vset_cycles=None, on_demand=set(), registers=REGISTERS, widest_group=GROUP, lives=[],
                 amounts={}, pools={})
 
 

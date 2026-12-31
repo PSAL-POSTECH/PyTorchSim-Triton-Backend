@@ -31,7 +31,7 @@ Design. The body (scheduler.py) names no unit. A unit is a declaration (units/<n
 Principle: two ops keep their order when one reads the other's result or both touch one resource -- a buffer, a cell of
 a unit, a semaphore, a runtime record -- in ways that do not commute (order.py); a pop also follows the pushes whose
 data it takes, as the Steps pair them. So work that shares nothing with a load passes its wait. No unit is asked to
-hold more than its budget. The ordinary ops and the unit ops are placed together by critical.py's two stages (critical
+hold more than its budget. The ordinary ops and the unit ops are placed together by critical.py (critical
 path first on the core's in-order issue clock, a vtype change charged its vsetvli, then values moved toward their
 users), within each unit's room. Before any placement the program order is walked through the declarations: a fault, a
 budget passed or a unit left holding results at a function's exit is a compile error; the placed

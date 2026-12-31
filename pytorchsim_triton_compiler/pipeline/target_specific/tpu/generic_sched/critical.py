@@ -7,10 +7,12 @@ reference compiler's instruction scheduler chooses it -- no ready list, no clock
   stage 2  that order is placed as soon as possible, in the order given, on a calendar of the core's per-cycle
            limits (Calendar); the ops whose result is a register are then moved toward their users; the order is
            the ops sorted by (virtual cycle, stage-1 position).
+  last     where the vector registers do not hold that order's values, the block is placed once more, tree by tree within
+           them (Trees), and the one of the two that issues in fewer cycles, its stores and reads back of what the
+           registers do not hold counted, is taken.
 
-The registers are not counted: the register allocator behind stores what they do not hold, and its code is ordered
-again with those stores and loads in it (OrderAllocated.cpp), as the reference allocates after this scheduler and orders
-again.
+The register allocator behind stores what the registers do not hold, and its code is ordered again with those stores and
+loads in it (OrderAllocated.cpp), as the reference allocates after this scheduler and orders again.
 
 The stages are C++ (dialect/src/lib/OrderBlock.cpp, dialect/src/include/PyTorchSim/OrderBlock.h); here are what they read --
 a block's model and the settings -- and what the names in them mean.
@@ -122,6 +124,7 @@ FIELDS = {
     "vset_cycles": "cycles from a vsetvli's issue to the next vector instruction's (0: the same cycle; None or 1: the next)",
     "on_demand": "the units whose ops are no seeds of the critical order (their declaration's `ordering`)",
     "registers": "vector registers of the core",
+    "widest_group": "the registers of the widest register group (LMUL)",
     "lives": "[(pool, kind, [ops])]: something held of a finite pool from the first of the ops to the last; things of "
              "one kind that are not held at once share a place",
     "amounts": "{(pool, kind): what one place takes of the pool}",

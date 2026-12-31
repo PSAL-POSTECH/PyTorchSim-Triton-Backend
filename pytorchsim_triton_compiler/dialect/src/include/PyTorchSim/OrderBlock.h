@@ -91,7 +91,7 @@ struct BlockModel {
   int width, valu, memory, memoryIssue, storeBuffer; // 0: not stated
   int vsetCycles; // from a vsetvli to the next vector instruction; 0: the same cycle
   std::optional<std::array<int, 3>> ports;                       // load, store, both
-  int registers;
+  int registers, widestGroup;
   struct Pool {
     std::string name;
     int64_t size;
