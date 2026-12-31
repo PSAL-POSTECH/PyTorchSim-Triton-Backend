@@ -89,7 +89,9 @@ def bank_strides(value):
 
 
 def bank_offset(value):
-    """Where `value`'s first element sits inside a lane's bank, `bank_layout`'s."""
+    """Where `value`'s first element sits inside a lane's bank, `bank_layout`'s; the dynamic offset where its type says
+    that only the run knows."""
+    from mlir.ir import ShapedType
     v = value
     while True:
         o = op_of(getattr(v, "owner", None))
@@ -103,7 +105,9 @@ def bank_offset(value):
                     f"address inside one -- the lane is chosen by the hardware and "
                     f"there is no index for it: {value}")
         if not is_view(o):
-            return bank_layout(value)[1]
+            so = strides_and_offset(value)
+            dynamic = ShapedType.get_dynamic_stride_or_offset()
+            return dynamic if so is not None and so[1] == dynamic and dynamic not in so[0] else bank_layout(value)[1]
         v = view_source(o)
 
 
@@ -270,37 +274,38 @@ def bank_view(v, lanes):
 
 
 def get_rows_per_lane(v, lanes):
-    """How many elements one lane's bank holds of `v`, as one run from where `v` starts."""
+    """How many elements one lane's bank holds of `v`, as one run from where `v` starts; None when they are no run."""
     from mlir.ir import MemRefType
     shape = list(MemRefType(v.type).shape)
     numel = 1
     for d in shape:
         numel *= d
-    owner = op_of(getattr(v, "owner", None))
-    if name_of(owner) == "memref.subview" and not _is_one_run_per_lane(owner, lanes):
+    if not _is_one_run_per_lane(v, lanes):
         return None
     return need_per_lane(numel, view_lanes(v), lanes)
 
 
-def _is_one_run_per_lane(subview, lanes):
-    """Whether a lane's elements of `subview` are one run: its lane dim the source's whole first dim from 0 (unit
-    dims a rank-reducing subview drops aside), and every other dim contiguous inside the lane."""
+def _is_one_run_per_lane(v, lanes):
+    """Whether a lane's elements of `v` are one run: every dim but the lane one contiguous inside the lane, its lane
+    rounds one after the other, and a subview's lane dim the source's whole first dim from 0 (unit dims a rank-reducing
+    subview drops aside)."""
     from mlir.ir import MemRefType
-    src, res = subview.operands[0], subview.results[0]
-    shape = list(MemRefType(res.type).shape)
-    so = strides_and_offset(res)
-    sizes = int_array(subview.attributes["static_sizes"])
-    if (so is None or not shape or len(shape) > len(MemRefType(src.type).shape)
-            or (len(shape) < len(sizes) and (not sizes or sizes[0] != shape[0]))
-            or int_array(subview.attributes["static_offsets"])[0] != 0
-            or shape[0] > lanes):
+    owner, shape, so = op_of(getattr(v, "owner", None)), list(MemRefType(v.type).shape), strides_and_offset(v)
+    if so is None:
         return False
+    if name_of(owner) == "memref.subview":
+        sizes = int_array(owner.attributes["static_sizes"])
+        if (not shape or len(shape) > len(MemRefType(owner.operands[0].type).shape)
+                or (len(shape) < len(sizes) and (not sizes or sizes[0] != shape[0]))
+                or int_array(owner.attributes["static_offsets"])[0] != 0
+                or shape[0] > lanes):
+            return False
     run = 1
     for size, stride in reversed(list(zip(shape[1:], so[0][1:]))):
         if size != 1 and stride != run:
             return False
         run *= size
-    return True
+    return not shape or shape[0] <= lanes or so[0][0] == run
 
 
 def _lower_views(module, kind, rebuild):
@@ -318,18 +323,18 @@ def _lower_views(module, kind, rebuild):
 
 def lower_bank_views(module):
     """Every bank view (an op of the BankView trait) written back as the `memref.reinterpret_cast`
-    to its result type, whose strided layout is all it states."""
+    to its result type, whose strided layout is all it states but an offset the run knows, its source's."""
     from mlir.ir import MemRefType, ShapedType
     from mlir.dialects import memref
 
     def reinterpret(op, res):
-        so = strides_and_offset(res)
-        if so is None or ShapedType.get_dynamic_stride_or_offset() in (*so[0], so[1]):
-            raise NotImplementedError(f"{op.name}: {res.type} states no static strided layout")
+        so, dynamic = strides_and_offset(res), ShapedType.get_dynamic_stride_or_offset()
+        if so is None or dynamic in so[0]:
+            raise NotImplementedError(f"{op.name}: {res.type} states no static strides")
         strides, offset = so
-        shape = list(ShapedType(res.type).shape)
-        return memref.ReinterpretCastOp(MemRefType(res.type), op.operands[0], [], [], [], [offset], shape,
-                                        strides).result
+        shape, source = list(ShapedType(res.type).shape), op.operands[0]
+        start = [memref.ExtractStridedMetadataOp(source).offset] if offset == dynamic else []
+        return memref.ReinterpretCastOp(MemRefType(res.type), source, start, [], [], [offset], shape, strides).result
 
     return _lower_views(module, "BANK_VIEW", reinterpret)
 

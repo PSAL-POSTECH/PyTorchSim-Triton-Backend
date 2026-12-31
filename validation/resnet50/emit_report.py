@@ -67,8 +67,9 @@ def tables(rows, results, keys):
 def main(name="ResNet-50", keys=("images",), measured=MEASURED, doc=__doc__,
          what="PyTorchSim's for torchvision's model", measured_is="the module's; of resnet50_on_chip_*, that of its "
          "ops without its waits for copies between DRAM and the chip"):
-    """Command line: where results.json is, where the page goes, and what this run was. validation/quant and
-    validation/moe are reported by it as well, with a name, workload columns, measured table and kernels of its own."""
+    """Command line: where results.json is, where the page goes, and what this run was. validation/quant, validation/moe
+    and validation/llama31_70b are reported by it as well, with a name, workload columns, measured table and kernels of its
+    own."""
     ap = argparse.ArgumentParser(description=doc)
     ap.add_argument("--results", required=True)
     ap.add_argument("--out", required=True, help="report.html, summary.md and results.csv go here")
