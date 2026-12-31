@@ -198,7 +198,8 @@ def _is_delinearizable_transfer(op, tile):
 def _lay_out_lane_major(module):
     """Every tile of one-dimensional tiles alone, all of one length a power of two longer than the
     lanes and wrapped lane-minor, retyped lane-major; a tile that meets a higher-rank tile, another
-    length or another layout in one op keeps what TritonGPU gave it, with everything it meets."""
+    length or another layout in one op, or is the index of a scatter or a gather, which takes its row whole, keeps
+    what TritonGPU gave it, with everything it meets."""
     from mlir.ir import Attribute, BlockArgument, RankedTensorType
     parent, bare = {}, set()
 
@@ -224,7 +225,8 @@ def _lay_out_lane_major(module):
             vs = tiles(vs)
             for v in vs[1:]:
                 parent[find(v)] = find(vs[0])
-            if vs and _get_delinearize_rule(op) is None and name_of(op) != "scf.yield":
+            if vs and (_get_delinearize_rule(op) is None and name_of(op) != "scf.yield"
+                       or name_of(op) in (pytorchsim.ScatterOp.OPERATION_NAME, pytorchsim.GatherOp.OPERATION_NAME)):
                 bare.add(find(vs[0]))
     groups = {}
     for v in list(parent):
