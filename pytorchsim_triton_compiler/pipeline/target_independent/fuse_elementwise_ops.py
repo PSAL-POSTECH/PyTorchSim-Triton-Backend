@@ -93,23 +93,25 @@ def _has_elementwise_backward_slice(value):
 
 
 def fuse_consumers_into_dots(func):
-    """Fuses into each dot of two axes the first elementwise consumer over the axes of its result whose other operands
-    can be computed before the dot (pytorchsim.fused_dot), wherever in the block it is; for a dot a loop accumulates
-    in, into that of the last iteration, which is peeled."""
+    """Fuses into each dot of two axes the elementwise consumers over the axes of its result whose other operands can be
+    computed before the dot (pytorchsim.fused_dot), wherever in the block they are; for a dot a loop accumulates in,
+    into that of the last iteration, which is peeled."""
     for loop in [o for o in walk(func) if name_of(o) == "scf.for"]:
         if any(_is_fusible_into_dot(op_of(u.owner), dot, r) for dot, r in get_accumulating_dots(loop) for u in r.uses):
             _peel_last_iteration(loop)
     for dot in [o for o in walk(func) if name_of(o) == DOT_OP and rank_of(o.results[0]) == 2]:
         ops = [o.operation for o in dot.block.operations]
-        following = ops[ops.index(dot) + 1:]
+        following, fused = ops[ops.index(dot) + 1:], []
         for consumer in [o for o in following if _is_fusible_into_dot(o, dot, dot.results[0])]:
             operand_slice = _get_backward_slice(consumer, set(following))
             if all(o.name.startswith(_SPECULATABLE) and dot.results[0] not in _get_used_values(o)
                    for o in operand_slice):
                 for o in [o for o in following if o in operand_slice]:
                     o.move_before(dot)
-                _fuse_into_dot(dot, consumer)
-                break
+                following = [o for o in following if o not in operand_slice]
+                fused.append(consumer)
+        if fused:
+            _fuse_into_dot(dot, fused)
 
 
 def get_accumulating_dots(loop):
@@ -212,37 +214,47 @@ def _drops_last_dim(m):
                               and m.results[0] == dims[0] and AffineDimExpr(dims[0]).position == 0)
 
 
-def _fuse_into_dot(dot, consumer):
-    """`dot` and its `consumer` as one pytorchsim.fused_dot in the place of the dot."""
+def _fuse_into_dot(dot, consumers):
+    """`dot` and its `consumers`, none of which reads another, as one pytorchsim.fused_dot in the place of the dot."""
     from mlir.dialects import tensor
     from mlir.ir import (
         AffineMapAttr, ArrayAttr, DenseI32ArrayAttr, IndexType, InsertionPoint, IntegerAttr, Operation,
         RankedTensorType)
-    slot, body = list(consumer.operands).index(dot.results[0]), consumer.regions[0]
-    n_in, maps = len(consumer.operands) - len(consumer.results), _get_maps_over(consumer, slot)
-    ins, outs = [k for k in range(n_in) if k != slot], list(range(n_in, len(maps)))
-    k_bound = list(dot.operands)[3:]
+    result, k_bound, ins, outs = dot.results[0], list(dot.operands)[3:], [], []
+    for c in consumers:
+        slot, n_in = list(c.operands).index(result), len(c.operands) - len(c.results)
+        maps = _get_maps_over(c, slot)
+        ins += [(c, k, maps[k]) for k in range(n_in) if k != slot]
+        outs += [(c, k, maps[k]) for k in range(n_in, len(maps))]
+    results = [r for c in consumers for r in c.results]
     with InsertionPoint(dot), dot.location:
-        inits = [tensor.EmptyOp(RankedTensorType(r.type).shape, _elem_type(r)).result for r in consumer.results]
+        inits = [tensor.EmptyOp(RankedTensorType(r.type).shape, _elem_type(r)).result for r in results]
         fused = Operation.create(
-            FUSED_DOT_OP, results=[dot.results[0].type, *(v.type for v in inits)],
-            operands=[*list(dot.operands)[:3], *inits, *(consumer.operands[k] for k in ins), *k_bound],
+            FUSED_DOT_OP, results=[result.type, *(v.type for v in inits)],
+            operands=[*list(dot.operands)[:3], *inits, *(c.operands[k] for c, k, _ in ins), *k_bound],
             attributes={**dict(attrs_of(dot)),
-                        "consumer_maps": ArrayAttr.get([AffineMapAttr.get(maps[k]) for k in outs + ins]),
+                        "consumer_maps": ArrayAttr.get([AffineMapAttr.get(m) for _, _, m in outs + ins]),
                         "operandSegmentSizes": DenseI32ArrayAttr.get([1, 1, 1, len(outs), len(ins), len(k_bound)])},
             regions=1)
-    args = [slot] + ins + outs
-    block = fused.regions[0].blocks.append(*[_elem_type(consumer.operands[k]) for k in args], *[IndexType.get()] * 2)
-    env = {body.blocks[0].arguments[k]: a for k, a in zip(args, block.arguments)}
-    indices = [o for o in walk(consumer) if name_of(o) == "linalg.index"]
-    axes = _get_axes(_get_maps(consumer)[slot])
-    env.update({o.results[0]: block.arguments[len(args) + axes[IntegerAttr(o.attributes["dim"]).value]]
-                for o in indices})
+    block = fused.regions[0].blocks.append(
+        _elem_type(result), *(_elem_type(c.operands[k]) for c, k, _ in ins + outs), *[IndexType.get()] * 2)
+    made, *others = block.arguments
+    env = {c.regions[0].blocks[0].arguments[k]: a for (c, k, _), a in zip(ins + outs, others)}
+    yielded = []
+    for c in consumers:
+        slot = list(c.operands).index(result)
+        env[c.regions[0].blocks[0].arguments[slot]] = made
+        axes = _get_axes(_get_maps(c)[slot])
+        env.update({o.results[0]: others[len(ins + outs) + axes[IntegerAttr(o.attributes["dim"]).value]]
+                    for o in walk(c) if name_of(o) == "linalg.index"})
+        with InsertionPoint(block):
+            yielded += _inline_body(c.regions[0].blocks[0], env)
     with InsertionPoint(block):
-        Operation.create("pytorchsim.yield", operands=_inline_body(body.blocks[0], env), loc=consumer.location)
-    for old, new in zip([dot.results[0], *consumer.results], fused.results):
+        Operation.create("pytorchsim.yield", operands=yielded, loc=consumers[-1].location)
+    for old, new in zip([result, *results], fused.results):
         old.replace_all_uses_with(new)
-    consumer.erase()
+    for c in consumers:
+        c.erase()
     dot.erase()
 
 
