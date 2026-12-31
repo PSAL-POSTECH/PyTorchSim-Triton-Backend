@@ -24,7 +24,8 @@ kHandled = ("tensor.empty", "tensor.splat", "bufferization.alloc_tensor", "linal
             "tensor.expand_shape", "tensor.reshape", "scf.for", "scf.yield", "scf.while",
             "scf.condition", "scf.if", "tensor.extract_slice",
             "tensor.insert_slice", "tensor.extract", "tensor.insert",
-            "ttg.convert_layout", pytorchsim.TransferOp.OPERATION_NAME, pytorchsim.GatherOp.OPERATION_NAME)
+            "ttg.convert_layout", pytorchsim.TransferOp.OPERATION_NAME, pytorchsim.GatherOp.OPERATION_NAME,
+            pytorchsim.ScatterOp.OPERATION_NAME)
 kPlainTransfer = pytorchsim.stated_attributes(pytorchsim.TransferOp.OPERATION_NAME)
 kFresh = ("tensor.empty", "bufferization.alloc_tensor")
 kReshape = ("tensor.collapse_shape", "tensor.expand_shape", "tensor.reshape")
@@ -141,7 +142,7 @@ def _lay_out_lane_major(module):
             vs = tiles(vs)
             for v in vs[1:]:
                 parent[find(v)] = find(vs[0])
-            if vs and name_of(op) not in _DELINEARIZE_RULES and name_of(op) != "scf.yield":
+            if vs and _get_delinearize_rule(op) is None and name_of(op) != "scf.yield":
                 bare.add(find(vs[0]))
     groups = {}
     for v in list(parent):
@@ -589,7 +590,7 @@ def _rewrite_delinearized(module):
             nm = name_of(op)
             if nm == "scf.yield":
                 continue        # its loop's rule cuts what it yields
-            rule = _DELINEARIZE_RULES.get(nm)
+            rule = _get_delinearize_rule(op)
             if rule is None:
                 raise DelinearizeRefused("%s on a tile cut into digits" % nm)
             with InsertionPoint(op):
@@ -888,6 +889,20 @@ def _delinearize_transfer(op):
                              operands=p_operands, attributes=p_attrs)
         results = list(t.results)
     return results
+
+
+def _delinearize_scatter(op):
+    """`op`, or a gather of windows, onto its tiles of basis elements: a window is the same rows either way."""
+    from mlir.ir import IntegerAttr
+    src, index, init = op.operands
+    if not _get_form(index.type).is_plain():
+        raise DelinearizeRefused("a scatter or a gather whose index row is cut into digits")
+    form = _get_form(init.type)
+    src, init = (_build_delinearized(v, _get_form(v.type)) for v in (src, init))
+    if name_of(op) == pytorchsim.ScatterOp.OPERATION_NAME:
+        return list(pytorchsim.ScatterOp(init.type, src, index, init).results)
+    axis = form.dims_of(IntegerAttr(op.attributes["axis"]).value)[0]
+    return list(pytorchsim.GatherOp(init.type, src, index, init, axis).results)
 
 
 def _build_index_over_tile(op, tile, gather):
@@ -1372,7 +1387,13 @@ _DELINEARIZE_RULES = {
     "linalg.transpose": _delinearize_transpose,
     "ttg.convert_layout": _delinearize_convert, "scf.for": _delinearize_for,
     "scf.if": _delinearize_if,
+    pytorchsim.ScatterOp.OPERATION_NAME: _delinearize_scatter,
 }
+
+
+def _get_delinearize_rule(op):
+    """The rule that cuts the tiles of `op` into basis elements, or None."""
+    return _delinearize_scatter if pytorchsim.gathers_windows(op) else _DELINEARIZE_RULES.get(name_of(op))
 
 
 def _rewrite_replica_broadcast_op(op):
@@ -2564,7 +2585,7 @@ def _get_tied_init(op, r):
         return pytorchsim.operand_number(op, "sram") if r == 0 else None
     if nm == pytorchsim.DotOp.OPERATION_NAME:
         return pytorchsim.operand_number(op, "init") if r == 0 else None
-    if nm == pytorchsim.GatherOp.OPERATION_NAME:
+    if nm in (pytorchsim.GatherOp.OPERATION_NAME, pytorchsim.ScatterOp.OPERATION_NAME):
         return 2 if r == 0 else None
     if nm.startswith("linalg."):
         outs = [k for k in range(len(op.operands))
@@ -2593,12 +2614,17 @@ def _get_named_attrs(op, perms, wanted):
     """A named op's attributes renamed into its layout: False when its sides take no one layout,
     None for an op with no such attributes. A gather takes its source, index, destination and result
     in one order, its axis renamed into it."""
+    from mlir.ir import IntegerAttr
     nm = name_of(op)
+    if pytorchsim.gathers_windows(op):
+        src, init = (_get_effective(op, k, perms, wanted) for k in (0, 2))
+        if init is None or src != init:
+            return False
+        return {"axis": init.index(IntegerAttr(op.attributes["axis"]).value)}
     if nm == pytorchsim.GatherOp.OPERATION_NAME:
         ps = [_get_effective(op, k, perms, wanted) for k in range(3)] + [perms.get(r) for r in op.results]
         if any(p is None for p in ps) or len({tuple(p) for p in ps}) > 1:
             return False
-        from mlir.ir import IntegerAttr
         return {"axis": ps[0].index(IntegerAttr(op.attributes["axis"]).value)}
     if nm not in ("linalg.transpose", "linalg.broadcast", "linalg.reduce"):
         return None

@@ -59,5 +59,5 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "float32", (NX,)), Arg("idx", IN, "int32", (A,)), Arg("y", OUT, "float32", (A * B * C * D * E,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
     extra={"scalar_values": {"hi": E - EL}},
-    expect_ir={"3-target-specific.mlir": {"array<i64: 2>": 1}}, expect_stage="togcheck",
+    expect_ir={"3-target-specific.mlir": {"capacity = array<i64: 2>": 1}}, expect_stage="togcheck",
 )

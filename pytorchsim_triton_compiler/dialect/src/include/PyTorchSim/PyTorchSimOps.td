@@ -64,9 +64,28 @@ def PyTorchSim_GatherOp : PyTorchSim_Op<"gather", [DestinationStyleOpInterface,
     Triton's tt.gather: `init[i] = src[i with i[axis] = index[i]]`, src, index and init one shape
     and, once laid out, one layout. `axis` is a stored axis once the layouts are made into shapes.
     Along the lane axis the cross-lane unit carries it (the index rows the pattern each lane reads
-    by); along an axis inside each lane's bank, each lane's registers do.
+    by); along an axis inside each lane's bank, each lane's registers do. Where `index` is one row
+    that every lane holds, entry i names the window of `src` along `axis` that window i of `init`
+    takes; laid out, a lane holds its rows of window 0, then of window 1, and so on.
   }];
   let arguments = (ins AnyShaped:$src, AnyShaped:$index, AnyShaped:$init, I64Attr:$axis);
+  let results = (outs Optional<AnyRankedTensor>:$result);
+  let extraClassDeclaration = [{
+    ::mlir::MutableOperandRange getDpsInitsMutable() { return getInitMutable(); }
+  }];
+}
+
+def PyTorchSim_ScatterOp : PyTorchSim_Op<"scatter", [DestinationStyleOpInterface,
+    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let summary = "Each element or window of a tile put into another at the place an index tile names, in order.";
+  let description = [{
+    `init[index[i]] = src[i]` for i = 0, 1, ... in order, so the last of two equal indices is what
+    stays; an index outside `init` writes nothing. All three are one-dimensional, `src` and `index`
+    of one length, element i of each on lane i mod the lanes. Of a higher rank, `src` and `init`
+    are as many windows of one shape, and `index`, one per window of `src` in every lane, picks the
+    window; laid out, a lane holds its rows of window 0, then of window 1, and so on.
+  }];
+  let arguments = (ins AnyShaped:$src, AnyShaped:$index, AnyShaped:$init);
   let results = (outs Optional<AnyRankedTensor>:$result);
   let extraClassDeclaration = [{
     ::mlir::MutableOperandRange getDpsInitsMutable() { return getInitMutable(); }
