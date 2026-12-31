@@ -55,7 +55,9 @@ What an order of the unit ops may change (bind; the scheduler keeps program orde
     so such a push joining the open tile of the same operation changes no value: that order stays allowed -- but the
     first pop then waits for the joined pushes too (a timing the scheduler's clock does not see: it times the pop from
     the pushes program order gives it);
-  - a push whose operation differs from the open tile's (the tile would be transformed by the later one).
+  - a push whose operation differs from the open tile's (the tile would be transformed by the later one);
+  - a LOAD push, wherever it stands: one that joins an open tile that does not shuffle ARBITRARY after goes with that
+    tile when it closes, and the shuffle it is for finds none; so does one whose entries such a tile would take.
 Timing, in the model's rate (rate(bits) = tpu_xlu_bytes_per_cycle / (vpu_num_lanes x bits / 8) elements a cycle,
 at least one 32-bit element, as configure() requires):
   - a push's elements enter the stages gcd(vl, rate(bits)) a cycle (push(): Element.group; cycle() moves one group
@@ -201,6 +203,11 @@ def _start(c):
 ARBITRARY = 2               # xlu.hpp: a shuffle stage [4:3] (before) or [1:0] (after) that reads a pattern
 
 
+def _shuffles_after(kind):
+    """Whether a tile of `kind` reads the entries of its LOAD pushes; any other drops them when it closes."""
+    return kind[0] != "fold" and kind[1] & 3 == ARBITRARY
+
+
 def _pattern_fault(kind, patterned, entries, out):
     """Why the tile cannot be walked by its pattern when it closes (xlu.hpp check_pattern(), exit INVALID_XLU_PATTERN),
     or None. The tile's operation is its last push's field: an ARBITRARY before-shuffle needs a pattern entry per
@@ -212,7 +219,7 @@ def _pattern_fault(kind, patterned, entries, out):
     field = kind[1]
     if field >> 3 == ARBITRARY and not patterned:
         return "xlu: the tile's ARBITRARY before-shuffle walks pushes made with no pattern set (xlu.hpp check_pattern)"
-    if field & 3 == ARBITRARY and entries != out:
+    if _shuffles_after(kind) and entries != out:
         return ("xlu: the tile's ARBITRARY after-shuffle walks %d slots by %d pattern entries (xlu.hpp "
                 "check_pattern)" % (out, entries))
     return None
@@ -281,7 +288,8 @@ def _step(op, role, state, tok, c):
             if c.elem_bits(op.operands[0]) != 32:
                 return {"state": state,
                         "fault": "xlu: a LOAD push takes lane numbers as words of 32 bits (xlu.hpp push())"}
-            return {"state": put((box, n, kind, tpat, pset, closed, left, entries + vl))}
+            bind = "joins" if n and not _shuffles_after(kind) else "opens"
+            return {"state": put((box, n, kind, tpat, pset, closed, left, entries + vl)), "bind": bind}
         if mine[0] == "fold" and k >= FOLD_UNITS:
             return {"state": state, "fault": "xlu push_reduce on XLU %d: units 0 and 1 fold (its field has one bit "
                                              "for the unit; xlu.hpp Xlu())" % k}
@@ -296,7 +304,7 @@ def _step(op, role, state, tok, c):
         if n + vl > MAX_SLOTS:
             return {"state": state, "fault": "the open tile would hold more than 65535 elements (xlu.hpp "
                                              "check_fit())"}
-        bind = True if n and (not elementwise or kind != mine) else None
+        bind = True if n and (not elementwise or kind != mine) or entries and not _shuffles_after(mine) else None
         nbox = box + ((tok, vl),)
         try:
             bits = c.elem_bits(op.operands[0])

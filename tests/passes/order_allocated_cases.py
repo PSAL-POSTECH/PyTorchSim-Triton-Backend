@@ -410,6 +410,16 @@ def an_exchange_gets_no_more_values_than_it_got():
     return out.index("SF_VC_V_I") < out.rindex("SF_VC_IV")
 
 
+def a_pattern_stays_behind_the_pop_that_closes_a_tile():
+    """Breaks if a push that loads a pattern goes before the pop that closes the tile in front, with the work the pop
+    comes behind: the pattern goes with that tile, and the shuffle it is for finds none."""
+    move, pattern, shuffle = (exchange(of).replace(" 3, 0,", f" 3, {to},").replace(", 4, ", f", {field}, ", 1)
+                              for of, to, field in ((8, 0, 0), (14, 0, -8), (14, 16, 2)))
+    out = _block(splat(8), splat(14), move, load(16), *[add(16, 16, 16)] * 24, exchanged(10), pattern, shuffle,
+                 exchanged(12), *KEPT)
+    return out.index("SF_VC_V_I") < out.index("m2, -8, ")
+
+
 def _sums(number):
     """Sums of v8 that need nothing of each other."""
     return [work("SUB", 16 + 2 * (n % 8), 8, 8) for n in range(number)]
