@@ -2448,8 +2448,6 @@ def _rewrite_broadcast_across_lanes(op):
         return
     got = _build_again_in_shape(
         src, res.type, [d for d in range(len(d_shape)) if d not in added], op)
-    if got is None and is_uniform_shape(s_shape):
-        got = _build_spread_across_lanes(op, src, op.operands[1], added)
     if got is not None:
         res.replace_all_uses_with(got)
     else:
@@ -2633,25 +2631,8 @@ def _is_cheap(op):
     return True
 
 
-def _build_spread_across_lanes(op, src, init, added):
-    """`src`, in one bank already, copied into every lane (an in-bank copy, the tpu target's lower_in_bank),
-    then broadcast over the other added dims."""
-    from mlir.dialects import tensor
-    from mlir.ir import InsertionPoint
-    s_shape, elt = list(src.type.shape), init.type.element_type
-    lane = init
-    if added != {0}:
-        with InsertionPoint(op):
-            lane = tensor.EmptyOp([init.type.shape[0]] + s_shape, elt).result
-    got = _build_copy_op(op, src, lane, list(range(len(s_shape))),
-                         list(range(len(s_shape) + 1)), added_dims=[0])
-    if added == {0}:
-        return got
-    return _build_broadcast_in_bank(op, got, init, added)
-
-
 def _build_gathered_row(op, src, ty, added):
-    """`src`, spread over the lanes, gathered into ONE row, [1] + its shape, which every lane holds
+    """`src`, spread over the lanes or in one bank, gathered into ONE row, [1] + its shape, which every lane holds
     (UNIFORM), then broadcast in that bank over the other added dims."""
     from mlir.dialects import tensor
     from mlir.ir import InsertionPoint

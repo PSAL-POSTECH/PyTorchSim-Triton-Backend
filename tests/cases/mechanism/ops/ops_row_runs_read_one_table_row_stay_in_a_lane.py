@@ -5,7 +5,7 @@ WHAT IT IS. Qwen3's q_norm + rope + transpose fused into one kernel: rows are (t
 128 columns, and rope reads the token's cos row at `row // H`. Loaded into the few lanes its row index fills, the table
 was spread over the rest through the XLU: 150k cycles a tile in the layer. As the v6e lays Qwen3's q_norm at 512 tokens,
 the 128 columns are on the lanes, which the kernel states: one cross-lane reduction sums the rows, one convert_layout
-carries the sums, 1x512, to every lane, and the table's columns are on the lanes as the tile's are, each lane loading its own.
+carries the sums, 1x512, to every lane as one row, and the table's columns are on the lanes as the tile's are, each lane loading its own.
 
 Here R = 512 rows of D = 128 columns on 128 lanes, K = 4 rows to a table row.
 """
@@ -60,5 +60,5 @@ SPEC = KernelSpec(
     grid=(1,), reference=reference, make_inputs=make_inputs,
     expect_ir={"2-target-independent.mlir": {
         "pytorchsim.distributed_reduction": 1, "pytorchsim.convert_layout": 1,
-        "(memref<1x512xf32, 1>, memref<128x1x512xf32, 1>) -> ()": 1}},
+        "(memref<1x512xf32, 1>, memref<1x1x512xf32, 1>) -> ()": 1}},
 )
