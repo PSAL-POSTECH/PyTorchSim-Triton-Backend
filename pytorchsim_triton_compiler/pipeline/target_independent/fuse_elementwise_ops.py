@@ -452,7 +452,8 @@ def _interchange_to_result_order(func):
 
 def _hoist_expansions(func):
     """Hoists each tensor.expand_shape that a fusible linalg.reduce reads above the elementwise op that computes its
-    operand: the op then iterates over the dims of the reduction and can be fused with it."""
+    operand: the op and its elementwise readers then iterate over the dims of the reduction and can be fused with it. An
+    op that reads a dot's result is left to the dot."""
     from mlir.ir import RankedTensorType
     collapses = []
     for expand in [o for o in walk(func) if name_of(o) == "tensor.expand_shape"]:
@@ -462,8 +463,14 @@ def _hoist_expansions(func):
             continue
         producer, result_type = producer_op(expand.operands[0]), RankedTensorType(result.type)
         if (_is_elementwise_producer(producer) and result_type.has_static_shape
+                and not any(name_of(producer_op(v)) == DOT_OP for v in producer.operands)
                 and _keeps_lane_dim(groups[0], result_type.shape)):
-            collapses += _expand_dims(producer, groups, result_type.shape)
+            expanded = _expand_dims(producer, groups, result_type.shape)
+            for collapse in expanded:
+                for reader in [o for o in dict.fromkeys(op_of(u.owner) for u in collapse.results[0].uses)
+                               if _is_elementwise_reader(o, collapse.results[0])]:
+                    expanded += _expand_dims(reader, groups, result_type.shape)
+            collapses += expanded
             producer = producer_op(expand.operands[0])
         if producer in collapses and producer.operands[0].type == result.type and reassoc_groups(producer) == groups:
             result.replace_all_uses_with(producer.operands[0])
@@ -471,6 +478,12 @@ def _hoist_expansions(func):
     for collapse in collapses:
         if not list(collapse.results[0].uses):
             collapse.erase()
+
+
+def _is_elementwise_reader(op, value):
+    """Whether the elementwise `op` reads `value` over the dims of `value`, element by element."""
+    return _is_elementwise_producer(op) and all(
+        m == indexing_maps(op)[-1] for v, m in zip(op.operands, indexing_maps(op)) if v == value)
 
 
 def _keeps_lane_dim(group, shape):
@@ -498,8 +511,12 @@ def _expand_dims(op, groups, shape):
             if _is_empty(operand):
                 operand = tensor.EmptyOp(sizes, _elem_type(operand)).result
             elif len(sizes) != len(reassociation):
-                expanded_type = RankedTensorType.get(sizes, _elem_type(operand))
-                operand = _create_reshape(operand, expanded_type, reassociation, False)
+                expanded_type, source = RankedTensorType.get(sizes, _elem_type(operand)), producer_op(operand)
+                if (name_of(source) == "tensor.collapse_shape" and source.operands[0].type == expanded_type
+                        and reassoc_groups(source) == reassociation):
+                    operand = source.operands[0]
+                else:
+                    operand = _create_reshape(operand, expanded_type, reassociation, False)
             operands.append(operand)
         new, block = _generic(operands[:n_in], operands[n_in:], maps, [parallel_iterator()] * len(shape), op.location)
         collapses = [_create_reshape(r, a.type, groups, True) for a, r in zip(op.results, new.results)]
@@ -1313,23 +1330,20 @@ def _has_contiguous_access(op):
 
 
 def _fuse_reduction_consumer(g):
-    """Fuses into the producer `g` a linalg.reduce over the trailing dims of one of its results, or over dims of an
-    expand_shape of it, whose init can be computed before `g`: one generic in the place of `g`, over the dims of the
-    reduce's operand, with the outputs of `g` and the reduction's."""
+    """Fuses into the producer `g` a linalg.reduce of one of its results whose init can be computed before `g`: one
+    generic in the place of `g`, with the outputs of `g` and the reduction's."""
+    from mlir.dialects import linalg
     from mlir.ir import AffineMapAttr, ArrayAttr, InsertionPoint
+    rank = rank_of(g.results[0])
     for j, r in enumerate(g.results):
-        for user in dict.fromkeys(op_of(u.owner) for u in r.uses):
-            view = user if name_of(user) == "tensor.expand_shape" and len(list(user.results[0].uses)) == 1 else None
-            red = op_of(next(iter(view.results[0].uses)).owner) if view else user
-            tile = view.results[0] if view else r
-            if name_of(red) != "linalg.reduce" or red.operands[0] != tile or red.block != g.block:
+        for red in dict.fromkeys(op_of(u.owner) for u in r.uses):
+            reduced = _get_fusible_reduced_dims(red) if name_of(red) == "linalg.reduce" and red.operands[0] == r else []
+            if not reduced:
                 continue
-            dims = list(int_array(red.attributes["dimensions"]))
-            if not (_is_expansion_reduced_in_its_lanes(g, view, red) if view
-                    else _get_fusible_reduced_dims(red)):
+            if red.block != g.block:
                 continue
             ops = [o.operation for o in g.block.operations]
-            between = [o for o in ops[ops.index(g) + 1:ops.index(red)] if view is None or o != view]
+            between = ops[ops.index(g) + 1:ops.index(red)]
             init_slice = _get_backward_slice(red, set(between))
             if any(not o.name.startswith(_SPECULATABLE) or g in [producer_op(v) for v in _get_used_values(o)]
                    for o in init_slice):
@@ -1338,59 +1352,28 @@ def _fuse_reduction_consumer(g):
             if red.operands[1] in list(g.operands)[g_in:]:
                 continue
             gmaps = [AffineMapAttr(m).value for m in ArrayAttr(g.attributes["indexing_maps"])]
-            groups = reassoc_groups(view) if view else [[d] for d in range(rank_of(r))]
-            reads = [_read_through(v, m, groups, list(tile.type.shape)) for v, m in zip(g.operands, gmaps)]
-            if None in reads:
-                continue
-            read_on = [m for (_, m, _), x in zip(reads[g_in:], g.results)
-                       if any(op_of(u.owner) != user for u in x.uses)]
-            if not _are_dims_bounded([m for _, m, _ in reads[:g_in]] + read_on, dims):
+            read_on = [m for m, x in zip(gmaps[g_in:], g.results) if any(op_of(u.owner) != red for u in x.uses)]
+            if not _are_dims_bounded(gmaps[:g_in] + read_on, reduced):
                 continue                # nothing left would bound the loop of a reduced dim
+            kept, iterators = _get_reduction_space(rank, reduced)
             for o in [o for o in between if o in init_slice]:
                 o.move_before(g)
-            results = _fuse_reduction(g, j, red, dims, reads)
-            if view:
-                view.erase()
-            for a, b in zip(g.results, results):
-                if list(a.uses):
-                    if view:
-                        with InsertionPoint.after(producer_op(b)):
-                            b = _create_reshape(b, a.type, groups, True)
-                    a.replace_all_uses_with(b)
+            with InsertionPoint(g):
+                new, blk = _generic(
+                    list(g.operands)[:g_in], list(g.operands)[g_in:] + [red.operands[1]],
+                    gmaps + [kept], iterators, red.location)
+            gb, rb = g.regions[0].blocks[0], red.regions[0].blocks[0]
+            args = list(blk.arguments)
+            with InsertionPoint(blk):
+                made = _inline_body(gb, dict(zip(list(gb.arguments)[:g_in], args[:g_in])))
+                comb = _inline_body(rb, {rb.arguments[0]: made[j], rb.arguments[1]: args[-1]})
+                linalg.YieldOp(made + comb)
+            for a, b in zip(list(g.results) + list(red.results), new.results):
+                a.replace_all_uses_with(b)
+            red.erase()
             g.erase()
             return True
     return False
-
-
-def _is_expansion_reduced_in_its_lanes(g, view, red):
-    """Whether `red` reduces dims of `view`, an expansion of a result of `g`, each lane its own elements: the lanes are
-    split off whole, no index of `g` still says how far a tile is read, and `g` reads no product, whose dot takes it."""
-    shape = list(view.results[0].type.shape)
-    return (len(red.operands) == 2 and not reduces_lane_dim(red) and all(n >= 0 for n in shape)
-            and _keeps_lane_dim(reassoc_groups(view)[0], shape)
-            and not any(name_of(o) == "linalg.index" for o in walk(g))
-            and not any(name_of(producer_op(v)) == DOT_OP for v in g.operands))
-
-
-def _fuse_reduction(g, j, red, dims, reads):
-    """The results of one generic in the place of `g` that takes the operands of `g` as `reads` (_read_through) says and
-    makes the results of `g`, then that of `red`, which reduces `dims` of result `j` and is erased."""
-    from mlir.dialects import linalg
-    from mlir.ir import InsertionPoint
-    g_in = len(g.operands) - len(g.results)
-    kept, iterators = _get_reduction_space(reads[0][1].n_dims, dims)
-    with InsertionPoint(g):
-        operands = [_expanded(v, sizes) for v, _, sizes in reads]
-        new, blk = _generic(operands[:g_in], operands[g_in:] + [red.operands[1]], [m for _, m, _ in reads] + [kept],
-                            iterators, red.location)
-    gb, rb = g.regions[0].blocks[0], red.regions[0].blocks[0]
-    args = list(blk.arguments)
-    with InsertionPoint(blk):
-        made = _inline_body(gb, dict(zip(list(gb.arguments)[:g_in], args[:g_in])))
-        linalg.YieldOp(made + _inline_body(rb, {rb.arguments[0]: made[j], rb.arguments[1]: args[-1]}))
-    red.results[0].replace_all_uses_with(new.results[-1])
-    red.erase()
-    return list(new.results)[:-1]
 
 
 def remove_unused_outputs(g):

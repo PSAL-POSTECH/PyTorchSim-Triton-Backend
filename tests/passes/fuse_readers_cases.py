@@ -189,8 +189,8 @@ def reduction_in_the_lanes_is_fused_into_a_producer_with_another_reader():
     p.split("v", "p", [[0, 1], [2]], (128, 2, 8))
     p.fold("l", "v", [1], SUM)
     m = behind([ForLanes, fuse_elementwise_ops], p, "c", "l")
-    assert walks(m) == [["parallel", "reduction", "parallel"]], m
-    assert [len(o.results) for o in walk(m.operation) if o.name == "linalg.generic"] == [2], m
+    assert walks(m) == [["parallel", "reduction", "parallel"]], str(m)
+    assert [len(o.results) for o in walk(m.operation) if o.name == "linalg.generic"] == [2], str(m)
 
 
 @_case
