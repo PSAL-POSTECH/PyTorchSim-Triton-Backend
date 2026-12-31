@@ -121,12 +121,13 @@ def _check_stack_is_allowed(ctx, obj, usage):
     of `obj`'s .stack_sizes."""
     depth = max(lane_moves.stack_sizes(obj), default=0)
     if usage + depth > machine.SPAD_SIZE:
-        raise StageError(
+        raise SpadOverflow(
             "codegen",
             f"the kernel's stack, {depth} bytes, does not fit above its tiles, "
             f"{usage} bytes/lane, in a {machine.SPAD_SIZE}-byte bank: the "
             f"device lays the stack on the top of each lane's bank and stops with "
-            f"INVALID_SPAD_ACCESS (exit code 200).", artifact=obj)
+            f"INVALID_SPAD_ACCESS (exit code 200).",
+            usage=usage + depth, budget=machine.SPAD_SIZE, artifact=obj)
 
 
 KERNEL_ALIGNMENT_LOG2 = 12
