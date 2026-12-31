@@ -168,13 +168,18 @@ class _Access:
             return layout.position(first)[1]
         multiple = math.gcd(divisor(self.start), first)
         start = arith.AddIOp(self.start, const_index(first)).result if first else self.start
-        over = lambda op, v, n: v if n == 1 and op is arith.DivUIOp else op(v, const_index(n)).result
+        over = lambda op, v, n: v if n == 1 and op is not arith.RemUIOp else op(v, const_index(n)).result
+        # Rows its bounds leave out may lie before the slot, whose start is then negative.
+        early = any(const_int(lo) != 0 for lo, _ in self.bounds.values())
         if multiple % columns == 0:
-            return over(arith.DivUIOp, start, columns)
+            return over(arith.DivSIOp if early else arith.DivUIOp, start, columns)
         if layout.rows == 1:
-            return over(arith.DivUIOp, start, lanes)
-        rounds = over(arith.DivUIOp, arith.RemUIOp(start, const_index(columns)).result, lanes)
-        return arith.AddIOp(arith.MulIOp(rounds, const_index(pitch)).result, over(arith.DivUIOp, start, columns)).result
+            return over(arith.DivSIOp if early else arith.DivUIOp, start, lanes)
+        row = over(arith.FloorDivSIOp if early else arith.DivUIOp, start, columns)
+        column = arith.SubIOp(start, arith.MulIOp(row, const_index(columns)).result).result if early else \
+            arith.RemUIOp(start, const_index(columns)).result
+        rounds = over(arith.DivUIOp, column, lanes)
+        return arith.AddIOp(arith.MulIOp(rounds, const_index(pitch)).result, row).result
 
     @property
     def view(self):
@@ -235,7 +240,7 @@ class _Access:
                 if end < self.shape[a]:
                     box[a] = (0, end)
             else:
-                box[a] = (c_lo, c_hi)
+                box[a] = (c_lo, self.ends[a])
         if self._is_cut_short() and all(a != 0 for a, _, _ in masked):
             masked.append((0, 0, self.ends[0]))
         return box, masked, False

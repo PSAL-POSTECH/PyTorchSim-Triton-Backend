@@ -482,7 +482,61 @@ def a_gather_keeps_its_index_tile_with_its_tile():
     assert shapes and all(a == b for a, b in shapes), shapes
 
 
+def _bounds_left(images, loop=False):
+    """The bounded axes of the load that copies, a program an image (with `loop`, a trip), the 7 rows of 128 of each of
+    `images` images in the scratchpad, one after another, on a tile of 8 rows."""
+    slot = f"memref<128x{-(-7 * images // 8) * 8}xbf16, 1>"
+    transfer = """<{{async = true, bounded_dims = [1], direction = #pytorchsim<direction {way}>, dram_arg = {arg} : i64,
+      dram_strides = [1, 128], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>, pad = 0 : i64}}>"""
+    ctx, m = _parsed(f"""module attributes {{"ttg.threads-per-warp" = 128 : i32}} {{
+  memref.global @scratchpad_argument0 : {slot}
+  func.func @f(%x: memref<*xbf16> {{pytorchsim.memory = "scratchpad", pytorchsim.sizes = array<i64: {images}, 7, 128>,
+      pytorchsim.strides = array<i64: 896, 128, 1>}}, %y: memref<*xbf16>) {{
+    %c0 = arith.constant 0 : index
+    %c7 = arith.constant 7 : index
+    %c896 = arith.constant 896 : i32
+    %first_image = arith.constant 0 : i32
+    %images = arith.constant {images} : i32
+    %step = arith.constant 1 : i32
+    %from = memref.get_global @scratchpad_argument0 : {slot}
+    %to = memref.reinterpret_cast %y to offset: [0], sizes: [{896 * images}], strides: [1]
+      : memref<*xbf16> to memref<{896 * images}xbf16>
+    {"scf.for %image = %first_image to %images step %step : i32 {" if loop else
+     '%image = "pytorchsim.program_id"() <{axis = 0 : i32}> : () -> i32'}
+    %first = arith.muli %image, %c896 : i32
+    %at = arith.index_cast %first : i32 to index
+    %tile = bufferization.alloc_tensor() : tensor<128x8xbf16>
+    %read = "pytorchsim.transfer"(%from, %at, %tile, %c0, %c0, %c0, %c7) {transfer.format(way="load", arg=0)}
+      : ({slot}, index, tensor<128x8xbf16>, index, index, index, index) -> tensor<128x8xbf16>
+    "pytorchsim.transfer"(%to, %at, %read, %c0, %c0, %c0, %c7) {transfer.format(way="store", arg=1)}
+      : (memref<{896 * images}xbf16>, index, tensor<128x8xbf16>, index, index, index, index) -> ()
+    {"}" if loop else ""}
+    return
+  }}
+}}""")
+    with ctx, ir.Location.unknown():
+        fit.run(m, grid=(1 if loop else images, 1, 1))
+        assert m.operation.verify()
+        (load,) = [o for o in walk(m.operation) if isinstance(o.opview, pytorchsim.TransferOp) and o.results]
+    return len(ir.ArrayAttr(load.attributes["bounded_dims"])) if "bounded_dims" in load.attributes else 0
+
+
+def a_scratchpad_read_keeps_its_bounds_where_the_last_programs_tile_passes_the_slot():
+    """The eighth row of the tile, which nothing reads, is one of the slot's for every program of four images, of 32
+    rows with the padding, and past the slot for the last of eight, of 56. Breaks if only the first program is seen."""
+    assert _bounds_left(4) == 0, _bounds_left(4)
+    assert _bounds_left(8) == 1, _bounds_left(8)
+
+
+def a_scratchpad_read_keeps_its_bounds_where_a_loops_last_tile_passes_the_slot():
+    """The same with a trip an image. Breaks if a loop's counter has no range: every read in a loop keeps its bounds."""
+    assert _bounds_left(4, loop=True) == 0, _bounds_left(4, loop=True)
+    assert _bounds_left(8, loop=True) == 1, _bounds_left(8, loop=True)
+
+
 CASES = [bufferize_allocates_the_cut_tiles, a_copy_whose_input_is_written_again_before_a_reader_is_kept,
+         a_scratchpad_read_keeps_its_bounds_where_the_last_programs_tile_passes_the_slot,
+         a_scratchpad_read_keeps_its_bounds_where_a_loops_last_tile_passes_the_slot,
          a_dot_is_cut_to_what_its_store_keeps_and_its_product_reaches, a_dot_keeps_k_where_no_padding_is_0,
          a_broadcast_copy_is_cut_through, a_dot_operand_through_a_merging_collapse_keeps_k_with_the_other,
          a_merged_view_is_cut_on_its_outermost_axis_below_the_lanes,
