@@ -26,8 +26,14 @@ def read_raw(path, arg):
 
 
 def compare(spec, actual_paths, inputs, torch):
-    """Returns (all_ok, list_of_report_lines)."""
-    expected = spec.reference(inputs)
+    """Returns (all_ok, list_of_report_lines). The reference runs on one thread: on Intel hosts the first
+    multi-threaded torch.exp or torch.erf of a process is sometimes inaccurate."""
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        expected = spec.reference(inputs)
+    finally:
+        torch.set_num_threads(threads)
     lines = []
     all_ok = True
 
