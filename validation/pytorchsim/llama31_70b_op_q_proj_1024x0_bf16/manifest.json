@@ -1,0 +1,16 @@
+{
+ "workload": "llama31_70b_op_q_proj_1024x0_bf16",
+ "suite": "llama31_70b",
+ "section": "op",
+ "name": "q_proj",
+ "T": 1024,
+ "S": 0,
+ "dtype": "bf16",
+ "launches": [
+  {
+   "kernel": "triton_tem_fused_mm_0",
+   "dir": "00_triton_tem_fused_mm_0"
+  }
+ ],
+ "externs": []
+}

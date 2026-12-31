@@ -41,6 +41,11 @@
     {"name": "ResNet-50 inference, tensors on chip", "suite": "resnet50", "match": {"kernel": ["resnet50_on_chip_1_bf16"]}},
     {"name": "ResNet-50 inference", "suite": "resnet50", "rest": true},
     {"name": "W8A8 Linear", "suite": "quant", "rest": true},
-    {"name": "MoE gmm_v2, fp8 weights", "suite": "moe", "rest": true}
+    {"name": "MoE gmm_v2, fp8 weights", "suite": "moe", "rest": true},
+    {"name": "Llama-3.1-70B layer prefill", "suite": "llama31_70b", "match": {"section": ["layer"], "name": ["prefill_weight_copies"]}},
+    {"name": "Llama-3.1-70B layer prefill without its weight copies", "suite": "llama31_70b", "match": {"section": ["layer"], "name": ["prefill"]}, "exclude": true,
+     "why": "the measured step copies the weights of q, k and v to another layout, 271 to 289 us; these workloads do not"},
+    {"name": "Llama-3.1-70B layer decode", "suite": "llama31_70b", "match": {"section": ["layer"], "name": ["decode"]}},
+    {"name": "Llama-3.1-70B layer op", "suite": "llama31_70b", "match": {"section": ["op"]}}
   ]
 }

@@ -1,0 +1,19 @@
+device,framework,op,run_id,dtype_in,section,name,T,S,latency_ns,steps,archive_repo,archive_commit
+v6e,jax,llama3_layer,v6e/layer/llama3_layer/2026-12-23_jax_vllm,bf16,layer,prefill,128,128,1418611,32 of 59,https://github.com/PSAL-POSTECH/tpu-perf-archive,8295edd
+v6e,jax,llama3_layer,v6e/layer/llama3_layer/2026-12-23_jax_vllm,bf16,layer,prefill,256,256,1456678,27 of 59,https://github.com/PSAL-POSTECH/tpu-perf-archive,8295edd
+v6e,jax,llama3_layer,v6e/layer/llama3_layer/2026-12-23_jax_vllm,bf16,layer,prefill,512,512,1728947,31 of 59,https://github.com/PSAL-POSTECH/tpu-perf-archive,8295edd
+v6e,jax,llama3_layer,v6e/layer/llama3_layer/2026-12-23_jax_vllm,bf16,layer,prefill,1024,1024,2887936,59 of 59,https://github.com/PSAL-POSTECH/tpu-perf-archive,8295edd
+v6e,jax,llama3_layer,v6e/layer/llama3_layer/2026-12-23_jax_vllm,bf16,layer,prefill,2048,2048,5829131,59 of 59,https://github.com/PSAL-POSTECH/tpu-perf-archive,8295edd
+v6e,jax,llama3_layer,v6e/layer/llama3_layer/2026-12-23_jax_vllm,bf16,layer,prefill,4096,4096,12326962,59 of 59,https://github.com/PSAL-POSTECH/tpu-perf-archive,8295edd
+v6e,jax,llama3_layer,v6e/layer/llama3_layer/2026-12-23_jax_vllm,bf16,layer,prefill_weight_copies,128,128,1418611,32 of 59,https://github.com/PSAL-POSTECH/tpu-perf-archive,8295edd
+v6e,jax,llama3_layer,v6e/layer/llama3_layer/2026-12-23_jax_vllm,bf16,layer,prefill_weight_copies,256,256,1456678,27 of 59,https://github.com/PSAL-POSTECH/tpu-perf-archive,8295edd
+v6e,jax,llama3_layer,v6e/layer/llama3_layer/2026-12-23_jax_vllm,bf16,layer,prefill_weight_copies,512,512,1728947,31 of 59,https://github.com/PSAL-POSTECH/tpu-perf-archive,8295edd
+v6e,jax,llama3_layer,v6e/layer/llama3_layer/2026-12-23_jax_vllm,bf16,layer,prefill_weight_copies,1024,1024,2887936,59 of 59,https://github.com/PSAL-POSTECH/tpu-perf-archive,8295edd
+v6e,jax,llama3_layer,v6e/layer/llama3_layer/2026-12-23_jax_vllm,bf16,layer,prefill_weight_copies,2048,2048,5829131,59 of 59,https://github.com/PSAL-POSTECH/tpu-perf-archive,8295edd
+v6e,jax,llama3_layer,v6e/layer/llama3_layer/2026-12-23_jax_vllm,bf16,layer,prefill_weight_copies,4096,4096,12326962,59 of 59,https://github.com/PSAL-POSTECH/tpu-perf-archive,8295edd
+v6e,jax,llama3_layer,v6e/layer/llama3_layer/2026-12-23_jax_vllm,bf16,layer,decode,16,1024,1138631,27 of 59,https://github.com/PSAL-POSTECH/tpu-perf-archive,8295edd
+v6e,jax,llama3_layer,v6e/layer/llama3_layer/2026-12-23_jax_vllm,bf16,op,q_proj,1024,0,216401,59 of 59,https://github.com/PSAL-POSTECH/tpu-perf-archive,8295edd
+v6e,jax,llama3_layer,v6e/layer/llama3_layer/2026-12-23_jax_vllm,bf16,op,k_proj,1024,0,28415,59 of 59,https://github.com/PSAL-POSTECH/tpu-perf-archive,8295edd
+v6e,jax,llama3_layer,v6e/layer/llama3_layer/2026-12-23_jax_vllm,bf16,op,attn_prefill,1024,1024,220008,59 of 59,https://github.com/PSAL-POSTECH/tpu-perf-archive,8295edd
+v6e,jax,llama3_layer,v6e/layer/llama3_layer/2026-12-23_jax_vllm,bf16,op,o_proj,128,0,88412,59 of 59,https://github.com/PSAL-POSTECH/tpu-perf-archive,8295edd
+v6e,jax,llama3_layer,v6e/layer/llama3_layer/2026-12-23_jax_vllm,bf16,op,o_proj,1024,0,177411,59 of 59,https://github.com/PSAL-POSTECH/tpu-perf-archive,8295edd

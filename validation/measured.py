@@ -6,6 +6,7 @@ import argparse
 import csv
 import json
 import os
+import statistics
 import subprocess
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -227,6 +228,34 @@ def sparse_mla_rows(path):
     return rows
 
 
+#: Llama-3.1-70B's decoder layer as vLLM TPU writes it, and pieces of it alone: the steps of RPA3_PREFILL_RUN, and the copy here.
+LLAMA31 = (f"runs/{RPA3_PREFILL_RUN}/steps.jsonl", "llama31_70b/tpu_v6e_llama31_70b_layer_jax.csv")
+#: A workload's (section, name, T, S) and the program of the run it is compared with. The measured prefill copies q, k and v's
+#: weights to another layout; the layer without these copies is set against the same step. A decode's T is its bucket of 16.
+LLAMA31_PROGRAMS = (
+    [("layer", name, S, S, f"layer:70b:prefill:{S}:vllm") for name in ("prefill", "prefill_weight_copies")
+     for S in (128, 256, 512, 1024, 2048, 4096)]
+    + [("layer", "decode", 16, 1024, "layer:70b:decode:1024:vllm"),
+       ("op", "q_proj", 1024, 0, "op:70b:q_proj:1024"), ("op", "k_proj", 1024, 0, "op:70b:k_proj:1024"),
+       ("op", "attn_prefill", 1024, 1024, "attn:70b:prefill:1024:vllm")])
+#: o_proj of T tokens as the layer has it: the time of its kernel in the measured prefill, us, median of the 59 steps (the op
+#: of rows.jsonl's `ops_us` that reads its weight).
+LLAMA31_O_PROJ = {128: 88.412, 1024: 177.411}
+
+
+def llama31_rows(path):
+    """The llama31_70b report's rows of the steps at `path`. Steps that follow one another at once slow down in that run (its
+    README), so the time is the median of the steps within 5 % of the fastest, and `steps` says how many those are."""
+    with open(path) as fh:
+        steps = {p["point"]: p["step_us"] for p in map(json.loads, fh) if p["pass"] == "final"}
+    timed = [(w, [t for t in steps[point] if t <= 1.05 * min(steps[point])], len(steps[point]))
+             for *w, point in LLAMA31_PROGRAMS]
+    timed += [(("op", "o_proj", T, 0), [us] * 59, 59) for T, us in LLAMA31_O_PROJ.items()]
+    return [{"device": "v6e", "framework": "jax", "op": "llama3_layer", "run_id": RPA3_PREFILL_RUN, "dtype_in": "bf16",
+             "section": section, "name": name, "T": T, "S": S, "latency_ns": round(statistics.median(us) * 1000),
+             "steps": f"{len(us)} of {n}"} for (section, name, T, S), us, n in timed]
+
+
 def copy_archive(archive):
     """Copy each table's compared rows out of the checkout at `archive`, naming its commit."""
     commit = subprocess.check_output(["git", "-C", archive, "rev-parse", "--short=7", "HEAD"], text=True).strip()
@@ -239,7 +268,7 @@ def copy_archive(archive):
     for (src, dst), read in ((RPA3, rpa3_rows), (RPA3_PREFILL, lambda p: rpa3_step_rows(p, "prefill")),
                              (RPA3_DECODE, lambda p: rpa3_step_rows(p, "decode")), (RESNET50, resnet50_rows),
                              (RESNET50_ON_CHIP, resnet50_on_chip_rows), (W8A8, w8a8_rows), (MLA, mla_rows),
-                             (SPARSE_MLA, sparse_mla_rows), (GMM, gmm_rows)):
+                             (SPARSE_MLA, sparse_mla_rows), (GMM, gmm_rows), (LLAMA31, llama31_rows)):
         rows = [dict(r, archive_repo=ARCHIVE_REPO, archive_commit=commit) for r in read(os.path.join(archive, src))]
         write(rows, list(rows[0]), src, commit, dst)
 

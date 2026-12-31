@@ -1,0 +1,28 @@
+{
+ "workload": "llama31_70b_op_attn_prefill_1024x1024_bf16",
+ "suite": "llama31_70b",
+ "section": "op",
+ "name": "attn_prefill",
+ "T": 1024,
+ "S": 1024,
+ "dtype": "bf16",
+ "launches": [
+  {
+   "kernel": "triton_unk_fused_cat_clone_permute_rpa_prefill_view_0",
+   "dir": "00_triton_unk_fused_cat_clone_permute_rpa_prefill_view_0"
+  },
+  {
+   "kernel": "triton_unk_fused_cat_clone_permute_rpa_prefill_view_1",
+   "dir": "01_triton_unk_fused_cat_clone_permute_rpa_prefill_view_1"
+  },
+  {
+   "kernel": "_rpa_prefill_kernel",
+   "dir": "02__rpa_prefill_kernel"
+  },
+  {
+   "kernel": "triton_unk_fused_clone_permute_2",
+   "dir": "03_triton_unk_fused_clone_permute_2"
+  }
+ ],
+ "externs": []
+}

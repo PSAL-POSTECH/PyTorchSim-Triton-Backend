@@ -1,0 +1,100 @@
+{
+ "workload": "llama31_70b_layer_prefill_weight_copies_512x512_bf16",
+ "suite": "llama31_70b",
+ "section": "layer",
+ "name": "prefill_weight_copies",
+ "T": 512,
+ "S": 512,
+ "dtype": "bf16",
+ "launches": [
+  {
+   "kernel": "triton_unk_fused__to_copy_mean_pow_0",
+   "dir": "00_triton_unk_fused__to_copy_mean_pow_0"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_add_mean_pow_rsqrt_1",
+   "dir": "01_triton_unk_fused__to_copy_add_mean_pow_rsqrt_1"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_add_mean_mul_pow_rsqrt_2",
+   "dir": "02_triton_unk_fused__to_copy_add_mean_mul_pow_rsqrt_2"
+  },
+  {
+   "kernel": "triton_unk_fused_clone_permute_3",
+   "dir": "03_triton_unk_fused_clone_permute_3"
+  },
+  {
+   "kernel": "triton_tem_fused_clone_mm_permute_t_view_4",
+   "dir": "04_triton_tem_fused_clone_mm_permute_t_view_4"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_cos_mul_sin_unsqueeze_5",
+   "dir": "05_triton_unk_fused__to_copy_cos_mul_sin_unsqueeze_5"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_add_cat_mul_slice_sub_view_6",
+   "dir": "06_triton_unk_fused__to_copy_add_cat_mul_slice_sub_view_6"
+  },
+  {
+   "kernel": "triton_unk_fused_clone_permute_7",
+   "dir": "07_triton_unk_fused_clone_permute_7"
+  },
+  {
+   "kernel": "triton_tem_fused_clone_mm_permute_t_view_8",
+   "dir": "08_triton_tem_fused_clone_mm_permute_t_view_8"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_add_cat_mul_slice_sub_view_9",
+   "dir": "09_triton_unk_fused__to_copy_add_cat_mul_slice_sub_view_9"
+  },
+  {
+   "kernel": "triton_unk_fused_clone_permute_7",
+   "dir": "07_triton_unk_fused_clone_permute_7"
+  },
+  {
+   "kernel": "triton_tem_fused_clone_mm_permute_t_view_8",
+   "dir": "08_triton_tem_fused_clone_mm_permute_t_view_8"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_cat_clone_permute_rpa_prefill_view_10",
+   "dir": "10_triton_unk_fused__to_copy_cat_clone_permute_rpa_prefill_view_10"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_cat_clone_permute_rpa_prefill_view_11",
+   "dir": "11_triton_unk_fused__to_copy_cat_clone_permute_rpa_prefill_view_11"
+  },
+  {
+   "kernel": "_rpa_prefill_kernel",
+   "dir": "12__rpa_prefill_kernel"
+  },
+  {
+   "kernel": "triton_tem_fused__unsafe_view_add_clone_permute_12",
+   "dir": "13_triton_tem_fused__unsafe_view_add_clone_permute_12"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_mean_pow_0",
+   "dir": "00_triton_unk_fused__to_copy_mean_pow_0"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_add_mean_pow_rsqrt_1",
+   "dir": "01_triton_unk_fused__to_copy_add_mean_pow_rsqrt_1"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_add_mean_mul_pow_rsqrt_13",
+   "dir": "14_triton_unk_fused__to_copy_add_mean_mul_pow_rsqrt_13"
+  },
+  {
+   "kernel": "triton_tem_fused_mm_14",
+   "dir": "15_triton_tem_fused_mm_14"
+  },
+  {
+   "kernel": "triton_tem_fused_mm_mul_silu_15",
+   "dir": "16_triton_tem_fused_mm_mul_silu_15"
+  },
+  {
+   "kernel": "triton_tem_fused_add_mul_silu_16",
+   "dir": "17_triton_tem_fused_add_mul_silu_16"
+  }
+ ],
+ "externs": []
+}
