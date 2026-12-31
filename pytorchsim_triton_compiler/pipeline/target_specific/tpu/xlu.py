@@ -321,10 +321,10 @@ def permute_groups(rounds):
     return out
 
 
-def permute_runs(rounds, row, per_reg, lane_reg=None):
+def permute_runs(rounds, row, per_reg):
     """Each run a permute's rounds emit: (its pattern (mul, add, lo, hi, div, every), or (MAPPED, the
-    source lane of each lane), the run (s0, ss, d0, ds, n), its rows a push, whether it writes only
-    some of the `row` lanes). Such a round's lane numbers are i64, so its push spans `lane_reg`."""
+    source lane of each lane), the run (s0, ss, d0, ds, n), its rows a push, a register's `per_reg` at
+    most, whether it writes only some of the `row` lanes)."""
     out = []
     for group in permute_groups(rounds):
         if group[0] == MAPPED:
@@ -334,9 +334,8 @@ def permute_runs(rounds, row, per_reg, lane_reg=None):
             pattern, runs = group[:6], group[6]
             _, _, lo, hi, _, every = pattern
             part = bool(lo) or hi != row or every != 1
-        cap = min(per_reg, lane_reg) if part and lane_reg else per_reg
         for s0, ss, d0, ds, n in runs:
-            w = min(rows_per_vector(ss, n, cap), rows_per_vector(ds, n, cap))
+            w = min(rows_per_vector(ss, n, per_reg), rows_per_vector(ds, n, per_reg))
             out.append((pattern, (s0, ss, d0, ds, n), w, part))
     return out
 

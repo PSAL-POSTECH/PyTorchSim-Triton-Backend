@@ -520,6 +520,55 @@ def a_load_is_waited_before_one_into_a_window_that_may_hold_its_elements_starts(
         assert got == [TransferOp.OPERATION_NAME, WaitOp.OPERATION_NAME] * 2 + ["memref.load"], got
 
 
+def loads_into_windows_side_by_side_in_each_row_are_in_flight_together():
+    """Breaks if two windows of a buffer, in two rounds of the lanes each, hold one another's bytes because the first
+    and the last of either lie around the other's; or if two that share a column, or one that runs into the next row,
+    are taken to lie apart."""
+    lanes = machine.VECTORLANE_SIZE
+    together = [TransferOp.OPERATION_NAME] * 2 + [WaitOp.OPERATION_NAME] * 2 + ["memref.load"]
+    in_turn = [TransferOp.OPERATION_NAME, WaitOp.OPERATION_NAME] * 2 + ["memref.load"]
+    for first, second, want in (((2 * lanes, 8, 16, 0), (2 * lanes, 8, 16, 8), together),
+                                ((2 * lanes, 8, 16, 0), (2 * lanes, 8, 16, 7), in_turn),
+                                ((2 * lanes, 8, 16, 0), (2 * lanes, 8, 16, 12), in_turn)):
+        got = _windows(_READ_WHOLE, first, second)
+        assert got == want, (first, second, got)
+
+
+def a_window_a_loop_moves_along_the_rows_lies_beside_one_after_it():
+    """Breaks if the range of the start a loop gives its window (its counter's element over the columns of a row) is not
+    known: the load after the loop would wait for all of the loop's."""
+    from mlir.ir import Module
+    lanes = machine.VECTORLANE_SIZE
+    module = Module.parse("""
+module {
+  memref.global "private" @a : memref<512x32xf32, 1>
+  func.func @f(%x: memref<65536xf32>) -> f32 {
+    %c0 = arith.constant 0 : index
+    %c0_i32 = arith.constant 0 : i32
+    %c8_i32 = arith.constant 8 : i32
+    %c16_i32 = arith.constant 16 : i32
+    %c64 = arith.constant 64 : index
+    %a = memref.get_global @a : memref<512x32xf32, 1>
+    scf.for %i = %c0_i32 to %c16_i32 step %c8_i32 : i32 {
+      %row = arith.index_cast %i : i32 to index
+      %element = arith.muli %row, %c64 : index
+      %n = arith.divui %element, %c64 : index
+      LOOPED
+    }
+    AFTER
+    %s = memref.load %a[%c0, %c0] : memref<512x32xf32, 1>
+    return %s : f32
+  }
+}""".replace("LOOPED", _load_window("%p", 2 * lanes, 8, 32, "%n")).replace(
+        "AFTER", _load_window("%q", 2 * lanes, 8, 32, 16)))
+    _KEPT.append(module)
+    place_waits.run(module)
+    kinds = ("scf.for", TransferOp.OPERATION_NAME, WaitOp.OPERATION_NAME, "memref.load")
+    body = [o for o in ir_utils.walk(module.operation) if o.name == "func.func"][0].regions[0].blocks[0].operations
+    got = [o.operation.name for o in body if o.operation.name in kinds]
+    assert got == ["scf.for", TransferOp.OPERATION_NAME] + [WaitOp.OPERATION_NAME] * 2 + ["memref.load"], got
+
+
 def a_load_into_a_window_nothing_reads_is_waited_behind_its_loads():
     """Breaks (KeyError) if the next trip's first use of a window is looked up by the window, not by its buffer, or if
     loads nothing reads are left in flight at the trip's end."""
@@ -834,6 +883,8 @@ CASES = [a_whole_transfer_takes_one_wait_before_the_loop_that_reads_it,
          a_load_needed_sooner_starts_before_those_no_smaller,
          loads_into_two_windows_of_a_buffer_are_waited_before_the_buffer_is_read,
          a_load_is_waited_before_one_into_a_window_that_may_hold_its_elements_starts,
+         loads_into_windows_side_by_side_in_each_row_are_in_flight_together,
+         a_window_a_loop_moves_along_the_rows_lies_beside_one_after_it,
          a_load_into_a_window_nothing_reads_is_waited_behind_its_loads,
          a_subtiled_transfer_takes_its_semaphore_and_one_wait_for_what_it_signals,
          a_subtiled_transfers_wait_lands_in_the_buffer_its_tile_views,
