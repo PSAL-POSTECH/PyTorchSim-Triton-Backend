@@ -65,6 +65,20 @@ def an_op_goes_early_though_the_registers_do_not_hold_its_value():
     assert held > REGISTERS and min(stores) > max(order.index(x) for x in range(1, 13, 3)), f"{held} held, {order}"
 
 
+def a_value_the_core_would_store_is_made_at_its_reader():
+    """Breaks if what is computed of a stored value is computed ahead of a busy reader and stored in turn: the reader
+    then takes a second read, and the core a second store, for each."""
+    ops, count = [{}], 24
+    made = [len(ops) + k for k in range(count)]
+    ops += [{} for _ in made]
+    taken = [len(ops) + 2 * k + 1 for k in range(count)]
+    for k in range(count):
+        ops += [{"reads": [0, made[k]]}, dict(_store(taken[k] - 1), behind=[taken[k - 1]] if k else made, lat=8)]
+    order, _ = _ordered(_model(ops))
+    far = [k for k in taken if order.index(k) - order.index(k - 1) > REGISTERS // GROUP]
+    assert len(far) < REGISTERS // GROUP, f"{len(far)} of {count} made ahead: {order}"
+
+
 def waits_go_side_by_side_only_where_the_registers_hold_what_stands_before_them():
     """Breaks if the waits are put side by side behind every op that needs none of them though the registers do not hold what those
     ops make: it counts fewer cycles, and a running maximum of 1,024 trips then stored more a lane than the scratchpad has."""
@@ -103,6 +117,7 @@ def a_long_chain_is_ordered_in_seconds():
 
 
 CASES = [an_op_goes_early_though_the_registers_do_not_hold_its_value,
+         a_value_the_core_would_store_is_made_at_its_reader,
          waits_go_side_by_side_only_where_the_registers_hold_what_stands_before_them,
          a_branch_that_yields_a_scalar_keeps_its_place,
          a_long_chain_is_ordered_in_seconds]

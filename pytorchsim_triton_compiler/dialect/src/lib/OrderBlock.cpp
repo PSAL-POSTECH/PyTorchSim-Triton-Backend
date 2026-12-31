@@ -947,6 +947,7 @@ class Ordering {
   int configuration(int i) const;
   Ops configurationsAdjacent(const Ops &order) const;
   template <class Which> Ops atFirstNeed(const Ops &order, Which which, bool last) const;
+  Ops madeAtTheirReaders(const Ops &order) const;
   Ops asyncOpsLead(const Ops &order) const;
   Ops loadsLeadReaders(const Ops &order) const;
   Ops withNonInstructions(const Ops &real) const;
@@ -1524,6 +1525,32 @@ template <class Which> Ops Ordering::atFirstNeed(const Ops &order, Which which, 
   return result;
 }
 
+// `order` with each value the core would store before it is read (registersHeld) made right before its first reader instead, when
+// it takes no more registers than the operands it is the last to read: they stand, or are read back, in its place. The order stays
+// where that moves no fewer values out of the registers and back.
+Ops Ordering::madeAtTheirReaders(const Ops &order) const {
+  std::vector<std::pair<bool, int>> spilled, spilledThen;
+  registersHeld(order, &spilled);
+  std::vector<int> pos = positions(order, n), last(n, -1);
+  for (int i = 0; i < n; ++i)
+    for (int p : ops[i].reads)
+      last[p] = std::max(last[p], pos[i]);
+  std::vector<char> moves(n, false);
+  for (auto [back, x] : spilled) {
+    const BlockOp &o = ops[x];
+    if (back || o.kind != OpKind::Value || o.role != UnitRole::None || o.load || o.async || o.boundary || o.settles)
+      continue;
+    int freed = 0;
+    for (size_t k = 0; k < o.reads.size(); ++k)
+      if (int p = o.reads[k]; !ops[p].escapes && last[p] == pos[x] && (!k || o.reads[k - 1] != p))
+        freed += ops[p].registers;
+    moves[x] = o.registers <= freed;
+  }
+  Ops result = atFirstNeed(order, [&](const BlockOp &o) { return moves[&o - ops.data()]; }, false);
+  registersHeld(result, &spilledThen);
+  return spilledThen.size() < spilled.size() ? result : order;
+}
+
 // Per position of `order`, the registers the core holds while that op is issued (its operands and its result together), when a
 // core of m.registers registers keeps what fits and, whenever a result does not fit, gives up the value that is read again the
 // latest (it is stored, and read back at its next reader) -- what a register allocator does with a value live over more than the
@@ -1999,7 +2026,7 @@ BlockOrder Ordering::run() {
     out.segments.push_back(facts);
     real.insert(real.end(), order.begin(), order.end());
   }
-  Ops order = withNonInstructions(real);
+  Ops order = madeAtTheirReaders(withNonInstructions(real));
   if (st.loadsIssueAtTheirReader)
     order = loadsLeadReaders(atFirstNeed(order, [](const BlockOp &o) { return o.load; }, false));
   order = atFirstNeed(order, [](const BlockOp &o) { return o.settles; }, true);
