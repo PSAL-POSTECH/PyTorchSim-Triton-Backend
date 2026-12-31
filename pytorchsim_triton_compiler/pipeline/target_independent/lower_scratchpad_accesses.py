@@ -7,7 +7,7 @@ import functools
 import math
 
 from ...dialect.pytorchsim import ConvertLayoutOp, TransferOp, effects_on, gathers_windows, is_load, view_root
-from ...support.bank_layout import is_uniform_shape
+from ...support.bank_layout import allocate_in, build_a_scratchpad_alloc, is_uniform_shape
 from ...support.ir_utils import (
     DOT_OPS, FUSED_DOT_OP, const_index, const_int, funcs, get_op_in_block, indexing_maps, int_array, is_memref,
     is_view, iterator_types, name_of, op_of, operand_segments, parallel_iterator, producer, reassoc_groups, walk)
@@ -65,13 +65,13 @@ def _lower(func, layouts, known):
     for a in accesses:
         if not a.load:
             continue
-        if a.turned and a.starts_in_any_lane and not a.takes_rounds:
+        if a.turned and a.starts_in_any_lane and a.start != 0 and not a.takes_rounds:
             a._view = _build_round_across(a, func)
             _copy(a)
         elif a.turned:
             _turn(a)
-        elif a.starts_off_lane_0:
-            _convert_across_lanes(a)
+        elif a.starts_off_lane_0 or a.starts_before_its_row:
+            _convert_across_lanes(a, func)
         elif a.starts_in_any_lane:
             a._view = _build_turned_round(a, func)
             _copy(a)
@@ -97,7 +97,7 @@ def _lower(func, layouts, known):
         if a.turned:
             _turn(a)
         elif a.starts_off_lane_0:
-            _convert_across_lanes(a)
+            _convert_across_lanes(a, func)
         elif a.starts_in_any_lane:
             _store_turned_round(a, func)
         elif a.writer is None:
@@ -157,7 +157,7 @@ class _Access:
         self._part_the_rows_of_an_axis()
         self._store_a_repeated_row_once()
         self._load_a_repeated_row_once()
-        self.skipped = self._skip_the_rows_before_the_tensor()
+        self.skipped = self._cut_to_its_bounds()
         self.bounds = {a: b for a, b in self.bounds.items() if not self._holds(b, self.shape[a])}
         self.steps = [self._slot_step(a) for a in range(len(self.shape))]
         self.first = self._first()
@@ -224,19 +224,31 @@ class _Access:
         with InsertionPoint.after(self.op):
             _build_masked_copy(self.tile, tile, bounds, _pad_of(self) if bounds else None, {}, again)
 
-    def _skip_the_rows_before_the_tensor(self):
-        """Cuts the tile of a load that starts before the tensor, as the later parts of a concatenation do, to the rows
-        its bounds leave, and fills the rest with the pad. How many of the tensor's elements that skips."""
+    def _cut_to_its_bounds(self):
+        """Cuts the tile of a load that may start before the tensor, as the later parts of a concatenation do, to the
+        rows its bounds leave, and one whose axis runs across the lanes to the elements they, or the end of a tensor of
+        one row, leave of it, and fills what is out of bounds with the pad. How many of the tensor's elements that
+        skips."""
         from mlir.dialects import linalg
         from mlir.ir import InsertionPoint
-        if not self.load or self.boxes or (const_int(self.op.operands[1]) or 0) >= 0:
+        if not self.load or self.boxes:
             return 0
+        first, columns = const_int(self.op.operands[1]), self.layout.columns
+        before = min(values_of(self.op.operands[1], self.known) or [0]) < 0
+        across = {k for k, step in enumerate(self.steps) if self.layout.step == 1 and step % self.layout.columns
+                  and step % self.layout.lanes}
         box = {k: (const_int(lo), const_int(hi)) for k, (lo, hi) in self.bounds.items() if k}
-        box = {k: (lo, hi) for k, (lo, hi) in box.items() if lo and hi is not None and lo < hi}
+        box = {k: (lo, min(hi, self.shape[k])) for k, (lo, hi) in box.items() if None not in (lo, hi)
+               and 0 <= lo < min(hi, self.shape[k]) and (before and lo or k in across)}
+        filled = bool(box)
+        if self.layout.rows == 1 and first is not None and 0 <= first < columns:
+            box.update({k: (0, -(-(columns - first) // self.steps[k])) for k in across - self.bounds.keys() - {0}
+                        if first + (self.shape[k] - 1) * self.steps[k] >= columns})
         if not box:
             return 0
         with InsertionPoint(self.op):
-            linalg.fill(_pad_of(self), outs=[self.tile])
+            if filled:
+                linalg.fill(_pad_of(self), outs=[self.tile])
             self.tile = _part(self.tile, box, self.shape)
         self.shape = [box[k][1] - box[k][0] if k in box else n for k, n in enumerate(self.shape)]
         self.bounds = {k: b for k, b in self.bounds.items() if k not in box}
@@ -262,20 +274,33 @@ class _Access:
 
     def _first(self):
         """The tile's first element in the order of the slot's elements, an int or an index value: one known at run time
-        is refused where it may be inside the lanes' dimension of a tensor that is not its last, other than at the first
-        row of the outermost one, whose steps the slot orders one after another."""
+        is refused where it may be inside the lanes' dimension of a tensor that is not its last, other than in the first
+        row of the slot, whose elements lie a step of that dimension apart."""
         from mlir.dialects import arith
         from mlir.ir import InsertionPoint
         first, at = self.op.operands[1], self.layout
         if self.skipped:
+            terms, constant = _terms_of(first)
             with InsertionPoint(self.op):
-                first = const_index(const_int(first) + self.skipped)
+                at_0 = [] if terms and constant + self.skipped == 0 else [const_index(constant + self.skipped)]
+                first = functools.reduce(lambda a, b: arith.AddIOp(a, b).result, terms + at_0)
         if at.step == 1 or divisor(first) % (at.columns * at.step) == 0 and const_int(first) is None:
             return first
-        if const_int(first) is None and at.rows == at.step and divisor(first) % at.step == 0 and \
-                all(const_int(lo) == 0 for lo, _ in self.bounds.values()):
+        starts = values_of(first, self.known) or [-1]
+        in_the_first_row = at.rows == at.step or 0 <= min(starts) and max(starts) < at.columns * at.step
+        if const_int(first) is None and in_the_first_row and all(const_int(lo) == 0 for lo, _ in self.bounds.values()):
+            terms, constant = _terms_of(first)
+            steps, inside = [t for t in terms if divisor(t) % at.step == 0], [t for t in terms if divisor(t) % at.step]
             with InsertionPoint(self.op):
-                return arith.DivUIOp(first, const_index(at.step)).result
+                of = lambda vs, c: functools.reduce(lambda a, b: arith.AddIOp(a, b).result,
+                                                    vs + ([const_index(c)] if c or not vs else []))
+                column, row = of(steps, constant - constant % at.step), of(inside, constant % at.step)
+                rows = values_of(row, self.known) or [-1]
+                if 0 <= min(rows) and max(rows) < at.step:
+                    column = arith.DivUIOp(column, const_index(at.step)).result
+                    if rows == {0}:
+                        return column
+                    return arith.AddIOp(column, arith.MulIOp(row, const_index(at.columns)).result).result
         if const_int(first) is None or const_int(first) < 0:
             self.refuse("whose first element may be in any lane")
         return at.element(const_int(first))
@@ -289,12 +314,14 @@ class _Access:
         for a in reversed(range(len(self.shape))):
             n, step = self.shape[a], self.steps[a]
             if n == 1:
-                stride = run
+                stride = run or 1
             elif a == 0 and step == 1:
                 end = max(values_of(self.bounds[a][1], self.known) or [n]) if a in self.bounds else n
                 by_rows = any(m != 1 and by and by % columns == 0 for m, by in zip(self.shape[1:], self.steps[1:]))
                 held = -(-columns // lanes) * lanes if by_rows else columns
-                if self.layout.rows != 1 and lanes < columns and held < min(n, end) or columns < lanes < min(n, end):
+                low = const_int(self.bounds[a][0]) or 0 if a in self.bounds and self.load else 0
+                if self.layout.rows != 1 and lanes < columns and held < min(n, end) - low or \
+                        columns < lanes < min(n, end) - low:
                     self.refuse(f"whose lane axis steps {step} over {n} elements")
                 stride = self.layout.rows_per_lane if n <= lanes else 1 if columns == lanes else pitch
                 across.insert(0, a)
@@ -312,9 +339,9 @@ class _Access:
         return across, out
 
     def _check_turned(self):
-        """Refuses a turned tile whose axes across the lanes are no run of a row from its first lane on, or, of a load of
-        a slot of one row, of whole lane rounds; one that moves a part of itself, and one stored that leaves lanes of a
-        row."""
+        """Refuses a turned tile whose axes across the lanes are no run of a row from its first lane on, or, of a load, of
+        whole lane rounds of a slot of one row, or whole rows; one that moves a part of itself, and one stored that leaves
+        lanes of a row."""
         if not self.turned:
             return
         width, whole = 1, min(self.layout.lanes, self.layout.columns)
@@ -322,8 +349,10 @@ class _Access:
             if self.steps[a] != width:
                 self.refuse(f"whose axis {a} steps {self.steps[a]} elements, across the lanes")
             width *= self.shape[a]
-        self.takes_rounds = self.load and self.layout.rows == 1 and whole < width <= self.layout.columns and \
-            width % whole == 0 and divisor(self.first) % whole == 0
+        starts = whole if self.layout.rows == 1 else width if width == self.layout.columns else 0
+        self.takes_rounds = self.load and starts != 0 and whole < width <= self.layout.columns and \
+            width % whole == 0 and \
+            (self.first if const_int(self.first) is not None else divisor(self.first)) % starts == 0
         if width > whole and not self.takes_rounds or not self.load and width != whole or self.boxes or self.bounds:
             self.refuse(f"that takes {width} elements of a row, other than its lanes hold them, or a part of itself")
 
@@ -331,15 +360,7 @@ class _Access:
         """The tile's first element as (a multiple of the lanes, an int or an index value; the constant past it)."""
         from mlir.dialects import arith
         from mlir.ir import InsertionPoint
-        left, terms, constant = [self.first], [], 0
-        while left:
-            term = left.pop()
-            if const_int(term) is not None:
-                constant += const_int(term)
-            elif name_of(producer(term)) == "arith.addi":
-                left += producer(term).operands
-            else:
-                terms.append(term)
+        terms, constant = _terms_of(self.first)
         if not terms:
             return 0, constant
         if not constant or math.gcd(*map(divisor, terms)) % self.layout.lanes:
@@ -361,7 +382,16 @@ class _Access:
 
     @property
     def starts_off_lane_0(self):
-        return not self.in_every_lane and self.column % self.layout.lanes != 0
+        """Whether the part that moves starts off lane 0, of the slot or of the tile."""
+        ends = self.column, self.boxes.get(0, (0, 0))[0]
+        return not self.in_every_lane and any(at % self.layout.lanes for at in ends)
+
+    @property
+    def starts_before_its_row(self):
+        """Whether the tile of a load starts before the row it reads, whose first element is where the bounds of its lane
+        axis start, as a later part of a concatenation along the lanes does."""
+        return self.load and not self.in_every_lane and self.column < 0 and 0 in self.bounds and \
+            (const_int(self.bounds[0][0]) or 0) > 0
 
     @property
     def leaves_lanes(self):
@@ -524,6 +554,20 @@ class _Access:
             (column + n * step - 1) // self.layout.lanes < self.layout.rows_per_lane // self.layout.padded_rows
 
 
+def _terms_of(v):
+    """(the values, none a sum or a constant, that `v`, an int or an index value, is the sum of; the constant left)."""
+    left, terms, constant = [v], [], 0
+    while left:
+        term = left.pop()
+        if const_int(term) is not None:
+            constant += const_int(term)
+        elif name_of(producer(term)) == "arith.addi":
+            left += producer(term).operands
+        else:
+            terms.append(term)
+    return terms, constant
+
+
 def _cast(v, offset, shape, strides, ty=None):
     """The buffer `v` from lane row `offset`, an int or an index value, as a memref of `shape` and `strides`, of type
     `ty` where one is given."""
@@ -672,21 +716,25 @@ def _build_round_across(a, func):
         return _cast(turned, at, a.shape, [run * (held // width), *steps])
 
 
-def _convert_across_lanes(a):
+def _convert_across_lanes(a, func):
     """The tile of access `a`, which starts off lane 0 of the slot, carried by a convert_layout for each part of it that
     lies in one lane round of the slot and in one of the tile, one of whose two ends starts at lane 0; the rest of a tile
-    read holds the pad."""
+    read holds the pad, or, of one with no bounds, whose elements past the tensor's nothing reads, anything. Rows bounded
+    at run time are masked by a copy in each lane, on the slot's side."""
     from mlir.dialects import linalg
     from mlir.ir import InsertionPoint
     if a.boxes and not a.load:
         a.refuse("off lane 0 that fills a part of itself")
     box, masked, empty = a.region()
-    for k, lo, hi in masked:
-        if k or const_int(lo) is None or const_int(hi) is None:
-            a.refuse("off lane 0 with bounds of run time")
+    rows = [m for m in masked if m[0]]
+    for _, lo, hi in (m for m in masked if m[0] == 0):
+        if const_int(lo) is None or const_int(hi) is None:
+            a.refuse("off lane 0 whose lane axis has bounds of run time")
         box[0], empty = (const_int(lo), const_int(hi)), empty or const_int(lo) >= const_int(hi)
     low, high = box.pop(0, (0, a.shape[0]))
     row, column = divmod(a.column + low - a.boxes.get(0, (0, 0))[0], a.layout.columns)
+    if a.load and a.layout.rows == 1 and 0 not in a.boxes and 0 not in a.bounds:
+        high = min(high, low + a.layout.columns - column)
     if row < 0 or column + high - low > a.layout.columns or a.layout.rows != 1 and a.start != 0 and \
             divisor(a.start) % a.layout.columns and column + high - low > a.layout.lanes:
         a.refuse("whose lane axis leaves a row of the tensor")
@@ -703,16 +751,17 @@ def _convert_across_lanes(a):
                 a.refuse(f"whose element {low} is in lane {lane}")
             start = a.element(row * a.layout.columns + column - lane)
             if a.load:
-                _convert_lanes(a, start, lane, low, width, box, pad if moves_at_once else None)
+                _convert_lanes(a, func, start, lane, low, width, box, rows, pad if moves_at_once else None)
             else:
-                _store_lanes(a, start, lane, low, width, box)
+                _store_lanes(a, func, start, lane, low, width, box, rows)
             low, column = low + width, column + width
 
 
-def _convert_lanes(a, start, lane, low, width, box, pad=None):
+def _convert_lanes(a, func, start, lane, low, width, box, rows, pad):
     """`width` lanes of the slot from `lane` on, in the lane round that starts at element `start`, carried to the tile
-    of `a` from its element `low` on, over the part `box` of the tile's other axes; copied where each stays in its lane.
-    The tile's other lanes hold `pad`, or what they held when that is None."""
+    of `a` from its element `low` on, over the part `box` of the tile's other axes, of which `rows` [(axis, low, high)]
+    are bounded at run time; copied where each stays in its lane. The tile's other lanes hold `pad`, or what they held
+    when that is None."""
     (ahead, low), n, held = divmod(low, a.layout.lanes), a.shape, a.tile
     into = low != 0
     if n[0] > a.layout.lanes:
@@ -733,8 +782,12 @@ def _convert_lanes(a, start, lane, low, width, box, pad=None):
         slot, tile = a.build_cast(row, shape, a.strides), held
         if into and low == lane:
             tile = _part(tile, {0: (0, shape[0]), **part}, n)
-            _build_masked_copy(slot, tile, [(0, const_index(lane), const_index(lane + width))], pad, {})
+            lanes = (0, const_index(lane), const_index(lane + width))
+            _build_masked_copy(slot, tile, [lanes, *rows], pad, {k: lo for k, (lo, _) in part.items()})
             continue
+        if rows:
+            slot, view = _build_buffer_like(slot, a, func), slot
+            _build_masked_copy(view, slot, rows, _pad_of(a), {k: lo for k, (lo, _) in part.items()})
         if not into:
             tile = _part(tile, {0: (0, width), **part}, n)
         axes = list(range(len(shape)))
@@ -743,13 +796,15 @@ def _convert_lanes(a, start, lane, low, width, box, pad=None):
                         static_sizes=[width, *sizes], static_strides=[1] * len(shape), into_window=into, pad=pad)
 
 
-def _store_lanes(a, start, lane, low, width, box):
+def _store_lanes(a, func, start, lane, low, width, box, rows):
     """`width` lanes from lane `low` on of the tile of store `a` carried to the slot, from `lane` on in the lane round that
-    starts at element `start`, over the part `box` of the tile's other axes."""
+    starts at element `start`, over the part `box` of the tile's other axes, of which `rows` are bounded at run time."""
     n = [min(a.layout.lanes, a.layout.columns), *a.shape[1:]]
     tile, slot = a.tile, a.build_cast(a.offset_of(start), n, a.strides)
     part = {0: (0, width), **{k: box.get(k, (0, size)) for k, size in enumerate(a.shape) if k}}
-    into, axes = lane != 0, list(range(len(n)))
+    into, axes, view = lane != 0, list(range(len(n))), slot
+    if rows:
+        slot = made = _build_buffer_like(view, a, func)
     if into:
         tile = _part(tile, part, a.shape)
     else:
@@ -757,6 +812,20 @@ def _store_lanes(a, start, lane, low, width, box):
     ConvertLayoutOp(None, tile, slot, axes, axes, static_offsets=[
         lane or low, *(lo for lo, _ in list(part.values())[1:])], static_sizes=[hi - lo for lo, hi in part.values()],
                     static_strides=[1] * len(axes), into_window=into)
+    if rows:
+        held = {k: ends for k, ends in part.items() if k}
+        lanes = [(0, const_index(lane), const_index(lane + width))] if width < n[0] else []
+        _build_masked_copy(_part(made, held, n), _part(view, held, n), lanes + rows, None,
+                           {k: lo for k, (lo, _) in held.items()})
+
+
+def _build_buffer_like(view, a, func):
+    """A buffer of the shape of `view`, for the block of access `a`."""
+    from mlir.ir import MemRefType
+    ty = MemRefType(view.type)
+    buffer = build_a_scratchpad_alloc(func, list(ty.shape), ty.element_type)
+    allocate_in(buffer, a.op.block)
+    return buffer
 
 
 def _in_bounds_parts(a, row, box):
@@ -1230,7 +1299,8 @@ def _fill_with_the_pad(a, pad):
 
 def _copy_rounds(a, box, masked, pad):
     """_copy of a tile bounded along its lane axis, whose slot may end at the bound: a run of lane rounds up to each round
-    the bound can end in, taken at the slot's start, where the bound masks all of it, when the tile ends before it."""
+    the bound can end in, taken at the slot's start, where the bound masks all of it, when the tile ends before it; none
+    where no value of the bound leaves anything."""
     from mlir.dialects import arith, linalg
     from mlir.ir import MemRefType
     lanes, high = a.layout.lanes, next(hi for k, _, hi in masked if k == 0)
@@ -1250,8 +1320,9 @@ def _copy_rounds(a, box, masked, pad):
             row = arith.SelectOp(reached, const_index(row) if isinstance(row, int) else row, const_index(0)).result
         ends_at = (view(a.op.operands[0], row, end - first, a.strides), part(first, end - first))
         _build_masked_copy(*(ends_at if a.load else ends_at[::-1]), masked, pad, {0: first} if first else {})
-    if pad is not None and ends[-1] < a.shape[0]:
-        linalg.fill(pad, outs=[part(ends[-1], a.shape[0] - ends[-1])])
+    end = max(ends, default=0)
+    if pad is not None and end < a.shape[0]:
+        linalg.fill(pad, outs=[part(end, a.shape[0] - end)])
 
 
 def _add(row, constant):
