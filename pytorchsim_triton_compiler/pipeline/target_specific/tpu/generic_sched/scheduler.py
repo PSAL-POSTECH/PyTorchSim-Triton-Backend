@@ -43,6 +43,7 @@ import os
 
 from .....contract.stop import Reason, Refusal
 from .....dialect.pytorchsim import native, ops_that
+from . import pair_accesses
 from .encoding import FIELDS, Encoding, decoded, encoding, find, name_of, values_of
 from .issue_slots import ARITHMETIC, LOADS, STORES, UNIT_SLOT_KEYS, issue_slot
 from .order import SEMAPHORE, STATE_CELL, UNIT, Effects, graph, in_flight_conflicts
@@ -2876,6 +2877,7 @@ def run(module, subtarget, report, **kw):
     if calls:
         lower_generic_calls(ext, module, subtarget)
     s.run(module)
+    pair_accesses.run(s, [block for block, _ in s.text_orders], int(s.core["vector_registers"]))
     return module
 
 

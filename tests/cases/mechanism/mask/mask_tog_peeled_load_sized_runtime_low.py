@@ -1,5 +1,5 @@
 """The peeled 5-d load of mask_tog_peeled_load_sized_across_its_loop with its clamp `e >= el` a run-time
-scalar: the DMA is sized in its loop and the barrier after the loop is guarded by the same clamp (_guard_barriers).
+scalar: the DMA is sized in its loop and the barrier after the loop waits only if one ran (guard_live_extents).
 Breaks if a load waited in another block is left unsized, so its DMA starts el columns before the live ones."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(

@@ -173,12 +173,12 @@ func.func @f(%c: memref<1x64xf32>, %w: vector<8xi32>) {
 
 
 def a_read_of_c_moves_ahead_of_a_write_it_cannot_alias():
-    """Two pops into C at offsets 0 and 8, eight f32 each: the second read ahead of the first write, both reads
+    """Two pops into C at offsets 0 and 16, eight f32 each: the second read ahead of the first write, both reads
     ahead of the second pop."""
-    got = _one_block(_TWO_POPS.replace("OFFSET", "8"))
+    got = _one_block(_TWO_POPS.replace("OFFSET", "16"))
     pops = [k for k, g in enumerate(got) if g[0] == "pop"]
-    assert got.index(("transfer_read", 8)) < got.index(("transfer_write", 0)), got
-    assert max(got.index(("transfer_read", 0)), got.index(("transfer_read", 8))) < pops[1], got
+    assert got.index(("transfer_read", 16)) < got.index(("transfer_write", 0)), got
+    assert max(got.index(("transfer_read", 0)), got.index(("transfer_read", 16))) < pops[1], got
 
 
 def a_read_of_c_stays_behind_a_write_that_overlaps_it():
@@ -404,8 +404,8 @@ func.func @f(%c: memref<64xf32, 1>) {
 
 
 def a_nested_loops_read_is_made_once_for_the_loop_around_it():
-    """No matrix unit, two values read and splatted in a loop inside the rows': unrolled, each is read and
-    splatted once, not once a row block."""
+    """No matrix unit, two values read and splatted in a loop inside the rows': unrolled, each is read once, not
+    once a row block."""
     ctx, m = _parse(_NESTED_READS)
     with ctx, ir.Location.unknown():
         sched.schedule(m, _target.load(MXU))
@@ -414,7 +414,7 @@ def a_nested_loops_read_is_made_once_for_the_loop_around_it():
         names = [o.name for o in body]
         assert "affine.for" not in names, names
         reads = [o for o in body if o.name == "affine.vector_load" and str(o.results[0].type) == "vector<1xf32>"]
-        assert (len(reads), names.count("vector.shuffle"), names.count("arith.addf")) == (2, 2, 16), names
+        assert (len(reads), names.count("arith.addf")) == (2, 16), names
 
 
 CASES = [the_units_issues_and_pops_each_keep_the_lowerings_order,

@@ -699,7 +699,7 @@ def _get_op_slots(op):
 
 def _get_semaphore_slots(ops):
     """Op index -> the slots each load and barrier of the program may name; every load signals one, and a barrier waits
-    on one a load before it signals."""
+    on one a load signals."""
     slots, loaded = {}, set()
     for i, op in enumerate(ops):
         name = op.operation.name
@@ -712,8 +712,9 @@ def _get_semaphore_slots(ops):
         slots[i] = _get_op_slots(op)
         if is_load:
             loaded.update(slots[i])
-        elif loaded.isdisjoint(slots[i]):
-            raise ValueError(f"a barrier on semaphore {slots[i]}, which no load signals")
+    for of in slots.values():
+        if loaded.isdisjoint(of):
+            raise ValueError(f"a barrier on semaphore {', '.join(map(str, of))}, which no load signals")
     return slots
 
 

@@ -1,9 +1,9 @@
-"""togsim-guard-live-extents: a sized DMA runs under `if` its sizes are positive, a barrier under `if` one of
-its loads ran since the last barrier, whichever loop trips the two are of."""
+"""togsim-guard-live-extents: a sized DMA runs under `if` its sizes are positive, a barrier that may stand where no load on
+its semaphore ran since the last barrier under `if` one did, whichever loop trips the two are of."""
 from ...support.carried_buffers import get_reaching_values
 from ...support.ir_utils import const_int
 from ...dialect import togsim as ts
-from ...support.ir_utils import attr_i64_array, attr_int, walk_ops
+from ...support.ir_utils import BRANCH_OPS, attr_i64_array, attr_int, walk_ops
 from .tog_builder import ir
 
 
@@ -45,6 +45,35 @@ def _guard_live_sizes(block):
     return semaphores
 
 
+def _find_unloaded(block, loaded, found):
+    """The semaphores a load has surely signalled since their last barrier, after `block`, entered with `loaded`; in
+    `found`, those of the barriers on others. A semaphore a loop hands on counts for no load, and is not looked for."""
+    for op in [o.operation for o in block.operations]:
+        if op.name == ts.DMA and attr_int(op, ts.ATTR_DIR) == ts.DIR_LOAD:
+            slots = _get_slots(op.operands[1])
+            loaded |= slots if len(slots) == 1 else set()
+        elif op.name == ts.MEMORY_BAR:
+            slots = _get_slots(op.operands[0])
+            if len(slots) == 1:
+                found |= slots - loaded
+            loaded -= slots
+        elif op.regions and op.name in BRANCH_OPS:
+            arms = [_find_unloaded(b, loaded, found) for r in op.regions for b in r.blocks]
+            if any(not list(r.blocks) for r in op.regions):
+                arms.append(loaded)
+            loaded = frozenset.intersection(*arms)
+        elif op.regions:
+            bodies = [b for r in op.regions for b in r.blocks]
+            while True:
+                after = frozenset.intersection(loaded, *[_find_unloaded(b, loaded, set()) for b in bodies])
+                if after == loaded:
+                    break
+                loaded = after
+            for b in bodies:
+                _find_unloaded(b, loaded, found)
+    return loaded
+
+
 def _guard_barriers(block, semaphores):
     """Each barrier on one of `semaphores` under `if` its flag, at its semaphore in an array of the program: false at
     entry, set by each load that runs, cleared by the barrier."""
@@ -80,5 +109,6 @@ def _guard_barriers(block, semaphores):
 
 def run(module, state, **_):
     semaphores = _guard_live_sizes(state.block)
+    _find_unloaded(state.block, frozenset(), semaphores)
     if semaphores:
         _guard_barriers(state.block, semaphores)

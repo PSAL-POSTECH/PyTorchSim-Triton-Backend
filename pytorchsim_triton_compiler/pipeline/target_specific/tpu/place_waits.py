@@ -5,7 +5,8 @@ of loads started one after another, one needed sooner starts before those no sma
 one nothing needs is waited before its function returns. What needs a transfer is looked up by the buffer, through
 every view of it, and in the order the ops run: later in its trip, then in the next trips of the loops around it; what
 writes other bytes of a store's tile does not need it (_lie_apart).
-A wait names every buffer its transfers touch, and one runs behind every transfer (verify_waits)."""
+A wait names every buffer its transfers touch, and one runs behind every transfer (verify_waits). The scheduler orders
+each block by these waits; the TOG puts those for loads anew in the order it made (tog/place_barriers.py)."""
 
 import math
 from collections import namedtuple

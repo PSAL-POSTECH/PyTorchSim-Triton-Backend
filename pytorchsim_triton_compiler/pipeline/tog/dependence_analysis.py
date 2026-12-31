@@ -4,7 +4,7 @@ from ...dialect.pytorchsim import RECORD_ACCESS, RECORD_TRANSFER, is_load
 from ...support.bank_layout import in_scratchpad, is_a_scratchpad_buffer
 from ...support.carried_buffers import FOR_LOOPS, get_carried, permutes
 from ...support.ir_utils import is_memref
-from .tog_builder import ir
+from .tog_builder import NOT_STATED, ir
 
 
 def _carried_into(arg):
@@ -165,7 +165,7 @@ def _rw_buffers_of_compute(cn):
                 if is_memref(v):
                     rd(v)
                     wr(v)
-        elif name in _IGNORE_OPS:
+        elif name in _IGNORE_OPS or NOT_STATED in op.operation.attributes:
             continue
         else:
             raise RuntimeError(

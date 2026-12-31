@@ -311,7 +311,6 @@ def run(module, state, **_):
     block, ctx = state.block, module.context
     dma_by_op = _collect_dma_nodes(state.builder)
     live = _build_live_subviews(block, dma_by_op)
-    state.unsignalled = {o for o in ops_named(block.owner, TRANSFER) if is_pad_chunk(o)}
     positions = []
     for op in ops_named(block.owner, TRANSFER):
         node = dma_by_op.get(op.operation)
