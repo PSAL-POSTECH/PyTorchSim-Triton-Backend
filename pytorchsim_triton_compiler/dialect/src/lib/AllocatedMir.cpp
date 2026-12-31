@@ -493,7 +493,8 @@ MirInstruction MirText::read(std::string_view line) {
       const std::vector<int> &regs = covered(r.name);
       bool made = side.data() == left.data() || defines(r.flags), undefined = holds(r.flags, "undef");
       if (!regs.empty() && regs[0] < kVectors) {
-        out.vectors.push_back({regs[0], (int)regs.size(), made, !made && !undefined, holds(r.flags, "renamable")});
+        out.vectors.push_back({regs[0], (int)regs.size(), made, !made && !undefined, holds(r.flags, "renamable"),
+                               holds(r.flags, "dead")});
         out.stays |= holds(r.name, "_"); // a tuple, which is no group
         results += made;
         continue;
