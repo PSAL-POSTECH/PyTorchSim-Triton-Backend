@@ -76,6 +76,36 @@ def every_byte_is_reached_from_a_base():
             and not any(re.search(r"%[1-8]\b", i) for i in out))
 
 
+def an_offset_only_the_run_knows_is_a_base():
+    """Breaks if an access's constant stays in the offset it was added to, or a base is made for each: every access then
+    adds two registers, which no instruction of the machine's does with it."""
+    load = "renamable $v8 = VL1RE16_V %{} :: (load (<vscale x 1 x s64>) from %ir.p, align 2, addrspace 1)"
+    bytes_ = (32, 64, 4096 + 32)
+    [out] = _rewritten(["%1:gpr = XOR $x12, $x13", "%2:gpr = XOR $x11, $x13", "%9:gpr = LUI 1",
+                        "%3:gpr = ADDI %2, 32", "%4:gpr = ADDI %2, 64", "%8:gpr = ADD %3, %9", "%5:gpr = ADD %1, %3",
+                        "%6:gpr = ADD %1, %4", "%7:gpr = ADD %1, %8", *map(load.format, (5, 6, 7))])
+    value, got = {"%1": (1, 0, 0), "%2": (0, 1, 0)}, []
+    for i in out:
+        if m := re.match(r"(%\d+):gpr\w* = LUI (\d+)$", i):
+            value[m[1]] = (0, 0, int(m[2]) << 12)
+        elif m := re.match(r"(%\d+):gpr\w* = ADDI (%\d+), (-?\d+)$", i):
+            value[m[1]] = (*value[m[2]][:2], value[m[2]][2] + int(m[3]))
+        elif m := re.match(r"(%\d+):gpr\w* = ADD (%\d+), (%\d+)$", i):
+            value[m[1]] = tuple(a + b for a, b in zip(value[m[2]], value[m[3]]))
+        elif m := re.search(r"VL1RE16_V (%\d+)", i):
+            got.append(value[m[1]])
+    return got == [(1, 1, byte) for byte in bytes_] and sum(" = ADD " in i for i in out) == 2
+
+
+def a_register_a_loop_carries_is_an_address_where_it_is_first_written():
+    """Breaks if the address a block gives a register that a loop then writes again stays in registers from there to its
+    last reader in the block."""
+    out, _ = _rewritten([*_global("%1", "@a"), "%2:gprnox0 = nuw ADDI %1, 64", _store("%2"), *_work(40), _store("%2")],
+                        [_store("%1"), "%1:gprnox0 = COPY $x12", "BNE $x10, $x11, %bb.2"])
+    made = [n for n, i in enumerate(out) if re.search(r"ADDI %\d+, 64$", i)]
+    return _stored(out) == [("@a", 64)] * 2 and len(made) == 2 and made[1] > made[0] + 10
+
+
 def a_register_written_twice_is_no_address():
     """Breaks if what a loop steps is taken for the address it starts at."""
     loop = [_store("%5"), "%5:gprnox0 = ADDI %5, 64", "BNE %5, $x10, %bb.2"]
