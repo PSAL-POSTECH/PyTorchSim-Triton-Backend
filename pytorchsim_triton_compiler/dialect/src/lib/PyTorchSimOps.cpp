@@ -123,3 +123,37 @@ LogicalResult LaneIdOp::verify() {
 
 /// A bank view is the buffer it is made from, seen with a lane's bank's strides.
 Value BankViewOp::getViewSource() { return getSource(); }
+
+/// A padded view is the buffers whose rows it has, but for its zeros; its first lanes are the first one's.
+Value PaddedViewOp::getViewSource() { return getSources().front(); }
+
+/// Each source is [lanes, rows] of the view's elements with its share's lanes, and has every row within its bounds.
+LogicalResult PaddedViewOp::verify() {
+  auto view = cast<MemRefType>(getView().getType());
+  ArrayRef<int64_t> starts = getStarts(), strides = getStrides(), bounds = getBounds();
+  int64_t count = getSources().size(), axes = view.getRank() - 1;
+  if (!count || axes < 1 || view.getDimSize(0) % count)
+    return emitOpError("shares ") << (axes < 0 ? 0 : view.getDimSize(0)) << " lanes among " << count << " sources";
+  if (int64_t(starts.size()) != count || int64_t(strides.size()) != axes || int64_t(bounds.size()) != 2 * axes * count)
+    return emitOpError("states a stride for each axis past the lanes', and for each source a start and a low and a "
+                       "high for each of those axes");
+  for (int64_t k = 0; k < count; ++k) {
+    auto source = cast<MemRefType>(getSources()[k].getType());
+    if (source.getRank() != 2 || source.getDimSize(0) < (k + 1) * (view.getDimSize(0) / count) ||
+        source.getElementType() != view.getElementType())
+      return emitOpError("a source is not [lanes, rows] of the view's elements with the lanes of its share");
+    int64_t first = starts[k], last = starts[k];
+    for (int64_t axis = 0; axis < axes; ++axis) {
+      int64_t low = bounds[2 * (k * axes + axis)], high = bounds[2 * (k * axes + axis) + 1];
+      if (low < 0 || low >= high || high > view.getDimSize(axis + 1))
+        return emitOpError("bounds [") << low << ", " << high << ") of an axis of " << view.getDimSize(axis + 1);
+      if (strides[axis] < 0)
+        return emitOpError("a stride of ") << strides[axis];
+      first += low * strides[axis];
+      last += (high - 1) * strides[axis];
+    }
+    if (first < 0 || last >= source.getDimSize(1))
+      return emitOpError("has rows ") << first << " to " << last << " of a source of " << source.getDimSize(1);
+  }
+  return success();
+}
