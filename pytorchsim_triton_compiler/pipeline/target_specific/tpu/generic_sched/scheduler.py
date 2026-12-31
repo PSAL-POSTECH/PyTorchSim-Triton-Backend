@@ -1706,7 +1706,6 @@ class Sched:
             if not inner:
                 for block in self.sms._driving_blocks(module) if n else ():
                     self.sms._merge_repeats(block, self.subtarget.vlen_bits)
-                    self.sms._forward_stores(block)
                 return n
             parents = {}
             for loop in reversed(inner):
