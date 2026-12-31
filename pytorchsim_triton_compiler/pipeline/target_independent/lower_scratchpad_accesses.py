@@ -341,9 +341,9 @@ def _convert_round(a, func, known, k, first, lane, box, masked):
     low = box[0][0]
     if lane and low:
         a.refuse("that starts past lane 0, as its elements do in the slot")
-    tile = _part(a.tile, {**box, 0: (0, a.shape[0] if low else size[0])}, a.shape)
+    tile = a.tile if low else _part(a.tile, box, a.shape)
     window = {} if not lane and not low else dict(
-        static_offsets=[low if low and d == 0 else lane if d == k else 0 for d in sorted(box)],
+        static_offsets=[box[d][0] if low else lane if d == k else 0 for d in sorted(box)],
         static_sizes=[size[d] for d in sorted(box)], static_strides=[1] * len(box),
         into_window=bool(low) if a.load else bool(lane))
     ends = [(end, held), (tile, sorted(box))]

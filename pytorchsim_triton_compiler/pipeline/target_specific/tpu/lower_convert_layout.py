@@ -85,7 +85,8 @@ def _is_packed(v, lanes=0):
 
 def _convert_through_a_buffer(op, k, lanes, vlen):
     """`op`, whose operand `k`, its source or destination, is a strided view, takes a buffer of its shape instead, and
-    each lane copies its rows between that and the view, a register at a time."""
+    each lane copies its rows between that and the view, a register at a time: into the buffer before a move that reads
+    it or leaves a part of it as it was, back into the view after one that writes it."""
     from mlir.dialects import affine
     func, view = op.operation, op.operands[k]
     while name_of(func) != "func.func":
@@ -93,23 +94,26 @@ def _convert_through_a_buffer(op, k, lanes, vlen):
     ty = ir.MemRefType(view.type)
     buffer = build_a_scratchpad_alloc(func, list(ty.shape), ty.element_type)
     op.operation.operands[k] = buffer
-    src, dst = (view, buffer) if k == 0 else (buffer, view)
     trips = [-(-ty.shape[0] // lanes), *ty.shape[1:]]
     run = trips[-1] if len(trips) > 1 and strides_and_offset(view)[0][-1] == 1 else 1
     width = math.gcd(run, vlen // register_bits(ty.element_type))
     identity = ir.AffineMapAttr.get(ir.AffineMap.get_identity(len(trips)))
 
-    def copy(at):
+    def copy(src, dst, at=()):
         if len(at) == len(trips):
             row = affine.AffineVectorLoadOp(ir.VectorType.get([width], ty.element_type), src, at, identity).result
             affine.AffineVectorStoreOp(row, dst, at, identity)
             return
         loop = affine.AffineForOp(0, trips[len(at)], width if len(at) == len(trips) - 1 else 1)
         with ir.InsertionPoint(loop.body):
-            copy([*at, loop.induction_variable])
+            copy(src, dst, (*at, loop.induction_variable))
             affine.AffineYieldOp([])
-    with ir.InsertionPoint(op) if k == 0 else ir.InsertionPoint.after(op.operation), op.operation.location:
-        copy([])
+    if k == 0 or "into_window" in op.attributes:
+        with ir.InsertionPoint(op), op.operation.location:
+            copy(view, buffer)
+    if k == 1:
+        with ir.InsertionPoint.after(op.operation), op.operation.location:
+            copy(buffer, view)
 
 
 def _move_cost(chosen, src, dst, lanes, moved, per_cycle):
