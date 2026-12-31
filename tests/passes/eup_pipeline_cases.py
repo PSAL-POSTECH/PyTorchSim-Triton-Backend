@@ -167,14 +167,34 @@ def a_write_into_a_later_trips_elements_keeps_each_read_after_the_write_before()
         [(range(32 * k, 32 * k + 32), range(32 * k + 16, 32 * k + 48)) for k in range(TRIPS)])
 
 
-def a_push_that_reads_its_own_trips_pop_follows_it():
-    """exp of a log (lrn's pow): a trip's second push takes its first pop, which run in the order the EUP answers."""
-    ops = _scheduled(_loop(IN_PLACE_LOAD, '''"pytorchsim_tpu.eup.push"(%y) : (vector<32xf32>) -> ()
+def _stored(ops):
+    """({first element a write stores at: (first element of the read it is of, EUP functions it went through)}, the
+    most pushes any pop finds not yet popped), each pop taking the oldest push's value, as the EUP answers."""
+    made, queue, stored, most = {}, [], {}, 0
+    for o in ops:
+        if o.name in READS + WRITES:
+            _, at = _accesses([o])[0]
+            if o.name in READS:
+                made[o.results[0]] = (at.start, 0)
+            else:
+                stored[at.start] = made[o.operands[0]]
+        elif o.name == svs.PUSH:
+            queue.append(made[o.operands[0]])
+            most = max(most, len(queue))
+        elif o.name == svs.POP:
+            first, functions = queue.pop(0)
+            made[o.results[0]] = (first, functions + 1)
+    return stored, most
+
+
+def a_push_that_reads_a_pop_lets_the_next_trips_pushes_ahead():
+    """exp of a log (lrn's pow), a reciprocal of an exp (silu): a trip's second push takes its first pop, and the first
+    pushes of later trips go ahead of it, each write still of its own trip's read."""
+    stored, most = _scheduled(_loop(IN_PLACE_LOAD, '''"pytorchsim_tpu.eup.push"(%y) : (vector<32xf32>) -> ()
     %z = "pytorchsim_tpu.eup.pop"() : () -> vector<32xf32>
-    ''' + IN_PLACE_STORE.replace("%y,", "%z,")))
-    assert sum(name == svs.PUSH for name, _ in ops) == 2 * TRIPS, ops
-    for trip in range(TRIPS):
-        assert ops.index((svs.POP, 2 * trip)) < ops.index((svs.PUSH, 2 * trip + 1)) < ops.index((svs.POP, 2 * trip + 1))
+    ''' + IN_PLACE_STORE.replace("%y,", "%z,")), of=_stored)
+    assert stored == {32 * k: (32 * k, 2) for k in range(TRIPS)}, stored
+    assert most > 2, most
 
 
 _EXP_LOOP = f'''module {{ func.func @f(%m: memref<8192xf32>) {{
@@ -423,7 +443,7 @@ CASES = [an_exp_goes_to_the_eup_on_a_machine_that_states_it,
          the_eup_never_holds_more_than_its_two_queues,
          a_transfer_loop_narrower_than_its_vector_keeps_each_read_after_the_write_before,
          a_write_into_a_later_trips_elements_keeps_each_read_after_the_write_before,
-         a_push_that_reads_its_own_trips_pop_follows_it,
+         a_push_that_reads_a_pop_lets_the_next_trips_pushes_ahead,
          a_softmax_s_sum_is_carried_once,
          a_mask_does_not_narrow_a_sum_of_exps,
          a_copy_out_of_what_a_trip_stored_stays_after_the_store,

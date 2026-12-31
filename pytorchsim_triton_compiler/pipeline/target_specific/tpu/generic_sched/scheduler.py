@@ -2248,7 +2248,7 @@ class Sched:
         return producer_of, pops_of, unpopped or {}
 
     # ---- the scheduler ------------------------------------------------------------------------
-    def schedule(self, block, st):
+    def schedule(self, block, st, fed_back=True):
         ir, sms = self.ir, self.sms
         ops = [o.operation for o in block.operations]
         term = ops.pop() if ops and ops[-1].has_trait(ir.IsTerminatorTrait) else None
@@ -2294,11 +2294,7 @@ class Sched:
         self.serial = frozenset(unknown)
         entry = self.is_entry(block)
         g = graph(self.effects, ops, entry, self.unit_edges(ops, role, ref, producer_of))
-        self.graphs.append((block, ops, g))
         preds, reads = g.preds, g.reads
-        for t in g.touch:
-            if t.unknown is not None:
-                self.unknown_met[t.unknown] = self.unknown_met.get(t.unknown, 0) + 1
         # what an op waits for: the results it reads and the transfers it completes (order.py)
         asyn = [async_role(o) is not None for o in ops]
         needs = [list(reads[i]) + sorted(j for j in g.completes[i] if j not in reads[i]) for i in range(n)]
@@ -2325,11 +2321,99 @@ class Sched:
             prog_peak = max(prog_peak, lv_)
         # the order is critical.py's two stages: no cycle-by-cycle placement, no register cap, no comparison of
         # the order with program order on the clock.
-        return self.place_critical(block, st, ops, term, dict(
+        f = dict(
             graph=g, entry=entry, serial=self.serial, holdings=self.holdings(block, g), preds=preds, reads=reads,
             role=role, ref=ref, amt=amt, made=made, producer_of=producer_of,
             unpopped=unpopped, refs=refs, entry_max=entry_max, regs=regs, escapes=escapes, users=users,
-            asyn=asyn, needs=needs, rlat=rlat, prog_peak=prog_peak, unit_ops=unit_ops, tick=tick))
+            asyn=asyn, needs=needs, rlat=rlat, prog_peak=prog_peak, unit_ops=unit_ops, tick=tick)
+        order = self.order_on_demand(ops, st, f) if fed_back else None
+        if order is not None:
+            for i in order:
+                ops[i].move_before(term) if term is not None else block.append(ops[i])
+            return self.schedule(block, st, fed_back=False)
+        self.graphs.append((block, ops, g))
+        for t in g.touch:
+            if t.unknown is not None:
+                self.unknown_met[t.unknown] = self.unknown_met.get(t.unknown, 0) + 1
+        return self.place_critical(block, st, ops, term, f)
+
+    def held_at_entry(self, entry_max):
+        """f((unit, resource)): the most the unit may hold of it when the block is entered."""
+        return lambda k_: max(self.unit_now.get(k_, 0), (entry_max or {}).get(k_, 0))
+
+    def order_on_demand(self, ops, st, f):
+        """The block's order in which its on-demand units (UNIT_OPTIONAL ordering) take their pushes, or None: program
+        order's. The reference orders each of their ops as one instruction with no unit's order to keep, where the FIFO
+        keeps one here: where a push takes what a pop of its unit gave (a reciprocal of an exp), program order makes
+        every trip's first push wait for the trip before. So the block is ordered once without those units' orders,
+        and its pushes keep the one it gives, each pop as early as the FIFO asks. A unit that holds something over
+        the block's ends, or has other ops than pushes and pops, keeps program order."""
+        from . import critical
+        role, producer_of, held = f["role"], f["producer_of"], self.held_at_entry(f["entry_max"])
+        free, pops = {}, {}
+        for i in sorted(producer_of):
+            pops.setdefault(producer_of[i], []).append(i)
+        for u, d in UNITS.items():
+            mine = [i for i, r in role.items() if r and r[0] == u]
+            if (d["ordering"] == "on_demand" and u not in f["serial"] and mine
+                    and all(role[i][1] == "pop" and i in producer_of
+                            or role[i][1] == "push" and i in pops and not f["unpopped"].get(i) for i in mine)
+                    and not any(held((a[0], a[1])) for i in mine for a in f["amt"].get(i, ()))
+                    and self.feeds_itself(mine, role, f["reads"])):
+                free.update(dict.fromkeys(mine, u))
+        if not free:
+            return None
+        preds = [[p for p in ps if p not in free or free.get(i) != free[p] or producer_of.get(i) == p
+                  or p in f["reads"][i]] for i, ps in enumerate(f["preds"])]
+        amt = {i: a for i, a in f["amt"].items() if i not in free}
+        m = self.critical_model(ops, st, dict(f, preds=preds, amt=amt), held)
+        m["cells"] = [[] if i in free else c_ for i, c_ in enumerate(m["cells"])]
+        try:
+            given = critical.block(m).order(critical.settings(self.subtarget.critical_scheduler), [])["order"]
+        except critical.Unorderable:
+            return None
+        order, waiting, now = [], {u: [] for u in free.values()}, {}
+
+        def take(i):
+            order.append(i)
+            for u_, h_, d_ in f["amt"].get(i, ()) if i in free else ():
+                now[(u_, h_)] = now.get((u_, h_), 0) + d_
+        for i in given:
+            queue = waiting[free[i]] if i in free else None
+            if queue is None:
+                take(i)
+            elif role[i][1] == "push":
+                while queue and any(now.get((u_, h_), 0) + d_ > self.budget(u_, h_) for u_, h_, d_ in f["amt"][i]):
+                    take(queue.pop(0))
+                take(i)
+                queue += pops[i]
+            else:
+                while i in queue:
+                    take(queue.pop(0))
+        return order if order != sorted(order) and self.takes_the_same(ops, order, f) else None
+
+    def takes_the_same(self, ops, order, f):
+        """Whether each pop of the block takes the data of the pushes it does in program order with `ops` in `order`."""
+        first = f["refs"][0][0]
+        steps = self.program_order([ops[i] for i in order], first, set())[0]
+        given = lambda step, name: {(name(t), part) for t, part, _ in step["src"] if t is not None}
+        return all(steps[at]["short"] <= f["ref"][i]["short"] and
+                   given(steps[at], order.__getitem__) == given(f["ref"][i], int)
+                   for at, i in enumerate(order) if at in steps and f["role"][i] and f["role"][i][1] == "pop")
+
+    @staticmethod
+    def feeds_itself(mine, role, reads):
+        """Whether one of the pushes `mine` takes, through any ops, what one of the pops `mine` gave."""
+        pops, seen = {i for i in mine if role[i][1] == "pop"}, set()
+        todo = [i for i in mine if role[i][1] == "push"]
+        while todo:
+            for p in reads[todo.pop()]:
+                if p in pops:
+                    return True
+                if p not in seen:
+                    seen.add(p)
+                    todo.append(p)
+        return False
 
     def is_entry(self, block):
         """Whether `block` is the first of its function: it runs once, before every other."""
@@ -2554,9 +2638,7 @@ class Sched:
             for k_, v_ in f["entry_max"].items():
                 if v_ > self.unit_now.get(k_, 0) + 1e-9:
                     lift[k_] = v_ - self.unit_now.get(k_, 0)
-
-        def holds(k_):
-            return self.unit_now.get(k_, 0) + lift.get(k_, 0)
+        holds = self.held_at_entry(f["entry_max"])
         start_held = {self.label(*k_): holds(k_) for k_ in set(self.unit_now) | set(lift) if holds(k_)}
         sets = critical.settings(self.subtarget.critical_scheduler)
         m = self.critical_model(ops, st, f, holds)
