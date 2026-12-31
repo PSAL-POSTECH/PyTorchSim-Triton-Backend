@@ -237,6 +237,44 @@ def fusion_respects_scratchpad_capacity():
         assert len(walks(m)) == made_in, m
 
 
+def _loop_of_dots(last):
+    """A dot accumulated over two steps of 128 rows of B and A's columns, the tensors of which end at `last`."""
+    transfer = ('"pytorchsim.transfer"(%{0}, %at, %t{0}, %c0, %c0, %c0, %left) <{{async = true, bounded_dims = [{1}], '
+                "direction = #pytorchsim<direction load>, dram_arg = {2} : i64, dram_strides = [{3}], pad = 0 : i64, "
+                "operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>}}> : (memref<65536xf32>, index, "
+                "tensor<128x128xf32>, index, index, index, index) -> tensor<128x128xf32>")
+    maps = ", ".join(f"affine_map<(d0, d1, d2) -> ({m})>" for m in ("d2, d0", "d1, d2", "d1, d0"))
+    return f"""func.func @f(%a: memref<65536xf32>, %b: memref<65536xf32>, %acc: tensor<128x128xf32>) -> tensor<128x128xf32> {{
+  %c0 = arith.constant 0 : index
+  %c128 = arith.constant 128 : index
+  %c256 = arith.constant 256 : index
+  %end = arith.constant {last} : index
+  %r = scf.for %at = %c0 to %c256 step %c128 iter_args(%sum = %acc) -> (tensor<128x128xf32>) {{
+    %rest = arith.subi %end, %at : index
+    %left = arith.minsi %rest, %c128 : index
+    %ta = bufferization.alloc_tensor() : tensor<128x128xf32>
+    %x = {transfer.format("a", 0, 0, "1, 256")}
+    %tb = bufferization.alloc_tensor() : tensor<128x128xf32>
+    %y = {transfer.format("b", 1, 1, "256, 1")}
+    %d = "pytorchsim.dot"(%x, %y, %sum) <{{indexing_maps = [{maps}]}}> : (tensor<128x128xf32>, tensor<128x128xf32>, \
+tensor<128x128xf32>) -> tensor<128x128xf32>
+    scf.yield %d : tensor<128x128xf32>
+  }}
+  return %r : tensor<128x128xf32>
+}}""".replace("\\\n", "")
+
+
+@_case
+def loop_around_a_dot_is_peeled_where_it_ends_short():
+    """Breaks if the last iteration of a loop, which reads less of its tiles, stays in the loop, where the tiles are of no
+    constant size, or if a loop that reads whole tiles to its end is peeled."""
+    for last, dots in ((200, 2), (256, 1)):
+        m = ir.Module.parse(_loop_of_dots(last))
+        fuse_elementwise_ops._peel_last_iterations([o for o in walk(m.operation) if o.name == "func.func"][0])
+        assert m.operation.verify()
+        assert sum(o.name == "pytorchsim.dot" for o in walk(m.operation)) == dots, (last, str(m))
+
+
 CASES = [elementwise_consumers_are_fused_in_use_order,
          reduction_with_unbounded_dim_is_not_fused,
          conditional_reduction_is_not_fused_with_shared_producer,
@@ -246,7 +284,8 @@ CASES = [elementwise_consumers_are_fused_in_use_order,
          cast_is_fused_into_its_producer,
          outputs_of_equal_type_are_fused,
          contiguous_and_row_wise_loops_are_not_fused,
-         fusion_respects_scratchpad_capacity]
+         fusion_respects_scratchpad_capacity,
+         loop_around_a_dot_is_peeled_where_it_ends_short]
 
 
 def main():

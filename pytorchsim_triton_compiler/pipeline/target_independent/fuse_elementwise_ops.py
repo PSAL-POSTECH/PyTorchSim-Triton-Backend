@@ -53,6 +53,7 @@ def run(module, **_opts):
             _fuse_sibling_reductions(f.operation)
             _fuse_consumers_into_producers(f.operation)
             _select_in_the_narrow_type(f.operation)
+            _peel_last_iterations(f.operation)
     _clean_up(module)
     return module
 
@@ -96,9 +97,7 @@ def fuse_consumers_into_dots(func):
     """Fuses into each dot of two axes the elementwise consumers over the axes of its result whose other operands can be
     computed before the dot (pytorchsim.fused_dot), wherever in the block they are; for a dot a loop accumulates in,
     into that of the last iteration, which is peeled."""
-    for loop in [o for o in walk(func) if name_of(o) == "scf.for"]:
-        if any(_is_fusible_into_dot(op_of(u.owner), dot, r) for dot, r in get_accumulating_dots(loop) for u in r.uses):
-            _peel_last_iteration(loop)
+    _peel_last_iterations(func)
     for dot in [o for o in walk(func) if name_of(o) == DOT_OP and rank_of(o.results[0]) == 2]:
         ops = [o.operation for o in dot.block.operations]
         following, fused = ops[ops.index(dot) + 1:], []
@@ -112,6 +111,32 @@ def fuse_consumers_into_dots(func):
                 fused.append(consumer)
         if fused:
             _fuse_into_dot(dot, fused)
+
+
+def _peel_last_iterations(func):
+    """Peels the last iteration of each loop that accumulates in a dot whose consumers fuse into it, and of each around a
+    dot that ends short: its tiles are then of a constant size, to which eliminate-unread-padding cuts them."""
+    for loop in reversed([o for o in walk(func) if name_of(o) == "scf.for"]):
+        if _ends_short(loop) or any(_is_fusible_into_dot(op_of(u.owner), dot, r)
+                                    for dot, r in get_accumulating_dots(loop) for u in r.uses):
+            _peel_last_iteration(loop)
+
+
+def _ends_short(loop):
+    """Whether the last iteration of `loop`, of constant bounds and around a dot, transfers less of a tile than the one
+    before."""
+    from .eliminate_unread_padding import _bounds
+    from ...support.ir_utils import loop_bounds, trip_count
+    from ...support.liveness import interval, known_of
+    trips, ops = trip_count(loop), walk(loop)
+    if not trips or trips < 2 or not any(name_of(o) == DOT_OP for o in ops):
+        return False
+    lower, _, step = loop_bounds(loop)
+    positions = [known_of({loop.regions[0].blocks[0].arguments[0]: (at, at)})
+                 for at in (lower + (trips - 2) * step, lower + (trips - 1) * step)]
+    bounds = [[interval(high, known) for known in positions]
+              for o in ops if name_of(o) == "pytorchsim.transfer" for _, high in _bounds(o).values()]
+    return any(None not in (before, last) and last[1] < before[1] for before, last in bounds)
 
 
 def get_accumulating_dots(loop):
