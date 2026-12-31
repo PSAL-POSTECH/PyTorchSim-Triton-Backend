@@ -82,9 +82,21 @@ XLU_TRANSPOSE, XLU_GATHER, XLU_SHUFFLE, XLU_PERMUTE = "transpose", "gather", "sh
 XLU_MODES = (XLU_TRANSPOSE, XLU_GATHER, XLU_SHUFFLE, XLU_PERMUTE)
 
 
+def _steps_of(rows):
+    """The step of `rows`, or (the step in a run, a run's rows, the step from a run to the next) where they are runs of
+    one length; None where they are neither."""
+    steps = [b - a for a, b in zip(rows, rows[1:])] or [1]
+    run = next((k for k, step in enumerate(steps, 1) if step != steps[0]), len(rows))
+    if run == len(rows):
+        return steps[0]
+    jump = rows[run] - rows[0]
+    even = [rows[0] + k // run * jump + k % run * steps[0] for k in range(len(rows))]
+    return (steps[0], run, jump) if len(rows) % run == 0 and list(rows) == even else None
+
+
 def crossing_passes(pairs, lanes, deep, n_lane):
-    """One crossing each, as `(source row, its step, destination row, its step, rows in, rows out)`,
-    or None wherever a pass's rows are not a RUN AT ONE STEP."""
+    """One crossing each, as `(source row, its step, destination row, its steps (_steps_of), rows in, rows out)`,
+    or None wherever a pass's rows are not a run at one step, or its destination's no runs of one length."""
     if pairs is None:
         return None
     from ....support.layout_convert import PairTable
@@ -115,14 +127,9 @@ def crossing_passes(pairs, lanes, deep, n_lane):
             if got is None:
                 return None
             at[l] = got[1]
-        d_step = {at[l + 1] - at[l] for l in range(lanes - 1)} or {1}
-        if len(d_step) != 1:
+        d_step = _steps_of([at[l] for l in range(lanes)])
+        if d_step is None or any(where.get((l, sd)) != (j, at[l]) for j, sd in enumerate(take) for l in range(lanes)):
             return None
-        d_step = d_step.pop()
-        for j, sd in enumerate(take):
-            for l in range(lanes):
-                if where.get((l, sd)) != (j, at[0] + d_step * l):
-                    return None
         out.append((take[0], step.pop(), at[0], d_step, rows, lanes))
     return out
 
@@ -676,19 +683,21 @@ def select_lanes(mask, v, others):
 
 def build_pop_rows(bank, tiles, step, rows, out_ty, word_ty, h, bits, crossings, emit, pad, others=None):
     """`rows` rows of each of `tiles`, (its first row, its XLU, the mask that says where they are written or None), popped
-    into `bank` `step` apart, `out_ty` at a time, carried as `word_ty`, of `bits` an element: word `h`, joined to the
-    words before it, by `emit(elements, unit)`. The XLUs' pops stand before the writes, so each keeps a register of its
-    own and they go at once. The lanes a mask leaves are written `others`, or not at all when that is None."""
+    into `bank` `step` apart, or as _steps_of says, `out_ty` at a time, carried as `word_ty`, of `bits` an element: word
+    `h`, joined to the words before it, by `emit(elements, unit)`. The XLUs' pops stand before the writes, so each keeps
+    a register of its own and they go at once. The lanes a mask leaves are written `others`, or not at all when that is
+    None."""
     nr = out_ty.shape[0]
+    step, run, jump = step if isinstance(step, tuple) else (step, rows, 0)
 
-    def pop(i):
+    def pop(i, k):
         for (at, _, mask), got in [(t, emit(word_ty.shape[0], t[1])) for t in tiles]:
-            row = row_at(at, i, nr * step)
+            row = row_at(at if k is None else row_at(at, k, jump), i, nr * step)
             v = element_from_words(got, h, bits, word_ty, None if crossings == 1 or not h else as_type(
                 read_rows(bank, row, step, out_ty, pad), word_ty))
             v, mask = select_lanes(mask, as_type(v, out_ty) if word_ty.shape == out_ty.shape else v, others)
             write_rows(as_type(v, out_ty), bank, row, step, mask)
-    build_row_loop(rows // nr, pop)
+    build_row_loop(rows // run, lambda k: build_row_loop(run // nr, lambda i: pop(i, k)))
 
 
 def _past(at, k):

@@ -752,9 +752,9 @@ def _build_exchanges(move, mode, passes, lanes, vlen, units, ahead):
         runs = [list(run) for _, run in itertools.groupby(passes, lambda p: (p[1], *p[3:]))]
         if shuffles and len({(len(run), *run[0][3:]) for run in runs}) == 1:
             runs = [[p for turn in zip(*runs) for p in turn]]
-        for run in runs:
-            _, s_step, _, d_step, rows, wide = run[0]
-            tiles, tiles_per_iteration = _get_tiles(move, run, producer, consumer, units)
+        for passes in runs:
+            _, s_step, _, d_step, rows, wide = passes[0]
+            tiles, tiles_per_iteration = _get_tiles(move, passes, producer, consumer, units)
             in_ty = group(rows, rows if shuffles else producer and producer.width)
             words = shuffle_words(rows, elt, vlen) if shuffles else rows
             crossed = bits * rows // words
@@ -763,10 +763,11 @@ def _build_exchanges(move, mode, passes, lanes, vlen, units, ahead):
                 """What the rows `ty` cross as."""
                 return ir.VectorType.get([ty.shape[0] * words // rows], ir.IntegerType.get_signless(crossed))
             in_rvl = arith.ConstantOp(i64, a64(words_of(in_ty).shape[0])).result
-            alone = wide if shuffles else math.gcd(wide, a_pop) if crossings == 1 else None
-            out_ty = group(wide, consumer.width if consumer else alone)
+            run = d_step[1] if isinstance(d_step, tuple) else wide
+            alone = wide if shuffles else math.gcd(run, a_pop) if crossings == 1 else None
+            out_ty = group(run, consumer.width if consumer else alone)
             masks = {k: build_lane_mask(k, wide if others is None else words)
-                     for k in dict.fromkeys(p[1][3] for p in run)} if shuffles else {}
+                     for k in dict.fromkeys(p[1][3] for p in passes)} if shuffles else {}
             for h in range(crossings):
                 def push(at, unit, step=s_step):
                     def emit(word, rvl, last):
