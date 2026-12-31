@@ -15,6 +15,8 @@ from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
+from pytorchsim_triton_compiler.contract import target as _target  # noqa: E402
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_convert_layout  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu.pytorchsim_tpu import XluPopOp, XluPushOp, XluSetPatternOp
 from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
@@ -177,10 +179,40 @@ def a_pattern_is_set_once_before_the_pushes_it_shapes():
     assert all(r.split().count("push") >= 2 for r in runs), [r.split().count("push") for r in runs]
 
 
+def _read_of(push):
+    """The transfer_read whose rows a push carries."""
+    o = push.operands[0].owner
+    while o.name != TRANSFERS[0]:
+        o = o.operands[0].owner
+    return o
+
+
+def rows_narrower_than_a_word_cross_packed_and_each_push_closes_its_tile():
+    """Rows of 64 lanes into the other 64: a push holds the bits of the rows it read in words of 32 bits and ends its
+    tile. Breaks if a row takes a word of its own, or if a pop waits for the pushes after its own."""
+    for elt, rows, bits in (("bf16", 96, 16), ("i8", 128, 8), ("f32", 96, 32)):
+        with ir.Context(), ir.Location.unknown():
+            m = ir.Module.parse(f"""module attributes {{"ttg.threads-per-warp" = 128 : i32}} {{
+  func.func @f(%src: memref<64x{rows}x{elt}, 1>, %dst: memref<128x{rows}x{elt}, 1>) {{
+    "pytorchsim.convert_layout"(%src, %dst) <{{src_perm = array<i64: 0, 1>, dst_perm = array<i64: 0, 1>, into_window,
+      static_offsets = array<i64: 64, 0>, static_sizes = array<i64: 64, {rows}>, static_strides = array<i64: 1, 1>}}>
+      : (memref<64x{rows}x{elt}, 1>, memref<128x{rows}x{elt}, 1>) -> ()
+    return
+  }}
+}}""")
+            lower_convert_layout.run(m, subtarget=_target.load("tpuv6e"))
+            pushes = [o for o in walk(m.operation) if _is_push(o)]
+            got = [(ir.VectorType(o.operands[0].type), ir.VectorType(_read_of(o).results[0].type).shape[0],
+                    "last" in o.attributes) for o in pushes]
+        assert got and all(str(words.element_type) == "i32" and words.shape[0] * 32 == read * bits and last
+                           for words, read, last in got), (elt, got)
+
+
 CASES = [every_permute_transfer_is_in_bounds, a_partial_round_moves_a_register_of_rows,
          a_pattern_is_set_once_before_the_pushes_it_shapes,
          a_partial_round_stores_under_its_mask_and_reads_nothing,
-         an_i64_partial_round_joins_its_high_word_under_the_mask]
+         an_i64_partial_round_joins_its_high_word_under_the_mask,
+         rows_narrower_than_a_word_cross_packed_and_each_push_closes_its_tile]
 
 
 def main():

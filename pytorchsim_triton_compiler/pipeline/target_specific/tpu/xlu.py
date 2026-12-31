@@ -29,8 +29,9 @@ def xlu_fold_type():
 QUEUE_KEY = "tpu_xlu_input_entries"
 
 # The slots of the unit's output queue. A tile's result (examples/tpu/xlu.hpp slots()) is a slot an element pushed
-# for a move or a fold, a slot a lane for an exchange; one larger than the queue faults, so the lowerings cut a
-# move's or a fold's pushes into tiles of at most this many elements.
+# for a move or a fold, a slot a lane for an exchange; one larger than the queue faults, so a fold's pushes go in tiles
+# of at most this many elements. A move's pushes are a tile each, and what is pushed ahead of their pops is at most as
+# much.
 OUTPUT_KEY = "tpu_xlu_output_entries"
 
 # The XLUs the machine has, which a push and a pop name.
@@ -351,6 +352,15 @@ def crossings_of(bits):
 def crossing_vector(n, bits):
     """The vector of `n` rows one crossing of an element of `bits` pops."""
     return ir.VectorType.get([n], ir.IntegerType.get_signless(crossing_width(bits)))
+
+
+def permute_vector(n, bits):
+    """The vector of `n` rows one crossing of a permute carries: a row goes whole to the lanes its pattern names, so
+    rows narrower than the widest word cross packed in it where `n` fills whole words, a queue's slot a word."""
+    fit = XLU_WIDTHS[-1] // bits if bits in XLU_WIDTHS else 1
+    if fit == 1 or n % fit:
+        return crossing_vector(n, bits)
+    return ir.VectorType.get([n // fit], ir.IntegerType.get_signless(XLU_WIDTHS[-1]))
 
 
 def plan_of(mode, pairs, s_shape, d_shape, lanes, src_uniform, src_lanes, folded=None):
