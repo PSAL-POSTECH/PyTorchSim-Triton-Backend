@@ -44,8 +44,8 @@ Access = namedtuple("Access", "root span writes")   # span: ((base, terms), firs
 class Touch:
     """What one op touches. unknown: why its effects cannot be known, else None; mem: its Accesses; keyed:
     [(family, key, mode)], key None: every key of the family; signals: [(semaphore or None, the Accesses in flight
-    until its wait)]; waits: the semaphores it waits on; life: "first" / "last" for an op that only begins / ends
-    buffers' lives; quiet: nothing it does is an instruction's work (Effects.touches)."""
+    until its wait)]; waits: the semaphores it waits on, None for one a loop hands on; life: "first" / "last" for an op
+    that only begins / ends buffers' lives; quiet: nothing it does is an instruction's work (Effects.touches)."""
     __slots__ = ("unknown", "mem", "keyed", "signals", "waits", "life", "quiet")
 
     def __init__(self):
@@ -212,9 +212,9 @@ class Effects:
         t.keyed.append((SEMAPHORE, key, SIGNAL if signals and key is not None else ALONE))
         if signals:
             t.signals.append((key, list(t.mem)))
-        elif key is not None:
-            t.waits.append(key)
-        else:
+            return
+        t.waits.append(key)
+        if key is None:
             named = {self.s.sms._root(v) for _, resource, v in stated if resource == IN_FLIGHT and v is not None}
             t.mem += [Access(r, None, True) for r in named]
 
@@ -437,6 +437,9 @@ def graph(effects, ops, entry, unit_edges=None):
         mem = g.mem[i] = list(t.mem)
         began = bool(t.waits) and not len(op.regions)   # a wait whose transfers all began before the block
         for key in t.waits:
+            if key is None:         # of any transfer: it touches what it names, and takes none from a later wait
+                began &= all(j is None for got in pending.values() for j, _ in got)
+                continue
             for j, accesses in in_flight(key) + pending.get(None, []):
                 began &= j is None
                 mem += accesses

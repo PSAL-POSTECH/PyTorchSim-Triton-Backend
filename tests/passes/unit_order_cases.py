@@ -126,6 +126,15 @@ def a_wait_for_what_began_before_the_block_is_behind_none_of_its_ops():
     assert not g.keeps("part", "w") and g.keeps("w", "read") and g.keeps("part", "read")
 
 
+def a_wait_on_a_semaphore_a_loop_hands_on_may_come_first_too():
+    """Breaks if the wait for a rotating buffer's load, started a trip before, stays behind what the trip computes, or if
+    what reads the buffer may pass it."""
+    g = _Order(loop="affine.for %i = 0 to 4 iter_args(%s = %c0, %t = %c1) -> (index, index) {\n" + "\n".join((
+        _write("%b"), _wait("%a", "%s"), _read("r", "%a"))) + "\naffine.yield %t, %s : index, index\n}",
+        inside=("before", "w", "read"))
+    assert not g.keeps("before", "w") and g.keeps("w", "read")
+
+
 def _each(k, buffer, *made):
     """A loop over `buffer`, 16 elements a trip: %p`k` is `made` from %r`k`, what it reads, and written over that."""
     at = f"{buffer}[%j{k}]"
@@ -215,6 +224,7 @@ CASES = [a_load_s_wait_holds_what_the_load_touches_and_nothing_else, a_store_in_
          a_wait_takes_every_transfer_since_the_wait_before_it,
          a_loop_s_last_transfer_is_in_flight_behind_it_and_at_its_next_trip,
          a_wait_for_what_began_before_the_block_is_behind_none_of_its_ops,
+         a_wait_on_a_semaphore_a_loop_hands_on_may_come_first_too,
          a_load_starts_ahead_with_the_wait_for_the_last_trip_s_store,
          a_negative_stride_reaches_below_the_offset, a_semaphore_of_no_constant_may_be_any,
          an_op_of_unknown_effects_is_passed_by_values_alone,
