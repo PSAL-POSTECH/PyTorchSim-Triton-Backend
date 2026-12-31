@@ -55,6 +55,41 @@ def dots_stay_apart_whose_weights_are():
     assert _depths(9, 64, step=72) == [64] * 9, _depths(9, 64, step=72)
 
 
+def _depths_from(first, last):
+    """The K of the dots that nine bf16 dots of K 64 become, whose inputs are rows of one buffer from the row `first`
+    on, those of the last from `last`, both values known only at run time."""
+    dots = "".join(f"""
+    %v{t} = "pytorchsim.padded_view"(%{"b" if t == 8 else "a"}) <{{starts = array<i64: {t}>, strides = array<i64: 1>,
+      bounds = array<i64: 0, 3072>}}>
+      : (memref<64x3080xbf16, strided<[6160, 1], offset: ?>, 1>) -> memref<64x3072xbf16, 1>
+    %w{t} = memref.reinterpret_cast %w to offset: [{t * 64}], sizes: [128, 64], strides: [576, 1]
+      : memref<128x576xbf16, 1> to memref<128x64xbf16, strided<[576, 1], offset: {t * 64}>, 1>
+    "pytorchsim.dot"(%v{t}, %w{t}, %c) <{{indexing_maps = [affine_map<(m, n, k) -> (k, m)>,
+      affine_map<(m, n, k) -> (n, k)>, affine_map<(m, n, k) -> (n, m)>]}}> : (memref<64x3072xbf16, 1>,
+      memref<128x64xbf16, strided<[576, 1], offset: {t * 64}>, 1>, memref<128x3072xf32, 1>) -> ()"""
+                   for t in range(9))
+    module = ir.Module.parse(f"""module attributes {{"ttg.threads-per-warp" = 128 : i32}} {{
+  func.func @f(%x: memref<64x6160xbf16, 1>, %w: memref<128x576xbf16, 1>, %p: index, %q: index) {{
+    %a = memref.reinterpret_cast %x to offset: [%{first}], sizes: [64, 3080], strides: [6160, 1]
+      : memref<64x6160xbf16, 1> to memref<64x3080xbf16, strided<[6160, 1], offset: ?>, 1>
+    %b = memref.reinterpret_cast %x to offset: [%{last}], sizes: [64, 3080], strides: [6160, 1]
+      : memref<64x6160xbf16, 1> to memref<64x3080xbf16, strided<[6160, 1], offset: ?>, 1>
+    %c = memref.alloc() : memref<128x3072xf32, 1>{dots}
+    return
+  }}
+}}""")
+    merge_dot_depths.run(module, subtarget=_target.load("tpuv6e"))
+    assert module.operation.verify()
+    return [ir.MemRefType(o.operands[0].type).shape[0] for o in walk(module.operation) if o.name == DOT_OP]
+
+
+def dots_go_side_by_side_from_a_row_known_only_at_run_time():
+    """Nine dots as above, their inputs from a program's own row on. One whose inputs start elsewhere keeps all
+    apart."""
+    assert _depths_from("p", "p") == [64, 128, 128, 128, 128], _depths_from("p", "p")
+    assert _depths_from("p", "q") == [64] * 9, _depths_from("p", "q")
+
+
 def dots_stay_apart_where_the_copy_does_not_fit():
     """A copy is 6 KB a lane, C 12, and a kernel may claim 512. Breaks if the pass makes a kernel over it of one
     under."""
@@ -63,7 +98,7 @@ def dots_stay_apart_where_the_copy_does_not_fit():
 
 
 CASES = [as_many_go_side_by_side_as_the_units_are_done_with_soonest, dots_stay_apart_whose_weights_are,
-         dots_stay_apart_where_the_copy_does_not_fit]
+         dots_go_side_by_side_from_a_row_known_only_at_run_time, dots_stay_apart_where_the_copy_does_not_fit]
 
 
 def main():

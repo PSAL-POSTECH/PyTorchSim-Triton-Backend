@@ -125,12 +125,12 @@ def lane_round_pitch(ty):
 
 
 def lane_round_view(v, lanes):
-    """The bank a lane has of `v`, from where `v` starts to the end of its last lane round, which start a
-    lane_round_pitch apart: bank_view where they are one run."""
+    """The bank a lane has of `v`, from where `v` starts to the end of its last lane round: bank_view where the rounds
+    are one run."""
     from mlir.ir import MemRefType
     shape = list(MemRefType(v.type).shape)
-    pitch = lane_round_pitch(v.type) if len(shape) == 2 else None
-    if pitch in (None, shape[-1]):
+    pitch, step = bank_strides(v) if len(shape) == 2 else (None, 1)
+    if pitch in (None, shape[-1]) or step != 1:
         return bank_view(v, lanes)
     depth = (lane_rounds(shape[0], lanes) - 1) * pitch + shape[1]
     return bank_cast(v, bank_offset(v), [1, depth], [depth, 1])
