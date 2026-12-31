@@ -2366,7 +2366,7 @@ static std::optional<SmallVector<Operation *>> accessesOf(Value value) {
 // the op standing feeds it to everyone ELSE who reads it, and a modulo the
 // structured walk cannot take makes the access a gather over an index it did
 // not need. What a masked-off position addresses is the backend's to place.
-static bool modIsIdentityUnderMasks(Operation *remOp);
+static Value remainderUnderMasks(Operation *remOp);
 
 // A load whose rows past W only dropped rows read: `axis` of its result runs along the dividend,
 // and `lift` takes a tensor shaped like the dividend to its pointer's shape and layout.
@@ -2378,38 +2378,179 @@ struct DeadRowsLoad {
 static std::optional<SmallVector<DeadRowsLoad>> wrapOnlyDroppedRowsSee(Operation *remOp);
 static void boundToLiveRows(Operation *remOp, ArrayRef<DeadRowsLoad> loads);
 
+// The least value `mask` leaves each index it compares, by the comparisons it is a conjunction of.
+static void maskFloors(Value mask, llvm::DenseMap<Value, int64_t> &out) {
+  Operation *def = peelThru(mask).getDefiningOp();
+  if (isa_and_nonnull<arith::AndIOp>(def)) {
+    for (Value o : def->getOperands())
+      maskFloors(o, out);
+    return;
+  }
+  auto cmp = dyn_cast_or_null<arith::CmpIOp>(def);
+  if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::sge)
+    return;
+  if (auto least = getConstantIntValue(cmp.getRhs())) {
+    auto [it, made] = out.insert({peelThru(cmp.getLhs()), *least});
+    it->second = std::max(it->second, *least);
+  }
+}
+
+// The greatest F known with `F <= v`, by the floors `floor` states of the values it is computed from.
+static std::optional<int64_t> floorOf(Value v, const llvm::DenseMap<Value, int64_t> &floor) {
+  v = peelThru(v);
+  if (auto it = floor.find(v); it != floor.end())
+    return it->second;
+  if (auto c = getConstantIntValue(v))
+    return *c;
+  Operation *def = v.getDefiningOp();
+  if (auto range = dyn_cast_or_null<triton::MakeRangeOp>(def))
+    return range.getStart();
+  if (!isa_and_nonnull<arith::AddIOp, arith::MulIOp, arith::DivSIOp>(def))
+    return std::nullopt;
+  auto l = floorOf(def->getOperand(0), floor), r = floorOf(def->getOperand(1), floor);
+  if (!l || !r)
+    return std::nullopt;
+  if (isa<arith::AddIOp>(def))
+    return *l + *r;
+  if (*l < 0 || *r < 0)
+    return std::nullopt;
+  if (isa<arith::MulIOp>(def))
+    return *l * *r;
+  auto by = getConstantIntValue(def->getOperand(1));
+  return by && *by > 0 ? std::optional<int64_t>(*l / *by) : std::nullopt;
+}
+
+// `(x + c) % W` and `(x + c) / W`, c a negative multiple of W, are `x % W` and `x / W + c / W` where the masks of every
+// access that reads them keep `x + c` at 0 or more, as those of a concatenation keep the index of each of its parts.
+static void dropMaskedOffset(Operation *op) {
+  auto w = getConstantIntValue(op->getOperand(1));
+  auto sum = op->getOperand(0).getDefiningOp<arith::AddIOp>();
+  if (!sum || !w || *w <= 0)
+    return;
+  Value x = sum.getLhs(), offset = sum.getRhs();
+  if (getConstantIntValue(x))
+    std::swap(x, offset);
+  auto c = getConstantIntValue(offset);
+  auto readers = accessesOf(op->getResult(0));
+  if (!c || *c >= 0 || *c % *w || !readers || readers->empty())
+    return;
+  for (Operation *access : *readers) {
+    auto load = dyn_cast<triton::LoadOp>(access);
+    Value mask = load ? load.getMask() : cast<triton::StoreOp>(access).getMask();
+    llvm::DenseMap<Value, int64_t> floor;
+    if (mask)
+      maskFloors(mask, floor);
+    auto least = floorOf(x, floor);
+    if (!least || *least + *c < 0)
+      return;
+  }
+  OpBuilder b(op);
+  Location loc = op->getLoc();
+  Value out;
+  if (isa<arith::RemSIOp>(op)) {
+    out = arith::RemSIOp::create(b, loc, x, op->getOperand(1));
+  } else {
+    TypedAttr laps = b.getIntegerAttr(getElementTypeOrSelf(x.getType()), *c / *w);
+    if (auto tile = dyn_cast<ShapedType>(x.getType()))
+      laps = DenseElementsAttr::get(tile, laps);
+    out = arith::AddIOp::create(b, loc, arith::DivSIOp::create(b, loc, x, op->getOperand(1)),
+                                arith::ConstantOp::create(b, loc, laps));
+  }
+  op->getResult(0).replaceAllUsesWith(out);
+  op->erase();
+}
+
 void PtrAnalysis::dropMaskedModulo(Operation *scope) {
-  SmallVector<Operation *> gone;
+  SmallVector<Operation *> wraps;
+  scope->walk([&](Operation *op) {
+    if (isa<arith::RemSIOp, arith::DivSIOp>(op))
+      wraps.push_back(op);
+  });
+  llvm::for_each(wraps, dropMaskedOffset);
+  SmallVector<std::pair<Operation *, Value>> gone;
   SmallVector<std::pair<Operation *, SmallVector<DeadRowsLoad>>> bounded;
   scope->walk([&](Operation *op) {
     if (!isa<arith::RemSIOp, arith::RemUIOp>(op))
       return;
-    if (modIsIdentityUnderMasks(op))
-      gone.push_back(op);
+    if (Value rest = remainderUnderMasks(op))
+      gone.push_back({op, rest});
     else if (auto loads = wrapOnlyDroppedRowsSee(op))
       bounded.push_back({op, std::move(*loads)});
   });
   for (auto &[op, loads] : bounded) {
     boundToLiveRows(op, loads);
-    gone.push_back(op);
+    gone.push_back({op, op->getOperand(0)});
   }
-  for (Operation *op : gone) {
-    op->getResult(0).replaceAllUsesWith(op->getOperand(0));
+  for (auto &[op, rest] : gone) {
+    op->getResult(0).replaceAllUsesWith(rest);
     op->erase();
   }
 }
 
-static bool modIsIdentityUnderMasks(Operation *remOp) {
+// Whether index `v` is a multiple of `w` at every element.
+static bool isMultipleOf(Value v, int64_t w) {
+  v = peelThru(v);
+  if (auto c = getConstantIntValue(v))
+    return *c % w == 0;
+  Operation *def = v.getDefiningOp();
+  if (auto splat = dyn_cast_or_null<triton::SplatOp>(def))
+    return isMultipleOf(splat.getSrc(), w);
+  if (isa_and_nonnull<arith::AddIOp>(def))
+    return isMultipleOf(def->getOperand(0), w) && isMultipleOf(def->getOperand(1), w);
+  if (isa_and_nonnull<arith::MulIOp>(def))
+    return isMultipleOf(def->getOperand(0), w) || isMultipleOf(def->getOperand(1), w);
+  return false;
+}
+
+// The sum `v` without its terms that are multiples of `w`, null where every one is.
+static Value withoutMultiplesOf(Value v, int64_t w) {
+  if (isMultipleOf(v, w))
+    return Value();
+  auto add = v.getDefiningOp<arith::AddIOp>();
+  if (!add)
+    return v;
+  Value lhs = withoutMultiplesOf(add.getLhs(), w), rhs = withoutMultiplesOf(add.getRhs(), w);
+  if (!lhs || !rhs)
+    return lhs ? lhs : rhs;
+  if (lhs == add.getLhs() && rhs == add.getRhs())
+    return v;
+  OpBuilder b(add);
+  return arith::AddIOp::create(b, add.getLoc(), lhs, rhs).getResult();
+}
+
+// The least B with `v < B` by the bounds `bound` states of the values it is a sum of.
+static std::optional<int64_t> boundOf(Value v, const llvm::DenseMap<Value, int64_t> &bound) {
+  v = peelThru(v);
+  if (auto it = bound.find(v); it != bound.end())
+    return it->second;
+  if (auto c = getConstantIntValue(v))
+    return *c + 1;
+  Operation *def = v.getDefiningOp();
+  if (auto add = dyn_cast_or_null<arith::AddIOp>(def)) {
+    auto l = boundOf(add.getLhs(), bound), r = boundOf(add.getRhs(), bound);
+    if (l && r)
+      return *l + *r - 1;
+  }
+  if (auto mul = dyn_cast_or_null<arith::MulIOp>(def)) {
+    auto l = boundOf(mul.getLhs(), bound), r = boundOf(mul.getRhs(), bound);
+    if (l && r && *l > 0 && *r > 0)
+      return (*l - 1) * (*r - 1) + 1;
+  }
+  return std::nullopt;
+}
+
+// What `x % W` is where the masks of its readers bound x, or x but for its terms that are multiples of W (the batch's,
+// in a bmm's epilogue), below W: that x; null where they do not.
+static Value remainderUnderMasks(Operation *remOp) {
   const bool dbg = ::getenv("TS_MODDBG") != nullptr;
   auto say = [&](const char *why) {
     if (dbg)
       llvm::errs() << "[modid] no: " << why << "\n";
-    return false;
+    return Value();
   };
   auto w = getConstantIntValue(remOp->getOperand(1));
   if (!w || *w <= 0)
     return say("modulus not a positive constant");
-  Value x = peelThru(remOp->getOperand(0));
   auto readers = accessesOf(remOp->getResult(0));
   if (!readers)
     return say("readers not knowable");
@@ -2418,6 +2559,9 @@ static bool modIsIdentityUnderMasks(Operation *remOp) {
   Operation *scope = remOp->getParentOfType<triton::FuncOp>();
   if (!scope)
     return say("no enclosing tt.func");
+  Value rest = withoutMultiplesOf(remOp->getOperand(0), *w);
+  if (!rest)
+    return say("the dividend is a multiple of the modulus");
   for (Operation *access : *readers) {
     Value mask;
     if (auto load = dyn_cast<triton::LoadOp>(access))
@@ -2429,24 +2573,24 @@ static bool modIsIdentityUnderMasks(Operation *remOp) {
     llvm::DenseMap<Value, int64_t> bound;
     maskBounds(mask, bound);
     carryThroughDiv(bound, scope);
-    auto it = bound.find(x);
-    if (it == bound.end())
+    auto most = boundOf(rest, bound);
+    if (!most)
       return say("the mask bounds nothing about the dividend");
-    if (it->second > *w) {
+    if (*most > *w) {
       if (dbg)
-        llvm::errs() << "[modid] no: bound " << it->second << " > W " << *w
+        llvm::errs() << "[modid] no: bound " << *most << " > W " << *w
                      << "\n";
-      return false;
+      return Value();
     }
   }
   if (dbg)
     llvm::errs() << "[modid] YES, W=" << *w << "\n";
-  return true;
+  return rest;
 }
 
 // `x % W` read by a load masked on another axis only (an mm template's `rm % M`, its rows bounded by
 // the store) is still `x` wherever a value is kept: the load's rows along `x` reach, through ops that
-// keep each row its own, only stores masked to `x < W` on that axis. Rows past W read what is
+// keep each row its own, only stores and selects masked to `x < W` on that axis. Rows past W read what is
 // dropped, so the load reads `x` under `x < W` instead and its address is a stride again.
 
 // The one axis of `t` longer than 1.
@@ -2599,15 +2743,16 @@ static std::optional<unsigned> productAxis(::pytorchsim::DotOp dot, unsigned no,
 }
 
 // Every load/store `v` reaches with the axis its index runs along there and the operand it is,
-// through ops that keep each element in its row; nullopt when it reaches anything else. `lift`
-// collects, per access, the shape ops passed on the way.
+// through ops that keep each element in its row, a use `drops` accepts not followed; nullopt when it
+// reaches anything else. `lift` collects, per access, the shape ops passed on the way.
 struct RowReach {
   Operation *access;
   unsigned operand;
   unsigned axis;
   SmallVector<Operation *> lift;
 };
-static std::optional<SmallVector<RowReach>> reachesKeepingRows(Value v, unsigned axis) {
+static std::optional<SmallVector<RowReach>> reachesKeepingRows(
+    Value v, unsigned axis, llvm::function_ref<bool(OpOperand &, unsigned)> drops = nullptr) {
   struct Item {
     Value v;
     unsigned axis;
@@ -2621,6 +2766,8 @@ static std::optional<SmallVector<RowReach>> reachesKeepingRows(Value v, unsigned
     if (!seen.insert({it.v, it.axis}).second)
       continue;
     for (OpOperand &use : it.v.getUses()) {
+      if (drops && drops(use, it.axis))
+        continue;
       Operation *user = use.getOwner();
       unsigned no = use.getOperandNumber();
       auto next = [&](Value r, unsigned d, bool shapes) {
@@ -2703,7 +2850,11 @@ static std::optional<SmallVector<DeadRowsLoad>> wrapOnlyDroppedRowsSee(Operation
       return no("a store it addresses is not masked to the bound");
     if (llvm::any_of(out, [&](auto &d) { return d.load == load; }))
       return no("a load reads it along two paths");
-    auto kept = reachesKeepingRows(load.getResult(), r.axis);
+    auto kept = reachesKeepingRows(load.getResult(), r.axis, [&](OpOperand &use, unsigned at) {
+      auto select = dyn_cast<arith::SelectOp>(use.getOwner());
+      return select && use.getOperandNumber() == 1 &&
+             masksAxisBelow(select.getCondition(), ia->first, at, *w);
+    });
     if (!kept)
       return no("a load's rows meet an op that mixes them");
     for (RowReach &k : *kept) {
@@ -2810,6 +2961,30 @@ static bool remainderOfRows(PtrState &state, Value m, Location loc,
   state.axes[g].offset =
       arith::RemSIOp::create(builder, loc, rows, splat).getResult();
   return true;
+}
+
+// The axis i that carries `(r + i*s) % W` alone: r, the other axes' sum, stays below a divisor of W, i*s and the
+// base, so it is `r + (i*s % W)`. -1 where no axis does.
+static int axisOfSumWrap(const PtrState &st, int64_t w) {
+  for (auto [i, ax] : llvm::enumerate(st.axes)) {
+    int64_t unit = std::gcd(w, std::gcd(knownDivisorOFR(ax.stride), knownDivisorOFR(ax.offset)));
+    if (st.baseOffset)
+      unit = std::gcd(unit, knownDivisorOFR(st.baseOffset));
+    int64_t most = 0;
+    bool known = !st.hasStep();
+    for (auto [j, other] : llvm::enumerate(st.axes)) {
+      if (i == j)
+        continue;
+      auto o = getConstantIntValue(other.offset), s = getConstantIntValue(other.stride),
+           n = getConstantIntValue(other.size);
+      known &= o && s && n && *o >= 0 && *s >= 0 && hasConstZero(other.shape);
+      if (known)
+        most += *o + (*n - 1) * *s;
+    }
+    if (known && most < unit)
+      return i;
+  }
+  return -1;
 }
 
 // `x % K` as a wrap. Only of a value >= 0 (remsi truncates, a wrap floors); then
@@ -2931,6 +3106,11 @@ LogicalResult PtrAnalysis::visitOperandRemAsWrap(Operation *op, Value lhs,
   // TWO WIDE AXES MEANS THE `%` IS ON THE SUM, not on either of them. It has a
   // slot of its own: every axis then goes inside it, which is why the base
   // folds onto an axis here exactly as it does for a per-axis wrap.
+  if (auto w = getConstantIntValue(OpFoldResult(rhsState.scalar)); twoWide && w && *w > 0)
+    if (int alone = axisOfSumWrap(state, *w); alone >= 0) {
+      wrapped = alone;
+      twoWide = false;
+    }
   foldBaseIntoWrap(wrapped);
   if (twoWide) {
     state.flatShape = rhsState.scalar;
