@@ -637,18 +637,9 @@ def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None):
             return (n_tile_of(n_index + 1), n_upper_of(n_index + 1), n_dual_of(n_index + 1)) + k_pairs[0]
         return None
 
-    def epilogue_at(i, q):
-        """Whether K pair `q` of N pair `i` pops an N pair's last K pair, the epilogue run at those
-        pops: its inputs carry the epilogue's work, and its next panel is staged as a whole after
-        them, not among them."""
-        return (u.body is not None
-                and any(pop is not None and pop.last for _, _, pop in plan(i, q)))
-
-    def staged_by_before(i, q, n_index):
-        """Whether the pair before K pair `q` of N pair `i` in the stream staged its panel."""
-        if q > 0:
-            return not epilogue_at(i, q - 1)
-        return n_index > 0 and not epilogue_at(i - 1, pt - 1)
+    def runs_body(segments):
+        """Whether the pops of a pair's `segments` (plan) run the body."""
+        return u.body is not None and any(pop is not None and pop.last for _, _, pop in segments)
 
     def build_n(n_ip, i, n_tile, n_upper, n_index, step=None):
         """The K pairs of N pair `i`, numbered `n_index`. A loop of K pairs stages each next one; a part's
@@ -678,19 +669,14 @@ def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None):
             while q < end:
                 pl, hi = plan(i, q), q + 1
                 kept = reuse and n_index == 0 and q == 0    # its panel is in the unit already
-                staged_before = staged_by_before(i, q, n_index)
-                apart = epilogue_at(i, q)
+                staged_before = q > 0 or n_index > 0        # the pair before stages this one's panel
                 # A loop's trips share one body: a pair whose panel the one before staged is not
-                # looped with one that stages its own.
-                while (not kept and not apart and q + 1 < end and hi + 1 < end
-                       and plan(i, hi) == pl and staged_by_before(i, hi, n_index) == staged_before):
+                # looped with one that stages its own, nor one whose pops open the body's rows with another.
+                while (staged_before and not runs_body(pl) and q + 1 < end and hi + 1 < end
+                       and plan(i, hi) == pl):
                     hi += 1
-                if hi - q > 1 and u.body is not None and any(pop is not None and pop.last for _, _, pop in pl):
-                    raise RuntimeError(f"{NAME}: an epilogue's pops in a loop over K pairs")
                 k_ip, k_tile = _trip_loop(n_ip, k_first + kstep * (q - before), hi - q, kstep)
-                if apart:
-                    ahead = None
-                elif q + 1 < end:
+                if q + 1 < end:
                     with k_ip:
                         ahead = (n_tile, n_upper, n_dual, arith.AddIOp(k_tile, const_index(kstep)).result,
                                  k_upper, k_rows, dual)
@@ -706,14 +692,14 @@ def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None):
                 q = hi
             before += part_pairs
     def code_of(i):
-        """What build_n builds for N pair `i`, its tiles aside: the pairs' plans and stagings, whether a
+        """What build_n builds for N pair `i`, its tiles aside: the pairs' plans, whether a
         pair follows and whether that one has an upper tile (its panel is staged ahead), and the upper
         tiles of the pairs its pops are of; each with whether it is dual."""
         backs = sorted({pop.back for q in range(pt) for _, _, pop in plan(i, q) if pop is not None})
         return (n_upper_of(i), n_dual_of(i), i + 1 < n_count,
                 i + 1 < n_count and (n_upper_of(i + 1), n_dual_of(i + 1)),
                 tuple((n_upper_of(i - b), n_dual_of(i - b)) for b in backs),
-                tuple((plan(i, q), staged_by_before(i, q, i), epilogue_at(i, q)) for q in range(pt)))
+                i > 0, tuple(plan(i, q) for q in range(pt)))
 
     def rows_close_within(i):
         """Whether every epilogue row N pair `i`'s code opens it also closes: the last K pair of each
