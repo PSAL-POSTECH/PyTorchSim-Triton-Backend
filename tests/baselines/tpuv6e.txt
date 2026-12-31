@@ -296,7 +296,7 @@ PASS  tests/cases/workloads/resnet50_conv1.py                        0.00012207
 PASS  tests/cases/workloads/resnet50_conv1x1_add.py                  0
 PASS  tests/cases/workloads/resnet50_conv3x3.py                      0.000976562
 PASS  tests/cases/workloads/resnet50_conv3x3_64_channels.py          0.00012207
-PASS  tests/cases/workloads/resnet50_conv3x3_stride2.py              0.000244141
+PASS  tests/cases/workloads/resnet50_conv3x3_stride2.py              0.000976562
 PASS  tests/cases/workloads/resnet50_fc.py                           1.52588e-05
 PASS  tests/cases/workloads/resnet50_max_pool.py                     0
 PASS  tests/cases/workloads/retention_chunk.py                       0.00552797 0.00543141  [1 UNIFORM]

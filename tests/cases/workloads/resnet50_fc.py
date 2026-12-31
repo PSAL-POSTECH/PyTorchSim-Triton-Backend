@@ -1,7 +1,7 @@
 """ResNet-50's fully connected layer, x @ w.T for one row x, as Inductor writes the sum of products: 512 of its 1000
 output features a trip, each the sum of all 2048 products at once. x and w are in the scratchpad (Arg.memory), w's 2048
-input features over the lanes, and the sums go to DRAM. Breaks if the last trip, of 488 features, reads or writes past
-them."""
+input features over the lanes, and the sums go to DRAM. Breaks if the 488 features of the last trip are masked at run
+time: w's tiles are then copied, element by element, before the products read them."""
 from pytorchsim_triton_compiler.contract.kernel_spec import IN, OUT, SCRATCHPAD, Arg, KernelSpec
 
 N, K, BN = 1000, 2048, 512
@@ -39,4 +39,5 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "bfloat16", (K,), SCRATCHPAD), Arg("w", IN, "bfloat16", (N, K), SCRATCHPAD),
           Arg("o", OUT, "float32", (N,))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=1e-4, atol=1e-3,
+    expect_ir={"2-target-independent.mlir": {"pytorchsim.transfer": 2, "scf.for": 0}},
 )

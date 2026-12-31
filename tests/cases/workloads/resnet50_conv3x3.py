@@ -1,7 +1,7 @@
 """ResNet-50's 3 x 3 convolution of layer 3 with its batch norm and relu, as PyTorchSim's kernel has it: nine taps, each
 a load of the image and one of its weights, then a dot a tap, every tensor in the scratchpad (Arg.memory), pixels
 outside the image masked to zero. A tap's tile starts a row or a column before the image's slot. Breaks if a tap's
-pixels are laid out anew, or if the 14 rows and columns of a tile of 16 are read or written past."""
+pixels are copied or laid out anew, or if the 14 rows and columns of a tile of 16 are read or written past."""
 from pytorchsim_triton_compiler.contract.kernel_spec import IN, OUT, SCRATCHPAD, Arg, KernelSpec
 
 
@@ -74,4 +74,4 @@ def spec(channels, size, stride=1, expect_ir=None):
 
 SPEC = spec(256, 14, expect_ir={"2-target-independent.mlir": {
     "pytorchsim.transfer": 0, "pytorchsim.convert_layout": 0, "linalg.generic": 0, "pytorchsim.dot": 8,
-    "pytorchsim.fused_dot": 1}})
+    "pytorchsim.fused_dot": 1, "pytorchsim.padded_view": 9}})
