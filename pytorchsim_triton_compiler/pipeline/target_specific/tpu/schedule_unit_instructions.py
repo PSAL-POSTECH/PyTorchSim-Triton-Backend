@@ -54,8 +54,9 @@ def schedule(module, subtarget, report=None, **opts):
     _refuse_overfull(module, subtarget)
     _reasons_to_functions(module)
     _open_single_trips(module)
+    _jam_nests(module, subtarget)
     for block in _driving_blocks(module):
-        _merge_repeats(block)
+        _merge_repeats(block, registers=True)
         _rebase(block)
     # every loop of a function that drives a unit, as the scheduler unrolls those that hold no unit op too: what a loop
     # does not change is then read once, not once a trip
@@ -63,7 +64,7 @@ def schedule(module, subtarget, report=None, **opts):
     for loop in reversed([o for f in driven for o in walk(f) if o.name == "affine.for"]):
         _hoist_invariants(loop)
     for block in _driving_blocks(module):
-        _merge_repeats(block)
+        _merge_repeats(block, registers=True)
     generic_sched.run(module, subtarget, {"models": []} if report is None else report, **opts)
     return module
 
@@ -78,6 +79,75 @@ def _refuse_overfull(module, subtarget):
         if usage > budget:
             raise SpadOverflow("target-specific", f"scratchpad overflow: the kernel's tiles take {usage} bytes/lane, "
                                f"over the {budget} it may. Shrink the tile.", usage=usage, budget=budget)
+
+
+def _jam_nests(module, subtarget):
+    """Each loop around one other, as makes the tile a dot is pushed, whose trips read some of the same registers: as
+    many trips as the matrix units take registers of a tile at once, one to prepare and one to multiply each, made one
+    trip of the loop inside, where they read those once (transform.loop.unroll_and_jam)."""
+    from mlir.dialects.transform import interpreter
+    from .lower_dot import UNITS_KEY
+    by, loops = 2 * int(subtarget.cp.get(UNITS_KEY, 1)), [o for o in walk(module.operation) if _shares_reads(o)]
+    if not loops:
+        return
+    factors = [min(by, trip_count(loop)) for loop in loops]
+    for loop, n in zip(loops, factors):
+        loop.attributes[_JAMMED] = ir.IntegerAttr.get(ir.IntegerType.get_signless(64, module.context), n)
+    script = ir.Module.parse(_JAM % "".join(_JAM_BY % {"mark": _JAMMED, "by": n} for n in sorted(set(factors))),
+                             module.context)
+    interpreter.apply_named_sequence(module.operation, script.body.operations[0], script)
+    for o in walk(module.operation):
+        if _JAMMED in o.attributes:
+            del o.attributes[_JAMMED]
+
+
+_JAMMED = "pytorchsim.jammed"
+_JAM = """module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%%root: !transform.any_op) {%s
+    transform.yield
+  }
+}"""
+_JAM_BY = """
+    %%loops%(by)d = transform.structured.match ops{["affine.for"]} attributes{%(mark)s = %(by)d : i64} in %%root
+      : (!transform.any_op) -> !transform.any_op
+    transform.foreach %%loops%(by)d : !transform.any_op {
+    ^bb0(%%loop: !transform.any_op):
+      transform.loop.unroll_and_jam %%loop {factor = %(by)d} : !transform.any_op
+    }"""
+
+
+def _shares_reads(outer):
+    """Whether `outer` is an affine.for of constant trips around one other that is its last op, drives no unit, and its
+    trips read in the inner one what does not depend on them, and may run side by side: what they write they do not
+    read, each in its own rows of it."""
+    if outer.name != "affine.for" or not trip_count(outer) or list(outer.operands):
+        return False
+    body = [x.operation for x in outer.regions[0].blocks[0].operations][:-1]
+    held = [o for o in walk(outer) if o.name == "affine.for" and o != outer]
+    if len(held) != 1 or body[-1] != held[0] or not trip_count(held[0]) or list(held[0].operands):
+        return False
+    at, inner = outer.regions[0].blocks[0].arguments[0], [o for o in walk(held[0]) if o != held[0]]
+    ops = body[:-1] + inner
+    stores = [o for o in ops if _writes_a_row_of(o, at)]
+    if any(len(o.regions) or effects_list(o) != [] and o not in stores and not _reads(o) for o in ops
+           if o.name != "affine.yield"):
+        return False
+    written = _written(stores)
+    if written is None or any(set(_reads(o)) & written for o in ops if o not in stores):
+        return False
+    moved = {at}
+    for o in ops:
+        if any(v in moved for v in o.operands):
+            moved |= set(o.results)
+    return any(o not in stores and _reads(o) and not any(v in moved for v in o.operands) for o in inner)
+
+
+def _writes_a_row_of(store, at):
+    """Whether the affine.vector_store `store` writes at `at` itself in a dimension other than its last."""
+    if store.name != "affine.vector_store":
+        return False
+    operands, rows = list(store.operands)[2:], list(ir.AffineMapAttr(store.attributes["map"]).value.results)[:-1]
+    return any(isinstance(e, ir.AffineDimExpr) and operands[e.position] == at for e in rows)
 
 
 def _is_vcix(op):
@@ -258,13 +328,13 @@ def _is_one_element(op):
     return [ir.VectorType(r.type).shape for r in op.results if isinstance(r.type, ir.VectorType)] == [[1]]
 
 
-def _merge_repeats(block):
+def _merge_repeats(block, registers=False):
     """A value op of `block`, or a read of one element, that repeats an earlier one (op, operands, attributes, types,
-    what it reads not written between) replaced by it. Not one made of scalars alone, which llc makes where it is read,
-    nor a lane number, which merged would live from the first nest that reads it to the last."""
+    what it reads not written between) replaced by it. Not one made of scalars alone, which llc makes where it is
+    read, nor a lane number, which merged would live from the first nest that reads it to the last. `registers`."""
     held, reading, splats = {}, {}, set()          # reading: the keys of the reads held, by buffer
     for o in [x.operation for x in block.operations]:
-        read = _is_one_element(o) and _reads(o)
+        read = (registers or _is_one_element(o)) and _reads(o)
         if not read and (not _is_value(o) or o.name == LaneIdOp.OPERATION_NAME):
             written = _written([o, *walk(o)])
             for buffer in list(reading) if written is None else written:
