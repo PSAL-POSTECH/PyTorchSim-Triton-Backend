@@ -22,8 +22,8 @@ Design. The body (scheduler.py) names no unit. A unit is a declaration (units/<n
                         it holds the unit's issue: scheduler.STEP_KEYS);
   resources             what it is guaranteed to hold whatever the timing (a budget, or queues and the share a
                         stalled pipeline holds, unitkit.stalling_line);
-  cells                 the parts of its state each role uses, one op at a time (a FIFO's two ends:
-                        unitkit.FIFO_CELLS); a unit that declares none is one cell, its ops in program order;
+  cells                 the parts of its state each role, or each op, uses, one op at a time (a FIFO's two
+                        ends: unitkit.FIFO_CELLS); a unit that declares none is one cell, its ops in program order;
   instance              which of several identical units behind the declaration an op is for: each has its own cells;
   optional: results_may_stay, state_faults, the unit's rates (a capacity a cycle the ops of a
                         cycle share, by the amount each uses: capacity.py), and the slots of the core's vector ALU its

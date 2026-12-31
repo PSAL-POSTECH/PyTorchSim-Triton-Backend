@@ -69,8 +69,8 @@ final packer (our core issues in program order: there is nothing to back-fill in
 range for a vector or mask result (1 on the reference's machine, inferred, not read [Q 8]), side effects other than
 pops moved toward their users (only for regions that are no custom call [N 4.2 LP gate]).
 DistributeMatpushesEvenly has two parts and neither is carried. Its arithmetic (len of a weight latch raised by a
-share of the latency between the matmuls before it) adds nothing while a unit's pushes are one chain of
-zero-latency edges: the declarations state no rate between two pushes. Its edges (the latches of one epoch
+share of the latency between the matmuls before it) adds nothing: a unit's pushes are one chain, whose edges carry
+the cycles its declaration states between two of them. Its edges (the latches of one epoch
 chained in program order with latency 1 [N 3.3; Q 5]) WOULD change the lengths here -- each latch one longer than
 the next -- and are not made: which of a unit's pushes is a weight latch is not in a declaration, and whether the
 pass runs at the reference's defaults is inferred, not read (its gate, [N 3.3] I)."""
@@ -98,10 +98,10 @@ FIELDS = {
     "push_delay": "per op: a push's cycles from its issue to the readiness of what it gives its pops",
     "holds": "per op: [(rate key, capacity a cycle, amount)] it takes of its unit's rates (an interval: its port)",
     "room": "per op: [(rate key, capacity a cycle)] it waits for room on (those it takes, and its unit's own port)",
-    "ahead": "per op: the cycles it may be issued before what it holds (`holds`) is free -- its unit takes it into a "
-             "queue in front of the port and its amount is taken from there; 0 (or the field absent): it issues "
-             "when its holds are free",
-    "producer": "per op: a pop's last push of the block it takes data from, else None",
+    "ahead": "per op: the cycles it may be issued before its port (`queue`) is free -- its unit takes it into a "
+             "queue in front of the port and its amount is taken from there; 0: it issues when its holds are free",
+    "queue": "per op: with `ahead`, the rate key of that port, else None",
+    "producers": "per op: the pushes of the block a pop takes data from, the last of each cell, ascending; else empty",
     "amt": "per op: [(unit, resource, change)] of what its unit holds, in program order's state",
     "regs": "per op: the registers its result holds (its register group); 0 for a scalar",
     "escapes": "per op: its result is live past the block",
@@ -250,6 +250,7 @@ def model_json(m):
     out["amounts"] = [[p, k, v] for (p, k), v in sorted(m["amounts"].items())]
     out["holds"] = [[[repr(k), c, a] for k, c, a in h] for h in m["holds"]]
     out["room"] = [[[repr(k), c] for k, c in h] for h in m["room"]]
+    out["queue"] = [None if k is None else repr(k) for k in m["queue"]]
     out["held0"] = [[u, r, v] for (u, r), v in sorted(m["held0"].items(), key=repr)]
     out["budget"] = [[u, r, v] for (u, r), v in sorted(m["budget"].items(), key=repr)]
     out["on_demand"] = sorted(m["on_demand"])
