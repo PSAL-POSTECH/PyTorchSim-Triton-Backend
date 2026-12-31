@@ -575,6 +575,58 @@ def broadcast_rows_are_cut_to_the_rows_read():
     assert "arith.select" not in str(m)
 
 
+# the sum over an expert mixture's outputs at eliminate-unread-padding's input, cut down: 16 rows of indices, 10 of them
+# read, laid out as the 2048 entries of one row, gather windows of a table, which are split into the 16 again and summed
+_GATHERED_ROWS = """#map = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+#map1 = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3)>
+module attributes {"ttg.global-access-any-layout", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "pytorchsim:0", "ttg.threads-per-warp" = 128 : i32} {
+  func.func @gathered_rows_kernel(%arg0: memref<*xi32>, %arg1: memref<*xf32>, %arg2: memref<*xf32>, %arg3: i32, %arg4: i32, %arg5: i32, %arg6: i32, %arg7: i32, %arg8: i32) {
+    %cst = arith.constant 0.000000e+00 : f32
+    %c10 = arith.constant 10 : index
+    %c0 = arith.constant 0 : index
+    %0 = memref.reinterpret_cast %arg0 to offset: [0], sizes: [1280], strides: [1] : memref<*xi32> to memref<1280xi32>
+    %1 = memref.reinterpret_cast %arg1 to offset: [0], sizes: [5242880], strides: [1] : memref<*xf32> to memref<5242880xf32>
+    %2 = memref.reinterpret_cast %arg2 to offset: [0], sizes: [65536], strides: [1] : memref<*xf32> to memref<65536xf32>
+    %3 = bufferization.alloc_tensor() : tensor<16x128xi32>
+    %4 = "pytorchsim.transfer"(%0, %c0, %3, %c0, %c0, %c0, %c10) <{async = true, bounded_dims = [0], direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_strides = [128, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>, pad = 0 : i64}> : (memref<1280xi32>, index, tensor<16x128xi32>, index, index, index, index) -> tensor<16x128xi32>
+    %5 = tensor.expand_shape %4 [[0, 1], [2]] output_shape [16, 1, 128] : tensor<16x128xi32> into tensor<16x1x128xi32>
+    %6 = bufferization.alloc_tensor() : tensor<1x16x128xi32>
+    %7 = "pytorchsim.convert_layout"(%5, %6) <{dst_perm = array<i64: 0, 1, 2>, src_perm = array<i64: 1, 0, 2>}> : (tensor<16x1x128xi32>, tensor<1x16x128xi32>) -> tensor<1x16x128xi32>
+    %8 = tensor.collapse_shape %7 [[0], [1, 2]] : tensor<1x16x128xi32> into tensor<1x2048xi32>
+    %9 = bufferization.alloc_tensor() : tensor<128x10240x4xf32>
+    %10 = "pytorchsim.transfer"(%1, %c0, %9, %c0, %c0) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 1 : i64, dram_strides = [1, 512, 128], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}> : (memref<5242880xf32>, index, tensor<128x10240x4xf32>, index, index) -> tensor<128x10240x4xf32>
+    %11 = bufferization.alloc_tensor() : tensor<128x2048x4xf32>
+    %12 = "pytorchsim.gather"(%10, %8, %11) <{axis = 1 : i64}> : (tensor<128x10240x4xf32>, tensor<1x2048xi32>, tensor<128x2048x4xf32>) -> tensor<128x2048x4xf32>
+    %13 = tensor.expand_shape %12 [[0], [1, 2], [3]] output_shape [128, 16, 128, 4] : tensor<128x2048x4xf32> into tensor<128x16x128x4xf32>
+    %14 = tensor.empty() : tensor<128x128x4xf32>
+    %15 = linalg.fill ins(%cst : f32) outs(%14 : tensor<128x128x4xf32>) -> tensor<128x128x4xf32>
+    %16 = linalg.generic {indexing_maps = [#map, #map1], iterator_types = ["parallel", "reduction", "parallel", "parallel"]} ins(%13 : tensor<128x16x128x4xf32>) outs(%15 : tensor<128x128x4xf32>) {
+    ^bb0(%in: f32, %out: f32):
+      %17 = linalg.index 1 : index
+      %18 = arith.cmpi slt, %17, %c10 : index
+      %19 = arith.select %18, %in, %cst : f32
+      %20 = arith.addf %19, %out : f32
+      linalg.yield %20 : f32
+    } -> tensor<128x128x4xf32>
+    "pytorchsim.transfer"(%2, %c0, %16, %c0, %c0) <{async = true, direction = #pytorchsim<direction store>, dram_arg = 2 : i64, dram_strides = [1, 512, 128], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}> : (memref<65536xf32>, index, tensor<128x128x4xf32>, index, index) -> ()
+    return
+  }
+}
+"""
+
+
+def a_gather_of_windows_is_cut_to_the_rows_summed():
+    """Breaks if the pass stops at the gather, or at the split of its 2048 windows into the 16 rows summed: 6 of them, all
+    padding, are gathered too."""
+    ctx, m = _parsed(_GATHERED_ROWS)
+    with ctx, ir.Location.unknown():
+        fit.run(m, grid=())
+        assert m.operation.verify()
+        (gather,) = [o for o in walk(m.operation) if o.name == "pytorchsim.gather"]
+        shapes = [list(ir.RankedTensorType(v.type).shape) for v in gather.operands]
+    assert shapes == [[128, 10240, 4], [1, 1280], [128, 1280, 4]], shapes
+
+
 CASES = [bufferize_allocates_the_cut_tiles, a_copy_with_one_input_left_alone_goes_into_its_readers,
          a_reduce_reads_the_loaded_tile_a_later_write_goes_beside,
          a_reduce_reads_the_loaded_tile_a_later_write_of_a_part_goes_beside,
@@ -582,7 +634,7 @@ CASES = [bufferize_allocates_the_cut_tiles, a_copy_with_one_input_left_alone_goe
          a_broadcast_copy_is_cut_through, a_dot_operand_through_a_merging_collapse_keeps_k_with_the_other,
          a_merged_view_is_cut_on_its_outermost_axis_below_the_lanes,
          a_merged_view_with_no_subview_keeps_its_class_and_says_so, a_gather_keeps_its_index_tile_with_its_tile,
-         broadcast_rows_are_cut_to_the_rows_read]
+         broadcast_rows_are_cut_to_the_rows_read, a_gather_of_windows_is_cut_to_the_rows_summed]
 
 
 def main():

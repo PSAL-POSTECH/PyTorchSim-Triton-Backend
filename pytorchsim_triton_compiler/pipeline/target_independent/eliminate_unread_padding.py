@@ -24,8 +24,9 @@ _LINALG = ("linalg.generic", "linalg.reduce", "linalg.fill")
 _DOT = "pytorchsim.dot"
 
 # a view axis that is part of a tile's lane axis split into [lanes, lane rounds]: (LANE, axis) or (LANE_ROUND, axis);
-# a view axis a collapse merged from several tile axes, in order: (MERGED, (axis, ...))
-LANE, LANE_ROUND, MERGED = "lane", "lap", "merged"
+# a view axis a collapse merged from several tile axes, in order: (MERGED, (axis, ...)); the outer of two view axes any
+# other tile axis is split into, a step of it `inner` elements: (OUTER, axis, inner), the inner one None
+LANE, LANE_ROUND, MERGED, OUTER = "lane", "lap", "merged", "outer"
 _VIEWS = ("tensor.expand_shape", "tensor.collapse_shape")
 _TRANSFER = "pytorchsim.transfer"
 _REGIONS = ("scf.for", "scf.while", "scf.if", "scf.yield", "scf.condition")
@@ -43,7 +44,8 @@ _IDENTITY = {
 # on an elementwise copy whose mask folded and that stays: why its readers do not read its input
 COPY_KEPT = "pytorchsim.copy_kept_because"
 
-# a last axis is trimmed only to a multiple of this, unless its class holds rows of other tiles (_exact_rows)
+# a last axis is trimmed only to a multiple of this, unless its class holds rows of other tiles (_exact_rows) or it is
+# the lane rounds of an axis
 _VECTOR_GRAIN = 8
 
 
@@ -157,6 +159,10 @@ class _Live:
             if len(big) > 1 and not expand and all(isinstance(up[1][i], int) for i in big):
                 axes[s] = (MERGED, tuple(up[1][i] for i in big))
                 continue
+            if len(big) == 2 and expand and isinstance(up[1][s], int) and (
+                    up[1][s] != 0 or is_uniform_shape(self.shape[up[0]])):
+                axes[big[0]] = (OUTER, up[1][s], out[big[1]])
+                continue
             if len(big) > 1:
                 return None
             if expand:
@@ -242,7 +248,9 @@ class _Live:
 
     def _reads(self, o, k):
         if _is_broadcast_copy(o) or _copy_maps(o) is not None or window_axes(o) is not None:
-            return k == 0
+            return k == 0 or k == 1 and bool(_split_dims(o))
+        if _gathers_windows(o):
+            return k < _n_ins(o)
         if o.name in _LINALG:
             return k < _n_ins(o) or (o.name != "linalg.fill" and _reads_init(o, k))
         if o.name == _TRANSFER:
@@ -304,7 +312,7 @@ class _Live:
             else:
                 for k, v in enumerate(o.operands):
                     if _is_tensor(v):
-                        changed |= self._ask(o, k, _window_reach(o) if k == 0 else None)
+                        changed |= self._ask(o, k, (_window_reach(o) or _table_reach(o)) if k == 0 else None)
         return changed
 
     def _ask(self, o, k, extents):
@@ -328,14 +336,19 @@ class _Live:
                         e = None if subview is None or x != subview[0] or extents is None else extents[i]
                         want[x] = self.shape[b][x] if e is None else max(
                             want[x], min(-(-e // subview[1]), self.shape[b][x]))
-                if a[0] == LANE_ROUND:
-                    laps = self.shape[b][a[1]] // self.lanes
-                    e = laps if extents is None or extents[i] is None else extents[i]
-                    want[a[1]] = max(want[a[1]], min(e, laps) * self.lanes)
+                if step := self._step(a):
+                    count = self.shape[b][a[1]] // step
+                    e = count if extents is None or extents[i] is None else extents[i]
+                    want[a[1]] = max(want[a[1]], min(e, count) * step)
                 continue
             e = self.shape[b][a] if extents is None or extents[i] is None else extents[i]
             want[a] = max(want[a], min(e, self.shape[b][a]))
         return self._raise(b, want)
+
+    def _step(self, a):
+        """The elements of its tile axis a step of view axis `a` passes over; None but for the outer part of a split."""
+        kind = a[0] if isinstance(a, tuple) else None
+        return self.lanes if kind == LANE_ROUND else a[2] if kind == OUTER else None
 
     def _raise(self, b, want):
         changed = False
@@ -407,9 +420,13 @@ class _Live:
                     a = axes[i]
                     subview = self._subview(b, a[1]) if isinstance(a, tuple) and a[0] == MERGED else None
                     it[d] = max(it[d], need[subview[0]] * subview[1] if subview
-                                else full[d] if a is None or (isinstance(a, tuple) and a[0] != LANE_ROUND)
-                                else -(-need[a[1]] // self.lanes) if isinstance(a, tuple)
+                                else full[d] if a is None or isinstance(a, tuple) and not self._step(a)
+                                else -(-need[a[1]] // self._step(a)) if isinstance(a, tuple)
                                 else need[a])
+        if _gathers_windows(o):
+            it[0] = next((n for n in _table_reach(o) or () if n is not None), full[0])
+        for d in _split_dims(o):
+            it[d] = full[d]
         for d in self._reduced(o):
             it[d] = self._reduce_reach(o, d, maps, full[d])
         lane = maps[-1][0] if maps[-1] and not self._uniform(o, len(o.operands) - 1) else None
@@ -463,13 +480,13 @@ class _Live:
         if ref is None:
             return full
         a = ref[1][maps[0].index(d)]
-        if isinstance(a, tuple) and a[0] != LANE_ROUND:
+        if isinstance(a, tuple) and not self._step(a):
             return full
         pad = self._padding(o.operands[0], ref[0], a[1] if isinstance(a, tuple) else a)
         if pad is None or not _IDENTITY[body[0].name](pad[1]):
             return full
         if isinstance(a, tuple):
-            return pad[0] // self.lanes if pad[0] % self.lanes == 0 else full
+            return pad[0] // self._step(a) if pad[0] % self._step(a) == 0 else full
         return pad[0]
 
     def _dot_reach(self, o, d, maps, full):
@@ -509,8 +526,8 @@ class _Live:
 
     def _padding(self, v, b, axis, seen=()):
         """(size, value): past `size` along axis `axis` of tile `b` the op that wrote `v` (through views)
-        leaves `value`: a masked load that fills, a generic that selects, either one through a relayout, or both
-        writers of a loop's carried tile."""
+        leaves `value`: a masked load that fills, a generic that selects, either one through relayouts, copies along
+        new axes and, of zeros, casts, or both writers of a loop's carried tile."""
         while producer(v) is not None and producer(v).name in _VIEWS:
             v = producer(v).operands[0]
         w = producer(v)
@@ -520,12 +537,15 @@ class _Live:
         if ref is None or ref[0] != b or axis not in ref[1]:
             return None
         j = ref[1].index(axis)
-        if _is_relayout(w):
-            of, to = _maps(w)
-            src, i = self.ref_at(w, 0), of.index(to[j]) if to[j] in of else None
+        moved = (0, False) if _is_relayout(w) else _moved_operand(w, v.result_number)
+        if moved is not None:
+            k, casts = moved
+            of, to = _maps(w)[k], _maps(w)[_n_ins(w) + v.result_number]
+            src, i = self.ref_at(w, k), of.index(to[j]) if to[j] is not None and to[j] in of else None
             if src is None or i is None or not isinstance(src[1][i], int):
                 return None
-            return self._padding(w.operands[0], src[0], src[1][i], seen)
+            pad = self._padding(w.operands[k], src[0], src[1][i], seen)
+            return None if casts and pad is not None and pad[1] != 0 else pad
         if w.name == _TRANSFER:
             if not _whole_tile(w, self.known) or "pad" not in w.attributes:
                 return None
@@ -581,7 +601,7 @@ class _Live:
         size or scale, or with no subview."""
         from fractions import Fraction
         from mlir.ir import ShapedType
-        parent, rel, why, clash, vectors, looped = {}, {}, {}, [], set(), set()
+        parent, rel, why, clash, vectors, looped, split = {}, {}, {}, [], set(), set(), {}
         alike, carried = _Union(), []
 
         def find(x):
@@ -625,8 +645,10 @@ class _Live:
                            else None)
                     if subview is not None:
                         by_dim.setdefault(d, []).append(((ref[0], subview[0]), subview[1]))
-                    elif isinstance(a, tuple) and a[0] == LANE_ROUND:
-                        by_dim.setdefault(d, []).append(((ref[0], a[1]), Fraction(1, self.lanes)))
+                    elif step := self._step(a):
+                        by_dim.setdefault(d, []).append(((ref[0], a[1]), Fraction(1, step)))
+                        if a[0] == OUTER:
+                            split[(ref[0], a[1])] = math.lcm(split.get((ref[0], a[1]), 1), step)
                     elif ref is None or isinstance(a, tuple) and a[0] == MERGED:
                         if _shape(v)[i] != 1:
                             kept.setdefault(d, []).append(
@@ -671,17 +693,23 @@ class _Live:
             grain = {(b, a): _pop_step(pops[(b, a)], out[b], self._need(b)[a])
                      for b, a, _ in last if (b, a) in pops}
             fine = min(grain.values(), default=_VECTOR_GRAIN)
-            step = math.lcm(1, *(sc * grain.get((b, a), min(fine, _VECTOR_GRAIN)) if a == len(self.shape[b]) - 1
-                                 else math.lcm(sc, min(fine, _VECTOR_GRAIN)) for b, a, sc in last))
+            grain.update({(b, a): 1 for b, a, sc in last if sc != 1})
+            parts = [split[(b, a)] * sc for b, a, sc in members if (b, a) in split]
+            step = math.lcm(*parts, *(sc for _, _, sc in members), *(
+                sc * grain.get((b, a), min(fine, _VECTOR_GRAIN)) if a == len(self.shape[b]) - 1
+                else math.lcm(sc, min(fine, _VECTOR_GRAIN)) for b, a, sc in last))
             want = -(-need // step) * step
             if any(a == 0 and not is_uniform_shape(self.shape[b]) for b, a, _ in members):
                 bits = min(ShapedType(b[0].type).element_type.width for b, _, _ in members)
                 exact = 0 < need < full and need * bits % 32 == 0 and not any((b, a) in looped for b, a, _ in members)
                 want = need if exact else self._lane_trim(want, full)
-            elif not grain and 0 < need < want and all(sc == 1 for _, _, sc in members):
+            elif not grain and not parts and 0 < need < want and all(sc == 1 for _, _, sc in members):
                 for b, a in self._exact_rows([(b, a) for b, a, _ in members], alike, carried):
                     out[b][a] = need
                 members = [m for m in members if out[m[0]][m[1]] == full]
+            if not 0 < want < full:
+                members = self._behind_relayouts(members, alike, carried, step, full) or members
+                want = max((-(-self._need(b)[a] * sc // step) * step for b, a, sc in members), default=full)
             if 0 < want < full:
                 for b, a, sc in members:
                     out[b][a] = want // sc
@@ -712,6 +740,19 @@ class _Live:
         for _ in sets:
             whole |= {alike.find(s) for s, d in carried if alike.find(d) in whole}
         return [m for m in members if alike.find(m) not in whole]
+
+    def _behind_relayouts(self, members, alike, carried, step, full):
+        """Those of a class' (tile, axis, scale) `members` that no more than relayouts tie to the ones read whole: each
+        set walked alike that is read for less than `full`, and no relayout's source where the destination stays whole,
+        as a relayout reads a window of its source."""
+        sets, need = {alike.find((b, a)) for b, a, _ in members}, {}
+        for b, a, sc in members:
+            of = alike.find((b, a))
+            need[of] = max(need.get(of, 0), -(-self._need(b)[a] * sc // step) * step)
+        whole = {of for of in sets if not 0 < need[of] < full}
+        for _ in sets:
+            whole |= {alike.find(s) for s, d in carried if alike.find(d) in whole}
+        return [m for m in members if alike.find(m[:2]) not in whole]
 
     def _keep(self, members, reason):
         """Log that the class of `members` keeps its size, and why, when a member needs less."""
@@ -929,7 +970,7 @@ def _view_shape(old, axes, trim, lanes):
     """The shape of a value whose axes are `axes` of a tile trimmed to `delinearize`."""
     return [old[i] if a is None else lanes if isinstance(a, tuple) and a[0] == LANE
             else math.prod(trim[x] for x in a[1]) if isinstance(a, tuple) and a[0] == MERGED
-            else trim[a[1]] // lanes if isinstance(a, tuple) else trim[a]
+            else trim[a[1]] // (a[2] if a[0] == OUTER else lanes) if isinstance(a, tuple) else trim[a]
             for i, a in enumerate(axes)]
 
 
@@ -960,9 +1001,44 @@ def _is_broadcast_copy(o):
             and "into_window" not in o.attributes and "static_offsets" not in o.attributes)
 
 
+def _same_elements(src, dst):
+    """The shortest runs of adjacent axes of two shapes that hold the same elements, as pairs of axis lists; None where
+    the shapes hold different counts."""
+    if math.prod(src) != math.prod(dst):
+        return None
+    groups, i, j = [], 0, 0
+    while i < len(src):
+        s, d = [i], [j]
+        while (n := math.prod(src[k] for k in s)) != (m := math.prod(dst[k] for k in d)):
+            (s if n < m else d).append((s if n < m else d)[-1] + 1)
+        groups.append((s, d))
+        i, j = s[-1] + 1, d[-1] + 1
+    return groups
+
+
+def _split_dims(o):
+    """The dims of a copy's destination whose axes its source splits otherwise: it writes them whole."""
+    if o.name != "pytorchsim.convert_layout" or "added_dims" in o.attributes:
+        return []
+    src, dst = _copy_maps(o) or ([], [])
+    return [d for d, n in zip(dst, _shape(o.operands[1])) if n != 1 and d not in src]
+
+
 def _is_relayout(o):
     """A pytorchsim.convert_layout of the same logical shape on both sides, whole."""
     return o.name == "pytorchsim.convert_layout" and kind_of(o) == "relayout"
+
+
+def _moved_operand(o, n):
+    """(the input whose elements result `n` of linalg.generic `o` holds, whether cast); None where it computes them."""
+    if o.name != "linalg.generic":
+        return None
+    body, casts = o.regions[0].blocks[0], False
+    v = [x.operation for x in body.operations][-1].operands[n]
+    while producer(v) is not None and producer(v).name in CASTS:
+        v, casts = producer(v).operands[0], True
+    k = next((k for k, a in enumerate(list(body.arguments)[:_n_ins(o)]) if a == v), None)
+    return None if k is None else (k, casts)
 
 
 def _window_reach(o):
@@ -971,6 +1047,40 @@ def _window_reach(o):
         return None
     ends = [lo + (n - 1) * step + 1 for lo, n, step in zip(*window_of(o))]
     return [ends[axis] for axis in perm_of(o, "src_perm")]
+
+
+def _table_reach(o):
+    """How far a pytorchsim.gather of windows reads its table: along its axis, to the last window its index can name;
+    None for another op, or where nothing bounds the index."""
+    from mlir.ir import IntegerAttr
+    from ...dialect.pytorchsim import gathers_windows
+    end = _value_range(o.operands[1])[1] if gathers_windows(o) else math.inf
+    if end == math.inf:
+        return None
+    axis = IntegerAttr(o.attributes["axis"]).value
+    return [max(end, 0) + 1 if a == axis else None for a in range(len(_shape(o.operands[0])))]
+
+
+def _value_range(v):
+    """(least, most) of the integers the value or tensor `v` holds, an infinity where nothing says."""
+    o = producer(v)
+    unknown = (-math.inf, math.inf)
+    if o is None:
+        return unknown
+    if (c := const_int(v)) is not None:
+        return c, c
+    if o.name == "linalg.generic":
+        return _value_range(_terminator(o.regions[0].blocks[0]).operands[v.result_number])
+    if o.name in _VIEWS or o.name in ("arith.extsi", "arith.index_cast") or _is_relayout(o):
+        return _value_range(o.operands[0])
+    if o.name == "arith.trunci":
+        low, high = _value_range(o.operands[0])
+        limit = 1 << v.type.width - 1
+        return (low, high) if -limit <= low and high < limit else unknown
+    if o.name in ("arith.minsi", "arith.maxsi"):
+        pick = min if o.name == "arith.minsi" else max
+        return tuple(pick(ends) for ends in zip(*map(_value_range, o.operands)))
+    return unknown
 
 
 def _shape(v):
@@ -984,7 +1094,14 @@ def _walked(o):
     if o.name == _DOT:
         maps = indexing_maps(o)
         return maps is not None and all(len(m.results) == len(_shape(v)) for m, v in zip(maps, o.operands))
-    return o.name in _LINALG or _copy_maps(o) is not None or window_axes(o) is not None
+    return o.name in _LINALG or _gathers_windows(o) or _copy_maps(o) is not None or window_axes(o) is not None
+
+
+def _gathers_windows(o):
+    """Whether `o` is a pytorchsim.gather of windows, an entry of its one row of indices a window: it walks its table's
+    gathered axis first, then the axes of what it leaves."""
+    from ...dialect.pytorchsim import gathers_windows
+    return gathers_windows(o) and all(n == 1 for n in _shape(o.operands[1])[:-1])
 
 
 def window_axes(o):
@@ -1008,7 +1125,8 @@ def window_axes(o):
 def _copy_maps(o):
     """[source dims, destination dims] of a pytorchsim.convert_layout that is no window, its dims the
     destination's logical axes: a broadcast's source axes land on the axes it does not add, a copy's on its
-    equal logical axes (unit axes left out); None for a window or a reshape that splits an axis."""
+    equal logical axes (unit axes left out), one of an axis the two sides split unlike on a dim of its own; None for a
+    window or a reshape that leaves no axis as it is."""
     if o.name != "pytorchsim.convert_layout" or "into_window" in o.attributes or "static_offsets" in o.attributes:
         return None
     sp, dp = list(int_array(o.attributes["src_perm"])), list(int_array(o.attributes["dst_perm"]))
@@ -1029,16 +1147,17 @@ def _copy_maps(o):
     else:
         big_s = [i for i, e in enumerate(src_l) if e != 1]
         big_d = [j for j, e in enumerate(dst_l) if e != 1]
-        if [src_l[i] for i in big_s] != [dst_l[j] for j in big_d]:
+        groups = _same_elements([src_l[i] for i in big_s], [dst_l[j] for j in big_d])
+        if groups is None or all(len(s) + len(d) > 2 for s, d in groups) and groups:
             return None
-        to = dict(zip(big_s, big_d))
+        to = {big_s[i]: big_d[d[0]] if len(s) + len(d) == 2 else len(dst_l) + big_s[i] for s, d in groups for i in s}
     return [[to.get(l) for l in sp], list(dp)]
 
 
 def _n_ins(o):
     if o.name in ("pytorchsim.convert_layout", "tensor.insert_slice"):
         return 1
-    if o.name == _DOT:
+    if o.name == _DOT or o.name == "pytorchsim.gather":
         return 2
     if o.name == "linalg.fill":
         return 1
@@ -1060,6 +1179,11 @@ def _maps(o):
         return _copy_maps(o)
     if o.name == "tensor.insert_slice":
         return window_axes(o)
+    if o.name == "pytorchsim.gather":
+        from mlir.ir import IntegerAttr
+        axis, dims = IntegerAttr(o.attributes["axis"]).value, [d + 1 for d in range(len(_shape(o.operands[2])))]
+        return [[0 if d == axis + 1 else d for d in dims],
+                [None] * (len(_shape(o.operands[1])) - 1) + [axis + 1], dims]
     if o.name in ("linalg.generic", _DOT):
         out = []
         for m in indexing_maps(o):
