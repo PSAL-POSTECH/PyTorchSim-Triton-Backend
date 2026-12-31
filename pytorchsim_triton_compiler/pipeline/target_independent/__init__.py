@@ -13,7 +13,7 @@ from ..stage import Stage, dumps_passes, pass_dir_for, run_passes
 from . import (
     expand_unsupported_ops, materialize_layouts, fuse_elementwise_ops, eliminate_unread_padding, bufferize, vectorize,
     lower_scratchpad_accesses, resolve_masks, mark_runtime_attributes, hoist_above_dots, split_dot_rows,
-    merge_dot_rows)
+    merge_dot_rows, read_tables_whole)
 from . import tts_to_pytorchsim
 from ...support.passes import names
 from ...support.ir_utils import LANES_ATTR, elem_type, funcs, lanes_of_module, values, walk
@@ -28,8 +28,8 @@ SUPPORTED_DTYPES = frozenset((
 
 class TargetIndependent(Stage):
     PASSES = (resolve_masks, expand_unsupported_ops, tts_to_pytorchsim, materialize_layouts, hoist_above_dots,
-              fuse_elementwise_ops, split_dot_rows, eliminate_unread_padding,
-              merge_dot_rows, bufferize, lower_scratchpad_accesses, vectorize, mark_runtime_attributes)
+              fuse_elementwise_ops, split_dot_rows, eliminate_unread_padding, merge_dot_rows, read_tables_whole,
+              bufferize, lower_scratchpad_accesses, vectorize, mark_runtime_attributes)
 
     def run(self, ctx):
         """the DMA and move counts of the module (stats.json), logged"""
@@ -73,7 +73,7 @@ def step(ctx):
         module = Module.parse(text)
         _set_grid_bound(ctx, module)
         opts = dict(arg_numels={i: a.numel for i, a in enumerate(ctx.spec.args)}, grid=ctx.grid_bound,
-                    lanes=machine.VECTORLANE_SIZE)
+                    lanes=machine.VECTORLANE_SIZE, subtarget=ctx.subtarget)
         _verify_no_zero_stride("input", module, os.path.join(pass_dir, "input.mlir"))
         _refuse_other_lane_count(module, src)
         _refuse_unsupported_dtypes(module)

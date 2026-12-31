@@ -1,7 +1,7 @@
 """A max over one row of 2048 on the lanes, its result read by every element: the fold's pop gives every
-lane the max and each lane copies it into its own bank, the one row repeated over the 16 laps by one
-load of stride 0. Breaks if the broadcast of a fold's result goes back to a move through the
-cross-lane unit (pytorchsim_tpu.xlu.pop), or is written a row at a time.
+lane the max, and the subtract reads that one row in all its 16 laps by one load of stride 0. Breaks
+if the broadcast of a fold's result goes back to a conversion of its layout (pytorchsim.convert_layout),
+or is written a row at a time.
 """
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
@@ -40,7 +40,7 @@ SPEC = KernelSpec(
     constexprs={"N": N},
     args=[Arg("x", IN, "float32", (1, N)), Arg("o", OUT, "float32", (1, N))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=1e-4, atol=1e-4,
-    # THE COPY IS THE CLAIM: one fold, no cross-lane move, and no row written as a vector of one.
-    expect_ir={"passes/3-target-specific/05-tpu-lower-convert-layout.mlir": {"pytorchsim.distributed_reduction": 1, "pytorchsim_tpu.xlu.pop": 0,
+    # THE ONE ROW IS THE CLAIM: one fold, no layout conversion, and no row written as a vector of one.
+    expect_ir={"passes/3-target-specific/04-tpu-hoist-invariant-loads.mlir": {"pytorchsim.distributed_reduction": 1, "pytorchsim.convert_layout": 0,
                                "vector<1xf32>, memref": 0}},
 )

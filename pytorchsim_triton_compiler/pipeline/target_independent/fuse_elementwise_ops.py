@@ -49,6 +49,7 @@ def run(module, **_opts):
                 fusion.run(f.operation)
             _erase_fences(f.operation)
             PassManager.parse("func.func(canonicalize)").run(f.operation)
+            _interchange_to_result_order(f.operation)
             _fuse_index_producers(f.operation)
             _rewrite_loop_carried_reductions(f.operation)
             _hoist_expansions(f.operation)
@@ -945,19 +946,16 @@ def _is_elementwise_producer(op):
 
 
 def _dominates(v, op):
-    """`v` is available where `op` is: a value of an earlier op of its block, or an argument of a
-    block that holds it."""
+    """`v` is available where `op` is: a value of an earlier op of a block that holds `op`, or an argument of one."""
     owner = getattr(v, "owner", None)
-    blk = op.operation.block
-    if hasattr(owner, "name") or hasattr(owner, "operation"):
-        o = op_of(owner)
-        return o.operation.block == blk and o.operation.is_before_in_block(op.operation)
-    b = blk
-    while b is not None:
-        if b == owner:
+    made = op_of(owner).operation if hasattr(owner, "name") or hasattr(owner, "operation") else None
+    at = op.operation
+    while at.parent is not None:
+        if made is None and at.block == owner:
             return True
-        parent = b.owner if hasattr(b, "owner") else None
-        b = parent.block if parent is not None and hasattr(parent, "block") else None
+        if made is not None and at.block == made.block:
+            return made.is_before_in_block(at)
+        at = at.parent
     return False
 
 
@@ -1237,11 +1235,11 @@ def _is_broadcast(op):
 
 def _fuse_index_producers(func):
     """Fuses a generic without inputs, computed from its indices and constants (such as a mask), into every generic
-    that consumes it, unless that _narrows_vectors. A mask is then a comparison in the consumer, where
-    eliminate-unread-padding can read its bound.
-    Returns whether any was fused: its consumer may be such a generic then, or have one use fewer to wait for."""
-    fused = False
-    for producer in [o for o in walk(func) if _is_index_producer(o)]:
+    that consumes it, unless that _narrows_vectors; a consumer left without inputs is such a producer itself. A mask
+    is then a comparison in the consumer, where eliminate-unread-padding can read its bound.
+    Returns whether any was fused: its consumer may have one use fewer to wait for then."""
+    fused, left = False, set()
+    while producer := next((o for o in walk(func) if hash(o) not in left and _is_index_producer(o)), None):
         done = []
         while True:
             uses = [(op_of(u.owner), u.operand_number) for u in producer.results[0].uses]
@@ -1254,7 +1252,9 @@ def _fuse_index_producers(func):
                 fused = True
             else:
                 done.append((owner, n))
-        if not any(True for _ in producer.results[0].uses):
+        if any(True for _ in producer.results[0].uses):
+            left.add(hash(producer))
+        else:
             producer.erase()
     return fused
 
