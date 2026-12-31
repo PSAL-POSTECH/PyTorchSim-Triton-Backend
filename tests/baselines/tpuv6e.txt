@@ -94,6 +94,7 @@ PASS  tests/cases/mechanism/ops/ops_fp8_vector_arith_refused.py      refused by 
 PASS  tests/cases/mechanism/ops/ops_fp8_widen_bf16_dot.py            3.8147e-06
 PASS  tests/cases/mechanism/ops/ops_gelu_tanh_epilogue_on_the_eup.py 0.000976562
 PASS  tests/cases/mechanism/ops/ops_log_on_the_eup.py                2.38419e-07
+PASS  tests/cases/mechanism/ops/ops_matmul_transposed_weights_of_few_columns.py 6.10352e-05
 PASS  tests/cases/mechanism/ops/ops_reshape_splits_the_loops.py      2.23517e-08
 PASS  tests/cases/mechanism/ops/ops_resident_matmul.py               0
 PASS  tests/cases/mechanism/ops/ops_row_runs_read_one_table_row_stay_in_a_lane.py 1.90735e-06

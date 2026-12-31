@@ -120,8 +120,7 @@ def run(module, *, subtarget, grid=(), **_):
     zeroed = [o.operation for c, f in zip(chains, facts) for o in (c if f.init is not None else c[1:])]
     for c, f in zip(chains, facts):
         _refuse_fp8_unstated(subtarget, c[-1])
-        units.append(_prepare(c, vectorlane, vlen, queue_entries, f, shape.registers, arrays,
-                              bool(int(subtarget.cp.get(SINGLES_KEY, 0))), zeroed))
+        units.append(_prepare(c, vectorlane, vlen, queue_entries, f, shape.registers, arrays, subtarget.cp, zeroed))
     held = None
     for c, u, f in zip(chains, units, facts):
         held = _build_dot(u, _walk_batch(u, ir.InsertionPoint(c[-1].operation)), u.n_parts, u.k_parts,
@@ -473,10 +472,10 @@ def _batch_of(op, M, K, pack):
     return nb
 
 
-def _prepare(chain, lanes, vlen, queue, facts, regs, arrays=1, singles=False, zeroed=()):
+def _prepare(chain, lanes, vlen, queue, facts, regs, arrays, cp, zeroed):
     """The _Unit `chain`'s stream is built from (_build_dot), an input and a pop `vlen` bits wide in a lane.
     Short dimensions take the whole last tile, as the v6e pads; lane tiles past the operands' data
-    (facts.live) are not computed. `singles`: the unit takes them."""
+    (facts.live) are not computed. `cp`: what the machine states of its units."""
     from mlir.dialects import arith
 
     op = chain[-1]
@@ -510,7 +509,7 @@ def _prepare(chain, lanes, vlen, queue, facts, regs, arrays=1, singles=False, ze
               acc=ir.VectorType.get([words], acc_elt), inputs=inputs,
               last_rows=_tail(M, rows), k_rows=k_rows, k_lower=min(K, lanes), k_each=k_tiles, live=None,
               batch=_batch_of(op, M, K, pack), a_base=None, b_base=None, c_base=None, k_bound=None)
-    u.singles = singles and isinstance(elt, ir.F32Type)
+    u.singles = bool(int(cp.get(SINGLES_KEY, 0))) and isinstance(elt, ir.F32Type)
     u.b_ext, u.c_ext = bank_strides(B)[0] // pack_b, u.batch * M
     ip = ir.InsertionPoint(op)
     with ip:
@@ -561,12 +560,21 @@ def _prepare(chain, lanes, vlen, queue, facts, regs, arrays=1, singles=False, ze
         plain = [p + (False,) for p in k_pairs]
         panels = sum(p[1] for p in plain)
         if (len(n_parts) == 1 and n_parts[0][1] == 1 and not n_parts[0][4] and panels % 2
-                and -(-inputs // 2) >= regs * lanes // u.wt.rows and panels * -(-inputs // 2) < pairs_total * inputs):
+                and -(-inputs // 2) >= _staged_under(u, cp) and panels * -(-inputs // 2) < pairs_total * inputs):
             u.k_parts, u.half = plain, -(-inputs // 2)
     # The body's rows the pops are in (fused_body.Row), by in-lane row: opened before a pair's first
     # last pops, closed after its last.
     u.open = {}
     return u
+
+
+def _staged_under(u, cp):
+    """The inputs that enter an array in the cycles a panel's weights take to be staged on it: what each of their
+    registers holds back the next (0 where the machine `cp` does not state it), the rows of A an array takes a cycle."""
+    from .generic_sched.units.mxu import FORMAT, PUSH_CYCLES, XPOSE_PUSH_CYCLES
+    held = (cp.get(XPOSE_PUSH_CYCLES if u.bt else PUSH_CYCLES) or {}).get(MACS_MEMBER.get(u.wt.fmt & FORMAT, "f32"), 0)
+    rows = u.regs * (cp.get(MACS_KEY) or {}).get(MACS_MEMBER.get(u.fmt & FORMAT, "bf16"), 1)
+    return -(-u.regs * u.wt.pushes * held * rows // u.rows)
 
 
 # A dot of a chain: the bank of its A, the words there from one lane round to the next, and the bank of its B. K tile k
@@ -799,21 +807,16 @@ def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None):
         else:
             build_n(ip, i, const_index_at(ip, n_tile_of(i)), n_upper_of(i), i)
         i = j
-    for b_lo, b_hi, (g_b, is_short) in _plan_drain(total, lag, inputs, short):
+    for b_lo, b_hi, (g_b, _) in _plan_drain(total, lag, inputs, short):
         n_b, k_b = divmod(g_b, pt)
-        offsets = _n_offsets(u, n_dual_of(n_b))
         if k_b == last_k:
-            for _, off in offsets:
+            for _, off in _n_offsets(u, n_dual_of(n_b)):
                 _open_rows(u, ip, n_tile_of(n_b) + off, n_upper_of(n_b))
         d_ip, row, close = _pop_loop(ip, b_lo % inputs, b_hi - b_lo, u)
         with d_ip:
-            for array, m_off, live in _halves(u, b_lo % inputs):
-                _build_pops(u, const_index(n_tile_of(n_b)), _plus(row, m_off), n_upper_of(n_b), k_b == 0,
-                            k_b == last_k, live, n_tile_of(n_b), k_pairs[k_b][3], array)
-            for array, off in offsets if not u.half else ():
-                _build_pops(u, const_index(n_tile_of(n_b) + off), row, n_upper_of(n_b), k_b == 0,
-                            k_b == last_k, u.last_rows if is_short else u.rows, n_tile_of(n_b) + off,
-                            k_pairs[k_b][3], array)
+            _in_turn(_build_pops(u, const_index(n_tile_of(n_b) + off), _plus(row, m_off), n_upper_of(n_b), k_b == 0,
+                                 k_b == last_k, live, n_tile_of(n_b) + off, k_pairs[k_b][3], array)
+                     for array, off, m_off, live in _popped(u, n_dual_of(n_b), b_lo % inputs))
         close()
         if k_b == last_k and b_hi % inputs == 0:
             close_pair(ip, n_b)
@@ -862,13 +865,10 @@ def _build_pair(u, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, targe
             return arith.AddIOp(m, const_index(p_row - m_lo)).result
         return arith.SubIOp(m, const_index(m_lo - p_row)).result
 
-    if weights:
+    if weights or staged_rest:
         with ip:
-            for array, n, k, upper, rows in _panels(u, n_tile, k_tile, n_dual, dual, k_upper, k_rows):
-                _build_weights(u, n, k, n_upper, upper, rows, (0, 1) if u.half else (array,))
-    elif staged_rest:
-        with ip:
-            _Staging(u, (n_tile, n_upper, n_dual, k_tile, k_upper, k_rows, dual), inputs).build_rest()
+            _Staging(u, (n_tile, n_upper, n_dual, k_tile, k_upper, k_rows, dual),
+                     0 if weights else inputs).build_rest()
     with ip:
         feeds = ([(k_tile, (0, 1), k_upper, k_rows)] if n_dual
                  else [(k, (array,), upper, rows)
@@ -896,12 +896,9 @@ def _build_pair(u, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, targe
                 with at:
                     tile, upper, p_dual = target(pop.back)
                     row = row_of(mv, v_lo, pop.row)
-                    for array, m_off, live in _halves(u, pop.row + v - v_lo):
-                        _build_pops(u, tile, _plus(row, m_off), upper, pop.first, pop.last, live,
-                                    tile_at(pop.back)[0], pop.dual, array)
-                    for array, off in _n_offsets(u, p_dual) if not u.half else ():
-                        _build_pops(u, _plus(tile, off), row, upper, pop.first, pop.last,
-                                    u.rows_of(pop.row + v - v_lo), tile_at(pop.back)[0] + off, pop.dual, array)
+                    _in_turn(_build_pops(u, _plus(tile, off), _plus(row, m_off), upper, pop.first, pop.last,
+                                         live, tile_at(pop.back)[0] + off, pop.dual, array)
+                             for array, off, m_off, live in _popped(u, p_dual, pop.row + v - v_lo))
             with at:
                 for k, _, upper, rows in feeds if u.half else ():
                     for array, m_off, live in _halves(u, v):
@@ -920,11 +917,12 @@ def _build_pair(u, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, targe
 
 
 class _Staging:
-    """How the panel `ahead` is staged under a pair's `inputs` inputs: its P prep/push pairs
-    (_weights_unit's `pushes` a half of the depth, the first half then the second, deepest first, as
-    _build_weights stages them), one after each input from the first (which latched) on. With
-    fewer inputs than pairs the rest is pushed before the next pair's first input (build_rest):
-    more after an input keeps their registers live across its pops and spills."""
+    """How the panel `ahead` is staged under a pair's `inputs` inputs, as the v6e stages it: its P prep/push pairs
+    (_weights_unit's `pushes` a half of the depth, the first half then the second -- none with no upper K tile, XLA's
+    K = 128 -- deepest first; the vmatprep has the upper N tile's columns; rows past the last tile's, or of no tile, are
+    zeros; transposed weights walk their columns), one after each input from the first (which latched) on, on each array
+    in turn. With fewer inputs than pairs the rest is pushed before the next pair's first input (build_rest): more after
+    an input keeps their registers live across its pops and spills."""
 
     def __init__(self, u, ahead, inputs):
         self.u = u
@@ -1082,6 +1080,21 @@ def _halves(u, m):
 def _n_offsets(u, n_dual):
     """(array, N tile offset) of each array an N pair's pops come from."""
     return [(0, 0), (1, u.regs)] if n_dual else [(0, 0)]
+
+
+def _popped(u, n_dual, m):
+    """(array, N tile offset, input offset, rows) of each array that input position `m` of an N pair is popped from."""
+    if u.half:
+        return [(array, 0, m_off, live) for array, m_off, live in _halves(u, m)]
+    return [(array, off, 0, u.rows_of(m)) for array, off in _n_offsets(u, n_dual)]
+
+
+def _in_turn(parts):
+    """What the generators `parts` build, a step of each in turn: a unit starts its instructions in their order, so what
+    two arrays do at once stands side by side."""
+    parts = list(parts)
+    while parts:
+        parts = [part for part in parts if next(part, parts) is None]
 
 
 def _on(op, array, add=False):
@@ -1258,19 +1271,6 @@ def _extent(bank, at, count):
     ).results[0]
 
 
-def _build_weights(u, n_tile, k_tile, n_upper, k_upper, k_rows, array=(0,)):
-    """A panel staged as the v6e stages it: the first half of the depth, then the second (none with
-    no upper K tile, XLA's K = 128), a push of rows at a time, deepest first; the vmatprep has the upper N tile's
-    columns. Rows past the last tile's `k_rows`, or of no tile, are zeros. Transposed weights walk their columns."""
-    k_at = _k_place(u, k_tile)
-    held = ([u.wt.extent] * (1 + bool(n_upper)) if u.bt else [u.k_lower, k_rows] if k_upper else [k_rows])
-    for half, rows in enumerate(held):
-        base = half * u.lanes
-        for row in range(base + (u.wt.pushes - 1) * u.wt.rows, base - 1, -u.wt.rows):
-            _push_pair(u, n_tile, k_at, n_upper, bool(half), row // u.wt.pack,
-                       max(0, min(u.wt.rows, base + rows - row)), array, (k_upper, k_rows))
-
-
 # Where a K tile of the weights is: its bank and its first word there; the bank of the tile after it, and how far past
 # this one's first word that one's is.
 _KPlace = namedtuple("_KPlace", "bank at next_bank next_step")
@@ -1387,13 +1387,14 @@ def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False
     the upper at R 2 when the pair has one: else its weights held no upper columns, so its vmatmul left none),
     added into C, the epilogue at the last; rows past `m_rows` are dropped. `dual`: arrays 0 and 1 hold the two K
     pairs' sums, which an int32 vpop adds as it takes them (vpop.add) and singles are popped from each and added
-    (the v6e's vpop.f32 of each, vadd.f32)."""
+    (the v6e's vpop.f32 of each, vadd.f32). A generator, a step a vpop (_in_turn)."""
     from mlir.dialects import arith, vector
     int32 = u.fmt == FORMAT_INT8
     sums = {}
     for row in range(0, u.rows, u.words):
         live = max(0, min(u.words, m_rows - row))
         for upper in (False, True)[:u.regs if n_upper else 1]:
+            yield
             fmt = FORMAT_INT8 if int32 else POP_SINGLES
             got = bitcast(_on(MxuPopOp(u.word, u.rvl, upper, fmt), array, dual and int32).result, u.acc)
             if dual and not int32:
