@@ -717,9 +717,9 @@ public:
   LogicalResult rewriteStoreOp(triton::StoreOp op, bool useUnsafeMask = false,
                                bool wholeMask = false);
 
-  // `x % W` where every access reading it is masked to `x < W`. Run before
-  // the analysis: the remainder is dropped, not read through, because anyone
-  // ELSE reading it sees the op too.
+  // `x % W` where every access reading it is masked to `x < W`, x but for its multiples of W, is dropped, and so is the
+  // offset inside `(x - n*W) % W` and `/ W` where the masks keep it at 0 or more. Run before the layouts are chosen,
+  // which read the steps of an address too, and not read through, because anyone ELSE reading it sees the op too.
   static void dropMaskedModulo(Operation *scope);
 
   LogicalResult rewriteOp(Operation *op, bool useUnsafeMask = false);
