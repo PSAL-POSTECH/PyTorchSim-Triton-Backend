@@ -525,6 +525,10 @@ def _weights_unit(u, fmt_b, pack_b, lanes, vlen, depth):
     word = ir.VectorType.get([words], i32)
     w = _Unit(**dict(u.__dict__))
     w.pack, w.words, w.word, w.fmt, w.rows = pack_b, words, word, fmt_b, rows
+    # A half of a panel: the depth, or of transposed weights the columns, of which B has no more than N. A push moves
+    # the ones before it along, so the last lands on column 0 however many there are.
+    w.extent = min(u.N, lanes) if u.bt else lanes
+    w.pushes = -(-w.extent // rows)
     if (pack_b, rows) != (u.pack, u.rows):
         w.rvl = arith.ConstantOp(ir.IntegerType.get_signless(64), a64(words)).result
         w.zero = arith.ConstantOp(word, ir.DenseElementsAttr.get_splat(word, ir.IntegerAttr.get(i32, 0))).result
@@ -869,7 +873,7 @@ def _build_pair(u, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, targe
 
 class _Staging:
     """How the panel `ahead` is staged under a pair's `inputs` inputs: its P prep/push pairs
-    (lanes // rows a half of the depth, the first half then the second, deepest first, as
+    (_weights_unit's `pushes` a half of the depth, the first half then the second, deepest first, as
     _build_weights stages them), one after each input from the first (which latched) on. With
     fewer inputs than pairs the rest is pushed before the next pair's first input (build_rest):
     more after an input keeps their registers live across its pops and spills."""
@@ -877,7 +881,7 @@ class _Staging:
     def __init__(self, u, ahead, inputs):
         self.u = u
         self.n_tile, self.n_upper, self.n_dual, self.k_tile, self.k_upper, self.k_rows, self.dual = ahead
-        self.half = u.lanes // u.wt.rows
+        self.half = u.wt.pushes
         self.depths = [self._sched((upper, rows)) for _, _, _, upper, rows in
                        _panels(u, 0, 0, self.n_dual, self.dual, self.k_upper, self.k_rows)]
         self.P = max((2 if upper else 1) * self.half for upper, _ in self.depths)
@@ -885,7 +889,7 @@ class _Staging:
 
     def _sched(self, depth):
         """What a panel's pairs walk: its depth (upper, rows), or with transposed weights its columns."""
-        return (self.n_upper, self.u.lanes) if self.u.bt else depth
+        return (self.n_upper, self.u.wt.extent) if self.u.bt else depth
 
     def _pair(self, j, depth):
         """(whether it stages the depth's second half, the row, of its rows how many are B's) of pair j of an
@@ -895,7 +899,7 @@ class _Staging:
         if j >= (2 if upper else 1) * self.half:
             return None
         h, k = divmod(j, self.half)
-        row = h * u.lanes + u.lanes - u.rows - u.rows * k
+        row = h * u.lanes + (self.half - 1 - k) * u.rows
         return bool(h), row, max(0, min(u.rows, (u.lanes if upper else 0) + rows - row))
 
     def key(self, m):
@@ -1215,12 +1219,12 @@ def _build_weights(u, n_tile, k_tile, n_upper, k_upper, k_rows, array=(0,)):
     from mlir.dialects import arith
     # Offsets are in the bank's elements, words where a word is `pack` of B's.
     k_at = arith.MulIOp(k_tile, const_index(u.k_step)).result
-    upper, held = ((n_upper, (u.lanes if n_upper else 0) + u.lanes) if u.bt
+    upper, held = ((n_upper, (u.lanes if n_upper else 0) + u.wt.extent) if u.bt
                    else (k_upper, (u.lanes if k_upper else 0) + k_rows))
     for half, base in ((False, 0), (True, u.lanes)):
         if base and not upper:
             continue
-        for row in range(base + u.lanes - u.wt.rows, base - 1, -u.wt.rows):
+        for row in range(base + (u.wt.pushes - 1) * u.wt.rows, base - 1, -u.wt.rows):
             _push_pair(u, n_tile, k_at, n_upper, half, row // u.wt.pack,
                        max(0, min(u.wt.rows, held - row)), array, (k_upper, k_rows))
 
@@ -1267,8 +1271,6 @@ def _push_pair_transposed(u, n_tile, k_at, half, at, live, array, depth):
     lanes past the last K tile's rows read zeros."""
     from mlir.dialects import arith
     k_upper, k_rows = depth
-    if u.N < u.lanes:
-        live = max(0, min(live, u.N - (at if isinstance(at, int) else 0) * u.pack))
     n_at = arith.MulIOp(const_index(n_tile) if isinstance(n_tile, int) else n_tile,
                         const_index(u.lanes // u.pack)).result
     base = arith.AddIOp(k_at, n_at).result
