@@ -8,8 +8,8 @@ from ...dialect.pytorchsim import TransferOp, effects_on, view_root
 from ...support.bank_layout import SPAD_SPACE, allocate_in, in_scratchpad
 from ...support.ir_utils import (
     CONDITION_VALUES, DOT_OP, DOT_OPS, FOR_ARGS, FOR_INITS, FUSED_DOT_OP, funcs, get_condition_forwarded,
-    get_uses_through_views, indexing_maps, is_memref, is_view, iterator_types, view_source, name_of, op_of,
-    operand_segments, parallel_iterator, producer, set_indexing_maps, unread_destinations, walk,
+    get_uses_through_views, indexing_maps, int_array, is_memref, is_view, iterator_types, view_source, name_of,
+    op_of, operand_segments, parallel_iterator, producer, set_indexing_maps, unread_destinations, walk,
     writes_through_this_operand)
 from ...support.scratchpad_arguments import is_scratchpad_access
 
@@ -87,7 +87,8 @@ def _rewrite_unread_inits_to_inputs(op):
 
 def _get_candidates(op, slot, n_in, maps):
     """The inputs that can stand as the init at `slot`, best first: one in the tile the loop around takes the result
-    in for its next trip, then one nothing else uses, then operand order. An input read after `op` is not one."""
+    in for its next trip, then one nothing else uses, then operand order. An input read after `op` is not one, nor is a
+    slice whose elements lie apart in the tile it is of."""
     out, carried = op.operands[slot], _get_carried_places(op.results[slot - n_in])
     inits = [op.operands[k] for k in range(n_in, len(op.operands))]
     ranked = []
@@ -95,7 +96,7 @@ def _get_candidates(op, slot, n_in, maps):
         v = op.operands[k]
         if v.type != out.type or maps[k] != maps[slot] or v in inits:
             continue
-        if _is_slot_read(v):
+        if _is_slot_read(v) or _lies_apart(v):
             continue
         others = [op_of(u.owner) for u in v.uses if op_of(u.owner) != op]
         if not _is_last_read_here(v, op, others):
@@ -114,6 +115,17 @@ def _is_slot_read(v):
     """`v` is a tile of a scratchpad argument: a view of the slot, which only the argument's stores write."""
     o = producer(v)
     return name_of(o) == TransferOp.OPERATION_NAME and is_scratchpad_access(o)
+
+
+def _lies_apart(v):
+    """`v` is a slice that takes one element, or every other, of each row of a tile's last axis."""
+    from mlir.ir import ShapedType
+    o = producer(v)
+    if name_of(o) != "tensor.extract_slice":
+        return False
+    (size, step), row = (int_array(o.attributes[a])[-1] for a in ("static_sizes", "static_strides")), \
+        ShapedType(o.operands[0].type).shape[-1]
+    return step != 1 or size == 1 < row
 
 
 def _is_last_read_here(v, op, others):
