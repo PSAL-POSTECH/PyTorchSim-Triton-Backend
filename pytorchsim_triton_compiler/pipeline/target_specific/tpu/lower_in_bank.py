@@ -2,6 +2,10 @@
 bank holds, as each lane's copy -- the readers take the rows straight from the source in registers, or each lane copies
 them into the destination; no lane sends anything (lower_convert_layout tries it before the XLU)."""
 
+import itertools
+
+import mlir.ir as ir  # noqa: E402
+
 from ....support.bank_layout import is_uniform
 from ....support.layout_convert import fold_onto_lanes, held_by, in_bank_rows, kind_of, pairs_of
 from ....support.ir_utils import name_of, op_of, walk
@@ -272,7 +276,7 @@ def _build_repeated_rows(s_bank, first, period, n):
 def _build_in_lane_spread(op, src, dst, rows, lanes, vector_bits, why):
     """Each lane copies its own bank's rows into the destination's, a block (_blocks_of) at a time and a register group
     at most: one row repeated is broadcast in the register it is read into, and a few runs of rows taken by turns, or
-    one dealt to a few, are joined or parted in registers, as the v6e packs them; else one side is stepped through.
+    one dealt to a few, are joined or parted in registers, as the v6e packs them, and more are transposed in them.
     Each write carries SPREAD_WHY, why the readers do not hold the rows in registers instead."""
     from mlir.ir import InsertionPoint, MemRefType, StringAttr, VectorType
     from ....support.bank_layout import bank_view
@@ -302,14 +306,11 @@ def _build_in_lane_spread(op, src, dst, rows, lanes, vector_bits, why):
                     whole = read(at + k * step, 1, n * runs)
                     for q in range(runs):
                         write(_shuffle(whole, whole, range(q, n * runs, runs)), to + q * turns + k)
-            elif runs >= turns:
-                for k in range(turns):
-                    for q, n in _parts_of(runs, longest):
-                        write(read(at + k * step + q, 1, n), to + q * turns + k, turns)
             else:
-                for q in range(runs):
-                    for k, n in _parts_of(turns, longest):
-                        write(read(at + q + k * step, step, n), to + q * turns + k)
+                for (q, columns), (k, held) in itertools.product(_parts_of(runs, longest), _parts_of(turns, longest)):
+                    turned = _transpose([read(at + (k + j) * step + q, 1, columns) for j in range(held)], longest)
+                    for j in range(columns):
+                        write(turned(j), to + (q + j) * turns + k)
 
 
 def _blocks_of(rows):
@@ -343,6 +344,26 @@ def _join(vectors):
     even, odd = _join(vectors[::2]), _join(vectors[1::2])
     n = even.type.shape[0]
     return _shuffle(even, odd, [k for pair in zip(range(n), range(n, 2 * n)) for k in pair])
+
+
+def _transpose(rows, width):
+    """The columns of the vectors `rows`, `width` or fewer of as many elements: a function of a column's number. Two
+    registers trade their odd elements for the even, then their odd pairs, up to the rows' count: a slide each."""
+    count, held = ir.VectorType(rows[0].type).shape[0], 1 << (len(rows) - 1).bit_length()
+    regs = [_shuffle(v, v, [k if k < count else -1 for k in range(width)]) if count < width else v for v in rows]
+    regs += regs[-1:] * (held - len(rows))
+    apart = 1
+    while apart < held:
+        for i in (i for i in range(held) if not i & apart):
+            a, b = regs[i], regs[i + apart]
+            regs[i] = _shuffle(a, b, [width + k - apart if k & apart else k for k in range(width)])
+            regs[i + apart] = _shuffle(a, b, [width + k if k & apart else k + apart for k in range(width)])
+        apart *= 2
+
+    def column(j):
+        v, first = regs[j % held], j // held * held
+        return v if len(rows) == width else _shuffle(v, v, range(first, first + len(rows)))
+    return column
 
 
 def _shuffle(a, b, picks):
