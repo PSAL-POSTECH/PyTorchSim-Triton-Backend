@@ -2,7 +2,7 @@
 instruction (register_parts)."""
 import mlir.ir as ir
 
-from ....support.bank_layout import bank_layout, bank_view
+from ....support.bank_layout import bank_layout, bank_strides, bank_view, lane_round_pitch, lane_round_view
 from ....support.ir_utils import attrs_of, const_index, is_held_row, name_of, operand_segments, producer
 from ....support.ir_utils import transfer_read, transfer_write, zero_of
 from ....support.matmul import ArrayRefusal
@@ -99,8 +99,8 @@ class FusedBody:
     def build(self, sums, row, live, at, column):
         """The body on `sums`, `rows` rows of the product of which the first `live` are its own, one vector a pop.
         The registers past the `live` rows, which no pop fills, repeat the last one.
-        `at(k, each)` is where element k of them is in a tile, in units of `each` elements; `column()` the first's
-        index."""
+        `at(k, each, pitch)` is where element k of them is, in units of `each` elements, in a tile whose lane rounds
+        are `pitch` elements apart; `column()` the first's index."""
         from mlir.dialects import arith, vector
         values = dict(row.values)
         values[self.sum] = [_widen(s, ir.VectorType(self.word).shape[0]) for s in sums]
@@ -110,7 +110,7 @@ class FusedBody:
             values[a] = tile.load(self._vector(a), self.parts[a], live, at, self.word if casts else None)
         for a, held in self.held:
             first = column()
-            values[a] = held.load(self._vector(a), self.parts[a], live, lambda k, _: [
+            values[a] = held.load(self._vector(a), self.parts[a], live, lambda k, _each, _pitch: [
                 const_index(0), arith.AddIOp(first, const_index(k)).result], None)
         if list(self.column.uses):
             ty = self._vector(self.column)
@@ -162,13 +162,15 @@ class FusedBody:
 
 
 class _Tile:
-    """An operand of the body indexed as the product is, by its bank and, where that is whole words, as words."""
+    """An operand of the body indexed as the product is, its lane rounds as they lie, by its bank and, where that is
+    whole words, as words."""
 
     def __init__(self, op, v, lanes):
         c, ty = op.operands[2], ir.MemRefType(v.type)
-        if list(ty.shape) != list(ir.MemRefType(c.type).shape) or bank_layout(v) != bank_layout(c):
+        if list(ty.shape) != list(ir.MemRefType(c.type).shape) or \
+                bank_layout(v) != bank_layout(c) and lane_round_pitch(ty) is None:
             raise ArrayRefusal(f"an operand of a fused dot's body is not laid out as the product is: {op}")
-        self.view, self.elem = bank_view(v, lanes), ty.element_type
+        self.view, self.elem, self.pitch = lane_round_view(v, lanes), ty.element_type, bank_strides(v)[0]
         self.words = (lib_pack.pack(self.view, op) if isinstance(self.elem, ir.BF16Type)
                       and lib_pack.whole_words(self.view) else None)
 
@@ -178,10 +180,10 @@ class _Tile:
         for k in range(parts):
             own = max(1, min(size, live - k * size))
             if word is not None and self.words is not None and own == size:
-                out.append(transfer_read(word, self.words, at(k * size // 2, 2),
+                out.append(transfer_read(word, self.words, at(k * size // 2, 2, self.pitch),
                                          zero_of(ir.VectorType(word).element_type), True))
                 continue
-            first = at(min(k * size, live - 1), 1)
+            first = at(min(k * size, live - 1), 1, self.pitch)
             got = transfer_read(ir.VectorType.get([own], self.elem), self.view, first, zero_of(self.elem), True)
             out.append(_widen(got, size))
         return out
@@ -194,17 +196,18 @@ class _Tile:
             if own <= 0:
                 return
             if own == size and self.words is not None and name_of(cast) == "vector.bitcast":
-                transfer_write(cast.operands[0], self.words, at(k * size // 2, 2), True)
+                transfer_write(cast.operands[0], self.words, at(k * size // 2, 2, self.pitch), True)
                 continue
             x = x if own == size else build_slice(x, 0, own, self.elem, None)
-            transfer_write(x, self.view, at(k * size, 1), True)
+            transfer_write(x, self.view, at(k * size, 1, self.pitch), True)
 
 
 class _HeldRow(_Tile):
     """An operand of the body indexed along a lane's row of the product alone, which every lane holds."""
 
     def __init__(self, v, lanes):
-        self.view, self.elem, self.words = bank_view(v, lanes), ir.MemRefType(v.type).element_type, None
+        self.view, self.elem, self.pitch = bank_view(v, lanes), ir.MemRefType(v.type).element_type, None
+        self.words = None
 
 
 def _widen(x, size):

@@ -143,6 +143,7 @@ PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_shared_staging.py 0.25
 PASS  tests/cases/mechanism/tile/tile_gemm_k_loop_masked_n.py        0.0078125
 PASS  tests/cases/mechanism/tile/tile_gemm_one_panel_on_two_arrays.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_row_xor_at_pop.py         0
+PASS  tests/cases/mechanism/tile/tile_gemm_scratchpad_rows_in_tiles.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_scratchpad_rows_past_by_k_steps.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_scratchpad_rows_read_again.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_scratchpad_times_a_row.py 0
