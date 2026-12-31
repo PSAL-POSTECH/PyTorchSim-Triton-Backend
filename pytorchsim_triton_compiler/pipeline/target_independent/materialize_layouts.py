@@ -1569,7 +1569,7 @@ def _build_converted_wide(conv, ty, kept, at):
     real = [d for d in kept if d is not None]
     if real != sorted(real):
         return None
-    if _is_linear_replica(conv.results[0].type) and not _holds_in_order(x.type, ty, kept):
+    if _is_linear_replica(conv.results[0].type) and not _holds_in_order(RankedTensorType(x.type), ty, kept):
         x = conv.results[0]
     xt = RankedTensorType(x.type)
     units = [k for k, d in enumerate(kept) if d is None]
@@ -1601,9 +1601,14 @@ def _build_converted_wide(conv, ty, kept, at):
 def _holds_in_order(src, ty, kept):
     """Whether a lane walks the dims of a tile of type `src`, dim k of it dim kept[k] of `ty`, as one of `ty` does: not
     where `src` alone splits a dim between its lanes and its registers, nor where the bits of a dim that `ty` splits
-    into runs follow one another in another order."""
+    into runs follow one another in another order, nor where `src` has over its lanes a dim whose runs `ty` lays apart."""
     from mlir.ir import RankedTensorType
     dims = [k for k, d in enumerate(kept) if d is not None and src.shape[k] != 1]
+    rows = [b for b in get_bases(ty.encoding)[0] if any(b)]
+    for k in {k for b in get_bases(src.encoding)[1] for k in dims if b[k]}:
+        at = [i for i, b in enumerate(rows) if b[kept[k]]]
+        if at and at[-1] - at[0] >= len(at):
+            return False
 
     def bases(t, held):
         return [[[*(b[d] for d in held), 0] for b in bs] for bs in get_bases(RankedTensorType(t).encoding)]
