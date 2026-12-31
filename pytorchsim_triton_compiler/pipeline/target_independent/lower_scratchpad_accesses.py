@@ -5,10 +5,11 @@ holds in other lanes is a convert_layout's, from or to a view of the slot's lane
 import math
 
 from ...dialect.pytorchsim import ConvertLayoutOp, TransferOp, effects_on, is_load
-from ...support.bank_layout import allocate_in, build_a_scratchpad_alloc, get_rows_per_lane
+from ...support.bank_layout import allocate_in, build_a_scratchpad_alloc, get_rows_per_lane, lane_round_pitch
 from ...support.ir_utils import (
-    add_linear, const_index, const_int, funcs, get_op_in_block, indexing_maps, int_array, is_view, iterator_types,
-    linear, name_of, op_of, operand_segments, parallel_iterator, producer, reassoc_groups, walk)
+    DOT_OPS, FUSED_DOT_OP, add_linear, const_index, const_int, funcs, get_op_in_block, indexing_maps, int_array,
+    is_view, iterator_types, linear, name_of, op_of, operand_segments, parallel_iterator, producer, reassoc_groups,
+    walk)
 from ...support.layout_convert import kind_of, perm_of
 from ...support.liveness import highest, program_ids
 from ...support.passes import pass_name
@@ -491,10 +492,21 @@ def _writes_unread(op, k, a):
     if op.name == ConvertLayoutOp.OPERATION_NAME:
         return k == 1 and a.view.type == a.tile.type and not any(
             n in op.attributes for n in ("into_window", "static_offsets"))
+    if op.name == FUSED_DOT_OP:
+        return _is_elementwise_output(op, k) and lane_round_pitch(a.view.type) is not None
     if not op.name.startswith("linalg.") or "operandSegmentSizes" not in op.attributes:
         return False
     args = op.regions[0].blocks[0].arguments
     return k >= operand_segments(op)[0] and len(args) == len(op.operands) and not list(args[k].uses)
+
+
+def _is_elementwise_output(op, k):
+    """Whether operand `k` of the fused_dot `op` is an output that takes an element for each of the product's."""
+    from mlir.ir import AffineMap, AffineMapAttr, ArrayAttr
+    segments = operand_segments(op)
+    first = sum(segments[:3])
+    return first <= k < first + segments[3] and \
+        AffineMapAttr(ArrayAttr(op.attributes["consumer_maps"])[k - first]).value == AffineMap.get_identity(2)
 
 
 def _reads_a_view(a, stores, at):
@@ -506,8 +518,10 @@ def _reads_a_view(a, stores, at):
     if not _is_alloc(a.tile) or box or masked or empty or a.repeated:
         return False
     same = a.view.type == a.tile.type
-    if not same and _reshapes_of(a.tile, a.view.type) is None:
+    reshapes = [] if same else _reshapes_of(a.tile, a.view.type)
+    if reshapes is None:
         return False
+    types = {o: ty for o, ty in reshapes}
     last, readers = at[a.op], []
     for u in a.tile.uses:
         o = op_of(u.owner)
@@ -518,7 +532,9 @@ def _reads_a_view(a, stores, at):
             host = get_op_in_block(reader, a.op.block)
             if host is None or at[host] < at[a.op] or _may_write(reader, r) or \
                     reader.name in ("scf.for", "scf.while", "scf.yield") or not same and not (
-                    reader.name.startswith("linalg.") or reader.name == TransferOp.OPERATION_NAME) or \
+                    reader.name.startswith("linalg.") or reader.name == TransferOp.OPERATION_NAME
+                    or reader.name in DOT_OPS and r.operand_number < 2 and lane_round_pitch(
+                        types.get(producer(reader.operands[r.operand_number]), a.view.type)) is not None) or \
                     _folds_the_lanes(reader) and get_rows_per_lane(a.view, a.layout.lanes) is None:
                 return False
             readers.append((reader, r.operand_number, host))
