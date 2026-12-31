@@ -233,6 +233,30 @@ def shuffle_runs(rounds, lanes):
     return out
 
 
+def shuffle_words(rows, elt, vlen):
+    """The words `rows` rows of `elt` cross a shuffle as, a pattern entry each: a row a word, or, past a register of
+    such words, the words the rows fill together."""
+    bits, word = elem_bits(elt), XLU_WIDTHS[-1]
+    return rows * bits // word if bits < word and rows > vlen // word else rows
+
+
+def shuffle_tiles(n, by, elt, vlen, widths=()):
+    """(first row, rows) of each tile of a shuffle's run of `n` rows with the steps `by` (shuffle_runs): a register of
+    `elt` where the rows run on in one source lane, as the v6e's vrot.lane.b32 moves them, else a register of words;
+    no more than the least of `widths` that such a tile holds."""
+    word = max(XLU_WIDTHS[-1], register_bits(elt))
+    per_reg = vlen // word
+    fill = word // elem_bits(elt) if by[0] == 1 and not by[1] else 1
+    most = min([per_reg * fill, *(w for w in widths if w <= per_reg * fill)])
+    out, k = [], 0
+    while k < n:
+        rows = min(most, n - k)
+        rows -= rows % fill if rows > per_reg else 0
+        out.append((k, rows))
+        k += rows
+    return out
+
+
 # the mode of the push that states the source lane of each slot of the shuffle pushed after it (xlu.hpp LOAD)
 XLU_PATTERN = "pattern"
 
@@ -625,14 +649,14 @@ def write_rows(v, bank, at, step, mask=None):
                                      ir.VectorType(v.type).shape[0])
 
 
-def build_push_rows(bank, at, step, rows, in_ty, rvl, h, bits, emit, pad):
-    """`rows` rows of `bank` from row `at`, `step` apart, pushed `in_ty` at a time: word `h`, each by
-    `emit(word, rvl, whether it is the last)`."""
+def build_push_rows(bank, at, step, rows, in_ty, word_ty, rvl, h, bits, emit, pad):
+    """`rows` rows of `bank` from row `at`, `step` apart, pushed `in_ty` at a time as `word_ty`, of `bits` an element:
+    word `h`, each by `emit(word, rvl, whether it is the last)`."""
     nr = in_ty.shape[0]
 
     def push(row, last):
         v = read_rows(bank, row, step, in_ty, pad)
-        emit(crossing_words(as_type(v, word_vector(in_ty)), bits)[h], rvl, last)
+        emit(crossing_words(as_type(v, word_ty), bits)[h], rvl, last)
     more = rows // nr - 1
     if more:
         build_row_loop(more, lambda i: push(row_at(at, i, nr * step), False))
@@ -644,23 +668,26 @@ def select_lanes(mask, v, others):
     from mlir.dialects import arith, vector
     if mask is None or others is None:
         return v, mask
-    return arith.SelectOp(mask, v, vector.BroadcastOp(v.type, others).result).result, None
+    ty = ir.VectorType(v.type)
+    rows = ty.shape[0] * elem_bits(ty.element_type) // elem_bits(others.type)
+    rest = vector.BroadcastOp(ir.VectorType.get([rows], others.type), others).result
+    return arith.SelectOp(mask, v, as_type(rest, ty)).result, None
 
 
-def build_pop_rows(bank, tiles, step, rows, out_ty, h, bits, crossings, emit, pad, others=None):
+def build_pop_rows(bank, tiles, step, rows, out_ty, word_ty, h, bits, crossings, emit, pad, others=None):
     """`rows` rows of each of `tiles`, (its first row, its XLU, the mask that says where they are written or None), popped
-    into `bank` `step` apart, `out_ty` at a time: word `h`, joined to the words before it, by `emit(rows, unit)`. The
-    XLUs' pops stand before the writes, so each keeps a register of its own and they go at once. The lanes a mask
-    leaves are written `others`, or not at all when that is None."""
+    into `bank` `step` apart, `out_ty` at a time, carried as `word_ty`, of `bits` an element: word `h`, joined to the
+    words before it, by `emit(elements, unit)`. The XLUs' pops stand before the writes, so each keeps a register of its
+    own and they go at once. The lanes a mask leaves are written `others`, or not at all when that is None."""
     nr = out_ty.shape[0]
 
     def pop(i):
-        for (at, _, mask), got in [(t, emit(nr, t[1])) for t in tiles]:
+        for (at, _, mask), got in [(t, emit(word_ty.shape[0], t[1])) for t in tiles]:
             row = row_at(at, i, nr * step)
-            v = element_from_words(got, h, bits, word_vector(out_ty), None if crossings == 1 or not h else as_type(
-                read_rows(bank, row, step, out_ty, pad), word_vector(out_ty)))
-            v, mask = select_lanes(mask, as_type(v, out_ty), others)
-            write_rows(v, bank, row, step, mask)
+            v = element_from_words(got, h, bits, word_ty, None if crossings == 1 or not h else as_type(
+                read_rows(bank, row, step, out_ty, pad), word_ty))
+            v, mask = select_lanes(mask, as_type(v, out_ty) if word_ty.shape == out_ty.shape else v, others)
+            write_rows(as_type(v, out_ty), bank, row, step, mask)
     build_row_loop(rows // nr, pop)
 
 
@@ -673,4 +700,8 @@ def _past(at, k):
 
 
 def as_type(v, ty):
-    return v if v.type == ty else bitcast(v, ty)
+    """The bits of the vector `v` as a `ty`, whose elements may be of another width."""
+    from mlir.dialects import vector
+    if v.type == ty:
+        return v
+    return bitcast(v, ty) if ir.VectorType(v.type).shape == ir.VectorType(ty).shape else vector.BitCastOp(ty, v).result

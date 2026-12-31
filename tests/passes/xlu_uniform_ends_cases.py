@@ -16,7 +16,8 @@ from mlir import ir  # noqa: E402
 from mlir.dialects import linalg, tensor, vector  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_convert_layout  # noqa: E402
-from pytorchsim_triton_compiler.pipeline.target_specific.tpu.xlu import XLU_TRANSPOSE, plan_of
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu.xlu import (  # noqa: E402
+    XLU_TRANSPOSE, plan_of, shuffle_tiles, shuffle_words)
 from pytorchsim_triton_compiler.contract import machine  # noqa: E402
 from pytorchsim_triton_compiler.support.ir_utils import indexing_maps, walk  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_independent import materialize_layouts  # noqa: E402
@@ -105,6 +106,26 @@ def a_uniform_row_into_one_row_of_a_spread_buffer_stays_a_move():
       static_strides = array<i64: 1, 1>, into_window}}> : ({U}, memref<128x16xf32, 1>) -> ()""")
     assert len(moves) == 1, moves
     assert moves[0][0] == "shuffle" and {by[3] for _, by, *_ in moves[0][1]} == {(5, 6)}, moves
+
+
+
+def _tiles(elt, n, by, widths=()):
+    """(first row, rows) of each tile of a shuffle's run of `n` rows of `elt`, and the words each crosses as."""
+    vlen = machine.subtarget().vlen_bits
+    with ir.Context():
+        ty = ir.Type.parse(elt)
+        tiles = shuffle_tiles(n, by, ty, vlen, widths)
+        return tiles, [shuffle_words(rows, ty, vlen) for _, rows in tiles]
+
+
+def rows_that_run_on_in_a_lane_cross_a_register_at_a_time():
+    """Two bf16 rows a word, as the v6e's vrot.lane.b32; rows from a lane each, or past the last word, a word each."""
+    turned, spread = (1, 0, 1, (64, 128)), (0, 1, 0, None)
+    assert _tiles("bf16", 20, turned) == ([(0, 16), (16, 4)], [8, 4])
+    assert _tiles("bf16", 19, turned) == ([(0, 16), (16, 3)], [8, 3])
+    assert _tiles("f32", 20, turned) == ([(0, 8), (8, 8), (16, 4)], [8, 8, 4])
+    assert _tiles("bf16", 16, spread) == ([(0, 8), (8, 8)], [8, 8])
+    assert _tiles("bf16", 16, turned, [8]) == ([(0, 8), (8, 8)], [8, 8])
 
 
 GATHER = """
@@ -210,6 +231,7 @@ CASES = [a_column_into_a_uniform_row_is_no_crossing,
          a_broadcast_of_a_uniform_row_is_copied_in_lane,
          a_fold_result_also_stored_is_copied_in_lane,
          a_uniform_row_into_one_row_of_a_spread_buffer_stays_a_move,
+         rows_that_run_on_in_a_lane_cross_a_register_at_a_time,
          a_vector_broadcast_along_the_lanes_is_one_uniform_row_read_through_maps,
          a_reader_that_states_no_map_takes_the_row_copied_in_lane,
          a_named_reader_reads_the_row_as_the_generic_of_its_maps,

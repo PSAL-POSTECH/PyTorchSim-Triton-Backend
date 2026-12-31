@@ -21,9 +21,10 @@ from .lower_in_bank import lower_in_bank
 from .units import lane_number
 from .xlu import (
     OUTPUT_KEY, QUEUE_KEY, UNITS_KEY, XLU_GATHER, XLU_PATTERN, XLU_PERMUTE, XLU_SHUFFLE, as_type, build_lanes,
-    build_lane_mask, build_pop, build_pop_rows, build_push_rows, build_row_loop, build_tiles, XLU_WIDTHS,
+    build_lane_mask, build_pop, build_pop_rows, build_push_rows, build_row_loop, build_tiles,
     crossing_width, crossing_words, element_from_words, MAPPED, crossings_of, exchanges_ahead, lane_runs, loop_period,
-    output_entries, permute_runs, refuse, register_bits, round_rows, row_at, select_lanes)
+    output_entries, permute_runs, refuse, register_bits, round_rows, row_at, select_lanes,
+    shuffle_tiles, shuffle_words)
 
 import mlir.ir as ir  # noqa: E402
 
@@ -190,8 +191,8 @@ def _move_cost(chosen, src, dst, lanes, moved, per_cycle, units):
     if not crossings:
         return None
     if mode == XLU_SHUFFLE:
-        rows = t.vlen_bits // max(XLU_WIDTHS[-1], register_bits(elt))
-        tiles = [min(rows, n - k) for *_, n in plan for k in range(0, n, rows)]
+        tiles = [shuffle_words(rows, elt, t.vlen_bits) for _, by, _, n in plan
+                 for _, rows in shuffle_tiles(n, by, elt, t.vlen_bits)]
         pushed = sum(1 + -(-n // width) for n in tiles)
         return latency + 1 + crossings * -(-pushed // units) + -(-tiles[-1] // width)
     runs = permute_runs(plan, _lanes_held(dst, lanes), t.vlen_bits // register_bits(elt))
@@ -285,13 +286,12 @@ def _lower_one_xlu_move(move, mode, plan, lanes, vlen, cap, queue=None, units=1,
             mode, move, "a lane's rows of one end of this move are not evenly "
             "spaced, so the bank has no single step to walk")
     if mode == XLU_SHUFFLE:
+        elt = ir.MemRefType(src.type).element_type
         consumer = None if any(by[3] for _, by, *_ in plan) else find_consumer(move)
-        rows = vlen // max(
-            XLU_WIDTHS[-1], register_bits(ir.MemRefType(src.type).element_type))
-        rows = consumer.width if consumer and consumer.width <= rows else rows
-        plan = [((s + k * by[0], lane + k * by[1]), by, d + k, 1, min(rows, n - k), min(rows, n - k))
-                for (s, lane), by, d, n in plan for k in range(0, n, rows)]
-        ahead = max(1, cap // max(p[4] for p in plan))
+        widths = [consumer.width] if consumer else []
+        plan = [((s + k * by[0], lane + k * by[1]), by, d + k, 1, rows, rows)
+                for (s, lane), by, d, n in plan for k, rows in shuffle_tiles(n, by, elt, vlen, widths)]
+        ahead = max(1, cap // max(shuffle_words(p[4], elt, vlen) for p in plan))
     _build_exchanges(move, mode, plan, lanes, vlen, units, ahead)
     move.erase()
     return True
@@ -755,33 +755,42 @@ def _build_exchanges(move, mode, passes, lanes, vlen, units, ahead):
             _, s_step, _, d_step, rows, wide = run[0]
             tiles, tiles_per_iteration = _get_tiles(move, run, producer, consumer, units)
             in_ty = group(rows, rows if shuffles else producer and producer.width)
-            in_rvl = arith.ConstantOp(i64, a64(in_ty.shape[0])).result
+            words = shuffle_words(rows, elt, vlen) if shuffles else rows
+            crossed = bits * rows // words
+
+            def words_of(ty):
+                """What the rows `ty` cross as."""
+                return ir.VectorType.get([ty.shape[0] * words // rows], ir.IntegerType.get_signless(crossed))
+            in_rvl = arith.ConstantOp(i64, a64(words_of(in_ty).shape[0])).result
             alone = wide if shuffles else math.gcd(wide, a_pop) if crossings == 1 else None
             out_ty = group(wide, consumer.width if consumer else alone)
-            masks = {k: build_lane_mask(k, wide) for k in dict.fromkeys(p[1][3] for p in run)} if shuffles else {}
+            masks = {k: build_lane_mask(k, wide if others is None else words)
+                     for k in dict.fromkeys(p[1][3] for p in run)} if shuffles else {}
             for h in range(crossings):
                 def push(at, unit, step=s_step):
-                    def emit(words, rvl, last):
-                        XluPushOp(words, rvl, mode, unit=unit or None, last=last or None)
+                    def emit(word, rvl, last):
+                        XluPushOp(word, rvl, mode, unit=unit or None, last=last or None)
                     if shuffles:
-                        XluPushOp(build_lanes(at[1], *step[1:3], rows), in_rvl, XLU_PATTERN, unit=unit or None)
-                        return build_push_rows(src_bank, at[0], step[0], rows, in_ty, in_rvl, h, bits, emit, pad)
+                        XluPushOp(build_lanes(at[1], *step[1:3], words), in_rvl, XLU_PATTERN, unit=unit or None)
                     if producer is None:
-                        return build_push_rows(src_bank, at, s_step, rows, in_ty, in_rvl, h, bits, emit, pad)
+                        at, by = (at[0], step[0]) if shuffles else (at, step)
+                        return build_push_rows(src_bank, at, by, rows, in_ty, words_of(in_ty), in_rvl, h, crossed,
+                                               emit, pad)
                     for k, v in enumerate(producer.forward_store(at), 1):
-                        word = crossing_words(as_type(v, word_vector(in_ty)), bits)[h]
+                        word = crossing_words(as_type(v, words_of(in_ty)), crossed)[h]
                         emit(word, in_rvl, k * producer.width == rows)
 
                 def pop(turn):
                     def emit(n, unit):
-                        return build_pop(n, bits, vlen, mode, unit)
+                        return build_pop(n, crossed, vlen, mode, unit)
                     if consumer is None:
                         turn = [(at, unit, masks[step[0][3]] if step else None) for at, unit, *step in turn]
-                        build_pop_rows(dst_bank, turn, d_step, wide, out_ty, h, bits, crossings, emit, pad, others)
+                        build_pop_rows(dst_bank, turn, d_step, wide, out_ty, words_of(out_ty), h, crossed, crossings,
+                                       emit, pad, others)
                     else:
                         for at, unit, *_ in turn:
                             consumer.forward_pop(at, wide // consumer.width, lambda: as_type(element_from_words(
-                                emit(consumer.width, unit), h, bits, word_vector(out_ty)), out_ty))
+                                emit(words_of(out_ty).shape[0], unit), h, crossed, words_of(out_ty)), out_ty))
                     for at in range(wide, wide if shuffles else lanes, a_pop):
                         for _, unit, *_ in turn:
                             emit(min(a_pop, lanes - at), unit)
