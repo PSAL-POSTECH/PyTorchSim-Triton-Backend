@@ -61,6 +61,10 @@ PROGRAM_ENV = "PYTORCHSIM_UNIT_SCHED_PROGRAM_ORDER"
 """A directory: every block the scheduler places is written there as JSON (its dependency graph, op costs, unit
 amounts, registers and the order placed), to be read offline. Diagnostic only: it decides nothing."""
 
+# What the counters of the loops decide once the loops are unrolled, each a constant of its trip then, is folded, and
+# what no op uses goes.
+FOLDED = "builtin.module(func.func(canonicalize{region-simplify=disabled}))"
+
 # ---- the core's timing model ---------------------------------------------------------------------------------
 # One table for every constant of the clock the scheduler keeps. "value": the literal the scheduler uses. These
 # literals are NOT measured: the clock only ranks orders, it times nothing the simulator reports. "machine": the
@@ -2771,6 +2775,12 @@ class Sched:
         self.max_group = int(most)
         self.report["registers"], self.report["max_group"] = int(regs), int(most)
 
+    def simplify(self, module):
+        """What is known of `module` only once its loops are unrolled."""
+        from mlir.passmanager import PassManager
+        fold = PassManager.parse(FOLDED, module.context)
+        fold.run(module.operation)
+
     def run(self, module):
         import time
         self.resolve_core()
@@ -2786,6 +2796,8 @@ class Sched:
         self.push_sizes = self.scan_pushes(module)
         tick = self.clock("declarations checked", tick)
         unrolled = self.unroll_all(module)
+        if unrolled:
+            self.simplify(module)
         tick = self.clock("unrolling", tick)
         self.static_vtype_changes = self.count_vtype_changes(module) if self.timed else None    # reported
         st = State()
