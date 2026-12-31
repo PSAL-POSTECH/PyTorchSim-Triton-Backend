@@ -970,11 +970,10 @@ class _Union:
 
 def _pop_step(rows, shape, need):
     """The step of a dot's last axis, `need` of it read, that leaves its in-lane axes together, the others cut as
-    in `shape`, whole pops of `rows`; a vector's for a tile of less than a pop."""
+    in `shape`, whole pops of `rows`, and each of its runs whole vectors, as the v6e's tiles keep all sublanes of an
+    axis; a vector's for a tile of less than a pop."""
     others = math.prod(shape[1:-1])
-    if others * need < rows:
-        return _VECTOR_GRAIN
-    return rows // math.gcd(rows, others) if others > 1 else max(rows, _VECTOR_GRAIN)
+    return _VECTOR_GRAIN if others * need < rows else max(rows // math.gcd(rows, others), _VECTOR_GRAIN)
 
 
 def _is_tensor(v):

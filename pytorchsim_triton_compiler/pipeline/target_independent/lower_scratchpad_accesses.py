@@ -1352,9 +1352,9 @@ def _known_divisor(v, known):
 
 
 def _runs_of_a_dots_rows(a, collapse):
-    """(count, rows, pitch) of the runs that the rows of a dot's x lie in when `collapse` makes them of the tile of
-    load `a`, only dots read them, and the slot has them in more than one run, each of whole lane counts of rows; else
-    None."""
+    """(count, rows, pitch) of the runs that the rows of a dot's x lie in when `collapse` makes them of the tile of load
+    `a`, only dots read them, and the slot has them in more than one run, each of whole registers of rows; else None."""
+    from ..target_specific import target
     if collapse.name != "memref.collapse_shape" or len(reassoc_groups(collapse)) != 2 or a.shape[0] == 1:
         return None
     lanes, rows = reassoc_groups(collapse)
@@ -1367,7 +1367,7 @@ def _runs_of_a_dots_rows(a, collapse):
         inner -= 1
         run *= a.shape[axes[inner]]
     outer = axes[:inner]
-    if not outer or run % a.layout.lanes or any(
+    if not outer or run % (target().dot_rows(a.tile.type.element_type) or a.layout.lanes) or any(
             a.strides[p] != a.strides[q] * a.shape[q] for p, q in zip(outer, outer[1:])):
         return None
     first, pitch = values_of(a.op.operands[1], a.known), a.strides[outer[-1]]
