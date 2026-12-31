@@ -118,31 +118,21 @@ def _convert_through_a_buffer(op, k, lanes, vlen):
 
 
 def _move_cost(chosen, src, dst, lanes, moved, per_cycle):
-    """The unit's ideal cycles for the move, from the subtarget's cp keys and the runs the permute
-    emits (xlu.permute_runs), a permute's tile through the move stages (tpu_xlu_move_latency_cycles,
-    else tpu_xlu_fold_latency_cycles, as the unit reads them), its elements tpu_xlu_bytes_per_cycle
-    a cycle (one a cycle unsaid); another XLU op's elements over the lanes a cycle. The core's own instructions around the pushes and pops are not counted (#291). None when a
-    fact is unsaid."""
+    """The unit's ideal cycles for the move, from the subtarget's cp keys (xlu.permute_rate) and the runs the permute
+    emits (xlu.permute_runs); another XLU op's elements over the lanes a cycle. The core's own instructions around the
+    pushes and pops are not counted (#291). None when a fact is unsaid."""
     from mlir.ir import MemRefType
     from ....contract import machine
     from ....support.ir_utils import elem_bits
-    from .xlu import XLU_PERMUTE, crossing_bits, crossings_of, permute_runs, register_bits
+    from .xlu import XLU_PERMUTE, crossings_of, permute_rate, permute_runs, register_bits
     mode, plan = chosen
     if mode != XLU_PERMUTE:
         return None if per_cycle is None else -(-moved // per_cycle)
-    t = machine.subtarget()
-    if "tpu_xlu_fold_latency_cycles" not in t.cp:
+    t, elt = machine.subtarget(), MemRefType(src.type).element_type
+    rate, (crossings, _) = permute_rate(t, elt), crossings_of(elem_bits(elt))
+    if rate is None or not crossings:
         return None
-    latency = int(t.cp.get("tpu_xlu_move_latency_cycles", t.cp["tpu_xlu_fold_latency_cycles"]))
-    elt = MemRefType(src.type).element_type
-    # Elements a cycle, as the unit's rate(): bytes a cycle over an element of every lane, the element
-    # the crossing a push carries (crossing_bits: the element at its own width where the unit takes it,
-    # a wider one as its words).
-    per_bytes = int(t.cp.get("tpu_xlu_bytes_per_cycle", 0))
-    width = max(1, per_bytes // (t.vector_lanes * crossing_bits(elt) // 8)) if per_bytes else 1
-    crossings, _ = crossings_of(elem_bits(elt))
-    if not crossings:
-        return None
+    latency, width = rate
     runs = permute_runs(plan, min(view_lanes(dst) or lanes, lanes), t.vlen_bits // register_bits(elt))
     return latency + 1 + crossings * sum(-(-n // math.gcd(w, width)) + -(-n // w)
                                          for _, (*_, n), w, _ in runs)

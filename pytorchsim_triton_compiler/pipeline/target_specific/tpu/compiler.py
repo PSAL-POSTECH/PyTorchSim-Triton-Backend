@@ -9,7 +9,7 @@ from . import (
     xlu, fill_scalar_memory, hoist_invariant_loads, legalize_float_types, legalize_transfers, legalize_vectors,
     lower_bank_view, lower_convert_layout,
     lower_distributed_reduction, lower_divide, lower_gather, lower_dot, lower_lane_broadcast, lower_lane_id,
-    lower_math, lower_step, narrow_index_vectors, pipeline_loops,
+    lower_math, lower_step, merge_dot_depths, narrow_index_vectors, pipeline_loops,
     lower_program_id, lower_reduction, lower_strided_load, lower_strided_store, lower_transfer, lower_wait,
     scalarize_index_vectors, schedule_unit_instructions, to_vcix)
 
@@ -17,8 +17,9 @@ from . import (
 class TpuTarget(Stage):
     """The TPU: the 20-slot descriptor DMA, the XLU's moves, the MXU, SFU, lane-index unit and XLU rules, the units'
     instruction schedule. PASSES: the 8-bit floats' converts as the machine has them and their storage as i8 first,
-    the index vectors as narrow as they are read, then the vector widths, then one rule per op family of the units,
-    the layout converts onto the XLU first, the reductions folded after the dots (which read the ones they take to
+    the index vectors as narrow as they are read, then the vector widths, then the dots of few K side by side
+    on the lanes, then one rule per op family of the units, the layout converts onto the XLU first, the reductions
+    folded after the dots (which read the ones they take to
     the pops), what of an index vector is one value a scalar, the lane index, the divides and square roots of a
     vector unit that has none, a lane value's broadcast (vrgather) and vector.step (vid.v), the math functions
     (refusing the math the base ISA has no instruction for) and the program ids last, then the transfers' waits and
@@ -29,7 +30,7 @@ class TpuTarget(Stage):
     fills the scalar instructions' memory too, then the unit ops written as VCIX."""
 
     PASSES = (legalize_float_types, narrow_index_vectors, legalize_vectors, hoist_invariant_loads,
-              lower_convert_layout, lower_dot, lower_reduction, scalarize_index_vectors,
+              merge_dot_depths, lower_convert_layout, lower_dot, lower_reduction, scalarize_index_vectors,
               lower_lane_id, lower_divide,
               lower_lane_broadcast, lower_step, lower_distributed_reduction, lower_gather, lower_math,
               lower_bank_view, lower_program_id, legalize_transfers, pipeline_loops, schedule_unit_instructions,

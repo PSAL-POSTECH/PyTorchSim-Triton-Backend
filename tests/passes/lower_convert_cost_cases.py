@@ -94,7 +94,9 @@ def _moves_on(rate_times):
         subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), KERNEL,
                         "--workdir", w, "--to", "target-specific", "--dump-passes"], check=False,
                        capture_output=True, env=dict(os.environ, PYTORCHSIM_COMPILE_TARGET=machine))
-        ir = open(os.path.join(w, "passes", "3-target-specific", "05-tpu-lower-convert-layout.mlir")).read()
+        passes = os.path.join(w, "passes", "3-target-specific")
+        dump, = [f for f in os.listdir(passes) if f.endswith("-tpu-lower-convert-layout.mlir")]
+        ir = open(os.path.join(passes, dump)).read()
     return ir.count("pytorchsim_tpu.xlu.push"), ir.count("delinearize = ")
 
 

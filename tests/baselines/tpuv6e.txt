@@ -153,6 +153,8 @@ PASS  tests/cases/mechanism/tile/tile_gemm_scratchpad_rows_past_by_k_steps.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_scratchpad_rows_read_again.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_scratchpad_times_a_row.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_scratchpad_weights_by_k.py 0
+PASS  tests/cases/mechanism/tile/tile_gemm_short_k_side_by_side.py   0
+PASS  tests/cases/mechanism/tile/tile_gemm_short_k_side_by_side_f32.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_streamed_accumulator.py   5.34058e-05
 PASS  tests/cases/mechanism/tile/tile_gemm_streamed_bf16.py          5.34058e-05
 PASS  tests/cases/mechanism/tile/tile_gemm_streamed_few_inputs.py    4.57764e-05
@@ -378,6 +380,7 @@ PASS  tests/passes/mask_past_the_tensor_cases.py                     pass cases
 PASS  tests/passes/masked_sum_cases.py                               pass cases
 PASS  tests/passes/math_late_cases.py                                pass cases
 PASS  tests/passes/misc_conversions_cases.py                       pass cases
+PASS  tests/passes/merge_dot_depths_cases.py                         pass cases
 PASS  tests/passes/misc_unit_cases.py                                pass cases
 PASS  tests/passes/mvin_replicate_cases.py                           pass cases
 PASS  tests/passes/mxu_matmul_cases.py                               pass cases
