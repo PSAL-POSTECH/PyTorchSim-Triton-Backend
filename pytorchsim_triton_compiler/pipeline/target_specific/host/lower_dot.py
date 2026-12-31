@@ -140,9 +140,13 @@ def _plan(op, lanes):
     shapes = [list(MemRefType(v.type).shape) for v in (a, b, p)]
     maps = ([AffineMapAttr(m).value for m in ArrayAttr(op.attributes["indexing_maps"])]
             if "indexing_maps" in op.attributes else _default_maps([len(x) for x in shapes]))
-    if any(not isinstance(e, AffineDimExpr) for m in maps for e in m.results):
+    runs = [e for e in maps[0].results if not isinstance(e, AffineDimExpr)]
+    if any(not isinstance(e, AffineDimExpr) for m in maps[1:] for e in m.results) or len(runs) not in (0, 2):
         return None
-    pos = [[e.position for e in m.results] for m in maps]
+    pos = [[e.position for e in m.results if isinstance(e, AffineDimExpr)] for m in maps]
+    shapes[0] = [n for n, e in zip(shapes[0], maps[0].results) if isinstance(e, AffineDimExpr)]
+    pos[0] += [runs[0].lhs.position] if runs else []
+    shapes[0] += [shapes[2][pos[2].index(pos[0][-1])]] if runs else []
     extent = [None] * maps[0].n_dims
     for ps, shape in zip(pos, shapes):
         for d, size in zip(ps, shape):

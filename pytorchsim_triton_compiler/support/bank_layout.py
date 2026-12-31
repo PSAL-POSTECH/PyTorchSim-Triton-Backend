@@ -5,7 +5,8 @@ import math
 
 from ..dialect.pytorchsim import BankViewOp, effects_on, is_bank_view, ops_that, view_root
 from .ir_utils import (
-    int_array, is_get_global, is_global, is_view, name_of, op_of, producer, strides_and_offset, view_source)
+    const_index, int_array, is_get_global, is_global, is_view, linear, name_of, op_of, producer, strides_and_offset,
+    view_source)
 
 SPAD_SPACE = 1
 
@@ -228,17 +229,11 @@ def lanes_of_a_buffer(op):
 
 
 def lane_split(shape, one_lane, lanes):
-    """(trips over axis 0, machine lanes that carry data) for a tile of `shape`; a one-lane
-    (UNIFORM) tile walks all of axis 0 as trips in one lane."""
+    """(trips over axis 0, machine lanes that carry data) for a tile of `shape`, a last, partial lane round walked
+    whole; a one-lane (UNIFORM) tile walks all of axis 0 as trips in one lane."""
     if one_lane:
         return (shape[0] if shape else 1), 1
-    dim = shape[0]
-    if dim > lanes and dim % lanes:
-        raise ValueError(
-            f"tile dim0={dim} is neither <= {lanes} lanes nor a multiple "
-            f"of them, and a scalar fallback would read the banked scratchpad "
-            f"linearly")
-    return (dim // lanes if dim > lanes else 1), min(dim, lanes)
+    return lane_rounds(shape[0], lanes), min(shape[0], lanes)
 
 
 def lane_size(value):
@@ -267,6 +262,34 @@ def bank_view(v, lanes):
         raise NotImplementedError(
             "a lane's rows of %s are not a run at one step" % v.type)
     return bank_cast(v, bank_offset(v), [1, rows_per_lane], [rows_per_lane, 1])
+
+
+def view_of_slot(v):
+    """The op that makes `v` a view of a scratchpad argument's slot (pytorchsim-lower-scratchpad-accesses) that is not a
+    tile of its own from the slot's start, or None."""
+    from mlir.ir import MemRefType
+    o = producer(v)
+    if o is None or o.name != "memref.reinterpret_cast" or not is_get_global(producer(o.operands[0])):
+        return None
+    return None if strides_and_offset(v) == (row_major(list(MemRefType(v.type).shape)), 0) else o
+
+
+def bank_and_base(v, lanes, pack=1):
+    """The bank of `v` and the word of it `v` starts at, None for its first: a view of a slot is taken from the slot's
+    own bank, `pack` elements a word, and a sum divided term by term: those of views a constant apart stay so."""
+    from mlir.dialects import arith
+    view = view_of_slot(v)
+    if view is None:
+        return bank_view(v, lanes), None
+    at = view.operands[1] if len(view.operands) > 1 else const_index(strides_and_offset(v)[1])
+    if pack > 1:
+        terms, first = linear(at, {})
+        if first % pack or any(k % pack for k in terms.values()):
+            return bank_view(view.operands[0], lanes), arith.DivUIOp(at, const_index(pack)).result
+        at = const_index(first // pack)
+        for v, k in terms.items():
+            at = arith.AddIOp(arith.MulIOp(v, const_index(k // pack)).result, at).result
+    return bank_view(view.operands[0], lanes), at
 
 
 def get_rows_per_lane(v, lanes):

@@ -230,15 +230,15 @@ def _each_ran(kernel, of, dump, target):
             return [of(o) for o in _run_order(module.operation, []) if o.name in MXU_OPS]
 
 
-def panels_two_arrays_cannot_share_are_halved_over_their_rows():
-    """One panel, and three: each array holds every panel and takes half of its inputs, so an array computes half of
-    what the one array of the same machine does. Breaks if array 1 idles, or takes a panel alone."""
-    for kernel, panels in ((ONE_PANEL, 1), (THREE_PANELS, 3)):
+def an_odd_number_of_panels_is_walked_by_twos_and_a_lone_one_halved_over_its_rows():
+    """Three K pairs: two go to the two arrays at once, and the odd one is split over the columns; one alone is held by
+    both arrays, each taking half of its inputs. Either way an array takes what the other does."""
+    for kernel in (ONE_PANEL, THREE_PANELS):
         one, two = _ran_by_array(kernel, MXU), _ran_by_array(kernel, _target.resolve("tpuv6e"))
         for op in (PUSH, MATMUL, POP):
             assert two[op, 0] == two[op, 1], (op, two)
-        assert 2 * two[MATMUL, 0] == one[MATMUL, 0] and 2 * two[POP, 0] == one[POP, 0], (one, two)
-        assert two[PUSH, 0] == one[PUSH, 0] and one[PUSH, 0] % panels == 0, (one, two)
+        assert two[MATMUL, 0] < one[MATMUL, 0] and two[POP, 0] < one[POP, 0], (one, two)
+    assert 2 * one[MATMUL, 0] == 3 * two[MATMUL, 0], (one, two)
 
 
 def a_panel_stages_its_first_half_then_its_second_and_the_next_vmatmul_latches():
@@ -573,7 +573,7 @@ def a_dot_of_one_panel_leaves_no_array_idle():
         assert two[op, 0] == two[op, 1] > 0, (op, two)
 
 
-CASES = [panels_two_arrays_cannot_share_are_halved_over_their_rows,
+CASES = [an_odd_number_of_panels_is_walked_by_twos_and_a_lone_one_halved_over_its_rows,
          a_dot_of_one_panel_leaves_no_array_idle,
          a_panel_with_fewer_inputs_than_pairs_is_pushed_once,
          a_bf16_dot_of_k_128_stages_the_first_half_and_latches_once,

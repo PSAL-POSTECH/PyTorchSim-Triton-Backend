@@ -269,6 +269,43 @@ def _fuse_into_dot(dot, consumer):
     dot.erase()
 
 
+def fuse_mask_into_dot(dot, k, held, bounds):
+    """The fused dot `dot`, on memrefs, with its output at operand `k`, one indexed as the product is, written where
+    each index of `bounds` {axis: (low, high)} is in [low, high) and what `held`, a tile of its shape, holds
+    elsewhere."""
+    from mlir.dialects import arith
+    from mlir.ir import (
+        AffineMap, AffineMapAttr, ArrayAttr, DenseI32ArrayAttr, InsertionPoint, MemRefType, Operation)
+    _, _, _, n_out, n_in, n_bound = operand_segments(dot)
+    operands, maps = list(dot.operands), list(ArrayAttr(dot.attributes["consumer_maps"]))
+    end, body = 3 + n_out + n_in, dot.regions[0].blocks[0]
+    with InsertionPoint(dot), dot.location:
+        fused = Operation.create(
+            FUSED_DOT_OP, operands=[*operands[:end], held, *operands[end:]],
+            attributes={**dict(attrs_of(dot)),
+                        "consumer_maps": ArrayAttr.get([*maps, AffineMapAttr.get(AffineMap.get_identity(2))]),
+                        "operandSegmentSizes": DenseI32ArrayAttr.get([1, 1, 1, n_out, n_in + 1, n_bound])},
+            regions=1)
+    old = list(body.arguments)
+    types = [a.type for a in old]
+    block = fused.regions[0].blocks.append(*types[:1 + n_in], MemRefType(held.type).element_type, *types[1 + n_in:])
+    args = list(block.arguments)
+    before, index = args[1 + n_in], args[-2:]
+    with InsertionPoint(block), dot.location:
+        results = _inline_body(body, dict(zip(old, args[:1 + n_in] + args[2 + n_in:])))
+        inside = None
+        for axis, (low, high) in bounds.items():
+            for pred, bound in ((arith.CmpIPredicate.sge, low), (arith.CmpIPredicate.slt, high)):
+                if pred == arith.CmpIPredicate.sge and const_int(bound) == 0:
+                    continue
+                one = arith.CmpIOp(pred, index[axis], bound).result
+                inside = one if inside is None else arith.AndIOp(inside, one).result
+        results[k - 3] = arith.SelectOp(inside, results[k - 3], before).result
+        Operation.create("pytorchsim.yield", operands=results)
+    dot.erase()
+    return fused
+
+
 def _get_backward_slice(op, within):
     """The ops of the set `within` that `op` transitively depends on."""
     backward_slice, worklist = set(), [op]
@@ -959,7 +996,7 @@ def _inline_body(blk, env):
     from mlir.ir import Operation
     for inner in blk.operations:
         o = inner.operation
-        if o.name == "linalg.yield":
+        if o.name in ("linalg.yield", "pytorchsim.yield"):
             return [env.get(v, v) for v in o.operands]
         if o.name == "linalg.index" and o.results[0] in env:
             continue
