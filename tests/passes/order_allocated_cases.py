@@ -107,8 +107,8 @@ def a_store_the_scratchpad_has_no_port_for_lets_others_go():
 
 
 def an_integer_is_used_in_the_cycle_it_is_made_in():
-    """Breaks if an address that needs no more than one made in its cycle is made behind a load that waits for that."""
-    out = _block("%3:gpr = ADDI %1, 8", load(8, 0, 1).replace("%1", "%3"), "%4:gpr = ADDI %3, 8",
+    """Breaks if an integer that needs no more than one made in its cycle is made behind a load that waits for that."""
+    out = _block("%3:gpr = XORI %1, 8", load(8, 0, 1).replace("%1", "%3"), "%4:gpr = XORI %3, 8",
                  load(9, 32, 1).replace("%1", "%4"), work("ADD", 10, 8, 9, 1), store(10, registers=1), "PseudoRET")
     return _is_before(out, "%4:gpr", "VL1RE32_V %3")
 
@@ -408,6 +408,16 @@ def an_exchange_gets_no_more_values_than_it_got():
     out = _block(splat(8), splat(14), exchange(8), load(16), *[add(16, 16, 16)] * 24, exchanged(10), exchange(14),
                  exchanged(12), *KEPT)
     return out.index("SF_VC_V_I") < out.rindex("SF_VC_IV")
+
+
+def a_pattern_stays_behind_the_pop_that_closes_a_tile():
+    """Breaks if a push that loads a pattern goes before the pop that closes the tile in front, with the work the pop
+    comes behind: the pattern goes with that tile, and the shuffle it is for finds none."""
+    move, pattern, shuffle = (exchange(of).replace(" 3, 0,", f" 3, {to},").replace(", 4, ", f", {field}, ", 1)
+                              for of, to, field in ((8, 0, 0), (14, 0, -8), (14, 16, 2)))
+    out = _block(splat(8), splat(14), move, load(16), *[add(16, 16, 16)] * 24, exchanged(10), pattern, shuffle,
+                 exchanged(12), *KEPT)
+    return out.index("SF_VC_V_I") < out.index("m2, -8, ")
 
 
 def _sums(number):
