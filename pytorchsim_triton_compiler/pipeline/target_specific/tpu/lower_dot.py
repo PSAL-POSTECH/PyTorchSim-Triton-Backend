@@ -129,9 +129,11 @@ def run(module, *, subtarget, grid=(), **_):
         if len(joined) > 1:
             _join(u, [units[k] for k in joined], f.live, arrays)
             f = f._replace(follows=False)
-        held = _build_dot(u, _walk_batch(u, ir.InsertionPoint(o.operation)), u.n_parts, u.k_parts, u.half or u.inputs,
-                          _lag(vectorlane, u.rows, queue_entries, delay, shape, u.half or u.inputs, u.pack),
-                          held if f.follows else None)
+        held, ip, walks = held if f.follows else None, _walk_batch(u, ir.InsertionPoint(o.operation)), _k_walks(u)
+        for k_parts in walks:
+            held = _build_dot(u, ip, u.n_parts, k_parts, u.half or u.inputs,
+                              _lag(vectorlane, u.rows, queue_entries, delay, shape, u.half or u.inputs, u.pack),
+                              held, k_parts is walks[0], k_parts is walks[-1])
         if u.batch > 1 or u.joined:
             held = None
         _finish(o, u)
@@ -141,6 +143,16 @@ def run(module, *, subtarget, grid=(), **_):
     for nest in dead:
         nest.erase()
     return module
+
+
+def _k_walks(u):
+    """The K parts of the dot `u` as what it walks all N pairs for in turn: a K pair, or the two of a dual N pair, at a
+    time, as the v6e does, so that the first sums need the first rows of A's K alone; the whole of one N pair's."""
+    if u.batch > 1 or u.joined or sum(part[1] for part in u.n_parts) == 1:
+        return [u.k_parts]
+    pairs = [(first + u.regs * (2 if dual else 1) * t, 1, upper, rows, dual, side)
+             for first, count, upper, rows, dual, side in u.k_parts for t in range(count)]
+    return [[p for p in pairs if p[0] == first] for first in dict.fromkeys(p[0] for p in pairs)]
 
 
 def _joins(dots, units, facts, joined, i, lanes):
@@ -648,10 +660,10 @@ def _lag(lanes, rows, queue, delay, shape, inputs, rate):
 _Pop = namedtuple("_Pop", "row back first last dual side")
 
 
-def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None):
-    """The stream of the dot `u`: per (N pair, K pair) a panel, then its inputs, popped `lag` positions behind;
-    then the drain, each N pair code of its own. `held` is the panel the dot before left staged (_follows), not
-    staged again; the panel left staged is returned."""
+def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None, starts=True, ends=True):
+    """The stream of the dot `u`: per (N pair, K pair) a panel, then its inputs, popped `lag` positions behind; then
+    the drain, each N pair code of its own. `held` is the panel the dot before left staged (_follows), not staged
+    again; the panel left staged is returned. `starts`, `ends`."""
     pt = sum(part[1] for part in k_parts)
     last_k = pt - 1
     n_step = 1 if u.a_rows else u.regs
@@ -691,7 +703,11 @@ def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None):
 
     def is_first(q):
         """Whether K pair `q` is the first whose rows its columns of C take."""
-        return q == 0 or sides[q] is not None and q == sides.index(sides[q])
+        return starts and (q == 0 or sides[q] is not None and q == sides.index(sides[q]))
+
+    def is_last(q):
+        """Whether K pair `q` is the last of the dot."""
+        return ends and q == last_k
 
     def plan(i, q):
         """The inputs of K pair `q` of N pair `i` as segments (v_lo, v_hi, pop): before input v,
@@ -707,7 +723,7 @@ def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None):
                 n_b, k_b = divmod(b // inputs, pt)
                 key = (i - n_b, k_b, short(v), short(b % inputs))
                 pop = _Pop(b % inputs, i - n_b, is_first(k_b),
-                           k_b == last_k, k_pairs[k_b][3], sides[k_b])
+                           is_last(k_b), k_pairs[k_b][3], sides[k_b])
             if segments and segments[-1][2] == key:
                 segments[-1][1] = v + 1
             else:
@@ -855,20 +871,20 @@ def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None):
         past, _, n_dual = n_of(n_b, sides[k_b])
         n_at, offsets = n_tile_of(n_b) + past, _n_offsets(u, n_dual)
         first = is_first(k_b)
-        if k_b == last_k:
+        if is_last(k_b):
             for _, off in offsets:
                 _open_rows(u, ip, n_at + off, n_upper_of(n_b))
         d_ip, row, close = _pop_loop(ip, b_lo % inputs, b_hi - b_lo, u)
         with d_ip:
             for array, m_off, live in _halves(u, b_lo % inputs):
                 _build_pops(u, const_index(n_at), _plus(row, m_off), n_upper_of(n_b), first,
-                            k_b == last_k, live, n_at, k_pairs[k_b][3], array)
+                            is_last(k_b), live, n_at, k_pairs[k_b][3], array)
             for array, off in offsets if not u.half else ():
                 _build_pops(u, const_index(n_at + off), row, n_upper_of(n_b), first,
-                            k_b == last_k, u.last_rows if is_short else u.rows, n_at + off,
+                            is_last(k_b), u.last_rows if is_short else u.rows, n_at + off,
                             k_pairs[k_b][3], array)
         close()
-        if k_b == last_k and b_hi % inputs == 0:
+        if is_last(k_b) and b_hi % inputs == 0:
             close_pair(ip, n_b)
     return staged(n_count - 1, last_k)
 
