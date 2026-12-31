@@ -169,7 +169,7 @@ public:
 
   // TODO: Merge the three hoistConvert*(); functions as they are duplicate code
   void hoistConvertDotOperand();
-  void hoistConvertOnTopOfExtOrBroadcast();
+  bool hoistConvertOnTopOfExtOrBroadcast();
   void hoistConvertIntoConditionals();
 
   /// Attempt to hoist \p convertOp above operations that make the tensor larger
@@ -1106,19 +1106,23 @@ bool LayoutRematerialization::backwardRematerialization() {
   return changed;
 }
 
-void LayoutRematerialization::hoistConvertOnTopOfExtOrBroadcast() {
+bool LayoutRematerialization::hoistConvertOnTopOfExtOrBroadcast() {
+  bool changed = false;
   // Go through each ConvertLayoutOp.
   SmallVector<ConvertLayoutOp> convertOps;
   funcOp.walk(
       [&](ConvertLayoutOp convertOp) { convertOps.push_back(convertOp); });
   for (ConvertLayoutOp convertOp : convertOps) {
-    if (!hoistConvertOnTopOfExtOrBroadcast(convertOp)) {
+    if (!convertOp->use_empty() && hoistConvertOnTopOfExtOrBroadcast(convertOp)) {
+      changed = true;
+    } else {
       // If the conversion didn't get removed, consider it for reuse in future
       // backward slices.
       addRematValue(convertOp.getSrc(), convertOp.getType().getEncoding(),
                     convertOp.getResult());
     }
   }
+  return changed;
 }
 
 void LayoutRematerialization::hoistConvertIntoConditionals() {
@@ -1976,7 +1980,9 @@ bool backwardRematerialization(ModuleOp module) {
 void hoistConvert(ModuleOp module) {
   SmallVector<ConvertLayoutOp> convertOps;
   module.walk([](FuncOp funcOp) {
-    LayoutRematerialization(funcOp).hoistConvertOnTopOfExtOrBroadcast();
+    // A conversion put above an extension may have a broadcast above it in turn.
+    while (LayoutRematerialization(funcOp).hoistConvertOnTopOfExtOrBroadcast())
+      ;
     LayoutRematerialization(funcOp).hoistConvertIntoConditionals();
     LayoutRematerialization(funcOp).hoistConvertDotOperand();
   });
