@@ -1,5 +1,6 @@
 """lower_dot: every pytorchsim.dot onto the matrix unit (tpu/mxu.hpp), an array R lane tiles wide and deep
 (R from the machine file) fed by vmatprep/vmatpush/vmatmul and drained by vpop."""
+import itertools
 import sys
 from collections import namedtuple
 
@@ -779,13 +780,11 @@ def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None):
                 _open_rows(u, ip, n_tile_of(n_b) + off, n_upper_of(n_b))
         d_ip, row, close = _pop_loop(ip, b_lo % inputs, b_hi - b_lo, u)
         with d_ip:
-            for array, m_off, live in _halves(u, b_lo % inputs):
-                _build_pops(u, const_index(n_tile_of(n_b)), _plus(row, m_off), n_upper_of(n_b), k_b == 0,
-                            k_b == last_k, live, n_tile_of(n_b), k_pairs[k_b][3], array)
-            for array, off in offsets if not u.half else ():
-                _build_pops(u, const_index(n_tile_of(n_b) + off), row, n_upper_of(n_b), k_b == 0,
-                            k_b == last_k, u.last_rows if is_short else u.rows, n_tile_of(n_b) + off,
-                            k_pairs[k_b][3], array)
+            n_at, live = n_tile_of(n_b), u.last_rows if is_short else u.rows
+            _build_pops(u, [(array, const_index(n_at), _plus(row, m_off), rows, n_at)
+                            for array, m_off, rows in _halves(u, b_lo % inputs)] if u.half else
+                        [(array, const_index(n_at + off), row, live, n_at + off) for array, off in offsets],
+                        n_upper_of(n_b), k_b == 0, k_b == last_k, k_pairs[k_b][3])
         close()
         if k_b == last_k and b_hi % inputs == 0:
             close_pair(ip, n_b)
@@ -871,12 +870,12 @@ def _build_pair(u, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, targe
                 with at:
                     tile, upper, p_dual = target(pop.back)
                     row = row_of(mv, v_lo, pop.row)
-                    for array, m_off, live in _halves(u, pop.row + v - v_lo):
-                        _build_pops(u, tile, _plus(row, m_off), upper, pop.first, pop.last, live,
-                                    tile_at(pop.back)[0], pop.dual, array)
-                    for array, off in _n_offsets(u, p_dual) if not u.half else ():
-                        _build_pops(u, _plus(tile, off), row, upper, pop.first, pop.last,
-                                    u.rows_of(pop.row + v - v_lo), tile_at(pop.back)[0] + off, pop.dual, array)
+                    n_at, live = tile_at(pop.back)[0], u.rows_of(pop.row + v - v_lo)
+                    _build_pops(u, [(array, tile, _plus(row, m_off), rows, n_at)
+                                    for array, m_off, rows in _halves(u, pop.row + v - v_lo)] if u.half else
+                                [(array, _plus(tile, off), row, live, n_at + off)
+                                 for array, off in _n_offsets(u, p_dual)],
+                                upper, pop.first, pop.last, pop.dual)
             with at:
                 for k, _, upper, rows in feeds if u.half else ():
                     for array, m_off, live in _halves(u, v):
@@ -1342,19 +1341,19 @@ def _build_input(u, k_tile, m_idx, k_upper, k_rows, latch, m_rows, arrays=(0,)):
             _on(MxuMatmulOp(lower, u.rvl, fmt, bool(latch) and not i), array)
 
 
-def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False, array=0):
-    """One vmatmul's rows of `array`, `u.words` f32 (of an int8 dot, int32) at a time (the lower N tile, then
-    the upper at R 2 when the pair has one: else its weights held no upper columns, so its vmatmul left none),
-    added into C, the epilogue at the last; rows past `m_rows` are dropped. `dual`: arrays 0 and 1 hold the two K
-    pairs' sums, which an int32 vpop adds as it takes them (vpop.add) and singles are popped from each and added
-    (the v6e's vpop.f32 of each, vadd.f32)."""
+def _build_pops(u, parts, n_upper, first, last, dual=False):
+    """The rows of one vmatmul of each array in `parts` [(array, N tile, input, rows, its N tile's number)], `u.words`
+    f32 (of an int8 dot, int32) at a time (the lower N tile, then the upper at R 2 when the pair has one: else its
+    weights held no upper columns, so its vmatmul left none), the arrays in turn, as the v6e pops them, for each takes
+    its own cycles to give a pop; added into C, the epilogue at the last; rows past a part's are dropped. `dual`: arrays
+    0 and 1 hold the two K pairs' sums, which an int32 vpop adds as it takes them (vpop.add) and singles are popped from
+    each and added (the v6e's vpop.f32 of each, vadd.f32)."""
     from mlir.dialects import arith, vector
     int32 = u.fmt == FORMAT_INT8
-    sums = {}
-    for row in range(0, u.rows, u.words):
-        live = max(0, min(u.words, m_rows - row))
-        for upper in (False, True)[:u.regs if n_upper else 1]:
-            fmt = FORMAT_INT8 if int32 else POP_SINGLES
+    fmt, sums = FORMAT_INT8 if int32 else POP_SINGLES, {}
+    for row, upper in itertools.product(range(0, u.rows, u.words), (False, True)[:u.regs if n_upper else 1]):
+        for array, n_tile, m_idx, m_rows, n_at in parts:
+            live = max(0, min(u.words, m_rows - row))
             got = bitcast(_on(MxuPopOp(u.word, u.rvl, upper, fmt), array, dual and int32).result, u.acc)
             if dual and not int32:
                 more = bitcast(_on(MxuPopOp(u.word, u.rvl, upper, fmt), 1).result, u.acc)
@@ -1374,8 +1373,9 @@ def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False
             if not (last and not u.c_read_after):
                 transfer_write(total, u.c, at, True)
             if last and u.body is not None:
-                sums.setdefault(upper, []).append(total)
+                sums.setdefault((array, upper), []).append(total)
                 if row + u.words >= m_rows:
-                    u.body.build(sums[upper], u.open[n_at + upper], m_rows,
-                                 lambda k, each, step, base: _at(n_tile, upper, step // each, m_idx, u.rows // each, k, base),
+                    u.body.build(sums[array, upper], u.open[n_at + upper], m_rows,
+                                 lambda k, each, step, base: _at(n_tile, upper, step // each, m_idx, u.rows // each, k,
+                                                                 base),
                                  lambda: arith.MulIOp(m_idx, const_index(u.rows)).result)
