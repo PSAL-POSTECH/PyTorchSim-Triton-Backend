@@ -606,11 +606,17 @@ def _rows_a_cycle(cp, regs, fmt):
 _Link = namedtuple("_Link", "a a_ext b")
 
 
-def _padded_view_of(v):
-    """The pytorchsim.padded_view the dot operand `v` is, through its reshapes, or None."""
+def _unreshaped(v):
+    """The op that defines the dot operand `v`, or what it is a reshape of; None where a block argument does."""
     o = producer(v)
     while o is not None and o.name in ("memref.collapse_shape", "memref.expand_shape"):
         o = producer(o.operands[0])
+    return o
+
+
+def _padded_view_of(v):
+    """The pytorchsim.padded_view the dot operand `v` is, through its reshapes, or None."""
+    o = _unreshaped(v)
     return o if o is not None and o.name == PaddedViewOp.OPERATION_NAME else None
 
 

@@ -15,7 +15,7 @@ from ....support.buffer_users import buffer_root
 from ....support.ir_utils import elem_bits, elem_bytes, funcs, int_array, strides_and_offset, walk
 from ....support.passes import pass_name
 from .lower_dot import (
-    UNITS_KEY, _chains, _erase_views, _operand, _padded_view_of, _rows_a_cycle, _transposed_weights)
+    UNITS_KEY, _chains, _erase_views, _operand, _padded_view_of, _rows_a_cycle, _transposed_weights, _unreshaped)
 from .pipeline_loops import get_scratchpad_usage
 from .xlu import permute_rate
 
@@ -36,15 +36,18 @@ def run(module, *, subtarget, grid=(), **_opts):
 def _merge(func, chain, subtarget):
     """The dots of `chain` as many side by side as the units are done with soonest (_count_side_by_side), where their
     operands are rows of one buffer each, the inputs' walked alike, and the weights' follow each other."""
+    from mlir.ir import MemRefType
     K, count = mm.get_mnk(chain[0])[2], len(chain)
     if count < 2 or _transposed_weights(chain[0]):
         return
     inputs, weights = [_inputs_of(o.operands[0]) for o in chain], [_rows_of(o.operands[1]) for o in chain]
     if None in inputs + weights or _walk_of(inputs) is None or \
-            len({buffer_root(x.buffer) for x in inputs}) > 1 or \
-            any(buffer_root(b.buffer) != buffer_root(a.buffer) or b.pitch != a.pitch or b.first != a.first + K
-                for a, b in zip(weights, weights[1:])):
+            len({(buffer_root(x.buffer), x.base) for x in inputs}) > 1 or \
+            any((buffer_root(b.buffer), b.base, b.pitch, b.first) !=
+                (buffer_root(a.buffer), a.base, a.pitch, a.first + K) for a, b in zip(weights, weights[1:])):
         return
+    widest = max((x.buffer for x in inputs), key=lambda v: MemRefType(v.type).shape[1])
+    inputs = [x._replace(buffer=widest) for x in inputs]
     side = _count_side_by_side(chain, _count_copies(func, inputs[0].buffer, subtarget), subtarget)
     if side < 2:
         return
@@ -87,23 +90,29 @@ def _count_side_by_side(chain, copies, subtarget):
     return min(range(1, min(lanes // K, copies + 1) + 1), key=cycles)
 
 
-# Where a dot operand's rows are: the buffer, its row that is their first, and its rows from one lane round to the next.
-_Rows = namedtuple("_Rows", "buffer first pitch")
+# Where a dot operand's rows are: the buffer, or a view of it from the row `base` on, an index value known only at run
+# time (else None); the row of that which is their first; and its rows from one lane round to the next.
+_Rows = namedtuple("_Rows", "buffer base first pitch")
 
 
 def _rows_of(v):
     """The _Rows of the dot operand `v`; None where they are no run of its buffer's, or where they are is not known."""
     from mlir.ir import ShapedType
-    so = strides_and_offset(v)
-    if so is None or ShapedType.get_dynamic_stride_or_offset() in (*so[0], so[1]) or so[0][1] != 1:
+    so, dynamic = strides_and_offset(v), ShapedType.get_dynamic_stride_or_offset()
+    if so is None or dynamic in so[0] or so[0][1] != 1:
         return None
-    return _Rows(view_root(v), so[1], so[0][0])
+    if so[1] != dynamic:
+        return _Rows(view_root(v), None, so[1], so[0][0])
+    cast = _unreshaped(v)
+    if cast is None or cast.name != "memref.reinterpret_cast" or len(cast.operands) != 2:
+        return None
+    return _Rows(v, cast.operands[1], 0, so[0][0])
 
 
-# The rows a dot reads as its inputs, as a padded_view states them: of `buffer` from its row `start` on, walked by axes
-# of `sizes` in steps of `strides`, those within `bounds`, all in its rows [`low`, `high`). `sizes` is () where the rows
-# follow each other and every one is the buffer's.
-_Inputs = namedtuple("_Inputs", "buffer start sizes strides bounds low high")
+# The rows a dot reads as its inputs, as a padded_view states them: of `buffer` (_Rows, with its `base`) from its row
+# `start` on, walked by axes of `sizes` in steps of `strides`, those within `bounds`, all in its rows [`low`, `high`).
+# `sizes` is () where the rows follow each other and every one is the buffer's.
+_Inputs = namedtuple("_Inputs", "buffer base start sizes strides bounds low high")
 
 
 def _inputs_of(v):
@@ -125,7 +134,7 @@ def _inputs_of(v):
     shape = MemRefType(at.buffer.type).shape
     if len(shape) != 2 or high > shape[1]:
         return None
-    return _Inputs(at.buffer, start, sizes, strides, bounds, low, high)
+    return _Inputs(at.buffer, at.base, start, sizes, strides, bounds, low, high)
 
 
 def _walk_of(inputs):
@@ -143,17 +152,15 @@ def _build_copy(func, dot, read, lane, K, subtarget):
     """(A copy, made ahead of `dot`, of the registers of the inputs' buffer that hold the rows of `read` (_Inputs), its
     first `K` lanes moved to those from `lane` on; the row of the buffer its first is)."""
     from mlir.dialects import memref
-    from mlir.ir import InsertionPoint, MemRefType, StridedLayoutAttr
+    from mlir.ir import InsertionPoint, MemRefType
     buffer = read[0].buffer
     ty = MemRefType(buffer.type)
     rows, step = ty.shape[1], subtarget.vlen_bits // elem_bits(ty.element_type)
     first = min(x.low for x in read) // step * step
     count = min(rows, -(-max(x.high for x in read) // step) * step) - first
     copy = build_a_scratchpad_alloc(func, [lane + K, count], ty.element_type)
-    layout = StridedLayoutAttr.get(first, [rows, 1])
     with InsertionPoint(dot), dot.location:
-        source = memref.ReinterpretCastOp(MemRefType.get([K, count], ty.element_type, layout, ty.memory_space), buffer,
-                                          [], [], [], [first], [K, count], [rows, 1]).result
+        source = memref.subview(buffer, [0, first], [K, count], [1, 1])
         ConvertLayoutOp(None, source, copy, [0, 1], [0, 1], static_offsets=[lane, 0], static_sizes=[K, count],
                         static_strides=[1, 1], into_window=True)
     return copy, first
