@@ -142,6 +142,7 @@ PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_shared_staging.py 0.25
 PASS  tests/cases/mechanism/tile/tile_gemm_k_loop_masked_n.py        0.0078125
 PASS  tests/cases/mechanism/tile/tile_gemm_one_panel_on_two_arrays.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_row_xor_at_pop.py         0
+PASS  tests/cases/mechanism/tile/tile_gemm_scratchpad_rows_in_tiles.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_scratchpad_rows_past_by_k_steps.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_scratchpad_rows_read_again.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_scratchpad_times_a_row.py 0
@@ -164,6 +165,7 @@ PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_half_rows_swapped.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_half_rows_swapped_by_programs.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_heads_side_by_side.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_loaded_by_dma.py 0
+PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_loaded_in_pieces.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_off_lane_0.py refused by design -- a tile that starts in lane 64 of a scratchpad argument is no view of its slot
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_pieces_joined.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_read_by_scalars.py 0
@@ -178,9 +180,11 @@ PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_reshaped_in_a_loop.py 
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_scalar.py  0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_spaced_rows_of_a_part.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_stored_off_lane_0.py 0
+PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_stored_over_a_line.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_transposed_into_itself.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_turned.py  0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_window_of_three.py 0
+PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_windows_side_by_side.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_arguments_move_no_dma.py 0
 PASS  tests/cases/mechanism/tile/tile_spad_over_budget.py            blocked on the subtarget -- three 262144-byte/lane tiles against a double-buffer budget of half the scratchp
 PASS  tests/cases/mechanism/tile/tile_transpose_longer_than_the_machine.py 0.000508342
@@ -376,6 +380,7 @@ PASS  tests/passes/op_verifier_cases.py                              pass cases
 PASS  tests/passes/order_allocated_cases.py                          pass cases
 PASS  tests/passes/order_check_cases.py                              pass cases
 PASS  tests/passes/pass_gate_cases.py                                pass cases
+PASS  tests/passes/peel_partial_iterations_cases.py                  pass cases
 PASS  tests/passes/pytorchsim_alias_cases.py                         pass cases
 PASS  tests/passes/pytorchsim_memory_effects_cases.py                pass cases
 PASS  tests/passes/reduce_nest_cases.py                              pass cases

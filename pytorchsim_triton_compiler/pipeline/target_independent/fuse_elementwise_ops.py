@@ -8,8 +8,8 @@ import math
 from ...support.bank_layout import is_uniform_shape, lane_rounds
 from ...support.ir_utils import (
     DOT_OP, FUSED_DOT_OP, attrs_of, clone_ops, elem_bytes, elementwise_generic, funcs, indexing_maps, int_array,
-    is_held_row, iterator_types, name_of, op_of, parallel_iterator, rank_of, reassoc_groups, set_indexing_maps, walk,
-    zero_of)
+    is_held_row, iterator_types, name_of, op_of, parallel_iterator, peel_last_iteration, rank_of, reassoc_groups,
+    set_indexing_maps, walk, zero_of)
 from ...support.math_ops import EXTREMES, FUNCTIONS
 
 FENCE = "pytorchsim.fusion_fence"
@@ -104,7 +104,7 @@ def fuse_consumers_into_dots(func):
     the dot too: its tile takes the place of the dot's result, which is then not stored."""
     for loop in [o for o in walk(func) if name_of(o) == "scf.for"]:
         if any(_is_fusible_into_dot(op_of(u.owner), dot, r) for dot, r in get_accumulating_dots(loop) for u in r.uses):
-            _peel_last_iteration(loop)
+            peel_last_iteration(loop)
     for dot in [o for o in walk(func) if name_of(o) == DOT_OP and rank_of(o.results[0]) == 2]:
         ops = [o.operation for o in dot.block.operations]
         following = ops[ops.index(dot) + 1:]
@@ -142,30 +142,6 @@ def get_accumulating_dots(loop):
 
 def _get_terminator(block):
     return [o.operation for o in block.operations][-1]
-
-
-def _peel_last_iteration(loop):
-    """The last iteration of `loop`, of constant bounds, as ops after it."""
-    from mlir.dialects import arith
-    from mlir.ir import InsertionPoint, IntegerAttr
-    from ...support.ir_utils import clone_ops, loop_bounds, trip_count
-    trips, block = trip_count(loop), loop.regions[0].blocks[0]
-    if not trips:
-        return
-    lower, _, step = loop_bounds(loop)
-    ops, results = [o.operation for o in block.operations], list(loop.results)
-    following = [o.operation for o in loop.block.operations]
-    ip = InsertionPoint(following[following.index(loop) + 1])
-    uses = [(op_of(u.owner), u.operand_number, k) for k, r in enumerate(results) for u in r.uses]
-    ty = loop.operands[0].type
-    with ip, loop.location:
-        last = arith.ConstantOp(ty, IntegerAttr.get(ty, lower + (trips - 1) * step)).result
-    values = dict(zip(block.arguments, [last, *results]))
-    clone_ops(ops[:-1], values, ip)
-    for owner, n, k in uses:
-        owner.operands[n] = values.get(ops[-1].operands[k], ops[-1].operands[k])
-    with InsertionPoint(loop), loop.location:
-        loop.operands[1] = arith.ConstantOp(ty, IntegerAttr.get(ty, lower + (trips - 1) * step)).result
 
 
 def _is_fusible_into_dot(consumer, dot, result):
@@ -932,8 +908,8 @@ def _fuse_consumers_into_producers(func, subtarget):
 
 def _get_fusion_dependencies(g):
     """The ops whose change can turn a failed fusion of `g` into a possible one: `g`, the users of its results and
-    the bodies of the generics and reduces among them. They are compared by hash while they live."""
-    return [g] + [x for r in g.results for x in _get_users(r)]
+    inputs, and the bodies of the generics and reduces among them. They are compared by hash while they live."""
+    return [g] + [x for v in list(g.results) + list(g.operands)[:-len(g.results)] for x in _get_users(v)]
 
 
 def _get_users(v):
@@ -1046,14 +1022,14 @@ def _generic(ins, outs, maps, iters, loc):
 
 
 def _fuse_elementwise_consumer(g, subtarget):
-    """Fuses into the producer `g` an elementwise consumer `e` over the same iteration space whose other operands
-    dominate `g`. Not fused: a conditionally executed `e`, a contiguous access with a row-wise one (unless `e` is a
-    cast), and outputs that together exceed the scratchpad."""
+    """Fuses into `g` an elementwise op `e` over the same iteration space, a consumer or a sibling of `g`, whose
+    operands other than `g`'s results dominate `g`. Not fused: a conditionally executed `e`, a contiguous access with a
+    row-wise one (unless `e` is a cast), and outputs that together exceed the scratchpad."""
     from mlir.dialects import linalg
     from mlir.ir import AffineMap, AffineMapAttr, ArrayAttr, InsertionPoint
     rank = rank_of(g.results[0])
-    for j, r in enumerate(g.results):
-        for e in dict.fromkeys(op_of(u.owner) for u in r.uses):
+    for ops in ([op_of(u.owner) for r in g.results for u in r.uses], _get_siblings(g)):
+        for e in dict.fromkeys(ops):
             if not _is_elementwise_producer(e) or rank_of(e.results[0]) != rank or _is_conditionally_executed(e, g):
                 continue
             e_in = len(e.operands) - len(e.results)
@@ -1108,6 +1084,25 @@ def _fuse_elementwise_consumer(g, subtarget):
                 g.erase()
                 return True
     return False
+
+
+def _get_siblings(g):
+    """The ops after `g` in its block that read an input of `g` through the same indexing map and whose results have the
+    shape of `g`'s; none where either reads a dot's product, which the dot takes as its epilogue."""
+    from mlir.ir import ShapedType
+    if _reads_a_product(g):
+        return []
+    maps, shape = indexing_maps(g), ShapedType(g.results[0].type).shape
+    return [op_of(u.owner) for x, m in zip(list(g.operands)[:-len(g.results)], maps) for u in x.uses
+            if name_of(op_of(u.owner)) == "linalg.generic" and _dominates(g.results[0], op_of(u.owner))
+            and indexing_maps(op_of(u.owner))[u.operand_number] == m
+            and ShapedType(op_of(u.owner).results[0].type).shape == shape and not _reads_a_product(op_of(u.owner))]
+
+
+def _reads_a_product(op):
+    """Whether an operand of `op` is a dot's result, or that of a loop that accumulates a dot's."""
+    producers = [producer_op(v) for v in op.operands]
+    return any(name_of(p) == DOT_OP or name_of(p) == "scf.for" and get_accumulating_dots(p) for p in producers)
 
 
 def _is_conditionally_executed(op, before):

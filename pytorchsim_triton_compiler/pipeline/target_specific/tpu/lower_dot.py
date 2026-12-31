@@ -20,7 +20,8 @@ from .legalize_float_types import FP8_OPERAND_ATTRS  # noqa: E402
 from .pytorchsim_tpu import (  # noqa: E402
     MxuMatmulOp, MxuPopOp, MxuPrepMskOp, MxuPrepOp, MxuPushOp,
     MxuPushXposeOp)
-from ....support.bank_layout import allocate_in, bank_layout, bank_view, is_a_scratchpad_alloc  # noqa: E402
+from ....support.bank_layout import (  # noqa: E402
+    allocate_in, bank_layout, bank_strides, bank_view, is_a_scratchpad_alloc, lane_round_view)
 from ....support.ir_utils import (  # noqa: E402
     FUSED_DOT_OP, array_kind, build_trip_loop, const_index, elem_bits, transfer_read, transfer_write, zero_of)
 from ....support.vcix import bitcast, i64 as a64  # noqa: E402
@@ -453,18 +454,18 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, singles=False, zeroe
     # The last K tile computed is short only when it is K's own last tile.
     k_rows = _tail(K, lanes) if k_live == k_tiles else lanes
     u = _Unit(lanes=lanes, regs=regs, words=words, rows=rows, pack=pack, fmt=fmt, M=M, K=K, N=N, bt=bt,
-              k_step=(N if bt else lanes) // pack_b, word=word_ty,
+              k_step=(bank_strides(B)[0] if bt else lanes) // pack_b, word=word_ty,
               acc=ir.VectorType.get([words], acc_elt), inputs=inputs,
               last_rows=_tail(M, rows), k_rows=k_rows, live=None, batch=_batch_of(op, M, K, pack),
               a_base=None, b_base=None, c_base=None, k_bound=None)
     u.singles = singles and isinstance(elt, ir.F32Type)
-    u.a_ext, u.b_ext, u.c_ext = (u.batch * M // pack, u.batch * K // pack_b, u.batch * M)
+    u.a_ext, u.b_ext, u.c_ext = bank_strides(A)[0] // pack, bank_strides(B)[0] // pack_b, u.batch * M
     ip = ir.InsertionPoint(op)
     with ip:
         u.rvl = arith.ConstantOp(ir.IntegerType.get_signless(64), a64(words)).result
         u.zero = arith.ConstantOp(word_ty, ir.DenseElementsAttr.get_splat(
             word_ty, ir.IntegerAttr.get(i32, 0))).result
-        u.a, u.b, u.c = (bank_view(x, lanes) for x in (A, B, C))
+        u.a, u.b, u.c = lane_round_view(A, lanes), lane_round_view(B, lanes), bank_view(C, lanes)
         u.a, u.b = (x if isinstance(e, ir.F32Type) else lib_pack.pack(x, op)
                     for x, e in ((u.a, elt), (u.b, b_elt)))
         u.word_pad = zero_of(i32)
@@ -1351,5 +1352,5 @@ def _build_pops(u, n_tile, m_idx, n_upper, first, last, m_rows, n_at, dual=False
                 sums.setdefault(upper, []).append(total)
                 if row + u.words >= m_rows:
                     u.body.build(sums[upper], u.open[n_at + upper], m_rows,
-                                 lambda k, each: _at(n_tile, upper, u.c_ext // each, m_idx, u.rows // each, k),
+                                 lambda k, each, pitch: _at(n_tile, upper, pitch // each, m_idx, u.rows // each, k),
                                  lambda: arith.MulIOp(m_idx, const_index(u.rows)).result)

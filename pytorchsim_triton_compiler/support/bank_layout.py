@@ -115,6 +115,31 @@ def bank_offset(value):
         v = view_source(o)
 
 
+def lane_round_pitch(ty):
+    """The rows in a lane from one lane round of the two-axis memref type `ty` to the next, where the rows of each are
+    one run of whole 32-bit words from a place known at compile time: how a dot walks a tile. None for any other."""
+    from mlir.ir import MemRefType, ShapedType
+    from .ir_utils import elem_bits
+    mt = MemRefType(ty)
+    so, a_word = strides_and_offset(mt), max(1, 32 // elem_bits(mt.element_type))
+    if len(mt.shape) != 2 or so is None or ShapedType.get_dynamic_stride_or_offset() in (*so[0], so[1]):
+        return None
+    pitch, step = so[0]
+    return pitch if step == 1 and pitch % a_word == 0 and so[1] % a_word == 0 else None
+
+
+def lane_round_view(v, lanes):
+    """The bank a lane has of `v`, from where `v` starts to the end of its last lane round, which start a
+    lane_round_pitch apart: bank_view where they are one run."""
+    from mlir.ir import MemRefType
+    shape = list(MemRefType(v.type).shape)
+    pitch = lane_round_pitch(v.type) if len(shape) == 2 else None
+    if pitch in (None, shape[-1]):
+        return bank_view(v, lanes)
+    depth = (lane_rounds(shape[0], lanes) - 1) * pitch + shape[1]
+    return bank_cast(v, bank_offset(v), [1, depth], [depth, 1])
+
+
 def bank_cast(value, offset, shape, strides):
     """`value` retyped to `(offset, shape, strides)` by a pytorchsim.bank_view, made ONCE
     beside a scratchpad alloc or a buffer the whole function can see; the result type is all the view states."""
