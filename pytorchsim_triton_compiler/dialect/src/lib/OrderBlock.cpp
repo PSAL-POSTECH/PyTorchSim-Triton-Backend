@@ -692,13 +692,16 @@ Graph buildGraph(const BlockModel &m, const BlockSettings &st, const std::vector
       if (from.async && completed.has(p)) {
         latency = from.asyncLatency;
       } else {
-        latency = read.has(p) ? toResult[p] : o.producer == p || sameUnit ? 0 : st.orderEdgeLatency;
-        if (o.producer == p)
+        latency = read.has(p) ? toResult[p] : o.takesFrom(p) || sameUnit ? 0 : st.orderEdgeLatency;
+        if (o.takesFrom(p))
           latency = std::max(latency, from.pushDelay);
         int alone = latency;
         for (const Hold &h : from.holds)
           if (std::any_of(o.room.begin(), o.room.end(), [&](const Room &r) { return r.rate == h.rate; })) {
-            latency = std::max(latency, (int)std::floor(h.amount / h.capacity + kEps));
+            int wait = std::floor(h.amount / h.capacity + kEps);
+            latency = std::max(latency, wait);
+            if (h.rate != o.queue)
+              alone = std::max(alone, wait);
             unported = alone;
           }
       }
@@ -710,13 +713,14 @@ Graph buildGraph(const BlockModel &m, const BlockSettings &st, const std::vector
       e.unported = unported;
       if (read.has(p))
         e.reads = true;
-      else if (from.kind == OpKind::Access && o.kind == OpKind::Access && o.producer != p && !sameUnit)
+      else if (from.kind == OpKind::Access && o.kind == OpKind::Access && !o.takesFrom(p) && !sameUnit)
         e.memory = true;
     };
     for (int p : o.preds)
       behind(p);
-    if (g.node[i] && o.producer >= 0 && !std::binary_search(o.preds.begin(), o.preds.end(), o.producer))
-      behind(o.producer);
+    for (int p : o.producers)
+      if (g.node[i] && !std::binary_search(o.preds.begin(), o.preds.end(), p))
+        behind(p);
   }
   g.capacityEdges = addCapacityEdges(m, g);
   for (auto [p, i] : extra) {
@@ -901,7 +905,7 @@ class Ordering {
         bool late = ops[p].vector || ops[p].mask || (e.memory && producesRegister(p));
         e2 = std::max(e2, (late ? longest - len0[p] : est2[p]) + e.latency);
         // IsOperandOf [Q 15]: any operand, or a push and the pop of its result
-        if (crit[p] && (e.reads || o.producer == p || (o.load && ops[p].store))) {
+        if (crit[p] && (e.reads || o.takesFrom(p) || (o.load && ops[p].store))) {
           now = std::max(now, ln[p] - e.latency);
           cx = true;
         }
@@ -1212,7 +1216,7 @@ Ops Ordering::stage2(const Ops &order, int sid, Calendar &calendar) {
       if (seg[p] != sid)
         continue;
       int at = cycleOf(p);
-      if (F[p] >= 0 && (e.unported >= 0 || ops[x].producer == p || beside[p]))
+      if (F[p] >= 0 && (e.unported >= 0 || ops[x].takesFrom(p) || beside[p]))
         at = F[p];
       if (q && e.unported >= 0) {
         te = std::max(te, at + latency);
@@ -1245,7 +1249,7 @@ Ops Ordering::stage2(const Ops &order, int sid, Calendar &calendar) {
         int lo = 0;
         for (const Edge &e : g.in[x])
           if (seg[e.op] == sid)
-            lo = std::max(lo, cycleOf(e.op) + (ops[x].producer == e.op ? 0 : e.latency));
+            lo = std::max(lo, cycleOf(e.op) + (ops[x].takesFrom(e.op) ? 0 : e.latency));
         b = calendar.findWaiting(need[k], lo, t);
       }
       if (b >= 0) {
@@ -1877,7 +1881,7 @@ int Ordering::issueCycles(const Ops &order, size_t *moved, bool *covered) const 
       int p = e.op, latency = e.latency;
       if (cycle[p] < 0)
         continue;
-      int c = taken[p] >= 0 && (e.unported >= 0 || ops[x].producer == p) ? taken[p] : cycle[p];
+      int c = taken[p] >= 0 && (e.unported >= 0 || ops[x].takesFrom(p)) ? taken[p] : cycle[p];
       if (ops[x].ahead && e.unported >= 0) {
         port = std::max(port, c + latency);
         latency = e.unported;
@@ -1921,7 +1925,7 @@ int Ordering::issueCycles(const Ops &order, size_t *moved, bool *covered) const 
     }
     cycle[x] = now;
     for (const To &s : g.out[x])
-      if (ops[s.op].producer == x)
+      if (ops[s.op].takesFrom(x))
         done = std::max(done, (taken[x] >= 0 ? taken[x] : now) + s.latency);
     now += (r.any ? r.span : 1) - 1;
   }
@@ -2034,7 +2038,7 @@ OrderCheck checkOrder(const BlockModel &m, const std::vector<int> &order) {
   for (int i = 0; i < n; ++i) {
     for (int p : m.ops[i].preds)
       backwards += pos[p] > pos[i];
-    ahead += m.ops[i].producer >= 0 && pos[m.ops[i].producer] > pos[i];
+    ahead += std::any_of(m.ops[i].producers.begin(), m.ops[i].producers.end(), [&](int p) { return pos[p] > pos[i]; });
     for (int cell : m.ops[i].cells)
       cells = std::max(cells, cell + 1);
   }
