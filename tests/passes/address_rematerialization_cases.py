@@ -76,11 +76,45 @@ def every_byte_is_reached_from_a_base():
             and not any(re.search(r"%[1-8]\b", i) for i in out))
 
 
+def an_offset_only_the_run_knows_is_a_base():
+    """Breaks if an access's constant stays in the offset it was added to, or a base is made for each: every access then
+    adds two registers, which no instruction of the machine's does with it."""
+    load = "renamable $v8 = VL1RE16_V %{} :: (load (<vscale x 1 x s64>) from %ir.p, align 2, addrspace 1)"
+    bytes_ = (32, 64, 4096 + 32)
+    [out] = _rewritten(["%1:gpr = XOR $x12, $x13", "%2:gpr = XOR $x11, $x13", "%9:gpr = LUI 1",
+                        "%3:gpr = ADDI %2, 32", "%4:gpr = ADDI %2, 64", "%8:gpr = ADD %3, %9", "%5:gpr = ADD %1, %3",
+                        "%6:gpr = ADD %1, %4", "%7:gpr = ADD %1, %8", *map(load.format, (5, 6, 7))])
+    value, got = {"%1": (1, 0, 0), "%2": (0, 1, 0)}, []
+    for i in out:
+        if m := re.match(r"(%\d+):gpr\w* = LUI (\d+)$", i):
+            value[m[1]] = (0, 0, int(m[2]) << 12)
+        elif m := re.match(r"(%\d+):gpr\w* = ADDI (%\d+), (-?\d+)$", i):
+            value[m[1]] = (*value[m[2]][:2], value[m[2]][2] + int(m[3]))
+        elif m := re.match(r"(%\d+):gpr\w* = ADD (%\d+), (%\d+)$", i):
+            value[m[1]] = tuple(a + b for a, b in zip(value[m[2]], value[m[3]]))
+        elif m := re.search(r"VL1RE16_V (%\d+)", i):
+            got.append(value[m[1]])
+    return got == [(1, 1, byte) for byte in bytes_] and sum(" = ADD " in i for i in out) == 2
+
+
 def a_register_written_twice_is_no_address():
     """Breaks if what a loop steps is taken for the address it starts at."""
     loop = [_store("%5"), "%5:gprnox0 = ADDI %5, 64", "BNE %5, $x10, %bb.2"]
     before, out = _rewritten([*_global("%1", "@a"), "%5:gprnox0 = ADDI %1, 0"], loop)
     return out == loop and len(before) == 3
+
+
+def an_address_of_a_carried_pointer_is_made_up_to_its_next_write():
+    """Breaks if the address of a pointer a loop carries keeps its register to its last reader, or if it is made of what
+    the loop has put there since."""
+    load = "renamable $v8 = VL1RE16_V %{} :: (load (<vscale x 1 x s64>) from %ir.p, align 2, addrspace 1)"
+    loop = ["%6:gpr = nuw ADDI %5, 64", load.format(6), *_work(40), load.format(6), "%5:gpr = COPY $x13",
+            load.format(6), "BNE %5, $x10, %bb.2"]
+    _, out = _rewritten(["%5:gpr = COPY $x11"], loop)
+    turn = out.index("%5:gpr = COPY $x13")
+    read = [re.search(r"VL1RE16_V (%\d+)", i)[1] for i in out if "VL1RE16_V" in i]
+    made = [k for k, i in enumerate(out) if re.match(r"%\d+:gpr\w* = (nuw )?ADDI %5, 64$", i)]
+    return len(set(read)) == 3 and read[2] == "%6" and len(made) == 3 and made[-1] < turn
 
 
 def an_argument_is_no_address():
