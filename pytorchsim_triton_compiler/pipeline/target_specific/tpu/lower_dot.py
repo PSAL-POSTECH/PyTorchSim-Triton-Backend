@@ -518,7 +518,7 @@ def _prepare(op, lanes, vlen, queue, facts, regs, arrays=1, singles=False, zeroe
             and (u.a_rows or sum(part[1] for part in n_parts) == 1) and not n_parts[0][4] and not k_parts[0][4]):
         u.half = -(-inputs // 2)
     elif arrays > 1:
-        plain = [p + (False,) for p in _pairs(k_live, u.k_rows, lanes, regs)]
+        plain = [p + (False, None) for p in _pairs(k_live, u.k_rows, lanes, regs)]
         panels = sum(p[1] for p in plain)
         if (len(n_parts) == 1 and n_parts[0][1] == 1 and not n_parts[0][4] and panels % 2
                 and -(-inputs // 2) >= regs * lanes // u.wt.rows and panels * -(-inputs // 2) < pairs_total * inputs):
@@ -592,8 +592,9 @@ def _lag(lanes, rows, queue, delay, shape, inputs, rate):
 
 
 # A pop before an input: the rows of input `row` of the N pair `back` before this one, `first` when
-# that is the first K pair of its N pair (C holds nothing yet), `last` when the last (the sum is done).
-_Pop = namedtuple("_Pop", "row back first last dual")
+# that is the first K pair of its N pair (C holds nothing yet), `last` when the last (the sum is done);
+# `side`: the one of a dual N pair the rows are of, None for all of it.
+_Pop = namedtuple("_Pop", "row back first last dual side")
 
 
 def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None):
@@ -624,12 +625,22 @@ def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None):
         return u.short(v)
 
     k_pairs = [(first + u.regs * (2 if dual else 1) * t, upper, rows, dual)
-               for first, pairs, upper, rows, dual in k_parts for t in range(pairs)]
+               for first, pairs, upper, rows, dual, _ in k_parts for t in range(pairs)]
+    sides = [part[5] for part in k_parts for _ in range(part[1])]
+
+    def n_of(i, side):
+        """(tiles past N pair `i`'s own, whether it has an upper one, whether it is dual) of its `side`."""
+        return (side or 0) * u.regs, n_upper_of(i), n_dual_of(i) and side is None
 
     def staged(i, q):
         """What K pair `q` of N pair `i` stages: its tiles, their rows, its format and which way B is laid."""
-        return (n_tile_of(i), n_upper_of(i), n_dual_of(i)) + k_pairs[q] + (u.fmt, u.K, bool(u.half), u.bt)
+        past, upper, dual = n_of(i, sides[q])
+        return (n_tile_of(i) + past, upper, dual) + k_pairs[q] + (u.fmt, u.K, bool(u.half), u.bt)
     reuse = held is not None and held == staged(0, 0)
+
+    def is_first(q):
+        """Whether K pair `q` is the first whose rows its columns of C take."""
+        return q == 0 or sides[q] is not None and q == sides.index(sides[q])
 
     def plan(i, q):
         """The inputs of K pair `q` of N pair `i` as segments (v_lo, v_hi, pop): before input v,
@@ -644,7 +655,8 @@ def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None):
                 b = p - lag
                 n_b, k_b = divmod(b // inputs, pt)
                 key = (i - n_b, k_b, short(v), short(b % inputs))
-                pop = _Pop(b % inputs, i - n_b, k_b == 0, k_b == last_k, k_pairs[k_b][3])
+                pop = _Pop(b % inputs, i - n_b, is_first(k_b),
+                           k_b == last_k, k_pairs[k_b][3], sides[k_b])
             if segments and segments[-1][2] == key:
                 segments[-1][1] = v + 1
             else:
@@ -660,9 +672,11 @@ def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None):
         """The panel staged under the inputs of K pair `q`, past its part's last pair: the
         stream's next, as (N tile, upper, N dual, K tile, upper, rows, K dual), or None at the dot's end."""
         if q + 1 < pt:
-            return (n_tile, n_upper, n_dual_of(n_index)) + k_pairs[q + 1]
+            past, upper, dual = n_of(n_index, sides[q + 1])
+            return (_plus(n_tile, past), upper, dual) + k_pairs[q + 1]
         if n_index + 1 < n_count:
-            return (n_tile_of(n_index + 1), n_upper_of(n_index + 1), n_dual_of(n_index + 1)) + k_pairs[0]
+            past, upper, dual = n_of(n_index + 1, sides[0])
+            return (n_tile_of(n_index + 1) + past, upper, dual) + k_pairs[0]
         return None
 
     def epilogue_at(i, q):
@@ -678,28 +692,32 @@ def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None):
             return not epilogue_at(i, q - 1)
         return n_index > 0 and not epilogue_at(i - 1, pt - 1)
 
-    def build_n(n_ip, i, n_tile, n_upper, n_index, step=None):
+    def build_n(n_ip, i, n_first, n_upper, n_index, step=None):
         """The K pairs of N pair `i`, numbered `n_index`. A loop of K pairs stages each next one; a part's
         last pair is emitted on its own, as what it stages is another part's, another N pair's or none.
-        With `step`, `n_tile` is the index value of a loop over N pairs `step` tiles apart (_n_runs), and
+        With `step`, `n_first` is the index value of a loop over N pairs `step` tiles apart (_n_runs), and
         a pop's tile and the panel staged ahead are reckoned from it."""
         from mlir.dialects import arith
 
-        def target(dn):
+        def target(pop):
+            past, upper, dual = n_of(n_index - pop.back, pop.side)
             if step is None:
-                return const_index(n_tile_of(n_index - dn)), n_upper_of(n_index - dn), n_dual_of(n_index - dn)
-            at = n_tile if not dn else arith.SubIOp(n_tile, const_index(dn * step)).result
-            return at, n_upper_of(n_index - dn), n_dual_of(n_index - dn)
+                return const_index(n_tile_of(n_index - pop.back) + past), upper, dual
+            at = n_first if not pop.back else arith.SubIOp(n_first, const_index(pop.back * step)).result
+            return _plus(at, past), upper, dual
 
-        def tile_at(dn):
-            """The N tile a pop `dn` pairs back is of, whether it has an upper one and whether it is dual."""
-            return n_tile_of(n_index - dn), n_upper_of(n_index - dn), n_dual_of(n_index - dn)
+        def tile_at(pop):
+            """The N tile `pop` is of, whether it has an upper one and whether it is dual."""
+            past, upper, dual = n_of(n_index - pop.back, pop.side)
+            return n_tile_of(n_index - pop.back) + past, upper, dual
 
         def finished(at, dn):
             close_pair(at, n_index - dn)
         before = 0
-        n_dual = n_dual_of(n_index)
-        for k_first, part_pairs, k_upper, k_rows, dual in k_parts:
+        for k_first, part_pairs, k_upper, k_rows, dual, side in k_parts:
+            past, _, n_dual = n_of(n_index, side)
+            with n_ip:
+                n_tile = _plus(n_first, past)
             kstep = u.regs * (2 if dual else 1)
             q = before
             end = before + part_pairs
@@ -723,10 +741,11 @@ def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None):
                         ahead = (n_tile, n_upper, n_dual, arith.AddIOp(k_tile, const_index(kstep)).result,
                                  k_upper, k_rows, dual)
                 else:
-                    ahead = ahead_of(q, n_tile, n_upper, n_index)
+                    with k_ip:
+                        ahead = ahead_of(q, n_first, n_upper, n_index)
                     if step is not None and ahead is not None and q + 1 >= pt:
                         with k_ip:
-                            ahead = (arith.AddIOp(n_tile, const_index(step)).result,) + ahead[1:]
+                            ahead = (_plus(n_first, step + n_of(n_index + 1, sides[0])[0]),) + ahead[1:]
                 _build_pair(u, k_ip, n_tile, n_upper, k_tile, k_upper, k_rows, pl, target,
                             tile_at, not kept and not staged_before, finished, ahead,
                             staged_before and not kept,
@@ -782,18 +801,20 @@ def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None):
         i = j
     for b_lo, b_hi, (g_b, is_short) in _plan_drain(total, lag, inputs, short):
         n_b, k_b = divmod(g_b, pt)
-        offsets = _n_offsets(u, n_dual_of(n_b))
+        past, _, n_dual = n_of(n_b, sides[k_b])
+        n_at, offsets = n_tile_of(n_b) + past, _n_offsets(u, n_dual)
+        first = is_first(k_b)
         if k_b == last_k:
             for _, off in offsets:
-                _open_rows(u, ip, n_tile_of(n_b) + off, n_upper_of(n_b))
+                _open_rows(u, ip, n_at + off, n_upper_of(n_b))
         d_ip, row, close = _pop_loop(ip, b_lo % inputs, b_hi - b_lo, u)
         with d_ip:
             for array, m_off, live in _halves(u, b_lo % inputs):
-                _build_pops(u, const_index(n_tile_of(n_b)), _plus(row, m_off), n_upper_of(n_b), k_b == 0,
-                            k_b == last_k, live, n_tile_of(n_b), k_pairs[k_b][3], array)
+                _build_pops(u, const_index(n_at), _plus(row, m_off), n_upper_of(n_b), first,
+                            k_b == last_k, live, n_at, k_pairs[k_b][3], array)
             for array, off in offsets if not u.half else ():
-                _build_pops(u, const_index(n_tile_of(n_b) + off), row, n_upper_of(n_b), k_b == 0,
-                            k_b == last_k, u.last_rows if is_short else u.rows, n_tile_of(n_b) + off,
+                _build_pops(u, const_index(n_at + off), row, n_upper_of(n_b), first,
+                            k_b == last_k, u.last_rows if is_short else u.rows, n_at + off,
                             k_pairs[k_b][3], array)
         close()
         if k_b == last_k and b_hi % inputs == 0:
@@ -819,8 +840,8 @@ def _build_pair(u, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, targe
                 n_dual=False):
     """A panel (unless `weights` is False, the unit holding it from the dot before or the pair
     before; with `staged_rest`, the pairs the pair before did not stage), then the pair's inputs
-    segment by segment behind their pops; `target(back)` is a pop's N tile, whether it has an
-    upper one and whether it is dual, `tile_at(back)` the same as numbers. The first input latches the panel it
+    segment by segment behind their pops; `target(pop)` is a pop's N tile, whether it has an
+    upper one and whether it is dual, `tile_at(pop)` the same as numbers. The first input latches the panel it
     or the pair before staged (one the unit holds active from the dot before is computed with as it is: a latch
     with no push since the last would take weights of no upper columns, tpu/mxu.hpp); a segment that ends a
     dot's N pair is followed by `finished(ip, back)`. `ahead`, the stream's next panel (_Staging's) or None,
@@ -859,7 +880,7 @@ def _build_pair(u, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, targe
                        for array, _, k, upper, rows in _panels(u, n_tile, k_tile, False, dual, k_upper, k_rows)])
     for v_lo, v_hi, pop in segments:
         if pop is not None and pop.last:
-            p_tile, p_upper, p_dual = tile_at(pop.back)
+            p_tile, p_upper, p_dual = tile_at(pop)
             for _, off in _n_offsets(u, p_dual):
                 _open_rows(u, ip, p_tile + off, p_upper, trip)
         ends = finished is not None and pop is not None and pop.last and pop.row + (v_hi - v_lo) == inputs
@@ -878,14 +899,14 @@ def _build_pair(u, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, targe
                 mv = v
             if pop is not None:
                 with at:
-                    tile, upper, p_dual = target(pop.back)
+                    tile, upper, p_dual = target(pop)
                     row = row_of(mv, v_lo, pop.row)
                     for array, m_off, live in _halves(u, pop.row + v - v_lo):
                         _build_pops(u, tile, _plus(row, m_off), upper, pop.first, pop.last, live,
-                                    tile_at(pop.back)[0], pop.dual, array)
+                                    tile_at(pop)[0], pop.dual, array)
                     for array, off in _n_offsets(u, p_dual) if not u.half else ():
                         _build_pops(u, _plus(tile, off), row, upper, pop.first, pop.last,
-                                    u.rows_of(pop.row + v - v_lo), tile_at(pop.back)[0] + off, pop.dual, array)
+                                    u.rows_of(pop.row + v - v_lo), tile_at(pop)[0] + off, pop.dual, array)
             with at:
                 for k, _, upper, rows in feeds if u.half else ():
                     for array, m_off, live in _halves(u, v):
@@ -1025,19 +1046,24 @@ def _split(parts, regs, lone=False):
 
 
 def _spread(n_pairs, k_pairs, regs, arrays):
-    """(N parts, K parts) as _split's: with two arrays the K pairs by twos, or the N pairs where array 0 is
-    then left fewer (N pair, K pair) panels; with one, none dual."""
+    """(N parts, K parts) as _split's, each K part with the N pair of a dual one it is for (None: all of it)."""
     def plain(parts):
         return [p + (False,) for p in parts]
 
     def trips(parts):
         return sum(p[1] for p in parts)
+
+    def whole(parts):
+        return [p + (None,) for p in parts]
     if arrays < 2:
-        return plain(n_pairs), plain(k_pairs)
+        return plain(n_pairs), whole(plain(k_pairs))
     by_n, by_k = _split(n_pairs, regs), _split(k_pairs, regs, lone=True)
-    if trips(by_n) * trips(k_pairs) < trips(n_pairs) * trips(by_k):
-        return by_n, plain(k_pairs)
-    return plain(n_pairs), by_k
+    if trips(by_n) * trips(k_pairs) >= trips(n_pairs) * trips(by_k):
+        return plain(n_pairs), whole(by_k)
+    twos, odd = ([p for p in by_k if bool(p[4]) == dual] for dual in (True, False))
+    if twos and odd and all(p[4] for p in by_n) and 2 * trips(twos) + trips(odd) <= trips(k_pairs):
+        return by_n, [p + (side,) for side in (0, 1) for p in twos] + whole(odd)
+    return by_n, whole(plain(k_pairs))
 
 
 def _plus(v, d):
