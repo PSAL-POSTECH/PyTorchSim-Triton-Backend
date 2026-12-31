@@ -84,6 +84,8 @@ def _lower(func, layouts, known):
         if reads_view:
             for s in stores:
                 s.tile = a.view if s.tile == a.tile else s.tile
+            if a.region()[1]:
+                _mask_the_readers(a)
             reshapes = _reshapes_of(a.tile, a.view.type) if a.view.type != a.tile.type else []
             _drop_buffer(a.tile, a.view)
             for o, ty in reshapes:
@@ -968,11 +970,13 @@ def _reads_a_view(a, stores, at):
     """Whether every op that reads the tile of load `a`, or a view of it, may read the slot instead: the load is the
     tile's one writer and whole, and in the slot's bounds, its readers follow it in its block, and none comes after a
     write of the slot but one that writes in place. Where the slot's view is of another type than the tile, only
-    reshapes stand between, and none before a dot or a gather of windows."""
+    reshapes stand between, and none before a dot or a gather of windows. A part of the tile, its readers mask."""
     box, masked, empty = a.region()
-    if not _is_alloc(a.tile) or box or masked or empty or not a.in_bounds({}):
+    if not _is_alloc(a.tile) or box or empty or not a.in_bounds({}):
         return False
     same = a.view.type == a.tile.type
+    if masked and not all(op_of(u.owner) == a.op or _may_mask(op_of(u.owner), u.operand_number) for u in a.tile.uses):
+        return False
     if not same and _reshapes_of(a.tile, a.view.type) is None:
         return False
     last, readers = at[a.op], []
@@ -1002,6 +1006,31 @@ def _reads_a_view(a, stores, at):
                 or last > at[wrote]:
             return False
     return True
+
+
+def _may_mask(op, k):
+    """Whether `op` is elementwise and has an index of its own for each axis of its operand `k`."""
+    maps, iters = indexing_maps(op), iterator_types(op)
+    return op.name == "linalg.generic" and all(t == parallel_iterator() for t in iters) and \
+        maps[k].is_projected_permutation
+
+
+def _mask_the_readers(a):
+    """The bounds of the tile of load `a`, a part of it, as a mask in the body of each op that reads it: the pad past
+    them."""
+    from mlir.dialects import arith
+    from mlir.ir import AffineDimExpr, InsertionPoint
+    with InsertionPoint(a.op):
+        pad = _pad_of(a)
+    for u in [u for u in a.tile.uses if op_of(u.owner) != a.op]:
+        op, k = op_of(u.owner), u.operand_number
+        block, dims = op.regions[0].blocks[0], [AffineDimExpr(e).position for e in indexing_maps(op)[k].results]
+        read, uses = block.arguments[k], [(op_of(x.owner), x.operand_number) for x in block.arguments[k].uses]
+        with InsertionPoint.at_block_begin(block), op.location:
+            keep = _build_mask([(dims[axis], low, high) for axis, low, high in a.region()[1]], {})
+            kept = arith.SelectOp(keep, read, pad).result
+        for user, n in uses:
+            user.operands[n] = kept
 
 
 def _is_operand_of_a_dot(a, use, op):
@@ -1256,14 +1285,31 @@ def _pad_of(a):
     return arith.BitcastOp(elem, bits).result if isinstance(elem, FloatType) else bits
 
 
+def _build_mask(masked, firsts):
+    """Whether each index of `masked` [(dim of the linalg op around, low, high)], counted from `firsts` {dim: int}, is
+    in [low, high); None where that is always."""
+    from mlir.dialects import arith
+    from mlir.ir import IndexType, IntegerAttr, IntegerType, Operation
+    keep = None
+    for axis, low, high in masked:
+        k = Operation.create("linalg.index", results=[IndexType.get()],
+                             attributes={"dim": IntegerAttr.get(IntegerType.get_signless(64), axis)}).results[0]
+        k = _add(k, firsts.get(axis, 0))
+        for pred, bound in ((arith.CmpIPredicate.sge, low), (arith.CmpIPredicate.slt, high)):
+            if pred == arith.CmpIPredicate.sge and const_int(bound) == 0:
+                continue
+            inside = arith.CmpIOp(pred, k, bound).result
+            keep = inside if keep is None else arith.AndIOp(keep, inside).result
+    return keep
+
+
 def _build_masked_copy(src, dst, masked, pad, firsts, repeated=()):
     """A linalg.generic that writes `src` into `dst` where every index of `masked` [(axis, low, high)], counted from
     `firsts` {axis: int}, is in [low, high), and elsewhere `pad`, or what `dst` held when that is None. `src` has one
     row of each axis of `repeated`."""
     from mlir.dialects import arith, linalg
     from mlir.ir import (
-        AffineExpr, AffineMap, AffineMapAttr, ArrayAttr, DenseI32ArrayAttr, IndexType, InsertionPoint, IntegerAttr,
-        IntegerType, MemRefType, Operation)
+        AffineExpr, AffineMap, AffineMapAttr, ArrayAttr, DenseI32ArrayAttr, InsertionPoint, MemRefType, Operation)
     t = MemRefType(src.type)
     rank = len(t.shape)
     ident = AffineMapAttr.get(AffineMap.get_identity(rank))
@@ -1276,15 +1322,6 @@ def _build_masked_copy(src, dst, masked, pad, firsts, repeated=()):
                     "operandSegmentSizes": DenseI32ArrayAttr.get([1, 1])}, regions=1)
     block = gen.regions[0].blocks.append(t.element_type, t.element_type)
     with InsertionPoint(block):
-        keep = None
-        for axis, low, high in masked:
-            k = Operation.create("linalg.index", results=[IndexType.get()],
-                                 attributes={"dim": IntegerAttr.get(IntegerType.get_signless(64), axis)}).results[0]
-            k = _add(k, firsts.get(axis, 0))
-            for pred, bound in ((arith.CmpIPredicate.sge, low), (arith.CmpIPredicate.slt, high)):
-                if pred == arith.CmpIPredicate.sge and const_int(bound) == 0:
-                    continue
-                inside = arith.CmpIOp(pred, k, bound).result
-                keep = inside if keep is None else arith.AndIOp(keep, inside).result
+        keep = _build_mask(masked, firsts)
         x, held = block.arguments
         linalg.YieldOp([x if keep is None else arith.SelectOp(keep, x, held if pad is None else pad).result])
