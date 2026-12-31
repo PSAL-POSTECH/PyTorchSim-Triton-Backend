@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <map>
+#include <tuple>
 
 namespace pytorchsim {
 namespace {
@@ -23,6 +24,7 @@ struct Slot {
   int registers;
   std::set<int> heldWith; // the slots held somewhere together with it
   int at = -1;            // its first register of those laid out
+  std::vector<int> windows;
 };
 
 int64_t numberBehind(std::string_view s, std::string_view name) {
@@ -45,13 +47,21 @@ int accessed(const MirInstruction &i, const std::map<int, Slot> &slots, const Mi
   return slot != slots.end() && slot->second.registers == registers ? number : -1;
 }
 
-// Fills `heldWith` of each of `slots`.
-void findHeldTogether(const MirFunction &f, std::map<int, Slot> &slots, const MirText &text) {
+// Fills `heldWith` and `windows` of each of `slots`.
+void findHeldTogether(const MirFunction &f, std::map<int, Slot> &slots, int each, const MirText &text) {
   std::vector<std::set<int>> held =
       readBehind(f.blocks, [&](const MirInstruction &i, std::vector<int> &writes, std::vector<int> &reads) {
         if (int n = accessed(i, slots, text); n >= 0)
           (i.op->stores ? writes : reads).push_back(n);
       });
+  int accesses = 0;
+  for (const MirBlock &b : f.blocks)
+    for (const MirInstruction &i : b.instructions)
+      if (int n = accessed(i, slots, text); n >= 0) {
+        std::vector<int> &windows = slots.at(n).windows;
+        if (int window = accesses++ / each; windows.empty() || windows.back() != window)
+          windows.push_back(window);
+      }
   for (size_t b = 0; b < f.blocks.size(); ++b)
     for (size_t k = f.blocks[b].instructions.size(); k--;) {
       const MirInstruction &i = f.blocks[b].instructions[k];
@@ -70,26 +80,41 @@ void findHeldTogether(const MirFunction &f, std::map<int, Slot> &slots, const Mi
     }
 }
 
-// Gives each of `slots` its registers, the largest first, each the first free of all it is held with, at a multiple of
-// its size. Returns how many are laid out.
-int layOut(std::map<int, Slot> &slots) {
-  std::vector<std::pair<int, int>> largestFirst;
+// Gives each of `slots` its registers, the largest first and those of a size in the order they are first accessed, at a
+// multiple of its size. An object of `each` registers has one base, made again where it was not used for long: a slot
+// goes to the object most of whose slots are accessed when it is, of those with room beside all it is held with.
+// Returns how many are laid out.
+int layOut(std::map<int, Slot> &slots, int each) {
+  std::vector<std::tuple<int, int, int>> inOrder;
   for (const auto &[n, slot] : slots)
-    largestFirst.push_back({-slot.registers, n});
-  std::sort(largestFirst.begin(), largestFirst.end());
+    inOrder.push_back({-slot.registers, slot.windows.empty() ? 0 : slot.windows[0], n});
+  std::sort(inOrder.begin(), inOrder.end());
   int most = 0;
-  for (auto [size, n] : largestFirst) {
+  std::vector<std::set<int>> windows;
+  for (auto [size, window, n] : inOrder) {
     Slot &slot = slots.at(n);
-    std::vector<char> taken(most + slot.registers); // the registers of those it is held with
+    std::vector<char> taken(windows.size() * each); // the registers of those it is held with
     for (int o : slot.heldWith)
       if (const Slot &other = slots.at(o); other.at >= 0)
         std::fill_n(taken.begin() + other.at, other.registers, true);
-    int at = 0;
-    while (at < most && std::any_of(taken.begin() + at, taken.begin() + std::min(at + slot.registers, most),
-                                    [](char is) { return is; }))
-      at += slot.registers;
-    slot.at = at;
-    most = std::max(most, at + slot.registers);
+    int shared = -1;
+    for (size_t object = 0; object < windows.size(); ++object) {
+      int together = std::count_if(slot.windows.begin(), slot.windows.end(),
+                                   [&](int w) { return windows[object].count(w); });
+      if (together <= shared)
+        continue;
+      for (int at = object * each, end = at + each; at + slot.registers <= end; at += slot.registers)
+        if (std::none_of(taken.begin() + at, taken.begin() + at + slot.registers, [](char is) { return is; })) {
+          slot.at = at, shared = together;
+          break;
+        }
+    }
+    if (slot.at < 0) {
+      slot.at = windows.size() * each;
+      windows.emplace_back();
+    }
+    windows[slot.at / each].insert(slot.windows.begin(), slot.windows.end());
+    most = std::max(most, slot.at + slot.registers);
   }
   return most;
 }
@@ -196,9 +221,9 @@ std::string shareSlots(std::string_view before, MirFunction &f, MirText &text) {
   int each = kReach * 8 / text.vlen; // registers of an object
   if (slots.empty() || std::any_of(slots.begin(), slots.end(), [&](auto &s) { return s.second.registers > each; }))
     return std::string(before);
-  findHeldTogether(f, slots, text);
+  findHeldTogether(f, slots, each, text);
   std::vector<int> sizes;
-  for (int registers = layOut(slots); registers > 0; registers -= each)
+  for (int registers = layOut(slots, each); registers > 0; registers -= each)
     sizes.push_back(std::min(registers, each));
   for (MirBlock &b : f.blocks)
     for (MirInstruction &i : b.instructions) {
