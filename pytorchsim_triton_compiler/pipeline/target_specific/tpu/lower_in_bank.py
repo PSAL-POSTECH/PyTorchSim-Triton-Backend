@@ -1,25 +1,28 @@
-"""lower_in_bank: a `pytorchsim.convert_layout` whose source every bank holds as each bank's copy from
-its own store -- the readers take the rows straight from the source in registers, or each bank spreads
+"""lower_in_bank: a `pytorchsim.convert_layout` whose elements every lane has, each in its own bank or a source every
+bank holds, as each lane's copy -- the readers take the rows straight from the source in registers, or each lane copies
 them into the destination; no lane sends anything (lower_convert_layout tries it before the XLU)."""
 
 from ....support.bank_layout import is_uniform
-from ....support.layout_convert import held_by, in_bank_rows, kind_of, pairs_of
+from ....support.layout_convert import fold_onto_lanes, held_by, in_bank_rows, kind_of, pairs_of
 from ....support.ir_utils import name_of, op_of, walk
 
 
 def lower_in_bank(op, lanes, vector_bits):
-    """`op` lowered as each bank's copy from its own store, when its source is UNIFORM and every
-    destination row takes one source row in every bank that holds it (in_bank_rows): True, the op
-    gone; else False, nothing built. No vector it builds is over `vector_bits`, a register group."""
+    """`op` lowered as each bank's copy from its own store, when its source is UNIFORM or no element changes its lane
+    and every destination row takes one source row in every bank that holds it (in_bank_rows): True, the op gone; else
+    False, nothing built. No vector it builds is over `vector_bits`, a register group."""
     src, dst = op.operands[0], op.operands[1]
-    if not is_uniform(src):
-        return False
+    shapes = list(src.type.shape), list(dst.type.shape)
     pairs = pairs_of(op, kind_of(op), lanes)
-    rows = in_bank_rows(pairs, held_by(dst, lanes), list(src.type.shape), list(dst.type.shape), lanes)
+    if not is_uniform(src):
+        s_lane, _, d_lane, _ = fold_onto_lanes(pairs, *shapes, lanes).cols
+        if (s_lane != d_lane).any():
+            return False
+    rows = in_bank_rows(pairs, held_by(dst, lanes), *shapes, lanes)
     if rows is None:
         return False
     why = _build_register_reads(op, src, dst, rows, lanes)
-    if why is not None:
+    if why is not None and not _forward_the_source(op, src, dst, rows, lanes):
         _build_in_lane_spread(op, src, dst, rows, lanes, vector_bits, why)
     op.operation.erase()
     return True
@@ -60,6 +63,35 @@ def _build_register_reads(op, src, dst, rows, lanes):
             ld.results[0].replace_all_uses_with(made[(first, period, n)])
             ld.operation.erase()
     return None
+
+
+def _forward_the_source(op, src, dst, rows, lanes):
+    """A copy of every row of a buffer to the same row of another is no copy where nothing writes either after it: the
+    loads of its destination, all it has, read its source instead. True when so."""
+    from mlir.ir import InsertionPoint, Operation
+    from ....dialect.pytorchsim import BankViewOp, view_root
+    from ....support.bank_layout import bank_offset, get_rows_per_lane
+    from ....support.ir_utils import producer
+    from .lower_convert_layout import _users_of
+    held, copy = view_root(src), view_root(dst)
+    allocs = [producer(held), producer(copy)]
+    depth = get_rows_per_lane(copy, lanes)
+    if any(name_of(a) != "memref.alloc" for a in allocs) or allocs[0].block != allocs[1].block \
+            or bank_offset(src) or bank_offset(dst) \
+            or get_rows_per_lane(held, lanes) != depth or rows != {r: r for r in range(depth)}:
+        return False
+    loads = _get_loads_of_this_copy(op, dst)
+    before = [_get_ancestor_in(o, op.operation.block) for o in _users_of(held) if o != op.operation]
+    if isinstance(loads, str) or len(loads) + 1 != len(_users_of(copy)) or any(
+            o is None or not o.is_before_in_block(op.operation) for o in before):
+        return False
+    if allocs[1].is_before_in_block(allocs[0]):
+        allocs[0].move_before(allocs[1])
+    with InsertionPoint.after(allocs[0]):
+        view = Operation.create(BankViewOp.OPERATION_NAME, results=[copy.type], operands=[held]).results[0]
+    copy.replace_all_uses_with(view)
+    allocs[1].erase()
+    return True
 
 
 def _get_loads_of_this_copy(op, dst):
@@ -238,40 +270,81 @@ def _build_repeated_rows(s_bank, first, period, n):
 
 
 def _build_in_lane_spread(op, src, dst, rows, lanes, vector_bits, why):
-    """A broadcast of what every lane holds needs no lane to send anything: each lane copies its
-    own bank's rows into the destination's: a run of a step of one a vector at a time, one row
-    repeated broadcast in a register. Each write carries SPREAD_WHY, why the readers do not hold
-    the rows in registers instead. One row repeated is broadcast in the vector register it is read into: a
-    lane's value never passes a scalar register."""
-    from mlir.ir import StringAttr
+    """Each lane copies its own bank's rows into the destination's, a block (_blocks_of) at a time and a register group
+    at most: one row repeated is broadcast in the register it is read into, and a few runs of rows taken by turns, or
+    one dealt to a few, are joined or parted in registers, as the v6e packs them; else one side is stepped through.
+    Each write carries SPREAD_WHY, why the readers do not hold the rows in registers instead."""
+    from mlir.ir import InsertionPoint, MemRefType, StringAttr, VectorType
     from ....support.bank_layout import bank_view
-    from ....support.ir_utils import const_index, transfer_read, transfer_write, zero_of
-    from .xlu import register_bits
-    from mlir.dialects import vector
-    from mlir.ir import InsertionPoint, MemRefType, VectorType
+    from ....support.ir_utils import zero_of
+    from .xlu import read_rows, register_bits, write_rows
     elt = MemRefType(src.type).element_type
     longest = vector_bits // register_bits(elt)
-    runs, at = [], sorted(rows)
-    i = 0
-    while i < len(at):
-        j, step = i + 1, None
-        while j < len(at) and at[j] == at[j - 1] + 1:
-            d = rows[at[j]] - rows[at[j - 1]]
-            if step is None and d in (0, 1):
-                step = d
-            if d != step or j - i >= longest:
-                break
-            j += 1
-        runs.append((at[i], rows[at[i]], j - i, step or 0))
-        i = j
+    joined = [n for n in (2, 4, 8) if n * register_bits(elt) <= 64]
     with InsertionPoint(op):
         s_bank, d_bank = bank_view(src, lanes), bank_view(dst, lanes)
-        for td, sd, n, step in runs:
-            ty, at = VectorType.get([n], elt), [const_index(0), const_index(sd)]
-            if step == 1 or n == 1:
-                v = transfer_read(ty, s_bank, at, zero_of(elt), True)
+
+        def read(at, step, n):
+            return read_rows(s_bank, at, step, VectorType.get([n], elt), zero_of(elt))
+
+        def write(v, at, step=1):
+            write_rows(v, d_bank, at, step).attributes[SPREAD_WHY] = StringAttr.get(why)
+
+        for to, at, turns, step, runs in _blocks_of(rows):
+            if runs == 1:
+                for k, n in _parts_of(turns, longest):
+                    write(read(at + k * step, step if n > 1 else 1, n), to + k)
+            elif turns in joined:
+                for q, n in _parts_of(runs, longest // turns):
+                    write(_join([read(at + k * step + q, 1, n) for k in range(turns)]), to + q * turns)
+            elif runs == step and runs in joined:
+                for k, n in _parts_of(turns, longest // runs):
+                    whole = read(at + k * step, 1, n * runs)
+                    for q in range(runs):
+                        write(_shuffle(whole, whole, range(q, n * runs, runs)), to + q * turns + k)
+            elif runs >= turns:
+                for k in range(turns):
+                    for q, n in _parts_of(runs, longest):
+                        write(read(at + k * step + q, 1, n), to + q * turns + k, turns)
             else:
-                one = transfer_read(VectorType.get([1], elt), s_bank, at, zero_of(elt), True)
-                v = vector.BroadcastOp(ty, one).result
-            w = transfer_write(v, d_bank, [const_index(0), const_index(td)], True)
-            w.attributes[SPREAD_WHY] = StringAttr.get(why)
+                for q in range(runs):
+                    for k, n in _parts_of(turns, longest):
+                        write(read(at + q + k * step, step, n), to + q * turns + k)
+
+
+def _blocks_of(rows):
+    """{destination row: source row} as blocks (destination row, source row, `turns`, `step`, `runs`), in order: the
+    destination's rows, one after another, take a row of each of `turns` runs in turn, which start `step` rows apart
+    and are `runs` rows long; one run of rows `step` apart where `runs` is 1."""
+    out, left = [], sorted(rows, reverse=True)
+    while left:
+        to = left[-1]
+        at, turns, runs = rows[to], 1, 1
+        step = rows.get(to + 1, at + 1) - at
+        while rows.get(to + turns) == at + turns * step:
+            turns += 1
+        while step not in (0, 1) and all(
+                rows.get(to + runs * turns + k) == at + k * step + runs for k in range(turns)):
+            runs += 1
+        out.append((to, at, turns, step, runs))
+        del left[-turns * runs:]
+    return out
+
+
+def _parts_of(n, longest):
+    """(first, how many) of the parts of `n` things, each of `longest` but the last."""
+    return [(k, min(longest, n - k)) for k in range(0, n, longest)]
+
+
+def _join(vectors):
+    """The vectors' elements by turns: the first of each, then the second of each; a power of two of them."""
+    if len(vectors) == 1:
+        return vectors[0]
+    even, odd = _join(vectors[::2]), _join(vectors[1::2])
+    n = even.type.shape[0]
+    return _shuffle(even, odd, [k for pair in zip(range(n), range(n, 2 * n)) for k in pair])
+
+
+def _shuffle(a, b, picks):
+    from mlir.dialects import vector
+    return vector.ShuffleOp(a, b, list(picks)).result

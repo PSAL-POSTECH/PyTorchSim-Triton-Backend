@@ -16,7 +16,8 @@ from mlir import ir  # noqa: E402
 from mlir.dialects import linalg, tensor, vector  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_convert_layout  # noqa: E402
-from pytorchsim_triton_compiler.pipeline.target_specific.tpu.xlu import XLU_TRANSPOSE, plan_of
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu.xlu import (  # noqa: E402
+    XLU_TRANSPOSE, plan_of, shuffle_tiles, shuffle_words)
 from pytorchsim_triton_compiler.contract import machine  # noqa: E402
 from pytorchsim_triton_compiler.support.ir_utils import indexing_maps, walk  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_independent import materialize_layouts  # noqa: E402
@@ -62,7 +63,7 @@ def a_column_into_a_uniform_row_is_no_crossing():
     moves, _ = _lowered(f"%c: memref<16xf32, 1>, %u: {U}", f"""
   "pytorchsim.convert_layout"(%c, %u) <{{dst_perm = array<i64: 0, 1>, src_perm = array<i64: 0>}}>
       : (memref<16xf32, 1>, {U}) -> ()""")
-    assert [(k, len(r)) for k, r in moves] == [("gather", 1)], moves
+    assert [(k, len(r)) for k, r in moves] == [("shuffle", 1)], moves
 
 
 def a_row_picked_into_a_uniform_buffer_is_one_lane_sent_to_every_lane():
@@ -71,7 +72,7 @@ def a_row_picked_into_a_uniform_buffer_is_one_lane_sent_to_every_lane():
       static_offsets = array<i64: 3, 0>, static_sizes = array<i64: 1, 4>,
       static_strides = array<i64: 1, 1>}> : (memref<8x4xf32, 1>, memref<1x4xf32, 1>) -> ()""")
     assert len(moves) == 1, moves
-    assert {(r[1], r[2], r[4], r[5]) for r in moves[0][1]} == {(0, 3, 0, LANES)}, moves
+    assert moves == [("shuffle", [((0, 3), (1, 0, 0, None), 0, 4)])], moves
 
 
 def a_broadcast_of_a_uniform_row_is_copied_in_lane():
@@ -104,7 +105,27 @@ def a_uniform_row_into_one_row_of_a_spread_buffer_stays_a_move():
       static_offsets = array<i64: 5, 0>, static_sizes = array<i64: 1, 16>,
       static_strides = array<i64: 1, 1>, into_window}}> : ({U}, memref<128x16xf32, 1>) -> ()""")
     assert len(moves) == 1, moves
-    assert {(r[4], r[5]) for r in moves[0][1]} == {(5, 6)}, moves
+    assert moves[0][0] == "shuffle" and {by[3] for _, by, *_ in moves[0][1]} == {(5, 6)}, moves
+
+
+
+def _tiles(elt, n, by, widths=()):
+    """(first row, rows) of each tile of a shuffle's run of `n` rows of `elt`, and the words each crosses as."""
+    vlen = machine.subtarget().vlen_bits
+    with ir.Context():
+        ty = ir.Type.parse(elt)
+        tiles = shuffle_tiles(n, by, ty, vlen, widths)
+        return tiles, [shuffle_words(rows, ty, vlen) for _, rows in tiles]
+
+
+def rows_that_run_on_in_a_lane_cross_a_register_at_a_time():
+    """Two bf16 rows a word, as the v6e's vrot.lane.b32; rows from a lane each, or past the last word, a word each."""
+    turned, spread = (1, 0, 1, (64, 128)), (0, 1, 0, None)
+    assert _tiles("bf16", 20, turned) == ([(0, 16), (16, 4)], [8, 4])
+    assert _tiles("bf16", 19, turned) == ([(0, 16), (16, 3)], [8, 3])
+    assert _tiles("f32", 20, turned) == ([(0, 8), (8, 8), (16, 4)], [8, 8, 4])
+    assert _tiles("bf16", 16, spread) == ([(0, 8), (8, 8)], [8, 8])
+    assert _tiles("bf16", 16, turned, [8]) == ([(0, 8), (8, 8)], [8, 8])
 
 
 GATHER = """
@@ -202,7 +223,7 @@ def a_gather_into_a_uniform_row_is_one_lane_round():
     moves, _ = _lowered(f"%c: memref<64xf32, 1>, %u: memref<1x64xf32, 1>", """
   "pytorchsim.convert_layout"(%c, %u) <{added_dims = array<i64: 0>, dst_perm = array<i64: 0, 1>,
       src_perm = array<i64: 0>}> : (memref<64xf32, 1>, memref<1x64xf32, 1>) -> ()""")
-    assert [(k, len(r)) for k, r in moves] == [("gather", 1)], moves
+    assert [(k, len(r)) for k, r in moves] == [("shuffle", 1)], moves
 
 
 CASES = [a_column_into_a_uniform_row_is_no_crossing,
@@ -210,6 +231,7 @@ CASES = [a_column_into_a_uniform_row_is_no_crossing,
          a_broadcast_of_a_uniform_row_is_copied_in_lane,
          a_fold_result_also_stored_is_copied_in_lane,
          a_uniform_row_into_one_row_of_a_spread_buffer_stays_a_move,
+         rows_that_run_on_in_a_lane_cross_a_register_at_a_time,
          a_vector_broadcast_along_the_lanes_is_one_uniform_row_read_through_maps,
          a_reader_that_states_no_map_takes_the_row_copied_in_lane,
          a_named_reader_reads_the_row_as_the_generic_of_its_maps,

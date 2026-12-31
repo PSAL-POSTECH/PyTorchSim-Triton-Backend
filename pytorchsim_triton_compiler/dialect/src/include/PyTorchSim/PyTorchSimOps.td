@@ -95,8 +95,9 @@ def PyTorchSim_ConvertLayoutOp : PyTorchSim_Op<"convert_layout", [DestinationSty
   let summary = "A tile carried into another layout; which unit carries it is the target's choice.";
   let description = [{
     What moves, never how, in LOGICAL axes (`*_perm`: the logical axis of each stored
-    axis). A window of `src` (`static_*`), or of `dst` with `into_window`; `added_dims`
-    broadcasts; neither: the same elements in row-major logical order.
+    axis). A window of `src` (`static_*`), or of `dst` with `into_window`, whose rows hold
+    `pad` in their other lanes, or what they held without one; `added_dims` broadcasts;
+    neither: the same elements in row-major logical order.
   }];
   let arguments = (ins AnyType:$src, AnyType:$dst,
                        DenseI64ArrayAttr:$src_perm, DenseI64ArrayAttr:$dst_perm,
@@ -104,7 +105,7 @@ def PyTorchSim_ConvertLayoutOp : PyTorchSim_Op<"convert_layout", [DestinationSty
                        OptionalAttr<DenseI64ArrayAttr>:$static_sizes,
                        OptionalAttr<DenseI64ArrayAttr>:$static_strides,
                        UnitAttr:$into_window,
-                       OptionalAttr<DenseI64ArrayAttr>:$added_dims);
+                       OptionalAttr<DenseI64ArrayAttr>:$added_dims, Optional<AnyType>:$pad);
   let results = (outs Optional<AnyType>:$converted);
   let extraClassDeclaration = [{
     ::mlir::MutableOperandRange getDpsInitsMutable() {
