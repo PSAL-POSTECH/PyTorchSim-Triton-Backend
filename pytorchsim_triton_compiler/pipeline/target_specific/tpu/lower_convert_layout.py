@@ -13,6 +13,7 @@ from ....support.layout_convert import kind_of, pairs_of, physical_groups
 from ....support.ir_utils import const_index, elem_bits, funcs, name_of, op_of, strides_and_offset, transfer_read
 from ....support.ir_utils import transfer_write, walk, zero_of
 from ....support.vcix import bitcast, i64 as a64, word_vector
+from ....support.vector_loops import build_shuffle
 from .lower_in_bank import lower_in_bank
 from .units import lane_number
 from .xlu import (
@@ -297,8 +298,8 @@ def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
     at most `cap`: whole entries together, else an entry's trips of a sweep, its words, its rows, each
     batch's pops before the next one's pushes.
     Each run of rounds that shares a pattern sets it once (xlu_set_pattern) before its pushes, which
-    take it as they issue. A push takes a register group of the element; lane numbers (the pattern,
-    the lanes a round writes) are i64, so a group of them is as wide as `lane_reg`. With no queue
+    take it as they issue. A push takes a register of the element's rows; the lane numbers behind the
+    pattern and the lanes a round writes are i64, at most `lane_reg` rows of them made. With no queue
     stated each pop follows its push, and the function says why on XLU_PIPELINE."""
     from mlir.dialects import arith
     src, dst = move.operands[0], move.operands[1]
@@ -379,7 +380,7 @@ def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
             if stage[0] != "pop":
                 push_round(w, si, h)
             if stage[0] != "push":
-                pop_round(owns(lo, hi, every, w) if part else None, di, w, h)
+                pop_round(owns(lo, hi, every, min(w, lane_reg)) if part else None, di, w, h)
 
         def set_pattern(mul, add, div, w):
             """Each lane's source lane, `(lane * mul + add) / div`, in `w` entries: the pattern
@@ -434,7 +435,7 @@ def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
                 if stage[0] != "pop":
                     push_round(w, si, h)
                 if stage[0] != "push":
-                    pop_round(written_mask(src_of, w), di, w, h)
+                    pop_round(written_mask(src_of, min(w, lane_reg)), di, w, h)
             for h in hs:
                 for s0, ss, d0, ds, n, w in runs:
                     build_row_loop(n // w, lambda i, s0=s0, ss=ss, d0=d0, ds=ds, w=w, h=h:
@@ -455,6 +456,8 @@ def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
             XluPushOp(v, rvl, mode, last=True)
 
         def pop_round(mask, di, w, h):
+            """Row `di` on from the unit, in the lanes `mask` holds: a lane's entries of it are alike, so those of the
+            rows it was made for repeat over `w`."""
             wide = ir.VectorType.get([w], elt)
             wide_w = word_vector(wide)
             words = permute_vector(w, bits)
@@ -466,12 +469,15 @@ def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
                 got = cast(element_from_words(got, h, bits, wide_w, there), wide)
             else:
                 got = vector.BitCastOp(wide, got).result
+            made = w if mask is None else ir.VectorType(mask.type).shape[0]
+            if made < w:
+                mask = build_shuffle(mask, ir.VectorType(mask.type).element_type, [k % made for k in range(w)], None)
             transfer_write(got, dst_bank, [const_index(0), di], True, mask)
 
         per_reg = vlen // register_bits(elt)
         lane_reg = vlen // 64
         plan, by_map = [], {}
-        for pattern, (s0, ss, d0, ds, n), w, part in permute_runs(rounds, row, per_reg, lane_reg):
+        for pattern, (s0, ss, d0, ds, n), w, part in permute_runs(rounds, row, per_reg):
             if pattern[0] == MAPPED:
                 by_map.setdefault(pattern[1], []).append((s0, ss, d0, ds, n, w))
                 continue

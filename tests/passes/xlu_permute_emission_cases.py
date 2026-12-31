@@ -17,7 +17,8 @@ toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.contract import target as _target  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_convert_layout  # noqa: E402
-from pytorchsim_triton_compiler.pipeline.target_specific.tpu.pytorchsim_tpu import XluPopOp, XluPushOp, XluSetPatternOp
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu.pytorchsim_tpu import (  # noqa: E402
+    MiscLaneIdxOp, XluPopOp, XluPushOp, XluSetPatternOp)
 from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
 
 SPLIT = os.path.join(ROOT, "tests", "cases", "mechanism", "ptr", "ptr_div_only_axis_split.py")
@@ -153,17 +154,21 @@ def an_i64_partial_round_joins_its_high_word_under_the_mask():
 
 
 def a_partial_round_moves_a_register_of_rows():
-    """ptr_div_only_axis_split's partial round runs its rows on at step 1 and writes some lanes of a
-    row, so a push and a pop carry as many as a register of the i64 lane numbers that pick those
-    lanes holds (VLEN / 64). Breaks if it goes row by row."""
+    """ptr_div_only_axis_split's partial round runs its rows of f32 on at step 1 and writes some lanes of a row, so a
+    push and a pop carry a register of them, and the store's mask, from i64 lane numbers a register holds half as many
+    of, covers them all. Breaks if the lane numbers bound the push."""
     from pytorchsim_triton_compiler.contract import machine
-    per_reg = machine.VLEN_BITS // 64
+    per_reg = machine.VLEN_BITS // 32
     with ir.Context() as ctx, ir.Location.unknown():
         ctx.allow_unregistered_dialects = True
         m = ir.Module.parse(_after_cross_lane(SPLIT))
         widths = {(o.name, ir.VectorType(o.results[0].type if _is_pop(o) else o.operands[0].type)
                    .shape[0]) for o in walk(m.operation) if _is_push(o) or _is_pop(o)}
+        masks = {ir.VectorType(_store_of(o)[0].operands[-1].type).shape[0] for o in walk(m.operation) if _is_pop(o)}
+        numbers = {ir.VectorType(o.results[0].type).shape[0] for o in walk(m.operation)
+                   if o.name == MiscLaneIdxOp.OPERATION_NAME}
     assert widths == {(XluPopOp.OPERATION_NAME, per_reg), (XluPushOp.OPERATION_NAME, per_reg)}, widths
+    assert masks == {per_reg} and max(numbers) * 64 <= machine.VLEN_BITS, (masks, numbers)
 
 
 def a_pattern_is_set_once_before_the_pushes_it_shapes():
