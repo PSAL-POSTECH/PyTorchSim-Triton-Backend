@@ -333,8 +333,7 @@ def _lower_window_gather(op, lanes, vlen):
     window_step, step, runs = _get_window_runs(op)
     run = rows // len(runs)
     part = min(run, vlen // elem_bits(elt))
-    vec, at = ir.VectorType.get([part], elt), lambda w, step, r: arith.AddIOp(
-        arith.MulIOp(w, const_index(step)).result, r).result
+    at = lambda w, step, r: arith.AddIOp(arith.MulIOp(w, const_index(step)).result, r).result
     with ir.InsertionPoint(op), op.location:
         (src, base), init, zero = bank_and_base(src, lanes), bank_view(init, lanes), const_index(0)
         turn, at_turn = build_trip_loop(ir.InsertionPoint(op), count // n)
@@ -345,12 +344,19 @@ def _lower_window_gather(op, lanes, vlen):
             place = memref.LoadOp(index, [zero, window]).result
             place = arith.IndexCastOp(ir.IndexType.get(), place).result
             place = at(place, window_step, zero if base is None else base)
-            for r in range(0, rows, part):
-                row = [zero, arith.AddIOp(place, const_index(runs[r // run] + r % run * step)).result]
-                got = transfer_read(vec, src, row, zero_of(elt), True) if step == 1 \
-                    else StridedLoadOp(vec, src, row, step, part).result
-                transfer_write(got, init, [zero, at(window, rows, const_index(r))], True)
+            for k, start in enumerate(runs):
+                for r, size in _registers(run, part):
+                    vec = ir.VectorType.get([size], elt)
+                    row = [zero, arith.AddIOp(place, const_index(start + r * step)).result]
+                    got = transfer_read(vec, src, row, zero_of(elt), True) if step == 1 \
+                        else StridedLoadOp(vec, src, row, step, size).result
+                    transfer_write(got, init, [zero, at(window, rows, const_index(k * run + r))], True)
     op.erase()
+
+
+def _registers(rows, part):
+    """`rows` rows of a lane in registers of `part`, the last one of the rows left: (where each starts, its rows)."""
+    return [(begin, min(part, rows - begin)) for begin in range(0, rows, part)]
 
 
 def _get_window_runs(op):
@@ -389,7 +395,7 @@ def _lower_scatter_in_order(op, lanes, vlen):
     elt, count = ir.MemRefType(src.type).element_type, ir.MemRefType(index.type).shape[-1]
     rows, depth = get_rows_per_lane(src, lanes) // count, get_rows_per_lane(init, lanes)
     n, part = min(SCATTER_UNROLL, count), min(rows, vlen // elem_bits(elt))
-    i32, vec = ir.IntegerType.get_signless(32), ir.VectorType.get([part], elt)
+    i32 = ir.IntegerType.get_signless(32)
     cst = lambda v: arith.ConstantOp(i32, v).result
     with ir.InsertionPoint(op), op.location:
         src, init, zero = bank_view(src, lanes), bank_view(init, lanes), const_index(0)
@@ -401,11 +407,12 @@ def _lower_scatter_in_order(op, lanes, vlen):
             place = memref.LoadOp(index, [zero, at]).result
             place = arith.TruncIOp(i32, place).result if elem_bits(place.type) > 32 else place
             inside = arith.CmpIOp(arith.CmpIPredicate.ult, place, cst(depth // rows)).result
-            mask = vector.BroadcastOp(ir.VectorType.get([part], inside.type), inside).result
             here = arith.MulIOp(at, const_index(rows)).result
             there = arith.IndexCastOp(ir.IndexType.get(), arith.MulIOp(place, cst(rows)).result).result
-            for r in range(0, rows, part):
+            for r, size in _registers(rows, part):
                 begin, to = (arith.AddIOp(v, const_index(r)).result for v in (here, there))
+                vec, mask = ir.VectorType.get([size], elt), vector.BroadcastOp(
+                    ir.VectorType.get([size], inside.type), inside).result
                 transfer_write(transfer_read(vec, src, [zero, begin], zero_of(elt), True), init, [zero, to], True, mask)
     op.erase()
 
@@ -420,11 +427,12 @@ def _lower_window_scatter(func, op, lanes, vlen):
     rows, depth = get_rows_per_lane(src, lanes) // count, get_rows_per_lane(init, lanes)
     n, part = min(SCATTER_UNROLL, count), min(rows, vlen // elem_bits(elt))
     i32 = ir.IntegerType.get_signless(32)
-    vec, cst = ir.VectorType.get([part], elt), lambda v: arith.ConstantOp(i32, v).result
+    cst = lambda v: arith.ConstantOp(i32, v).result
 
     def move(source, begin, dest, to):
-        for r in range(0, rows, part):
+        for r, size in _registers(rows, part):
             here, there = ([zero, arith.AddIOp(v, const_index(r)).result] for v in (begin, to))
+            vec = ir.VectorType.get([size], elt)
             transfer_write(transfer_read(vec, source, here, zero_of(elt), True), dest, there, True)
     with ir.InsertionPoint(op), op.location:
         src, init, zero = bank_view(src, lanes), bank_view(init, lanes), const_index(0)
