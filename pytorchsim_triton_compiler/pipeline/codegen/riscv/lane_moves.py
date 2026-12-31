@@ -55,7 +55,8 @@ def vector_to_scalar_moves(obj):
 
 def instruction_words(obj):
     """(function, offset in it, 32-bit word or None for a 16-bit one) of every instruction in an
-    executable section of the ELF64 little-endian object `obj`; an encoding over 32 bits is an error."""
+    executable section of the ELF64 little-endian object `obj`; the word that widens a vector instruction's
+    register numbers is passed over, any other encoding over 32 bits is an error."""
     with open(obj, "rb") as f:
         data = f.read()
     sections = _sections(data)
@@ -71,6 +72,8 @@ def instruction_words(obj):
             if half & 3 != 3:
                 yield func, pos - base, None
                 pos += 2
+            elif half & 0x7F == 0x3F:   # the word in front of a vector instruction: that one is next
+                pos += 4
             elif half & 0x1F == 0x1F:
                 raise ValueError(f"{obj}: an instruction over 32 bits at 0x{pos:x} of section {idx}")
             else:

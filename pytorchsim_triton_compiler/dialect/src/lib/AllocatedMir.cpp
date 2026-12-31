@@ -196,7 +196,8 @@ const MirOperation &MirText::operation(std::string_view name) {
   if (!got.second)
     return out;
   static const std::regex kLmul("_M(F?)(\\d)(?:_|$)"), kRatio("_B(\\d+)(?:_|$)"), kWhole("^V[LS](\\d)R"),
-      kWholeMove("^VMV(\\d)R"), kUnit("^PseudoSF_VC_(V_)?[A-Z]+(_SE)?_MF?\\d$"),
+      kWholeMove("^VMV(\\d)R"),
+      kMasked("^Pseudo\\w+(_MASK(_TIED)?|_V([VXI]|FPR\\d+)M_\\w+)$"), kUnit("^PseudoSF_VC_(V_)?[A-Z]+(_SE)?_MF?\\d$"),
       kLoadStore("^(V[LS][1248]R(E\\d+)?_V|PseudoV[LS](S?E\\d+|M)_V_\\w+|L[BHWD]U?|S[BHWD]|F[LS][HWD])$"),
       kVector("^(VMV[1248]R_V|PseudoV(?!SET|[LS]S?E\\d|[LS](SEG|SSEG|[UO]X)|[LS]M_V|LE\\d+FF)\\w+)$"),
       kScalar("^(ADDI?W?|SUBW?|MUL(H|HU|HSU|W)?|(DIV|REM)U?W?|ANDI?|ORI?|XORI?|S(LL|RL|RA)I?W?|SLTI?U?|LUI|AUIPC|"
@@ -229,6 +230,7 @@ const MirOperation &MirText::operation(std::string_view name) {
   out.stores = one(kStoreGroup);
   out.makesScalar = std::find(std::begin(kMakesScalar), std::end(kMakesScalar), op) != std::end(kMakesScalar);
   out.calls = is(kCall);
+  out.masked = is(kMasked);
   out.known = true;
   if (is(kLmul)) {
     out.group = 1;
@@ -510,6 +512,8 @@ MirInstruction MirText::read(std::string_view line) {
         out.uses.insert(out.uses.end(), regs.begin(), regs.end());
     }
   }
+  if (out.op->masked && !out.vectors.empty())
+    out.vectors.back().mask = true;
   if (out.op->name == "COPY" && !out.vectors.empty())
     out.op = &operation("VMV" + std::to_string(out.vectors[0].registers) + "R_V");
   out.asks = configuration(right.substr(end), *out.op);

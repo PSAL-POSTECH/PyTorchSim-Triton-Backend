@@ -43,6 +43,8 @@ def command(spike, pk, elf, manifest, runtime, raw_paths, options, scalar_values
     path, then pk, the ELF, the .raw basenames (cwd=runtime), the record file of `worker`, the scalars and the grid's
     three sizes."""
     t = target.as_compiled(manifest["target"], elf)
+    if t.vector_registers > 32:
+        raise SpikeError(f"vpu_vector_registers={t.vector_registers}: Spike knows no instruction of more than 32")
     lo, hi = manifest["abi"]["kernel_addr"]
     isa = "_".join(dict.fromkeys([SPIKE_SPELLING.get(e, e) for e in t.isa_string().split("_")] + [EXTENSION]))
     argv = [spike, f"--isa={isa}", f"--extlib={options['model']}",

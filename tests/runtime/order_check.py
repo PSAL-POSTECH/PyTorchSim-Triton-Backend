@@ -39,7 +39,7 @@ _SCALAR = re.compile(r"(?:ADDI?W?|SUBW?|MUL(?:H|HU|HSU|W)?|(?:DIV|REM)U?W?|ANDI?
 _MOVES = re.compile(r"(?:Pseudo(?:V|SF_VC_)\w+|V[LS][1248]R\w*|VMV[1248]R_V|COPY|IMPLICIT_DEF|INIT_UNDEF|L[BHWD]U?|"
                     r"S[BHWD]|F[LS][HWD])$")
 _MASK_RESULT = re.compile(r"PseudoVM(?:S[A-Z]+|F(?:EQ|NE|LT|LE|GT|GE)|N?ANDN?|N?ORN?|XN?OR|ADC|SBC|SET|CLR)_")
-_MASKED = re.compile(r"_MASK$|_V(?:V|X|I|FPR\d+)M_")        # it reads v0 as the mask of its elements
+_MASKED = re.compile(r"_MASK(?:_TIED)?$|_V(?:V|X|I|FPR\d+)M_")  # its last vector operand is the mask of its elements
 _WIDENS = re.compile(r"PseudoV(?:F?W|[SZ]EXT)")
 _NO_OVERLAP = re.compile(r"PseudoV(?:RGATHER|F?SLIDEUP|F?SLIDE1UP|COMPRESS|IOTA|MS[BIO]F)")
 _ONE_STEP = re.compile(r"PseudoV[LS]E\d+_V_M(F?)(\d)")
@@ -560,11 +560,14 @@ def misplaced(i):
         return f"its result {to.name} is not in the register of the operand tied to it, {vectors[0].name}"
     if "RED" in i.op:       # its result is one element, which may lie anywhere
         return None
-    if masked and 0 in to.registers and not mask:
+    by = vectors[-1] if masked else None
+    if by and by.registers[0] >= 16:
+        return f"it reads its mask from {by.name}, past v15"
+    if by and not mask and set(by.registers) & set(to.registers):
         return f"its result {to.name} holds the mask it reads"
     for o in vectors[1 if tied else 0:]:
         both = set(o.registers) & set(to.registers)
-        if "undef" in o.flags or not both or (o.name == "$v0" and masked):
+        if "undef" in o.flags or not both or o is by:
             continue
         many, of = len(to.registers), len(o.registers)
         if many == of:

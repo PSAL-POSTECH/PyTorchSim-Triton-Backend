@@ -170,8 +170,8 @@ class Subtarget:
                        f"under the lane's scratchpad")
         if self.max_lmul not in (1, 2, 4, 8):
             bad.append(f"vpu_max_lmul={self.max_lmul} is none of RVV's register groupings 1, 2, 4, 8")
-        if self.vector_registers <= 0:
-            bad.append(f"vpu_vector_registers={self.vector_registers} is not positive")
+        if self.vector_registers % 8 or not 32 <= self.vector_registers <= 256:
+            bad.append(f"vpu_vector_registers={self.vector_registers} is not a multiple of 8 from 32 to 256")
         def scalar(v):
             return isinstance(v, (int, float, str)) and not isinstance(v, bool)
         if not isinstance(self.cp, dict) or not all(

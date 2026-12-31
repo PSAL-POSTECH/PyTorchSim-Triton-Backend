@@ -25,13 +25,13 @@ static void orderInstructions(MirFunction &f, MirText &text, const CoreIssue &co
       });
   for (size_t b = 0; b < f.blocks.size(); ++b) {
     std::vector<MirInstruction> &block = f.blocks[b].instructions, out;
-    std::vector<uint32_t> read(block.size() + 1); // from each instruction on, before it is written
+    std::vector<MirVectors> read(block.size() + 1); // from each instruction on, before it is written
     for (int r : behind[b])
-      read.back() |= 1u << r;
+      read.back().set(r);
     for (size_t k = block.size(); k--;) {
-      uint32_t writes = 0, reads = 0;
+      MirVectors writes, reads;
       for (const MirVector &v : block[k].vectors)
-        (v.defines ? writes : reads) |= v.defines || v.reads ? bitsOf(v) : 0;
+        (v.defines ? writes : reads) |= v.defines || v.reads ? bitsOf(v) : MirVectors();
       read[k] = (read[k + 1] & ~writes) | reads;
     }
     RunClock clock(core, parts);

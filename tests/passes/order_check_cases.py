@@ -192,7 +192,8 @@ def a_slot_nothing_was_stored_to_may_be_copied():
 
 def registers_an_encoding_does_not_allow_are_reported():
     """Breaks if what llc prints and never asks for again goes unseen: a result apart from the operand tied to it, over
-    a wider or a narrower operand, over any where it is written first, in the mask it reads, at an odd register."""
+    a wider or a narrower operand, over any where it is written first, in the mask it reads, at an odd register; and a
+    mask past v15."""
     def bad(line, *more):
         return order_check.misplaced(order_check.Instruction(line, V6E.vlen_bits))
     def with_policy(line):
@@ -200,11 +201,13 @@ def registers_an_encoding_does_not_allow_are_reported():
     widen = with_policy("renamable $v{0}m2 = PseudoVZEXT_VF2_M2 undef renamable $v{0}m2, renamable $v{1}")
     gather = with_policy("renamable $v{0}m2 = PseudoVRGATHER_VI_M2 undef renamable $v{0}m2, renamable $v{1}m2, 0")
     masked = with_policy("renamable $v{0}m2 = PseudoVADD_VV_M2_MASK renamable $v{0}m2, renamable $v8m2, "
-                         "renamable $v10m2, $v0")
+                         "renamable $v10m2, ${1}")
     right = (add(12, 8, 10), add(8, 8, 10), narrow(8, 8), narrow(12, 8, "early-clobber "), compare(8, 8, 10),
-             compare(0, 8, 10), widen(8, 9), gather(12, 8), masked(12), exp_result(12))
+             compare(0, 8, 10), widen(8, 9), gather(12, 8), masked(12, "v0"),
+             masked(12, "v15"), exp_result(12))
     wrong = (add(12, 8, 10, tied=14), narrow(9, 8), narrow(8, 8, "early-clobber "), compare(9, 8, 10),
-             widen(8, 8), gather(8, 8), masked(0), select(0, 8, 10), add(9, 12, 14))
+             widen(8, 8), gather(8, 8), masked(0, "v0"), masked(12, "v13"), masked(12, "v16"),
+             select(0, 8, 10), add(9, 12, 14))
     return not any(map(bad, right)) and all(map(bad, wrong))
 
 
