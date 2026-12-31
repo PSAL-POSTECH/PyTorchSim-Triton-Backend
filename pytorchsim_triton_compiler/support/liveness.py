@@ -88,7 +88,7 @@ def cases_of(values, known, most=4096):
         if x in seen or const_int(x) is not None:
             return True
         seen.add(x)
-        o, got = producer(x), _trips_of(x)
+        o, got = producer(x), trips_of(x)
         if o is not None and o.name == "pytorchsim.program_id" and interval(x, known) is not None:
             got = range(interval(x, known)[0], interval(x, known)[1] + 1)
         if got is not None:
@@ -143,7 +143,7 @@ _CONCRETE = {"arith.addi": operator.add, "arith.subi": operator.sub, "arith.muli
              "arith.remsi": operator.mod, "arith.remui": operator.mod}
 
 
-def _trips_of(v):
+def trips_of(v):
     """The values of `v`, the variable of an scf.for of constant bounds; None for any other value."""
     from mlir.ir import BlockArgument
     if not isinstance(v, BlockArgument) or v.arg_number != 0 or op_of(v.owner.owner).name != "scf.for":

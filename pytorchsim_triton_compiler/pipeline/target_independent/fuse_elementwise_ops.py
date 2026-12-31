@@ -1411,6 +1411,27 @@ def remove_unused_outputs(g):
     g.erase()
 
 
+def remove_unused_inputs(g):
+    """`g`, or it built again without the inputs its body does not read."""
+    from mlir.dialects import linalg
+    from mlir.ir import AffineMapAttr, ArrayAttr, InsertionPoint
+    blk, n_in = g.regions[0].blocks[0], len(g.operands) - len(g.results)
+    keep = [i for i in range(len(g.operands)) if i >= n_in or list(blk.arguments[i].uses)]
+    n_kept = len(keep) - len(g.results)
+    if n_kept in (0, n_in):
+        return g
+    maps = [AffineMapAttr(m).value for m in ArrayAttr(g.attributes["indexing_maps"])]
+    with InsertionPoint(g):
+        new, nb = _generic([g.operands[i] for i in keep[:n_kept]], [g.operands[i] for i in keep[n_kept:]],
+                           [maps[i] for i in keep], list(ArrayAttr(g.attributes["iterator_types"])), g.location)
+    with InsertionPoint(nb):
+        linalg.YieldOp(_inline_body(blk, {blk.arguments[i]: nb.arguments[n] for n, i in enumerate(keep)}))
+    for old, got in zip(g.results, new.results):
+        old.replace_all_uses_with(got)
+    g.erase()
+    return new
+
+
 def _rematerialize_casts_and_broadcasts(func):
     """Rematerializes each cast and broadcast at its consumers, the last first, so that its result is not stored: a cast
     is fused into a reduction, either is cloned for an elementwise consumer, with which upstream fuses it. A

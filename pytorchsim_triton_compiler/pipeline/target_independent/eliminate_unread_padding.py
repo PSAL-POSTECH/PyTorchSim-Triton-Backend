@@ -10,11 +10,11 @@ from ...support.bank_layout import is_uniform_shape
 from ...support.ir_utils import (
     CONDITION_VALUES, FOR_ARGS, FOR_INITS, const_int, funcs, indexing_maps, int_array, lanes_of_module,
     linear, op_of, operand_segments, parallel_iterator, producer, reassoc_groups, walk)
-from ...support.liveness import interval, known_of, program_ids, values_of
+from ...support.liveness import interval, known_of, program_ids, trips_of, values_of
 from ...support.layout_convert import kind_of, logical_shape, perm_of, window_of
 from ...support.math_ops import EXTREMES
 from .fuse_elementwise_ops import (
-    CASTS, fuse_producers_into_reductions, reduces_lane_dim, remove_unused_outputs)
+    CASTS, fuse_producers_into_reductions, reduces_lane_dim, remove_unused_inputs, remove_unused_outputs)
 from ...support.passes import pass_name
 from ...support.scratchpad_arguments import argument_slots, is_scratchpad_access, slot_of
 
@@ -73,7 +73,9 @@ class _Live:
         self.func = func
         self.exact = exact
         self.lanes = lanes
-        self.known = program_ids(func, grid)
+        loops = [o.regions[0].blocks[0].arguments[0] for o in walk(func.operation) if o.name == "scf.for"]
+        self.known = known_of({v: (trips[0], trips[-1]) for v in loops if (trips := trips_of(v))},
+                              program_ids(func, grid))
         self.ops = [o for o in walk(func.operation)
                     if _walked(o) or o.name == _TRANSFER or (
                         o.name not in _VIEWS + _REGIONS and any(_is_tensor(v) for v in o.operands))]
@@ -108,7 +110,7 @@ class _Live:
         merged. None when the operand is not a tile this follows."""
         v = o.operands[k]
         if _is_fresh(producer(v)):
-            n = next((n for n, (p, j) in enumerate(self.fresh.get(v, ())) if j == k and p == o), None)
+            n = next((n for n, (p, j) in enumerate(self.fresh.get(v, ())) if j == k and p is not None and p == o), None)
             return None if n is None else ((v, n), list(range(len(self.shape[(v, n)]))))
         return self.root(v)
 
@@ -848,11 +850,12 @@ class _Live:
         return made
 
     def _fold_bodies(self):
-        """Every generic's masks that only trim past its (new) sizes folded, its body simplified."""
+        """Every generic's masks that hold all over its (new) sizes, or nowhere in them, folded, its body simplified;
+        one left with one value for a mask is that value in the generics that read it."""
         from mlir.ir import IntegerAttr, IntegerType, InsertionPoint
         from mlir.dialects import arith
         folded = []
-        for o in self.ops:
+        for o in list(self.ops):
             if o.name != "linalg.generic":
                 continue
             it = _iter_shape(o, _maps(o))
@@ -865,16 +868,36 @@ class _Live:
                 pred = IntegerAttr(x.attributes["predicate"]).value
                 c = _int_const(x.operands[1])
                 lhs = interval(x.operands[0], known)
-                if c is not None and lhs is not None and lhs[1] < c and (pred == _SLT or pred == _ULT and lhs[0] >= 0):
+                if c is not None and lhs is not None and (lhs[1] < c or lhs[0] >= c) and (
+                        pred == _SLT or pred == _ULT and lhs[0] >= 0):
                     with InsertionPoint(o):
-                        t = arith.ConstantOp(IntegerType.get_signless(1), 1).result
+                        t = arith.ConstantOp(IntegerType.get_signless(1), int(lhs[1] < c)).result
                     x.results[0].replace_all_uses_with(t)
                     folded.append(o)
             _simplify(o)
+            folded += _inline_constant_mask(o)
+            _erase_unused_views(o.results[0])
+            if not any(list(v.uses) for v in o.results):
+                folded = [x for x in folded if x != o]
+                self._replace(o, lambda gone: gone.erase())
         for o in dict.fromkeys(folded):
+            o = self._replace(o, remove_unused_inputs)
             chain = _copy_chain(o)
             if chain is not None:
                 self._forward(o, chain)
+
+    def _replace(self, o, rewrite):
+        """What `rewrite` makes of the generic `o`, None where it erases it, in the place of `o` in the ops and among
+        the uses of the fresh tensors."""
+        at, n_in = self.ops.index(o), _n_ins(o)
+        uses = [(v, n, k - n_in) for v, of in self.fresh.items() for n, (p, k) in enumerate(of)
+                if p is not None and p == o]
+        made = rewrite(o)
+        made = None if made is None else op_of(made)
+        self.ops[at:at + 1] = [] if made is None else [made]
+        for v, n, out in uses:
+            self.fresh[v][n] = (None, 0) if made is None or out < 0 else (made, _n_ins(made) + out)
+        return made
 
     def _forward(self, cp, casts):
         """An elementwise generic whose mask folded only copies its input, or casts it (`casts`, in
@@ -889,8 +912,9 @@ class _Live:
         mine, theirs = self.ref_at(cp, 1), self.root(src)
         if mine is None or theirs is None:
             return keep("it writes or reads a view this pass does not follow")
-        if cp.parent.name != "func.func":
-            return keep("it is inside a loop or a branch")
+        source = producer(src)
+        if cp.parent.name != "func.func" and (source is None or source.parent != cp.parent):
+            return keep("its input is made outside the loop or the branch it is in")
         order = walk(self.func.operation)
         at = {o: k for k, o in enumerate(order)}
         writers = {}
@@ -921,8 +945,7 @@ class _Live:
             if casts:
                 _cast_in_body(r, k, casts)
         _erase_unused_views(made)
-        self.ops.remove(cp)
-        cp.erase()
+        self._replace(cp, lambda gone: gone.erase())
         self.refs = {}
 
 
@@ -1308,13 +1331,18 @@ def _cast_in_body(r, k, casts):
 
 
 def _simplify(gen):
-    """A generic's body after its masks folded: a select on true is its value, an add of +0.0 its
-    other operand (a zero-filled accumulator fusion folded into a constant), unused arith ops and
-    indices erased."""
+    """A generic's body after its masks folded: a select on a constant is its value, an `and` with one that or
+    its other operand, as an add of +0.0 is (a zero-filled accumulator fusion folded into a constant), unused arith
+    ops and indices erased."""
     body = gen.regions[0].blocks[0]
     for x in [x.operation for x in body.operations]:
-        if x.name == "arith.select" and _int_const(x.operands[0]) in (1, -1):
-            x.results[0].replace_all_uses_with(x.operands[1])
+        if x.name == "arith.select" and (holds := _int_const(x.operands[0])) is not None:
+            x.results[0].replace_all_uses_with(x.operands[1 if holds else 2])
+        elif x.name == "arith.andi" and str(x.results[0].type) == "i1":
+            for i in (0, 1):
+                if (holds := _int_const(x.operands[i])) is not None:
+                    x.results[0].replace_all_uses_with(x.operands[1 - i if holds else i])
+                    break
         elif x.name == "arith.addf":
             for i in (0, 1):
                 z = _float_const(x.operands[i])
@@ -1322,6 +1350,21 @@ def _simplify(gen):
                     x.results[0].replace_all_uses_with(x.operands[1 - i])
                     break
     _erase_dead(body)
+
+
+def _inline_constant_mask(gen):
+    """The generics that read `gen` and now have its value in their body, where that is one constant i1."""
+    from mlir.dialects import arith
+    from mlir.ir import InsertionPoint
+    values = list(gen.regions[0].blocks[0].operations)[-1].operands
+    holds = _int_const(values[0]) if len(values) == 1 and str(values[0].type) == "i1" else None
+    readers = [] if holds is None else [
+        (r, k) for r, k in _uses_through_views(gen.results[0]) if r.name == "linalg.generic" and k < _n_ins(r)]
+    for r, k in readers:
+        with InsertionPoint(r):
+            value = arith.ConstantOp(values[0].type, int(bool(holds))).result
+        r.regions[0].blocks[0].arguments[k].replace_all_uses_with(value)
+    return [r for r, _ in readers]
 
 
 def _erase_dead(block):
