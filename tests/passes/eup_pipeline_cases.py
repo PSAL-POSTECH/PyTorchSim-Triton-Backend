@@ -405,31 +405,40 @@ def a_copy_out_of_what_a_trip_stored_stays_after_the_store():
     assert parts and kinds == (["affine.vector_store"] * parts + ["memref.copy"]) * TRIPS, kinds
 
 
-def a_read_of_what_a_trip_stored_stays_after_the_store():
-    # Each trip stores a partial into a staging buffer and reads it back to add the next, as a template's
-    # epilogue sums the K chunks of two MXUs: the schedule must keep that read after the store.
+def _staged(read):
+    """The accesses of the staging buffer where each trip stores its pop there and takes `read` of it to add the next, as
+    a template's epilogue sums the K chunks of two MXUs."""
     body = """func.func @f() {
   %m = memref.alloc() : memref<256xf32>
-  %s = memref.alloc() : memref<32xf32>
+  %s = memref.alloc() : memref<48xf32>
   %d = memref.alloc() : memref<256xf32>
   affine.for %i = 0 to 256 step 32 {
     %x = affine.vector_load %m[%i] : memref<256xf32>, vector<32xf32>
     "pytorchsim_tpu.eup.push"(%x) : (vector<32xf32>) -> ()
     %y = "pytorchsim_tpu.eup.pop"() : () -> vector<32xf32>
-    affine.vector_store %y, %s[0] : memref<32xf32>, vector<32xf32>
-    %p = affine.vector_load %s[0] : memref<32xf32>, vector<32xf32>
+    affine.vector_store %y, %s[0] : memref<48xf32>, vector<32xf32>
+    %p = affine.vector_load READ : memref<48xf32>, vector<32xf32>
     %z = arith.addf %p, %y : vector<32xf32>
     affine.vector_store %z, %d[%i] : memref<256xf32>, vector<32xf32>
   }
   return
-}"""
-    def of_staging(ops):
-        staging = [o for o in ops if o.name == "memref.alloc"][1].results[0]
-        return _accesses([o for o in ops if staging in list(o.operands)])
+}""".replace("READ", read)
 
-    got = _scheduled(body, of=of_staging)
-    for e in range(32):
+    def of_staging(ops):
+        staging = [o.results[0] for o in ops if o.name == "memref.alloc" and "48xf32" in str(o.results[0].type)]
+        return _accesses([o for o in ops if any(s in list(o.operands) for s in staging)])
+
+    return _scheduled(body, of=of_staging)
+
+
+def a_read_of_part_of_what_a_trip_stored_stays_after_the_store():
+    got = _staged("%s[4]")
+    for e in range(4, 32):
         assert [writes for writes, at in got if e in at] == [True, False] * TRIPS, (e, got)
+
+
+def a_whole_read_of_what_a_trip_stored_takes_the_value():
+    assert not [at for writes, at in _staged("%s[0]") if not writes]
 
 
 CASES = [an_exp_goes_to_the_eup_on_a_machine_that_states_it,
@@ -447,7 +456,8 @@ CASES = [an_exp_goes_to_the_eup_on_a_machine_that_states_it,
          a_softmax_s_sum_is_carried_once,
          a_mask_does_not_narrow_a_sum_of_exps,
          a_copy_out_of_what_a_trip_stored_stays_after_the_store,
-         a_read_of_what_a_trip_stored_stays_after_the_store]
+         a_read_of_part_of_what_a_trip_stored_stays_after_the_store,
+         a_whole_read_of_what_a_trip_stored_takes_the_value]
 
 
 def main():

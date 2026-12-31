@@ -1695,6 +1695,7 @@ class Sched:
                 for block in self.sms._driving_blocks(module) if n else ():
                     self.sms._merge_repeats(block)
                     self.sms._forward_stores(block)
+                    self.sms._fold_identities(block)
                 return n
             parents = {}
             for loop in reversed(inner):

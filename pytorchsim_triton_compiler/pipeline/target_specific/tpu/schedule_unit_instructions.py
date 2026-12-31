@@ -15,10 +15,11 @@ import mlir.ir as ir  # noqa: E402
 from ....dialect.pytorchsim import LaneIdOp, effects_list  # noqa: E402
 from ....support.carried_buffers import get_reaching_values  # noqa: E402
 from ....support.ir_utils import (  # noqa: E402
-    add_linear, const_index, const_int, funcs, is_view, linear as _linear, loop_bounds, producer, strides_and_offset,
-    trip_count, walk)
+    add_linear, const_index, const_int, eval_affine, funcs, is_view, linear as _linear, loop_bounds, producer,
+    strides_and_offset, trip_count, walk)
 from ....support.matmul import KEPT_APART  # noqa: E402
 from ....support.passes import pass_name  # noqa: E402
+from ....support.vector_loops import REDUCE_KIND, get_identity  # noqa: E402
 from .pack import PACK_OP  # noqa: E402
 from . import mxu  # noqa: E402
 from .pytorchsim_tpu import MiscLaneIdxOp  # noqa: E402
@@ -28,6 +29,8 @@ NAME = pass_name(__name__)
 EUP_PIPELINE = "pytorchsim.eup_pipeline"
 QUEUE_KEY, LATENCY_KEY = "tpu_sfu_queue_registers", "tpu_sfu_latency_cycles"
 PUSH, POP = "pytorchsim_tpu.eup.push", "pytorchsim_tpu.eup.pop"
+
+_AFFINE_ACCESSES = {"affine.vector_load": (0, False), "affine.vector_store": (1, True)}
 
 
 def eup_registers(subtarget):
@@ -360,6 +363,22 @@ def _merge_repeats(block, registers=False):
                 reading.setdefault(buffer, set()).add(key)
 
 
+def _fold_identities(block):
+    """A value combined with its combiner's identity is the value: what the first trip of a reduction does with the
+    accumulator it starts from, known once its loop is unrolled and the stores are forwarded."""
+    for o in [x.operation for x in block.operations if x.operation.name in REDUCE_KIND]:
+        for v, other in zip(o.operands, reversed(list(o.operands))):
+            made = producer(v)
+            if getattr(made, "name", None) != "arith.constant" or not isinstance(v.type, ir.VectorType) \
+                    or isinstance(v.type.element_type, ir.IndexType):
+                continue
+            value = ir.DenseElementsAttr(made.attributes["value"])
+            if value.is_splat and value.get_splat_value().value == get_identity(o.name, v.type.element_type).value:
+                o.results[0].replace_all_uses_with(other)
+                o.erase()
+                break
+
+
 def _forward_stores(block):
     """Store-to-load forwarding: a read of `block` of a vector that a store before it wrote whole, with no write of
     those elements between, takes the stored value; an allocation then only written goes, with its stores."""
@@ -385,27 +404,50 @@ def _forward_stores(block):
         for key in [k for k in stored if k[2].element_type != vec.element_type or k[0] != terms
                     or k[1] < end and start < k[1] + k[2].shape[0]]:
             del stored[key]
-        if len(o.operands) == 2 + len(ir.MemRefType(o.operands[1].type).shape):     # no mask
+        if o.name in _AFFINE_ACCESSES or len(o.operands) == 2 + len(ir.MemRefType(o.operands[1].type).shape):  # no mask
             stored[terms, start, vec] = o.operands[0]
     for buffer in held:
         _erase_unread(buffer)
 
 
+def _affine_indices(op, operands, memo):
+    """The indices of an affine access as linear()'s forms, or None: each a dim, a symbol or a constant of its map, or
+    an expression of operands that are all constants."""
+    amap = ir.AffineMapAttr(op.attributes["map"]).value
+    forms, out = [_linear(v, memo) for v in operands], []
+    for e in amap.results:
+        if isinstance(e, ir.AffineDimExpr):
+            out.append(forms[e.position])
+        elif isinstance(e, ir.AffineConstantExpr) or not any(terms for terms, _ in forms):
+            at = [c for _, c in forms]
+            out.append(({}, eval_affine(e, at[:amap.n_dims], at[amap.n_dims:])))
+        else:
+            return None
+    return out
+
+
 def _get_stored_range(op, memo):
     """(buffer, the terms and the constant of the address in it, vector type) of a read or write of consecutive elements
     of one allocation, or None."""
-    form = _access_form(op)
-    if form is None or form[2] is None:
+    if op.name in _AFFINE_ACCESSES:
+        base, writes = _AFFINE_ACCESSES[op.name]
+        indices = _affine_indices(op, op.operands[base + 1:], memo)
+    else:
+        form = _access_form(op)
+        if form is None or form[2] is None:
+            return None
+        base, rank, _, writes = form
+        indices = [_linear(v, memo) for v in op.operands[base + 1:base + 1 + rank]]
+    if indices is None:
         return None
-    base, rank, _, writes = form
     view, buffers = op.operands[base], _get_buffers(op.operands[base])
     layout = strides_and_offset(view)
     if len(buffers) != 1 or None in buffers or layout is None or layout[0][-1] != 1 \
             or any(x == ir.ShapedType.get_dynamic_stride_or_offset() for x in [*layout[0], layout[1]]):
         return None
     address = ({}, layout[1])
-    for index, stride in zip(op.operands[base + 1:base + 1 + rank], layout[0]):
-        address = add_linear(address, _linear(index, memo), stride)
+    for index, stride in zip(indices, layout[0]):
+        address = add_linear(address, index, stride)
     return next(iter(buffers)), frozenset(address[0].items()), address[1], ir.VectorType(
         (op.operands[0] if writes else op.results[0]).type)
 
@@ -420,7 +462,8 @@ def _erase_unread(buffer):
             user = getattr(use.owner, "operation", use.owner)
             if is_view(user):
                 names.extend(user.results)
-            elif user.name != "memref.dealloc" and (user.name != "vector.transfer_write" or use.operand_number != 1):
+            elif user.name != "memref.dealloc" and (
+                    user.name not in ("vector.transfer_write", "affine.vector_store") or use.operand_number != 1):
                 return
             ops.append(user)
     for op in reversed(dict.fromkeys([producer(buffer), *ops])):
