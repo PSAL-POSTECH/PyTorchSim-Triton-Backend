@@ -7,8 +7,9 @@ import math
 
 from ...support.bank_layout import is_uniform_shape, lane_rounds
 from ...support.ir_utils import (
-    DOT_OP, FUSED_DOT_OP, attrs_of, elem_bytes, elementwise_generic, funcs, indexing_maps, int_array, name_of, op_of,
-    parallel_iterator, rank_of, reassoc_groups, set_indexing_maps, walk, zero_of)
+    DOT_OP, FUSED_DOT_OP, attr_int, attrs_of, const_int, elem_bytes, elementwise_generic, funcs, indexing_maps,
+    int_array, is_shaped, name_of, op_of, operand_segments, parallel_iterator,
+    rank_of, reassoc_groups, set_indexing_maps, walk, zero_of)
 from ...support.math_ops import EXTREMES
 
 FENCE = "pytorchsim.fusion_fence"
@@ -51,8 +52,32 @@ def run(module, **_opts):
             _fuse_producers_into_reductions(f.operation)
             _fuse_sibling_reductions(f.operation)
             _fuse_consumers_into_producers(f.operation)
+            _select_in_the_narrow_type(f.operation)
     _clean_up(module)
+    with Location.unknown():
+        for f in funcs(module):
+            _narrow_comparisons(f.operation)
     return module
+
+
+def _narrow_comparisons(func):
+    """A signed comparison of a sign-extended integer with a constant of the integer's own range, or an equality, on the
+    integer itself: the vector unit holds no element of 64 bits."""
+    from mlir.dialects import arith
+    from mlir.ir import InsertionPoint, IntegerAttr
+    for op in [o for o in walk(func) if name_of(o) == "arith.cmpi" and attr_int(o, "predicate") < 6]:
+        extension, bound = producer_op(op.operands[0]), const_int(op.operands[1])
+        if name_of(extension) != "arith.extsi" or bound is None:
+            continue
+        source = extension.operands[0]
+        if is_shaped(source) or not -1 << source.type.width - 1 <= bound < 1 << source.type.width - 1:
+            continue
+        with InsertionPoint(op), op.location:
+            bound = arith.ConstantOp(source.type, IntegerAttr.get(source.type, bound)).result
+            op.results[0].replace_all_uses_with(arith.CmpIOp(op.attributes["predicate"], source, bound).result)
+        op.erase()
+        if not list(extension.results[0].uses):
+            extension.erase()
 
 
 def _sink_accumulator_inits(func):
@@ -1296,6 +1321,27 @@ def _fuse_cast_into_reduction(red, cast):
     for a, b in zip(red.results, new.results):
         a.replace_all_uses_with(b)
     red.erase()
+
+
+def _select_in_the_narrow_type(func):
+    """truncf(select(c, a, b)) selects in the type it is cast to, where `a` and `b` are each a constant or extended from
+    that type: a selection changes no value, so neither cast is made."""
+    from mlir.dialects import arith
+    from mlir.ir import InsertionPoint
+    for cast in [o for o in walk(func) if name_of(o) == "arith.truncf"]:
+        select, ty = op_of(getattr(cast.operands[0], "owner", None)), cast.results[0].type
+        if name_of(select) != "arith.select" or len(list(select.results[0].uses)) != 1:
+            continue
+        makers = [op_of(getattr(v, "owner", None)) for v in list(select.operands)[1:]]
+        extended = [name_of(m) == "arith.extf" and m.operands[0].type == ty for m in makers]
+        if not any(extended) or not all(e or name_of(m) == "arith.constant" for e, m in zip(extended, makers)):
+            continue
+        with InsertionPoint(cast):
+            arms = [m.operands[0] if e else arith.TruncFOp(ty, m.results[0]).result for e, m in zip(extended, makers)]
+            got = arith.SelectOp(select.operands[0], *arms).result
+        cast.results[0].replace_all_uses_with(got)
+        cast.erase()
+        select.erase()
 
 
 def _rewrite_array_fences(func):

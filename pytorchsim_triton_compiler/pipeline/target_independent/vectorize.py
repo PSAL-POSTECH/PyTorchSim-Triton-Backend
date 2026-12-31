@@ -499,9 +499,12 @@ def _build_body(op, plan, nest):
     if plan.merged:
         _build_folded_reduce(op, plan, nest, outs, seeds)
         return
+    kept = {plan.body.arguments[k]: nest.load(k) for k in range(plan.n_in)
+            if not red.along and any(True for _ in plan.body.arguments[k].uses)
+            and all(p is None or p < len(plan.bounds) for p in plan.index_of[k])}
 
     def build_body(accumulators):
-        made = vector_body(dict(zip([plan.body.arguments[k] for k in outs], accumulators)))
+        made = vector_body({**kept, **dict(zip([plan.body.arguments[k] for k in outs], accumulators))})
         for k in tiles:
             nest.store(made[k - plan.n_in], k)
         return [made[k - plan.n_in] for k in outs]

@@ -507,8 +507,21 @@ def defined_outside(v, body):
     return v.owner.operation.block != body
 
 
+CASTS = ("arith.extf", "arith.truncf", "arith.sitofp", "arith.uitofp", "arith.fptosi",
+         "arith.fptoui", "arith.extsi", "arith.extui", "arith.trunci")
+
+
+def _lane_value(v):
+    """The one element a lane broadcasts to make the vector `v`, a vector<1>; None where it is made otherwise."""
+    o = producer(v)
+    if o is None or o.name != "vector.broadcast" or not isinstance(o.operands[0].type, VectorType):
+        return None
+    return o.operands[0] if list(VectorType(o.operands[0].type).shape) == [1] else None
+
+
 def build_vector_body(ops, width, env, provide=None, index_value=None, loc=None):
-    """A linalg or reduction body re-built on vectors of `width`, returning what it yields."""
+    """A linalg or reduction body re-built on vectors of `width`, returning what it yields; a lane's one value
+    broadcast is cast before the broadcast, as one element."""
 
     def value_of(v):
         if v not in env:
@@ -524,9 +537,13 @@ def build_vector_body(ops, width, env, provide=None, index_value=None, loc=None)
         if o.name == "linalg.index":
             env[o.results[0]] = index_value(IntegerAttr(o.attributes["dim"]).value)
             continue
+        operands = [value_of(v) for v in o.operands]
+        one = _lane_value(operands[0]) if o.name in CASTS else None
         new = Operation.create(
-            o.name, results=[VectorType.get([width], r.type) for r in o.results],
-            operands=[value_of(v) for v in o.operands], attributes=dict(o.attributes.items()), loc=loc)
+            o.name, results=[VectorType.get([width if one is None else 1], r.type) for r in o.results],
+            operands=operands if one is None else [one], attributes=dict(o.attributes.items()), loc=loc)
+        if one is not None:
+            new = vector.BroadcastOp(VectorType.get([width], o.results[0].type), new.results[0])
         for old_r, new_r in zip(o.results, new.results):
             env[old_r] = new_r
 
