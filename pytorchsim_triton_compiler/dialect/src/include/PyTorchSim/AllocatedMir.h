@@ -81,8 +81,10 @@ struct MirAccess {
   int64_t bytes; // -1: not said
 };
 
-struct MirScalar { // the address of a global or a stack object, or a constant (symbol -1), and a byte from there
-  int symbol;
+// The address of a global or a stack object, or what a virtual register holds, and a byte from there; a constant: the
+// byte, its symbol -1.
+struct MirScalar {
+  int symbol; // of MirText::objects, a register by its name
   int64_t byte;
 };
 
@@ -93,7 +95,7 @@ struct MirInstruction {
   std::vector<MirVector> vectors; // its vector operands, in the text's order
   MirConfiguration asks;
   std::vector<MirAccess> memory;
-  std::vector<std::pair<int, MirScalar>> addresses; // (a register it uses that nothing makes yet, its address)
+  std::vector<std::pair<int, MirScalar>> addresses; // (a register it uses that nothing makes yet, what it will hold)
   MirKind kind = MirKind::other;                    // a load's or a store's by what it accesses
   int unitInstruction = -1;                         // which of its function's instructions of units it is; -1: none
   bool stays = false;                               // nothing may pass it

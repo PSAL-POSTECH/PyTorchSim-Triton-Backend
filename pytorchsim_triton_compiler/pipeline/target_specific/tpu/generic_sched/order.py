@@ -7,7 +7,7 @@ effects_list) and, for a unit's op, the cells its unit's declaration names -- ne
 
   memory              a buffer (by its root) and, where a range reader can tell, the bytes of it; reads commute
   a unit's cell       (unit, cell): the unit's own address space, one use at a time (scheduler.UNIT_OPTIONAL "cells");
-                      which push a pop takes from is the Steps' (graph's `producer_of`)
+                      which push a pop takes from is the Steps' (Sched.pair)
   a semaphore         by its constant. An op that writes it and does not read it signals: signals commute (a wait
                       takes them in any completion order); an op that does both waits: alone
   a runtime record    by its id; reads commute
@@ -41,6 +41,16 @@ RECORD_KEYS = ("runtime_attribute", "id")           # a gather's name of its rec
 
 Access = namedtuple("Access", "root span writes lanes", defaults=(None,))
 # span: (line, first byte, bytes) (native Spans), None: the whole buffer; lanes: the tile's, as bits, None: every one
+
+
+def cells_of(unit, op, role, c):
+    """The cells of `unit`, a declaration, that its `op` of `role` uses (scheduler.UNIT_OPTIONAL "cells"), those of the
+    unit it is for ("instance")."""
+    cells, of = unit["cells"], unit["instance"]
+    if cells is None:
+        return (STATE_CELL,)
+    cells, k = cells(op, role, c) if callable(cells) else cells[role], of(op, c) if of else None
+    return cells if k is None else tuple((cell, k) for cell in cells)
 
 
 class Touch:

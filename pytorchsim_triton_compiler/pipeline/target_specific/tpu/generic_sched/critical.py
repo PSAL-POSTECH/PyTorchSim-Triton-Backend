@@ -7,10 +7,12 @@ reference compiler's instruction scheduler chooses it -- no ready list, no clock
   stage 2  that order is placed as soon as possible, in the order given, on a calendar of the core's per-cycle
            limits (Calendar); the ops whose result is a register are then moved toward their users; the order is
            the ops sorted by (virtual cycle, stage-1 position).
+  last     where the vector registers do not hold that order's values, the block is placed once more, tree by tree within
+           them (Trees), and the one of the two that issues in fewer cycles, its stores and reads back of what the
+           registers do not hold counted, is taken.
 
-The registers are not counted: the register allocator behind stores what they do not hold, and its code is ordered
-again with those stores and loads in it (OrderAllocated.cpp), as the reference allocates after this scheduler and orders
-again.
+The register allocator behind stores what the registers do not hold, and its code is ordered again with those stores and
+loads in it (OrderAllocated.cpp), as the reference allocates after this scheduler and orders again.
 
 The stages are C++ (dialect/src/lib/OrderBlock.cpp, dialect/src/include/PyTorchSim/OrderBlock.h); here are what they read --
 a block's model and the settings -- and what the names in them mean.
@@ -69,8 +71,8 @@ final packer (our core issues in program order: there is nothing to back-fill in
 range for a vector or mask result (1 on the reference's machine, inferred, not read [Q 8]), side effects other than
 pops moved toward their users (only for regions that are no custom call [N 4.2 LP gate]).
 DistributeMatpushesEvenly has two parts and neither is carried. Its arithmetic (len of a weight latch raised by a
-share of the latency between the matmuls before it) adds nothing while a unit's pushes are one chain of
-zero-latency edges: the declarations state no rate between two pushes. Its edges (the latches of one epoch
+share of the latency between the matmuls before it) adds nothing: a unit's pushes are one chain, whose edges carry
+the cycles its declaration states between two of them. Its edges (the latches of one epoch
 chained in program order with latency 1 [N 3.3; Q 5]) WOULD change the lengths here -- each latch one longer than
 the next -- and are not made: which of a unit's pushes is a weight latch is not in a declaration, and whether the
 pass runs at the reference's defaults is inferred, not read (its gate, [N 3.3] I)."""
@@ -94,14 +96,15 @@ FIELDS = {
     "role": "per op: None or (unit, 'push' | 'pop' | 'sync')",
     "cells": "per op: [(unit, cell)] of its unit's state it uses alone: the ops of one cell keep program order",
     "asyn": "per op: an async op (the core issues it and goes on)",
+    "asyn_load": "per op: an async op that loads from the DRAM",
     "async_lat": "per op: an async op's cycles from its issue to the ops it completes at",
     "push_delay": "per op: a push's cycles from its issue to the readiness of what it gives its pops",
     "holds": "per op: [(rate key, capacity a cycle, amount)] it takes of its unit's rates (an interval: its port)",
     "room": "per op: [(rate key, capacity a cycle)] it waits for room on (those it takes, and its unit's own port)",
-    "ahead": "per op: the cycles it may be issued before what it holds (`holds`) is free -- its unit takes it into a "
-             "queue in front of the port and its amount is taken from there; 0 (or the field absent): it issues "
-             "when its holds are free",
-    "producer": "per op: a pop's last push of the block it takes data from, else None",
+    "ahead": "per op: the cycles it may be issued before its port (`queue`) is free -- its unit takes it into a "
+             "queue in front of the port and its amount is taken from there; 0: it issues when its holds are free",
+    "queue": "per op: with `ahead`, the rate key of that port, else None",
+    "producers": "per op: the pushes of the block a pop takes data from, the last of each cell, ascending; else empty",
     "amt": "per op: [(unit, resource, change)] of what its unit holds, in program order's state",
     "regs": "per op: the registers its result holds (its register group); 0 for a scalar",
     "escapes": "per op: its result is live past the block",
@@ -122,6 +125,7 @@ FIELDS = {
     "vset_cycles": "cycles from a vsetvli's issue to the next vector instruction's (0: the same cycle; None or 1: the next)",
     "on_demand": "the units whose ops are no seeds of the critical order (their declaration's `ordering`)",
     "registers": "vector registers of the core",
+    "widest_group": "the registers of the widest register group (LMUL)",
     "lives": "[(pool, kind, [ops])]: something held of a finite pool from the first of the ops to the last; things of "
              "one kind that are not held at once share a place",
     "amounts": "{(pool, kind): what one place takes of the pool}",
@@ -165,7 +169,8 @@ SETTINGS = {
     "async_ops_lead": (
         True, "an async op (the core issues it and goes on: its time runs outside the core) is ordered ahead of the "
               "ops placed since the async op or boundary before it that it does not depend on, the scalars it reads "
-              "with it, as far as the finite pools allow (model lives). Issuing it sooner never delays it, and what "
+              "and the work only loads need to begin with it, as far as the finite pools allow (model lives). Issuing it "
+              "sooner never delays it, and what "
               "stands between two async ops is a piece of work of its own to whatever reads the order by them (the "
               "tile-operation graph makes a compute node of it): an async op the calendar gave a later cycle only "
               "for a scalar operand would cut the work it is placed in. False: it stays where its virtual cycle put "
@@ -250,6 +255,7 @@ def model_json(m):
     out["amounts"] = [[p, k, v] for (p, k), v in sorted(m["amounts"].items())]
     out["holds"] = [[[repr(k), c, a] for k, c, a in h] for h in m["holds"]]
     out["room"] = [[[repr(k), c] for k, c in h] for h in m["room"]]
+    out["queue"] = [None if k is None else repr(k) for k in m["queue"]]
     out["held0"] = [[u, r, v] for (u, r), v in sorted(m["held0"].items(), key=repr)]
     out["budget"] = [[u, r, v] for (u, r), v in sorted(m["budget"].items(), key=repr)]
     out["on_demand"] = sorted(m["on_demand"])

@@ -1,6 +1,7 @@
 #ifndef PYTORCHSIM_ORDERBLOCK_H
 #define PYTORCHSIM_ORDERBLOCK_H
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -54,18 +55,21 @@ struct BlockOp { // critical.FIELDS
   OpClass cls;
   UnitRole role;
   Life life;
-  bool boundary, settles, noinst, async, escapes, load, store, mask, vector, result;
+  bool boundary, settles, noinst, async, asyncLoad, escapes, load, store, mask, vector, result;
   bool onDemand;                          // its unit's ops are no seeds of the critical order
   int unit;                               // -1: no op of a unit with state
   int microOps, latency, asyncLatency, pushDelay, ahead;
-  int producer;                           // -1: none
+  int queue = -1;                         // the rate its unit queues it in front of (ahead); -1: none
   int registers;
   int configuration;                      // of BlockModel::configurations; -1: none
   int accumulates;                        // -1: of no class
   std::vector<int> preds, reads, completes, cells; // preds, reads, completes: ascending
+  std::vector<int> producers;             // of a pop: the last push of each cell it takes data of, ascending
   std::vector<Hold> holds;                // those of an amount above 0
   std::vector<Room> room;
   std::vector<Change> amounts;
+
+  bool takesFrom(int push) const { return std::find(producers.begin(), producers.end(), push) != producers.end(); }
 };
 
 struct Lifetime {
@@ -87,7 +91,7 @@ struct BlockModel {
   int width, valu, memory, memoryIssue, storeBuffer; // 0: not stated
   int vsetCycles; // from a vsetvli to the next vector instruction; 0: the same cycle
   std::optional<std::array<int, 3>> ports;                       // load, store, both
-  int registers;
+  int registers, widestGroup;
   struct Pool {
     std::string name;
     int64_t size;

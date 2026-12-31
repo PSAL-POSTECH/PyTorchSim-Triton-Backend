@@ -25,6 +25,7 @@ if ROOT not in sys.path:
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu.generic_sched import scheduler  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu.generic_sched.encoding import (  # noqa: E402
     find, values_of)
+from pytorchsim_triton_compiler.pipeline.target_specific.tpu.generic_sched.order import cells_of  # noqa: E402
 
 _FLAGS = r"(?:(?:implicit-def|implicit|dead|killed|undef|renamable|def|early-clobber|internal) )*"
 _REGISTER = re.compile(
@@ -398,18 +399,22 @@ class Run:
         """The name of what `i` makes of what it `read` and of the memory it `found`: for a unit's instruction, of whose
         data it takes, what it does with them, and the ones before it that the same cell of the unit was given."""
         op = self.units.of(i, self.function)
-        cells = self.units.cells(op) if op else ()
-        made = self.name(i.form, read, found, tuple(map(self.given.get, cells)))
+        cells = () if not op else self.units.cells(op) if op.unit else self._cells_given() | {("any", "")}
+        made = self.name(i.form, read, found, tuple(map(self.given.get, sorted(cells))))
         if op and op.unit in self.states:
             before, (step, self.states[op.unit]) = self.states[op.unit], self.units.step(op, self.states[op.unit], made)
             if step:
                 made = self.name(made, tuple(step.get("src", ())), step.get("bind"))
             else:       # what the unit makes of it is not known
-                cells = self.units.cells(op, every=True)
-                made = self.name(made, tuple(map(self.given.get, cells)))
+                cells = self._cells_given(op.unit).union(cells)
+                made = self.name(made, tuple(map(self.given.get, sorted(cells))))
                 self.refused += [(op.unit, i.line)] if before else []
         self.given.update(dict.fromkeys(cells, made))
         return made
+
+    def _cells_given(self, unit=None):
+        """The cells of `unit`, or of every one, that were given something so far."""
+        return {k for k in self.given if unit in (None, k[0])}
 
     def _spill(self, i, a, slot, first):
         """Registers stored to a spill slot, or loaded from there: a load gives back what the registers held."""
@@ -467,7 +472,6 @@ class Units:
         scheduler.load_units(scheduler.machine_units(subtarget.accel))
         self.vlen, self.c, self.known = subtarget.vlen_bits, _Ctx(subtarget), {}
         self.stateful = {n: u for n, u in scheduler.UNITS.items() if set(u["ops"].values()) != {"pure"}}
-        self.all = {n: {c for of in (u["cells"] or {"": ("",)}).values() for c in of} for n, u in self.stateful.items()}
 
     def of(self, i, function):
         """`i` as an Op; None: it is none, or has no order of its own."""
@@ -503,12 +507,9 @@ class Units:
                     return Op(unit, role, name, values, [*read, length], made) if role != "pure" else None
         return Op(None, "", "", values, [*read, length], made)
 
-    def cells(self, op, every=False):
-        """The cells of its unit that `op` uses (scheduler.UNIT_OPTIONAL), or `every` one; every unit's for one that
-        none declares."""
-        own = self.stateful[op.unit]["cells"] if op.unit and not every else None
-        return [("any", ""), *((unit, c) for unit in ([op.unit] if op.unit else self.stateful)
-                               for c in sorted(own[op.role] if own else self.all[unit]))][bool(op.unit):]
+    def cells(self, op):
+        """The cells of its unit that `op` uses (scheduler.UNIT_OPTIONAL)."""
+        return [(op.unit, c) for c in sorted(cells_of(self.stateful[op.unit], op, op.role, self.c))]
 
     def step(self, op, held, token):
         """(the Step of `op`, a push called `token`, what its unit holds behind it): its state and {a resource: the
