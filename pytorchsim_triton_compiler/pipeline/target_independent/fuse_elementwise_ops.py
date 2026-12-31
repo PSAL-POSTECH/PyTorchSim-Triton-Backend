@@ -5,6 +5,7 @@ results are then not stored in the scratchpad."""
 import itertools
 import math
 
+from ...dialect.pytorchsim import ops_named
 from ...support.bank_layout import is_uniform_shape, lane_rounds
 from ...support.ir_utils import (
     DOT_OP, FUSED_DOT_OP, attrs_of, const_int, elem_bytes, elementwise_generic, funcs, indexing_maps, int_array,
@@ -1090,7 +1091,9 @@ def _fuse_consumers_into_producers(func):
     reductions. A result stays an output only while it has another use."""
     failed = {}
     while True:
-        for g in [o for o in walk(func) if hash(o) not in failed and _is_elementwise_producer(o)]:
+        for g in ops_named(func, "linalg.generic"):
+            if hash(g) in failed or not _is_elementwise_producer(g):
+                continue
             seen = _get_fusion_dependencies(g)
             changed = {hash(x) for x in seen + walk(g) + [x for u in seen[1:] for r in u.results
                                                           for x in _get_users(r)]}
