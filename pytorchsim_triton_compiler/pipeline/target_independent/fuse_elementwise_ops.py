@@ -817,8 +817,8 @@ def _fuse_consumers_into_producers(func):
 
 def _get_fusion_dependencies(g):
     """The ops whose change can turn a failed fusion of `g` into a possible one: `g`, the users of its results and
-    the bodies of the generics and reduces among them. They are compared by hash while they live."""
-    return [g] + [x for r in g.results for x in _get_users(r)]
+    inputs, and the bodies of the generics and reduces among them. They are compared by hash while they live."""
+    return [g] + [x for v in list(g.results) + list(g.operands)[:-len(g.results)] for x in _get_users(v)]
 
 
 def _get_users(v):
@@ -934,14 +934,14 @@ def _generic(ins, outs, maps, iters, loc):
 
 
 def _fuse_elementwise_consumer(g):
-    """Fuses into the producer `g` an elementwise consumer `e` over the same iteration space whose other operands
-    dominate `g`. Not fused: a conditionally executed `e`, a contiguous access with a row-wise one (unless `e` is a
-    cast), and outputs that together exceed the scratchpad."""
+    """Fuses into `g` an elementwise op `e` over the same iteration space, a consumer or a sibling of `g`, whose
+    operands other than `g`'s results dominate `g`. Not fused: a conditionally executed `e`, a contiguous access with a
+    row-wise one (unless `e` is a cast), and outputs that together exceed the scratchpad."""
     from mlir.dialects import linalg
     from mlir.ir import AffineMap, AffineMapAttr, ArrayAttr, InsertionPoint
     rank = rank_of(g.results[0])
-    for j, r in enumerate(g.results):
-        for e in dict.fromkeys(op_of(u.owner) for u in r.uses):
+    for ops in ([op_of(u.owner) for r in g.results for u in r.uses], _get_siblings(g)):
+        for e in dict.fromkeys(ops):
             if not _is_elementwise_producer(e) or rank_of(e.results[0]) != rank or _is_conditionally_executed(e, g):
                 continue
             e_in = len(e.operands) - len(e.results)
@@ -996,6 +996,25 @@ def _fuse_elementwise_consumer(g):
                 g.erase()
                 return True
     return False
+
+
+def _get_siblings(g):
+    """The ops after `g` in its block that read an input of `g` through the same indexing map and whose results have the
+    shape of `g`'s; none where either reads a dot's product, which the dot takes as its epilogue."""
+    from mlir.ir import ShapedType
+    if _reads_a_product(g):
+        return []
+    maps, shape = indexing_maps(g), ShapedType(g.results[0].type).shape
+    return [op_of(u.owner) for x, m in zip(list(g.operands)[:-len(g.results)], maps) for u in x.uses
+            if name_of(op_of(u.owner)) == "linalg.generic" and _dominates(g.results[0], op_of(u.owner))
+            and indexing_maps(op_of(u.owner))[u.operand_number] == m
+            and ShapedType(op_of(u.owner).results[0].type).shape == shape and not _reads_a_product(op_of(u.owner))]
+
+
+def _reads_a_product(op):
+    """Whether an operand of `op` is a dot's result, or that of a loop that accumulates a dot's."""
+    producers = [producer_op(v) for v in op.operands]
+    return any(name_of(p) == DOT_OP or name_of(p) == "scf.for" and get_accumulating_dots(p) for p in producers)
 
 
 def _is_conditionally_executed(op, before):
