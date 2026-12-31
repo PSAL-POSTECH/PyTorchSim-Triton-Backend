@@ -241,11 +241,15 @@ def _times_log2e(v, scale, vt):
     """`v` * log2(e) at the current point. Of `a - b` in a loop that does not make b (attention's row
     max over a row's trips) it is one fma, a * log2(e) - b * log2(e): the subtraction goes, and b's
     product is made once, before the loop; a b made every trip would cost a product each, so stays. Zvfbfa has
-    no bf16 fma of one width."""
-    from mlir.ir import Operation
+    no bf16 fma of one width. Of `-a` it is a * -log2(e), one product."""
+    from mlir.ir import DenseElementsAttr, FloatAttr, Operation
     from ....support.ir_utils import producer
     p = producer(v)
     body = p.block if p is not None else None
+    if p is not None and p.name == "arith.negf":
+        minus = DenseElementsAttr.get_splat(vt, FloatAttr.get(vt.element_type, -LOG2_E))
+        scale = Operation.create("arith.constant", results=[vt], attributes={"value": minus}).results[0]
+        return Operation.create("arith.mulf", results=[vt], operands=[p.operands[0], scale]).results[0]
     if not is_f32_vector(vt) or p is None or p.name != "arith.subf" or len(list(v.uses)) != 1 or \
             body.owner.name not in ("affine.for", "scf.for") or not defined_outside(p.operands[1], body):
         return Operation.create("arith.mulf", results=[vt], operands=[v, scale]).results[0]
@@ -294,7 +298,7 @@ def _rewrite_eup(op, vlen):
     op.erase()
     from ....support.ir_utils import producer
     made = producer(arg)
-    if exp and made is not None and made.name == "arith.subf" and not len(list(made.results[0].uses)):
+    if exp and made is not None and made.name in ("arith.subf", "arith.negf") and not len(list(made.results[0].uses)):
         made.erase()
 
 
