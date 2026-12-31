@@ -251,6 +251,14 @@ def constant_over_grid(v, grid):
     return None
 
 
+def constant_over_ranges(v, known):
+    """The one value index `v` takes while the values `known` holds, a loop's counter among them, move in their ranges,
+    or None: the most it can be where that is the least too."""
+    form = linear(v, {}, casts=True)
+    most, least = highest(form, known), highest(add_linear(({}, 0), form, -1), known)
+    return most if None not in (most, least) and most == -least else None
+
+
 def _piece_at(f, p):
     return [x for x in f if x[0] <= p][-1]
 

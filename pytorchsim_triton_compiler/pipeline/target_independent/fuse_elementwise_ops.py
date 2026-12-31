@@ -8,7 +8,7 @@ import math
 from ...support.bank_layout import is_uniform_shape, lane_rounds
 from ...support.ir_utils import (
     DOT_OP, FUSED_DOT_OP, attrs_of, elem_bytes, elementwise_generic, funcs, indexing_maps, int_array, name_of, op_of,
-    parallel_iterator, rank_of, reassoc_groups, set_indexing_maps, walk, zero_of)
+    parallel_iterator, peel_last_iteration, rank_of, reassoc_groups, set_indexing_maps, walk, zero_of)
 from ...support.math_ops import EXTREMES
 
 FENCE = "pytorchsim.fusion_fence"
@@ -96,7 +96,7 @@ def fuse_consumers_into_dots(func):
     in, into that of the last iteration, which is peeled."""
     for loop in [o for o in walk(func) if name_of(o) == "scf.for"]:
         if any(_is_fusible_into_dot(op_of(u.owner), dot, r) for dot, r in get_accumulating_dots(loop) for u in r.uses):
-            _peel_last_iteration(loop)
+            peel_last_iteration(loop)
     for dot in [o for o in walk(func) if name_of(o) == DOT_OP and rank_of(o.results[0]) == 2]:
         ops = [o.operation for o in dot.block.operations]
         following = ops[ops.index(dot) + 1:]
@@ -121,30 +121,6 @@ def get_accumulating_dots(loop):
 
 def _get_terminator(block):
     return [o.operation for o in block.operations][-1]
-
-
-def _peel_last_iteration(loop):
-    """The last iteration of `loop`, of constant bounds, as ops after it."""
-    from mlir.dialects import arith
-    from mlir.ir import InsertionPoint, IntegerAttr
-    from ...support.ir_utils import clone_ops, loop_bounds, trip_count
-    trips, block = trip_count(loop), loop.regions[0].blocks[0]
-    if not trips:
-        return
-    lower, _, step = loop_bounds(loop)
-    ops, results = [o.operation for o in block.operations], list(loop.results)
-    following = [o.operation for o in loop.block.operations]
-    ip = InsertionPoint(following[following.index(loop) + 1])
-    uses = [(op_of(u.owner), u.operand_number, k) for k, r in enumerate(results) for u in r.uses]
-    ty = loop.operands[0].type
-    with ip, loop.location:
-        last = arith.ConstantOp(ty, IntegerAttr.get(ty, lower + (trips - 1) * step)).result
-    values = dict(zip(block.arguments, [last, *results]))
-    clone_ops(ops[:-1], values, ip)
-    for owner, n, k in uses:
-        owner.operands[n] = values.get(ops[-1].operands[k], ops[-1].operands[k])
-    with InsertionPoint(loop), loop.location:
-        loop.operands[1] = arith.ConstantOp(ty, IntegerAttr.get(ty, lower + (trips - 1) * step)).result
 
 
 def _is_fusible_into_dot(consumer, dot, result):

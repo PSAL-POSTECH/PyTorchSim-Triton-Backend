@@ -62,23 +62,27 @@ def run(module, arg_numels=None, **opts):
 
 def _rewrite_subviews_known_over_the_grid(module, grid):
     """A subview end the launch decides becomes static: a dim or low that keeps one value at every program id below
-    the grid's bound takes it, so a numel mask that never cuts (Inductor's `x < N` where the block divides N)
-    leaves no runtime bounds. An end that varies with the id, or moves with two axes, stays as it is."""
+    the grid's bound, and in every trip of the loops around it, takes it, so a numel mask that never cuts (Inductor's
+    `x < N` where the block divides N) leaves no runtime bounds. An end that varies stays as it is."""
+    from ...support.liveness import program_ids
+    from ..common.verify_scratchpad_containment import Ranges
     for func in funcs(module):
+        known = Ranges(func.operation, known=program_ids(func, grid)).known
         for op in list(walk(func.operation)):
             if name_of(op) in ("tts.load", "tts.store") and "static_mask_dims" in op.attributes:
-                _rewrite_subview_ends_known(op, grid)
+                _rewrite_subview_ends_known(op, grid, known)
 
 
-def _rewrite_subview_ends_known(access_op, grid):
-    """Rebuild `access_op` with every subview end the grid decides made static; nothing is built if none is."""
+def _rewrite_subview_ends_known(access_op, grid, known):
+    """Rebuild `access_op` with every subview end the grid or the loops decide made static; nothing is built if none
+    is."""
     from mlir.ir import DenseI32ArrayAttr, DenseI64ArrayAttr, InsertionPoint, Operation
     dims, lows, _, _ = split_access_operands(access_op)
     seg = operand_segments(access_op)
     at = 1 if name_of(access_op) == "tts.load" else 2
-    new_dims, kept_dims = _get_ends_known(int_array(access_op.attributes["static_mask_dims"]), dims, grid, 1)
+    new_dims, kept_dims = _get_ends_known(int_array(access_op.attributes["static_mask_dims"]), dims, grid, known, 1)
     has_lows = "static_mask_lows" in access_op.attributes
-    new_lows, kept_lows = (_get_ends_known(int_array(access_op.attributes["static_mask_lows"]), lows, grid, 0)
+    new_lows, kept_lows = (_get_ends_known(int_array(access_op.attributes["static_mask_lows"]), lows, grid, known, 0)
                            if has_lows else (None, lows))
     if len(kept_dims) == len(dims) and len(kept_lows) == len(lows):
         return
@@ -99,16 +103,18 @@ def _rewrite_subview_ends_known(access_op, grid):
     access_op.operation.erase()
 
 
-def _get_ends_known(static, values, grid, least):
-    """(`static` with each dynamic end the grid decides filled in, the values still dynamic); an end below
+def _get_ends_known(static, values, grid, known, least):
+    """(`static` with each dynamic end the grid or the loops decide filled in, the values still dynamic); an end below
     `least` (an empty dim) is left dynamic, for the access that never moves is not this step's to remove."""
-    from ...support.liveness import constant_over_grid
+    from ...support.liveness import constant_over_grid, constant_over_ranges
     out, kept, it = list(static), [], iter(values)
     for i, s in enumerate(static):
         if s != KDYN:
             continue
         v = next(it)
         c = constant_over_grid(v, grid)
+        if c is None:
+            c = constant_over_ranges(v, known)
         if c is None or c < least:
             kept.append(v)
         else:
