@@ -674,6 +674,27 @@ def clone_ops(ops, mapping, ip):
         mapping.update(zip(o.results, new.results))
 
 
+def peel_last_iteration(loop):
+    """The last iteration of `loop`, of constant bounds, as ops after it."""
+    trips, block = trip_count(loop), loop.regions[0].blocks[0]
+    if not trips:
+        return
+    lower, _, step = loop_bounds(loop)
+    ops, results = [o.operation for o in block.operations], list(loop.results)
+    following = [o.operation for o in loop.block.operations]
+    ip = InsertionPoint(following[following.index(loop) + 1])
+    uses = [(op_of(u.owner), u.operand_number, k) for k, r in enumerate(results) for u in r.uses]
+    ty = loop.operands[0].type
+    with ip, loop.location:
+        last = arith.ConstantOp(ty, IntegerAttr.get(ty, lower + (trips - 1) * step)).result
+    values = dict(zip(block.arguments, [last, *results]))
+    clone_ops(ops[:-1], values, ip)
+    for owner, n, k in uses:
+        owner.operands[n] = values.get(ops[-1].operands[k], ops[-1].operands[k])
+    with InsertionPoint(loop), loop.location:
+        loop.operands[1] = arith.ConstantOp(ty, IntegerAttr.get(ty, lower + (trips - 1) * step)).result
+
+
 def const_int(v):
     """`v` itself when it is a python int, else its value when an `arith.constant` integer defines it, else None."""
     if isinstance(v, int):
