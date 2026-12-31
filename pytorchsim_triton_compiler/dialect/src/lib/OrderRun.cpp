@@ -302,6 +302,7 @@ struct Value {
   int first = 0, registers = 0;           // of that group
   int last = 0;                           // the last instruction that names it
   bool keeps = false;                     // it stands where it stands
+  int below = kVectors;                   // the registers that can hold it: a mask's are the first
   std::vector<std::pair<int, int>> named; // (an instruction, its vector operand), of all that name it
 };
 
@@ -310,8 +311,8 @@ public:
   // The names of `run` change as the order is made. It looks `window` instructions ahead, and of `followers` takes
   // those so near; of those that can start in one cycle the one with the longest way to the run's end behind it goes
   // first where `farthest`, else the oldest.
-  Ordering(std::vector<RunInstruction> &run, uint32_t readBehind, const Followers &followers, int window,
-           bool farthest);
+  Ordering(std::vector<RunInstruction> &run, const MirVectors &readBehind, const Followers &followers, int window,
+           bool farthest, int registers);
   std::vector<int> order(RunClock &clock);
 
 private:
@@ -331,9 +332,10 @@ private:
   void move(const Value &value, int by);
 
   std::vector<RunInstruction> &run;
-  const uint32_t readBehind;
+  const MirVectors readBehind;
   const int n;
   const bool farthest;
+  const int registers; // of the core
   const int window;
   std::vector<int> open;     // of each, how many not placed it stays behind
   Followers behind;          // those so near, and those that read what it leaves in a vector register
@@ -344,10 +346,10 @@ private:
   std::array<std::map<int, bool>, kVectors> naming;
 };
 
-Ordering::Ordering(std::vector<RunInstruction> &run, uint32_t readBehind, const Followers &followers, int window,
-                   bool farthest)
-    : run(run), readBehind(readBehind), n(run.size()), farthest(farthest), window(window), open(n), behind(n), way(n),
-      values(n), joined(n) {
+Ordering::Ordering(std::vector<RunInstruction> &run, const MirVectors &readBehind, const Followers &followers,
+                   int window, bool farthest, int registers)
+    : run(run), readBehind(readBehind), n(run.size()), farthest(farthest), registers(registers), window(window),
+      open(n), behind(n), way(n), values(n), joined(n) {
   findValues();
   for (int k = 0; k < n; ++k) {
     note(k);
@@ -390,12 +392,13 @@ void Ordering::findValues() {
       }
       value.last = k;
       value.keeps |= !whole || !v.renamable;
+      value.below = std::min(value.below, v.mask ? kMasks : kVectors);
       value.named.push_back({k, o});
     }
     joined[k] = k;
     if (!result)
       continue;
-    values[k] = {result->first, result->registers, k, !result->renamable || !result->first, {{k, 0}}};
+    values[k] = {result->first, result->registers, k, !result->renamable || !result->first, kVectors, {{k, 0}}};
     if (tied && !vectors[1].reads)
       values[k].named.push_back({k, 1});
     else if (tied && maker[result->first] < 0)
@@ -405,7 +408,7 @@ void Ordering::findValues() {
     std::fill_n(maker.begin() + result->first, result->registers, k);
   }
   for (int r = 0; r < kVectors; ++r)
-    if (maker[r] >= 0 && readBehind >> r & 1)
+    if (maker[r] >= 0 && readBehind[r])
       values[valueOf(maker[r])].keeps = true;
 }
 
@@ -417,6 +420,7 @@ void Ordering::join(int j, int k) {
   Value &to = values[older];
   const Value &from = values[younger];
   to.keeps |= from.keeps;
+  to.below = std::min(to.below, from.below);
   to.named.insert(to.named.end(), from.named.begin(), from.named.end());
 }
 
@@ -448,12 +452,12 @@ std::optional<int> Ordering::moveFor(int k) const {
   };
   if (value.keeps || std::any_of(value.named.begin(), value.named.end(), isBefore))
     return std::nullopt;
-  int best = 0, latest = -1; // v0, the mask register, is not given
-  for (int first = value.registers; first < kVectors; first += value.registers) {
+  int best = 0, latest = -1; // v0, for 32 registers the only mask register, is not given
+  for (int first = value.registers, below = std::min(value.below, registers); first < below; first += value.registers) {
     int until = INT_MAX;
     for (int r = first; r < first + value.registers; ++r) {
       if (naming[r].empty()) {
-        until = readBehind >> r & 1 ? -1 : until;
+        until = readBehind[r] ? -1 : until;
         continue;
       }
       auto [next, writes] = *naming[r].begin();
@@ -512,7 +516,7 @@ std::vector<int> Ordering::order(RunClock &clock) {
 // Stops the compile unless `ours` in `order` does the work of `run`: every operand reads what it read, what is read
 // behind stands where it stood, and what stays behind another is behind it.
 void prove(const std::vector<RunInstruction> &run, const std::vector<RunInstruction> &ours,
-           const std::vector<int> &given, const std::vector<int> &order, uint32_t readBehind) {
+           const std::vector<int> &given, const std::vector<int> &order, const MirVectors &readBehind) {
   using Content = std::pair<int, int>; // (the instruction that made it, or -1; its place in the result)
   auto readBy = [&](const std::vector<RunInstruction> &of, const std::vector<int> &order) {
     std::vector<std::vector<Content>> read(run.size() + 1);
@@ -528,7 +532,7 @@ void prove(const std::vector<RunInstruction> &run, const std::vector<RunInstruct
           content[result->first + r] = {k, r};
     }
     for (int r = 0; r < kVectors; ++r)
-      if (readBehind >> r & 1)
+      if (readBehind[r])
         read.back().push_back(content[r]);
     return read;
   };
@@ -550,7 +554,7 @@ void prove(const std::vector<RunInstruction> &run, const std::vector<RunInstruct
 
 } // namespace
 
-std::vector<int> orderRun(std::vector<RunInstruction> &run, uint32_t readBehind, const CoreIssue &core,
+std::vector<int> orderRun(std::vector<RunInstruction> &run, const MirVectors &readBehind, const CoreIssue &core,
                           RunClock &clock) {
   std::vector<int> given(run.size());
   std::iota(given.begin(), given.end(), 0);
@@ -568,7 +572,7 @@ std::vector<int> orderRun(std::vector<RunInstruction> &run, uint32_t readBehind,
   };
   auto order = [&](int times, bool farthest) {
     Tried out{run, clock, {}};
-    out.order = Ordering(out.run, readBehind, followers, times * window, farthest).order(out.clock);
+    out.order = Ordering(out.run, readBehind, followers, times * window, farthest, core.registers).order(out.clock);
     return out;
   };
   // in parallel, for none reads what another makes; a short run is through before a thread starts

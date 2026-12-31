@@ -43,6 +43,8 @@ def command(spike, pk, elf, manifest, runtime, raw_paths, options, scalar_values
     path, then pk, the ELF, the .raw basenames (cwd=runtime), the record file of `worker`, the scalars and the grid's
     three sizes."""
     t = target.as_compiled(manifest["target"], elf)
+    if target.WIDE_REGISTER_FILE in t.isa:
+        raise SpikeError(f"the isa names {target.WIDE_REGISTER_FILE}, which Spike does not know")
     lo, hi = manifest["abi"]["kernel_addr"]
     isa = "_".join(dict.fromkeys([SPIKE_SPELLING.get(e, e) for e in t.isa_string().split("_")] + [EXTENSION]))
     argv = [spike, f"--isa={isa}", f"--extlib={options['model']}",

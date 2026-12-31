@@ -9,6 +9,8 @@ import yaml
 # The address_map keys, every one required.
 ADDRESS_MAP = ("spad_vaddr", "dram_base", "dram_size")
 
+# The extension of more vector registers than RVV's 32.
+WIDE_REGISTER_FILE = "xwideregfile"
 
 # Each `isa` extension as (llc -mattr, gcc -march, the machine file's isa names) spell it; None: that tool takes none.
 # spad-vector-memory is the LLVM fork's: llc refuses a vector memory access outside the scratchpad's
@@ -27,6 +29,9 @@ EXTENSIONS = {
     # The official fp8 conversions (vfwcvtbf16.f.f.v, vfncvtbf16.f.f.w, vfncvt.f.f.q, the format from
     # vtype.altfmt); llc only assembles them, so the C wrapper's gcc takes none.
     "zvfofp8min": ("+experimental-zvfofp8min", None, "zvfofp8min"),
+    # A 32-bit word in front of a vector instruction: it names v0-v255 (vpu_vector_registers of them), the mask
+    # v0-v15 it reads, and the offset of a load or a store.
+    WIDE_REGISTER_FILE: ("+xwideregfile", None, "xwideregfile"),
     "spad-vector-memory": ("+spad-vector-memory", None, None),
 }
 
@@ -170,8 +175,8 @@ class Subtarget:
                        f"under the lane's scratchpad")
         if self.max_lmul not in (1, 2, 4, 8):
             bad.append(f"vpu_max_lmul={self.max_lmul} is none of RVV's register groupings 1, 2, 4, 8")
-        if self.vector_registers <= 0:
-            bad.append(f"vpu_vector_registers={self.vector_registers} is not positive")
+        if self.vector_registers % 8 or not 32 <= self.vector_registers <= 256:
+            bad.append(f"vpu_vector_registers={self.vector_registers} is not a multiple of 8 from 32 to 256")
         def scalar(v):
             return isinstance(v, (int, float, str)) and not isinstance(v, bool)
         if not isinstance(self.cp, dict) or not all(
@@ -192,6 +197,9 @@ class Subtarget:
         isa_bad = _isa_problems(self.isa)
         if isa_bad:
             return bad + isa_bad
+        if self.vector_registers > 32 and WIDE_REGISTER_FILE not in self.isa:
+            bad.append(f"vpu_vector_registers={self.vector_registers} is over RVV's 32 and the isa does not name "
+                       f"{WIDE_REGISTER_FILE}")
         if self.target_said is not None and not isinstance(self.target_said, str):
             bad.append(f"target={self.target_said!r} is not a target's name")
         elif self.target not in targets.names():

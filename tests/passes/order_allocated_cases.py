@@ -144,7 +144,7 @@ def an_undefined_operand_tied_to_the_result_is_renamed_with_it():
 
 def _with_no_others_free(*lines, free=()):
     """`lines` where every register but v0, v1 and `free` holds what is read behind them."""
-    held = [(n, 1) for n in range(2, 8) if n not in free] + [(8, 8), (16, 8), (24, 8)]
+    held = [(n, 1) for n in range(2, 8) if n not in free] + [(n, 8) for n in range(8, V6E.vector_registers, 8)]
     return _block(*(load(n, 32 * n, size) for n, size in held), WAIT, *lines, WAIT,
                   *(store(n, 32 * n, registers=size) for n, size in held), "PseudoRET")
 
@@ -218,7 +218,8 @@ def a_result_never_overlaps_its_sources():
               f"renamable $v24m8, {CFG}, 1 /* ta, mu */")
     out = _block(load(16, 256, 8), load(24, 512, 8), load(8, 0, 8), store(8, 0, registers=8), gather,
                  store(8, 256, registers=8), "PseudoRET")
-    return _registers(out, "VRGATHER") == [8, 8, 16, 24]
+    result, tied, *sources = _registers(out, "VRGATHER")
+    return result == tied not in sources and sources == [16, 24]
 
 
 def a_register_without_the_renamable_flag_keeps_its_name():

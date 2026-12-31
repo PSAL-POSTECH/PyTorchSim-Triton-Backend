@@ -168,6 +168,11 @@ def _compile(ctx, stage, common, ll, obj):
                           "-filetype=obj", "-o", obj])
 
 
+def _vector_register_flags(t):
+    """llc's option for a core of more vector registers than RVV's 32."""
+    return [f"-riscv-vector-registers={t.vector_registers}"] if t.vector_registers > 32 else []
+
+
 def build_elf(ctx, stage, tag, lowered, ll, obj, wrap_c, elf, single_program=False):
     """LLVM-dialect MLIR -> `(ELF, .spad bytes/lane)`, with the vector and scratchpad budgets checked."""
     if getattr(ctx, "llvm_ir", None) != ll:
@@ -177,7 +182,8 @@ def build_elf(ctx, stage, tag, lowered, ll, obj, wrap_c, elf, single_program=Fal
     toolchain.check_llc_honours(t)
     common = ["-relocation-model=pic", f"-march={t.llc_march()}", "-O3", "--stack-size-section",
               f"-align-all-functions={KERNEL_ALIGNMENT_LOG2}",
-              f"-mattr={t.llc_mattr()}", f"--riscv-v-vector-bits-max={t.vlen_bits}", *LLC_SCHEDULE_FLAGS]
+              f"-mattr={t.llc_mattr()}", f"--riscv-v-vector-bits-max={t.vlen_bits}", *LLC_SCHEDULE_FLAGS,
+              *_vector_register_flags(t)]
     _compile(ctx, stage, common, ll, obj)
     lane_moves.refuse_lane_moves(obj, stage)
 

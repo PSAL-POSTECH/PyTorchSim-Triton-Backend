@@ -8,7 +8,7 @@ import os
 from .target import ACCEL_PREFIX
 
 # CP_ABI_VERSION of the Coprocessor third_party/ pins.
-ABI_VERSION = 14
+ABI_VERSION = 15
 
 # The Coprocessor checkout the compiler carries.
 COPROCESSOR_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),

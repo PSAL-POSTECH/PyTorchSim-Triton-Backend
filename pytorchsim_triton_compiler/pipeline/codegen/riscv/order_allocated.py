@@ -25,7 +25,8 @@ def _core(machine):
     ends = issue["load_commit"]
     return {"width": core["issue_width"], "arithmetic": issue["valu_slots"], "loads": loads, "stores": stores,
             "load_to_use": ends and min(ends, math.ceil(core["load_to_use"])), "load_ends": ends,
-            "vset_cycles": issue["vset_cycles"], "stages": issue["valu_stages"], "integers": issue["scalar_ints"]}
+            "vset_cycles": issue["vset_cycles"], "stages": issue["valu_stages"], "integers": issue["scalar_ints"],
+            "registers": machine.vector_registers}
 
 
 def applies(machine):
