@@ -520,8 +520,9 @@ struct RowsAndColumns {
   bool asMade = true;
 };
 
-// `at` one op on, at the results of its user `op`: through an elementwise op, a layout conversion, a tt.trans, and a loop
-// that yields it. Null where `op` is none of them; no longer `asMade` past an op that computes.
+// `at` one op on, at the results of its user `op`: through an elementwise op, a layout conversion, a tt.trans, a dot that
+// adds its product to it, and a loop that yields it. Null where `op` is none of them; no longer `asMade` past an op that
+// computes.
 RowsAndColumns through(RowsAndColumns at, OpOperand &use) {
   Operation *op = use.getOwner();
   if (auto loop = isa<scf::YieldOp>(op) ? dyn_cast<scf::ForOp>(op->getParentOp()) : scf::ForOp())
@@ -530,6 +531,8 @@ RowsAndColumns through(RowsAndColumns at, OpOperand &use) {
     auto to = [&](int d) { return int(llvm::find(trans.getOrder(), d) - trans.getOrder().begin()); };
     return {trans.getResult(), to(at.row), to(at.col), at.asMade};
   }
+  if (auto dot = dyn_cast<DotOp>(op); dot && use.getOperandNumber() == 2)
+    return {dot.getResult(), at.row, at.col, false};
   if (op->getNumResults() == 1 && (op->hasTrait<OpTrait::Elementwise>() || isa<ConvertLayoutOp>(op)))
     return {op->getResult(0), at.row, at.col, at.asMade && isa<ConvertLayoutOp, arith::TruncFOp, arith::ExtFOp>(op)};
   return {};
