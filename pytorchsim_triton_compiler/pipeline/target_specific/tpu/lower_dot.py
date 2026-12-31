@@ -11,6 +11,7 @@ toolchain.activate_bindings(sys.path)
 
 import mlir.ir as ir  # noqa: E402
 
+from ....dialect.pytorchsim import PaddedViewOp  # noqa: E402
 from ....support import matmul as mm  # noqa: E402
 from . import pack as lib_pack  # noqa: E402
 from . import mxu  # noqa: E402
@@ -23,15 +24,16 @@ from .pytorchsim_tpu import (  # noqa: E402
 from ....support.bank_layout import (  # noqa: E402
     allocate_in, bank_layout, bank_strides, bank_view, is_a_scratchpad_alloc, lane_round_view)
 from ....support.ir_utils import (  # noqa: E402
-    FUSED_DOT_OP, array_kind, build_trip_loop, const_index, elem_bits, transfer_read, transfer_write, zero_of)
-from ....support.vcix import bitcast, i64 as a64  # noqa: E402
+    FUSED_DOT_OP, array_kind, build_trip_loop, const_index, elem_bits, int_array, is_view, producer, transfer_read,
+    transfer_write, view_source, zero_of)
+from ....support.vcix import bitcast, i64 as a64, word_vector  # noqa: E402
 from ....support.passes import pass_name  # noqa: E402
 
 NAME = pass_name(__name__)
 
-FORBIDS = mm.MATMUL_OPS
+MARKERS = mm.MATMUL_OPS
 
-MARKERS = FORBIDS
+FORBIDS = MARKERS + (PaddedViewOp.OPERATION_NAME,)
 
 # The operand formats the unit takes (the mxu ops' `format`): int8, 8-bit floats and bf16; SINGLES (f32), a row a word,
 # only where the machine states SINGLES_KEY, and the lowering gives it to inputs alone (_single_words). Any other f32
@@ -519,8 +521,9 @@ def _prepare(chain, lanes, vlen, queue, facts, regs, arrays, cp, zeroed):
         def bank_of(v, e):
             bank = lane_round_view(v, lanes)
             return bank if isinstance(e, ir.F32Type) else lib_pack.pack(bank, op)
-        u.links = [_Link(bank_of(o.operands[0], elt), bank_strides(o.operands[0])[0] // pack,
-                         bank_of(o.operands[1], b_elt)) for o in chain]
+        u.links = [_Link(_PaddedView.of(o.operands[0], lanes, word_ty) or bank_of(o.operands[0], elt),
+                         bank_strides(o.operands[0])[0] // pack, bank_of(o.operands[1], b_elt)) for o in chain]
+        u.padded = any(isinstance(link.a, _PaddedView) for link in u.links)
         u.c = bank_view(C, lanes)
         u.word_pad = zero_of(i32)
         u.acc_pad = zero_of(acc_elt)
@@ -577,9 +580,107 @@ def _staged_under(u, cp):
     return -(-u.regs * u.wt.pushes * held * rows // u.rows)
 
 
-# A dot of a chain: the bank of its A, the words there from one lane round to the next, and the bank of its B. K tile k
-# of the chain is tile k % _Unit.k_each of the dot of link k // _Unit.k_each.
+# A dot of a chain: the bank of its A or its _PaddedView, the words there from one lane round to the next, and the bank
+# of its B. K tile k of the chain is tile k % _Unit.k_each of the dot of link k // _Unit.k_each.
 _Link = namedtuple("_Link", "a a_ext b")
+
+
+# The lanes of a _PaddedView that read one of its sources: which are below them (None: none is), the bank of the source,
+# the rows there from one lane round to the next, the rows it has, and the one each row of the view is, -1 for a zero.
+_Share = namedtuple("_Share", "below bank pitch rows places")
+
+
+class _PaddedView:
+    """A dot's A that is a pytorchsim.padded_view, which no buffer holds: a register of an input is made of reads that
+    each have the rows of a run of a source in their places, with zeros in the others. Which those are is known input by
+    input, so each is built apart."""
+
+    @staticmethod
+    def of(v, lanes, word_ty):
+        """The _PaddedView of the dot operand `v`, taken as words `word_ty`; None where a buffer holds it."""
+        op = producer(v)
+        while op is not None and op.name in ("memref.collapse_shape", "memref.expand_shape"):
+            op = producer(op.operands[0])
+        return _PaddedView(op, lanes, word_ty) if op is not None and op.name == PaddedViewOp.OPERATION_NAME else None
+
+    def __init__(self, op, lanes, word_ty):
+        import numpy as np
+        depth, *sizes = ir.MemRefType(op.results[0].type).shape
+        count, at = len(op.operands), np.indices(sizes)
+        bounds = np.reshape(int_array(op.attributes["bounds"]), (count, -1, 2))
+        rows = np.tensordot(int_array(op.attributes["strides"]), at, 1)
+        self.shares = []
+        for k, (source, start) in enumerate(zip(op.operands, int_array(op.attributes["starts"]))):
+            within = np.all([(low <= i) & (i < high) for i, (low, high) in zip(at, bounds[k])], axis=0)
+            self.shares.append(_Share(_live_lanes(word_ty, k * depth // count) if k else None,
+                                      lane_round_view(source, lanes), bank_strides(source)[0],
+                                      ir.MemRefType(source.type).shape[1],
+                                      np.where(within, start + rows, -1).reshape(-1)))
+
+    def words(self, u, tile, m, single):
+        """Input `m` of K tile `tile` as the unit takes it: its words, with `single` those of each of its vmatmuls."""
+        from mlir.dialects import arith
+        # f32 rows as many as one instruction reaches at a time.
+        count = u.words if isinstance(ir.MemRefType(self.shares[0].bank.type).element_type, ir.F32Type) else u.rows
+        words = None
+        for share in self.shares:
+            got = [_read_places(share, tile, m * u.rows + row, count) for row in range(0, u.rows, count)]
+            got = [bitcast(x, u.word) for x in got] if single else [_packed(u, got)]
+            words = got if words is None else [
+                arith.SelectOp(share.below, x, y).result for x, y in zip(words, got)]
+        return words
+
+
+def _read_places(share, tile, row, count):
+    """Rows [`row`, `row` + `count`) of K tile `tile` of a _PaddedView, in every lane what `share` has there: a read for
+    each run of its source's rows among them, and zeros elsewhere."""
+    import numpy as np
+    from mlir.dialects import vector
+    ty = ir.VectorType.get([count], ir.MemRefType(share.bank.type).element_type)
+    places, held = np.full(count, -1), share.places[row:row + count]
+    places[:len(held)] = held
+    firsts = places - np.arange(count)      # the source's row a register starts at that has a row in its place
+    got, unread = None, np.zeros(count, bool)
+    for first in np.unique(firsts[places >= 0]):
+        register = _read_run(share, tile, int(first), ty)
+        if got is None:
+            at = first + np.arange(count)
+            got, unread = register, (places < 0) & (0 <= at) & (at < share.rows)
+        else:
+            got = _merged((firsts == first) & (places >= 0), register, got)
+    if got is not None and not unread.any():
+        return got
+    zeros = vector.BroadcastOp(ty, zero_of(ty.element_type)).result
+    return zeros if got is None else _merged(unread, zeros, got)
+
+
+def _read_run(share, tile, first, ty):
+    """A register `ty` of K tile `tile` of `share`'s source from row `first` on, zeros where the source has no row."""
+    from mlir.dialects import arith, vector
+    count, pad = ty.shape[0], zero_of(ty.element_type)
+    lead = max(0, -first)       # the rows before the source's first
+    held = min(count, share.rows - first) - lead
+    base = tile * share.pitch if isinstance(tile, int) else arith.MulIOp(tile, const_index(share.pitch)).result
+    at = _plus(base, first + lead)
+    at = [const_index(0), const_index(at) if isinstance(at, int) else at]
+    if held == count:
+        return transfer_read(ty, share.bank, at, pad, True)
+    got = transfer_read(ty, _extent(share.bank, at, held), [const_index(0)] * 2, pad)
+    if not lead:
+        return got
+    moved = [i if i < lead else count + i - lead for i in range(count)]
+    return ir.Operation.create("vector.shuffle", results=[ty], operands=[vector.BroadcastOp(ty, pad).result, got],
+                               attributes={"mask": ir.DenseI64ArrayAttr.get(moved)}).results[0]
+
+
+def _merged(rows, x, y):
+    """The register `x` in its `rows` (whether, row by row), `y` in the others. As integers: LLVM merges zeros into them
+    in one instruction, into a bf16 vector from a register of zeros."""
+    from mlir.dialects import arith
+    ty = ir.VectorType(x.type)
+    mask, bits = ir.VectorType.get(ty.shape, ir.IntegerType.get_signless(1)), word_vector(ty)
+    where = arith.ConstantOp(mask, ir.DenseElementsAttr.get(rows, type=mask)).result
+    return bitcast(arith.SelectOp(where, bitcast(x, bits), bitcast(y, bits)).result, ty)
 
 
 def _weights_unit(u, fmt_b, pack_b, lanes, vlen, depth):
@@ -617,7 +718,18 @@ def _finish(chain, u):
     if u.open:
         raise RuntimeError(f"{NAME}: the body's rows {sorted(u.open)} were never closed")
     for op in chain:
+        inputs = op.operands[0]
         op.erase()
+        _erase_views(inputs)
+
+
+def _erase_views(v):
+    """The views that make `v`, erased where nothing reads them any more."""
+    o = producer(v)
+    while o is not None and is_view(o) and not list(o.results[0].uses):
+        v = view_source(o)
+        o.erase()
+        o = producer(v)
 
 
 def _lag(lanes, rows, queue, delay, shape, inputs, rate):
@@ -882,12 +994,12 @@ def _build_pair(u, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, targe
         v = v_lo
         while v < v_hi:
             # Inputs [v, hi) are one loop body: the first input alone, then runs of inputs that
-            # stage the same (_Staging.key), then the inputs past the staging.
+            # stage the same (_Staging.key), then the inputs past the staging; one of padded views each.
             staging = st is not None and v < st.end
             hi = v + 1
             if v > 0:
                 stop = min(v_hi, st.end) if staging else v_hi
-                while hi < stop and (not staging or st.key(hi) == st.key(v)):
+                while hi < stop and not u.padded and (not staging or st.key(hi) == st.key(v)):
                     hi += 1
             at, mv, close = _pop_loop(ip, v, hi - v, u if pop is not None else None)
             if hi - v == 1:
@@ -902,12 +1014,10 @@ def _build_pair(u, ip, n_tile, n_upper, k_tile, k_upper, k_rows, segments, targe
             with at:
                 for k, _, upper, rows in feeds if u.half else ():
                     for array, m_off, live in _halves(u, v):
-                        at_m = const_index(mv + m_off) if isinstance(mv, int) else _plus(mv, m_off)
-                        _build_input(u, k, at_m, upper, rows, v == 0 and (weights or staged_rest), live,
-                                     (array,))
+                        _build_input(u, k, _plus(mv, m_off), upper, rows, v == 0 and (weights or staged_rest),
+                                     live, (array,))
                 for k, arrays, upper, rows in feeds if not u.half else ():
-                    _build_input(u, k, const_index(mv) if isinstance(mv, int) else mv,
-                                 upper, rows, v == 0 and (weights or staged_rest), u.rows_of(v), arrays)
+                    _build_input(u, k, mv, upper, rows, v == 0 and (weights or staged_rest), u.rows_of(v), arrays)
                 if staging:
                     st.build(v, None if hi - v == 1 else (mv, v))
             close()
@@ -1204,9 +1314,9 @@ def _at(tile, upper, size, inner, span, at, base=None):
 def _words(u, bank, at, rows=None):
     """One register of the operand at `at` -- an offset in words -- as the words the unit takes: of `rows` < a
     register's, one read of the register's width from a view that ends where those rows do, so the rest read as
-    zeros. An f32 operand's rows are read as f32 and rounded to bf16 (to nearest even), two a word, as the v6e runs an
-    f32 dot at its default precision; the sum stays f32."""
-    from mlir.dialects import arith, vector
+    zeros. An f32 operand's rows are read as f32 and rounded to bf16, two a word (_packed), as the v6e runs an f32 dot
+    at its default precision; the sum stays f32."""
+    from mlir.dialects import arith
     rows = u.rows if rows is None else rows
     if rows == 0:
         return u.zero
@@ -1219,7 +1329,21 @@ def _words(u, bank, at, rows=None):
     vec = ir.VectorType.get([u.rows], elt)
     view = bank if rows == u.rows else _extent(bank, first, rows)
     got = transfer_read(vec, view, first if rows == u.rows else [const_index(0)] * 2, zero_of(elt), rows == u.rows)
-    got = arith.TruncFOp(ir.VectorType.get([u.rows], ir.BF16Type.get()), got).result
+    return _packed(u, [got])
+
+
+def _packed(u, parts):
+    """A register of an operand's rows, one vector of them or the two halves, as the unit's words, f32 ones rounded to
+    bf16 (to nearest even)."""
+    from mlir.dialects import arith, vector
+    n = u.rows // len(parts)
+    if isinstance(ir.VectorType(parts[0].type).element_type, ir.F32Type):
+        parts = [arith.TruncFOp(ir.VectorType.get([n], ir.BF16Type.get()), x).result for x in parts]
+    got = parts[0]
+    if len(parts) == 2:
+        got = ir.Operation.create(
+            "vector.shuffle", results=[ir.VectorType.get([u.rows], ir.VectorType(got.type).element_type)],
+            operands=parts, attributes={"mask": ir.DenseI64ArrayAttr.get(list(range(u.rows)))}).results[0]
     return vector.BitCastOp(u.word, got).result
 
 
@@ -1350,9 +1474,10 @@ def _push_pair_transposed(u, n_tile, k_at, half, at, live, array, depth):
 
 
 def _build_input(u, k_tile, m_idx, k_upper, k_rows, latch, m_rows, arrays=(0,)):
-    """One register of `m_rows` rows of A: a vmatprep of the upper K tile (R 2 only), then the vmatmul, to each
-    of `arrays`, read once; zero past `k_rows`; `latch` makes the staged weights active. Singles (u.singles) are a
-    row a word: the register is `u.pack` vmatmuls, each with its vmatprep, the first the one that latches."""
+    """One register of `m_rows` rows of A, its input `m_idx` (a number, or an index value): a vmatprep of the upper K
+    tile (R 2 only), then the vmatmul, to each of `arrays`, read once; zero past `k_rows`; `latch` makes the staged
+    weights active. Singles (u.singles) are a row a word: the register is `u.pack` vmatmuls, each with its vmatprep, the
+    first the one that latches."""
     from mlir.dialects import arith
     span = u.rows // u.pack
 
@@ -1364,13 +1489,17 @@ def _build_input(u, k_tile, m_idx, k_upper, k_rows, latch, m_rows, arrays=(0,)):
 
     def read(k_up):
         if len(u.links) == 1:
-            tile = const_index(k_tile) if isinstance(k_tile, int) else k_tile
-            bank, at = u.links[0].a, _at(tile, k_up, u.links[0].a_ext, m_idx, span, 0, u.a_base)
+            link, tile, upper = u.links[0], k_tile, k_up
         else:
-            link, tile = divmod(k_tile + k_up, u.k_each)
-            bank, at = u.links[link].a, _at(const_index(tile), False, u.links[link].a_ext, m_idx, span, 0)
-        return [words_of(w, k_up == bool(k_upper)) for w in
-                (_single_words(u, bank, at) if single else [_words(u, bank, at, m_rows)])]
+            (link, tile), upper = divmod(k_tile + k_up, u.k_each), False
+            link = u.links[link]
+        if isinstance(link.a, _PaddedView):
+            words = link.a.words(u, _plus(tile, upper), m_idx, single)
+        else:
+            tile, m = (const_index(x) if isinstance(x, int) else x for x in (tile, m_idx))
+            at = _at(tile, upper, link.a_ext, m, span, 0, u.a_base)
+            words = _single_words(u, link.a, at) if single else [_words(u, link.a, at, m_rows)]
+        return [words_of(w, k_up == bool(k_upper)) for w in words]
     uppers = None
     if u.regs > 1:
         uppers = read(True) if k_upper else [u.zero] * (u.pack if single else 1)

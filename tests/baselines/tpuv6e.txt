@@ -146,6 +146,7 @@ PASS  tests/cases/mechanism/tile/tile_gemm_one_panel_on_two_arrays.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_row_xor_at_pop.py         0
 PASS  tests/cases/mechanism/tile/tile_gemm_scratchpad_chain_rounds_apart.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_scratchpad_chain_weights_apart.py 0
+PASS  tests/cases/mechanism/tile/tile_gemm_scratchpad_padded_rows.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_scratchpad_rows_in_tiles.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_scratchpad_rows_past_by_k_steps.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_scratchpad_rows_read_again.py 0

@@ -120,6 +120,22 @@ def PyTorchSim_BankViewOp : PyTorchSim_Op<"bank_view",
   let results = (outs AnyMemRef:$view);
 }
 
+def PyTorchSim_PaddedViewOp : PyTorchSim_Op<"padded_view",
+    [Pure, DeclareOpInterfaceMethods<ViewLikeOpInterface>]> {
+  let summary = "Rows of buffers seen as a tile with zeros outside their bounds, which no buffer holds.";
+  let description = [{
+    The view's lanes are its `sources`' in turn, an equal share each. Element (l, i, j, ..) of `view` is element
+    (l, start + i * s + j * t + ..) of the source lane l is of, by that source's of `starts` and the `strides` s, t, ..
+    of the axes past the lanes', where each of those axes is within that source's `bounds` (low, high of each in turn,
+    source after source), and zero elsewhere. A start may lie before its source's first row; no row within the bounds
+    does. A dot reads it as its inputs, each row from where the source has it.
+  }];
+  let arguments = (ins Variadic<AnyMemRef>:$sources, DenseI64ArrayAttr:$starts, DenseI64ArrayAttr:$strides,
+                       DenseI64ArrayAttr:$bounds);
+  let results = (outs AnyMemRef:$view);
+  let hasVerifier = 1;
+}
+
 def PyTorchSim_LaneIdOp : PyTorchSim_Op<"lane_id", [Pure]> {
   let summary = "The lane number, from the hardware and never from a loop: each element below `lanes`.";
   let arguments = (ins ConfinedAttr<I64Attr, [IntPositive]>:$lanes);
