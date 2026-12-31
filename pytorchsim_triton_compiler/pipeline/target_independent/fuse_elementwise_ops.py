@@ -54,7 +54,7 @@ def run(module, *, subtarget, **_opts):
             _interchange_to_result_order(f.operation)
             _fuse_index_producers(f.operation)
             _rewrite_loop_carried_reductions(f.operation)
-            _hoist_expansions(f.operation, subtarget)
+            _hoist_expansions(f.operation)
             _fuse_producers_into_reductions(f.operation)
             _fuse_sibling_reductions(f.operation)
             _fuse_consumers_into_producers(f.operation, subtarget)
@@ -430,11 +430,10 @@ def _interchange_to_result_order(func):
             index.attributes["dim"] = IntegerAttr.get(dim.type, axes[dim.value])
 
 
-def _hoist_expansions(func, subtarget):
+def _hoist_expansions(func):
     """Hoists each tensor.expand_shape that a fusible linalg.reduce reads above the elementwise op that computes its
-    operand: the op then iterates over the dims of the reduction and can be fused with it. The other elementwise
-    consumers are fused into the op before its dims part from theirs. An op that a dot can take keeps the dims of the
-    dot, which hands it each element as it is popped."""
+    operand: the op then iterates over the dims of the reduction and can be fused with it. An op that a dot can take
+    keeps the dims of the dot, which hands it each element as it is popped."""
     from mlir.ir import RankedTensorType
     collapses = []
     for expand in [o for o in walk(func) if name_of(o) == "tensor.expand_shape"]:
@@ -445,8 +444,6 @@ def _hoist_expansions(func, subtarget):
         producer, result_type = producer_op(expand.operands[0]), RankedTensorType(result.type)
         if (_is_elementwise_producer(producer) and not _reads_dot(producer) and result_type.has_static_shape
                 and _keeps_lane_dim(groups[0], result_type.shape)):
-            while _fuse_elementwise_consumer(producer, subtarget):
-                producer = producer_op(expand.operands[0])
             collapses += _expand_dims(producer, groups, result_type.shape)
             producer = producer_op(expand.operands[0])
         if producer in collapses and producer.operands[0].type == result.type and reassoc_groups(producer) == groups:
