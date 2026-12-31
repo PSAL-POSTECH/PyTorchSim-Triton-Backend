@@ -178,9 +178,11 @@ PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_reshaped_in_a_loop.py 
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_scalar.py  0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_spaced_rows_of_a_part.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_stored_off_lane_0.py 0
+PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_stored_over_a_line.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_transposed_into_itself.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_turned.py  0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_window_of_three.py 0
+PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_windows_side_by_side.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_arguments_move_no_dma.py 0
 PASS  tests/cases/mechanism/tile/tile_spad_over_budget.py            blocked on the subtarget -- three 262144-byte/lane tiles against a double-buffer budget of half the scratchp
 PASS  tests/cases/mechanism/tile/tile_transpose_longer_than_the_machine.py 0.000508342

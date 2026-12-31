@@ -136,6 +136,21 @@ class _Access:
         return self.layout.strides(shape, steps, ends, None, math.gcd(divisor(self.start), first),
                                    self._get_last_column(known))
 
+    def shares_a_row(self, other):
+        """Whether a row of a lane may be in the tiles of both accesses of one slot: not where both start at a row known
+        here, lie in the slot's lanes, and no sum of their steps takes one to the other."""
+        if self.start is not None or other.start is not None or other.strides is None:
+            return True
+        reach = {}
+        for access, sign in ((self, 1), (other, -1)):
+            for a, step in enumerate(access.strides):
+                low, high = access.boxes.get(a, (access.lows[a] if a else 0, access.shape[a]))
+                last = (high - low - 1) // (1 if a else self.layout.lanes) * (sign if step > 0 else -sign)
+                least, most = reach.get(abs(step), (0, 0))
+                reach[abs(step)] = least + min(last, 0), most + max(last, 0)
+        reach.pop(0, None)
+        return _is_a_sum_of_steps(other.offset - self.offset, sorted(reach.items(), reverse=True))
+
     def refuse(self, why):
         raise ArgumentAccessRefused(f"{self.slot}, {self.layout.columns} columns by {self.layout.rows} rows over the "
                                     f"lanes, is accessed by a tile {why}: {self.op}")
@@ -274,6 +289,16 @@ class _Access:
         return not self._is_cut_short()
 
 
+def _is_a_sum_of_steps(rows, reach):
+    """Whether `rows` is a sum of multiples of the steps in `reach`, [(step, (least, most multiple))], longest first."""
+    if not reach:
+        return rows == 0
+    (step, (least, most)), rest = reach[0], reach[1:]
+    low, high = (sum(s * multiples[k] for s, multiples in rest) for k in (0, 1))
+    first, last = max(least, -((high - rows) // step)), min(most, (rows - low) // step)
+    return any(_is_a_sum_of_steps(rows - n * step, rest) for n in range(first, last + 1))
+
+
 def _split_constant(v):
     """The index value `v` as (a value, or None where `v` is known; the constant past it)."""
     constant = 0
@@ -372,7 +397,8 @@ def _is_alloc(v):
 
 def _direct_writer(a, accesses, at):
     """The one linalg op that makes the tile store `a` takes, when it may write the slot itself: it writes all of the
-    tile and only `a` reads it, in one block, and the slot is not accessed from there to `a`; else None."""
+    tile and only `a` reads it, in one block, and those rows of the slot are not accessed from there to `a`; else
+    None."""
     if not _is_alloc(a.tile) or a.region()[2] or not a.fills_its_padding() or a.boxes:
         return None
     users = [u for u in a.tile.uses if op_of(u.owner) != a.op]
@@ -381,16 +407,19 @@ def _direct_writer(a, accesses, at):
     writer, slot = op_of(users[0].owner), users[0].operand_number
     if not _writes_unread(writer, slot, a) or writer.block != a.op.block:
         return None
-    if not at[writer] < at[a.op] or any(
-            o.slot == a.slot and o is not a and at[writer] <= at[o.op] < at[a.op] for o in accesses):
-        return None
-    return writer
+    return writer if at[writer] < at[a.op] and not _is_touched_between(writer, a, accesses, at) else None
+
+
+def _is_touched_between(writer, a, accesses, at):
+    """Whether an access from op `writer` to store `a` may touch a row of the slot that `a` writes."""
+    return any(o.slot == a.slot and o is not a and at[writer] <= at[o.op] < at[a.op] and a.shares_a_row(o)
+               for o in accesses)
 
 
 def _converting_writer(a, accesses, at):
     """The convert_layout that alone writes the tile store `a` takes, or the buffer that tile is without its unit axes,
     when it may write the slot what `a` moves: a region from the tile's start that is one run of a lane of its source,
-    the slot not accessed from there to `a`; else None."""
+    those rows of the slot not accessed from there to `a`; else None."""
     box, masked, empty = a.region()
     if a.boxes or masked or empty or any(lo for lo, _ in box.values()):
         return None
@@ -408,7 +437,7 @@ def _converting_writer(a, accesses, at):
     if convert.name != ConvertLayoutOp.OPERATION_NAME or convert.operands[1] != buffer or \
             kind_of(convert) != "relayout" or convert.block != a.op.block or not at[convert] < at[a.op]:
         return None
-    if any(o.slot == a.slot and o is not a and at[convert] <= at[o.op] < at[a.op] for o in accesses):
+    if _is_touched_between(convert, a, accesses, at):
         return None
     sizes = _region_of_source(convert, {axes[k]: hi for k, (_, hi) in box.items() if k in axes})
     shape = list(convert.operands[0].type.shape)
