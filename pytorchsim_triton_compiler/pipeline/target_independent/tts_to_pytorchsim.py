@@ -24,7 +24,7 @@ from ...contract.scratchpad import argument_symbol, scalar_symbol
 from ...support.carried_reads import read_where_taken
 from ...support.linear_layout import get_bases, spell
 from ...support.liveness import program_ids, values_of
-from ...support.scratchpad_arguments import ArgumentAccessRefused, scratchpad_arguments, slot_type
+from ...support.scratchpad_arguments import ArgumentAccessRefused, argument_sizes, scratchpad_arguments, slot_type
 
 FORBIDS = ("tts.*", "tt.*", "ttx.*")
 
@@ -1396,7 +1396,9 @@ def _rewrite_scatter(cx, acc, idx_t, ostride, rest, value, form):
                 load.operands[2].set_type(ty)
                 src.set_type(ty)
             src = _in_layout(src, bases)
-        put = ScatterOp(tile.type, src, index, tile).result
+        dims = [n for n in argument_sizes(cx.func, acc.arg_index) or () if n != 1]
+        rows = len(acc.sizes) > 1 and len(dims) == 2 and dims[1] == ostride
+        put = ScatterOp(tile.type, src, index, tile, matrix_rows=rows).result
     for loop in reversed(loops):
         last = op_of(list(loop.regions[0].blocks[0].operations)[-1])
         with InsertionPoint(last):

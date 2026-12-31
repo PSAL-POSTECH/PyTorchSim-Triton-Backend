@@ -965,7 +965,8 @@ def _delinearize_scatter(op):
     form = _get_form(init.type)
     src, init = (_build_delinearized(v, _get_form(v.type)) for v in (src, init))
     if name_of(op) == pytorchsim.ScatterOp.OPERATION_NAME:
-        return list(pytorchsim.ScatterOp(init.type, src, index, init).results)
+        rows = "matrix_rows" in op.attributes
+        return list(pytorchsim.ScatterOp(init.type, src, index, init, matrix_rows=rows).results)
     axis = form.dims_of(IntegerAttr(op.attributes["axis"]).value)[0]
     return list(pytorchsim.GatherOp(init.type, src, index, init, axis).results)
 

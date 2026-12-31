@@ -2,7 +2,8 @@
 index rows set as its pattern, each source row pushed through ARBITRARY and popped into the
 destination; a gather inside each lane's bank is the shared vrgather lowering (gather_in_bank), and one of
 windows moves registers inside each lane (_lower_window_gather). And every
-`pytorchsim.scatter`, element by element, as the v6e runs one (_lower_scatter)."""
+`pytorchsim.scatter`, element by element, as the v6e runs one (_lower_scatter), or row by row
+(_lower_scatter_in_order)."""
 
 from ....dialect.pytorchsim import GatherOp, ScatterOp, StridedLoadOp, gathers_windows
 from ...target_independent.mark_runtime_attributes import TILE_CONTROL
@@ -42,7 +43,9 @@ def run(module, *, subtarget, **_):
         for op in [o for o in walk(func.operation) if gathers_windows(o)]:
             _lower_window_gather(op, subtarget.vector_lanes, subtarget.vlen_bits)
         for op in [o for o in walk(func.operation) if o.name == ScatterOp.OPERATION_NAME]:
-            if ir.MemRefType(op.operands[0].type).rank > 1:
+            if _is_in_order(op, subtarget):
+                _lower_scatter_in_order(op, subtarget.vector_lanes, subtarget.vlen_bits)
+            elif ir.MemRefType(op.operands[0].type).rank > 1:
                 _lower_window_scatter(func, op, subtarget.vector_lanes, subtarget.vlen_bits)
             else:
                 _lower_scatter(func, op, subtarget.vector_lanes, subtarget.vlen_bits, output_entries(subtarget))
@@ -363,6 +366,48 @@ def _get_window_runs(op):
     for stride, n in inner:
         starts = [start + k * stride for start in starts for k in range(n)]
     return strides[axis], step, starts
+
+
+def _is_in_order(op, subtarget):
+    """Whether the v6e's XLA writes the rows of the scatter `op` one after another (its SortedScatterEmitter, which it
+    takes for unsorted indices too): the rows of a matrix, which it holds whole at 4 bytes an element beside two copies
+    of the updates of a step within 39/40 of its scoped scratchpad."""
+    if "matrix_rows" not in op.attributes:
+        return False
+    lanes, (src, index, init) = subtarget.vector_lanes, op.operands
+    count, up = ir.MemRefType(index.type).shape[-1], lambda n, to: -(-n // to) * to
+    width = get_rows_per_lane(src, lanes) // count * lanes
+    rows, step = up(get_rows_per_lane(init, lanes) * lanes // width, 8), min(512, up(count, lanes))
+    return 4 * width * (rows + 2 * step) < subtarget.spad_scoped * lanes * 39 // 40
+
+
+def _lower_scatter_in_order(op, lanes, vlen):
+    """A scatter of the rows of a matrix, each written straight to its place in the order of the indices, so the last of
+    two equal ones stays; one outside is masked off. SCATTER_UNROLL a trip, where XLA unrolls 512."""
+    from mlir.dialects import arith, memref, vector
+    src, index, init = op.operands
+    elt, count = ir.MemRefType(src.type).element_type, ir.MemRefType(index.type).shape[-1]
+    rows, depth = get_rows_per_lane(src, lanes) // count, get_rows_per_lane(init, lanes)
+    n, part = min(SCATTER_UNROLL, count), min(rows, vlen // elem_bits(elt))
+    i32, vec = ir.IntegerType.get_signless(32), ir.VectorType.get([part], elt)
+    cst = lambda v: arith.ConstantOp(i32, v).result
+    with ir.InsertionPoint(op), op.location:
+        src, init, zero = bank_view(src, lanes), bank_view(init, lanes), const_index(0)
+        turn, at_turn = build_serial_loop(ir.InsertionPoint(op), count // n)
+    with at_turn, op.location:
+        first = arith.MulIOp(turn, const_index(n)).result
+        for i in range(n):
+            at = arith.AddIOp(first, const_index(i)).result
+            place = memref.LoadOp(index, [zero, at]).result
+            place = arith.TruncIOp(i32, place).result if elem_bits(place.type) > 32 else place
+            inside = arith.CmpIOp(arith.CmpIPredicate.ult, place, cst(depth // rows)).result
+            mask = vector.BroadcastOp(ir.VectorType.get([part], inside.type), inside).result
+            here = arith.MulIOp(at, const_index(rows)).result
+            there = arith.IndexCastOp(ir.IndexType.get(), arith.MulIOp(place, cst(rows)).result).result
+            for r in range(0, rows, part):
+                begin, to = (arith.AddIOp(v, const_index(r)).result for v in (here, there))
+                transfer_write(transfer_read(vec, src, [zero, begin], zero_of(elt), True), init, [zero, to], True, mask)
+    op.erase()
 
 
 def _lower_window_scatter(func, op, lanes, vlen):

@@ -82,9 +82,10 @@ def PyTorchSim_ScatterOp : PyTorchSim_Op<"scatter", [DestinationStyleOpInterface
     stays; an index outside `init` writes nothing. All three are one-dimensional, `src` and `index`
     of one length, element i of each on lane i mod the lanes. Of a higher rank, `src` and `init`
     are as many windows of one shape, and `index`, one per window of `src` in every lane, picks the
-    window; laid out, a lane holds its rows of window 0, then of window 1, and so on.
+    window; laid out, a lane holds its rows of window 0, then of window 1, and so on. `matrix_rows`
+    says that the tensor has two dimensions, those of size 1 aside, and each window is a row of it.
   }];
-  let arguments = (ins AnyShaped:$src, AnyShaped:$index, AnyShaped:$init);
+  let arguments = (ins AnyShaped:$src, AnyShaped:$index, AnyShaped:$init, UnitAttr:$matrix_rows);
   let results = (outs Optional<AnyRankedTensor>:$result);
   let extraClassDeclaration = [{
     ::mlir::MutableOperandRange getDpsInitsMutable() { return getInitMutable(); }
