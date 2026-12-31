@@ -1,14 +1,13 @@
-"""Rows read in runs of K by `row // K`, beside a reduce over each row: with the columns on the lanes, each lane
-loads its own column of the table, and only the sums cross the lanes.
+"""Rows read in runs of K by `row // K`, beside a reduce over each row: the table's row is loaded in the layout of the rows
+that read it and does not cross the lanes.
 
-WHAT IT IS. Qwen3's q_norm + rope + transpose fused into one kernel: rows are (token, head), the
-norm reduces each row's 128 columns, and rope reads the token's cos row at `row // H`. With the
-rows across the lanes one each, the H rows of a token sat in H lanes, the table was loaded into the
-few lanes its row index fills and spread over the rest through the XLU -- 150k cycles a tile in the
-layer. The lanes take the reduce's innermost dim in memory, the columns: a table row lies across them.
+WHAT IT IS. Qwen3's q_norm + rope + transpose fused into one kernel: rows are (token, head), the norm reduces each row's
+128 columns, and rope reads the token's cos row at `row // H`. Loaded into the few lanes its row index fills, the table
+was spread over the rest through the XLU: 150k cycles a tile in the layer. As the v6e lays Qwen3's q_norm at 512 tokens,
+the 128 columns are on the lanes, which the kernel states: one cross-lane reduction sums the rows, one convert_layout
+carries the sums, 1x512, to every lane as one row, and the table's columns are on the lanes as the tile's are, each lane loading its own.
 
-Here R = 512 rows of 128 columns, K = 4: a lane holds one column, and the only convert_layout is each
-lane's copy of the sums, which the fold leaves in every lane.
+Here R = 512 rows of D = 128 columns on 128 lanes, K = 4 rows to a table row.
 """
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
@@ -21,6 +20,7 @@ R, D, K = 512, 128, 4
 def kernel():
     import triton
     import triton.language as tl
+    from triton.language.extra import pytorchsim as pytorchsim_extra
 
     @triton.jit
     def ops_row_runs_read_one_table_row_stay_in_a_lane_kernel(x_ptr, c_ptr, o_ptr, R: tl.constexpr,
@@ -28,7 +28,8 @@ def kernel():
         r = tl.arange(0, R)[:, None]
         d = tl.arange(0, D)[None, :]
         x = tl.load(x_ptr + (r * D + d))
-        s = tl.sum(x * x, 1)[:, None] / D
+        q = pytorchsim_extra.layout_constraint(x * x, pytorchsim_extra.lane_layout((1, 0)))
+        s = tl.sum(q, 1)[:, None] / D
         c = tl.load(c_ptr + ((r // K) * D + d))
         tl.store(o_ptr + (r * D + d), x / tl.sqrt(s + 1e-6) * c)
 
@@ -57,5 +58,7 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "float32", (R * D,)), Arg("c", IN, "float32", (R // K * D,)),
           Arg("o", OUT, "float32", (R * D,))],
     grid=(1,), reference=reference, make_inputs=make_inputs,
-    expect_ir={"2-target-independent.mlir": {"pytorchsim.distributed_reduction": 1, "pytorchsim.convert_layout": 1}},
+    expect_ir={"2-target-independent.mlir": {
+        "pytorchsim.distributed_reduction": 1, "pytorchsim.convert_layout": 1,
+        "(memref<1x512xf32, 1>, memref<1x1x512xf32, 1>) -> ()": 1}},
 )

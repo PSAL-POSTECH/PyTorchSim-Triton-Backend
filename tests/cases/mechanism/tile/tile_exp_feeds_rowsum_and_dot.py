@@ -1,8 +1,6 @@
-"""One fp32 exp of a 128x128 tile read by a row sum and by a dot (attention's p): the dot wants p
-in one encoding and the sum in another, and the two encodings are the same linear layout -- every
-lane holds the same elements in both -- so the convert between them moves nothing and costs 0.
-The layout pass then keeps one exp and converts, instead of computing exp a second time in the
-dot's encoding. Pins one math.exp in 04-anchored and in 05-layouts. torch: (exp(s) @ v) / rowsum."""
+"""exp of a 128x128 tile read by a row sum and a dot (attention's p). As XLA, that one value has the dot's layout: its
+columns on the lanes, for no reader of the square product asks for its rows, and an operand's reduce does not turn a dot
+(the v6e's 64x80 product in a vision window). One exp, summed across the lanes. torch: (exp(s) @ v) / rowsum."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 
 M, N, D = 128, 128, 128
@@ -48,6 +46,9 @@ SPEC = KernelSpec(
     args=[Arg("s", IN, "float32", (M, N)), Arg("v", IN, "bfloat16", (N, D)),
           Arg("o", OUT, "float32", (M, D))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=2e-2, atol=2e-2,
-    expect_ir={"passes/1-frontend/04-anchored.mlir": {"math.exp": 1},
-               "passes/1-frontend/05-layouts.mlir": {"math.exp": 1}},
+    expect_ir={"passes/1-frontend/05-layouts.mlir": {
+                   "math.exp": 1,
+                   "tensor<128x128xf32, #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [128, 1]": 0},
+               "2-target-independent.mlir": {"pytorchsim.math.exp": 1, "pytorchsim.distributed_reduction": 1,
+                                             "pytorchsim.convert_layout": 1}},
 )
