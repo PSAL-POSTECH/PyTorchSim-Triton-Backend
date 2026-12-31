@@ -35,6 +35,7 @@ def run(module, *, vlen, **_opts):
     with loc:
         for func in funcs(module):
             _mask_folded_values(func)
+            _split_off_tails(func, vlen)
             for w in _choose_widths(func, vlen):
                 if w.parts is None:
                     _apply_width(w)
@@ -215,6 +216,24 @@ def _from_scalars(v):
             and not any(isinstance(x.type, VectorType) for x in p.operands))
 
 
+def _split_off_tails(func, vlen):
+    """The elements past the last whole register of each marked loop that goes by the bf16 a register holds but for them
+    (_get_parts), and carries nothing, are a loop of their own behind it."""
+    from mlir.ir import InsertionPoint, IntegerAttr
+    elements = vlen // 16
+    for lp in [o for o in walk(func.operation) if o.name == "affine.for" and VECTOR_LOOP in o.attributes]:
+        step = IntegerAttr(lp.attributes["step"]).value
+        whole = step - step % elements
+        if whole in (0, step) or len(lp.results) or _get_parts(lp, step, vlen) is None:
+            continue
+        rest = lp.clone(InsertionPoint(lp)).operation
+        rest.move_after(lp)
+        for part, first, end in ((lp, 0, whole), (rest, whole, step)):
+            _set_bounds(part, first, end, end - first)
+            _rewrite_crossers(part, _apply_width_to_body(part, step, lambda _: end - first), step,
+                              lambda _: end - first)
+
+
 def _choose_widths(func, vlen):
     """Each marked loop's width: as many elements a trip as a register holds of its widest value but those
     _from_scalars, a width dividing its step when one makes no more trips, else the remainder one tail trip
@@ -229,7 +248,7 @@ def _choose_widths(func, vlen):
         widest = _get_widest_bits(body, step, free=_from_scalars) or _get_widest_bits(body, step)
         if not widest:
             continue
-        parts = _get_parts(lp, step, vlen)
+        parts = None if step % (vlen // 16) else _get_parts(lp, step, vlen)
         if parts is not None:
             widths.append(_Width(lp, step, vlen // 16, 0, parts))
             continue
@@ -244,11 +263,11 @@ def _choose_widths(func, vlen):
 def _get_parts(lp, step, vlen):
     """{each vector of `step` elements of `lp`: the registers a trip of VLEN / 16 of them takes} (register_parts), if
     that leaves a bf16 value whole beside an f32 one in two and each op of the body can be built a part at a time; else
-    None."""
+    None. The step is whole trips, or a remainder more (_split_off_tails)."""
     from mlir.ir import BF16Type
     block, elements = lp.regions[0].blocks[0], vlen // 16
     ops, accs = [o.operation for o in block.operations], list(block.arguments)[1:]
-    if step % elements or any(len(o.regions) for o in ops):
+    if any(len(o.regions) for o in ops):
         return None
     values = {v: None for o in ops for v in (*o.operands, *o.results) if _is_wide(v, step)}
     parts = register_parts.count_parts(ops[:-1], list(values), elements, vlen)
@@ -432,13 +451,14 @@ def _apply_width(w):
     def width(_):
         return w.v
     tail = w.lp.operation.clone(InsertionPoint(w.lp)).operation if w.tail else None
-    _set_bounds(w.lp, 0, w.step - w.tail, w.v)
+    start = _get_start(w.lp)
+    _set_bounds(w.lp, start, start + w.step - w.tail, w.v)
     _apply_width_to_enclosing_loops(w.lp, w.step, width)
     _rewrite_crossers(w.lp, _apply_width_to_body(w.lp, w.step, width), w.step, width)
     if tail is None:
         return
     tail.move_after(w.lp.operation)
-    _set_bounds(tail, w.step - w.tail, w.step, w.tail)
+    _set_bounds(tail, start + w.step - w.tail, start + w.step, w.tail)
     _rewrite_crossers(tail, _apply_width_to_body(tail, w.step, lambda _: w.tail), w.step, lambda _: w.tail)
     _chain_tail(w.lp, tail, w.v, w.tail)
 
@@ -504,6 +524,12 @@ def _split_accumulators(w, vlen):
 def _idempotent_kind(kind):
     """Whether folding a value in twice leaves the result as once: max, min, and, or."""
     return kind in ("and", "or") or kind.startswith(("max", "min"))
+
+
+def _get_start(lp):
+    """The constant the marked loop `lp` starts at."""
+    from mlir.ir import AffineConstantExpr, AffineMapAttr
+    return AffineConstantExpr(AffineMapAttr(lp.attributes["lowerBoundMap"]).value.results[0]).value
 
 
 def _set_bounds(lp, lo, hi, step):
