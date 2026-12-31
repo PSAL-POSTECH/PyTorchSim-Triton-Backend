@@ -10,7 +10,7 @@ from ...dialect.pytorchsim import ConvertLayoutOp, TransferOp, effects_on, gathe
 from ...support.bank_layout import allocate_in, build_a_scratchpad_alloc, is_uniform_shape
 from ...support.ir_utils import (
     DOT_OPS, FUSED_DOT_OP, const_index, const_int, funcs, get_op_in_block, indexing_maps, int_array, is_memref,
-    is_view, iterator_types, name_of, op_of, operand_segments, parallel_iterator, producer, reassoc_groups,
+    is_view, iterator_types, linear, name_of, op_of, operand_segments, parallel_iterator, producer, reassoc_groups,
     set_indexing_maps, walk)
 from ...support.layout_convert import kind_of, perm_of
 from ...support.liveness import affine_of, cases_of, program_ids, values_of
@@ -22,6 +22,8 @@ from .materialize_layouts import divisor
 NAME = pass_name(__name__)
 
 WORD_BITS = 32
+
+_SLT = 2
 
 _NEVER_NEGATIVE = frozenset((
     "arith.addi", "arith.muli", "arith.divsi", "arith.minsi", "arith.index_cast", "arith.extsi"))
@@ -1239,7 +1241,7 @@ def _may_mask(op, k):
 
 def _mask_the_readers(a):
     """The bounds of the tile of load `a`, a part of it, as a mask in the body of each op that reads it: the pad past
-    them."""
+    them, but for a use that takes none of it (_takes_no_pad)."""
     from mlir.dialects import arith
     from mlir.ir import AffineDimExpr, InsertionPoint
     with InsertionPoint(a.op):
@@ -1247,12 +1249,68 @@ def _mask_the_readers(a):
     for u in [u for u in a.tile.uses if op_of(u.owner) != a.op]:
         op, k = op_of(u.owner), u.operand_number
         block, dims = op.regions[0].blocks[0], [AffineDimExpr(e).position for e in indexing_maps(op)[k].results]
-        read, uses = block.arguments[k], [(op_of(x.owner), x.operand_number) for x in block.arguments[k].uses]
+        read, uses = block.arguments[k], _get_uses_of_the_pad(a, op, k)
+        if not uses:
+            continue
         with InsertionPoint.at_block_begin(block), op.location:
             keep = _build_mask([(dims[axis], low, high) for axis, low, high in a.region()[1]], {})
             kept = arith.SelectOp(keep, read, pad).result
         for user, n in uses:
             user.operands[n] = kept
+
+
+def _get_uses_of_the_pad(a, op, k):
+    """The uses (op, operand) in the body of `op`, which reads the tile of load `a` at operand `k`, that may take the
+    pad past the bounds of the tile."""
+    from mlir.ir import AffineDimExpr
+    args = op.regions[0].blocks[0].arguments
+    if op.name == FUSED_DOT_OP:
+        read, at = args[k - 2 - operand_segments(op)[3]], [args[len(args) - 2], args[len(args) - 1]]
+    else:
+        read, at = args[k], [AffineDimExpr(e).position for e in indexing_maps(op)[k].results]
+    bounds = [(at[axis], low, high, a.shape[axis]) for axis, low, high in a.region()[1]]
+    uses = [(op_of(u.owner), u.operand_number) for u in read.uses]
+    return [(user, n) for user, n in uses if not _takes_no_pad(user, n, bounds, a.known)]
+
+
+def _is_pad_unread(a):
+    """Whether no op that reads the tile of load `a`, bounded at run time, takes its pad."""
+    uses = [(op_of(u.owner), u.operand_number) for u in a.tile.uses if op_of(u.owner) != a.op]
+    return bool(a.region()[1]) and all(
+        (op.name == "linalg.generic" and _may_mask(op, k)
+         or k >= 3 + (operand_segments(op)[3] if op.name == FUSED_DOT_OP else 0) and _is_indexed_as_the_product(op, k))
+        and not _get_uses_of_the_pad(a, op, k) for op, k in uses)
+
+
+def _takes_no_pad(user, n, bounds, known):
+    """Whether `user`, an op of a body, takes its operand `n`, itself or a cast of it, for no index outside of `bounds`,
+    [(index, low, high, size)]: every use is an arm of a select whose compare leaves the arm out there."""
+    if user.name in ("arith.extf", "arith.truncf", "arith.bitcast"):
+        return all(_takes_no_pad(op_of(u.owner), u.operand_number, bounds, known) for u in user.results[0].uses)
+    return user.name == "arith.select" and n > 0 and all(
+        _is_left_out(user.operands[0], n == 1, *bound, known) for bound in bounds)
+
+
+def _is_left_out(cond, holds, index, low, high, size, known):
+    """Whether `cond` is `holds` for no `index`, a dim of a linalg.generic or a value, of `size`, outside of [low,
+    high): a compare of the index and what is the same for the whole tile, by its cases_of over programs and trips."""
+    from mlir.ir import IntegerAttr
+    o = producer(cond)
+    if o is None or o.name != "arith.cmpi" or IntegerAttr(o.attributes["predicate"]).value != _SLT:
+        return False
+    (left, first), (right, last) = (linear(v, {}, casts=True) for v in o.operands)
+    dim_of = lambda v: IntegerAttr(p.attributes["dim"]).value if (p := producer(v)) and p.name == "linalg.index" else v
+    along = [v for v in left if dim_of(v) == index]
+    if len(along) != 1 or left[along[0]] != 1:
+        return False
+    rest = [(v, -k) for v, k in left.items() if v != along[0]] + list(right.items())
+    cases = cases_of([low, high, *(v for v, _ in rest)], known)
+
+    def is_inside(lo, hi, *at):
+        end = min(max(last - first + sum(k * x for (_, k), x in zip(rest, at)), 0), size)
+        taken = (0, end) if holds else (end, size)
+        return taken[0] >= taken[1] or lo <= taken[0] and taken[1] <= hi
+    return cases is not None and all(is_inside(*case) for case in cases)
 
 
 def _is_operand_of_a_dot(a, use, op):
@@ -1444,8 +1502,10 @@ def _copy(a):
     from mlir.dialects import linalg
     from mlir.ir import InsertionPoint
     box, masked, empty = a.region()
+    unread = a.load and not a.boxes and not box and _is_pad_unread(a)
+    masked = [] if unread else masked
     with InsertionPoint(a.op):
-        pad = _pad_of(a) if a.load and a.bounds else None
+        pad = _pad_of(a) if a.load and a.bounds and not unread else None
         if pad is not None:
             for part in [a.boxes] if empty else _around(box, a.boxes, a.shape):
                 _fill_with_the_pad(a, pad, part)

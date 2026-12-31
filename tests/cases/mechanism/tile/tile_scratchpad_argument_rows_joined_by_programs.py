@@ -1,6 +1,6 @@
 """x and y, 512 and 1024 rows of 256 in the scratchpad, read one below the other into 1536 rows, 384 a program: the
 second is read from before its first row on by the first programs. Breaks if such a part is refused, or if a row the
-mask leaves out is read for one of its own."""
+mask leaves out is read for one of its own, or if x and y are masked by their ends beside the select of the two."""
 from pytorchsim_triton_compiler.contract.kernel_spec import IN, OUT, SCRATCHPAD, Arg, KernelSpec
 
 X, Y, N, M, BLOCK = 512, 1024, 256, 384, 512
@@ -40,4 +40,5 @@ SPEC = KernelSpec(
     args=[Arg("x", IN, "bfloat16", (X, N), SCRATCHPAD), Arg("y", IN, "bfloat16", (Y, N), SCRATCHPAD),
           Arg("o", OUT, "bfloat16", (X + Y, N))],
     grid=((X + Y) // M,), reference=reference, make_inputs=make_inputs, rtol=0, atol=0,
+    expect_ir={"2-target-independent.mlir": {"arith.select": 4}},
 )
