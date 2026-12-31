@@ -5,7 +5,7 @@ windows moves registers inside each lane (_lower_window_gather). And every
 `pytorchsim.scatter`, element by element, as the v6e runs one (_lower_scatter)."""
 
 from ....dialect.pytorchsim import GatherOp, ScatterOp, StridedLoadOp, gathers_windows
-from ...target_independent.mark_runtime_attributes import TILE_LOOP
+from ...target_independent.mark_runtime_attributes import TILE_CONTROL
 from .pytorchsim_tpu import XluPushOp, XluSetPatternOp
 from ....support.bank_layout import bank_and_base, bank_view, build_a_scratchpad_alloc, get_rows_per_lane
 from .gather_in_bank import lower_gather_in_bank
@@ -463,9 +463,10 @@ def _build_last_writers(places, inside, flags):
 
 def _build_copy_back(copies, init, place, n, count, row_of, flags, rows, depth, vlen):
     """Each of the `n` `copies`, `rows` rows apiece, stored where `row_of` puts its `place` of `count`, as XLA writes a
-    copy whose length only the run knows: a loop over the registers left past its start, which is `depth`, so none, if
-    the place is outside or its flag (`flags`, from 1) is set. A 64-bit element is two arrays there, a copy each."""
-    from mlir.dialects import arith, memref, scf
+    copy whose length only the run knows: none past its start, which is `depth` if the place is outside or its flag
+    (`flags`, from 1) is set; else one of less than a register at once, and any other by a loop over the whole registers
+    and a masked copy of the rows behind them. A 64-bit element is two arrays there, a copy each."""
+    from mlir.dialects import arith, memref, scf, vector
     i32, index, elt = ir.IntegerType.get_signless(32), ir.IndexType.get(), ir.MemRefType(copies.type).element_type
     step, zero = min(rows, vlen // elem_bits(elt)), const_index(0)
     part, cst = ir.VectorType.get([step], elt), lambda v: arith.ConstantOp(i32, v).result
@@ -479,14 +480,37 @@ def _build_copy_back(copies, init, place, n, count, row_of, flags, rows, depth, 
             start = arith.SelectOp(gone, cst(depth), row_of(within)).result
             left = arith.MinSIOp(arith.SubIOp(cst(depth), start).result, cst(piece)).result
             to = arith.AddIOp(arith.IndexCastOp(index, start).result, const_index(begin)).result
-            loop = scf.ForOp(zero, arith.IndexCastOp(index, left).result, const_index(step))
-            loop.operation.attributes[TILE_LOOP] = ir.UnitAttr.get()
-            with ir.InsertionPoint(loop.body):
-                here, there = (arith.AddIOp(v, loop.induction_variable).result
-                               for v in (const_index(i * rows + begin), to))
-                copy = transfer_read(part, copies, [zero, here], zero_of(elt), True)
-                transfer_write(copy, init, [zero, there], True)
-                scf.YieldOp([])
+            here = const_index(i * rows + begin)
+
+            def copy(at, mask=None):
+                there, back = (arith.AddIOp(v, at).result for v in (here, to))
+                transfer_write(transfer_read(part, copies, [zero, there], zero_of(elt), True), init, [zero, back], True,
+                               mask)
+            with _when(arith.CmpIPredicate.ne, left, cst(0)):
+                if step < vlen // elem_bits(elt):
+                    copy(zero)
+                    continue
+                whole = arith.AndIOp(left, cst(-step)).result
+                loop = scf.ForOp(zero, arith.IndexCastOp(index, whole).result, const_index(step))
+                loop.operation.attributes[TILE_CONTROL] = ir.UnitAttr.get()
+                with ir.InsertionPoint(loop.body):
+                    copy(loop.induction_variable)
+                    scf.YieldOp([])
+                behind = arith.AndIOp(left, cst(step - 1)).result
+                with _when(arith.CmpIPredicate.ne, behind, cst(0)):
+                    some = vector.CreateMaskOp(ir.VectorType.get([step], ir.IntegerType.get_signless(1)),
+                                               [arith.IndexCastOp(index, behind).result]).result
+                    copy(arith.IndexCastOp(index, whole).result, some)
+
+
+def _when(predicate, a, b):
+    """The insertion point of what is done if `a` `predicate` `b`."""
+    from mlir.dialects import arith, scf
+    branch = scf.IfOp(arith.CmpIOp(predicate, a, b).result)
+    branch.operation.attributes[TILE_CONTROL] = ir.UnitAttr.get()
+    with ir.InsertionPoint(branch.then_block):
+        scf.YieldOp([])
+    return ir.InsertionPoint.at_block_terminator(branch.then_block)
 
 
 def _set_source_lane(lane):

@@ -25,9 +25,9 @@ PLUMBING = "togsim.runtime_attribute_plumbing"
 """Stamped on every op this pass makes besides the records: what feeds a record alone, which the TOG
 does not compute node and the ELF and the sample erase with the records."""
 
-TILE_LOOP = "togsim.tile_loop"
-"""Stamped by a target's lowering on a loop it makes that holds no DMA and whose trips the tile itself finds: part of the
-tile's compute, not a loop the TOG replays by a record."""
+TILE_CONTROL = "togsim.tile_control"
+"""Stamped by a target's lowering on a loop or a branch it makes that holds no DMA and that the tile itself decides:
+part of the tile's compute, not one the TOG replays by a record."""
 
 MAX_RANK = 8
 
