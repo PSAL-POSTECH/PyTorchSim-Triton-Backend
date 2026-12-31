@@ -15,8 +15,6 @@ from pytorchsim_triton_compiler.pipeline import toolchain  # noqa: E402
 
 toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
-from pytorchsim_triton_compiler.contract import target as _target  # noqa: E402
-from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_convert_layout  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu.pytorchsim_tpu import (  # noqa: E402
     MiscLaneIdxOp, XluPopOp, XluPushOp, XluSetPatternOp)
 from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402

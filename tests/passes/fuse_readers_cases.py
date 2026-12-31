@@ -240,7 +240,7 @@ def readers_of_a_product_are_not_fused():
     for x, loops in (("%p", 2), ("%x", 1)):
         m = ir.Module.parse(READERS_OF_A_PRODUCT.replace("ins(%p", f"ins({x}"))
         func = [o for o in walk(m.operation) if o.name == "func.func"][0]
-        fuse_elementwise_ops._fuse_consumers_into_producers(func)
+        fuse_elementwise_ops._fuse_consumers_into_producers(func, machine.subtarget())
         assert len([o for o in walk(func) if o.name == "linalg.generic"]) == loops, x
 
 

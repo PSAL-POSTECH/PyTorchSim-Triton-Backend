@@ -18,7 +18,8 @@ class TpuTarget(Stage):
     """The TPU: the 20-slot descriptor DMA, the XLU's moves, the MXU, SFU, lane-index unit and XLU rules, the units'
     instruction schedule. PASSES: the 8-bit floats' converts as the machine has them and their storage as i8 first,
     the index vectors as narrow as they are read, then the vector widths, then the dots of few K side by side
-    on the lanes, then one rule per op family of the units, the layout converts onto the XLU first, the reductions folded after the dots (which read the ones they take to
+    on the lanes, then one rule per op family of the units, the layout converts onto the XLU first, the reductions
+    folded after the dots (which read the ones they take to
     the pops), what of an index vector is one value a scalar, the lane index, the divides and square roots of a
     vector unit that has none, a lane value's broadcast (vrgather) and vector.step (vid.v), the math functions
     (refusing the math the base ISA has no instruction for) and the program ids last, then the transfers' waits and
