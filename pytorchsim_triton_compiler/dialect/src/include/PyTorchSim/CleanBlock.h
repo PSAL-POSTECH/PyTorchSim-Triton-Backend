@@ -41,14 +41,20 @@ struct CleanQuery {
 /// between) by it: the ops left with no use, for the caller to erase. An op made of scalars alone is not merged.
 std::vector<mlir::Operation *> mergeRepeats(mlir::Block &block, const CleanQuery &query);
 
+/// The vector registers of the core, a lane's share of each `bits` wide.
+struct RegisterFile {
+  int64_t bits;
+  int count;
+};
+
 struct Forwarded {
   std::vector<mlir::Operation *> unused; ///< the reads replaced, for the caller to erase
   std::vector<int> buffers;              ///< the buffers with a run read or written since the last unknown write
 };
 
 /// Replaces each read in `block` of a run that a store before it wrote whole, with no write of those elements between,
-/// by the value stored.
-Forwarded forwardStores(mlir::Block &block, const CleanQuery &query);
+/// by the value stored, where the registers hold it until then beside what the order of the block has live.
+Forwarded forwardStores(mlir::Block &block, const CleanQuery &query, const RegisterFile &registers);
 
 } // namespace pytorchsim
 

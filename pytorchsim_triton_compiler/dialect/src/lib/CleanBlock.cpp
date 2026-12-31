@@ -114,6 +114,61 @@ std::optional<Run> runOf(Operation *op, const OpFacts &f, Asked &asked, Sums &su
   return Run{buffers[0], {address.terms, type.getElementType()}, address.constant, type.getDimSize(0), type};
 }
 
+/// The registers that the values of `ops`, a block's, take at each of them, but for constants, made where read.
+class LiveRegisters {
+public:
+  LiveRegisters(Block &block, const std::vector<Operation *> &ops, const RegisterFile &file)
+      : file(file), live(ops.size()) {
+    for (auto [i, op] : llvm::enumerate(ops))
+      at[op] = i;
+    for (auto [i, op] : llvm::enumerate(ops))
+      for (Value v : op->getResults())
+        if (int size = op->hasTrait<OpTrait::ConstantLike>() ? 0 : sizeOf(v)) {
+          size_t end = i;
+          for (Operation *user : v.getUsers())
+            end = std::max(end, at.lookup(block.findAncestorOpInBlock(*user)));
+          until[v] = end;
+          hold(size, i, end);
+        }
+  }
+
+  /// Whether the registers also hold `value` until `read`, which then need not load it: if so, they do.
+  bool extend(Value value, Operation *read) {
+    auto it = until.find(value);
+    if (it == until.end())
+      return true;
+    size_t start = it->second, end = std::max(start, at.lookup(read));
+    int size = sizeOf(value), most = 0;
+    for (size_t k = start; k < end; ++k)
+      most = std::max(most, live[k]);
+    if (start < end && most + size > file.count)
+      return false;
+    hold(size, start, end);
+    it->second = std::max(start, until.lookup(read->getResult(0)));
+    return true;
+  }
+
+private:
+  /// The registers `v` takes; 0 of one that is no vector.
+  int sizeOf(Value v) const {
+    auto type = dyn_cast<VectorType>(v.getType());
+    if (!type)
+      return 0;
+    int64_t width = type.getElementType().isIntOrFloat() ? type.getElementTypeBitWidth() : 64;
+    return llvm::divideCeil(type.getNumElements() * width, file.bits);
+  }
+
+  void hold(int size, size_t start, size_t end) {
+    for (size_t k = start; k < end; ++k)
+      live[k] += size;
+  }
+
+  RegisterFile file;
+  std::vector<int> live;
+  llvm::DenseMap<Operation *, size_t> at;
+  llvm::DenseMap<Value, size_t> until; ///< the place of the last op that reads it
+};
+
 } // namespace
 
 std::vector<Operation *> mergeRepeats(Block &block, const CleanQuery &query) {
@@ -177,7 +232,7 @@ std::vector<Operation *> mergeRepeats(Block &block, const CleanQuery &query) {
   return unused;
 }
 
-Forwarded forwardStores(Block &block, const CleanQuery &query) {
+Forwarded forwardStores(Block &block, const CleanQuery &query, const RegisterFile &registers) {
   /// The stores held of one buffer, all of one line, no two of which meet, by start.
   struct Held {
     decltype(Run::line) line;
@@ -185,6 +240,7 @@ Forwarded forwardStores(Block &block, const CleanQuery &query) {
     size_t since;
   };
   Asked asked(block, query);
+  LiveRegisters live(block, asked.ops, registers);
   Sums sums;
   std::unordered_map<int, Held> held;
   Forwarded out;
@@ -201,7 +257,7 @@ Forwarded forwardStores(Block &block, const CleanQuery &query) {
     Held &of = held.try_emplace(run->buffer, Held{run->line, {}, i}).first->second;
     if (op->getNumResults()) {
       auto it = of.line == run->line ? of.stores.find(run->start) : of.stores.end();
-      if (it != of.stores.end() && it->second.first == run->type) {
+      if (it != of.stores.end() && it->second.first == run->type && live.extend(it->second.second, op)) {
         op->getResult(0).replaceAllUsesWith(it->second.second);
         out.unused.push_back(op);
       }

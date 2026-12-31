@@ -65,6 +65,8 @@ def schedule(module, subtarget, report=None, **opts):
     for block in _driving_blocks(module):
         _merge_repeats(block, subtarget.vlen_bits)
     generic_sched.run(module, subtarget, report, **opts)
+    for block in _driving_blocks(module):
+        _forward_stores(block, subtarget)
     return module
 
 
@@ -313,11 +315,12 @@ def _merge_repeats(block, register):
         o.erase()
 
 
-def _forward_stores(block):
+def _forward_stores(block, subtarget):
     """Store-to-load forwarding: a read of `block` of a vector that a store before it wrote whole, with no write of
-    those elements between, takes the stored value; an allocation then only written goes, with its stores."""
+    those elements between, takes the stored value where the registers hold it until then; an allocation then only
+    written goes, with its stores. After the scheduler, whose order says what the registers hold."""
     asked = _Asked()
-    unused, held = native().forward_stores(block, asked)
+    unused, held = native().forward_stores(block, asked, subtarget.vlen_bits, subtarget.vector_registers)
     for o in unused:
         o.erase()
     buffers = list(asked.numbers)

@@ -293,13 +293,14 @@ NB_MODULE(_pytorchsim_ext, m) {
       "The ops of `block` that repeat an earlier one, each replaced by it, for the caller to erase (CleanBlock.h).");
   m.def(
       "forward_stores",
-      [](MlirBlock block, nb::object asked) {
-        pytorchsim::Forwarded got = pytorchsim::forwardStores(*unwrap(block), cleanQuery(asked));
+      [](MlirBlock block, nb::object asked, int64_t registerBits, int registers) {
+        pytorchsim::Forwarded got =
+            pytorchsim::forwardStores(*unwrap(block), cleanQuery(asked), {registerBits, registers});
         return nb::make_tuple(listed(got.unused), got.buffers);
       },
-      nb::arg("block"), nb::arg("asked"),
-      "(the reads of `block` replaced by the value a store before them wrote, for the caller to erase; the numbers of "
-      "the buffers with runs read or written) (CleanBlock.h).");
+      nb::arg("block"), nb::arg("asked"), nb::arg("register_bits"), nb::arg("registers"),
+      "(the reads of `block` replaced by the value a store before them wrote, where `registers` of `register_bits` hold "
+      "it, for the caller to erase; the numbers of the buffers with runs read or written) (CleanBlock.h).");
   bindBlockGraph(m);
   bindOrderBlock(m);
   m.def(
