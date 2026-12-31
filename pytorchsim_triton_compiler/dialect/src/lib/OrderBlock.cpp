@@ -555,6 +555,8 @@ struct To {
 //
 // Edge latencies (cycles, whole; one edge a pair, the largest of what applies [N 2 UpdateEdge]):
 //   an async op -> an op it completes at          its latency (model async_lat, completes)
+//   an async op -> an op a later one of its       what the unit takes for each from the first to the later one, then the
+//   unit completes at                             later one's delay: the unit serves them in turn, in program order
 //   p's result read by i                          span(p) - 1 + lat(p): the cycles its micro-ops take beyond the first,
 //                                                 then its result's latency [N 2 edge 2, adapted]
 //   a pop's producer -> the pop                   the push's delay (push_delay) [N 2 edge 3]
@@ -725,6 +727,17 @@ Graph buildGraph(const BlockModel &m, const BlockSettings &st, const std::vector
     for (int p : o.producers)
       if (g.node[i] && !std::binary_search(o.preds.begin(), o.preds.end(), p))
         behind(p);
+    // a unit serves its async ops in turn, in program order: one is done no earlier than when each before it is issued and all
+    // from that one on are served
+    for (int p : o.completes) {
+      const BlockOp &last = m.ops[p];
+      if (last.server < 0 || !g.node[p])
+        continue;
+      double cycles = last.asyncLatency;
+      for (int q = p - 1; q >= 0 && !m.ops[q].boundary; --q)
+        if (g.node[q] && m.ops[q].server == last.server)
+          add(q, std::ceil((cycles += m.ops[q].served) - kEps));
+    }
   }
   g.capacityEdges = addCapacityEdges(m, g);
   for (auto [p, i] : extra) {
@@ -2628,9 +2641,10 @@ std::vector<int> Ordering::registersHeld(const Ops &order, std::vector<std::pair
 }
 
 // `order` with each async op moved up to just behind the last op before it that it must follow: the async op or boundary before
-// it -- async ops keep their order -- or the last op it depends on that is work of the core (an instruction with a vector operand
-// or result, a memory access, a unit's op) or a wait. The scalar ops, those that are no instruction and the waits for transfers
-// that all began before the block, of those it depends on that stand behind that point, move with it, in their order (switch
+// it -- async ops keep their order -- or the last op it depends on that is a wait or work of the core (an instruction with a vector
+// operand or result, a memory access, a unit's op). Of those it depends on, the scalar ops, those that are no instruction, the
+// waits for transfers that all began before the block and the work that is there only for loads to begin (the addresses they
+// read, put where they read them) do not count: where they stand behind that point they move with it, in their order (switch
 // `async_ops_lead`). An op moves only over ops it has no edge from.
 // One that begins something held of a finite pool (model lives: a load's buffer) holds it over every op it passes:
 // it passes only as many as leave each pool within what it allows.
@@ -2693,11 +2707,21 @@ Ops Ordering::asyncOpsLead(const Ops &order) const {
         d[x] = d[result[from]];
     return from;
   };
-  // whether it moves with what needs it: no instruction, a wait for what began before the block, or a scalar value op (it holds no
-  // register group)
+  // the work that is there only for async loads to begin: but for waits, nothing else depends on it
+  std::vector<char> address(n, false);
+  for (int x = n - 1; x >= 0; --x) {
+    const BlockOp &o = ops[x];
+    bool some = false, others = !g.node[x] || o.async || o.settles || o.boundary || o.escapes;
+    for (const To &e : g.out[x])
+      if (!ops[e.op].settles)
+        (ops[e.op].asyncLoad || address[e.op] ? some : others) = true;
+    address[x] = some && !others;
+  }
+  // whether it moves with what needs it: such work, no instruction, a wait for what began before the block, or a scalar value op
+  // (it holds no register group)
   auto carried = [&](int x) {
     const BlockOp &o = ops[x];
-    return o.noinst || (o.settles && o.completes.empty()) ||
+    return address[x] || o.noinst || (o.settles && o.completes.empty()) ||
            (o.kind == OpKind::Value && !o.registers && o.role == UnitRole::None && !o.async);
   };
   std::vector<int> stands(n, -1); // op -> its position in `result`

@@ -42,7 +42,8 @@ import logging
 import os
 
 from .....contract.stop import Reason, Refusal
-from .....dialect.pytorchsim import native, ops_that
+from .....dialect.pytorchsim import is_load, native, ops_that
+from .....support.scratchpad_arguments import argument_slots
 from .encoding import FIELDS, Encoding, decoded, encoding, find, name_of, values_of
 from .issue_slots import ARITHMETIC, LOADS, STORES, UNIT_SLOT_KEYS, issue_slot
 from .order import SEMAPHORE, STATE_CELL, UNIT, Effects, cells_of, graph, in_flight_conflicts
@@ -942,6 +943,7 @@ class Sched:
         self.done_blocks = set()
         self.blocks = []
         self._fresh, self._argument = {}, {}            # buffer root -> is_fresh / is_argument (memo)
+        self.slots = frozenset()                        # the roots of the module's scratchpad arguments
         self.entries = {}                               # block -> (least, most) the units hold when it is entered (entry_states)
         self.times = {}                                 # phase -> seconds of this pass (reported; decides nothing)
         self.dump_dir = os.environ.get(DUMP_ENV) or None  # each placed block's model as JSON (decides nothing)
@@ -2414,11 +2416,12 @@ class Sched:
         def use_cycles(unit, stp):
             # the cycles an op takes the rates it uses for (advance: its result no earlier than the end of them)
             return max([ceil(a / self.rates(unit)[k]) for k, a in stp["use"].items() if a] + [0])
-        m = {k: [None] * n for k in ("kind", "noinst", "cls", "mops", "lat", "role", "async_lat", "push_delay",
+        m = {k: [None] * n for k in ("kind", "noinst", "cls", "mops", "lat", "role", "async_lat", "served", "push_delay",
                                      "holds", "room", "ahead", "queue", "boundary", "cells", "settles", "vector", "regs")}
         modelled, pure = self.each(self.modelled, ops, f["forms"]), self.each(self.pure, ops, f["forms"])
         m.update({k: [x[-1][k] for x in modelled] for k in modelled[0][-1]})
         m.update(region=[x[0] for x in modelled], escapes=f["escapes"], asyn=f["asyn"],
+                 asyn_load=[a and is_load(o) for a, o in zip(f["asyn"], ops)],
                  life=[t.life for t in g.touch], preds=f["preds"], reads=f["reads"],
                  completes=[sorted(x) for x in g.completes],
                  producers=[f["producers_of"].get(i, []) for i in range(n)], amt=[amt.get(i, []) for i in range(n)])
@@ -2452,7 +2455,8 @@ class Sched:
             m["noinst"][i] = noinst and not settles
             m["cls"][i], m["mops"][i], m["lat"][i] = cls, k, lat
             m["role"][i] = (r[0], r[1]) if r else None
-            m["async_lat"][i] = ceil(sum(self.async_times(o)[1:])) if ar else 0
+            on, takes, delay = self.async_times(o) if ar else (None, 0, 0)
+            m["async_lat"][i], m["served"][i] = ceil(takes + delay), (on, takes) if ar else None
             m["push_delay"][i] = max(ceil(stp["delay"]), use_cycles(unit, stp)) if (r and r[1] == "push") else 0
             m["holds"][i] = [(k_, c_, a_) for k_, c_, a_ in held]
             m["ahead"][i] = int(stp["ahead"]) if (r and stp["interval"]) else 0
@@ -2471,27 +2475,10 @@ class Sched:
                  registers=int(self.core["vector_registers"]), widest_group=self.max_group)
         return m
 
-    def queue_first_loads(self, ops, m, b, sets):
-        """`b`, the model `m` of a function's first block as critical.py orders it, with the async ops that no work
-        stands ahead of queued: they begin together, on units idle until then, and each waits for those that the order
-        without queues puts ahead of it. (Behind work or a loop, what a unit still does is not known: an op counts
-        alone.)"""
-        import math
-        from . import critical
-        late, first, busy = [], {}, {}
-        ahead = m["boundary"].index(True) if True in m["boundary"] else len(ops)
-        for i, o in enumerate(ops[:ahead]):
-            late.append(any(late[p] or m["vector"][p] or m["settles"][p] for p in m["preds"][i]))
-            if m["asyn"][i] and not late[i]:
-                first[i] = self.async_times(o)
-        if len(first) < 2:
-            return b
-        for i in b.order(sets, [])["order"]:
-            if i in first:
-                unit, takes, delay = first[i]
-                busy[unit] = busy.get(unit, 0) + takes
-                m["async_lat"][i] = int(math.ceil(float(busy[unit] + delay) - 1e-9))
-        return critical.block(m)
+    def argument_copies(self, g, n):
+        """Those of a block's first `n` ops that store what is read straight from a scratchpad argument."""
+        read = {i for i in range(n) if any(a.root in self.slots and not a.writes for a in g.touch[i].mem)}
+        return [i for i in range(n) if any(a.writes for a in g.touch[i].mem) and not read.isdisjoint(g.reads[i])]
 
     def unit_walk_edges(self, ops, steps, order, role, refs, held0, ran):
         """What the units' Steps say of `order` that its model does not hold: the block's unit ops (`steps`) issued in
@@ -2563,12 +2550,19 @@ class Sched:
         start_held = {self.label(*k_): holds(k_) for k_ in set(self.unit_now) | set(lift) if holds(k_)}
         sets = critical.settings(self.subtarget.critical_scheduler)
         m = self.critical_model(ops, st, f, holds)
-        b = critical.block(m)
         tick = self.clock("block: setup", tick)
-        extra, rounds, why, res = set(), 0, None, None
+        # The async ops begin in program order, however far ahead they go: a unit serves them in the order they begin in,
+        # and the program puts first what it needs first. The reference sorts by urgency, in which those that wait for no
+        # work are nearly alike, and keeps program order among equals [N 3.5, 3.6].
+        begins = [i for i in range(len(ops)) if m["asyn"][i]]
+        extra, rounds, why, res = set(zip(begins, begins[1:])), 0, None, None
+        if f["entry"]:
+            # The v6e's programs begin with what they copy of their scratchpad arguments: the next program copies while
+            # this one starts its loads, and none of its own gets between them.
+            loads = [i for i in begins if m["asyn_load"][i]]
+            extra |= {(j, i) for j in self.argument_copies(f["graph"], min(loads, default=0)) for i in loads}
+        b = critical.block(m)
         try:
-            if f["entry"]:
-                b = self.queue_first_loads(ops, m, b, sets)
             while True:
                 res = b.order(sets, sorted(extra))
                 bad, _ = b.check(res["order"])
@@ -2784,6 +2778,7 @@ class Sched:
         self.blocks, self.done_blocks, self.text_orders = [], set(), []
         self.graphs, self.unknown_met, self.serial, self.effects.kept = [], {}, frozenset(), None
         self.forms = {}
+        self.slots = frozenset(("global", s) for s in argument_slots(module))
         self.ctx.keep_reads(False)
         tick = time.perf_counter()
         self.opaque_met = self.check_declared(module)

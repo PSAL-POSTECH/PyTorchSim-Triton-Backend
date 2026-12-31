@@ -61,7 +61,7 @@ struct Block {
   std::vector<nb::object> resources, pools; // their Python names
 
   explicit Block(nb::dict model) {
-    Numbers units, rates, cells, resourceOf, kindOf, poolOf, configurations, classes;
+    Numbers units, servers, rates, cells, resourceOf, kindOf, poolOf, configurations, classes;
     auto field = [&](const char *name) { return nb::cast<nb::list>(model[name]); };
     nb::dict held = nb::cast<nb::dict>(model["held0"]), budget = nb::cast<nb::dict>(model["budget"]);
     nb::object onDemand = nb::cast<nb::object>(model["on_demand"]);
@@ -82,7 +82,7 @@ struct Block {
              preds = field("preds"), reads = field("reads"), completes = field("completes"), noinst = field("noinst"),
              settles = field("settles"), life = field("life"), cls = field("cls"),
              mops = field("mops"), lat = field("lat"), role = field("role"), cell = field("cells"),
-              async = field("asyn"), asyncLat = field("async_lat"), pushDelay = field("push_delay"),
+              async = field("asyn"), asyncLoad = field("asyn_load"), asyncLat = field("async_lat"), served = field("served"), pushDelay = field("push_delay"),
               holds = field("holds"), room = field("room"), ahead = field("ahead"), queue = field("queue"), producers = field("producers"),
               amt = field("amt"), regs = field("regs"),
              escapes = field("escapes"), vt = field("vt"), load = field("load"), store = field("store"),
@@ -115,6 +115,7 @@ struct Block {
       o.settles = truth(settles[i]);
       o.noinst = truth(noinst[i]);
       o.async = truth(async[i]);
+      o.asyncLoad = truth(asyncLoad[i]);
       o.escapes = truth(escapes[i]);
       o.load = truth(load[i]);
       o.store = truth(store[i]);
@@ -124,6 +125,10 @@ struct Block {
       o.microOps = whole(mops[i]);
       o.latency = whole(lat[i]);
       o.asyncLatency = whole(asyncLat[i]);
+      if (nb::handle s = served[i]; !s.is_none()) {
+        o.server = servers(s[0]);
+        o.served = real(s[1]);
+      }
       o.pushDelay = whole(pushDelay[i]);
       o.ahead = whole(ahead[i]);
       o.registers = whole(regs[i]);
