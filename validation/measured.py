@@ -130,7 +130,7 @@ def resnet50_rows(path):
 #: convolution and max pool as the Pallas kernels that PyTorchSim's Triton ones follow.
 RESNET50_ON_CHIP_RUN = "v6e/model/resnet50/2026-12-31_pallas_stem_kernels"
 RESNET50_ON_CHIP = (f"runs/{RESNET50_ON_CHIP_RUN}/jax/rn50_opt.jsonl", "resnet50/tpu_v6e_resnet50_on_chip_jax.csv")
-RESNET50_ON_CHIP_IMAGES = (1,)
+RESNET50_ON_CHIP_IMAGES = (1, 8)
 
 
 def resnet50_on_chip_rows(path):

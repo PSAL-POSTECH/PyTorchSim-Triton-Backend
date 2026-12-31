@@ -38,7 +38,7 @@
     {"name": "Qwen3-8B layer op norm", "suite": "qwen3_8b", "match": {"section": ["op"], "name": ["rmsnorm", "q_norm", "k_norm"]}},
     {"name": "Qwen3-8B layer op rope", "suite": "qwen3_8b", "match": {"section": ["op"], "name": ["rope_q", "rope_k"]}},
     {"name": "Qwen3-8B layer op elementwise", "suite": "qwen3_8b", "match": {"section": ["op"], "name": ["silu_mul", "residual"]}},
-    {"name": "ResNet-50 inference, tensors on chip", "suite": "resnet50", "match": {"kernel": ["resnet50_on_chip_1_bf16"]}},
+    {"name": "ResNet-50 inference, tensors on chip", "suite": "resnet50", "match": {"kernel": ["resnet50_on_chip_1_bf16", "resnet50_on_chip_8_bf16"]}},
     {"name": "ResNet-50 inference", "suite": "resnet50", "rest": true},
     {"name": "W8A8 Linear", "suite": "quant", "rest": true},
     {"name": "MoE gmm_v2, fp8 weights", "suite": "moe", "rest": true},

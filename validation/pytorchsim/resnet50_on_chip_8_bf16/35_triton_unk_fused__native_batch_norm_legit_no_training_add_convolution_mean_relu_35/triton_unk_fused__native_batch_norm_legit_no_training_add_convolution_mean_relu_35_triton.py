@@ -1,0 +1,68 @@
+
+import triton
+import triton.language as tl
+
+from torch._inductor.runtime import triton_helpers, triton_heuristics
+from torch._inductor.runtime.triton_helpers import libdevice, math as tl_math
+from torch._inductor.runtime.hints import AutotuneHint, ReductionHint, TileHint, DeviceProperties
+triton_helpers.set_driver_to_gpu()
+
+@triton_heuristics.fixed_config(
+    config={'YBLOCK': 8, 'XBLOCK': 2048},
+    filename=__file__,
+    triton_meta={'signature': {'in_ptr0': '*bf16', 'in_ptr1': '*fp32', 'in_ptr2': '*fp32', 'in_ptr3': '*bf16', 'out_ptr0': '*fp32', 'ynumel': 'i32', 'xnumel': 'i32', 'r0_numel': 'i32', 'YBLOCK': 'constexpr', 'XBLOCK': 'constexpr'}, 'device': DeviceProperties(type='npu', index=0, multi_processor_count=1, cc=0, major=None, regs_per_multiprocessor=None, max_threads_per_multi_processor=None, max_threads_per_block=1024, warp_size=None), 'constants': {}, 'native_matmul': False, 'enable_fp_fusion': False, 'launch_pdl': False, 'disable_ftz': False, 'backend_options': {'pytorchsim_spec': '{"args": [{"role": "in", "dtype": "bfloat16", "shape": [802816], "memory": "scratchpad", "sizes": [392, 2048], "strides": [2048, 1]}, {"role": "in", "dtype": "float32", "shape": [2048], "memory": "scratchpad", "sizes": [2048], "strides": [1]}, {"role": "in", "dtype": "float32", "shape": [2048], "memory": "scratchpad", "sizes": [2048], "strides": [1]}, {"role": "in", "dtype": "bfloat16", "shape": [802816], "memory": "scratchpad", "sizes": [8, 2048, 7, 7], "strides": [100352, 1, 14336, 2048]}, {"role": "out", "dtype": "float32", "shape": [16384], "memory": "scratchpad", "sizes": [8, 2048, 1, 1], "strides": [2048, 1, 16384, 16384]}], "grid": [1, 1, 1], "grid_rule": false, "parallel_axes": ["x"], "extra": {"scalar_values": {"ynumel": 8, "xnumel": 2048, "r0_numel": 49}}}', 'pytorchsim_tog': False, 'pytorchsim_target': '/workspace/pytorchsim-triton-compiler/third_party/TOGSim/configs/tpuv6e.yml', 'pytorchsim_lowering': ''}, 'configs': [{(0,): [['tt.divisibility', 16]], (1,): [['tt.divisibility', 16]], (2,): [['tt.divisibility', 16]], (3,): [['tt.divisibility', 16]], (4,): [['tt.divisibility', 16]], (6,): [['tt.divisibility', 16]]}]},
+    inductor_meta={'grid_type': 'FixedGrid', 'kernel_name': 'triton_unk_fused__native_batch_norm_legit_no_training_add_convolution_mean_relu_35', 'mutated_arg_names': [], 'optimize_mem': True, 'no_x_dim': False, 'atomic_add_found': False, 'num_load': 4, 'num_store': 1, 'num_reduction': 1, 'autotune_hints': (), 'fixed_grid': [1, 1, 1], 'backend_hash': 'F9778B3D84A6C10DF5FE69389882D9F729A5059C13917BF58BE9D4E91E424D75', 'assert_indirect_indexing': True, 'autotune_local_cache': True, 'autotune_pointwise': True, 'autotune_remote_cache': None, 'force_disable_caches': False, 'dynamic_scale_rblock': True, 'incremental_autotune': False, 'max_autotune': False, 'max_autotune_pointwise': False, 'min_split_scan_rblock': 256, 'spill_threshold': 16, 'store_cubin': False, 'deterministic': False, 'batch_invariant': False, 'force_filter_reduction_configs': False, 'mix_order_reduction_allow_multi_stages': True, 'dynamic_disable_pipelining': True, 'are_deterministic_algorithms_enabled': False}
+)
+@triton.jit
+def triton_unk_fused__native_batch_norm_legit_no_training_add_convolution_mean_relu_35(in_ptr0, in_ptr1, in_ptr2, in_ptr3, out_ptr0, ynumel, xnumel, r0_numel, YBLOCK : tl.constexpr, XBLOCK : tl.constexpr):
+    ynumel = 8
+    xnumel = 2048
+    r0_numel = 49
+    R0_BLOCK: tl.constexpr = 64
+    rnumel = r0_numel
+    RBLOCK: tl.constexpr = R0_BLOCK
+    yoffset = 0
+    yindex = yoffset + tl.arange(0, YBLOCK)[:, None, None]
+    ymask = tl.full([YBLOCK], True, tl.int1)[:, None, None]
+    xoffset = 0
+    xindex = xoffset + tl.arange(0, XBLOCK)[None, :, None]
+    xmask = tl.full([XBLOCK], True, tl.int1)[None, :, None]
+    r0_index = tl.arange(0, R0_BLOCK)[None, None, :]
+    r0_offset = 0
+    r0_mask = r0_index < r0_numel
+    roffset = r0_offset
+    rindex = r0_index
+    r0_2 = r0_index
+    x1 = xindex
+    y0 = yindex
+    tmp0 = tl.load(in_ptr0 + (x1 + 2048*r0_2 + 100352*y0), r0_mask, eviction_policy='evict_first', other=0.0).to(tl.float32)
+    tmp2 = tl.load(in_ptr1 + (x1), None, eviction_policy='evict_last')
+    tmp4 = tl.load(in_ptr2 + (x1), None, eviction_policy='evict_last')
+    tmp12 = tl.load(in_ptr3 + (x1 + 2048*r0_2 + 100352*y0), r0_mask, eviction_policy='evict_first', other=0.0).to(tl.float32)
+    tmp1 = tmp0.to(tl.float32)
+    tmp3 = tmp1 * tmp2
+    tmp5 = tmp3 + tmp4
+    tmp6 = tmp5.to(tl.bfloat16)
+    tmp7 = tmp6.to(tl.float32)
+    tmp8 = tmp7.to(tl.bfloat16)
+    tmp9 = tmp8.to(tl.float32)
+    tmp10 = tmp9.to(tl.bfloat16)
+    tmp11 = tmp10.to(tl.float32)
+    tmp13 = tmp12.to(tl.bfloat16)
+    tmp14 = tmp13.to(tl.float32)
+    tmp15 = tmp11 + tmp14
+    tmp16 = tmp15.to(tl.bfloat16)
+    tmp17 = tmp16.to(tl.float32)
+    tmp18 = tmp17.to(tl.bfloat16)
+    tmp19 = tmp18.to(tl.float32)
+    tmp20 = tl.full([1, 1, 1], 0, tl.int32)
+    tmp21 = tl.maximum(tmp20, tmp19, tl.PropagateNan.ALL)
+    tmp22 = tmp21.to(tl.bfloat16)
+    tmp23 = tmp22.to(tl.float32)
+    tmp24 = tmp23.to(tl.bfloat16)
+    tmp25 = tmp24.to(tl.float32)
+    tmp26 = tmp25.to(tl.float32)
+    tmp27 = tl.broadcast_to(tmp26, [YBLOCK, XBLOCK, R0_BLOCK])
+    tmp29 = tl.where(r0_mask, tmp27, 0)
+    tmp30 = tl.sum(tmp29, 2)[:, :, None].to(tl.float32)
+    tl.store(out_ptr0 + (x1 + 2048*y0), tmp30, None)
