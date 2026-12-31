@@ -20,6 +20,7 @@ struct CoreIssue {
   int vsetCycles;    // cycles from a vsetvli to the next vector instruction
   int stages;        // of a vector ALU: what it does ends behind them
   int integers;      // integer units, of one stage
+  int registers;     // vector registers
 
   int slots(MirKind kind) const { // for micro-ops of `kind` alone
     return kind == MirKind::valu ? arithmetic : kind == MirKind::load ? loads : kind == MirKind::store ? stores : width;
@@ -110,7 +111,7 @@ private:
 // Puts `run`, instructions that nothing between them keeps in place, in the order the core is through with them
 // soonest, `clock` before the first of them: returns their positions, their new names in `run`, `clock` behind the
 // last. `readBehind`: a bit for each vector register read behind them before it is written.
-std::vector<int> orderRun(std::vector<RunInstruction> &run, uint32_t readBehind, const CoreIssue &core,
+std::vector<int> orderRun(std::vector<RunInstruction> &run, const MirVectors &readBehind, const CoreIssue &core,
                           RunClock &clock);
 
 } // namespace pytorchsim

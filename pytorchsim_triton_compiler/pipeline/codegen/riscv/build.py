@@ -168,6 +168,14 @@ def _compile(ctx, stage, common, ll, obj):
                           "-filetype=obj", "-o", obj])
 
 
+def _vector_register_flags(t):
+    """llc's options for a core of more vector registers than RVV's 32: the word in front of an instruction that names
+    them also names the mask it reads, v0-v15, and holds the offset of a load or a store."""
+    if t.vector_registers <= 32:
+        return []
+    return [f"-riscv-vector-registers={t.vector_registers}", "-riscv-mask-registers", "-riscv-vector-offsets"]
+
+
 def build_elf(ctx, stage, tag, lowered, ll, obj, wrap_c, elf, single_program=False):
     """LLVM-dialect MLIR -> `(ELF, .spad bytes/lane)`, with the vector and scratchpad budgets checked."""
     if getattr(ctx, "llvm_ir", None) != ll:
@@ -177,7 +185,8 @@ def build_elf(ctx, stage, tag, lowered, ll, obj, wrap_c, elf, single_program=Fal
     toolchain.check_llc_honours(t)
     common = ["-relocation-model=pic", f"-march={t.llc_march()}", "-O3", "--stack-size-section",
               f"-align-all-functions={KERNEL_ALIGNMENT_LOG2}",
-              f"-mattr={t.llc_mattr()}", f"--riscv-v-vector-bits-max={t.vlen_bits}", *LLC_SCHEDULE_FLAGS]
+              f"-mattr={t.llc_mattr()}", f"--riscv-v-vector-bits-max={t.vlen_bits}", *LLC_SCHEDULE_FLAGS,
+              *_vector_register_flags(t)]
     _compile(ctx, stage, common, ll, obj)
     lane_moves.refuse_lane_moves(obj, stage)
 

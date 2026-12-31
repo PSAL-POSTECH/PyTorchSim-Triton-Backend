@@ -204,20 +204,20 @@ std::string splitSlots(std::string_view before, MirFunction &f, MirText &text, i
   }
   for (MirBlock &b : f.blocks) {
     std::vector<MirInstruction> out;
-    uint32_t written = b.entering; // the registers that hold something
+    MirVectors written = b.entering; // the registers that hold something
     for (MirInstruction &i : b.instructions) {
-      uint32_t makes = 0, loses = 0; // llc counts registers with a result nothing reads as holding nothing
+      MirVectors makes, loses; // llc counts registers with a result nothing reads as holding nothing
       for (const MirVector &v : i.vectors)
-        (v.dead ? loses : makes) |= v.defines ? bitsOf(v) : 0;
+        (v.dead ? loses : makes) |= v.defines ? bitsOf(v) : MirVectors();
       if (i.op->calls)
-        written = 0;
+        written.reset();
       if (int n = accessed(i, stack.slots, text); n < 0) {
         out.push_back(std::move(i));
       } else {
         MirVector part = i.vectors[0];
         part.registers = registers;
         for (int k = parts[n]; part.first < i.vectors[0].first + i.vectors[0].registers; ++k, part.first += registers)
-          if (i.op->loads || (written & bitsOf(part))) // llc takes no store of what nothing was written to
+          if (i.op->loads || (written & bitsOf(part)).any()) // llc takes no store of what nothing was written to
             out.push_back(text.read(spill(i.op->stores, part, k)));
       }
       written = (written & ~loses) | makes;

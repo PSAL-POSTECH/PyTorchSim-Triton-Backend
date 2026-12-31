@@ -1,6 +1,7 @@
 #ifndef PYTORCHSIM_ALLOCATEDMIR_H
 #define PYTORCHSIM_ALLOCATEDMIR_H
 
+#include <bitset>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -55,15 +56,20 @@ struct MirOperation {
   bool makesScalar = false;  // of constants, a constant
   bool integer = false;      // the integer units': it can use what one issued in its cycle makes
   bool calls = false;
+  bool masked = false;       // it reads a mask, its last vector operand
 };
 
-constexpr int kVectors = 32; // vector registers: the first of all registers' numbers
+constexpr int kVectors = 256; // vector registers at the most: the first of all registers' numbers
+constexpr int kMasks = 16;    // of those, the first an instruction can read its mask from
+
+using MirVectors = std::bitset<kVectors>; // a bit for each vector register
 
 struct MirVector { // a vector operand: v`first` and those behind it
   int first, registers;
   bool defines, reads; // the result; an operand whose content counts (none that is `undef`)
   bool renamable;      // any other of its class would do as well, llc says
   bool dead;           // a result nothing reads
+  bool mask = false;   // what it reads its mask from
 };
 
 // What an instruction asks of the vector configuration (vl, vtype); 0: nothing.
@@ -158,7 +164,7 @@ private:
 
 struct MirBlock {
   std::vector<int> successors; // their places
-  uint32_t entering = 0;       // a bit for each vector register that holds something in front of it
+  MirVectors entering;         // a bit for each vector register that holds something in front of it
   std::vector<MirInstruction> instructions;
 };
 
@@ -171,7 +177,7 @@ struct MirFunction {
 MirFunction readFunction(std::string_view before, std::string_view body, MirText &text);
 std::string writeFunction(const MirFunction &f); // its body
 // The bits of the vector registers an operand names.
-inline uint32_t bitsOf(const MirVector &v) { return (uint32_t)(((uint64_t)1 << v.registers) - 1) << v.first; }
+inline MirVectors bitsOf(const MirVector &v) { return MirVectors((1ull << v.registers) - 1) << v.first; }
 // What an instruction writes and reads, added to the two lists.
 using MirTouched = std::function<void(const MirInstruction &, std::vector<int> &writes, std::vector<int> &reads)>;
 // For each block, by its place, what is read behind it before it is written again.
