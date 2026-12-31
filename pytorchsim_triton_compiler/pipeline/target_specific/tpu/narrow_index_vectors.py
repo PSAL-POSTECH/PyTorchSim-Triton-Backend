@@ -1,9 +1,10 @@
 """tpu-narrow-index-vectors: a vector of `index` that is only read cut to a narrower integer is computed at that
 width. The cut of a sum, a difference or a product is the sum, difference or product of its operands' cuts, so an
 arith.index_cast to iN (N below the index's 64 bits) moves up through arith.addi, subi and muli to the vectors they
-start from: a scalar's broadcast (the scalar cut, then broadcast), a splat constant, vector.step and
-pytorchsim.lane_id, which lower_step and lower_lane_id then make at that width. Without it every such vector is
-made at 64 bits, at twice the registers of an i32 one, and narrowed where it is compared."""
+start from: a scalar's broadcast (the scalar cut where it is defined, outside every loop that does not change it, then
+broadcast), a splat constant, vector.step and pytorchsim.lane_id, which lower_step and lower_lane_id then make at that
+width. Without it every such vector is made at 64 bits, at twice the registers of an i32 one, and narrowed where it is
+compared."""
 MARKERS = ("arith.index_cast",)
 
 _ARITH = ("arith.addi", "arith.subi", "arith.muli")
@@ -25,7 +26,11 @@ def _cut(v, ty, memo):
         a, b = (_cut(x, ty, memo) for x in owner.operands)
         got = ir.Operation.create(name, results=[ty], operands=[a, b]).results[0]
     elif name == "vector.broadcast" and not isinstance(owner.operands[0].type, ir.VectorType):
-        got = vector.BroadcastOp(ty, arith.IndexCastOp(elem, owner.operands[0]).result).result
+        x = owner.operands[0]
+        with ir.InsertionPoint.at_block_begin(x.owner) if isinstance(x, ir.BlockArgument) \
+                else ir.InsertionPoint.after(x.owner):
+            cut = arith.IndexCastOp(elem, x).result
+        got = vector.BroadcastOp(ty, cut).result
     elif name in _SOURCES:
         attrs = {a.name: a.attr for a in (owner.attributes[k] for k in range(len(owner.attributes)))}
         if name == "pytorchsim.lane_id":
