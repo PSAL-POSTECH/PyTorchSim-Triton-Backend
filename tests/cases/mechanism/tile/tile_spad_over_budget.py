@@ -1,13 +1,13 @@
-"""x*y*z over 16 rows of 65536 f32: three 262144-byte tiles per lane against the 524288 budget of a launch
-of two programs, so the scheduler refuses with a SpadOverflow and failure.json keeps usage and budget (tests/runtime/failure_cases).
-Breaks if the refusal stops being a SpadOverflow, or if the tile stops riding one row per lane."""
+"""x*y*z over 128 rows of 65536 f32: three 262144-byte tiles per lane against the 524288 budget of a launch of two
+programs, so the scheduler refuses with a SpadOverflow and failure.json keeps usage and budget
+(tests/runtime/failure_cases)."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))))
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
 from pytorchsim_triton_compiler.contract.stop import Reason, Stop
 
-M, N = 16, 65536
+M, N = 128, 65536
 
 
 def kernel():

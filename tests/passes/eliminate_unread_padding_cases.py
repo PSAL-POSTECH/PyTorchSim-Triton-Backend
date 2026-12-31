@@ -1,5 +1,5 @@
 """pytorchsim-eliminate-unread-padding cuts each tile on tensors, before bufferize, so bufferize allocates the cut
-buffers; a copy its mask no longer cuts is forwarded to its readers unless its input is written again.
+buffers; a copy its mask no longer cuts goes into its readers, which read the tile as it was at the copy.
     python3 tests/passes/eliminate_unread_padding_cases.py        exit 0 iff every case holds"""
 import os
 import sys
@@ -13,7 +13,7 @@ from mlir.dialects import linalg, memref  # noqa: E402
 from pytorchsim_triton_compiler.dialect import pytorchsim  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_independent import eliminate_unread_padding as fit  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_independent import bufferize  # noqa: E402
-from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import view_root, walk  # noqa: E402
 
 # reduce_bf16_tile_cast_in_its_readers at eliminate-unread-padding's input: a 384-row tile on 512-row tiles
 _REDUCE = """#map = affine_map<(d0, d1) -> (d1, d0)>
@@ -125,35 +125,74 @@ def bufferize_allocates_the_cut_tiles():
     assert 512 not in rows and rows.count(384) == 4, rows
 
 
-def _forwarded(write_again):
-    """(generics left, their COPY_KEPT reasons) of _REDUCE after the pass; with `write_again` a fill writes
-    the loaded tile in place right after the cast copy that reads it, ahead of the copy's readers, and the
-    exp reads the fill."""
+_ALL = """    %zero = arith.constant 0.0 : bf16
+    %over = linalg.fill ins(%zero : bf16) outs(%1 : tensor<512x8xbf16>) -> tensor<512x8xbf16>
+"""
+_PART = """    %zero = arith.constant 0.0 : bf16
+    %c4 = arith.constant 4 : index
+    %over = linalg.generic {indexing_maps = [#map], iterator_types = ["parallel", "parallel"]}
+      outs(%1 : tensor<512x8xbf16>) {
+    ^bb0(%old: bf16):
+      %17 = linalg.index 0 : index
+      %18 = arith.cmpi slt, %17, %c4 : index
+      %19 = arith.select %18, %zero, %old : bf16
+      linalg.yield %19 : bf16
+    } -> tensor<512x8xbf16>
+"""
+
+
+def _overwritten(write):
+    """_REDUCE through bufferize, `write` ahead of the reduce of the cast copy and the exp reading what it wrote:
+    (buffer the load fills, the reduce reads, the exp reads; who else writes the load's; tile copies, from and to)."""
+    first = "    %4 = tensor.empty() : tensor<1x8xf32>\n"
+    exp = "ins(%1, %collapsed :"
+    assert _REDUCE.count(first) == _REDUCE.count(exp) == 1
+    ctx, m = _parsed(_REDUCE.replace(first, write + first).replace(exp, "ins(%over, %collapsed :"))
+    with ctx, ir.Location.unknown():
+        fit.run(m, grid=())
+        assert m.operation.verify()
+        bufferize.run(m)
+        ops = [o for o in walk(m.operation) if o.name in ("linalg.generic", "linalg.fill", "linalg.reduce")]
+        allocs = [o.results[0] for o in walk(m.operation) if isinstance(o.opview, memref.AllocOp)]
+
+        def buffer(v):
+            return allocs.index(view_root(v))
+
+        def reads(math):
+            return next(buffer(o.operands[0]) for o in ops if any(i.name == math for i in walk(o)))
+
+        load = next(o for o in walk(m.operation) if o.name == "pytorchsim.transfer")
+        loaded = buffer(load.operands[2])
+        writers = [o.name for o in ops if buffer(o.operands[len(o.operands) - 1]) == loaded]
+        copies = [tuple(buffer(v) for v in o.operands) for o in ops
+                  if o.name == "linalg.generic" and len(list(o.regions[0].blocks[0].operations)) == 1]
+        return loaded, reads("arith.maxnumf"), reads("math.exp"), writers, copies
+
+
+def a_copy_with_one_input_left_alone_goes_into_its_readers():
+    """Breaks if eliminate-unread-padding keeps a cast copy no mask cuts any more, or stamps a reason on none."""
     ctx, m = _parsed(_REDUCE)
     with ctx, ir.Location.unknown():
-        from mlir.dialects import arith
-        if write_again:
-            cp, exp = [o for o in walk(m.operation) if isinstance(o.opview, linalg.GenericOp)][:2]
-            with ir.InsertionPoint(cp):
-                zero = arith.ConstantOp(ir.BF16Type.get(), 0.0).result
-                filled = linalg.fill(zero, outs=[cp.operands[0]])
-            filled.owner.move_after(cp)
-            exp.operands[0] = filled
-            assert m.operation.verify()
         fit.run(m, grid=())
         assert m.operation.verify()
         gens = [o for o in walk(m.operation) if isinstance(o.opview, linalg.GenericOp)]
-        return len(gens), [ir.StringAttr(o.attributes[fit.COPY_KEPT]).value for o in gens
-                           if fit.COPY_KEPT in o.attributes]
+        kept = [str(o.attributes[fit.COPY_KEPT]) for o in gens if fit.COPY_KEPT in o.attributes]
+    assert len(gens) == 2 and not kept, (len(gens), kept)
 
 
-def a_copy_whose_input_is_written_again_before_a_reader_is_kept():
-    """Breaks if eliminate-unread-padding forwards a copy's readers to its input without asking whether the input
-    is written in place before them: bufferize then copies the tile again to keep the value they read."""
-    n, kept = _forwarded(False)
-    assert n == 2 and not kept, (n, kept)
-    n, kept = _forwarded(True)
-    assert any("written again" in k for k in kept), kept
+def a_reduce_reads_the_loaded_tile_a_later_write_goes_beside():
+    """Breaks if the reduce its cast copy is fused into reads the tile written after that copy, or if the tile is
+    copied (a generic that only yields its input) though the write replaces all of it."""
+    loaded, reduced, exp, writers, copies = _overwritten(_ALL)
+    assert reduced == loaded != exp and not writers and not copies, (loaded, reduced, exp, writers, copies)
+
+
+def a_reduce_reads_the_loaded_tile_a_later_write_of_a_part_goes_beside():
+    """As above with a write of 4 of the 8 columns: the tile is copied once, for the write and the exp, and the reduce
+    reads the one loaded."""
+    loaded, reduced, exp, writers, copies = _overwritten(_PART)
+    assert reduced == loaded != exp and not writers and copies == [(loaded, exp)], (
+        loaded, reduced, exp, writers, copies)
 
 
 # ops_dot_cut_to_numel at eliminate-unread-padding's input: a 128x384 @ 384x384 dot on blocks of 512, both loads
@@ -482,11 +521,277 @@ def a_gather_keeps_its_index_tile_with_its_tile():
     assert shapes and all(a == b for a, b in shapes), shapes
 
 
-CASES = [bufferize_allocates_the_cut_tiles, a_copy_whose_input_is_written_again_before_a_reader_is_kept,
+_BROADCAST_ROWS = """#map = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
+#map1 = affine_map<(d0, d1, d2) -> (d0, d1)>
+module attributes {"ttg.global-access-any-layout", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "pytorchsim:0", "ttg.threads-per-warp" = 128 : i32} {
+  func.func @broadcast_rows_kernel(%arg0: memref<*xf32>, %arg1: memref<*xf32>, %arg2: i32, %arg3: i32, %arg4: i32, %arg5: i32, %arg6: i32, %arg7: i32) {
+    %cst = arith.constant 0.000000e+00 : f32
+    %c0 = arith.constant 0 : index
+    %c7 = arith.constant 7 : index
+    %c7_i32 = arith.constant 7 : i32
+    %0 = memref.reinterpret_cast %arg0 to offset: [0], sizes: [7168], strides: [1] : memref<*xf32> to memref<7168xf32>
+    %1 = memref.reinterpret_cast %arg1 to offset: [0], sizes: [896], strides: [1] : memref<*xf32> to memref<896xf32>
+    %2 = tensor.empty() : tensor<1024x8xf32>
+    %3 = "pytorchsim.transfer"(%0, %c0, %2, %c0, %c0, %c0, %c7) <{async = true, bounded_dims = [1], direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_strides = [1, 1024], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>, pad = 0 : i64}> : (memref<7168xf32>, index, tensor<1024x8xf32>, index, index, index, index) -> tensor<1024x8xf32>
+    %4 = tensor.empty() : tensor<1x8x1024xf32>
+    %expanded = tensor.expand_shape %3 [[0, 1], [2]] output_shape [1024, 1, 8] : tensor<1024x8xf32> into tensor<1024x1x8xf32>
+    %5 = "pytorchsim.convert_layout"(%expanded, %4) <{dst_perm = array<i64: 0, 1, 2>, src_perm = array<i64: 2, 0, 1>}> : (tensor<1024x1x8xf32>, tensor<1x8x1024xf32>) -> tensor<1x8x1024xf32>
+    %6 = tensor.empty() : tensor<128x1x8x1024xf32>
+    %7 = "pytorchsim.convert_layout"(%5, %6) <{added_dims = array<i64: 0>, dst_perm = array<i64: 0, 1, 2, 3>, src_perm = array<i64: 0, 1, 2>}> : (tensor<1x8x1024xf32>, tensor<128x1x8x1024xf32>) -> tensor<128x1x8x1024xf32>
+    %collapsed = tensor.collapse_shape %7 [[0, 1], [2], [3]] : tensor<128x1x8x1024xf32> into tensor<128x8x1024xf32>
+    %8 = tensor.empty() : tensor<128x8xf32>
+    %9 = linalg.fill ins(%cst : f32) outs(%8 : tensor<128x8xf32>) -> tensor<128x8xf32>
+    %10 = linalg.generic {indexing_maps = [#map, #map1], iterator_types = ["parallel", "parallel", "reduction"]} ins(%collapsed : tensor<128x8x1024xf32>) outs(%9 : tensor<128x8xf32>) {
+    ^bb0(%in: f32, %out: f32):
+      %11 = linalg.index 1 : index
+      %12 = arith.index_cast %11 : index to i32
+      %13 = arith.cmpi slt, %12, %c7_i32 : i32
+      %14 = arith.select %13, %in, %cst : f32
+      %15 = arith.addf %14, %out : f32
+      linalg.yield %15 : f32
+    } -> tensor<128x8xf32>
+    "pytorchsim.transfer"(%1, %c0, %10, %c0, %c0, %c0, %c7) <{async = true, bounded_dims = [1], direction = #pytorchsim<direction store>, dram_arg = 1 : i64, dram_strides = [1, 128], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>, pad = 0 : i64}> : (memref<896xf32>, index, tensor<128x8xf32>, index, index, index, index) -> ()
+    return
+  }
+}
+"""
+
+
+def broadcast_rows_are_cut_to_the_rows_read():
+    """Breaks if the 8 columns the loaded tile keeps, a vector each lane row, are 8 rows to broadcast where 7 are read:
+    the copy out of the tile takes a window of it, and the mask on the 7 folds."""
+    ctx, m = _parsed(_BROADCAST_ROWS)
+    with ctx, ir.Location.unknown():
+        fit.run(m, grid=())
+        assert m.operation.verify()
+        shapes = _fresh_shapes(m)
+        windows = [list(ir.DenseI64ArrayAttr(o.attributes["static_sizes"])) for o in walk(m.operation)
+                   if o.name == "pytorchsim.convert_layout" and "static_sizes" in o.attributes]
+    assert sorted(shapes) == [[1, 7, 1024], [128, 1, 7, 1024], [128, 7], [1024, 8]], shapes
+    assert windows == [[1, 7, 1024]], windows
+    assert "arith.select" not in str(m)
+
+
+_LANE_ROUNDS = """#map = affine_map<(d0, d1, d2) -> (d0, d2)>
+#map1 = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "pytorchsim:0", "ttg.threads-per-warp" = 128 : i32} {
+  func.func @lane_rounds_kernel(%arg0: memref<*xbf16>, %arg1: memref<*xbf16>, %arg2: i32, %arg3: i32, %arg4: i32, %arg5: i32, %arg6: i32, %arg7: i32) {
+    %c0 = arith.constant 0 : index
+    %c640 = arith.constant 640 : index
+    %0 = memref.reinterpret_cast %arg0 to offset: [0], sizes: [640], strides: [1] : memref<*xbf16> to memref<640xbf16>
+    %1 = memref.reinterpret_cast %arg1 to offset: [0], sizes: [163840], strides: [1] : memref<*xbf16> to memref<163840xbf16>
+    %2 = bufferization.alloc_tensor() : tensor<1024xbf16>
+    %3 = "pytorchsim.transfer"(%0, %c0, %2, %c0, %c0, %c0, %c640) <{async = true, bounded_dims = [0], direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_strides = [1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>, pad = 0 : i64}> : (memref<640xbf16>, index, tensor<1024xbf16>, index, index, index, index) -> tensor<1024xbf16>
+    %expanded = tensor.expand_shape %3 [[0, 1]] output_shape [128, 8] : tensor<1024xbf16> into tensor<128x8xbf16>
+    %4 = tensor.empty() : tensor<128x256x8xbf16>
+    %5 = linalg.generic {indexing_maps = [#map, #map1], iterator_types = ["parallel", "parallel", "parallel"]} ins(%expanded : tensor<128x8xbf16>) outs(%4 : tensor<128x256x8xbf16>) {
+    ^bb0(%in: bf16, %out: bf16):
+      linalg.yield %in : bf16
+    } -> tensor<128x256x8xbf16>
+    %6 = bufferization.alloc_tensor() : tensor<256x8x128xbf16>
+    %7 = "pytorchsim.convert_layout"(%5, %6) <{dst_perm = array<i64: 0, 1, 2>, src_perm = array<i64: 2, 0, 1>}> : (tensor<128x256x8xbf16>, tensor<256x8x128xbf16>) -> tensor<256x8x128xbf16>
+    %collapsed = tensor.collapse_shape %7 [[0], [1, 2]] : tensor<256x8x128xbf16> into tensor<256x1024xbf16>
+    %8 = bufferization.alloc_tensor() : tensor<1024x256xbf16>
+    %9 = "pytorchsim.convert_layout"(%collapsed, %8) <{dst_perm = array<i64: 1, 0>, src_perm = array<i64: 0, 1>}> : (tensor<256x1024xbf16>, tensor<1024x256xbf16>) -> tensor<1024x256xbf16>
+    "pytorchsim.transfer"(%1, %c0, %9, %c0, %c0, %c0, %c640) <{async = true, bounded_dims = [0], direction = #pytorchsim<direction store>, dram_arg = 1 : i64, dram_strides = [1, 640], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>, pad = 0 : i64}> : (memref<163840xbf16>, index, tensor<1024x256xbf16>, index, index, index, index) -> ()
+    return
+  }
+}
+"""
+
+
+def lane_rounds_broadcast_to_rows_are_cut_to_those_read():
+    """Breaks if the 8 lane rounds of a broadcast tile are cut to a vector's 8 alone: every tile that goes with it keeps
+    the 1024 columns where 640, 5 lane rounds, are read."""
+    ctx, m = _parsed(_LANE_ROUNDS)
+    with ctx, ir.Location.unknown():
+        fit.run(m, grid=())
+        assert m.operation.verify()
+        shapes = _fresh_shapes(m)
+    assert sorted(shapes) == [[128, 256, 5], [256, 5, 128], [640], [640, 256]], shapes
+
+
+_WINDOWED_DOT = """#map = affine_map<(d0, d1, d2) -> (d2, d0)>
+#map1 = affine_map<(d0, d1, d2) -> (d2, d1)>
+#map2 = affine_map<(d0, d1, d2) -> (d1, d0)>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "pytorchsim:0", "ttg.threads-per-warp" = 128 : i32} {
+  func.func @windowed_dot_kernel(%arg0: memref<*xbf16>, %arg1: memref<*xf32>, %arg2: i32, %arg3: i32, %arg4: i32, %arg5: i32, %arg6: i32, %arg7: i32) {
+    %cst = arith.constant 0.000000e+00 : f32
+    %c0 = arith.constant 0 : index
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %c3_i32 = arith.constant 3 : i32
+    %c768_i32 = arith.constant 768 : i32
+    %c768 = arith.constant 768 : index
+    %c2304 = arith.constant 2304 : index
+    %0 = memref.reinterpret_cast %arg0 to offset: [0], sizes: [294912], strides: [1] : memref<*xbf16> to memref<294912xbf16>
+    %1 = memref.reinterpret_cast %arg1 to offset: [0], sizes: [65536], strides: [1] : memref<*xf32> to memref<65536xf32>
+    %2 = tensor.empty() : tensor<512x128xf32>
+    %3 = linalg.fill ins(%cst : f32) outs(%2 : tensor<512x128xf32>) -> tensor<512x128xf32>
+    %4 = scf.for %arg8 = %c0_i32 to %c3_i32 step %c1_i32 iter_args(%arg9 = %3) -> (tensor<512x128xf32>)  : i32 {
+      %5 = arith.muli %arg8, %c768_i32 : i32
+      %6 = arith.index_cast %5 : i32 to index
+      %7 = arith.subi %c2304, %6 : index
+      %8 = arith.minsi %7, %c768 : index
+      %9 = bufferization.alloc_tensor() : tensor<1024x128xbf16>
+      %10 = "pytorchsim.transfer"(%0, %6, %9, %c0, %c0, %c0, %8) <{async = true, bounded_dims = [0], direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_strides = [1, 2304], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>, pad = 0 : i64}> : (memref<294912xbf16>, index, tensor<1024x128xbf16>, index, index, index, index) -> tensor<1024x128xbf16>
+      %11 = bufferization.alloc_tensor() : tensor<1024x512xbf16>
+      %12 = "pytorchsim.transfer"(%0, %6, %11, %c0, %c0, %c0, %8) <{async = true, bounded_dims = [0], direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_strides = [1, 2304], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>, pad = 0 : i64}> : (memref<294912xbf16>, index, tensor<1024x512xbf16>, index, index, index, index) -> tensor<1024x512xbf16>
+      %13 = "pytorchsim.dot"(%10, %12, %arg9) <{indexing_maps = [#map, #map1, #map2]}> : (tensor<1024x128xbf16>, tensor<1024x512xbf16>, tensor<512x128xf32>) -> tensor<512x128xf32>
+      scf.yield %13 : tensor<512x128xf32>
+    }
+    "pytorchsim.transfer"(%1, %c0, %4, %c0, %c0) <{async = true, direction = #pytorchsim<direction store>, dram_arg = 1 : i64, dram_strides = [128, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}> : (memref<65536xf32>, index, tensor<512x128xf32>, index, index) -> ()
+    return
+  }
+}
+"""
+
+
+def a_dot_is_cut_to_the_steps_of_its_loop():
+    """Breaks if a bound that ends where a loop's step does, known once the trips are, leaves a dot's K at the block."""
+    ctx, m = _parsed(_WINDOWED_DOT)
+    with ctx, ir.Location.unknown():
+        fit.run(m, grid=())
+        assert m.operation.verify()
+        shapes = _fresh_shapes(m)
+    assert sorted(shapes) == [[512, 128], [768, 128], [768, 512]], shapes
+
+
+_SPLIT_AXIS = """module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "pytorchsim:0", "ttg.threads-per-warp" = 128 : i32} {
+  func.func @split_axis_kernel(%arg0: memref<*xbf16>, %arg1: memref<*xbf16>, %arg2: i32, %arg3: i32, %arg4: i32, %arg5: i32, %arg6: i32, %arg7: i32) {
+    %c0 = arith.constant 0 : index
+    %c24 = arith.constant 24 : index
+    %c3072 = arith.constant 3072 : index
+    %0 = memref.reinterpret_cast %arg0 to offset: [0], sizes: [786432], strides: [1] : memref<*xbf16> to memref<786432xbf16>
+    %1 = memref.reinterpret_cast %arg1 to offset: [0], sizes: [786432], strides: [1] : memref<*xbf16> to memref<786432xbf16>
+    %2 = bufferization.alloc_tensor() : tensor<4096x256xbf16>
+    %3 = "pytorchsim.transfer"(%0, %c0, %2, %c0, %c0, %c0, %c3072) <{async = true, bounded_dims = [0], direction = #pytorchsim<direction load>, dram_arg = 0 : i64, dram_strides = [1, 3072], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>, pad = 0 : i64}> : (memref<786432xbf16>, index, tensor<4096x256xbf16>, index, index, index, index) -> tensor<4096x256xbf16>
+    %4 = bufferization.alloc_tensor() : tensor<256x4096xbf16>
+    %5 = "pytorchsim.convert_layout"(%3, %4) <{dst_perm = array<i64: 0, 1>, src_perm = array<i64: 1, 0>}> : (tensor<4096x256xbf16>, tensor<256x4096xbf16>) -> tensor<256x4096xbf16>
+    %expanded = tensor.expand_shape %5 [[0], [1, 2, 3]] output_shape [256, 32, 64, 2] : tensor<256x4096xbf16> into tensor<256x32x64x2xbf16>
+    %6 = bufferization.alloc_tensor() : tensor<256x32x2x64xbf16>
+    %7 = "pytorchsim.convert_layout"(%expanded, %6) <{dst_perm = array<i64: 0, 1, 3, 2>, src_perm = array<i64: 0, 1, 2, 3>}> : (tensor<256x32x64x2xbf16>, tensor<256x32x2x64xbf16>) -> tensor<256x32x2x64xbf16>
+    "pytorchsim.transfer"(%1, %c0, %7, %c0, %c0, %c0, %c24) <{async = true, bounded_dims = [1], direction = #pytorchsim<direction store>, dram_arg = 1 : i64, dram_strides = [3072, 128, 1, 2], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>, pad = 0 : i64}> : (memref<786432xbf16>, index, tensor<256x32x2x64xbf16>, index, index, index, index) -> ()
+    return
+  }
+}
+"""
+
+
+def a_split_axis_is_cut_at_its_outermost_part():
+    """Breaks if an axis a view splits in more than the lanes and their rounds keeps every tile that goes with it at the
+    block of 4096 where 24 of its 32 heads are stored."""
+    ctx, m = _parsed(_SPLIT_AXIS)
+    with ctx, ir.Location.unknown():
+        fit.run(m, grid=())
+        assert m.operation.verify()
+        shapes = _fresh_shapes(m)
+    assert sorted(shapes) == [[256, 24, 2, 64], [256, 3072], [3072, 256]], shapes
+
+
+_MERGED_AGAIN = """
+module attributes {"ttg.threads-per-warp" = 128 : i32} {
+  func.func @f(%dst: memref<?xf32>, %src: memref<?xf32>) {
+    %c0 = arith.constant 0 : index
+    %n = arith.constant 4608 : index
+    %e = tensor.empty() : tensor<1024x8192xf32>
+    %t = tensor.empty() : tensor<1024x8192xf32>
+    %in = "pytorchsim.transfer"(%src, %c0, %t, %c0, %c0) <{async = true, direction = #pytorchsim<direction load>,
+        dram_arg = 1 : i64, dram_strides = [1, 1024], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
+        : (memref<?xf32>, index, tensor<1024x8192xf32>, index, index) -> tensor<1024x8192xf32>
+    %x = linalg.generic {indexing_maps = [affine_map<(d0, d1) -> (d0, d1)>, affine_map<(d0, d1) -> (d0, d1)>],
+        iterator_types = ["parallel", "parallel"]} ins(%in : tensor<1024x8192xf32>) outs(%e : tensor<1024x8192xf32>) {
+      ^bb0(%a: f32, %o: f32):
+        linalg.yield %a : f32
+    } -> tensor<1024x8192xf32>
+    %rounds = tensor.expand_shape %x [[0, 1], [2]] output_shape [128, 8, 8192] : tensor<1024x8192xf32> into tensor<128x8x8192xf32>
+    %f = tensor.empty() : tensor<1024x8192xf32>
+    %to = tensor.expand_shape %f [[0, 1], [2]] output_shape [128, 8, 8192] : tensor<1024x8192xf32> into tensor<128x8x8192xf32>
+    %y = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d1, d2)>, affine_map<(d0, d1, d2) -> (d0, d1, d2)>],
+        iterator_types = ["parallel", "parallel", "parallel"]} ins(%rounds : tensor<128x8x8192xf32>) outs(%to : tensor<128x8x8192xf32>) {
+      ^bb0(%a: f32, %o: f32):
+        %d = arith.addf %a, %a : f32
+        linalg.yield %d : f32
+    } -> tensor<128x8x8192xf32>
+    %whole = tensor.collapse_shape %y [[0, 1], [2]] : tensor<128x8x8192xf32> into tensor<1024x8192xf32>
+    "pytorchsim.transfer"(%dst, %c0, %whole, %c0, %c0, %c0, %n) <{async = true, bounded_dims = [1],
+        direction = #pytorchsim<direction store>, dram_arg = 0 : i64, dram_strides = [1, 1024],
+        operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>, pad = 0 : i64}>
+        : (memref<?xf32>, index, tensor<1024x8192xf32>, index, index, index, index) -> ()
+    return
+  }
+}
+"""
+
+
+_MASK_TILE = """
+module attributes {"ttg.threads-per-warp" = 128 : i32} {
+  func.func @f(%dst: memref<?xf32>, %src: memref<?xf32>) {
+    %c0 = arith.constant 0 : index
+    %n = arith.constant 768 : index
+    %z = arith.constant 0.0 : f32
+    %m = tensor.empty() : tensor<1024x64xi1>
+    %mask = linalg.generic {indexing_maps = [affine_map<(d0, d1) -> (d0, d1)>],
+        iterator_types = ["parallel", "parallel"]} outs(%m : tensor<1024x64xi1>) {
+      ^bb0(%o: i1):
+        %i = linalg.index 0 : index
+        %c = arith.cmpi slt, %i, %n : index
+        linalg.yield %c : i1
+    } -> tensor<1024x64xi1>
+    %t = tensor.empty() : tensor<1024x64xf32>
+    %in = "pytorchsim.transfer"(%src, %c0, %t, %c0, %c0) <{async = true, direction = #pytorchsim<direction load>,
+        dram_arg = 1 : i64, dram_strides = [1, 1024], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
+        : (memref<?xf32>, index, tensor<1024x64xf32>, index, index) -> tensor<1024x64xf32>
+    %x = tensor.expand_shape %in [[0, 1], [2]] output_shape [128, 8, 64] : tensor<1024x64xf32> into tensor<128x8x64xf32>
+    %k = tensor.expand_shape %mask [[0, 1], [2]] output_shape [128, 8, 64] : tensor<1024x64xi1> into tensor<128x8x64xi1>
+    %e = tensor.empty() : tensor<128x64xf32>
+    %zero = linalg.fill ins(%z : f32) outs(%e : tensor<128x64xf32>) -> tensor<128x64xf32>
+    %sum = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d1, d2)>,
+        affine_map<(d0, d1, d2) -> (d0, d1, d2)>, affine_map<(d0, d1, d2) -> (d0, d2)>],
+        iterator_types = ["parallel", "reduction", "parallel"]}
+        ins(%k, %x : tensor<128x8x64xi1>, tensor<128x8x64xf32>) outs(%zero : tensor<128x64xf32>) {
+      ^bb0(%c: i1, %a: f32, %o: f32):
+        %s = arith.select %c, %a, %z : f32
+        %d = arith.addf %s, %o : f32
+        linalg.yield %d : f32
+    } -> tensor<128x64xf32>
+    "pytorchsim.transfer"(%dst, %c0, %sum, %c0, %c0) <{async = true, direction = #pytorchsim<direction store>,
+        dram_arg = 0 : i64, dram_strides = [1, 128], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
+        : (memref<?xf32>, index, tensor<128x64xf32>, index, index) -> ()
+    return
+  }
+}
+"""
+
+
+def a_mask_made_as_a_tile_ends_what_a_sum_reads():
+    """Breaks if a sum under a mask that is a tile walks the 8 lane rounds of the block where the mask ends after 6."""
+    ctx, m = _parsed(_MASK_TILE)
+    with ctx, ir.Location.unknown():
+        fit.run(m, grid=())
+        assert m.operation.verify()
+        assert sorted(_fresh_shapes(m)) == [[128, 64], [768, 64], [768, 64]], _fresh_shapes(m)
+
+
+def an_axis_split_and_merged_again_is_followed():
+    """Breaks if a tile written by lane rounds and read whole keeps the block's 8192 rows where 4608 are stored."""
+    ctx, m = _parsed(_MERGED_AGAIN)
+    with ctx, ir.Location.unknown():
+        fit.run(m, grid=())
+        assert m.operation.verify()
+        assert all(4608 in s and 8192 not in s for s in _fresh_shapes(m)), _fresh_shapes(m)
+
+
+CASES = [bufferize_allocates_the_cut_tiles, a_copy_with_one_input_left_alone_goes_into_its_readers,
+         a_reduce_reads_the_loaded_tile_a_later_write_goes_beside,
+         a_reduce_reads_the_loaded_tile_a_later_write_of_a_part_goes_beside,
          a_dot_is_cut_to_what_its_store_keeps_and_its_product_reaches, a_dot_keeps_k_where_no_padding_is_0,
          a_broadcast_copy_is_cut_through, a_dot_operand_through_a_merging_collapse_keeps_k_with_the_other,
          a_merged_view_is_cut_on_its_outermost_axis_below_the_lanes,
-         a_merged_view_with_no_subview_keeps_its_class_and_says_so, a_gather_keeps_its_index_tile_with_its_tile]
+         a_merged_view_with_no_subview_keeps_its_class_and_says_so, a_gather_keeps_its_index_tile_with_its_tile,
+         broadcast_rows_are_cut_to_the_rows_read, lane_rounds_broadcast_to_rows_are_cut_to_those_read,
+         a_split_axis_is_cut_at_its_outermost_part, a_dot_is_cut_to_the_steps_of_its_loop,
+         an_axis_split_and_merged_again_is_followed, a_mask_made_as_a_tile_ends_what_a_sum_reads]
 
 
 def main():
