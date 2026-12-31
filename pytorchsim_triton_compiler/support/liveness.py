@@ -2,6 +2,9 @@
 id is below its axis of the launch grid (`program_ids`). Shared by every pass that asks how far a
 masked tile reaches (pytorchsim-eliminate-unread-padding, the matrix unit's lowering)."""
 
+import math
+import operator
+
 from mlir.dialects import arith
 
 from ..dialect.pytorchsim import native
@@ -66,6 +69,87 @@ def program_ids(op, grid):
     g = (list(grid) + [1, 1, 1])[:3]
     return known_of({o.results[0]: (0, max(1, int(g[o.opview.axis.value])) - 1)
                      for o in ops_named(fn, ProgramIdOp.OPERATION_NAME) if g[o.opview.axis.value] is not None})
+
+
+def values_of(v, known, most=4096):
+    """The integers `v` takes in the cases_of it; None where they are None."""
+    cases = cases_of([v], known, most)
+    return None if cases is None else {x for x, in cases}
+
+
+def cases_of(values, known, most=4096):
+    """What the integers `values` are together, a set of tuples, over every value of the loop variables of constant
+    bounds and of the program ids `known` (program_ids') that arith's add, sub, mul, min, max, and div and rem of
+    non-negatives make them of; None where another op does, or for more than `most` cases."""
+    import itertools
+    free, order, seen = {}, [], set()
+
+    def visit(x):
+        if x in seen or const_int(x) is not None:
+            return True
+        seen.add(x)
+        o, got = producer(x), _trips_of(x)
+        if o is not None and o.name == "pytorchsim.program_id" and interval(x, known) is not None:
+            got = range(interval(x, known)[0], interval(x, known)[1] + 1)
+        if got is not None:
+            free[x] = got
+            return True
+        if o is None or not (isinstance(o.opview, _CASTS) or o.name in _CONCRETE) or not all(map(visit, o.operands)):
+            return False
+        order.append((x, o))
+        return True
+
+    if not all(map(visit, values)) or math.prod(map(len, free.values())) > most:
+        return None
+    out = set()
+    for case in itertools.product(*free.values()):
+        at = dict(zip(free, case))
+        get = lambda x: at[x] if x in at else const_int(x)
+        for x, o in order:
+            args = [get(a) for a in o.operands]
+            if o.name.startswith(("arith.div", "arith.rem")) and (args[0] < 0 or args[1] <= 0):
+                return None
+            at[x] = args[0] if isinstance(o.opview, _CASTS) else _CONCRETE[o.name](*args)
+        out.add(tuple(map(get, values)))
+    return out
+
+
+def affine_of(v, known):
+    """The integer `v` as ({leaf: coefficient}, constant), a form as ir_utils.linear's, over the loop variables and
+    program ids it is made of, where it is one in every case of cases_of, whatever divisions make it; else None."""
+    leaves, todo = {}, [v]
+    while todo:
+        x = todo.pop()
+        o = producer(x)
+        if o is None or o.name == "pytorchsim.program_id":
+            leaves[x] = None
+        else:
+            todo += o.operands
+    cases = cases_of([v, *leaves], known)
+    if not cases:
+        return None
+    first, terms = min(cases, key=lambda c: c[1:]), {}
+    for k, leaf in enumerate(leaves, 1):
+        along = [c for c in cases if c[k] != first[k] and c[1:k] + c[k + 1:] == first[1:k] + first[k + 1:]]
+        if along:
+            terms[leaf] = (along[0][0] - first[0]) // (along[0][k] - first[k])
+    constant = first[0] - sum(n * first[k] for k, n in enumerate(map(lambda x: terms.get(x, 0), leaves), 1))
+    whole = all(c[0] == constant + sum(terms.get(x, 0) * c[k] for k, x in enumerate(leaves, 1)) for c in cases)
+    return ({x: n for x, n in terms.items() if n}, constant) if whole else None
+
+
+_CONCRETE = {"arith.addi": operator.add, "arith.subi": operator.sub, "arith.muli": operator.mul, "arith.minsi": min,
+             "arith.maxsi": max, "arith.divsi": operator.floordiv, "arith.divui": operator.floordiv,
+             "arith.remsi": operator.mod, "arith.remui": operator.mod}
+
+
+def _trips_of(v):
+    """The values of `v`, the variable of an scf.for of constant bounds; None for any other value."""
+    from mlir.ir import BlockArgument
+    if not isinstance(v, BlockArgument) or v.arg_number != 0 or op_of(v.owner.owner).name != "scf.for":
+        return None
+    bounds = [const_int(x) for x in op_of(v.owner.owner).operands[:3]]
+    return None if None in bounds else range(*bounds)
 
 
 def grid_bound(module, grid, rule=True):

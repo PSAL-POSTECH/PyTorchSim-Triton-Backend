@@ -64,9 +64,9 @@ def reduce_tensor_asserts(module, ctx):
 
 
 def argument_attributes(args):
-    """The attributes of each of `args`' parameter, "" for none: the memory, sizes and strides of one the scratchpad
-    holds, by which the layouts and every later stage lower its accesses. None on a target that is not the machine's
-    accelerator's: it has no scratchpad, and takes every tensor from the image a launch gives it."""
+    """The attributes of each of `args`' parameter: its tensor's sizes, strides and readers, and of one the scratchpad
+    holds the memory, what lays it out, and its dimension over the lanes, by which every stage lowers its accesses. ""
+    on a target that is not the machine's accelerator's."""
     from ...contract import machine
     from ...contract.kernel_spec import SCRATCHPAD
     from ..target_specific import accelerator_target_name, target_name
@@ -74,8 +74,20 @@ def argument_attributes(args):
     if target_name(subtarget) != accelerator_target_name(subtarget):
         return [""] * len(args)
     ints = lambda v: "array<i64: %s>" % ", ".join(map(str, v)) if len(v) else "array<i64>"
-    return ["" if a.memory != SCRATCHPAD else '{pytorchsim.memory = "%s", pytorchsim.sizes = %s, '
-            "pytorchsim.strides = %s}" % (a.memory, ints(a.sizes), ints(a.strides)) for a in args]
+
+    def stated(a):
+        attrs = {"sizes": ints(a.sizes), "strides": ints(a.strides)}
+        if a.readers:
+            flat = lambda steps: ints([x for step in steps for x in step])
+            attrs["readers"] = "[%s]" % ", ".join(
+                "[%s]" % ", ".join([flat(r["loops"]), flat(r["reduced"]), *([ints([r["lanes"]])] if "lanes" in r else [])])
+                for r in a.readers)
+        if a.memory == SCRATCHPAD:
+            at = a.layout(subtarget.vector_lanes)
+            attrs.update(memory='"%s"' % a.memory, laid_by='"%s"' % a.laid_by, lane_dimension=ints(
+                (at.columns, at.step, at.run_rows, at.inner_step)))
+        return "{%s}" % ", ".join(f"pytorchsim.{name} = {value}" for name, value in attrs.items())
+    return [stated(a) for a in args]
 
 
 def annotate_arguments(module, ctx, stated):

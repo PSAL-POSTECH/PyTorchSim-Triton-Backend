@@ -10,6 +10,7 @@ from ....support.ir_utils import (
 from ....support.math_ops import FUNCTIONS, STANDARD, is_elementwise
 from ....support.register_groups import GROUPS, registers_live
 from . import register_parts
+from ....support.scratchpad_arguments import argument_slots, slot_of
 from ....support.bank_layout import build_a_scratchpad_alloc
 from ...target_independent.vectorize import LANE_SPLAT, REDUCE_LOOP, LANE_LOOP
 from ....support.vector_loops import (
@@ -34,9 +35,10 @@ def run(module, *, vlen, **_opts):
     from mlir.ir import Location
     from .lower_math import trips_overlap
 
-    loc = Location.unknown()
+    loc, slots = Location.unknown(), argument_slots(module)
     with loc:
         for func in funcs(module):
+            _mask_stores_of_fewer_lanes(func, slots)
             _mask_folded_values(func)
             for w in _choose_widths(func, vlen):
                 if w.parts is None:
@@ -49,6 +51,32 @@ def run(module, *, vlen, **_opts):
             _remove_lane_loops(func)
             _remove_consumed_marks(func)
     return module
+
+
+def _mask_stores_of_fewer_lanes(func, slots):
+    """A store into a scratchpad argument's slot from a loop over fewer lanes than hold its row writes back, in the
+    other lanes, what the slot has there: every lane runs the loop's body once the loop is gone."""
+    from mlir.dialects import affine, arith
+    from mlir.ir import DenseElementsAttr, InsertionPoint, IntegerAttr, IntegerType, VectorType
+    for op in [o for o in walk(func.operation) if o.name in ("affine.vector_store", StridedStoreOp.OPERATION_NAME)]:
+        slot, loop = slots.get(slot_of(op.operands[1])), op_of(op.parent)
+        while loop is not None and not (loop.name == "affine.for" and LANE_LOOP in loop.attributes):
+            loop = op_of(loop.parent)
+        if slot is None or loop is None or trip_count(loop) >= min(slot.lanes, slot.columns):
+            continue
+        value, mem, *at = op.operands
+        ty = VectorType(value.type)
+        word = IntegerType.get_signless(elem_bits(ty.element_type))
+        ids = VectorType.get(ty.shape, word)
+        with InsertionPoint(loop):
+            stored = arith.ConstantOp(ids, DenseElementsAttr.get_splat(
+                ids, IntegerAttr.get(word, trip_count(loop)))).result
+        with InsertionPoint(op):
+            held = affine.AffineVectorLoadOp(ty, mem, at, op.attributes["map"]).result \
+                if op.name == "affine.vector_store" else StridedLoadOp(
+                    ty, mem, at, *(IntegerAttr(op.attributes[k]).value for k in ("stride", "count"))).result
+            inside = arith.CmpIOp(arith.CmpIPredicate.ult, LaneIdOp(ids, slot.lanes).result, stored).result
+            op.operands[0] = arith.SelectOp(inside, value, held).result
 
 
 def _mask_folded_values(func):

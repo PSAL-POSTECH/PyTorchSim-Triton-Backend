@@ -338,6 +338,14 @@ def direction_of(transfer):
     return direction_in(getattr(transfer, "operation", transfer).attributes["direction"])
 
 
+def gathers_windows(op):
+    """Whether `op` is a pytorchsim.gather whose index is one row, an entry per window, and not an entry per element."""
+    from mlir.ir import ShapedType
+    op = getattr(op, "operation", op)
+    return op.name == GatherOp.OPERATION_NAME and \
+        list(ShapedType(op.operands[1].type).shape) != list(ShapedType(op.operands[2].type).shape)
+
+
 def is_load(transfer):
     """Whether a transfer moves DRAM into the scratchpad: the one definition every pass shares, so
     a load and a store are told apart in a single place."""

@@ -1,5 +1,5 @@
-// The tensors a kernel finds, or leaves, in the scratchpad (kernel_spec.Arg.memory): the attributes their function
-// arguments carry from the frontend on, and the accesses of one.
+// A kernel's tensors (kernel_spec.Arg): the attributes their function arguments carry from the frontend on, the memory of
+// one the scratchpad holds among them, and the accesses of such a one.
 #pragma once
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
@@ -11,6 +11,8 @@ namespace mlir::triton::gpu {
 inline constexpr llvm::StringLiteral kMemoryAttr = "pytorchsim.memory";
 inline constexpr llvm::StringLiteral kSizesAttr = "pytorchsim.sizes";
 inline constexpr llvm::StringLiteral kStridesAttr = "pytorchsim.strides";
+inline constexpr llvm::StringLiteral kReadersAttr = "pytorchsim.readers";
+inline constexpr llvm::StringLiteral kLaneDimensionAttr = "pytorchsim.lane_dimension";
 inline constexpr llvm::StringLiteral kScratchpadMemory = "scratchpad";
 
 // The function argument an address is computed from, through sums and ops that only carry it; null where it is none.

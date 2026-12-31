@@ -319,8 +319,11 @@ def _build_elem_addr_i64(memref_val, indices, mtype, elem_bytes):
     if at is None:
         raise NotImplementedError(
             f"a DMA end whose strides its type does not state: {mtype}")
-    off = (memref.ExtractStridedMetadataOp(memref_val).results[1] if at[0] is None else arith.ConstantOp(idx_ty, IntegerAttr.get(idx_ty, at[0])).result
-           if at[0] else None)
+    off = None
+    if at[0] is None:
+        off = memref.ExtractStridedMetadataOp(memref_val).results[1]
+    elif at[0]:
+        off = arith.ConstantOp(idx_ty, IntegerAttr.get(idx_ty, at[0])).result
     for ival, stride in at[1]:
         term = ival
         if stride != 1:

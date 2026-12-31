@@ -172,6 +172,7 @@ def candidate_fits(tx, dims):
             try:
                 _refuse(tx, peeled)
                 groups = _groups(tx, peeled, dims)
+                _steps_in_the_bank(tx, peeled, groups)
                 chunks = _chunks_of(tx, groups, renumbered_per_axis(tx.op, groups, tx.tile_shape))
             except NotImplementedError as e:
                 why.append(str(e))
@@ -179,6 +180,19 @@ def candidate_fits(tx, dims):
             fits.append(Fit(peeled, groups,
                             math.prod(tx.tile_shape[d] for d in peeled) * chunks))
     return fits, why
+
+
+def _steps_in_the_bank(tx, peeled, groups):
+    """What a trip of each peeled axis adds to the chunk's scratchpad index, which counts steps of the chunk's innermost
+    axis; refused where that is no whole number of them."""
+    if not peeled:
+        return []
+    inner = next((d for d in reversed(groups[-1]) if tx.tile_shape[d] != 1), groups[-1][0])
+    unit = tx.tile_stride[inner] or 1
+    if any(tx.tile_stride[d] % unit for d in peeled):
+        raise NotImplementedError(f"peeling {list(peeled)} leaves an innermost axis of stride {unit}, which their "
+                                  f"steps are no multiple of")
+    return [tx.tile_stride[d] // unit for d in peeled]
 
 
 def _chunks_of(tx, groups, attrs):
@@ -340,7 +354,7 @@ def _chunk(tx, fit, ivs):
 
     moved["sram"] = view
     if fit.peeled:
-        moved["sram_offset"] = offset(tx.sram_offset, [tx.tile_stride[d] for d in fit.peeled])
+        moved["sram_offset"] = offset(tx.sram_offset, _steps_in_the_bank(tx, fit.peeled, fit.groups))
         moved["dram_offset"] = offset(tx.dram_offset, [tx.dram_strides[d] for d in fit.peeled])
     chunk = tx.op.clone()
     for name, v in moved.items():

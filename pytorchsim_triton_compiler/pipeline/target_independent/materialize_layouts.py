@@ -1053,12 +1053,19 @@ def _divides(n, v):
     return divisor(v) % n == 0
 
 
-def divisor(v, depth=0):
-    """A number every value of `v` is a multiple of (0 for a constant 0, 1 when nothing is known)."""
+def divisor(v, depth=0, carried=()):
+    """A number every value of `v` is a multiple of (0 for a constant 0, 1 when nothing is known): of a value a loop
+    carries, one its init and its yield are multiples of when it is (`carried`: those taken to be)."""
     from mlir.ir import BlockArgument
+    of = lambda x: divisor(x, depth + 1, carried)
     loop = op_of(v.owner.owner) if isinstance(v, BlockArgument) else None
-    if name_of(loop) == "scf.for" and v.arg_number == 0 and depth <= 32:
-        return math.gcd(divisor(loop.operands[0], depth + 1), divisor(loop.operands[2], depth + 1))
+    if name_of(loop) == "scf.for" and depth <= 32:
+        if v.arg_number == 0:
+            return math.gcd(of(loop.operands[0]), of(loop.operands[2]))
+        if v in carried:
+            return 0
+        k, carried = v.arg_number, (*carried, v)
+        return math.gcd(of(loop.operands[2 + k]), of(list(v.owner)[-1].operands[k - 1]))
     o = producer(v)
     nm = name_of(o) if o is not None else None
     if nm == "arith.constant":
@@ -1067,20 +1074,19 @@ def divisor(v, depth=0):
     if depth > 32:
         return 1
     if nm == "arith.muli":
-        return divisor(o.operands[0], depth + 1) * divisor(o.operands[1], depth + 1)
+        return of(o.operands[0]) * of(o.operands[1])
     if nm in _DIVISOR_SAME:
-        return divisor(o.operands[0], depth + 1)
+        return of(o.operands[0])
     if nm in _DIVISOR_GCD:
-        arms = o.operands[1:] if nm == "arith.select" else o.operands
-        return math.gcd(*(divisor(x, depth + 1) for x in arms))
+        return math.gcd(*map(of, list(o.operands)[1:] if nm == "arith.select" else o.operands))
     if nm in _DIVISOR_QUOTIENT:
         base = _DIVISOR_QUOTIENT[nm]
         c = _const_int(o.operands[1])
         if c is None or c <= 0:
             return 1
         c = c if base is None else base ** c
-        d = divisor(o.operands[0], depth + 1)
-        return d // c if d % c == 0 else 1
+        d = of(o.operands[0])
+        return d // c if d and d % c == 0 else 1
     return 1
 
 
