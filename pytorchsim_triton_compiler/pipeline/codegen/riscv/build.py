@@ -134,6 +134,10 @@ KERNEL_ALIGNMENT_LOG2 = 12
 wrapper and its runtime put before it in the link, whatever the instruction cache's line."""
 
 
+LLC_NO_SEGMENTS = "-lower-interleaved-accesses=false"
+"""llc makes no segment load or store: the v6e has none, it interleaves in its registers."""
+
+
 LLC_SCHEDULE_FLAGS = ("-enable-misched=false", "-enable-post-misched=false", "-pre-RA-sched=source")
 """llc keeps the instructions in the order the IR gives them: the target's schedule passes order them for the core,
 which llc's own schedulers, knowing nothing of it, would undo. What llc adds with the registers, order_allocated
@@ -186,7 +190,8 @@ def build_elf(ctx, stage, tag, lowered, ll, obj, wrap_c, elf, single_program=Fal
     toolchain.check_llc_honours(t)
     common = ["-relocation-model=pic", f"-march={t.llc_march()}", "-O3", "--stack-size-section",
               f"-align-all-functions={KERNEL_ALIGNMENT_LOG2}",
-              f"-mattr={t.llc_mattr()}", f"--riscv-v-vector-bits-max={t.vlen_bits}", *LLC_SCHEDULE_FLAGS]
+              f"-mattr={t.llc_mattr()}", f"--riscv-v-vector-bits-max={t.vlen_bits}", LLC_NO_SEGMENTS,
+              *LLC_SCHEDULE_FLAGS]
     _compile(ctx, stage, common, ll, obj)
     lane_moves.refuse_lane_moves(obj, stage)
 
