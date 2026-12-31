@@ -125,6 +125,24 @@ def resnet50_rows(path):
              "images": n, "latency_ns": round(float(got[f"stock_b{n}"]["device_us"]) * 1000)} for n in RESNET50_IMAGES]
 
 
+#: What resnet50_on_chip_*, whose kernels have their tensors on chip, are compared with: the same model with its first
+#: convolution and max pool as the Pallas kernels that PyTorchSim's Triton ones follow.
+RESNET50_ON_CHIP_RUN = "v6e/model/resnet50/2026-12-31_pallas_stem_kernels"
+RESNET50_ON_CHIP = (f"runs/{RESNET50_ON_CHIP_RUN}/jax/rn50_opt.jsonl", "resnet50/tpu_v6e_resnet50_on_chip_jax.csv")
+RESNET50_ON_CHIP_IMAGES = (1,)
+
+
+def resnet50_on_chip_rows(path):
+    """The rows of resnet50_on_chip_* in the run at `path`: the time of the module's ops, medians of 99 steps, without
+    its waits for copies between DRAM and the chip, as the report times each kernel alone (the run's `model` cases)."""
+    with open(path) as fh:
+        got = {r["case"]: r["ops_median_us"] for r in map(json.loads, fh)}
+    return [{"device": "v6e", "framework": "jax", "op": "resnet50", "run_id": RESNET50_ON_CHIP_RUN, "dtype_in": "bf16",
+             "images": n, "workload": f"resnet50_on_chip_{n}_bf16", "latency_ns": round(1000 * sum(
+                 us for op, us in got[f"model_b{n}"].items() if not op.startswith(("%copy-start", "%copy-done"))))}
+            for n in RESNET50_ON_CHIP_IMAGES]
+
+
 #: torchao's W8A8 Linears as XLA compiles them, written in jax op for op: the archive's run and the copy here.
 W8A8_RUN = "v6e/op/gemm_int8/2026-11-13_jax_torchao"
 W8A8 = (f"runs/{W8A8_RUN}/ao_bench.txt", "quant/tpu_v6e_w8a8_jax.csv")
@@ -219,8 +237,9 @@ def copy_archive(archive):
             cols = rd.fieldnames + ["archive_repo", "archive_commit"]
         write(rows, cols, src, commit, dst)
     for (src, dst), read in ((RPA3, rpa3_rows), (RPA3_PREFILL, lambda p: rpa3_step_rows(p, "prefill")),
-                             (RPA3_DECODE, lambda p: rpa3_step_rows(p, "decode")), (RESNET50, resnet50_rows), (W8A8, w8a8_rows),
-                             (MLA, mla_rows), (SPARSE_MLA, sparse_mla_rows), (GMM, gmm_rows)):
+                             (RPA3_DECODE, lambda p: rpa3_step_rows(p, "decode")), (RESNET50, resnet50_rows),
+                             (RESNET50_ON_CHIP, resnet50_on_chip_rows), (W8A8, w8a8_rows), (MLA, mla_rows),
+                             (SPARSE_MLA, sparse_mla_rows), (GMM, gmm_rows)):
         rows = [dict(r, archive_repo=ARCHIVE_REPO, archive_commit=commit) for r in read(os.path.join(archive, src))]
         write(rows, list(rows[0]), src, commit, dst)
 

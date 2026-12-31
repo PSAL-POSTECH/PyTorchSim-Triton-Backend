@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """results.json + shapes.csv + the measured v6e ResNet-50 rows -> report.html, summary.md and results.csv: the whole
-model's simulated time, its kernels' summed over their launches, against the measured time of the module, and each
-kernel's share of it. With --baseline (main's results.json) each workload is also set against main's time."""
+model's simulated time, its kernels' summed over their launches, against the measured time of the module (of its ops
+alone for resnet50_on_chip_*: validation/measured.py), and each kernel's share of it. With --baseline (main's
+results.json) each workload is also set against main's time."""
 import argparse
 import csv
 import html
@@ -10,6 +11,8 @@ import json
 import os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+#: The measured tables (validation/measured.py): torchvision's model, and what resnet50_on_chip_* is compared with.
+MEASURED = [os.path.join(HERE, f"tpu_v6e_resnet50_{of}.csv") for of in ("jax", "on_chip_jax")]
 
 
 def gemm_report():
@@ -21,17 +24,19 @@ def gemm_report():
     return mod
 
 
-def join_rows(shapes_csv, table, results, keys):
-    """One row per workload, named by `keys`: its measured and its simulated time, and what ran it."""
-    with open(table, newline="") as fh:
-        real = {tuple(r[k] for k in keys): r for r in csv.DictReader(fh)}
+def join_rows(shapes_csv, measured, results, keys):
+    """One row per workload, named by `keys`: its measured and its simulated time, and what ran it. A row of the tables
+    `measured` is of the workload its column of that name holds, else of the one with its `keys`."""
+    real = {}
+    for table in measured:
+        with open(table, newline="") as fh:
+            real.update({r.get("workload") or tuple(r[k] for k in keys): r for r in csv.DictReader(fh)})
     sim, rows = {r["kernel"]: r for r in results["shapes"]}, []
     with open(shapes_csv, newline="") as fh:
         for s in csv.DictReader(fh):
-            key = tuple(s[k] for k in keys)
-            if key not in real:
+            t, got = real.get(s["kernel"]) or real.get(tuple(s[k] for k in keys)), sim.get(s["kernel"], {})
+            if not t:
                 raise SystemExit(f"no measurement for {s['kernel']}")
-            t, got = real[key], sim.get(s["kernel"], {})
             real_us = int(t["latency_ns"]) / 1000
             sim_us = got.get("us") if got.get("rc") == 0 else None
             rows.append({**{k: int(s[k]) if s[k].isdigit() else s[k] for k in keys},
@@ -48,8 +53,9 @@ def tables(rows, results, keys):
     """(title, header, rows of cells) of the workloads, then of each one's kernels by their cycles."""
     def cell(v):
         return "–" if v is None else f"{v:,.3f}"
-    yield ("Workloads", [*keys, "kernels", "launches", "measured µs", "TOGSim µs", "TOGSim ÷ measured", "÷ main"],
-           [[*(r[k] for k in keys), r["kernels"], r["launches"]]
+    yield ("Workloads", ["workload", *keys, "kernels", "launches", "measured µs", "TOGSim µs", "TOGSim ÷ measured",
+                         "÷ main"],
+           [[r["kernel"], *(r[k] for k in keys), r["kernels"], r["launches"]]
             + [cell(r[c]) for c in ("real_us", "sim_us", "ratio", "vs_main")] for r in rows])
     for r, s in ((r, s) for r in rows for s in results["shapes"] if s["kernel"] == r["kernel"] and r["sim_us"]):
         cost = sorted(((k["total_cycles"] * k["launches"], k) for k in s["kernels"]), key=lambda c: -c[0])
@@ -58,15 +64,16 @@ def tables(rows, results, keys):
                 for total, k in cost])
 
 
-def main(name="ResNet-50", keys=("images",), measured=os.path.join(HERE, "tpu_v6e_resnet50_jax.csv"), doc=__doc__,
-         what="PyTorchSim's for torchvision's model", measured_is="the module's"):
+def main(name="ResNet-50", keys=("images",), measured=MEASURED, doc=__doc__,
+         what="PyTorchSim's for torchvision's model", measured_is="the module's; of resnet50_on_chip_*, that of its "
+         "ops without its waits for copies between DRAM and the chip"):
     """Command line: where results.json is, where the page goes, and what this run was. validation/quant and
     validation/moe are reported by it as well, with a name, workload columns, measured table and kernels of its own."""
     ap = argparse.ArgumentParser(description=doc)
     ap.add_argument("--results", required=True)
     ap.add_argument("--out", required=True, help="report.html, summary.md and results.csv go here")
     ap.add_argument("--shapes", required=True, help="the shapes.csv simulate_shapes generated (OUT/generated)")
-    ap.add_argument("--measured", default=measured)
+    ap.add_argument("--measured", nargs="+", default=measured)
     ap.add_argument("--baseline", help="main's results.json, to set each workload against")
     for option in ("commit", "commit-url", "ref", "run-url", "artifact", "baseline-commit"):
         ap.add_argument(f"--{option}", default="")
@@ -75,7 +82,7 @@ def main(name="ResNet-50", keys=("images",), measured=os.path.join(HERE, "tpu_v6
         results = json.load(fh)
     gemm = gemm_report()
     rows = join_rows(args.shapes, args.measured, results, keys)
-    gemm.attach_baseline(rows, args.baseline, keys)
+    gemm.attach_baseline(rows, args.baseline, ("kernel",))
     head = f"{name} validation: TOGSim vs TPU v6e @ {args.commit[:12]}"
     note = (f"Ran on {gemm.ran_on(results['machine'])}. The kernels are {what}, each timed "
             f"alone; the measured time is {measured_is}.")

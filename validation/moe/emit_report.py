@@ -17,5 +17,5 @@ def resnet50_report():
 
 
 if __name__ == "__main__":
-    resnet50_report().main("MoE gmm_v2", ("kind", "llm", "phase", "tokens"), os.path.join(HERE, "tpu_v6e_gmm_v2.csv"),
+    resnet50_report().main("MoE gmm_v2", ("kind", "llm", "phase", "tokens"), [os.path.join(HERE, "tpu_v6e_gmm_v2.csv")],
                            __doc__, "Triton ports of tokamax's gmm_v2", "the kernel's")
