@@ -6,6 +6,7 @@ from .pytorchsim_tpu import XluPopOp, XluPushReduceOp
 from ....support.bank_layout import DISTRIBUTED_REDUCTION_OP, bank_view, get_rows_per_lane, reduction_by, view_lanes
 from ....support.ir_utils import const_index, transfer_read, transfer_write, walk_ops, zero_of
 from ....support.vcix import bitcast, i64 as a64
+from .generic_sched.units.xlu import FOLD_UNITS
 from .units import lane_number
 from .xlu import (
     OUTPUT_KEY, UNITS_KEY, XLU_FOLDS, XLU_FOLDS_DROPPING_NAN, build_tiles, output_entries, refuse, row_at, tile_row,
@@ -15,9 +16,6 @@ import mlir.ir as ir  # noqa: E402
 from ....support.passes import pass_name  # noqa: E402
 
 NAME = pass_name(__name__)
-
-# A fold names xlu0 or xlu1 (examples/tpu/xlu.hpp), so the reduces take at most two of the machine's XLUs.
-FOLD_UNITS = 2
 
 FORBIDS = (DISTRIBUTED_REDUCTION_OP,)
 

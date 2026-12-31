@@ -16,8 +16,8 @@ from ....support.vector_loops import (
 FORBIDS = (f"affine.for[{LANE_LOOP}]", f"affine.for[{VECTOR_LOOP}]",
            f"affine.for[{REDUCE_LOOP}]", f"affine.*[{LANE_SPLAT}]")
 
-# A vector loop and the elements of a trip of it: `v` of its `step`, `tail` left over; `parts` where its 32-bit values
-# take two registers of a trip (_get_parts), else None.
+# A vector loop and the elements of a trip of it: `v` of its `step`, `tail` left over; `parts` where its wider values
+# take more registers of a trip than its narrowest (_get_parts), else None.
 _Width = namedtuple("_Width", "lp step v tail parts")
 
 class _Fatal(Exception):
@@ -218,8 +218,8 @@ def _from_scalars(v):
 def _choose_widths(func, vlen):
     """Each marked loop's width: as many elements a trip as a register holds of its widest value but those
     _from_scalars, a width dividing its step when one makes no more trips, else the remainder one tail trip
-    (_apply_width). A loop that converts between bf16 and f32 goes by the bf16 a register holds, its f32 values in two
-    parts (_get_parts)."""
+    (_apply_width). A loop that converts between bf16 and f32, or narrows integers, goes by the narrowest a register
+    holds of those, its wider values in parts (_get_parts)."""
     from mlir.ir import IntegerAttr
     widths = []
     for lp in [o for o in walk(func.operation)
@@ -229,9 +229,9 @@ def _choose_widths(func, vlen):
         widest = _get_widest_bits(body, step, free=_from_scalars) or _get_widest_bits(body, step)
         if not widest:
             continue
-        parts = _get_parts(lp, step, vlen)
-        if parts is not None:
-            widths.append(_Width(lp, step, vlen // 16, 0, parts))
+        trip = _get_parts(lp, step, vlen)
+        if trip is not None:
+            widths.append(_Width(lp, step, *trip))
             continue
         cap = max(1, vlen // widest)
         v = max(d for d in range(1, min(step, cap) + 1) if step % d == 0)
@@ -242,25 +242,24 @@ def _choose_widths(func, vlen):
 
 
 def _get_parts(lp, step, vlen):
-    """{each vector of `step` elements of `lp`: the registers a trip of VLEN / 16 of them takes} (register_parts), if
-    that leaves a bf16 value whole beside an f32 one in two and each op of the body can be built a part at a time; else
-    None."""
-    from mlir.ir import BF16Type
-    block, elements = lp.regions[0].blocks[0], vlen // 16
+    """(the elements of a trip of `lp`, no tail, {each vector of `step` elements: the registers a trip of it takes}) where
+    a cast of its body (register_parts.get_cast_bits) has a register whole on its narrower side, more on the other, and
+    each op of the body can be built a part at a time; else None."""
+    block = lp.regions[0].blocks[0]
     ops, accs = [o.operation for o in block.operations], list(block.arguments)[1:]
-    if step % elements or any(len(o.regions) for o in ops):
+    narrow = [n for n in map(register_parts.get_cast_bits, ops[:-1]) if n]
+    if not narrow or step % (elements := vlen // min(narrow)) or any(len(o.regions) for o in ops):
         return None
     values = {v: None for o in ops for v in (*o.operands, *o.results) if _is_wide(v, step)}
     parts = register_parts.count_parts(ops[:-1], list(values), elements, vlen)
-    if (max(parts.values(), default=1) != 2
-            or not any(n == 1 and isinstance(get_vector(v)[1], BF16Type) for v, n in parts.items())
+    if (not any(register_parts.get_cast_bits(o) and parts.get(o.operands[0]) != parts.get(o.results[0]) for o in ops[:-1])
             or not all(_is_built_in_parts(o, step) for o in ops[:-1])):
         return None
     for acc, y in zip(accs, ops[-1].operands):
         whole = max(1, elements * elem_bits(get_vector(acc)[1]) // vlen)
         if not parts.get(acc) == parts.get(y) == whole or whole > 1 and not _folds_in_any_order(producer(y), acc):
             return None
-    return parts
+    return elements, 0, parts
 
 
 def _is_wide(v, step):
@@ -294,8 +293,8 @@ def _folds_in_any_order(combiner, acc):
 
 
 def _split_into_parts(w, vlen):
-    """`w`'s loop with each op of its body built a register part at a time (register_parts), an accumulator of two
-    parts carried as two partial results, combined after the loop; the new loop."""
+    """`w`'s loop with each op of its body built a register part at a time (register_parts), an accumulator of more
+    parts carried as as many partial results, combined after the loop; the new loop."""
     from mlir.dialects import affine, arith, vector
     from mlir.ir import DenseElementsAttr, InsertionPoint, VectorType
     from ....dialect.pytorchsim import LaneIdOp
@@ -312,8 +311,7 @@ def _split_into_parts(w, vlen):
     with InsertionPoint(lp), lp.location:
         for a, init, comb in zip(accs, list(lp.operands)[len(lp.operands) - len(accs):], combiners):
             partial.append(init)
-            if w.parts[a] == 2:
-                partial.append(_get_first_partial(comb, init))
+            partial += [_get_first_partial(comb, init) for _ in range(1, w.parts[a])]
         new = affine.AffineForOp(0, w.step, elements, iter_args=partial, loc=lp.location)
     for name in (VECTOR_LOOP, REDUCE_LOOP):
         if name in lp.attributes:

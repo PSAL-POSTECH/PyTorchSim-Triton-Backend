@@ -3,9 +3,9 @@
 import functools
 import math
 
-from ..dialect.pytorchsim import BankViewOp, effects_on, is_bank_view, ops_that, view_root
+from ..dialect.pytorchsim import BankViewOp, effects_on, is_bank_view, ops_named, ops_that, view_root
 from .ir_utils import (
-    int_array, is_get_global, is_global, is_view, name_of, op_of, producer, strides_and_offset, view_source)
+    elem_bytes, int_array, is_get_global, is_global, is_view, name_of, op_of, producer, strides_and_offset, view_source)
 
 SPAD_SPACE = 1
 
@@ -184,6 +184,34 @@ def scratchpad_lives_left(module):
     """Every op under `module` that allocates or frees a scratchpad buffer (its effects, never its
     name): what finalize-memref-to-llvm would turn into a malloc or a free."""
     return ops_that(module, "BOUNDS_SCRATCHPAD")
+
+
+def found_per_lane(module):
+    """The bytes of a lane the tensors a kernel finds in the scratchpad take: the globals of its `module`."""
+    from mlir.ir import TypeAttr
+    held = [TypeAttr(o.attributes["type"]).value for o in ops_named(module, "memref.global")]
+    return sum(bytes_per_lane(ty) for ty in held if in_scratchpad(ty))
+
+
+def fits_unshared(func):
+    """Whether a lane's scratchpad holds the buffers of `func` when no two of them share a place: in the bytes a kernel may
+    claim, and in what the tensors it finds there leave."""
+    from ..contract import machine
+    t, made = machine.subtarget(), [r.type for o in scratchpad_lives_left(func) for r in o.results]
+    room = t.spad_size - found_per_lane(func.operation.parent)
+    return sum(bytes_per_lane(ty) for ty in made if in_scratchpad(ty)) <= min(t.spad_budget, room)
+
+
+def bytes_per_lane(ty):
+    """The bytes of a lane a scratchpad buffer of type `ty` takes, as reserve_scratchpad.py reserves them: an axis 0 of
+    more rows than the machine has lanes goes round them, and every buffer starts on a vector register's boundary."""
+    from mlir.ir import MemRefType
+    from ..contract import machine
+    ty = MemRefType(ty)
+    shape = list(ty.shape)
+    held = need_per_lane(math.prod(shape), lanes_of_shape(shape), machine.VECTORLANE_SIZE) * elem_bytes(ty.element_type)
+    register = machine.VLEN_BITS // 8
+    return -(-held // register) * register
 
 
 def lanes_of_shape(shape):
