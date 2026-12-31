@@ -210,12 +210,17 @@ def _ran(kernel, dump=None):
     return _each_ran(kernel, lambda o: _unit(o) + (source(o) if len(o.operands) > 1 else None,), dump, MXU)
 
 
-def _ran_by_array(kernel, target):
-    """{(op name, array): times} of the matrix unit ops `kernel` issues on `target`."""
+def _by_array(kernel, target):
+    """(op name, array) of each matrix unit op `kernel` issues on `target`, in the order the program issues it."""
     def array(o):
         at = mxu_pass.ARRAY_ATTR
         return ir.IntegerAttr(o.attributes[at]).value if at in o.attributes else 0
-    return collections.Counter(_each_ran(kernel, lambda o: (o.name, array(o)), None, target))
+    return _each_ran(kernel, lambda o: (o.name, array(o)), None, target)
+
+
+def _ran_by_array(kernel, target):
+    """{(op name, array): times} of the matrix unit ops `kernel` issues on `target`."""
+    return collections.Counter(_by_array(kernel, target))
 
 
 def _each_ran(kernel, of, dump, target):
@@ -241,6 +246,16 @@ def panels_two_arrays_cannot_share_are_halved_over_their_rows():
             assert two[op, 0] == two[op, 1], (op, two)
         assert 2 * two[MATMUL, 0] == one[MATMUL, 0] and 2 * two[POP, 0] == one[POP, 0], (one, two)
         assert two[PUSH, 0] == one[PUSH, 0] and one[PUSH, 0] % panels == 0, (one, two)
+
+
+def two_arrays_are_pushed_fed_and_popped_in_turn():
+    """The unit starts its instructions in the order they are issued. Breaks if one array's two pushes, inputs or pops
+    stand side by side: the second waits for the first, and with it the other array's behind them."""
+    for kernel in (BF16, WIDE, EPI, STREAMED, THREE_PANELS):
+        ops = _by_array(kernel, _target.resolve("tpuv6e"))
+        for op in (PUSH, MATMUL, POP):
+            arrays = [array for name, array in ops if name == op]
+            assert all(a != b for a, b in zip(arrays, arrays[1:])), (os.path.basename(kernel), op, arrays)
 
 
 def a_panel_stages_its_first_half_then_its_second_and_the_next_vmatmul_latches():
@@ -598,6 +613,7 @@ def a_dot_of_one_panel_leaves_no_array_idle():
 
 
 CASES = [panels_two_arrays_cannot_share_are_halved_over_their_rows,
+         two_arrays_are_pushed_fed_and_popped_in_turn,
          a_dot_of_one_panel_leaves_no_array_idle,
          a_panel_with_fewer_inputs_than_pairs_is_pushed_once,
          a_bf16_dot_of_k_128_stages_the_first_half_and_latches_once,
