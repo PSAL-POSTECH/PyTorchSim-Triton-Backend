@@ -1,9 +1,9 @@
-"""8192 rows of 2048 taken at once from a table in the scratchpad (Arg.memory): more than a lane holds, which the refusal
+"""16384 rows of 2048 taken at once from a table in the scratchpad (Arg.memory): more than a lane holds, which the refusal
 says, as the caller then takes smaller blocks. Breaks if it is refused as an access the compiler does not know."""
 from pytorchsim_triton_compiler.contract.kernel_spec import IN, OUT, SCRATCHPAD, Arg, KernelSpec
 from pytorchsim_triton_compiler.contract.stop import Reason, Stop
 
-N, R, C = 1024, 8192, 2048
+N, R, C = 1024, 16384, 2048
 
 
 def kernel():
@@ -38,6 +38,6 @@ SPEC = KernelSpec(
     constexprs={"N": N, "R": R, "C": C},
     args=[Arg("i", IN, "int64", (R,)), Arg("x", IN, "float32", (N, C), SCRATCHPAD), Arg("y", OUT, "float32", (R, C))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=0, atol=0,
-    expect="refuse", expect_stop=Stop("target-independent", Reason.SPAD_OVERFLOW),
-    expect_why="the gathered rows take 512 KB of a lane, over the 128 KB one kernel may",
+    expect="refuse", expect_stop=Stop("codegen", Reason.SPAD_OVERFLOW),
+    expect_why="the gathered rows take 1 MB of a lane, over the 512 KB one kernel may",
 )

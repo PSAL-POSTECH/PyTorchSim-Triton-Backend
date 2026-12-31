@@ -1113,12 +1113,13 @@ def _rewrite_gather(cx, acc, idx_t, masks, rest, dstride, ostride=1,
                                    or acc.arg_index == DRAM_ARG_POINTER_TILE))
 
 
-_WholeForm = namedtuple("_WholeForm", "axis shape extent strides bases rows loops skipped first",
-                        defaults=([], 0, None))
+_WholeForm = namedtuple("_WholeForm", "axis shape extent strides bases rows loops skipped first bounded",
+                        defaults=([], 0, None, ()))
 """An indexed access made in the scratchpad: the tile axis the index picks, the shape of the tile that holds the tensor
 with `extent` of that axis used, its strides in the tensor and its bases, the rows of a lane it, unless it is the slot
-itself, and the accessed tile's copy take, the loops it is carried through, the windows the access's offset skips, and
-the element the tile starts at where it holds a part of each row, else None."""
+itself, and the accessed tile's copy take, the loops it is carried through, the windows the access's offset skips,
+the element the tile starts at where it holds a part of each row, else None, and (axis, elements used) of each other
+axis its mask cuts short."""
 
 
 def _get_scatter_form(cx, acc, idx_t, ostride, rest, dstride, gather_dim, value):
@@ -1145,10 +1146,9 @@ def _get_gather_form(cx, acc, idx_t, ostride, rest, dstride, gather_dim, _value)
 
 
 def _get_whole_form(cx, acc, idx_t, ostride, rest, dstride, gather_dim, tile):
-    """The form of the indexed access `acc` of `tile` in a tile of the whole tensor, or None where none fits: a
-    SpadOverflow for a tensor the scratchpad holds, which no indexed DMA reads instead."""
+    """The form of the indexed access `acc` of `tile` in a tile of the whole tensor, or None where none fits. A tensor
+    the scratchpad holds has no indexed DMA to fall back on: whether its tiles fit is told by their allocation."""
     from ...contract import machine
-    from ...contract.stage_error import SpadOverflow
     from mlir.ir import ShapedType
     if not isinstance(ostride, int) or elem_bits(acc.elem) < 8 or acc.elem != ShapedType(acc.dram.type).element_type:
         return None
@@ -1156,12 +1156,8 @@ def _get_whole_form(cx, acc, idx_t, ostride, rest, dstride, gather_dim, tile):
         else _get_window_form(cx, acc, ostride, rest, dstride, gather_dim, tile)
     if form is None:
         return None
-    usage, budget = _lane_bytes(cx, acc, form), machine.subtarget().spad_budget
-    if usage > budget and acc.arg_index in cx.held:
-        raise SpadOverflow("target-independent", f"the kernel's tiles take {usage} bytes of a lane, over the "
-                           f"{budget} of its budget, beside an indexed access of scratchpad argument {acc.arg_index}",
-                           usage=usage, budget=budget)
-    return form if usage <= budget else None
+    fits = acc.arg_index in cx.held or _lane_bytes(cx, acc, form) <= machine.subtarget().spad_budget
+    return form if fits else None
 
 
 def _get_flat_form(cx, acc, idx_t):
@@ -1195,7 +1191,8 @@ def _get_window_form(cx, acc, ostride, rest, dstride, axis, value):
     ends = [stride for stride, _ in steps[1:]] + [cx.arg_numels[acc.arg_index]]
     at = steps.index((ostride, axis))
     extent = ends[at] // ostride
-    runs = [stride * (extent if d == axis else acc.sizes[d]) for stride, d in steps]
+    used = _get_used_sizes(acc)
+    runs = [stride * (extent if d == axis else used[d]) for stride, d in steps]
     parts = [k for k, (run, end) in enumerate(zip(runs, ends)) if run != end]
     skipped = sum(o if isinstance(o, int) else const_int(o) or 0 for o in rest) // ostride
     first = cx._flat_offset(rest + [-skipped * ostride])
@@ -1210,7 +1207,16 @@ def _get_window_form(cx, acc, ostride, rest, dstride, axis, value):
     held = math.prod(acc.sizes) + (0 if in_place else math.prod(shape))
     return _WholeForm(axis, shape, extent, [ostride if d == axis else st for d, st in enumerate(dstride)],
                         _get_window_bases(bases, axis, shape),
-                        held // min(shape[lane_axis], cx.lanes), skipped=skipped, first=first if parts else None)
+                        held // min(shape[lane_axis], cx.lanes), skipped=skipped, first=first if parts else None,
+                        bounded=[(d, n) for d, n in enumerate(used) if d != axis and n != acc.sizes[d]])
+
+
+def _get_used_sizes(acc):
+    """The sizes of the tile of `acc`, a load's as far as its mask, one that starts at 0, is known to go."""
+    if not is_load_kind(acc.kind):
+        return acc.sizes
+    return [hi if lo == 0 and isinstance(hi, int) and 0 < hi < n else n
+            for n, (lo, hi) in zip(acc.sizes, get_mask_window(acc.op, acc.sizes))]
 
 
 def _is_in_rows(cx, acc, steps, lane_axis, starts, last):
@@ -1333,10 +1339,10 @@ def _load_whole(cx, acc, form):
 
 def _move_whole(cx, acc, form, kind, tile):
     """The transfer between the tensor of `acc` and `tile`, which holds all of it or a part of each row."""
-    attrs, bounds = cx.base_attrs(kind, form.strides, acc.arg_index), ()
-    if form.shape[form.axis] != form.extent:
-        cx._runtime_attrs(attrs, [form.axis], 0, [])
-        bounds = cx.const(0), cx.const(form.extent)
+    attrs = cx.base_attrs(kind, form.strides, acc.arg_index)
+    short = sorted([*form.bounded, *([(form.axis, form.extent)] if form.shape[form.axis] != form.extent else [])])
+    cx._runtime_attrs(attrs, [d for d, _ in short], 0, [])
+    bounds = [cx.const(v) for _, n in short for v in (0, n)]
     return cx.transfer(acc.dram, cx.const(0) if form.first is None else form.first, tile, attrs, masked=bounds)
 
 
