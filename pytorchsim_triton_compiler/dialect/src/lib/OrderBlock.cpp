@@ -10,6 +10,7 @@
 #include <map>
 #include <numeric>
 #include <queue>
+#include <set>
 #include <tuple>
 #include <utility>
 
@@ -892,6 +893,8 @@ class Trees {
   std::array<int, 4> open{};              // of the values some tree not placed yet reads
   int horizon = 0, empty = 0;             // behind the last op placed; the first cycle nothing is taken of
   bool stuck = false;                     // the tree does not fit where nothing else is
+  std::vector<int> living;                // the values trees not placed yet read, and some no tree reads any more
+  std::vector<char> stored;               // op -> whether its value has left the registers: each reader still to come loads it
 
   std::vector<int> start, served, port, unread; // served: the later cycle its unit takes it in (-1: at once); port: the first it may
   std::vector<std::vector<int>> ready, issued;  // op -> the cycle each register of its result is there, each micro-op's
@@ -910,6 +913,7 @@ public:
       : m(m), ops(m.ops), g(g), seg(seg), n(m.ops.size()), registers(m.registers), valu(m.valu ? m.valu : m.width), held(n, 0),
         microOps(n, 0), tree(n, -1), inside(n, false), under(n, -1), direct(n, false), rates(m.rates), start(n, -1), served(n, -1), port(n, 0), unread(n, 0),
         ready(n), issued(n), inOrder(n, 0), seen(n) {
+    stored.assign(n, false);
     for (int x = 0; x < n; ++x) {
       const BlockOp &o = ops[x];
       if (!g.node[x])
@@ -952,7 +956,7 @@ public:
           return {};
         int t = go[s].top().second;
         go[s].pop();
-        if (!placeTree(trees[t], t, base))
+        if (!placeOrStore(trees[t], t, base) && !placeInstead(t, go[s], base) && !placeTree(trees[t], t, base))
           return {};
         settle(trees[t]);
         order.insert(order.end(), trees[t].ops.begin(), trees[t].ops.end());
@@ -1646,13 +1650,16 @@ private:
     return 0;
   }
 
-  bool placeTree(const Tree &t, int id, int base) {
+  // `strict`: not with more registers than there are.
+  bool placeTree(const Tree &t, int id, int base, bool strict = false) {
     std::vector<int> from = earliest(t, id, base);
     int had = registers, end = from[0], lowest = end; // lowest: with its last op before it the tree was found not to fit
     int room = -1, holds = -1;                        // the same by its slots, by its registers; -1: not asked yet
     while (!placeAt(t, id, lowest, end, from)) {
       if (room < 0)
         room = std::max(0, roomFrom(t, from));
+      if (stuck && strict)
+        return false;
       if (stuck) { // nothing takes it, or it asks more registers than there are
         if (registers > had + 8 * m.registers)
           return false;
@@ -1670,6 +1677,124 @@ private:
     return true;
   }
 
+  // ---- waiting for registers, or storing values to have them ----
+
+  // The registers of the values the tree leaves to others, less those of the values it is the last to read.
+  int opens(const Tree &t) const {
+    int sum = 0;
+    std::map<int, int> reads;
+    for (int x : t.ops) {
+      if (held[x] && !inside[x])
+        sum += held[x];
+      for (int p : g.reads[x])
+        if (held[p] && !inside[p])
+          ++reads[p];
+    }
+    for (auto [p, k] : reads)
+      if (unread[p] == k && !g.escapes[p] && !stored[p])
+        sum -= held[p];
+    return sum;
+  }
+
+  // No register is left for tree t until other values end: of it and what is ready, what ends the most of them goes first. The
+  // tree placed is `t` then, and the others are back in `ready`.
+  bool placeInstead(int &t, std::priority_queue<std::pair<int, int>> &ready, int base) {
+    std::vector<std::tuple<int, int, int>> by{{opens(trees[t]), -trees[t].length, t}};
+    for (; !ready.empty(); ready.pop()) {
+      int u = ready.top().second;
+      by.push_back({opens(trees[u]), -trees[u].length, u});
+    }
+    std::sort(by.begin(), by.end());
+    int chosen = std::get<2>(by[0]);
+    bool stands = false;
+    for (size_t k = 0; k < by.size() && k < 16 && !stands; ++k)
+      if (int u = std::get<2>(by[k]); u != t && (stands = placeTree(trees[u], u, base, true)))
+        chosen = u;
+    for (auto &q : by)
+      if (int u = std::get<2>(q); u != chosen)
+        ready.push({trees[u].length, u});
+    t = chosen;
+    return stands;
+  }
+
+  int endOf(const Tree &t) const {
+    int end = 0;
+    for (int x : t.ops)
+      end = std::max(end, start[x]);
+    return end;
+  }
+
+  // Value p leaves the registers behind its last reader placed, or is held there again.
+  void store(int p, bool leaves) {
+    int last = start[p], by = leaves ? -held[p] : held[p];
+    for (int u : g.readers[p])
+      last = std::max(last, start[u]);
+    for (int c = last + 1; c < (int)cycles.size(); ++c)
+      cycles[c].held[kind(held[p])] += by;
+    open[kind(held[p])] += by;
+    stored[p] = leaves;
+  }
+
+  // The tree at its first place. Where it has to wait there for registers, values that stand are stored for it if that is the
+  // cheaper: the cycles it comes earlier by against those the store and the loads take of their ports. The values whose next
+  // reader has the shortest path to the block's end go first, for what they cost. False: nothing is placed.
+  bool placeOrStore(const Tree &t, int id, int base) {
+    int had = registers;
+    registers = 1 << 20;
+    bool fits = placeTree(t, id, base, true);
+    registers = had;
+    if (!fits)
+      return false;
+    int soonest = endOf(t);
+    giveUp(t);
+    fits = placeTree(t, id, base, true);
+    int best = fits ? endOf(t) : std::max(horizon, soonest) + 1; // no place yet: behind all that stands
+    if (fits && best <= soonest)
+      return true;
+    if (fits)
+      giveUp(t);
+
+    double load = m.ports ? 1.0 / (*m.ports)[0] : 1.0, write = m.ports ? 1.0 / (*m.ports)[1] : 1.0;
+    std::set<int> reads;
+    for (int x : t.ops)
+      reads.insert(g.reads[x].begin(), g.reads[x].end());
+    std::vector<std::tuple<double, double, int>> may;
+    for (int p : living) {
+      if (!unread[p] || stored[p] || g.escapes[p] || direct[p] || reads.count(p))
+        continue;
+      int next = 0;
+      for (int u : g.readers[p])
+        if (start[u] < 0)
+          next = std::max(next, trees[tree[u]].length);
+      double each = (ops[p].load ? 0 : write) + unread[p] * load; // of a register; what was loaded is still in memory
+      may.push_back({-std::max(0, t.length - next) / each, each * held[p], p});
+    }
+    std::sort(may.begin(), may.end());
+    double least = best, spent = 0;
+    size_t take = 0, k = 0;
+    for (size_t upTo = 1; k < may.size(); upTo *= 2) {
+      for (; k < may.size() && k < upTo; ++k) {
+        store(std::get<2>(may[k]), true);
+        spent += std::get<1>(may[k]);
+      }
+      if (soonest + spent >= least)
+        break;
+      if (!placeTree(t, id, base, true))
+        continue;
+      int end = endOf(t);
+      giveUp(t);
+      if (end + spent < least) {
+        least = end + spent;
+        take = k;
+      }
+      if (end <= soonest)
+        break;
+    }
+    while (k > take)
+      store(std::get<2>(may[--k]), false);
+    return placeTree(t, id, base, true);
+  }
+
   // The tree stands: its values other trees read are open, those it read last end.
   void settle(const Tree &t) {
     for (const Slots &s : slots)
@@ -1678,12 +1803,16 @@ private:
       empty = std::max(empty, c + 1);
     for (int x : t.ops) {
       horizon = std::max(horizon, start[x] + 1);
-      if (held[x] && !inside[x])
+      if (held[x] && !inside[x]) {
         open[kind(held[x])] += held[x];
+        living.push_back(x);
+      }
     }
+    if (living.size() > 256)
+      living.erase(std::remove_if(living.begin(), living.end(), [&](int p) { return !unread[p]; }), living.end());
     for (int x : t.ops)
       for (int p : g.reads[x]) {
-        if (inside[p] || !held[p] || --unread[p] || g.escapes[p])
+        if (inside[p] || !held[p] || --unread[p] || g.escapes[p] || stored[p])
           continue;
         int last = start[p];
         for (int u : g.readers[p])
