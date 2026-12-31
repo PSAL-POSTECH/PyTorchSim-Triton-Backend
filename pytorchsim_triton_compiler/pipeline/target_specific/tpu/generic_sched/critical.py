@@ -85,7 +85,7 @@ FIELDS = {
     "reads": "per op: the ops whose result it reads (a subset of preds)",
     "completes": "per op: the async ops it waits for (a subset of preds): the edges that carry their latency",
     "noinst": "per op: it is no instruction (it moves no data): no slot, no latency, no vector configuration",
-    "settles": "per op: it is a wait: no slot of the core, but a node, as what it waits for takes time",
+    "settles": "per op: it is a barrier of the TOG: no slot of the core, but a node, as what it waits for takes time",
     "life": "per op: 'first' / 'last' when it only begins / ends buffers' lives, else None",
     "cls": "per op: its issue class -- None (no instruction, a region op), 'op', 'valu', 'load', 'store', 'unit'",
     "mops": "per op: its micro-ops (a vector op: one a register of its group; a unit's instruction: Sched.issued_as)",
@@ -122,6 +122,7 @@ FIELDS = {
     "vset_cycles": "cycles from a vsetvli's issue to the next vector instruction's (0: the same cycle; None or 1: the next)",
     "on_demand": "the units whose ops are no seeds of the critical order (their declaration's `ordering`)",
     "registers": "vector registers of the core",
+    "load_to_use": "cycles from a vector load's last micro-op to the ops that read it: of a value read back from memory",
     "lives": "[(pool, kind, [ops])]: something held of a finite pool from the first of the ops to the last; things of "
              "one kind that are not held at once share a place",
     "amounts": "{(pool, kind): what one place takes of the pool}",
@@ -164,12 +165,12 @@ SETTINGS = {
            "edge 2]) is not read from its code. 0: the latency as it is"),
     "async_ops_lead": (
         True, "an async op (the core issues it and goes on: its time runs outside the core) is ordered ahead of the "
-              "ops placed since the async op or boundary before it that it does not depend on, the scalars it reads "
-              "with it, as far as the finite pools allow (model lives). Issuing it sooner never delays it, and what "
-              "stands between two async ops is a piece of work of its own to whatever reads the order by them (the "
-              "tile-operation graph makes a compute node of it): an async op the calendar gave a later cycle only "
-              "for a scalar operand would cut the work it is placed in. False: it stays where its virtual cycle put "
-              "it"),
+              "ops placed since the async op or boundary before it that it does not depend on, the scalars it "
+              "reads with it -- and for a load, whose time runs while the core works, the work it needs -- as far "
+              "as the finite pools allow (model lives). Issuing it sooner never delays it, and what stands between "
+              "two async ops is a piece of work of its own to whatever reads the order by them (the tile-operation "
+              "graph makes a compute node of it): an async op the calendar gave a later cycle only for a scalar "
+              "operand would cut the work it is placed in. False: it stays where its virtual cycle put it"),
     "accumulation_weight": (
         True, "stage 1, dense: a chain of ops of one associative class, each the sole user of the one before, "
               "adds its length to the distance of every edge at one of its ops, so that anchors do not spread "

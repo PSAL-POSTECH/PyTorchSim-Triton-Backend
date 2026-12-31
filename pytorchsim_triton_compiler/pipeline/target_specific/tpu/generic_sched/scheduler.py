@@ -46,7 +46,7 @@ from .....dialect.pytorchsim import native, ops_that
 from . import pair_accesses
 from .encoding import FIELDS, Encoding, decoded, encoding, find, name_of, values_of
 from .issue_slots import ARITHMETIC, LOADS, STORES, UNIT_SLOT_KEYS, issue_slot
-from .order import SEMAPHORE, STATE_CELL, UNIT, Effects, graph, in_flight_conflicts
+from .order import STATE_CELL, UNIT, Effects, graph, in_flight_conflicts
 
 LOG = logging.getLogger(__name__)
 
@@ -410,6 +410,8 @@ STEP_KEYS = {
              "the clock issue the op when its port is free",
     "port":  "None, or the part of the unit the op's interval holds (a hashable, e.g. one of several identical units "
              "behind one declaration, and its input or its output): the unit's other ports take ops meanwhile",
+    "beside": "{port: cycles}: further ports of the unit the op waits for, each held as `port` for that many cycles (0: "
+              "it waits for the port and leaves it free)",
     "use":   "{rate: amount}: what the op takes of the unit's rates (UNIT_OPTIONAL rates), from its issue: it issues "
              "once each has capacity left in the cycle, and what it gives (a push's data, its result register) is "
              "ready no earlier than the end of the cycle in which it takes the last of its amount. `interval` with "
@@ -428,8 +430,8 @@ STEP_KEYS = {
     "fault": "None, or why the unit cannot take the op in this state: a fault, an abort, or a wait that never ends. "
              "In program order it is a compile error; an order the body chooses avoids it",
 }
-_STEP_DEFAULT = {"delta": {}, "made": 0, "delay": 0, "interval": 0, "ahead": 0, "port": None, "use": {}, "parts": (),
-                 "src": (),
+_STEP_DEFAULT = {"delta": {}, "made": 0, "delay": 0, "interval": 0, "ahead": 0, "port": None, "beside": {},
+                 "use": {}, "parts": (), "src": (),
                  "takes": 0, "limit": {},
                  "short": 0,
                  "bind": None, "fault": None}
@@ -1316,16 +1318,20 @@ class Sched:
         if stp["slots"]:
             kind, a_cycle, taken = stp["slots"]
             out.append((("slots", kind), a_cycle, taken))
-        return out
+        return out + [((unit, ("port", p)), 1.0, a) for p, a in stp["beside"].items() if a]
+
+    def asked_rates(self, unit, stp):
+        """[(key in State.rate, capacity a cycle)] that must have capacity left for the op to issue: what it takes, the
+        ports it only waits for, and the unit's own port (an interval with no port, which holds the whole unit)."""
+        return ([(k, c) for k, c, _ in self.held_rates(unit, stp)]
+                + [((unit, ("port", p)), 1.0) for p, a in stp["beside"].items() if not a] + [((unit, ("port", None)), 1.0)])
 
     def room(self, unit, stp, st, t):
         """The earliest time >= t at which the op whose Step is `stp` can issue on its unit's rates: each it takes
         has capacity left in its cycle, and the unit's own port (an interval with no port, which holds the whole
         unit) too."""
         from .capacity import rate_room
-        keys = [(k, c) for k, c, _ in self.held_rates(unit, stp)]
-        keys.append(((unit, ("port", None)), 1.0))
-        for k, c in keys:
+        for k, c in self.asked_rates(unit, stp):
             t = max(t, rate_room(st.rate.get(k), c, t, bool(self.width)))
         return t
 
@@ -1637,7 +1643,7 @@ class Sched:
         """What the in-order issue clock reads of a unit, pure or async op's Step (dumped): its delay, the rates it waits for (room: none for an async op) and those it takes
         (held: key, capacity, amount, a `use` or not)."""
         held = self.held_rates(unit, stp)
-        room = [(k, c) for k, c, _ in held] + [((unit, ("port", None)), 1.0)] if waits else []
+        room = self.asked_rates(unit, stp) if waits else []
         out = {"delay": stp["delay"], "room": [[repr(k), c] for k, c in room],
                "held": [[repr(k), c, a, bool(stp["use"].get(k[1]))] for k, c, a in held]}
         if not waits:
@@ -2170,11 +2176,12 @@ class Sched:
             if i in producer_of:
                 out.append(producer_of[i])
             out += sorted({t_ for t_, _, _ in step["src"] if t_ is not None})[-1:]
-            if step["interval"]:
-                key = (r[0], r[1], step["port"])
+            for port, held in [(step["port"], step["interval"])] * bool(step["interval"]) + list(step["beside"].items()):
+                key = (r[0], r[1], port)
                 if key in ports:
                     out.append(ports[key])
-                ports[key] = i
+                if held:
+                    ports[key] = i
             return out
         return behind
 
@@ -2416,8 +2423,8 @@ class Sched:
             ar = f["asyn"][i]
             region, noinst, ordinary, micro_ops, load, fields = modelled[i]
             t = g.touch[i]
-            # a wait issues nothing, but what it waits for has a time: it is a node of the order, of no slot
-            settles = noinst and any(f_ == SEMAPHORE for f_, _, _ in t.keyed)
+            # a barrier issues nothing, but what it waits for has a time: it is a node of the order, of no slot
+            settles = noinst and i in g.barriers
             stp = ref[i] if r else self.alone(o, pr) if pr else None
             unit = r[0] if r else pr[0] if pr else None
             cls, lat, k = None, 0, 1
@@ -2442,8 +2449,7 @@ class Sched:
             m["push_delay"][i] = max(ceil(stp["delay"]), use_cycles(unit, stp)) if (r and r[1] == "push") else 0
             m["holds"][i] = [(k_, c_, a_) for k_, c_, a_ in held]
             m["ahead"][i] = int(stp["ahead"]) if (r and stp["interval"]) else 0
-            m["room"][i] = [] if stp is None else ([(k_, c_) for k_, c_, _ in held]
-                                                   + [((unit, ("port", None)), 1.0)])
+            m["room"][i] = [] if stp is None else self.asked_rates(unit, stp)
             m["vector"][i] = bool(fields["vt"]) or f["regs"][i] > 0 or stp is not None
         keys = sorted({(a[0], a[1]) for i in amt for a in amt[i]})
         m.update(f["holdings"])
@@ -2452,7 +2458,7 @@ class Sched:
                  mem=self.vmem, vset_cycles=self.vset_cycles, mem_issue=self.issue.get("mem_issue"),
                  store_buffer=self.issue.get("store_buffer"),
                  on_demand={u_ for u_, d_ in UNITS.items() if d_["ordering"] == "on_demand"},
-                 registers=int(self.core["vector_registers"]))
+                 registers=int(self.core["vector_registers"]), load_to_use=ceil(self.lul or 0))
         return m
 
     def queue_first_loads(self, ops, m, b, sets):

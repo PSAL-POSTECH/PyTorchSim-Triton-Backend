@@ -45,7 +45,7 @@ def _model(ops):
     return dict(fields, n=len(ops), reads=reads, preds=preds, **{k: [o.get(k, []) for o in ops] for k in LISTS}, held0={}, budget={},
                 width=WIDTH, valu=SLOTS["valu"], ports=(SLOTS["load"], SLOTS["store"], 4), mem=None, mem_issue=None,
                  store_buffer=None, vset_cycles=None, on_demand=set(), registers=REGISTERS, lives=[],
-                amounts={}, pools={})
+                amounts={}, pools={}, load_to_use=2)
 
 
 def _ordered(m, **settings):
