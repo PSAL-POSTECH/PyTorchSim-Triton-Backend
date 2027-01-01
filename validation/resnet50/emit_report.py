@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """results.json + shapes.csv + the measured v6e ResNet-50 rows -> report.html, summary.md and results.csv: the whole
 model's simulated time, its kernels' summed over their launches, against the measured time of the module (of its ops
-alone for resnet50_on_chip_*: validation/measured.py), and each kernel's share of it. With --baseline (main's
+alone for resnet50_on_chip_*: validation/measured.py), block by block of the network where the table BLOCKS has its
+blocks, and each kernel's share of it. With --baseline (main's
 results.json) each workload is also set against main's time."""
 import argparse
 import csv
@@ -13,6 +14,12 @@ import os
 HERE = os.path.dirname(os.path.abspath(__file__))
 #: The measured tables (validation/measured.py): torchvision's model, and what resnet50_on_chip_* is compared with.
 MEASURED = [os.path.join(HERE, f"tpu_v6e_resnet50_{of}.csv") for of in ("jax", "on_chip_jax")]
+#: The measured time of each block of a workload's network, and how many launches of PyTorchSim's bundle make each block:
+#: the launches are in the network's order, and a block ends at the kernel that adds its shortcut.
+BLOCKS = os.path.join(HERE, "tpu_v6e_resnet50_on_chip_blocks_jax.csv")
+BLOCK_LAUNCHES = {"resnet50_on_chip_1_bf16": {
+    "conv1+pool": 2, "1.1": 8, "1.2": 6, "1.3": 6, "2.1": 8, "2.2": 6, "2.3": 6, "2.4": 6, "3.1": 8, "3.2": 6, "3.3": 6,
+    "3.4": 6, "3.5": 6, "3.6": 6, "4.1": 8, "4.2": 6, "4.3+avg": 7, "fc": 2}}
 
 
 def gemm_report():
@@ -49,14 +56,52 @@ def join_rows(shapes_csv, measured, results, keys):
     return rows
 
 
+def block_rows(row, kernels):
+    """(block, launches, measured us, simulated us) of each block of the workload `row`, from its `kernels`' cycles in the
+    bundle's order of launches; none where it has no blocks measured."""
+    counts = BLOCK_LAUNCHES.get(row["kernel"])
+    if not counts or not row["sim_us"]:
+        return []
+    with open(BLOCKS, newline="") as fh:
+        real = {r["block"]: int(r["latency_ns"]) / 1000 for r in csv.DictReader(fh) if r["workload"] == row["kernel"]}
+    with open(os.path.join(os.path.dirname(HERE), "pytorchsim", row["kernel"], "manifest.json")) as fh:
+        order = [n["dir"] for n in json.load(fh)["launches"]]
+    if list(real) != list(counts) or sum(counts.values()) != len(order):
+        raise SystemExit(f"{row['kernel']}: BLOCK_LAUNCHES is not of this bundle ({len(order)} launches) or of {BLOCKS}")
+    us = {k["dir"]: k["total_cycles"] * row["sim_us"] / row["total_cycles"] for k in kernels}
+    out, at = [], 0
+    for block, n in counts.items():
+        out.append((block, n, real[block], sum(us[d] for d in order[at:at + n])))
+        at += n
+    return out
+
+
+def block_table(row, results):
+    """The header and the rows of cells of block_rows, None where there are none."""
+    got = block_rows(row, next(s["kernels"] for s in results["shapes"] if s["kernel"] == row["kernel"]))
+    if not got:
+        return None
+    return (["block", "launches", "measured µs", "TOGSim µs", "TOGSim ÷ measured"],
+            [[b, n, f"{real:.3f}", f"{sim:.3f}", f"{sim / real:.3f}"] for b, n, real, sim in got])
+
+
+def markdown(header, cells):
+    """A table's lines."""
+    return ["| " + " | ".join(header) + " |", "|" + "---:|" * len(header)] + ["| " + " | ".join(map(str, c)) + " |"
+                                                                             for c in cells]
+
+
 def tables(rows, results, keys):
-    """(title, header, rows of cells) of the workloads, then of each one's kernels by their cycles."""
+    """(title, header, rows of cells) of the workloads, then of each one's blocks and of its kernels by their cycles."""
     def cell(v):
         return "–" if v is None else f"{v:,.3f}"
     yield ("Workloads", ["workload", *keys, "kernels", "launches", "measured µs", "TOGSim µs", "TOGSim ÷ measured",
                          "÷ main"],
            [[r["kernel"], *(r[k] for k in keys), r["kernels"], r["launches"]]
             + [cell(r[c]) for c in ("real_us", "sim_us", "ratio", "vs_main")] for r in rows])
+    for r in rows:
+        if blocks := r["sim_us"] and block_table(r, results):
+            yield (f"{r['kernel']}, by block", *blocks)
     for r, s in ((r, s) for r in rows for s in results["shapes"] if s["kernel"] == r["kernel"] and r["sim_us"]):
         cost = sorted(((k["total_cycles"] * k["launches"], k) for k in s["kernels"]), key=lambda c: -c[0])
         yield (f"{r['kernel']}, by kernel", ["kernel", "launches", "cycles a launch", "share"],
@@ -96,10 +141,16 @@ def main(name="ResNet-50", keys=("images",), measured=MEASURED, doc=__doc__,
                     + "".join("<tr>" + "".join(f"<td>{html.escape(str(c))}</td>" for c in row) + "</tr>"
                               for row in cells) + "</table>")
         if n == 0:
-            md += ["| " + " | ".join(header) + " |", "|" + "---:|" * len(header)]
-            md += ["| " + " | ".join(map(str, row)) + " |" for row in cells] + [""]
+            md += markdown(header, cells) + [""]
     md += gemm.baseline_summary(rows, lambda r: r["kernel"], args.baseline and args.baseline_commit)
     os.makedirs(args.out, exist_ok=True)
+    # What the run's page and the pull request's comment show of the blocks (images.yml).
+    blocks = [(r["kernel"], got) for r in rows if r["sim_us"] and (got := block_table(r, results))]
+    if blocks:
+        with open(os.path.join(args.out, "blocks.md"), "w") as fh:
+            for kernel, (header, cells) in blocks:
+                fh.write("\n".join(["", f"<details><summary>{kernel}, block by block</summary>", "",
+                                    *markdown(header, cells), "", "</details>", ""]))
     with open(os.path.join(args.out, "summary.md"), "w") as fh:
         fh.write("\n".join(md) + "\n")
     with open(os.path.join(args.out, "report.html"), "w") as fh:

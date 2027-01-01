@@ -144,6 +144,21 @@ def resnet50_on_chip_rows(path):
             for n in RESNET50_ON_CHIP_IMAGES]
 
 
+#: The same module's ops, block by block of the network.
+RESNET50_BLOCKS = (f"runs/{RESNET50_ON_CHIP_RUN}/blocks.csv", "resnet50/tpu_v6e_resnet50_on_chip_blocks_jax.csv")
+
+
+def resnet50_block_rows(path):
+    """The time of each block's ops in the table at `path`, of the pass resnet50_on_chip_rows reads, without their waits
+    for copies. The archive leaves out slices as well, so the blocks' sum is a little below the module's time."""
+    with open(path, newline="") as fh:
+        return [{"device": "v6e", "framework": "jax", "op": "resnet50", "run_id": RESNET50_ON_CHIP_RUN, "dtype_in": "bf16",
+                 "images": n, "workload": f"resnet50_on_chip_{n}_bf16", "block": r["block"],
+                 "latency_ns": round(float(r["work_us"]) * 1000)}
+                for r in csv.DictReader(fh) for n in RESNET50_ON_CHIP_IMAGES
+                if r["case"] == f"model_b{n}" and r["pass"] == "jax"]
+
+
 #: torchao's W8A8 Linears as XLA compiles them, written in jax op for op: the archive's run and the copy here.
 W8A8_RUN = "v6e/op/gemm_int8/2026-11-13_jax_torchao"
 W8A8 = (f"runs/{W8A8_RUN}/ao_bench.txt", "quant/tpu_v6e_w8a8_jax.csv")
@@ -267,7 +282,8 @@ def copy_archive(archive):
         write(rows, cols, src, commit, dst)
     for (src, dst), read in ((RPA3, rpa3_rows), (RPA3_PREFILL, lambda p: rpa3_step_rows(p, "prefill")),
                              (RPA3_DECODE, lambda p: rpa3_step_rows(p, "decode")), (RESNET50, resnet50_rows),
-                             (RESNET50_ON_CHIP, resnet50_on_chip_rows), (W8A8, w8a8_rows), (MLA, mla_rows),
+                             (RESNET50_ON_CHIP, resnet50_on_chip_rows),
+                             (RESNET50_BLOCKS, resnet50_block_rows), (W8A8, w8a8_rows), (MLA, mla_rows),
                              (SPARSE_MLA, sparse_mla_rows), (GMM, gmm_rows), (LLAMA31, llama31_rows)):
         rows = [dict(r, archive_repo=ARCHIVE_REPO, archive_commit=commit) for r in read(os.path.join(archive, src))]
         write(rows, list(rows[0]), src, commit, dst)
