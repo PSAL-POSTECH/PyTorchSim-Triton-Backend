@@ -943,9 +943,11 @@ private:
 //              issues vector ALU ops a cycle, so that all may read it at once; so are trees that wait for each other. Only
 //              where what they ask of one rate lets them stand side by side, in a window; trees that wait for each other and
 //              do not are taken apart into their ops.
-//   masks      an op under a mask reads it in the mask register, which holds one. A mask made there and left until its last
-//              reader costs nothing; one with another's between is made in another register and copied there ahead of what
-//              reads it, one more vector ALU op. So a mask is placed right behind the last of what it is for.
+//   masks      where the core reads a mask in one of several registers, it is a value like another. Where it has one
+//              mask register, an op under a mask reads it there, and the register holds one. A mask made there and left
+//              until its last reader costs nothing; one with another's between is made in another register and copied
+//              there ahead of what reads it, one more vector ALU op. So a mask is placed right behind the last of what
+//              it is for.
 class Trees {
   struct Cycle {
     int width = 0, valu = 0, memory = 0, loads = 0, stores = 0;
@@ -992,7 +994,7 @@ class Trees {
   int n, registers, valu;                // valu: the vector ALU ops issued a cycle
   std::vector<int> held, microOps, tree; // op -> the registers its value holds, its slots, its tree
   std::vector<char> inside;              // op -> whether its value is read in its own tree alone
-  std::vector<int> under;                // op -> the op whose mask it is under, -1: none
+  std::vector<int> under;                // op -> the op whose mask it reads in the one mask register, -1: none
   std::vector<char> direct;              // op -> whether its mask is made in the mask register itself
   std::vector<Tree> trees;
   std::vector<std::vector<Link>> links; // op ->
@@ -1042,7 +1044,7 @@ public:
         microOps[x] = o.cls == OpClass::Unit || o.cls == OpClass::Op ? 1 : std::max(1, o.microOps);
     }
     for (int x = 0; x < n; ++x)
-      if (g.node[x] && !ops[x].mask && microOps[x])
+      if (m.maskRegisters == 1 && g.node[x] && !ops[x].mask && microOps[x])
         for (int p : g.reads[x])
           if (ops[p].mask && held[p])
             under[x] = p;

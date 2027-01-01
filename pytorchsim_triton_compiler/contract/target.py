@@ -142,6 +142,11 @@ class Subtarget:
         return self.dram_channels * channel / self.core_freq_mhz
 
     @property
+    def mask_registers(self):
+        """The vector registers an instruction can read its mask in: v0, with xwideregfile v0-v15."""
+        return 16 if WIDE_REGISTER_FILE in self.isa else 1
+
+    @property
     def accel(self):
         """The accelerator extension, pytorchsim_<name>."""
         return next(e for e in self.isa if is_accel(e))

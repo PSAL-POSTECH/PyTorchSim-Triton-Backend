@@ -2475,7 +2475,8 @@ class Sched:
                  mem=self.vmem, vset_cycles=self.vset_cycles, mem_issue=self.issue.get("mem_issue"),
                  store_buffer=self.issue.get("store_buffer"),
                  on_demand={u_ for u_, d_ in UNITS.items() if d_["ordering"] == "on_demand"},
-                 registers=int(self.core["vector_registers"]), widest_group=self.max_group)
+                 registers=int(self.core["vector_registers"]), mask_registers=self.subtarget.mask_registers,
+                 widest_group=self.max_group)
         return m
 
     def argument_copies(self, g, n):

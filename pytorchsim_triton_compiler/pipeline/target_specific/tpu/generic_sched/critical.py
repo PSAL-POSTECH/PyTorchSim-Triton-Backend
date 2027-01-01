@@ -127,6 +127,7 @@ FIELDS = {
     "vset_cycles": "cycles from a vsetvli's issue to the next vector instruction's (0: the same cycle; None or 1: the next)",
     "on_demand": "the units whose ops are no seeds of the critical order (their declaration's `ordering`)",
     "registers": "vector registers of the core",
+    "mask_registers": "of them, those an instruction can read its mask in",
     "widest_group": "the registers of the widest register group (LMUL)",
     "lives": "[(pool, kind, [ops])]: something held of a finite pool from the first of the ops to the last; things of "
              "one kind that are not held at once share a place",
