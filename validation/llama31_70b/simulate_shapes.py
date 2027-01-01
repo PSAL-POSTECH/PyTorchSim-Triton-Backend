@@ -3,7 +3,7 @@
 (its runner), section, name, the step's tokens T and the context S naming a workload. Section "layer" is the layer as one
 program: prefill, a prompt whose q, k and v weights are matrices; prefill_weight_copies, the same with weights of three axes,
 which the step copies to another layout as vLLM TPU's does; decode, one token over S. Section "op" is a piece of it alone, its
-inputs in DRAM; validation/quick.txt names the two that are short enough for every push. --ci leaves out the layers over more
+inputs in DRAM; validation/quick.txt names the matmuls that every push times. --ci leaves out the layers over more
 than CI_TOKENS tokens, and prefill, whose kernels are those of prefill_weight_copies but for q, k and v's."""
 import importlib.util
 import os
