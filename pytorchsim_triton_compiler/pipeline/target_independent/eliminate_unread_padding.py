@@ -11,7 +11,7 @@ from ...support.bank_layout import is_uniform_shape
 from ...support.ir_utils import (
     CONDITION_VALUES, FOR_ARGS, FOR_INITS, const_int, funcs, indexing_maps, int_array, lanes_of_module,
     linear, op_of, operand_segments, parallel_iterator, producer, reassoc_groups, walk)
-from ...support.liveness import highest, interval, known_of, program_ids
+from ...support.liveness import highest, interval, known_of, lowest, program_ids
 from ...support.math_ops import EXTREMES
 from ..common.verify_scratchpad_containment import Ranges
 from .fuse_elementwise_ops import CASTS, reduces_lane_dim
@@ -277,10 +277,12 @@ class _Live:
             need, unread, shape = self._need(ref[0]), [], _shape(o.operands[_sram_slot(o)])
             ends = list(shape)
             for a, (lo, hi) in _bounds(o).items():
-                at, end = ref[1][a], interval(hi, self.known)
-                if isinstance(at, int) and interval(lo, self.known) == (0, 0) and end is not None and need[at] <= end[0]:
+                at, end = ref[1][a], linear(hi, {}, casts=True)
+                least, most = lowest(end, self.known), highest(end, self.known)
+                if (isinstance(at, int) and interval(lo, self.known) == (0, 0)
+                        and least is not None and need[at] <= least):
                     unread.append(a)
-                    ends[a] = min(shape[a], end[1])
+                    ends[a] = shape[a] if most is None else min(shape[a], most)
             if not unread:
                 continue
             layout, steps = slots[slot_of(o.operands[0])], list(int_array(o.opview.dram_strides))

@@ -186,6 +186,8 @@ def _rewrite_implicit_broadcasts(func):
                     values[k]):
                 continue
             if dims and any(d is None for d in dims):
+                if _is_row_read_in_place(op, values[k], dims):
+                    continue
                 collapsed = _build_collapsed_units(op, values[k], dims)
                 if collapsed is None:
                     continue
@@ -429,17 +431,15 @@ def _rewrite_replica_broadcasts(module):
                     continue
                 elt = RankedTensorType(x.type).element_type
                 if not lanes <= set(kept):
-                    ty = RankedTensorType.get(list(out_ty.shape), elt, out_ty.encoding)
-                    memo = {}
-                    got = _build_replica_in_shape(x, ty, kept, op, memo)
+                    got = None
+                    if not _is_row_walked_whole(x.type) or _is_index_row_moved(x):
+                        ty = RankedTensorType.get(list(out_ty.shape), elt, out_ty.encoding)
+                        got = _build_replica_in_shape(x, ty, kept, op, {})
+                        got = _build_spread_fold(x, ty, kept, op) if got is None else got
                     if got is None:
-                        # no producer makes its copies (a loop carries it, say): it is spread
-                        got = _build_spread_fold(x, ty, kept, op)
-                    if got is None:
-                        raise DelinearizeRefused("a replica read across the lanes whose producer, %s, "
-                                           "cannot make its copies; innermost: %s" % (
-                                               name_of(producer(x)), memo.get(_MISSES, ["?"])[0]))
-                    maps[k] = AffineMap.get_identity(rank)
+                        got, maps[k] = _build_row_read_in_place(x, kept, rank, op)
+                    else:
+                        maps[k] = AffineMap.get_identity(rank)
                 else:
                     from mlir.ir import Attribute
                     proj = lambda b: [0 if d is None else b[d] for d in kept]
@@ -455,6 +455,76 @@ def _rewrite_replica_broadcasts(module):
             if changed:
                 set_indexing_maps(op, maps)
     _erase_unused(module)
+
+
+def _is_row_walked_whole(ty):
+    """Whether the row of type `ty` a lane holds is one element, which an op takes as a splat, or fills a vector
+    register: a walk of a shorter one again for every row round would leave part of its register empty."""
+    from mlir.ir import RankedTensorType
+    from ...contract import machine
+    from ...support.ir_utils import elem_bits
+    ty = RankedTensorType(ty)
+    n = math.prod(ty.shape)
+    return n == 1 or n * elem_bits(ty.element_type) >= machine.VLEN_BITS
+
+
+def _build_row_read_in_place(x, kept, rank, at):
+    """`x`, which every lane holds whole, as the row of its one bank, and the map an op of `rank` dims on the lanes
+    reads it by: row 0, its axes at the dims `kept` says. What makes `x` runs once in a lane, for every row round
+    and every reader, as its layout has it."""
+    from mlir.dialects import tensor
+    from mlir.ir import (
+        AffineConstantExpr, AffineDimExpr, AffineMap, Attribute, InsertionPoint, RankedTensorType)
+    ty = RankedTensorType(x.type)
+    shape = list(ty.shape)
+    if 1 not in shape:
+        row = [[[0] + b for b in part] for part in get_bases(ty.encoding)]
+        groups = [[0, 1]] + [[d + 1] for d in range(1, len(shape))]
+        shape, kept = [1] + shape, [None] + list(kept)
+        with InsertionPoint(at):
+            x = tensor.ExpandShapeOp(RankedTensorType.get(shape, ty.element_type, Attribute.parse(spell(row))),
+                                     x, groups, [], shape).result
+    return x, AffineMap.get(rank, 0, [AffineConstantExpr.get(0) if d is None or n == 1 else AffineDimExpr.get(d)
+                                      for d, n in zip(kept, shape)])
+
+
+def _is_index_row_moved(v):
+    """Whether `v` is converted from a tile over the lanes that is made of indices alone, as another reader has it: a
+    lane makes what it reads of such a value itself (_rewrite_broadcast_across_lanes), and nothing moves between
+    lanes."""
+    conv = producer(v)
+    if name_of(conv) in ("tensor.expand_shape", "tensor.collapse_shape"):
+        return _is_index_row_moved(conv.operands[0])
+    return (name_of(conv) == "ttg.convert_layout" and not _is_linear_replica(conv.operands[0].type)
+            and _is_made_of_indices(conv.operands[0]))
+
+
+def _is_made_of_indices(v):
+    seen, todo = set(), [v]
+    while todo:
+        o = producer(todo.pop())
+        if o in seen or name_of(o) in ("linalg.fill", "tensor.empty"):
+            continue
+        seen.add(o)
+        if name_of(o) in ("tensor.expand_shape", "tensor.collapse_shape", "ttg.convert_layout"):
+            todo.append(o.operands[0])
+        elif name_of(o) == "linalg.generic" and _is_cheap(o):
+            todo += [x for x in o.operands if _is_tensor(x)]
+        else:
+            return False
+    return True
+
+
+def _is_row_read_in_place(op, v, dims):
+    """Is `v`, read by the generic `op` at `dims`, a row every lane holds (_build_row_read_in_place's)?"""
+    from mlir.ir import RankedTensorType
+    if (name_of(op) != "linalg.generic" or not _is_tensor(v) or None not in dims or not _is_linear_replica(v.type)
+            or _is_index_row_moved(v)):
+        return False
+    out = RankedTensorType(op.results[0].type) if len(op.results) else None
+    bases = get_bases(out.encoding) if out is not None and out.encoding is not None else None
+    lanes = {d for b in bases[1] for d, x in enumerate(b) if x} if bases else set()
+    return bool(lanes) and not lanes <= set(dims)
 
 
 class DelinearizeRefused(NotImplementedError, Refusal):
@@ -1497,19 +1567,11 @@ def _get_map_dims(m):
     return out
 
 
-_MISSES = "misses"
-
-
 def _build_replica_in_shape(v, ty, kept, at, memo):
-    """`v` copied into `ty`; None when no producer makes the copies. `memo` is one build's: what it
-    made, and under _MISSES what it missed, innermost first, for that build's refusal to name."""
+    """`v` copied into `ty`; None when no producer makes the copies. `memo`: what one build made."""
     key = (v, tuple(kept))
     if key not in memo:
         memo[key] = _build_replica_by_producer(v, ty, kept, at, memo)
-        if memo[key] is None:
-            o = producer(v)
-            memo.setdefault(_MISSES, []).append(str(o).split("\n")[0][:300] if o is not None
-                                                else "a block argument")
     return memo[key]
 
 
@@ -2304,12 +2366,11 @@ def _rewrite_broadcast_across_lanes(op):
         return
     got = _build_again_in_shape(
         src, res.type, [d for d in range(len(d_shape)) if d not in added], op)
-    if got is None and is_uniform_shape(s_shape):
-        got = _build_spread_across_lanes(op, src, op.operands[1], added)
     if got is not None:
         res.replace_all_uses_with(got)
     else:
-        _read_through_maps(op, res, _build_gathered_row(op, src, res.type, added))
+        make_row = _build_uniform_row if is_uniform_shape(s_shape) else _build_gathered_row
+        _read_through_maps(op, res, make_row(op, src, res.type, added))
     op.operation.erase()
 
 
@@ -2489,21 +2550,17 @@ def _is_cheap(op):
     return True
 
 
-def _build_spread_across_lanes(op, src, init, added):
-    """`src`, in one bank already, copied into every lane (an in-bank copy, the tpu target's lower_in_bank),
-    then broadcast over the other added dims."""
+def _build_uniform_row(op, src, ty, added):
+    """`src`, which every lane holds already (UNIFORM), as ONE row, [1] + its shape: a view, no copy; then broadcast in
+    that bank over the other added dims."""
     from mlir.dialects import tensor
-    from mlir.ir import InsertionPoint
-    s_shape, elt = list(src.type.shape), init.type.element_type
-    lane = init
-    if added != {0}:
-        with InsertionPoint(op):
-            lane = tensor.EmptyOp([init.type.shape[0]] + s_shape, elt).result
-    got = _build_copy_op(op, src, lane, list(range(len(s_shape))),
-                         list(range(len(s_shape) + 1)), added_dims=[0])
-    if added == {0}:
-        return got
-    return _build_broadcast_in_bank(op, got, init, added)
+    from mlir.ir import InsertionPoint, RankedTensorType
+    s_shape = list(src.type.shape)
+    groups = [[0, 1]] + [[d] for d in range(2, len(s_shape) + 1)] if s_shape else []
+    with InsertionPoint(op):
+        row = tensor.ExpandShapeOp(RankedTensorType.get([1] + s_shape, ty.element_type), src, groups, [],
+                                   [1] + s_shape).result
+    return _build_row_in_bank(op, row, ty, added)
 
 
 def _build_gathered_row(op, src, ty, added):
@@ -2516,11 +2573,18 @@ def _build_gathered_row(op, src, ty, added):
         row = tensor.EmptyOp([1] + s_shape, elt).result
     got = _build_copy_op(op, src, row, list(range(len(s_shape))),
                          list(range(len(s_shape) + 1)), added_dims=[0])
+    return _build_row_in_bank(op, got, ty, added)
+
+
+def _build_row_in_bank(op, row, ty, added):
+    """`row`, a UNIFORM row, broadcast in its bank over the added dims besides axis 0."""
+    from mlir.dialects import tensor
+    from mlir.ir import InsertionPoint
     if added == {0}:
-        return got
+        return row
     with InsertionPoint(op):
-        init = tensor.EmptyOp([1] + list(ty.shape)[1:], elt).result
-    return _build_broadcast_in_bank(op, got, init, added)
+        init = tensor.EmptyOp([1] + list(ty.shape)[1:], ty.element_type).result
+    return _build_broadcast_in_bank(op, row, init, added)
 
 
 def _build_broadcast_in_bank(op, got, init, added):

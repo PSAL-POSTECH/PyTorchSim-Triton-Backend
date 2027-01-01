@@ -61,7 +61,29 @@ def an_f32_sum_is_a_partial_sum_a_part():
         assert sum(o.name == "arith.addf" for o in ops) == 2, [o.name for o in ops]
 
 
-CASES = [a_trip_takes_whole_registers, an_f32_sum_is_a_partial_sum_a_part]
+def the_rest_past_whole_registers_is_a_loop_of_its_own():
+    """Breaks if a loop over 28 bf16 goes by a width that divides 28, or the loop over its last 12 starts at 0."""
+    with ir.Context() as ctx, ir.Location.unknown():
+        ctx.allow_unregistered_dialects = True
+        m = ir.Module.parse(f"""module {{ func.func @f(%a: memref<28xbf16>, %b: memref<28xf32>) {{
+  affine.for %i = 0 to 28 step 28 {{
+    %x = affine.vector_load %a[%i] : memref<28xbf16>, vector<28xbf16>
+    %w = arith.extf %x : vector<28xbf16> to vector<28xf32>
+    affine.vector_store %w, %b[%i] : memref<28xf32>, vector<28xf32>
+  }} {MARKS}
+  return
+}} }}""")
+        legalize_vectors.run(m, vlen=VLEN)
+        loops = [o for o in walk(m.operation) if o.name == "affine.for"]
+        assert [str(o).split("{")[0].split("=", 1)[1].strip() for o in loops] == \
+            ["0 to 16 step 16", "16 to 28 step 6"], str(m)
+        loads = [[ir.VectorType(o.results[0].type).shape[0] for o in walk(lp) if o.name == "affine.vector_load"]
+                 for lp in loops]
+        assert loads == [[16], [6]], str(m)
+
+
+CASES = [a_trip_takes_whole_registers, an_f32_sum_is_a_partial_sum_a_part,
+         the_rest_past_whole_registers_is_a_loop_of_its_own]
 
 if __name__ == "__main__":
     failed = 0

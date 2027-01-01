@@ -16,8 +16,8 @@ from ....support.vector_loops import (
 FORBIDS = (f"affine.for[{LANE_LOOP}]", f"affine.for[{VECTOR_LOOP}]",
            f"affine.for[{REDUCE_LOOP}]", f"affine.*[{LANE_SPLAT}]")
 
-# A vector loop and the elements of a trip of it: `v` of its `step`, `tail` left over; `parts` where its 32-bit values
-# take two registers of a trip (_get_parts), else None.
+# A vector loop and the elements of a trip of it: `v` of its `step`, `tail` left over; `parts` where its wider values
+# take more registers of a trip than its narrowest (_get_parts), else None.
 _Width = namedtuple("_Width", "lp step v tail parts")
 
 class _Fatal(Exception):
@@ -35,6 +35,7 @@ def run(module, *, vlen, **_opts):
     with loc:
         for func in funcs(module):
             _mask_folded_values(func)
+            _split_off_tails(func, vlen)
             for w in _choose_widths(func, vlen):
                 if w.parts is None:
                     _apply_width(w)
@@ -215,11 +216,29 @@ def _from_scalars(v):
             and not any(isinstance(x.type, VectorType) for x in p.operands))
 
 
+def _split_off_tails(func, vlen):
+    """The elements past the last whole trip of each marked loop that goes by registers in parts but for them (_get_parts),
+    and carries nothing, are a loop of their own behind it."""
+    from mlir.ir import InsertionPoint, IntegerAttr
+    for lp in [o for o in walk(func.operation) if o.name == "affine.for" and VECTOR_LOOP in o.attributes]:
+        step = IntegerAttr(lp.attributes["step"]).value
+        trip = None if len(lp.results) else _get_parts(lp, step, vlen)
+        whole = step - step % trip[0] if trip else 0
+        if whole in (0, step):
+            continue
+        rest = lp.clone(InsertionPoint(lp)).operation
+        rest.move_after(lp)
+        for part, first, end in ((lp, 0, whole), (rest, whole, step)):
+            _set_bounds(part, first, end, end - first)
+            _rewrite_crossers(part, _apply_width_to_body(part, step, lambda _: end - first), step,
+                              lambda _: end - first)
+
+
 def _choose_widths(func, vlen):
     """Each marked loop's width: as many elements a trip as a register holds of its widest value but those
     _from_scalars, a width dividing its step when one makes no more trips, else the remainder one tail trip
-    (_apply_width). A loop that converts between bf16 and f32 goes by the bf16 a register holds, its f32 values in two
-    parts (_get_parts)."""
+    (_apply_width). A loop that converts between bf16 and f32, or narrows integers, goes by the narrowest a register
+    holds of those, its wider values in parts (_get_parts)."""
     from mlir.ir import IntegerAttr
     widths = []
     for lp in [o for o in walk(func.operation)
@@ -229,9 +248,9 @@ def _choose_widths(func, vlen):
         widest = _get_widest_bits(body, step, free=_from_scalars) or _get_widest_bits(body, step)
         if not widest:
             continue
-        parts = _get_parts(lp, step, vlen)
-        if parts is not None:
-            widths.append(_Width(lp, step, vlen // 16, 0, parts))
+        trip = _get_parts(lp, step, vlen)
+        if trip is not None and step % trip[0] == 0:
+            widths.append(_Width(lp, step, *trip))
             continue
         cap = max(1, vlen // widest)
         v = max(d for d in range(1, min(step, cap) + 1) if step % d == 0)
@@ -242,25 +261,26 @@ def _choose_widths(func, vlen):
 
 
 def _get_parts(lp, step, vlen):
-    """{each vector of `step` elements of `lp`: the registers a trip of VLEN / 16 of them takes} (register_parts), if
-    that leaves a bf16 value whole beside an f32 one in two and each op of the body can be built a part at a time; else
-    None."""
-    from mlir.ir import BF16Type
-    block, elements = lp.regions[0].blocks[0], vlen // 16
+    """(the elements of a trip of `lp`, no tail, {each vector of `step` elements: the registers a trip of it takes}) where
+    a cast of its body (register_parts.get_cast_bits) has a register whole on its narrower side, more on the other, and
+    each op of the body can be built a part at a time; else None. The step is whole trips, or a remainder more
+    (_split_off_tails)."""
+    block = lp.regions[0].blocks[0]
     ops, accs = [o.operation for o in block.operations], list(block.arguments)[1:]
-    if step % elements or any(len(o.regions) for o in ops):
+    narrow = [n for n in map(register_parts.get_cast_bits, ops[:-1]) if n]
+    if not narrow or any(len(o.regions) for o in ops):
         return None
+    elements = vlen // min(narrow)
     values = {v: None for o in ops for v in (*o.operands, *o.results) if _is_wide(v, step)}
     parts = register_parts.count_parts(ops[:-1], list(values), elements, vlen)
-    if (max(parts.values(), default=1) != 2
-            or not any(n == 1 and isinstance(get_vector(v)[1], BF16Type) for v, n in parts.items())
+    if (not any(register_parts.get_cast_bits(o) and parts.get(o.operands[0]) != parts.get(o.results[0]) for o in ops[:-1])
             or not all(_is_built_in_parts(o, step) for o in ops[:-1])):
         return None
     for acc, y in zip(accs, ops[-1].operands):
         whole = max(1, elements * elem_bits(get_vector(acc)[1]) // vlen)
         if not parts.get(acc) == parts.get(y) == whole or whole > 1 and not _folds_in_any_order(producer(y), acc):
             return None
-    return parts
+    return elements, 0, parts
 
 
 def _is_wide(v, step):
@@ -273,9 +293,10 @@ def _is_built_in_parts(op, step):
     numbers alone, which index casts to 32 bits take."""
     from mlir.ir import IndexType
     from ....dialect.pytorchsim import LaneIdOp
+    from .pytorchsim_tpu import MiscUnpackB11Op
     wide = [v for v in (*op.operands, *op.results) if _is_wide(v, step)]
     if not wide or op.name in ("affine.vector_load", "affine.vector_store", "vector.broadcast", "vector.step",
-                               LaneIdOp.OPERATION_NAME):
+                               LaneIdOp.OPERATION_NAME, MiscUnpackB11Op.OPERATION_NAME):
         return op.name != "vector.broadcast" or not isinstance(get_vector(op.results[0])[1], IndexType)
     if op.name == "arith.constant":
         return _is_splat(op) and not isinstance(get_vector(op.results[0])[1], IndexType)
@@ -294,8 +315,8 @@ def _folds_in_any_order(combiner, acc):
 
 
 def _split_into_parts(w, vlen):
-    """`w`'s loop with each op of its body built a register part at a time (register_parts), an accumulator of two
-    parts carried as two partial results, combined after the loop; the new loop."""
+    """`w`'s loop with each op of its body built a register part at a time (register_parts), an accumulator of more
+    parts carried as as many partial results, combined after the loop; the new loop."""
     from mlir.dialects import affine, arith, vector
     from mlir.ir import DenseElementsAttr, InsertionPoint, VectorType
     from ....dialect.pytorchsim import LaneIdOp
@@ -312,8 +333,7 @@ def _split_into_parts(w, vlen):
     with InsertionPoint(lp), lp.location:
         for a, init, comb in zip(accs, list(lp.operands)[len(lp.operands) - len(accs):], combiners):
             partial.append(init)
-            if w.parts[a] == 2:
-                partial.append(_get_first_partial(comb, init))
+            partial += [_get_first_partial(comb, init) for _ in range(1, w.parts[a])]
         new = affine.AffineForOp(0, w.step, elements, iter_args=partial, loc=lp.location)
     for name in (VECTOR_LOOP, REDUCE_LOOP):
         if name in lp.attributes:
@@ -363,7 +383,7 @@ def _split_into_parts(w, vlen):
             elif o.name == "vector.broadcast":
                 env[wide] = [vector.BroadcastOp(ty, whole.get(o.operands[0], o.operands[0])).result] * n
             elif o.name == "vector.step":
-                env[wide] = register_parts.build_steps(elements, n)
+                env[wide] = register_parts.build_steps(elements, n, ty.element_type)
             elif o.name == LaneIdOp.OPERATION_NAME:
                 x = clone(o).results[0]
                 x.set_type(ty)
@@ -432,13 +452,14 @@ def _apply_width(w):
     def width(_):
         return w.v
     tail = w.lp.operation.clone(InsertionPoint(w.lp)).operation if w.tail else None
-    _set_bounds(w.lp, 0, w.step - w.tail, w.v)
+    start = _get_start(w.lp)
+    _set_bounds(w.lp, start, start + w.step - w.tail, w.v)
     _apply_width_to_enclosing_loops(w.lp, w.step, width)
     _rewrite_crossers(w.lp, _apply_width_to_body(w.lp, w.step, width), w.step, width)
     if tail is None:
         return
     tail.move_after(w.lp.operation)
-    _set_bounds(tail, w.step - w.tail, w.step, w.tail)
+    _set_bounds(tail, start + w.step - w.tail, start + w.step, w.tail)
     _rewrite_crossers(tail, _apply_width_to_body(tail, w.step, lambda _: w.tail), w.step, lambda _: w.tail)
     _chain_tail(w.lp, tail, w.v, w.tail)
 
@@ -504,6 +525,12 @@ def _split_accumulators(w, vlen):
 def _idempotent_kind(kind):
     """Whether folding a value in twice leaves the result as once: max, min, and, or."""
     return kind in ("and", "or") or kind.startswith(("max", "min"))
+
+
+def _get_start(lp):
+    """The constant the marked loop `lp` starts at."""
+    from mlir.ir import AffineConstantExpr, AffineMapAttr
+    return AffineConstantExpr(AffineMapAttr(lp.attributes["lowerBoundMap"]).value.results[0]).value
 
 
 def _set_bounds(lp, lo, hi, step):

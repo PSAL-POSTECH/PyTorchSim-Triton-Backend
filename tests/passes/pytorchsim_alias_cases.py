@@ -1,4 +1,4 @@
-"""What pytorchsim states about aliasing: a bank view or a pack is the buffer it is made from, so
+"""What pytorchsim states about aliasing: a bank view, a padded view or a pack is the buffer it is made from, so
 affine-scalrep follows a store through one to that buffer and no further, and the passes' view test
 (ir_utils.view_source) names that buffer.  python3 tests/passes/pytorchsim_alias_cases.py"""
 import os
@@ -86,6 +86,14 @@ def a_bank_view_and_a_packed_view_are_views_of_their_source():
     assert got == {"%alloc": None, "%0": "%alloc", "%alloc_0": None, "%1": "%alloc_0"}, got
 
 
+def a_padded_view_is_a_view_of_its_source():
+    """Breaks if a dot that reads one is no reader of the buffer: the buffer's life then ends before the dot."""
+    got = _sources(f'  %a = memref.alloc() : {TILE}\n'
+                   f'  %p = "pytorchsim.padded_view"(%a) <{{starts = array<i64: -1>, strides = array<i64: 1>, '
+                   f'bounds = array<i64: 1, 8>}}> : ({TILE}) -> {TILE}\n')
+    assert got == {"%alloc": None, "%0": "%alloc"}, got
+
+
 def a_view_is_one_in_its_source_space_whatever_op_makes_it():
     """memref.view and a reinterpret_cast of an unranked argument are views; a cast into another
     memory space names another buffer, not a view of this one."""
@@ -102,6 +110,7 @@ CASES = [a_store_through_another_buffers_bank_view_lets_the_load_forward,
          a_store_through_another_buffers_pack_lets_the_load_forward,
          a_store_through_the_same_buffers_bank_view_keeps_the_load,
          a_bank_view_and_a_packed_view_are_views_of_their_source,
+         a_padded_view_is_a_view_of_its_source,
          a_view_is_one_in_its_source_space_whatever_op_makes_it]
 
 

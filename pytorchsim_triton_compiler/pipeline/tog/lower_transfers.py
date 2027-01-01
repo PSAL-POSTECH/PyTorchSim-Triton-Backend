@@ -264,14 +264,11 @@ def _is_kernel_arg(v):
 
 def _build_one_dma(ctx, op, node, bufs, live, gathers=None, positions=None):
     f = _transfer_fields(op)
-    scratchpad_id = bufs.of(dep.buffer_of(f["sram"]))
-    read_bufs = [scratchpad_id] if node.is_write else []
-    write_bufs = [] if node.is_write else [scratchpad_id]
+    ids = bufs.within(dep.buffer_of(f["sram"]), (read_subview(op) or {}).get(0))
+    read_bufs, write_bufs = (ids, []) if node.is_write else ([], ids)
     gather = None
     if f["offset"] is not None:
-        off_id = bufs.of(dep.buffer_of(f["offset"]))
-        if off_id not in read_bufs:
-            read_bufs = read_bufs + [off_id]
+        read_bufs = read_bufs + [b for b in bufs.within(dep.buffer_of(f["offset"])) if b not in read_bufs]
         if op.operation not in (gathers or {}):
             raise RuntimeError(f"a gather states no index snapshot record of its indices: {op}")
         gid, at, rank = gathers[op.operation]

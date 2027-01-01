@@ -388,10 +388,9 @@ def a_copy_out_of_what_a_trip_stored_stays_after_the_store():
 def a_read_of_what_a_trip_stored_stays_after_the_store():
     # Each trip stores a partial into a staging buffer and reads it back to add the next, as a template's
     # epilogue sums the K chunks of two MXUs: the schedule must keep that read after the store.
-    body = """func.func @f() {
+    body = """func.func @f(%d: memref<256xf32>) {
   %m = memref.alloc() : memref<256xf32>
   %s = memref.alloc() : memref<32xf32>
-  %d = memref.alloc() : memref<256xf32>
   affine.for %i = 0 to 256 step 32 {
     %x = affine.vector_load %m[%i] : memref<256xf32>, vector<32xf32>
     "pytorchsim_tpu.eup.push"(%x) : (vector<32xf32>) -> ()

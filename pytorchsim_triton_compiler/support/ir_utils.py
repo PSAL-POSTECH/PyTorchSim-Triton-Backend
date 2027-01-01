@@ -311,7 +311,7 @@ def writes_through_this_operand(o, use):
         return False
     nm = o.name
     i = use.operand_number
-    if nm in ("affine.vector_store", "memref.store", "memref.copy"):
+    if nm in ("affine.vector_store", "vector.store", "memref.store", "memref.copy"):
         return i == 1
     if nm in TRANSFER_OPS:
         into = "sram" if is_load(o) else "dram"
@@ -329,7 +329,7 @@ def writes_through_this_operand(o, use):
         except Exception:
             return True
         return i >= n_in
-    if nm in ("affine.vector_load", "memref.load", "affine.load"):
+    if nm in ("affine.vector_load", "vector.load", "vector.transfer_read", "memref.load", "affine.load"):
         return False
     if nm in ("scf.yield", "scf.condition", "func.return"):
         return False
@@ -349,7 +349,7 @@ def reads_through_this_operand(o, use):
         return use.operand_number == 2
     if nm == "linalg.generic":
         return any(True for _ in o.regions[0].blocks[0].arguments[use.operand_number].uses)
-    return nm not in ("affine.vector_store", "memref.store", "memref.copy", "linalg.transpose",
+    return nm not in ("affine.vector_store", "vector.store", "memref.store", "memref.copy", "linalg.transpose",
                       "linalg.copy", "linalg.fill", "linalg.broadcast", "linalg.map",
                       *TRANSFER_OPS)
 
@@ -511,10 +511,48 @@ def indexing_maps(op):
     return [AffineMapAttr(m).value for m in ArrayAttr(op.attributes["indexing_maps"])]
 
 
+def is_held_row(m):
+    """Whether the map `m` of two dims has the second for its last result and the constant 0 for the others, one at least:
+    a row every lane holds."""
+    from mlir.ir import AffineConstantExpr, AffineDimExpr
+    *others, last = m.results
+    return (m.n_dims == 2 and len(others) > 0 and all(isinstance(e, AffineConstantExpr) for e in others)
+            and isinstance(last, AffineDimExpr) and AffineDimExpr(last).position == 1)
+
+
 def set_indexing_maps(op, maps):
     """Write `maps` (AffineMaps) back as `op`'s indexing_maps."""
     op.attributes["indexing_maps"] = ArrayAttr.get(
         [AffineMapAttr.get(m) for m in maps])
+
+
+def rename_loops(op, place):
+    """Loop k of the linalg op `op`, all its loops parallel, is its loop `place`[k] from here on: in its maps and in
+    what its body reads of the loops' indices."""
+    turned = AffineMap.get_permutation(place)
+    set_indexing_maps(op, [AffineMap.get(m.n_dims, m.n_symbols, [e.compose(turned) for e in m.results])
+                           for m in indexing_maps(op)])
+    for o in walk(op):
+        if o.name == "linalg.index":
+            dim = IntegerAttr(o.attributes["dim"])
+            o.attributes["dim"] = IntegerAttr.get(dim.type, place[dim.value])
+
+
+BRANCH_OPS = ("scf.if", "affine.if", "scf.index_switch")
+"""The ops whose regions are the arms of a branch: control passes one of them, or none."""
+
+
+def within(op, nest):
+    """Whether the op `op` is `nest` or inside it."""
+    while op is not None and op != nest:
+        op = op_of(op).parent
+    return op is not None
+
+
+def next_op(op):
+    """The op after `op` in its block: its block's terminator follows every non-terminator."""
+    ops = [o.operation for o in op.block.operations]
+    return ops[ops.index(op_of(op)) + 1]
 
 
 def defined_outside(v, body):
@@ -634,6 +672,27 @@ def clone_ops(ops, mapping, ip):
                 if v in mapping:
                     x.operands[k] = mapping[v]
         mapping.update(zip(o.results, new.results))
+
+
+def peel_last_iteration(loop):
+    """The last iteration of `loop`, of constant bounds, as ops after it."""
+    trips, block = trip_count(loop), loop.regions[0].blocks[0]
+    if not trips:
+        return
+    lower, _, step = loop_bounds(loop)
+    ops, results = [o.operation for o in block.operations], list(loop.results)
+    following = [o.operation for o in loop.block.operations]
+    ip = InsertionPoint(following[following.index(loop) + 1])
+    uses = [(op_of(u.owner), u.operand_number, k) for k, r in enumerate(results) for u in r.uses]
+    ty = loop.operands[0].type
+    with ip, loop.location:
+        last = arith.ConstantOp(ty, IntegerAttr.get(ty, lower + (trips - 1) * step)).result
+    values = dict(zip(block.arguments, [last, *results]))
+    clone_ops(ops[:-1], values, ip)
+    for owner, n, k in uses:
+        owner.operands[n] = values.get(ops[-1].operands[k], ops[-1].operands[k])
+    with InsertionPoint(loop), loop.location:
+        loop.operands[1] = arith.ConstantOp(ty, IntegerAttr.get(ty, lower + (trips - 1) * step)).result
 
 
 def const_int(v):

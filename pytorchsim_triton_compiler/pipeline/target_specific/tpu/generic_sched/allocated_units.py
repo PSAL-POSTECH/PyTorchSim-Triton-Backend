@@ -8,6 +8,7 @@ import math
 from . import scheduler
 from .encoding import find, values_of
 from .issue_slots import ARITHMETIC
+from .order import cells_of
 
 EVERY_CHAIN = (1 << 32) - 1     # an instruction no unit declares may touch any's state
 UNTIMED = ((), 1, False)        # what a unit in a state that is not known makes of one (OrderRun.h, UnitFacts)
@@ -82,11 +83,12 @@ def facts(blocks, machine):
             continue
         unit = scheduler.UNITS[name]
         room = {r: most[0] if isinstance(most, tuple) else most for r, most in unit["resources"](c, {}).items()}
+        every = dict.fromkeys(cell for of in mine for _, i in of for cell in _cells(unit, i, c))
         for instructions, ways in zip(mine, _entered(unit, mine, [to for _, to in blocks], room, c)):
             walks = [_walk(unit, instructions, held, room, c)[0] for held in ways]
             for (number, i), walked in zip(instructions, zip(*walks)):
                 steps, behind, takes = zip(*walked)
-                out[number] = (_chains(unit, i, steps, chains), sorted(set().union(*behind)),
+                out[number] = (_chains(unit, i, steps, every, chains, c), sorted(set().union(*behind)),
                                sorted(set().union(*takes)), _slots(unit, i),
                                *(_times(unit, i, steps[0], parts, c) if steps[0] else UNTIMED))
     return out
@@ -158,14 +160,16 @@ def _makes_room(pops, amount, most):
     return []
 
 
-def _chains(unit, i, steps, chains):
-    """A bit for each chain that `i` is one of, one a cell of its unit: those its role uses, or all where a Step is not
-    known, or says that what `i` does depends on more than whose data it takes."""
-    if i.role == "pure":
-        return 0
-    cells = unit["cells"] or {i.role: (None,)}
+def _cells(unit, i, c):
+    """The cells of its unit that `i` uses."""
+    return () if i.role == "pure" else cells_of(unit, i, i.role, c)
+
+
+def _chains(unit, i, steps, every, chains, c):
+    """A bit for each chain that `i` is one of, one a cell of its unit: those it uses, or `every` one the function uses
+    where a Step is not known, or says that what `i` does depends on more than whose data it takes."""
     own = all(step and not step.get("limit") and step.get("bind") is None for step in steps)
-    mine = cells[i.role] if own else dict.fromkeys(cell for of in cells.values() for cell in of)
+    mine = _cells(unit, i, c) if own or i.role == "pure" else every
     return sum(1 << chains.setdefault((i.unit, cell), len(chains)) for cell in mine)
 
 
@@ -174,7 +178,9 @@ def _times(unit, i, step, parts, c):
     rates = unit["rates"](c) if unit["rates"] else {}
     starts = unit["starts"](i, i.role, c) if unit["starts"] else {}
     used = {rate: amount / rates[rate] for rate, amount in step.get("use", {}).items()}
-    taken = {("port", step.get("port")): (step.get("interval", 0), step.get("ahead", 0)),
+    ports = step.get("port")
+    taken = {**{("port", p): (step.get("interval", 0), step.get("ahead", 0))
+                for p in (sorted(ports) if isinstance(ports, frozenset) else (ports,))},
              **{("rate", rate): (cycles, 0) for rate, cycles in used.items()},
              **{("start", part): held for part, held in starts.items()}}
     holds = [(parts.setdefault((i.unit, *part), len(parts)), float(cycles), ahead)

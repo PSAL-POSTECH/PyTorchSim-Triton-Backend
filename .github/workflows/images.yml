@@ -441,6 +441,7 @@ jobs:
           if [ "$QUICK" = true ]; then args+=(--note 'A quick run: the workloads of validation/quick.txt; the daily run of main and the label `ci:full` time them all.')
           elif [ "$PARTIAL" = true ]; then args+=(--note "A partial run (\`ci:<suite>\` labels): only $SUITES."); fi
           { python3 validation/error_targets.py "${suites[@]}" "${args[@]}" --json error-targets.json --label "$LABEL"
+            for s in $SUITES; do [ ! -f "$s-validation/blocks.md" ] || cat "$s-validation/blocks.md"; done
             printf '\n%s\n' "Per-suite reports: \`report.html\` in [this run's artifacts]($RUN_URL#artifacts)."
           } > error-targets.md
           export PREV_SHA=$(cat baseline/commit 2>/dev/null)

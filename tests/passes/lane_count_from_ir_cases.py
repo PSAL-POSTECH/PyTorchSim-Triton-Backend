@@ -36,7 +36,7 @@ def _transform(attrs, body=""):
         with open(os.path.join(d, "1-frontend.mlir"), "w") as f:
             f.write("module attributes {%s} {\n  func.func @k(%s) {\n%s    return\n  }\n}\n"
                     % (attrs, _GRID, body))
-        ctx = types.SimpleNamespace(workdir=d, path=lambda n: os.path.join(d, n), lmul=1,
+        ctx = types.SimpleNamespace(workdir=d, path=lambda n: os.path.join(d, n), lmul=1, subtarget=machine.subtarget(),
                                     spec=types.SimpleNamespace(args=[], grid=(1, 1, 1), grid_rule=True, extra=()),
                                     log=lambda *_: None)
         try:

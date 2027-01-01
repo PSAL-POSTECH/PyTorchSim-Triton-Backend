@@ -47,7 +47,7 @@ def _delinearized_contiguous_ranges(cut, shape, stride):
 def _split_delinearized(tx, dims):
     """One transfer per combination of the delinearized axes' contiguous ranges, each moving that subview of the
     tile; a static bounds on a delinearized axis narrows every subview to it, and an MVIN
-    fills what it leaves (_pad_chunks)."""
+    fills what it leaves (_pad_chunks). An MVIN's are each waited for alone."""
     from mlir.ir import InsertionPoint
     if tx.subtile is not None:
         raise NotImplementedError(
@@ -59,7 +59,7 @@ def _split_delinearized(tx, dims):
     load = is_load(tx.op)
     whole = math.prod(n if load or d not in bounds else bounds[d][1] - bounds[d][0]
                       for d, n in enumerate(moved_shape(tx.op)))
-    moved = 0
+    chunks = []
     with InsertionPoint(tx.op):
         for combo in itertools.product(*ranges):
             subview = {d: _meet((start, start + count), bounds.get(d))
@@ -69,15 +69,18 @@ def _split_delinearized(tx, dims):
             origin = sum(delta for _, _, delta in combo) + sum(
                 lo * tx.dram_strides[d] for d, (lo, _) in subview.items())
             dram_offset = _plus(tx.dram_offset, origin) if origin else tx.dram_offset
-            moved += _chunk_of(tx, subview, dram_offset, set(bounds))
+            chunks.append(_chunk_of(tx, subview, dram_offset, set(bounds)))
         if load:
             for subview, d in _pad_chunks(bounds, tx.tile_shape):
-                moved += _chunk_of(tx, subview, tx.dram_offset, set(bounds) - {d})
+                chunks.append(_chunk_of(tx, subview, tx.dram_offset, set(bounds) - {d}))
+    moved = sum(math.prod(moved_shape(o)) for o in chunks)
     if moved != whole:
         raise NotImplementedError(
             f"the pieces of this cut move {moved} elements and the transfer {whole}, so the "
             f"wait on its semaphore would count neither: {tx.op}")
     tx.op.erase()
+    if load:
+        place_waits.wait_for_each(chunks, whole)
 
 
 def _static_bounds(tx):
@@ -116,7 +119,7 @@ def _pad_chunks(bounds, shape):
 
 def _chunk_of(tx, subview, dram_offset, unclamp):
     """One chunk of `tx` at the insertion point moving `subview` from `dram_offset`, without the bounds
-    of `unclamp`; the elements it moves."""
+    of `unclamp`."""
     from mlir.ir import ArrayAttr, DenseI64ArrayAttr, IntegerAttr, IntegerType
     chunk = tx.op.clone()
     del chunk.attributes["delinearize"]
@@ -135,7 +138,7 @@ def _chunk_of(tx, subview, dram_offset, unclamp):
             **({} if kept else {"pad": None})})
         chunk.erase()
         chunk = new
-    return math.prod(moved_shape(chunk))
+    return chunk
 
 
 def _plus(index, c):

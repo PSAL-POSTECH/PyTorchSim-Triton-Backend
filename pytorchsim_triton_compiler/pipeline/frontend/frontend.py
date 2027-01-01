@@ -145,10 +145,13 @@ def emit_ttir(spec):
 
 
 def anchor_options():
-    """The anchor's target option: the target's dialect, by which the plugin finds the reduces the target
-    lane-reduces (dialect/src/targets.cmake FOLDS); built here and handed to the worker."""
+    """The anchor's target options: the target's dialect, by which the plugin finds the reduces the target
+    lane-reduces (dialect/src/targets.cmake FOLDS), and its matrix unit's columns; built here and handed to the worker."""
+    from ...contract import machine
+    from ...contract.target import MXU_REGISTERS_KEY
     from ..target_specific import accelerator_dialect
-    return "target=%s" % accelerator_dialect()
+    t = machine.subtarget()
+    return "target=%s array-columns=%d" % (accelerator_dialect(), t.vector_lanes * int(t.cp.get(MXU_REGISTERS_KEY, 1)))
 
 
 def _convert(pm, passes, lanes, **_):

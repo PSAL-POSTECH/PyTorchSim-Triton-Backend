@@ -61,7 +61,7 @@ struct Block {
   std::vector<nb::object> resources, pools; // their Python names
 
   explicit Block(nb::dict model) {
-    Numbers units, rates, cells, resourceOf, kindOf, poolOf, configurations, classes;
+    Numbers units, servers, rates, cells, resourceOf, kindOf, poolOf, configurations, classes;
     auto field = [&](const char *name) { return nb::cast<nb::list>(model[name]); };
     nb::dict held = nb::cast<nb::dict>(model["held0"]), budget = nb::cast<nb::dict>(model["budget"]);
     nb::object onDemand = nb::cast<nb::object>(model["on_demand"]);
@@ -82,9 +82,9 @@ struct Block {
              preds = field("preds"), reads = field("reads"), completes = field("completes"), noinst = field("noinst"),
              settles = field("settles"), life = field("life"), cls = field("cls"),
              mops = field("mops"), lat = field("lat"), role = field("role"), cell = field("cells"),
-             async = field("asyn"), asyncLat = field("async_lat"), pushDelay = field("push_delay"),
-             holds = field("holds"), room = field("room"), ahead = field("ahead"), producer = field("producer"),
-             amt = field("amt"), regs = field("regs"),
+              async = field("asyn"), asyncLoad = field("asyn_load"), asyncLat = field("async_lat"), served = field("served"), pushDelay = field("push_delay"),
+              holds = field("holds"), room = field("room"), ahead = field("ahead"), queue = field("queue"), producers = field("producers"),
+              amt = field("amt"), regs = field("regs"),
              escapes = field("escapes"), vt = field("vt"), load = field("load"), store = field("store"),
              mask = field("mask"), vector = field("vector"), result = field("result"), assoc = field("assoc");
     int n = whole(model["n"]);
@@ -95,7 +95,7 @@ struct Block {
                                        {"access", OpKind::Access},
                                        {"unit", OpKind::Unit},
                                        {"unknown", OpKind::Unknown}});
-      nb::handle c = cls[i], r = role[i], l = life[i], p = producer[i], v = vt[i], a = assoc[i];
+      nb::handle c = cls[i], r = role[i], l = life[i], v = vt[i], a = assoc[i];
       o.cls = c.is_none() ? OpClass::None
                           : named<OpClass>(c, {{"valu", OpClass::Valu},
                                                {"op", OpClass::Op},
@@ -115,6 +115,7 @@ struct Block {
       o.settles = truth(settles[i]);
       o.noinst = truth(noinst[i]);
       o.async = truth(async[i]);
+      o.asyncLoad = truth(asyncLoad[i]);
       o.escapes = truth(escapes[i]);
       o.load = truth(load[i]);
       o.store = truth(store[i]);
@@ -124,9 +125,12 @@ struct Block {
       o.microOps = whole(mops[i]);
       o.latency = whole(lat[i]);
       o.asyncLatency = whole(asyncLat[i]);
+      if (nb::handle s = served[i]; !s.is_none()) {
+        o.server = servers(s[0]);
+        o.served = real(s[1]);
+      }
       o.pushDelay = whole(pushDelay[i]);
       o.ahead = whole(ahead[i]);
-      o.producer = p.is_none() ? -1 : whole(p);
       o.registers = whole(regs[i]);
       o.accumulates = a.is_none() ? -1 : classes(a);
       o.configuration = -1;
@@ -138,6 +142,7 @@ struct Block {
       o.preds = ints(preds[i]);
       o.reads = ints(reads[i]);
       o.completes = ints(completes[i]);
+      o.producers = ints(producers[i]);
       for (nb::handle key : nb::object(cell[i]))
         o.cells.push_back(cells(nb::tuple(key)));
       for (nb::handle h : nb::object(holds[i]))
@@ -145,6 +150,8 @@ struct Block {
           o.holds.push_back({rates(h[0]), real(h[1]), most});
       for (nb::handle h : nb::object(room[i]))
         o.room.push_back({rates(h[0]), real(h[1])});
+      if (nb::handle q = queue[i]; !q.is_none())
+        o.queue = rates(q);
       for (nb::handle change : nb::object(amt[i])) {
         nb::tuple key = nb::make_tuple(change[0], change[1]);
         int at = resourceOf(key);
@@ -164,6 +171,7 @@ struct Block {
     m.storeBuffer = wholeOr0(model["store_buffer"]);
     m.vsetCycles = model["vset_cycles"].is_none() ? 1 : whole(model["vset_cycles"]);
     m.registers = whole(model["registers"]);
+    m.widestGroup = whole(model["widest_group"]);
     if (nb::object ports = model["ports"]; !ports.is_none())
       m.ports = {whole(ports[0]), whole(ports[1]), whole(ports[2])};
     for (auto [name, size] : nb::cast<nb::dict>(model["pools"])) {

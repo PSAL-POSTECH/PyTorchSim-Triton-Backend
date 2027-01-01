@@ -3,9 +3,11 @@
 each column's lane reduce. The tiles take the machine's first two XLUs in turn, as the v6e's folds do."""
 
 from .pytorchsim_tpu import XluPopOp, XluPushReduceOp
-from ....support.bank_layout import DISTRIBUTED_REDUCTION_OP, bank_view, get_rows_per_lane, reduction_by, view_lanes
+from ....support.bank_layout import (
+    DISTRIBUTED_REDUCTION_OP, REDUCTION_ALONE, bank_view, get_rows_per_lane, reduction_by, view_lanes)
 from ....support.ir_utils import const_index, transfer_read, transfer_write, walk_ops, zero_of
 from ....support.vcix import bitcast, i64 as a64
+from .generic_sched.units.xlu import FOLD_UNITS
 from .units import lane_number
 from .xlu import (
     OUTPUT_KEY, UNITS_KEY, XLU_FOLDS, XLU_FOLDS_DROPPING_NAN, build_tiles, output_entries, refuse, row_at, tile_row,
@@ -15,9 +17,6 @@ import mlir.ir as ir  # noqa: E402
 from ....support.passes import pass_name  # noqa: E402
 
 NAME = pass_name(__name__)
-
-# A fold names xlu0 or xlu1 (examples/tpu/xlu.hpp), so the reduces take at most two of the machine's XLUs.
-FOLD_UNITS = 2
 
 FORBIDS = (DISTRIBUTED_REDUCTION_OP,)
 
@@ -95,10 +94,11 @@ def _xlu_lane_reduce(move, lanes, vlen, cap, units, first):
                 taken = [XluPopOp(words, rvl, "reduce", unit=(first + unit) % units or None).result
                          for _, unit in tiles]
                 for (i, _), got in zip(tiles, taken):
-                    at = bank_row(i)
-                    there = transfer_read(ty, dst_bank, at, pad, True)
-                    combined = ir.Operation.create(by, results=[ty], operands=[bitcast(got, ty), there]).results[0]
-                    transfer_write(combined, dst_bank, at, True)
+                    at, got = bank_row(i), bitcast(got, ty)
+                    if REDUCTION_ALONE not in move.attributes:
+                        there = transfer_read(ty, dst_bank, at, pad, True)
+                        got = ir.Operation.create(by, results=[ty], operands=[got, there]).results[0]
+                    transfer_write(got, dst_bank, at, True)
             build_tiles(len(starts), units, cap // step, push, pop)
     move.erase()
     return True

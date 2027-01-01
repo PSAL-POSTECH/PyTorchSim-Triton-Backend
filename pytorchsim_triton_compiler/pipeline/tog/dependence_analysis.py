@@ -1,9 +1,10 @@
 """dependence_analysis.py -- the buffers each TOG node reads and writes."""
 from ...dialect import pytorchsim
-from ...dialect.pytorchsim import RECORD_ACCESS, RECORD_TRANSFER, is_load
-from ...support.bank_layout import in_scratchpad, is_a_scratchpad_buffer
-from ...support.carried_buffers import FOR_LOOPS, get_carried, permutes
-from ...support.ir_utils import is_memref
+from ...dialect.pytorchsim import RECORD_ACCESS, RECORD_TRANSFER, is_load, ops_named
+from ...support.bank_layout import USED_LANES, in_scratchpad, is_a_scratchpad_buffer
+from ...support.carried_buffers import FOR_LOOPS, get_carried, get_inits, permutes
+from ...support.descriptor import read_subview
+from ...support.ir_utils import attr_i64_array, is_memref
 from .tog_builder import ir
 
 
@@ -118,16 +119,34 @@ def _walk_compute_ops(cn):
                     stack.extend(block.operations)
 
 
+def lane_parts(block):
+    """{buffer: the lanes (first, past the last) of each load} of the tiles that the transfers of `block` load by lanes
+    alone, each some of them: tiles of one lane round, of which an element of axis 0 is one lane's. One that a loop
+    hands on goes by its loop's names (ts.ATTR_CARRIED_BUFS): it is left out."""
+    from ...contract.machine import VECTORLANE_SIZE
+    parts = {}
+    for op in ops_named(block.owner, RECORD_TRANSFER):
+        if is_load(op):
+            tile, lanes = op.operation.opview.sram, (read_subview(op) or {}).get(0)
+            one_round = tile.type.rank and tile.type.shape[0] <= VECTORLANE_SIZE
+            parts.setdefault(buffer_of(tile), set()).add(lanes if one_round else None)
+    handed_on = {buffer_of(v) for loop in ops_named(block.owner, *FOR_LOOPS) for v in get_inits(loop) if is_memref(v)}
+    return {b: sorted(of) for b, of in parts.items() if len(of) > 1 and None not in of and b not in handed_on
+            and all(a[1] <= c[0] for a, c in zip(sorted(of), sorted(of)[1:]))}
+
+
 def _rw_buffers_of_compute(cn):
+    """({buffer it reads: the lanes it uses what it reads in, None: all}, the buffers it writes)."""
     reads, writes, named = {}, {}, {}
     def of(v):
         if v not in named:
             named[v] = buffer_of(v)
         return named[v]
-    def rd(v):
+    def rd(v, lanes=None):
         b = of(v)
         if b is not None:
-            reads.setdefault(b)
+            has = reads.setdefault(b, lanes)
+            reads[b] = has and lanes and (min(has[0], lanes[0]), max(has[1], lanes[1]))
     def wr(v):
         b = of(v)
         if b is not None:
@@ -138,8 +157,9 @@ def _rw_buffers_of_compute(cn):
         mrefs = [v for v in op.operands if is_memref(v)]
         name = op.name
         if name in _LOAD_OPS:
+            lanes = attr_i64_array(op.operation, USED_LANES, None)
             for v in mrefs:
-                rd(v)
+                rd(v, lanes and tuple(lanes))
         elif name in _STORE_OPS:
             for v in mrefs:
                 wr(v)
@@ -171,7 +191,7 @@ def _rw_buffers_of_compute(cn):
             raise RuntimeError(
                 f"dep_analysis: unclassified memref op '{name}' in a compute node -- "
                 f"it touches an SRAM buffer; classify it in _LOAD_OPS/_STORE_OPS")
-    return list(reads), list(writes)
+    return reads, list(writes)
 
 
 def compute_buffers(cn):

@@ -96,7 +96,8 @@ def PyTorchSim_ConvertLayoutOp : PyTorchSim_Op<"convert_layout", [DestinationSty
   let description = [{
     What moves, never how, in LOGICAL axes (`*_perm`: the logical axis of each stored
     axis). A window of `src` (`static_*`), or of `dst` with `into_window`; `added_dims`
-    broadcasts; neither: the same elements in row-major logical order.
+    broadcasts; neither: the same elements in row-major logical order. With `lane_shift`
+    lane j of `src` is the machine's lane j + lane_shift, around.
   }];
   let arguments = (ins AnyType:$src, AnyType:$dst,
                        DenseI64ArrayAttr:$src_perm, DenseI64ArrayAttr:$dst_perm,
@@ -104,7 +105,8 @@ def PyTorchSim_ConvertLayoutOp : PyTorchSim_Op<"convert_layout", [DestinationSty
                        OptionalAttr<DenseI64ArrayAttr>:$static_sizes,
                        OptionalAttr<DenseI64ArrayAttr>:$static_strides,
                        UnitAttr:$into_window,
-                       OptionalAttr<DenseI64ArrayAttr>:$added_dims);
+                       OptionalAttr<DenseI64ArrayAttr>:$added_dims,
+                       OptionalAttr<I64Attr>:$lane_shift);
   let results = (outs Optional<AnyType>:$converted);
   let extraClassDeclaration = [{
     ::mlir::MutableOperandRange getDpsInitsMutable() {
@@ -118,6 +120,22 @@ def PyTorchSim_BankViewOp : PyTorchSim_Op<"bank_view",
   let summary = "A buffer seen with the strides one lane's bank of the scratchpad really has.";
   let arguments = (ins AnyMemRef:$source);
   let results = (outs AnyMemRef:$view);
+}
+
+def PyTorchSim_PaddedViewOp : PyTorchSim_Op<"padded_view",
+    [Pure, DeclareOpInterfaceMethods<ViewLikeOpInterface>]> {
+  let summary = "Rows of buffers seen as a tile with zeros outside their bounds, which no buffer holds.";
+  let description = [{
+    The view's lanes are its `sources`' in turn, an equal share each. Element (l, i, j, ..) of `view` is element
+    (l, start + i * s + j * t + ..) of the source lane l is of, by that source's of `starts` and the `strides` s, t, ..
+    of the axes past the lanes', where each of those axes is within that source's `bounds` (low, high of each in turn,
+    source after source), and zero elsewhere. A start may lie before its source's first row; no row within the bounds
+    does. A dot reads it as its inputs, each row from where the source has it.
+  }];
+  let arguments = (ins Variadic<AnyMemRef>:$sources, DenseI64ArrayAttr:$starts, DenseI64ArrayAttr:$strides,
+                       DenseI64ArrayAttr:$bounds);
+  let results = (outs AnyMemRef:$view);
+  let hasVerifier = 1;
 }
 
 def PyTorchSim_LaneIdOp : PyTorchSim_Op<"lane_id", [Pure]> {

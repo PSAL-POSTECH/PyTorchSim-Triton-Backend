@@ -29,8 +29,8 @@ def xlu_fold_type():
 QUEUE_KEY = "tpu_xlu_input_entries"
 
 # The slots of the unit's output queue. A tile's result (examples/tpu/xlu.hpp slots()) is a slot an element pushed
-# for a move or a fold, a slot a lane for an exchange; one larger than the queue faults, so the lowerings cut a
-# move's or a fold's pushes into tiles of at most this many elements.
+# for a move or a fold, a slot a lane for an exchange; one larger than the queue faults, so the lowerings have at
+# most this many elements of a move or a fold pushed and not popped.
 OUTPUT_KEY = "tpu_xlu_output_entries"
 
 # The XLUs the machine has, which a push and a pop name.
@@ -216,6 +216,20 @@ def round_rows(r):
     return (r[1], r[2]) if r[0] == MAPPED else (r[0], r[3])
 
 
+def in_words(rounds, each):
+    """A permute's `rounds` as rounds of the 32-bit words `each` elements make, a word's elements next to each other in a
+    lane: None where some word's do not cross together, from one word of a lane to one of a lane."""
+    of = {}
+    for r in rounds:
+        at, to = round_rows(r)
+        lanes = (r[3:],) if r[0] == MAPPED else (r[1:3], r[4:])
+        of.setdefault((to // each, at // each, r[0] == MAPPED, lanes), []).append((at % each, to % each))
+    if any(sorted(got) != [(k, k) for k in range(each)] for got in of.values()):
+        return None
+    return [(MAPPED, at, to) + lanes[0] if mapped else (at,) + lanes[0] + (to,) + lanes[1]
+            for to, at, mapped, lanes in of]
+
+
 def lane_runs(src_of):
     """The runs of lanes `(lo, hi, step, mul, add, div)` a MAPPED round's lanes fall into, each lane
     `l` reading lane `(l * mul + add) / div`."""
@@ -307,10 +321,10 @@ def permute_groups(rounds):
     return out
 
 
-def permute_runs(rounds, row, per_reg, lane_reg=None):
+def permute_runs(rounds, row, per_reg):
     """Each run a permute's rounds emit: (its pattern (mul, add, lo, hi, div, every), or (MAPPED, the
-    source lane of each lane), the run (s0, ss, d0, ds, n), its rows a push, whether it writes only
-    some of the `row` lanes). Such a round's lane numbers are i64, so its push spans `lane_reg`."""
+    source lane of each lane), the run (s0, ss, d0, ds, n), its rows a push, a register's `per_reg` at
+    most, whether it writes only some of the `row` lanes)."""
     out = []
     for group in permute_groups(rounds):
         if group[0] == MAPPED:
@@ -320,9 +334,8 @@ def permute_runs(rounds, row, per_reg, lane_reg=None):
             pattern, runs = group[:6], group[6]
             _, _, lo, hi, _, every = pattern
             part = bool(lo) or hi != row or every != 1
-        cap = min(per_reg, lane_reg) if part and lane_reg else per_reg
         for s0, ss, d0, ds, n in runs:
-            w = min(rows_per_vector(ss, n, cap), rows_per_vector(ds, n, cap))
+            w = min(rows_per_vector(ss, n, per_reg), rows_per_vector(ds, n, per_reg))
             out.append((pattern, (s0, ss, d0, ds, n), w, part))
     return out
 
@@ -445,6 +458,18 @@ def build_row_loop(n, body):
 def crossing_bits(elt):
     """The bits one crossing of an element of type `elt` carries."""
     return crossing_width(elem_bits(elt))
+
+
+def permute_rate(subtarget, elt):
+    """(the cycles a permute takes through the move stages, the `elt`s of every lane it moves a cycle) as the machine
+    states them: tpu_xlu_move_latency_cycles, else tpu_xlu_fold_latency_cycles, as the unit reads them, and
+    tpu_xlu_bytes_per_cycle over an element of every lane, the element the crossing a push carries (one a cycle
+    unsaid). None where it states no latency."""
+    if "tpu_xlu_fold_latency_cycles" not in subtarget.cp:
+        return None
+    latency = int(subtarget.cp.get("tpu_xlu_move_latency_cycles", subtarget.cp["tpu_xlu_fold_latency_cycles"]))
+    per_bytes = int(subtarget.cp.get("tpu_xlu_bytes_per_cycle", 0))
+    return latency, max(1, per_bytes // (subtarget.vector_lanes * crossing_bits(elt) // 8)) if per_bytes else 1
 
 
 def register_bits(elt):

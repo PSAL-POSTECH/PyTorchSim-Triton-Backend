@@ -1,10 +1,13 @@
 """pytorchsim-lower-distributed-reduction: pytorchsim.distributed_reduction as loops over the tiles (src folded over its
-rows in order by `by`, a vector of its innermost axis at a time, combined with dst, the answer written to dst once)."""
+rows in order by `by`, a vector of its innermost axis at a time, combined with dst unless REDUCTION_ALONE, the answer
+written to dst once)."""
+import math
+
 from mlir.dialects import arith, memref
 from mlir.ir import InsertionPoint, MemRefType, Operation, VectorType
 
 from ....support.passes import pass_name
-from ....support.bank_layout import reduction_by
+from ....support.bank_layout import REDUCTION_ALONE, reduction_by
 from ....support.ir_utils import strides_and_offset, walk
 from . import tiles as tl
 
@@ -12,11 +15,23 @@ NAME = pass_name(__name__)
 DISTRIBUTED = "pytorchsim.distributed_reduction"
 MARKERS = (DISTRIBUTED,)
 
+# The folds that drop NaN: a column of nothing else folds to what they start from, as across the lanes.
+_STARTS = {"arith.maxnumf": -math.inf, "arith.minnumf": math.inf}
+
 
 def _unit(mem):
     """Whether a step along the innermost axis of `mem` moves by one element."""
     so = strides_and_offset(mem.type)
     return so is not None and so[0][-1] == 1
+
+
+def _constant(ty, value):
+    """The float `value`, or a vector of it, as `ty`."""
+    from mlir.ir import DenseElementsAttr, FloatAttr
+    if not isinstance(ty, VectorType):
+        return arith.ConstantOp(ty, value).result
+    one = FloatAttr.get(VectorType(ty).element_type, value)
+    return arith.ConstantOp(ty, DenseElementsAttr.get_splat(ty, one)).result
 
 
 def _distributed_reduction(op, width):
@@ -51,7 +66,12 @@ def _distributed_reduction(op, width):
                 return [tl.by(by, carried[0], load(src, at))]
             (folded,) = tl.loops([rows - 1], fold, [first]) if rows > 1 else [first]
             at = ([tl.cst(0)] + didx) if ds else []
-            new = tl.by(by, folded, load(dst, at))
+            if REDUCTION_ALONE not in op.attributes:
+                new = tl.by(by, folded, load(dst, at))
+            elif by in _STARTS:
+                new = tl.by(by, folded, _constant(folded.type, _STARTS[by]))
+            else:
+                new = folded
             if vec:
                 Operation.create("vector.store", results=[], operands=[new, dst] + at)
             else:

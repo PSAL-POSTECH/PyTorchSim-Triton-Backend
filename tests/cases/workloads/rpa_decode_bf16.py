@@ -73,6 +73,7 @@ def kernel():
         rd, rg = tl.arange(0, D), tl.arange(0, G)
         NP: tl.constexpr = HKV // 2
         NI: tl.constexpr = PPS * PS // BKV * NP
+        pos = tl.load(lens_ptr + b) - 1  # first: the first block computed needs it
         qs, kns, vns = (), (), ()
         for h in tl.static_range(HKV):
             qs = qs + (tl.load(q_ptr + ((b * HKV + h) * G + rg[:, None]) * D + rd[None, :]),)
@@ -81,7 +82,6 @@ def kernel():
         ahead = ()
         for k in tl.static_range(AHEAD + 1):
             ahead = ahead + (pair_kv(c_ptr, pages_ptr, b, k, HKV, D, PS, PPS, BKV),)
-        pos = tl.load(lens_ptr + b) - 1
         slot = tl.load(pages_ptr + b * PPS + pos // PS) * PS + pos % PS
         ls, ms, accs = (), (), ()
         for h in tl.static_range(HKV):

@@ -14,12 +14,13 @@ from ....contract import machine
 from ....dialect import pytorchsim
 from ....support.bank_layout import allocate_in, is_a_scratchpad_alloc
 from ....support.descriptor import read_subview
-from ....support.ir_utils import elem_bytes, get_op_in_block, is_memref, loop_bounds, name_of, op_of
-from ....support.ir_utils import reads_through_this_operand, trip_count, walk, writes_through_this_operand
+from ....support.ir_utils import (
+    BRANCH_OPS, const_int, elem_bytes, get_op_in_block, is_memref, loop_bounds, name_of, op_of, producer,
+    reads_through_this_operand, strides_and_offset, trip_count, walk, within, writes_through_this_operand)
 from ...common.verify_scratchpad_containment import Ranges, get_span
 
 _LOOP_OPS = ("scf.for", "affine.for", "scf.while")
-_BRANCH_OPS = ("scf.if", "scf.index_switch")
+_WINDOW = "memref.reinterpret_cast"
 
 _Use = namedtuple("_Use", "at op buffer reads writes")    # an op's place in program order, and what it does to a buffer
 
@@ -28,8 +29,7 @@ def run(module, **_):
     """Each transfer's semaphore, and its wait where the tile is first needed, or before the function returns where
     nothing needs it, naming the buffers the transfer touches; one allocated in a block the wait stands outside of is
     allocated in the wait's, as the transfer is in flight past the end of its own."""
-    from mlir.dialects import arith
-    from mlir.ir import IndexType, InsertionPoint, IntegerAttr
+    from mlir.ir import InsertionPoint
     uses, transfers, anchors, carried = _get_needs(module)
     if _start_in_order_of_need(transfers, [c or a for a, c in zip(anchors, carried)], uses.order):
         uses, transfers, anchors, carried = _get_needs(module)
@@ -39,16 +39,11 @@ def run(module, **_):
         slots.append(per_func.get(key, 0))
         per_func[key] = slots[-1] + 1
 
-    def index(n):
-        with InsertionPoint.at_block_begin(entry):
-            return arith.ConstantOp(IndexType.get(), IntegerAttr.get(IndexType.get(), n)).result
-
     anchors = _join_whole_loads(transfers, [None if c else a for a, c in zip(anchors, carried)], uses.order)
     anchors = [c or a for a, c in zip(anchors, carried)]
     for (at, op), slot, anchor in zip(transfers, slots, anchors):
         tx = op.operation.opview
-        entry = _get_func(op).regions[0].blocks[0]
-        slot_v = index(slot)
+        slot_v = _build_index(_get_func(op), slot)
         op.operands[pytorchsim.operand_number(op, "semaphore")] = slot_v
         moved = math.prod(pytorchsim.moved_shape(tx))
         anchor = anchor or _get_body_end(_get_func(op), op)
@@ -59,11 +54,38 @@ def run(module, **_):
         for where, trips in waits:
             if trips:
                 for buffer in pytorchsim.transfer_buffers(tx):
-                    if is_a_scratchpad_alloc(buffer) and not _is_inside(where, op_of(buffer.owner).parent):
+                    if is_a_scratchpad_alloc(buffer) and not within(where, op_of(buffer.owner).parent):
                         allocate_in(buffer, op_of(where).block)
-                num = index(moved * trips)
+                num = _build_index(_get_func(op), moved * trips)
                 with InsertionPoint(where):
                     pytorchsim.WaitOp(slot_v, num, pytorchsim.transfer_buffers(tx))
+
+
+def wait_for_each(chunks, whole):
+    """The transfers `chunks` of one load, of `whole` elements, each on a semaphore of its own, and in the place of a wait
+    for the load one for each: what reads the lanes that one of them moves needs no other."""
+    from mlir.ir import InsertionPoint
+    func, slot = _get_func(chunks[0]), const_int(chunks[0].opview.semaphore)
+    ops = [o for o in walk(func) if name_of(o) in (pytorchsim.TransferOp.OPERATION_NAME, pytorchsim.WaitOp.OPERATION_NAME)]
+    number = 1 + max(const_int(o.opview.semaphore) for o in ops)
+    for k, chunk in enumerate(chunks[1:]):
+        chunk.operands[pytorchsim.operand_number(chunk, "semaphore")] = _build_index(func, number + k)
+    for wait in ops:
+        if name_of(wait) != pytorchsim.WaitOp.OPERATION_NAME or const_int(wait.opview.semaphore) != slot:
+            continue
+        trips = const_int(wait.opview.amount) // whole
+        for chunk in chunks:
+            amount = _build_index(func, trips * math.prod(pytorchsim.moved_shape(chunk)))
+            with InsertionPoint(wait):
+                pytorchsim.WaitOp(chunk.opview.semaphore, amount, list(wait.opview.in_flight_buffers))
+        wait.erase()
+
+
+def _build_index(func, n):
+    from mlir.dialects import arith
+    from mlir.ir import IndexType, InsertionPoint, IntegerAttr
+    with InsertionPoint.at_block_begin(func.regions[0].blocks[0]):
+        return arith.ConstantOp(IndexType.get(), IntegerAttr.get(IndexType.get(), n)).result
 
 
 def _get_needs(module):
@@ -160,14 +182,44 @@ class _Uses:
                                   self._get_span(use.op, use.buffer, loop, (at + step, last)))
                        for at in range(first, last, step))
 
+    def lie_side_by_side(self, load, other):
+        """Whether two loads fill windows of one buffer with no column of its rows in common, whatever trips of the
+        loops around them they are in; from its first byte to its last, one may hold the other's."""
+        (steps, columns), (other_steps, other_columns) = self._get_columns(load), self._get_columns(other)
+        return steps == other_steps and _lie_apart(columns, other_columns)
+
+    def _get_columns(self, load):
+        """((the strides of the window `load` fills, its elements' width), [lo, hi) of its columns in a row, what a lane
+        holds of one round of the lanes); None for the latter where it may start in two rows or runs into the next."""
+        from mlir.ir import MemRefType, ShapedType
+        tile, at = load.operation.opview.sram, load.operation.opview.sram_offset
+        strides, start = strides_and_offset(tile) or ([], None)
+        steps, made = (strides, elem_bytes(MemRefType(tile.type).element_type)), producer(tile)
+        if not strides or strides[0] != max(strides) or const_int(at) != 0:
+            return steps, None
+        starts = (start, start)
+        if start == ShapedType.get_dynamic_stride_or_offset():
+            starts = self._get_ranges(_get_func(load)).of(made.operands[1]) if name_of(made) == _WINDOW else None
+        if starts is None or starts[0] // strides[0] != starts[1] // strides[0]:
+            return steps, None
+        first, last = (x % strides[0] for x in starts)
+        end = last + sum((n - 1) * s for n, s in zip(MemRefType(tile.type).shape[1:], strides[1:])) + 1
+        return steps, (first, end) if end <= strides[0] else None
+
+    def _get_ranges(self, func, loop=None, counter=None):
+        """What the indices of `func` can be, with the counter of `loop` in the range `counter`."""
+        key = (func, loop, counter)
+        if key not in self.ranges:
+            self.ranges[key] = Ranges(func, {loop: counter})
+        return self.ranges[key]
+
     def _get_span(self, op, buffer, loop=None, counter=None):
         """get_span of `op` in `buffer`, with the counter of `loop` in the range `counter`."""
-        key = (_get_func(op), loop, counter)
-        if key not in self.ranges:
-            self.ranges[key] = Ranges(key[0], {loop: counter})
-        if (op, buffer, key) not in self.spans:
-            self.spans[op, buffer, key] = get_span(op, buffer, self.ranges[key], machine.VECTORLANE_SIZE)
-        return self.spans[op, buffer, key]
+        key = (op, buffer, loop, counter)
+        if key not in self.spans:
+            known = self._get_ranges(_get_func(op), loop, counter)
+            self.spans[key] = get_span(op, buffer, known, machine.VECTORLANE_SIZE)
+        return self.spans[key]
 
 
 def _lie_apart(a, b):
@@ -192,13 +244,13 @@ def _get_conflicts(op, uses):
 
 def _fill_apart(load, use, uses):
     """Whether `use` is a load too, of a part of `load`'s buffer that shares no element with `load`'s: another piece
-    of its tile (their subviews) or other bytes of the buffer."""
+    of its tile (their subviews), other bytes of the buffer or other columns of its rows."""
     if name_of(use.op) != pytorchsim.TransferOp.OPERATION_NAME or not pytorchsim.is_load(use.op):
         return False
     a, b = read_subview(load.operation) or {}, read_subview(use.op) or {}
     pieces = load.operation.opview.sram == use.op.opview.sram and any(
         a[d][1] <= b[d][0] or b[d][1] <= a[d][0] for d in a.keys() & b.keys())
-    return pieces or uses.lie_apart(load, use)
+    return pieces or uses.lie_apart(load, use) or uses.lie_side_by_side(load, use.op)
 
 
 def _get_writers(op, uses):
@@ -216,7 +268,7 @@ def _next_trip_need(op, uses, anchor):
     trip: the next trip comes to one with the load in flight (a tile loaded ahead, or read in another arm of a branch
     than `op`'s). None for any other transfer."""
     loop = _get_loop(op) if pytorchsim.is_load(op.operation.opview) else None
-    while loop is not None and (anchor is None or not _is_inside(anchor, loop)):
+    while loop is not None and (anchor is None or not within(anchor, loop)):
         if _get_first_later(op, _get_conflicts(op, uses), loop, uses):
             return _get_body_end(loop, op)
         loop = _get_loop(loop)
@@ -225,7 +277,7 @@ def _next_trip_need(op, uses, anchor):
 
 def _get_first_later(op, conflicts, loop, uses):
     """The first op of `conflicts` that a later trip of `loop` may come to with the transfer `op` in flight."""
-    return next((u.op for u in conflicts if _is_inside(u.op, loop) and uses.meet_later(op, u, loop)), None)
+    return next((u.op for u in conflicts if within(u.op, loop) and uses.meet_later(op, u, loop)), None)
 
 
 def _join_whole_loads(transfers, anchors, order):
@@ -262,7 +314,7 @@ def _place_store_waits(op, anchor, uses):
     trip instead, as a load is (_place_wait)."""
     writers = _get_writers(op, uses)
     waits, trips, loop = [], 1, _get_loop(op)
-    while loop is not None and not _is_inside(anchor, loop):
+    while loop is not None and not within(anchor, loop):
         n = trip_count(loop)
         if n is None:
             return waits + [(_get_body_end(loop, op), trips)]
@@ -280,7 +332,6 @@ def verify_waits(module):
     (transfer_buffers): an op on that buffer would be free to pass the wait with the transfer in flight; and for the
     first async transfer no wait on its semaphore runs behind (_runs_behind): its buffers' lives would end with it in
     flight. One in a loop of no trip never starts."""
-    from ....support.ir_utils import const_int
     signalled, waits, transfers = {}, [], []
     for op in walk(module.operation):
         if name_of(op) not in pytorchsim.TRANSFER_OPS + pytorchsim.WAIT_OPS:
@@ -325,8 +376,8 @@ def _place_wait(op, anchor):
     innermost uncounted one's body, or of the branch's arm: no other arm started the load -- the wait farthest out whose
     amount is a constant."""
     trips, around = 1, op.operation.parent
-    while name_of(around) != "func.func" and not _is_inside(anchor, around):
-        if name_of(around) in _LOOP_OPS + _BRANCH_OPS:
+    while name_of(around) != "func.func" and not within(anchor, around):
+        if name_of(around) in _LOOP_OPS + BRANCH_OPS:
             n = trip_count(around) if name_of(around) in _LOOP_OPS else None
             if n is None:
                 return _get_body_end(around, op), trips
@@ -341,7 +392,7 @@ def _out_of_loops_without(where, op):
     reads, or the program's end, unwaited."""
     p = where.parent
     while p is not None and name_of(p) != "func.func":
-        if name_of(p) in _LOOP_OPS + _BRANCH_OPS and not _is_inside(op.operation, p):
+        if name_of(p) in _LOOP_OPS + BRANCH_OPS and not within(op.operation, p):
             where = p
         p = p.parent
     return where
@@ -364,7 +415,7 @@ def _is_in_another_arm(user, op):
     a while whose condition holds `op`: the condition runs once more than the body."""
     p = op.operation.parent
     while p is not None:
-        if name_of(p) in (*_BRANCH_OPS, "scf.while") and _is_inside(user, p):
+        if name_of(p) in (*BRANCH_OPS, "scf.while") and within(user, p):
             return _get_op_of(p, user).block != _get_op_of(p, op).block
         p = p.parent
     return False
@@ -399,10 +450,3 @@ def _get_loop(op):
     while p is not None and name_of(p) not in _LOOP_OPS:
         p = p.parent
     return p
-
-
-def _is_inside(op, loop):
-    p = op
-    while p is not None and p != loop:
-        p = p.parent
-    return p is not None

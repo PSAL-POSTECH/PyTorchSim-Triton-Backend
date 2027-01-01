@@ -9,16 +9,18 @@ from ....dialect import pytorchsim
 from .pytorchsim_tpu import XluPopOp, XluPushOp, XluSetPatternOp
 from ....support.bank_layout import (
     bank_view, build_a_scratchpad_alloc, get_rows_per_lane, is_uniform, lane_size, row_major, view_lanes)
-from ....support.layout_convert import kind_of, pairs_of, physical_groups
+from ....support.layout_convert import kind_of, lane_shift_of, pairs_of, physical_groups
 from ....support.ir_utils import const_index, elem_bits, funcs, name_of, op_of, strides_and_offset, transfer_read
 from ....support.ir_utils import transfer_write, walk, zero_of
 from ....support.vcix import bitcast, i64 as a64, word_vector
+from ....support.vector_loops import build_shuffle
+from . import pack
 from .lower_in_bank import lower_in_bank
 from .units import lane_number
 from .xlu import (
     MAPPED, OUTPUT_KEY, QUEUE_KEY, UNITS_KEY, XLU_GATHER, XLU_PERMUTE, build_pop_rows, build_push_rows, build_row_loop,
     build_tiles, crossing_vector, crossing_width, crossing_words, crossings_of, element_from_words,
-    exchanges_ahead, lane_runs, output_entries, permute_runs, refuse, register_bits, round_rows, row_at,
+    exchanges_ahead, in_words, lane_runs, output_entries, permute_runs, refuse, register_bits, round_rows, row_at,
     tile_row)
 
 import mlir.ir as ir  # noqa: E402
@@ -62,7 +64,7 @@ def _rewrite(op, lanes, vlen, per_cycle, cap, queue, units=1, ahead=1):
     s_shape, d_shape = list(src.type.shape), list(dst.type.shape)
     pairs = pairs_of(op, kind, lanes)
     src_uniform = is_uniform(src)
-    modes = {"modes": (XLU_PERMUTE,)} if "into_window" in op.attributes else {}
+    modes = {"modes": (XLU_PERMUTE,)} if "into_window" in op.attributes or lane_shift_of(op) else {}
     chosen = choose_mode(pairs, s_shape, d_shape, lanes, src_uniform, view_lanes(src), **modes)
     if chosen is None:
         raise NotImplementedError(f"a {kind} convert_layout no XLU move carries: {op}")
@@ -117,31 +119,21 @@ def _convert_through_a_buffer(op, k, lanes, vlen):
 
 
 def _move_cost(chosen, src, dst, lanes, moved, per_cycle):
-    """The unit's ideal cycles for the move, from the subtarget's cp keys and the runs the permute
-    emits (xlu.permute_runs), a permute's tile through the move stages (tpu_xlu_move_latency_cycles,
-    else tpu_xlu_fold_latency_cycles, as the unit reads them), its elements tpu_xlu_bytes_per_cycle
-    a cycle (one a cycle unsaid); another XLU op's elements over the lanes a cycle. The core's own instructions around the pushes and pops are not counted (#291). None when a
-    fact is unsaid."""
+    """The unit's ideal cycles for the move, from the subtarget's cp keys (xlu.permute_rate) and the runs the permute
+    emits (xlu.permute_runs); another XLU op's elements over the lanes a cycle. The core's own instructions around the
+    pushes and pops are not counted (#291). None when a fact is unsaid."""
     from mlir.ir import MemRefType
     from ....contract import machine
     from ....support.ir_utils import elem_bits
-    from .xlu import XLU_PERMUTE, crossing_bits, crossings_of, permute_runs, register_bits
+    from .xlu import XLU_PERMUTE, crossings_of, permute_rate, permute_runs, register_bits
     mode, plan = chosen
     if mode != XLU_PERMUTE:
         return None if per_cycle is None else -(-moved // per_cycle)
-    t = machine.subtarget()
-    if "tpu_xlu_fold_latency_cycles" not in t.cp:
+    t, elt = machine.subtarget(), MemRefType(src.type).element_type
+    rate, (crossings, _) = permute_rate(t, elt), crossings_of(elem_bits(elt))
+    if rate is None or not crossings:
         return None
-    latency = int(t.cp.get("tpu_xlu_move_latency_cycles", t.cp["tpu_xlu_fold_latency_cycles"]))
-    elt = MemRefType(src.type).element_type
-    # Elements a cycle, as the unit's rate(): bytes a cycle over an element of every lane, the element
-    # the crossing a push carries (crossing_bits: the element at its own width where the unit takes it,
-    # a wider one as its words).
-    per_bytes = int(t.cp.get("tpu_xlu_bytes_per_cycle", 0))
-    width = max(1, per_bytes // (t.vector_lanes * crossing_bits(elt) // 8)) if per_bytes else 1
-    crossings, _ = crossings_of(elem_bits(elt))
-    if not crossings:
-        return None
+    latency, width = rate
     runs = permute_runs(plan, min(view_lanes(dst) or lanes, lanes), t.vlen_bits // register_bits(elt))
     return latency + 1 + crossings * sum(-(-n // math.gcd(w, width)) + -(-n // w)
                                          for _, (*_, n), w, _ in runs)
@@ -219,8 +211,8 @@ def _operation(x):
 
 def _lower_one_xlu_move(move, mode, plan, lanes, vlen, cap, queue=None, units=1, ahead=1):
     """`move`, a convert_layout, as the pushes and pops of the XLU move `mode` that carries it, by `plan`'s rounds.
-    A permute is a move, its tile's result a slot an element pushed, so its tiles are bounded by `cap` (the
-    output queue's slots, OUTPUT_KEY), and on the first XLU alone, which xlu_set_pattern sets; a gather's or a
+    A permute is a move, its tile's result a slot an element pushed, so the tiles it has under way are bounded by `cap`
+    (the output queue's slots, OUTPUT_KEY), and on the first XLU alone, which xlu_set_pattern sets; a gather's or a
     transpose's is an exchange, whose result is a slot a lane: its tiles take the machine's `units` XLUs in turn,
     at most `ahead` on each pushed and not popped. A pop takes a register of it, the XLUs popped together in turn:
     one part is stored while they give the next."""
@@ -303,13 +295,14 @@ def _pop(ty, rvl, mode, unit):
 def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
     """The move's rounds, each a push of rows and the pop that answers it, every push before the
     first pop: the unit's input queue drains into its stages with no pop, and it answers in order.
-    The pushes before a pop are one tile, its result a slot an element pushed, so when they are more
-    than `cap` (the output queue's slots) elements they go in tiles of at most `cap`: whole entries
-    together, else an entry's trips of a sweep, its words, its rows, each tile's pops before the next
-    tile's pushes.
+    A push is a tile of its own, its result a slot an element pushed, so a pop waits for no push behind its own.
+    Where the pushes are more than `cap` (the output queue's slots) elements they go in batches of at
+    most `cap`: whole entries together, else an entry's trips of a sweep, its words, its rows, each
+    batch's pops before the next one's pushes. Narrow elements that cross together go as 32-bit words, a slot
+    a word (xlu.in_words).
     Each run of rounds that shares a pattern sets it once (xlu_set_pattern) before its pushes, which
-    take it as they issue. A push takes a register group of the element; lane numbers (the pattern,
-    the lanes a round writes) are i64, so a group of them is as wide as `lane_reg`. With no queue
+    take it as they issue. A push takes a register of the element's rows; the lane numbers behind the
+    pattern and the lanes a round writes are i64, at most `lane_reg` rows of them made. With no queue
     stated each pop follows its push, and the function says why on XLU_PIPELINE."""
     from mlir.dialects import arith
     src, dst = move.operands[0], move.operands[1]
@@ -338,6 +331,11 @@ def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
     if any(not 0 <= round_rows(r)[0] < src_rows_per_lane for r in rounds):
         return refuse(
             mode, move, "a round reads a source row the bank does not have")
+    if bits < pack.WORD_BITS and pack.whole_words(src_bank) and pack.whole_words(dst_bank) and (
+            words := in_words(rounds, pack.WORD_BITS // bits)):
+        with ir.InsertionPoint(move):
+            src_bank, dst_bank = pack.pack(src_bank, move), pack.pack(dst_bank, move)
+        rounds, bits, elt = words, pack.WORD_BITS, ir.IntegerType.get_signless(pack.WORD_BITS)
 
     i32_ty = ir.IntegerType.get_signless(32)
 
@@ -390,7 +388,7 @@ def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
             if stage[0] != "pop":
                 push_round(w, si, h)
             if stage[0] != "push":
-                pop_round(owns(lo, hi, every, w) if part else None, di, w, h)
+                pop_round(owns(lo, hi, every, min(w, lane_reg)) if part else None, di, w, h)
 
         def set_pattern(mul, add, div, w):
             """Each lane's source lane, `(lane * mul + add) / div`, in `w` entries: the pattern
@@ -445,7 +443,7 @@ def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
                 if stage[0] != "pop":
                     push_round(w, si, h)
                 if stage[0] != "push":
-                    pop_round(written_mask(src_of, w), di, w, h)
+                    pop_round(written_mask(src_of, min(w, lane_reg)), di, w, h)
             for h in hs:
                 for s0, ss, d0, ds, n, w in runs:
                     build_row_loop(n // w, lambda i, s0=s0, ss=ss, d0=d0, ds=ds, w=w, h=h:
@@ -459,9 +457,11 @@ def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
             wide_w = word_vector(wide)
             rvl = rvl1 if w == 1 else rvl_of(w)
             v = transfer_read(wide, src_bank, [const_index(0), si], pad, True)
-            XluPushOp(crossing_words(cast(v, wide_w), bits)[h], rvl, mode)
+            XluPushOp(crossing_words(cast(v, wide_w), bits)[h], rvl, mode, last=True)
 
         def pop_round(mask, di, w, h):
+            """Row `di` on from the unit, in the lanes `mask` holds: a lane's entries of it are alike, so those of the
+            rows it was made for repeat over `w`."""
             wide = ir.VectorType.get([w], elt)
             wide_w = word_vector(wide)
             wide_x = crossing_vector(w, bits)
@@ -470,12 +470,15 @@ def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
             there = (cast(transfer_read(wide, dst_bank, [const_index(0), di],
                                         pad, True), wide_w) if h else None)
             got = element_from_words(got, h, bits, wide_w, there)
+            made = w if mask is None else ir.VectorType(mask.type).shape[0]
+            if made < w:
+                mask = build_shuffle(mask, ir.VectorType(mask.type).element_type, [k % made for k in range(w)], None)
             transfer_write(cast(got, wide), dst_bank, [const_index(0), di], True, mask)
 
         per_reg = vlen // register_bits(elt)
         lane_reg = vlen // 64
         plan, by_map = [], {}
-        for pattern, (s0, ss, d0, ds, n), w, part in permute_runs(rounds, row, per_reg, lane_reg):
+        for pattern, (s0, ss, d0, ds, n), w, part in permute_runs(rounds, row, per_reg):
             if pattern[0] == MAPPED:
                 by_map.setdefault(pattern[1], []).append((s0, ss, d0, ds, n, w))
                 continue
@@ -561,8 +564,8 @@ def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
             move.erase()
             return True
 
-        def tile(build):
-            """`build`'s pushes, then its pops: one tile."""
+        def batch(build):
+            """`build`'s pushes, then its pops: one batch."""
             for st in ("push", "pop"):
                 stage[0] = st
                 build()
@@ -580,31 +583,31 @@ def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
                     + [sweep_at(g, x, k) for x, k in zip(now[3:], steps[3:])])
 
         def trips(m, k, body):
-            """`m` trips of `body(g)`, `g` the trip as an index, `k` trips a tile."""
+            """`m` trips of `body(g)`, `g` the trip as an index, `k` trips a batch."""
             def chunk(base, n):
-                tile(lambda: build_row_loop(n, lambda i: body(at(base, i))))
+                batch(lambda: build_row_loop(n, lambda i: body(at(base, i))))
             build_row_loop(m // k, lambda j: chunk(row_at(0, j, k), k))
             if m % k:
                 chunk(m - m % k, m % k)
 
         def rows(n, w, ss, ds, s0, d0, build):
-            """`n` rows from `s0` and `d0`, `ss` and `ds` apart, `w` a push, in tiles of at most `cap`
-            elements: `build(n, s0, d0)` a tile."""
+            """`n` rows from `s0` and `d0`, `ss` and `ds` apart, `w` a push, in batches of at most `cap`
+            elements: `build(n, s0, d0)` a batch."""
             c = cap // w * w
             if not c:
                 return refuse(mode, move, f"a push of {w} elements is more than the {cap} slots of the "
                                           f"output queue ({OUTPUT_KEY})")
-            build_row_loop(n // c, lambda j: tile(lambda: build(c, row_at(s0, j, c * ss), row_at(d0, j, c * ds))))
+            build_row_loop(n // c, lambda j: batch(lambda: build(c, row_at(s0, j, c * ss), row_at(d0, j, c * ds))))
             if n % c:
                 k = n - n % c
-                tile(lambda: build(n % c, past(s0, k * ss), past(d0, k * ds)))
+                batch(lambda: build(n % c, past(s0, k * ss), past(d0, k * ds)))
 
         def split(shape, now, dims, hs):
-            """One entry's sweep in tiles of at most `cap` elements."""
+            """One entry's sweep in batches of at most `cap` elements."""
             *_, ss, ds, n, w, _part = shape
             size = n * len(hs) * math.prod(m for m, _ in dims)
             if size <= cap:
-                return tile(lambda: nest(shape, now, dims, hs))
+                return batch(lambda: nest(shape, now, dims, hs))
             if dims:
                 (m, steps), inner = dims[0], dims[1:]
                 if size // m <= cap:
@@ -620,11 +623,11 @@ def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
 
         def split_mapped(src_of, runs, hs):
             if sum(n for *_, n, _w in runs) * len(hs) <= cap:
-                return tile(lambda: build_mapped(src_of, runs, hs))
+                return batch(lambda: build_mapped(src_of, runs, hs))
             for h in hs:
                 for s0, ss, d0, ds, n, w in runs:
                     if n <= cap:
-                        tile(lambda: build_mapped(src_of, [(s0, ss, d0, ds, n, w)], [h]))
+                        batch(lambda: build_mapped(src_of, [(s0, ss, d0, ds, n, w)], [h]))
                     else:
                         rows(n, w, ss, ds, s0, d0, lambda k, s, d: build_mapped(src_of, [(s, ss, d, ds, k, w)], [h]))
 
@@ -640,7 +643,7 @@ def _xlu_permute(move, mode, rounds, lanes, vlen, cap, queue=None):
         held = []
         for size, whole, cut in units + [(None, None, None)]:
             if held and (size is None or size > cap or sum(s for s, _ in held) + size > cap):
-                tile(lambda held=held: [build() for _, build in held])
+                batch(lambda held=held: [build() for _, build in held])
                 held = []
             if size is None:
                 break

@@ -36,6 +36,12 @@ def highest(form, known):
     return None if None in sides else max(sides)
 
 
+def lowest(form, known):
+    """The least `form` can be, or None: what highest() says of it with its sign turned."""
+    most = highest(add_linear(({}, 0), form, -1), known)
+    return None if most is None else -most
+
+
 def _height(v, heights):
     """The most ops on a way from `v` back through what makes it: more than that of any value it is made from."""
     if v not in heights:
@@ -249,6 +255,14 @@ def constant_over_grid(v, grid):
                 seen |= {a * lo + b, a * hi + b}
         return seen.pop() if len(seen) == 1 else None
     return None
+
+
+def constant_over_ranges(v, known):
+    """The one value index `v` takes while the values `known` holds, a loop's counter among them, move in their ranges,
+    or None: the most it can be where that is the least too."""
+    form = linear(v, {}, casts=True)
+    most, least = highest(form, known), highest(add_linear(({}, 0), form, -1), known)
+    return most if None not in (most, least) and most == -least else None
 
 
 def _piece_at(f, p):

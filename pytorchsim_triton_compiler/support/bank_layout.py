@@ -3,9 +3,9 @@
 import functools
 import math
 
-from ..dialect.pytorchsim import BankViewOp, effects_on, is_bank_view, ops_that, view_root
+from ..dialect.pytorchsim import BankViewOp, effects_on, is_bank_view, ops_named, ops_that, view_root
 from .ir_utils import (
-    int_array, is_get_global, is_global, is_view, name_of, op_of, producer, strides_and_offset, view_source)
+    elem_bytes, int_array, is_get_global, is_global, is_view, name_of, op_of, producer, strides_and_offset, view_source)
 
 SPAD_SPACE = 1
 
@@ -13,6 +13,10 @@ SPAD_SPACE = 1
 #: one bank, each column combined over it by the region's one elementwise op with what the destination held.
 #: vectorize mints it from a reduce that leaves one bank; the target's LOWER_PASSES lower it.
 DISTRIBUTED_REDUCTION_OP = "pytorchsim.distributed_reduction"
+#: On one: what the destination held is not read, it takes the reduction alone.
+REDUCTION_ALONE = "pytorchsim.reduction_alone"
+#: On a load of a scratchpad tile: the lanes [first, past the last) it uses what it loads in; every one without it.
+USED_LANES = "pytorchsim.used_lanes"
 
 
 def reduction_by(op):
@@ -111,6 +115,31 @@ def bank_offset(value):
         v = view_source(o)
 
 
+def lane_round_pitch(ty):
+    """The rows in a lane from one lane round of the two-axis memref type `ty` to the next, where the rows of each are
+    one run of whole 32-bit words from a place known at compile time: how a dot walks a tile. None for any other."""
+    from mlir.ir import MemRefType, ShapedType
+    from .ir_utils import elem_bits
+    mt = MemRefType(ty)
+    so, a_word = strides_and_offset(mt), max(1, 32 // elem_bits(mt.element_type))
+    if len(mt.shape) != 2 or so is None or ShapedType.get_dynamic_stride_or_offset() in (*so[0], so[1]):
+        return None
+    pitch, step = so[0]
+    return pitch if step == 1 and pitch % a_word == 0 and so[1] % a_word == 0 else None
+
+
+def lane_round_view(v, lanes):
+    """The bank a lane has of `v`, from where `v` starts to the end of its last lane round: bank_view where the rounds
+    are one run."""
+    from mlir.ir import MemRefType
+    shape = list(MemRefType(v.type).shape)
+    pitch, step = bank_strides(v) if len(shape) == 2 else (None, 1)
+    if pitch in (None, shape[-1]) or step != 1:
+        return bank_view(v, lanes)
+    depth = (lane_rounds(shape[0], lanes) - 1) * pitch + shape[1]
+    return bank_cast(v, bank_offset(v), [1, depth], [depth, 1])
+
+
 def bank_cast(value, offset, shape, strides):
     """`value` retyped to `(offset, shape, strides)` by a pytorchsim.bank_view, made ONCE
     beside a scratchpad alloc or a buffer the whole function can see; the result type is all the view states."""
@@ -184,6 +213,33 @@ def scratchpad_lives_left(module):
     """Every op under `module` that allocates or frees a scratchpad buffer (its effects, never its
     name): what finalize-memref-to-llvm would turn into a malloc or a free."""
     return ops_that(module, "BOUNDS_SCRATCHPAD")
+
+
+def found_per_lane(module):
+    """The bytes of a lane the tensors a kernel finds in the scratchpad take: the globals of its `module`."""
+    from mlir.ir import TypeAttr
+    held = [TypeAttr(o.attributes["type"]).value for o in ops_named(module, "memref.global")]
+    return sum(bytes_per_lane(ty) for ty in held if in_scratchpad(ty))
+
+
+def fits_unshared(func, subtarget, added=0):
+    """Whether a lane's scratchpad holds the buffers of `func`, and `added` bytes of others, when no two of them share a
+    place: in the bytes a kernel may claim, and in what the tensors it finds there leave."""
+    made = [r.type for o in scratchpad_lives_left(func) for r in o.results]
+    room = subtarget.spad_size - found_per_lane(func.operation.parent)
+    return added + sum(bytes_per_lane(ty) for ty in made if in_scratchpad(ty)) <= min(subtarget.spad_budget, room)
+
+
+def bytes_per_lane(ty):
+    """The bytes of a lane a scratchpad buffer of type `ty` takes, as reserve_scratchpad.py reserves them: an axis 0 of
+    more rows than the machine has lanes goes round them, and every buffer starts on a vector register's boundary."""
+    from mlir.ir import MemRefType
+    from ..contract import machine
+    ty = MemRefType(ty)
+    shape = list(ty.shape)
+    held = need_per_lane(math.prod(shape), lanes_of_shape(shape), machine.VECTORLANE_SIZE) * elem_bytes(ty.element_type)
+    register = machine.VLEN_BITS // 8
+    return -(-held // register) * register
 
 
 def lanes_of_shape(shape):

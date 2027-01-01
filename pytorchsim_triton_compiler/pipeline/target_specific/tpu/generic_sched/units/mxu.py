@@ -23,6 +23,12 @@ it still enter -- as many cycles ahead as the rows the queue holds beside its ow
 - rows) / rows_a_cycle (the Step's `ahead`): issued no earlier than that, it finds room whatever the core did
 meanwhile, and the array's input does not idle while the core issues nothing. Not modelled: the earlier readiness of a
 vmatmul's first rows (its pops wait for its last).
+A vmatpush holds back its array's next one for the cycles a register the machine states for its format
+(tpu_mxu_push_cycles, tpu_mxu_xpose_push_cycles for a transposed one: mxu.hpp push() next_push): the rate ("weights",
+array); and a vmatmul that latches for one less (next_latch): the rate ("latch", array). That one waits at the head of
+the unit's one instruction queue, and all behind it with it, so its `ahead` does not cover this wait. A vpop holds back
+the next of its array, and of the next array with `add`, for tpu_mxu_pop_cycles a register (next_pop): port ("out",
+array).
 
 Ops: the dialect's (mxu.prep / push / matmul / pop, which to_vcix encodes), and the instructions a kernel
 states through the generic call: vmatmul, vmatpush, vmatprep sf.vc.iv 0, 1, 2 and vpop sf.vc.v.i 2 (Encodings, the
@@ -162,6 +168,16 @@ def _resources(c):
     return {_res(c, a, h): 2 * c.key(QUEUE) for a in range(_arrays(c)) for h in _halves(c)}
 
 
+def _cells(v, role):
+    """What an op uses of the unit one at a time: a push the input side of its array (the operand state, the input
+    queue), a pop the output of its array, and with `add` of the next array's. The arrays share neither, so one may be
+    ahead of the other. An array's halves share theirs: a row leaves the delay line only where both halves' queues have
+    room (mxu.hpp), so pops of one half too far ahead of the other's wait for ever."""
+    if role == "push":
+        return (("in", v.array),)
+    return tuple(("out", a) for a in range(v.array, v.array + (2 if v.add else 1)))
+
+
 def _vl(v, what):
     if v.vl is None:
         raise ValueError("%s is not a constant: what the op holds is not known" % what)
@@ -225,20 +241,14 @@ def _delay(v, c):
 
 def _starts(op, role, c):
     """The unit starts its instructions in their order: an array one of its weights, one of its inputs and a vpop a
-    cycle, all arrays tpu_mxu_issue_slots of the first two kinds; a vpop with `add` is one of the next array too. A
-    vmatpush holds back the array's next by the cycles its registers take to stand in it, a vmatmul that latches it by
-    one less; a vpop the array's next (mxu.hpp start())."""
+    cycle, all arrays tpu_mxu_issue_slots of the first two kinds; a vpop with `add` is one of the next array too
+    (mxu.hpp start()). For how long one holds back its array's next is its Step's."""
     v = c.read(_view, op)
     out = {"order": (0, 0)}
     if role == "pop":
-        held = max(1, _hold(POP_CYCLES, v, c))
-        return out | {("pop", a): (held, 0) for a in range(v.array, v.array + 1 + v.add)}
-    out |= {("inputs" if v.op == _MATMUL or v.input else "weights", v.array): (1, 0), "push": (1 / c.key(SLOTS), 0)}
-    if v.op == _PUSH:
-        out["staged", v.array] = (_hold(XPOSE_PUSH_CYCLES if v.xpose else PUSH_CYCLES, v, c), 0)
-    elif v.op == _MATMUL and v.latch:
-        out["staged", v.array] = (0, 1)
-    return out
+        return out | {("pop", a): (1, 0) for a in range(v.array, v.array + 1 + v.add)}
+    side = "inputs" if v.op == _MATMUL or v.input else "weights"
+    return out | {(side, v.array): (1, 0), "push": (1 / c.key(SLOTS), 0)}
 
 
 def _hold(key, v, c):
@@ -365,6 +375,14 @@ def declare(g):
             out["port"], out["interval"] = ("in", v.array), _into(v, c)
             # the input queue takes it while the rows before it still enter (the module's text)
             out["ahead"] = max(0, c.key(QUEUE) - _rows(v)) // _rows_a_cycle(v.format, c)
+            if v.latch:
+                out["use"] = {("latch", v.array): 1}
+        elif v.op == _PUSH:
+            wait = _hold(XPOSE_PUSH_CYCLES if v.xpose else PUSH_CYCLES, v, c)
+            out["use"] = {("weights", v.array): wait, ("latch", v.array): max(0, wait - 1)}
+        elif role == "pop":
+            out["port"] = frozenset(("out", a) for a in (v.array, v.array + 1)) if v.add else ("out", v.array)
+            out["interval"] = _hold(POP_CYCLES, v, c)
         return out
     # the operand state beside the row FIFOs: its faults, and the halves a vmatmul's rows go to (read before the
     # op changes it, as mxu.hpp matmul() reads it before it latches)
@@ -398,12 +416,14 @@ def declare(g):
         # the state machine: one FIFO of rows per array and output half (unitkit.fifo); a push's rows are ready the
         # line's delay after it issues
         "resources": lambda c, sizes: _resources(c),
+        # the array's next vmatpush waits a push's cycles, a vmatmul that latches what it staged one less (mxu.hpp
+        # push())
+        "rates": lambda c: {(what, a): 1 for what in ("weights", "latch") for a in range(_arrays(c))},
         "start": start2,
         "step": step2,
         "starts": _starts,
         "slots": {e: PUSH if roles[n] == "push" else POP for e, n in encodings.items()},
-        # the pushes share the input side (the queues' tails, the operand state), the pops the output side
-        "cells": unitkit.FIFO_CELLS,
+        "cells": lambda op, role, c: _cells(c.read(_view, op), role),
         # a vmatmul the fresh array refuses (no vmatprep held, nothing latched) is taken once they came before it
         "state_faults": True,
     })

@@ -4,13 +4,13 @@ so bufferize may write where it reads (one-shot-bufferize's conflict analysis de
 the regions of loops and branches yield is given one tile each. Last, each buffer it allocated is checked to be a
 static one of the scratchpad that nothing frees: the block that holds its memref.alloc says how long it lives."""
 
-from ...dialect.pytorchsim import TransferOp, effects_on, view_root
+from ...dialect.pytorchsim import TransferOp, effects_on, operand_number, view_root
 from ...support.bank_layout import SPAD_SPACE, allocate_in, in_scratchpad
 from ...support.ir_utils import (
     CONDITION_VALUES, DOT_OP, DOT_OPS, FOR_ARGS, FOR_INITS, FUSED_DOT_OP, funcs, get_condition_forwarded,
     get_uses_through_views, indexing_maps, is_memref, is_view, iterator_types, view_source, name_of, op_of,
-    operand_segments, parallel_iterator, producer, set_indexing_maps, unread_destinations, walk,
-    writes_through_this_operand)
+    operand_segments, parallel_iterator, producer, reads_through_this_operand, rename_loops, unread_destinations,
+    walk, writes_through_this_operand)
 from ...support.scratchpad_arguments import is_scratchpad_access
 
 TRANSFER = "pytorchsim.transfer"
@@ -348,6 +348,8 @@ class _YieldedTiles:
         """`v` is made in `tile`, from here on if not before: False where none of the ops it comes from, one after the
         other in one tile, may make it there."""
         steps, end = self.get_steps(v, tile)
+        if end != tile and any(self.rewrite_to_trade_tiles(producer(made), slot, tile) for made, slot, _, _ in steps):
+            steps, end = self.get_steps(v, tile)
         if end != tile:
             free = [n for n, (made, slot, reads_init, _) in enumerate(steps)
                     if self.may_make_in(made, slot, reads_init, tile, block)]
@@ -358,6 +360,20 @@ class _YieldedTiles:
             producer(made).operands[slot] = _build_reshaped_back(tile, reshapes)
         self.placed += [(producer(made), slot) for made, slot, _, _ in steps]
         return True
+
+    def rewrite_to_trade_tiles(self, op, slot, tile):
+        """`op`, where it makes another result in the buffer of `tile`, makes that one in the tile it takes in its operand
+        `slot` and the one of `slot` there, reading neither: whether it does."""
+        maps, unread = indexing_maps(op), unread_destinations(op)
+        if maps is None or slot not in unread or (op, slot) in self.placed:
+            return False
+        held = self.get_values_in(tile, op)
+        for k in sorted(unread - {slot}):
+            if (op.operands[k] in held and (op, k) not in self.placed and maps[k] == maps[slot]
+                    and op.operands[k].type == op.operands[slot].type):
+                op.operands[k], op.operands[slot] = op.operands[slot], op.operands[k]
+                return True
+        return False
 
     def may_make_in(self, made, slot, reads_init, tile, block):
         """The op of `block` that makes `made` in its operand `slot` may make it in `tile`: it reads nothing of the
@@ -400,7 +416,6 @@ class _YieldedTiles:
     def rewrite_to_write_where_it_reads(self, op, slot):
         """`op`, where it reads the tile it makes a value in, in the form in which one-shot-bufferize lets it: over the
         very value it reads, its loops in the order of the tile's axes, which makes the map the identity."""
-        from mlir.ir import AffineMap, IntegerAttr
         maps, reads = indexing_maps(op), self.get_other_reads(op, slot, op.operands[slot])
         if maps is None or not reads:
             return
@@ -409,14 +424,7 @@ class _YieldedTiles:
         if not _is_turned(op, slot):
             return
         order = _get_order(op, slot)
-        place = [order.index(k) for k in range(len(order))]
-        turned = AffineMap.get_permutation(place)
-        set_indexing_maps(op, [AffineMap.get(m.n_dims, m.n_symbols, [e.compose(turned) for e in m.results])
-                               for m in maps])
-        for o in walk(op):
-            if o.name == "linalg.index":
-                dim = IntegerAttr(o.attributes["dim"])
-                o.attributes["dim"] = IntegerAttr.get(dim.type, place[dim.value])
+        rename_loops(op, [order.index(k) for k in range(len(order))])
 
     def may_write_over(self, op, slot, tile):
         """`op` may write what it makes in its operand `slot` over `tile`, no constant: nothing needs what that holds
@@ -696,6 +704,7 @@ def _is_tensor(v):
 def _rewrite_copies_to_bankable_form(func, entry):
     """Each copy written as a linalg.generic, but that of a tile which is loaded in place instead."""
     _rewrite_joins_to_load_in_place(func, entry)
+    _rewrite_subview_copies_to_read_in_place(func, entry)
     for cp, src, dst in _get_copies(func):
         _rewrite_copy_to_linalg_generic(cp, src, dst)
 
@@ -748,6 +757,69 @@ def _rewrite_joins_to_load_in_place(func, entry):
         cp.erase()
 
 
+def _rewrite_subview_copies_to_read_in_place(func, entry):
+    """A buffer one copy fills, whole, with one run of each lane of a tile that nothing writes there while the copied
+    values are read (a cut one-shot-bufferize copies to regroup its axes): each reader made to read the tile's run, a
+    bank view, and the copy gone. An op may take the buffer for its own values: what reads it later reads those. A
+    gather's indices stay copied: a transfer reads them from the start of a buffer."""
+    from ...support.bank_layout import bank_cast, is_a_scratchpad_buffer, row_major
+    from mlir.ir import MemRefType
+
+    for cp, *_ in _get_copies(func):
+        src, dst = cp.operands          # a copy before may have been of what this one copies
+        ops = [o.operation for o in entry.operations]
+        tile, cut, at = view_root(src), view_root(dst), _get_index(ops, cp)
+        if at is None or tile == cut or not all(is_a_scratchpad_buffer(v) for v in (tile, cut)):
+            continue
+        run, filled = _run_per_lane(src), _run_per_lane(dst)
+        if run is None or filled != (0, run[1] - run[0]) or filled != _run_per_lane(cut):
+            continue
+        uses = [(op_of(u.owner), u) for u in get_uses_through_views(cut) if op_of(u.owner) != cp]
+        writes = [(_get_index(ops, o), k) for k, (o, u) in enumerate(uses) if writes_through_this_operand(o, u)]
+        if writes:
+            # the first to write the buffer writes all of it and reads none of it there: the copy's readers end with it
+            if any(i is None for i, _ in writes):
+                continue
+            first, k = min(writes)
+            o, u = uses[k]
+            if (o.name != "linalg.generic" or not indexing_maps(o)[u.operand_number].is_permutation
+                    or reads_through_this_operand(o, u) or _run_per_lane(o.operands[u.operand_number]) != filled):
+                continue
+            uses = [(o, u) for o, u in uses if not writes_through_this_operand(o, u)
+                    and (_get_top_index(ops, o) is None or _get_top_index(ops, o) <= first)]
+        if any("read" not in effects_on(o, o.operands[u.operand_number]) or _is_gather_index(o, u.operand_number)
+               for o, u in uses):
+            continue
+        reads = [(o, u.operand_number) for o, u in uses]
+        parts = [_run_per_lane(o.operands[k]) for o, k in reads]
+        until = [_get_top_index(ops, o) for o, _ in reads]
+        if (not reads or None in parts or None in until or min(until) < at
+                or any(MemRefType(o.operands[k].type).element_type != MemRefType(tile.type).element_type
+                       for o, k in reads)):
+            continue
+
+        def spoils(u):
+            o = op_of(u.owner)
+            place = _get_top_index(ops, o)
+            if not writes_through_this_operand(o, u) or place is not None and not at < place <= max(until):
+                return False
+            there = _run_per_lane(o.operands[u.operand_number])
+            return there is None or there[0] < run[1] and run[0] < there[1]
+
+        if any(spoils(u) for u in get_uses_through_views(tile)):
+            continue
+        for (o, k), part in zip(reads, parts):
+            shape, first = list(MemRefType(o.operands[k].type).shape), run[0] + part[0]
+            whole = first == 0 and shape == list(MemRefType(tile.type).shape)
+            o.operands[k] = tile if whole else bank_cast(tile, first, shape, row_major(shape))
+        cp.erase()
+
+
+def _is_gather_index(o, k):
+    """Whether operand `k` of `o` is the tile of indices a transfer gathers or scatters by."""
+    return o.name == TRANSFER and o.opview.gather_indices is not None and k == operand_number(o, "gather_indices")
+
+
 def _run_per_lane(v):
     """(first, past the last) element a lane holds of the scratchpad view `v`, when they are one run in the
     order of `v`'s axes, its lane axis whole; None when they are not."""
@@ -779,6 +851,11 @@ def _get_index(ops, target):
         if o == target:
             return i
     return None
+
+
+def _get_top_index(ops, target):
+    """Where in `ops` `target` is, or the one of them that holds it."""
+    return next((i for i in (_get_index(ops, o) for o in _get_holders(target)) if i is not None), None)
 
 
 def _rewrite_copy_to_linalg_generic(cp, src, dst):

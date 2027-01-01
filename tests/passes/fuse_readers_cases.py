@@ -55,7 +55,7 @@ def elementwise_consumers_are_fused_in_use_order():
         p = [o for o in walk(m.operation) if o.name == "linalg.generic"][0].results[0]
         first = op_of(next(iter(p.uses)).owner)
         want = [y, w] if first.operands[1] == y else [w, y]
-        fuse_elementwise_ops._fuse_consumers_into_producers(func)
+        fuse_elementwise_ops._fuse_consumers_into_producers(func, machine.subtarget())
         assert m.operation.verify()
         (g,) = [o for o in walk(m.operation) if o.name == "linalg.generic"]
         outs = list(g.operands)[len(g.operands) - len(g.results):]
@@ -89,7 +89,7 @@ def reduction_with_unbounded_dim_is_not_fused():
     m = ir.Module.parse(ONE_REDUCE)
     func = [o for o in walk(m.operation) if o.name == "func.func"][0]
     fuse_elementwise_ops._fuse_producers_into_reductions(func)
-    fuse_elementwise_ops._fuse_consumers_into_producers(func)
+    fuse_elementwise_ops._fuse_consumers_into_producers(func, machine.subtarget())
     assert [o.name for o in walk(func) if o.name.startswith("linalg.r")] == ["linalg.reduce"], "the reduce is gone"
 
 
@@ -112,7 +112,7 @@ def conditional_reduction_is_not_fused_with_shared_producer():
     """Fails (it crashed) if the search for the user's ancestor in the block of the reduction runs past the module."""
     m = ir.Module.parse(REDUCE_IN_AN_ARM)
     func = [o for o in walk(m.operation) if o.name == "func.func"][0]
-    fuse_elementwise_ops._fuse_consumers_into_producers(func)
+    fuse_elementwise_ops._fuse_consumers_into_producers(func, machine.subtarget())
     assert [o.name for o in walk(func) if o.name.startswith("linalg.r")] == ["linalg.reduce"], "the reduce is gone"
 
 
@@ -208,6 +208,43 @@ def outputs_of_equal_type_are_fused():
 
 
 @_case
+def ops_that_read_one_tile_are_fused():
+    """Fails if two ops over one iteration space load the tile both read twice, or if one is fused with an op that reads
+    other elements of the tile where it reads its own, or that makes a tile of another shape."""
+    cube = (2, 4, 4)
+    p = Program(x=cube, u=cube, v=cube)
+    p.walk("a", cube, SCALED, "x", "u")
+    p.walk("b", cube, SCALED, "v", "x")
+    m = behind([fuse_elementwise_ops], p, "a", "b")
+    assert walks(m) == [["parallel"] * 3], m
+    p.walk("t", cube, SCALED, ("x", [0, 2, 1]), "v")
+    p.walk("w", (*cube, 3), NEG, ("x", [0, 1, 2]))
+    m = behind([fuse_elementwise_ops], p, "a", "t", "w")
+    assert walks(m) == [["parallel"] * 3] * 2 + [["parallel"] * 4], m
+
+
+READERS_OF_A_PRODUCT = (f"func.func @f(%x: {T}, %y: {T}, %z: {T}) -> ({T}, {T}) {{\n"
+                        f"  %e = tensor.empty() : {T}\n"
+                        '  %p = "pytorchsim.dot"(%x, %y, %z) <{indexing_maps = [affine_map<(d0, d1, d2) -> (d2, d0)>, '
+                        "affine_map<(d0, d1, d2) -> (d1, d2)>, affine_map<(d0, d1, d2) -> (d1, d0)>]}> : "
+                        f"({T}, {T}, {T}) -> {T}\n"
+                        + _generic("%r1", "%p", "%e", "%s = arith.negf %a : f32")
+                        + _generic("%r2", "%p", "%e", "%s = arith.mulf %a, %a : f32")
+                        + f"  return %r1, %r2 : {T}, {T}\n}}\n")
+
+
+@_case
+def readers_of_a_product_are_not_fused():
+    """Fails if two ops that read a dot's product are fused, which the dot may then not take as its epilogue; they are
+    where they read another tile."""
+    for x, loops in (("%p", 2), ("%x", 1)):
+        m = ir.Module.parse(READERS_OF_A_PRODUCT.replace("ins(%p", f"ins({x}"))
+        func = [o for o in walk(m.operation) if o.name == "func.func"][0]
+        fuse_elementwise_ops._fuse_consumers_into_producers(func, machine.subtarget())
+        assert len([o for o in walk(func) if o.name == "linalg.generic"]) == loops, x
+
+
+@_case
 def contiguous_and_row_wise_loops_are_not_fused():
     """Fails if a contiguous loop is fused with a row-wise one, in either order. They are fused where a lane holds a
     single row, or where the consumer is a cast."""
@@ -245,6 +282,8 @@ CASES = [elementwise_consumers_are_fused_in_use_order,
          materialized_cast_is_not_duplicated,
          cast_is_fused_into_its_producer,
          outputs_of_equal_type_are_fused,
+         ops_that_read_one_tile_are_fused,
+         readers_of_a_product_are_not_fused,
          contiguous_and_row_wise_loops_are_not_fused,
          fusion_respects_scratchpad_capacity]
 

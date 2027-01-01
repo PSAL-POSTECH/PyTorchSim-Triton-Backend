@@ -6,12 +6,13 @@ import math
 from collections import namedtuple
 
 from ...support.bank_layout import (
-    DISTRIBUTED_REDUCTION_OP, bank_strides, in_scratchpad, is_uniform, lane_split)
+    DISTRIBUTED_REDUCTION_OP, REDUCTION_ALONE, bank_strides, in_scratchpad, is_uniform, lane_split)
 from ...support.ir_utils import (
-    attr_is, build_vector_body, const_index, elem_bits, funcs, int_array, is_memref, is_view,
-    name_of, op_of, walk)
+    attr_is, build_vector_body, const_index, defined_outside, elem_bits, funcs, int_array, is_memref, is_view,
+    name_of, op_of, producer, walk)
 from ...support.math_ops import is_elementwise
 from ...support.vector_loops import REDUCE_KIND, VECTOR_LOOP, build_shuffle, build_slice
+from .eliminate_unread_padding import _IDENTITY
 
 LANE_LOOP = "pytorchsim.lane_loop"
 
@@ -25,7 +26,7 @@ FORBIDS = ("linalg.*",)
 _Plan = namedtuple(
     "_Plan",
     "memrefs n_in body lane_dim rows_per_lane active_lanes bounds steps vec_len vec_ty pos vec_dim bcast "
-    "index_of strided reduce merged")
+    "index_of strided reduce merged at")
 
 # `outer_sizes`: the sizes of the reduced dims outside `dim`, one loop each.
 _Reduce = namedtuple("_Reduce", "dim extent along kinds seeds rows outer_sizes")
@@ -67,10 +68,11 @@ def run(module, lanes, **_):
 def _rewrite_lane_folds(module):
     """A reduce whose input rides the lanes and whose result sits in one bank folds the lanes away: it
     is no nest but a DISTRIBUTED_REDUCTION_OP for the machine's lowering, which combines its result with the
-    destination's by the body's one op, as its combiner region. The anchor keeps a reduce on
+    destination's by the body's one op, as its combiner region; with nothing where that holds a fill
+    that adds nothing. The anchor keeps a reduce on
     the lanes only when the machine folds it, so only the lane axis is reduced and the body is that
     combine alone; anything else broke that promise."""
-    from mlir.ir import InsertionPoint, Operation
+    from mlir.ir import InsertionPoint, Operation, UnitAttr
     for red in [o for o in walk(module.operation) if o.name == "linalg.reduce"]:
         if len(red.operands) != 2 or not all(is_memref(v) for v in red.operands):
             continue
@@ -86,6 +88,7 @@ def _rewrite_lane_folds(module):
         _verify_contract(comb is not None and set(comb.operands) == set(args)
                         and list(body[1].operands) == [comb.results[0]],
                         "a reduce across the lanes is one combine of its element and its init", red)
+        fill = _seeding_fill(red, 1)
         with InsertionPoint(red):
             dist = Operation.create(DISTRIBUTED_REDUCTION_OP, operands=[src, dst], regions=1)
             blk = dist.regions[0].blocks.append(*[a.type for a in reversed(args)])
@@ -95,7 +98,33 @@ def _rewrite_lane_folds(module):
                                        operands=[env[v] for v in comb.operands],
                                        attributes=dict(comb.attributes.items()))
                 Operation.create("pytorchsim.yield", operands=[new.results[0]])
+        if fill is not None and _adds_nothing(comb.name, fill.operands[0]):
+            dist.attributes[REDUCTION_ALONE] = UnitAttr.get()
+            fill.erase()
         red.erase()
+
+
+def _adds_nothing(comb, seed):
+    """Whether the scalar `seed` is a constant that the op `comb` combines with a value into that value."""
+    at = producer(seed)
+    return comb in _IDENTITY and name_of(at) == "arith.constant" and _IDENTITY[comb](at.attributes["value"].value)
+
+
+def _seeding_fill(red, k):
+    """The linalg.fill that writes the buffer the reduce `red` combines into, its operand `k`, last before it; or
+    None."""
+    dst = red.operands[k]
+    users = [op_of(u.owner) for u in dst.uses]
+    if any(u.operation.block != red.operation.block for u in users):
+        return None
+    before = [u for u in users if u.operation.is_before_in_block(red.operation)]
+    if not before or any(is_view(u) for u in before):
+        return None
+    last = before[0]
+    for u in before[1:]:
+        if last.operation.is_before_in_block(u.operation):
+            last = u
+    return last if last.name == "linalg.fill" and last.operands[1] == dst else None
 
 
 def _find_seeding_fills(module):
@@ -113,18 +142,10 @@ def _find_seeding_fills(module):
         for k in range(n, len(red.operands)):
             if any(d in maps[k] for d in reduced):
                 continue        # a tile written beside the reduce, not one it combines into
-            dst = red.operands[k]
-            users = [op_of(u.owner) for u in dst.uses]
-            if any(u.operation.block != red.operation.block or is_view(u) for u in users):
-                continue
-            before = [u for u in users if u.operation.is_before_in_block(red.operation)]
-            last = before[0] if before else None
-            for u in before[1:]:
-                if last.operation.is_before_in_block(u.operation):
-                    last = u
-            if name_of(last) == "linalg.fill" and last.operands[1] == dst:
-                seeds[k] = last.operands[0]
-                last.operation.attributes[_ABSORBED] = UnitAttr.get()
+            fill = _seeding_fill(red, k)
+            if fill is not None:
+                seeds[k] = fill.operands[0]
+                fill.operation.attributes[_ABSORBED] = UnitAttr.get()
         if seeds:
             out.append((red, seeds))
     return out
@@ -194,10 +215,18 @@ def _get_loop_plan(op, lanes, seeds):
         reduce = _Reduce(dim, iter_shape[dim], along, kinds,
                          {k: v for k, v in seeds.items() if k in rows}, rows, [iter_shape[d] for d in outer])
 
-    merged = ()
+    at, merged = _get_index_written(op, memrefs, maps, iter_shape) if reduce is None else None, ()
+    if at is not None:
+        (dim, value), at = at, None
+        n = iter_shape[dim]
+        w = _get_register_run(n, memrefs) if dim == vec_dim else 1
+        if dim != lane_dim and w < n:
+            bounds[pos[dim]], at = w, (pos[dim], value, n, w)
+            if dim == vec_dim:
+                steps[-1] = vec_len = w
     if reduce is not None and not reduce.along:
         merged = _coalesced_reduce(op, memrefs, maps, n_in, reduce, vec_dim, bounds, lane_dim)
-    if reduce is None:
+    if reduce is None and at is None:
         n = _contiguous_run(op, memrefs, maps, nord, bounds)
         if n > 1:
             merged = tuple(zip([maps[-1][a] for a in nord[-n:]], bounds[-n:]))
@@ -226,7 +255,60 @@ def _get_loop_plan(op, lanes, seeds):
         if nm not in ("linalg.index", "linalg.yield") and not is_elementwise(nm):
             raise NotVectorisable(f"{nm} in a linalg body is not known elementwise: {op}")
     return _Plan(memrefs, n_in, body, lane_dim, rows_per_lane, active_lanes, bounds, steps, vec_len,
-                 VectorType.get([vec_len], elem), pos, vec_dim, bcast, index_of, strided, reduce, merged)
+                 VectorType.get([vec_len], elem), pos, vec_dim, bcast, index_of, strided, reduce, merged, at)
+
+
+def _get_index_written(op, memrefs, maps, size):
+    """(dim, value) when `op` changes its tiles only where its index along `dim` is `value`, made outside its body: each
+    element it writes is what the tile held there but under a mask only that index passes. None for any other op."""
+    if op.name != "linalg.generic":
+        return None
+    body = op.regions[0].blocks[0]
+    args, made = list(body.arguments), list([i.operation for i in body.operations][-1].operands)
+    found = None
+    for k, v in enumerate(made, len(memrefs) - len(made)):
+        sel = None if defined_outside(v, body) else producer(v)
+        if name_of(sel) != "arith.select":
+            return None
+        held = [a for a, m, dims in zip(args, memrefs, maps) if m == memrefs[k] and dims == maps[k]]
+        mask, new, old = sel.operands
+        got = (_get_index_passed(mask, old in held, body, size) if old in held or new in held else None)
+        if got is None or found not in (None, got):
+            return None
+        found = got
+    return found
+
+
+def _get_index_passed(mask, holds, body, size):
+    """(dim, value) when `mask` is `holds` at no index along `dim` but `value`: a compare of the index with a value made
+    outside `body`, or a conjunction one side of which is one."""
+    from mlir.dialects import arith
+    from mlir.ir import IndexType, IntegerAttr, IntegerType
+    o = None if defined_outside(mask, body) else producer(mask)
+    if name_of(o) == ("arith.andi" if holds else "arith.ori"):
+        got = [_get_index_passed(v, holds, body, size) for v in o.operands]
+        return got[0] or got[1]
+    equal = arith.CmpIPredicate.eq if holds else arith.CmpIPredicate.ne
+    if name_of(o) != "arith.cmpi" or IntegerAttr(o.attributes["predicate"]).value != equal.value:
+        return None
+    for index, value in (tuple(o.operands), tuple(o.operands)[::-1]):
+        p = None if defined_outside(index, body) else producer(index)
+        if name_of(p) == "arith.index_cast":
+            p = producer(p.operands[0])
+        if name_of(p) != "linalg.index" or not defined_outside(value, body):
+            continue
+        dim, ty = IntegerAttr(p.attributes["dim"]).value, index.type
+        # the cast tells every index of the dim apart
+        if isinstance(ty, IndexType) or size[dim] <= 1 << (IntegerType(ty).width - 1):
+            return dim, value
+    return None
+
+
+def _get_register_run(n, memrefs):
+    """The elements of a run of `n` one vector register takes of each of `memrefs`, in vectors that fill the run whole."""
+    from mlir.ir import MemRefType
+    from ...contract import machine
+    return math.gcd(n, machine.VLEN_BITS // max(elem_bits(MemRefType(v.type).element_type) for v in memrefs))
 
 
 def _contiguous_run(op, memrefs, maps, nord, bounds):
@@ -431,8 +513,9 @@ def _is_pure_combiner(op, n_in):
 @contextlib.contextmanager
 def _build_loops(op, plan):
     from mlir.ir import BoolAttr, InsertionPoint, UnitAttr
-    from mlir.dialects import affine
+    from mlir.dialects import affine, arith
     with InsertionPoint(op):
+        start = None if plan.at is None else _build_vector_start(*plan.at[1:])
         lane = affine.AffineForOp(0, plan.active_lanes, 1)
         lane.operation.attributes[LANE_LOOP] = BoolAttr.get(True)
         with InsertionPoint(lane.body):
@@ -451,10 +534,26 @@ def _build_loops(op, plan):
             ip.__enter__()
             ips.append(ip)
         try:
-            yield _Nest([f.induction_variable for f in loops], plan)
+            ivs = [f.induction_variable for f in loops]
+            if start is not None:
+                ivs[plan.at[0]] = arith.AddIOp(start, ivs[plan.at[0]]).result
+            yield _Nest(ivs, plan)
         finally:
             for ip in reversed(ips):
                 ip.__exit__(None, None, None)
+
+
+def _build_vector_start(value, n, w):
+    """Where the vector of `w` holding element `value` of `n` starts, one of them whatever `value` is: the mask is still
+    applied in it, and a vector no index of which passes is written back as it was."""
+    from mlir.dialects import arith
+    from mlir.ir import IndexType
+    if not isinstance(value.type, IndexType):
+        value = arith.IndexCastOp(IndexType.get(), value).result
+    value = arith.MinSIOp(arith.MaxSIOp(value, const_index(0)).result, const_index(n - 1)).result
+    if w == 1:
+        return value
+    return arith.MulIOp(arith.DivSIOp(value, const_index(w)).result, const_index(w)).result
 
 
 def _build_body(op, plan, nest):
@@ -626,6 +725,10 @@ class _Nest:
     def indices(self, k):
         return [const_index(0) if p is None else self.ivs[p] for p in self.plan.index_of[k]]
 
+    def at_a_value(self, k):
+        """Whether operand `k` is read or written at an index that is no loop's: no affine access."""
+        return self.plan.at is not None and self.plan.at[0] in self.plan.index_of[k]
+
     def amap_of(self, k):
         from mlir.ir import AffineMap, AffineMapAttr
         return AffineMapAttr.get(AffineMap.get_identity(len(self.plan.index_of[k])))
@@ -644,6 +747,8 @@ class _Nest:
             return self._strided("pytorchsim.strided_load", [vt], [mem], k)
         if self.plan.bcast[k]:
             return vector.BroadcastOp(vt, self.load_splat(k)).result
+        if self.at_a_value(k):
+            return vector.LoadOp(vt, mem, self.indices(k)).result
         return affine.AffineVectorLoadOp(vt, mem, self.indices(k), self.amap_of(k)).result
 
     def load_run(self, k):
@@ -673,13 +778,14 @@ class _Nest:
         one_ty = VectorType.get([1], MemRefType(mem.type).element_type)
         if not MemRefType(mem.type).shape:
             return vector.BroadcastOp(one_ty, memref.LoadOp(mem, []).result).result
-        one = affine.AffineVectorLoadOp(one_ty, mem, self.indices(k), self.amap_of(k))
+        one = (vector.LoadOp(one_ty, mem, self.indices(k)) if self.at_a_value(k) else
+               affine.AffineVectorLoadOp(one_ty, mem, self.indices(k), self.amap_of(k)))
         one.operation.attributes[LANE_SPLAT] = UnitAttr.get()
         return one.result
 
     def store(self, val, k):
         """`val` into operand `k` at this trip; a rank-0 one written by every lane into its bank."""
-        from mlir.dialects import affine
+        from mlir.dialects import affine, vector
         from mlir.ir import MemRefType
         dst = self.plan.memrefs[k]
         if not MemRefType(dst.type).shape:
@@ -687,6 +793,9 @@ class _Nest:
             return
         if k in self.plan.strided:
             self._strided("pytorchsim.strided_store", [], [val, dst], k)
+            return
+        if self.at_a_value(k):
+            vector.StoreOp(val, dst, self.indices(k))
             return
         affine.AffineVectorStoreOp(val, dst, self.indices(k), self.amap_of(k))
 
@@ -714,8 +823,8 @@ class _Nest:
             base = vector.BroadcastOp(idx_ty, self.ivs[p.pos.get(dim, -1)]).result
             return arith.AddIOp(base, step).result
         if dim != p.lane_dim:
-            iv = self.ivs[p.pos[dim]] if dim in p.pos else const_index(0)
-            return vector.BroadcastOp(idx_ty, iv).result
+            at = vector.BroadcastOp(idx_ty, self.ivs[p.pos[dim]] if dim in p.pos else const_index(0)).result
+            return arith.AddIOp(at, vector.StepOp(idx_ty).result).result if dim == p.vec_dim else at
         lane = LaneIdOp(idx_ty, machine.VECTORLANE_SIZE).result
         if p.rows_per_lane > 1:
             slot = vector.BroadcastOp(idx_ty, self.ivs[p.pos[p.lane_dim]]).result
@@ -791,7 +900,7 @@ def _verify_nothing_unbanked(module):
         for op in walk(func.operation):
             if op.name in ("memref.load", "memref.store"):
                 buf = op.operands[0 if op.name == "memref.load" else 1]
-                if is_scratchpad_buffer(buf) and math.prod(MemRefType(buf.type).shape) > 1:
+                if is_scratchpad_buffer(buf) and not is_uniform(buf) and math.prod(MemRefType(buf.type).shape) > 1:
                     raise NotVectorisable(
                         f"'{op.name}' addresses a scratchpad buffer as if it were flat, but "
                         f"the DMA banked it one slice per lane: {op}")

@@ -4,6 +4,7 @@
 // cat's result.
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
@@ -175,18 +176,18 @@ Meets meetsOf(Value v) {
   return met;
 }
 
-// The dots turned around: each whose product or operand a row reduce meets, when its M rows fill
-// as many lanes as its N columns would and turning breaks no other layout the dot's values meet --
+// The dots turned around: each whose product or operand a row reduce meets, when the matrix unit, `columns`
+// wide, takes no more rows for N by M than for M by N and turning breaks no other layout the dot's values meet --
 // no reduce over a first axis (it wants that axis off the lanes turning puts there) and no dot
 // left as it is (it keeps the other axis on the lanes). Then the turn only removes the reduce's
 // crossing; where it would trade it for another, the dot stays as it is.
-DenseSet<Operation *> turnedDots(ArrayRef<DotOp> dots, unsigned lanes) {
-  auto filled = [&](int64_t n) { return std::min<int64_t>(n, lanes); };
+DenseSet<Operation *> turnedDots(ArrayRef<DotOp> dots, unsigned columns) {
+  auto rowsIn = [&](int64_t m, int64_t n) { return m * int64_t(llvm::divideCeil(n, columns)); };
   DenseMap<Operation *, SetVector<Operation *>> peers;
   DenseSet<Operation *> turned;
   for (DotOp dot : dots) {
     auto ct = cast<RankedTensorType>(dot.getC().getType());
-    if (ct.getRank() != 2 || filled(ct.getShape()[0]) < filled(ct.getShape()[1]))
+    if (ct.getRank() != 2 || rowsIn(ct.getShape()[1], ct.getShape()[0]) > rowsIn(ct.getShape()[0], ct.getShape()[1]))
       continue;
     Meets all;
     for (Value v : {dot.getA(), dot.getB(), dot.getD()}) {
@@ -273,21 +274,118 @@ void anchorDot(DotOp dot, unsigned lanes, bool turned) {
   dot.erase();
 }
 
-// The layout an anchor already fixed for v: the product of a pytorchsim.dot that reaches v through
-// elementwise ops of v's shape, when exactly one such layout does. With `reshapes`, through a tt.reshape
-// too, in the layout the reshape carries the product's to.
-Attribute anchoredLayout(Value v, bool reshapes = false) {
+// The one axis every dot `load` reaches wants on the lanes, in the load's own axes: through elementwise ops of its
+// shape, conversions, rank-2 transposes and the values a loop or a branch carries. None where no dot is reached or
+// two of them differ.
+std::optional<int> axisDotsWant(LoadOp load) {
+  auto shape = cast<RankedTensorType>(load.getType()).getShape();
+  int last = shape.size() - 1;
+  std::optional<int> axis;
+  bool clash = false;
+  SmallVector<std::pair<Value, int>> todo{{load.getResult(), 0}};
+  DenseSet<std::pair<Value, int>> seen;
+  auto visit = [&](Value x, int turned) {
+    auto t = dyn_cast<RankedTensorType>(x.getType());
+    SmallVector<int64_t> want(shape);
+    if (turned)
+      std::reverse(want.begin(), want.end());
+    if (t && t.getShape() == ArrayRef<int64_t>(want) && seen.insert({x, turned}).second)
+      todo.push_back({x, turned});
+  };
+  while (!todo.empty() && !clash) {
+    auto [x, turned] = todo.pop_back_val();
+    for (OpOperand &use : x.getUses()) {
+      Operation *user = use.getOwner();
+      if (isa<::pytorchsim::DotOp>(user)) {
+        SmallVector<int> on = laneDims(cast<RankedTensorType>(x.getType()));
+        if (on.size() != 1)
+          continue;
+        int at = turned ? last - on.front() : on.front();
+        clash |= axis && *axis != at;
+        axis = at;
+      } else if (auto loop = dyn_cast<scf::ForOp>(user)) {
+        if (use.getOperandNumber() >= loop.getNumControlOperands()) {
+          visit(loop.getTiedLoopRegionIterArg(&use), turned);
+          visit(loop.getTiedLoopResult(&use), turned);
+        }
+      } else if (isa<scf::YieldOp>(user)) {
+        Operation *parent = user->getParentOp();
+        if (isa<scf::ForOp, scf::IfOp>(parent))
+          visit(parent->getResult(use.getOperandNumber()), turned);
+        if (auto loop = dyn_cast<scf::ForOp>(parent))
+          visit(loop.getRegionIterArg(use.getOperandNumber()), turned);
+      } else if (auto trans = dyn_cast<TransOp>(user)) {
+        if (last == 1)
+          visit(trans.getResult(), !turned);
+      } else if (user->hasTrait<OpTrait::Elementwise>() || isa<ConvertLayoutOp>(user)) {
+        for (Value r : user->getResults())
+          visit(r, turned);
+      }
+    }
+  }
+  return clash ? std::nullopt : axis;
+}
+
+// A tile is loaded in the layout the dots it reaches want: a DMA writes a tile in any layout at one cost, so what
+// stands between the load and the dot -- a select, a loop that carries the tile to its next trip -- is laid the
+// same and nothing moves across the lanes. No DMA loads a scratchpad argument, whose layout is the tensor's
+// (anchorScratchpadAccess).
+void anchorLoad(LoadOp load, unsigned lanes) {
+  auto old = dyn_cast<RankedTensorType>(load.getType());
+  if (!old || old.getRank() < 2 || load->use_empty() || scratchpadArgumentOf(load))
+    return;
+  std::optional<int> axis = axisDotsWant(load);
+  if (!axis)
+    return;
+  Attribute enc = laneLayoutOf(old, *axis, lanes);
+  OpBuilder b(load);
+  for (OpOperand &o : load->getOpOperands())
+    if (isa<RankedTensorType>(o.get().getType()))
+      o.set(convertTo(b, load.getLoc(), o.get(), enc));
+  load.getResult().setType(old.cloneWithEncoding(enc));
+  b.setInsertionPointAfter(load);
+  Value held = pin(b, load.getLoc(), load.getResult(), enc);
+  Value back = convertTo(b, load.getLoc(), held, old.getEncoding());
+  load.getResult().replaceUsesWithIf(back, [&](OpOperand &o) { return !held.getDefiningOp()->isAncestor(o.getOwner()); });
+}
+
+// The values `v` is one of: what a loop carries into it or an scf.if yields; none for any other value.
+SmallVector<Value> carriedInto(Value v) {
+  if (auto arg = dyn_cast<BlockArgument>(v)) {
+    auto loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp());
+    if (!loop || arg == loop.getInductionVar())
+      return {};
+    return {loop.getTiedLoopInit(arg)->get(), loop.getTiedLoopYieldedValue(arg)->get()};
+  }
+  auto res = cast<OpResult>(v);
+  if (auto loop = dyn_cast<scf::ForOp>(res.getOwner()))
+    return carriedInto(loop.getTiedLoopRegionIterArg(res));
+  if (auto branch = dyn_cast<scf::IfOp>(res.getOwner()))
+    return {branch.thenYield().getOperand(res.getResultNumber()), branch.elseYield().getOperand(res.getResultNumber())};
+  return {};
+}
+
+// The layout an anchor already fixed for v: that of the product of a pytorchsim.dot or of a tile loaded for one
+// (anchorLoad) that reaches v through elementwise ops of v's shape, loops and branches, when exactly one such layout
+// does. With `reshapes`, through a tt.reshape too, in the layout the reshape carries the product's to. `seen`: the
+// values already looked at.
+Attribute anchoredLayout(Value v, bool reshapes, DenseSet<Value> &seen) {
   auto shape = cast<RankedTensorType>(v.getType()).getShape();
   Attribute found;
   bool clash = false;
   SmallVector<Value> work{v};
-  llvm::SmallPtrSet<Operation *, 16> seen;
   while (!work.empty() && !clash) {
-    Operation *def = work.pop_back_val().getDefiningOp();
-    if (!def || !seen.insert(def).second)
+    Value x = work.pop_back_val();
+    if (!seen.insert(x).second)
+      continue;
+    SmallVector<Value> carried = carriedInto(x);
+    work.append(carried);
+    Operation *def = x.getDefiningOp();
+    if (!def || !carried.empty())
       continue;
     if (auto cvt = dyn_cast<ConvertLayoutOp>(def)) {
-      if (cvt.getSrc().getDefiningOp<::pytorchsim::DotOp>()) {
+      auto held = cvt.getSrc().getDefiningOp<::pytorchsim::external::LayoutConstraintOp>();
+      if (cvt.getSrc().getDefiningOp<::pytorchsim::DotOp>() || (held && held.getSrc().getDefiningOp<LoadOp>())) {
         Attribute enc = cvt.getSrc().getType().getEncoding();
         clash = found && found != enc;
         found = enc;
@@ -297,7 +395,7 @@ Attribute anchoredLayout(Value v, bool reshapes = false) {
       continue;
     }
     if (auto view = dyn_cast<ReshapeOp>(def); view && reshapes && !view.getAllowReorder()) {
-      Attribute src = anchoredLayout(view.getSrc(), reshapes), enc;
+      Attribute src = anchoredLayout(view.getSrc(), reshapes, seen), enc;
       auto *infer = src ? dyn_cast<DialectInferLayoutInterface>(&src.getDialect()) : nullptr;
       if (!infer || failed(infer->inferReshapeOpEncoding(view.getSrc().getType().getShape(), src, shape, enc,
                                                          /*allowReorder=*/false, std::nullopt)))
@@ -313,6 +411,11 @@ Attribute anchoredLayout(Value v, bool reshapes = false) {
         work.push_back(o);
   }
   return clash ? Attribute() : found;
+}
+
+Attribute anchoredLayout(Value v, bool reshapes = false) {
+  DenseSet<Value> seen;
+  return anchoredLayout(v, reshapes, seen);
 }
 
 // A reduce whose input an anchor laid along the reduced axis, on lanes, over more elements than
@@ -649,6 +752,7 @@ Attribute scratchpadLayoutOf(RankedTensorType t, Value ptr, int64_t columns, uns
   auto &lane = bases[StringAttr::get(ctx, "lane")];
   lane.assign(lane.size(), {std::vector<int32_t>(rank, 0)});
   SmallVector<std::pair<int64_t, std::vector<int32_t>>> rows, rounds, past;
+  SmallVector<int64_t> stride(rank, 0);
   bool banked = columns == 1;
   for (int d = 0; d < rank; ++d) {
     int64_t n = t.getShape()[d];
@@ -656,8 +760,11 @@ Attribute scratchpadLayoutOf(RankedTensorType t, Value ptr, int64_t columns, uns
       continue;
     int64_t wraps = 0;
     std::optional<int64_t> step = strideOf(ptr, d, &wraps);
-    if (!step || *step < 0 || !llvm::isPowerOf2_64(n) || wraps % columns)
+    // A step of one that wraps at the lanes' count goes on over the lanes, around (lower-scratchpad-accesses).
+    bool turned = step == 1 && wraps == int64_t(lanes) && n <= wraps;
+    if (!step || *step < 0 || !llvm::isPowerOf2_64(n) || (wraps % columns && !turned))
       return {};
+    stride[d] = *step;
     for (int64_t bit = 1; bit < n; bit *= 2) {
       int64_t at = *step * bit;
       std::vector<int32_t> base(rank, 0);
@@ -682,7 +789,7 @@ Attribute scratchpadLayoutOf(RankedTensorType t, Value ptr, int64_t columns, uns
   auto steps = [](auto &a, auto &b) { return a.first < b.first; };
   for (int d = 0; d < rank; ++d) {
     auto ofAxis = [&](auto &a) { return a.second[d] != 0; };
-    if (t.getShape()[d] == 1 || *strideOf(ptr, d) >= columns || !llvm::any_of(rows, [&](auto &a) {
+    if (t.getShape()[d] == 1 || stride[d] >= columns || !llvm::any_of(rows, [&](auto &a) {
           return ofAxis(a) && llvm::any_of(rows, [&](auto &b) { return b.first == a.first && !ofAxis(b); });
         }))
       continue;
@@ -1062,6 +1169,7 @@ public:
     for (Operation *op : accesses)
       anchorScratchpadAccess(op, lanes);
     SmallVector<DotOp> dots;
+    SmallVector<LoadOp> loads;
     SmallVector<ReduceOp> reduces;
     SmallVector<ReshapeOp> reshapes;
     SmallVector<ScanOp> scans;
@@ -1077,6 +1185,8 @@ public:
         cats.push_back(c);
       if (auto sc = dyn_cast<ScanOp>(op); sc && isa<RankedTensorType>(sc.getOperand(0).getType()))
         scans.push_back(sc);
+      if (auto l = dyn_cast<LoadOp>(op))
+        loads.push_back(l);
       if (auto d = dyn_cast<DotOp>(op))
         dots.push_back(d);
       else if (auto r = dyn_cast<ReduceOp>(op);
@@ -1091,9 +1201,11 @@ public:
     for (::pytorchsim::external::VcixOp v : vcixes)
       if (failed(anchorVcix(v, lanes)))
         return signalPassFailure();
-    DenseSet<Operation *> turned = turnedDots(dots, lanes);
+    DenseSet<Operation *> turned = arrayColumns ? turnedDots(dots, arrayColumns) : DenseSet<Operation *>();
     for (DotOp d : dots)
       anchorDot(d, lanes, turned.contains(d));
+    for (LoadOp l : loads)
+      anchorLoad(l, lanes);
     for (ReshapeOp s : reshapes)
       anchorReorderReshape(s);
     for (CatOp c : cats)
