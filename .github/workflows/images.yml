@@ -274,7 +274,7 @@ jobs:
     env:
       CONTAINER: sim-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.part }}-${{ matrix.k }}
       REPORT_JOBS: ${{ inputs.report_jobs || '{cpus}' }}
-      REPORT_TARGET: ${{ inputs.report_target || 'tpuv6e' }}
+      REPORT_TARGET: ${{ inputs.report_target || 'validation/tpuv6e_vregs64.yml' }}
       SUITES: ${{ matrix.suites }}
       PART: ${{ matrix.part }}
       SHARD: ${{ matrix.part != matrix.suites && format('{0}:', matrix.part) || '' }}${{ matrix.k }}/${{ matrix.n }}

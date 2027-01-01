@@ -1,0 +1,202 @@
+# third_party/TOGSim/configs/tpuv6e.yml with 64 vector registers (xwideregfile); nothing else differs.
+# One TPU v6e TensorCore as libtpu drives it: two 256x256 matrix units (two in every LLO dump), vregs of 8 sublanes
+# x 128 lanes x 32 bit, VMEM 134217728 B (the compile's vmem_report) = 1024 KB x 128 lanes. The array unit is
+# TPUV6E_MXU, Coprocessor libtpuv6e.so's MXU; at 1751 MHz its two 16-bit rows a cycle give 918 TFLOP/s over both.
+num_cores: 1
+core_freq_mhz: 1751
+core_stats_print_period_cycles: 200
+systolic_array_unit: TPUV6E_MXU
+# A load's fixed cost, from tpu-perf-archive data/v6e/dma/pallas.csv (one v6e, 4 KiB f32 loads): one load is 570 ns
+# (998 cycles), all of it a wait loads in flight pay together, none of it a hold of the engine. runs/v6e/dma_par:
+# 4 KiB loads started together with the kernel's bounds and semaphore checks off grow 4.1..8.4 ns a load (64 of them
+# 894 ns, one 256 KiB load 851 ns); the 17.8 ns a load of the table's par kernel is those checks, not the DMA.
+#   ready 890 = 998 cycles one load - 108 cycles one load here
+dma_load_latency_cycles: 0
+dma_load_ready_cycles: 890
+# A store's, from the same file (4 KiB f32 stores): one is 462 ns (809 cycles), all of it a wait, as a load's.
+# runs/v6e/dma_store: N 4 KiB stores started together take 0.1..2.6 ns more than one store of the same bytes, for N 2
+# to 64; the 15.7 ns a store of the table's par_store kernel is its bounds and semaphore checks, not the DMA.
+#   ready 808 = 24 + 784, the two keys before: one store is unchanged (814 cycles here, 465 ns; the table 462 ns)
+dma_store_latency_cycles: 0
+dma_store_ready_cycles: 808
+# A transfer's from the spad to the scalar memory, from the device traces of tpu-perf-archive
+# runs/v6e/kernel/dsv4_attention/2026-12-23_pallas: of the six ops there whose program is one dma.vmem_to_smem of 512
+# bytes and the wait for it, the median of the cycles past the program's own bundles. Other sizes, and several in
+# flight together, are not measured: the time here does not grow with the bytes, and transfers in flight together pay
+# it once, as loads do.
+dma_scalar_ready_cycles: 630
+
+vpu_num_lanes: 128
+vpu_spad_size_kb_per_lane: 1024
+# VMEM's word is 512 B, 32 bits of each of the 128 lanes, and the DMA engine counts a DMA by the words it fills, each one
+# whole. On one v6e a load over 8, 24, 64 or 96 lanes takes the cycles of its words, 0.53 each whatever a word holds,
+# float32 or bfloat16, and so does a store over 24 (tpu-perf-archive runs/v6e/hw/dma/2026-12-29_pallas_fill_width);
+# here 0.50, the two words of a cycle that icnt_injection_ports_per_core's 1024 B are.
+vpu_spad_word_bytes_per_lane: 4
+
+isa: [m, a, f, d, c, v, zvfh, zvfbfmin, zvfbfa, zvl256b, pytorchsim_tpuv6e, spad-vector-memory, xwideregfile]
+vpu_vector_registers: 64
+# The MXU's delay line, tpu_mxu_delay_cycles 187 in place of the model's 511 (width + depth - 1): on one v6e a
+# dependent chain x = dot(x, W), x 8x128 f32, W 128x128, takes 195.8 cycles a step (tpu-perf-archive
+# runs/v6e/mxu_chain/2026-10-19_pallas_mirror, 111.8 ns a step at 1751 MHz). The same chain on libtpuv6e.so, 8 rows
+# a step, takes the delay + 9 cycles a step on gem5 (vmatmul 1 cycle after its vmatprep, vpop the delay + 8 after).
+
+# The matrix unit's shape: an operand of 2 registers (256 x 256 at 128 lanes), 2 issue slots, two bfloat16 rows
+# a cycle (tpu_mxu_macs_per_pe bf16 1 x 2 registers), as Coprocessor's tpuv6e.cc Shape has it; the compiler builds the
+# stream for it, the model reads it. Four int8 rows a cycle, tpu_mxu_macs_per_pe int8 2: on one v6e an int8 GEMM (M 4096, N 1024) takes 0.500 to 0.532 of
+# the bfloat16 one's time for K 512 to 2560, with the same weight latches and half the vmatpush and vmatmul
+# (tpu-perf-archive runs/v6e/mxu_int8/probes, PR #16).
+# The XLU's stages: a lane reduce's push -> pop is 137 cycles and a lane permute's 123 (tpu-perf-archive
+# runs/v6e/xlu_chain/2026-10-19_pallas and runs/v6e/xlu_permute/2026-10-23_pallas: dependent chains step 142 and
+# 127.9 cycles, libtpu's critical paths 142 and 128 with those push -> pop distances). A move's tile takes the move key.
+# 8-bit floats at bfloat16's rate, tpu_mxu_macs_per_pe fp8 1 (two rows a cycle): Pallas runs E4M3 dots on the v6e in 0.85
+# to 1.00 of the bfloat16 time while issuing half the vmatmul (tpu-perf-archive runs/v6e/mxu_f32/probes, PR #30).
+# Four keys the compiler reads and the model does not:
+# The vector unit's 8-bit floats as the v6e converts them, tpu_vpu_fp8_b11 1: it has no E4M3FN convert. XLA widens an
+# E4M3FN by the E4M3B11FNUZ unpack of its bits (Misc unpack_b11), a multiply by 16 and selects for its -0 and NaN, and
+# narrows to it by integer arithmetic, rounding to nearest even (libtpu 0.0.21 LLO of the dot and quantize fusions
+# of tpu-perf-archive runs/v6e/fp8_layer_torchxla, PR #29, compiled for v6e:1x1).
+# The vector unit's float multiply and add stay two instructions, tpu_vpu_fp_fma 0: no f32 fused multiply-add is in
+# 620 v6e LLO dumps (tpu-perf-archive runs and libtpu 0.0.21 compiles: vmul.f32 and vadd.f32 apart, the only fused
+# one vmac.bf16.f32 of Pallas rms_norm), and XLA's decode multiply-reduce fusions multiply and add apart. Unstated,
+# the compiler takes the machine to have the instruction and fuses.
+# The vector unit has no float divide or square root, tpu_vpu_fp_divide 0, and no fold of a register's elements,
+# tpu_vpu_reduce 0: libtpu's v6e opcodes hold neither. It divides by a times vrcp.f32(b) and takes a root by
+# vrsqrt.f32, both the EUP's, and folds a register by three vrot.slane, each followed by the operation. Unstated, the
+# compiler takes the machine to have the instructions.
+# tpu_mxu_single_inputs 1: the matrix unit takes singles (f32), each rounded to bfloat16 as it enters, at bfloat16's
+# rows a cycle. Whether the v6e's unit rounds them at its input is not established: a modelling choice.
+# The vector latencies libtpu schedules a v6e by, issue to the reader's issue: a load 1 (vpu_vector_load_latency_cycles),
+# select, move and compare 1 (vpu_valu_latency_cycles), other vector arithmetic, pack and unpack 2
+# (vpu_valu_arith_latency_cycles, tpu_misc_latency_cycles), as Coprocessor's examples/tpuv6e/machine.yml has them.
+# vpu_vset_same_cycle 1: a vector instruction may issue in the cycle of the vset before it. A v6e bundle has no vset: an
+# instruction states its own element type, so the cycle a vset ended was the RISC-V core's own.
+# The slots of the vector unit (vpu_valu_slots a cycle) that an instruction takes besides its own unit, for each
+# register: a conversion on the Misc unit (between f32 and bfloat16, E4M3B11FNUZ to f32), its minimum and maximum,
+# tpu_misc_valu_slots 1 for each it writes, and an exponent push, tpu_sfu_push_valu_slots 1 for each it pushes (a pop
+# none). On one v6e four f32 adds take 0.995 cycles a step and five 1.249; four adds and one of these take 1.248 to
+# 1.260 (the same run; the 8-bit conversion and the minimum were not among them).
+# Misc instructions a cycle, tpu_misc_issue_width 4, as many as there are vector slots: in the same run f32 -> bf16 ->
+# f32 and an add take 0.750 cycles a register, two registers through one of bf16 1.249 (conv.h, conv.w), which two
+# conversions a cycle would make 1.00 and 1.50; three a cycle and four are not told apart.
+coprocessor:
+  tpu_mxu_queue_entries: 512
+  tpu_mxu_delay_cycles: 187
+  tpu_mxu_registers: 2
+  tpu_mxu_issue_slots: 2
+  tpu_mxu_macs_per_pe: {bf16: 1, int8: 2, fp8: 1}
+  tpu_mxu_single_inputs: 1
+  tpu_mxu_units: 2
+  # The cycles each vector register of a vmatpush, of a transposed one and of a vpop holds back the next on its MXU, as
+  # libtpu schedules a v6e (compiler values, not measured): one of four registers of bf16, 64 rows, 16.
+  tpu_mxu_push_cycles: {f32: 2, bf16: 4, int8: 4, fp8: 4}
+  tpu_mxu_xpose_push_cycles: {f32: 4, bf16: 8, int8: 8, fp8: 8}
+  tpu_mxu_pop_cycles: {f32: 2, int32: 1}
+  tpu_xlu_input_entries: 256
+  # The stages: v6e's push -> pop (137, 123, 123 and 97 cycles) less the 10 the unit's queues and a register's elements
+  # take outside them.
+  tpu_xlu_fold_latency_cycles: 127
+  tpu_xlu_move_latency_cycles: 113
+  tpu_xlu_issue_width: 2
+  tpu_xlu_units: 2
+  tpu_xlu_bytes_per_cycle: 1024
+  tpu_xlu_exchange_32bit_latency_cycles: 113
+  tpu_xlu_exchange_16bit_latency_cycles: 87
+  # A reduce takes two elements a cycle of either width: a bf16 register (16) 8 cycles, an f32 one (8) 4.
+  tpu_xlu_fold_elements_per_cycle: {f32: 2, bf16: 2}
+  # The cycles from the last elements into one of a unit's stage lines to the first into another: libtpu's push -> push
+  # conflict table less the 3 cycles a push's later elements take (7 for a bf16 reduce; both give one value). Scheduling
+  # values, seen in no dump and not measured. The two XLUs differ. An 8-bit exchange takes the 32-bit line and its cycles;
+  # libtpu's own are lower.
+  tpu_xlu0_conflict_cycles: {fold_move: 19, fold_exchange32: 42, fold_exchange16: 42, move_fold: 28, move_exchange32: 27, move_exchange16: 27, exchange32_fold: 42, exchange32_move: 38, exchange32_exchange16: 33, exchange16_fold: 10, exchange16_move: 6, exchange16_exchange32: 1}
+  tpu_xlu1_conflict_cycles: {fold_move: 14, fold_exchange32: 48, fold_exchange16: 42, move_fold: 33, move_exchange32: 38, move_exchange16: 32, exchange32_fold: 36, exchange32_move: 27, exchange32_exchange16: 27, exchange16_fold: 10, exchange16_move: 1, exchange16_exchange32: 7}
+  tpu_xlu_output_entries: 392
+  # The EUP: v6e's push -> pop -> reader is 14 cycles, the stages + 3; a push and a pop start in one cycle.
+  tpu_sfu_latency_cycles: 11
+  tpu_sfu_issue_width: 2
+  tpu_sfu_queue_registers: 16
+  tpu_misc_issue_width: 4
+  tpu_misc_latency_cycles: 2
+  tpu_misc_valu_slots: 1
+  tpu_sfu_push_valu_slots: 1
+  tpu_vpu_fp8_b11: 1
+  tpu_vpu_fp_fma: 0
+  tpu_vpu_fp_divide: 0
+  tpu_vpu_reduce: 0
+
+gem5:
+  vpu_bus_clock_mhz: 8000
+  vpu_bus_width_bytes: 64
+  vpu_bus_header_latency_cycles: 0
+  vpu_bus_frontend_latency_cycles: 0
+  vpu_bus_forward_latency_cycles: 0
+  vpu_bus_response_latency_cycles: 0
+  vpu_cache_line_bytes: 64
+  vpu_memory_size_gb: 16
+  vpu_icache_size_kb: 8192
+  vpu_icache_ways: 8
+  vpu_icache_tag_latency_cycles: 0
+  vpu_icache_data_latency_cycles: 0
+  vpu_icache_response_latency_cycles: 0
+  vpu_icache_mshr_entries: 16
+  vpu_icache_targets_per_mshr: 20
+  vpu_fetch_lines_in_flight: 8
+  vpu_fetch_backward_delay_cycles: 0
+  vpu_fetch_buffer_entries: 8
+  vpu_decode_buffer_entries: 8
+  vpu_decode_width: 8
+  vpu_execute_buffer_entries: 128
+  vpu_execute_width: 12
+  vpu_issue_width: 12
+  vpu_commit_width: 12
+  vpu_memory_issue_width: 8
+  vpu_memory_commit_width: 8
+  vpu_memory_accesses_in_flight: 8
+  vpu_lsq_request_entries: 2
+  vpu_store_buffer_entries: 8
+  vpu_store_buffer_stores_per_cycle: 8
+  vpu_lsq_transfer_entries: 8
+  vpu_vset_stall_cycles: 0
+  vpu_vset_same_cycle: 1
+  vpu_scalar_units: 2
+  vpu_extra_int_units: 2
+  vpu_scalar_fp_latency_cycles: 1
+  vpu_scalar_int_latency_cycles: 1
+  vpu_scalar_int_mul_latency_cycles: 1
+  vpu_scalar_int_div_latency_cycles: 1
+  vpu_scalar_pred_latency_cycles: 1
+  vpu_scalar_mem_latency_cycles: 1
+  vpu_scalar_misc_latency_cycles: 1
+  vpu_vector_config_latency_cycles: 1
+  vpu_vector_load_store_latency_cycles: 1
+  vpu_valu_slots: 4
+  vpu_valu_latency_cycles: 1
+  vpu_valu_arith_latency_cycles: 2
+  vpu_vector_load_latency_cycles: 1
+  vpu_spad_load_ports: 3
+  vpu_spad_store_ports: 2
+  vpu_spad_access_ports: 4
+  vpu_spad_latency_cycles: 1
+address_map: {spad_vaddr: 0x40000000, dram_base: 0x80000000, dram_size: 107374182400}
+
+dram_type: ramulator2
+dram_channels: 32
+# How requests spread over the HBM: this interleave, and the mapper (MOP4CLXORF) and the 256-entry read and write queues
+# of the Ramulator2 file. Chosen on 23 v6e DMA points (tpu-perf-archive runs/v6e/dma_pattern and dma_gather), not known
+# TPU design: the v6e reads 1 MiB in 1.3..1.9 us at any stride from 512 B to 16 MiB, where one request a channel, 64
+# entries and MOP4CLXOR took up to 50 us.
+dram_channel_interleave_bytes: 256
+dram_stats_print_period_cycles: 200
+ramulator_config_path: /workspace/pytorchsim-triton-compiler/third_party/TOGSim/configs/ramulator2_configs/HBM3_TPUv6e.yaml
+l2d_type: datacache
+l2d_config: S:128:128:512,32,L:T:m:W:L,A:192:4,32:0,32
+
+icnt_type: simple
+icnt_latency_cycles: 10
+icnt_freq_mhz: 1751
+icnt_injection_ports_per_core: 32
+
+# Read by the compiler, not by TOGSim.
+compiler:
+  # Scratchpad kept for the kernels beside a resident operand: v6e XLA's scoped VMEM, 32 MiB of 128.
+  spad_scoped_kb_per_lane: 256
