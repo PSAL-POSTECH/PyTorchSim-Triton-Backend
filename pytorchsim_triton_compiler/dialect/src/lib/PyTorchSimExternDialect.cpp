@@ -1,5 +1,6 @@
 #include "PyTorchSim/PyTorchSimExternDialect.h"
 #include "PyTorchSim/PyTorchSimExternOps.h"
+#include "mlir/Transforms/InliningUtils.h"
 
 using namespace mlir;
 using namespace pytorchsim;
@@ -10,7 +11,14 @@ using namespace pytorchsim::external;
 #define GET_OP_CLASSES
 #include "PyTorchSim/PyTorchSimExternOps.cpp.inc"
 
+// An op a function of the kernel's names is inlined with the function.
+struct ExternInlinerInterface : public DialectInlinerInterface {
+  using DialectInlinerInterface::DialectInlinerInterface;
+  bool isLegalToInline(Operation *, Region *, bool, IRMapping &) const final { return true; }
+};
+
 void PyTorchSimExternDialect::initialize() {
+  addInterfaces<ExternInlinerInterface>();
   addOperations<
 #define GET_OP_LIST
 #include "PyTorchSim/PyTorchSimExternOps.cpp.inc"

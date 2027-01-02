@@ -122,18 +122,29 @@ def _rewrite_derived_math(func, loc):
     return changed
 
 
+def _lanes_hold(ty):
+    """The lane bases of a tile's layout, None where its encoding says none."""
+    bases = get_bases(ty.encoding) if ty.encoding is not None else None
+    return bases and bases[1]
+
+
 def _rewrite_gathers(func):
     """Each tt.gather, this machine's pytorchsim.gather into a fresh destination: the layouts below decide
-    which unit carries it."""
+    which unit carries it. A source on other lanes than its index is converted to the index's: Triton's gather
+    reads its source in any layout, and its canonicalizer drops the conversion before one."""
     from mlir.dialects import bufferization
-    from mlir.ir import InsertionPoint, IntegerAttr, IntegerType
+    from mlir.ir import InsertionPoint, IntegerAttr, IntegerType, Operation, RankedTensorType
     from ...dialect import pytorchsim
     gathers = [op for op in walk(func.operation) if op.name == "tt.gather"]
     for op in gathers:
         res = op.results[0]
+        src, held = op.operands[0], RankedTensorType(op.operands[1].type)
         with InsertionPoint(op):
+            if src.type.shape == held.shape and _lanes_hold(src.type) != _lanes_hold(held):
+                there = RankedTensorType.get(held.shape, src.type.element_type, held.encoding)
+                src = Operation.create("ttg.convert_layout", results=[there], operands=[src]).results[0]
             init = bufferization.AllocTensorOp(res.type, []).result
-            got = pytorchsim.GatherOp(res.type, op.operands[0], op.operands[1], init,
+            got = pytorchsim.GatherOp(res.type, src, op.operands[1], init,
                                     IntegerAttr.get(IntegerType.get_signless(64), attr_int(op, "axis"))).result
         res.replace_all_uses_with(got)
         op.operation.erase()

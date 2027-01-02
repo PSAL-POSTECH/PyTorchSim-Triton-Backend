@@ -30,7 +30,9 @@ class Arg:
     """One kernel argument that is backed by memory (a tensor): `shape` counts the elements of its storage. `memory` is
     where the graph has the tensor, DRAM or SCRATCHPAD; `sizes` and `strides` are the tensor's own, `shape` and
     row-major when unsaid. One in the scratchpad is dense and starts at its storage's first element, and no other
-    argument overlaps it: each has a slot of its own."""
+    argument overlaps it: each has a slot of its own. `readers` is how each kernel of the graph that reads the tensor walks
+    it: {"loops": [[size, elements a step]], "reduced": the same of those it folds}, and "lanes" where one takes the
+    tensor's dimension of that step over the lanes whatever the graph has."""
     name: str
     role: str
     dtype: str
@@ -38,6 +40,7 @@ class Arg:
     memory: str = DRAM
     sizes: tuple = None
     strides: tuple = None
+    readers: tuple = ()
 
     def __post_init__(self):
         if self.memory not in (DRAM, SCRATCHPAD):
@@ -143,8 +146,8 @@ JSON_FIELDS = ("name", "signature", "args", "grid", "grid_rule", "parallel_axes"
 the signature's names and types, the grid, the rule, and each tensor's ARG_FIELDS. No kernel, reference or inputs:
 a JSON spec is compiled, not checked."""
 
-ARG_FIELDS = ("name", "role", "dtype", "shape", "memory", "sizes", "strides")
-"""What a JSON spec states of each tensor, Arg's fields; `memory`, `sizes` and `strides` may be left out."""
+ARG_FIELDS = ("name", "role", "dtype", "shape", "memory", "sizes", "strides", "readers")
+"""What a JSON spec states of each tensor, Arg's fields; those from `memory` on may be left out."""
 
 
 _TTIR_TOKEN = {"f64": "fp64", "f32": "fp32", "f16": "fp16", "bf16": "bf16", "f8E4M3FN": "fp8e4nv", "f8E5M2": "fp8e5",
@@ -192,7 +195,7 @@ def spec_from_json(text, ttir=""):
     if unknown:
         raise ValueError(f"a JSON spec's tensor holds {', '.join(ARG_FIELDS)}, not {', '.join(unknown)}")
     args = [Arg(a.get("name") or n, a["role"], a.get("dtype") or d, tuple(a["shape"]), a.get("memory") or DRAM,
-                a.get("sizes"), a.get("strides"))
+                a.get("sizes"), a.get("strides"), tuple(a.get("readers", ())))
             for a, (n, d) in zip(wanted, pointers)]
     got["grid"] = tuple(got["grid"])
     if got.get("parallel_axes") is not None:

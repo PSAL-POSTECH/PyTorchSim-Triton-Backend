@@ -15,6 +15,7 @@ from ...support.ir_utils import (
     FOR_ARGS, FOR_INITS, funcs, get_condition_forwarded, indexing_maps, int_array, is_reshape_shape,
     iterator_types, name_of, op_of, operand_segments, parallel_iterator, producer, reassoc_groups, set_indexing_maps,
     unread_destinations, walk, writes_through_this_operand)
+from ...support.layout_convert import kind_of
 from ...support.linear_layout import (
     compose_reshape, basis_bounds, drop_dims, get_bases, lanes_on_one_dim, physical_perm, spell)
 
@@ -24,7 +25,8 @@ kHandled = ("tensor.empty", "tensor.splat", "bufferization.alloc_tensor", "linal
             "tensor.expand_shape", "tensor.reshape", "scf.for", "scf.yield", "scf.while",
             "scf.condition", "scf.if", "tensor.extract_slice",
             "tensor.insert_slice", "tensor.extract", "tensor.insert",
-            "ttg.convert_layout", pytorchsim.TransferOp.OPERATION_NAME, pytorchsim.GatherOp.OPERATION_NAME)
+            "ttg.convert_layout", pytorchsim.TransferOp.OPERATION_NAME, pytorchsim.GatherOp.OPERATION_NAME,
+            pytorchsim.ScatterOp.OPERATION_NAME)
 kPlainTransfer = pytorchsim.stated_attributes(pytorchsim.TransferOp.OPERATION_NAME)
 kFresh = ("tensor.empty", "bufferization.alloc_tensor")
 kReshape = ("tensor.collapse_shape", "tensor.expand_shape", "tensor.reshape")
@@ -60,7 +62,88 @@ def run(module, **_):
             "pytorchsim-materialize-layouts found no plan: %s" % plan)
     _apply_plan(module, plan)
     _remove_encodings(module)
+    _load_repeats_once(module)
     return module
+
+
+# What a load of whole tiles from fixed strides states: no index, wrap or subview of an axis; its bounds are looked at.
+kOneForm = {"async", "bounded_dims", "direction", "dram_arg", "dram_strides", "operandSegmentSizes", "pad"}
+kBounds = 6         # the operand segment of a transfer's bounds
+
+
+def _load_repeats_once(module):
+    """A load that repeats its elements along depth dims it does not bound, every reader of which is a generic that
+    another of its tiles bounds along those dims, loads them once, and the readers repeat them; a layout change on the
+    way moves them once."""
+    from mlir.dialects import tensor
+    from mlir.ir import ArrayAttr, InsertionPoint, IntegerAttr, RankedTensorType
+    transfer = pytorchsim.TransferOp.OPERATION_NAME
+    for load in [o for f in funcs(module) for o in walk(f.operation) if name_of(o) == transfer]:
+        if (len(load.results) != 1 or not pytorchsim.is_load(load.opview)
+                or any(n for k, n in enumerate(operand_segments(load)) if k >= 5 and k != kBounds)
+                or set(dict(load.attributes.items())) - kOneForm or name_of(producer(load.operands[2])) not in kFresh):
+            continue
+        ty = RankedTensorType(load.results[0].type)
+        strides = [IntegerAttr(a).value for a in ArrayAttr(load.attributes["dram_strides"])]
+        repeated = {d for d in range(1, ty.rank) if strides[d] == 0 and ty.shape[d] > 1}
+        if "bounded_dims" in load.attributes:
+            repeated -= {IntegerAttr(a).value for a in ArrayAttr(load.attributes["bounded_dims"])}
+        moves, reads = [], []
+        if not repeated or not len(list(load.results[0].uses)) or not _find_readers(
+                load.results[0], repeated, moves, reads):
+            continue
+        for op, at, axes in [(load, 2, repeated)] + moves:
+            ty = RankedTensorType(op.results[0].type)
+            narrow = [1 if d in axes else n for d, n in enumerate(ty.shape)]
+            if at is not None:
+                with InsertionPoint(op):
+                    op.operands[at] = tensor.EmptyOp(narrow, ty.element_type).result
+            op.results[0].set_type(RankedTensorType.get(narrow, ty.element_type))
+        for user, k, axes in reads:
+            _read_at_zero(user, k, axes)
+    _erase_unused(module)
+
+
+def _find_readers(v, repeated, moves, reads):
+    """Whether every reader of `v`, a tile alike along its dims `repeated`, may take one element of them: a generic
+    another of whose tiles bounds them, added to `reads`, or a layout change or a collapse of dims, added to `moves`
+    as (op, its destination operand, the dims of its result), whose own readers may."""
+    from .fuse_elementwise_ops import _are_dims_bounded
+    for user, k in [(op_of(u.owner), u.operand_number) for u in v.uses]:
+        name = name_of(user)
+        if name == "linalg.generic" and k < operand_segments(user)[0]:
+            maps = indexing_maps(user)
+            dims = _get_map_dims(maps[k])
+            walked = dims and [dims[d] for d in repeated if dims[d] is not None]
+            if not dims or not _are_dims_bounded(maps[:k] + maps[k + 1:], walked):
+                return False
+            reads.append((user, k, repeated))
+            continue
+        if name == "pytorchsim.convert_layout" and k == 0 and kind_of(user) == "relayout" \
+                and name_of(producer(user.operands[1])) in kFresh:
+            src, dst = (list(int_array(user.attributes[n])) for n in ("src_perm", "dst_perm"))
+            axes, at = {dst.index(src[d]) for d in repeated}, 1
+        elif name == "tensor.collapse_shape":
+            groups, shape = reassoc_groups(user), list(v.type.shape)
+            axes, at = {g for g, ds in enumerate(groups) if repeated & set(ds)}, None
+            if any(shape[d] != 1 and d not in repeated for g in axes for d in groups[g]):
+                return False
+        else:
+            return False
+        moves.append((user, at, axes))
+        if not _find_readers(user.results[0], axes, moves, reads):
+            return False
+    return True
+
+
+def _read_at_zero(user, k, axes):
+    """The generic `user` reads its operand `k` at 0 along `axes`."""
+    from mlir.ir import AffineConstantExpr, AffineMap
+    maps = indexing_maps(user)
+    m = maps[k]
+    maps[k] = AffineMap.get(m.n_dims, m.n_symbols, [AffineConstantExpr.get(0) if d in axes else e
+                                                    for d, e in enumerate(m.results)])
+    set_indexing_maps(user, maps)
 
 
 def _lane_major(bases, shape):
@@ -115,7 +198,8 @@ def _is_delinearizable_transfer(op, tile):
 def _lay_out_lane_major(module):
     """Every tile of one-dimensional tiles alone, all of one length a power of two longer than the
     lanes and wrapped lane-minor, retyped lane-major; a tile that meets a higher-rank tile, another
-    length or another layout in one op keeps what TritonGPU gave it, with everything it meets."""
+    length or another layout in one op, or is the index of a scatter or a gather, which takes its row whole, keeps
+    what TritonGPU gave it, with everything it meets."""
     from mlir.ir import Attribute, BlockArgument, RankedTensorType
     parent, bare = {}, set()
 
@@ -141,7 +225,8 @@ def _lay_out_lane_major(module):
             vs = tiles(vs)
             for v in vs[1:]:
                 parent[find(v)] = find(vs[0])
-            if vs and name_of(op) not in _DELINEARIZE_RULES and name_of(op) != "scf.yield":
+            if vs and (_get_delinearize_rule(op) is None and name_of(op) != "scf.yield"
+                       or name_of(op) in (pytorchsim.ScatterOp.OPERATION_NAME, pytorchsim.GatherOp.OPERATION_NAME)):
                 bare.add(find(vs[0]))
     groups = {}
     for v in list(parent):
@@ -184,6 +269,9 @@ def _rewrite_implicit_broadcasts(func):
             dims = maps[k]
             if dims is None or k >= len(values) or not _has_shape(
                     values[k]):
+                continue
+            if dims and _has_a_layout(values[k]) and _is_one_row(values[k].type, dims) \
+                    and not _is_linear_replica(op.results[0].type):
                 continue
             if dims and any(d is None for d in dims):
                 if _is_row_read_in_place(op, values[k], dims):
@@ -237,6 +325,10 @@ def _get_iteration_sizes(op, maps):
             if d is not None and a < len(shape):
                 out.setdefault(d, shape[a])
     return out
+
+
+def _has_a_layout(v):
+    return _is_tensor(v) and v.type.encoding is not None
 
 
 def _has_shape(v):
@@ -404,13 +496,18 @@ def _fold_conversions_of_unlaid_reshapes(module):
 
 
 def _rewrite_replica_broadcasts(module):
-    from mlir.ir import AffineMap, RankedTensorType
+    """A replica a generic reads across the lanes is made in the generic's shape, a copy in each row a lane holds; one
+    row longer than a register group is made once a lane, [1, K], or, where a loop carries it, is the carried value
+    itself, and every row reads it."""
+    from mlir.dialects import tensor
+    from mlir.ir import AffineConstantExpr, AffineDimExpr, AffineMap, InsertionPoint, RankedTensorType
     for func in funcs(module):
+        memo = {}
         # Named before the first rewrite: erasing a broadcast frees the ops of its body, which walk gives too.
         for name, op in [(name_of(r), op_of(r)) for r in walk(func.operation)
                          if name_of(r) in ("linalg.broadcast", "linalg.generic")]:
             if name == "linalg.broadcast":
-                _rewrite_replica_broadcast_op(op)
+                _rewrite_replica_broadcast_op(op, memo)
                 continue
             if len(op.results) != 1:
                 continue
@@ -427,14 +524,22 @@ def _rewrite_replica_broadcasts(module):
                 if not _is_tensor(x) or not _is_linear_replica(x.type):
                     continue
                 kept = _get_map_dims(maps[k])
-                if kept is None:
+                if kept is None or _is_one_row(x.type, kept):
                     continue
                 elt = RankedTensorType(x.type).element_type
-                if not lanes <= set(kept):
-                    got = None
+                row = _get_one_row(out_ty, out_bases, kept, elt)
+                got = row and _build_replica_in_shape(x, row, kept, op, memo)
+                if row and got is None:
+                    with InsertionPoint(op):
+                        got = tensor.ExpandShapeOp(row, x, [[0, 1]], [], list(row.shape)).result
+                if got is not None:
+                    maps[k] = AffineMap.get(rank, 0, [AffineConstantExpr.get(0) if d in lanes else AffineDimExpr.get(d)
+                                                      for d in range(rank)])
+                    _rewrite_readers_of_a_copy(op, got, maps[k])
+                elif not lanes <= set(kept):
                     if not _is_row_walked_whole(x.type) or _is_index_row_moved(x):
                         ty = RankedTensorType.get(list(out_ty.shape), elt, out_ty.encoding)
-                        got = _build_replica_in_shape(x, ty, kept, op, {})
+                        got = _build_replica_in_shape(x, ty, kept, op, memo)
                         got = _build_spread_fold(x, ty, kept, op) if got is None else got
                     if got is None:
                         got, maps[k] = _build_row_read_in_place(x, kept, rank, op)
@@ -446,7 +551,7 @@ def _rewrite_replica_broadcasts(module):
                     spread = (list(map(proj, out_bases[0])), list(map(proj, out_bases[1])))
                     ty = RankedTensorType.get(list(RankedTensorType(x.type).shape), elt,
                                               Attribute.parse(spell(spread)))
-                    got = _build_replica_in_shape(x, ty, list(range(ty.rank)), op, {})
+                    got = _build_replica_in_shape(x, ty, list(range(ty.rank)), op, memo)
                     if got is None:
                         raise DelinearizeRefused("a replica read along the lanes whose producer, %s, "
                                            "cannot lay it out so" % name_of(producer(x)))
@@ -566,8 +671,9 @@ class _Form:
 
 
 def _get_form(ty, lane_rounds=False):
-    """The basis elements `ty` is cut into: none when its layout lays out as it is; with `lane_rounds`, a lane axis
-    longer than the lanes is cut at the lanes even then, its lane rounds a basis element of their own."""
+    """The basis elements `ty` is cut into: none when its layout lays out as it is, and a lane axis longer than the
+    lanes whole where the others' cuts alone make it lay out; with `lane_rounds`, that axis is cut at the lanes even
+    then, its lane rounds a basis element of their own."""
     from mlir.ir import RankedTensorType
     ty = RankedTensorType(ty)
     shape = list(ty.shape)
@@ -577,6 +683,24 @@ def _get_form(ty, lane_rounds=False):
     bounds = basis_bounds(bases, shape)
     if bounds is None:
         raise DelinearizeRefused("a basis that steps more than one bit: %s" % ty)
+    if not lane_rounds:
+        laned = {d for b in bases[1] for d, x in enumerate(b) if x}
+        others = [[] if d in laned else cuts for d, cuts in enumerate(bounds)]
+        if others != bounds and isinstance(_perm_once_cut(bases, shape, others), list):
+            bounds = others
+    groups = _cut_at(shape, bounds, ty)
+    lead = not any(any(b) for b in bases[1]) and 1 not in shape
+    return _Form(shape, groups, lead, len(bases[1]))
+
+
+def _perm_once_cut(bases, shape, bounds):
+    """physical_perm of the tile of `bases` with each dim cut at the bits of `bounds`."""
+    split = [x for g in _cut_at(shape, bounds, shape) for x in g]
+    return physical_perm(compose_reshape(bases, shape, split), split)
+
+
+def _cut_at(shape, bounds, ty):
+    """Each dim of `shape` as its basis elements, outermost first, cut at the bits `bounds` gives it."""
     groups = []
     for n, cuts in zip(shape, bounds):
         if cuts and n & (n - 1):
@@ -585,8 +709,7 @@ def _get_form(ty, lane_rounds=False):
         edges = [0] + list(cuts) + [width]
         groups.append([1 << (edges[i + 1] - edges[i]) for i in reversed(range(len(edges) - 1))]
                       if width and cuts else [n])
-    lead = not any(any(b) for b in bases[1]) and 1 not in shape
-    return _Form(shape, groups, lead, len(bases[1]))
+    return groups
 
 
 def _get_lane_bits(*forms):
@@ -659,7 +782,7 @@ def _rewrite_delinearized(module):
             nm = name_of(op)
             if nm == "scf.yield":
                 continue        # its loop's rule cuts what it yields
-            rule = _DELINEARIZE_RULES.get(nm)
+            rule = _get_delinearize_rule(op)
             if rule is None:
                 raise DelinearizeRefused("%s on a tile cut into digits" % nm)
             with InsertionPoint(op):
@@ -916,7 +1039,7 @@ def _delinearize_transfer(op):
         attrs["gather_dim"] = IntegerAttr.get(i64, form.dims_of(gather)[0])
     else:
         attrs.pop("gather_dim", None)
-    axes, bound_values, chunks = [], [], [(True, {})]
+    axes, bound_values, chunks = [], [], [(True, {}, {})]
     if "bounded_dims" in attrs:
         axes, bound_values, unboxed = _get_bounds_on_basis(op, form)
         if unboxed and (gather is not None or operand_segments(op)[5]):
@@ -931,8 +1054,8 @@ def _delinearize_transfer(op):
     at = sum(seg[:6])
     rank = len(form.basis)
     results = []
-    for data, subview in chunks:
-        p_axes, p_bounds, p_operands = list(axes), list(bound_values), list(operands)
+    for data, subview, bounds in chunks:
+        p_axes, p_bounds, p_operands = [*axes, *bounds], [*bound_values, *sum(bounds.values(), ())], list(operands)
         if not data:
             p_axes, p_bounds = [min(subview)], [_build_index(0), _build_index(0)]
         p_attrs, p_seg = dict(attrs), list(seg)
@@ -958,6 +1081,23 @@ def _delinearize_transfer(op):
                              operands=p_operands, attributes=p_attrs)
         results = list(t.results)
     return results
+
+
+def _delinearize_scatter(op):
+    """`op`, or a gather of windows or of single elements, onto its tiles of basis elements: a window
+    is the same rows either way."""
+    from mlir.ir import IntegerAttr
+    src, index, init = op.operands
+    if not _get_form(index.type).is_plain():
+        raise DelinearizeRefused("a scatter or a gather whose index row is cut into digits")
+    form = _get_form(init.type)
+    src, init = (_build_delinearized(v, _get_form(v.type)) for v in (src, init))
+    if name_of(op) == pytorchsim.ScatterOp.OPERATION_NAME:
+        count = op.attributes["count"] if "count" in op.attributes else None
+        rows = "matrix_rows" in op.attributes
+        return list(pytorchsim.ScatterOp(init.type, src, index, init, count=count, matrix_rows=rows).results)
+    axis = form.dims_of(IntegerAttr(op.attributes["axis"]).value)[0]
+    return list(pytorchsim.GatherOp(init.type, src, index, init, axis).results)
 
 
 def _build_index_over_tile(op, tile, gather):
@@ -998,20 +1138,46 @@ def _build_index_sum(v, c):
 
 
 def _get_chunks(unboxed, load):
-    """The chunks of a DMA whose bounds on `unboxed` [(dims, basis elements, lo, hi)] are no subview: (moves
-    data, {basis element dim: (lo, hi)}) over every combination of each group's subviews, a store's fill ones
-    dropped; a subview whole on a basis element leaves it out."""
+    """The chunks of a DMA whose bounds on `unboxed` [(dims, basis elements, lo, hi)] are no subview: (moves data,
+    {basis element dim: (lo, hi)}, {basis element dim: its bounds at run time}) over every combination of each
+    group's subviews, a store's fill ones dropped; a subview whole on a basis element leaves it out."""
     import itertools
     per_group = []
     for dims, basis, lo, hi in unboxed:
-        per_group.append([(data, {dims[k]: r for k, r in enumerate(ranges) if r != (0, basis[k])})
+        if not isinstance(lo, int):
+            per_group.append(_runtime_chunks(dims, basis, lo, hi))
+            continue
+        per_group.append([(data, {dims[k]: r for k, r in enumerate(ranges) if r != (0, basis[k])}, {})
                           for data, ranges in _basis_chunks(lo, hi, basis)])
     out = []
     for combo in itertools.product(*per_group):
-        data = all(d for d, _ in combo)
-        subview = {k: v for _, b in combo for k, v in b.items()}
+        data = all(d for d, _, _ in combo)
+        subview, bounds = ({k: v for c in combo for k, v in c[part].items()} for part in (1, 2))
         if data or load:
-            out.append((data, subview))
+            out.append((data, subview, bounds))
+    return out
+
+
+def _runtime_chunks(dims, basis, lo, hi):
+    """The chunks of a dim cut into `basis` whose bounds [lo, hi) are known at run time, one for each place along the
+    basis elements but the outermost, bounded on that one, or for each run of the innermost, bounded on it, whichever
+    are fewer. One may move nothing."""
+    import itertools
+    from mlir.dialects import arith
+    inner = math.prod(basis[1:])
+    outermost = inner <= math.prod(basis[:-1])
+    kept, n, below = (0, basis[0], inner) if outermost else (len(basis) - 1, basis[-1], 1)
+    others = [k for k in range(len(basis)) if k != kept]
+    out = []
+    for at in itertools.product(*(range(basis[k]) for k in others)):
+        first = sum(i * math.prod(basis[k + 1:]) for i, k in zip(at, others))
+        bounds = []
+        for v in (lo, hi):
+            v = _build_index_sum(v, -first)
+            v = arith.CeilDivSIOp(v, _build_index(below)).result if below > 1 else v
+            bounds.append(arith.MaxSIOp(arith.MinSIOp(v, _build_index(n)).result, _build_index(0)).result)
+        out.append((True, {dims[k]: (i, i + 1) for i, k in zip(at, others) if basis[k] != 1},
+                    {dims[kept]: tuple(bounds)}))
     return out
 
 
@@ -1055,8 +1221,8 @@ def _basis_chunks(lo, hi, basis):
 
 def _get_bounds_on_basis(op, form):
     """The DMA's mask on the basis elements: (masked basis element dims, their bounds, [(basis element dims, basis elements, lo, hi)]
-    of each delinearized dim whose constant bound is no subview on them). A kept dim keeps its bounds, a delinearized dim's subview
-    is `_basis_subview`'s, a runtime one the inner run divides its exact (signed) quotient, else refused."""
+    of each delinearized dim whose bound is no subview on them). A kept dim keeps its bounds, a delinearized dim's subview
+    is `_basis_subview`'s, a runtime one the inner run divides its exact (signed) quotient."""
     from mlir.dialects import arith
     from mlir.ir import ArrayAttr, IndexType, IntegerAttr
     axes = [IntegerAttr(a).value for a in ArrayAttr(op.attributes["bounded_dims"])]
@@ -1078,8 +1244,8 @@ def _get_bounds_on_basis(op, form):
             out += [arith.DivSIOp(v, _build_index(inner)).result for v in (lo, hi)]
             continue
         if c_lo is None or c_hi is None:
-            raise DelinearizeRefused("a DMA bounded_dims entry on a dim cut into digits %s whose bound is not "
-                               "constant" % (form.groups[a],))
+            unboxed.append((dims, form.groups[a], lo, hi))
+            continue
         subview = _basis_subview(c_lo, c_hi, form.groups[a])
         if subview is None:
             unboxed.append((dims, form.groups[a], c_lo, c_hi))
@@ -1106,7 +1272,7 @@ def _basis_subview(lo, hi, basis):
     if (hi - 1) // inner != q:
         return None
     rest = _basis_subview(lo - q * inner, hi - q * inner, basis[1:])
-    return [(0, q, q + 1)] + [(d + 1, b_lo, b_hi) for d, b_lo, b_hi in rest]
+    return rest and [(0, q, q + 1)] + [(d + 1, b_lo, b_hi) for d, b_lo, b_hi in rest]
 
 
 _DIVISOR_GCD = ("arith.addi", "arith.subi", "arith.minsi", "arith.maxsi", "arith.minui", "arith.maxui",
@@ -1123,12 +1289,20 @@ def _divides(n, v):
     return divisor(v) % n == 0
 
 
-def divisor(v, depth=0):
-    """A number every value of `v` is a multiple of (0 for a constant 0, 1 when nothing is known)."""
+def divisor(v, depth=0, carried=(), taken=0):
+    """A number every value of `v` is a multiple of (0 for a constant 0, 1 when nothing is known): of a value a loop
+    carries, one its init and its yield are multiples of when it is (`carried`: those taken to be a multiple of
+    `taken`, 0 for any number, 1 under a division, whose quotient keeps no factor of them)."""
     from mlir.ir import BlockArgument
+    of = lambda x: divisor(x, depth + 1, carried, taken)
     loop = op_of(v.owner.owner) if isinstance(v, BlockArgument) else None
-    if name_of(loop) == "scf.for" and v.arg_number == 0 and depth <= 32:
-        return math.gcd(divisor(loop.operands[0], depth + 1), divisor(loop.operands[2], depth + 1))
+    if name_of(loop) == "scf.for" and depth <= 32:
+        if v.arg_number == 0:
+            return math.gcd(of(loop.operands[0]), of(loop.operands[2]))
+        if v in carried:
+            return taken
+        k, carried = v.arg_number, (*carried, v)
+        return math.gcd(of(loop.operands[2 + k]), of(list(v.owner)[-1].operands[k - 1]))
     o = producer(v)
     nm = name_of(o) if o is not None else None
     if nm == "arith.constant":
@@ -1137,20 +1311,19 @@ def divisor(v, depth=0):
     if depth > 32:
         return 1
     if nm == "arith.muli":
-        return divisor(o.operands[0], depth + 1) * divisor(o.operands[1], depth + 1)
+        return of(o.operands[0]) * of(o.operands[1])
     if nm in _DIVISOR_SAME:
-        return divisor(o.operands[0], depth + 1)
+        return of(o.operands[0])
     if nm in _DIVISOR_GCD:
-        arms = o.operands[1:] if nm == "arith.select" else o.operands
-        return math.gcd(*(divisor(x, depth + 1) for x in arms))
+        return math.gcd(*map(of, list(o.operands)[1:] if nm == "arith.select" else o.operands))
     if nm in _DIVISOR_QUOTIENT:
         base = _DIVISOR_QUOTIENT[nm]
         c = _const_int(o.operands[1])
         if c is None or c <= 0:
             return 1
         c = c if base is None else base ** c
-        d = divisor(o.operands[0], depth + 1)
-        return d // c if d % c == 0 else 1
+        d = divisor(o.operands[0], depth + 1, carried, 1)
+        return d // c if d and d % c == 0 else 1
     return 1
 
 
@@ -1222,6 +1395,15 @@ def _delinearize_convert(op):
     from mlir.ir import Operation
     a, b = _get_form(op.operands[0].type), _get_form(op.results[0].type)
     both = _get_common_form(a, b)
+    through = _get_type_in_whole_runs(op.operands[0].type, op.results[0].type, both)
+    if through is not None:
+        # one move across the lanes, and one within them on the side whose registers cut the other's lanes
+        for ty in (through, op.results[0].type):
+            op.operands[0] = Operation.create("ttg.convert_layout", results=[ty],
+                                              operands=[op.operands[0]]).results[0]
+            [moved] = _delinearize_convert(producer(op.operands[0]))
+            op.operands[0] = _build_regrouped(moved, ty)
+        return [op.operands[0]]
     if not (_lays_out(op.operands[0].type, both) and _lays_out(op.results[0].type, both)):
         # a side that lays out whole may not once the other's cuts split one of its runs (lanes
         # 0..6 of a dim whose bit 7 is a register): cut at its own runs too
@@ -1235,6 +1417,30 @@ def _delinearize_convert(op):
     if both != b:
         moved = _build_regrouped(moved, _form_type(op.results[0].type, b))
     return [moved]
+
+
+def _get_type_in_whole_runs(src, dst, both):
+    """The type on the lanes of one of `src` and `dst` whose registers hold each dim's bits in order, where that one's
+    cut a dim's run over the lanes of the other in the form of `both`; None where neither's do."""
+    from mlir.ir import Attribute, RankedTensorType
+    ends = [RankedTensorType(src), RankedTensorType(dst)]
+    if any(t.encoding is None for t in ends):
+        return None
+    held = [get_bases(t.encoding) for t in ends]
+    if held[0][1] == held[1][1]:
+        return None
+    for over, cut in ((1, 0), (0, 1)):
+        for d, group in enumerate(both.groups):
+            edges = {math.prod(group[k:]) for k in range(1, len(group))}
+            laned = [b[d] for b in held[over][1] if b[d]]
+            if any(min(laned) < e <= max(laned) for e in edges if laned):
+                registers = held[cut][0]
+                order = {k: iter(sorted(b[k] for b in registers if b[k])) for k in range(len(both.groups))}
+                whole = [[next(order[k]) if x else 0 for k, x in enumerate(b)] for b in registers]
+                if whole != [list(b) for b in registers]:
+                    return RankedTensorType.get(list(ends[cut].shape), ends[cut].element_type,
+                                                Attribute.parse(spell((whole, held[cut][1]))))
+    return None
 
 
 def _lays_out(ty, form):
@@ -1436,10 +1642,57 @@ _DELINEARIZE_RULES = {
     "linalg.transpose": _delinearize_transpose,
     "ttg.convert_layout": _delinearize_convert, "scf.for": _delinearize_for,
     "scf.if": _delinearize_if,
+    pytorchsim.ScatterOp.OPERATION_NAME: _delinearize_scatter,
 }
 
 
-def _rewrite_replica_broadcast_op(op):
+def _get_delinearize_rule(op):
+    """The rule that cuts the tiles of `op` into basis elements, or None."""
+    picks = pytorchsim.gathers_windows(op) or pytorchsim.gathers_elements(op)
+    return _delinearize_scatter if picks else _DELINEARIZE_RULES.get(name_of(op))
+
+
+def _get_one_row(out_ty, out_bases, kept, elt):
+    """The type of the one row [1, K] each lane holds of a replica K long that a [rows, K] tile, several rows a lane,
+    reads along every row; None for a mask, which its reader makes itself (fuse-elementwise-ops), and where a row is no
+    longer than a register group of 32-bit elements, whose copies merge into one vector."""
+    from mlir.ir import Attribute, IntegerType, RankedTensorType
+    from ...contract import machine
+    lanes = {d for b in out_bases[1] for d, x in enumerate(b) if x}
+    if elt == IntegerType.get_signless(1) or out_ty.rank != 2 or len(lanes) != 1 or list(kept) != [1 - min(lanes)]:
+        return None
+    lane, shape = min(lanes), list(out_ty.shape)
+    if shape[lane] <= 1 << len(out_bases[1]) or \
+            shape[kept[0]] * 32 <= machine.VLEN_BITS * machine.ISA_MAX_LMUL:
+        return None
+    shape[lane] = 1
+    bases = [list(b) for b in out_bases[0] if not b[lane]], [[0, 0] for _ in out_bases[1]]
+    return RankedTensorType.get(shape, elt, Attribute.parse(spell(bases)))
+
+
+def _is_one_row(ty, kept):
+    """Whether a replica read through dims `kept` is _get_one_row's: its unit axis read at 0."""
+    return _is_linear_replica(ty) and len(kept) > 1 and list(kept).count(None) == 1 \
+        and ty.shape[kept.index(None)] == 1 and any(n > 1 for n in ty.shape)
+
+
+def _rewrite_readers_of_a_copy(op, row, at):
+    """The generics that read `op`, a generic that only copies `row` through map `at`, read `row` themselves."""
+    from mlir.ir import AffineMap
+    blk = op.regions[0].blocks[0]
+    steps = [o.operation for o in blk.operations]
+    if len(steps) != 1 or steps[0].operands[0] not in list(blk.arguments)[:1] or operand_segments(op)[0] != 1:
+        return
+    for user, k in [(op_of(u.owner), u.operand_number) for u in op.results[0].uses]:
+        maps = indexing_maps(user) if name_of(user) == "linalg.generic" else None
+        if maps is None or k >= operand_segments(user)[0] or maps[k] != AffineMap.get_identity(at.n_dims):
+            continue
+        maps[k] = at
+        user.operands[k] = row
+        set_indexing_maps(user, maps)
+
+
+def _rewrite_replica_broadcast_op(op, memo):
     from mlir.ir import RankedTensorType
     x, res = op.operands[0], op.results[0]
     out_ty = RankedTensorType(res.type)
@@ -1453,7 +1706,7 @@ def _rewrite_replica_broadcast_op(op):
         return
     ty = RankedTensorType.get(list(out_ty.shape), RankedTensorType(x.type).element_type,
                               out_ty.encoding)
-    got = _build_replica_in_shape(x, ty, kept, op, {})
+    got = _build_replica_in_shape(x, ty, kept, op, memo)
     if got is None:
         return              # left a broadcast, which the plan carries across the lanes
     res.replace_all_uses_with(got)
@@ -1469,7 +1722,7 @@ def _build_converted_wide(conv, ty, kept, at):
     real = [d for d in kept if d is not None]
     if real != sorted(real):
         return None
-    if _is_linear_replica(conv.results[0].type) and not _holds_in_order(x.type, ty, kept):
+    if _is_linear_replica(conv.results[0].type) and not _holds_in_order(RankedTensorType(x.type), ty, kept):
         x = conv.results[0]
     xt = RankedTensorType(x.type)
     units = [k for k, d in enumerate(kept) if d is None]
@@ -1499,13 +1752,30 @@ def _build_converted_wide(conv, ty, kept, at):
 
 
 def _holds_in_order(src, ty, kept):
-    """Whether a lane walks the dims of a tile of type `src`, dim k of it dim kept[k] of `ty`, as one of `ty` does."""
+    """Whether a lane walks the dims of a tile of type `src`, dim k of it dim kept[k] of `ty`, as one of `ty` does: not
+    where `src` alone splits a dim between its lanes and its registers, nor where the bits of a dim that `ty` splits
+    into runs follow one another in another order, nor where `src` has over its lanes a dim whose runs `ty` lays apart."""
     from mlir.ir import RankedTensorType
-    orders = [physical_perm(get_bases(RankedTensorType(t).encoding), list(t.shape)) for t in (src, ty)]
-    if any(isinstance(o, str) for o in orders):
-        return True
-    walked = [kept[k] for k in orders[0] if kept[k] is not None and src.shape[k] != 1]
-    return walked == [d for d in orders[1] if d in walked]
+    dims = [k for k, d in enumerate(kept) if d is not None and src.shape[k] != 1]
+    rows = [b for b in get_bases(ty.encoding)[0] if any(b)]
+    for k in {k for b in get_bases(src.encoding)[1] for k in dims if b[k]}:
+        at = [i for i, b in enumerate(rows) if b[kept[k]]]
+        if at and at[-1] - at[0] >= len(at):
+            return False
+
+    def bases(t, held):
+        return [[[*(b[d] for d in held), 0] for b in bs] for bs in get_bases(RankedTensorType(t).encoding)]
+
+    def order(only, t, held):
+        got = physical_perm(only, [*(t.shape[d] for d in held), 1])
+        return got if isinstance(got, str) else [k for k in got if k < len(held)]
+    there, here = bases(src, dims), bases(ty, [kept[k] for k in dims])
+    walked, wanted = order(there, src, dims), order(here, ty, [kept[k] for k in dims])
+    if not isinstance(wanted, str):
+        return walked == wanted
+    regs, lanes = [[b for b in bs if any(b)] for bs in there]
+    past = [b for b in regs if lanes and any(x > y > 0 for x, y in zip(b, lanes[-1]))]
+    return [b for b in regs if b not in past] + lanes + past == [b for b in here[0] if any(b)]
 
 
 def _build_reduced_wide(red, ty, kept, at, memo):
@@ -1568,9 +1838,11 @@ def _get_map_dims(m):
 
 
 def _build_replica_in_shape(v, ty, kept, at, memo):
-    """`v` copied into `ty`; None when no producer makes the copies. `memo`: what one build made."""
-    key = (v, tuple(kept))
-    if key not in memo:
+    """`v` copied into `ty` ahead of `at`; None when no producer makes the copies. `memo` is the function's: the copies
+    made, each for every later reader in its block."""
+    key = (v, ty, tuple(kept))
+    made = memo.get(key)
+    if made is None or producer(made).block != at.block or not producer(made).is_before_in_block(at):
         memo[key] = _build_replica_by_producer(v, ty, kept, at, memo)
     return memo[key]
 
@@ -2564,7 +2836,7 @@ def _build_uniform_row(op, src, ty, added):
 
 
 def _build_gathered_row(op, src, ty, added):
-    """`src`, spread over the lanes, gathered into ONE row, [1] + its shape, which every lane holds
+    """`src`, spread over the lanes or in one bank, gathered into ONE row, [1] + its shape, which every lane holds
     (UNIFORM), then broadcast in that bank over the other added dims."""
     from mlir.dialects import tensor
     from mlir.ir import InsertionPoint
@@ -2622,7 +2894,7 @@ def _get_tied_init(op, r):
         return pytorchsim.operand_number(op, "sram") if r == 0 else None
     if nm == pytorchsim.DotOp.OPERATION_NAME:
         return pytorchsim.operand_number(op, "init") if r == 0 else None
-    if nm == pytorchsim.GatherOp.OPERATION_NAME:
+    if nm in (pytorchsim.GatherOp.OPERATION_NAME, pytorchsim.ScatterOp.OPERATION_NAME):
         return 2 if r == 0 else None
     if nm.startswith("linalg."):
         outs = [k for k in range(len(op.operands))
@@ -2650,13 +2922,20 @@ def _get_copied(op):
 def _get_named_attrs(op, perms, wanted):
     """A named op's attributes renamed into its layout: False when its sides take no one layout,
     None for an op with no such attributes. A gather takes its source, index, destination and result
-    in one order, its axis renamed into it."""
+    in one order, its axis renamed into it, but one of single elements."""
+    from mlir.ir import IntegerAttr
     nm = name_of(op)
+    if pytorchsim.gathers_windows(op):
+        src, init = (_get_effective(op, k, perms, wanted) for k in (0, 2))
+        if init is None or src != init:
+            return False
+        return {"axis": init.index(IntegerAttr(op.attributes["axis"]).value)}
+    if pytorchsim.gathers_elements(op):
+        return None
     if nm == pytorchsim.GatherOp.OPERATION_NAME:
         ps = [_get_effective(op, k, perms, wanted) for k in range(3)] + [perms.get(r) for r in op.results]
         if any(p is None for p in ps) or len({tuple(p) for p in ps}) > 1:
             return False
-        from mlir.ir import IntegerAttr
         return {"axis": ps[0].index(IntegerAttr(op.attributes["axis"]).value)}
     if nm not in ("linalg.transpose", "linalg.broadcast", "linalg.reduce"):
         return None
