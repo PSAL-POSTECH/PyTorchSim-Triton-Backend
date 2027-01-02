@@ -12,6 +12,8 @@ import json
 import os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+#: The rc of a workload the run left out (shapes.csv's ci and picked): not a failure, as validation/error_targets.py has it.
+LEFT_OUT = ("over the CI cap", "not picked")
 #: The measured tables (validation/measured.py): torchvision's model, and what resnet50_on_chip_* is compared with.
 MEASURED = [os.path.join(HERE, f"tpu_v6e_resnet50_{of}.csv") for of in ("jax", "on_chip_jax")]
 #: The measured time of each block of a workload's network, and how many launches of PyTorchSim's bundle make each block:
@@ -51,7 +53,9 @@ def join_rows(shapes_csv, measured, results, keys):
                          "launches": int(s["launches"]), "real_us": real_us, "sim_us": sim_us,
                          "ratio": None if sim_us is None else sim_us / real_us,
                          "total_cycles": got.get("total_cycles"), "wall_s": got.get("wall_s"),
-                         "rc": got.get("rc", "not run"), "failed_step": got.get("failed_step"), "log": got.get("log"),
+                         "rc": got.get("rc", "not picked" if s.get("picked") == "0" else
+                                       "over the CI cap" if s.get("ci") == "0" else "not run"),
+                         "failed_step": got.get("failed_step"), "log": got.get("log"),
                          "run_id": t["run_id"], "archive_commit": t["archive_commit"]})
     return rows
 
@@ -132,10 +136,13 @@ def main(name="ResNet-50", keys=("images",), measured=MEASURED, doc=__doc__,
     head = f"{name} validation: TOGSim vs TPU v6e @ {args.commit[:12]}"
     note = (f"Ran on {gemm.ran_on(results['machine'])}. The kernels are {what}, each timed "
             f"alone; the measured time is {measured_is}.")
-    failed = [f"{r['kernel']}: {r['failed_step'] or 'not run'}, rc {r['rc']}, {r['log']}" for r in rows if not r["sim_us"]]
+    left = {why: [r["kernel"] for r in rows if r["rc"] == why] for why in LEFT_OUT}
+    failed = [f"{r['kernel']}: {r['failed_step'] or 'not run'}, rc {r['rc']}, {r['log']}" for r in rows
+              if not r["sim_us"] and r["rc"] not in LEFT_OUT]
     md, page = [f"### {head}", "", note, ""], [f"<h1>{html.escape(head)}</h1><p>{html.escape(note)}</p>"]
-    md += [f"- Failed: {f}" for f in failed] + [""] * bool(failed)
-    page += [f"<p>Failed: {html.escape(f)}</p>" for f in failed]
+    said = [f"Failed: {f}" for f in failed] + [f"Not run, {why}: {', '.join(names)}" for why, names in left.items() if names]
+    md += [f"- {line}" for line in said] + [""] * bool(said)
+    page += [f"<p>{html.escape(line)}</p>" for line in said]
     for n, (title, header, cells) in enumerate(tables(rows, results, keys)):
         page.append(f"<h2>{html.escape(title)}</h2><table><tr>" + "".join(f"<th>{h}</th>" for h in header) + "</tr>"
                     + "".join("<tr>" + "".join(f"<td>{html.escape(str(c))}</td>" for c in row) + "</tr>"
@@ -161,7 +168,8 @@ def main(name="ResNet-50", keys=("images",), measured=MEASURED, doc=__doc__,
         w = csv.DictWriter(fh, fieldnames=list(rows[0]))
         w.writeheader()
         w.writerows(rows)
-    print(f"{len(rows)} workloads, {len(failed)} failed -> {os.path.join(args.out, 'report.html')}")
+    print(f"{len(rows)} workloads, {sum(map(len, left.values()))} left out, {len(failed)} failed -> "
+          f"{os.path.join(args.out, 'report.html')}")
 
 
 if __name__ == "__main__":
