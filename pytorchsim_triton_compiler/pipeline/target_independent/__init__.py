@@ -13,7 +13,8 @@ from ..stage import Stage, dumps_passes, pass_dir_for, run_passes
 from . import (
     expand_unsupported_ops, materialize_layouts, fuse_elementwise_ops, eliminate_unread_padding, bufferize, vectorize,
     lower_scratchpad_accesses, peel_partial_iterations, resolve_masks, mark_runtime_attributes, hoist_above_dots,
-    split_dot_rows, merge_dot_rows, alternate_carried_buffers, read_tables_whole)
+    split_dot_rows, merge_dot_rows, alternate_carried_buffers, read_tables_whole,
+    hoist_invariant_transfers, split_row_gathers)
 from . import tts_to_pytorchsim
 from ...support.passes import names
 from ...support.ir_utils import LANES_ATTR, elem_type, funcs, lanes_of_module, values, walk
@@ -27,9 +28,11 @@ SUPPORTED_DTYPES = frozenset((
 
 
 class TargetIndependent(Stage):
-    PASSES = (peel_partial_iterations, resolve_masks, expand_unsupported_ops, tts_to_pytorchsim, materialize_layouts,
+    PASSES = (peel_partial_iterations, resolve_masks, expand_unsupported_ops, tts_to_pytorchsim,
+              hoist_invariant_transfers, materialize_layouts,
               hoist_above_dots, fuse_elementwise_ops, split_dot_rows, eliminate_unread_padding, merge_dot_rows,
               read_tables_whole, bufferize, lower_scratchpad_accesses, alternate_carried_buffers, vectorize,
+              split_row_gathers,
               mark_runtime_attributes)
 
     def run(self, ctx):

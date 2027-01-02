@@ -5,7 +5,7 @@ from collections import namedtuple
 
 from ...contract.stop import Reason, Refusal
 from ...dialect.pytorchsim import (
-    DRAM_ARG_POINTER_TILE, PER_AXIS, POINTER_TILE_BASE, BasisElement, Direction, TransferOp, delinearization_basis, delinearization_entry,
+    DRAM_ARG_POINTER_TILE, GATHERED_AXES, PER_AXIS, POINTER_TILE_BASE, BasisElement, Direction, TransferOp, delinearization_basis, delinearization_entry,
     delinearized_offset, direction_attr, direction_in, is_load, is_load_kind, operand_number)
 from .resolve_masks import SUBVIEW_FLOOR, WRAPS_PAST_THE_MASK
 from ...support.ir_utils import (
@@ -1012,10 +1012,88 @@ def _rewrite_unstructured(cx, access_op, kind):
     rank = len(sizes)
     acc = _get_access(cx, access_op, kind, base, None, sizes,
                   None if is_gather else value_t)
+    if is_gather and _rewrite_row_gather(cx, acc, offsets_t):
+        return
     with InsertionPoint(access_op):
         _rewrite_gather(
             cx, acc, offsets_t, [(scatter_mask, 1)] if scatter_mask is not None else [],
             [], [0] * rank, value=None if is_gather else value_t)
+
+
+def _rewrite_row_gather(cx, acc, offsets):
+    """The gather `acc` as one of rows at constant strides, its index tile one entry a row (split-row-gathers makes its
+    transfers), where `offsets` splits so. Whether it was."""
+    from mlir.ir import ArrayAttr, Attribute, InsertionPoint, IntegerAttr, Operation, RankedTensorType, ShapedType
+    from ...support.linear_layout import get_bases, spell
+    from ...support.row_offsets import split_rows
+    rows, enc = split_rows(offsets), _get_access_encoding(acc.op)
+    tile = None if rows is None else get_bases(enc)
+    held = None if rows is None else get_bases(RankedTensorType(rows.index.type).encoding)
+    if tile is None or held is None or not all(0 <= s for s in rows.strides):
+        return False
+    row = _gathered_axis(tile, rows.axes, acc.sizes)
+    if row is None:
+        return False
+    axes = [row] + [d for d in rows.axes if d != row]
+    places, sizes = [rows.axes.index(d) for d in axes], [acc.sizes[d] for d in axes]
+    laid = tuple([[x[k] for k in places] for x in bases] for bases in held)
+    want = _one_a_lane(sizes, len(tile[1]))
+    if want is None:
+        return False
+    elem = ShapedType(rows.index.type).element_type
+    typed = lambda bases: RankedTensorType.get(sizes, elem, Attribute.parse(spell(bases)))
+    with InsertionPoint(acc.op):
+        index = rows.index if places == sorted(places) else _permuted(rows.index, places, typed(laid))
+        if laid != want:
+            index = Operation.create("ttg.convert_layout", results=[typed(want)], operands=[index]).results[0]
+        tx = _rewrite_gather(cx, acc, index, [], [_as_index(cx, b) for b in rows.base], list(rows.strides))
+    tx.operation.attributes[GATHERED_AXES] = ArrayAttr.get([IntegerAttr.get(cx.i64, d) for d in axes])
+    return True
+
+
+def _gathered_axis(tile, axes, sizes):
+    """The axis of `axes`, those of a tile that gathers rows, that one DMA takes an index a position of: the lanes' own where
+    it is among them, as no transfer leaves out lanes, else the longest; None where the lanes have several, or hold
+    the axis in rounds."""
+    on = {d for x in tile[1] for d, b in enumerate(x) if b}
+    if len(on) > 1:
+        return None
+    row = next(iter(on)) if on <= set(axes) and on else max(axes, key=lambda d: sizes[d])
+    return row if sizes[row] <= 1 << len(tile[1]) else None
+
+
+def _one_a_lane(sizes, lane_bits):
+    """The layout (register bases, lane bases) of an index tile as the DMA reads it, position p of its first axis in lane
+    p, its other axes in the registers; None where a size is no power of two."""
+    if any(n & (n - 1) for n in sizes):
+        return None
+    bit = lambda d, b: [1 << b if k == d else 0 for k in range(len(sizes))]
+    bits = [n.bit_length() - 1 for n in sizes]
+    return ([bit(d, b) for d in reversed(range(1, len(sizes))) for b in range(bits[d])],
+            [bit(0, b) if b < bits[0] else [0] * len(sizes) for b in range(lane_bits)])
+
+
+def _as_index(cx, v):
+    from mlir.dialects import arith
+    return v if v.type == cx.idx else arith.IndexCastOp(cx.idx, v).result
+
+
+def _permuted(v, places, ty):
+    """`v` as the tile type `ty`, whose axis k is v's axis places[k]."""
+    from mlir.dialects import linalg
+    from mlir.ir import AffineMap, AffineMapAttr, ArrayAttr, DenseI32ArrayAttr, InsertionPoint, Operation
+    rank = len(places)
+    empty = Operation.create("tensor.empty", results=[ty]).results[0]
+    dims = [AffineMap.get_identity(rank).results[places.index(d)] for d in range(rank)]
+    gen = Operation.create("linalg.generic", results=[ty], operands=[v, empty], regions=1, attributes={
+        "indexing_maps": ArrayAttr.get([AffineMapAttr.get(AffineMap.get(rank, 0, dims)),
+                                        AffineMapAttr.get(AffineMap.get_identity(rank))]),
+        "iterator_types": ArrayAttr.get([parallel_iterator()] * rank),
+        "operandSegmentSizes": DenseI32ArrayAttr.get([1, 1])})
+    block = gen.regions[0].blocks.append(ty.element_type, ty.element_type)
+    with InsertionPoint(block):
+        linalg.YieldOp([block.arguments[0]])
+    return gen.results[0]
 
 
 def _rewrite_scalar(cx, access_op, is_gather):

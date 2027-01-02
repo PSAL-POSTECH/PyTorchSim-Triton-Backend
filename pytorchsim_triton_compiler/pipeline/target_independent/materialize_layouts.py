@@ -25,7 +25,7 @@ kHandled = ("tensor.empty", "tensor.splat", "bufferization.alloc_tensor", "linal
             "scf.condition", "scf.if", "tensor.extract_slice",
             "tensor.insert_slice", "tensor.extract", "tensor.insert",
             "ttg.convert_layout", pytorchsim.TransferOp.OPERATION_NAME, pytorchsim.GatherOp.OPERATION_NAME)
-kPlainTransfer = pytorchsim.stated_attributes(pytorchsim.TransferOp.OPERATION_NAME)
+kPlainTransfer = (*pytorchsim.stated_attributes(pytorchsim.TransferOp.OPERATION_NAME), pytorchsim.GATHERED_AXES)
 kFresh = ("tensor.empty", "bufferization.alloc_tensor")
 kReshape = ("tensor.collapse_shape", "tensor.expand_shape", "tensor.reshape")
 kSlice = ("tensor.extract_slice", "tensor.insert_slice")
@@ -912,6 +912,11 @@ def _delinearize_transfer(op):
             raise DelinearizeRefused("a DMA dyn_stride_axes on a dim cut into digits")
         attrs["dyn_stride_axes"] = ArrayAttr.get([IntegerAttr.get(i64, form.dims_of(a)[0])
                                                   for a in axes])
+    if pytorchsim.GATHERED_AXES in attrs:
+        axes = [IntegerAttr(a).value for a in ArrayAttr(attrs[pytorchsim.GATHERED_AXES])]
+        if any(len(form.groups[a]) != 1 for a in axes):
+            raise DelinearizeRefused("a DMA of an index a row on a dim of rows cut into digits")
+        attrs[pytorchsim.GATHERED_AXES] = ArrayAttr.get([IntegerAttr.get(i64, form.dims_of(a)[0]) for a in axes])
     if gather is not None:
         attrs["gather_dim"] = IntegerAttr.get(i64, form.dims_of(gather)[0])
     else:

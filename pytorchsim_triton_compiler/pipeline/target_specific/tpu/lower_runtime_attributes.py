@@ -17,8 +17,8 @@ def run(module, *, timing=False, subtarget=None, **_):
 def read_entry(module, source, at, subtarget, gather):
     """The entry of scratchpad buffer `source` at tile coordinate `at`, from the lane's bank and the offset in it that
     the DMA's walk of the tile gives (bank_block_strides), read by read_bank."""
-    from mlir.dialects import arith
-    from mlir.ir import IndexType, IntegerAttr, MemRefType
+    from mlir.dialects import arith, memref
+    from mlir.ir import IndexType, IntegerAttr, MemRefType, ShapedType
     idx = IndexType.get()
 
     def cst(n):
@@ -36,7 +36,9 @@ def read_entry(module, source, at, subtarget, gather):
         else:
             lane = at[0]
             at = [cst(0)] + at[1:]
-    offset = cst(strides_and_offset(source.type)[1])
+    start = strides_and_offset(source.type)[1]
+    offset = (memref.ExtractStridedMetadataOp(source).results[1]
+              if start == ShapedType.get_dynamic_stride_or_offset() else cst(start))
     for c, s in zip(at, strides):
         offset = arith.AddIOp(offset, c if s == 1 else arith.MulIOp(c, cst(s)).result).result
     return read_bank(module, source, lane, offset, subtarget)

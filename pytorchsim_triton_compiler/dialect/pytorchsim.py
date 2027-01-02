@@ -431,6 +431,10 @@ if _unknown:
     raise ImportError(f"PER_AXIS names {sorted(_unknown)}, which the transfer's "
                       f"ODS does not declare")
 
+GATHERED_AXES = "pytorchsim.gathered_axes"
+"""The axis of its tile that each axis of a transfer's index tile is a position of, the DMA's gather_dim first, until
+split-row-gathers."""
+PER_AXIS[GATHERED_AXES] = AXIS_NUMBERS
 
 
 def renumbered_per_axis(op, groups, shape):
