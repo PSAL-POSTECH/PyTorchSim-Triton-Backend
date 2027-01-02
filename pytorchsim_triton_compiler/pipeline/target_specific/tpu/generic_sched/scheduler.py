@@ -2300,7 +2300,8 @@ class Sched:
         return {i: self.last_of_each_cell(ops, role, of) for i, of in takes.items()}, unpopped or {}
 
     # ---- the scheduler ------------------------------------------------------------------------
-    def schedule(self, block, st, fed_back=True):
+    def schedule(self, block, st, ordered=False):
+        """`block` ordered and its ops moved. `ordered`: order_on_demand gave the order it stands in, which is kept."""
         ir, sms = self.ir, self.sms
         ops = [o.operation for o in block.operations]
         term = ops.pop() if ops and ops[-1].has_trait(ir.IsTerminatorTrait) else None
@@ -2383,28 +2384,28 @@ class Sched:
             forms=forms, steps=steps, ran=ran, role=role, ref=ref, amt=amt, made=made, producers_of=producers_of,
             unpopped=unpopped, refs=refs, entry_max=entry_max, regs=regs, escapes=escapes, users=users,
             asyn=asyn, needs=needs, rlat=rlat, prog_peak=prog_peak, unit_ops=unit_ops, tick=tick)
-        order = self.order_on_demand(ops, st, f) if fed_back else None
+        order = None if ordered else self.order_on_demand(ops, st, f)
         if order is not None:
             for i in order:
                 ops[i].move_before(term) if term is not None else block.append(ops[i])
-            return self.schedule(block, st, fed_back=False)
+            return self.schedule(block, st, ordered=True)
         self.graphs.append((block, ops, g))
         for t in g.touch:
             if t.unknown is not None:
                 self.unknown_met[t.unknown] = self.unknown_met.get(t.unknown, 0) + 1
-        return self.place_critical(block, st, ops, term, f)
+        return self.place_critical(block, st, ops, term, f, ordered)
 
     def held_at_entry(self, entry_max):
         """f((unit, resource)): the most the unit may hold of it when the block is entered."""
         return lambda k_: max(self.unit_now.get(k_, 0), (entry_max or {}).get(k_, 0))
 
     def order_on_demand(self, ops, st, f):
-        """The block's order in which its on-demand units (UNIT_OPTIONAL ordering) take their pushes, or None: program
-        order's. The reference orders each of their ops as one instruction with no unit's order to keep, where the FIFO
-        keeps one here: where a push takes what a pop of its unit gave (a reciprocal of an exp), program order makes
-        every trip's first push wait for the trip before. So the block is ordered once without those units' orders,
-        and its pushes keep the one it gives, each pop as early as the FIFO asks. A unit that holds something over
-        the block's ends, or has other ops than pushes and pops, keeps program order."""
+        """The block's order with its on-demand units' pushes (UNIT_OPTIONAL ordering) free of program order, or None:
+        their order is program order's. The reference orders each of their ops as one instruction with no unit's order
+        to keep, where the FIFO keeps one here: where a push takes what a pop of its unit gave (a reciprocal of an
+        exp), program order makes every trip's first push wait for the trip before. So the block is ordered without
+        those units' orders, and each pop then put as early as the FIFO asks: its pushes' order and its room. A unit
+        that holds something over the block's ends, or has other ops than pushes and pops, keeps program order."""
         from . import critical
         role, producers_of, held = f["role"], f["producers_of"], self.held_at_entry(f["entry_max"])
         free, pops = {}, {}
@@ -2425,8 +2426,9 @@ class Sched:
         amt = {i: a for i, a in f["amt"].items() if i not in free}
         m = self.critical_model(ops, st, dict(f, preds=preds, amt=amt), held)
         m["cells"] = [[] if i in free else c_ for i, c_ in enumerate(m["cells"])]
+        b, extra = critical.block(m), self.transfer_order(m, f)
         try:
-            given = critical.block(m).order(critical.settings(self.subtarget.critical_scheduler), [])["order"]
+            given = b.order(critical.settings(self.subtarget.critical_scheduler), sorted(extra))["order"]
         except critical.Unorderable:
             return None
         order, waiting, now = [], {u: [] for u in free.values()}, {}
@@ -2447,7 +2449,15 @@ class Sched:
             else:
                 while i in queue:
                     take(queue.pop(0))
-        return order if order != sorted(order) and self.takes_the_same(order, f) else None
+        # Nothing orders the block again, so what place_critical asks of its order is asked here, against the block as the
+        # program has it.
+        try:
+            asked = self.unit_walk_edges(ops, f["steps"], order, role, f["refs"], m["held0"], f["ran"]) - extra
+        except critical.Unorderable:
+            return None
+        if any(i not in free or free.get(j) != free[i] for i, j in asked) or critical.over_pools(b, order):
+            return None
+        return order if self.takes_the_same(order, f) else None
 
     def takes_the_same(self, order, f):
         """Whether each pop of the block takes the data of the pushes it does in program order with its ops in `order`."""
@@ -2613,6 +2623,20 @@ class Sched:
                  registers=int(self.core["vector_registers"]), widest_group=self.max_group)
         return m
 
+    def transfer_order(self, m, f):
+        """The edges that keep the transfers of a block (its `model` m, its facts f) as the program has them."""
+        # The async ops begin in program order, however far ahead they go: a unit serves them in the order they begin in,
+        # and the program puts first what it needs first. The reference sorts by urgency, in which those that wait for no
+        # work are nearly alike, and keeps program order among equals [N 3.5, 3.6].
+        begins = [i for i, a in enumerate(m["asyn"]) if a]
+        edges = set(zip(begins, begins[1:]))
+        if f["entry"]:
+            # The v6e's programs begin with what they copy of their scratchpad arguments: the next program copies while
+            # this one starts its loads, and none of its own gets between them.
+            loads = [i for i in begins if m["asyn_load"][i]]
+            edges |= {(j, i) for j in self.argument_copies(f["graph"], min(loads, default=0)) for i in loads}
+        return edges
+
     def argument_copies(self, g, n):
         """Those of a block's first `n` ops that store what is read straight from a scratchpad argument."""
         read = {i for i in range(n) if any(a.root in self.slots and not a.writes for a in g.touch[i].mem)}
@@ -2662,12 +2686,12 @@ class Sched:
                 edges |= got | set(zip(chain, chain[1:]))
         return edges
 
-    def place_critical(self, block, st, ops, term, f):
+    def place_critical(self, block, st, ops, term, f, ordered=False):
         """The placement generic-critical of one block: critical.py's order (stage 1, stage 2), checked
         (OrderBlock.check), walked through the declarations and ordered again while the walk asks for an edge
         (unit_walk_edges), then issued once -- which carries the units' running state into the next block, and on the
         clock fills the report and the dump; its estimate decides nothing. A block critical.py cannot order keeps
-        program order, with the reason in its report."""
+        program order, with the reason in its report. One `ordered` already is checked and issued alone."""
         import time
         from . import critical
         n = len(ops)
@@ -2688,20 +2712,11 @@ class Sched:
         sets = critical.settings(self.subtarget.critical_scheduler)
         m = self.critical_model(ops, st, f, holds)
         tick = self.clock("block: setup", tick)
-        # The async ops begin in program order, however far ahead they go: a unit serves them in the order they begin in,
-        # and the program puts first what it needs first. The reference sorts by urgency, in which those that wait for no
-        # work are nearly alike, and keeps program order among equals [N 3.5, 3.6].
-        begins = [i for i in range(len(ops)) if m["asyn"][i]]
-        extra, rounds, why, res = set(zip(begins, begins[1:])), 0, None, None
-        if f["entry"]:
-            # The v6e's programs begin with what they copy of their scratchpad arguments: the next program copies while
-            # this one starts its loads, and none of its own gets between them.
-            loads = [i for i in begins if m["asyn_load"][i]]
-            extra |= {(j, i) for j in self.argument_copies(f["graph"], min(loads, default=0)) for i in loads}
+        extra, rounds, why, res = self.transfer_order(m, f), 0, None, None
         b = critical.block(m)
         try:
             while True:
-                res = b.order(sets, sorted(extra))
+                res = {"order": list(range(n))} if ordered else b.order(sets, sorted(extra))
                 bad, _ = b.check(res["order"])
                 if bad:
                     raise critical.Unorderable("the order produced is not valid: " + "; ".join(bad))
