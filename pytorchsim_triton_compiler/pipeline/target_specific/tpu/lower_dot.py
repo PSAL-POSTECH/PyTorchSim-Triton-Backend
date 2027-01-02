@@ -22,8 +22,8 @@ from .pytorchsim_tpu import (  # noqa: E402
     MxuMatmulOp, MxuPopOp, MxuPrepMskOp, MxuPrepOp, MxuPushOp,
     MxuPushXposeOp)
 from ....support.bank_layout import (  # noqa: E402
-    allocate_in, bank_and_base, bank_layout, bank_strides, bank_view, is_a_scratchpad_alloc, lane_round_view,
-    view_of_slot)
+    allocate_in, bank_and_base, bank_layout, bank_strides, bank_view, build_a_scratchpad_alloc, fits_unshared,
+    is_a_scratchpad_alloc, lane_round_view, view_of_slot)
 from ....support.ir_utils import (  # noqa: E402
     FUSED_DOT_OP, array_kind, build_trip_loop, const_index, elem_bits, int_array, is_view, producer, transfer_read,
     transfer_write, view_source, zero_of)
@@ -126,6 +126,7 @@ def run(module, *, subtarget, grid=(), **_):
         units.append(_prepare(c, vectorlane, vlen, queue_entries, f, shape.registers, arrays, subtarget.cp, zeroed))
     held = None
     for c, u, f in zip(chains, units, facts):
+        _keep_inputs(c, u, subtarget)
         held, ip, walks = held if f.follows else None, _walk_batch(u, ir.InsertionPoint(c[-1].operation)), _k_walks(u)
         for k_parts, before, after in zip(walks, [None] + walks, walks[1:] + [None]):
             held = _build_dot(u, ip, u.n_parts, k_parts, u.half or u.inputs,
@@ -137,6 +138,27 @@ def run(module, *, subtarget, grid=(), **_):
     for nest in dead:
         nest.erase()
     return module
+
+
+def _keep_inputs(chain, u, subtarget):
+    """Has every input of a padded view that is made of several reads made once, for the first N pair of `u` that takes
+    it, and read back from the scratchpad for the others, where a lane has the room."""
+    if sum(part[1] for part in u.n_parts) * (1 + any(part[5] for part in u.k_parts)) < 2:
+        return
+    for link, o in zip(u.links, chain):
+        again = {m for m in range(u.inputs) if isinstance(link.a, _PaddedView) and link.a.count_reads(u, m) > 1}
+        if not again:
+            continue
+        func = o.operation
+        while func.name != "func.func":
+            func = func.parent
+        shape = [u.lanes, u.k_each * u.inputs * u.words * (u.pack if u.singles else 1)]
+        alloc = build_a_scratchpad_alloc(func, shape, ir.VectorType(u.word).element_type)
+        if not fits_unshared(func, subtarget):
+            producer(alloc).erase()
+            continue
+        allocate_in(alloc, o.operation.block)
+        link.a.again, link.a.kept = again, bank_view(alloc, u.lanes)
 
 
 def _k_walks(u):
@@ -636,7 +658,7 @@ _Share = namedtuple("_Share", "lane bank pitch rows places step")
 class _PaddedView:
     """A dot's A that is a pytorchsim.padded_view, which no buffer holds: a register of an input is made of reads that
     each have the rows of a run of a source in their places, with zeros in the others. Which those are is known input by
-    input, so each is built apart."""
+    input, so each is built apart; the inputs `again` are made once and kept for the other N pairs (_keep_inputs)."""
 
     @staticmethod
     def of(v, lanes):
@@ -651,15 +673,38 @@ class _PaddedView:
         bounds = np.reshape(int_array(op.attributes["bounds"]), (count, -1, 2))
         strides = int_array(op.attributes["strides"])
         rows, step = np.tensordot(strides, at, 1), next((s for n, s in zip(sizes[::-1], strides[::-1]) if n > 1), 1)
-        self.shares = []
+        self.shares, self.again, self.kept = [], set(), None
         for k, (source, start) in enumerate(zip(op.operands, int_array(op.attributes["starts"]))):
             within = np.all([(low <= i) & (i < high) for i, (low, high) in zip(at, bounds[k])], axis=0)
             self.shares.append(_Share(k * depth // count, lane_round_view(source, lanes), bank_strides(source)[0],
                                       ir.MemRefType(source.type).shape[1],
                                       np.where(within, start + rows, -1).reshape(-1), step))
 
+    def count_reads(self, u, m):
+        """The reads input `m` is made of."""
+        import numpy as np
+        held = [(share, share.places[m * u.rows:(m + 1) * u.rows]) for share in self.shares]
+        return sum(len(np.unique((p - share.step * np.arange(len(p)))[p >= 0])) for share, p in held)
+
     def words(self, u, tile, m, single):
         """Input `m` of K tile `tile` as the unit takes it: its words, with `single` those of each of its vmatmuls."""
+        from mlir.dialects import arith
+        if m not in self.again:
+            return self._make(u, tile, m, single)
+        each = u.pack if u.singles else 1       # the words of one input, a register each
+        first = arith.MulIOp(const_index(tile) if isinstance(tile, int) else tile,
+                             const_index(u.inputs * each * u.words)).result
+        places = [[const_index(0), arith.AddIOp(first, const_index((m * each + k) * u.words)).result]
+                  for k in range(u.pack if single else 1)]
+        if not u.fresh:
+            return [transfer_read(u.word, self.kept, at, u.word_pad, True) for at in places]
+        words = self._make(u, tile, m, single)
+        for word, at in zip(words, places):
+            transfer_write(word, self.kept, at, True)
+        return words
+
+    def _make(self, u, tile, m, single):
+        """words, made of reads of the sources."""
         from mlir.dialects import arith
         # f32 rows as many as one instruction reaches at a time.
         count = u.words if isinstance(ir.MemRefType(self.shares[0].bank.type).element_type, ir.F32Type) else u.rows
@@ -955,6 +1000,7 @@ def _build_dot(u, ip, n_parts, k_parts, inputs, lag, held=None, before=None, aft
         done = 0
         for k_first, part_pairs, k_upper, k_rows, dual, side in k_parts:
             past, _, n_dual = n_of(n_index, side)
+            u.fresh = not n_index and not side
             with n_ip:
                 n_tile = _plus(n_first, past)
             kstep = u.regs * (2 if dual else 1)
