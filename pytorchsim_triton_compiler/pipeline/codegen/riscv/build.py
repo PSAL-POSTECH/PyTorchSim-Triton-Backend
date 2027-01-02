@@ -138,6 +138,9 @@ LLC_SCHEDULE_FLAGS = ("-enable-misched=false", "-enable-post-misched=false", "-p
 """llc keeps the instructions in the order the IR gives them: the target's schedule passes order them for the core,
 which llc's own schedulers, knowing nothing of it, would undo. What llc adds with the registers, order_allocated
 places."""
+LLC_OFF_FLAGS = ("-opt-disable=riscv-vl-optimizer", "-opt-bisect-verbose=false")
+"""llc does not shorten vectors to the elements their readers use: nearly all are read whole, and the pass takes time by
+the square of the kernel's length. llc ignores a name it does not know, and lists every pass it runs unless told not to."""
 
 
 def _rewrite(text):
@@ -177,7 +180,8 @@ def build_elf(ctx, stage, tag, lowered, ll, obj, wrap_c, elf, single_program=Fal
     toolchain.check_llc_honours(t)
     common = ["-relocation-model=pic", f"-march={t.llc_march()}", "-O3", "--stack-size-section",
               f"-align-all-functions={KERNEL_ALIGNMENT_LOG2}",
-              f"-mattr={t.llc_mattr()}", f"--riscv-v-vector-bits-max={t.vlen_bits}", *LLC_SCHEDULE_FLAGS]
+              f"-mattr={t.llc_mattr()}", f"--riscv-v-vector-bits-max={t.vlen_bits}", *LLC_SCHEDULE_FLAGS,
+              *LLC_OFF_FLAGS]
     _compile(ctx, stage, common, ll, obj)
     lane_moves.refuse_lane_moves(obj, stage)
 

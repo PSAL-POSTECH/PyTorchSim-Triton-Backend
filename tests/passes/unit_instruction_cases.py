@@ -124,6 +124,7 @@ def _machine_code(module):
                         text=True, check=True).stdout
     return subprocess.run([toolchain.LLC, f"-march={target.llc_march()}", f"-mattr={target.llc_mattr()}",
                            f"--riscv-v-vector-bits-max={target.vlen_bits}", *build.LLC_SCHEDULE_FLAGS,
+                           *build.LLC_OFF_FLAGS,
                            f"-stop-after={order_allocated.PASS}", "-o", "-"], input=ll, capture_output=True, text=True,
                           check=True).stdout
 
