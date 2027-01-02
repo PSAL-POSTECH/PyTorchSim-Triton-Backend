@@ -1,7 +1,7 @@
 """tpu-legalize-float-types, the target's first pass: every convert to or from an 8-bit float as explicit ops, each
 dot's 8-bit float operands named on it for lower_dot, then every fp8 left in a type retyped to i8. The vector unit
-only converts fp8: arithmetic on it is refused. A bf16 vector subtracted from a scalar and a minimum or maximum of
-bf16 that carries a NaN are computed in f32, and a test of bf16 for one value is a test of its bits."""
+only converts fp8: arithmetic on it is refused. A minimum or maximum of bf16 that carries a NaN is computed in f32, and
+a test of bf16 for one value is a test of its bits."""
 import math
 import struct
 
@@ -18,11 +18,10 @@ _FORMATS = {"e8": "e4m3", "e8alt": "e5m2"}
 
 
 def run(module, *, subtarget, **_):
-    """Lower in place every fp8 op in `module`, the tests of bf16 for one value, each bf16 subtraction from a scalar
-    and each extreme of bf16 that carries a NaN."""
+    """Lower in place every fp8 op in `module`, the tests of bf16 for one value and each extreme of bf16 that carries a
+    NaN."""
     from ....support.ir_utils import walk
     _compare_bf16_bits(module)
-    _subtract_from_scalars_in_f32(module)
     _extremes_in_f32(module)
     if not any(fp8.has_fp8(o) for o in walk(module.operation)):
         return module
@@ -105,32 +104,6 @@ def _splat_value(v):
     if isinstance(value, ir.DenseElementsAttr) and value.is_splat:
         value = value.get_splat_value()
     return ir.FloatAttr(value).value if isinstance(value, ir.FloatAttr) else None
-
-
-def _subtract_from_scalars_in_f32(module):
-    """Each bf16 subtraction of a vector, or of an element of a fused dot's body, from a scalar as one on f32 between
-    casts, which rounds to the same bf16. llc makes one instruction of it, vfrsub.vf, and QEMU and gem5 have no bf16
-    form of that one."""
-    import mlir.ir as ir
-    from mlir.dialects import arith
-    from ....support.ir_utils import FUSED_DOT_OP, name_of, op_of, producer, walk
-    for op in walk(module.operation, "arith.subf"):
-        ty, scalar = op.results[0].type, op.operands[0]
-        if isinstance(ty, ir.VectorType):
-            f32 = ir.VectorType.get(ir.VectorType(ty).shape, ir.F32Type.get())
-            of_bf16 = isinstance(ir.VectorType(ty).element_type, ir.BF16Type)
-            from_scalar = name_of(producer(scalar)) in ("arith.constant", "vector.broadcast")
-        else:
-            f32 = ir.F32Type.get()
-            of_bf16 = isinstance(ty, ir.BF16Type) and name_of(op_of(op.parent)) == FUSED_DOT_OP
-            from_scalar = (scalar.owner if isinstance(scalar, ir.BlockArgument)
-                           else op_of(scalar.owner).block) != op.block
-        if not of_bf16 or not from_scalar:
-            continue
-        with ir.InsertionPoint(op), op.location:
-            wide = arith.SubFOp(*(arith.ExtFOp(f32, v).result for v in op.operands)).result
-            op.results[0].replace_all_uses_with(arith.TruncFOp(ty, wide).result)
-        op.erase()
 
 
 def _name_dot_operands(module):
