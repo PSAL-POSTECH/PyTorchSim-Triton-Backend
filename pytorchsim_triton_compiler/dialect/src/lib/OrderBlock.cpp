@@ -986,6 +986,7 @@ class Trees {
     bool asked = false;       // for rates or the mask register: then none of these may have been taken in the cycles looked at
     bool loose = false;       // an op was refused that may pass once others have taken slots there: then no slot either
     bool fits = false;        // but for the registers
+    bool kept = false;        // a mask no op reads in between was kept in the mask register for it
     int first = 0;            // the first cycle an op stands in, or finds no place from on
     std::vector<Cycle> taken; // what it took of the cycles from `low` on
     std::vector<Span> spans;  // its values, as they were placed
@@ -1010,6 +1011,7 @@ class Trees {
   std::vector<std::vector<double>> rates; // rate -> cycle -> what is taken of it
   Held registersHeld;
   int horizon = 0, empty = 0;             // behind the last op placed; the first cycle nothing is taken of
+  bool copyAgain = false;                 // see copied
   bool stuck = false;                     // the tree does not fit where nothing else is
   std::vector<int> living;                // the values trees not placed yet read, and some no tree reads any more
   std::vector<char> stored;               // op -> whether its value has left the registers: each reader still to come loads it
@@ -1625,20 +1627,24 @@ private:
   }
 
   // p's mask, in a register of its own from cycle `there` on, read in the mask register from cycle s on: it stands there still from
-  // an earlier reader, or is copied there, as late as a slot is free. False: there is no cycle for the copy.
+  // an earlier reader, or is copied there, as late as a slot is free. Where it stands there still it keeps every other mask out
+  // until s: with `copyAgain` it is copied all the same, if it can be. False: there is no cycle for the copy.
   bool copied(int p, int s, int there) {
     int c = s - 1;
     while (c >= there && at(c).mask < 0)
       --c;
-    if (c >= there && cycles[c].mask == p)
+    bool stands = c >= there && cycles[c].mask == p;
+    if (stands && (c == s - 1 || !copyAgain)) {
+      now.kept |= c < s - 1;
       return mask(p, c, s - 1);
+    }
     for (int k = s - 1; k >= std::max(c, there); --k)
       if (issues(k) && cycles[k].valu < valu) {
         take(k, &Cycle::valu, 1);
         take(k, &Cycle::width, 1);
         return mask(p, k, s - 1);
       }
-    return false;
+    return stands && mask(p, c, s - 1);
   }
 
   // x, issued from s on, and the mask register: what it reads of it, or its own mask in it.
@@ -1739,9 +1745,25 @@ private:
     return from;
   }
 
+  // placeFrom; where a mask kept in the mask register for the tree is what may leave it no place, with that mask copied again.
+  bool placeAt(const Tree &t, int lowest, int end, const std::vector<int> &from) {
+    if (placeFrom(t, lowest, end, from) || !now.kept)
+      return now.fits;
+    Trial was = std::move(now);
+    giveUp(t);
+    copyAgain = true;
+    placeFrom(t, lowest, end, from);
+    copyAgain = false;
+    now.low = std::min(now.low, was.low);
+    now.high = std::max(now.high, was.high);
+    now.asked |= was.asked;
+    now.loose = true; // what the first try took is not in `taken`
+    return now.fits;
+  }
+
   // The tree with its last op at `end`, or as late before it as it fits but not before `lowest`; every other as late as it fits.
   // False: some op finds no place. The registers are not asked.
-  bool placeAt(const Tree &t, int lowest, int end, const std::vector<int> &from) {
+  bool placeFrom(const Tree &t, int lowest, int end, const std::vector<int> &from) {
     slots.clear();
     parts.clear();
     marks.clear();
