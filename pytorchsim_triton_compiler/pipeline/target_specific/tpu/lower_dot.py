@@ -115,7 +115,7 @@ def run(module, *, subtarget, grid=(), **_):
     _peel_first_trips(module)
     chains = _chains([o for o in walk(module.operation) if o.name in mm.MATMUL_OPS], vectorlane, grid)
     arrays = int(subtarget.cp.get(UNITS_KEY, 1))
-    facts = [_facts(c, chains[i - 1] if i else None, vectorlane, vlen, grid) for i, c in enumerate(chains)]
+    facts = [_facts(c, chains[i - 1] if i else None, vectorlane, grid) for i, c in enumerate(chains)]
     dead = mxu.dead_initializers([f.init for f in facts if f.init is not None])
     dead += [nest for c, f in zip(chains, facts) if len(c) == 1
              for nest in _fills_past_live(c[0], f.live[1], vectorlane)]
@@ -167,10 +167,10 @@ def _walk_batch(u, ip):
 _Facts = namedtuple("_Facts", "init live follows")
 
 
-def _facts(chain, before, lanes, vlen, grid):
+def _facts(chain, before, lanes, grid):
     """_Facts of `chain`, `before` the one before it in program order, or None."""
     n_live, k_live = _live(chain[-1], lanes, grid)
-    return _Facts(_zero_init(chain[0], lanes, vlen), (n_live, k_live * len(chain)),
+    return _Facts(_zero_init(chain[0], lanes), (n_live, k_live * len(chain)),
                   before is not None and len(before) == len(chain) == 1 and _follows(before[0], chain[0]))
 
 
@@ -367,7 +367,7 @@ def _read_after(op, buf, zeroed):
     return False
 
 
-def _zero_init(op, lanes, vlen):
+def _zero_init(op, lanes):
     """mxu's proof that C holds zero over every element the pops touch -- here all of C: its last writer
     in the block is a zero-splat store nest over them. None otherwise. pytorchsim-bufferize fills a zero C
     again before each dot that takes it, so none is copied in."""
@@ -375,22 +375,10 @@ def _zero_init(op, lanes, vlen):
     if array_kind(op) == "batch_matmul" or (any(mxu.buffer_root(v) == mxu.buffer_root(C) for v in op.operands[:2])
             or not mxu.is_plain(C)):
         return None
-    pack = _operand(op, 0)[1]
-    if not pack:
-        return None
-    words = vlen // 32
-    rows = words * pack
-    M, N, K = mm.get_mnk(op)
-    if M % rows:
-        return None
-    runs = mxu.runs_of([n * M + m * rows + i for n in range(-(-N // lanes))
-                      for m in range(M // rows) for i in range(0, rows, words)], words)
-    if runs is None:
-        return None
+    M, N, _ = mm.get_mnk(op)
+    runs = [(0, -(-N // lanes) * M)]
     writer = mxu.last_writer(op.operation, C)
-    if writer is None:
-        return None
-    filled = mxu.store_nest(writer, C)
+    filled = None if writer is None else mxu.store_nest(writer, C)
     if filled is None or not mxu.covers(filled, runs):
         return None
     return mxu.ZeroInit(op.operation, C, runs, (writer, filled))

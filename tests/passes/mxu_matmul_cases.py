@@ -336,6 +336,15 @@ def a_c_proven_zero_takes_the_first_pair_as_it_is():
     assert any("arith.addf" in names for names in popping), "no pop is added into C"
 
 
+def a_c_proven_zero_may_end_inside_an_input():
+    """bf16 M = 8 of an input's 16 rows, two dots into one C: the first's pops are written as they are, the second's
+    added. Breaks if C counts as zero only where whole inputs fill it: each pop reads a zero and adds it."""
+    units, writes, names = _after_mxu(SHORT_BF16)
+    pops = sum(1 for name, _ in units if name == POP)
+    sums = names["arith.addf"]
+    assert len(writes) == pops // 2 and sums == len(writes) // 2, (pops, len(writes), sums)
+
+
 def later_pairs_are_added_into_c_and_no_input_tests_its_turn():
     _, _, _, names, _, _ = _lowered(WIDE, MXU)
     assert "scf.if" not in names and "arith.remui" not in names, "an input tests its turn at run time"
@@ -572,8 +581,8 @@ def _facts_of(kernel):
             module = ir.Module.parse(f.read())
             mxu_pass._peel_first_trips(module)
             dots = [[o] for o in walk(module.operation) if o.name in matmul.MATMUL_OPS]
-            facts = [mxu_pass._facts(o, dots[i - 1] if i else None, t.vector_lanes, t.vlen_bits,
-                                     (1, 1, 1)) for i, o in enumerate(dots)]
+            facts = [mxu_pass._facts(o, dots[i - 1] if i else None, t.vector_lanes, (1, 1, 1))
+                     for i, o in enumerate(dots)]
             loops = [loop_bounds(o)[:2] for o in walk(module.operation) if o.name == "scf.for"]
             return facts, loops
 
@@ -642,6 +651,7 @@ CASES = [panels_two_arrays_cannot_share_are_halved_over_their_rows,
          the_next_panel_is_staged_among_the_inputs_of_the_one_in_use,
          the_next_panel_is_staged_among_an_epilogue_s_pops_too,
          a_c_proven_zero_takes_the_first_pair_as_it_is,
+         a_c_proven_zero_may_end_inside_an_input,
          later_pairs_are_added_into_c_and_no_input_tests_its_turn,
          dots_that_add_into_one_c_are_one_stream,
          the_epilogue_after_a_dot_runs_at_the_last_pair_s_pops,
