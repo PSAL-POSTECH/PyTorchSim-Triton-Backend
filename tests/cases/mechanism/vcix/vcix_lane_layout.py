@@ -1,5 +1,6 @@
 """A kernel writes the Misc unit's unpack_lo by its encoding (v.iv 2, imm 8); the compiler enforces the
-layout it names, lanes on axis 1 of an 8x128 tile, and passes the encoding through. Pins the
+layout it names, lanes on axis 1 of an 8x128 tile, and passes the encoding through, from a function the kernel
+calls too. Pins the
 #ttg.blocked layout in 01-ttir, its two pins in 04-anchored and one vcix.v.iv in 4-codegen, no
 crossing. Row i of the result is the low (even i) or high (odd i) bf16 of row i // 2, as an f32's bits."""
 from pytorchsim_triton_compiler.contract.kernel_spec import KernelSpec, Arg, IN, OUT
@@ -13,11 +14,14 @@ def kernel():
     from triton.language.extra import pytorchsim
 
     @triton.jit
+    def unpack(x):
+        return pytorchsim.vcix("v.iv", opcode=2, imm=8, args=[x], layout=pytorchsim.lane_layout((1, 0)))
+
+    @triton.jit
     def vcix_lane_layout_kernel(x_ptr, o_ptr, M: tl.constexpr, N: tl.constexpr):
         offs = tl.arange(0, M)[:, None] * N + tl.arange(0, N)[None, :]
         x = tl.load(x_ptr + offs)
-        y = pytorchsim.vcix("v.iv", opcode=2, imm=8, args=[x], layout=pytorchsim.lane_layout((1, 0)))
-        tl.store(o_ptr + offs, y)
+        tl.store(o_ptr + offs, unpack(x))
 
     return vcix_lane_layout_kernel
 

@@ -1,11 +1,12 @@
 // tritongpu-pytorchsim-anchor-layouts: every layout this lane machine fixes, in one place before the one
-// remove-layout-conversions: a scratchpad argument's accesses, a dot's and a vcix's operands and result (turned where
-// a reduce wants rows on lanes), a reduce's input off its axis, a long scan's input in lane rows, a reshape's or
-// cat's result.
+// remove-layout-conversions: a scratchpad argument's accesses, a dot's and a vcix's operands and result (a dot turned
+// where XLA lays its product's rows over the lanes), a reduce's input off its axis, a long scan's input in lane rows, a
+// reshape's or cat's result, a tile loaded for dots as they take it.
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/Utils/IndexingUtils.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Pass/Pass.h"
@@ -20,6 +21,7 @@
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Tools/LinearLayout.h"
+#include <set>
 
 namespace mlir {
 namespace triton {
@@ -124,129 +126,39 @@ bool isZeroSplat(Value v) {
   return false;
 }
 
-// What an elementwise chain joins `v` to, a tt.trans turning the chain's axes around on the way:
-// the reduces over `v`'s last axis and over its first, each of which keeps the lanes off the axis
-// it reduces (anchorReduce), and the dots whose operand or product the chain is.
-struct Meets {
-  bool rowReduce = false, colReduce = false;
-  SetVector<Operation *> dots;
-};
+int minorDim(Value v, int axis, unsigned lanes, Attribute &slot, int &kept);
 
-Meets meetsOf(Value v) {
-  auto shape = cast<RankedTensorType>(v.getType()).getShape();
-  int last = shape.size() - 1;
-  auto chains = [](Operation *op) {
-    auto trans = dyn_cast_or_null<TransOp>(op);
-    return op && (op->hasTrait<OpTrait::Elementwise>() || isa<ConvertLayoutOp>(op) ||
-                  (trans && trans.getType().getRank() == 2));
-  };
-  Meets met;
-  SmallVector<std::pair<Value, bool>> todo{{v, false}};
-  DenseSet<Value> seen{v};
-  auto visit = [&](Operation *op, ValueRange xs, bool turned) {
-    turned ^= isa<TransOp>(op);
-    for (Value x : xs) {
-      auto t = dyn_cast<RankedTensorType>(x.getType());
-      SmallVector<int64_t> want(shape);
-      if (turned)
-        std::reverse(want.begin(), want.end());
-      if (t && t.getShape() == ArrayRef<int64_t>(want) && seen.insert(x).second)
-        todo.push_back({x, turned});
-    }
-  };
-  while (!todo.empty()) {
-    auto [x, turned] = todo.pop_back_val();
-    for (Operation *user : x.getUsers()) {
-      if (auto red = dyn_cast<ReduceOp>(user)) {
-        int axis = turned ? last - red.getAxis() : red.getAxis();
-        met.rowReduce |= axis == last;
-        met.colReduce |= axis == 0;
-      }
-      if (isa<DotOp>(user))
-        met.dots.insert(user);
-      if (chains(user))
-        visit(user, user->getResults(), turned);
-    }
-    Operation *def = x.getDefiningOp();
-    if (isa_and_nonnull<DotOp>(def))
-      met.dots.insert(def);
-    if (chains(def))
-      visit(def, def->getOperands(), turned);
-  }
-  return met;
-}
-
-// The dots turned around: each whose product or operand a row reduce meets, when the matrix unit, `columns`
-// wide, takes no more rows for N by M than for M by N and turning breaks no other layout the dot's values meet --
-// no reduce over a first axis (it wants that axis off the lanes turning puts there) and no dot
-// left as it is (it keeps the other axis on the lanes). Then the turn only removes the reduce's
-// crossing; where it would trade it for another, the dot stays as it is.
-DenseSet<Operation *> turnedDots(ArrayRef<DotOp> dots, unsigned columns) {
-  auto rowsIn = [&](int64_t m, int64_t n) { return m * int64_t(llvm::divideCeil(n, columns)); };
-  DenseMap<Operation *, SetVector<Operation *>> peers;
-  DenseSet<Operation *> turned;
-  for (DotOp dot : dots) {
-    auto ct = cast<RankedTensorType>(dot.getC().getType());
-    if (ct.getRank() != 2 || rowsIn(ct.getShape()[1], ct.getShape()[0]) > rowsIn(ct.getShape()[0], ct.getShape()[1]))
-      continue;
-    Meets all;
-    for (Value v : {dot.getA(), dot.getB(), dot.getD()}) {
-      Meets m = meetsOf(v);
-      all.rowReduce |= m.rowReduce;
-      all.colReduce |= m.colReduce;
-      all.dots.insert(m.dots.begin(), m.dots.end());
-    }
-    all.dots.remove(dot);
-    if (all.rowReduce && !all.colReduce) {
-      turned.insert(dot);
-      peers[dot] = std::move(all.dots);
-    }
-  }
-  for (bool changed = true; changed;) {
-    changed = false;
-    for (auto &[dot, met] : peers)
-      if (turned.contains(dot) &&
-          llvm::any_of(met, [&](Operation *o) { return !turned.contains(o); })) {
-        turned.erase(dot);
-        changed = true;
-      }
-  }
-  return turned;
-}
-
-// Whether `v` is a tt.trans of a rank-2 tile, through layout conversions.
-bool isTransposedTile(Value v) {
+// Whether `v`, a dot's operand with K its dimension `k`, has K on the lanes through layout conversions: a B that is a
+// tt.trans of a rank-2 tile, or one computed element by element from a scratchpad argument whose slot has it there, by
+// its widest load (minorDim). The matrix unit takes such weights transposed, as they lie.
+bool isTransposedTile(Value v, int k, unsigned lanes) {
   while (auto cvt = v.getDefiningOp<ConvertLayoutOp>())
     v = cvt.getSrc();
-  auto t = v.getDefiningOp<TransOp>();
-  return t && t.getType().getRank() == 2;
+  auto type = cast<RankedTensorType>(v.getType());
+  if (type.getRank() != 2)
+    return false;
+  if (v.getDefiningOp<TransOp>())
+    return k == 0;
+  Attribute slot;
+  int kept;
+  minorDim(v, k, lanes, slot, kept);
+  return slot && laneDims(type.cloneWithEncoding(slot)) == SmallVector<int>{k};
 }
 
-// Whether `v` is read, through layout conversions, from a scratchpad argument that holds it in layout `enc`.
-bool isHeldAs(Value v, Attribute enc) {
-  while (auto cvt = v.getDefiningOp<ConvertLayoutOp>())
-    v = cvt.getSrc();
-  auto load = v.getDefiningOp<LoadOp>();
-  return load && scratchpadArgumentOf(load) && cast<RankedTensorType>(load.getType()).getEncoding() == enc;
-}
-
-// The array takes A with K on the lanes, B and the product with N. A turned dot is computed as
-// C^T = B^T A^T: B is the array's A, A its B, and every operand has its first axis on the lanes,
-// the rows the reduce keeps there. A B that is a transposed tile, or that a scratchpad argument holds with K on
-// the lanes, keeps K there; the target's lowering pushes it so.
+// The array takes A with K on the lanes, B and the product with N. A turned dot is computed as C^T = B^T A^T, the array's
+// A its B and every operand's last axis but one on the lanes, the rows the reduce keeps there. The array's B, when a
+// transposed tile, keeps K on the lanes, as it lies; the target's lowering pushes it so.
 void anchorDot(DotOp dot, unsigned lanes, bool turned) {
   OpBuilder b(dot);
   Location loc = dot.getLoc();
   auto ct = cast<RankedTensorType>(dot.getC().getType());
-  unsigned axis = turned ? 0 : ct.getRank() - 1;
-  auto laid = [&](Value v) {
-    return convertTo(b, loc, v, laneLayoutOf(cast<RankedTensorType>(v.getType()), axis, lanes));
+  unsigned batch = ct.getRank() - 2, axis = turned ? batch : batch + 1;
+  auto over = [&](Value v, unsigned d) {
+    return convertTo(b, loc, v, laneLayoutOf(cast<RankedTensorType>(v.getType()), d, lanes));
   };
-  Value a = laid(dot.getA());
-  Attribute byK = laneLayoutOf(cast<RankedTensorType>(dot.getB().getType()), 0, lanes);
-  Value bv = !turned && (isTransposedTile(dot.getB()) || isHeldAs(dot.getB(), byK))
-                 ? convertTo(b, loc, dot.getB(), byK)
-                 : laid(dot.getB());
+  auto laid = [&](Value v) { return over(v, axis); };
+  Value a = turned && isTransposedTile(dot.getA(), 1, lanes) ? over(dot.getA(), 1) : laid(dot.getA());
+  Value bv = !turned && isTransposedTile(dot.getB(), 0, lanes) ? over(dot.getB(), 0) : laid(dot.getB());
 
   Value c;
   if (isZeroSplat(dot.getC())) {
@@ -260,12 +172,15 @@ void anchorDot(DotOp dot, unsigned lanes, bool turned) {
   }
   ArrayAttr maps;
   if (turned) {
-    // The array's m walks the dot's N and its n the dot's M: B is [k, m], A [n, k], C [n, m].
-    AffineExpr m, n, k;
-    bindDims(b.getContext(), m, n, k);
-    maps = b.getAffineMapArrayAttr({AffineMap::get(3, 0, {k, m}, b.getContext()),
-                                    AffineMap::get(3, 0, {n, k}, b.getContext()),
-                                    AffineMap::get(3, 0, {n, m}, b.getContext())});
+    // The array's m walks the dot's N and its n the dot's M: B is [k, m], A [n, k], C [n, m], after the batch's axes.
+    auto dim = [&](unsigned d) { return b.getAffineDimExpr(d); };
+    AffineExpr m = dim(batch), n = dim(batch + 1), k = dim(batch + 2);
+    auto map = [&](AffineExpr row, AffineExpr col) {
+      SmallVector<AffineExpr> at = llvm::map_to_vector(llvm::seq(batch), dim);
+      at.append({row, col});
+      return AffineMap::get(batch + 3, 0, at, b.getContext());
+    };
+    maps = b.getAffineMapArrayAttr({map(k, m), map(n, k), map(n, m)});
     std::swap(a, bv);
   }
   auto product = ::pytorchsim::DotOp::create(b, loc, c.getType(), a, bv, c, Value(), maps);
@@ -484,6 +399,24 @@ bool foldsAcrossLanes(ReduceOp red, const ::pytorchsim::CrossLaneFolds &unit) {
          llvm::is_contained(comb.getOperands(), body.getArgument(1));
 }
 
+// Whether the result of `red` goes as it is into a scratchpad argument, where a fold across the lanes lands it. Any
+// other axis no longer than the lanes, which crosses them with nothing of it reduced first, leaves them to a DRAM
+// tile's rows (minorDim's `kept`): the DMA lays those at no more cost.
+bool foldsIntoArgument(ReduceOp red) {
+  SmallVector<Value> todo(red->getResults());
+  DenseSet<Value> seen(todo.begin(), todo.end());
+  while (!todo.empty())
+    for (Operation *user : todo.pop_back_val().getUsers()) {
+      if (scratchpadArgumentOf(user))
+        return true;
+      if (user->hasTrait<OpTrait::Elementwise>() || isa<ConvertLayoutOp, ExpandDimsOp, ReshapeOp>(user))
+        for (Value r : user->getResults())
+          if (seen.insert(r).second)
+            todo.push_back(r);
+    }
+  return false;
+}
+
 // The layout that lays a reduce's axis across the lanes: the axis's lanes first, then each lane's
 // rows, its wraps of the axis outermost -- a lane holds its rows of every lap.
 Attribute axisOnLanes(MLIRContext *ctx, int rank, int axis, unsigned lanes) {
@@ -577,10 +510,49 @@ bool splitsKeptDimOffPowerOfTwo(Operation *root, RankedTensorType t, int axis) {
   return found;
 }
 
-// The elements `v`, an index or a pointer tile, steps by along its dim `d`; none where it is no sum of ranges times
-// constants, or a remainder of one that Triton states not to wrap within the dim (tt.contiguity). `wraps`, where given,
-// takes any other remainder as the steps between its wraps, and is set to its divisor times what it is multiplied by.
-std::optional<int64_t> strideOf(Value v, int d, int64_t *wraps = nullptr) {
+// Whether the scalar `x` is known a multiple of `n`: a product by one, or a loop's counter from and by such constants.
+bool isMultipleOf(Value x, int64_t n) {
+  auto divides = [&](Value v) {
+    APInt k;
+    return matchPattern(v, m_ConstantInt(&k)) && k.getSExtValue() % n == 0;
+  };
+  if (auto product = x.getDefiningOp<arith::MulIOp>())
+    return divides(product.getLhs()) || divides(product.getRhs());
+  auto arg = dyn_cast<BlockArgument>(x);
+  auto loop = arg ? dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp()) : scf::ForOp();
+  return divides(x) || (loop && x == loop.getInductionVar() && divides(loop.getLowerBound()) && divides(loop.getStep()));
+}
+
+// Whether `x`, an index tile, is a block's range from a multiple of `n`, its length: a remainder or a quotient by a
+// multiple or a power-of-two divisor of it takes the range's bits apart, none carried.
+bool isAlignedBlock(Value x, int64_t n) {
+  auto made = [](Value v) {
+    while (Operation *def = v.getDefiningOp()) {
+      if (!isa<ConvertLayoutOp, ExpandDimsOp, BroadcastOp, arith::ExtSIOp, arith::ExtUIOp>(def))
+        break;
+      v = def->getOperand(0);
+    }
+    return v;
+  };
+  auto isRange = [&](Value v) {
+    auto range = made(v).getDefiningOp<MakeRangeOp>();
+    return range && range.getStart() == 0 && range.getEnd() == n;
+  };
+  if (isRange(x))
+    return true;
+  auto sum = made(x).getDefiningOp<arith::AddIOp>();
+  for (int c : {0, 1})
+    if (auto start = sum ? made(sum->getOperand(c)).getDefiningOp<SplatOp>() : SplatOp())
+      if (isRange(sum->getOperand(1 - c)) && isMultipleOf(start.getSrc(), n))
+        return true;
+  return false;
+}
+
+// The elements `v`, an index or a pointer tile, moves by from index 0 of its dim `d` to `at`, a power of two; none where
+// it is no sum or difference of ranges times constants, or takes the quotient or the remainder of one whose bits may
+// carry (tt.contiguity, isAlignedBlock). `wraps`, where given, takes any other remainder as the steps between its wraps,
+// and is set to its divisor times what it is multiplied by.
+std::optional<int64_t> strideOf(Value v, int d, int64_t at = 1, int64_t *wraps = nullptr) {
   Operation *def = v.getDefiningOp();
   auto t = dyn_cast<RankedTensorType>(v.getType());
   if (!def || !t)
@@ -588,34 +560,54 @@ std::optional<int64_t> strideOf(Value v, int d, int64_t *wraps = nullptr) {
   if (t.getShape()[d] == 1 || isa<SplatOp>(def) || matchPattern(v, m_Constant()))
     return 0;
   if (isa<MakeRangeOp>(def))
-    return 1;
-  if (isa<ConvertLayoutOp, arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp>(def))
-    return strideOf(def->getOperand(0), d, wraps);
+    return at;
+  if (isa<ConvertLayoutOp, arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp>(def) || isSameStepCast(def))
+    return strideOf(def->getOperand(0), d, at, wraps);
   if (auto wide = dyn_cast<BroadcastOp>(def))
-    return strideOf(wide.getSrc(), d, wraps);
+    return strideOf(wide.getSrc(), d, at, wraps);
   if (auto unit = dyn_cast<ExpandDimsOp>(def))
-    return strideOf(unit.getSrc(), d - (d > int(unit.getAxis())), wraps);
+    return strideOf(unit.getSrc(), d - (d > int(unit.getAxis())), at, wraps);
   if (isa<arith::AddIOp, AddPtrOp>(def)) {
-    auto a = strideOf(def->getOperand(0), d, wraps), b = strideOf(def->getOperand(1), d, wraps);
+    auto a = strideOf(def->getOperand(0), d, at, wraps), b = strideOf(def->getOperand(1), d, at, wraps);
     return a && b ? std::optional<int64_t>(*a + *b) : std::nullopt;
+  }
+  if (isa<arith::SubIOp>(def)) {
+    auto a = strideOf(def->getOperand(0), d, at, wraps), b = strideOf(def->getOperand(1), d, at, wraps);
+    return a && b ? std::optional<int64_t>(*a - *b) : std::nullopt;
   }
   if (isa<arith::RemSIOp, arith::RemUIOp>(def)) {
     auto runs = def->getAttrOfType<DenseIntElementsAttr>("tt.contiguity");
     if (runs && runs.getNumElements() == t.getRank() && runs.getValues<APInt>()[d].getSExtValue() >= t.getShape()[d])
-      return strideOf(def->getOperand(0), d, wraps);
+      return strideOf(def->getOperand(0), d, at, wraps);
+    DenseElementsAttr by;
+    if (matchPattern(def->getOperand(1), m_Constant(&by)) && by.isSplat() &&
+        by.getSplatValue<APInt>().getSExtValue() % t.getShape()[d] == 0 &&
+        isAlignedBlock(def->getOperand(0), t.getShape()[d]))
+      return strideOf(def->getOperand(0), d, at, wraps);
+  }
+  if (isa<arith::RemSIOp, arith::RemUIOp>(def) && wraps && !*wraps) {
     Value by = def->getOperand(1);
     while (auto cvt = by.getDefiningOp<ConvertLayoutOp>())
       by = cvt.getSrc();
     DenseElementsAttr k;
-    if (wraps && !*wraps && matchPattern(by, m_Constant(&k)) && k.isSplat()) {
-      auto x = strideOf(def->getOperand(0), d, wraps);
+    if (matchPattern(by, m_Constant(&k)) && k.isSplat()) {
+      auto x = strideOf(def->getOperand(0), d, at, wraps);
       *wraps = k.getSplatValue<APInt>().getSExtValue();
       return x;
     }
   }
-  if (isa<arith::SubIOp>(def)) {
-    auto a = strideOf(def->getOperand(0), d, wraps), b = strideOf(def->getOperand(1), d, wraps);
-    return a && b ? std::optional<int64_t>(*a - *b) : std::nullopt;
+  if (isa<arith::RemSIOp, arith::RemUIOp, arith::DivSIOp, arith::DivUIOp>(def)) {
+    int64_t n = t.getShape()[d];
+    DenseElementsAttr by;
+    auto x = strideOf(def->getOperand(0), d, at, wraps);
+    if (!x || !matchPattern(def->getOperand(1), m_Constant(&by)) || !by.isSplat())
+      return std::nullopt;
+    int64_t k = by.getSplatValue<APInt>().getSExtValue();
+    if (*x == 0)
+      return 0;
+    if (*x != at || !llvm::isPowerOf2_64(k) || !isAlignedBlock(def->getOperand(0), n))
+      return std::nullopt;
+    return isa<arith::RemSIOp, arith::RemUIOp>(def) ? at % k : at / k;
   }
   if (isa<arith::MulIOp>(def))
     for (int c : {0, 1}) {
@@ -625,11 +617,11 @@ std::optional<int64_t> strideOf(Value v, int d, int64_t *wraps = nullptr) {
       DenseElementsAttr k;
       if (!matchPattern(by, m_Constant(&k)) || !k.isSplat())
         continue;
-      if (auto x = strideOf(def->getOperand(1 - c), d, wraps)) {
-        int64_t by = k.getSplatValue<APInt>().getSExtValue();
+      if (auto x = strideOf(def->getOperand(1 - c), d, at, wraps)) {
+        int64_t times = k.getSplatValue<APInt>().getSExtValue();
         if (wraps)
-          *wraps *= by;
-        return *x * by;
+          *wraps *= times;
+        return *x * times;
       }
     }
   return std::nullopt;
@@ -652,69 +644,726 @@ bool reaches(Value v, llvm::function_ref<bool(Operation *)> reads) {
   return false;
 }
 
-// The innermost dim in memory of the operand `v` of a reduce: the dim that the address of its widest load, through
-// elementwise ops, broadcasts and loops, steps by least. -1 where the address does not say, or a dot makes or takes
-// the tile, whose layout the matrix unit gives.
-int innermostMemoryDim(Value v) {
-  auto isDot = [](Operation *op) { return isa<DotOp, ::pytorchsim::DotOp>(op); };
-  if (reaches(v, isDot))
-    return -1;
+// The two dimensions of a value that a dot's rows and columns are, or none of it (-1).
+struct RowsAndColumns {
+  Value v;
+  int row, col;
+  bool asMade = true;
+};
+
+// `at` one op on, at the results of its user `op`: through an elementwise op, a layout conversion, a tt.trans, a dot that
+// adds its product to it, and a loop that yields it. Null where `op` is none of them; no longer `asMade` past an op that
+// computes.
+RowsAndColumns through(RowsAndColumns at, OpOperand &use) {
+  Operation *op = use.getOwner();
+  if (auto loop = isa<scf::YieldOp>(op) ? dyn_cast<scf::ForOp>(op->getParentOp()) : scf::ForOp())
+    return {loop.getResult(use.getOperandNumber()), at.row, at.col, at.asMade};
+  if (auto trans = dyn_cast<TransOp>(op)) {
+    auto to = [&](int d) { return d < 0 ? d : int(llvm::find(trans.getOrder(), d) - trans.getOrder().begin()); };
+    return {trans.getResult(), to(at.row), to(at.col), at.asMade};
+  }
+  if (auto dot = dyn_cast<DotOp>(op); dot && use.getOperandNumber() == 2)
+    return {dot.getResult(), at.row, at.col, false};
+  if (op->getNumResults() == 1 && (op->hasTrait<OpTrait::Elementwise>() || isa<ConvertLayoutOp>(op)))
+    return {op->getResult(0), at.row, at.col, at.asMade && isa<ConvertLayoutOp, arith::TruncFOp, arith::ExtFOp>(op)};
+  return {};
+}
+
+// The dimension of a reshape's result that is dimension `d` of its source, whole; -1 where none is.
+int keptBy(ReshapeOp view, int d) {
+  auto in = view.getSrc().getType().getShape(), out = view.getType().getShape();
+  auto before = [](ArrayRef<int64_t> shape, int d) { return computeProduct(shape.take_front(d)); };
+  for (int k = 0, rank = out.size(); k < rank; ++k)
+    if (in[d] != 1 && out[k] == in[d] && before(out, k) == before(in, d))
+      return k;
+  return -1;
+}
+
+// A dimension of a tensor as a kernel walks it: `size` steps of `step` elements in memory, 0 where unknown.
+struct Steps {
+  int64_t size, step;
+};
+
+// How a kernel of the graph walks a kernel argument's tensor (kernel_spec.Arg.readers): its loops, and those it folds; or
+// the step of the dimension it takes over the lanes whatever the graph has, else 0.
+struct TensorReader {
+  SmallVector<Steps> loops, reduced;
+  int64_t lanes = 0;
+};
+
+SmallVector<TensorReader> readersOf(BlockArgument arg) {
+  SmallVector<TensorReader> readers;
+  auto func = arg ? dyn_cast<FunctionOpInterface>(arg.getOwner()->getParentOp()) : FunctionOpInterface();
+  auto stated = func ? func.getArgAttrOfType<ArrayAttr>(arg.getArgNumber(), kReadersAttr) : ArrayAttr();
+  auto steps = [](Attribute flat) {
+    SmallVector<Steps> out;
+    for (ArrayRef<int64_t> at = cast<DenseI64ArrayAttr>(flat).asArrayRef(); at.size() > 1; at = at.drop_front(2))
+      out.push_back({at[0], at[1]});
+    return out;
+  };
+  for (Attribute reader : stated ? stated.getValue() : ArrayRef<Attribute>()) {
+    ArrayRef<Attribute> parts = cast<ArrayAttr>(reader).getValue();
+    readers.push_back({steps(parts[0]), steps(parts[1]),
+                       parts.size() > 2 ? cast<DenseI64ArrayAttr>(parts[2]).asArrayRef().front() : 0});
+  }
+  return readers;
+}
+
+// The words a lane holds of a register.
+constexpr int64_t kSublanes = 8;
+
+// The lanes and sublanes a `over` x `in` matrix fills with `over` along the lanes, in whole registers.
+int64_t paddedSize(int64_t over, int64_t in, unsigned lanes) {
+  return llvm::divideCeil(over, lanes) * llvm::divideCeil(in, kSublanes);
+}
+
+// A dot's product in memory, its rows, columns and readers, and whether those read it `asMade`, with no op in between: XLA
+// then makes a reshape of it part of the dot, whose columns are those of a head.
+struct WholeMatrix {
+  Steps row, col;
+  SmallVector<TensorReader> readers;
+  bool asMade = true;
+  std::optional<bool> rowsForDot{};     // whether a dot of the kernel takes the rows over the lanes, where one reads it
+
+  // The columns that `reader` steps over at once where it takes them apart, 0 where it does not.
+  int64_t part(const TensorReader &reader) const {
+    int64_t least = 0;
+    for (const Steps &loop : llvm::concat<const Steps>(reader.loops, reader.reduced))
+      if (col.step && loop.step > col.step && loop.step < col.size * col.step && loop.step % col.step == 0 &&
+          loop.step != row.step && (!least || loop.step / col.step < least))
+        least = loop.step / col.step;
+    return least;
+  }
+
+  void splitColumns() {
+    for (const TensorReader &reader : readers)
+      if (int64_t columns = asMade ? part(reader) : 0)
+        col.size = columns;
+  }
+
+  // What the readers ask, counted as XLA does (LeftDimReductions): below 0 the rows over the lanes, else the columns. A
+  // fold asks for the dimension it leaves, a reshape that takes one of the two apart for the other, a slice for the
+  // smaller of its two padded sizes.
+  int64_t asked(unsigned lanes) const {
+    int64_t sum = 0;
+    for (const TensorReader &reader : readers) {
+      auto along = [&](ArrayRef<Steps> loops, Steps dim) {
+        for (const Steps &loop : loops)
+          if (dim.step && (loop.step == dim.step || (loop.step < dim.step && loop.size * loop.step >= dim.size * dim.step)))
+            return std::min(loop.size, dim.size);
+        return int64_t(0);
+      };
+      int64_t foldsRow = along(reader.reduced, row), foldsCol = along(reader.reduced, col);
+      int64_t rows = foldsRow ? foldsRow : along(reader.loops, row), cols = foldsCol ? foldsCol : along(reader.loops, col);
+      if (part(reader))
+        cols = 0;
+      if (rows && cols) {
+        int64_t byRows = paddedSize(rows, cols, lanes), byCols = paddedSize(cols, rows, lanes);
+        if ((rows < row.size || cols < col.size) && byRows != byCols)
+          sum += byRows < byCols ? -100 : 100;
+        else
+          sum += (foldsRow ? 1 : 0) - (foldsCol ? 1 : 0);
+      } else if (rows) {
+        sum -= rows >= int64_t(lanes) ? 100 : 0;
+      } else if (cols) {
+        sum += cols >= int64_t(lanes) ? 100 : 0;
+      }
+    }
+    return sum;
+  }
+};
+
+// Whether XLA lays the rows of `whole` over the lanes, by GetConvolutionOutputLayout's steps after a LayoutConstraint's
+// and a fixed-layout reader's (TensorReader::lanes, a dot of the kernel): the one that pads it less, then the columns
+// where they are more, then what its readers ask, `inKernel` among them.
+bool rowsOverLanes(WholeMatrix whole, int64_t inKernel, unsigned lanes) {
+  for (const TensorReader &reader : whole.readers)
+    if (reader.lanes && (reader.lanes == whole.row.step || reader.lanes == whole.col.step))
+      return reader.lanes == whole.row.step;
+  if (whole.rowsForDot)
+    return *whole.rowsForDot;
+  whole.splitColumns();
+  int64_t rows = whole.row.size, columns = whole.col.size;
+  int64_t byRows = paddedSize(rows, columns, lanes), byColumns = paddedSize(columns, rows, lanes);
+  if (byRows != byColumns)
+    return byRows < byColumns;
+  return columns <= rows && whole.asked(lanes) + inKernel < 0;
+}
+
+// The dimension of the tensor at `ptr` that dimension `d` of its tile walks, whole: as many of the tile's steps as the
+// tensor's dimension they run in has, up to a longer step of the tile (a tensor stated flat). The tile's `size` where the
+// kernel argument states no such dimension.
+Steps wholeSteps(Value ptr, int d, int64_t size) {
+  BlockArgument arg = argumentOf(ptr);
+  auto func = arg ? dyn_cast<FunctionOpInterface>(arg.getOwner()->getParentOp()) : FunctionOpInterface();
+  std::optional<int64_t> step = strideOf(ptr, d);
+  Steps whole{size, step ? std::abs(*step) : 0};
+  if (!func || !whole.step)
+    return whole;
+  auto sizes = func.getArgAttrOfType<DenseI64ArrayAttr>(arg.getArgNumber(), kSizesAttr);
+  auto strides = func.getArgAttrOfType<DenseI64ArrayAttr>(arg.getArgNumber(), kStridesAttr);
+  int64_t end = 0;
+  if (sizes && strides)
+    for (auto [n, stride] : llvm::zip(sizes.asArrayRef(), strides.asArrayRef()))
+      if (stride > 0 && whole.step % stride == 0 && whole.step < n * stride && (!end || n * stride < end))
+        end = n * stride;
+  for (int k = 0, rank = cast<RankedTensorType>(ptr.getType()).getRank(); end && k < rank; ++k)
+    if (std::optional<int64_t> other = k == d ? std::nullopt : strideOf(ptr, k); other && std::abs(*other) > whole.step)
+      end = std::min(end, std::abs(*other));
+  whole.size = end ? end / whole.step : size;
+  return whole;
+}
+
+// The load `v`, a tile, is of, and which of its dimensions is `v`'s `d`: through layout conversions, transposes and
+// elementwise ops, whose first operand that leads to one it is.
+std::pair<LoadOp, int> loadOf(Value v, int d) {
+  Operation *def = v.getDefiningOp();
+  if (auto load = dyn_cast_or_null<LoadOp>(def))
+    return {load, d};
+  if (auto trans = dyn_cast_or_null<TransOp>(def))
+    return loadOf(trans.getSrc(), trans.getOrder()[d]);
+  if (def && (def->hasTrait<OpTrait::Elementwise>() ||
+              isa<ConvertLayoutOp, ::pytorchsim::external::LayoutConstraintOp>(def)))
+    for (Value o : def->getOperands())
+      if (auto t = dyn_cast<RankedTensorType>(o.getType()); t && t.getRank() == cast<RankedTensorType>(v.getType()).getRank())
+        if (auto found = loadOf(o, d); found.first)
+          return found;
+  return {LoadOp(), d};
+}
+
+Steps wholeSteps(Value v, int d) {
+  int64_t size = cast<RankedTensorType>(v.getType()).getShape()[d];
+  auto [load, at] = loadOf(v, d);
+  return load ? wholeSteps(load.getPtr(), at, size) : Steps{size, 0};
+}
+
+// The dots known to be turned or not.
+using TurnedDots = DenseMap<Operation *, bool>;
+bool isTurned(DotOp dot, unsigned lanes, TurnedDots &turned);
+
+// What the readers of a dot's product in the kernel ask, as WholeMatrix::asked counts; where one stores it, its place in
+// memory and the readers of that tensor go to `whole`, and where a dot reads it, the dimension that lays over the
+// lanes: unless its folds, a row of lanes each, move more across them than the product turned for the dot does.
+int64_t askedInKernel(RowsAndColumns product, WholeMatrix &whole, unsigned lanes, TurnedDots &turned) {
+  int64_t asked = 0, rowFolds = 0, colFolds = 0;
+  std::optional<bool> rowsForDot;
+  SmallVector<RowsAndColumns> todo{product};
+  DenseSet<Value> seen;
+  while (!todo.empty()) {
+    RowsAndColumns at = todo.pop_back_val();
+    if (!seen.insert(at.v).second)
+      continue;
+    auto shape = cast<RankedTensorType>(at.v.getType()).getShape();
+    for (OpOperand &use : at.v.getUses()) {
+      if (auto red = dyn_cast<ReduceOp>(use.getOwner())) {
+        rowFolds += int(red.getAxis()) == at.row;
+        colFolds += int(red.getAxis()) == at.col;
+      } else if (auto view = dyn_cast<ReshapeOp>(use.getOwner())) {
+        int row = keptBy(view, at.row), col = keptBy(view, at.col);
+        if (row >= 0 && col >= 0)
+          todo.push_back({view.getResult(), row, col, at.asMade});
+        else if (row >= 0 && shape[at.row] >= int64_t(lanes))
+          asked -= 100;
+        else if (col >= 0 && shape[at.col] >= int64_t(lanes))
+          asked += 100;
+      } else if (auto store = dyn_cast<StoreOp>(use.getOwner()); store && store.getValue() == at.v) {
+        whole.row.step = wholeSteps(store.getPtr(), at.row, 0).step;
+        whole.col.step = wholeSteps(store.getPtr(), at.col, 0).step;
+        whole.readers.append(readersOf(argumentOf(store.getPtr())));
+        whole.asMade &= at.asMade;
+      } else if (auto dot = dyn_cast<DotOp>(use.getOwner()); dot && use.getOperandNumber() < 2) {
+        // anchorDot's: a turned dot's operands with their last axis but one over the lanes, any other's with their last.
+        rowsForDot = at.row == int(shape.size()) - (isTurned(dot, lanes, turned) ? 2 : 1);
+      } else if (RowsAndColumns next = through(at, use); next.v) {
+        todo.push_back(next);
+      }
+    }
+  }
+  auto made = cast<RankedTensorType>(product.v.getType()).getShape();
+  if (rowsForDot && (*rowsForDot ? made[product.row] > rowFolds * lanes : made[product.col] > colFolds * lanes))
+    whole.rowsForDot = rowsForDot;
+  return asked + rowFolds - colFolds;
+}
+
+// Whether a dot adds its product to nothing but products: to zeros, or to what a loop carries that starts as them.
+bool addsToZero(Value c) {
+  if (auto arg = dyn_cast<BlockArgument>(c))
+    if (auto loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp()); loop && arg != loop.getInductionVar())
+      return addsToZero(loop.getTiedLoopInit(arg)->get());
+  return isZeroSplat(c);
+}
+
+// The step in memory of the dimension over the lanes of a scratchpad argument; none for any other.
+std::optional<int64_t> laneStepOf(BlockArgument arg) {
+  auto func = arg ? dyn_cast<FunctionOpInterface>(arg.getOwner()->getParentOp()) : FunctionOpInterface();
+  auto lanes = func ? func.getArgAttrOfType<DenseI64ArrayAttr>(arg.getArgNumber(), kLaneDimensionAttr) : DenseI64ArrayAttr();
+  return lanes ? std::optional<int64_t>(lanes[1]) : std::nullopt;
+}
+
+// Whether a layout_constraint that the product `at` comes to, or the scratchpad argument that alone takes it, has its
+// rows over the lanes; none where it comes to none. A reshape before it may take the rows or the columns apart (a
+// convolution's strips and image rows): the lanes then hold the one left whole, or the other.
+std::optional<bool> statedRowsOverLanes(RowsAndColumns at) {
+  while (at.v && at.v.hasOneUse() && (at.row >= 0 || at.col >= 0)) {
+    OpOperand &use = *at.v.use_begin();
+    if (auto stated = dyn_cast<::pytorchsim::external::LayoutConstraintOp>(use.getOwner())) {
+      SmallVector<int> lanes = laneDims(cast<RankedTensorType>(stated.getResult().getType()));
+      return at.row >= 0 ? lanes == SmallVector<int>{at.row} : lanes != SmallVector<int>{at.col};
+    }
+    if (auto store = dyn_cast<StoreOp>(use.getOwner())) {
+      std::optional<int64_t> lanes = laneStepOf(scratchpadArgumentOf(store));
+      auto on = [&](int d) { return d >= 0 && lanes && strideOf(store.getPtr(), d) == lanes; };
+      return on(at.row) || on(at.col) || (lanes && at.row >= 0) ? std::optional<bool>(on(at.row)) : std::nullopt;
+    }
+    auto view = dyn_cast<ReshapeOp>(use.getOwner());
+    auto to = [&](int d) { return d < 0 ? d : keptBy(view, d); };
+    at = view ? RowsAndColumns{view.getResult(), to(at.row), to(at.col), at.asMade} : through(at, use);
+  }
+  return std::nullopt;
+}
+
+// Whether XLA lays the rows of a dot over the lanes, and it is turned around for it: as a layout_constraint its product
+// comes to says, else by the whole product's rows and columns and its readers (rowsOverLanes); an 8-bit one's columns
+// where those leave it open. A dot that reads the product is decided first; one a loop brings back to itself is not
+// turned for it.
+bool isTurned(DotOp dot, unsigned lanes, TurnedDots &turned) {
+  auto [known, first] = turned.insert({dot, false});
+  if (!first)
+    return known->second;
+  int row = cast<RankedTensorType>(dot.getC().getType()).getRank() - 2, col = row + 1;
+  RowsAndColumns product{dot.getResult(), row, col, addsToZero(dot.getC())};
+  WholeMatrix whole{{wholeSteps(dot.getA(), row).size, 0}, {wholeSteps(dot.getB(), col).size, 0}, {}};
+  int64_t asked = askedInKernel(product, whole, lanes, turned);
+  if (getElementTypeOrSelf(dot.getA().getType()).getIntOrFloatBitWidth() == 8)
+    whole.readers.clear(), asked = 0;
+  std::optional<bool> stated = statedRowsOverLanes(product);
+  return turned[dot] = stated ? *stated : rowsOverLanes(whole, asked, lanes);
+}
+
+// Whether XLA had the tensor a reduce over `axis` reads with its dimension `row` over the lanes, as a dot's product: by its
+// readers in the graph where the kernel argument states them, else by those in the kernel.
+bool readRowsOverLanes(Value tile, int row, int axis, unsigned lanes) {
+  WholeMatrix whole{wholeSteps(tile, row), wholeSteps(tile, axis), {}};
+  if (LoadOp load = loadOf(tile, axis).first)
+    whole.readers = readersOf(argumentOf(load.getPtr()));
+  WholeMatrix unread;
+  TurnedDots turned;
+  int64_t inKernel = whole.readers.empty() ? askedInKernel({tile, row, axis}, unread, lanes, turned) : 0;
+  return rowsOverLanes(whole, inKernel, lanes);
+}
+
+// The dimension of a scratchpad argument over the lanes (contract.scratchpad.ScratchpadLayout): `columns` long, `step`
+// elements a step in memory, and the rows that lie together, `innerRows` a run and `innerStep` rows apart in memory, of
+// `elements` in all; elementOf numbers element `k` in the slot's order, a row of columns after another.
+struct LaneDimension {
+  int64_t columns, step, innerRows, innerStep, elements;
+  int64_t rowOf(int64_t k) const { return k / (columns * step) * step + k % (columns * step) % step; }
+  int64_t elementOf(int64_t k) const {
+    int64_t row = rowOf(k), run = innerRows * innerStep;
+    row = (row / run * innerStep + row % innerStep) * innerRows + row % run / innerStep;
+    return row * columns + k % (columns * step) / step;
+  }
+  // Whether a dimension of rows, `from` elements a step, has left its own rows at `to`, where no other dimension of the
+  // tile steps (`alone`): a run that the slot holds in another order than memory ends in between.
+  bool leavesItsRows(int64_t from, int64_t to, bool alone) const {
+    auto leaves = [&](int64_t run) { return rowOf(from) % run && rowOf(to) >= run && (!alone || rowOf(to) % run); };
+    return innerStep > 1 && elementOf(from) % columns == 0 && (leaves(innerStep) || leaves(innerStep * innerRows));
+  }
+};
+
+LaneDimension laneDimensionOf(BlockArgument arg) {
+  auto func = cast<FunctionOpInterface>(arg.getOwner()->getParentOp());
+  auto ints = [&](StringRef name) {
+    return func.getArgAttrOfType<DenseI64ArrayAttr>(arg.getArgNumber(), name).asArrayRef();
+  };
+  auto at = ints(kLaneDimensionAttr);
+  return {at[0], at[1], at[2], at[3], llvm::product_of(ints(kSizesAttr))};
+}
+
+// The layout a tile of type `t` at `ptr` has in a scratchpad argument with `over` on the lanes: the bits that step under a
+// lane count of columns over the lanes; among a lane's registers what repeats an element (step 0), its rows (axes whose
+// steps do not nest each together), then its lane rounds, on past the tensor's end, and a row's parts side by side, a
+// repeat that fills no register last where the rows do; then an axis's bits past its rows or columns, masked out, a
+// column's on lanes the slot leaves free, those past a run of rows beside the axis's others, and the one dimension whose
+// place an index gives. One that steps an element and wraps at the lanes' count goes on over them, around
+// (lower-scratchpad-accesses). Null where it is no view.
+Attribute scratchpadLayoutOf(RankedTensorType t, Value ptr, LaneDimension over, unsigned lanes) {
+  int64_t columns = over.columns;
+  MLIRContext *ctx = t.getContext();
+  int rank = t.getRank();
+  LinearLayout ll = toLinearLayout(t.getShape(), laneLayout(ctx, rank, 0, lanes));
+  auto bases = ll.getBases();
+  auto &lane = bases[StringAttr::get(ctx, "lane")];
+  lane.assign(lane.size(), {std::vector<int32_t>(rank, 0)});
+  SmallVector<std::pair<int64_t, std::vector<int32_t>>> rows, rounds, repeats;
+  std::set<int> laneDim, partDim;
+  bool banked = columns == 1;
+  struct Bit {
+    int64_t at;
+    bool leavesItsRows, pastItsRows;
+    int64_t columnPast;
+    std::vector<int32_t> base;
+  };
+  SmallVector<Bit> bits;
+  SmallVector<std::vector<int32_t>> past, indexed;
+  auto stepsAlone = [&](int d, int64_t step, int64_t to) {
+    return llvm::none_of(llvm::seq(rank), [&](int other) {
+      int64_t size = t.getShape()[other], first = other == d || size == 1 ? 0 : strideOf(ptr, other).value_or(0);
+      return first > step && to % first == 0 && to / first < size && llvm::isPowerOf2_64(to / first);
+    });
+  };
+  for (int d = 0; d < rank; ++d) {
+    int64_t n = t.getShape()[d], within = 0;
+    if (n == 1)
+      continue;
+    std::optional<int64_t> step = strideOf(ptr, d);
+    if (int64_t wraps = 0; !step && over.step == 1 && columns % lanes == 0 && n <= int64_t(lanes) &&
+                           strideOf(ptr, d, 1, &wraps) == 1 && wraps == int64_t(lanes)) {
+      for (int64_t bit = 1; bit < n; bit *= 2) {
+        bits.push_back({bit, false, false, 0, std::vector<int32_t>(rank, 0)});
+        bits.back().base[d] = bit;
+      }
+      continue;
+    }
+    if (!llvm::isPowerOf2_64(n) || (step ? *step < 0 : !indexed.empty()))
+      return {};
+    for (int64_t bit = 1; !step && bit < n; bit *= 2) {
+      indexed.emplace_back(rank, 0);
+      indexed.back()[d] = bit;
+    }
+    if (!step)
+      continue;
+    for (int64_t bit = 1; bit < n; bit *= 2) {
+      std::optional<int64_t> moved = strideOf(ptr, d, bit);
+      if (!moved || *moved < 0)
+        return {};
+      int64_t run = *step % over.step ? over.step : columns * over.step;
+      bool past = *step % run != 0 && *moved >= run;
+      bool leaves = bit > 1 && over.leavesItsRows(*step, *moved, stepsAlone(d, *step, *moved));
+      within = leaves ? within : over.elementOf(*moved);
+      bits.push_back({within, leaves, past, past && *step % over.step == 0 ? *moved / over.step : 0,
+                      std::vector<int32_t>(rank, 0)});
+      bits.back().base[d] = bit;
+    }
+  }
+  llvm::stable_sort(bits, [](auto &a, auto &b) { return a.pastItsRows < b.pastItsRows; });
+  std::set<int64_t> walked;
+  auto isFreeLane = [&](int64_t at) {
+    return at < int64_t(lanes) && llvm::isPowerOf2_64(at) &&
+           llvm::all_of(lane[llvm::Log2_64(at)], [](int32_t x) { return x == 0; });
+  };
+  for (auto &[at, leavesItsRows, pastItsRows, columnPast, base] : bits) {
+    bool outside = columnPast && (columnPast % columns || at >= over.elements);
+    if (leavesItsRows) {
+      rows.push_back({at, base});
+    } else if (outside && columnPast % lanes == 0) {
+      rounds.push_back({columnPast, base});
+    } else if (outside || (!walked.insert(at).second && pastItsRows)) {
+      if (columnPast && isFreeLane(columnPast)) {
+        lane[llvm::Log2_64(columnPast)] = base;
+        laneDim.insert(llvm::find_if(base, [](int32_t x) { return x != 0; }) - base.begin());
+      } else {
+        past.push_back(base);
+      }
+    } else if (at == 0) {
+      repeats.push_back({at, base});
+    } else if (at % columns == 0) {
+      rows.push_back({at, base});
+    } else if (at > columns) {
+      return {};
+    } else if (at % lanes == 0) {
+      rounds.push_back({at, base});
+    } else if (isFreeLane(at)) {
+      lane[llvm::Log2_64(at)] = base;
+      laneDim.insert(llvm::find_if(base, [](int32_t x) { return x != 0; }) - base.begin());
+      banked = true;
+    } else {
+      rounds.push_back({at, base});
+      partDim.insert(llvm::find_if(base, [](int32_t x) { return x != 0; }) - base.begin());
+    }
+  }
+  if (!banked || llvm::any_of(partDim, [&](int d) { return laneDim.count(d); }))
+    return {};
+  auto steps = [](auto &a, auto &b) { return a.first < b.first; };
+  auto inAxisOrder = [&](auto &held) {
+    auto axis = [](const std::vector<int32_t> &base) {
+      return llvm::find_if(base, [](int32_t x) { return x != 0; }) - base.begin();
+    };
+    llvm::stable_sort(held, steps);
+    bool nests = true;
+    for (size_t i = 1; i < held.size(); ++i)
+      nests &= axis(held[i].second) == axis(held[i - 1].second) || held[i].first >= 2 * held[i - 1].first;
+    if (nests)
+      return;
+    SmallVector<int64_t> first(rank, -1);
+    for (auto &[at, base] : held)
+      if (first[axis(base)] < 0)
+        first[axis(base)] = at;
+    llvm::stable_sort(held, [&](auto &a, auto &b) {
+      return std::pair(first[axis(a.second)], axis(a.second)) < std::pair(first[axis(b.second)], axis(b.second));
+    });
+  };
+  inAxisOrder(rows);
+  inAxisOrder(rounds);
+  auto &regs = bases[StringAttr::get(ctx, "register")];
+  regs.clear();
+  int64_t whole = kSublanes * 32 / t.getElementTypeBitWidth();
+  bool outside = (int64_t(1) << repeats.size()) < whole && (int64_t(1) << rows.size()) >= whole;
+  SmallVector<decltype(&rows)> order{&rows, &rounds};
+  order.insert(outside ? order.end() : order.begin(), &repeats);
+  for (auto *held : order)
+    for (auto &[at, base] : *held)
+      regs.push_back(base);
+  regs.insert(regs.end(), past.begin(), past.end());
+  regs.insert(regs.end(), indexed.begin(), indexed.end());
+  return LinearEncodingAttr::get(ctx, LinearLayout(std::move(bases), ll.getOutDims(), /*requireSurjective=*/true));
+}
+
+// The load or store `op` of a tile of type `t` in the layout `enc`, its value, address and mask converted from and to it.
+void accessIn(Operation *op, RankedTensorType t, Attribute enc) {
+  OpBuilder b(op);
+  for (OpOperand &o : op->getOpOperands())
+    if (isa<RankedTensorType>(o.get().getType()))
+      o.set(convertTo(b, op->getLoc(), o.get(), enc));
+  if (isa<LoadOp>(op))
+    retypeResult(op, 0, t.cloneWithEncoding(enc));
+}
+
+// The mask of a load, without what of it varies along the dims `repeated` only; none where it varies along those and
+// others at once. `shape` is the mask's, `enc` its layout.
+FailureOr<Value> maskWithout(OpBuilder &b, Location loc, Value mask, const std::set<int> &repeated,
+                             ArrayRef<int64_t> shape, Attribute enc) {
+  Value kept;
+  SmallVector<Value> todo{mask};
+  while (!todo.empty()) {
+    Value v = todo.pop_back_val();
+    auto t = cast<RankedTensorType>(v.getType());
+    bool along = false, across = false;
+    for (auto [d, n] : llvm::enumerate(t.getShape()))
+      (repeated.count(d) ? along : across) |= n != 1;
+    if (along && !across)
+      continue;
+    if (along) {
+      Operation *def = v.getDefiningOp();
+      if (!isa_and_nonnull<arith::AndIOp, BroadcastOp, ConvertLayoutOp>(def))
+        return failure();
+      todo.append(def->operand_begin(), def->operand_end());
+      continue;
+    }
+    if (t.getShape() != shape)
+      v = BroadcastOp::create(b, loc, RankedTensorType::get(shape, t.getElementType(), t.getEncoding()), v);
+    v = convertTo(b, loc, v, enc);
+    kept = kept ? arith::AndIOp::create(b, loc, kept, v).getResult() : v;
+  }
+  return kept;
+}
+
+// `load`, of an address repeated along some dims of its tile, as a load of each element once and a broadcast of those:
+// a slot's layout then holds for what is there, and the tile takes that of the ops that read it, as XLA's does.
+LoadOp loadOnce(LoadOp load) {
+  auto wide = load.getPtr().getDefiningOp<BroadcastOp>();
+  if (!wide || load.getOther())
+    return load;
+  auto from = cast<RankedTensorType>(wide.getSrc().getType()), to = cast<RankedTensorType>(load.getType());
+  std::set<int> repeated;
+  for (int d = 0, rank = to.getRank(); d < rank; ++d)
+    if (from.getShape()[d] != to.getShape()[d])
+      repeated.insert(d);
+  OpBuilder b(load);
+  Value mask = load.getMask();
+  if (mask) {
+    FailureOr<Value> once = maskWithout(b, load.getLoc(), mask, repeated, from.getShape(), from.getEncoding());
+    if (failed(once))
+      return load;
+    mask = *once;
+  }
+  auto narrow = cast<LoadOp>(b.clone(*load));
+  narrow.getPtrMutable().assign(wide.getSrc());
+  narrow.getMaskMutable().clear();
+  if (mask)
+    narrow.getMaskMutable().assign(mask);
+  narrow.getResult().setType(RankedTensorType::get(from.getShape(), to.getElementType(), from.getEncoding()));
+  load.replaceAllUsesWith(BroadcastOp::create(b, load.getLoc(), to, narrow.getResult()).getResult());
+  load.erase();
+  return narrow;
+}
+
+// The accesses of a scratchpad argument in the layout the tensor has there, the values they load and store converted
+// from and to it: remove-layout-conversions takes them for anchors. One of no such layout stays as it is, and
+// tts-to-pytorchsim refuses it by name.
+void anchorScratchpadAccess(Operation *op, unsigned lanes) {
+  BlockArgument arg = scratchpadArgumentOf(op);
+  auto load = dyn_cast<LoadOp>(op);
+  Value ptr = arg ? op->getOperand(0) : Value();
+  auto t = dyn_cast_or_null<RankedTensorType>(!arg ? Type() : load ? load.getType() : cast<StoreOp>(op).getValue().getType());
+  if (Attribute enc = t ? scratchpadLayoutOf(t, ptr, laneDimensionOf(arg), lanes) : Attribute())
+    accessIn(op, t, enc);
+}
+
+// A store to DRAM in XLA's layout of the tensor there: over the lanes the dim its address steps by least, of those that
+// fill the most lanes. A DMA takes any, so remove-layout-conversions takes it for a seed.
+void layOutDramStore(StoreOp store, unsigned lanes) {
+  auto t = dyn_cast<RankedTensorType>(store.getValue().getType());
+  if (!t || scratchpadArgumentOf(store))
+    return;
+  int minor = -1;
+  std::pair<int64_t, int64_t> best;
+  for (int d = 0, rank = t.getRank(); d < rank; ++d) {
+    std::optional<int64_t> step = strideOf(store.getPtr(), d);
+    if (!step)
+      return;
+    std::pair<int64_t, int64_t> cost{-std::min<int64_t>(t.getShape()[d], lanes), std::abs(*step)};
+    if (*step == 0 || t.getShape()[d] == 1 || (minor >= 0 && cost >= best))
+      continue;
+    minor = d;
+    best = cost;
+  }
+  if (minor >= 0)
+    accessIn(store, t, axisOnLanes(store.getContext(), t.getRank(), minor, lanes));
+}
+
+// The layout a load of a scratchpad argument gives `v` through reshapes, transposes and elementwise ops; null where none
+// does.
+Attribute slotLayoutOf(Value v) {
+  Operation *def = v.getDefiningOp();
+  if (auto load = dyn_cast_or_null<LoadOp>(def))
+    return scratchpadArgumentOf(load) ? cast<RankedTensorType>(v.getType()).getEncoding() : Attribute();
+  if (isa_and_nonnull<ReshapeOp, TransOp>(def)) {
+    auto from = cast<RankedTensorType>(def->getOperand(0).getType()), to = cast<RankedTensorType>(v.getType());
+    Attribute src = slotLayoutOf(def->getOperand(0)), enc;
+    auto *infer = src ? dyn_cast<DialectInferLayoutInterface>(&src.getDialect()) : nullptr;
+    auto view = dyn_cast<ReshapeOp>(def);
+    if (!infer || (view && view.getAllowReorder()) ||
+        failed(view ? infer->inferReshapeOpEncoding(from.getShape(), src, to.getShape(), enc, /*allowReorder=*/false,
+                                                    std::nullopt)
+                    : infer->inferTransOpEncoding(src, from.getShape(), cast<TransOp>(def).getOrder(), enc, std::nullopt)))
+      return {};
+    return enc;
+  }
+  if (def && (def->hasTrait<OpTrait::Elementwise>() || isa<ConvertLayoutOp>(def)))
+    for (Value o : def->getOperands())
+      if (Attribute enc = isa<RankedTensorType>(o.getType()) ? slotLayoutOf(o) : Attribute())
+        return enc;
+  return {};
+}
+
+// XLA's lane dimension of a reduce's operand: the dim of lanes / 4 or more that its widest load, through elementwise ops
+// and loops, steps by least, or has over the lanes in a slot, also behind a reshape or a transpose (slotLayoutOf); -1 where
+// no load says or a dot made it. `slot`: that load's layout in a scratchpad argument.
+// `kept`: the like dim of `lanes` or more but `axis` of a load from DRAM; -1 where a layout_constraint lays `axis` there or
+// a load repeats each of its rows in turn, which the DMA lays over the lanes only in pieces.
+int minorDim(Value v, int axis, unsigned lanes, Attribute &slot, int &kept) {
   auto shape = cast<RankedTensorType>(v.getType()).getShape();
-  int innermost = -1;
-  int64_t widest = 1;
-  SmallVector<Value> worklist{v};
+  int minor = -1;
+  bool stated = false, repeats = false;
+  int64_t widest = 0;
+  SmallVector<Value> todo{v};
   DenseSet<Value> seen{v};
   auto follow = [&](Value o) {
     auto t = dyn_cast<RankedTensorType>(o.getType());
     if (t && t.getRank() == int64_t(shape.size()) && seen.insert(o).second)
-      worklist.push_back(o);
+      todo.push_back(o);
   };
-  while (!worklist.empty()) {
-    Value value = worklist.pop_back_val();
-    Operation *def = value.getDefiningOp();
-    auto arg = dyn_cast<BlockArgument>(value);
+  while (!todo.empty()) {
+    Value made = todo.pop_back_val();
+    Operation *def = made.getDefiningOp();
+    auto arg = dyn_cast<BlockArgument>(made);
     if (auto loop = dyn_cast_or_null<scf::ForOp>(arg ? arg.getOwner()->getParentOp() : def)) {
-      if (arg && arg.getArgNumber() < loop.getNumInductionVars())
-        continue;
-      unsigned i = arg ? arg.getArgNumber() - loop.getNumInductionVars() : cast<OpResult>(value).getResultNumber();
+      unsigned i = arg ? arg.getArgNumber() - loop.getNumInductionVars() : cast<OpResult>(made).getResultNumber();
       follow(loop.getInitArgs()[i]);
       follow(loop.getYieldedValues()[i]);
       continue;
     }
     if (!def)
       continue;
-    if (isDot(def))
+    if (isa<DotOp, ::pytorchsim::DotOp>(def))
       return -1;
     if (auto load = dyn_cast<LoadOp>(def)) {
-      int64_t width = 1, least = std::numeric_limits<int64_t>::max();
-      int dim = -1;
+      int64_t width = 1;
+      SmallVector<std::pair<int64_t, int>> steps;
       bool known = true;
       for (int d = 0, rank = shape.size(); d < rank && known; ++d) {
-        std::optional<int64_t> stride = strideOf(load.getPtr(), d);
-        known = stride.has_value();
-        if (!known || *stride == 0)
-          continue;
-        width *= shape[d];
-        if (std::abs(*stride) < least) {
-          least = std::abs(*stride);
-          dim = d;
+        auto s = strideOf(load.getPtr(), d);
+        known = s.has_value();
+        if (known && *s != 0) {
+          width *= shape[d];
+          steps.push_back({std::abs(*s), d});
         }
+        repeats |= known && *s == 0 && strideOf(load.getPtr(), d, shape[d] / 2).value_or(0) != 0;
       }
-      if (known && width > widest) {
-        widest = width;
-        innermost = dim;
+      if (!known || width <= widest)
+        continue;
+      widest = width;
+      llvm::sort(steps);
+      auto at = llvm::find_if(steps, [&](auto &s) { return shape[s.second] * 4 >= int64_t(lanes); });
+      minor = at == steps.end() ? -1 : at->second;
+      auto t = cast<RankedTensorType>(load.getType());
+      bool inSlot = bool(scratchpadArgumentOf(load));
+      slot = inSlot && t.getShape() == shape ? t.getEncoding() : Attribute();
+      if (SmallVector<int> on = inSlot && t.getRank() == int64_t(shape.size()) ? laneDims(t) : SmallVector<int>();
+          on.size() == 1 && shape[on[0]] * 4 >= int64_t(lanes))
+        minor = on[0];
+      auto row = llvm::find_if(steps, [&](auto &s) { return s.second != axis && shape[s.second] >= int64_t(lanes); });
+      kept = inSlot || row == steps.end() ? -1 : row->second;
+      continue;
+    }
+    if (isa<ReshapeOp, TransOp>(def)) {
+      auto t = cast<RankedTensorType>(made.getType());
+      Attribute held = slotLayoutOf(made);
+      SmallVector<int> on = held ? laneDims(t.cloneWithEncoding(held)) : SmallVector<int>();
+      if (on.size() == 1 && shape[on[0]] * 4 >= int64_t(lanes) && t.getNumElements() > widest) {
+        widest = t.getNumElements();
+        minor = on[0];
+        slot = {};
+        kept = -1;
       }
       continue;
     }
+    if (isa<::pytorchsim::external::LayoutConstraintOp>(def))
+      stated |= laneDims(cast<RankedTensorType>(made.getType())) == SmallVector<int>{axis};
     if (def->hasTrait<OpTrait::Elementwise>() ||
         isa<ConvertLayoutOp, BroadcastOp, ::pytorchsim::external::LayoutConstraintOp>(def))
       llvm::for_each(def->getOperands(), follow);
   }
-  return innermost;
+  if (stated || repeats)
+    kept = -1;
+  return minor;
 }
 
-// Pins what the loop that computes `v`, if one does, yields for it to the layout `enc`: the loop carries `v` in that
-// layout, where remove-layout-conversions would keep the loop's own and convert the result.
+// XLA's lane dimension of a value a dot reads too: the dim the dots that read `v`, or a value elementwise ops join it to,
+// lay over the lanes. The dots state their operands' layouts, elementwise ops pass them on, and a reduce states none, so
+// it takes the one there. -1 where no dot reads it, or two read it apart.
+int dotLaneDim(Value v) {
+  auto shape = cast<RankedTensorType>(v.getType()).getShape();
+  int lane = -1;
+  SmallVector<Value> todo{v};
+  DenseSet<Value> seen{v};
+  auto joins = [](Operation *op) { return op && (op->hasTrait<OpTrait::Elementwise>() || isa<ConvertLayoutOp>(op)); };
+  auto follow = [&](Value o) {
+    auto t = dyn_cast<RankedTensorType>(o.getType());
+    if (t && t.getShape() == shape && seen.insert(o).second)
+      todo.push_back(o);
+  };
+  while (!todo.empty()) {
+    Value x = todo.pop_back_val();
+    for (Operation *user : x.getUsers()) {
+      if (auto dot = dyn_cast<::pytorchsim::DotOp>(user); dot && llvm::is_contained(dot->getOperands().take_front(2), x)) {
+        SmallVector<int> at = laneDims(cast<RankedTensorType>(x.getType()));
+        if (at.size() != 1 || (lane >= 0 && lane != at[0]))
+          return -1;
+        lane = at[0];
+      }
+      if (joins(user))
+        llvm::for_each(user->getResults(), follow);
+    }
+    if (Operation *def = x.getDefiningOp(); joins(def))
+      llvm::for_each(def->getOperands(), follow);
+  }
+  return lane;
+}
+
+// Where a loop makes `v`, what each trip yields of it pinned to `enc`: the loop then carries `v` in that layout, where
+// remove-layout-conversions would leave the loop's own and convert after it.
 void pinYields(Value v, Attribute enc) {
   while (auto cvt = v.getDefiningOp<ConvertLayoutOp>())
     v = cvt.getSrc();
@@ -727,102 +1376,6 @@ void pinYields(Value v, Attribute enc) {
   OpBuilder b(yield);
   Attribute old = cast<RankedTensorType>(o.get().getType()).getEncoding();
   o.set(convertTo(b, yield->getLoc(), pin(b, yield->getLoc(), o.get(), enc), old));
-}
-
-// The length of the last dimension, in memory order, of the tensor the attributes of scratchpad argument `arg` state.
-int64_t columnsOf(BlockArgument arg) {
-  auto func = cast<FunctionOpInterface>(arg.getOwner()->getParentOp());
-  auto sizes = func.getArgAttrOfType<DenseI64ArrayAttr>(arg.getArgNumber(), kSizesAttr);
-  auto strides = func.getArgAttrOfType<DenseI64ArrayAttr>(arg.getArgNumber(), kStridesAttr);
-  for (auto [size, stride] : llvm::zip(sizes.asArrayRef(), strides.asArrayRef()))
-    if (size != 1 && stride == 1)
-      return size;
-  return 1;
-}
-
-// The layout a tile of type `t` at `ptr` has in a scratchpad argument `columns` long in its last dimension
-// (contract.scratchpad.ScratchpadLayout): the bits that step under a lane count of columns over the lanes, a lane's
-// rows first among its registers, then its lane rounds; null where the tile is no view of that layout. What an axis along
-// the columns has past the last one, where another axis has the next row, is masked: it is held outside the rows.
-Attribute scratchpadLayoutOf(RankedTensorType t, Value ptr, int64_t columns, unsigned lanes) {
-  MLIRContext *ctx = t.getContext();
-  int rank = t.getRank();
-  LinearLayout ll = toLinearLayout(t.getShape(), laneLayout(ctx, rank, 0, lanes));
-  auto bases = ll.getBases();
-  auto &lane = bases[StringAttr::get(ctx, "lane")];
-  lane.assign(lane.size(), {std::vector<int32_t>(rank, 0)});
-  SmallVector<std::pair<int64_t, std::vector<int32_t>>> rows, rounds, past;
-  SmallVector<int64_t> stride(rank, 0);
-  bool banked = columns == 1;
-  for (int d = 0; d < rank; ++d) {
-    int64_t n = t.getShape()[d];
-    if (n == 1)
-      continue;
-    int64_t wraps = 0;
-    std::optional<int64_t> step = strideOf(ptr, d, &wraps);
-    // A step of one that wraps at the lanes' count goes on over the lanes, around (lower-scratchpad-accesses).
-    bool turned = step == 1 && wraps == int64_t(lanes) && n <= wraps;
-    if (!step || *step < 0 || !llvm::isPowerOf2_64(n) || (wraps % columns && !turned))
-      return {};
-    stride[d] = *step;
-    for (int64_t bit = 1; bit < n; bit *= 2) {
-      int64_t at = *step * bit;
-      std::vector<int32_t> base(rank, 0);
-      base[d] = bit;
-      if (at % columns == 0) {
-        rows.push_back({at, base});
-      } else if (at > columns) {
-        return {};
-      } else if (at % lanes == 0) {
-        rounds.push_back({at, base});
-      } else if (at < int64_t(lanes) && llvm::isPowerOf2_64(at) &&
-                 llvm::all_of(lane[llvm::Log2_64(at)], [](int32_t x) { return x == 0; })) {
-        lane[llvm::Log2_64(at)] = base;
-        banked = true;
-      } else {
-        return {};
-      }
-    }
-  }
-  if (!banked)
-    return {};
-  auto steps = [](auto &a, auto &b) { return a.first < b.first; };
-  for (int d = 0; d < rank; ++d) {
-    auto ofAxis = [&](auto &a) { return a.second[d] != 0; };
-    if (t.getShape()[d] == 1 || stride[d] >= columns || !llvm::any_of(rows, [&](auto &a) {
-          return ofAxis(a) && llvm::any_of(rows, [&](auto &b) { return b.first == a.first && !ofAxis(b); });
-        }))
-      continue;
-    llvm::copy_if(rows, std::back_inserter(past), ofAxis);
-    llvm::erase_if(rows, ofAxis);
-  }
-  llvm::stable_sort(rows, steps);
-  llvm::stable_sort(rounds, steps);
-  auto &regs = bases[StringAttr::get(ctx, "register")];
-  regs.clear();
-  for (auto *held : {&rows, &rounds, &past})
-    for (auto &[at, base] : *held)
-      regs.push_back(base);
-  return LinearEncodingAttr::get(ctx, LinearLayout(std::move(bases), ll.getOutDims(), /*requireSurjective=*/true));
-}
-
-// The accesses of a scratchpad argument in the layout the tensor has there, the values they load and store converted
-// from and to it: remove-layout-conversions takes them for anchors. One of no such layout stays as it is, and
-// tts-to-pytorchsim refuses it by name.
-void anchorScratchpadAccess(Operation *op, unsigned lanes) {
-  BlockArgument arg = scratchpadArgumentOf(op);
-  auto load = dyn_cast<LoadOp>(op);
-  Value ptr = arg ? op->getOperand(0) : Value();
-  auto t = dyn_cast_or_null<RankedTensorType>(!arg ? Type() : load ? load.getType() : cast<StoreOp>(op).getValue().getType());
-  Attribute enc = t ? scratchpadLayoutOf(t, ptr, columnsOf(arg), lanes) : Attribute();
-  if (!enc)
-    return;
-  OpBuilder b(op);
-  for (OpOperand &o : op->getOpOperands())
-    if (isa<RankedTensorType>(o.get().getType()))
-      o.set(convertTo(b, op->getLoc(), o.get(), enc));
-  if (load)
-    retypeResult(op, 0, t.cloneWithEncoding(enc));
 }
 
 // A short axis over many rows, held in the registers, is held outermost there: the reduce then adds
@@ -844,14 +1397,34 @@ Attribute reduceAcrossRows(Attribute enc, RankedTensorType t, int axis, unsigned
                                   bl.getWarpsPerCTA(), order, bl.getCGALayout());
 }
 
-// A reduce the lanes fold (foldsAcrossLanes) keeps its axis on the lanes when every lane rides it, in its
-// input's layout (an axis longer than the lanes is split by splitLaneReduce first); any other reduce takes
-// the axis off the lanes. As XLA lays the operand of a reduce, the lanes take its innermost dim in memory where a load
-// says which that is; rows that fill the lanes are then transposed onto them, but for a result every lane reads.
+// The layout of a tile of `shape` held as `enc`, the axis of a reduce on the lanes, once its rows cross onto them: the
+// first rows a lane holds take the lanes, and the axis their place.
+Attribute rowsOnLanes(MLIRContext *ctx, ArrayRef<int64_t> shape, Attribute enc, unsigned lanes) {
+  LinearLayout ll = toLinearLayout(shape, enc);
+  auto bases = ll.getBases();
+  auto &regs = bases[StringAttr::get(ctx, "register")], &lane = bases[StringAttr::get(ctx, "lane")];
+  auto none = [](const std::vector<int32_t> &b) { return llvm::all_of(b, [](int32_t x) { return x == 0; }); };
+  llvm::erase_if(regs, none);
+  llvm::erase_if(lane, none);
+  size_t n = llvm::Log2_32(lanes);
+  if (regs.size() < n)
+    return {};
+  std::vector<std::vector<int32_t>> rows(regs.begin(), regs.begin() + n);
+  regs.erase(regs.begin(), regs.begin() + n);
+  regs.insert(regs.begin(), lane.begin(), lane.end());
+  lane = rows;
+  return LinearEncodingAttr::get(ctx, LinearLayout(std::move(bases), ll.getOutDims(), ll.isSurjective()));
+}
+
+// A reduce the lanes fold (foldsAcrossLanes) keeps its axis on the lanes when every lane rides it (a longer axis is split by
+// splitLaneReduce first); any other takes the axis off them. Which dim the lanes take is the operand's to say, not the
+// reduce's: a dot's that reads it too (dotLaneDim), else its memory's (minorDim), whose slot says a lane's order too. Rows
+// that fill the lanes are then transposed onto them, but for a result every lane reads.
 void anchorReduce(ReduceOp red, unsigned lanes, unsigned groupBits,
                   const ::pytorchsim::CrossLaneFolds &unit) {
-  int innermost = -1;
-  bool across = false, transposed = false;
+  bool transposed = false;
+  Attribute inSlot;
+  Value whole = red.getOperand(0);
   // Rows that leave lanes idle, for a reduce the lanes do not fold: its axis goes onto the lanes all
   // the same, each lane reduces what it holds of the axis first, and only the lanes' partials leave
   // them -- a few rows of the whole axis would otherwise sit in a few lanes, or one.
@@ -862,15 +1435,17 @@ void anchorReduce(ReduceOp red, unsigned lanes, unsigned groupBits,
     for (int d = 0; d < rank; ++d)
       if (d != axis)
         rows *= t.getShape()[d];
-    Attribute onLanes = axisOnLanes(red.getContext(), rank, axis, lanes);
-    if (t.getShape()[axis] != 1)
-      innermost = innermostMemoryDim(red.getOperand(0));
-    across = innermost == axis && foldsAcrossLanes(red, unit);
-    int row = rank - 1 - (axis == rank - 1);
-    transposed = across && rank > 1 && t.getShape()[row] >= int64_t(lanes) &&
+    Attribute onLanes = axisOnLanes(red.getContext(), rank, axis, lanes), slot;
+    int row = rank - 1 - (axis == rank - 1), kept = -1;
+    Value tile = red.getOperand(0);
+    transposed = rank > 1 && t.getShape()[axis] != 1 && t.getShape()[row] >= int64_t(lanes) && foldsAcrossLanes(red, unit) &&
+                 dotLaneDim(tile) < 0 && minorDim(tile, axis, lanes, slot, kept) == axis &&
+                 !(kept >= 0 && !foldsIntoArgument(red) && readRowsOverLanes(tile, kept, axis, lanes)) &&
                  !reaches(red.getResult().front(), [](Operation *op) { return isa<BroadcastOp>(op); });
-    if (across)
-      pinYields(red.getOperand(0), onLanes);
+    if (transposed && slot && laneDims(t.cloneWithEncoding(slot)) == SmallVector<int>{axis})
+      onLanes = inSlot = slot;
+    if (transposed)
+      pinYields(tile, onLanes);
     bool idle = !foldsAcrossLanes(red, unit) && rows < int64_t(lanes) && t.getShape()[axis] > int64_t(lanes);
     splitLaneReduce(red, lanes, transposed || idle ? onLanes : Attribute());
   }
@@ -882,7 +1457,8 @@ void anchorReduce(ReduceOp red, unsigned lanes, unsigned groupBits,
   bool keep = false;
   // A reduce off the dim a dot laid across the lanes reads the product as the dot made it, when that dim
   // fills as many lanes as the layout the reduce came with: each lane folds what it holds, and nothing moves.
-  if (Attribute product = across ? Attribute() : anchoredLayout(red.getOperand(0), /*reshapes=*/true)) {
+  Attribute product = transposed ? Attribute() : anchoredLayout(red.getOperand(0), /*reshapes=*/true);
+  if (product) {
     SmallVector<int> at = laneDims(t.cloneWithEncoding(product));
     int64_t rows = 1;
     for (int d : on)
@@ -895,24 +1471,40 @@ void anchorReduce(ReduceOp red, unsigned lanes, unsigned groupBits,
       keep = true;
     }
   }
-  if (keep)
-    innermost = -1;
-  if (across) {
-    enc = axisOnLanes(red.getContext(), rank, axis, lanes);
+  if (transposed) {
+    int row = rank - 1 - (axis == rank - 1);
+    OpBuilder b(red);
+    Attribute held = axisOnLanes(red.getContext(), rank, axis, lanes);
+    enc = axisOnLanes(red.getContext(), rank, row, lanes);
+    if (inSlot) {
+      Attribute made = red.getOperand(0) == whole ? inSlot : madeLayout(red.getOperand(0));
+      if (Attribute turned = rowsOnLanes(red.getContext(), shape, made, lanes)) {
+        held = made;
+        enc = turned;
+      }
+    }
+    red->setOperand(0, pin(b, red.getLoc(), red.getOperand(0), held));
+    on = {row};
+    keep = true;
+  }
+  int read = product || keep || shape[axis] == 1 ? -1 : dotLaneDim(red.getOperand(0));
+  Attribute slot;
+  int kept = -1;
+  int minor = read >= 0 ? read : keep || shape[axis] == 1 ? -1 : minorDim(red.getOperand(0), axis, lanes, slot, kept);
+  if (minor == axis && kept >= 0 && !foldsIntoArgument(red) && readRowsOverLanes(red.getOperand(0), kept, axis, lanes))
+    minor = kept;
+  if (minor == axis && foldsAcrossLanes(red, unit)) {
+    enc = slot && laneDims(t.cloneWithEncoding(slot)) == SmallVector<int>{axis} ? slot
+          : read == axis                                                         ? laneLayoutOf(t, axis, lanes)
+                                                                                 : axisOnLanes(red.getContext(), rank, axis, lanes);
     on = {axis};
     keep = true;
-    if (transposed) {
-      int row = rank - 1 - (axis == rank - 1);
-      OpBuilder b(red);
-      red->setOperand(0, pin(b, red.getLoc(), red.getOperand(0), enc));
-      enc = axisOnLanes(red.getContext(), rank, row, lanes);
-      on = {row};
-    }
   }
-  bool moves = innermost >= 0 && innermost != axis && !(on.size() == 1 && on[0] == innermost);
-  if (!keep && !moves && foldsAcrossLanes(red, unit)) {
+  bool turn = minor >= 0 && minor != axis && !(on.size() == 1 && on[0] == minor);
+  keep |= minor >= 0 && minor != axis && !turn;
+  if (!keep && !turn && foldsAcrossLanes(red, unit)) {
     Attribute made = madeLayout(red.getOperand(0));
-    for (Attribute a : {made, enc}) {
+    for (Attribute a : {product, made, enc}) {
       if (!a || keep)
         continue;
       SmallVector<int> at = laneDims(t.cloneWithEncoding(a));
@@ -927,7 +1519,7 @@ void anchorReduce(ReduceOp red, unsigned lanes, unsigned groupBits,
   // Rows that leave lanes idle: a reduce the lanes can fold whose other dims fill fewer lanes than
   // the machine has, and whose axis fills them, takes its axis onto the lanes -- as the v6e lays a
   // few rows' columns across its lanes and folds each row there.
-  if (!keep && !moves && foldsAcrossLanes(red, unit) && !llvm::is_contained(on, axis) &&
+  if (!keep && !turn && foldsAcrossLanes(red, unit) && !llvm::is_contained(on, axis) &&
       shape[axis] >= int64_t(lanes)) {
     int64_t rows = 1;
     for (int d : on)
@@ -947,8 +1539,8 @@ void anchorReduce(ReduceOp red, unsigned lanes, unsigned groupBits,
       keep = true;
     }
   }
-  if (moves || on.empty() || (llvm::is_contained(on, axis) && !keep)) {
-    int wide = moves ? innermost : -1;
+  if (turn || on.empty() || (llvm::is_contained(on, axis) && !keep)) {
+    int wide = turn ? minor : -1;
     for (int d = 0; d < rank && wide < 0; ++d)
       if (d != axis && shape[d] != 1)
         wide = d;
@@ -986,7 +1578,7 @@ void anchorReduce(ReduceOp red, unsigned lanes, unsigned groupBits,
       enc = BlockedEncodingAttr::get(red.getContext(), spt, tpw, bl.getWarpsPerCTA(),
                                      bl.getOrder(), bl.getCGALayout());
   }
-  if (innermost >= 0 && !across)
+  if (minor >= 0)
     pinYields(red.getOperand(0), enc);
   OpBuilder b(red);
   for (OpOperand &o : red->getOpOperands())
@@ -1166,8 +1758,11 @@ public:
       if (isa<LoadOp, StoreOp>(op))
         accesses.push_back(op);
     });
-    for (Operation *op : accesses)
+    for (Operation *&op : accesses) {
+      if (auto load = dyn_cast<LoadOp>(op); load && scratchpadArgumentOf(op))
+        op = loadOnce(load);
       anchorScratchpadAccess(op, lanes);
+    }
     SmallVector<DotOp> dots;
     SmallVector<LoadOp> loads;
     SmallVector<ReduceOp> reduces;
@@ -1201,9 +1796,11 @@ public:
     for (::pytorchsim::external::VcixOp v : vcixes)
       if (failed(anchorVcix(v, lanes)))
         return signalPassFailure();
-    DenseSet<Operation *> turned = arrayColumns ? turnedDots(dots, arrayColumns) : DenseSet<Operation *>();
+    TurnedDots turned;
     for (DotOp d : dots)
-      anchorDot(d, lanes, turned.contains(d));
+      isTurned(d, lanes, turned);
+    for (DotOp d : dots)
+      anchorDot(d, lanes, turned.lookup(d));
     for (LoadOp l : loads)
       anchorLoad(l, lanes);
     for (ReshapeOp s : reshapes)
@@ -1214,6 +1811,9 @@ public:
       anchorReduce(r, lanes, groupBits, *unit);
     for (ScanOp sc : scans)
       anchorScan(sc, lanes);
+    for (Operation *op : accesses)
+      if (auto store = dyn_cast<StoreOp>(op))
+        layOutDramStore(store, lanes);
   }
 };
 

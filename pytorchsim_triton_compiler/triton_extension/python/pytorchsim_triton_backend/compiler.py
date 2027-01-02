@@ -215,6 +215,7 @@ class CPUBackend(BaseBackend):
             arg["shape"] = [span]
             arg.pop("sizes", None)
             arg.pop("strides", None)
+            arg.pop("readers", None)
         spec["extra"]["scalar_values"] = {**spec["extra"].get("scalar_values", {}), **scalars}
         got = {}
         elf = build(rebuild["ttir"], json.dumps(spec), rebuild["tog"], rebuild["target"], False, got,
