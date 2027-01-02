@@ -652,10 +652,11 @@ bool reaches(Value v, llvm::function_ref<bool(Operation *)> reads) {
   return false;
 }
 
-// The innermost dim in memory of the operand `v` of a reduce: the dim that the address of its widest load, through
-// elementwise ops, broadcasts and loops, steps by least. -1 where the address does not say, or a dot makes or takes
-// the tile, whose layout the matrix unit gives.
-int innermostMemoryDim(Value v) {
+// The innermost dim in memory of the operand `v` of a reduce: of its dims of `lanes` / 4 or more, as XLA takes for the
+// lanes, the one that the address of its widest load, through elementwise ops, broadcasts and loops, steps by least: one
+// that steps by 1 does, whatever a loaded row number steps the others by. -1 where the address does not say or no dim is
+// as long, or a dot makes or takes the tile, whose layout the matrix unit gives.
+int innermostMemoryDim(Value v, unsigned lanes) {
   auto isDot = [](Operation *op) { return isa<DotOp, ::pytorchsim::DotOp>(op); };
   if (reaches(v, isDot))
     return -1;
@@ -689,18 +690,19 @@ int innermostMemoryDim(Value v) {
       int64_t width = 1, least = std::numeric_limits<int64_t>::max();
       int dim = -1;
       bool known = true;
-      for (int d = 0, rank = shape.size(); d < rank && known; ++d) {
+      for (int d = 0, rank = shape.size(); d < rank; ++d) {
         std::optional<int64_t> stride = strideOf(load.getPtr(), d);
-        known = stride.has_value();
-        if (!known || *stride == 0)
+        if (stride && *stride == 0)
           continue;
         width *= shape[d];
-        if (std::abs(*stride) < least) {
+        if (!stride) {
+          known = false;
+        } else if (shape[d] * 4 >= int64_t(lanes) && std::abs(*stride) < least) {
           least = std::abs(*stride);
           dim = d;
         }
       }
-      if (known && width > widest) {
+      if ((known || least == 1) && width > widest) {
         widest = width;
         innermost = dim;
       }
@@ -864,7 +866,7 @@ void anchorReduce(ReduceOp red, unsigned lanes, unsigned groupBits,
         rows *= t.getShape()[d];
     Attribute onLanes = axisOnLanes(red.getContext(), rank, axis, lanes);
     if (t.getShape()[axis] != 1)
-      innermost = innermostMemoryDim(red.getOperand(0));
+      innermost = innermostMemoryDim(red.getOperand(0), lanes);
     across = innermost == axis && foldsAcrossLanes(red, unit);
     int row = rank - 1 - (axis == rank - 1);
     transposed = across && rank > 1 && t.getShape()[row] >= int64_t(lanes) &&
