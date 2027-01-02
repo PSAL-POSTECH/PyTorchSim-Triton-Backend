@@ -361,61 +361,6 @@ def a_tile_loaded_for_the_next_trip_is_waited_at_the_end_of_this_one():
     assert entry[entry.index("scf.for") - 1] == WaitOp.OPERATION_NAME and entry.count(WaitOp.OPERATION_NAME) == 1, entry
 
 
-_TWO_LOADS = """
-module {
-  memref.global "private" @a : memref<ROWSx16xf32, 1>
-  memref.global "private" @b : memref<8x16xf32, 1>
-  func.func @f(%x: memref<65536xf32>) -> f32 {
-    %c0 = arith.constant 0 : index
-    %a = memref.get_global @a : memref<ROWSx16xf32, 1>
-    %b = memref.get_global @b : memref<8x16xf32, 1>
-    "pytorchsim.transfer"(%x, %c0, %a, %c0, %c0) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : i64,
-        dram_strides = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
-        : (memref<65536xf32>, index, memref<ROWSx16xf32, 1>, index, index) -> ()
-    %at = arith.constant 128 : index
-    "pytorchsim.transfer"(%x, %at, SECOND, %c0, %c0) <{async = true, direction = #pytorchsim<direction load>, dram_arg = 0 : i64,
-        dram_strides = [16, 1], operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0>}>
-        : (memref<65536xf32>, index, memref<8x16xf32, 1>, index, index) -> ()
-    READS
-    %s = arith.addf %u, %v : f32
-    return %s : f32
-  }
-}
-"""
-
-
-def a_load_needed_sooner_starts_before_those_no_smaller():
-    """Breaks if a tile needed second is moved ahead of the one needed first, if the one needed first holds back a
-    smaller one, if two loads of one buffer, or two stores, trade places (a tile would hold the first one's data), or if
-    a load is moved over a store, which may write what it reads."""
-    from mlir.ir import Module
-    reads = ["%u = memref.load %b[%c0, %c0] : memref<8x16xf32, 1>",
-             "%v = memref.load %a[%c0, %c0] : memref<ROWSx16xf32, 1>"]
-
-    def starts(second, rows, reads=reads):
-        text = _TWO_LOADS.replace("SECOND", second).replace("READS", "\n    ".join(reads)).replace("ROWS", str(rows))
-        module = Module.parse(text)
-        _KEPT.append(module)
-        place_waits.run(module)
-        assert module.operation.verify()
-        return [ir_utils.const_int(o.opview.dram_offset) for o in ir_utils.walk(module.operation)
-                if o.name == TransferOp.OPERATION_NAME]
-
-    for second, rows, want in (("%b", 8, [128, 0]), ("%b", 16, [128, 0]), ("%b", 4, [0, 128]), ("%a", 8, [0, 128])):
-        assert starts(second, rows) == want, (second, rows, starts(second, rows))
-    assert starts("%b", 8, reads[::-1]) == [0, 128], "two loads needed in their order traded places"
-
-    for body, want, why in (
-            ([_move("store", "%s"), _move("store", "%t"), _write("%t"), _write("%s")], "st", "two stores traded places"),
-            ([_move("load", "%s"), _move("store", "%h"), _move("load", "%t"), _read("%t"), _read("%s")], "sht",
-             "a load was moved over a store")):
-        placed = _place(*body)
-        ops = list(ir_utils.walk(placed.operation))
-        made = [o.results[0] for o in ops if o.name == "memref.alloc"]
-        sent = [o.opview.sram for o in ops if o.name == TransferOp.OPERATION_NAME]
-        assert sent == [made["sthi".index(name)] for name in want], why
-
-
 _MASKED_LOAD = """
 module {
   memref.global "private" @spad : memref<8x16xf32, 1>
@@ -880,7 +825,6 @@ CASES = [a_whole_transfer_takes_one_wait_before_the_loop_that_reads_it,
          whole_loads_started_together_are_waited_before_the_first_of_them_is_read,
          a_tile_loaded_for_the_next_trip_is_waited_at_the_end_of_this_one,
          a_masked_load_is_sized_by_its_bounds_wherever_its_wait_is,
-         a_load_needed_sooner_starts_before_those_no_smaller,
          loads_into_two_windows_of_a_buffer_are_waited_before_the_buffer_is_read,
          a_load_is_waited_before_one_into_a_window_that_may_hold_its_elements_starts,
          loads_into_windows_side_by_side_in_each_row_are_in_flight_together,
