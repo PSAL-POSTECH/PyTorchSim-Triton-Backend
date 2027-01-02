@@ -26,7 +26,8 @@ LogicalResult DotOp::verify() {
   if (auto maps = getIndexingMaps()) {
     if (maps->size() != 3)
       return emitOpError("states a map for each of a, b and init");
-    for (auto [map, type] : llvm::zip(maps->getAsValueRange<AffineMapAttr>(), ArrayRef<ShapedType>{a, b, c}))
+    ShapedType types[] = {a, b, c};
+    for (auto [map, type] : llvm::zip(maps->getAsValueRange<AffineMapAttr>(), types))
       if (map.getNumResults() != type.getRank())
         return emitOpError("states a map of another rank than its operand");
     return success();
