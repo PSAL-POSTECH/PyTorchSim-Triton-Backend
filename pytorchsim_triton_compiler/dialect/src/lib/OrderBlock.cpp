@@ -3213,7 +3213,8 @@ Ops Ordering::withNonInstructions(const Ops &real) const {
 }
 
 // The cycles the core takes to issue `order` as it stands, in order, the values the file does not hold stored and read back where
-// registersHeld gives them up and reads them again. It stands at a wait until what its units were given before that is done.
+// registersHeld gives them up and reads them again, at the scratchpad's ports as the order's own stores and loads are. It stands at a
+// wait until what its units were given before that is done.
 // `moved`: how many times one is stored or read back. `covered`: whether every wait's transfers are the block's and have landed
 // when the core gets to it.
 int Ordering::issueCycles(const Ops &order, size_t *moved, bool *covered) const {
@@ -3233,10 +3234,11 @@ int Ordering::issueCycles(const Ops &order, size_t *moved, bool *covered) const 
   static const std::vector<Room> kRoom;
   Taken took;
   auto move = [&](OpClass cls, int registers) { // a spill or a reload: whole registers, of no configuration
-    int left = calendar.span(cls, registers);
-    now += left - 1;
+    Need r{true, cls, registers, calendar.span(cls, registers), 0, true, &kHolds, &kRoom};
+    now = calendar.findAfter(r, now, -1);
+    calendar.add(r, now, -1, took);
     here = true;
-    return now;
+    return now += r.span - 1;
   };
   for (int k = 0; k < (int)order.size(); ++k) {
     int x = order[k], t = now;
