@@ -4,7 +4,7 @@ from ...dialect.pytorchsim import RECORD_ACCESS, RECORD_TRANSFER, is_load, ops_n
 from ...support.bank_layout import USED_LANES, in_scratchpad, is_a_scratchpad_buffer
 from ...support.carried_buffers import FOR_LOOPS, get_carried, get_inits, permutes
 from ...support.descriptor import read_subview
-from ...support.ir_utils import attr_i64_array, is_memref
+from ...support.ir_utils import attr_i64_array, is_memref, terminator_of
 from .tog_builder import ir
 
 
@@ -16,9 +16,7 @@ def _carried_into(arg):
         return None
     if op.name == "scf.while" and len(op.regions) > 1 and \
             any(b == block for b in op.regions[1].blocks):
-        term = op.regions[0].blocks[0].operations[
-            len(op.regions[0].blocks[0].operations) - 1]
-        term = term.operation
+        term = terminator_of(op.regions[0].blocks[0])
         if term.name != "scf.condition":
             return None
         i = arg.arg_number + 1
@@ -65,7 +63,7 @@ def _carries_another_buffer_back(arg, root, assumed):
     loop = getattr(loop, "operation", loop)
     if loop is None or loop.name not in FOR_LOOPS or arg.arg_number == 0:
         return False
-    term = block.operations[len(block.operations) - 1].operation
+    term = terminator_of(block)
     k = arg.arg_number - 1
     if k >= len(term.operands) or not is_memref(term.operands[k]):
         return False

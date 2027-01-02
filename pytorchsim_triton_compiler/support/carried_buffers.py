@@ -1,7 +1,7 @@
 """carried_buffers: the buffers a for loop hands on from trip to trip as iter_args, in turn (a rotating buffer): which
 ones a value may be, and whether the values of one loop are ever one buffer."""
 from ..dialect.pytorchsim import view_root
-from .ir_utils import is_memref, op_of
+from .ir_utils import is_memref, op_of, terminator_of
 
 FOR_LOOPS = ("scf.for", "affine.for")
 
@@ -24,8 +24,7 @@ def get_inits(loop):
 
 
 def get_yielded(loop):
-    ops = loop.regions[0].blocks[0].operations
-    return list(op_of(ops[len(ops) - 1]).operands)
+    return list(terminator_of(loop.regions[0].blocks[0]).operands)
 
 
 def get_reaching_values(v):

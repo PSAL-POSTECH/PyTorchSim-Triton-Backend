@@ -9,8 +9,8 @@ from ...support.bank_layout import SPAD_SPACE, allocate_in, in_scratchpad
 from ...support.ir_utils import (
     CONDITION_VALUES, DOT_OP, DOT_OPS, FOR_ARGS, FOR_INITS, FUSED_DOT_OP, funcs, get_condition_forwarded,
     get_uses_through_views, indexing_maps, is_memref, is_view, iterator_types, view_source, name_of, op_of,
-    operand_segments, parallel_iterator, producer, reads_through_this_operand, rename_loops, unread_destinations,
-    walk, writes_through_this_operand)
+    operand_segments, parallel_iterator, producer, reads_through_this_operand, rename_loops, terminator_of,
+    unread_destinations, walk, writes_through_this_operand)
 from ...support.scratchpad_arguments import is_scratchpad_access
 
 TRANSFER = "pytorchsim.transfer"
@@ -301,7 +301,7 @@ class _YieldedTiles:
 
     def rewrite_block(self, block, tiles):
         """`tiles`: one for each operand of the terminator of `block` (None: it may be anywhere)."""
-        last = _get_terminator(block)
+        last = terminator_of(block)
         for op in [op_of(o) for o in block.operations]:
             bodies = [r.blocks[0] for r in op.regions if r.blocks]
             if op.name == "scf.if":
@@ -337,7 +337,7 @@ class _YieldedTiles:
         out, around = {}, [o.block for o in _get_holders(cond) if o.parent is not None]
         for k, res in [(k, r) for k, r in enumerate(cond.results) if _is_tensor(r)]:
             found = [t for v, t in zip(last.operands, tiles) if res in _get_updated(v)]
-            found += [v for r in cond.regions for v in _get_updated(_get_terminator(r.blocks[0]).operands[k])
+            found += [v for r in cond.regions for v in _get_updated(terminator_of(r.blocks[0]).operands[k])
                       if _get_block(v) in around]
             free = [t for t in found if not self.is_needed_after(t, cond) and self.may_stay(res, t)
                     and not any(o in self.get_values_in(t, cond) for o in out.values())]
@@ -494,7 +494,7 @@ def _rewrite_to_forward_by_place(loop):
     makes gets a place of its own."""
     from mlir.ir import InsertionPoint, Location, Operation
     before, after = [r.blocks[0] for r in loop.regions]
-    last, carried, forwarded = _get_terminator(before), list(before.arguments), get_condition_forwarded(loop)
+    last, carried, forwarded = terminator_of(before), list(before.arguments), get_condition_forwarded(loop)
     made = [v for v in forwarded if v not in carried]
     tiles = [v for v in made if _is_tensor(v)]
     values = [*carried, *tiles, *(v for v in made if v not in tiles)]
@@ -504,7 +504,7 @@ def _rewrite_to_forward_by_place(loop):
     with InsertionPoint(last):
         Operation.create("scf.condition", operands=[last.operands[0], *values])
     last.erase()
-    last = _get_terminator(after)
+    last = terminator_of(after)
     with InsertionPoint(last):
         Operation.create("scf.yield", operands=[*last.operands, *args[len(carried):len(carried) + len(tiles)]])
     last.erase()
@@ -642,7 +642,7 @@ def _get_updated(v, known=False):
         out.append(x)
         o = producer(x)
         if name_of(o) == "scf.if":
-            todo += [_get_terminator(r.blocks[0]).operands[x.result_number] for r in o.regions]
+            todo += [terminator_of(r.blocks[0]).operands[x.result_number] for r in o.regions]
         elif o is not None:
             slot, reads_init = _get_init(o, x.result_number)
             goes_on = slot is not None and o.name not in _LOOPS if known else reads_init
@@ -883,11 +883,6 @@ def _get_storage_root(v):
     return "func.arg" if host == "func.func" else f"{host} block argument"
 
 
-def _get_terminator(block):
-    ops = block.operations
-    return ops[len(ops) - 1].operation
-
-
 def _rewrite_i1_buffers_to_i8(func):
     from mlir.ir import IntegerType
 
@@ -977,7 +972,7 @@ def _get_body_edges(op):
     if not (op.name.startswith("linalg.") or op.name == FUSED_DOT_OP) or not op.regions:
         return None
     block, operands = op.regions[0].blocks[0], list(op.operands)
-    yield_op = block.operations[len(block.operations) - 1]
+    yield_op = terminator_of(block)
     outs = operands[len(operands) - len(yield_op.operands):]
     if op.name == FUSED_DOT_OP:
         n_out, n_in = operand_segments(op)[3:5]

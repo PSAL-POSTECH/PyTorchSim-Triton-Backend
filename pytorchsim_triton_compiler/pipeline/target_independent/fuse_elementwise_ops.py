@@ -9,7 +9,7 @@ from ...support.bank_layout import is_uniform_shape, lane_rounds
 from ...support.ir_utils import (
     DOT_OP, FUSED_DOT_OP, attrs_of, clone_ops, elem_bytes, elementwise_generic, funcs, indexing_maps, int_array,
     is_held_row, iterator_types, name_of, op_of, parallel_iterator, peel_last_iteration, rank_of, reassoc_groups,
-    set_indexing_maps, walk, zero_of)
+    set_indexing_maps, terminator_of, walk, zero_of)
 from ...support.math_ops import EXTREMES, FUNCTIONS
 
 FENCE = "pytorchsim.fusion_fence"
@@ -135,13 +135,9 @@ def get_accumulating_dots(loop):
     """(dot, result of `loop`, an scf.for) for each dot of two axes in its body that adds into what the iteration before
     made."""
     block = loop.regions[0].blocks[0]
-    accumulators, made = list(block.arguments)[1:], [producer_op(v) for v in _get_terminator(block).operands]
+    accumulators, made = list(block.arguments)[1:], [producer_op(v) for v in terminator_of(block).operands]
     return [(dot, result) for dot, init, result in zip(made, accumulators, loop.results)
             if name_of(dot) == DOT_OP and dot.operands[2] == init and rank_of(result) == 2]
-
-
-def _get_terminator(block):
-    return [o.operation for o in block.operations][-1]
 
 
 def _is_fusible_into_dot(consumer, dot, result):
@@ -634,7 +630,7 @@ def _rewrite_loop_carried_reduction(loop, i):
     """Moves the reduction of result `i` of `loop` into it; whether there is one to move."""
     from mlir.ir import InsertionPoint
     body = loop.regions[0].blocks[0]
-    terminator, carry, result = _get_terminator(body), body.arguments[1 + i], loop.results[i]
+    terminator, carry, result = terminator_of(body), body.arguments[1 + i], loop.results[i]
     accumulate, reads = _get_single_user(carry), []
     user = _get_single_user(result)
     while name_of(user) in _REASSOCIATIONS + _CONVERSIONS:
@@ -692,7 +688,7 @@ def _build_contribution(accumulate, carry, combiner, init):
     it reduces into `carry`. None where it reads `carry` otherwise."""
     n_in, k = len(accumulate.operands) - 1, next(k for k, v in enumerate(accumulate.operands) if v == carry)
     block = accumulate.regions[0].blocks[0]
-    acc, combine = block.arguments[k], producer_op(_get_terminator(block).operands[0])
+    acc, combine = block.arguments[k], producer_op(terminator_of(block).operands[0])
     if name_of(combine) != combiner or len(list(acc.uses)) != 1 or acc not in list(combine.operands) \
             or len(list(combine.results[0].uses)) != 1:
         return None
@@ -1242,7 +1238,7 @@ def _is_broadcast(op):
     from mlir.ir import AffineConstantExpr, AffineDimExpr
     return (_is_elementwise_producer(op) and len(op.operands) == 2
             and [name_of(o) for o in walk(op)] == ["linalg.yield"]
-            and op.regions[0].blocks[0].arguments[0] == _get_terminator(op.regions[0].blocks[0]).operands[0]
+            and op.regions[0].blocks[0].arguments[0] == terminator_of(op.regions[0].blocks[0]).operands[0]
             and all(isinstance(e, (AffineDimExpr, AffineConstantExpr)) for e in indexing_maps(op)[0].results))
 
 

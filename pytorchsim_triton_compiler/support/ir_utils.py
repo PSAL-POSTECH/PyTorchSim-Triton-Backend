@@ -116,6 +116,11 @@ def op_of(x):
     return getattr(x, "operation", x)
 
 
+def terminator_of(block):
+    """The op that ends `block`, without going through the others: block.operations counts them one by one."""
+    return op_of(InsertionPoint.at_block_terminator(block).ref_operation)
+
+
 def attrs_of(op):
     """`{name: attr}` of every attribute `op` carries, as Operation.create takes them."""
     return dict(op.attributes.items())
@@ -363,8 +368,7 @@ def get_condition_forwarded(while_op):
     """What `scf.condition` hands on, in result order: the working region's block arguments and the
     loop's results."""
     for region in while_op.regions:
-        ops = region.blocks[0].operations
-        term = ops[len(ops) - 1].operation
+        term = terminator_of(region.blocks[0])
         if term.name == "scf.condition":
             return list(term.operands)[CONDITION_VALUES:]
     raise ValueError(f"scf.while with no scf.condition: {while_op}")

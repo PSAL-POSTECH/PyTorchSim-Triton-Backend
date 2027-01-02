@@ -10,7 +10,7 @@ import math
 from ...support.bank_layout import is_uniform_shape
 from ...support.ir_utils import (
     CONDITION_VALUES, FOR_ARGS, FOR_INITS, const_int, funcs, indexing_maps, int_array, lanes_of_module,
-    linear, op_of, operand_segments, parallel_iterator, producer, reassoc_groups, walk)
+    linear, op_of, operand_segments, parallel_iterator, producer, reassoc_groups, terminator_of, walk)
 from ...support.liveness import highest, interval, known_of, lowest, program_ids
 from ...support.math_ops import EXTREMES
 from ..common.verify_scratchpad_containment import Ranges
@@ -123,7 +123,7 @@ class _Live:
             if host.name == "scf.while" and v.owner == host.regions[0].blocks[0]:
                 return self.ref_at(host, v.arg_number)
             if host.name == "scf.while":
-                cond = _terminator(host.regions[0].blocks[0])
+                cond = terminator_of(host.regions[0].blocks[0])
                 return self.ref_at(cond, CONDITION_VALUES + v.arg_number)
             return None
         i = v.result_number
@@ -132,9 +132,9 @@ class _Live:
         if o.name == "scf.for":
             return self.ref_at(o, FOR_INITS + i)
         if o.name == "scf.while":
-            return self.ref_at(_terminator(o.regions[0].blocks[0]), CONDITION_VALUES + i)
+            return self.ref_at(terminator_of(o.regions[0].blocks[0]), CONDITION_VALUES + i)
         if o.name == "scf.if":
-            return self.ref_at(_terminator(o.regions[0].blocks[0]), i)
+            return self.ref_at(terminator_of(o.regions[0].blocks[0]), i)
         k = _tied_operand(o, i)
         return None if k is None else self.ref_at(o, k)
 
@@ -176,12 +176,12 @@ class _Live:
             pairs = []
             if o.name == "scf.for":
                 body = o.regions[0].blocks[0]
-                pairs = [(a, _terminator(body), k) for k, a in enumerate(list(body.arguments)[FOR_ARGS:])]
+                pairs = [(a, terminator_of(body), k) for k, a in enumerate(list(body.arguments)[FOR_ARGS:])]
             elif o.name == "scf.while":
                 before = o.regions[0].blocks[0]
-                pairs = [(a, _terminator(o.regions[1].blocks[0]), k) for k, a in enumerate(before.arguments)]
+                pairs = [(a, terminator_of(o.regions[1].blocks[0]), k) for k, a in enumerate(before.arguments)]
             elif o.name == "scf.if":
-                pairs = [(r, _terminator(arm.blocks[0]), r.result_number) for r in o.results
+                pairs = [(r, terminator_of(arm.blocks[0]), r.result_number) for r in o.results
                          for arm in list(o.regions)[1:] if len(arm.blocks)]
             for v, yld, k in pairs:
                 if _is_tensor(v):
@@ -855,10 +855,6 @@ def _is_fresh(o):
     from mlir.dialects import bufferization, tensor, ub
     fresh = (tensor.EmptyOp, bufferization.AllocTensorOp, ub.PoisonOp)
     return o is not None and isinstance(op_of(o).opview, fresh) and not len(o.operands)
-
-
-def _terminator(block):
-    return block.operations[len(block.operations) - 1].operation
 
 
 def _tied_operand(o, i):

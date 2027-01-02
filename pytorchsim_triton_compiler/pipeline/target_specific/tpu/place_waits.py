@@ -16,7 +16,8 @@ from ....support.bank_layout import allocate_in, is_a_scratchpad_alloc
 from ....support.descriptor import read_subview
 from ....support.ir_utils import (
     BRANCH_OPS, const_int, elem_bytes, get_op_in_block, is_memref, loop_bounds, name_of, op_of, producer,
-    reads_through_this_operand, strides_and_offset, trip_count, walk, within, writes_through_this_operand)
+    reads_through_this_operand, strides_and_offset, terminator_of, trip_count, walk, within,
+    writes_through_this_operand)
 from ...common.verify_scratchpad_containment import Ranges, get_span
 
 _LOOP_OPS = ("scf.for", "affine.for", "scf.while")
@@ -399,7 +400,7 @@ def _out_of_loops_without(where, op):
 
 
 def _get_body_end(loop, op):
-    return list(_get_op_of(loop, op).block.operations)[-1]
+    return terminator_of(_get_op_of(loop, op).block)
 
 
 def _get_op_of(around, op):
