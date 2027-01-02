@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """results.json + shapes.csv + the measured v6e ResNet-50 rows -> report.html, summary.md and results.csv: the whole
 model's simulated time, its kernels' summed over their launches, against the measured time of the module (of its ops
-alone for resnet50_on_chip_*: validation/measured.py), block by block of the network where the table BLOCKS has its
-blocks, and each kernel's share of it. With --baseline (main's
-results.json) each workload is also set against main's time."""
+alone for resnet50_default_* and resnet50_optimized_*: validation/measured.py), block by block of the network where the
+table BLOCKS has its blocks, and each kernel's share of it. With --baseline (main's results.json) each workload is also
+set against main's time."""
 import argparse
 import csv
 import html
@@ -12,14 +12,18 @@ import json
 import os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-#: The measured tables (validation/measured.py): torchvision's model, and what resnet50_on_chip_* is compared with.
+#: The measured tables (validation/measured.py): torchvision's model, and what resnet50_default_* and
+#: resnet50_optimized_* are compared with.
 MEASURED = [os.path.join(HERE, f"tpu_v6e_resnet50_{of}.csv") for of in ("jax", "on_chip_jax")]
-#: The measured time of each block of a workload's network, and how many launches of PyTorchSim's bundle make each block:
-#: the launches are in the network's order, and a block ends at the kernel that adds its shortcut.
+#: The measured time of each block of a workload's network, and how many launches of its kernels make each block: the
+#: launches are in the network's order, and a block ends at the kernel that adds its shortcut.
 BLOCKS = os.path.join(HERE, "tpu_v6e_resnet50_on_chip_blocks_jax.csv")
-BLOCK_LAUNCHES = {"resnet50_on_chip_1_bf16": {
-    "conv1+pool": 2, "1.1": 8, "1.2": 6, "1.3": 6, "2.1": 8, "2.2": 6, "2.3": 6, "2.4": 6, "3.1": 8, "3.2": 6, "3.3": 6,
-    "3.4": 6, "3.5": 6, "3.6": 6, "4.1": 8, "4.2": 6, "4.3+avg": 7, "fc": 2}}
+LAYERS = {f"{layer}.{n}": 7 if n == 1 else 5 for layer, blocks in enumerate((3, 4, 6, 3), 1)
+          for n in range(1, blocks + 1)}
+LAYERS["4.3+avg"] = LAYERS.pop("4.3")
+BLOCK_LAUNCHES = {
+    f"resnet50_{workload}_bf16": {"conv1+pool": first, **LAYERS, "fc": last} for workload, first, last in (
+        ("default_1", 8, 2), ("default_8", 3, 1), ("optimized_1", 2, 2), ("optimized_8", 2, 1))}
 
 
 def gemm_report():
@@ -110,8 +114,9 @@ def tables(rows, results, keys):
 
 
 def main(name="ResNet-50", keys=("images",), measured=MEASURED, doc=__doc__,
-         what="PyTorchSim's for torchvision's model", measured_is="the module's; of resnet50_on_chip_*, that of its "
-         "ops without its waits for copies between DRAM and the chip"):
+         what="PyTorchSim's for torchvision's model, some of resnet50_default_* written by hand",
+         measured_is="the module's; of resnet50_default_* and resnet50_optimized_*, that of its ops without its waits "
+         "for copies between DRAM and the chip, the optimized first convolution's that of the kernel alone"):
     """Command line: where results.json is, where the page goes, and what this run was. validation/quant, validation/moe
     and validation/llama31_70b are reported by it as well, with a name, workload columns, measured table and kernels of its
     own."""

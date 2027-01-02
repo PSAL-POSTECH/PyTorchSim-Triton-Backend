@@ -126,37 +126,54 @@ def resnet50_rows(path):
              "images": n, "latency_ns": round(float(got[f"stock_b{n}"]["device_us"]) * 1000)} for n in RESNET50_IMAGES]
 
 
-#: What resnet50_on_chip_*, whose kernels have their tensors on chip, are compared with: the same model with its first
-#: convolution and max pool as the Pallas kernels that PyTorchSim's Triton ones follow.
-RESNET50_ON_CHIP_RUN = "v6e/model/resnet50/2026-12-31_pallas_stem_kernels"
-RESNET50_ON_CHIP = (f"runs/{RESNET50_ON_CHIP_RUN}/jax/rn50_opt.jsonl", "resnet50/tpu_v6e_resnet50_on_chip_jax.csv")
-RESNET50_ON_CHIP_IMAGES = (1,)
+#: What resnet50_default_* and resnet50_optimized_*, whose kernels have their tensors on chip, are compared with: the
+#: same model as XLA alone compiles it, and with its first convolution and max pool as the Pallas kernels that
+#: PyTorchSim's Triton ones follow, one image cut into 8 pieces a line by the model itself. Of each, the archive's run
+#: and its case of so many images.
+RESNET50_VERSIONS = {
+    "default": ("v6e/model/resnet50/2026-12-30_jax_raw_images", {1: "raw_hwio_b1", 8: "raw_hwio_b8"}),
+    "optimized": ("v6e/model/resnet50/2027-01-02_pallas_optimized", {1: "full_b1", 8: "model_b8"})}
+#: Inside the model that Pallas convolution reads the image and its weights from DRAM. Its time is taken from here, the
+#: same kernel alone with every array on chip.
+RESNET50_CONV1 = "v6e/model/resnet50/2026-12-31_pallas_stem_kernels/stem.csv"
+RESNET50_ON_CHIP = ("runs", "resnet50/tpu_v6e_resnet50_on_chip_jax.csv")
+#: The same modules' ops, block by block of the network.
+RESNET50_BLOCKS = ("runs", "resnet50/tpu_v6e_resnet50_on_chip_blocks_jax.csv")
 
 
-def resnet50_on_chip_rows(path):
-    """The rows of resnet50_on_chip_* in the run at `path`: the time of the module's ops, medians of 99 steps, without
-    its waits for copies between DRAM and the chip, as the report times each kernel alone (the run's `model` cases)."""
-    with open(path) as fh:
-        got = {r["case"]: r["ops_median_us"] for r in map(json.loads, fh)}
-    return [{"device": "v6e", "framework": "jax", "op": "resnet50", "run_id": RESNET50_ON_CHIP_RUN, "dtype_in": "bf16",
-             "images": n, "workload": f"resnet50_on_chip_{n}_bf16", "latency_ns": round(1000 * sum(
-                 us for op, us in got[f"model_b{n}"].items() if not op.startswith(("%copy-start", "%copy-done"))))}
-            for n in RESNET50_ON_CHIP_IMAGES]
+def resnet50_cases(runs):
+    """Of each of those workloads, in the archive's `runs`: the run's directory, its case, the median us of every op of
+    the module, how many of them its first convolution takes for DRAM, and what every row of the workload says."""
+    with open(os.path.join(runs, RESNET50_CONV1), newline="") as fh:
+        alone = {r["value"]: float(r["one_us"]) for r in csv.DictReader(fh) if r["pass"] == "jax"}
+    for version, (run, cases) in RESNET50_VERSIONS.items():
+        for n, case in cases.items():
+            with open(os.path.join(runs, run, "jax/rn50_opt.jsonl")) as fh:
+                ops = {r["case"]: r["ops_median_us"] for r in map(json.loads, fh)}[case]
+            dram = sum(us - alone[f"conv_b{n}"] for op, us in ops.items() if op.startswith("%conv1.1.y_ref "))
+            yield os.path.join(runs, run), case, ops, dram, {
+                "device": "v6e", "framework": "jax", "op": "resnet50", "run_id": run, "dtype_in": "bf16", "images": n,
+                "workload": f"resnet50_{version}_{n}_bf16"}
 
 
-#: The same module's ops, block by block of the network.
-RESNET50_BLOCKS = (f"runs/{RESNET50_ON_CHIP_RUN}/blocks.csv", "resnet50/tpu_v6e_resnet50_on_chip_blocks_jax.csv")
+def resnet50_on_chip_rows(runs):
+    """The rows of those workloads: the time of the module's ops, medians of 99 steps, without its waits for copies
+    between DRAM and the chip, as the report times each kernel alone."""
+    return [{**row, "latency_ns": round(1000 * (sum(
+        us for op, us in ops.items() if not op.startswith(("%copy-start", "%copy-done"))) - dram))}
+        for _, _, ops, dram, row in resnet50_cases(runs)]
 
 
-def resnet50_block_rows(path):
-    """The time of each block's ops in the table at `path`, of the pass resnet50_on_chip_rows reads, without their waits
-    for copies. The archive leaves out slices as well, so the blocks' sum is a little below the module's time."""
-    with open(path, newline="") as fh:
-        return [{"device": "v6e", "framework": "jax", "op": "resnet50", "run_id": RESNET50_ON_CHIP_RUN, "dtype_in": "bf16",
-                 "images": n, "workload": f"resnet50_on_chip_{n}_bf16", "block": r["block"],
-                 "latency_ns": round(float(r["work_us"]) * 1000)}
-                for r in csv.DictReader(fh) for n in RESNET50_ON_CHIP_IMAGES
-                if r["case"] == f"model_b{n}" and r["pass"] == "jax"]
+def resnet50_block_rows(runs):
+    """The time of each block's ops, of the pass resnet50_on_chip_rows reads, without their waits for copies. The
+    archive leaves out slices as well, so the blocks' sum is a little below the module's time."""
+    rows = []
+    for run, case, _, dram, row in resnet50_cases(runs):
+        with open(os.path.join(run, "blocks.csv"), newline="") as fh:
+            rows += [{**row, "block": r["block"],
+                      "latency_ns": round(1000 * (float(r["work_us"]) - dram * (r["block"] == "conv1+pool")))}
+                     for r in csv.DictReader(fh) if r["case"] == case and r["pass"] == "jax"]
+    return rows
 
 
 #: torchao's W8A8 Linears as XLA compiles them, written in jax op for op: the archive's run and the copy here.

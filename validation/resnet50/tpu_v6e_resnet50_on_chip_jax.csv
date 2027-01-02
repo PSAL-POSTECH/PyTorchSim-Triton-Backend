@@ -1,2 +1,5 @@
 device,framework,op,run_id,dtype_in,images,workload,latency_ns,archive_repo,archive_commit
-v6e,jax,resnet50,v6e/model/resnet50/2026-12-31_pallas_stem_kernels,bf16,1,resnet50_on_chip_1_bf16,40192,https://github.com/PSAL-POSTECH/tpu-perf-archive,8295edd
+v6e,jax,resnet50,v6e/model/resnet50/2026-12-30_jax_raw_images,bf16,1,resnet50_default_1_bf16,102654,https://github.com/PSAL-POSTECH/tpu-perf-archive,d631097
+v6e,jax,resnet50,v6e/model/resnet50/2026-12-30_jax_raw_images,bf16,8,resnet50_default_8_bf16,423343,https://github.com/PSAL-POSTECH/tpu-perf-archive,d631097
+v6e,jax,resnet50,v6e/model/resnet50/2027-01-02_pallas_optimized,bf16,1,resnet50_optimized_1_bf16,37540,https://github.com/PSAL-POSTECH/tpu-perf-archive,d631097
+v6e,jax,resnet50,v6e/model/resnet50/2027-01-02_pallas_optimized,bf16,8,resnet50_optimized_8_bf16,191391,https://github.com/PSAL-POSTECH/tpu-perf-archive,d631097

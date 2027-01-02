@@ -1,0 +1,401 @@
+{
+ "workload": "resnet50_default_1_bf16",
+ "suite": "resnet50",
+ "images": 1,
+ "dtype": "bf16",
+ "launches": [
+  {
+   "kernel": "image_to_lanes",
+   "dir": "00_image_to_lanes"
+  },
+  {
+   "kernel": "lines_to_pieces",
+   "dir": "01_lines_to_pieces"
+  },
+  {
+   "kernel": "border_of_next_piece",
+   "dir": "02_border_of_next_piece"
+  },
+  {
+   "kernel": "conv1_of_pieces",
+   "dir": "03_conv1_of_pieces"
+  },
+  {
+   "kernel": "convolution_to_lanes",
+   "dir": "04_convolution_to_lanes"
+  },
+  {
+   "kernel": "without_last_piece",
+   "dir": "05_without_last_piece"
+  },
+  {
+   "kernel": "max_pool_of_lanes",
+   "dir": "06_max_pool_of_lanes"
+  },
+  {
+   "kernel": "pool_to_channels",
+   "dir": "07_pool_to_channels"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_2",
+   "dir": "08_triton_unk_fused__native_batch_norm_legit_no_training_2"
+  },
+  {
+   "kernel": "triton_tem_fused__native_batch_norm_legit_no_training_convolution_max_pool2d_with_indices_relu_3",
+   "dir": "09_triton_tem_fused__native_batch_norm_legit_no_training_convolution_max_pool2d_with_indices_relu_3"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_2",
+   "dir": "08_triton_unk_fused__native_batch_norm_legit_no_training_2"
+  },
+  {
+   "kernel": "triton_tem_fused__native_batch_norm_legit_no_training_convolution_max_pool2d_with_indices_relu_4",
+   "dir": "10_triton_tem_fused__native_batch_norm_legit_no_training_convolution_max_pool2d_with_indices_relu_4"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_5",
+   "dir": "11_triton_unk_fused__native_batch_norm_legit_no_training_5"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_5",
+   "dir": "11_triton_unk_fused__native_batch_norm_legit_no_training_5"
+  },
+  {
+   "kernel": "triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_max_pool2d_with_indices_relu_6",
+   "dir": "12_triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_max_pool2d_with_indices_relu_6"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_2",
+   "dir": "08_triton_unk_fused__native_batch_norm_legit_no_training_2"
+  },
+  {
+   "kernel": "triton_tem_fused__native_batch_norm_legit_no_training_convolution_relu_7",
+   "dir": "13_triton_tem_fused__native_batch_norm_legit_no_training_convolution_relu_7"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_2",
+   "dir": "08_triton_unk_fused__native_batch_norm_legit_no_training_2"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_5",
+   "dir": "11_triton_unk_fused__native_batch_norm_legit_no_training_5"
+  },
+  {
+   "kernel": "triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_8",
+   "dir": "14_triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_8"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_2",
+   "dir": "08_triton_unk_fused__native_batch_norm_legit_no_training_2"
+  },
+  {
+   "kernel": "triton_tem_fused__native_batch_norm_legit_no_training_convolution_relu_7",
+   "dir": "13_triton_tem_fused__native_batch_norm_legit_no_training_convolution_relu_7"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_2",
+   "dir": "08_triton_unk_fused__native_batch_norm_legit_no_training_2"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_5",
+   "dir": "11_triton_unk_fused__native_batch_norm_legit_no_training_5"
+  },
+  {
+   "kernel": "triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_8",
+   "dir": "14_triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_8"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_9",
+   "dir": "15_triton_unk_fused__native_batch_norm_legit_no_training_9"
+  },
+  {
+   "kernel": "triton_tem_fused__native_batch_norm_legit_no_training_convolution_relu_10",
+   "dir": "16_triton_tem_fused__native_batch_norm_legit_no_training_convolution_relu_10"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_9",
+   "dir": "15_triton_unk_fused__native_batch_norm_legit_no_training_9"
+  },
+  {
+   "kernel": "triton_tem_fused__native_batch_norm_legit_no_training_convolution_relu_11",
+   "dir": "17_triton_tem_fused__native_batch_norm_legit_no_training_convolution_relu_11"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_12",
+   "dir": "18_triton_unk_fused__native_batch_norm_legit_no_training_12"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_12",
+   "dir": "18_triton_unk_fused__native_batch_norm_legit_no_training_12"
+  },
+  {
+   "kernel": "triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_13",
+   "dir": "19_triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_13"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_9",
+   "dir": "15_triton_unk_fused__native_batch_norm_legit_no_training_9"
+  },
+  {
+   "kernel": "conv1x1_of_pieces",
+   "dir": "20_conv1x1_of_pieces"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_9",
+   "dir": "15_triton_unk_fused__native_batch_norm_legit_no_training_9"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_12",
+   "dir": "18_triton_unk_fused__native_batch_norm_legit_no_training_12"
+  },
+  {
+   "kernel": "triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_15",
+   "dir": "21_triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_15"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_9",
+   "dir": "15_triton_unk_fused__native_batch_norm_legit_no_training_9"
+  },
+  {
+   "kernel": "conv1x1_of_pieces",
+   "dir": "20_conv1x1_of_pieces"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_9",
+   "dir": "15_triton_unk_fused__native_batch_norm_legit_no_training_9"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_12",
+   "dir": "18_triton_unk_fused__native_batch_norm_legit_no_training_12"
+  },
+  {
+   "kernel": "triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_15",
+   "dir": "21_triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_15"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_9",
+   "dir": "15_triton_unk_fused__native_batch_norm_legit_no_training_9"
+  },
+  {
+   "kernel": "conv1x1_of_pieces",
+   "dir": "20_conv1x1_of_pieces"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_9",
+   "dir": "15_triton_unk_fused__native_batch_norm_legit_no_training_9"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_12",
+   "dir": "18_triton_unk_fused__native_batch_norm_legit_no_training_12"
+  },
+  {
+   "kernel": "triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_15",
+   "dir": "21_triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_15"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_5",
+   "dir": "11_triton_unk_fused__native_batch_norm_legit_no_training_5"
+  },
+  {
+   "kernel": "conv1x1_of_pieces",
+   "dir": "22_conv1x1_of_pieces"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_5",
+   "dir": "11_triton_unk_fused__native_batch_norm_legit_no_training_5"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_17",
+   "dir": "23_triton_unk_fused__native_batch_norm_legit_no_training_17"
+  },
+  {
+   "kernel": "triton_tem_fused__native_batch_norm_legit_no_training_convolution_relu_18",
+   "dir": "24_triton_tem_fused__native_batch_norm_legit_no_training_convolution_relu_18"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_17",
+   "dir": "23_triton_unk_fused__native_batch_norm_legit_no_training_17"
+  },
+  {
+   "kernel": "triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_19",
+   "dir": "25_triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_19"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_5",
+   "dir": "11_triton_unk_fused__native_batch_norm_legit_no_training_5"
+  },
+  {
+   "kernel": "conv1x1_of_pieces",
+   "dir": "26_conv1x1_of_pieces"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_5",
+   "dir": "11_triton_unk_fused__native_batch_norm_legit_no_training_5"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_17",
+   "dir": "23_triton_unk_fused__native_batch_norm_legit_no_training_17"
+  },
+  {
+   "kernel": "triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_21",
+   "dir": "27_triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_21"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_5",
+   "dir": "11_triton_unk_fused__native_batch_norm_legit_no_training_5"
+  },
+  {
+   "kernel": "conv1x1_of_pieces",
+   "dir": "26_conv1x1_of_pieces"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_5",
+   "dir": "11_triton_unk_fused__native_batch_norm_legit_no_training_5"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_17",
+   "dir": "23_triton_unk_fused__native_batch_norm_legit_no_training_17"
+  },
+  {
+   "kernel": "triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_21",
+   "dir": "27_triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_21"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_5",
+   "dir": "11_triton_unk_fused__native_batch_norm_legit_no_training_5"
+  },
+  {
+   "kernel": "conv1x1_of_pieces",
+   "dir": "26_conv1x1_of_pieces"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_5",
+   "dir": "11_triton_unk_fused__native_batch_norm_legit_no_training_5"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_17",
+   "dir": "23_triton_unk_fused__native_batch_norm_legit_no_training_17"
+  },
+  {
+   "kernel": "triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_21",
+   "dir": "27_triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_21"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_5",
+   "dir": "11_triton_unk_fused__native_batch_norm_legit_no_training_5"
+  },
+  {
+   "kernel": "conv1x1_of_pieces",
+   "dir": "26_conv1x1_of_pieces"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_5",
+   "dir": "11_triton_unk_fused__native_batch_norm_legit_no_training_5"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_17",
+   "dir": "23_triton_unk_fused__native_batch_norm_legit_no_training_17"
+  },
+  {
+   "kernel": "triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_21",
+   "dir": "27_triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_21"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_5",
+   "dir": "11_triton_unk_fused__native_batch_norm_legit_no_training_5"
+  },
+  {
+   "kernel": "conv1x1_of_pieces",
+   "dir": "26_conv1x1_of_pieces"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_5",
+   "dir": "11_triton_unk_fused__native_batch_norm_legit_no_training_5"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_17",
+   "dir": "23_triton_unk_fused__native_batch_norm_legit_no_training_17"
+  },
+  {
+   "kernel": "triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_21",
+   "dir": "27_triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_21"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_12",
+   "dir": "18_triton_unk_fused__native_batch_norm_legit_no_training_12"
+  },
+  {
+   "kernel": "conv1x1_of_pieces",
+   "dir": "28_conv1x1_of_pieces"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_12",
+   "dir": "18_triton_unk_fused__native_batch_norm_legit_no_training_12"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_23",
+   "dir": "29_triton_unk_fused__native_batch_norm_legit_no_training_23"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_23",
+   "dir": "29_triton_unk_fused__native_batch_norm_legit_no_training_23"
+  },
+  {
+   "kernel": "triton_tem_fused__native_batch_norm_legit_no_training_convolution_24",
+   "dir": "30_triton_tem_fused__native_batch_norm_legit_no_training_convolution_24"
+  },
+  {
+   "kernel": "triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_25",
+   "dir": "31_triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_25"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_12",
+   "dir": "18_triton_unk_fused__native_batch_norm_legit_no_training_12"
+  },
+  {
+   "kernel": "conv1x1_of_pieces",
+   "dir": "32_conv1x1_of_pieces"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_12",
+   "dir": "18_triton_unk_fused__native_batch_norm_legit_no_training_12"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_23",
+   "dir": "29_triton_unk_fused__native_batch_norm_legit_no_training_23"
+  },
+  {
+   "kernel": "triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_27",
+   "dir": "33_triton_tem_fused__native_batch_norm_legit_no_training_add_convolution_relu_27"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_12",
+   "dir": "18_triton_unk_fused__native_batch_norm_legit_no_training_12"
+  },
+  {
+   "kernel": "conv1x1_of_pieces",
+   "dir": "32_conv1x1_of_pieces"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_12",
+   "dir": "18_triton_unk_fused__native_batch_norm_legit_no_training_12"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_23",
+   "dir": "29_triton_unk_fused__native_batch_norm_legit_no_training_23"
+  },
+  {
+   "kernel": "triton_tem_fused__native_batch_norm_legit_no_training_convolution_mean_relu_28",
+   "dir": "34_triton_tem_fused__native_batch_norm_legit_no_training_convolution_mean_relu_28"
+  },
+  {
+   "kernel": "triton_unk_fused__native_batch_norm_legit_no_training_addmm_convolution_mean_relu_t_view_29",
+   "dir": "35_triton_unk_fused__native_batch_norm_legit_no_training_addmm_convolution_mean_relu_t_view_29"
+  },
+  {
+   "kernel": "triton_unk_fused_addmm_30",
+   "dir": "36_triton_unk_fused_addmm_30"
+  }
+ ],
+ "externs": []
+}
