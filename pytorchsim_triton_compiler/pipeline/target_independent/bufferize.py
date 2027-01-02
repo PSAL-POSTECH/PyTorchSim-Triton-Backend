@@ -8,10 +8,11 @@ from ...dialect.pytorchsim import TransferOp, effects_on, operand_number, view_r
 from ...support.bank_layout import SPAD_SPACE, allocate_in, in_scratchpad
 from ...support.ir_utils import (
     CONDITION_VALUES, DOT_OP, DOT_OPS, FOR_ARGS, FOR_INITS, FUSED_DOT_OP, funcs, get_condition_forwarded,
-    get_uses_through_views, indexing_maps, is_memref, is_view, iterator_types, view_source, name_of, op_of,
-    operand_segments, parallel_iterator, producer, reads_through_this_operand, rename_loops, unread_destinations,
-    walk, writes_through_this_operand)
+    get_uses_through_views, indexing_maps, int_array, is_memref, is_view, iterator_types, view_source, name_of,
+    is_unread_destination, op_of, operand_segments, parallel_iterator, producer, reads_through_this_operand,
+    rename_loops, strides_and_offset, unread_destinations, walk, writes_through_this_operand)
 from ...support.scratchpad_arguments import is_scratchpad_access
+from ...support.scratchpad_lives import get_life
 
 TRANSFER = "pytorchsim.transfer"
 
@@ -38,11 +39,12 @@ def run(module, **_opts):
     # No cse runs between this and one-shot-bufferize: it would make the generators one again.
     with Location.unknown():
         for func in funcs(module):
-            for op in [o for o in walk(func.operation) if o.name == "scf.while"]:
+            for op in walk(func.operation, "scf.while"):
                 _rewrite_to_forward_by_place(op)
             _rewrite_poisons_to_tiles(func)
             _rewrite_needless_copies(func)
             _rewrite_generators_per_write(func)
+            _rewrite_empties_per_write(func)
             _YieldedTiles().rewrite(func)
     _apply_scratchpad_encoding(module)
     PassManager.parse(BUFFERIZE_PIPELINE, module.context).run(module.operation)
@@ -55,6 +57,7 @@ def run(module, **_opts):
             entry = func.operation.regions[0].blocks[0]
             _rewrite_copies_to_bankable_form(func, entry)
             _rewrite_i1_buffers_to_i8(func)
+            _write_over_last_reads(func)
         _place_allocs_at_block_begin(module)
     PassManager.parse(
         "builtin.module(canonicalize,cse,canonicalize)").run(module.operation)
@@ -86,28 +89,57 @@ def _rewrite_unread_inits_to_inputs(op):
 
 
 def _get_candidates(op, slot, n_in, maps):
-    """The inputs that can stand as the init at `slot`, best first: one nothing else uses, then operand order. An
-    input read after `op` is not one."""
-    out = op.operands[slot]
+    """The inputs that can stand as the init at `slot`, best first: one in the tile the loop around takes the result
+    in for its next trip, then one nothing else uses, then operand order. An input read after `op` is not one, nor is a
+    slice whose elements lie apart in the tile it is of."""
+    out, carried = op.operands[slot], _get_carried_places(op.results[slot - n_in])
     inits = [op.operands[k] for k in range(n_in, len(op.operands))]
     ranked = []
     for k in range(n_in):
         v = op.operands[k]
         if v.type != out.type or maps[k] != maps[slot] or v in inits:
             continue
-        if _is_slot_read(v):
+        if _is_slot_read(v) or _lies_apart(v) or _is_part_in_steps(v):
             continue
         others = [op_of(u.owner) for u in v.uses if op_of(u.owner) != op]
         if not _is_last_read_here(v, op, others):
             continue
-        ranked.append((bool(others), k))
-    return [op.operands[k] for _, k in sorted(ranked)]
+        ranked.append((not any(p in _get_updated(v) for p in carried), bool(others), k))
+    return [op.operands[k] for *_, k in sorted(ranked)]
+
+
+def _get_carried_places(v):
+    """The arguments of the body of the scf.for around `v` that hold it on the next trip."""
+    ends = [(op_of(u.owner), u.operand_number) for u in v.uses if op_of(u.owner).name == "scf.yield"]
+    return [end.block.arguments[1 + k] for end, k in ends if name_of(op_of(end.parent)) == "scf.for"]
 
 
 def _is_slot_read(v):
     """`v` is a tile of a scratchpad argument: a view of the slot, which only the argument's stores write."""
     o = producer(v)
     return name_of(o) == TransferOp.OPERATION_NAME and is_scratchpad_access(o)
+
+
+def _lies_apart(v):
+    """`v` is a slice that takes one element, or every other, of each row of a tile's last axis."""
+    from mlir.ir import ShapedType
+    o = producer(v)
+    if name_of(o) != "tensor.extract_slice":
+        return False
+    (size, step), row = (int_array(o.attributes[a])[-1] for a in ("static_sizes", "static_strides")), \
+        ShapedType(o.operands[0].type).shape[-1]
+    return step != 1 or size == 1 < row
+
+
+def _is_part_in_steps(v):
+    """`v` is a part of a tile that skips elements between its own in a lane, as a column of several: what is written
+    there is stored in steps, and a matmul that takes it finds no run of rows."""
+    o = producer(v)
+    if name_of(o) != "tensor.extract_slice":
+        return False
+    whole, sizes = list(o.operands[0].type.shape)[1:], int_array(o.attributes["static_sizes"])[1:]
+    cut = max((d for d, (n, size) in enumerate(zip(whole, sizes)) if n != size), default=0)
+    return any(size != 1 for size in sizes[:cut])
 
 
 def _is_last_read_here(v, op, others):
@@ -118,22 +150,17 @@ def _is_last_read_here(v, op, others):
     made_in = v.owner if isinstance(v, BlockArgument) else InsertionPoint(op_of(v.owner)).block
     if made_in != block:
         return False
-    before = []
-    for o in block.operations:
-        if op_of(o) == op:
-            break
-        before.append(op_of(o))
     for user in others:
         while InsertionPoint(user).block != block:
             user = op_of(user.parent)
-        if user not in before:
+        if not user.is_before_in_block(op):
             return False
     return True
 
 
 def _rewrite_poisons_to_tiles(func):
     """A tensor of no content is a new tile for each op that takes it: as a poison it has no buffer to go on in."""
-    for op in [o for o in walk(func.operation) if o.name == "ub.poison" and _is_tensor(o.results[0])]:
+    for op in [o for o in walk(func.operation, "ub.poison") if _is_tensor(o.results[0])]:
         for reader, k in [(op_of(u.owner), u.operand_number) for u in op.results[0].uses]:
             reader.operands[k] = _build_tile(op.results[0].type, reader)
         op.erase()
@@ -144,7 +171,7 @@ def _rewrite_needless_copies(func):
     still read it when the next op writes where the tile was. What would write over it while something needs it takes a
     copy of its own. A loaded tile stays copied: a gather that took it as it is would start ahead of those before it,
     which wait for their copies."""
-    for op in [o for o in walk(func.operation) if o.name == "bufferization.alloc_tensor" and list(o.operands)]:
+    for op in [o for o in walk(func.operation, "bufferization.alloc_tensor") if list(o.operands)]:
         made, slot = _get_first_write(op.operands[0])
         if made and made.name != TRANSFER:
             made.operands[slot] = _build_tile(made.operands[slot].type, made)
@@ -171,8 +198,7 @@ def _rewrite_generators_per_write(func):
     generators one value (attention's row maxes take one -inf, its dots one zero), and a loop's
     zero accumulator is hoisted out of it; one-shot-bufferize then keeps one buffer for it and gives
     every other writer, and every trip, a copy of it, which vectorize and the matmul lowering read
-    from memory instead of taking the constant it is. An empty tensor alone is not made again: what
-    it holds is undefined, so a writer of it is given a buffer and no copy."""
+    from memory instead of taking the constant it is."""
     from mlir.ir import InsertionPoint
     for g in [o for o in walk(func.operation) if _is_generator(o)]:
         for res in g.results:
@@ -190,6 +216,18 @@ def _rewrite_generators_per_write(func):
                     g, InsertionPoint(owner)).results[res.result_number]
         if all(not list(r.uses) for r in g.results):
             g.erase()
+
+
+def _rewrite_empties_per_write(func):
+    """An empty tensor that several linalg ops write whole, made again beside itself for each after the first: one
+    buffer for all of them would live from the first to the last, and could share its slot with none between. So is each
+    load's but the first use's: two loads of a trip in one buffer could not start ahead of it (buffer-tiles)."""
+    from mlir.ir import InsertionPoint
+    for e in [o for o in walk(func.operation) if name_of(o) == "tensor.empty"]:
+        uses = [(op_of(u.owner), u.operand_number) for u in e.results[0].uses]
+        writes = [(owner, n) for owner, n in uses if n in unread_destinations(owner)]
+        for owner, n in writes[1:] + [(owner, n) for owner, n in uses[1:] if owner.name == TRANSFER]:
+            owner.operands[n] = e.clone(ip=InsertionPoint(e)).results[0]
 
 
 def _is_generator(op):
@@ -480,8 +518,10 @@ class _YieldedTiles:
             if x in self.tile_of:
                 todo.append(self.tile_of[x])
             elif producer(x) is not None:
-                todo += [producer(x).operands[slot] for slot, r in _get_ties(producer(x)) if r == x]
-            made = [r for u in x.uses for slot, r in _get_ties(op_of(u.owner)) if slot == u.operand_number]
+                back = _get_tied_operand(x)
+                if back is not None:
+                    todo.append(back)
+            made = [r for u in x.uses for r in _get_tied_results(op_of(u.owner), u.operand_number)]
             made += [r for r, t in self.tile_of.items() if t == x]
             todo += [r for r in made if producer(r) not in holders and (
                 op is None or producer(r).name in _VIEWS or _may_run_after(op, producer(r), _get_block(x)))]
@@ -584,19 +624,37 @@ def _is_constant(v):
 def _get_init(op, n):
     """(the slot of the operand `op` makes its result `n` in, whether it reads what that holds); (None, None) where it
     makes the result anew."""
+    slot = _get_init_slot(op, n)
+    return (slot, _reads_init(op, slot)) if slot is not None else (None, None)
+
+
+def _get_init_slot(op, n):
+    """_get_init's slot."""
+    got = _get_first_slot(op) if _is_tensor(op.results[n]) else None
+    return None if got is None else got[0] + n * got[1]
+
+
+def _get_first_slot(op):
+    """(the slot in which `op` makes its first result, the slots from there to the next result's); None where it makes
+    its results anew."""
     nm = op.name
-    if not _is_tensor(op.results[n]):
-        return None, None
     if nm.startswith("linalg."):
-        slot = len(op.operands) - len(op.results) + n
-        return slot, slot not in unread_destinations(op)
+        return len(op.operands) - len(op.results), 1
+    return {"scf.for": (FOR_INITS, 1), "scf.while": (0, 1), DOT_OP: (2, 0), FUSED_DOT_OP: (2, 1),
+            "pytorchsim.transfer": (2, 0), "pytorchsim.gather": (2, 0), "pytorchsim.convert_layout": (1, 0),
+            "tensor.insert_slice": (1, 0), "bufferization.materialize_in_destination": (1, 0)}.get(nm)
+
+
+def _reads_init(op, slot):
+    """Whether `op` reads what its operand `slot`, which it makes a result in, holds."""
+    nm = op.name
+    if nm.startswith("linalg."):
+        return not is_unread_destination(op, slot)
     if nm == FUSED_DOT_OP:
-        return 2 + n, n == 0
-    return {"scf.for": (FOR_INITS + n, True), "scf.while": (n, True), DOT_OP: (2, True),
-            "pytorchsim.transfer": (2, "subview" in op.attributes), "pytorchsim.gather": (2, False),
-            "pytorchsim.convert_layout": (1, "into_window" in op.attributes),
-            "tensor.insert_slice": (1, True),
-            "bufferization.materialize_in_destination": (1, False)}.get(nm, (None, None))
+        return slot == 2
+    if nm in ("pytorchsim.transfer", "pytorchsim.convert_layout"):
+        return ("subview" if nm == "pytorchsim.transfer" else "into_window") in op.attributes
+    return nm not in ("pytorchsim.gather", "bufferization.materialize_in_destination")
 
 
 def _get_order(op, slot):
@@ -624,10 +682,10 @@ def _get_windows(v):
     while op is not None:
         if op.name == "tensor.extract_slice":
             out.append(_get_window(op, 0))
-        back = [op.operands[slot] for slot, r in _get_ties(op) if r == v]
-        if not back:
+        back = _get_tied_operand(v)
+        if back is None:
             break
-        v, op = back[0], producer(back[0])
+        v, op = back, producer(back)
     return out
 
 
@@ -656,7 +714,8 @@ def _get_users(v):
     for u in v.uses:
         op = op_of(u.owner)
         if op.name not in _VIEWS:
-            out.append((op, (u.operand_number, False) in [_get_init(op, n) for n in range(len(op.results))]))
+            slot = u.operand_number
+            out.append((op, bool(_get_tied_results(op, slot)) and not _reads_init(op, slot)))
     return out
 
 
@@ -674,12 +733,28 @@ def _may_run_after(user, op, home):
     return not itself and (ours.name in _LOOPS if ours == user else ours.is_before_in_block(user))
 
 
-def _get_ties(op):
-    """(the slot of an operand, the result that is in its buffer, or may be) for each such pair of `op`."""
+def _get_tied_operand(v):
+    """The operand of the op that makes `v` whose buffer `v` is in, or may be; None where there is none."""
+    op = producer(v)
     if op.name in _VIEWS:
-        return [(0, op.results[0])]
-    ties = [(_get_init(op, n)[0], r) for n, r in enumerate(op.results)]
-    return [(slot, r) for slot, r in ties if slot is not None]
+        return op.operands[0]
+    slot = _get_init_slot(op, v.result_number)
+    return None if slot is None else op.operands[slot]
+
+
+def _get_tied_results(op, slot):
+    """The results of `op` that are in the buffer of its operand `slot`, or may be."""
+    if op.name in _VIEWS:
+        return [op.results[0]] if slot == 0 else []
+    got = _get_first_slot(op)
+    if got is None:
+        return []
+    (first, step), results = got, op.results
+    if step:
+        at = [slot - first] if 0 <= slot - first < len(results) else []
+    else:
+        at = range(len(results)) if slot == first else []
+    return [results[n] for n in at if _is_tensor(results[n])]
 
 
 def _get_holders(op):
@@ -822,10 +897,12 @@ def _is_gather_index(o, k):
 
 def _run_per_lane(v):
     """(first, past the last) element a lane holds of the scratchpad view `v`, when they are one run in the
-    order of `v`'s axes, its lane axis whole; None when they are not."""
-    from mlir.ir import MemRefType
+    order of `v`'s axes, its lane axis whole; None when they are not, or start at a place known at run time."""
+    from mlir.ir import MemRefType, ShapedType
     from ...support.bank_layout import bank_layout
     from ...contract import machine
+    if (strides_and_offset(v) or (None, 0))[1] == ShapedType.get_dynamic_stride_or_offset():
+        return None
     shape = list(MemRefType(v.type).shape)
     root = list(MemRefType(view_root(v).type).shape)
     strides, offset = bank_layout(v)
@@ -1049,6 +1126,35 @@ def _apply_scratchpad_encoding(module):
         ft = FunctionType(TypeAttr(func.operation.attributes["function_type"]).value)
         func.operation.attributes["function_type"] = TypeAttr.get(
             FunctionType.get([encoded(t) for t in ft.inputs], [encoded(t) for t in ft.results]))
+
+
+def _write_over_last_reads(func):
+    """A buffer first touched by a linalg op that folds too, which writes an element of it an iteration, is the buffer
+    whose life ends as the op reads the same element of it: one-shot-bufferize writes over an input only where every
+    loop is parallel."""
+    for op in [o for o in walk(func.operation) if (name_of(o) or "").startswith("linalg.")]:
+        maps, iters = indexing_maps(op), iterator_types(op)
+        if maps is None or all(t == parallel_iterator() for t in iters):
+            continue
+        n_in, held = operand_segments(op)[0], op.regions[0].blocks[0].arguments
+        for slot in range(n_in, len(op.operands)):
+            out = op.operands[slot]
+            if list(held[slot].uses) or not maps[slot].is_permutation or not _lives_from_or_to(out, op, 0):
+                continue
+            over = next((v for v, m in zip(list(op.operands)[:n_in], maps)
+                         if v.type == out.type and m == maps[slot] and _lives_from_or_to(view_root(v), op, 1)), None)
+            if over is not None:
+                alloc = op_of(out.owner)
+                out.replace_all_uses_with(over)
+                alloc.erase()
+
+
+def _lives_from_or_to(buffer, op, end):
+    """`buffer` is one allocated in `op`'s block that `op` is the first (`end` 0) or the last (1) to touch."""
+    if name_of(producer(buffer)) != "memref.alloc" or op_of(buffer.owner).block != op.block:
+        return False
+    life = get_life(buffer)
+    return life is not None and life[end] == op
 
 
 def _place_allocs_at_block_begin(module):

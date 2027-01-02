@@ -34,6 +34,7 @@ _PIPELINE = ("builtin.module("
              "convert-vector-to-scf{full-unroll=true},"
              "func.func(lower-affine),"
              "func.func(lower-vector-multi-reduction),"
+             "arith-expand,"
              "convert-scf-to-emitc,"
              "convert-arith-to-emitc,"
              "convert-func-to-emitc)")

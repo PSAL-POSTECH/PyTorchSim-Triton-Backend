@@ -142,6 +142,55 @@ def bufferize_keeps_what_the_input_views_when_that_is_read_afterwards():
     assert later.operands[0] != g.operands[1]
 
 
+@_case
+def an_empty_tensor_two_ops_write_is_made_for_each():
+    m = ir.Module.parse(HEAD + _generic("%a", ["%x"]) + _generic("%b", ["%a", "%y"]) + f"  return %b : {T}\n}}\n")
+    bufferize._rewrite_empties_per_write(next(o for o in walk(m.operation) if o.name == "func.func"))
+    assert m.operation.verify()
+    a, b = [o for o in walk(m.operation) if o.name == "linalg.generic"]
+    assert a.operands[1] != b.operands[2]
+
+
+@_case
+def an_op_that_folds_too_writes_over_the_buffer_it_is_the_last_to_read():
+    M = "memref<4x4xf32, 1>"
+    for second, after, same in ((ID, "", True), (TURNED, "", False),
+                                (ID, "%k = memref.load %a[%c0, %c0] : " + M, False)):
+        m = ir.Module.parse(f"""func.func @f(%x: f32, %s: memref<4xf32, 1>) {{
+  %c0 = arith.constant 0 : index
+  %a = memref.alloc() : {M}
+  %b = memref.alloc() : {M}
+  linalg.fill ins(%x : f32) outs(%a : {M})
+  linalg.generic {{indexing_maps = [{ID}, {second}, affine_map<(d0, d1) -> (d0)>],
+      iterator_types = ["parallel", "reduction"]}} ins(%a : {M}) outs(%b, %s : {M}, memref<4xf32, 1>) {{
+  ^bb0(%i: f32, %o: f32, %t: f32):
+    %v = arith.mulf %i, %i : f32
+    %u = arith.addf %v, %t : f32
+    linalg.yield %v, %u : f32, f32
+  }}
+  {after}
+  %r = memref.load %b[%c0, %c0] : {M}
+  return
+}}""")
+        bufferize._write_over_last_reads(next(o for o in walk(m.operation) if o.name == "func.func"))
+        assert m.operation.verify()
+        g = next(o for o in walk(m.operation) if o.name == "linalg.generic")
+        assert (g.operands[0] == g.operands[1]) == same, (second, after)
+
+
+@_case
+def a_column_of_a_wider_tile_is_not_taken():
+    """Breaks if what is made of one of two columns is written in steps over it, where a matmul could not take it."""
+    for sizes, offsets, taken in (("4, 4, 1", "0, 0, 0", False), ("4, 1, 4", "0, 1, 0", True)):
+        wide = "tensor<" + "x".join("2" if n == "1" else n for n in sizes.split(", ")) + "xf32>"
+        head = HEAD.replace("%h: tensor<4x4xf16>", f"%h: {wide}")
+        text = (head + f"  %k = arith.negf %h : {wide}\n"
+                f"  %v = tensor.extract_slice %k[{offsets}] [{sizes}] [1, 1, 1] : {wide} to {T}\n"
+                + _generic("%n", ["%v"], body="%s = arith.negf %a0 : f32") + f"  return %n : {T}\n}}\n")
+        _, (g,) = _run(text)
+        assert (g.operands[1] == g.operands[0]) == taken, sizes
+
+
 CASES = [the_carried_input_is_taken_whatever_its_position,
          an_input_read_after_the_op_is_not_taken,
          an_input_read_only_before_the_op_is_taken_after_one_nothing_else_uses,
@@ -149,7 +198,10 @@ CASES = [the_carried_input_is_taken_whatever_its_position,
          no_input_of_the_type_or_of_the_map_changes_nothing,
          an_init_the_body_reads_and_a_reduction_are_left_alone,
          bufferize_writes_elsewhere_when_the_input_is_also_read_through_another_map,
-         bufferize_keeps_what_the_input_views_when_that_is_read_afterwards]
+         bufferize_keeps_what_the_input_views_when_that_is_read_afterwards,
+         an_empty_tensor_two_ops_write_is_made_for_each,
+         an_op_that_folds_too_writes_over_the_buffer_it_is_the_last_to_read,
+         a_column_of_a_wider_tile_is_not_taken]
 
 
 def main():

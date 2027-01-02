@@ -23,17 +23,18 @@ def get_life(buffer):
     return None if first is None else (first, last)
 
 
-def get_slots(top):
+def get_slots(top, lives_of=None):
     """The scratchpad buffers allocated under `top`, a list for each slot: buffers of one type, each dead before the
     next is first touched. One nothing touches is in any slot of its type. Of buffers with one life the last
-    allocated comes first."""
+    allocated comes first. `lives_of`: {buffer: [(first op, last op)]} of buffers to count with those lives instead."""
     at = {op: k for k, op in enumerate(walk(top))}
     lives, untouched, ends = [], [], {}       # ends: an op -> the place of the last op it holds
     for buffer in [r for op in reversed(ops_that(top, "BOUNDS_SCRATCHPAD")) for r in op.results]:
-        life = get_life(buffer)
-        if life is None:
-            untouched.append(buffer)
-        else:
+        own = (lives_of or {}).get(buffer)
+        for life in [get_life(buffer)] if own is None else own:
+            if life is None:
+                untouched.append(buffer)
+                continue
             first, last = life
             if last not in ends:
                 ends[last] = at[last] + len(walk(last))

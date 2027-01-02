@@ -21,6 +21,7 @@ from ...support.tts_access import (
     get_dram_strides, get_flat_shape, get_gather_ptr_facts, get_mask_window, get_ptr_op, get_steps,
     is_buffer, split_access_operands, build_read_masked_offset)
 from ...contract.scratchpad import argument_symbol, scalar_symbol
+from ...support.carried_reads import read_where_taken
 from ...support.linear_layout import get_bases, spell
 from ...support.liveness import program_ids, values_of
 from ...support.scratchpad_arguments import ArgumentAccessRefused, argument_sizes, scratchpad_arguments, slot_type
@@ -80,6 +81,7 @@ def run(module, arg_numels=None, lanes=None, grid=(), **opts):
             _declare_scalar_copies(module, cx)
             _lower_ptr_to_int(cx, func)
             _drop_dead_ptr_casts(func)
+            read_where_taken(func)
 
     from mlir.passmanager import PassManager
     PassManager.parse(
