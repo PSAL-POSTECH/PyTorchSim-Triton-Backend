@@ -283,7 +283,8 @@ def _lower_one_xlu_move(move, mode, plan, lanes, vlen, cap, queue=None, units=1,
     if mode == XLU_SHUFFLE:
         elt = ir.MemRefType(src.type).element_type
         every_lane = len(move.operands) > 2 or not any(by[3] for _, by, *_ in plan)
-        beside = (find_producer(move), find_consumer(move) if every_lane else None)
+        beside = (find_producer(move) if _pushes_rows_in_turn([by for _, by, *_ in plan]) else None,
+                  find_consumer(move) if every_lane else None)
         widths = [nest.width for nest in beside if nest is not None]
         plan = [((s + k * by[0], lane + k * by[1]), by, d + k, 1, rows, rows)
                 for (s, lane), by, d, n in plan for k, rows in shuffle_tiles(n, by, elt, vlen, widths)]
@@ -831,6 +832,13 @@ def _get_tiles(move, passes, producer, consumer, units):
     return tiles, tiles_per_iteration
 
 
+def _pushes_rows_in_turn(s_steps):
+    """Whether pushes that step by `s_steps` all step alike and take each lane's own rows one behind the other, as the
+    nest that stores them does: only then can that nest be fused in (_find_nests_to_fuse)."""
+    step = s_steps[0]
+    return len(set(s_steps)) == 1 and (step[:2] == (1, 0) if isinstance(step, tuple) else step == 1)
+
+
 def _find_nests_to_fuse(move, passes, lanes, units, ahead):
     """(Producer of `move`'s source, Consumer of its destination) to fuse, or None each: the passes have one shape, a
     tile pushes whole stores of the one and pops whole loads of the other in the order they run, can_fuse allows the
@@ -839,8 +847,7 @@ def _find_nests_to_fuse(move, passes, lanes, units, ahead):
         return None, None
     _, s_step, _, d_step, rows, wide = passes[0]
     producer, consumer = find_producer(move), find_consumer(move)
-    run_on = s_step[:2] == (1, 0) if isinstance(s_step, tuple) else s_step == 1
-    if producer is not None and (not run_on or any(
+    if producer is not None and (not _pushes_rows_in_turn([p[1] for p in passes]) or any(
             producer.counters(_row_of(p[0]) + bank_offset(move.operands[0]), rows) is None for p in passes)):
         producer = None
     if consumer is not None:
