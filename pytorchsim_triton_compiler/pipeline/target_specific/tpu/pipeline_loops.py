@@ -1,14 +1,18 @@
 """pytorchsim-pipeline-loops: software pipelining of the loops that load tiles, wait and compute on them. A trip's loads
 start `level` - 1 trips ahead (XLA's window buffering level) into a rotating buffer: `level` of each tile, carried by
-the loop, each trip handing them on moved up by one. A loop that holds one other loop is one run of trips."""
+the loop, each trip handing them on moved up by one. A loop that holds one other loop is one run of trips. `level` is
+the num_stages the kernel states (get_num_stages): the copies of each tile, as an input's buffer_count in Pallas, over
+the trips of the inner loop where two are one run; a kernel they do not fit is refused (_refuse_overfull). Where none is
+stated it is XLA's for the loops XLA writes itself (_get_level), lowered to what fits."""
 import math
 
 from ....dialect import pytorchsim
 from ....support.bank_layout import in_scratchpad, lanes_of_shape, need_per_lane
 from ....support.carried_buffers import get_reaching_values
 from ....support.ir_utils import (
-    clone_ops, const_int, elem_bytes, funcs, int_array, is_get_global, is_memref, loop_bounds, op_of, producer,
-    trip_count, walk)
+    clone_ops, const_int, elem_bytes, funcs, get_num_stages, int_array, is_get_global, is_memref, loop_bounds, op_of,
+    producer, trip_count, walk)
+from ....support.matmul import KEPT_APART
 from ....support.scratchpad_lives import get_life, get_slots
 from ...target_independent.mark_runtime_attributes import RECORD_ID
 from .lower_reduction import REDUCE_OUTPUT_BYTES
@@ -19,18 +23,26 @@ ALLOC = "memref.alloc"
 
 
 def run(module, *, subtarget, **_):
-    """A nest is tried first; where it is not one run of trips, its inner loop is taken alone."""
+    """A nest is tried first; where it is not one run of trips, its inner loop is taken alone. A loop that states its
+    num_stages and loads tiles but is left as it is says so (KEPT_APART)."""
+    from mlir.ir import StringAttr
     for func in funcs(module):
         loops, taken = walk(func.operation, "scf.for"), set()
         for i, loop in enumerate(loops):
-            if i in taken or len(loop.results) or (trip_count(loop) or 0) < 2:
+            if i in taken:
                 continue
+            trips, stages, done = trip_count(loop) or 0, get_num_stages(loop) or 1, False
             held = [o for o in walk(loop) if o != loop and o.name in ("scf.for", "scf.while")]
-            if not held:
-                _pipeline_loop(func.operation, loop, subtarget)
-            elif len(held) == 1 and held[0].name == "scf.for" and held[0].parent == loop:
-                if _pipeline_nest(func.operation, loop, held[0], subtarget):
+            if not len(loop.results) and not held and (trips > 1 or trips and stages > 1):
+                done = _pipeline_loop(func.operation, loop, subtarget)
+            elif (not len(loop.results) and trips > 1 and len(held) == 1 and held[0].name == "scf.for"
+                  and held[0].parent == loop):
+                done = _pipeline_nest(func.operation, loop, held[0], subtarget)
+                if done:
                     taken.add(i + 1)
+            if not done and stages > 1 and any(_is_load(o) for o in _body(loop)):
+                why = f"num_stages={stages}: no load of the loop starts trips ahead"
+                loop.attributes[KEPT_APART] = StringAttr.get(why)
     return module
 
 
@@ -369,7 +381,7 @@ def _get_last_starts(loop, after, tiles):
 def _pipeline_loop(func, loop, subtarget):
     """`loop` with its trips' loads started level - 1 trips ahead. Where the trips taken out of it (lower-dot's first,
     fuse-elementwise-ops' last) use its tiles, they are of its run: its first loads start with the first one's, and the
-    last one's with its last trips."""
+    last one's with its last trips. False, nothing changed, where no load may or need start ahead."""
     from mlir.ir import InsertionPoint
     body, (start, _, step), trips = _body(loop), loop_bounds(loop), trip_count(loop)
     loads = _get_early_loads(body, step)
@@ -377,7 +389,7 @@ def _pipeline_loop(func, loop, subtarget):
     waits = _get_store_waits(body, tiles)
     starts = _get_backward_slice(body, [*waits, *loads], tiles)
     if not loads or starts is None:
-        return
+        return False
     around = [o.operation for o in loop.block.operations]
     before, after = around[:around.index(loop)], around[around.index(loop) + 1:]
     first, shared = _get_first_wait(before, tiles)
@@ -390,11 +402,14 @@ def _pipeline_loop(func, loop, subtarget):
         moved = _get_backward_slice(passed + starts, starts, tiles)
         if None not in touched and moved is not None and not any(reads & w for _, w in touched):
             start_op, early = first, moved
-    level = min(_get_level(trips, _estimate_vmem(loop, tiles), subtarget), trips)
-    while level > 1 and not _has_room(func, subtarget, dict.fromkeys(tiles, level), start_op, loop, keep):
+    stages = get_num_stages(loop)
+    level = (min(stages, trips + (not keep)) if stages else      # the trips taken out are of the run
+             min(_get_level(trips, _estimate_vmem(loop, tiles), subtarget), trips))
+    while not stages and level > 1 and not _has_room(
+            func, subtarget, dict.fromkeys(tiles, level), start_op, loop, keep):
         level -= 1
     if level < 2:
-        return
+        return False
     _name_semaphores(body, loads)
     allocs = [op_of(t.owner) for t in tiles]
     rest = [o for o in body if o not in loads and o not in waits and o not in allocs]
@@ -410,8 +425,9 @@ def _pipeline_loop(func, loop, subtarget):
     now, *args = new.body.arguments
     ip, sets = InsertionPoint(new.body), buffers.get_sets(args)
     then = _build_offset(ip, now, ahead * step)
-    where = _build_if(ip, "slt", then, end)
-    clone_ops(starts, {**buffers.build_views(sets[ahead], where), iv: then}, where)
+    if ahead < trips:       # else the first loads are all the loop's
+        where = _build_if(ip, "slt", then, end)
+        clone_ops(starts, {**buffers.build_views(sets[ahead], where), iv: then}, where)
     if last:
         clone_ops(last, {}, _build_if(ip, "eq", then, end))
     _build_block(rest, {**buffers.build_views(sets[0], ip), iv: now}, ip)
@@ -420,6 +436,7 @@ def _pipeline_loop(func, loop, subtarget):
         if _is_load(o):
             o.erase()
     loop.erase()
+    return True
 
 
 def _get_row_values(before, later):
@@ -437,8 +454,8 @@ def _pipeline_nest(func, outer, inner, subtarget):
     window r * cols + k: the loads of a window start level - 1 windows ahead, whichever outer trip they are of; a tile
     loaded beside `inner` is loaded with the outer trip's first window. False, nothing changed, where it is none."""
     from mlir.ir import InsertionPoint
-    rows, cols = trip_count(outer), trip_count(inner)
-    if not cols or len(inner.results):
+    rows, cols, stages = trip_count(outer), trip_count(inner), get_num_stages(inner)
+    if not cols or len(inner.results) or get_num_stages(outer) not in (None, stages):
         return False
     body, window = _body(outer), _body(inner)
     before, after = body[:body.index(inner)], body[body.index(inner) + 1:]
@@ -457,11 +474,12 @@ def _pipeline_nest(func, outer, inner, subtarget):
             or any(o.block == outer.regions[0].blocks[0] and o not in first_waits
                    for t in tiles for o in (op_of(u.owner) for u in t.uses))):
         return False
-    level = min(_get_level(rows * cols, _estimate_vmem(outer, tiles + row_tiles), subtarget), rows * cols)
+    level = min(stages or _get_level(rows * cols, _estimate_vmem(outer, tiles + row_tiles), subtarget), rows * cols)
     while level > 1:
-        held = 1 + (cols + level - 2) // cols if per_row else 0       # outer trips whose own tiles are in flight
+        # outer trips whose own tiles are in flight
+        held = min(rows, 1 + (cols + level - 2) // cols) if per_row else 0
         sets = {**dict.fromkeys(tiles, level), **dict.fromkeys(row_tiles, held)}
-        if _has_room(func, subtarget, sets, outer, outer, True):
+        if stages or _has_room(func, subtarget, sets, outer, outer, True):
             break
         level -= 1
     else:

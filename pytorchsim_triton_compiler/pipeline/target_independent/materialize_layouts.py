@@ -1597,6 +1597,8 @@ def _delinearize_for(op):
     forms = [_get_form(v.type) if isinstance(v.type, RankedTensorType) else None for v in inits]
     new_inits = [v if f is None else _build_delinearized(v, f) for v, f in zip(inits, forms)]
     loop = scf.ForOp(lb, ub, step, new_inits)
+    for k in range(len(op.attributes)):         # the kernel's num_stages among them
+        loop.attributes[op.attributes[k].name] = op.attributes[k].attr
     old = op.regions[0].blocks[0]
     ops = list(old.operations)
     with InsertionPoint(loop.body):

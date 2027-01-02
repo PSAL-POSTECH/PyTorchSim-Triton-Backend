@@ -243,7 +243,7 @@ def _peel_first_trips(module):
     operands' data reaches is known (_live_tiles). The trips after stay a loop. Each buffer allocated under the
     loop stays one: its alloc goes ahead of them all."""
     from mlir.dialects import arith
-    from ....support.ir_utils import loop_bounds, trip_count, walk
+    from ....support.ir_utils import get_num_stages, loop_bounds, trip_count, walk
     loops = [o for o in walk(module.operation, "scf.for")
              if any(_carries(x.operation) for x in o.regions[0].blocks[0].operations)]
     for loop in reversed(loops):
@@ -256,7 +256,7 @@ def _peel_first_trips(module):
         _clone_trip(loop, lb, ir.InsertionPoint(loop))
         for dot in [x.operation for x in loop.regions[0].blocks[0].operations if _carries(x.operation)]:
             dot.attributes[mm.CARRIED] = ir.UnitAttr.get()
-        if trips == 2:
+        if trips == 2 and (get_num_stages(loop) or 1) == 1:     # else its loads may start beside the first's
             _clone_trip(loop, lb + step, ir.InsertionPoint(loop))
             loop.erase()
             continue

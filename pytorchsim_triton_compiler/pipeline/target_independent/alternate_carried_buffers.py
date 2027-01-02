@@ -7,7 +7,8 @@ from ...dialect.pytorchsim import TransferOp, is_load, is_loop, loop_like, view_
 from ...support.bank_layout import (
     allocate_in, bytes_per_lane, fits_unshared, is_a_scratchpad_alloc, is_a_scratchpad_buffer)
 from ...support.ir_utils import (
-    const_int, funcs, indexing_maps, is_get_global, is_memref, next_op, op_of, operand_segments, trip_count, walk, within)
+    const_int, funcs, get_num_stages, indexing_maps, is_get_global, is_memref, next_op, op_of, operand_segments,
+    trip_count, walk, within)
 from ...support.passes import pass_name
 from .bufferize import FOR_ARGS, FOR_INITS
 
@@ -53,13 +54,15 @@ def _get_rings(loop, copies):
     one before it, end the body and need not be: nothing touches a buffer
     behind the copy that reads it but the one that writes it, so the next trip may as well find every tile a place further
     round. None where no buffer made is loaded (a body held more than once pays for a load, which then runs beside the work on
-    the tile before it), the loop holds another or carries a buffer, its step is no constant or its trips are fewer than two,
+    the tile before it), the loop holds another or carries a buffer, its step is no constant, its trips are fewer than two,
+    the kernel states that more than one is in flight (get_num_stages),
     an iter_arg counts through a cast (_get_counters), or it gathers, which the TOG can state under no branch in a loop
     (mark_runtime_attributes snapshot_of)."""
     ops = [o.operation for o in loop.regions[0].blocks[0].operations][:-1]
     step, trips = const_int(loop.operands[2]), trip_count(loop)
     if (step is None or step <= 0 or trips is not None and trips < 2
             or any(is_memref(v) for v in loop.results) or any(is_loop(o) for o in walk(loop))
+            or (get_num_stages(loop) or 1) > 1
             or None in _get_counters(loop).values()):
         return [], []
     ends = []       # the last copy first
