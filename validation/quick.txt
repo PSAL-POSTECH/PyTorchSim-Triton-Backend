@@ -38,6 +38,7 @@ gemm gemm_1x4096x4096_bf16 mla
 gemm gemm_128x768x768_bf16 mla
 gemm gemm_512x2048x2048_bf16 mla
 gemm gemm_1024x4096x4096_bf16 mla
+layer layer_layer_decode_1x128_bf16 rpa
 layer layer_op_router_post_512x0_bf16 rpa
 llama31_70b llama31_70b_op_k_proj_1024x0_bf16 rpa
 llama31_70b llama31_70b_op_o_proj_1024x0_bf16 rpa_4096
