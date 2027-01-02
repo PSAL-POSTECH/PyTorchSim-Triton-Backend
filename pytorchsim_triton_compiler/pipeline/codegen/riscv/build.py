@@ -250,12 +250,12 @@ def build_elf(ctx, stage, tag, lowered, ll, obj, wrap_c, elf, single_program=Fal
 
 
 def _argument_section(ctx, obj, t):
-    """The link's option that puts the scratchpad arguments' slots behind the tiles of `obj`, on a vector register's
-    boundary, where every slot starts; none for a kernel without one."""
+    """The link's option that puts the scratchpad arguments' slots behind the tiles of `obj`, at a multiple of the
+    slot_align, where every slot starts; none for a kernel without one."""
     from . import reserve_scratchpad
     if not any(a.memory == SCRATCHPAD for a in getattr(ctx.spec, "args", ())):
         return []
-    align, size = t.vlen_bits // 8, lane_moves.section_size(obj, reserve_scratchpad.SCRATCHPAD_SECTION)
+    align, size = t.slot_align, lane_moves.section_size(obj, reserve_scratchpad.SCRATCHPAD_SECTION)
     return [f"-Wl,--section-start={reserve_scratchpad.ARGUMENT_SECTION}=0x{t.spad_vaddr + -(-size // align) * align:x}"]
 
 

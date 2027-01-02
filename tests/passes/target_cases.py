@@ -26,6 +26,17 @@ def every_accelerator_a_target_lists_runs_that_target():
         assert type(target(_machine(accel, accel))) is tpu.TpuTarget, accel
 
 
+def a_slot_starts_where_a_line_of_the_vector_units_memory_does():
+    """Breaks if a scratchpad buffer may start inside a line, each register it holds then in two of them, or if a machine
+    that states no line has its slots start at anything but a register's boundary."""
+    import copy
+    from pytorchsim_triton_compiler.contract import machine
+    t = copy.copy(machine.subtarget())
+    assert t.slot_align % t.gem5["vpu_cache_line_bytes"] == 0 and t.slot_align % (t.vlen_bits // 8) == 0, t.slot_align
+    t.gem5 = {}
+    assert t.slot_align == t.vlen_bits // 8, t.slot_align
+
+
 # A target that writes only the passes data movement, bank view and layout conversions need, borrowed from the
 # tpu target; the case kernel run through the suite's driver (QEMU and the torch compare).
 _MINIMAL = r"""
@@ -151,7 +162,8 @@ def a_target_s_lane_reduces_are_stated_once_and_the_anchor_reads_them_by_its_dia
     assert "ANCHORED" not in said and "is no registered target's dialect" in said, said[-1500:]
 
 
-CASES = [a_target_s_dialect_is_registered_from_its_own_directory,
+CASES = [a_slot_starts_where_a_line_of_the_vector_units_memory_does,
+         a_target_s_dialect_is_registered_from_its_own_directory,
          a_target_s_lane_reduces_are_stated_once_and_the_anchor_reads_them_by_its_dialect,
          every_accelerator_a_target_lists_runs_that_target,
          a_target_that_writes_only_the_data_movement_passes_runs_a_kernel_that_needs_no_unit,

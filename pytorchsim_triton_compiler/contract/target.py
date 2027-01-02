@@ -108,6 +108,12 @@ class Subtarget:
         return next(zvl_bits(e) for e in self.isa if zvl_bits(e) is not None)
 
     @property
+    def slot_align(self):
+        """The bytes a buffer of a lane's scratchpad starts at a multiple of: a vector register's, or the line's that the
+        vector unit reads at once where that is longer (gem5.vpu_cache_line_bytes), so that no register lies in two."""
+        return max(self.vlen_bits // 8, self.gem5.get("vpu_cache_line_bytes", 0))
+
+    @property
     def spad_budget(self):
         """The bytes of a lane's scratchpad one kernel may claim: the scratchpad over the copies of
         each buffer the compiler keeps (vpu_spad_buffers, 2 when unsaid: one loading while the

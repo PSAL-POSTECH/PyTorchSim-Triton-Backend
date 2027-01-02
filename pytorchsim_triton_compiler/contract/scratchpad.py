@@ -215,9 +215,9 @@ def row_major_strides(sizes):
 
 
 def argument_lane_bytes(subtarget, sizes, strides, elem_bytes, assigned=False):
-    """A lane's bytes of a tensor the scratchpad holds between kernels: its scratchpad_layout's slot, on a vector
-    register's boundary as every slot is."""
-    align = subtarget.vlen_bits // 8
+    """A lane's bytes of a tensor the scratchpad holds between kernels: its scratchpad_layout's slot, as far as where the
+    next one starts (slot_align)."""
+    align = subtarget.slot_align
     held = scratchpad_layout(sizes, strides, subtarget.vector_lanes, assigned).rows_per_lane * elem_bytes
     return -(-held // align) * align
 

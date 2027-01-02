@@ -239,14 +239,14 @@ def fits_unshared(func, subtarget, added=0):
 
 def bytes_per_lane(ty):
     """The bytes of a lane a scratchpad buffer of type `ty` takes, as reserve_scratchpad.py reserves them: an axis 0 of
-    more rows than the machine has lanes goes round them, and every buffer starts on a vector register's boundary."""
+    more rows than the machine has lanes goes round them, and every buffer starts at a multiple of the slot_align."""
     from mlir.ir import MemRefType
     from ..contract import machine
     ty = MemRefType(ty)
     shape = list(ty.shape)
     held = need_per_lane(math.prod(shape), lanes_of_shape(shape), machine.VECTORLANE_SIZE) * elem_bytes(ty.element_type)
-    register = machine.VLEN_BITS // 8
-    return -(-held // register) * register
+    align = machine.subtarget().slot_align
+    return -(-held // align) * align
 
 
 def lanes_of_shape(shape):
