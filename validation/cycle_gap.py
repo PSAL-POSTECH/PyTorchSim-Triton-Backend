@@ -39,7 +39,8 @@ SCOPES = {"kernel": "the kernels alone, transfers included",
 SUITE_SCOPE = {"gemm": ("kernel", "latency less the launch's lead-in"), "vector": ("kernel", "latency less the launch's lead-in"),
                "attention": ("module", "latency"), "layer": ("module", "latency"), "qwen3_8b": ("module", "latency"),
                "resnet50": ("module", "latency"), "quant": ("module", "latency"),
-               "moe": ("kernel", "latency"), "llama31_70b": ("module", "latency")}
+               "moe": ("kernel", "latency"), "llama31_70b": ("module", "latency"),
+               "llama4_maverick": ("module", "latency")}
 LOCATION = re.compile(r' loc\((?:"[^"]*"|[^()"]|\([^()]*\))*\)')
 #: key -> (what it is, whether a submission needs it)
 FIELDS = collections.OrderedDict([

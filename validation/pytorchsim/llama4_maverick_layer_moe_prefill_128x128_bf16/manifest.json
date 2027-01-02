@@ -1,0 +1,136 @@
+{
+ "workload": "llama4_maverick_layer_moe_prefill_128x128_bf16",
+ "suite": "llama4_maverick",
+ "section": "layer",
+ "name": "moe_prefill",
+ "T": 128,
+ "S": 128,
+ "dtype": "bf16",
+ "launches": [
+  {
+   "kernel": "triton_unk_fused__to_copy_0",
+   "dir": "00_triton_unk_fused__to_copy_0"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_mean_pow_1",
+   "dir": "01_triton_unk_fused__to_copy_mean_pow_1"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_add_mean_pow_rsqrt_2",
+   "dir": "02_triton_unk_fused__to_copy_add_mean_pow_rsqrt_2"
+  },
+  {
+   "kernel": "triton_tem_fused_mm_mul_3",
+   "dir": "03_triton_tem_fused_mm_mul_3"
+  },
+  {
+   "kernel": "triton_tem_fused_mm_mul_4",
+   "dir": "04_triton_tem_fused_mm_mul_4"
+  },
+  {
+   "kernel": "triton_unk_fused_select_view_5",
+   "dir": "05_triton_unk_fused_select_view_5"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_add_cos_mul_select_sin_sub_unsqueeze_6",
+   "dir": "06_triton_unk_fused__to_copy_add_cos_mul_select_sin_sub_unsqueeze_6"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_add_cos_mul_select_sin_sub_unsqueeze_7",
+   "dir": "07_triton_unk_fused__to_copy_add_cos_mul_select_sin_sub_unsqueeze_7"
+  },
+  {
+   "kernel": "triton_unk_fused_8",
+   "dir": "08_triton_unk_fused_8"
+  },
+  {
+   "kernel": "triton_unk_fused_cat_permute_rpa_prefill_view_9",
+   "dir": "09_triton_unk_fused_cat_permute_rpa_prefill_view_9"
+  },
+  {
+   "kernel": "triton_tem_fused_mm_mul_10",
+   "dir": "10_triton_tem_fused_mm_mul_10"
+  },
+  {
+   "kernel": "triton_unk_fused_select_view_11",
+   "dir": "11_triton_unk_fused_select_view_11"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_add_cos_mul_select_sin_sub_unsqueeze_12",
+   "dir": "12_triton_unk_fused__to_copy_add_cos_mul_select_sin_sub_unsqueeze_12"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_add_cos_mul_select_sin_sub_unsqueeze_13",
+   "dir": "13_triton_unk_fused__to_copy_add_cos_mul_select_sin_sub_unsqueeze_13"
+  },
+  {
+   "kernel": "triton_unk_fused_14",
+   "dir": "14_triton_unk_fused_14"
+  },
+  {
+   "kernel": "_rpa_prefill_kernel",
+   "dir": "15__rpa_prefill_kernel"
+  },
+  {
+   "kernel": "triton_tem_fused__to_copy_add_mean_mm_permute_pow_view_15",
+   "dir": "16_triton_tem_fused__to_copy_add_mean_mm_permute_pow_view_15"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_add_mean_pow_rsqrt_16",
+   "dir": "17_triton_unk_fused__to_copy_add_mean_pow_rsqrt_16"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_add_mean_mul_pow_rsqrt_17",
+   "dir": "18_triton_unk_fused__to_copy_add_mean_mul_pow_rsqrt_17"
+  },
+  {
+   "kernel": "triton_tem_fused_mm_topk_18",
+   "dir": "19_triton_tem_fused_mm_topk_18"
+  },
+  {
+   "kernel": "_sort_words_kernel",
+   "dir": "20__sort_words_kernel"
+  },
+  {
+   "kernel": "triton_unk_fused_sigmoid_topk_19",
+   "dir": "21_triton_unk_fused_sigmoid_topk_19"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_topk_20",
+   "dir": "22_triton_unk_fused__to_copy_topk_20"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_arange_eq_mul_sigmoid_slice_sum_topk_unsqueeze_21",
+   "dir": "23_triton_unk_fused__to_copy_arange_eq_mul_sigmoid_slice_sum_topk_unsqueeze_21"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_arange_eq_mul_permute_sigmoid_slice_sum_topk_unsqueeze_22",
+   "dir": "24_triton_unk_fused__to_copy_arange_eq_mul_permute_sigmoid_slice_sum_topk_unsqueeze_22"
+  },
+  {
+   "kernel": "triton_tem_fused_mm_silu_23",
+   "dir": "25_triton_tem_fused_mm_silu_23"
+  },
+  {
+   "kernel": "triton_tem_fused_mm_mul_24",
+   "dir": "26_triton_tem_fused_mm_mul_24"
+  },
+  {
+   "kernel": "triton_tem_fused_bmm_mul_unsqueeze_25",
+   "dir": "27_triton_tem_fused_bmm_mul_unsqueeze_25"
+  },
+  {
+   "kernel": "triton_tem_fused_bmm_mul_unsqueeze_26",
+   "dir": "28_triton_tem_fused_bmm_mul_unsqueeze_26"
+  },
+  {
+   "kernel": "triton_tem_fused_bmm_mul_silu_sum_27",
+   "dir": "29_triton_tem_fused_bmm_mul_silu_sum_27"
+  },
+  {
+   "kernel": "triton_tem_fused_add_mul_28",
+   "dir": "30_triton_tem_fused_add_mul_28"
+  }
+ ],
+ "externs": []
+}

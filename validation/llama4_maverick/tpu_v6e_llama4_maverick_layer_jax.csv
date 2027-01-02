@@ -1,0 +1,13 @@
+device,framework,op,run_id,dtype_in,section,name,T,S,latency_ns,steps,archive_repo,archive_commit
+v6e,jax,llama4_maverick_layer,v6e/layer/llama4_maverick_layer/2027-01-02_jax_vllm,bf16,layer,dense_decode,16,1024,70964,39,https://github.com/PSAL-POSTECH/tpu-perf-archive,95d9fcb
+v6e,jax,llama4_maverick_layer,v6e/layer/llama4_maverick_layer/2027-01-02_jax_vllm,bf16,layer,dense_prefill,128,128,77344,39,https://github.com/PSAL-POSTECH/tpu-perf-archive,95d9fcb
+v6e,jax,llama4_maverick_layer,v6e/layer/llama4_maverick_layer/2027-01-02_jax_vllm,bf16,layer,dense_prefill,512,512,113363,39,https://github.com/PSAL-POSTECH/tpu-perf-archive,95d9fcb
+v6e,jax,llama4_maverick_layer,v6e/layer/llama4_maverick_layer/2027-01-02_jax_vllm,bf16,layer,dense_prefill,1024,1024,197448,39,https://github.com/PSAL-POSTECH/tpu-perf-archive,95d9fcb
+v6e,jax,llama4_maverick_layer,v6e/layer/llama4_maverick_layer/2027-01-02_jax_vllm,bf16,layer,moe_decode,16,1024,2615726,39,https://github.com/PSAL-POSTECH/tpu-perf-archive,95d9fcb
+v6e,jax,llama4_maverick_layer,v6e/layer/llama4_maverick_layer/2027-01-02_jax_vllm,bf16,layer,moe_prefill,128,128,2667788,39,https://github.com/PSAL-POSTECH/tpu-perf-archive,95d9fcb
+v6e,jax,llama4_maverick_layer,v6e/layer/llama4_maverick_layer/2027-01-02_jax_vllm,bf16,layer,moe_prefill,512,512,3550385,39,https://github.com/PSAL-POSTECH/tpu-perf-archive,95d9fcb
+v6e,jax,llama4_maverick_layer,v6e/layer/llama4_maverick_layer/2027-01-02_jax_vllm,bf16,layer,moe_prefill,1024,1024,5882032,39,https://github.com/PSAL-POSTECH/tpu-perf-archive,95d9fcb
+v6e,jax,llama4_maverick_layer,v6e/layer/llama4_maverick_layer/2027-01-02_jax_vllm,bf16,layer,nope_decode,16,1024,2614201,39,https://github.com/PSAL-POSTECH/tpu-perf-archive,95d9fcb
+v6e,jax,llama4_maverick_layer,v6e/layer/llama4_maverick_layer/2027-01-02_jax_vllm,bf16,layer,nope_prefill,128,128,2664396,39,https://github.com/PSAL-POSTECH/tpu-perf-archive,95d9fcb
+v6e,jax,llama4_maverick_layer,v6e/layer/llama4_maverick_layer/2027-01-02_jax_vllm,bf16,layer,nope_prefill,512,512,3522115,39,https://github.com/PSAL-POSTECH/tpu-perf-archive,95d9fcb
+v6e,jax,llama4_maverick_layer,v6e/layer/llama4_maverick_layer/2027-01-02_jax_vllm,bf16,layer,nope_prefill,1024,1024,5869631,39,https://github.com/PSAL-POSTECH/tpu-perf-archive,95d9fcb

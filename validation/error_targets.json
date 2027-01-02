@@ -46,6 +46,11 @@
     {"name": "Llama-3.1-70B layer prefill without its weight copies", "suite": "llama31_70b", "match": {"section": ["layer"], "name": ["prefill"]}, "exclude": true,
      "why": "the measured step copies the weights of q, k and v to another layout, 271 to 289 us; these workloads do not"},
     {"name": "Llama-3.1-70B layer decode", "suite": "llama31_70b", "match": {"section": ["layer"], "name": ["decode"]}},
-    {"name": "Llama-3.1-70B layer op", "suite": "llama31_70b", "match": {"section": ["op"]}}
+    {"name": "Llama-3.1-70B layer op", "suite": "llama31_70b", "match": {"section": ["op"]}},
+    {"name": "Llama 4 Maverick dense layer, 512 and 1024 tokens", "suite": "llama4_maverick", "match": {"name": ["dense_prefill"], "T": ["512", "1024"]}},
+    {"name": "Llama 4 Maverick dense layer, decode and 128 tokens", "suite": "llama4_maverick", "match": {"name": ["dense_prefill", "dense_decode"]}, "exclude": true,
+     "why": "PyTorchSim reads weights into the scratchpad ahead of their kernels, and a bundle has no kernel for these copies: a third of these steps or more is missing"},
+    {"name": "Llama 4 Maverick expert layer prefill", "suite": "llama4_maverick", "match": {"name": ["moe_prefill", "nope_prefill"]}},
+    {"name": "Llama 4 Maverick expert layer decode", "suite": "llama4_maverick", "match": {"name": ["moe_decode", "nope_decode"]}}
   ]
 }

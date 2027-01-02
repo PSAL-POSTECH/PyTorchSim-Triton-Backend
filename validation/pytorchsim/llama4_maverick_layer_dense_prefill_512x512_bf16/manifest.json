@@ -1,0 +1,112 @@
+{
+ "workload": "llama4_maverick_layer_dense_prefill_512x512_bf16",
+ "suite": "llama4_maverick",
+ "section": "layer",
+ "name": "dense_prefill",
+ "T": 512,
+ "S": 512,
+ "dtype": "bf16",
+ "launches": [
+  {
+   "kernel": "triton_unk_fused__to_copy_0",
+   "dir": "00_triton_unk_fused__to_copy_0"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_mean_pow_1",
+   "dir": "01_triton_unk_fused__to_copy_mean_pow_1"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_add_mean_pow_rsqrt_2",
+   "dir": "02_triton_unk_fused__to_copy_add_mean_pow_rsqrt_2"
+  },
+  {
+   "kernel": "triton_tem_fused_mm_mul_3",
+   "dir": "03_triton_tem_fused_mm_mul_3"
+  },
+  {
+   "kernel": "triton_tem_fused_mm_mul_4",
+   "dir": "04_triton_tem_fused_mm_mul_4"
+  },
+  {
+   "kernel": "triton_unk_fused_view_5",
+   "dir": "05_triton_unk_fused_view_5"
+  },
+  {
+   "kernel": "triton_unk_fused_select_6",
+   "dir": "06_triton_unk_fused_select_6"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_add_cos_mul_select_sin_sub_unsqueeze_7",
+   "dir": "07_triton_unk_fused__to_copy_add_cos_mul_select_sin_sub_unsqueeze_7"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_add_cos_mul_select_sin_sub_unsqueeze_8",
+   "dir": "08_triton_unk_fused__to_copy_add_cos_mul_select_sin_sub_unsqueeze_8"
+  },
+  {
+   "kernel": "triton_unk_fused_9",
+   "dir": "09_triton_unk_fused_9"
+  },
+  {
+   "kernel": "triton_unk_fused_10",
+   "dir": "10_triton_unk_fused_10"
+  },
+  {
+   "kernel": "triton_unk_fused_cat_rpa_prefill_view_11",
+   "dir": "11_triton_unk_fused_cat_rpa_prefill_view_11"
+  },
+  {
+   "kernel": "triton_tem_fused_mm_mul_12",
+   "dir": "12_triton_tem_fused_mm_mul_12"
+  },
+  {
+   "kernel": "triton_unk_fused_view_13",
+   "dir": "13_triton_unk_fused_view_13"
+  },
+  {
+   "kernel": "triton_unk_fused_select_14",
+   "dir": "14_triton_unk_fused_select_14"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_add_cos_mul_select_sin_sub_unsqueeze_15",
+   "dir": "15_triton_unk_fused__to_copy_add_cos_mul_select_sin_sub_unsqueeze_15"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_add_cos_mul_select_sin_sub_unsqueeze_16",
+   "dir": "16_triton_unk_fused__to_copy_add_cos_mul_select_sin_sub_unsqueeze_16"
+  },
+  {
+   "kernel": "triton_unk_fused_17",
+   "dir": "17_triton_unk_fused_17"
+  },
+  {
+   "kernel": "triton_unk_fused_permute_18",
+   "dir": "18_triton_unk_fused_permute_18"
+  },
+  {
+   "kernel": "_rpa_prefill_kernel",
+   "dir": "19__rpa_prefill_kernel"
+  },
+  {
+   "kernel": "triton_tem_fused__to_copy_add_mean_permute_pow_view_19",
+   "dir": "20_triton_tem_fused__to_copy_add_mean_permute_pow_view_19"
+  },
+  {
+   "kernel": "triton_unk_fused__to_copy_add_mean_pow_rsqrt_20",
+   "dir": "21_triton_unk_fused__to_copy_add_mean_pow_rsqrt_20"
+  },
+  {
+   "kernel": "triton_tem_fused_mm_mul_21",
+   "dir": "22_triton_tem_fused_mm_mul_21"
+  },
+  {
+   "kernel": "triton_tem_fused_mm_mul_21",
+   "dir": "22_triton_tem_fused_mm_mul_21"
+  },
+  {
+   "kernel": "triton_tem_fused_add_mul_silu_22",
+   "dir": "23_triton_tem_fused_add_mul_silu_22"
+  }
+ ],
+ "externs": []
+}

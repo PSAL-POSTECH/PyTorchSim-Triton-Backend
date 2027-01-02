@@ -271,6 +271,25 @@ def llama31_rows(path):
              "steps": f"{len(us)} of {n}"} for (section, name, T, S), us, n in timed]
 
 
+#: What one of 8 tensor-parallel chips computes of Llama 4 Maverick's decoder layers, as vLLM TPU writes them: a run's
+#: steps, and the copy here.
+MAVERICK_RUN = "v6e/layer/llama4_maverick_layer/2027-01-02_jax_vllm"
+MAVERICK = (f"runs/{MAVERICK_RUN}/steps.jsonl", "llama4_maverick/tpu_v6e_llama4_maverick_layer_jax.csv")
+#: The steps of each kind of layer that are workloads: (step, T, S). A decode's T is its bucket of 16.
+MAVERICK_STEPS = [("decode", 16, 1024), ("prefill", 128, 128), ("prefill", 512, 512), ("prefill", 1024, 1024)]
+
+
+def maverick_rows(path):
+    """The llama4_maverick report's rows of the steps at `path`: the median of those that follow a pause of 20 ms."""
+    with open(path) as fh:
+        steps = {p["point"]: p["step_us"] for p in map(json.loads, fh) if p["mode"] == "rest"}
+    timed = [(f"{layer}_{step}", T, S, steps[f"layer:{layer}:{step}:{S}:vllm"])
+             for layer in ("dense", "moe", "nope") for step, T, S in MAVERICK_STEPS]
+    return [{"device": "v6e", "framework": "jax", "op": "llama4_maverick_layer", "run_id": MAVERICK_RUN,
+             "dtype_in": "bf16", "section": "layer", "name": name, "T": T, "S": S,
+             "latency_ns": round(statistics.median(us) * 1000), "steps": len(us)} for name, T, S, us in timed]
+
+
 def copy_archive(archive):
     """Copy each table's compared rows out of the checkout at `archive`, naming its commit."""
     commit = subprocess.check_output(["git", "-C", archive, "rev-parse", "--short=7", "HEAD"], text=True).strip()
@@ -284,7 +303,8 @@ def copy_archive(archive):
                              (RPA3_DECODE, lambda p: rpa3_step_rows(p, "decode")), (RESNET50, resnet50_rows),
                              (RESNET50_ON_CHIP, resnet50_on_chip_rows),
                              (RESNET50_BLOCKS, resnet50_block_rows), (W8A8, w8a8_rows), (MLA, mla_rows),
-                             (SPARSE_MLA, sparse_mla_rows), (GMM, gmm_rows), (LLAMA31, llama31_rows)):
+                             (SPARSE_MLA, sparse_mla_rows), (GMM, gmm_rows), (LLAMA31, llama31_rows),
+                             (MAVERICK, maverick_rows)):
         rows = [dict(r, archive_repo=ARCHIVE_REPO, archive_commit=commit) for r in read(os.path.join(archive, src))]
         write(rows, list(rows[0]), src, commit, dst)
 

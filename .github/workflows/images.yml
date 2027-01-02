@@ -47,7 +47,7 @@ on:
         type: string
         default: tpuv6e
       suites:
-        description: the validation suites to time, space-separated (gemm vector attention layer qwen3_8b resnet50 quant moe llama31_70b, or qwen3_8b_ops for the Qwen3-8B ops alone, or layer_moe_ops for the Qwen3-30B-A3B MoE ops Qwen3-8B does not have); empty is every suite
+        description: the validation suites to time, space-separated (gemm vector attention layer qwen3_8b resnet50 quant moe llama31_70b llama4_maverick, or qwen3_8b_ops for the Qwen3-8B ops alone, or layer_moe_ops for the Qwen3-30B-A3B MoE ops Qwen3-8B does not have); empty is every suite
         type: string
         default: ""
 
@@ -56,7 +56,7 @@ on:
 # that branch's older run too: only its newest commit is sure to have an image and a timing. Adding or removing any
 # other label starts a run that does nothing, in a group of its own, so it cancels nothing either.
 concurrency:
-  group: images-${{ github.event_name == 'pull_request' && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["ci:full","ci:gemm","ci:vector","ci:attention","ci:layer","ci:qwen3_8b","ci:resnet50","ci:quant","ci:moe","ci:llama31_70b","ci:qwen3_8b_ops","ci:layer_moe_ops"]'), github.event.label.name)) && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && github.ref_name || github.run_id }}
+  group: images-${{ github.event_name == 'pull_request' && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["ci:full","ci:gemm","ci:vector","ci:attention","ci:layer","ci:qwen3_8b","ci:resnet50","ci:quant","ci:moe","ci:llama31_70b","ci:llama4_maverick","ci:qwen3_8b_ops","ci:layer_moe_ops"]'), github.event.label.name)) && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && github.ref_name || github.run_id }}
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 env:
@@ -71,14 +71,14 @@ env:
     gemm=3 vector=3 layer=3
     attention:attention_decode=1 attention:attention_prefill=2 attention:attention_mla2=1
     attention:attention_rpa3_bf16=4 attention:attention_rpa3_e4m3=1 attention:attention_sparsemla=1
-    llama31_70b:llama31_70b_layer=3 llama31_70b:llama31_70b_op=1
+    llama31_70b:llama31_70b_layer=3 llama31_70b:llama31_70b_op=1 llama4_maverick=2
 
 # The med self-hosted runner (8 CPUs, 32 GB): `docker build` wants the host's docker, and the images are ~10 GB each.
 jobs:
   # The prebuilt image's tag, and whether each architecture has it. The timing and the kernels run this commit's tree
   # over that image (.github/in_image.py), so a commit that changes nothing of it waits for no build.
   prebuilt:
-    if: ${{ github.event.action != 'closed' && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["ci:full","ci:gemm","ci:vector","ci:attention","ci:layer","ci:qwen3_8b","ci:resnet50","ci:quant","ci:moe","ci:llama31_70b","ci:qwen3_8b_ops","ci:layer_moe_ops"]'), github.event.label.name)) }}
+    if: ${{ github.event.action != 'closed' && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["ci:full","ci:gemm","ci:vector","ci:attention","ci:layer","ci:qwen3_8b","ci:resnet50","ci:quant","ci:moe","ci:llama31_70b","ci:llama4_maverick","ci:qwen3_8b_ops","ci:layer_moe_ops"]'), github.event.label.name)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions: {contents: read, packages: read}
@@ -137,7 +137,7 @@ jobs:
         run: |
           set -euo pipefail
           has() { jq -e --arg l "ci:$1" '(. // []) | index($l)' <<<"$LABELS" >/dev/null; }
-          all=(gemm vector attention layer qwen3_8b resnet50 quant moe llama31_70b); named=("${all[@]}" qwen3_8b_ops layer_moe_ops); sel=()
+          all=(gemm vector attention layer qwen3_8b resnet50 quant moe llama31_70b llama4_maverick); named=("${all[@]}" qwen3_8b_ops layer_moe_ops); sel=()
           for s in ${ASKED:-}; do
             printf '%s\n' "${named[@]}" | grep -qx -- "$s" || { echo "::error::suites: no suite $s (${named[*]})"; exit 1; }
             sel+=("$s")
@@ -256,7 +256,7 @@ jobs:
 
   # One shard of one suite's report (validation/<suite>/simulate_shapes.py --shard K/N, the largest workloads spread
   # over the shards first; SHARDS says how many a suite has), on a node of its own from the prebuilt image and this
-  # commit's tree: every workload of vector, attention, resnet50, quant and moe, and those of gemm, layer, qwen3_8b and llama31_70b under their CI caps (--ci;
+  # commit's tree: every workload of vector, attention, resnet50, quant and moe, and those of gemm, layer, qwen3_8b, llama31_70b and llama4_maverick under their CI caps (--ci;
   # qwen3_8b's cap is its layers; qwen3_8b_ops the ops a bundle holds, --where section=op; layer_moe_ops the layer
   # suite's dispatch, combine and router_post ops). In a quick run, one job of validation/quick.txt: its workloads of
   # every suite, the suites at once. A pull request reuses main's timing of every kernel whose timing key main's last run
@@ -308,11 +308,11 @@ jobs:
           set -uo pipefail
           # Each step of a kernel may run 900 s, an attention one 1200 s (its S 8192 prefills), a layer or qwen3_8b one
           # 1800 s (gate/up's grouped_mm, a fused mm of the 4096 prefill), a moe one 3600 s (48 experts of 14 MB each), a
-          # llama31_70b one 7200 s (an mm with a weight of 470 MB).
-          declare -A cap=([gemm]=--ci [vector]="" [attention]="" [layer]=--ci [qwen3_8b]=--ci [resnet50]="" [quant]="" [moe]="" [llama31_70b]=--ci
+          # llama31_70b or llama4_maverick one 7200 s (an mm with a weight of 470 MB, one over 16 experts of 84 MB each).
+          declare -A cap=([gemm]=--ci [vector]="" [attention]="" [layer]=--ci [qwen3_8b]=--ci [resnet50]="" [quant]="" [moe]="" [llama31_70b]=--ci [llama4_maverick]=--ci
                           [qwen3_8b_ops]="--where section=op"
                           [layer_moe_ops]="--ci --where section=op name=dispatch name=combine name=router_post")
-          declare -A budget=([attention]=1200 [layer]=1800 [qwen3_8b]=1800 [moe]=3600 [llama31_70b]=7200)
+          declare -A budget=([attention]=1200 [layer]=1800 [qwen3_8b]=1800 [moe]=3600 [llama31_70b]=7200 [llama4_maverick]=7200)
           declare -A dir=([qwen3_8b_ops]=qwen3_8b [layer_moe_ops]=layer)
           time_all=
           for s in $SUITES; do
@@ -588,6 +588,21 @@ jobs:
             llama31_70b-validation/logs/
             llama31_70b-validation/generated/
             llama31_70b-validation/ir/
+          if-no-files-found: warn
+          retention-days: 30
+          overwrite: true
+      - if: ${{ !cancelled() && steps.merge.outcome != 'skipped' && hashFiles('llama4_maverick-validation/results.json') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama4_maverick-validation-${{ env.HEAD_SHA }}
+          path: |
+            llama4_maverick-validation/report.html
+            llama4_maverick-validation/summary.md
+            llama4_maverick-validation/results.json
+            llama4_maverick-validation/results.csv
+            llama4_maverick-validation/logs/
+            llama4_maverick-validation/generated/
+            llama4_maverick-validation/ir/
           if-no-files-found: warn
           retention-days: 30
           overwrite: true
