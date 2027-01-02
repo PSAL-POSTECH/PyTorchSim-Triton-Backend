@@ -44,7 +44,8 @@ def _model(ops):
     preds = [sorted({*r, *o.get("behind", [])}) for r, o in zip(reads, ops)]
     return dict(fields, n=len(ops), reads=reads, preds=preds, **{k: [o.get(k, []) for o in ops] for k in LISTS}, held0={}, budget={},
                 width=WIDTH, valu=SLOTS["valu"], ports=(SLOTS["load"], SLOTS["store"], 4), mem=None, mem_issue=None,
-                store_buffer=None, vset_cycles=None, on_demand=set(), registers=REGISTERS, widest_group=GROUP, lives=[],
+                store_buffer=None, scalar_slots=None, vset_cycles=None, on_demand=set(), registers=REGISTERS,
+                widest_group=GROUP, lives=[],
                 amounts={}, pools={})
 
 
@@ -62,6 +63,20 @@ def an_op_goes_early_though_the_registers_do_not_hold_its_value():
     order, held = _ordered(m)
     stores = [order.index(x) for x in range(2, m["n"], 3)]
     assert held > REGISTERS and min(stores) > max(order.index(x) for x in range(1, 13, 3)), f"{held} held, {order}"
+
+
+def a_value_the_core_would_store_is_made_at_its_reader():
+    """Breaks if what is computed of a stored value is computed ahead of a busy reader and stored in turn: the reader
+    then takes a second read, and the core a second store, for each."""
+    ops, count = [{}], 24
+    made = [len(ops) + k for k in range(count)]
+    ops += [{} for _ in made]
+    taken = [len(ops) + 2 * k + 1 for k in range(count)]
+    for k in range(count):      # the readers one after the other, as a unit takes them
+        ops += [{"reads": [0, made[k]]}, dict(_store(taken[k] - 1), behind=[taken[k - 1]] if k else made, lat=8)]
+    order, _ = _ordered(_model(ops))
+    far = [k for k in taken if order.index(k) - order.index(k - 1) > REGISTERS // GROUP]
+    assert len(far) < REGISTERS // GROUP, f"{len(far)} of {count} made ahead: {order}"
 
 
 def waits_go_side_by_side_only_where_the_registers_hold_what_stands_before_them():
@@ -102,6 +117,7 @@ def a_long_chain_is_ordered_in_seconds():
 
 
 CASES = [an_op_goes_early_though_the_registers_do_not_hold_its_value,
+         a_value_the_core_would_store_is_made_at_its_reader,
          waits_go_side_by_side_only_where_the_registers_hold_what_stands_before_them,
          a_branch_that_yields_a_scalar_keeps_its_place,
          a_long_chain_is_ordered_in_seconds]

@@ -51,6 +51,10 @@ const char *className(OpClass cls) {
     return "'store'";
   case OpClass::Unit:
     return "'unit'";
+  case OpClass::Scalar:
+    return "'scalar'";
+  case OpClass::ScalarMemory:
+    return "'scalar_memory'";
   case OpClass::None:
     break;
   }
@@ -179,7 +183,7 @@ struct Taken {
 // An async op takes a slot of the width and none of its unit's rates: the core issues it and goes on, a later one queues
 // behind it in the unit, not in the core (its dependents wait its latency, an edge).
 class Calendar {
-  enum Pool { kWidth, kMemoryIssue, kValuSlots, kLoads, kStores, kMemory, kWaits, kPools }; // then the rates
+  enum Pool { kWidth, kMemoryIssue, kValuSlots, kLoads, kStores, kMemory, kScalar, kScalarMemory, kWaits, kPools }; // then the rates
   struct Limit {
     int pool, most;
   };
@@ -225,6 +229,10 @@ class Calendar {
       add(kMemory, (*m.ports)[2]);
     } else if (memory && m.memory) {
       add(kMemory, m.memory);
+    } else if (cls == OpClass::Scalar || cls == OpClass::ScalarMemory) {
+      add(kScalar, m.scalarSlots);
+      if (cls == OpClass::ScalarMemory)
+        add(kScalarMemory, m.scalarMemory);
     }
     return out;
   }
@@ -560,7 +568,7 @@ struct To {
 //   unit completes at                             later one's delay: the unit serves them in turn, in program order
 //   p's result read by i                          span(p) - 1 + lat(p): the cycles its micro-ops take beyond the first,
 //                                                 then its result's latency [N 2 edge 2, adapted]
-//   a pop's producer -> the pop                   the push's delay (push_delay) [N 2 edge 3]
+//   a pop's producers -> the pop                  the push's delay (push_delay) [N 2 edge 3]
 //   two ops of a unit (its cells)                 the first one's whole cycles on a rate the second waits for
 //                                                 (floor(amount / capacity): ops that share a cycle's capacity may issue
 //                                                 together)
@@ -2261,6 +2269,7 @@ class Ordering {
   int configuration(int i) const;
   Ops configurationsAdjacent(const Ops &order) const;
   template <class Which> Ops atFirstNeed(const Ops &order, Which which, bool last) const;
+  Ops madeAtTheirReaders(const Ops &order) const;
   Ops asyncOpsLead(const Ops &order) const;
   Ops loadsLeadReaders(const Ops &order) const;
   Ops withNonInstructions(const Ops &real) const;
@@ -2591,11 +2600,13 @@ Ops Ordering::stage2(const Ops &order, int sid, Calendar &calendar) {
   for (int k = count - 1; k >= 0; --k) { // ---- phase C1
     int x = order[k];
     bool pop = ops[x].role == UnitRole::Pop;
-    // A pop moves toward its users as any register producer does, within its edges; any other side effect stays. The reference
-    // fixes a result pop where phase B put it [N 4.2 phase C]; what it does with an on-demand unit's is UNRESOLVED [A 4, Q 9].
-    // A pop whose result nothing reads (a result the kernel drops) is bound by its successors alone -- the unit's order, the
-    // room it frees: fixed where phase B put it, it would hold every pop before it of the unit's order there too.
-    bool drain = pop && reg[k] && !hasUsers[k];
+    // A pop moves toward its users as any register producer does, within its edges; any other side effect but an on-demand
+    // unit's push stays. The reference fixes a result pop where phase B put it [N 4.2 phase C], but an on-demand unit's push and
+    // pop are one instruction to it [A 4], a register producer: its flash attention reads what vpow2 gives 9 bundles behind it.
+    // Such a push, and a pop whose result nothing reads (a result the kernel drops), is bound by its successors alone -- its
+    // pop, the unit's order, the room it frees: fixed where phase B put it, it would hold every pop before it there too.
+    bool demanded = ops[x].onDemand && ops[x].role == UnitRole::Push;
+    bool drain = demanded || (pop && reg[k] && !hasUsers[k]);
     if (((!reg[k] || !hasUsers[k] || (sideEffecting(x) && !pop)) && !drain) || beside[x]) {
       fixed[k] = true;
       alap[k] = B[x];
@@ -2614,7 +2625,7 @@ Ops Ordering::stage2(const Ops &order, int sid, Calendar &calendar) {
       most2 = std::max(most2, late), least2 = std::min(least2, late);
     }
     alap[k] = a;
-    if (any) {
+    if (any && !pop && !demanded) { // a pop is no long value: the reference's is fixed, and never asked
       bool l1 = threshold < most1 - least1, l2 = threshold < most2 - least2;
       isLong[k] = l1 && l2; // [Q 10]
     }
@@ -2646,7 +2657,8 @@ Ops Ordering::stage2(const Ops &order, int sid, Calendar &calendar) {
         fixed[k] = true;
       anchor[k] = anc;
     }
-    if (fixed[k])
+    // a pop is an anchor though it moves: the reference's is fixed, so what adds it to a value from afar stays beside it
+    if (fixed[k] || ops[order[k]].role == UnitRole::Pop)
       anchor[k] = k;
     anyFixed += fixed[k];
   }
@@ -2668,7 +2680,7 @@ Ops Ordering::stage2(const Ops &order, int sid, Calendar &calendar) {
     for (int u : g.readers[x])
       if (B[u] >= 0)
         soonest = std::min(soonest, B[u]);
-    if (soonest == INT_MAX && !hasUsers[k]) // a pop of a result nothing reads
+    if (soonest == INT_MAX && !hasUsers[k]) // a push, or a pop of a result nothing reads
       for (const To &s : g.out[x])
         if (B[s.op] >= 0)
           soonest = std::min(soonest, B[s.op]);
@@ -2837,6 +2849,32 @@ template <class Which> Ops Ordering::atFirstNeed(const Ops &order, Which which, 
       result.push_back(order[k]);
   }
   return result;
+}
+
+// `order` with each value the core would store before it is read (registersHeld) made right before its first reader instead, when
+// it takes no more registers than the operands it is the last to read: they stand, or are read back, in its place. The order stays
+// where that moves no fewer values out of the registers and back.
+Ops Ordering::madeAtTheirReaders(const Ops &order) const {
+  std::vector<std::pair<bool, int>> spilled, spilledThen;
+  registersHeld(order, &spilled);
+  std::vector<int> pos = positions(order, n), last(n, -1);
+  for (int i = 0; i < n; ++i)
+    for (int p : ops[i].reads)
+      last[p] = std::max(last[p], pos[i]);
+  std::vector<char> moves(n, false);
+  for (auto [back, x] : spilled) {
+    const BlockOp &o = ops[x];
+    if (back || o.kind != OpKind::Value || o.role != UnitRole::None || o.load || o.async || o.boundary || o.settles)
+      continue;
+    int freed = 0;
+    for (size_t k = 0; k < o.reads.size(); ++k)
+      if (int p = o.reads[k]; !ops[p].escapes && last[p] == pos[x] && (!k || o.reads[k - 1] != p))
+        freed += ops[p].registers;
+    moves[x] = o.registers <= freed;
+  }
+  Ops result = atFirstNeed(order, [&](const BlockOp &o) { return moves[&o - ops.data()]; }, false);
+  registersHeld(result, &spilledThen);
+  return spilledThen.size() < spilled.size() ? result : order;
 }
 
 // Per position of `order`, the registers the core holds while that op is issued (its operands and its result together), when a
@@ -3082,7 +3120,9 @@ Ops Ordering::loadsLeadReaders(const Ops &order) const {
                                 : ops[y].microOps / (cls == OpClass::Valu    ? valu
                                                      : cls == OpClass::Load  ? loads
                                                      : cls == OpClass::Store ? stores
-                                                                             : width);
+                                                     : cls == OpClass::Scalar ? m.scalarSlots
+                                                     : cls == OpClass::ScalarMemory ? m.scalarMemory
+                                                                                    : width);
   };
   std::vector<int> held = registersHeld(order, nullptr), more(count, 0); // registers of the loads led over a position
   std::vector<Ops> before(count);
@@ -3349,7 +3389,7 @@ BlockOrder Ordering::run() {
     out.segments.push_back(facts);
     real.insert(real.end(), order.begin(), order.end());
   }
-  Ops order = withNonInstructions(real);
+  Ops order = madeAtTheirReaders(withNonInstructions(real));
   if (st.loadsIssueAtTheirReader)
     order = loadsLeadReaders(atFirstNeed(order, [](const BlockOp &o) { return o.load; }, false));
   std::vector<std::pair<bool, int>> spilled;
@@ -3406,7 +3446,8 @@ OrderCheck checkOrder(const BlockModel &m, const std::vector<int> &order) {
   for (int i = 0; i < n; ++i) {
     for (int p : m.ops[i].preds)
       backwards += pos[p] > pos[i];
-    ahead += std::any_of(m.ops[i].producers.begin(), m.ops[i].producers.end(), [&](int p) { return pos[p] > pos[i]; });
+    for (int p : m.ops[i].producers)
+      ahead += pos[p] > pos[i];
     for (int cell : m.ops[i].cells)
       cells = std::max(cells, cell + 1);
   }

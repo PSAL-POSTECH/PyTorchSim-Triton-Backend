@@ -6,7 +6,7 @@ is added here is which ops are unit instructions to the scheduler: the ops to_vc
 import functools
 
 from ..schedule_unit_instructions import (  # noqa: F401
-    _access_form, _driving_blocks, _hoist_invariants, _merge_repeats, _root, _scalar)
+    _access_form, _clean_unrolled, _computes, _driving_blocks, _hoist_invariants, _root, _scalar)
 
 
 @functools.lru_cache(maxsize=None)

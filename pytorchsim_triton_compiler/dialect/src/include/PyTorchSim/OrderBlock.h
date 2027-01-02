@@ -30,7 +30,7 @@ struct Amount {
   std::string str() const;
 };
 
-enum class OpClass { None, Op, Valu, Load, Store, Unit };
+enum class OpClass { None, Op, Valu, Load, Store, Unit, Scalar, ScalarMemory };
 enum class OpKind { Value, Unit, Access, Unknown };
 enum class UnitRole { None, Push, Pop, Sync };
 enum class Life { None, First, Last };
@@ -70,7 +70,6 @@ struct BlockOp { // critical.FIELDS
   std::vector<Hold> holds;                // those of an amount above 0
   std::vector<Room> room;
   std::vector<Change> amounts;
-
   bool takesFrom(int push) const { return std::find(producers.begin(), producers.end(), push) != producers.end(); }
 };
 
@@ -91,6 +90,7 @@ struct BlockModel {
   std::vector<Resource> resources;
   int rates = 0;
   int width, valu, memory, memoryIssue, storeBuffer; // 0: not stated
+  int scalarSlots = 0, scalarMemory = 0;             // scalar instructions, of them loads and stores; 0: not stated
   int vsetCycles; // from a vsetvli to the next vector instruction; 0: the same cycle
   std::optional<std::array<int, 3>> ports;                       // load, store, both
   int registers, widestGroup;
@@ -144,7 +144,7 @@ struct OrderCheck {
 };
 
 // Whether `order` is a valid order of the block: a permutation; every op behind each op it depends on and a pop behind
-// its producer; the ops of each cell of a unit in program order among themselves; no resource above its budget at any
+// its producers; the ops of each cell of a unit in program order among themselves; no resource above its budget at any
 // point (the amounts of program order's Steps).
 OrderCheck checkOrder(const BlockModel &m, const std::vector<int> &order);
 
