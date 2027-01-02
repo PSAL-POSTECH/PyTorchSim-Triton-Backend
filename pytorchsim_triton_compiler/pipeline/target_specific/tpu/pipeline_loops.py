@@ -10,7 +10,7 @@ from ....support.ir_utils import (
     clone_ops, const_int, elem_bytes, funcs, int_array, is_get_global, is_memref, loop_bounds, op_of, producer,
     trip_count, walk)
 from ....support.scratchpad_lives import get_slots
-from ...target_independent.mark_runtime_attributes import RECORD_ID
+from ...target_independent.mark_runtime_attributes import INDEX, RECORD_ID
 from .lower_reduction import REDUCE_OUTPUT_BYTES
 
 MARKERS = (pytorchsim.TransferOp.OPERATION_NAME,)
@@ -40,6 +40,41 @@ def _body(loop):
 
 def _is_load(o):
     return o.name == pytorchsim.TransferOp.OPERATION_NAME and pytorchsim.is_load(o.opview)
+
+
+def _get_loads(o):
+    """The loads `o` starts: itself, or, where it is a loop that only loads on one semaphore, every load it holds, each
+    gather behind the record of its indices."""
+    if o.name != "affine.for" or len(o.results):
+        return [o] if _is_load(o) else []
+    held = walk(o)
+    loads = [x for x in held if _is_load(x)]
+    if (not loads or len({const_int(x.opview.semaphore) for x in loads}) != 1
+            or producer(loads[0].opview.semaphore) in held
+            or not all(x in loads or x.name in ("affine.for", "affine.yield", INDEX) or _is_pure(x) for x in held)):
+        return []
+    return loads
+
+
+def _get_semaphore(o):
+    return _get_loads(o)[0].opview.semaphore
+
+
+def _get_records(ops, loads):
+    """The records of `ops` that the gathers among `loads`, ops of `ops`, state the ids of: each starts with its
+    gather, which the TOG reads behind it (gather_pairs)."""
+    out, last = [], {}
+    for o in ops:
+        if o.name == INDEX:
+            last[_get_id(o, "id")] = o
+        elif o in loads and RECORD_ID in o.attributes:
+            out.append(last[_get_id(o, RECORD_ID)])
+    return out
+
+
+def _get_id(o, name):
+    from mlir.ir import IntegerAttr
+    return IntegerAttr(o.attributes[name]).value
 
 
 def _touches(op):
@@ -79,15 +114,15 @@ def _is_pure(o):
 
 def _get_early_loads(body, step, beside=()):
     """{load of `body`: its tile's alloc} of those that may start trips early: waited, the first to touch its tile,
-    which it fills whole or writes alone, from DRAM no other op writes but in place (_is_in_place), no gather, whose
-    record would stay behind. With `beside`, the ops around the loop in its outer loop, it may pass them too."""
+    which it fills whole or writes alone, from DRAM, and by indices, no other op writes but in place (_is_in_place), at
+    an address only pure ops make. With `beside`, the ops around the loop in its outer loop, it may pass them too."""
     touched, around = [_touches(o) for o in body], [_touches(o) for o in beside]
     if None in touched or None in around:
         return {}
     waited = {const_int(o.opview.semaphore) for o in body if o.name in pytorchsim.WAIT_OPS}
     out = {}
     for i, o in enumerate(body):
-        if not _is_load(o) or RECORD_ID in o.attributes or const_int(o.opview.semaphore) not in waited:
+        if not _get_loads(o) or const_int(_get_semaphore(o)) not in waited or len(touched[i][1]) != 1:
             continue
         reads, (tile,) = touched[i]
         others = around + [t for j, t in enumerate(touched)
@@ -95,7 +130,8 @@ def _get_early_loads(body, step, beside=()):
         if (getattr(producer(tile), "name", None) == ALLOC and not _has_its_address_taken(tile)
                 and not any(reads & w for _, w in others)
                 and not any(tile in r | w for r, w in touched[:i] + around)
-                and (_is_whole(o, tile) or not any(tile in w for _, w in touched[i + 1:]))):
+                and (_is_whole(o, tile) or not any(tile in w for _, w in touched[i + 1:]))
+                and _get_backward_slice([*beside, *body], [o], [tile]) is not None):
             out[o] = tile
     return out
 
@@ -103,7 +139,7 @@ def _get_early_loads(body, step, beside=()):
 def _is_in_place(load, store, step):
     """Whether `store` writes, trip by trip, elements only the same trip's `load` reads: one buffer at one offset, the
     loop's variable itself, neither reaching a step past it."""
-    if store.name != pytorchsim.TransferOp.OPERATION_NAME or pytorchsim.is_load(store.opview):
+    if not _is_load(load) or store.name != pytorchsim.TransferOp.OPERATION_NAME or _is_load(store):
         return False
     a, b, iv = load.opview, store.opview, load.block.arguments[0]
     if pytorchsim.view_root(a.dram) != pytorchsim.view_root(b.dram) or a.dram_offset != b.dram_offset:
@@ -116,14 +152,15 @@ def _is_in_place(load, store, step):
 
 
 def _is_whole(load, tile):
-    """Whether `load` fills all of `tile`: nothing the trip before left in it is read."""
+    """Whether `load`, one transfer, fills all of `tile`: nothing the trip before left in it is read."""
     from mlir.ir import MemRefType
-    return math.prod(pytorchsim.moved_shape(load.opview)) == math.prod(MemRefType(tile.type).shape)
+    return _is_load(load) and math.prod(pytorchsim.moved_shape(load.opview)) == math.prod(MemRefType(tile.type).shape)
 
 
 def _get_store_waits(ops, tiles):
     """The waits of `ops` on the stores of `tiles` a trip before made: those ahead of the loads that fill them again."""
-    fills = [i for i, o in enumerate(ops) if _is_load(o) and pytorchsim.view_root(o.opview.sram) in tiles]
+    fills = [i for i, o in enumerate(ops)
+             if any(pytorchsim.view_root(x.opview.sram) in tiles for x in _get_loads(o))]
     return [o for o in ops[:min(fills, default=len(ops))] if o.name in pytorchsim.WAIT_OPS
             and any(is_memref(v) and pytorchsim.view_root(v) in tiles for v in o.operands)]
 
@@ -136,7 +173,8 @@ def _get_backward_slice(ops, sinks, given=()):
     """`sinks` and the ops of `ops` their operands are computed by, in order, those that make the values `given` left
     out; None when one of them is not pure."""
     at = {r: o for o in ops for r in o.results}
-    need, todo = set(sinks), [v for o in sinks for v in o.operands if v not in given]
+    need = set(sinks)
+    todo = [v for o in sinks for x in [o] + walk(o) for v in x.operands if v not in given]
     while todo:
         o = at.get(todo.pop())
         if o is None or o in need:
@@ -281,7 +319,7 @@ class _RotatingBuffer:
         for tile in loads.values():
             if op_of(tile.owner) in inside or op_of(tile.owner) in behind:
                 op_of(tile.owner).move_before(first)
-        semaphores = list(dict.fromkeys(o.opview.semaphore for o in loads))
+        semaphores = list(dict.fromkeys(_get_semaphore(o) for o in loads))
         self.carried, self.views = [*loads.values(), *semaphores], []
         for tile in loads.values():
             self._add_views(tile, inside)
@@ -325,9 +363,9 @@ class _RotatingBuffer:
 
 
 def _name_semaphores(ops, loads):
-    """Each transfer and wait of `ops` on the semaphore of one of `loads` names it by one value."""
-    named = {const_int(o.opview.semaphore): o.opview.semaphore for o in loads}
-    for o in ops:
+    """Each transfer and wait of `ops`, and of what they hold, on the semaphore of one of `loads` names it by one value."""
+    named = {const_int(_get_semaphore(o)): _get_semaphore(o) for o in loads}
+    for o in [x for o in ops for x in [o] + walk(o)]:
         if o.name in pytorchsim.TRANSFER_OPS + pytorchsim.WAIT_OPS and const_int(o.opview.semaphore) in named:
             o.operands[pytorchsim.operand_number(o, "semaphore")] = named[const_int(o.opview.semaphore)]
 
@@ -335,8 +373,8 @@ def _name_semaphores(ops, loads):
 def _get_first_wait(before, tiles):
     """(the first wait after the last load of `before`, the ops ahead of a loop; whether they load into `tiles`): of the
     trip taken out ahead of the loop, whose loads the loop's first may join."""
-    loads = [i for i, o in enumerate(before) if _is_load(o)]
-    if not any(pytorchsim.view_root(before[i].opview.sram) in tiles for i in loads):
+    loads = [i for i, o in enumerate(before) if _get_loads(o)]
+    if not any(pytorchsim.view_root(x.opview.sram) in tiles for i in loads for x in _get_loads(before[i])):
         return None, False
     return next((o for o in before[loads[-1]:] if o.name in pytorchsim.WAIT_OPS), None), True
 
@@ -365,9 +403,10 @@ def _pipeline_loop(func, loop, subtarget):
     from mlir.ir import InsertionPoint
     body, (start, _, step), trips = _body(loop), loop_bounds(loop), trip_count(loop)
     loads = _get_early_loads(body, step)
+    records = _get_records(body, loads)
     tiles = list(loads.values())
     waits = _get_store_waits(body, tiles)
-    starts = _get_backward_slice(body, [*waits, *loads], tiles)
+    starts = _get_backward_slice(body, [*waits, *records, *loads], tiles)
     if not loads or starts is None:
         return
     around = [o.operation for o in loop.block.operations]
@@ -381,7 +420,7 @@ def _pipeline_loop(func, loop, subtarget):
         return
     _name_semaphores(body, loads)
     allocs = [op_of(t.owner) for t in tiles]
-    rest = [o for o in body if o not in loads and o not in waits and o not in allocs]
+    rest = [o for o in body if o not in [*loads, *records, *waits, *allocs]]
     ty, ahead, end = loop.operands[0].type, level - 1, start + trips * step
     iv, start_op, early = loop.regions[0].blocks[0].arguments[0], loop, starts
     if first is not None:
@@ -437,8 +476,9 @@ def _pipeline_nest(func, outer, inner, subtarget):
     tiles, row_tiles = list(per_window.values()), list(per_row.values())
     waits, first_waits = _get_store_waits(window, tiles), _get_store_waits(before, tiles)
     row_waits = _get_store_waits(before, row_tiles)
-    window_starts = _get_backward_slice(before + window, [*waits, *per_window], tiles)
-    row_starts = _get_backward_slice(before + after, [*row_waits, *per_row], row_tiles)
+    records, row_records = _get_records(window, per_window), _get_records(before + after, per_row)
+    window_starts = _get_backward_slice(before + window, [*waits, *records, *per_window], tiles)
+    row_starts = _get_backward_slice(before + after, [*row_waits, *row_records, *per_row], row_tiles)
     first_starts = _get_backward_slice(before, first_waits, tiles)
     allocs = [op_of(t.owner) for t in tiles + row_tiles]
     before = [o for o in before if o not in allocs]
@@ -462,7 +502,7 @@ def _pipeline_nest(func, outer, inner, subtarget):
     number, ahead = _get_next_semaphore(func), level - 1
     buffers = _RotatingBuffer(func, per_window, level, outer, True, number)
     row_buffers = _RotatingBuffer(func, per_row, held, outer, True, number + level * len(per_window)) if held else None
-    started = [*per_window, *per_row, *waits, *first_waits, *row_waits, *allocs]
+    started = [*per_window, *per_row, *records, *row_records, *waits, *first_waits, *row_waits, *allocs]
     window_rest, before_rest, after_rest = (
         [o for o in ops if o not in started and o not in values] for ops in (window, before, after))
     iv, k_iv = (o.regions[0].blocks[0].arguments[0] for o in (outer, inner))
