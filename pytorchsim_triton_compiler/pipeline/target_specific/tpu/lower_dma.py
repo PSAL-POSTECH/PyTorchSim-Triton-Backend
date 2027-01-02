@@ -191,7 +191,6 @@ class _Tx(Walk):
 
     def _indirect_fields(self, gather_axis, subtile_shape, expand):
         from mlir.ir import IntegerAttr, MemRefType
-        from mlir.dialects import arith, memref
         if self.gather_axis is not None and subtile_shape is not None:
             raise NotImplementedError(
                 f"the index buffer holds one entry per position on axis "
@@ -201,10 +200,8 @@ class _Tx(Walk):
         if not self.indirect:
             return _Indirect(None, 0, 0, 0, 0)
         off_ty = MemRefType(self.gather_indices.type)
-        addr = arith.IndexCastOp(
-            self.i64,
-            memref.ExtractAlignedPointerAsIndexOp(self.gather_indices).result).result
         esize = elem_bytes(off_ty.element_type)
+        addr = _build_elem_addr_i64(self.gather_indices, [], off_ty, esize)
         stride = IntegerAttr(self.op.attributes["offset_stride"]).value
         dim = 0 if gather_axis is None else expand + gather_axis + 1
         if not dim:

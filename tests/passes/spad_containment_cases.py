@@ -156,10 +156,14 @@ def a_gathers_span_holds_its_indices_only_where_they_lie_in_its_tiles_buffer():
     from pytorchsim_triton_compiler.pipeline.common.verify_scratchpad_containment import Ranges, get_span
     from pytorchsim_triton_compiler.support.ir_utils import funcs, walk
     window = "memref<8xi64, strided<[16]>, 1>"
+    later = "memref<8xi64, strided<[16], offset: 3>, 1>"
     allocs = [("t", "memref<8x16xi64, 1>"), ("i", "memref<8xi64, 1>")]
-    for indices, ty, spans in (("%i", "memref<8xi64, 1>", [(64, 96), (0, 8)]), ("%w", window, [(0, 96), None])):
+    for indices, ty, spans in (("%i", "memref<8xi64, 1>", [(64, 96), (0, 8)]), ("%w", window, [(0, 96), None]),
+                               ("%l", later, [(24, 96), None])):
         body = (f"    %c8 = arith.constant 8 : index\n    %w = memref.reinterpret_cast %t to offset: [0], sizes: [8], "
                 f"strides: [16] : memref<8x16xi64, 1> to {window}\n"
+                f"    %l = memref.reinterpret_cast %t to offset: [3], sizes: [8], "
+                f"strides: [16] : memref<8x16xi64, 1> to {later}\n"
                 f'    "pytorchsim.transfer"(%x, %c0, %t, %c8, %c0, {indices}) <{{async = true, direction = '
                 f"#pytorchsim<direction load>, dram_arg = 0 : i64, dram_strides = [0, 1], gather_dim = 0 : i64, "
                 f"offset_stride = 16 : i64, chunk_sizes = [8, 4], "
