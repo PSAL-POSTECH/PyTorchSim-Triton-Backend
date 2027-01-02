@@ -196,10 +196,12 @@ def get_scratchpad_usage(func, subtarget, lives_of=None):
     return used, min(subtarget.spad_budget, subtarget.spad_size - held)
 
 
-def _has_room(func, subtarget, sets, first, loop, keep):
+def _has_room(func, subtarget, sets, first, loop, keep, own=()):
     """Whether the scratchpad holds {tile: its copies} `sets`, each alive from `first` to the end of `loop`, beside the
-    tiles themselves unless they are one of the copies (`keep`)."""
+    tiles themselves unless they are one of the copies (`keep`), and the tiles `own` of the trip taken out behind the
+    loop, alive from `loop` on."""
     lives = {tile: [(first, loop)] * n + ([] if keep else [get_life(tile)]) for tile, n in sets.items()}
+    lives.update((tile, [(loop, get_life(tile)[1])]) for tile in own)
     used, most = get_scratchpad_usage(func, subtarget, lives)
     return used <= most
 
@@ -349,27 +351,38 @@ def _get_first_wait(before, tiles):
     return next((o for o in before[loads[-1]:] if o.name in pytorchsim.WAIT_OPS), None), True
 
 
-def _get_last_starts(loop, after, tiles):
-    """The loads into `tiles` among `after`, the ops behind `loop`, up to the first wait, with the pure ops they need:
-    of the trip taken out behind the loop. They may start before the loop's last trips: nothing in between writes what
-    they read or touches their tiles, and no record stays behind."""
-    stop = next((i for i, o in enumerate(after) if o.name in pytorchsim.WAIT_OPS), 0)
-    ops, body = after[:stop], _touches(loop)
-    loads = [o for o in ops if _is_load(o) and pytorchsim.view_root(o.opview.sram) in tiles]
-    for load in loads:
-        near = [_touches(o) for o in ops[:ops.index(load)] if o not in loads]
+def _get_last_starts(loop, after, loads):
+    """The loads among `after`, the ops behind `loop`, up to the first wait, of the trip taken out behind the loop, with
+    the pure ops they need: those into a tile of the loop's `loads` ({load: tile}), and those from the DRAM these read
+    into a tile of the trip's own, first touched behind the loop. They may start before the loop's last trips: nothing
+    in between writes what they read or touches their tiles, and no record stays behind."""
+    stop = next((i for i, o in enumerate(after) if any(x.name in pytorchsim.WAIT_OPS for x in [o, *walk(o)])), 0)
+    ops, body, tiles = after[:stop], _touches(loop), set(loads.values())
+    drams = {pytorchsim.view_root(o.opview.dram) for o in loads}
+
+    def is_own(tile):
+        alloc = producer(tile)
+        return (getattr(alloc, "name", None) == ALLOC and alloc.block == loop.block
+                and not _has_its_address_taken(tile) and loop.is_before_in_block(get_life(tile)[0]))
+
+    found = [o for o in ops if _is_load(o) and (
+        pytorchsim.view_root(o.opview.sram) in tiles
+        or pytorchsim.view_root(o.opview.dram) in drams and is_own(pytorchsim.view_root(o.opview.sram)))]
+    for load in found:
+        near = [_touches(o) for o in ops[:ops.index(load)] if o not in found]
         if RECORD_ID in load.attributes or body is None or None in near:
             return []
         reads, (tile,) = _touches(load)
         if any(reads & w for _, w in [body] + near) or any(tile in r | w for r, w in near):
             return []
-    return (_get_backward_slice(ops, loads) or []) if loads else []
+    own = {pytorchsim.view_root(o.opview.sram) for o in found} - tiles
+    return (_get_backward_slice(ops, found, own) or []) if found else []
 
 
 def _pipeline_loop(func, loop, subtarget):
-    """`loop` with its trips' loads started level - 1 trips ahead. Where the trips taken out of it (lower-dot's first,
-    fuse-elementwise-ops' last) use its tiles, they are of its run: its first loads start with the first one's, and the
-    last one's with its last trips."""
+    """`loop` with its trips' loads started level - 1 trips ahead. The trips taken out of it are of its run: where
+    lower-dot's first uses its tiles, its first loads start with that one's, and the loads of the last one
+    (fuse-elementwise-ops) start with its last trips where the scratchpad also holds the tiles that one has of its own."""
     from mlir.ir import InsertionPoint
     body, (start, _, step), trips = _body(loop), loop_bounds(loop), trip_count(loop)
     loads = _get_early_loads(body, step)
@@ -381,8 +394,10 @@ def _pipeline_loop(func, loop, subtarget):
     around = [o.operation for o in loop.block.operations]
     before, after = around[:around.index(loop)], around[around.index(loop) + 1:]
     first, shared = _get_first_wait(before, tiles)
-    last = _get_last_starts(loop, after, tiles)
-    keep = not shared and not last
+    last = _get_last_starts(loop, after, loads)
+    into = dict.fromkeys(pytorchsim.view_root(o.opview.sram) for o in last if _is_load(o))
+    own = [t for t in into if t not in tiles]
+    keep = not shared and len(own) == len(into)
     start_op, early = loop, starts
     if first is not None:
         passed = before[before.index(first):]
@@ -395,7 +410,12 @@ def _pipeline_loop(func, loop, subtarget):
         level -= 1
     if level < 2:
         return
+    if own and not _has_room(func, subtarget, dict.fromkeys(tiles, level), start_op, loop, keep, own):
+        last, own = [], []
     _name_semaphores(body, loads)
+    for tile in own:
+        if op_of(tile.owner) in after:
+            op_of(tile.owner).move_before(loop)
     allocs = [op_of(t.owner) for t in tiles]
     rest = [o for o in body if o not in loads and o not in waits and o not in allocs]
     ty, ahead, end = loop.operands[0].type, level - 1, start + trips * step
