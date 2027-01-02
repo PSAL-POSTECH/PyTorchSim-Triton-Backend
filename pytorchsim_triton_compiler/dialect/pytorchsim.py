@@ -338,6 +338,30 @@ def direction_of(transfer):
     return direction_in(getattr(transfer, "operation", transfer).attributes["direction"])
 
 
+def gathers_windows(op):
+    """Whether `op` is a pytorchsim.gather whose index is one row, an entry per window, and not an entry per element."""
+    from mlir.ir import ShapedType
+    op = getattr(op, "operation", op)
+    return op.name == GatherOp.OPERATION_NAME and not reads_scalar_index(op) and \
+        list(ShapedType(op.operands[1].type).shape) != list(ShapedType(op.operands[2].type).shape)
+
+
+def reads_scalar_index(op):
+    """Whether `op`, a pytorchsim.gather, reads its indices in the scalar instructions' copy of an argument."""
+    from mlir.ir import MemRefType
+    ty = op.operands[1].type
+    return isinstance(ty, MemRefType) and ty.memory_space is None
+
+
+def gathers_elements(op):
+    """Whether `op` is a pytorchsim.gather of an element per index, from a tile of one dimension, of any length, or
+    by the scalar instructions' copy of the indices."""
+    from mlir.ir import ShapedType
+    op = getattr(op, "operation", op)
+    return op.name == GatherOp.OPERATION_NAME and not gathers_windows(op) and (
+        reads_scalar_index(op) or ShapedType(op.operands[1].type).rank == 1)
+
+
 def is_load(transfer):
     """Whether a transfer moves DRAM into the scratchpad: the one definition every pass shares, so
     a load and a store are told apart in a single place."""

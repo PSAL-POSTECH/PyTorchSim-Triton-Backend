@@ -903,7 +903,7 @@ def _fuse_consumers_into_producers(func, subtarget):
         else:
             break
     for g in [o for o in walk(func) if name_of(o) == "linalg.generic" and len(o.results) > 1]:
-        _remove_unused_outputs(g)
+        remove_unused_outputs(g)
 
 
 def _get_fusion_dependencies(g):
@@ -1183,13 +1183,20 @@ def _fuse_reduction_consumer(g):
     return False
 
 
-def _remove_unused_outputs(g):
-    """Rebuilds `g` without its unused outputs whose init its body does not read, if the others bound every loop."""
+def remove_unused_outputs(g):
+    """Rebuilds `g` without its unused outputs whose init its body does not read, those that repeat another output among
+    them, if the others bound every loop."""
     from mlir.dialects import linalg
     from mlir.ir import AffineMapAttr, ArrayAttr, InsertionPoint
     n_out = len(g.results)
     g_in = len(g.operands) - n_out
     blk = g.regions[0].blocks[0]
+    outputs = {}
+    maps = list(ArrayAttr(g.attributes["indexing_maps"]))[g_in:]
+    for r, made, m in zip(g.results, _get_terminator(blk).operands, maps):
+        first = outputs.setdefault((made, str(m), r.type), r)
+        if first != r:
+            r.replace_all_uses_with(first)
     gone = [i for i, r in enumerate(g.results)
             if not list(r.uses) and not list(blk.arguments[g_in + i].uses)]
     if not gone or len(gone) == n_out:
@@ -1211,6 +1218,27 @@ def _remove_unused_outputs(g):
     for n, i in enumerate(keep):
         g.results[i].replace_all_uses_with(new.results[n])
     g.erase()
+
+
+def remove_unused_inputs(g):
+    """`g`, or it built again without the inputs its body does not read."""
+    from mlir.dialects import linalg
+    from mlir.ir import AffineMapAttr, ArrayAttr, InsertionPoint
+    blk, n_in = g.regions[0].blocks[0], len(g.operands) - len(g.results)
+    keep = [i for i in range(len(g.operands)) if i >= n_in or list(blk.arguments[i].uses)]
+    n_kept = len(keep) - len(g.results)
+    if n_kept in (0, n_in):
+        return g
+    maps = [AffineMapAttr(m).value for m in ArrayAttr(g.attributes["indexing_maps"])]
+    with InsertionPoint(g):
+        new, nb = _generic([g.operands[i] for i in keep[:n_kept]], [g.operands[i] for i in keep[n_kept:]],
+                           [maps[i] for i in keep], list(ArrayAttr(g.attributes["iterator_types"])), g.location)
+    with InsertionPoint(nb):
+        linalg.YieldOp(_inline_body(blk, {blk.arguments[i]: nb.arguments[n] for n, i in enumerate(keep)}))
+    for old, got in zip(g.results, new.results):
+        old.replace_all_uses_with(got)
+    g.erase()
+    return new
 
 
 def _rematerialize_casts_and_broadcasts(func):

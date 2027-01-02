@@ -99,6 +99,16 @@ void GatherOp::getEffects(EffectList &effects) {
   addOnBuffer(effects, MemoryEffects::Write::get(), getInitMutable());
 }
 
+/// Occupies the units that carry it in every form; on buffers reads `src` and `index` and writes part
+/// of `init`, which it also reads since the elements no index names stay.
+void ScatterOp::getEffects(EffectList &effects) {
+  effects.emplace_back(MemoryEffects::Write::get(), UnitState::get());
+  addOnBuffer(effects, MemoryEffects::Read::get(), getSrcMutable());
+  addOnBuffer(effects, MemoryEffects::Read::get(), getIndexMutable());
+  addOnBuffer(effects, MemoryEffects::Read::get(), getInitMutable());
+  addOnBuffer(effects, MemoryEffects::Write::get(), getInitMutable());
+}
+
 /// The combiner's block takes two elements of `src`'s type and yields one.
 LogicalResult DistributedReductionOp::verify() {
   Type elem = cast<BaseMemRefType>(getSrc().getType()).getElementType();

@@ -480,9 +480,16 @@ public:
                   // reporting "would rescale every offset" about a pointer that
                   // was already finished. Nothing else puts a tts op here: the
                   // gathers and scatters this walk builds come after it.
-                  if (llvm::any_of(res.getUsers(), [](Operation *user) {
+                  //
+                  // BUT FOR A CAST OF A POINTER THE KERNEL HAS MOVED: `p + i`
+                  // becomes its offset below, so a tts.make_tptr on its cast
+                  // takes that offset as one on an addptr does.
+                  bool moved = !ptrArgs.contains(op.getSrc()) &&
+                               offsetMap.contains(op.getSrc());
+                  if (llvm::any_of(res.getUsers(), [&](Operation *user) {
                         auto *d = user->getDialect();
-                        return d && d->getNamespace() == "tts";
+                        return d && d->getNamespace() == "tts" &&
+                               !(moved && isa<tts::MakeTensorPtrOp>(user));
                       })) {
                     return success();
                   }
@@ -567,6 +574,7 @@ public:
                                           offsetInfo.bitWidth, newOffset};
                   offsetMap.insert({res, newOffsetInfo});
                   workList.push(res);
+                  toDelete.push_back(op);
                   return success();
                 })
                 .Case<tts::MakeGatherScatterTensorPtrOp>(
@@ -728,31 +736,14 @@ public:
       OpBuilder b{makeTensorPtr};
       auto loc = makeTensorPtr->getLoc();
       auto offsetInfo = offsetMap.at(makeTensorPtr.getBase());
-      auto baseOffset = offsetInfo.offset;
+      Value moved = getValueOrCreateCastToIndexLike(
+          b, loc, b.getIndexType(), offsetInfo.offset);
 
+      // Beside what the pointer has: no axis wraps what its base is moved by.
+      if (Value has = makeTensorPtr.getBaseOffset())
+        moved = arith::AddIOp::create(b, loc, has, moved);
       makeTensorPtr.getBaseMutable().set(offsetInfo.ptr);
-
-      auto &offsetOpnd = makeTensorPtr.getOffsetsMutable()[0];
-      auto currOffset = offsetOpnd.get();
-
-      auto baseOffType = baseOffset.getType();
-      auto currOffType = currOffset.getType();
-
-      if (baseOffType != currOffType) {
-        if (!baseOffType.isIndex() && !currOffType.isIndex() &&
-            baseOffType.getIntOrFloatBitWidth() >
-                currOffType.getIntOrFloatBitWidth()) {
-          makeTensorPtr.emitWarning(
-              "truncating offsets which may result in data loss");
-        }
-        baseOffset = getValueOrCreateCastToIndexLike(
-            b, loc, currOffType, baseOffset);
-      }
-
-      auto accumulatedOffset = arith::AddIOp::create(
-          b, loc, currOffset.getType(), baseOffset, currOffset);
-
-      offsetOpnd.set(accumulatedOffset);
+      makeTensorPtr.getBaseOffsetMutable().assign(moved);
 
       return success();
     };

@@ -638,9 +638,9 @@ static Value foldBoundThroughDiv(Value lhs, arith::CmpIPredicate pred,
   return lhs;
 }
 
-// A BOUND ON A SCALED LANE IS A BOUND ON THE LANE: `a * x + o CMP c` (a > 1 a constant, o a sum of scalars) is
-// `x CMP (c - o) / a`, rounded up for < and >= and down for >, so the same lanes pass. Returns x and moves
-// `bound` to the lane's, or a null Value when `lhs` is not that shape (a conv tap's `ow * S + j - P`).
+// A BOUND ON A SCALED LANE IS A BOUND ON THE LANE: `a * x + o CMP c` (a > 1 a constant, o a sum of scalars, an extsi
+// anywhere) is `x CMP (c - o) / a`, rounded up for < and >= and down for >. Returns x and moves `bound` to the lane's,
+// or a null Value when `lhs` is not that shape (a conv tap's `ow * S + j - P`).
 static Value foldBoundThroughScale(Value lhs, arith::CmpIPredicate pred, OpFoldResult &bound,
                                    const Location loc, OpBuilder &builder) {
   using P = arith::CmpIPredicate;
@@ -659,6 +659,10 @@ static Value foldBoundThroughScale(Value lhs, arith::CmpIPredicate pred, OpFoldR
     Operation *def = v.getDefiningOp();
     if (!def)
       return {};
+    if (auto ext = dyn_cast<arith::ExtSIOp>(def)) {
+      v = ext.getIn();
+      continue;
+    }
     if (auto mul = dyn_cast<arith::MulIOp>(def)) {
       for (unsigned i : {0u, 1u}) {
         auto a = triton::constantIntOrSplat(mul.getOperand(i));
