@@ -248,5 +248,6 @@ def sram_footprints(op, vectorlane, interval_of):
     if tx.indirect:
         axis = None if tx.gather_axis is None else d4.expand + tx.gather_axis
         rows = depth if axis is None else (d4.shape[axis] - 1) // index_lanes(tx) + 1
-        out.append((tx.gather_indices, (0, rows)))
+        start = elem_offset(tx.gather_indices.type, [])
+        out.append((tx.gather_indices, None if start is None or start[0] is None else (start[0], start[0] + rows)))
     return out

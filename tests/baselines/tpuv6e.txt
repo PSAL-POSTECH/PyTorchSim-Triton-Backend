@@ -3,6 +3,8 @@ PASS  tests/cases/harness/gap_fill.py                                0
 PASS  tests/cases/mechanism/gather/gather_layer_norm_permuted_store_on_a_cut_dim.py 0.015625
 PASS  tests/cases/mechanism/gather/gather_masked_deep_in_loop.py     1.52588e-05 0.000244141 1.52588e-05
 PASS  tests/cases/mechanism/gather/gather_row_stride_from_a_scalar_argument.py 0
+PASS  tests/cases/mechanism/gather/gather_rows_in_the_scratchpad_by_programs.py 0
+PASS  tests/cases/mechanism/gather/gather_rows_in_the_scratchpad_two_lane_rounds.py 0
 PASS  tests/cases/mechanism/gather/gather_scatter_store_across_cut_rows.py 0
 PASS  tests/cases/mechanism/gather/gather_tog_masked_on_its_axis_starts_at_its_row_entry.py not exercised -- this file pins the togcheck stage, which this run did not reach (--tog)
 PASS  tests/cases/mechanism/gather/gather_tog_off_axis_mask_sized_across_its_loop.py not exercised -- this file pins the togcheck stage, which this run did not reach (--tog)

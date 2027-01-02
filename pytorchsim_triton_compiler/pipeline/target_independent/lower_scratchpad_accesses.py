@@ -5,7 +5,7 @@ by a linalg.generic. A tile the slot holds in other lanes is a convert_layout's,
 rounds; one whose address wraps at the lanes' count is one conversion's, which turns the view over the lanes."""
 import math
 
-from ...dialect.pytorchsim import ConvertLayoutOp, PaddedViewOp, TransferOp, effects_on, is_load
+from ...dialect.pytorchsim import ConvertLayoutOp, PaddedViewOp, TransferOp, effects_on, is_load, operand_number
 from ...support.bank_layout import allocate_in, build_a_scratchpad_alloc, get_rows_per_lane, lane_round_pitch
 from ...support.descriptor import read_delinearization
 from ...support.ir_utils import (
@@ -578,8 +578,8 @@ def _is_elementwise_output(op, k):
 def _reads_a_view(a, stores, at):
     """Whether every op that reads the tile of load `a`, or a view of it, may read the slot instead: the load is the
     tile's one writer and whole, its readers follow it in its block, and none comes after a write of the slot but one
-    that writes in place. Where the slot's view is of another type than the tile, only reshapes stand between, and a
-    fold of the lanes takes it only where each lane's elements are one run."""
+    that writes in place. Where the slot's view is of another type than the tile, only reshapes stand between, and one
+    that reads each lane's elements as one run (_reads_one_run) takes it only where they are."""
     box, masked, empty = a.region()
     if not _is_alloc(a.tile) or box or masked or empty or a.repeated:
         return False
@@ -601,7 +601,7 @@ def _reads_a_view(a, stores, at):
                     reader.name.startswith("linalg.") or reader.name == TransferOp.OPERATION_NAME
                     or reader.name in DOT_OPS and r.operand_number < 2 and lane_round_pitch(
                         types.get(producer(reader.operands[r.operand_number]), a.view.type)) is not None) or \
-                    _folds_the_lanes(reader) and get_rows_per_lane(a.view, a.layout.lanes) is None:
+                    _reads_one_run(reader, r) and get_rows_per_lane(a.view, a.layout.lanes) is None:
                 return False
             readers.append((reader, r.operand_number, host))
             last = max(last, _end(host, at))
@@ -618,8 +618,11 @@ def _reads_a_view(a, stores, at):
     return True
 
 
-def _folds_the_lanes(op):
-    """Whether `op` reduces the lane axis of what it reads, which takes each lane's elements as one run."""
+def _reads_one_run(op, use):
+    """Whether `op` takes each lane's elements of its operand `use` as one run: what it reduces over the lanes, or the
+    indices a transfer gathers by, one after another for the DMA."""
+    if op.name == TransferOp.OPERATION_NAME:
+        return op.opview.gather_indices is not None and use.operand_number == operand_number(op, "gather_indices")
     return op.name == "linalg.reduce" and 0 in int_array(op.attributes["dimensions"])
 
 

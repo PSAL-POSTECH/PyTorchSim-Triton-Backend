@@ -761,7 +761,7 @@ def _rewrite_subview_copies_to_read_in_place(func, entry):
     """A buffer one copy fills, whole, with one run of each lane of a tile that nothing writes there while the copied
     values are read (a cut one-shot-bufferize copies to regroup its axes): each reader made to read the tile's run, a
     bank view, and the copy gone. An op may take the buffer for its own values: what reads it later reads those. A
-    gather's indices stay copied: a transfer reads them from the start of a buffer."""
+    gather's indices stay copied, though a transfer could read them in the tile."""
     from ...support.bank_layout import bank_cast, is_a_scratchpad_buffer, row_major
     from mlir.ir import MemRefType
 
