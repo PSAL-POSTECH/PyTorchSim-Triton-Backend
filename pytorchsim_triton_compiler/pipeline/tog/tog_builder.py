@@ -111,10 +111,8 @@ class Segments:
         return cuts(loop, self.builder.func)
 
     def append(self, op, node):
-        """`op` joins the compute node its parent left open in its own block, or opens one: what closes a
-        compute node is an op that cuts becoming the parent's last child."""
-        if cuts(op, self.builder.func):
-            raise RuntimeError(f"{_op_name(op)} cuts a segment, yet no TOG node takes it")
+        """`op`, which does not cut, joins the compute node its parent left open in its own block, or opens one: what
+        closes a compute node is an op that cuts becoming the parent's last child."""
         last = node.get_last_child()
         if isinstance(last, TOGComputeNode) and last.operations[-1].operation.block == op.operation.block:
             last.operations.append(op)
@@ -188,6 +186,8 @@ class TogBuilder:
         if node is None:
             return
 
+        if cuts(op, self.func):
+            raise RuntimeError(f"{name} cuts a segment, yet no TOG node takes it")
         self.segments.append(op, node)
 
     def _visit_branch(self, op, node):
@@ -296,23 +296,9 @@ def _is_empty_affine_for(op):
 
 
 def _erase_empty_affine_for(func_op):
-    changed = True
-    while changed:
-        changed = False
-        to_erase = []
-
-        def walk(block):
-            for op in block.operations:
-                for region in op.operation.regions:
-                    for b in region.blocks:
-                        walk(b)
-                if _is_empty_affine_for(op):
-                    to_erase.append(op)
-
-        walk(func_op.regions[0].blocks[0])
-        for op in to_erase:
+    while empty := [op for op in ops_named(func_op, "affine.for") if _is_empty_affine_for(op)]:
+        for op in empty:
             op.operation.erase()
-            changed = True
 
 
 def _build_inline_asm(ctx, ip, asm_string, compute_type=None, tile_id=None):
@@ -501,8 +487,8 @@ def _verify_compute_nodes_are_contiguous(builder):
             raise RuntimeError(f"a segment's markers would bracket an op that cuts: {ops[0].name}")
 
 
-def _insert_compute_markers(builder, ids):
-    for node, tile_id in zip(builder.compute_nodes, ids, strict=True):
+def _insert_compute_markers(builder):
+    for tile_id, node in enumerate(builder.compute_nodes):
         ops = node.operations
         front = ops[0]
         back = ops[-1]
@@ -629,18 +615,19 @@ def _build(module, builder):
         builder.visit_operation(op, root)
 
 
-def build_tog_and_mutate(module):
+def build_tog_and_mutate(module, builder=None):
     """Cut the post-vcix IR to one sample tile in place: every replayed loop makes one trip, every
     branch runs each region, and the runtime attribute records the timed binary does not make are
     erased first; each compute node is bracketed by markers carrying its stamped tile id. The prologue, which the timed
-    binary does not run, goes."""
+    binary does not run, goes. `builder`: the one that stamped the ids on `module`, None for a module from a file."""
     if (prologue := find_prologue(module)) is not None:
         prologue.operation.erase()
     erase_records(module)
-    builder = TogBuilder()
-    _build(module, builder)
-    ids = tile_ids(builder, _find_kernel(module))
+    if builder is None:
+        builder = TogBuilder()
+        _build(module, builder)
+        tile_ids(builder, _find_kernel(module))
     _rewrite_loop_steps(builder)
     _verify_compute_nodes_are_contiguous(builder)
-    _insert_compute_markers(builder, ids)
+    _insert_compute_markers(builder)
     _pop_branches(builder)

@@ -28,8 +28,8 @@ class _Linked(Exception):
 
 
 def _build_argv(t, links=None):
-    """The llc and gcc argv build.build_elf spells for `t`, the tools recorded instead of run (llc's halves leave the
-    file the next step reads, empty); the gcc argv whole into `links`."""
+    """The llc and gcc argv build.build_elf spells for `t` with tensor_placement.c compiled, the tools recorded instead
+    of run (llc's halves leave the file the next step reads, empty); the gcc argv whole into `links`."""
     from pytorchsim_triton_compiler.contract import machine
     from pytorchsim_triton_compiler.pipeline import toolchain
     from pytorchsim_triton_compiler.pipeline.codegen.riscv import build
@@ -49,7 +49,7 @@ def _build_argv(t, links=None):
     build.wrapper.generate = lambda spec, subtarget, single_program=False, poisoned=False, **_: ""
     machine._LAZY.clear()
     machine._LAZY["SUBTARGET"] = t
-    ctx = types.SimpleNamespace(kernel_path="k.py", spec=None, log=lambda *_: None)
+    ctx = types.SimpleNamespace(kernel_path="k.py", spec=None, log=lambda *_: None, placement_object="placement.o")
     try:
         with tempfile.TemporaryDirectory() as d:
             f = {k: os.path.join(d, k) for k in ("k.mlir", "k.ll", "k.o", "w.c", "k.elf")}
@@ -78,9 +78,9 @@ def _build_takes_isa():
     raw = dict(v6e.as_dict(), isa=[e for e in v6e.isa if e not in ("zvfbfmin", "zvfh")])
     lean = _target.parse(raw, "<no zvfbfmin, no zvfh>")
     (mattr, march), (lean_mattr, lean_march) = _build_argv(v6e), _build_argv(lean)
-    # llc runs in two halves, each told the same machine
-    ok = (mattr == [f"-mattr={v6e.llc_mattr()}"] * 2 and march == [f"-march={v6e.gcc_march()}"]
-          and lean_mattr == [f"-mattr={lean.llc_mattr()}"] * 2
+    # llc runs in three parts, each told the same machine
+    ok = (mattr == [f"-mattr={v6e.llc_mattr()}"] * 3 and march == [f"-march={v6e.gcc_march()}"]
+          and lean_mattr == [f"-mattr={lean.llc_mattr()}"] * 3
           and lean_march == ["-march=rv64gcv"] and "zvfbfmin" not in lean_mattr[0])
     return ok, {"tpuv6e": [mattr[:1], march], "lean": [lean_mattr[:1], lean_march]}
 
@@ -107,6 +107,7 @@ def _manifest_states_the_machine_once():
     subtarget as compiled, the machine.yml beside it included."""
     from runtime.device import config
     t = _target.load(V6E)
+    vector = [e for e in t.isa if e.startswith("zv") and not e.startswith("zvl")]
     with tempfile.TemporaryDirectory() as d:
         ko.write(d, _spec(), t, [0x100, 0x200], {"elf": "k.elf"}, scratchpad_bytes_per_lane=0)
         got = ko.read(d)
@@ -116,7 +117,7 @@ def _manifest_states_the_machine_once():
         machine_config = run["machine_config"].replace(d, "<d>")
     ok = (got["format"] == ko.FORMAT == 19 and "run" not in got and back.file == t.file
           and "qemu_cpu" not in run
-          and yml.splitlines()[0] == "isa: rv64gcv_zfh_zvfh_zvfbfmin_zvfbfa"
+          and yml.splitlines()[0] == "isa: " + "_".join(["rv64gcv_zfh", *vector])
           and f"vpu_vector_length_bits: {t.vlen_bits}" in yml.splitlines()
           and os.path.basename(run["model"]) == "libtpuv6e.so"
           and machine_config == "<d>/machine.yml" and "tpu_mxu_queue_entries: 512" in yml

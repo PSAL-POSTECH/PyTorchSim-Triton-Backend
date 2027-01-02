@@ -21,7 +21,7 @@ ALLOC = "memref.alloc"
 def run(module, *, subtarget, **_):
     """A nest is tried first; where it is not one run of trips, its inner loop is taken alone."""
     for func in funcs(module):
-        loops, taken = [o for o in walk(func.operation) if o.name == "scf.for"], set()
+        loops, taken = walk(func.operation, "scf.for"), set()
         for i, loop in enumerate(loops):
             if i in taken or len(loop.results) or (trip_count(loop) or 0) < 2:
                 continue

@@ -80,7 +80,7 @@ class _Lowering:
             if len(o.results):
                 o.results[0].replace_all_uses_with(o.operands[0])
             o.erase()
-        for o in reversed([o for o in walk(self.module.operation) if PLUMBING in o.attributes]):
+        for o in reversed(walk(self.module.operation, f"*[{PLUMBING}]")):
             if all(not list(r.uses) for r in o.results):
                 o.erase()
 

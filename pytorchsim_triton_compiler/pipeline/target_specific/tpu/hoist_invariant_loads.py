@@ -10,7 +10,7 @@ _BROADCAST = "vector.broadcast"
 def run(module, **_):
     """Innermost loops first, of those that run at least once."""
     from ....support.ir_utils import trip_count, walk
-    for loop in reversed([o for o in walk(module.operation) if o.name == "affine.for"]):
+    for loop in reversed(walk(module.operation, "affine.for")):
         if trip_count(loop):
             _hoist(loop)
 

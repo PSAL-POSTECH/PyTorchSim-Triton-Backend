@@ -1,6 +1,5 @@
 #include "PyTorchSim-c/Dialects.h"
 #include "PyTorchSim/AllocatedMir.h"
-#include "PyTorchSim/CleanBlock.h"
 #include "PyTorchSim/Intervals.h"
 #include "PyTorchSim/LinearLayouts.h"
 #include "PyTorchSim/OpLists.h"
@@ -41,26 +40,6 @@ static nb::list listed(const std::vector<mlir::Operation *> &ops) {
   for (mlir::Operation *op : ops)
     out.append(nb::cast(wrap(op)));
   return out;
-}
-
-/// The questions of CleanBlock.h put to `asked`, an object with a method for each.
-static pytorchsim::CleanQuery cleanQuery(nb::object asked) {
-  pytorchsim::CleanQuery query;
-  query.facts = [=](mlir::Operation *op) {
-    pytorchsim::OpFacts f;
-    std::tie(f.value, f.merges, f.reads, f.writes, f.writesArguments, f.view, f.rank, f.whole) =
-        nb::cast<std::tuple<bool, bool, std::vector<int>, std::optional<std::vector<int>>, bool, int, int, bool>>(
-            asked.attr("facts")(wrap(op)));
-    return f;
-  };
-  query.buffers = [=](mlir::Value v) {
-    auto [numbers, global] = nb::cast<std::pair<std::vector<int>, bool>>(asked.attr("buffers")(wrap(v)));
-    return pytorchsim::Buffers{std::move(numbers), global};
-  };
-  query.writtenUnder = [=](mlir::Operation *op) {
-    return nb::cast<std::optional<std::vector<int>>>(asked.attr("written_under")(wrap(op)));
-  };
-  return query;
 }
 
 NB_MODULE(_pytorchsim_ext, m) {
@@ -113,6 +92,14 @@ NB_MODULE(_pytorchsim_ext, m) {
   m.def(
       "is_bank_view", [](MlirOperation op) { return pytorchsimIsBankView(op); }, nb::arg("op"),
       "Whether `op` declares BankView: its source as one lane's bank.");
+  m.def(
+      "bank_view_beside",
+      [](MlirValue value, MlirType type) -> nb::object {
+        MlirValue got = pytorchsimBankViewBeside(value, type);
+        return mlirValueIsNull(got) ? nb::none() : nb::cast(got);
+      },
+      nb::arg("value"), nb::arg("type"),
+      "The bank view of `value` as `type` in the run of bank views of it right after the op that makes it, or None.");
   m.def(
       "is_retyped_view", [](MlirOperation op) { return pytorchsimIsRetypedView(op); }, nb::arg("op"),
       "Whether `op` declares RetypedView: a bank view read as another element type.");
@@ -284,22 +271,6 @@ NB_MODULE(_pytorchsim_ext, m) {
       nb::arg("ops"), "Where each of `ops`, all of one block, stands in it.");
   m.def("reads_within", &pytorchsim::readsWithin, nb::arg("ops"),
         "Per op the others of `ops` (by position, ascending) whose results it, or an op in its regions, reads.");
-  m.def(
-      "merge_repeats",
-      [](MlirBlock block, nb::object asked) {
-        return listed(pytorchsim::mergeRepeats(*unwrap(block), cleanQuery(asked)));
-      },
-      nb::arg("block"), nb::arg("asked"),
-      "The ops of `block` that repeat an earlier one, each replaced by it, for the caller to erase (CleanBlock.h).");
-  m.def(
-      "forward_stores",
-      [](MlirBlock block, nb::object asked) {
-        pytorchsim::Forwarded got = pytorchsim::forwardStores(*unwrap(block), cleanQuery(asked));
-        return nb::make_tuple(listed(got.unused), got.buffers);
-      },
-      nb::arg("block"), nb::arg("asked"),
-      "(the reads of `block` replaced by the value a store before them wrote, for the caller to erase; the numbers of "
-      "the buffers with runs read or written) (CleanBlock.h).");
   bindBlockGraph(m);
   bindOrderBlock(m);
   m.def(
@@ -352,8 +323,8 @@ NB_MODULE(_pytorchsim_ext, m) {
   m.def(
       "order_allocated",
       [](const std::string &mir, int vlen, int width, int arithmetic, int loads, int stores, int loadToUse,
-         int loadEnds, int vsetCycles, int stages, int integers, int together,
-         const std::unordered_map<std::string, int> &classes, const nb::callable &units) {
+         int loadEnds, int vsetCycles, int stages, int integers, int scalars, int scalarMemory, int scalarLoadToUse,
+         int together, const std::unordered_map<std::string, int> &classes, const nb::callable &units) {
         auto facts = [&](const std::vector<pytorchsim::UnitBlock> &blocks) {
           nb::gil_scoped_acquire held;
           auto whole = [](const auto &of) { return nb::tuple(nb::cast(of)); };
@@ -378,12 +349,13 @@ NB_MODULE(_pytorchsim_ext, m) {
         };
         return pytorchsim::orderAllocated(mir, vlen,
                                           {width, arithmetic, loads, stores, loadToUse, loadEnds, vsetCycles, stages,
-                                           integers},
+                                           integers, scalars, scalarMemory, scalarLoadToUse},
                                           together, classes, facts);
       },
       nb::arg("mir"), nb::arg("vlen"), nb::kw_only(), nb::arg("width"), nb::arg("arithmetic"), nb::arg("loads"),
       nb::arg("stores"), nb::arg("load_to_use"), nb::arg("load_ends"), nb::arg("vset_cycles"), nb::arg("stages"),
-      nb::arg("integers"), nb::arg("together"), nb::arg("classes"), nb::arg("units"),
+      nb::arg("integers"), nb::arg("scalars"), nb::arg("scalar_memory"), nb::arg("scalar_load_to_use"),
+      nb::arg("together"), nb::arg("classes"), nb::arg("units"),
       nb::call_guard<nb::gil_scoped_release>(),
       "The MIR text `mir` with every function's instructions ordered, their addresses made and its spilled vectors "
       "laid out, `together` registers a store or a load at the most (OrderAllocated.h), for a core that issues as the "
@@ -391,4 +363,18 @@ NB_MODULE(_pytorchsim_ext, m) {
       "instructions, its successors), an instruction as (form, integers, registers of each vector made, of each read, "
       "length, bits of an element): the UnitFacts of each (OrderRun.h) as (chains, behind, slots, [(part, cycles, "
       "ahead)], delay, timed).");
+  m.def(
+      "advance_reloads",
+      [](const std::string &mir, int vlen, int width, int scalars, int scalarMemory, int scalarLoadToUse) {
+        pytorchsim::CoreIssue core{};
+        core.width = width;
+        core.scalars = scalars;
+        core.scalarMemory = scalarMemory;
+        core.scalarLoadToUse = scalarLoadToUse;
+        return pytorchsim::advanceReloads(mir, vlen, core);
+      },
+      nb::arg("mir"), nb::arg("vlen"), nb::kw_only(), nb::arg("width"), nb::arg("scalars"), nb::arg("scalar_memory"),
+      nb::arg("scalar_load_to_use"), nb::call_guard<nb::gil_scoped_release>(),
+      "The MIR text `mir`, its scalars in registers, with the reloads of its spilled scalars moved ahead of their "
+      "readers (OrderAllocated.h, advanceReloads).");
 }

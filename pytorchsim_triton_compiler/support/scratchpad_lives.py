@@ -37,7 +37,7 @@ def get_slots(top, lives_of=None):
                 continue
             first, last = life
             if last not in ends:
-                ends[last] = at[last] + len(walk(last))
+                ends[last] = at[last] + (len(walk(last)) if len(last.regions) else 0)
             lives.append((at[first], ends[last], buffer))
     slots = {}      # type -> [the end of the last life in it, its buffers] of each slot
     for first, last, buffer in sorted(lives, key=lambda life: life[:2]):

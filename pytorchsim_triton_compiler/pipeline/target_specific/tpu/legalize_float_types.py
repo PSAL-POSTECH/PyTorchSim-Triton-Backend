@@ -30,7 +30,7 @@ def run(module, *, subtarget, **_):
     fp8.rewrite_constants(module)
     fp8.verify_no_fp8_arithmetic(module)
     fp8.rewrite_storage(module)
-    for op in [o for o in walk(module.operation) if o.name == "vector.bitcast"]:
+    for op in walk(module.operation, "vector.bitcast"):
         if op.operands[0].type == op.results[0].type:
             op.results[0].replace_all_uses_with(op.operands[0])
             op.erase()
@@ -86,7 +86,7 @@ def _subtract_from_scalars_in_f32(module):
     import mlir.ir as ir
     from mlir.dialects import arith
     from ....support.ir_utils import FUSED_DOT_OP, name_of, op_of, producer, walk
-    for op in [o for o in walk(module.operation) if o.name == "arith.subf"]:
+    for op in walk(module.operation, "arith.subf"):
         ty, scalar = op.results[0].type, op.operands[0]
         if isinstance(ty, ir.VectorType):
             f32 = ir.VectorType.get(ir.VectorType(ty).shape, ir.F32Type.get())
@@ -109,7 +109,7 @@ def _name_dot_operands(module):
     """Each dot's 8-bit float A and B named by its format (FP8_OPERAND_ATTRS), which the retype to i8 loses."""
     import mlir.ir as ir
     from ....support.ir_utils import DOT_OPS, walk
-    for op in [o for o in walk(module.operation) if o.name in DOT_OPS]:
+    for op in walk(module.operation, *DOT_OPS):
         for name, v in zip(FP8_OPERAND_ATTRS, op.operands[:2]):
             sew = fp8.get_fp8_sew(ir.ShapedType(v.type).element_type)
             if sew is not None:

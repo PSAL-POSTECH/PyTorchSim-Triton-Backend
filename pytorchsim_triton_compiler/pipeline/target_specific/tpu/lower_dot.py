@@ -244,8 +244,8 @@ def _peel_first_trips(module):
     loop stays one: its alloc goes ahead of them all."""
     from mlir.dialects import arith
     from ....support.ir_utils import loop_bounds, trip_count, walk
-    loops = [o for o in walk(module.operation) if o.name == "scf.for"
-             and any(_carries(x.operation) for x in o.regions[0].blocks[0].operations)]
+    loops = [o for o in walk(module.operation, "scf.for")
+             if any(_carries(x.operation) for x in o.regions[0].blocks[0].operations)]
     for loop in reversed(loops):
         trips = trip_count(loop)
         if trips is None or trips < 2 or len(loop.results) or len(loop.operands) > 3:

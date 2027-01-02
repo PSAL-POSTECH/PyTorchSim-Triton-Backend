@@ -6,6 +6,18 @@
 
 namespace pytorchsim {
 
+// Marks the ADDIs of a register and a constant that one vector load or store reads, as its address, and nothing else.
+static void markOffsets(MirFunction &f, const MirText &text) {
+  std::vector<int> reads(text.registers.size());
+  for (const MirBlock &b : f.blocks)
+    for (const MirInstruction &i : b.instructions)
+      for (int u : i.uses)
+        reads[u] += !i.vectors.empty() && (i.kind == MirKind::load || i.kind == MirKind::store) ? 1 : 2;
+  for (MirBlock &b : f.blocks)
+    for (MirInstruction &i : b.instructions)
+      i.offset = i.op->name == "ADDI" && i.defs.size() == 1 && !i.uses.empty() && reads[i.defs[0]] == 1;
+}
+
 // Puts the instructions of `f` in the order the core is through with them soonest, between those that stay.
 static void orderInstructions(MirFunction &f, MirText &text, const CoreIssue &core,
                               const std::vector<UnitFacts> &units) {
@@ -64,6 +76,7 @@ std::string orderAllocated(const std::string &mir, int vlen, const CoreIssue &co
     MirFunction f = readFunction(before, body, text);
     std::string changed = splitSlots(before, f, text, together);
     foldAddresses(f, text);
+    markOffsets(f, text);
     orderInstructions(f, text, core, units(unitBlocks(f)));
     changed = shareSlots(changed, f, text);
     materializeAddresses(f, text, name, ahead);

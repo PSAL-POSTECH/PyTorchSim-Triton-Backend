@@ -351,7 +351,7 @@ def _split_fused_dot(op):
 
 def run(module, vectorlane=None, **_):
     """Every pytorchsim.dot, a fused one's too, as its loops."""
-    for op in [o for o in walk(module.operation) if o.name == FUSED_DOT_OP]:
+    for op in walk(module.operation, FUSED_DOT_OP):
         _split_fused_dot(op)
-    for op in [o for o in walk(module.operation) if o.name == DOT]:
+    for op in walk(module.operation, DOT):
         _dot(vectorlane, op)

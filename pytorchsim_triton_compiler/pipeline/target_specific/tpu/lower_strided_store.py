@@ -13,7 +13,7 @@ MARKERS = FORBIDS = (STRIDED_STORE,)
 
 def run(module, **_):
     """Each strided store as its record and its intrinsic."""
-    for op in [o for o in walk(module.operation) if o.name == STRIDED_STORE]:
+    for op in walk(module.operation, STRIDED_STORE):
         with InsertionPoint(op):
             ptr, tail = strided_access.lower(op, load=False)
             Operation.create("llvm.intr.experimental.vp.strided.store", results=[],

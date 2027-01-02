@@ -37,5 +37,5 @@ MARKERS = (LANE,)
 
 def run(module, **_):
     """Every pytorchsim.reduction as its fold."""
-    for op in [o for o in walk(module.operation) if o.name == LANE]:
+    for op in walk(module.operation, LANE):
         _lane_reduction(op)

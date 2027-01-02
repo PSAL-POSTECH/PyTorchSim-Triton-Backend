@@ -27,5 +27,5 @@ def _strided_store(op):
 
 def run(module, **_):
     """Every pytorchsim.strided_store as its loop of scalar copies."""
-    for op in [o for o in walk(module.operation) if o.name == STRIDED_STORE]:
+    for op in walk(module.operation, STRIDED_STORE):
         _strided_store(op)

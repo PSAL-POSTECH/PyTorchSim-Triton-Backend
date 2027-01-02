@@ -160,10 +160,10 @@ def gather_pairs(module):
     import mlir.ir as ir
     from ...dialect.pytorchsim import TRANSFER_OPS
     out, last = {}, {}
-    for o in walk(module.operation):
+    for o in walk(module.operation, INDEX, *TRANSFER_OPS):
         if o.name == INDEX:
             last[ir.IntegerAttr(o.attributes["id"]).value] = o
-        elif o.name in TRANSFER_OPS and RECORD_ID in o.attributes:
+        elif RECORD_ID in o.attributes:
             i = ir.IntegerAttr(o.attributes[RECORD_ID]).value
             if i not in last or not _in_or_under(o, last[i].block):
                 raise RuntimeError(f"a gather reads runtime attribute {i}, which no record before it writes: {o}")

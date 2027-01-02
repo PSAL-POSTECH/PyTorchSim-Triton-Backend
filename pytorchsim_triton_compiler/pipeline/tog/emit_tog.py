@@ -77,8 +77,9 @@ def emit_tog(spec, workdir, manifest, skeleton, pending=None):
 
 def skeleton(workdir, postvcix, dump_dir=None, dump=False, when_stamped=None):
     """The 3-target-specific IR in file `postvcix` through the T layer (Tog.PASSES), the tile ids stamped into
-    tog-stamped.mlir, when_stamped() called once that is written: (context, module, compute types). With `dump` each
-    pass's IR goes to `dump_dir`."""
+    tog-stamped.mlir, when_stamped(module, its TogBuilder) called once that is written: (context, module, compute
+    types). The context runs no threads: when_stamped may fork, and a fork has none of them. With `dump` each pass's IR
+    goes to `dump_dir`."""
     import pytorchsim_triton_compiler  # noqa: F401
 
     from ..stage import run_passes
@@ -88,6 +89,7 @@ def skeleton(workdir, postvcix, dump_dir=None, dump=False, when_stamped=None):
 
     ctx = ir.Context()
     ctx.allow_unregistered_dialects = True
+    ctx.enable_multithreading(False)
     with ctx:
         module = ir.Module.parse(open(postvcix).read(), ctx)
         state = TogState(machine.subtarget(), os.path.join(workdir, STAMPED_MLIR), when_stamped)

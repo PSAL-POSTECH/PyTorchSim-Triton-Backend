@@ -386,10 +386,11 @@ def _run_stages(spec, kernel_path, workdir, from_stage="triton-compile", to_stag
             label = (f"[{STAGES.index(st) + 1}/{len(STAGES)}] {shown_name:<23}"
                      if st else f"[  extra  ] {shown_name:<23}")
             t0 = time.time()
-            if ctx.forks and name == "codegen" and todo[todo.index(name) + 1:][:1] == ["tog"]:
-                ahead = stage_module("tog").start_in_parallel(ctx)
             try:
                 with timer.PROF.stage(name):
+                    if ctx.forks and name == "codegen" and todo[todo.index(name) + 1:][:1] == ["tog"]:
+                        stage_module(name).codegen().prepare(ctx)
+                        ahead = stage_module("tog").start_in_parallel(ctx)
                     if name == "tog":
                         artifact = take_or_do(ahead, ctx, lambda: STAGE_FN[name](ctx))
                     else:

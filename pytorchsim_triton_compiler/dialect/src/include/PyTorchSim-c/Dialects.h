@@ -34,6 +34,7 @@ void pytorchsimOpForms(const MlirOperation *ops, int n, int *forms);
 void pytorchsimPositions(const MlirOperation *ops, int n, int *positions);
 bool pytorchsimIsViewLike(MlirOperation op);
 bool pytorchsimIsBankView(MlirOperation op);
+MlirValue pytorchsimBankViewBeside(MlirValue value, MlirType type);
 bool pytorchsimIsRetypedView(MlirOperation op);
 bool pytorchsimIsMemoryEffectFree(MlirOperation op);
 int pytorchsimLoopIvs(MlirOperation op, MlirValue *out, int cap);

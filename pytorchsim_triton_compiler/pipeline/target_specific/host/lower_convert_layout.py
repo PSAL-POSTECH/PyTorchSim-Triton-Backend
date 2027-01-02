@@ -74,5 +74,5 @@ MARKERS = (CONVERT,)
 
 def run(module, **_):
     """Every pytorchsim.convert_layout as its loops."""
-    for op in [o for o in walk(module.operation) if o.name == CONVERT]:
+    for op in walk(module.operation, CONVERT):
         _convert_layout(op)

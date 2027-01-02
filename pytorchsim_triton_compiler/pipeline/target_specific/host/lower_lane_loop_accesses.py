@@ -303,7 +303,7 @@ def run(module, **_):
     access through a reshape of the lane axis at the unreshaped tile's offset."""
     for op in [o for o in walk(module.operation) if o.name in _ACCESS]:
         _rewrite(op)
-    for op in [o for o in walk(module.operation) if o.name == "memref.copy"]:
+    for op in walk(module.operation, "memref.copy"):
         _copy(op)
     while True:
         dead = [o for o in walk(module.operation) if o.name in _RESHAPE + ("memref.subview",)

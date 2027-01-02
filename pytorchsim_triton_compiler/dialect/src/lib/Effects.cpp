@@ -134,6 +134,19 @@ extern "C" bool pytorchsimIsBankView(MlirOperation c_op) {
   return unwrap(c_op)->hasTrait<pytorchsim::OpTrait::BankView>();
 }
 
+/// The result of type `type` among the bank views of `value` that stand in a run right behind the op that makes it;
+/// null where that run holds none.
+extern "C" MlirValue pytorchsimBankViewBeside(MlirValue c_value, MlirType type) {
+  Value value = unwrap(c_value);
+  for (Operation *op = value.getDefiningOp()->getNextNode(); op; op = op->getNextNode()) {
+    if (!op->hasTrait<pytorchsim::OpTrait::BankView>() || op->getNumOperands() != 1 || op->getOperand(0) != value)
+      break;
+    if (op->getResult(0).getType() == unwrap(type))
+      return wrap(Value(op->getResult(0)));
+  }
+  return {nullptr};
+}
+
 /// Whether `op` declares pytorchsim::OpTrait::RetypedView: a bank read as another element type.
 extern "C" bool pytorchsimIsRetypedView(MlirOperation c_op) {
   return unwrap(c_op)->hasTrait<pytorchsim::OpTrait::RetypedView>();

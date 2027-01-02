@@ -30,5 +30,5 @@ def _strided_load(op):
 
 def run(module, **_):
     """Every pytorchsim.strided_load as its loop of scalar copies."""
-    for op in [o for o in walk(module.operation) if o.name == STRIDED_LOAD]:
+    for op in walk(module.operation, STRIDED_LOAD):
         _strided_load(op)

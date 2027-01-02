@@ -28,7 +28,22 @@ STEPS = [
     "reconcile-unrealized-casts",
 ]
 
-PIPELINE = "builtin.module(" + ",".join(STEPS) + ")"
+LOWERS = {
+    "convert-linalg-to-loops": ("linalg.",),
+    "convert-vector-to-scf": ("vector.transfer_",),
+    "lower-affine": ("affine.",),
+    "expand-strided-metadata": ("memref.subview", "memref.expand_shape", "memref.collapse_shape",
+                                "memref.extract_strided_metadata", "memref.extract_aligned_pointer_as_index"),
+    "lower-vector-multi-reduction": ("vector.multi_reduction",),
+    "convert-math-to-llvm": ("math.",),
+    "convert-math-to-libm": ("math.",),
+    "convert-scf-to-cf": ("scf.",),
+    "convert-cf-to-llvm": ("cf.",),
+    "convert-index-to-llvm": ("index.",),
+    "convert-ub-to-llvm": ("ub.",),
+}
+"""What the names of the ops a step lowers start with: a module that holds none of them goes past it. A step not named
+here runs on every module."""
 
 
 def _remove_asserts(module):
@@ -45,6 +60,7 @@ def run(module, *, timing=False, dump=None, lap=None, **_):
     reserved here: no reservations are returned."""
     from mlir.passmanager import PassManager
     from ...support.bank_layout import lower_retyped_views
+    from ...support.ir_utils import ops_held
     ctx = module.context
     if timing:
         _remove_asserts(module)
@@ -56,16 +72,16 @@ def run(module, *, timing=False, dump=None, lap=None, **_):
     if lap is not None:
         lap(f"{NAME}: its own steps")
 
-
-    def run_steps(pipeline):
-        passes = PassManager.parse(pipeline, ctx)
-        passes.enable_verifier(False)       # once, after the last step
-        passes.run(module.operation)
-    if dump is None:
-        run_steps(PIPELINE)
-    else:
-        for step in STEPS:
-            run_steps(f"builtin.module({step})")
-            dump(step.split("{")[0].split("(")[-1].rstrip(")"), module)
+    held = None
+    for step in STEPS:
+        name = step.split("{")[0].split("(")[-1].rstrip(")")
+        held = held or ops_held(module)
+        if name not in LOWERS or any(op.startswith(LOWERS[name]) for op in held):
+            passes = PassManager.parse(f"builtin.module({step})", ctx)
+            passes.enable_verifier(False)       # once, after the last step
+            passes.run(module.operation)
+            held = None
+        if dump is not None:
+            dump(name, module)
     module.operation.verify()
     return []

@@ -16,13 +16,16 @@ def run(module, state, **_):
 
 def _state_carried_buffers(block, bufs):
     """Each for loop that hands scratchpad buffers on in turn, whose memref iter_args go, states their ids
-    (ts.ATTR_CARRIED_BUFS), [init, iter_arg, yielded, result] of each."""
+    (ts.ATTR_CARRIED_BUFS), [init, iter_arg, yielded, result] of each. Only attributes are set, so buffer_of's
+    `permuted` holds from loop to loop."""
     from ...support.bank_layout import in_scratchpad
     from .dependence_analysis import buffer_of
+    permuted = {}
     for loop in ops_named(block.owner, *FOR_LOOPS):
         args = list(loop.regions[0].blocks[0].arguments)[1:]
-        ids = [bufs.of(buffer_of(v)) for values in zip(get_inits(loop), args, get_yielded(loop), loop.results)
-               if in_scratchpad(values[1].type) and buffer_of(values[1]) == values[1] for v in values]
+        ids = [bufs.of(buffer_of(v, permuted))
+               for values in zip(get_inits(loop), args, get_yielded(loop), loop.results)
+               if in_scratchpad(values[1].type) and buffer_of(values[1], permuted) == values[1] for v in values]
         if ids:
             loop.attributes[ts.ATTR_CARRIED_BUFS] = i64_array(ids)
 

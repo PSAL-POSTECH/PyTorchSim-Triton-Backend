@@ -85,7 +85,7 @@ def _mask_folded_values(func):
     """A reduce loop's `select(mask, x, k)` under a mask all trips and elements share, k its init and k folded with k
     being k: x folded bare, and the mask applied once, to the loop's folded value; `select(mask, acc op x, acc)` too."""
     from mlir.ir import InsertionPoint, Operation
-    for lp in [o for o in walk(func.operation) if o.name == "affine.for" and REDUCE_LOOP in o.attributes]:
+    for lp in [o for o in walk(func.operation, "affine.for") if REDUCE_LOOP in o.attributes]:
         block = lp.regions[0].blocks[0]
         term = [o.operation for o in block.operations][-1]
         for i, acc in enumerate(list(block.arguments)[1:]):

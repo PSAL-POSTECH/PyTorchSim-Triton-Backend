@@ -87,5 +87,5 @@ def _distributed_reduction(op, width):
 
 def run(module, vectorlane=None, **_):
     """Every pytorchsim.distributed_reduction as its loops."""
-    for op in [o for o in walk(module.operation) if o.name == DISTRIBUTED]:
+    for op in walk(module.operation, DISTRIBUTED):
         _distributed_reduction(op, vectorlane)

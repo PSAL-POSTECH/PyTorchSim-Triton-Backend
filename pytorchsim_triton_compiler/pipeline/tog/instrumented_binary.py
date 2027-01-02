@@ -16,14 +16,16 @@ CYCLE_BIN = "cycle_bin"
 FILENAME = "timing-cycle.json"
 
 
-def build_cycle_binary(ctx, stamped, out=CYCLE_BIN):
+def build_cycle_binary(ctx, stamped, out=CYCLE_BIN, module=None, builder=None):
     """Lower the marker-annotated sample IR, in file `stamped`, to a gem5-runnable binary: the post-vcix IR cut to one
     sample tile, then the codegen's PASSES with the DMA erased (both in memory, each IR written to
-    passes/tog/ with pass dumps on), then the codegen step's build_elf."""
+    passes/tog/ with pass dumps on), then the codegen step's build_elf. `module`: what `stamped` holds, already read,
+    which a forked process may cut, and `builder` its TogBuilder."""
     from mlir.ir import Context, Location, Module
 
     from ..codegen import lower_module, write_llvm_ir, write_lowered
     from ..stage import dumps_passes
+    from ...support.ir_utils import module_facts
 
     from .tog_builder import build_tog_and_mutate
 
@@ -36,19 +38,23 @@ def build_cycle_binary(ctx, stamped, out=CYCLE_BIN):
             with open(ctx.path(path), "w") as fh:
                 fh.write(str(module))
 
-    mlir_ctx = Context()
+    mlir_ctx = module.context if module else Context()
     mlir_ctx.allow_unregistered_dialects = True
     with mlir_ctx, Location.unknown():
         with timer.PROF.step("sample-ir"):
-            with open(stamped) as fh:
-                module = Module.parse(fh.read())
-            build_tog_and_mutate(module)
+            if module is None:
+                with open(stamped) as fh:
+                    module = Module.parse(fh.read())
+            build_tog_and_mutate(module, builder)
             dump(SAMPLE_DUMP, module)
         with timer.PROF.step("sample-lower"):
             lower_module(module, timing=True, subtarget=machine.subtarget(), checked=False)
-            write_lowered(lowered, module)
             dump(LOWERED_DUMP, module)
             write_llvm_ir(ctx, module, ll)
+            if ctx.llvm_ir:
+                module_facts(lowered, module)
+            else:
+                write_lowered(lowered, module)
     elf, _ = build_elf(
         ctx, "cycle", "cycle",
         lowered=lowered,

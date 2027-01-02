@@ -25,7 +25,7 @@ def run(module, *, subtarget, **_):
     from ....support.ir_utils import walk
     vlen = subtarget.vlen_bits
     i64 = ir.IntegerType.get_signless(64)
-    for op in [o for o in walk(module.operation) if o.name == "vector.step"]:
+    for op in walk(module.operation, "vector.step"):
         vt = ir.VectorType(op.results[0].type)
         n = vt.shape[0]
         whole = 1 << (n - 1).bit_length()
