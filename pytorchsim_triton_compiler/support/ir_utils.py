@@ -879,12 +879,30 @@ def loop_bounds(loop):
             ir.IntegerAttr(o.attributes["step"]).value)
 
 
+NUM_STAGES = "tt.num_stages"
+
+
 def trip_count(loop):
     """How many trips `loop` makes, when its bounds are constants; else None."""
     b = loop_bounds(loop)
     if b is None or any(x is None for x in b) or b[2] <= 0:
         return None
     return max(0, -(-(b[1] - b[0]) // b[2]))
+
+
+def get_num_stages(loop):
+    """The trips of `loop` the kernel states are in flight at once (tl.range(..., num_stages=)), 1 none ahead; None where
+    it states none."""
+    return max(IntegerAttr(loop.attributes[NUM_STAGES]).value, 1) if NUM_STAGES in loop.attributes else None
+
+
+def inherit_num_stages(func):
+    """Each loop of `func` that states no num_stages states that of the loop around it, if any: the one around may be
+    taken apart before get_num_stages is asked."""
+    for loop in walk(func, "scf.for"):
+        for inner in walk(loop, "scf.for") if NUM_STAGES in loop.attributes else ():
+            if NUM_STAGES not in inner.attributes:
+                inner.attributes[NUM_STAGES] = loop.attributes[NUM_STAGES]
 
 
 def ops_held(module):
