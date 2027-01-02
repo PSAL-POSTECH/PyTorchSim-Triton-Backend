@@ -1,6 +1,6 @@
 """copies: what is loaded from a copy of a tile is loaded from the tile itself, as long as it holds the same bytes, and
 what no op loads is not stored. A tile that a kernel broadcasts is written out once for every row it becomes, and each
-reader then waits for all that the copy was made of."""
+reader then waits for all that the copy was made of. A read that is CARRIED keeps its buffer."""
 from .order import ANY
 
 _LOADS = ("vector.transfer_read", "affine.vector_load", "vector.load")
@@ -74,6 +74,7 @@ def read_originals(s, module):
 def _rewrite(s, block):
     from .....dialect.pytorchsim import native
     from .....support.ir_utils import attrs_of, producer
+    from .....support.matmul import CARRIED
     spans, moved = native().Spans(), 0
     loaded, stored = _Places(s), _Places(s)     # loads and stores whose bytes are still what they loaded or stored
     first, unread = {}, {}                      # load -> the one it repeats; the stores no op has read yet
@@ -86,7 +87,7 @@ def _rewrite(s, block):
         if one is not None and not one.writes:
             store = next((x for x in stored.meet(one) if stored.spans[x].span == one.span
                           and stored.spans[x].root == one.root), None)
-            copied = None if store is None else first.get(producer(store.operands[0]))
+            copied = None if store is None or CARRIED in op.attributes else first.get(producer(store.operands[0]))
             if copied is not None and copied in loaded.spans and copied.results[0].type == op.results[0].type:
                 with s.ir.InsertionPoint(op):
                     new = s.ir.Operation.create(copied.name, results=[op.results[0].type], operands=list(copied.operands),

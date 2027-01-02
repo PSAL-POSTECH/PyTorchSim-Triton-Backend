@@ -3,6 +3,7 @@ its vector registers (OrderRun.cpp). Such an instruction is known by its form an
 an op of the target's dialect or a call a kernel states, the unit whose encodings cover it takes it. What it costs and
 what it stays behind depend on what its unit holds, so the declarations' state machines run over a function, in the
 order given."""
+import bisect
 import math
 
 from . import scheduler
@@ -23,6 +24,7 @@ class _Instruction:
         self.unit, self.role, self.name = _taken_by(_names(form, made), self.attributes)
         self.operands = [*((registers, width) for registers in read), length or None]
         self.results = [(registers, width) for registers in made]
+        self.slots = find(scheduler.UNITS[self.unit]["slots"], self.name, self.attributes) if self.unit else None
 
 
 class _Ctx(scheduler.Ctx):
@@ -89,15 +91,14 @@ def facts(blocks, machine):
             for (number, i), walked in zip(instructions, zip(*walks)):
                 steps, behind, takes = zip(*walked)
                 out[number] = (_chains(unit, i, steps, every, chains, c), sorted(set().union(*behind)),
-                               sorted(set().union(*takes)), _slots(unit, i),
+                               sorted(set().union(*takes)), _slots(i),
                                *(_times(unit, i, steps[0], parts, c) if steps[0] else UNTIMED))
     return out
 
 
-def _slots(unit, i):
+def _slots(i):
     """The vector ALU slots `i` takes, for each register it makes, or reads where it makes none."""
-    taken = find(unit.get("slots", {}), i.name, i.attributes) == ARITHMETIC
-    return _registers(i) if taken else 0
+    return _registers(i) if i.slots == ARITHMETIC else 0
 
 
 def _registers(i):
@@ -125,7 +126,7 @@ def _walk(unit, instructions, held, room, c):
     instructions, each (its number, _Instruction), what `unit` holds behind them): its state and {a resource: the
     amount}, `held` in front of them. None, for a Step too: it is not known, from the first instruction on that the
     unit does not take."""
-    out, pops = [], {r: [] for r in room}
+    out, pops = [], {r: ([], [0]) for r in room}       # r: the pops' numbers, and what they take together up to each
     for number, i in instructions:
         step, behind, takes = None, [], []
         if held:
@@ -143,21 +144,20 @@ def _walk(unit, instructions, held, room, c):
             takes = [push for push, _, share in step.get("src", ()) if push is not None and share]
             for r, by in changes.items():
                 if by > 0:
-                    behind += _makes_room(pops[r], amounts[r], room[r])
+                    behind += _makes_room(*pops[r], amounts[r], room[r])
                 elif by < 0:
-                    pops[r].append((number, -by))
+                    numbers, taken = pops[r]
+                    numbers.append(number)
+                    taken.append(taken[-1] - by)
         out.append((step, behind, takes))
     return out, held
 
 
-def _makes_room(pops, amount, most):
-    """[the last of `pops`, each (its number, what it takes), that a push stays behind for its unit never to hold more
-    than `most`], which holds `amount` with the push behind them all; []: it has room without them."""
-    for number, takes in reversed(pops):
-        amount += takes
-        if amount > most:
-            return [number]
-    return []
+def _makes_room(numbers, taken, amount, most):
+    """[the last of the pops `numbers`, which take `taken` together up to each, that a push stays behind for its unit
+    never to hold more than `most`], which holds `amount` with the push behind them all; []: it has room without them."""
+    at = bisect.bisect_left(taken, taken[-1] + amount - most) - 1
+    return [numbers[at]] if at >= 0 else []
 
 
 def _cells(unit, i, c):
@@ -185,8 +185,7 @@ def _times(unit, i, step, parts, c):
              **{("start", part): held for part, held in starts.items()}}
     holds = [(parts.setdefault((i.unit, *part), len(parts)), float(cycles), ahead)
              for part, (cycles, ahead) in taken.items() if cycles or part[0] == "start"]
-    kind = find(unit["slots"], i.name, i.attributes)
-    if a_cycle := c.unit_slots.get(kind):      # which all units share
-        holds.append((parts.setdefault(("slots", kind), len(parts)), _registers(i) / a_cycle, 0))
+    if a_cycle := c.unit_slots.get(i.slots):      # which all units share
+        holds.append((parts.setdefault(("slots", i.slots), len(parts)), _registers(i) / a_cycle, 0))
     delay = math.ceil(max([step.get("delay", 0), i.role != "push", *used.values()]))
     return holds, delay, all(push is not None for push, _, _ in step.get("src", ()))

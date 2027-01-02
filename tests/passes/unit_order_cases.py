@@ -126,6 +126,15 @@ def a_wait_for_what_began_before_the_block_is_behind_none_of_its_ops():
     assert not g.keeps("part", "w") and g.keeps("w", "read") and g.keeps("part", "read")
 
 
+def a_wait_on_a_semaphore_a_loop_hands_on_may_come_first_too():
+    """Breaks if the wait for a rotating buffer's load, started a trip before, stays behind what the trip computes, or if
+    what reads the buffer may pass it."""
+    g = _Order(loop="affine.for %i = 0 to 4 iter_args(%s = %c0, %t = %c1) -> (index, index) {\n" + "\n".join((
+        _write("%b"), _wait("%a", "%s"), _read("r", "%a"))) + "\naffine.yield %t, %s : index, index\n}",
+        inside=("before", "w", "read"))
+    assert not g.keeps("before", "w") and g.keeps("w", "read")
+
+
 def _each(k, buffer, *made):
     """A loop over `buffer`, 16 elements a trip: %p`k` is `made` from %r`k`, what it reads, and written over that."""
     at = f"{buffer}[%j{k}]"
@@ -211,15 +220,29 @@ def the_ops_of_two_xlus_keep_no_order():
     assert g.keeps("a0", "a1") and g.keeps("b0", "b1") and not g.keeps("a0", "b0") and not g.keeps("a1", "b0")
 
 
+def the_pops_of_two_matrix_arrays_keep_no_order():
+    """Breaks if a pop of one array waits for a pop of the other, passes one of its own, or passes the one that adds
+    the two arrays' rows."""
+    def pop(name, of):
+        return (f'%{name} = "pytorchsim_tpu.mxu.pop"(%vl) {{format = 0 : i64, upper = false, {of}}} '
+                ": (i64) -> vector<16xi32>")
+    g = _Order(vl="%vl = arith.constant 16 : i64", a0=pop("a0", "array = 0 : i64"), a1=pop("a1", "array = 0 : i64"),
+               b0=pop("b0", "array = 1 : i64"), both=pop("both", "add"), b1=pop("b1", "array = 1 : i64"))
+    assert g.keeps("a0", "a1") and g.keeps("b0", "b1") and not g.keeps("a0", "b0") and not g.keeps("a1", "b0")
+    assert g.keeps("a1", "both") and g.keeps("b0", "both") and g.keeps("both", "b1")
+
+
 CASES = [a_load_s_wait_holds_what_the_load_touches_and_nothing_else, a_store_in_flight_is_read_from_and_not_written,
          a_wait_takes_every_transfer_since_the_wait_before_it,
          a_loop_s_last_transfer_is_in_flight_behind_it_and_at_its_next_trip,
          a_wait_for_what_began_before_the_block_is_behind_none_of_its_ops,
+         a_wait_on_a_semaphore_a_loop_hands_on_may_come_first_too,
          a_load_starts_ahead_with_the_wait_for_the_last_trip_s_store,
          a_negative_stride_reaches_below_the_offset, a_semaphore_of_no_constant_may_be_any,
          an_op_of_unknown_effects_is_passed_by_values_alone,
          an_undeclared_unit_op_that_states_it_touches_nothing_is_a_value, an_asm_s_constraints_are_read_beside_its_flag,
-         a_scalable_vector_reaches_past_its_least_length, the_ops_of_two_xlus_keep_no_order]
+         a_scalable_vector_reaches_past_its_least_length, the_ops_of_two_xlus_keep_no_order,
+         the_pops_of_two_matrix_arrays_keep_no_order]
 
 
 def main():

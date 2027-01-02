@@ -56,8 +56,8 @@ def cells_of(unit, op, role, c):
 class Touch:
     """What one op touches. unknown: why its effects cannot be known, else None; mem: its Accesses; keyed:
     [(family, key, mode)], key None: every key of the family; signals: [(semaphore or None, the Accesses in flight
-    until its wait)]; waits: the semaphores it waits on; life: "first" / "last" for an op that only begins / ends
-    buffers' lives; quiet: nothing it does is an instruction's work (Effects.touches)."""
+    until its wait)]; waits: the semaphores it waits on, None for one a loop hands on; life: "first" / "last" for an op
+    that only begins / ends buffers' lives; quiet: nothing it does is an instruction's work (Effects.touches)."""
     __slots__ = ("unknown", "mem", "keyed", "signals", "waits", "life", "quiet")
 
     def __init__(self):
@@ -109,7 +109,9 @@ def merged(touches):
 
 
 class Effects:
-    """The effect query. `sched`: the scheduler.Sched whose declarations and alias facts it reads."""
+    """The effect query. `sched`: the scheduler.Sched whose declarations and alias facts it reads.
+    While `kept`, an op is read once: `ranged`: the units that keep program order -> {op: own(op) with its ranges};
+    `around`: {region op: its touches()}; `memo`: the linear forms read (ir_view._linear)."""
 
     def __init__(self, sched):
         from .....dialect.pytorchsim import effects_list
@@ -118,6 +120,7 @@ class Effects:
         self.kept = None        # op -> whole(op); None: not kept, as ops are made and erased and a new one may be
                                 # taken for one gone
         self.alike = {}         # (Sched.forms' number, Sched.serial) -> the Touch of every op of that form (own)
+        self.around = {}        # region op -> its touches(), while `kept`
         self.roots = {}         # buffer value -> its root, while `kept`
         self.senders = {}       # function -> its ops that signal, while `kept`: ops move, and none is made or erased
         self.parted = {}        # the root of each tile that transfers move by lanes -> its lanes
@@ -132,16 +135,26 @@ class Effects:
         alike = self.alike.get((form, self.s.serial))
         if alike is not None:
             return alike
-        own = self.own(op, native().Spans() if spans is None else spans, form)
-        if self.kept is not None and op not in self.kept:
-            self.kept[op] = own.whole()
         if not len(op.regions):
+            own = self.own(op, native().Spans() if spans is None else spans, form)
+            if self.kept is not None and op not in self.kept:
+                self.kept[op] = own.whole()
             return own
-        inner = [(x, self.whole(x)) for x in self.s.u.walk(op)]
-        got = merged([own] + [t for _, t in inner])
-        made = {r for x, t in inner if t.life == "first" for r in x.results}
+        got = self.around.get(op) if self.kept is not None else None
+        if got is not None:
+            return got
+        touches, made = [self.whole(op)], set()
+        for x in [o.operation for region in op.regions for b in region.blocks for o in b.operations]:
+            t = self.touches(x) if len(x.regions) else self.whole(x)
+            if t.life == "first":
+                made.update(x.results)
+            if not t.nothing or t.waits or t.signals:
+                touches.append(t)
+        got = merged(touches)
         got.mem = [a for a in got.mem if a.root not in made]
         got.keyed = list(dict.fromkeys((f, None if f[0] == UNIT else k, m) for f, k, m in got.keyed))
+        if self.kept is not None:
+            self.around[op] = got
         return got
 
     def whole(self, op):
@@ -269,9 +282,9 @@ class Effects:
         t.keyed.append((SEMAPHORE, key, SIGNAL if signals and key is not None else ALONE))
         if signals:
             t.signals.append((key, list(t.mem)))
-        elif key is not None:
-            t.waits.append(key)
-        else:
+            return
+        t.waits.append(key)
+        if key is None:
             named = {self.s.sms._root(v) for _, resource, v in stated if resource == IN_FLIGHT and v is not None}
             t.mem += [Access(r, None, True) for r in named]
 
@@ -409,9 +422,14 @@ def graph(effects, ops, entry, unit_edges=None, forms=None):
             order.behind(i, scalars)    # a later pass may read a scalar of the block where the region op stands
         elif t.nothing and s.scalar(op):
             scalars.append(i)
+        if t.nothing and not t.waits and not t.signals:
+            continue
         mem = g.mem[i] = list(t.mem)
         began = bool(t.waits) and not len(op.regions)   # a wait whose transfers all began before the block
         for key in t.waits:
+            if key is None:         # of any transfer: it touches what it names, and takes none from a later wait
+                began &= all(j is None for got in pending.values() for j, _ in got)
+                continue
             for j, accesses in in_flight(key) + pending.get(None, []):
                 began &= j is None
                 mem += accesses

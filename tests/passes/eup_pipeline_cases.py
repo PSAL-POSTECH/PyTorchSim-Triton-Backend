@@ -167,14 +167,34 @@ def a_write_into_a_later_trips_elements_keeps_each_read_after_the_write_before()
         [(range(32 * k, 32 * k + 32), range(32 * k + 16, 32 * k + 48)) for k in range(TRIPS)])
 
 
-def a_push_that_reads_its_own_trips_pop_follows_it():
-    """exp of a log (lrn's pow): a trip's second push takes its first pop, which run in the order the EUP answers."""
-    ops = _scheduled(_loop(IN_PLACE_LOAD, '''"pytorchsim_tpu.eup.push"(%y) : (vector<32xf32>) -> ()
+def _stored(ops):
+    """({first element a write stores at: (first element of the read it is of, EUP functions it went through)}, the
+    most pushes any pop finds not yet popped), each pop taking the oldest push's value, as the EUP answers."""
+    made, queue, stored, most = {}, [], {}, 0
+    for o in ops:
+        if o.name in READS + WRITES:
+            _, at = _accesses([o])[0]
+            if o.name in READS:
+                made[o.results[0]] = (at.start, 0)
+            else:
+                stored[at.start] = made[o.operands[0]]
+        elif o.name == svs.PUSH:
+            queue.append(made[o.operands[0]])
+            most = max(most, len(queue))
+        elif o.name == svs.POP:
+            first, functions = queue.pop(0)
+            made[o.results[0]] = (first, functions + 1)
+    return stored, most
+
+
+def a_push_that_reads_a_pop_lets_the_next_trips_pushes_ahead():
+    """exp of a log (lrn's pow), a reciprocal of an exp (silu): a trip's second push takes its first pop, and the first
+    pushes of later trips go ahead of it, each write still of its own trip's read."""
+    stored, most = _scheduled(_loop(IN_PLACE_LOAD, '''"pytorchsim_tpu.eup.push"(%y) : (vector<32xf32>) -> ()
     %z = "pytorchsim_tpu.eup.pop"() : () -> vector<32xf32>
-    ''' + IN_PLACE_STORE.replace("%y,", "%z,")))
-    assert sum(name == svs.PUSH for name, _ in ops) == 2 * TRIPS, ops
-    for trip in range(TRIPS):
-        assert ops.index((svs.POP, 2 * trip)) < ops.index((svs.PUSH, 2 * trip + 1)) < ops.index((svs.POP, 2 * trip + 1))
+    ''' + IN_PLACE_STORE.replace("%y,", "%z,")), of=_stored)
+    assert stored == {32 * k: (32 * k, 2) for k in range(TRIPS)}, stored
+    assert most > 2, most
 
 
 _EXP_LOOP = f'''module {{ func.func @f(%m: memref<8192xf32>) {{
@@ -385,9 +405,9 @@ def a_copy_out_of_what_a_trip_stored_stays_after_the_store():
     assert parts and kinds == (["affine.vector_store"] * parts + ["memref.copy"]) * TRIPS, kinds
 
 
-def a_read_of_what_a_trip_stored_stays_after_the_store():
-    # Each trip stores a partial into a staging buffer and reads it back to add the next, as a template's
-    # epilogue sums the K chunks of two MXUs: the schedule must keep that read after the store.
+def a_read_of_what_a_trip_stored_takes_the_value():
+    # Each trip stores a partial into a staging buffer and reads it back to add it to what it has: the sum takes the
+    # trip's own partial, and the buffers nothing reads go.
     body = """func.func @f(%d: memref<256xf32>) {
   %m = memref.alloc() : memref<256xf32>
   %s = memref.alloc() : memref<32xf32>
@@ -402,13 +422,100 @@ def a_read_of_what_a_trip_stored_stays_after_the_store():
   }
   return
 }"""
-    def of_staging(ops):
-        staging = [o for o in ops if o.name == "memref.alloc"][1].results[0]
-        return _accesses([o for o in ops if staging in list(o.operands)])
+    def of_sums(ops):
+        sums = [list(o.operands) for o in ops if o.name == "arith.addf"]
+        return len([o for o in ops if o.name == "memref.alloc"]), len(sums), all(a == b for a, b in sums)
 
-    got = _scheduled(body, of=of_staging)
-    for e in range(32):
-        assert [writes for writes, at in got if e in at] == [True, False] * TRIPS, (e, got)
+    buffers, sums, own = _scheduled(body, of=of_sums)
+    assert buffers == 1 and sums % TRIPS == 0 and own, (buffers, sums, own)
+
+
+def _sum_over_trips(first):
+    """The accesses left of each buffer still there, once scheduled: the trips' sum, which `first` may store first, and
+    the one each trip keeps its input in."""
+    body = """func.func @f() -> vector<32xf32> {
+  %%m = memref.alloc() : memref<256xf32>
+  %%k = memref.alloc() : memref<32xf32>
+  %%d = memref.alloc() : memref<32xf32>
+%s
+  affine.for %%i = 0 to 256 step 32 {
+    %%x = affine.vector_load %%m[%%i] : memref<256xf32>, vector<32xf32>
+    %%h = arith.mulf %%x, %%x : vector<32xf32>
+    affine.vector_store %%h, %%k[0] : memref<32xf32>, vector<32xf32>
+    "pytorchsim_tpu.eup.push"(%%h) : (vector<32xf32>) -> ()
+    %%y = "pytorchsim_tpu.eup.pop"() : () -> vector<32xf32>
+    %%p = affine.vector_load %%k[0] : memref<32xf32>, vector<32xf32>
+    %%w = arith.subf %%p, %%y : vector<32xf32>
+    %%a = affine.vector_load %%d[0] : memref<32xf32>, vector<32xf32>
+    %%z = arith.addf %%a, %%w : vector<32xf32>
+    affine.vector_store %%z, %%d[0] : memref<32xf32>, vector<32xf32>
+  }
+  %%r = affine.vector_load %%d[0] : memref<32xf32>, vector<32xf32>
+  return %%r : vector<32xf32>
+}""" % first
+
+    def of(ops):
+        allocs = [o.results[0] for o in ops if o.name == "memref.alloc"]
+        return [[o.name for o in ops if b in list(o.operands)] for b in allocs]
+    return _scheduled(body, of=of)
+
+
+def a_stored_value_that_waits_for_a_unit_is_no_buffer():
+    # Each trip's input is read back beside the pop made of it, and the sum starts from what the function stored: every
+    # read takes a value stored before it, so neither buffer is left.
+    left = _sum_over_trips("""  %c = arith.constant dense<1.0> : vector<32xf32>
+  affine.vector_store %c, %d[0] : memref<32xf32>, vector<32xf32>""")
+    assert len(left) == 1, left
+
+
+def a_stored_value_read_as_packed_words_is_no_buffer():
+    # The words a matrix unit takes are the stored halves', two to a word: the value under another type. A buffer only
+    # a view names goes with it.
+    left = _scheduled("""func.func @f(%x: memref<32xbf16>, %y: memref<16xi32>) {
+  %c0 = arith.constant 0 : index
+  %z = arith.constant 0 : i32
+  %m = memref.alloc() : memref<1x16xbf16>
+  %n = memref.alloc() : memref<1x16xbf16>
+  %w = "pytorchsim_tpu.packed_view"(%m) : (memref<1x16xbf16>) -> memref<1x8xi32>
+  %u = "pytorchsim_tpu.packed_view"(%n) : (memref<1x16xbf16>) -> memref<1x8xi32>
+  affine.for %i = 0 to 2 {
+    %v = affine.vector_load %x[%i * 16] : memref<32xbf16>, vector<16xbf16>
+    affine.vector_store %v, %m[0, 0] : memref<1x16xbf16>, vector<16xbf16>
+    %r = vector.transfer_read %w[%c0, %c0], %z {in_bounds = [true]} : memref<1x8xi32>, vector<8xi32>
+    affine.vector_store %r, %y[%i * 8] : memref<16xi32>, vector<8xi32>
+  }
+  return
+}""", of=lambda ops: [o.name for o in ops])
+    assert left.count("affine.vector_load") == left.count("affine.vector_store") == 2, left
+    assert not {"memref.alloc", "vector.transfer_read"} & set(left), left
+
+
+def a_buffer_read_before_it_is_stored_keeps_its_accesses():
+    # The first trip reads what the block did not store: the sum stays in its buffer in every trip, and the input the
+    # trips keep beside it does not.
+    left = _sum_over_trips("")
+    assert len(left) == 2, left
+    parts = left[1].count("affine.vector_store") // TRIPS
+    assert parts and left[1].count("affine.vector_load") == parts * (TRIPS + 1), left
+
+
+def a_sum_the_iteration_before_left_keeps_its_buffer():
+    # An iteration of a dot's loop over K that is ops of this block reads the sum of the one before from its buffer.
+    def left(mark):
+        return _scheduled("""func.func @f(%%x: memref<64xf32>) {
+  %%c0 = arith.constant 0 : index
+  %%z = arith.constant 0.0 : f32
+  %%d = memref.alloc() : memref<32xf32>
+  affine.for %%i = 0 to 2 {
+    %%a = affine.vector_load %%x[%%i * 32] : memref<64xf32>, vector<32xf32>
+    vector.transfer_write %%a, %%d[%%c0] {in_bounds = [true]} : vector<32xf32>, memref<32xf32>
+    %%b = vector.transfer_read %%d[%%c0], %%z {in_bounds = [true]%s} : memref<32xf32>, vector<32xf32>
+    %%s = arith.addf %%b, %%b : vector<32xf32>
+    affine.vector_store %%s, %%x[%%i * 32] : memref<64xf32>, vector<32xf32>
+  }
+  return
+}""" % mark, of=lambda ops: [o.name for o in ops].count("memref.alloc"))
+    assert (left(""), left(", pytorchsim.carried")) == (0, 1), (left(""), left(", pytorchsim.carried"))
 
 
 CASES = [an_exp_goes_to_the_eup_on_a_machine_that_states_it,
@@ -422,11 +529,15 @@ CASES = [an_exp_goes_to_the_eup_on_a_machine_that_states_it,
          the_eup_never_holds_more_than_its_two_queues,
          a_transfer_loop_narrower_than_its_vector_keeps_each_read_after_the_write_before,
          a_write_into_a_later_trips_elements_keeps_each_read_after_the_write_before,
-         a_push_that_reads_its_own_trips_pop_follows_it,
+         a_push_that_reads_a_pop_lets_the_next_trips_pushes_ahead,
          a_softmax_s_sum_is_carried_once,
          a_mask_does_not_narrow_a_sum_of_exps,
          a_copy_out_of_what_a_trip_stored_stays_after_the_store,
-         a_read_of_what_a_trip_stored_stays_after_the_store]
+         a_read_of_what_a_trip_stored_takes_the_value,
+         a_stored_value_that_waits_for_a_unit_is_no_buffer,
+         a_stored_value_read_as_packed_words_is_no_buffer,
+         a_buffer_read_before_it_is_stored_keeps_its_accesses,
+         a_sum_the_iteration_before_left_keeps_its_buffer]
 
 
 def main():

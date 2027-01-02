@@ -82,9 +82,9 @@ struct Block {
              preds = field("preds"), reads = field("reads"), completes = field("completes"), noinst = field("noinst"),
              settles = field("settles"), life = field("life"), cls = field("cls"),
              mops = field("mops"), lat = field("lat"), role = field("role"), cell = field("cells"),
-              async = field("asyn"), asyncLoad = field("asyn_load"), asyncLat = field("async_lat"), served = field("served"), pushDelay = field("push_delay"),
-              holds = field("holds"), room = field("room"), ahead = field("ahead"), queue = field("queue"), producers = field("producers"),
-              amt = field("amt"), regs = field("regs"),
+             async = field("asyn"), asyncLoad = field("asyn_load"), asyncLat = field("async_lat"), served = field("served"), pushDelay = field("push_delay"),
+             holds = field("holds"), room = field("room"), ahead = field("ahead"), queue = field("queue"), producers = field("producers"),
+             amt = field("amt"), regs = field("regs"),
              escapes = field("escapes"), vt = field("vt"), load = field("load"), store = field("store"),
              mask = field("mask"), vector = field("vector"), result = field("result"), assoc = field("assoc");
     int n = whole(model["n"]);
@@ -101,7 +101,9 @@ struct Block {
                                                {"op", OpClass::Op},
                                                {"load", OpClass::Load},
                                                {"store", OpClass::Store},
-                                               {"unit", OpClass::Unit}});
+                                               {"unit", OpClass::Unit},
+                                               {"scalar", OpClass::Scalar},
+                                               {"scalar_memory", OpClass::ScalarMemory}});
       o.life = l.is_none() ? Life::None : named<Life>(l, {{"first", Life::First}, {"last", Life::Last}});
       o.role = UnitRole::None;
       o.unit = -1;
@@ -171,6 +173,8 @@ struct Block {
     m.storeBuffer = wholeOr0(model["store_buffer"]);
     m.vsetCycles = model["vset_cycles"].is_none() ? 1 : whole(model["vset_cycles"]);
     m.registers = whole(model["registers"]);
+    if (nb::object slots = model["scalar_slots"]; !slots.is_none())
+      m.scalarSlots = whole(slots[0]), m.scalarMemory = whole(slots[1]);
     m.widestGroup = whole(model["widest_group"]);
     if (nb::object ports = model["ports"]; !ports.is_none())
       m.ports = {whole(ports[0]), whole(ports[1]), whole(ports[2])};

@@ -91,7 +91,7 @@ def fifo(amount, results, delay):
         return ()
 
     def step(op, role, state, tok, c):
-        q = {res: list(chunks) for res, chunks in state}
+        q = dict(state)
         out = {"delta": {}, "src": [], "short": 0}
         amt = amount(op, role, c)
         parts = []
@@ -100,7 +100,7 @@ def fifo(amount, results, delay):
             if not d:
                 continue
             out["delta"][res] = d
-            chunks = q.setdefault(res, [])
+            chunks = list(q.get(res, ()))
             if d > 0:
                 parts.append(res)
                 if tok is None and chunks and chunks[-1][0] is None:
@@ -123,7 +123,8 @@ def fifo(amount, results, delay):
                     else:
                         chunks[0] = (t_, left - part, total)
                 out["short"] = max(out["short"], need)
-        out["state"] = tuple(sorted((res, tuple(ch)) for res, ch in q.items() if ch))
+            q[res] = tuple(chunks)
+        out["state"] = tuple(sorted(x for x in q.items() if x[1]))
         if role == "push":
             out["parts"] = parts
             if parts:
