@@ -759,27 +759,39 @@ def value_range(v, leaf=lambda v: (-math.inf, math.inf)):
         return min(held), max(held)
     if o.name in _SAME_INTEGERS:
         return functools.reduce(_hull, (value_range(x, leaf) for x in o.operands))
-    if o.name == "arith.trunci":
-        low, high = value_range(o.operands[0], leaf)
-        limit = 1 << ir.IntegerType(getattr(v.type, "element_type", v.type)).width - 1
-        return (low, high) if -limit <= low and high < limit else (-math.inf, math.inf)
-    if o.name in ("arith.minsi", "arith.maxsi", "arith.addi", "arith.subi", "arith.muli"):
+    if o.name in _MAY_WRAP:
+        ranges, ends = [value_range(x, leaf) for x in o.operands], _MAY_WRAP[o.name]
+        (least, most), limits = _limits(v), [_limits(x) for x in o.operands]
+        low, high = ends(*((max(a, c), min(b, d)) for (a, b), (c, d) in zip(ranges, limits)))
+        return ends(*ranges) if least <= low and high <= most else (-math.inf, math.inf)
+    if o.name in ("arith.minsi", "arith.maxsi"):
         (a, b), (c, d) = (value_range(x, leaf) for x in o.operands)
-        if o.name == "arith.addi":
-            return a + c, b + d
-        if o.name == "arith.subi":
-            return a - d, b - c
-        if o.name == "arith.muli":
-            if math.inf in map(abs, (a, b, c, d)):
-                return -math.inf, math.inf
-            ends = [x * y for x in (a, b) for y in (c, d)]
-            return min(ends), max(ends)
         pick = min if o.name == "arith.minsi" else max
         return pick(a, c), pick(b, d)
     return leaf(v)
 
 
-_SAME_INTEGERS = ("arith.extsi", "arith.index_cast", "vector.broadcast", "vector.shuffle", "llvm.intr.vector.extract")
+_SAME_INTEGERS = ("arith.extsi", "vector.broadcast", "vector.shuffle", "llvm.intr.vector.extract")
+
+
+def _product(x, y):
+    if math.inf in map(abs, (*x, *y)):
+        return -math.inf, math.inf
+    ends = [a * b for a in x for b in y]
+    return min(ends), max(ends)
+
+
+_MAY_WRAP = {"arith.addi": lambda x, y: (x[0] + y[0], x[1] + y[1]), "arith.subi": lambda x, y: (x[0] - y[1], x[1] - y[0]),
+             "arith.muli": _product, "arith.trunci": lambda x: x, "arith.index_cast": lambda x: x}
+"""{op: the range of its exact result, of its operands' ranges}: what does not fit the result's type wraps, and may be
+any value of it."""
+
+
+def _limits(v):
+    """(least, most) the type of the integers `v` holds; an index is 64 bits."""
+    of = getattr(v.type, "element_type", v.type)
+    top = 1 << (64 if isinstance(of, ir.IndexType) else ir.IntegerType(of).width) - 1
+    return -top, top - 1
 
 
 def _hull(a, b):
