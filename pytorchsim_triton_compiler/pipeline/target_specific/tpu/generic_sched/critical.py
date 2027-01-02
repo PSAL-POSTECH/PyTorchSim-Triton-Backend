@@ -9,7 +9,7 @@ reference compiler's instruction scheduler chooses it -- no ready list, no clock
            the ops sorted by (virtual cycle, stage-1 position).
   last     where the vector registers do not hold that order's values, the block is placed once more, tree by tree within
            them (Trees), and the one of the two that issues in fewer cycles, its stores and reads back of what the
-           registers do not hold counted, is taken.
+           registers do not hold and its copies of masks into v0 counted, is taken.
 
 The register allocator behind stores what the registers do not hold, and its code is ordered again with those stores and
 loads in it (OrderAllocated.cpp), as the reference allocates after this scheduler and orders again.

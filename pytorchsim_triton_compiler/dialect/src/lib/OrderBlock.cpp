@@ -596,6 +596,17 @@ struct Graph {
   }
 };
 
+// op -> the op whose mask it is under, -1: none.
+std::vector<int> masksRead(const Graph &g, const std::vector<BlockOp> &ops) {
+  std::vector<int> under(ops.size(), -1);
+  for (size_t x = 0; x < ops.size(); ++x)
+    if (g.node[x] && !ops[x].mask && !ops[x].settles && ops[x].cls != OpClass::None)
+      for (int p : g.reads[x])
+        if (ops[p].mask && ops[p].registers)
+          under[x] = p;
+  return under;
+}
+
 // The room of the units as edges; returns how many are new. For each resource (unit, r), with H what the unit holds of it at
 // the block's entry, the ops that add to it k = 1.. (amounts a_k) and those that take of it j = 1.. (amounts b_j), each in
 // program order: need_k = H + a_1 + .. + a_k - budget; when need_k > 0, the edge (taker j -> adder k), j the first with
@@ -1039,7 +1050,7 @@ class Trees {
 public:
   Trees(const BlockModel &m, const Graph &g, const std::vector<int> &seg)
       : m(m), ops(m.ops), g(g), seg(seg), n(m.ops.size()), registers(m.registers), valu(m.valu ? m.valu : m.width), held(n, 0),
-        microOps(n, 0), tree(n, -1), inside(n, false), under(n, -1), direct(n, false), rates(m.rates), start(n, -1), served(n, -1), port(n, 0), unread(n, 0),
+        microOps(n, 0), tree(n, -1), inside(n, false), under(masksRead(g, ops)), direct(n, false), rates(m.rates), start(n, -1), served(n, -1), port(n, 0), unread(n, 0),
         ready(n), issued(n), inOrder(n, 0), seen(n) {
     stored.assign(n, false);
     for (int x = 0; x < n; ++x) {
@@ -1051,11 +1062,6 @@ public:
       if (!o.settles && o.cls != OpClass::None)
         microOps[x] = o.cls == OpClass::Unit || o.cls == OpClass::Op ? 1 : std::max(1, o.microOps);
     }
-    for (int x = 0; x < n; ++x)
-      if (g.node[x] && !ops[x].mask && microOps[x])
-        for (int p : g.reads[x])
-          if (ops[p].mask && held[p])
-            under[x] = p;
     if (std::any_of(under.begin(), under.end(), [](int p) { return p >= 0; }))
       registersHeld.add(0, Held::kForGood, 1, 1); // the mask register itself
   }
@@ -3235,7 +3241,9 @@ Ops Ordering::withNonInstructions(const Ops &real) const {
 }
 
 // The cycles the core takes to issue `order` as it stands, in order, the values the file does not hold stored and read back where
-// registersHeld gives them up and reads them again. It stands at a wait until what its units were given before that is done.
+// registersHeld gives them up and reads them again, each in the slots a store and a load take. The mask register holds one mask:
+// one made with no other read before its first reader is made in it, any other is copied there, a vector ALU op. It stands at a
+// wait until what its units were given before that is done.
 // `moved`: how many times one is stored or read back. `covered`: whether every wait's transfers are the block's and have landed
 // when the core gets to it.
 int Ordering::issueCycles(const Ops &order, size_t *moved, bool *covered) const {
@@ -3254,12 +3262,27 @@ int Ordering::issueCycles(const Ops &order, size_t *moved, bool *covered) const 
   static const std::vector<Hold> kHolds;
   static const std::vector<Room> kRoom;
   Taken took;
-  auto move = [&](OpClass cls, int registers) { // a spill or a reload: whole registers, of no configuration
-    int left = calendar.span(cls, registers);
-    now += left - 1;
+  auto move = [&](OpClass cls, int registers) { // a spill, a reload, or a mask's copy: whole registers, of no configuration
+    Need r;
+    r.any = true;
+    r.cls = cls;
+    r.microOps = 1;
+    r.memory = cls != OpClass::Valu;
+    r.holds = &kHolds;
+    r.room = &kRoom;
+    for (int i = 0; i < registers; ++i) {
+      while (!calendar.fits(r, now))
+        ++now;
+      calendar.add(r, now, -1, took);
+    }
     here = true;
     return now;
   };
+  std::vector<int> under = masksRead(g, ops);
+  std::vector<int> nextUnder(order.size() + 1, -1); // position -> the mask the next op under one is under
+  for (int k = order.size(); k--;)
+    nextUnder[k] = under[order[k]] >= 0 ? under[order[k]] : nextUnder[k + 1];
+  int inMask = -1; // the mask the mask register holds
   for (int k = 0; k < (int)order.size(); ++k) {
     int x = order[k], t = now;
     for (; next < where.size() && where[next] == k; ++next) {
@@ -3269,6 +3292,15 @@ int Ordering::issueCycles(const Ops &order, size_t *moved, bool *covered) const 
     }
     if (!g.node[x])
       continue;
+    if (int p = under[x]; p >= 0 && std::exchange(inMask, p) != p) { // the copy waits for the mask, and x for the copy
+      if (cycle[p] >= 0)
+        for (const Edge &e : g.in[x])
+          if (e.op == p)
+            now = std::max(now, cycle[p] + e.latency);
+      t = std::max(t, move(OpClass::Valu, 1) + 1);
+    }
+    if (ops[x].mask && nextUnder[k + 1] == x)
+      inMask = x;
     int port = 0;
     for (const Edge &e : g.in[x]) {
       int p = e.op, latency = e.latency;
