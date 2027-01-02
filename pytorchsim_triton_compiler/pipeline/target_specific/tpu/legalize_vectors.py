@@ -274,7 +274,9 @@ def _get_parts(lp, step, vlen):
     values = {v: None for o in ops for v in (*o.operands, *o.results) if _is_wide(v, step)}
     parts = register_parts.count_parts(ops[:-1], list(values), elements, vlen)
     if (not any(register_parts.get_cast_bits(o) and parts.get(o.operands[0]) != parts.get(o.results[0]) for o in ops[:-1])
-            or not all(_is_built_in_parts(o, step) for o in ops[:-1])):
+            or not all(_is_built_in_parts(o, step) for o in ops[:-1])
+            or not all(register_parts.is_cast_built(o, parts) for o in ops[:-1]
+                       if register_parts.is_bf16_cast(o) and o.operands[0] in parts)):
         return None
     for acc, y in zip(accs, ops[-1].operands):
         whole = max(1, elements * elem_bits(get_vector(acc)[1]) // vlen)

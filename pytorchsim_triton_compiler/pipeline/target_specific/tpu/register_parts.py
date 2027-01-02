@@ -44,6 +44,13 @@ def get_cast_bits(op):
     return min(elem_bits(get_element(v)) for v in (op.operands[0], op.results[0]))
 
 
+def is_cast_built(op, parts):
+    """Whether build_in_parts makes the cast `op` between bf16 and f32 of `parts`, the registers each value takes: as many
+    on both sides or, by the Misc unit, two of f32 for one of bf16. An f32 value joined to a 64-bit one takes four."""
+    few, many = sorted(parts[v] for v in (op.operands[0], op.results[0]))
+    return many in (few, 2 * few)
+
+
 def count_parts(ops, values, elements, vlen):
     """{value: the registers of `vlen` bits its `elements` elements take} of `values`: as many for all that `ops` join,
     but for the two sides of a cast (get_cast_bits), as the widest of them takes."""

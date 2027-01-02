@@ -35,6 +35,7 @@ PASS  tests/cases/mechanism/loops/loop_turns_its_tile_in_every_trip.py 0
 PASS  tests/cases/mechanism/loops/loop_while_accumulates_a_matmul_an_update_reads.py 0
 PASS  tests/cases/mechanism/loops/loop_while_branches_on_a_float_it_reads_anew.py 0
 PASS  tests/cases/mechanism/loops/loop_while_swaps_two_carried_tiles.py 0
+PASS  tests/cases/mechanism/mask/mask_64_bit_compare_keeps_widened_bf16.py 0
 PASS  tests/cases/mechanism/mask/mask_bound_from_num_programs.py     0
 PASS  tests/cases/mechanism/mask/mask_bytes_of_a_tensor_of_words.py 0
 PASS  tests/cases/mechanism/mask/mask_bytes_stored_to_a_tensor_of_words.py 0

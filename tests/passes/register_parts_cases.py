@@ -82,8 +82,34 @@ def the_rest_past_whole_registers_is_a_loop_of_its_own():
         assert loads == [[16], [6]], str(m)
 
 
+def a_64_bit_compare_keeps_the_loop_to_one_register_a_value():
+    """Breaks if f32 values a 64-bit mask selects are to come from bf16 in four registers, where the unpack makes two."""
+    with ir.Context() as ctx, ir.Location.unknown():
+        ctx.allow_unregistered_dialects = True
+        m = ir.Module.parse(f"""module {{ func.func @f(%a: memref<128xbf16>, %b: memref<128xbf16>) {{
+  %n = arith.constant dense<64> : vector<128xi64>
+  %zero = arith.constant dense<0.0> : vector<128xf32>
+  affine.for %i = 0 to 128 step 128 {{
+    %lane = "pytorchsim.lane_id"() {{lanes = 128 : i64}} : () -> vector<128xindex>
+    %at = arith.index_cast %lane : vector<128xindex> to vector<128xi32>
+    %wide = arith.extsi %at : vector<128xi32> to vector<128xi64>
+    %low = arith.cmpi slt, %wide, %n : vector<128xi64>
+    %x = affine.vector_load %a[%i] : memref<128xbf16>, vector<128xbf16>
+    %w = arith.extf %x : vector<128xbf16> to vector<128xf32>
+    %y = arith.select %low, %w, %zero : vector<128xi1>, vector<128xf32>
+    %t = arith.truncf %y : vector<128xf32> to vector<128xbf16>
+    affine.vector_store %t, %b[%i] : memref<128xbf16>, vector<128xbf16>
+  }} {{pytorchsim.vector_loop}}
+  return
+}} }}""")
+        legalize_vectors.run(m, vlen=VLEN)
+        loop, = [o for o in walk(m.operation) if o.name == "affine.for"]
+        loads = [ir.VectorType(o.results[0].type).shape[0] for o in walk(loop) if o.name == "affine.vector_load"]
+        assert loads and set(loads) == {VLEN // 64}, str(m)
+
+
 CASES = [a_trip_takes_whole_registers, an_f32_sum_is_a_partial_sum_a_part,
-         the_rest_past_whole_registers_is_a_loop_of_its_own]
+         the_rest_past_whole_registers_is_a_loop_of_its_own, a_64_bit_compare_keeps_the_loop_to_one_register_a_value]
 
 if __name__ == "__main__":
     failed = 0
