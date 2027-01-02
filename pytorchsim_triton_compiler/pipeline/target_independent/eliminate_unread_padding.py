@@ -316,13 +316,11 @@ class _Live:
                 layout, starts = layouts[slot_of(o.operands[0])], values_of(o.operands[1], launch)
                 if starts is None:
                     continue
-                in_a_dimension = all(layout.is_in_a_dimension(step, n, k)
-                                     for k in _starts_of(o, a, unread.get(o, ()), last, launch))
+                in_the_slot = all(layout.is_in_a_dimension(step, n, k) and layout.has_row_of(k + step * (n - 1))
+                                  for k in _starts_of(o, a, unread.get(o, ()), last, launch))
                 if a == 0 and step == 1 and layout.rows != 1 and n > layout.lane_rounds * self.lanes or \
-                        not in_a_dimension or any(
-                        not layout.has_row_of(first + step * (n - 1))
-                        or a == 0 and _ends_past_a_row(layout, layout.element(first), n)
-                        for first in (max(f, 0) for f in starts)):
+                        not in_the_slot or a == 0 and any(
+                            _ends_past_a_row(layout, layout.element(max(first, 0)), n) for first in starts):
                     continue
                 inside = [other for other, _ in axes if step < other < step * n]
                 if inside and (out_of_a_run or _steps_over_lanes(layout, step) and any(

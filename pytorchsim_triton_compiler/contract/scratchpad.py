@@ -71,9 +71,11 @@ class ScratchpadLayout(NamedTuple):
         return [(n, step)]
 
     def has_row_of(self, k):
-        """Whether the row of element `k`, in memory order, is one the slot has, padding included; a tensor of one row
-        has its lane rounds alone."""
-        return self.rows == 1 or self.element(k) // self.columns < self.padded_rows
+        """Whether the row of element `k`, in memory order, is one the slot has, padding included; of a tensor of one
+        row, whether its lane round is."""
+        if self.rows == 1:
+            return k < self.lane_rounds * self.lanes
+        return self.element(k) // self.columns < self.padded_rows
 
     def runs_over_rows(self, step, n):
         """Whether `n` steps of whole lane rounds go on from one row of the slot into the next, and end with a row."""
