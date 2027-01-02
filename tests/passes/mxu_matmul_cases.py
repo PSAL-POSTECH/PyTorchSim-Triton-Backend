@@ -647,10 +647,21 @@ def a_dot_of_one_panel_leaves_no_array_idle():
         assert two[op, 0] == two[op, 1] > 0, (op, two)
 
 
+def a_lone_dot_of_k_and_n_128_takes_two_runs_of_its_rows_an_input():
+    """bf16 M 512, N 128, K 128: an input's second register is rows of its own, which meet the weights in the second
+    half of the depth, there for the second half of the columns. So half the inputs, and each run popped from its half
+    of the columns. Breaks if half of each input is zeros."""
+    count = collections.Counter((name, flag) for name, _, flag, _ in _ran(ONE_PANEL))
+    assert count[MATMUL, True] + count[MATMUL, False] == count[PREP, True] == 512 // 32, count
+    assert count[PUSH, False] == count[PUSH, True] == 128 // BF16_ROWS, count
+    assert count[POP, False] == count[POP, True] == 512 // 2 // 8, count
+
+
 CASES = [an_input_made_of_two_lines_is_made_once,
          panels_two_arrays_cannot_share_are_halved_over_their_rows,
          two_arrays_are_pushed_fed_and_popped_in_turn,
          a_dot_of_one_panel_leaves_no_array_idle,
+         a_lone_dot_of_k_and_n_128_takes_two_runs_of_its_rows_an_input,
          an_odd_last_k_pair_alone_is_split_over_the_columns,
          a_panel_with_fewer_inputs_than_pairs_is_pushed_once,
          a_bf16_dot_of_k_128_stages_the_first_half_and_latches_once,
