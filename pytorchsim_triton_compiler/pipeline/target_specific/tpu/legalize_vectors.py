@@ -3,11 +3,14 @@ gone -- the machine runs them. The reductions are folded after, at that width (t
 
 from collections import namedtuple
 
+from ....dialect.pytorchsim import LaneIdOp, StridedLoadOp, StridedStoreOp
 from ....support.ir_utils import (
-    FUSED_DOT_OP, attrs_of, elem_bits, enum_of, funcs, is_shaped, name_of, op_of, producer, walk, walk_ops)
+    FUSED_DOT_OP, attrs_of, elem_bits, enum_of, funcs, is_shaped, loop_bounds, name_of, op_of, producer, trip_count,
+    walk, walk_ops)
 from ....support.math_ops import FUNCTIONS, STANDARD, is_elementwise
 from ....support.register_groups import GROUPS, registers_live
 from . import register_parts
+from ....support.scratchpad_arguments import argument_slots, slot_of
 from ....support.bank_layout import build_a_scratchpad_alloc
 from ...target_independent.vectorize import LANE_SPLAT, REDUCE_LOOP, LANE_LOOP
 from ....support.vector_loops import (
@@ -19,6 +22,8 @@ FORBIDS = (f"affine.for[{LANE_LOOP}]", f"affine.for[{VECTOR_LOOP}]",
 # A vector loop and the elements of a trip of it: `v` of its `step`, `tail` left over; `parts` where its wider values
 # take more registers of a trip than its narrowest (_get_parts), else None.
 _Width = namedtuple("_Width", "lp step v tail parts")
+# Values that take as many registers as one another, as an op's do (register_parts.count_parts).
+_Tie = namedtuple("_Tie", "name operands results")
 
 class _Fatal(Exception):
     pass
@@ -31,9 +36,10 @@ def run(module, *, vlen, **_opts):
     from mlir.ir import Location
     from .lower_math import trips_overlap
 
-    loc = Location.unknown()
+    loc, slots = Location.unknown(), argument_slots(module)
     with loc:
         for func in funcs(module):
+            _mask_stores_of_fewer_lanes(func, slots)
             _mask_folded_values(func)
             _split_off_tails(func, vlen)
             for w in _choose_widths(func, vlen):
@@ -47,6 +53,32 @@ def run(module, *, vlen, **_opts):
             _remove_lane_loops(func)
             _remove_consumed_marks(func)
     return module
+
+
+def _mask_stores_of_fewer_lanes(func, slots):
+    """A store into a scratchpad argument's slot from a loop over fewer lanes than hold its row writes back, in the
+    other lanes, what the slot has there: every lane runs the loop's body once the loop is gone."""
+    from mlir.dialects import affine, arith
+    from mlir.ir import DenseElementsAttr, InsertionPoint, IntegerAttr, IntegerType, VectorType
+    for op in [o for o in walk(func.operation) if o.name in ("affine.vector_store", StridedStoreOp.OPERATION_NAME)]:
+        slot, loop = slots.get(slot_of(op.operands[1])), op_of(op.parent)
+        while loop is not None and not (loop.name == "affine.for" and LANE_LOOP in loop.attributes):
+            loop = op_of(loop.parent)
+        if slot is None or loop is None or trip_count(loop) >= min(slot.lanes, slot.columns):
+            continue
+        value, mem, *at = op.operands
+        ty = VectorType(value.type)
+        word = IntegerType.get_signless(elem_bits(ty.element_type))
+        ids = VectorType.get(ty.shape, word)
+        with InsertionPoint(loop):
+            stored = arith.ConstantOp(ids, DenseElementsAttr.get_splat(
+                ids, IntegerAttr.get(word, trip_count(loop)))).result
+        with InsertionPoint(op):
+            held = affine.AffineVectorLoadOp(ty, mem, at, op.attributes["map"]).result \
+                if op.name == "affine.vector_store" else StridedLoadOp(
+                    ty, mem, at, *(IntegerAttr(op.attributes[k]).value for k in ("stride", "count"))).result
+            inside = arith.CmpIOp(arith.CmpIPredicate.ult, LaneIdOp(ids, slot.lanes).result, stored).result
+            op.operands[0] = arith.SelectOp(inside, value, held).result
 
 
 def _mask_folded_values(func):
@@ -229,7 +261,7 @@ def _split_off_tails(func, vlen):
         rest = lp.clone(InsertionPoint(lp)).operation
         rest.move_after(lp)
         for part, first, end in ((lp, 0, whole), (rest, whole, step)):
-            _set_bounds(part, first, end, end - first)
+            set_bounds(part, first, end, end - first)
             _rewrite_crossers(part, _apply_width_to_body(part, step, lambda _: end - first), step,
                               lambda _: end - first)
 
@@ -263,24 +295,40 @@ def _choose_widths(func, vlen):
 def _get_parts(lp, step, vlen):
     """(the elements of a trip of `lp`, no tail, {each vector of `step` elements: the registers a trip of it takes}) where
     a cast of its body (register_parts.get_cast_bits) has a register whole on its narrower side, more on the other, and
-    each op of the body can be built a part at a time; else None. The step is whole trips, or a remainder more
-    (_split_off_tails)."""
+    each op of the body, those of the loops in it among them, can be built a part at a time; else None, as where f32
+    values take more than the two registers a cast makes of one of bf16, what they join being wider. The step is whole
+    trips, or a remainder more (_split_off_tails)."""
     block = lp.regions[0].blocks[0]
     ops, accs = [o.operation for o in block.operations], list(block.arguments)[1:]
-    narrow = [n for n in map(register_parts.get_cast_bits, ops[:-1]) if n]
-    if not narrow or any(len(o.regions) for o in ops):
+    inner = [o for o in walk(lp) if len(o.regions)]
+    made = [o for o in walk(lp) if o.name != "affine.yield" and not len(o.regions)]
+    narrow = [n for n in map(register_parts.get_cast_bits, made) if n]
+    if not narrow or not all(
+            o.name == "affine.for" and trip_count(o) is not None and VECTOR_LOOP not in o.attributes for o in inner):
         return None
     elements = vlen // min(narrow)
-    values = {v: None for o in ops for v in (*o.operands, *o.results) if _is_wide(v, step)}
-    parts = register_parts.count_parts(ops[:-1], list(values), elements, vlen)
-    if (not any(register_parts.get_cast_bits(o) and parts.get(o.operands[0]) != parts.get(o.results[0]) for o in ops[:-1])
-            or not all(_is_built_in_parts(o, step) for o in ops[:-1])):
+    carried = [_Tie("affine.for", vs, ()) for o in inner for vs in _get_carried(o)]
+    values = {v: None for o in (*made, *carried, ops[-1]) for v in (*o.operands, *o.results) if _is_wide(v, step)}
+    parts = register_parts.count_parts([*made, *carried], list(values), elements, vlen)
+    casts = [sorted((o.operands[0], o.results[0]), key=lambda v: elem_bits(register_parts.get_element(v)))
+             for o in made if register_parts.is_bf16_cast(o)]
+    if (not any(register_parts.get_cast_bits(o) and parts.get(o.operands[0]) != parts.get(o.results[0]) for o in made)
+            or not all(_is_built_in_parts(o, step) for o in made)
+            or any(parts.get(f32, 1) not in (parts.get(bf16, 1), 2 * parts.get(bf16, 1)) for bf16, f32 in casts)):
         return None
     for acc, y in zip(accs, ops[-1].operands):
         whole = max(1, elements * elem_bits(get_vector(acc)[1]) // vlen)
         if not parts.get(acc) == parts.get(y) == whole or whole > 1 and not _folds_in_any_order(producer(y), acc):
             return None
     return elements, 0, parts
+
+
+def _get_carried(loop):
+    """(the initial value, the argument, the yielded value, the result) of each value `loop` carries."""
+    block = loop.regions[0].blocks[0]
+    accs = list(block.arguments)[1:]
+    return list(zip(list(loop.operands)[len(loop.operands) - len(accs):], accs,
+                    list(block.operations)[-1].operands, loop.results))
 
 
 def _is_wide(v, step):
@@ -316,7 +364,7 @@ def _folds_in_any_order(combiner, acc):
 
 def _split_into_parts(w, vlen):
     """`w`'s loop with each op of its body built a register part at a time (register_parts), an accumulator of more
-    parts carried as as many partial results, combined after the loop; the new loop."""
+    parts carried as as many partial results, combined after the loop, and by a loop in it as its parts; the new loop."""
     from mlir.dialects import affine, arith, vector
     from mlir.ir import DenseElementsAttr, InsertionPoint, VectorType
     from ....dialect.pytorchsim import LaneIdOp
@@ -343,9 +391,8 @@ def _split_into_parts(w, vlen):
     carried = iter(new.inner_iter_args)
     for a in accs:
         env[a] = [next(carried) for _ in range(w.parts[a])]
-    ip = InsertionPoint(new.body)
 
-    def clone(o):
+    def clone(o, ip):
         c = o.clone(ip).operation
         for k, v in enumerate(list(c.operands)):
             if v in whole:
@@ -362,21 +409,46 @@ def _split_into_parts(w, vlen):
             outside.append(v)
         return env[v]
 
-    for o in ops[:-1]:
+    def flat(vs):
+        return [x for v in vs for x in (parts_of(v) if v in w.parts else [whole.get(v, v)])]
+
+    def build_loop(o, ip):
+        inner = o.regions[0].blocks[0]
+        with ip, o.location:
+            made = affine.AffineForOp(*loop_bounds(o), iter_args=flat(init for init, *_ in _get_carried(o)))
+        whole[inner.arguments[0]] = made.induction_variable
+        args, results = iter(made.inner_iter_args), iter(made.results)
+        for _, arg, _, result in _get_carried(o):
+            for v, got in ((arg, args), (result, results)):
+                if v in w.parts:
+                    env[v] = [next(got) for _ in range(w.parts[v])]
+                else:
+                    whole[v] = next(got)
+        *body, end = [x.operation for x in inner.operations]
+        at = InsertionPoint(made.body)
+        for x in body:
+            build(x, at)
+        with at, o.location:
+            affine.AffineYieldOp(flat(end.operands))
+
+    def build(o, ip):
+        if o.name == "affine.for":
+            build_loop(o, ip)
+            return
         wide = next((v for v in (*o.results, *o.operands) if v in w.parts), None)
         if wide is None:
-            whole.update(zip(o.results, clone(o).results))
-            continue
+            whole.update(zip(o.results, clone(o, ip).results))
+            return
         n = w.parts[wide]
         ty = VectorType.get([elements // n], register_parts.get_element(wide))
         with ip, lp.location:
             if o.name == "affine.vector_store":
                 for k, x in enumerate(parts_of(wide)):
-                    c = clone(o)
+                    c = clone(o, ip)
                     c.operands[0] = x
                     _shift_access(c, k * ty.shape[0])
             elif o.name == "affine.vector_load":
-                env[wide] = [clone(o).results[0] for _ in range(n)]
+                env[wide] = [clone(o, ip).results[0] for _ in range(n)]
                 for k, x in enumerate(env[wide]):
                     x.set_type(ty)
                     _shift_access(op_of(x.owner), k * ty.shape[0])
@@ -385,7 +457,7 @@ def _split_into_parts(w, vlen):
             elif o.name == "vector.step":
                 env[wide] = register_parts.build_steps(elements, n, ty.element_type)
             elif o.name == LaneIdOp.OPERATION_NAME:
-                x = clone(o).results[0]
+                x = clone(o, ip).results[0]
                 x.set_type(ty)
                 env[wide] = [x] * n
             elif o.name == "arith.constant":
@@ -394,6 +466,9 @@ def _split_into_parts(w, vlen):
             else:
                 env.update(zip(o.results, register_parts.build_in_parts(
                     o, [parts_of(v) for v in o.operands], n, elements, vlen)))
+    ip = InsertionPoint(new.body)
+    for o in ops[:-1]:
+        build(o, ip)
     with ip, lp.location:
         affine.AffineYieldOp([x for y in ops[-1].operands for x in parts_of(y)])
     results = iter(new.results)
@@ -453,13 +528,13 @@ def _apply_width(w):
         return w.v
     tail = w.lp.operation.clone(InsertionPoint(w.lp)).operation if w.tail else None
     start = _get_start(w.lp)
-    _set_bounds(w.lp, start, start + w.step - w.tail, w.v)
+    set_bounds(w.lp, start, start + w.step - w.tail, w.v)
     _apply_width_to_enclosing_loops(w.lp, w.step, width)
     _rewrite_crossers(w.lp, _apply_width_to_body(w.lp, w.step, width), w.step, width)
     if tail is None:
         return
     tail.move_after(w.lp.operation)
-    _set_bounds(tail, start + w.step - w.tail, start + w.step, w.tail)
+    set_bounds(tail, start + w.step - w.tail, start + w.step, w.tail)
     _rewrite_crossers(tail, _apply_width_to_body(tail, w.step, lambda _: w.tail), w.step, lambda _: w.tail)
     _chain_tail(w.lp, tail, w.v, w.tail)
 
@@ -533,7 +608,8 @@ def _get_start(lp):
     return AffineConstantExpr(AffineMapAttr(lp.attributes["lowerBoundMap"]).value.results[0]).value
 
 
-def _set_bounds(lp, lo, hi, step):
+def set_bounds(lp, lo, hi, step):
+    """`lp` walked from `lo` to `hi` by `step`."""
     from mlir.ir import AffineMap, AffineMapAttr, IntegerAttr
     lp.attributes["lowerBoundMap"] = AffineMapAttr.get(AffineMap.get_constant(lo))
     lp.attributes["upperBoundMap"] = AffineMapAttr.get(AffineMap.get_constant(hi))

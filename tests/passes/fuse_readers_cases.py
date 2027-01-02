@@ -1,6 +1,7 @@
 """pytorchsim-fuse-elementwise-ops's reader-into-producer joins on IR no kernel reaches: the order readers
-join in is the order of the tile's uses, whatever addresses the ops landed at, a reduce over several last dims joins as
-one over the last dim does, a materialized cast is not duplicated, and outputs of equal type are fused.
+join in is the order of the tile's uses, whatever addresses the ops landed at, a reduce over several last dims or a
+lane's rounds joins as one over the last dim does, a materialized cast is not duplicated, and outputs of equal type are
+fused.
     python3 tests/passes/fuse_readers_cases.py        exit 0 iff every case holds"""
 import os
 import sys
@@ -13,7 +14,8 @@ toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.contract import machine  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_independent import fuse_elementwise_ops
-from pytorchsim_triton_compiler.support.ir_utils import op_of, walk  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import LANES_ATTR, op_of, walk  # noqa: E402
+from pytorchsim_triton_compiler.support.matmul import CARRIED  # noqa: E402
 from tensor_programs import Program, behind, walks  # noqa: E402
 
 ID = "affine_map<(d0, d1) -> (d0, d1)>"
@@ -88,7 +90,7 @@ def reduction_with_unbounded_dim_is_not_fused():
     fuses it."""
     m = ir.Module.parse(ONE_REDUCE)
     func = [o for o in walk(m.operation) if o.name == "func.func"][0]
-    fuse_elementwise_ops._fuse_producers_into_reductions(func)
+    fuse_elementwise_ops.fuse_producers_into_reductions(m, func)
     fuse_elementwise_ops._fuse_consumers_into_producers(func, machine.subtarget())
     assert [o.name for o in walk(func) if o.name.startswith("linalg.r")] == ["linalg.reduce"], "the reduce is gone"
 
@@ -171,6 +173,50 @@ def _stored(p, *returned):
     m = behind([fuse_elementwise_ops], p, *returned)
     return [[str(r.type.element_type) for r in o.results if len(r.type.shape) > 1]
             for o in walk(m.operation) if o.name == "linalg.generic"]
+
+
+class ForLanes:
+    """The module said to be made for 128 lanes."""
+    @staticmethod
+    def run(m, **_):
+        m.operation.attributes[LANES_ATTR] = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 128)
+
+
+@_case
+def reduction_in_the_lanes_is_fused_into_a_producer_with_another_reader():
+    """Fails if a producer whose result a cast reads too is stored for a reduction over its lane rounds."""
+    p = Program(x=(256, 8))
+    p.walk("p", (256, 8), NEG, "x")
+    p.walk("c", (256, 8), ROUND, "p", elem="bf16")
+    p.split("v", "p", [[0, 1], [2]], (128, 2, 8))
+    p.fold("l", "v", [1], SUM)
+    m = behind([ForLanes, fuse_elementwise_ops], p, "c", "l")
+    assert walks(m) == [["parallel", "reduction", "parallel"]], str(m)
+    assert [len(o.results) for o in walk(m.operation) if o.name == "linalg.generic"] == [2], str(m)
+
+
+@_case
+def readers_over_dims_in_another_order_are_fused():
+    """Fails if an op whose loops run over its result's axes in another order is left alone with its reader."""
+    p = Program(x=(2, 8))
+    p.walk("p", (2, 8), "%i = linalg.index 1 : index\n    %n = arith.index_cast %i : index to i32\n"
+           "    %f = arith.sitofp %n : i32 to f32\n    %y = arith.mulf %a0, %f : f32", "x", turned=True)
+    p.walk("c", (2, 8), ROUND, "p", elem="bf16", turned=True)
+    p.fold("l", "p", [1], SUM)
+    m = behind([fuse_elementwise_ops], p, "c", "l")
+    assert walks(m) == [["parallel", "reduction"]], m
+
+
+@_case
+def reduction_of_parts_of_the_lanes_is_not_fused():
+    """Fails if a reduction over an expansion that splits off other than the lanes is fused into its producer."""
+    p = Program(x=(256, 8))
+    p.walk("p", (256, 8), NEG, "x")
+    p.walk("c", (256, 8), ROUND, "p", elem="bf16")
+    p.split("w", "p", [[0, 1], [2]], (64, 4, 8))
+    p.fold("n", "w", [1], SUM)
+    m = behind([ForLanes, fuse_elementwise_ops], p, "c", "n")
+    assert walks(m) == [["parallel"] * 2, "linalg.reduce"], m
 
 
 @_case
@@ -274,18 +320,61 @@ def fusion_respects_scratchpad_capacity():
         assert len(walks(m)) == made_in, m
 
 
+def _loop_of_dots(last):
+    """A dot accumulated over two steps of 128 rows of B and A's columns, the tensors of which end at `last`."""
+    transfer = ('"pytorchsim.transfer"(%{0}, %at, %t{0}, %c0, %c0, %c0, %left) <{{async = true, bounded_dims = [{1}], '
+                "direction = #pytorchsim<direction load>, dram_arg = {2} : i64, dram_strides = [{3}], pad = 0 : i64, "
+                "operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 2, 0, 0, 0>}}> : (memref<65536xf32>, index, "
+                "tensor<128x128xf32>, index, index, index, index) -> tensor<128x128xf32>")
+    maps = ", ".join(f"affine_map<(d0, d1, d2) -> ({m})>" for m in ("d2, d0", "d1, d2", "d1, d0"))
+    return f"""func.func @f(%a: memref<65536xf32>, %b: memref<65536xf32>, %acc: tensor<128x128xf32>) -> tensor<128x128xf32> {{
+  %c0 = arith.constant 0 : index
+  %c128 = arith.constant 128 : index
+  %c256 = arith.constant 256 : index
+  %end = arith.constant {last} : index
+  %r = scf.for %at = %c0 to %c256 step %c128 iter_args(%sum = %acc) -> (tensor<128x128xf32>) {{
+    %rest = arith.subi %end, %at : index
+    %left = arith.minsi %rest, %c128 : index
+    %ta = bufferization.alloc_tensor() : tensor<128x128xf32>
+    %x = {transfer.format("a", 0, 0, "1, 256")}
+    %tb = bufferization.alloc_tensor() : tensor<128x128xf32>
+    %y = {transfer.format("b", 1, 1, "256, 1")}
+    %d = "pytorchsim.dot"(%x, %y, %sum) <{{indexing_maps = [{maps}]}}> : (tensor<128x128xf32>, tensor<128x128xf32>, \
+tensor<128x128xf32>) -> tensor<128x128xf32>
+    scf.yield %d : tensor<128x128xf32>
+  }}
+  return %r : tensor<128x128xf32>
+}}""".replace("\\\n", "")
+
+
+@_case
+def loop_around_a_dot_is_peeled_where_it_ends_short():
+    """Breaks if the last iteration of a loop, which reads less of its tiles, stays in the loop, where the tiles are of
+    no constant size, if a loop that reads whole tiles to its end is peeled, or if the last dot is not CARRIED."""
+    for last, dots in ((200, 2), (256, 1)):
+        m = ir.Module.parse(_loop_of_dots(last))
+        fuse_elementwise_ops._peel_last_iterations([o for o in walk(m.operation) if o.name == "func.func"][0])
+        assert m.operation.verify()
+        marks = [CARRIED in o.attributes for o in walk(m.operation) if o.name == "pytorchsim.dot"]
+        assert marks == [False, True][:dots], (last, str(m))
+
+
 CASES = [elementwise_consumers_are_fused_in_use_order,
          reduction_with_unbounded_dim_is_not_fused,
          conditional_reduction_is_not_fused_with_shared_producer,
          reduction_over_trailing_dims_is_fused_into_its_producer,
          sibling_reductions_over_equal_dims_are_fused,
+         reduction_in_the_lanes_is_fused_into_a_producer_with_another_reader,
+         readers_over_dims_in_another_order_are_fused,
+         reduction_of_parts_of_the_lanes_is_not_fused,
          materialized_cast_is_not_duplicated,
          cast_is_fused_into_its_producer,
          outputs_of_equal_type_are_fused,
          ops_that_read_one_tile_are_fused,
          readers_of_a_product_are_not_fused,
          contiguous_and_row_wise_loops_are_not_fused,
-         fusion_respects_scratchpad_capacity]
+         fusion_respects_scratchpad_capacity,
+         loop_around_a_dot_is_peeled_where_it_ends_short]
 
 
 def main():

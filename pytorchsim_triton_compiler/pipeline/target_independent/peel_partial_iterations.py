@@ -2,7 +2,8 @@
 the loop. What a mask on the range leaves of a tile varies in such a loop; now it is the whole tile in the loop and a
 constant part of it after the loop, which resolve_masks states as such."""
 
-from ...support.ir_utils import funcs, loop_bounds, name_of, peel_last_iteration, trip_count, walk
+from ...support.ir_utils import funcs, loop_bounds, name_of, trip_count, walk
+from .fuse_elementwise_ops import peel_last_dots
 
 FORBIDS = ()
 
@@ -13,7 +14,7 @@ def run(module, **_opts):
     partial = [loop for f in funcs(module) for loop in walk(f.operation)
                if name_of(loop) == "scf.for" and _ends_in_a_partial_iteration(loop)]
     for loop in partial:
-        peel_last_iteration(loop)
+        peel_last_dots(loop)
     if partial:
         PassManager.parse("builtin.module(func.func(canonicalize,cse))").run(module.operation)
     return module

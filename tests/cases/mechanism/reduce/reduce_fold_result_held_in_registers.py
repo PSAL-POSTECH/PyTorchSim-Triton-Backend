@@ -40,7 +40,8 @@ SPEC = KernelSpec(
     constexprs={"R": R, "C": C},
     args=[Arg("x", IN, "float32", (R, C)), Arg("o", OUT, "float32", (R, C))],
     grid=(1,), reference=reference, make_inputs=make_inputs, rtol=1e-4, atol=1e-4,
-    # THE ONE ROW IS THE CLAIM: one fold, and nothing converts or copies its 8 maxes.
-    expect_ir={"passes/3-target-specific/04-tpu-hoist-invariant-loads.mlir": {"pytorchsim.distributed_reduction": 1,
-                                       "pytorchsim.convert_layout": 0, "vector.transfer_write": 0}},
+    # THE ONE ROW IS THE CLAIM: one fold, and nothing converts its 8 maxes or writes them but the fold.
+    expect_ir={"2-target-independent.mlir": {"pytorchsim.distributed_reduction": 1},
+               "passes/3-target-specific/05-tpu-hoist-invariant-loads.mlir": {
+                                       "pytorchsim.convert_layout": 0, "vector.transfer_write": 1}},
 )
