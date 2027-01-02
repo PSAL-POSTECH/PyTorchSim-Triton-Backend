@@ -28,14 +28,43 @@ def run(module, **_):
 
 
 def fit(module):
-    """Fit every transfer of `module` whose tile has more axes than the descriptor has dims, and
-    split every cut transfer into its chunks."""
-    for op in [o for o in walk(module.operation) if o.name == TransferOp.OPERATION_NAME]:
+    """Leave out the bounds that take in all of a tile, fit every transfer of `module` whose tile has more axes than the
+    descriptor has dims, and split every cut transfer into its chunks."""
+    for op in walk(module.operation, TransferOp.OPERATION_NAME):
+        tx = TransferFacts(op)
+        op = _without_bounds(op, tx, _whole_bounds(tx))
         tx = TransferFacts(op)
         if len(tx.tile_shape) > DMA_DIMS:
             op = _apply(tx, choose_fit(tx, DMA_DIMS))
         if tx.delinearize:
             _split_delinearized(TransferFacts(op), DMA_DIMS)
+
+
+def _whole_bounds(tx):
+    """The axes of `tx` whose bounds are constants that take in all of the tile, which say nothing; none of a gather,
+    whose bounds the record of its index names too, by their number."""
+    from ....support.ir_utils import const_int
+    if tx.op.opview.gather_indices is not None:
+        return set()
+    ends = {d: (const_int(lo), const_int(hi)) for d, lo, hi in tx.masked_pairs}
+    return {d for d, (lo, hi) in ends.items() if None not in (lo, hi) and lo <= 0 and hi >= tx.tile_shape[d]}
+
+
+def _without_bounds(op, tx, axes):
+    """`op`, whose facts are `tx`, without its bounds on `axes`, and without a pad where none is left."""
+    from mlir.ir import ArrayAttr, InsertionPoint, IntegerAttr, IntegerType
+    kept = [(d, lo, hi) for d, lo, hi in tx.masked_pairs if d not in axes]
+    if len(kept) == len(tx.masked_pairs):
+        return op
+    i64, fill = IntegerType.get_signless(64), op.opview.dyn_pad
+    with InsertionPoint(op):
+        new = restated(op, operands={
+            "bounds": [v for _, lo, hi in kept for v in (lo, hi)],
+            "dyn_pad": [fill] if kept and fill is not None else []}, attributes={
+            "bounded_dims": ArrayAttr.get([IntegerAttr.get(i64, d) for d, _, _ in kept]) if kept else None,
+            **({} if kept else {"pad": None})})
+    op.erase()
+    return new
 
 
 def _delinearized_contiguous_ranges(cut, shape, stride):
@@ -120,25 +149,13 @@ def _pad_chunks(bounds, shape):
 def _chunk_of(tx, subview, dram_offset, unclamp):
     """One chunk of `tx` at the insertion point moving `subview` from `dram_offset`, without the bounds
     of `unclamp`."""
-    from mlir.ir import ArrayAttr, DenseI64ArrayAttr, IntegerAttr, IntegerType
+    from mlir.ir import ArrayAttr, DenseI64ArrayAttr
     chunk = tx.op.clone()
     del chunk.attributes["delinearize"]
     chunk.attributes["subview"] = ArrayAttr.get(
         [DenseI64ArrayAttr.get(list(subview.get(d, ()))) for d in range(max(tx.scratchpad_rank, 1))])
     chunk.operands[operand_number(chunk, "dram_offset")] = dram_offset
-    kept = [(d, lo, hi) for d, lo, hi in tx.masked_pairs if d not in unclamp]
-    if len(kept) != len(tx.masked_pairs):
-        i64 = IntegerType.get_signless(64)
-        fill = chunk.opview.dyn_pad
-        new = restated(chunk, operands={
-            "bounds": [v for _, lo, hi in kept for v in (lo, hi)],
-            "dyn_pad": [fill] if kept and fill is not None else []}, attributes={
-            "bounded_dims": ArrayAttr.get([IntegerAttr.get(i64, d) for d, _, _ in kept])
-            if kept else None,
-            **({} if kept else {"pad": None})})
-        chunk.erase()
-        chunk = new
-    return chunk
+    return _without_bounds(chunk, tx, unclamp)
 
 
 def _plus(index, c):
@@ -175,6 +192,7 @@ def candidate_fits(tx, dims):
             try:
                 _refuse(tx, peeled)
                 groups = _groups(tx, peeled, dims)
+                _steps_in_the_bank(tx, peeled, groups)
                 chunks = _chunks_of(tx, groups, renumbered_per_axis(tx.op, groups, tx.tile_shape))
             except NotImplementedError as e:
                 why.append(str(e))
@@ -182,6 +200,19 @@ def candidate_fits(tx, dims):
             fits.append(Fit(peeled, groups,
                             math.prod(tx.tile_shape[d] for d in peeled) * chunks))
     return fits, why
+
+
+def _steps_in_the_bank(tx, peeled, groups):
+    """What a trip of each peeled axis adds to the chunk's scratchpad index, which counts steps of the chunk's innermost
+    axis; refused where that is no whole number of them."""
+    if not peeled:
+        return []
+    inner = next((d for d in reversed(groups[-1]) if tx.tile_shape[d] != 1), groups[-1][0])
+    unit = tx.tile_stride[inner] or 1
+    if any(tx.tile_stride[d] % unit for d in peeled):
+        raise NotImplementedError(f"peeling {list(peeled)} leaves an innermost axis of stride {unit}, which their "
+                                  f"steps are no multiple of")
+    return [tx.tile_stride[d] // unit for d in peeled]
 
 
 def _chunks_of(tx, groups, attrs):
@@ -343,7 +374,7 @@ def _chunk(tx, fit, ivs):
 
     moved["sram"] = view
     if fit.peeled:
-        moved["sram_offset"] = offset(tx.sram_offset, [tx.tile_stride[d] for d in fit.peeled])
+        moved["sram_offset"] = offset(tx.sram_offset, _steps_in_the_bank(tx, fit.peeled, fit.groups))
         moved["dram_offset"] = offset(tx.dram_offset, [tx.dram_strides[d] for d in fit.peeled])
     chunk = tx.op.clone()
     for name, v in moved.items():

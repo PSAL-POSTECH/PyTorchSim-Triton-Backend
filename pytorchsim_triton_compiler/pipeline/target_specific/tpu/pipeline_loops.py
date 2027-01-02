@@ -9,7 +9,7 @@ from ....support.carried_buffers import get_reaching_values
 from ....support.ir_utils import (
     clone_ops, const_int, elem_bytes, funcs, int_array, is_get_global, is_memref, loop_bounds, op_of, producer,
     trip_count, walk)
-from ....support.scratchpad_lives import get_slots
+from ....support.scratchpad_lives import get_life, get_slots
 from ...target_independent.mark_runtime_attributes import RECORD_ID
 from .lower_reduction import REDUCE_OUTPUT_BYTES
 
@@ -185,15 +185,23 @@ def _get_level(trips, need, subtarget):
     return 2
 
 
-def get_scratchpad_usage(func, subtarget):
-    """The bytes of a lane the slots `func`'s scratchpad buffers share take (get_slots), and the most they may: the
-    budget of one kernel, and what its scratchpad arguments leave."""
+def get_scratchpad_usage(func, subtarget, lives_of=None):
+    """The bytes of a lane the slots `func`'s scratchpad buffers share take (get_slots, `lives_of` as there), and the
+    most they may: the budget of one kernel, and what its scratchpad arguments leave."""
     from mlir.ir import FlatSymbolRefAttr
     arguments = {FlatSymbolRefAttr(o.attributes["name"]).value: o.results[0] for o in walk(func)
                  if is_get_global(o) and in_scratchpad(o.results[0].type)}
-    slots = [buffers[0] for buffers in get_slots(func)]
+    slots = [buffers[0] for buffers in get_slots(func, lives_of)]
     held, used = (sum(_get_lane_bytes(v, subtarget) for v in vs) for vs in (arguments.values(), slots))
     return used, min(subtarget.spad_budget, subtarget.spad_size - held)
+
+
+def _has_room(func, subtarget, sets, first, loop, keep):
+    """Whether the scratchpad holds {tile: its copies} `sets`, each alive from `first` to the end of `loop`, beside the
+    tiles themselves unless they are one of the copies (`keep`)."""
+    lives = {tile: [(first, loop)] * n + ([] if keep else [get_life(tile)]) for tile, n in sets.items()}
+    used, most = get_scratchpad_usage(func, subtarget, lives)
+    return used <= most
 
 
 def _get_lane_bytes(tile, subtarget):
@@ -375,21 +383,23 @@ def _pipeline_loop(func, loop, subtarget):
     first, shared = _get_first_wait(before, tiles)
     last = _get_last_starts(loop, after, tiles)
     keep = not shared and not last
-    (used, most), size = get_scratchpad_usage(func, subtarget), sum(_get_lane_bytes(t, subtarget) for t in tiles)
-    level = min(_get_level(trips, _estimate_vmem(loop, tiles), subtarget), trips, max(most - used, 0) // size + keep)
-    if level < 2:
-        return
-    _name_semaphores(body, loads)
-    allocs = [op_of(t.owner) for t in tiles]
-    rest = [o for o in body if o not in loads and o not in waits and o not in allocs]
-    ty, ahead, end = loop.operands[0].type, level - 1, start + trips * step
-    iv, start_op, early = loop.regions[0].blocks[0].arguments[0], loop, starts
+    start_op, early = loop, starts
     if first is not None:
         passed = before[before.index(first):]
         touched, reads = [_touches(o) for o in passed], set().union(*(_touches(o)[0] for o in loads))
         moved = _get_backward_slice(passed + starts, starts, tiles)
         if None not in touched and moved is not None and not any(reads & w for _, w in touched):
             start_op, early = first, moved
+    level = min(_get_level(trips, _estimate_vmem(loop, tiles), subtarget), trips)
+    while level > 1 and not _has_room(func, subtarget, dict.fromkeys(tiles, level), start_op, loop, keep):
+        level -= 1
+    if level < 2:
+        return
+    _name_semaphores(body, loads)
+    allocs = [op_of(t.owner) for t in tiles]
+    rest = [o for o in body if o not in loads and o not in waits and o not in allocs]
+    ty, ahead, end = loop.operands[0].type, level - 1, start + trips * step
+    iv = loop.regions[0].blocks[0].arguments[0]
     buffers = _RotatingBuffer(func, loads, level, loop, keep, _get_next_semaphore(func), start_op)
     ip = InsertionPoint(start_op)
     for t in range(ahead):
@@ -447,12 +457,11 @@ def _pipeline_nest(func, outer, inner, subtarget):
             or any(o.block == outer.regions[0].blocks[0] and o not in first_waits
                    for t in tiles for o in (op_of(u.owner) for u in t.uses))):
         return False
-    size, row_size = (sum(_get_lane_bytes(t, subtarget) for t in ts) for ts in (tiles, row_tiles))
-    used, most = get_scratchpad_usage(func, subtarget)
     level = min(_get_level(rows * cols, _estimate_vmem(outer, tiles + row_tiles), subtarget), rows * cols)
     while level > 1:
         held = 1 + (cols + level - 2) // cols if per_row else 0       # outer trips whose own tiles are in flight
-        if (level - 1) * size + max(held - 1, 0) * row_size <= most - used:
+        sets = {**dict.fromkeys(tiles, level), **dict.fromkeys(row_tiles, held)}
+        if _has_room(func, subtarget, sets, outer, outer, True):
             break
         level -= 1
     else:

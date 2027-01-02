@@ -11,6 +11,7 @@ toolchain.ensure_bindings()
 from mlir import ir  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.common import materialize_scratchpad_buffers  # noqa: E402
 from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.support.scratchpad_lives import get_slots  # noqa: E402
 
 _HEAD = """module {
   func.func @f(%x: f32, %d: memref<128xf32>) {
@@ -125,9 +126,23 @@ def a_buffer_no_op_touches_takes_anothers_global():
     assert left == ["spad0", "spad2"], left
 
 
+def copies_of_a_buffer_take_the_place_of_one_dead_before_them():
+    """What pipeline-loops asks before it gives a loop's tile two buffers: a is dead by then, so one copy of b lies in
+    a's place. Breaks if the copies are counted beside every buffer of the kernel."""
+    with ir.Context(), ir.Location.unknown():
+        m = ir.Module.parse(_HEAD + """
+    memref.store %x, %a[%c0, %c0] : memref<8x16xf32, 1>
+    memref.store %x, %b[%c0, %c0] : memref<8x16xf32, 1>
+""" + _TAIL)
+        _, b, a = [o.results[0] for o in walk(m.operation) if o.name == "memref.alloc"]
+        writes = next(o for o in walk(m.operation) if o.name == "memref.store" and o.operands[1] == b)
+        slots = get_slots(m.operation, {b: [(writes, writes)] * 2})
+        assert sorted(len(s) for s in slots if s[0].type == a.type) == [1, 2], slots
+
+
 CASES = [two_buffers_one_after_the_other_share_one_global, two_buffers_alive_at_once_keep_their_own,
          a_buffer_of_another_type_shares_with_none, a_loop_that_touches_a_buffer_is_its_life_whole,
-         two_buffers_a_trip_makes_share_one_global,
+         two_buffers_a_trip_makes_share_one_global, copies_of_a_buffer_take_the_place_of_one_dead_before_them,
          a_wait_that_names_a_buffer_keeps_it, a_buffer_no_op_touches_takes_anothers_global]
 
 

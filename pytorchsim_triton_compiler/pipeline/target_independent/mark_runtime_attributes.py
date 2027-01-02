@@ -268,8 +268,9 @@ class _Marker:
 
     def reads_of(self, value, seen=None):
         """The read points `value` rests on, walking its operands back: through a loop's iter_args to
-        their inits and yields, ending at a loop iv, a function argument or a read; a reduction's combiner argument rests
-        on the reduction's operands; any other block argument is refused."""
+        their inits and yields, ending at a loop iv, a function argument, a read or an integer made of a vector that
+        rests on one; a reduction's combiner argument rests on the reduction's operands; any other block argument is
+        refused."""
         seen = [] if seen is None else seen
         if any(x == value for x in seen):
             return []
@@ -293,7 +294,7 @@ class _Marker:
             raise refuse(f"a TOG-side value rests on a block argument of {_short(owner)} that is no "
                          f"loop iv or iter_arg")
         op = value.owner.operation
-        if self.is_read(op):
+        if self.is_read(op) or self.is_made_of_a_vector(op):
             return [op]
         loop = loop_like(op)
         if loop is not None:
@@ -307,6 +308,13 @@ class _Marker:
         else:
             inputs += branch_controls(op) or []
         return [r for v in inputs if not is_memref(v) for r in self.reads_of(v, seen)]
+
+    def is_made_of_a_vector(self, op):
+        """Whether `op` makes one integer of a vector that rests on a read: no record holds the vector."""
+        ir = self.ir
+        return (len(op.results) == 1 and isinstance(op.results[0].type, (ir.IntegerType, ir.IndexType))
+                and branch_controls(op) is None and not is_loop(op)
+                and any(isinstance(v.type, ir.VectorType) and self.reads_of(v) for v in op.operands))
 
     def mark(self):
         """Record every sink resting on a read -- a branch's condition outside every loop as itself, any

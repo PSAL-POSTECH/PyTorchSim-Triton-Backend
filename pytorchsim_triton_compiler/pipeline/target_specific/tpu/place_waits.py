@@ -2,6 +2,7 @@
 semaphore and its wait where the tile is first needed (whole-tile loads started together: where the first is),
 among the final readers (once the target's ops are its unit ops, before the descriptor cuts a transfer);
 transfers start in the order the program states them;
+one a loop's next trip needs is waited there, on one semaphore with the load ahead of the loop that the first trip needs;
 one nothing needs is waited before its function returns. What needs a transfer is looked up by the buffer, through
 every view of it, and in the order the ops run: later in its trip, then in the next trips of the loops around it; what
 writes other bytes of a store's tile does not need it (_lie_apart).
@@ -18,6 +19,7 @@ from ....support.ir_utils import (
     BRANCH_OPS, const_int, elem_bytes, get_op_in_block, is_memref, loop_bounds, name_of, op_of, producer,
     reads_through_this_operand, strides_and_offset, trip_count, walk, within, writes_through_this_operand)
 from ...common.verify_scratchpad_containment import Ranges, get_span
+from ...target_independent.mark_runtime_attributes import VALUE
 
 _LOOP_OPS = ("scf.for", "affine.for", "scf.while")
 _WINDOW = "memref.reinterpret_cast"
@@ -30,33 +32,43 @@ def run(module, **_):
     nothing needs it, naming the buffers the transfer touches; one allocated in a block the wait stands outside of is
     allocated in the wait's, as the transfer is in flight past the end of its own."""
     from mlir.ir import InsertionPoint
+    _sink_scalar_reads(module)
     uses, transfers, anchors, carried = _get_needs(module)
-    slots, per_func = [], {}
+    slots, per_func, handed = [], {}, _get_handed_on(transfers, anchors, uses)
     for _i, op in transfers:
         key = str(_get_func(op).attributes["sym_name"])
         slots.append(per_func.get(key, 0))
         per_func[key] = slots[-1] + 1
+    ahead = {before: i for i, (before, _) in handed.items()}
+    slots = [slots[ahead.get(i, i)] for i in range(len(slots))]
 
-    anchors = _join_whole_loads(transfers, [None if c else a for a, c in zip(anchors, carried)], uses.order)
+    anchors = _join_whole_loads(transfers, [None if c or i in ahead else a for i, (a, c) in
+                                            enumerate(zip(anchors, carried))], uses.order)
     anchors = [c or a for a, c in zip(anchors, carried)]
-    for (at, op), slot, anchor in zip(transfers, slots, anchors):
+    for i, ((at, op), slot, anchor) in enumerate(zip(transfers, slots, anchors)):
         tx = op.operation.opview
         slot_v = _build_index(_get_func(op), slot)
         op.operands[pytorchsim.operand_number(op, "semaphore")] = slot_v
         moved = math.prod(pytorchsim.moved_shape(tx))
         anchor = anchor or _get_body_end(_get_func(op), op)
-        if not pytorchsim.is_load(tx):
+        both = [tx, transfers[handed[i][0]][1].operation.opview] if i in handed else [tx]
+        buffers = list(dict.fromkeys(b for each in both for b in pytorchsim.transfer_buffers(each)))
+        if i in ahead:
+            waits = []
+        elif i in handed:
+            waits = [(where, 1) for where in handed[i][1]]
+        elif not pytorchsim.is_load(tx):
             waits = _place_store_waits(op, anchor, uses)
         else:
             waits = [_place_wait(op, anchor)]
         for where, trips in waits:
             if trips:
-                for buffer in pytorchsim.transfer_buffers(tx):
+                for buffer in buffers:
                     if is_a_scratchpad_alloc(buffer) and not within(where, op_of(buffer.owner).parent):
                         allocate_in(buffer, op_of(where).block)
                 num = _build_index(_get_func(op), moved * trips)
                 with InsertionPoint(where):
-                    pytorchsim.WaitOp(slot_v, num, pytorchsim.transfer_buffers(tx))
+                    pytorchsim.WaitOp(slot_v, num, buffers)
 
 
 def wait_for_each(chunks, whole):
@@ -100,6 +112,32 @@ def _get_needs(module):
     return uses, transfers, anchors, carried
 
 
+def _sink_scalar_reads(module):
+    """Each read of a scalar a transfer of its block loads, with the pure ops and records that rest on it, moved down
+    to the first op that needs them, for the wait to stand there, those of one op in the order they were read; a buffer
+    written twice keeps its read."""
+    ops = [op_of(o) for o in walk(module.operation)]
+    order = {o: k for k, o in enumerate(ops)}
+    loaded = [(tx, [op_of(u.owner) for u in tx.opview.sram.uses if name_of(op_of(u.owner)) == "memref.load"])
+              for tx in ops if name_of(tx) == pytorchsim.TransferOp.OPERATION_NAME]
+    for tx, reads in sorted(loaded, key=lambda each: min(map(order.get, each[1]), default=0)):
+        tile = tx.opview.sram
+        writes = [u for u in tile.uses if writes_through_this_operand(op_of(u.owner), u)]
+        if not pytorchsim.is_load(tx.opview) or len(reads) != 1 or len(writes) != 1 or reads[0].block != tx.block:
+            continue
+        ops = [o.operation for o in tx.block.operations]
+        ops, rest = ops[ops.index(reads[0]):], {reads[0]}
+        for o in ops:
+            if any(op_of(v.owner) in rest for v in o.operands if hasattr(v, "result_number")) and (
+                    name_of(o) == VALUE or not len(o.regions) and pytorchsim.effects_list(o) == []):
+                rest.add(o)
+        for o in reversed([o for o in ops if o in rest and o != ops[-1]]):
+            uses = {get_op_in_block(op_of(u.owner), o.block) for r in o.results for u in r.uses}
+            if not uses:
+                continue
+            first = next((x.operation for x in o.block.operations if x.operation in uses), None)
+            if first is not None:
+                o.move_before(first)
 class _Uses:
     """Who uses each buffer, and which bytes of it; each is looked up once."""
 
@@ -223,6 +261,31 @@ def _next_trip_need(op, uses, anchor):
     return None
 
 
+def _get_handed_on(transfers, anchors, uses):
+    """{a load in a loop that only the next trip needs: (the load ahead of the loop that fills the same tile for the first
+    trip, the ops the wait for the two stands before)}, by their places in `transfers`: what needs the tile first in a
+    trip, and what follows the loop, for the last trip's. Waited at the trip's end instead, a tile loaded ahead would keep
+    the next trip from what it does on others."""
+    handed, loads = {}, [(i, op.operation) for i, (_, op) in enumerate(transfers) if pytorchsim.is_load(op)]
+    for i, op in loads:
+        loop, tile = _get_loop(op), pytorchsim.view_root(op.opview.sram)
+        if anchors[i] is not None or loop is None or name_of(loop) != "scf.for" or op.parent != loop:
+            continue
+        need = _get_first_later(op, _get_conflicts(op, uses), loop, uses)
+        if need is None or not _get_op_of(loop, need).is_before_in_block(op):
+            continue
+        need, body = _get_op_of(loop, need), list(loop.block.operations)
+        before = [j for j, other in loads if other.block == loop.block and other.is_before_in_block(loop)
+                  and pytorchsim.view_root(other.opview.sram) == tile
+                  and pytorchsim.moved_shape(other.opview) == pytorchsim.moved_shape(op.opview)
+                  and anchors[j] is not None and within(anchors[j], loop) and _get_op_of(loop, anchors[j]) == need]
+        others = [j for j, other in loads if j != i and within(other, loop)
+                  and pytorchsim.view_root(other.opview.sram) == tile and _get_op_of(loop, other) != need]
+        if len(before) == 1 and not others:
+            handed[i] = before[0], (need, body[body.index(loop) + 1].operation)
+    return handed
+
+
 def _get_first_later(op, conflicts, loop, uses):
     """The first op of `conflicts` that a later trip of `loop` may come to with the transfer `op` in flight."""
     return next((u.op for u in conflicts if within(u.op, loop) and uses.meet_later(op, u, loop)), None)
@@ -231,7 +294,8 @@ def _get_first_later(op, conflicts, loop, uses):
 def _join_whole_loads(transfers, anchors, order):
     """Loads of whole tiles (no chunk_sizes) started in one block before any of them is read are one step's
     operands: each is waited where the first of them is needed. A load that is itself that first read (a gather
-    reading another's indices) starts after it, so it is no operand of that step. In a block that drives a unit
+    reading another's indices) starts after it, so it is no operand of that step, nor is one first needed in a branch
+    the first is not in. In a block that drives a unit
     schedule_unit_instructions moves each wait on to what first needs its own load."""
     out, group = list(anchors), []
 
@@ -239,7 +303,9 @@ def _join_whole_loads(transfers, anchors, order):
         if group:
             first = min((anchors[i] for i in group), key=lambda a: order[a])
             for i in group:
-                out[i] = first
+                where = _out_of_loops_without(anchors[i], transfers[i][1])
+                if name_of(where) not in BRANCH_OPS or within(first, where):
+                    out[i] = first
         group.clear()
 
     for i, (at, op) in enumerate(transfers):

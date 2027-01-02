@@ -1,6 +1,7 @@
 """pytorchsim-legalize-transfers on transfers no Triton kernel reaches: bounds on a size-1
 axis, a nonzero sram_offset, a uniform tile or a cut of rank > 4, a delinearized axis bounded at run time; and a
-folded gather's index tile, one entry per position, folded with its data tile.
+folded gather's index tile, one entry per position, folded with its data tile; bounds that take in a whole axis, of a
+gather too.
     python3 tests/passes/fit_transfers_cases.py        exit 0 iff every case holds"""
 import os
 import sys
@@ -29,14 +30,15 @@ module {{
 
 
 def _module(shape, dstride, masked=None, sidx="%c0", cut=None, kind="load", bounds="%lo, %hi"):
-    m = masked is not None
+    axes = [] if masked is None else masked if isinstance(masked, list) else [masked]
+    m = bool(axes)
     entries = ", ".join("array<i64" + (": " + ", ".join(map(str, e)) if e else "") + ">"
                         for e in (cut or []))
     return _MOD.format(shape="x".join(map(str, shape)), dstride=list(dstride), sidx=sidx,
                        cut=f", delinearize = [{entries}]" if cut else "",
-                       kind=kind, clamp=", " + bounds if m else "", bounds_ty=", index, index" if m else "",
-                       nclamp=2 if m else 0,
-                       mask=f", bounded_dims = [{masked}], pad = 0 : i64" if m else "")
+                       kind=kind, clamp=", " + bounds if m else "", bounds_ty=", index, index" * len(axes),
+                       nclamp=2 * len(axes),
+                       mask=f", bounded_dims = {axes}, pad = 0 : i64" if m else "")
 
 
 def _fit(text):
@@ -78,6 +80,17 @@ def fold_keeps_a_bounded_unit_axis_after_an_unnamed_one():
     assert len(after) == 1, after
     shape, masked = _shape(after[0]), _masked(after[0])
     assert len(shape) <= 4 and all(shape[a] == 1 for a in masked) and masked, (shape, masked)
+
+
+def whole_bounds_leave_an_axis_to_peel():
+    tile, steps = [4, 2, 3, 3, 2], [64, 0, 4096, 16, 1]
+    module, after, _ = _fit(_module(tile, steps, masked=[2, 3, 1], bounds="%c0, %c3, %c0, %c3, %lo, %hi"))
+    assert len(after) == 1 and len(_shape(after[0])) == 4 and len(_masked(after[0])) == 1, after
+    try:
+        _fit(_module(tile, steps, masked=[2, 3, 1], bounds="%lo, %hi, %lo, %hi, %lo, %hi"))
+    except legalize_transfers.DescriptorCannotState:
+        return
+    raise AssertionError("an axis bounded at run time was peeled")
 
 
 def peel_offsets_a_nonzero_sram_idx():
@@ -211,12 +224,22 @@ def gather_fold_folds_its_index_tile():
     assert len(_shape(after[0])) <= 4 and list(index.shape) == _shape(after[0]), (index, _shape(after[0]))
 
 
+def gather_keeps_bounds_that_take_in_a_whole_axis():
+    """The record of a gather's index was made before with the bounds the gather had then, a pair for each axis."""
+    text = _GATHER.replace("%c0, %i)", "%c0, %i, %c0, %c8)").replace("1, 1, 0, 0, 0, 0>", "1, 1, 2, 0, 0, 0>").replace(
+        "offset_stride", "bounded_dims = [4], pad = 0 : i64, offset_stride").replace(
+        "xi64, 1>) ->", "xi64, 1>, index, index) ->").replace("%s =", "%c8 = arith.constant 8 : index\n    %s =", 1)
+    _, after, _ = _fit(text)
+    assert len(after) == 1 and len(_masked(after[0])) == 1, after
+
+
 CASES = [peel_keeps_a_bounded_unit_axis, fold_keeps_a_bounded_unit_axis_apart,
          fold_keeps_a_bounded_unit_axis_after_an_unnamed_one,
-         peel_offsets_a_nonzero_sram_idx, uniform_fold_keeps_its_lane_mark,
+         whole_bounds_leave_an_axis_to_peel, peel_offsets_a_nonzero_sram_idx, uniform_fold_keeps_its_lane_mark,
          uniform_peel_is_refused, cut_fold_carries_the_digits, cut_axis_is_never_peeled,
          cut_bounds_meet_each_subview, cut_bounds_at_run_time_is_refused,
-         verifier_takes_a_bounds_only_when_it_misses_the_subview, gather_fold_folds_its_index_tile]
+         verifier_takes_a_bounds_only_when_it_misses_the_subview, gather_fold_folds_its_index_tile,
+         gather_keeps_bounds_that_take_in_a_whole_axis]
 
 
 def main():

@@ -357,13 +357,13 @@ def loops_that_start_from_one_undefined_tile_have_one_each():
         _check(_func(_load("%g", 1) + empty + text, ["%t", "%u"]), 3, 0)
 
 
-def what_ops_make_in_one_undefined_tile_is_in_one_buffer():
-    """Unless a transfer moves it, or what is then written over it: the next op to write there would wait for that. The
-    last op here writes over nothing: it reads in another order than its tile's axes, so it has a tile of its own."""
-    for made, first, buffers in ((_each("%v", "%a"), "%v", 3), (_each("%v", "%a") + _store("%v", 3), "%v", 4),
+def what_ops_make_in_one_undefined_tile_is_in_a_buffer_each():
+    """The slots tell which share a place: one buffer would live from the first op to the last. The last op here writes
+    over nothing: it reads in another order than its tile's axes, so it has a tile of its own."""
+    for made, first, buffers in ((_each("%v", "%a"), "%v", 4), (_each("%v", "%a") + _store("%v", 3), "%v", 4),
                                  (_each("%u", "%a") + _each("%v", "%a", into="%u") + _store("%v", 3), "%u", 4),
                                  (_load("%v", 5), "%v", 4),
-                                 (_each("%u", "%a") + _square("%v", "%u", "d1, d0") + _store("%v", 3), "%u", 4)):
+                                 (_each("%u", "%a") + _square("%v", "%u", "d1, d0") + _store("%v", 3), "%u", 5)):
         body = (_load("%a", 1) + _load("%s", 2) + made + _each("%s1", "%v", into="%s")
                 + _each("%w", "%a", scale=2.0) + _each("%s2", "%w", into="%s1"))
         _check(_func(_in_one(body, first, "%w"), ["%s2", "%a"]), buffers)
@@ -781,7 +781,7 @@ def _random(seed):
 CASES = [a_tile_read_and_then_loaded_anew_takes_no_other,
          a_tile_loaded_before_the_last_read_of_the_one_before_is_copied, one_value_yielded_twice_is_in_two_buffers,
          tiles_swapped_each_trip_take_one_more, loops_that_start_from_one_undefined_tile_have_one_each,
-         what_ops_make_in_one_undefined_tile_is_in_one_buffer, an_inner_loop_goes_on_in_the_outer_ones_tiles,
+         what_ops_make_in_one_undefined_tile_is_in_a_buffer_each, an_inner_loop_goes_on_in_the_outer_ones_tiles,
          a_loop_that_starts_over_in_each_trip_copies_its_start_once,
          a_branch_that_yields_one_value_twice_leaves_it_in_two_buffers,
          a_tile_a_branch_updates_is_not_an_empty_one_behind_it,
