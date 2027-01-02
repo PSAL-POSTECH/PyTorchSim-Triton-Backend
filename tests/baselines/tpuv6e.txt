@@ -203,6 +203,7 @@ PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_scalar.py  0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_spaced_rows_of_a_part.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_stored_off_lane_0.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_stored_over_a_line.py 0
+PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_stored_through_a_reshape.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_transposed_into_itself.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_turned.py  0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_turned_in_part.py 0
