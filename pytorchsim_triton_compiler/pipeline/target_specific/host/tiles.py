@@ -3,8 +3,8 @@ a vectorize loop runs in, a dot operand widened once, and the view and buffer a 
 through. A scratchpad tile is a plain row-major memref of its logical shape here: an element is read at its coordinate."""
 from mlir.dialects import arith, memref, scf
 from mlir.ir import (
-    AffineDimExpr, Attribute, FloatType, IndexType, InsertionPoint, IntegerAttr, IntegerType, MemRefType, Operation,
-    VectorType)
+    AffineConstantExpr, AffineDimExpr, AffineFloorDivExpr, AffineModExpr, Attribute, FloatType, IndexType,
+    InsertionPoint, IntegerAttr, IntegerType, MemRefType, Operation, VectorType)
 
 from ....support.ir_utils import strides_and_offset
 
@@ -28,11 +28,16 @@ def lane_of(op):
 
 
 def map_dims(m, idx):
-    """The index values of a result of an indexing map over the loop variables `idx`."""
+    """The index values of the results of an indexing map over the loop variables `idx`: each a variable, or its
+    floordiv or mod by a constant."""
     out = []
     for e in m.results:
         if isinstance(e, AffineDimExpr):
             out.append(idx[e.position])
+        elif isinstance(e, (AffineFloorDivExpr, AffineModExpr)) and isinstance(e.lhs, AffineDimExpr) \
+                and isinstance(e.rhs, AffineConstantExpr):
+            op = arith.DivUIOp if isinstance(e, AffineFloorDivExpr) else arith.RemUIOp
+            out.append(op(idx[e.lhs.position], cst(e.rhs.value)).result)
         else:
             raise NotImplementedError(f"{NAME}: an indexing map result that is no loop variable: {m}")
     return out

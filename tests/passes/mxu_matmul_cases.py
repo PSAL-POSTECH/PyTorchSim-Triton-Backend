@@ -23,7 +23,7 @@ from pytorchsim_triton_compiler.support import matmul  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_dot as mxu_pass  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import schedule_unit_instructions  # noqa: E402
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu import lower_lane_id  # noqa: E402
-from pytorchsim_triton_compiler.support.ir_utils import walk  # noqa: E402
+from pytorchsim_triton_compiler.support.ir_utils import op_of, walk  # noqa: E402
 
 CASES_DIR = os.path.join(ROOT, "tests", "cases", "mechanism")
 BF16 = os.path.join(CASES_DIR, "ops", "ops_bf16_matmul.py")          # 128 x 128 tile, K 128 a dot
@@ -61,6 +61,7 @@ STREAMED = os.path.join(CASES_DIR, "tile", "tile_gemm_streamed_bf16.py")  # bf16
 # Causal flash attention: QK^T's mask and row max walk at its pops, then P V
 ONE_PANEL = os.path.join(CASES_DIR, "tile", "tile_gemm_one_panel_on_two_arrays.py")        # bf16 M 512, N 128, K 128
 THREE_PANELS = os.path.join(CASES_DIR, "tile", "tile_gemm_three_panels_on_two_arrays.py")  # bf16 M 1024, N 128, K 768
+ODD_K_PAIR = os.path.join(CASES_DIR, "tile", "tile_gemm_odd_k_pair_over_columns.py")       # bf16 M 1024, N 512, K 768
 ROW_FOLD = os.path.join(CASES_DIR, "loops", "loop_08_trip_from_program_id_tog.py")
 
 
@@ -605,6 +606,22 @@ def a_k_loop_s_fill_goes_and_its_cast_runs_at_the_last_pops():
     assert zero == 0, zero
 
 
+def an_odd_last_k_pair_alone_is_split_over_the_columns():
+    """Breaks if a sum is loaded and stored for each K pair of an odd count, where the v6e adds two arrays' rows to
+    it."""
+    def taker(o):
+        [use] = o.results[0].uses
+        user = op_of(use.owner)
+        return taker(user) if user.name.endswith("bitcast") else hash(user)
+
+    def pop(o):
+        array = ir.IntegerAttr(o.attributes[mxu_pass.ARRAY_ATTR]).value if mxu_pass.ARRAY_ATTR in o.attributes else 0
+        return (array, taker(o)) if o.name == POP else None
+    pops = [p for p in _each_ran(ODD_K_PAIR, pop, None, _target.resolve("tpuv6e")) if p]
+    by_twos = sum(a == 0 and b == 1 and x == y for (a, x), (b, y) in zip(pops, pops[1:]))
+    assert len(pops) == 2 * 3 * 256 and by_twos == 2 * 256, (len(pops), by_twos)
+
+
 def a_dot_of_one_panel_leaves_no_array_idle():
     """Breaks if a unit of two arrays, which share a panel by the inputs, gives them all to one."""
     two = _ran_by_array(BF16, _target.resolve("tpuv6e"))
@@ -615,6 +632,7 @@ def a_dot_of_one_panel_leaves_no_array_idle():
 CASES = [panels_two_arrays_cannot_share_are_halved_over_their_rows,
          two_arrays_are_pushed_fed_and_popped_in_turn,
          a_dot_of_one_panel_leaves_no_array_idle,
+         an_odd_last_k_pair_alone_is_split_over_the_columns,
          a_panel_with_fewer_inputs_than_pairs_is_pushed_once,
          a_bf16_dot_of_k_128_stages_the_first_half_and_latches_once,
          every_half_follows_its_vmatprep,

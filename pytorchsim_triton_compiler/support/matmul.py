@@ -25,8 +25,8 @@ def get_k_bound(op):
 
 
 def get_mnk(op):
-    mtA, mtB = ir.MemRefType(op.operands[0].type), ir.MemRefType(op.operands[1].type)
-    return (mtA.shape[matmul_axis(op, 0, MATMUL_M)],
+    mtA, mtB, mtC = (ir.MemRefType(v.type) for v in list(op.operands)[:3])
+    return (mtC.shape[matmul_axis(op, 2, MATMUL_M)],
             mtB.shape[matmul_axis(op, 1, MATMUL_N)],
             mtA.shape[matmul_axis(op, 0, MATMUL_K)])
 
