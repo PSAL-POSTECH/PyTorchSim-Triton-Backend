@@ -6,7 +6,7 @@ import os
 from ....contract.kernel_object import (
     CYCLE_CALL_GLOBAL, CYCLE_CALLS, FROM_ZERO_ALIGNMENT, PROGRAM_KEY_SHIFT, RUNTIME_ATTRIBUTE_PROGRAM_ID,
     RUNTIME_ATTRIBUTE_WRITE, TENSOR_ADDRS_FILE, runtime_scalars)
-from ....contract.kernel_spec import SCRATCHPAD, is_written
+from ....contract.kernel_spec import OUT, SCRATCHPAD, is_written
 from ....contract.scratchpad import PROLOGUE, argument_symbol
 from ..c_driver import (  # noqa: F401
     C_TYPE, FLOAT_CTYPES, RUNTIME_SOURCE, call_args, decl_args, placement_decl, program_key, record_decl, runtime_flags)
@@ -33,19 +33,22 @@ def _poison_decl(subtarget):
 
 def _slot_decl(spec, subtarget, prologue):
     """copy_slot(): a scratchpad argument's tensor from its DRAM image into its slot, or back, element by element where
-    its ScratchpadLayout puts each, a tensor of one element into every lane; lane 0's part of the slot is the symbol,
-    each lane's a bank further."""
-    held = [k for k, a in enumerate(spec.args) if a.memory == SCRATCHPAD]
+    its ScratchpadLayout puts each, none past the image's `stored`, a tensor of one element into every lane; lane 0's
+    part of the slot is the symbol, each lane's a bank further."""
+    held = [k for k, a in enumerate(spec.args) if a.memory == SCRATCHPAD and a.same_as is None]
     return [] if not held else [
         *(f"extern char {argument_symbol(k)}[];" for k in held),
         *([f"void {PROLOGUE}(void);"] if prologue else []),
-        "static void copy_slot(char *slot, char *image, int64_t rows, int64_t columns, int64_t pitch, size_t width,",
-        "                      int into) {",
+        "static void copy_slot(char *slot, char *image, int64_t rows, int64_t columns, int64_t step, int64_t run,",
+        "                      int64_t inner, int64_t pitch, int64_t stored, size_t width, int into) {",
         "  for (int64_t r = 0; r < rows; ++r)",
         "    for (int64_t c = 0; c < columns; ++c) {",
         f"      char *s = slot + c % {subtarget.vector_lanes} * {subtarget.spad_size}LL",
         f"                     + (c / {subtarget.vector_lanes} * pitch + r) * (int64_t)width;",
-        "      char *d = image + (r * columns + c) * (int64_t)width;",
+        "      int64_t m = (r / run / inner * run + r % run) * inner + r / run % inner;",
+        "      int64_t e = (m / step * columns + c) * step + m % step;",
+        "      if (e >= stored) continue;",
+        "      char *d = image + e * (int64_t)width;",
         f"      for (int lane = 0; lane < (into && rows * columns == 1 ? {subtarget.vector_lanes} : 1); ++lane)",
         f"        memcpy(into ? s + lane * {subtarget.spad_size}LL : d, into ? d : s, width);",
         "    }",
@@ -54,13 +57,19 @@ def _slot_decl(spec, subtarget, prologue):
 
 
 def _copy_slots(spec, subtarget, into, prologue=False):
-    """The calls of copy_slot() that fill every scratchpad argument's slot, then the call of a kernel's `prologue`, or copy
-    back each one written."""
-    for k, a in enumerate(spec.args):
-        if a.memory == SCRATCHPAD and (into or is_written(a)):
-            at = a.layout(subtarget.vector_lanes)
-            yield (f"  copy_slot({argument_symbol(k)}, (char *)c_{a.name}, {at.rows}, {at.columns}, {at.padded_rows}, "
-                   f"sizeof *c_{a.name}, {int(into)});")
+    """The calls of copy_slot() that fill every scratchpad argument's slot, once each and from an argument that is read
+    where one of it is, then the call of a kernel's `prologue`, or copy back each one written."""
+    symbol = lambda k, a: argument_symbol(k if a.same_as is None else a.same_as)
+    copied = [(k, a) for k, a in enumerate(spec.args) if a.memory == SCRATCHPAD and (into or is_written(a))]
+    if into:
+        filled = {}
+        for k, a in sorted(copied, key=lambda at: at[1].role == OUT):
+            filled.setdefault(symbol(k, a), (k, a))
+        copied = sorted(filled.values())
+    for k, a in copied:
+        at = a.layout(subtarget.vector_lanes)
+        yield (f"  copy_slot({symbol(k, a)}, (char *)c_{a.name}, {at.rows}, {at.columns}, {at.step}, "
+               f"{at.run_rows}, {at.inner_step}, {at.padded_rows}, {a.numel}, sizeof *c_{a.name}, {int(into)});")
     if prologue:
         yield f"  {PROLOGUE}();"
 

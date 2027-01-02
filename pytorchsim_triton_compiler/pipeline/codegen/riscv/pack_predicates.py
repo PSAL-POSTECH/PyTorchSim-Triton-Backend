@@ -1,11 +1,12 @@
-"""Predicates a kernel keeps in the scratchpad, one bit each instead of one byte. A buffer is taken only if the kernel
-does nothing with it but store predicates widened to bytes and load them to narrow them again, whole bytes of predicates at
-constant places, a power of two of them at once (llc moves no other number of bits by a vlm.v or a vsm.v): its bytes are 0
-or 1, and nothing else (a transfer, a call) sees them. A read is then vlm.v alone, where it was a load of bytes, an and, a
-compare, and the vector configuration for bytes."""
+"""Predicates a kernel keeps in the scratchpad, one bit each instead of one byte. A buffer is taken only if it is the
+kernel's own (section .spad: other kernels read an argument's bytes) and the kernel does nothing with it but store
+predicates widened to bytes and load them to narrow them again, whole bytes of predicates at constant places, a power of
+two of them at once (llc moves no other number of bits by a vlm.v or a vsm.v): its bytes are 0 or 1, and nothing else (a
+transfer, a call) sees them. A read is then vlm.v alone, where it was a load of bytes, an and, a compare, and the vector
+configuration for bytes."""
 import re
 
-_GLOBAL = re.compile(r"^(@\w+) = .*addrspace\(1\) global \[(\d+) x i8\] zeroinitializer")
+_GLOBAL = re.compile(r'^(@\w+) = .*addrspace\(1\) global \[(\d+) x i8\] zeroinitializer, section "\.spad"')
 _PLACE = r"(?:(@\w+)|getelementptr inbounds nuw \(i8, ptr addrspace\(1\) (@\w+), i64 (\d+)\))"
 _LOAD = re.compile(r"^(\s+)(%\S+) = load <(\d+) x i8>, ptr addrspace\(1\) " + _PLACE + r", align \d+(.*)$")
 _STORE = re.compile(r"^(\s+)store <(\d+) x i8> (%\S+), ptr addrspace\(1\) " + _PLACE + r", align \d+(.*)$")

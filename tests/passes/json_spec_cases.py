@@ -7,6 +7,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from pytorchsim_triton_compiler.contract.kernel_spec import spec_from_json  # noqa: E402
+from pytorchsim_triton_compiler.contract.scratchpad import scratchpad_layout  # noqa: E402
 
 SIGNATURE = {"in_ptr0": "*i8", "in_ptr1": "*i8", "out_ptr0": "*i32", "xnumel": "i32"}
 ARGS = [{"role": "in", "shape": [64]}, {"role": "in", "shape": [64]}, {"role": "out", "shape": [64]}]
@@ -31,15 +32,40 @@ def a_tensor_states_its_memory_sizes_and_strides():
     assert (x.memory, x.sizes, x.strides, x.shape) == ("scratchpad", (4, 16), (16, 1), (64,)), x
 
 
+def a_tensor_an_earlier_argument_is_shares_its_slot():
+    x = spec_from_json(_json({"memory": "scratchpad", "same_as": 0})).args
+    assert [a.same_as for a in x] == [0, None, None], x
+
+
 def a_tensor_that_states_none_is_a_row_of_its_storage_in_dram():
     x = spec_from_json(_json()).args[0]
     assert (x.memory, x.sizes, x.strides) == ("dram", (64,), (1,)), x
 
 
 def a_transposed_tensor_is_laid_out_by_the_dimension_that_steps_one():
-    at = spec_from_json(_json({"memory": "scratchpad", "sizes": [16, 4], "strides": [1, 16]})).args[0].layout(8)
-    assert (at.rows, at.columns, at.lane_rounds, at.padded_rows, at.rows_per_lane) == (4, 16, 2, 8, 16), at
-    assert at.position(16 + 9) == (1, 8 + 1), at.position(25)
+    at = spec_from_json(_json({"memory": "scratchpad", "sizes": [16, 4], "strides": [1, 16]})).args[0].layout(16)
+    assert (at.rows, at.columns, at.lane_rounds, at.padded_rows, at.rows_per_lane) == (4, 16, 1, 8, 8), at
+    assert at.position(16 + 9) == (9, 1), at.position(25)
+
+
+def a_tensor_short_in_its_last_dimension_is_laid_out_by_the_longest():
+    at = spec_from_json(_json({"memory": "scratchpad", "sizes": [32, 2], "strides": [2, 1]})).args[0].layout(16)
+    assert (at.rows, at.columns, at.step, at.lane_rounds, at.rows_per_lane) == (2, 32, 2, 2, 16), at
+    assert [at.position(at.element(k)) for k in (0, 1, 2, 33, 63)] == [(0, 0), (0, 1), (1, 0), (0, 9), (15, 9)]
+
+
+def a_dimension_shorter_than_the_sublanes_lies_outside_a_longer_one():
+    at = scratchpad_layout((8, 3, 16), (48, 16, 1), 16)
+    assert [at.position(at.element(k)) for k in (0, 1, 16, 48, 49)] == [(0, 0), (1, 0), (0, 8), (0, 1), (1, 1)], at
+
+
+def an_assigned_layout_has_the_last_of_its_sizes_over_the_lanes():
+    at = scratchpad_layout((8, 16, 32), (512, 1, 16), 16, assigned=True)
+    assert (at.columns, at.step, at.run_rows, at.inner_step) == (32, 16, 128, 1), at
+    at = scratchpad_layout((8, 32, 16), (512, 16, 1), 16, assigned=True)
+    assert (at.columns, at.step, at.run_rows, at.inner_step) == (16, 1, 256, 1), at
+    at = scratchpad_layout((8, 32, 16), (16, 128, 1), 16, assigned=True)
+    assert (at.columns, at.step, at.run_rows, at.inner_step) == (16, 1, 32, 8), at
 
 
 def a_field_no_table_names_is_refused():
@@ -54,8 +80,12 @@ def a_scratchpad_tensor_no_slot_holds_is_refused():
 
 
 CASES = [a_tensor_states_its_memory_sizes_and_strides,
+         a_tensor_an_earlier_argument_is_shares_its_slot,
          a_tensor_that_states_none_is_a_row_of_its_storage_in_dram,
          a_transposed_tensor_is_laid_out_by_the_dimension_that_steps_one,
+         a_tensor_short_in_its_last_dimension_is_laid_out_by_the_longest,
+         a_dimension_shorter_than_the_sublanes_lies_outside_a_longer_one,
+         an_assigned_layout_has_the_last_of_its_sizes_over_the_lanes,
          a_field_no_table_names_is_refused,
          a_scratchpad_tensor_no_slot_holds_is_refused]
 

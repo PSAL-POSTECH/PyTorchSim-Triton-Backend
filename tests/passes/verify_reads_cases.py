@@ -28,7 +28,7 @@ module attributes {{"ttg.threads-per-warp" = 128 : i32}} {{
 }}
 """
 LABELS = ["spad0", "spad1", "spad2", "scratchpad_argument0"]
-HELD = """ {pytorchsim.memory = "scratchpad", pytorchsim.sizes = array<i64: 64>, pytorchsim.strides = array<i64: 1>}"""
+HELD = """ {pytorchsim.memory = "scratchpad", pytorchsim.sizes = array<i64: 64>, pytorchsim.strides = array<i64: 1>, pytorchsim.lane_dimension = array<i64: 64, 1, 1, 1>, pytorchsim.assigned = false}"""
 
 
 def _load(sem, buf, extent=None):
@@ -80,6 +80,18 @@ def a_read_each_trip_of_a_buffer_reloaded_for_the_next_is_refused():
     assert why and "spad0" in why, why
 
 
+def a_wait_in_a_loop_covers_the_read_after_it_only_where_the_loop_is_known_to_run():
+    """Breaks if a loop of a constant trip or more counts as one that may be skipped, or one of no known trips, or of
+    none, as one that runs."""
+    loop = "scf.for %i = %c0 to {n} step %c1 {{\n" + WAIT.format(sem="%s0") + "\n}}\n"
+    read = lambda n: _refusal("%n = arith.index_cast %taken : i1 to index\n" + _load("%s0", 0) + "\n"
+                              + loop.format(n=n) + READ.format(bufs="0"))
+    assert read("%c1") is None and read("%c4") is None
+    for n in ("%c0", "%n"):
+        why = read(n)
+        assert why and "spad0" in why, why
+
+
 def a_fill_chunk_no_wait_covers_leaves_its_buffer_readable():
     """Breaks if a load whose sized dim is the constant 0 counts as in flight: togsim-lower-waits lowers no
     wait on a semaphore only fill chunks signal, and the DMA never runs."""
@@ -112,6 +124,7 @@ def a_buffer_a_loop_hands_on_is_read_once_its_own_load_is_waited():
 CASES = [loads_of_a_loop_waited_once_after_it_are_read_and_a_read_ahead_of_that_wait_is_refused,
          a_wait_in_one_arm_of_a_branch_does_not_cover_the_read_after_it,
          a_read_each_trip_of_a_buffer_reloaded_for_the_next_is_refused,
+         a_wait_in_a_loop_covers_the_read_after_it_only_where_the_loop_is_known_to_run,
          a_fill_chunk_no_wait_covers_leaves_its_buffer_readable,
          a_buffer_nothing_fills_is_read_only_when_the_graph_fills_it,
          a_buffer_a_loop_hands_on_is_read_once_its_own_load_is_waited]

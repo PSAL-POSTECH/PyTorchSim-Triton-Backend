@@ -6,7 +6,7 @@ import math
 from ....contract.scratchpad import PROLOGUE, argument_symbol, scalar_symbol
 from ....dialect.pytorchsim import Direction, TransferOp, WaitOp, direction_attr, transfer_buffers
 from ....support.passes import pass_name
-from ....support.scratchpad_arguments import argument_slots, scalar_copies, slot_type
+from ....support.scratchpad_arguments import ArgumentAccessRefused, argument_slots, scalar_copies, slot_type
 
 NAME = pass_name(__name__)
 
@@ -33,6 +33,9 @@ def _fill(copies):
     zero = arith.ConstantOp(index, IntegerAttr.get(index, 0)).result
     moved, buffers = 0, []
     for k, (copy, layout) in copies.items():
+        if layout.step not in (1, layout.rows):
+            raise ArgumentAccessRefused(f"scratchpad argument {k}, read by the scalar instructions, has a dimension on each "
+                                        f"side of the one over the lanes: no one transfer copies it")
         ty = MemRefType(TypeAttr(copy.attributes["type"]).value)
         to = memref.GetGlobalOp(ty, scalar_symbol(k)).result
         slot = memref.GetGlobalOp(slot_type(layout, ty.element_type), argument_symbol(k)).result
@@ -40,7 +43,8 @@ def _fill(copies):
             [DenseI64ArrayAttr.get([]), DenseI64ArrayAttr.get([0, layout.rows])])
         tx = TransferOp(None, to, zero, slot, zero, zero, [], [], async_=True, subview=rows,
                         direction=direction_attr(Direction.scalar), dram_arg=IntegerAttr.get(i64, k),
-                        dram_strides=AttrBuilder.get("I64ArrayAttr")([1, layout.columns], context=None))
+                        dram_strides=AttrBuilder.get("I64ArrayAttr")(
+                            [layout.step, layout.columns if layout.step == 1 else 1], context=None))
         moved += math.prod(ty.shape)
         buffers += transfer_buffers(tx)
     WaitOp(zero, arith.ConstantOp(index, IntegerAttr.get(index, moved)).result, buffers)

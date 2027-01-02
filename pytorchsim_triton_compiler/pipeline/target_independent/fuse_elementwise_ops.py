@@ -7,9 +7,9 @@ import math
 
 from ...support.bank_layout import is_uniform_shape, lane_rounds
 from ...support.ir_utils import (
-    DOT_OP, FUSED_DOT_OP, attrs_of, clone_ops, elem_bytes, elementwise_generic, funcs, indexing_maps, int_array,
-    is_held_row, iterator_types, name_of, op_of, parallel_iterator, peel_last_iteration, rank_of, reassoc_groups,
-    set_indexing_maps, walk, zero_of)
+    DOT_OP, FUSED_DOT_OP, attrs_of, clone_ops, const_int, elem_bytes, elementwise_generic, funcs, indexing_maps,
+    int_array, is_held_row, iterator_types, name_of, op_of, operand_segments, parallel_iterator,
+    peel_last_iteration, rank_of, reassoc_groups, set_indexing_maps, walk, zero_of)
 from ...support.math_ops import EXTREMES, FUNCTIONS
 
 FENCE = "pytorchsim.fusion_fence"
@@ -296,6 +296,42 @@ def _fuse_into_dot(dot, consumer):
         old.replace_all_uses_with(new)
     consumer.erase()
     dot.erase()
+
+
+def fuse_mask_into_dot(dot, k, held, bounds):
+    """The fused dot `dot`, on memrefs, with its output at operand `k`, one indexed as the product is, written where each
+    index of `bounds` {axis: (low, high)} is in [low, high) and what `held`, a tile of its shape, holds elsewhere."""
+    from mlir.dialects import arith
+    from mlir.ir import (
+        AffineMap, AffineMapAttr, ArrayAttr, DenseI32ArrayAttr, InsertionPoint, MemRefType, Operation)
+    _, _, _, n_out, n_in, n_bound = operand_segments(dot)
+    operands, maps = list(dot.operands), list(ArrayAttr(dot.attributes["consumer_maps"]))
+    end, body = 3 + n_out + n_in, dot.regions[0].blocks[0]
+    with InsertionPoint(dot), dot.location:
+        fused = Operation.create(
+            FUSED_DOT_OP, operands=[*operands[:end], held, *operands[end:]],
+            attributes={**dict(attrs_of(dot)),
+                        "consumer_maps": ArrayAttr.get([*maps, AffineMapAttr.get(AffineMap.get_identity(2))]),
+                        "operandSegmentSizes": DenseI32ArrayAttr.get([1, 1, 1, n_out, n_in + 1, n_bound])},
+            regions=1)
+    old = list(body.arguments)
+    types = [a.type for a in old]
+    block = fused.regions[0].blocks.append(*types[:1 + n_in], MemRefType(held.type).element_type, *types[1 + n_in:])
+    args = list(block.arguments)
+    before, index = args[1 + n_in], args[-2:]
+    with InsertionPoint(block), dot.location:
+        results = _inline_body(body, dict(zip(old, args[:1 + n_in] + args[2 + n_in:])))
+        inside = None
+        for axis, (low, high) in bounds.items():
+            for pred, bound in ((arith.CmpIPredicate.sge, low), (arith.CmpIPredicate.slt, high)):
+                if pred == arith.CmpIPredicate.sge and const_int(bound) == 0:
+                    continue
+                one = arith.CmpIOp(pred, index[axis], bound).result
+                inside = one if inside is None else arith.AndIOp(inside, one).result
+        results[k - 3] = arith.SelectOp(inside, results[k - 3], before).result
+        Operation.create("pytorchsim.yield", operands=results)
+    dot.erase()
+    return fused
 
 
 def _get_backward_slice(op, within):

@@ -41,11 +41,14 @@ PASS  tests/cases/mechanism/mask/mask_bound_from_num_programs.py     0
 PASS  tests/cases/mechanism/mask/mask_bytes_of_a_tensor_of_words.py 0
 PASS  tests/cases/mechanism/mask/mask_bytes_stored_to_a_tensor_of_words.py 0
 PASS  tests/cases/mechanism/mask/mask_elements_of_a_tile_that_comes_round.py 0
+PASS  tests/cases/mechanism/mask/mask_flat_rows_of_matrices_padded.py 0
 PASS  tests/cases/mechanism/mask/mask_gathered_rows_by_a_flag_and_a_low.py 0 0
 PASS  tests/cases/mechanism/mask/mask_integer_and_is_no_range.py     0
 PASS  tests/cases/mechanism/mask/mask_loaded_mask_two_axes_before_the_tensor.py refused by design -- an element-masked box of two moving axes that starts before its tensor: no exact
 PASS  tests/cases/mechanism/mask/mask_low_of_a_tile_past_its_buffer.py 0
 PASS  tests/cases/mechanism/mask/mask_m_tail_subtile_store.py        0
+PASS  tests/cases/mechanism/mask/mask_matrix_rows_padded_beside_a_column_axis.py 0
+PASS  tests/cases/mechanism/mask/mask_matrix_window_of_part_runs.py  0
 PASS  tests/cases/mechanism/mask/mask_negative_offset.py             0
 PASS  tests/cases/mechanism/mask/mask_of_40_elements_kept_for_two_selects.py 0 0
 PASS  tests/cases/mechanism/mask/mask_one_condition_beside_a_loaded_mask.py 0 0
@@ -55,6 +58,7 @@ PASS  tests/cases/mechanism/mask/mask_picks_one_of_four_lanes_an_address.py 0 0
 PASS  tests/cases/mechanism/mask/mask_row_flag_given_a_third_axis.py 0
 PASS  tests/cases/mechanism/mask/mask_rows_of_lanes_that_share_an_address.py 0 0
 PASS  tests/cases/mechanism/mask/mask_rows_that_begin_inside_a_wrap.py 0
+PASS  tests/cases/mechanism/mask/mask_scaled_window_widened_before_the_tensor.py 0
 PASS  tests/cases/mechanism/mask/mask_shared_by_two_reduces.py       8.9407e-08
 PASS  tests/cases/mechanism/mask/mask_tog_low_beside_loops_from_zero.py not exercised -- this file pins the togcheck stage, which this run did not reach (--tog)
 PASS  tests/cases/mechanism/mask/mask_tog_one_condition_holds_in_no_work_item.py 0
@@ -132,6 +136,10 @@ PASS  tests/cases/mechanism/reduce/reduce_lane_wrapped_padding_is_cut.py 2.98023
 PASS  tests/cases/mechanism/reduce/reduce_sibling_min_max_one_walk.py 0 0
 PASS  tests/cases/mechanism/reduce/reduce_softmax_many_rows_on_lanes.py 1.33514e-05  [8 UNIFORM]
 PASS  tests/cases/mechanism/rtattr/rtattr_gather_computed_index_in_loop_tog.py 0
+PASS  tests/cases/mechanism/rtattr/rtattr_pointer_chase_in_loop_tog.py 0 0
+PASS  tests/cases/mechanism/rtattr/rtattr_row_reduced_in_a_loop_of_data_tog.py 0 0  [2 UNIFORM]
+PASS  tests/cases/mechanism/rtattr/rtattr_table_the_kernel_writes_tog.py 0 0 0
+PASS  tests/cases/mechanism/rtattr/rtattr_two_levels_in_one_trip_tog.py 0 0
 PASS  tests/cases/mechanism/sort/sort_with_index_one_row_i16.py      0  [2 UNIFORM]
 PASS  tests/cases/mechanism/tile/tile_bias_row_in_looped_reduce.py   2.6077e-08 8.34465e-07  [2 UNIFORM]
 PASS  tests/cases/mechanism/tile/tile_broadcast_op_row_into_reused_tile.py 0  [2 UNIFORM]
@@ -143,6 +151,7 @@ PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_at_pop.py        0.0625
 PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_few_rows.py        0
 PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_into_operand.py  0.015625
 PASS  tests/cases/mechanism/tile/tile_gemm_epilogue_shared_staging.py 0.25
+PASS  tests/cases/mechanism/tile/tile_gemm_int8_of_quantized_rows.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_k_loop_masked_n.py        0.0078125
 PASS  tests/cases/mechanism/tile/tile_gemm_one_panel_on_two_arrays.py 0
 PASS  tests/cases/mechanism/tile/tile_gemm_row_xor_at_pop.py         0
@@ -170,6 +179,7 @@ PASS  tests/cases/mechanism/tile/tile_row_read_as_two_dims.py        0.00616455 
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_a_block_a_program.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_accumulated.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_copied.py  0
+PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_dot_of_padded_rows.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_half_rows_read_then_stored.py 0 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_half_rows_swapped.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_half_rows_swapped_by_programs.py 0
@@ -177,6 +187,7 @@ PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_heads_side_by_side.py 
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_loaded_by_dma.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_loaded_in_pieces.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_off_lane_0.py refused by design -- a tile that starts in lane 64 of a scratchpad argument is no view of its slot
+PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_padded_past_its_columns.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_pieces_joined.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_read_by_scalars.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_one_program_across.py 0
@@ -193,6 +204,7 @@ PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_stored_off_lane_0.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_stored_over_a_line.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_transposed_into_itself.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_turned.py  0
+PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_turned_in_part.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_window_of_three.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_argument_windows_side_by_side.py 0
 PASS  tests/cases/mechanism/tile/tile_scratchpad_arguments_move_no_dma.py 0
@@ -422,6 +434,7 @@ PASS  tests/passes/xlu_uniform_ends_cases.py                         pass cases
 PASS  tests/passes/yielded_tiles_cases.py                            pass cases
 PASS  tests/passes/zero_accumulator_cases.py                         pass cases
 PASS  tests/runtime/assert_cases.py                                  pass cases
+PASS  tests/runtime/computed_records_cases.py                        pass cases
 PASS  tests/runtime/failure_cases.py                                 pass cases
 PASS  tests/runtime/host_records_match_qemu_cases.py                 pass cases
 PASS  tests/runtime/loop_bounds_cases.py                             pass cases
