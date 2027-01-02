@@ -23,13 +23,16 @@ LogicalResult DotOp::verify() {
   auto b = cast<ShapedType>(getB().getType());
   auto c = cast<ShapedType>(getInit().getType());
   int64_t r = c.getRank();
-  if (r < 2 || a.getRank() != r || b.getRank() != r)
-    return emitOpError("a, b and init share one rank of two or more");
   if (auto maps = getIndexingMaps()) {
     if (maps->size() != 3)
       return emitOpError("states a map for each of a, b and init");
+    for (auto [map, type] : llvm::zip(maps->getAsValueRange<AffineMapAttr>(), ArrayRef<ShapedType>{a, b, c}))
+      if (map.getNumResults() != type.getRank())
+        return emitOpError("states a map of another rank than its operand");
     return success();
   }
+  if (r < 2 || a.getRank() != r || b.getRank() != r)
+    return emitOpError("a, b and init share one rank of two or more");
   if (a.getDimSize(r - 1) != b.getDimSize(r - 2) || a.getDimSize(r - 2) != c.getDimSize(r - 2) ||
       b.getDimSize(r - 1) != c.getDimSize(r - 1))
     return emitOpError("a is [..,M,K], b [..,K,N] and init [..,M,N]");
