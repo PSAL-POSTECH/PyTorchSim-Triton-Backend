@@ -1,5 +1,5 @@
 # pytorchsim-triton-ext: everything the pytorchsim route adds to Triton, as one plugin .so loaded into
-# Triton with one edit, its tensor numel limit (setup/versions.env), through TRITON_PLUGIN_PATHS.
+# Triton with its edits (setup/versions.env), through TRITON_PLUGIN_PATHS.
 cmake_minimum_required(VERSION 3.20)
 project(pytorchsim_triton_ext CXX)
 set(CMAKE_CXX_STANDARD 17)

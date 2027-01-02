@@ -1,14 +1,14 @@
 """tpu-legalize-float-types, the target's first pass: every convert to or from an 8-bit float as explicit ops, each
 dot's 8-bit float operands named on it for lower_dot, then every fp8 left in a type retyped to i8. The vector unit
-only converts fp8: arithmetic on it is refused. A bf16 vector subtracted from a scalar is computed in f32, and a
-test of bf16 for one value is a test of its bits."""
+only converts fp8: arithmetic on it is refused. A bf16 vector subtracted from a scalar and a minimum or maximum of
+bf16 that carries a NaN are computed in f32, and a test of bf16 for one value is a test of its bits."""
 import math
 import struct
 
 from ....support import fp8
 from ....support.fp8 import Fp8Refused
 from ....support.ir_utils import producer
-from ....support.math_ops import FUNCTIONS
+from ....support.math_ops import EXTREMES, FUNCTIONS
 
 # The isa extension of the official fp8 converts (Zvfofp8min); without it the v6e's E4M3FN rules hold.
 FP8_EXTENSION = "zvfofp8min"
@@ -18,11 +18,12 @@ _FORMATS = {"e8": "e4m3", "e8alt": "e5m2"}
 
 
 def run(module, *, subtarget, **_):
-    """Lower in place every fp8 op in `module`, the tests of bf16 for one value, and each bf16 subtraction from a
-    scalar."""
+    """Lower in place every fp8 op in `module`, the tests of bf16 for one value, each bf16 subtraction from a scalar
+    and each extreme of bf16 that carries a NaN."""
     from ....support.ir_utils import walk
     _compare_bf16_bits(module)
     _subtract_from_scalars_in_f32(module)
+    _extremes_in_f32(module)
     if not any(fp8.has_fp8(o) for o in walk(module.operation)):
         return module
     _name_dot_operands(module)
@@ -62,6 +63,33 @@ def _compare_bf16_bits(module):
             same = arith.CmpIOp(test, bitcast(x, vi), _splat(vi, bits >> 16)).result
         op.results[0].replace_all_uses_with(same)
         op.erase()
+
+
+def _extremes_in_f32(module):
+    """Each minimum and maximum of bf16 vectors that carries a NaN (pytorchsim.math's: tl.PropagateNan.ALL) computed
+    in f32. The Misc unit's, which lower_math puts an extreme on, take f32 alone, and the vector unit's vfmin and vfmax
+    drop a NaN, which llc makes up with a compare and a merge of each operand. An extreme of values widened from bf16
+    is one of them, a bf16 value: an operand that another extreme here made is taken in f32, so a chain of them is
+    widened at its leaves and narrowed at its end alone."""
+    import mlir.ir as ir
+    from mlir.dialects import arith
+    from ....support.ir_utils import walk
+    wide = {}                   # the narrowed result of an extreme made here -> its f32 value
+    for op in [o for o in walk(module.operation) if o.name in EXTREMES.values()]:
+        ty = op.results[0].type
+        if not isinstance(ty, ir.VectorType) or not isinstance(ir.VectorType(ty).element_type, ir.BF16Type):
+            continue
+        f32 = ir.VectorType.get(ir.VectorType(ty).shape, ir.F32Type.get())
+        with ir.InsertionPoint(op), op.location:
+            args = [wide[v] if v in wide else arith.ExtFOp(f32, v).result for v in op.operands]
+            got = ir.Operation.create(op.name, results=[f32], operands=args, loc=op.location).results[0]
+            narrow = arith.TruncFOp(ty, got).result
+        op.results[0].replace_all_uses_with(narrow)
+        op.erase()
+        wide[narrow] = got
+    for narrow in wide:
+        if not list(narrow.uses):
+            narrow.owner.erase()
 
 
 def _splat_value(v):

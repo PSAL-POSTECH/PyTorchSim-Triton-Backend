@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The triton image's two steps: LLVM 23 (the fork's published install for this host's architecture,
 # x86_64 or aarch64, never built here) and
-# triton v3.8.0 with its tensor numel limit raised (versions.env TRITON_MAX_TENSOR_NUMEL), built against
-# it with its symbols exposed for the extension.
+# triton v3.8.0 with its tensor numel limit raised (versions.env TRITON_MAX_TENSOR_NUMEL) and its frontend's bf16
+# edits, built against it with its symbols exposed for the extension.
 #     setup/triton.sh [-j N] [llvm|triton ...]
 set -euo pipefail
 
@@ -55,6 +55,23 @@ bf16_exponential() {
     || { echo "tl.exp's dtypes are not where setup/triton.sh expects them" >&2; exit 1; }
 }
 
+# Triton's frontend widens bf16 to f32 for a maximum, a minimum, a clamp, a cumsum and a cumprod, as "hardware doesn't
+# support FMAX, FMIN, CMP for bfloat16", and a Python number beside a tensor to an f32 tensor for a maximum and a
+# minimum. Upstream drops both after v3.8.0 (versions.env TRITON_BACKPORTS). Its standard.py part rests on a later
+# _pick_sum_dtype, one that names a float's own type, so there the widening alone is dropped. tl.max and tl.min, as
+# upstream's, still widen a float narrower than 32 bits.
+bf16_extremes() {
+  local std="$TRITON_ROOT/python/triton/language/standard.py" c
+  local part=(python/triton/language ":!python/triton/language/standard.py")
+  for c in $TRITON_BACKPORTS; do git fetch -q --depth 2 origin "$c"; done
+  # The files they change are checked out again first, so a second run applies them to v3.8.0 too.
+  for c in $TRITON_BACKPORTS; do git diff --name-only "$c~1" "$c" -- "${part[@]}"; done | sort -u | xargs git checkout -q HEAD --
+  for c in $TRITON_BACKPORTS; do git diff "$c~1" "$c" -- "${part[@]}" | git apply; done
+  sed -i -E '/^    input = core\._promote_bfloat16_to_float32\(input\)$/d' "$std"
+  ! grep -rq "_promote_bfloat16_to_float32" "$TRITON_ROOT/python/triton/language" \
+    || { echo "Triton's widening of bf16 is not where setup/triton.sh expects it" >&2; exit 1; }
+}
+
 # The nvidia backend compiles a GSan CUDA runtime with clang++; nothing here runs it, so a stub
 # that writes an empty module stands in for the clang++ the LLVM asset does not ship.
 gsan_clangxx() {
@@ -102,6 +119,7 @@ if want triton; then
   json
   numel_limit
   bf16_exponential
+  bf16_extremes
 
   # -Wno-error=attributes: gluon_ir.cc's pybind11 fields warn under EXT=ON and the build is -Werror.
   LD="-B$LLVM_INSTALL/bin -fuse-ld=lld"
