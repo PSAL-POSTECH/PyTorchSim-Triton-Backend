@@ -11,7 +11,7 @@ toolchain.activate_bindings(sys.path)
 
 import mlir.ir as ir  # noqa: E402
 
-from ....dialect.pytorchsim import PaddedViewOp  # noqa: E402
+from ....dialect.pytorchsim import PaddedViewOp, StridedLoadOp  # noqa: E402
 from ....support import matmul as mm  # noqa: E402
 from . import pack as lib_pack  # noqa: E402
 from . import mxu  # noqa: E402
@@ -629,8 +629,8 @@ def _padded_view_of(v):
 
 
 # A _PaddedView's lanes from `lane` on: the bank of the source they read, the rows there from one lane round to the
-# next, the rows the source has, and the one each row of the view is, -1 for a zero.
-_Share = namedtuple("_Share", "lane bank pitch rows places")
+# next, the rows the source has, and the one each row of the view is, -1 for a zero, a run of them `step` apart.
+_Share = namedtuple("_Share", "lane bank pitch rows places step")
 
 
 class _PaddedView:
@@ -649,13 +649,14 @@ class _PaddedView:
         depth, *sizes = ir.MemRefType(op.results[0].type).shape
         count, at = len(op.operands), np.indices(sizes)
         bounds = np.reshape(int_array(op.attributes["bounds"]), (count, -1, 2))
-        rows = np.tensordot(int_array(op.attributes["strides"]), at, 1)
+        strides = int_array(op.attributes["strides"])
+        rows, step = np.tensordot(strides, at, 1), next((s for n, s in zip(sizes[::-1], strides[::-1]) if n > 1), 1)
         self.shares = []
         for k, (source, start) in enumerate(zip(op.operands, int_array(op.attributes["starts"]))):
             within = np.all([(low <= i) & (i < high) for i, (low, high) in zip(at, bounds[k])], axis=0)
             self.shares.append(_Share(k * depth // count, lane_round_view(source, lanes), bank_strides(source)[0],
                                       ir.MemRefType(source.type).shape[1],
-                                      np.where(within, start + rows, -1).reshape(-1)))
+                                      np.where(within, start + rows, -1).reshape(-1), step))
 
     def words(self, u, tile, m, single):
         """Input `m` of K tile `tile` as the unit takes it: its words, with `single` those of each of its vmatmuls."""
@@ -673,21 +674,28 @@ class _PaddedView:
 
 def _read_places(share, tile, row, count):
     """Rows [`row`, `row` + `count`) of K tile `tile` of a _PaddedView, in every lane what `share` has there: a read for
-    each run of its source's rows among them, and zeros elsewhere."""
+    each run of its source's rows among them, and zeros elsewhere. A run of rows apart is read from its own first and
+    moved to its places: LLVM would fold a merge of it into a masked load, which goes element by element."""
     import numpy as np
     from mlir.dialects import vector
     ty = ir.VectorType.get([count], ir.MemRefType(share.bank.type).element_type)
     places, held = np.full(count, -1), share.places[row:row + count]
     places[:len(held)] = held
-    firsts = places - np.arange(count)      # the source's row a register starts at that has a row in its place
+    steps = share.step * np.arange(count)
+    firsts = places - steps         # the source's row a register starts at that has a row in its place
     got, unread = None, np.zeros(count, bool)
     for first in np.unique(firsts[places >= 0]):
-        register = _read_run(share, tile, int(first), ty)
+        run = (firsts == first) & (places >= 0)
         if got is None:
-            at = first + np.arange(count)
-            got, unread = register, (places < 0) & (0 <= at) & (at < share.rows)
+            at = first + steps
+            got, unread = _read_run(share, tile, int(first), ty), \
+                (places < 0) & (0 <= at) & ((at < share.rows) | (share.step > 1))
+        elif share.step == 1:
+            got = _merged(run, _read_run(share, tile, int(first), ty), got)
         else:
-            got = _merged((firsts == first) & (places >= 0), register, got)
+            to = int(np.argmax(run))
+            got = _shuffled(got, _read_run(share, tile, int(places[to]), ty),
+                            np.where(run, count + np.arange(count) - to, np.arange(count)))
     if got is not None and not unread.any():
         return got
     zeros = vector.BroadcastOp(ty, zero_of(ty.element_type)).result
@@ -695,22 +703,29 @@ def _read_places(share, tile, row, count):
 
 
 def _read_run(share, tile, first, ty):
-    """A register `ty` of K tile `tile` of `share`'s source from row `first` on, zeros where the source has no row."""
+    """A register `ty` of K tile `tile` of `share`'s source, its rows `share.step` apart from row `first` on. Where the
+    source has no row: zeros before those it has, and behind them too where the rows follow each other."""
     from mlir.dialects import arith, vector
-    count, pad = ty.shape[0], zero_of(ty.element_type)
-    lead = max(0, -first)       # the rows before the source's first
-    held = min(count, share.rows - first) - lead
+    count, pad, step = ty.shape[0], zero_of(ty.element_type), share.step
+    lead = max(0, -(first // step))     # the rows before the source's first
+    held = min(count, -((first - share.rows) // step)) - lead
     base = tile * share.pitch if isinstance(tile, int) else arith.MulIOp(tile, const_index(share.pitch)).result
-    at = _plus(base, first + lead)
+    at = _plus(base, first + step * lead)
     at = [const_index(0), const_index(at) if isinstance(at, int) else at]
-    if held == count:
+    if held == count and step == 1:
         return transfer_read(ty, share.bank, at, pad, True)
-    got = transfer_read(ty, _extent(share.bank, at, held), [const_index(0)] * 2, pad)
+    got = (transfer_read(ty, _extent(share.bank, at, held), [const_index(0)] * 2, pad) if step == 1 else
+           StridedLoadOp(ty, share.bank, at, step, held).result)
     if not lead:
         return got
-    moved = [i if i < lead else count + i - lead for i in range(count)]
-    return ir.Operation.create("vector.shuffle", results=[ty], operands=[vector.BroadcastOp(ty, pad).result, got],
-                               attributes={"mask": ir.DenseI64ArrayAttr.get(moved)}).results[0]
+    rows = [i if i < lead else count + i - lead for i in range(count)]
+    return _shuffled(vector.BroadcastOp(ty, pad).result, got, rows)
+
+
+def _shuffled(x, y, rows):
+    """The register of the `rows` of `x` and, behind them, `y`."""
+    return ir.Operation.create("vector.shuffle", results=[x.type], operands=[x, y], attributes={
+        "mask": ir.DenseI64ArrayAttr.get([int(row) for row in rows])}).results[0]
 
 
 def _merged(rows, x, y):

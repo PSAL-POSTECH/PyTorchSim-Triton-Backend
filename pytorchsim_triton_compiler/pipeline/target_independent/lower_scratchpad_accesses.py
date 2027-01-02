@@ -196,14 +196,15 @@ class _PaddedLoad:
 
 
 def _place_between_zeros(op, layout, known):
-    """The _PaddedLoad of load `op`, when its innermost rows are consecutive ones of the slot, their place known but for
-    the row a program starts at, with zeros outside its bounds, and only dots of its block read it, as their inputs;
-    else None."""
+    """The _PaddedLoad of load `op`, when its innermost rows are ones of the slot an even step apart, their place known
+    but for the row a program starts at, with zeros outside its bounds, and only dots of its block read it, as their
+    inputs; else None, and where it has no zeros and its rows come in runs of whole registers."""
     from mlir.ir import IntegerAttr
+    from ..target_specific import target
     tx, tile = op.opview, op.operands[2]
     shape, steps = list(tile.type.shape), list(int_array(tx.dram_strides))
     columns, lanes, pitch = layout.columns, layout.lanes, layout.padded_rows
-    if not is_load(op) or tx.subview is not None or tx.bounded_dims is None or tx.dyn_pad is not None or \
+    if not is_load(op) or tx.subview is not None or tx.dyn_pad is not None or \
             tx.pad is not None and IntegerAttr(tx.pad).value != 0 or not layout.in_memory_order or \
             not _is_alloc(tile) or not _is_read_by_dots_alone(op, tile):
         return None
@@ -211,7 +212,7 @@ def _place_between_zeros(op, layout, known):
     starts = [v - constant for v in values_of(op.operands[1], known) or ()] if terms else [0]
     left = layout.rows * columns - constant
     bounds = dict.fromkeys(range(1, len(shape)), None)
-    for k, axis in enumerate(int_array(tx.bounded_dims)):
+    for k, axis in enumerate(int_array(tx.bounded_dims) if tx.bounded_dims is not None else ()):
         low, high = (const_int(b) for b in tx.bounds[2 * k:2 * k + 2])
         if axis == 0 or None in (low, high) or steps[axis] < 0:
             return None
@@ -219,8 +220,7 @@ def _place_between_zeros(op, layout, known):
         if low >= bounds[axis][1]:
             return None
     bounds = {a: b or (0, shape[a]) for a, b in bounds.items()}
-    if not starts or min(starts) < 0 or any(divisor(t) % columns for t in terms) or \
-            all(b == (0, shape[a]) for a, b in bounds.items()):
+    if not starts or min(starts) < 0 or any(divisor(t) % columns for t in terms):
         return None
     strides, run = [], 1
     for n, step in zip(shape[:0:-1], steps[:0:-1]):
@@ -228,10 +228,16 @@ def _place_between_zeros(op, layout, known):
             return None
         strides.insert(0, run if n == 1 else step // columns if step % columns == 0 else step // lanes * pitch)
         run = strides[0] * n
+    at, run = len(strides), 1
+    while at and (shape[at] == 1 or strides[at - 1] == run):
+        run, at = run * shape[at], at - 1
+    if all(b == (0, shape[a]) for a, b in bounds.items()) and (
+            not at or run % (target().dot_rows(tile.type.element_type) or lanes) == 0):
+        return None
     first = constant + sum(low * steps[a] for a, (low, _) in bounds.items())
     lane, row = layout.position(first) if first >= 0 else (-1, 0)
     innermost = next((s for n, s in zip(shape[:0:-1], strides[::-1]) if n > 1), 1)
-    if lane or innermost != 1 or shape[0] > 1 and (
+    if lane or innermost < 1 or shape[0] > 1 and (
             steps[0] != 1 or first % columns + shape[0] > -(-columns // lanes) * lanes):
         return None
     lane_round, row = divmod(row, pitch)
