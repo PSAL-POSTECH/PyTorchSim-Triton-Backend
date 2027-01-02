@@ -4,10 +4,11 @@ from ..contract.scratchpad import argument_of_symbol, argument_symbol, scalar_sy
 from ..contract.stop import Reason, Refusal
 from .bank_layout import SPAD_SPACE, in_scratchpad
 from .ir_utils import (
-    LANES_ATTR, funcs, int_array, is_get_global, lanes_of_module, op_of, producer, view_source)
+    LANES_ATTR, elem_bits, funcs, int_array, is_get_global, lanes_of_module, op_of, producer, view_source)
 from .tts_access import is_buffer
 
 MEMORY, SIZES, STRIDES = "pytorchsim.memory", "pytorchsim.sizes", "pytorchsim.strides"
+ASSIGNED, SAME_AS = "pytorchsim.assigned", "pytorchsim.same_as"
 
 
 class ArgumentAccessRefused(NotImplementedError, Refusal):
@@ -17,13 +18,13 @@ class ArgumentAccessRefused(NotImplementedError, Refusal):
 
 def scratchpad_arguments(func, lanes):
     """{k: ScratchpadLayout} of each tensor argument of `func`, the k-th memref, the scratchpad holds."""
-    from mlir.ir import ArrayAttr, DictAttr, StringAttr
+    from mlir.ir import ArrayAttr, BoolAttr, DictAttr, StringAttr
     op = op_of(func)
     if "arg_attrs" not in op.attributes:
         return {}
     stated = [DictAttr(a) for a in ArrayAttr(op.attributes["arg_attrs"])]
     tensors = [s for a, s in zip(op.regions[0].blocks[0].arguments, stated) if is_buffer(a.type)]
-    return {k: scratchpad_layout(int_array(s[SIZES]), int_array(s[STRIDES]), lanes)
+    return {k: scratchpad_layout(int_array(s[SIZES]), int_array(s[STRIDES]), lanes, ASSIGNED in s and BoolAttr(s[ASSIGNED]).value)
             for k, s in enumerate(tensors) if MEMORY in s and StringAttr(s[MEMORY]).value == "scratchpad"}
 
 
@@ -33,6 +34,29 @@ def argument_slots(module):
         return {}
     lanes = lanes_of_module(module)
     return {argument_symbol(k): v for func in funcs(module) for k, v in scratchpad_arguments(func, lanes).items()}
+
+
+def shared_slots(module):
+    """{symbol: the symbol whose slot it shares} of every scratchpad argument in `module` that is the same tensor as an
+    earlier one; refused where the two state other sizes, strides or layouts of the one slot."""
+    from mlir.ir import BoolAttr, DictAttr, IntegerAttr, StringAttr
+    shared = {}
+    for func in funcs(module):
+        op = op_of(func)
+        stated = [DictAttr(a) for a in op.attributes["arg_attrs"]] if "arg_attrs" in op.attributes else []
+        tensors = [s for a, s in zip(op.regions[0].blocks[0].arguments, stated) if is_buffer(a.type)]
+        for k, s in enumerate(tensors):
+            if SAME_AS not in s:
+                continue
+            j = IntegerAttr(s[SAME_AS]).value
+            said, first = ((int_array(a[SIZES]), int_array(a[STRIDES]),
+                            MEMORY in a and StringAttr(a[MEMORY]).value == "scratchpad" and BoolAttr(a[ASSIGNED]).value)
+                           for a in (s, tensors[j]))
+            if said != first:
+                raise ArgumentAccessRefused(f"tensor argument {k} is in the slot of argument {j}, and states (sizes, "
+                                            f"strides, assigned) {said} where that one states {first}")
+            shared[argument_symbol(k)] = argument_symbol(j)
+    return shared
 
 
 def scalar_copies(module):
@@ -57,9 +81,12 @@ def held_argument(func, v):
 
 
 def slot_type(layout, elem):
-    """The memref type of the slot of a tensor laid out as `layout`: its columns the lane axis, then its rows."""
+    """The memref type of the slot of a tensor laid out as `layout`: its columns the lane axis, then its rows; a bool a
+    byte, as in DRAM. One with all its rows in lane 0 is of every lane, as no two hold the same."""
     from mlir.ir import IntegerAttr, IntegerType, MemRefType
-    return MemRefType.get([layout.columns, layout.padded_rows], elem,
+    elem = elem if elem_bits(elem) >= 8 else IntegerType.get_signless(8)
+    across = layout.lanes if layout.columns == 1 != layout.rows else layout.columns
+    return MemRefType.get([across, layout.padded_rows], elem,
                           memory_space=IntegerAttr.get(IntegerType.get_signless(64), SPAD_SPACE))
 
 

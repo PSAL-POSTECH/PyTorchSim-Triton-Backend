@@ -1,7 +1,8 @@
 """A convolution of nine taps along the rows of four images, one a program, held in the scratchpad one after another
 (Arg.memory): a dot a tap, two of them side by side on the lanes, a zero row where the image has none. The tile is six
-rows longer than an image, and nothing reads those. Breaks if a zero row is read from the image beside a program's, if a
-program reads the rows of another, or if the last one's six rows are read past the slot."""
+rows longer than an image, and nothing reads those. The images' layout is stated, K over the lanes: unsaid, M would
+be, which takes less room. Breaks if a zero row is read from the image beside a program's, if a program reads the rows
+of another, or if the last one's six rows are read past the slot."""
 from pytorchsim_triton_compiler.contract.kernel_spec import IN, OUT, SCRATCHPAD, Arg, KernelSpec
 
 IMAGES, M, BM, K, N, TAPS = 4, 250, 256, 64, 128, 9
@@ -45,8 +46,8 @@ SPEC = KernelSpec(
     signature={"x_ptr": "*bf16", "w_ptr": "*bf16", "y_ptr": "*fp32",
                **{k: "constexpr" for k in ("M", "BM", "K", "N", "TAPS")}},
     constexprs={"M": M, "BM": BM, "K": K, "N": N, "TAPS": TAPS},
-    args=[Arg("x", IN, "bfloat16", (IMAGES * M, K), SCRATCHPAD), Arg("w", IN, "bfloat16", (TAPS * K, N), SCRATCHPAD),
-          Arg("y", OUT, "float32", (IMAGES * M, N))],
+    args=[Arg("x", IN, "bfloat16", (IMAGES * M, K), SCRATCHPAD, assigned=True),
+          Arg("w", IN, "bfloat16", (TAPS * K, N), SCRATCHPAD), Arg("y", OUT, "float32", (IMAGES * M, N))],
     grid=(IMAGES,), reference=reference, make_inputs=make_inputs, rtol=0, atol=0,
     expect_ir={"2-target-independent.mlir": {"pytorchsim.padded_view": TAPS}},
 )

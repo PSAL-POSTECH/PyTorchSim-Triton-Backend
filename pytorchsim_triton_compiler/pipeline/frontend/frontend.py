@@ -65,8 +65,8 @@ def reduce_tensor_asserts(module, ctx):
 
 def argument_attributes(args):
     """The attributes of each of `args`' parameter: its tensor's sizes, strides and readers, and of one the scratchpad
-    holds the memory and the lengths and steps of its dimension over the lanes and of its rows that lie together, by which
-    every stage lowers its accesses.
+    holds the memory, whether its layout is assigned, the earlier argument that is the same tensor, and the lengths and
+    steps of its dimension over the lanes and of its rows that lie together, by which every stage lowers its accesses.
     "" on a target that is not the machine's accelerator's: it has no scratchpad, and takes every tensor from a launch's
     image."""
     from ...contract import machine
@@ -86,8 +86,10 @@ def argument_attributes(args):
                 for r in a.readers)
         if a.memory == SCRATCHPAD:
             at = a.layout(subtarget.vector_lanes)
-            attrs.update(memory='"%s"' % a.memory,
+            attrs.update(memory='"%s"' % a.memory, assigned=str(a.assigned).lower(),
                          lane_dimension=ints((at.columns, at.step, at.run_rows, at.inner_step)))
+            if a.same_as is not None:
+                attrs["same_as"] = f"{a.same_as} : i64"
         return "{%s}" % ", ".join(f"pytorchsim.{name} = {value}" for name, value in attrs.items())
     return [stated(a) for a in args]
 

@@ -179,8 +179,8 @@ def _reach_bounds(so, reach):
 
 def _indexed_bounds(op, k, v, known):
     """Where an op reading or writing `v` (operand `k`) at the indices after it reaches: a vector runs
-    along the trailing dims (a transfer's along its permutation map, cut at the dim's end where not in
-    bounds), a strided one `count` steps of `stride`; None when not static or masked."""
+    along the trailing dims, those of one element left out (a transfer's along its permutation map, cut at
+    the dim's end where not in bounds), a strided one `count` steps of `stride`; None when not static or masked."""
     from mlir.ir import MemRefType
     so = strides_and_offset(v)
     if not _static(so) or _masked(op, k):
@@ -192,6 +192,9 @@ def _indexed_bounds(op, k, v, known):
     idx, runs, cut, tail = got
     if any(i is None for i in idx):
         return None
+    walked = [d for d, n in enumerate(shape) if n != 1]
+    if walked and runs[-1] > 1 and shape[-1] == 1 and op.name not in _TRANSFERS:
+        runs[walked[-1]], runs[-1] = runs[-1], 1
     reach = [(a, min(b + n - 1, shape[d] - 1) if d in cut else b + n - 1)
              for d, ((a, b), n) in enumerate(zip(idx, runs))]
     lo, hi = _reach_bounds(so, reach)
@@ -282,12 +285,13 @@ def _transfer(op, args, vec, rank, known):
     return idx, runs, cut, 0
 
 
+_TRANSFERS = ("vector.transfer_read", "vector.transfer_write")
 _INDEXING = {
     **dict.fromkeys(("memref.load", "memref.store", "vector.load", "vector.store",
                      "vector.maskedload", "vector.maskedstore"), _plain),
     **dict.fromkeys(("affine.load", "affine.store", "affine.vector_load", "affine.vector_store"),
                     _affine),
-    **dict.fromkeys(("vector.transfer_read", "vector.transfer_write"), _transfer),
+    **dict.fromkeys(_TRANSFERS, _transfer),
     **dict.fromkeys((StridedLoadOp.OPERATION_NAME, StridedStoreOp.OPERATION_NAME), _strided),
 }
 

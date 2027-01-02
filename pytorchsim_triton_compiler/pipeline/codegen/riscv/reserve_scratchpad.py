@@ -168,9 +168,28 @@ def poisoned(lowered):
     return SCRATCHPAD_POISON_BYTES_SYMBOL in module_facts(lowered)[1]
 
 
-def run(module, *, vectorlane, subtarget, timing=False, log=None, slots=None, **_):
+def share_slots(module, shared):
+    """Every read of a symbol of `shared` ({symbol: the symbol whose slot it shares}) that symbol's, its global erased:
+    one tensor a kernel takes as two arguments lies in the scratchpad once."""
+    from mlir.ir import FlatSymbolRefAttr, StringAttr, WalkResult
+
+    def share(op):
+        if op.name == "llvm.mlir.addressof":
+            name = FlatSymbolRefAttr(op.attributes["global_name"]).value
+            if name in shared:
+                op.attributes["global_name"] = FlatSymbolRefAttr.get(shared[name])
+        return WalkResult.ADVANCE
+    if shared:
+        module.operation.walk(share)
+        for op in [o.operation for o in module.body.operations if o.operation.name == "llvm.mlir.global"]:
+            if StringAttr(op.attributes["sym_name"]).value in shared:
+                op.erase()
+
+
+def run(module, *, vectorlane, subtarget, timing=False, log=None, slots=None, shared=None, **_):
     """Reserve `module`'s scratchpad and return the reservations (`log` gets them). SCRATCHPAD_POISON_ENV is read here
     alone, and never for the timed binary (timing=True), whose data no one reads."""
+    share_slots(module, shared)
     reserved = reserve_scratchpad_storage(module, vectorlane, subtarget.vlen_bits,
                                     0 if timing else scratchpad_poison(), slots)
     place_kernel_code(module)
