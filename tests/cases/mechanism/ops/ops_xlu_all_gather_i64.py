@@ -96,6 +96,6 @@ SPEC = KernelSpec(
     # folds into the predicate, the move disappears and nothing is pinned.
     expect_ir={"passes/3-target-specific/05-tpu-lower-convert-layout.mlir": {"pytorchsim_tpu.xlu.pop": 0,
                                                                             "pytorchsim.distributed_reduction": 0},
-               "3-target-specific.mlir": {"delinearize": 0, "subview": 24}},
+               "3-target-specific.mlir": {"delinearize": 0, "subview": 29}},
     expect_stage="togcheck",
 )

@@ -7,7 +7,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from pytorchsim_triton_compiler.support.bank_layout import lane_rounds, need_per_lane
 from pytorchsim_triton_compiler.pipeline.target_specific.tpu.xlu import (
-    MAPPED, XLU_GATHER, XLU_PERMUTE, choose_mode, gather_rounds, permute_groups)
+    MAPPED, XLU_GATHER, XLU_PERMUTE, XLU_SHUFFLE, choose_mode, gather_rounds, permute_groups)
 from pytorchsim_triton_compiler.support.layout_convert import fold_onto_lanes  # noqa: E402
 
 LANES = 32
@@ -42,17 +42,21 @@ def the_fold_keeps_the_rows_of_a_deeper_tile_together():
 
 
 def a_shift_into_the_padded_tile_is_a_permute_of_two_rounds():
-    mode, plan = choose_mode(_window_pairs(32, 16, True), [32], [48], LANES, False, 32, modes=(XLU_PERMUTE,))
+    mode, plan = choose_mode(_window_pairs(32, 16, True), [32], [48], LANES, False, modes=(XLU_PERMUTE,))
     assert mode == XLU_PERMUTE
     rows = sorted((at, depth, lo, hi) for at, _m, _a, depth, lo, hi, _d, _s in plan)
     assert rows == [(0, 0, 16, 32), (0, 1, 0, 16)], rows
 
 
 def a_shift_out_of_the_padded_tile_reads_both_rows():
-    mode, plan = choose_mode(_window_pairs(32, 15, False), [48], [32], LANES, False, 48)
+    pairs = _window_pairs(32, 15, False)
+    mode, plan = choose_mode(pairs, [48], [32], LANES, False, modes=(XLU_PERMUTE,))
     assert mode == XLU_PERMUTE
     rows = sorted((at, depth, lo, hi) for at, _m, _a, depth, lo, hi, _d, _s in plan)
     assert rows == [(0, 0, 0, 17), (1, 0, 17, 32)], rows
+    mode, plan = choose_mode(pairs, [48], [32], LANES, False)
+    assert mode == XLU_SHUFFLE and [(at, by[2:], n) for at, by, _, n in plan] == [
+        ((0, 15), (1, (0, 17)), 1), ((1, -17), (1, (17, 32)), 1)], (mode, plan)
 
 
 def a_lane_xor_is_one_mapped_round_a_row():
@@ -60,7 +64,7 @@ def a_lane_xor_is_one_mapped_round_a_row():
     each row is ONE round naming each lane's source, not 64 runs of two lanes, each pushing the row.
     Breaks if the plan splits a row's lanes into runs again."""
     pairs = [((lane ^ 1, r), (lane, r)) for lane in range(LANES) for r in range(2)]
-    mode, plan = choose_mode(pairs, [LANES, 2], [LANES, 2], LANES, False, LANES, modes=(XLU_PERMUTE,))
+    mode, plan = choose_mode(pairs, [LANES, 2], [LANES, 2], LANES, False, modes=(XLU_PERMUTE,))
     assert mode == XLU_PERMUTE
     assert [(r[0], r[1], r[2]) for r in plan] == [(MAPPED, 0, 0), (MAPPED, 1, 1)], [r[:3] for r in plan]
     assert all(list(r[3:]) == [lane ^ 1 for lane in range(LANES)] for r in plan)
@@ -87,7 +91,14 @@ def a_gather_takes_its_source_rows_in_the_order_the_destination_has_them():
     pairs = [((k, c), (lane, c * 2 * LANES + k)) for k in range(2 * LANES) for c in range(2) for lane in range(LANES)]
     assert gather_rounds(pairs, [2 * LANES, 2], [1, 2, 2 * LANES], LANES, False) == [
         (0, 0, 1), (1, 2 * LANES, 1), (2, LANES, 1), (3, 3 * LANES, 1)]
-    assert choose_mode(pairs, [2 * LANES, 2], [1, 2, 2 * LANES], LANES, False, 2 * LANES)[0] == XLU_GATHER
+    assert choose_mode(pairs, [2 * LANES, 2], [1, 2, 2 * LANES], LANES, False)[0] == XLU_GATHER
+
+
+def a_gather_of_some_source_rows_passes_over_those_only():
+    """Breaks if a [128, 8] tile whose first 7 columns every lane takes, 128 long each, is refused by the gather for
+    the column no lane reads and moved an element a push."""
+    pairs = [((k, c), (lane, c * LANES + k)) for k in range(LANES) for c in range(7) for lane in range(LANES)]
+    assert gather_rounds(pairs, [LANES, 8], [1, 7, LANES], LANES, False) == [(c, c * LANES, 1) for c in range(7)]
 
 
 CASES = [a_partial_lane_round_is_as_deep_as_a_whole_one,
@@ -98,7 +109,8 @@ CASES = [a_partial_lane_round_is_as_deep_as_a_whole_one,
          a_shift_out_of_the_padded_tile_reads_both_rows,
          a_tile_within_the_lanes_is_not_folded,
          a_gather_into_a_destination_of_two_lane_rounds_passes_over_the_first_only,
-         a_gather_takes_its_source_rows_in_the_order_the_destination_has_them]
+         a_gather_takes_its_source_rows_in_the_order_the_destination_has_them,
+         a_gather_of_some_source_rows_passes_over_those_only]
 
 
 def main():

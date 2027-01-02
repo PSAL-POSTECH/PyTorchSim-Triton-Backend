@@ -1,6 +1,6 @@
 """A reverse scan at i64 -- the rotation's wide half.
 
-WHAT IT PINS. `mode = "permute"` is a lane-to-lane mapping that leaves
+WHAT IT PINS. `mode = "shuffle"` is a lane-to-lane mapping that leaves
 the DEPTH alone, and a reverse ladder is what mints one: reading the element
 `by` lanes over is a shifted READ, which a rotation answers (ops_scan_reverse
 carries that argument). This file changes one thing, the element width, and the
@@ -68,5 +68,5 @@ SPEC = KernelSpec(
     grid=(1,), reference=reference, make_inputs=make_inputs,
     # ONE ROTATION IN FRONT OF EACH READER, the way ops_scan_reverse records --
     # six here because this is the sum arm alone.
-    expect_ir={"passes/3-target-specific/05-tpu-lower-convert-layout.mlir": {'mode = "permute"': 48}},
+    expect_ir={"passes/3-target-specific/05-tpu-lower-convert-layout.mlir": {'mode = "shuffle"': 48}},
 )

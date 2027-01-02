@@ -6,17 +6,16 @@ from ....support import matmul
 from mlir.ir import ArrayAttr, StringAttr  # noqa: E402
 from ....support.ir_utils import elem_bits, walk
 from . import (
-    xlu, fill_scalar_memory, hoist_invariant_loads, legalize_float_types, legalize_transfers, legalize_vectors,
-    lower_bank_view, lower_convert_layout,
-    lower_distributed_reduction, lower_divide, lower_gather, lower_dot, lower_lane_broadcast, lower_lane_id,
-    lower_math, lower_step, merge_dot_depths, narrow_index_vectors, pipeline_loops,
+    fill_scalar_memory, hoist_invariant_loads, legalize_float_types, legalize_transfers, legalize_vectors,
+    lower_bank_view, lower_convert_layout, lower_distributed_reduction, lower_divide, lower_gather, lower_dot,
+    lower_lane_broadcast, lower_lane_id, lower_math, lower_step, merge_dot_depths, narrow_index_vectors, pipeline_loops,
     lower_program_id, lower_reduction, lower_strided_load, lower_strided_store, lower_transfer, lower_wait,
     scalarize_index_vectors, schedule_unit_instructions, to_vcix)
 
 
 class TpuTarget(Stage):
     """The TPU: the 20-slot descriptor DMA, the XLU's moves, the MXU, SFU, lane-index unit and XLU rules, the units'
-    instruction schedule. PASSES: the 8-bit floats' converts as the machine has them and their storage as i8 first,
+    instruction schedule. PASSES: the folds over the lanes first, then the 8-bit floats' converts as the machine has them and their storage as i8,
     the index vectors as narrow as they are read, then the vector widths, then the dots of few K side by side
     on the lanes, then one rule per op family of the units, the layout converts onto the XLU first, the reductions
     folded after the dots (which read the ones they take to
@@ -29,10 +28,10 @@ class TpuTarget(Stage):
     left as the TOG's record holding the DMA written for it and each wait as its record, those of the prologue that
     fills the scalar instructions' memory too, then the unit ops written as VCIX."""
 
-    PASSES = (legalize_float_types, narrow_index_vectors, legalize_vectors, hoist_invariant_loads,
+    PASSES = (lower_distributed_reduction, legalize_float_types, narrow_index_vectors, legalize_vectors, hoist_invariant_loads,
               merge_dot_depths, lower_convert_layout, lower_dot, lower_reduction, scalarize_index_vectors,
               lower_lane_id, lower_divide,
-              lower_lane_broadcast, lower_step, lower_distributed_reduction, lower_gather, lower_math,
+              lower_lane_broadcast, lower_step, lower_gather, lower_math,
               lower_bank_view, lower_program_id, legalize_transfers, pipeline_loops, schedule_unit_instructions,
               verify_scratchpad_containment, lower_strided_load,
               lower_strided_store, fill_scalar_memory, lower_transfer, lower_wait, to_vcix, verify_lowered_ops)

@@ -22,6 +22,8 @@ from pytorchsim_triton_compiler.pipeline.target_specific.tpu.lower_convert_layou
 from pytorchsim_triton_compiler.support.ir_utils import trip_count  # noqa: E402
 
 KERNEL = os.path.join(ROOT, "tests", "cases", "mechanism", "ops", "ops_cumsum_bool_promoted.py")
+# Its move is a permute; the other's are shuffles, whose pushes a queue does not hold back.
+PERMUTE = os.path.join(ROOT, "tests", "cases", "mechanism", "gather", "ptr_gather_loop_offset_counted_twice.py")
 
 
 def _machine(d, queue):
@@ -45,13 +47,13 @@ def _in_order(op):
             yield from _in_order(o)
 
 
-def _lowered(queue):
+def _lowered(queue, kernel=KERNEL):
     """(the most permute pushes not yet popped, in the order they run, how many pushes there are, why the pass did
     not push ahead or None) -- read off the cross-lane pass's own output."""
     with tempfile.TemporaryDirectory() as d:
         env = dict(os.environ, PYTORCHSIM_COMPILE_TARGET=_machine(d, queue))
         w = os.path.join(d, "w")
-        subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), KERNEL,
+        subprocess.run([sys.executable, os.path.join(ROOT, "tests", "pytorchsim-compile"), kernel,
                         "--workdir", w, "--to", "target-specific"], env=env, check=False,
                        capture_output=True)
         out = [f for f in sorted(os.listdir(os.path.join(w, "passes/3-target-specific")))
@@ -64,7 +66,7 @@ def _lowered(queue):
                 if o.name == "func.func" and XLU_PIPELINE in o.attributes:
                     why = ir.StringAttr(o.attributes[XLU_PIPELINE]).value
                 push = (o.name == XluPushOp.OPERATION_NAME
-                        and ir.StringAttr(o.attributes["mode"]).value == "permute")
+                        and ir.StringAttr(o.attributes["mode"]).value in ("permute", "shuffle"))
                 if push:
                     pushes, waiting = pushes + 1, waiting + 1
                     deepest = max(deepest, waiting)
@@ -80,7 +82,7 @@ def a_stated_queue_pushes_every_round_first():
 
 
 def no_stated_queue_pops_each_round_and_says_why():
-    deepest, pushes, why = _lowered(None)
+    deepest, pushes, why = _lowered(None, PERMUTE)
     assert why and QUEUE_KEY in why, why
     assert pushes and deepest == 1, (deepest, pushes)
 

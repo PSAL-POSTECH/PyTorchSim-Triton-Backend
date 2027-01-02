@@ -172,7 +172,7 @@ def _rewrite_reductions(func, loc, subtarget):
     """Each reduction folded to a vector<1> answer -- one lane reduction, a register's slides, or a halving tree
     down to width 1 -- combined with its accumulator there, read in place of its vector<1> broadcast."""
     from mlir.ir import InsertionPoint
-    for red in [o for o in walk(func.operation) if o.name in MARKERS]:
+    for red in walk(func.operation, *MARKERS):
         n = len(red.results)
         srcs, accs = list(red.operands)[:n], list(red.operands)[n:]
         width, elems = get_vector(srcs[0])[0], [get_vector(v)[1] for v in srcs]
@@ -211,7 +211,7 @@ def _get_stored(value):
     return None
 
 
-def _note_reduce_outputs(module, subtarget):
+def note_reduce_outputs(module, subtarget):
     """REDUCE_OUTPUT_BYTES on each scf.for (ReduceOutput::SpillVmemInGranules): a trip's reduce outputs, each as one f32
     window of XLA's chunks (sublanes x lanes, the reduced dim one chunk): a partial a lane for each row, whether folded
     in the loop or, across the lanes, after it."""
@@ -231,10 +231,9 @@ def _note_reduce_outputs(module, subtarget):
 
 
 def run(module, *, subtarget, **_):
-    """Every reduction as its fold, the bytes of their outputs noted on the loops first."""
+    """Every reduction as its fold."""
     from mlir.ir import Location
     loc = Location.unknown()
-    _note_reduce_outputs(module, subtarget)
     with loc:
         for func in funcs(module):
             _rewrite_reductions(func, loc, subtarget)

@@ -2,15 +2,21 @@
 a correspondence, and the push/pop rows it moves at the widths it takes (XLU_WIDTHS); no SLOT, so not a
 pass."""
 
-from ....support.bank_layout import need_per_lane
-from ....support.layout_convert import fold_onto_lanes
+import math
+from dataclasses import dataclass
+
+from ....contract import machine
+from ....support.bank_layout import is_uniform_shape
+from ....support.layout_convert import columns_of, fold_onto_lanes
 from ....support.math_ops import EXTREMES
 from ....support.ir_utils import build_trip_loop, const_index, elem_bits, transfer_read, transfer_write
-from ....support.vcix import bitcast, word_vector
+from ....support.vcix import bitcast, from_unit, i64 as a64, unit_vector
 
 import mlir.ir as ir  # noqa: E402
 from ....dialect import pytorchsim
 from . import pytorchsim_tpu  # noqa: E402
+from .pytorchsim_tpu import XluPopOp  # noqa: E402
+from .units import lane_number  # noqa: E402
 
 # xlu.push_reduce: a tile of xlu_fold_type() folded across the lanes, by the fold each combiner makes, as the
 # kind states it once in C++ (dialect/src/lib/PyTorchSimTpuFolds.cpp), which the TritonGPU anchor reads too; a
@@ -75,64 +81,64 @@ def refuse(name, op, why):
 
 # The moves the unit makes, each the xlu.push / xlu.pop mode of that name, in the order a tie in rounds is
 # broken (choose_mode).
-XLU_TRANSPOSE, XLU_GATHER, XLU_PERMUTE = "transpose", "gather", "permute"
-XLU_MODES = (XLU_TRANSPOSE, XLU_GATHER, XLU_PERMUTE)
+XLU_TRANSPOSE, XLU_GATHER, XLU_SHUFFLE, XLU_PERMUTE = "transpose", "gather", "shuffle", "permute"
+XLU_MODES = (XLU_TRANSPOSE, XLU_GATHER, XLU_SHUFFLE, XLU_PERMUTE)
 
 
-def crossing_passes(pairs, lanes, deep, n_lane):
-    """One crossing each, as `(source row, its step, destination row, its step, rows in, rows out)`,
-    or None wherever a pass's rows are not a RUN AT ONE STEP."""
-    if pairs is None:
+@dataclass(frozen=True)
+class RunsOfRows:
+    """The rows a crossing pushes or pops, `run` of them `step` apart and then the next run, `apart` from the last one's
+    start: those of a dimension computed in parts, which lie together a part after another."""
+    step: int
+    run: int
+    apart: int
+
+
+def _steps_of(rows):
+    """The step of `rows`, or the RunsOfRows they are; None where they are neither."""
+    steps = [b - a for a, b in zip(rows, rows[1:])] or [1]
+    run = next((k for k, step in enumerate(steps, 1) if step != steps[0]), len(rows))
+    if run == len(rows):
+        return steps[0]
+    of = RunsOfRows(steps[0], run, rows[run] - rows[0])
+    return of if not len(rows) % run and list(rows) == [
+        rows[0] + k // run * of.apart + k % run * of.step for k in range(len(rows))] else None
+
+
+def crossing_passes(pairs, lanes):
+    """One crossing each, as `(source row, its step, destination row, its step, rows in, rows out)`, a step a RunsOfRows
+    where one does not take its rows (_steps_of): the source rows whose lanes go to the same destination rows, one for
+    each lane from the first; those of a part of a lane round last. None where an element is in no such."""
+    import numpy as np
+    s_lane, s_row, d_lane, d_row = columns_of(pairs)
+    if not s_lane.size:
         return None
-    from ....support.layout_convert import PairTable
-    if isinstance(pairs, PairTable) and not _one_lane_per_source_row(pairs):
+    lane_of = np.full(s_row.max() + 1, -1)
+    lane_of[s_row] = d_lane
+    if (lane_of[s_row] != d_lane).any():
         return None
-    where, b = {}, {}
-    for (sl, sd), (tl, td) in pairs:
-        where[(sl, sd)] = (tl, td)
-        if b.setdefault(sd, tl) != tl:
-            return None
-    rows = 1 + max(b.values())
-    if rows > n_lane or deep % rows:
+    row_of = np.full((max(lanes, s_lane.max() + 1), lane_of.size), -1)
+    row_of[s_lane, s_row] = d_row
+    held = np.flatnonzero(lane_of >= 0)
+    if (row_of[:lanes] >= 0).sum() != s_lane.size or (row_of[0, held] < 0).any():
         return None
-    by_lane = {}
-    for sd, tl in b.items():
-        by_lane.setdefault(tl, []).append(sd)
-    if any(len(v) != deep // rows for v in by_lane.values()):
+    held = held[np.lexsort((lane_of[held], row_of[0, held]))]
+    at, first = row_of[:lanes, held], row_of[0, held]
+    starts = np.flatnonzero(np.diff(first, prepend=-1))
+    rows = np.diff(starts, append=held.size)
+    begin = np.repeat(starts, rows)
+    wide = (at[:, starts] >= 0).sum(axis=0)
+    if (lane_of[held] != np.arange(held.size) - begin).any() or (at != at[:, begin]).any() \
+            or ((at[:, starts] >= 0) != (np.arange(lanes)[:, None] < wide)).any():
         return None
     out = []
-    for k in range(deep // rows):
-        take = [sorted(by_lane[j])[k] for j in range(rows)]
-        step = {take[i + 1] - take[i] for i in range(rows - 1)} or {1}
-        if len(step) != 1:
+    for k in np.lexsort((held[starts], -rows, -wide)).tolist():
+        take, to = held[starts[k]:starts[k] + rows[k]].tolist(), at[:wide[k], starts[k]].tolist()
+        step, d_step = _steps_of(take), _steps_of(to)
+        if step is None or d_step is None:
             return None
-        at = {}
-        for l in range(lanes):
-            got = where.get((l, take[0]))
-            if got is None:
-                return None
-            at[l] = got[1]
-        d_step = {at[l + 1] - at[l] for l in range(lanes - 1)} or {1}
-        if len(d_step) != 1:
-            return None
-        d_step = d_step.pop()
-        for j, sd in enumerate(take):
-            for l in range(lanes):
-                if where.get((l, sd)) != (j, at[0] + d_step * l):
-                    return None
-        out.append((take[0], step.pop(), at[0], d_step, rows, lanes))
+        out.append((take[0], step, to[0], d_step, int(rows[k]), int(wide[k])))
     return out
-
-def _one_lane_per_source_row(pairs):
-    """Whether every source row of a PairTable goes to one destination lane: crossing_passes' first
-    test, over the arrays, so a convert no crossing carries is refused without listing its pairs."""
-    import numpy as np
-    _s_lane, s_row, d_lane, _d_row = pairs.cols
-    if not s_row.size:
-        return True
-    order = np.lexsort((d_lane, s_row))
-    sr, dl = s_row[order], d_lane[order]
-    return not np.any((sr[1:] == sr[:-1]) & (dl[1:] != dl[:-1]))
 
 
 def rounds_of_pairs(pairs, lanes):
@@ -159,6 +165,14 @@ def rounds_of_pairs(pairs, lanes):
         else:
             out.append((MAPPED, at, depth) + tuple(seen.get(lane, -1) for lane in range(lanes)))
     return out
+
+
+def count_rounds(pairs):
+    """How many rounds rounds_of_pairs has of `pairs`: the pairs of rows an element goes between."""
+    import numpy as np
+    _, s_row, _, d_row = columns_of(pairs)
+    rows = np.sort(d_row * (s_row.max(initial=0) + 1) + s_row)
+    return int(rows.size > 0) + np.count_nonzero(rows[1:] != rows[:-1])
 
 
 def _rounds_of_table(pairs, lanes):
@@ -206,6 +220,56 @@ def _rounds_of_table(pairs, lanes):
         out.append((MAPPED, at, depth) + tuple(row.tolist()))
     return out
 
+
+def shuffle_runs(rounds, lanes):
+    """Permute rounds that each hand every lane, l, of a range a row of lane l * mul + add, as runs ((source row, add),
+    (their steps, mul, the range, None for all `lanes`), destination row, how many) of destination rows one after
+    another; None where a round is not such or `mul` is not theirs all, 0 (a broadcast) or 1 (a rotation)."""
+    if not rounds or any(r[0] == MAPPED or r[1] != rounds[0][1] or r[1] not in (0, 1) or r[6:] != (1, 1)
+                         for r in rounds):
+        return None
+    mul = rounds[0][1]
+    out = []
+    for at, _, lane, row, *written in sorted((r[:6] for r in rounds), key=lambda r: (r[4:], r[3])):
+        written = None if written == [0, lanes] else tuple(written)
+        if out:
+            (r0, l0), steps, d0, n = out[-1]
+            if n == 1:
+                steps = (at - r0, lane - l0, *steps[2:])
+            if written == steps[3] and row == d0 + n and steps[0] >= 0 and (at, lane) == (
+                    r0 + n * steps[0], l0 + n * steps[1]):
+                out[-1] = ((r0, l0), steps, d0, n + 1)
+                continue
+        out.append(((at, lane), (1, 0, mul, written), row, 1))
+    return out
+
+
+def shuffle_words(rows, elt, vlen):
+    """The words `rows` rows of `elt` cross a shuffle as, a pattern entry each: a row a word, or, past a register of
+    such words, the words the rows fill together."""
+    bits, word = elem_bits(elt), XLU_WIDTHS[-1]
+    return rows * bits // word if bits < word and rows > vlen // word else rows
+
+
+def shuffle_tiles(n, by, elt, vlen, widths=()):
+    """(first row, rows) of each tile of a shuffle's run of `n` rows with the steps `by` (shuffle_runs): a register of
+    `elt` where the rows run on in one source lane, as the v6e's vrot.lane.b32 moves them, else a register of words;
+    no more than the least of `widths` that such a tile holds."""
+    word = max(XLU_WIDTHS[-1], register_bits(elt))
+    per_reg = vlen // word
+    fill = word // elem_bits(elt) if by[0] == 1 and not by[1] else 1
+    most = min([per_reg * fill, *(w for w in widths if w <= per_reg * fill)])
+    out, k = [], 0
+    while k < n:
+        rows = min(most, n - k)
+        rows -= rows % fill if rows > per_reg else 0
+        out.append((k, rows))
+        k += rows
+    return out
+
+
+# the mode of the push that states the source lane of each slot of the shuffle pushed after it (xlu.hpp LOAD)
+XLU_PATTERN = "pattern"
 
 # the first entry of a round whose lanes no one run carries: no row is at -1
 MAPPED = -1
@@ -258,9 +322,9 @@ def _get_lane_runs(seen):
     return out
 
 def gather_rounds(pairs, src_shape, dst_shape, lanes, src_uniform):
-    """Every pass of a gathering move, `(source depth, destination depth, step)`, one per source row of a lane round, in
-    whatever order the destination has them; a destination of more lane rounds takes its first only, which the lowering
-    copies in-lane into the rest (lower_convert_layout._copy_first_lane_round)."""
+    """Every pass of a gathering move, `(source depth, destination depth, step)`, one per source row it reads, each read
+    in every lane, in whatever order the destination has them; a destination of more lane rounds takes its first only,
+    which the lowering copies in-lane into the rest (lower_convert_layout._copy_first_lane_round)."""
     if pairs is None or not dst_shape or not src_shape or src_uniform:
         return None
     per = src_shape[0]
@@ -268,23 +332,24 @@ def gather_rounds(pairs, src_shape, dst_shape, lanes, src_uniform):
         if per % lanes:
             return None
         pairs, per = fold_onto_lanes(pairs, src_shape, [], lanes), lanes
-    numel = 1
-    for n in src_shape:
-        numel *= n
-    total = 1
-    for n in dst_shape:
-        total *= n
-    if total != numel * dst_shape[0] or len(pairs) != numel * len({t[0] for _f, t in pairs}):
+    import numpy as np
+    s_lane, s_row, d_lane, d_row = columns_of(pairs)
+    if not s_lane.size:
         return None
-    rows = numel // per
-    first = {f[1]: t[1] for f, t in pairs if f[0] == 0}
-    step = next((t[1] - first.get(f[1], t[1]) for f, t in pairs if f[0] == 1), 1)
-    if sorted(first) != list(range(rows)) or step not in (1, rows) or any(
-            t[1] != first[f[1]] + step * f[0] for f, t in pairs):
+    first = np.full(s_row.max() + 1, -1)
+    first[s_row[s_lane == 0]] = d_row[s_lane == 0]
+    read = np.flatnonzero(first >= 0)
+    rows = read.size
+    if (math.prod(dst_shape) != rows * per * dst_shape[0]
+            or s_lane.size != rows * per * np.count_nonzero(np.bincount(d_lane))):
+        return None
+    second = np.flatnonzero(s_lane == 1)[:1]
+    step = int((d_row[second] - first[s_row[second]])[0]) if second.size else 1
+    if step not in (1, rows) or (first[s_row] < 0).any() or (d_row != first[s_row] + step * s_lane).any():
         return None
     if _lane_rounds(dst_shape, lanes) is None:
         return None
-    return [(i, first[i], step) for i in range(rows)]
+    return [(i, at, step) for i, at in zip(read.tolist(), first[read].tolist())]
 
 def _lane_rounds(shape, lanes):
     if shape[0] <= lanes:
@@ -366,37 +431,74 @@ def crossing_vector(n, bits):
     return ir.VectorType.get([n], ir.IntegerType.get_signless(crossing_width(bits)))
 
 
-def plan_of(mode, pairs, s_shape, d_shape, lanes, src_uniform, src_lanes, folded=None):
+def build_pop(n, bits, vlen, mode, unit=0):
+    """`n` rows of the XLU `unit`, one crossing of an element of `bits`: a pop a vector register, as the v6e's vpop,
+    joined into the register group the ALU takes, so that other instructions issue between them."""
+    from mlir.dialects import arith, llvm
+    each, i64 = vlen // crossing_width(bits), ir.IntegerType.get_signless(64)
+
+    def pop(ty, rvl):
+        return XluPopOp(ty, rvl, mode, unit=unit or None).result
+    rvl = arith.ConstantOp(i64, a64(min(each, n))).result
+    if n <= each:
+        return pop(crossing_vector(n, bits), rvl)
+    group = crossing_vector(unit_vector(n), bits)
+    joined = llvm.PoisonOp(group).result
+    for at in range(0, n, each):
+        rows = min(each, n - at)
+        if rows < each:
+            rvl = arith.ConstantOp(i64, a64(rows)).result
+        got = pop(crossing_vector(unit_vector(rows), bits), rvl)
+        joined = ir.Operation.create("llvm.intr.vector.insert", results=[group], operands=[joined, got],
+                                     attributes={"pos": a64(at)}).results[0]
+    return from_unit(joined, n)
+
+
+def plan_of(mode, pairs, s_shape, d_shape, lanes, src_uniform, folded=None, rounds=None):
     """The rounds the move `mode` runs for this correspondence on `lanes` lanes, as integer tuples, or None
-    where it does not carry it; `src_uniform` is whether the source's buffer is one lane's,
-    `src_lanes` how many lanes the source's own elements ride (the caller's view_lanes). `folded`,
-    when given, is fold_onto_lanes(pairs, s_shape, d_shape, lanes), which transpose and permute read."""
-    if folded is None and mode in (XLU_TRANSPOSE, XLU_PERMUTE):
+    where it does not carry it; `src_uniform` is whether the source's buffer is one lane's. `folded`,
+    when given, is fold_onto_lanes(pairs, s_shape, d_shape, lanes), which every mode but gather reads,
+    and `rounds` rounds_of_pairs of that, which a permute and a shuffle read."""
+    if pairs is None:
+        return None
+    if folded is None and mode != XLU_GATHER:
         folded = fold_onto_lanes(pairs, s_shape, d_shape, lanes)
     if mode == XLU_TRANSPOSE:
-        extent = src_lanes
-        numel = 1
-        for d in s_shape:
-            numel *= d
-        return crossing_passes(folded, min(extent, lanes), need_per_lane(numel, extent, lanes), lanes)
+        return crossing_passes(folded, lanes)
+    if mode in (XLU_PERMUTE, XLU_SHUFFLE) and rounds is None:
+        rounds = rounds_of_pairs(folded, lanes)
     if mode == XLU_PERMUTE:
-        return rounds_of_pairs(folded, lanes)
+        return rounds
+    if mode == XLU_SHUFFLE:
+        return shuffle_runs(rounds, lanes if is_uniform_shape(d_shape) else min(d_shape[0], lanes))
     if mode == XLU_GATHER:
         return gather_rounds(pairs, s_shape, d_shape, lanes, src_uniform)
     return None
 
 
-def choose_mode(pairs, s_shape, d_shape, lanes, src_uniform, src_lanes, modes=XLU_MODES):
-    """`(the move among `modes` of fewest rounds that carries these (from, to) pairs, its plan)`, or None
-    where none does."""
+def choose_mode(pairs, s_shape, d_shape, lanes, src_uniform, modes=XLU_MODES):
+    """`(the move among `modes` that carries these (from, to) pairs, its plan)`, or None where none does: the one that
+    returns a lane the fewest slots, a round's one of every lane and a broadcast's the rows it reads alone, a tie by the
+    fewest rounds. A shuffle of one lane's rows is a broadcast; of each lane's own, a permute both XLUs make.
+    A permute and a shuffle return a slot a round at the least: more rounds than another's slots, and none is listed."""
     if pairs is None or not lanes:
         return None
     folded = (fold_onto_lanes(pairs, s_shape, d_shape, lanes)
-              if XLU_TRANSPOSE in modes or XLU_PERMUTE in modes else None)  # read by both: fold once
-    ranked = [(len(plan), XLU_MODES.index(m), m, plan) for m in modes
-              for plan in [plan_of(m, pairs, s_shape, d_shape, lanes, src_uniform, src_lanes, folded)]
-              if plan is not None]
-    return min(ranked)[2:] if ranked else None
+              if set(modes) != {XLU_GATHER} else None)  # read by the others: fold once
+    def slots(m, plan):
+        rows = sum(n for *_, n in plan) if m == XLU_SHUFFLE else len(plan)
+        return rows if m == XLU_SHUFFLE and not plan[0][1][2] else rows * lanes
+    by_rounds = [m for m in modes if m in (XLU_PERMUTE, XLU_SHUFFLE)]
+    ranked, rounds = [], None
+    for m in [m for m in modes if m not in by_rounds] + by_rounds:
+        if m in by_rounds and rounds is None:
+            if ranked and count_rounds(folded) > min(ranked)[0]:
+                break
+            rounds = rounds_of_pairs(folded, lanes)
+        plan = plan_of(m, pairs, s_shape, d_shape, lanes, src_uniform, folded, rounds)
+        if plan is not None:
+            ranked.append((slots(m, plan), len(plan), XLU_MODES.index(m), m, plan))
+    return min(ranked)[3:] if ranked else None
 
 
 def element_from_words(word, h, bits, elem_ty, parked=None):
@@ -482,89 +584,170 @@ def rows_per_vector(step, n, per_reg):
     return min(per_reg, n) if step == 1 else 1
 
 
-def tile_row(i, base, step):
-    """`base + i * step`, `i` a tile's number as build_tiles gives it: an int, or (a loop's index, the tiles a trip,
-    the tile in the trip)."""
-    if isinstance(i, int):
-        return base + i * step
-    trip, tiles, k = i
-    return row_at(base + k * step, trip, tiles * step) if step else base
+def loop_period(tiles, units, depth, tiles_per_iteration=None):
+    """The tiles an iteration of build_tiles' loop has, None where it makes no loop."""
+    import numpy as np
+    left = len(tiles) - min(len(tiles), units * depth)
+    ends = [[row if isinstance(row, tuple) else (row,) for row in t[:2]] for t in tiles]
+    kinds = [(t[2:], *map(len, both)) for t, both in zip(tiles, ends)]
+    flat = [[n for end in both for n in end] for both in ends]
+    width = max(map(len, flat), default=0)
+    rows = np.array([numbers + [0] * (width - len(numbers)) for numbers in flat])
+    return next((p for p in ((units,) if tiles_per_iteration is None else tiles_per_iteration)
+                 if left // p > 1 and _has_constant_stride(rows, kinds, p)), None)
 
 
-def build_tiles(n, units, ahead, push, pop, loop=True):
-    """`n` tiles, tile i on XLU i mod `units`, pushed by push(i, unit) and popped with the others of its turn by
-    pop([(i, unit), ...]), each pushed ahead of the pops of the `ahead` tiles before it on its XLU: in a loop once
-    those wait, each turn apart where `loop` is False. A tile's number is as tile_row takes it."""
-    turns = n // units
-    lead = min(ahead, turns)
+def build_tiles(tiles, units, depth, push, pop, tiles_per_iteration=None):
+    """`tiles`, (source row, destination row, its kind if any) each, a row an int or a tuple of loop counters, on the
+    `units` XLUs in turn, `depth` pushed ahead of the pops on each: push(row, unit, kind) a tile, pop([(row, unit, kind),
+    ...]) one of every XLU; in a loop where the tiles advance evenly from one of `tiles_per_iteration` to the next."""
+    n, lead = len(tiles), min(len(tiles), units * depth)
+    period = loop_period(tiles, units, depth, tiles_per_iteration) or n
+    trips = (n - lead) // period
 
-    def turn(t):
-        return [(t * units + k if isinstance(t, int) else (t[0], units, t[1] * units + k), k) for k in range(units)]
+    def turn(at, iv=None):
+        def row(i, side):
+            return tiles[i][side] if iv is None else _row_at_iteration(tiles[i][side], tiles[i + period][side], iv)
+        pop([(row(i, 1), i % units, *tiles[i][2:]) for i in at])
+        for i in at:
+            if i + lead < n:
+                push(row(i + lead, 0), i % units, *tiles[i + lead][2:])
+    for i in range(lead):
+        push(tiles[i][0], i % units, *tiles[i][2:])
+    if trips:
+        build_row_loop(trips, lambda iv: [turn(range(i, i + units), iv) for i in range(0, period, units)])
+    for i in range(trips * period, n, units):
+        turn(range(i, min(i + units, n)))
 
-    def push_all(tiles):
-        for i, unit in tiles:
-            push(i, unit)
 
-    def steady(t):
-        pop(turn(t))
-        push_all(turn(t + lead if isinstance(t, int) else (t[0], lead)))
-    for t in range(lead):
-        push_all(turn(t))
-    if loop and turns - lead > 1:
-        build_row_loop(turns - lead, lambda i: steady((i, 0)))
-    else:
-        for t in range(turns - lead):
-            steady(t)
-    waits, rest = [turn(t) for t in range(turns - lead, turns)], [(i, i % units) for i in range(turns * units, n)]
-    if rest and waits:
-        pop(waits.pop(0))
-    push_all(rest)
-    for tiles in waits + ([rest] if rest else []):
-        pop(tiles)
+def _has_constant_stride(rows, kinds, period):
+    """Whether the tiles at one place in every `period` are of one kind and evenly spaced, for each place: `kinds` each
+    tile's kind and how many numbers its rows have, `rows` those numbers, padded."""
+    import numpy as np
+    steps = rows[period:] - rows[:-period]
+    return kinds[period:] == kinds[:-period] and np.array_equal(steps[period:], steps[:-period])
+
+
+def _row_at_iteration(first, second, iv):
+    """The row, or the loop counters, at trip `iv` of a loop whose first two trips have `first` and `second`."""
+    if isinstance(first, int):
+        return row_at(first, iv, second - first)
+
+    def counter(a, step):
+        at = ir.AffineMap.get(1, 0, [ir.AffineExpr.get_dim(0) * step + a])
+        return ir.Operation.create("affine.apply", results=[ir.IndexType.get()], operands=[iv],
+                                   attributes={"map": ir.AffineMapAttr.get(at)}).results[0]
+    return tuple(counter(a, b - a) if b != a else a for a, b in zip(first, second))
+
+
+def build_lanes(lane, step, mul, n):
+    """In each lane, l, `n` lane numbers from l * `mul` + `lane`, an int or an index value, `step` apart, as the words a
+    pattern push takes."""
+    from mlir.dialects import arith, vector
+    i32 = ir.IntegerType.get_signless(32)
+    ty = ir.VectorType.get([n], i32)
+
+    def splat(k):
+        return arith.ConstantOp(ty, ir.DenseElementsAttr.get_splat(ty, ir.IntegerAttr.get(i32, k))).result
+    first = splat(lane) if isinstance(lane, int) else vector.BroadcastOp(ty, arith.IndexCastOp(i32, lane).result).result
+    if mul:
+        own = _own_lane(n)
+        first = arith.AddIOp(first, own if mul == 1 else arith.MulIOp(own, splat(mul)).result).result
+    if not step:
+        return first
+    k = arith.IndexCastOp(ty, vector.StepOp(ir.VectorType.get([n], ir.IndexType.get())).result).result
+    return arith.AddIOp(first, k if step == 1 else arith.MulIOp(k, splat(step)).result).result
+
+
+def _own_lane(n):
+    """In each lane, `n` times its number, as 32-bit words."""
+    from mlir.dialects import arith, vector
+    i64, held = ir.IntegerType.get_signless(64), min(n, machine.VLEN_BITS * machine.ISA_MAX_LMUL // 64)
+    own = lane_number(arith.ConstantOp(i64, a64(held)).result, held)
+    own = arith.TruncIOp(ir.VectorType.get([held], ir.IntegerType.get_signless(32)), own).result
+    return own if held == n else vector.ShuffleOp(own, own, [0] * n).result
+
+
+def build_lane_mask(written, n):
+    """In each lane, whether it is in the range `written`, `n` times; None for a range of None."""
+    from mlir.dialects import arith
+    if written is None:
+        return None
+    own = _own_lane(n)
+
+    def compare(predicate, k):
+        return arith.CmpIOp(predicate, own, arith.ConstantOp(own.type, ir.DenseElementsAttr.get_splat(
+            own.type, ir.IntegerAttr.get(ir.IntegerType.get_signless(32), k))).result).result
+    lo, hi = written
+    below = compare(arith.CmpIPredicate.slt, hi)
+    return arith.AndIOp(below, compare(arith.CmpIPredicate.sge, lo)).result if lo else below
 
 
 def read_rows(bank, at, step, ty, pad):
     """A vector `ty` of `bank`'s rows from row `at`, `step` apart."""
     if step == 1:
         return transfer_read(ty, bank, [const_index(0), row_at(at, None, 1)], pad, True)
+    if step == 0:
+        from mlir.dialects import vector
+        one = ir.VectorType.get([1], ty.element_type)
+        return vector.BroadcastOp(ty, transfer_read(one, bank, [const_index(0), row_at(at, None, 1)], pad, True)).result
     return pytorchsim.StridedLoadOp(ty, bank, [const_index(0), row_at(at, None, 1)], step, ty.shape[0]).result
 
 
-def write_rows(v, bank, at, step):
-    """The vector `v` into `bank`'s rows from row `at`, `step` apart."""
+def write_rows(v, bank, at, step, mask=None):
+    """The vector `v` into `bank`'s rows from row `at`, `step` apart; where `mask`, of rows 1 apart, says if given."""
     if step == 1:
-        return transfer_write(v, bank, [const_index(0), row_at(at, None, 1)], True)
+        return transfer_write(v, bank, [const_index(0), row_at(at, None, 1)], True, mask)
     return pytorchsim.StridedStoreOp(v, bank, [const_index(0), row_at(at, None, 1)], step,
                                      ir.VectorType(v.type).shape[0])
 
 
-def build_push_rows(bank, at, step, rows, in_ty, rvl, h, bits, emit, pad):
-    """`rows` rows of `bank` from row `at`, `step` apart, pushed `in_ty` at a time: word `h`, each by
-    `emit(word, rvl, whether it is the last)`."""
-    nr = in_ty.shape[0]
+def build_push_rows(bank, at, step, rows, in_ty, word_ty, rvl, h, bits, emit, pad):
+    """`rows` rows of `bank` from row `at`, `step` apart or RunsOfRows, pushed `in_ty` at a time as `word_ty`, of `bits`
+    an element: word `h`, each by `emit(word, rvl, whether it is the last)`."""
+    nr, runs = in_ty.shape[0], step if isinstance(step, RunsOfRows) else RunsOfRows(step, rows, 0)
+
+    def each(n, at, apart, body, last):
+        if n > 1:
+            build_row_loop(n - 1, lambda i: body(row_at(at, i, apart), False))
+        body(_past(at, (n - 1) * apart), last)
 
     def push(row, last):
-        v = read_rows(bank, row, step, in_ty, pad)
-        emit(crossing_words(as_type(v, word_vector(in_ty)), bits)[h], rvl, last)
-    more = rows // nr - 1
-    if more:
-        build_row_loop(more, lambda i: push(row_at(at, i, nr * step), False))
-    push(_past(at, more * nr * step), True)
+        v = read_rows(bank, row, runs.step, in_ty, pad)
+        emit(crossing_words(as_type(v, word_ty), bits)[h], rvl, last)
+    each(rows // runs.run, at, runs.apart,
+         lambda row, last: each(runs.run // nr, row, nr * runs.step, push, last), True)
 
 
-def build_pop_rows(bank, tiles, step, rows, out_ty, rvl, h, bits, crossings, emit, pad):
-    """`rows` rows of each of `tiles`, (its first row, its XLU), popped into `bank` `step` apart, `out_ty` at a time:
-    word `h`, joined to the words before it, by `emit(type, rvl, unit)`. The XLUs' pops stand before the writes, so
-    each keeps a register of its own and they go at once."""
+def select_lanes(mask, v, others):
+    """(`v`, or in the lanes `mask` leaves the scalar `others`; the mask its write still needs)."""
+    from mlir.dialects import arith, vector
+    if mask is None or others is None:
+        return v, mask
+    ty = ir.VectorType(v.type)
+    rows = ty.shape[0] * elem_bits(ty.element_type) // elem_bits(others.type)
+    rest = vector.BroadcastOp(ir.VectorType.get([rows], others.type), others).result
+    return arith.SelectOp(mask, v, as_type(rest, ty)).result, None
+
+
+def build_pop_rows(bank, tiles, step, rows, out_ty, word_ty, h, bits, crossings, emit, pad, others=None):
+    """`rows` rows of each of `tiles`, (its first row, its XLU, the mask that says where they are written or None), popped
+    into `bank` `step` apart or RunsOfRows, `out_ty` at a time, carried as `word_ty`, of `bits` an element: word
+    `h`, joined to the words before it, by `emit(elements, unit)`. The XLUs' pops stand before the writes, so each keeps
+    a register of its own and they go at once. The lanes a mask leaves are written `others`, or not at all when that is
+    None."""
     nr = out_ty.shape[0]
+    runs = step if isinstance(step, RunsOfRows) else RunsOfRows(step, rows, 0)
+    step, run = runs.step, runs.run
 
-    def pop(i):
-        for (at, _), got in [(t, emit(crossing_vector(nr, bits), rvl, t[1])) for t in tiles]:
-            row = row_at(at, i, nr * step)
-            v = element_from_words(got, h, bits, word_vector(out_ty), None if crossings == 1 or not h else as_type(
-                read_rows(bank, row, step, out_ty, pad), word_vector(out_ty)))
-            write_rows(as_type(v, out_ty), bank, row, step)
-    build_row_loop(rows // nr, pop)
+    def pop(i, k):
+        for (at, _, mask), got in [(t, emit(word_ty.shape[0], t[1])) for t in tiles]:
+            row = row_at(at if k is None else row_at(at, k, runs.apart), i, nr * step)
+            v = element_from_words(got, h, bits, word_ty, None if crossings == 1 or not h else as_type(
+                read_rows(bank, row, step, out_ty, pad), word_ty))
+            v, mask = select_lanes(mask, as_type(v, out_ty) if word_ty.shape == out_ty.shape else v, others)
+            write_rows(as_type(v, out_ty), bank, row, step, mask)
+    build_row_loop(rows // run, lambda k: build_row_loop(run // nr, lambda i: pop(i, k)))
 
 
 def _past(at, k):
@@ -576,4 +759,8 @@ def _past(at, k):
 
 
 def as_type(v, ty):
-    return v if v.type == ty else bitcast(v, ty)
+    """The bits of the vector `v` as a `ty`, whose elements may be of another width."""
+    from mlir.dialects import vector
+    if v.type == ty:
+        return v
+    return bitcast(v, ty) if ir.VectorType(v.type).shape == ir.VectorType(ty).shape else vector.BitCastOp(ty, v).result
