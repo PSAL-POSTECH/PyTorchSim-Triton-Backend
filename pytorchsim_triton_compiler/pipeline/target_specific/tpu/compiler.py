@@ -10,7 +10,7 @@ from . import (
     lower_bank_view, lower_convert_layout, lower_distributed_reduction, lower_divide, lower_gather, lower_dot,
     lower_lane_broadcast, lower_lane_id, lower_math, lower_step, merge_dot_depths, narrow_index_vectors, pipeline_loops,
     lower_program_id, lower_reduction, lower_strided_load, lower_strided_store, lower_transfer, lower_wait,
-    scalarize_index_vectors, schedule_unit_instructions, to_vcix)
+    scalarize_index_vectors, schedule_unit_instructions, static_selects, to_vcix)
 
 
 class TpuTarget(Stage):
@@ -31,7 +31,7 @@ class TpuTarget(Stage):
     PASSES = (lower_distributed_reduction, legalize_float_types, narrow_index_vectors, legalize_vectors, hoist_invariant_loads,
               merge_dot_depths, lower_convert_layout, lower_dot, lower_reduction, scalarize_index_vectors,
               lower_lane_id, lower_divide,
-              lower_lane_broadcast, lower_step, lower_gather, lower_math,
+              lower_lane_broadcast, static_selects, lower_step, lower_gather, lower_math,
               lower_bank_view, lower_program_id, legalize_transfers, pipeline_loops, schedule_unit_instructions,
               verify_scratchpad_containment, lower_strided_load,
               lower_strided_store, fill_scalar_memory, lower_transfer, lower_wait, to_vcix, verify_lowered_ops)

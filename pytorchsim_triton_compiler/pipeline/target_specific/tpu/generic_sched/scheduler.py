@@ -44,6 +44,7 @@ import os
 from .....contract.stop import Reason, Refusal
 from .....dialect.pytorchsim import is_load, native, ops_that
 from .....support.scratchpad_arguments import argument_slots
+from ..static_selects import IN_LOAD
 from .encoding import FIELDS, Encoding, decoded, encoding, find, name_of, values_of
 from .issue_slots import ARITHMETIC, LOADS, STORES, UNIT_SLOT_KEYS, issue_slot
 from .order import SEMAPHORE, STATE_CELL, UNIT, Effects, cells_of, graph, in_flight_conflicts
@@ -1038,6 +1039,8 @@ class Sched:
         a run of a vector's elements from a register's first on, or two vectors of whole registers end to end."""
         if op.name in ("llvm.intr.vector.insert", "llvm.intr.vector.extract"):
             return self.ir.IntegerAttr(op.attributes["pos"]).value == 0
+        if IN_LOAD in op.attributes:
+            return True
         if op.name != "vector.shuffle":
             return False
         mask, vector = list(self.ir.DenseI64ArrayAttr(op.attributes["mask"])), self.ir.VectorType(op.operands[0].type)
@@ -2351,7 +2354,7 @@ class Sched:
         tick = self.clock("block: units in program order", tick)
         entry = self.is_entry(block)
         g = graph(self.effects, ops, entry, self.unit_edges(ops, role, ref, producers_of), forms)
-        preds, reads = g.preds, g.reads
+        preds, reads = self.loads_over(ops, g.preds, g.reads)
         # what an op waits for: the results it reads and the transfers it completes (order.py)
         asyn = [r is not None for r in self.each(async_role, ops, forms)]
         needs = [reads[i] + sorted(j for j in g.completes[i] if j not in reads[i]) for i in range(n)]
@@ -2475,6 +2478,45 @@ class Sched:
                     seen.add(p)
                     todo.append(p)
         return False
+
+    def loads_over(self, ops, preds, reads):
+        """`preds` and `reads` with what each load whose elements llc lays over another value (static_selects.IN_LOAD)
+        reads with it: that value."""
+        preds, reads = [list(x) for x in preds], [list(x) for x in reads]
+        for i, o in enumerate(ops):
+            if o.name != "vector.shuffle" or IN_LOAD not in o.attributes:
+                continue
+            load = self.load_of(ops, reads, i)
+            for j in reads[i]:
+                if j < load and ops[j].results[0] == o.operands[1]:
+                    reads[load], preds[load] = sorted({*reads[load], j}), sorted({*preds[load], j})
+        return preds, reads
+
+    def load_of(self, ops, reads, i):
+        """The load that the shuffle `i` of `ops` is written in, which its first value comes from."""
+        while ops[i].name == "vector.shuffle":
+            i = next(j for j in reads[i] if ops[j].results[0] == ops[i].operands[0])
+        return i
+
+    def behind_loads(self, ops, reads, order):
+        """`order` with the shuffles that are written in a load (static_selects.IN_LOAD) right behind that load."""
+        at, moved = {}, set()
+        for i, o in enumerate(ops):
+            if o.name == "vector.shuffle" and IN_LOAD in o.attributes:
+                at.setdefault(self.load_of(ops, reads, i), []).append(i)
+                moved.add(i)
+        if not moved:
+            return order
+        placed, out = set(), []
+        for i in order:
+            if i in moved:
+                continue
+            for x in (i, *at.get(i, ())):
+                for y in (*(p for p in reads[x] if x != i), x):     # what a shuffle reads beside: a constant
+                    if y not in placed:
+                        placed.add(y)
+                        out.append(y)
+        return out
 
     def is_entry(self, block):
         """Whether `block` is the first of its function: it runs once, before every other."""
@@ -2719,6 +2761,7 @@ class Sched:
             order = res["order"]
         except critical.Unorderable as e:
             why, order, res = str(e), list(range(n)), None
+        order = self.behind_loads(ops, reads, order)
         tick = self.clock("block: placement", tick)
         if not self.timed:
             pos = {x: k for k, x in enumerate(order)}
