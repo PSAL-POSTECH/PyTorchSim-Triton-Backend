@@ -66,10 +66,10 @@ def _tiles(kernel):
 
 
 def every_buffer_is_cut_to_the_mask():
-    """The columns lie over the 128 lanes, a reduce's last dimension: 64 are one lane round, which no cut shortens, and
-    only the 48 are moved; of 512, the 384 let through leave three rounds of the four."""
+    """64 columns, no longer than the lanes, are reduced in the lanes that hold the 128 rows, and a lane holds the 48 let
+    through; 512 lie over the lanes, and the 384 let through leave three rounds of the four."""
     tiles, moved = _tiles(SHARED)
-    assert tiles and all(s == [64, 128] for s in tiles), f"tiles {tiles}, want each 64x128"
+    assert tiles and all(s == [128, 48] for s in tiles), f"tiles {tiles}, want each 128x48"
     assert moved == [48, 48], moved
     with tempfile.TemporaryDirectory() as d:
         wide = os.path.join(d, "wide.py")
@@ -80,7 +80,52 @@ def every_buffer_is_cut_to_the_mask():
     assert moved == [384, 384], moved
 
 
-CASES = [no_tile_holds_the_mask, every_buffer_is_cut_to_the_mask]
+def a_mask_read_from_a_row_of_indices_is_made_in_each_reader():
+    """The indices of one row, broadcast over the lanes to two masks, each read by one op."""
+    from pytorchsim_triton_compiler.pipeline.target_independent import fuse_elementwise_ops
+    same, row = "affine_map<(d0, d1) -> (d0, d1)>", "affine_map<(d0, d1) -> (0, d1)>"
+    both = 'iterator_types = ["parallel", "parallel"]'
+    reader = "\n".join(f"""  %m{k} = linalg.generic {{indexing_maps = [{row}, {same}], {both}}}
+      ins(%n : tensor<1x8xi32>) outs(%b : tensor<4x8xi1>) {{
+  ^bb0(%i: i32, %o: i1):
+    %r = linalg.index 0 : index
+    %c = arith.index_cast %r : index to i32
+    %q = arith.cmpi sge, %i, %c : i32
+    linalg.yield %q : i1
+  }} -> tensor<4x8xi1>
+  %s{k} = linalg.generic {{indexing_maps = [{same}, {same}, {same}], {both}}}
+      ins(%m{k}, %x{k} : tensor<4x8xi1>, tensor<4x8xf32>) outs(%f : tensor<4x8xf32>) {{
+  ^bb0(%i: i1, %v: f32, %o: f32):
+    %q = arith.select %i, %v, %z : f32
+    linalg.yield %q : f32
+  }} -> tensor<4x8xf32>""" for k in (0, 1))
+    with ir.Context() as ctx, ir.Location.unknown():
+        ctx.allow_unregistered_dialects = True
+        m = ir.Module.parse(f"""func.func @f(%x0: tensor<4x8xf32>, %x1: tensor<4x8xf32>)
+      -> (tensor<4x8xf32>, tensor<4x8xf32>) {{
+  %z = arith.constant 0.0 : f32
+  %e = tensor.empty() : tensor<1x8xi32>
+  %b = tensor.empty() : tensor<4x8xi1>
+  %f = tensor.empty() : tensor<4x8xf32>
+  %n = linalg.generic {{indexing_maps = [{same}], {both}}} outs(%e : tensor<1x8xi32>) {{
+  ^bb0(%o: i32):
+    %r = linalg.index 0 : index
+    %j = linalg.index 1 : index
+    %t = arith.addi %r, %j : index
+    %c = arith.index_cast %t : index to i32
+    linalg.yield %c : i32
+  }} -> tensor<1x8xi32>
+{reader}
+  return %s0, %s1 : tensor<4x8xf32>, tensor<4x8xf32>
+}}""")
+        fuse_elementwise_ops._fuse_index_producers(next(o for o in walk(m.operation) if o.name == "func.func"))
+        assert m.operation.verify()
+        left = [o for o in walk(m.operation) if o.name == "linalg.generic"]
+        assert len(left) == 2 and all(len(o.operands) == 2 for o in left), m
+
+
+CASES = [no_tile_holds_the_mask, every_buffer_is_cut_to_the_mask,
+         a_mask_read_from_a_row_of_indices_is_made_in_each_reader]
 
 
 def main():

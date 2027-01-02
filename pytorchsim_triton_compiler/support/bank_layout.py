@@ -165,6 +165,28 @@ def bank_cast(value, offset, shape, strides):
     return got
 
 
+def lanes_from(v, low, shape, lanes):
+    """The view of `shape` of `v` whose first column is `v`'s `low`-th, a whole number of lane rounds in: a bank view
+    or, where a view of a slot starts at a place known at run time, the slot's own from that start."""
+    from mlir.dialects import arith, memref
+    from mlir.ir import MemRefType, ShapedType, StridedLayoutAttr
+    dyn, so = ShapedType.get_dynamic_stride_or_offset(), strides_and_offset(v)
+    if so is None or so[1] != dyn:
+        strides, first = bank_layout(v)
+        return bank_cast(v, first + low // lanes * strides[0], shape, strides)
+    strides, past, o = list(so[0]), low // lanes * so[0][0], producer(v)
+    while o is not None and o.name == "memref.subview" and len(o.operands) == 1:
+        offsets, steps = int_array(o.attributes["static_offsets"]), strides_and_offset(o.operands[0])[0]
+        past += offsets[0] // lanes * steps[0] + sum(n * k for n, k in zip(offsets[1:], steps[1:]))
+        o = producer(o.operands[0])
+    if o is None or o.name != "memref.reinterpret_cast" or len(o.operands) != 2 or dyn in strides:
+        raise NotImplementedError("a part over the lanes of %s, whose start is not known" % v.type)
+    slot = MemRefType(o.operands[0].type)
+    ty = MemRefType.get(list(shape), slot.element_type, StridedLayoutAttr.get(dyn, strides), slot.memory_space)
+    at = arith.AddIOp(o.operands[1], const_index(past)).result
+    return memref.ReinterpretCastOp(ty, o.operands[0], [at], [], [], [dyn], list(shape), strides).result
+
+
 def _cast_beside(owner, value, ty):
     """The bank view of `value` as `ty` in the run of bank views of it right after `owner`, read
     from the IR, whichever kind made it (a view is the same view); None when that run holds none."""
@@ -289,17 +311,11 @@ def lanes_of_a_buffer(op):
 
 
 def lane_split(shape, one_lane, lanes):
-    """(trips over axis 0, machine lanes that carry data) for a tile of `shape`; a one-lane
-    (UNIFORM) tile walks all of axis 0 as trips in one lane."""
+    """(trips over axis 0, machine lanes that carry data) for a tile of `shape`, a last, partial lane round walked whole;
+    a one-lane (UNIFORM) tile walks all of axis 0 as trips in one lane."""
     if one_lane:
         return (shape[0] if shape else 1), 1
-    dim = shape[0]
-    if dim > lanes and dim % lanes:
-        raise ValueError(
-            f"tile dim0={dim} is neither <= {lanes} lanes nor a multiple "
-            f"of them, and a scalar fallback would read the banked scratchpad "
-            f"linearly")
-    return (dim // lanes if dim > lanes else 1), min(dim, lanes)
+    return lane_rounds(shape[0], lanes), min(shape[0], lanes)
 
 
 def lane_size(value):

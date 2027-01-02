@@ -18,7 +18,8 @@ from pytorchsim_triton_compiler.support.ir_utils import const_int, elem_bits, wa
 
 VLEN = 512
 LOADS, STORES = {"affine.vector_load"}, {"affine.vector_store"}
-PACK, UNPACK_LO, UNPACK_HI = ("pytorchsim_tpu.misc." + x for x in ("pack", "unpack_lo", "unpack_hi"))
+PACK, PACK_INTERLEAVED, UNPACK_LO, UNPACK_HI = (
+    "pytorchsim_tpu.misc." + x for x in ("pack", "pack_interleaved", "unpack_lo", "unpack_hi"))
 MACHINE = SimpleNamespace(vlen_bits=VLEN, cp={}, name="vlen512", isa=())
 ROW, HALVES = "memref<4x256xf32, 1>", "memref<4x256xbf16, 1>"      # a register: 16 f32 or 32 bf16
 
@@ -72,6 +73,9 @@ def _stores(module):
             vl = const_int(op.operands[2])
             halves = [("arith.truncf", e) for e in got[0][:vl] + got[1][:vl]]
             out = [_Word(halves[2 * k:2 * k + 2]) for k in range(vl)] + [None] * (n - vl)
+        elif op.name == PACK_INTERLEAVED:       # beside zeros, an f32 rounded and widened again
+            assert {str(e).strip() for e in got[1]} == {"dense<0>"}, op
+            out = [("arith.extf", ("arith.truncf", e)) for e in got[0]]
         elif op.name in (UNPACK_LO, UNPACK_HI):
             vl = const_int(op.operands[1])
             halves = [half for word in got[0][:vl] for half in word]
@@ -149,13 +153,26 @@ def a_pack_takes_its_value_twice():
 
 
 def an_unpack_takes_the_lower_half_of_a_register():
-    """Breaks if a length that is no power of two loses an element, or a rounded value read again is not its pack's."""
+    """Breaks if a length that is no power of two loses an element."""
     for n in (16, 12, 8):
-        m = _converted(f"""    %a = affine.vector_load %x[0, 0] : {ROW}, vector<{n}xf32>
-    %t = arith.truncf %a : vector<{n}xf32> to vector<{n}xbf16>
-    %w = arith.extf %t : vector<{n}xbf16> to vector<{n}xf32>
+        m = _converted(f"""    %a = affine.vector_load %h[0, 0] : {HALVES}, vector<{n}xbf16>
+    %w = arith.extf %a : vector<{n}xbf16> to vector<{n}xf32>
     affine.vector_store %w, %y[0, 0] : {ROW}, vector<{n}xf32>""")
         assert _lengths(m, UNPACK_LO) == [n] and not _left(m), m
+
+
+def a_value_rounded_and_read_as_f32_is_one_instruction():
+    """Breaks if an f32 converted to bf16 and back takes a pack and an unpack, or its bf16, stored too, no pack."""
+    for n in (16, 12, 8):
+        for stored in (False, True):
+            store = f"affine.vector_store %t, %g[0, 0] : {HALVES}, vector<{n}xbf16>" if stored else ""
+            m = _converted(f"""    %a = affine.vector_load %x[0, 0] : {ROW}, vector<{n}xf32>
+    %t = arith.truncf %a : vector<{n}xf32> to vector<{n}xbf16>
+    %w = arith.extf %t : vector<{n}xbf16> to vector<{n}xf32>
+    affine.vector_store %w, %y[0, 0] : {ROW}, vector<{n}xf32>
+    {store}""")
+            assert len(_named(m, PACK_INTERLEAVED)) == 1 and not _named(m, UNPACK_LO) and not _left(m), m
+            assert len(_named(m, PACK)) == stored, m
 
 
 def a_shuffle_that_moves_no_data_is_no_instruction():
@@ -214,6 +231,7 @@ def a_loop_of_conversions_is_unrolled_as_any_that_drives_a_unit():
 CASES = [a_conversion_asks_the_configuration_of_the_work_around_it,
          a_pack_takes_its_value_twice,
          an_unpack_takes_the_lower_half_of_a_register,
+         a_value_rounded_and_read_as_f32_is_one_instruction,
          a_shuffle_that_moves_no_data_is_no_instruction,
          what_the_unit_does_not_take_stays_the_core_s,
          a_loop_of_conversions_is_unrolled_as_any_that_drives_a_unit]

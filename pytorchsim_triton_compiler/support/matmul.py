@@ -1,6 +1,6 @@
 """matmul: what a pytorchsim.dot is whatever unit it runs on -- its ops, its m, n and k, the
-refusals any lowering of it makes, and KEPT_APART, which a lowering stamps on a loop beside a dot
-it left a loop."""
+refusals any lowering of it makes, KEPT_APART, which a lowering stamps on a loop beside a dot it
+left a loop, and CARRIED."""
 import sys
 
 from ..pipeline import toolchain
@@ -30,5 +30,9 @@ def get_mnk(op):
             mtB.shape[matmul_axis(op, 1, MATMUL_N)],
             mtA.shape[matmul_axis(op, 0, MATMUL_K)])
 
+
+CARRIED = "pytorchsim.carried"
+"""On a dot taken out of its loop over K, and on its reads of C: they take the sum of the iteration before. The v6e, for
+which it is a loop still, keeps the sum in its buffer then."""
 
 KEPT_APART = "pytorchsim.kept_apart"

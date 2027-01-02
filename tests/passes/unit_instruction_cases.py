@@ -76,6 +76,7 @@ def _exchange_units(words, _floats, _bytes, n):
 
 def _misc_unit(words, floats, bytes_, n):
     return [tpu.MiscLaneIdxOp(words.type, n), tpu.MiscPackOp(words.type, floats, floats, vl=n),
+            tpu.MiscPackInterleavedOp(words.type, floats, floats, vl=n),
             tpu.MiscUnpackLoOp(floats.type, words, n), tpu.MiscUnpackHiOp(floats.type, words, n),
             tpu.MiscUnpackB11Op(floats.type, bytes_), tpu.MiscMinimumOp(floats.type, floats, floats, n),
             tpu.MiscMaximumOp(floats.type, floats, floats, n)]

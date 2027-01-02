@@ -6,10 +6,10 @@ import math
 from collections import namedtuple
 
 from ...support.bank_layout import (
-    DISTRIBUTED_REDUCTION_OP, REDUCTION_ALONE, bank_strides, in_scratchpad, is_uniform, lane_split)
+    DISTRIBUTED_REDUCTION_OP, REDUCTION_ALONE, bank_strides, in_scratchpad, is_uniform, lane_split, lanes_from)
 from ...support.ir_utils import (
-    attr_is, build_vector_body, const_index, defined_outside, elem_bits, funcs, int_array, is_memref, is_view,
-    name_of, op_of, producer, walk)
+    attr_is, attrs_of, build_vector_body, const_index, const_int, defined_outside, elem_bits, funcs, int_array,
+    is_memref, is_view, name_of, op_of, producer, walk)
 from ...support.math_ops import is_elementwise
 from ...support.vector_loops import REDUCE_KIND, VECTOR_LOOP, build_shuffle, build_slice
 from .eliminate_unread_padding import _IDENTITY
@@ -49,6 +49,8 @@ def run(module, lanes, **_):
 
     with Location.unknown():
         _rewrite_lane_folds(module)
+        for op in walk(module.operation, "linalg.generic"):
+            _split_where_an_index_decides(op, lanes)
         seeded = _find_seeding_fills(module)
         for op in [o for o in walk(module.operation) if o.name in _TARGETS]:
             if _ABSORBED in op.attributes:
@@ -65,6 +67,116 @@ def run(module, lanes, **_):
     return module
 
 
+def _split_where_an_index_decides(op, lanes):
+    """An elementwise op whose body selects by comparing the index of an axis with constants, as a cat's does, one op over
+    each range between them, its selects gone: what a range does not take is not computed there. An axis on the lanes is
+    cut where every lane has as many elements before the constant."""
+    from mlir.dialects import memref
+    from mlir.ir import InsertionPoint, MemRefType
+    if _generic_reduced(op) or not all(is_memref(v) and in_scratchpad(v.type) for v in op.operands):
+        return
+    maps, _, size = _find_maps(op, list(op.operands))
+    on_lanes = None if is_uniform(op.operands[len(op.operands) - 1]) else maps[-1][0]
+    for dim in maps[-1]:
+        cuts = sorted({c for c in _compared_with(op, dim) if 0 < c < size[dim] and (dim != on_lanes or c % lanes == 0)})
+        if not cuts:
+            continue
+        for low, high in zip([0] + cuts, cuts + [size[dim]]):
+            with InsertionPoint(op):
+                part = op.clone()
+            with InsertionPoint(part):
+                for k, v in enumerate(op.operands):
+                    sizes = list(MemRefType(v.type).shape)
+                    at = maps[k].index(dim) if dim in maps[k] else None
+                    if at is not None and sizes[at] != 1:
+                        lows = [low if a == at else 0 for a in range(len(sizes))]
+                        sizes[at] = high - low
+                        if dim == on_lanes and low:
+                            part.operands[k] = lanes_from(v, low, sizes, lanes)
+                        else:
+                            part.operands[k] = memref.subview(v, lows, sizes, [1] * len(sizes))
+            _decide(part, dim, low, high)
+            _split_where_an_index_decides(part, lanes)
+        op.erase()
+        return
+
+
+def _index_of(v, dim):
+    """The constant `v`, a value of a linalg body, is past the op's index of `dim`; None where it is no such sum."""
+    o = producer(v)
+    if o is None:
+        return None
+    if o.name == "linalg.index":
+        return 0 if o.attributes["dim"].value == dim else None
+    if o.name in ("arith.index_cast", "arith.extsi", "arith.trunci"):
+        return _index_of(o.operands[0], dim)
+    if o.name == "arith.addi":
+        for a, b in (o.operands, reversed(list(o.operands))):
+            past, constant = _index_of(a, dim), const_int(b)
+            if past is not None and constant is not None:
+                return past + constant
+    return None
+
+
+#: By arith.cmpi's predicate, whether an index is on the side of the constant it asks for.
+_ASKS = {2: lambda i, c: i < c, 3: lambda i, c: i <= c, 4: lambda i, c: i > c, 5: lambda i, c: i >= c}
+
+
+def _comparisons(op, dim):
+    """(the comparison, the side it asks for, the constant) of each of `op`'s body that compares the index of `dim`."""
+    for inner in op.regions[0].blocks[0].operations:
+        o = inner.operation
+        if o.name == "arith.cmpi" and o.attributes["predicate"].value in _ASKS:
+            past, constant = _index_of(o.operands[0], dim), const_int(o.operands[1])
+            if past is not None and constant is not None:
+                yield o, _ASKS[o.attributes["predicate"].value], constant - past
+
+
+def _is_selected_by(v):
+    """Whether a select of a linalg body takes a side by `v`, alone or joined with other conditions."""
+    return any(u.owner.name == "arith.select" and u.operand_number == 0
+               or u.owner.name in ("arith.andi", "arith.ori") and _is_selected_by(u.owner.results[0]) for u in v.uses)
+
+
+def _compared_with(op, dim):
+    """The first index past each change of an answer of `op`'s comparisons of the index of `dim` that a select takes."""
+    for o, asks, constant in _comparisons(op, dim):
+        if not _is_selected_by(o.results[0]):
+            continue
+        yield constant if asks(constant, constant) != asks(constant - 1, constant) else constant + 1
+
+
+def _decide(op, dim, low, high):
+    """`op`, over the range of `dim` from `low` to `high`, without the comparisons it answers one way and the selects and
+    ands they decide, its index counted from `low`."""
+    from mlir.dialects import arith
+    from mlir.ir import BoolAttr, InsertionPoint, IntegerType
+    known = {o.results[0]: asks(low, constant) for o, asks, constant in list(_comparisons(op, dim))
+             if asks(low, constant) == asks(high - 1, constant)}
+    body = [i.operation for i in op.regions[0].blocks[0].operations]
+    for o in body:
+        if o.name == "linalg.index" and o.attributes["dim"].value == dim and low:
+            with InsertionPoint(op):
+                first = const_index(low)
+            with InsertionPoint.after(o):
+                past = arith.AddIOp(o.results[0], first)
+            o.results[0].replace_all_uses_except(past.result, past.operation)
+        elif o.name == "arith.select" and o.operands[0] in known:
+            o.results[0].replace_all_uses_with(o.operands[1 if known[o.operands[0]] else 2])
+        elif o.name in ("arith.andi", "arith.ori") and any(v in known for v in o.operands):
+            a, b = o.operands if o.operands[0] in known else reversed(list(o.operands))
+            if known[a] == (o.name == "arith.ori"):
+                known[o.results[0]] = known[a]
+            elif b in known:
+                known[o.results[0]] = known[b]
+            else:
+                o.results[0].replace_all_uses_with(b)
+    with InsertionPoint(op):
+        for v, answer in known.items():
+            if any(True for _ in v.uses):
+                v.replace_all_uses_with(arith.ConstantOp(IntegerType.get_signless(1), BoolAttr.get(answer)).result)
+
+
 def _rewrite_lane_folds(module):
     """A reduce whose input rides the lanes and whose result sits in one bank folds the lanes away: it
     is no nest but a DISTRIBUTED_REDUCTION_OP for the machine's lowering, which combines its result with the
@@ -73,7 +185,7 @@ def _rewrite_lane_folds(module):
     the lanes only when the machine folds it, so only the lane axis is reduced and the body is that
     combine alone; anything else broke that promise."""
     from mlir.ir import InsertionPoint, Operation, UnitAttr
-    for red in [o for o in walk(module.operation) if o.name == "linalg.reduce"]:
+    for red in walk(module.operation, "linalg.reduce"):
         if len(red.operands) != 2 or not all(is_memref(v) for v in red.operands):
             continue
         src, dst = red.operands
@@ -170,10 +282,7 @@ def _get_loop_plan(op, lanes, seeds):
         _verify_contract(not one_lane or is_uniform(v),
                         "every operand of a UNIFORM op is UNIFORM", op)
     lane_dim = None if one_lane else maps[-1][0]
-    try:
-        rows_per_lane, active_lanes = lane_split(shape, one_lane, lanes)
-    except ValueError as e:
-        raise NotVectorisable(f"{e}: {op}")
+    rows_per_lane, active_lanes = lane_split(shape, one_lane, lanes)
 
     nord = [a for a in range(len(shape)) if shape[a] != 1]
     bounds = [rows_per_lane if (a == 0 and not one_lane) else shape[a] for a in nord]
@@ -312,21 +421,22 @@ def _get_register_run(n, memrefs):
 
 
 def _contiguous_run(op, memrefs, maps, nord, bounds):
-    """How many of an elementwise nest's trailing loops walk ONE run of every operand's bank: every
-    operand maps the dims alike over one shape, the last steps 1, and each one before steps the
-    elements of the loops inside it -- one vector then covers them all, and legalize cuts it to
-    what an instruction issues. A body reading an index coalesces only what fits a register."""
+    """How many of an elementwise nest's trailing loops walk ONE run of every operand's bank: every operand
+    walks those loops, the last steps 1, and each one before steps the elements of the loops inside it -- one
+    vector then covers them all, and legalize cuts it to what an instruction issues. What an operand does over
+    the loops outside the run (a row every lane reads alike) is its own. A body reading an index coalesces only
+    what fits a register."""
+    if nord[-1] is None:
+        return 1
     from mlir.ir import MemRefType
-    shape = list(MemRefType(memrefs[-1].type).shape)
-    if nord[-1] is None or any(m != maps[-1] for m in maps) \
-            or any(list(MemRefType(v.type).shape) != shape for v in memrefs):
-        return 1
-    strides = [bank_strides(v) for v in memrefs]
-    if any(s[nord[-1]] != 1 for s in strides):
-        return 1
-    n = 1
-    while n < len(nord) and all(s[nord[-n - 1]] == math.prod(bounds[-n:]) for s in strides):
+    strides = [{d: st for d, st, size in zip(m, bank_strides(v), MemRefType(v.type).shape) if size != 1}
+               for v, m in zip(memrefs, maps)]
+    n = 0
+    while n < len(nord) and all(s.get(maps[-1][nord[-n - 1]]) == math.prod(bounds[len(bounds) - n:])
+                                for s in strides):
         n += 1
+    if n < 2:
+        return 1
     # a run is worth one vector only if it is longer than the innermost loop it replaces: loops
     # of one trip around it add no element, and merging them only rewrites the nest
     while n > 1 and bounds[-n] == 1:
@@ -496,18 +606,24 @@ def _n_ins(op):
 
 
 def _is_pure_combiner(op, n_in):
+    """Whether the body only combines an element with the accumulator, so that the halves of a vector combine by it too:
+    what it computes of the element alone, as whether it is a NaN, it computes of the accumulator as well."""
+    *ops, last = [o.operation for o in op.regions[0].blocks[0].operations]
     args = list(op.regions[0].blocks[0].arguments)
-    if [a.type for a in args[:n_in]] != [a.type for a in args[n_in:]]:
+    if last.name != "linalg.yield" or [a.type for a in args[:n_in]] != [a.type for a in args[n_in:]]:
         return False
-    tainted = set(args[n_in:])
-    for inner in op.regions[0].blocks[0].operations:
-        o = inner.operation
-        if o.name == "linalg.yield":
-            return True
-        if len(o.operands) and not any(v in tainted for v in o.operands):
-            return False
-        tainted.update(o.results)
-    return False
+    combined, same = set(args[n_in:]), dict(zip(args[:n_in], args[n_in:]))
+    for o in ops:
+        if any(v in combined for v in o.operands):
+            combined.update(o.results)
+        elif len(o.operands):
+            operands = [same.get(v, v) for v in o.operands]
+            twin = next((x for x in ops if x.name == o.name and list(x.operands) == operands
+                         and attrs_of(x) == attrs_of(o)), None)
+            if twin is None:
+                return False
+            same.update(zip(o.results, twin.results))
+    return True
 
 
 @contextlib.contextmanager
@@ -598,9 +714,13 @@ def _build_body(op, plan, nest):
     if plan.merged:
         _build_folded_reduce(op, plan, nest, outs, seeds)
         return
+    # An input every trip of the reduce reads alike is loaded once, before them.
+    kept = {plan.body.arguments[k]: nest.load(k) for k in range(plan.n_in)
+            if not red.along and any(True for _ in plan.body.arguments[k].uses)
+            and all(p is None or p < len(plan.bounds) for p in plan.index_of[k])}
 
     def build_body(accumulators):
-        made = vector_body(dict(zip([plan.body.arguments[k] for k in outs], accumulators)))
+        made = vector_body({**kept, **dict(zip([plan.body.arguments[k] for k in outs], accumulators))})
         for k in tiles:
             nest.store(made[k - plan.n_in], k)
         return [made[k - plan.n_in] for k in outs]

@@ -37,6 +37,12 @@ def PyTorchSimTpu_MiscPackOp : PyTorchSimTpu_Op<"misc.pack", [Pure]> {
   let results = (outs AnyVectorOfAnyRank:$words);
 }
 
+def PyTorchSimTpu_MiscPackInterleavedOp : PyTorchSimTpu_Op<"misc.pack_interleaved", [Pure]> {
+  let summary = "Word w from f32 w of `high`, its upper half, and of `low`, each rounded to bf16, to nearest even (vpack.i): with a `low` of zeros, `high` rounded in place.";
+  let arguments = (ins AnyVectorOfAnyRank:$high, AnyVectorOfAnyRank:$low, Optional<AnyTypeOf<[I32, I64]>>:$vl);
+  let results = (outs AnyVectorOfAnyRank:$words);
+}
+
 def PyTorchSimTpu_MiscUnpackLoOp : PyTorchSimTpu_Op<"misc.unpack_lo", [Pure]> {
   let summary = "The first `vl` bf16 of `words`' 2 * vl, widened to f32.";
   let arguments = (ins AnyVectorOfAnyRank:$words, AnyTypeOf<[I32, I64]>:$vl);

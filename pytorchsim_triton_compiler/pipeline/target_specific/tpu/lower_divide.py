@@ -10,7 +10,7 @@ import math
 from ....support.ir_utils import defined_outside, op_of, producer, walk
 from ....support.math_ops import MathUnlowered
 
-from .lower_math import is_f32_vector, push_and_pop
+from .lower_math import get_splat, is_f32_vector, push_and_pop
 
 MARKERS = ("arith.divf", "math.sqrt", "math.rsqrt")
 
@@ -20,16 +20,6 @@ FP_DIVIDE_KEY = "tpu_vpu_fp_divide"
 def on_the_eup(subtarget):
     """Whether the machine's vector unit has no float divide or square root (FP_DIVIDE_KEY 0; unsaid, it has both)."""
     return int(subtarget.cp.get(FP_DIVIDE_KEY, 1)) == 0
-
-
-def _splat(v):
-    """The value every element of `v`, a constant, holds, or None."""
-    from mlir.ir import DenseElementsAttr, FloatAttr
-    p = producer(v)
-    if p is None or p.name != "arith.constant":
-        return None
-    dense = DenseElementsAttr(p.attributes["value"])
-    return FloatAttr(dense.get_splat_value()).value if dense.is_splat else None
 
 
 def _constant(vt, x):
@@ -102,10 +92,10 @@ def _quotient(op, made):
     from mlir.dialects import arith
     from mlir.ir import InsertionPoint, VectorType
     a, b = op.operands
-    c = _splat(b)
+    c = get_splat(b)
     if c is None:
         inverse = _function_of("reciprocal", b, op, made)
-        if _splat(a) == 1.0:
+        if get_splat(a) == 1.0:
             return inverse
     with InsertionPoint(op):
         if c is not None:
@@ -118,7 +108,7 @@ def _fold_rsqrt(op):
     from mlir.dialects.math import RsqrtOp
     from mlir.ir import InsertionPoint
     root = producer(op.operands[1])
-    if root is None or root.name != "math.sqrt" or _splat(op.operands[0]) != 1.0:
+    if root is None or root.name != "math.sqrt" or get_splat(op.operands[0]) != 1.0:
         return op
     with InsertionPoint(op):
         inv = RsqrtOp(root.operands[0])

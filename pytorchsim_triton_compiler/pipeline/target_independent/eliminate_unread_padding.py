@@ -1,7 +1,7 @@
 """pytorchsim-eliminate-unread-padding: every scratchpad tile is trimmed, by its type, to the size its readers need,
 worked backwards from the stores, on tensors, so bufferize allocates the trimmed buffers; a mask that only trims past
-the new size folds to true. Then the bounds of a scratchpad argument's read whose padding no op reads go: it is then a
-view of the argument's slot."""
+the new size folds to true. Then the reduces that waited on it (fuse-elementwise-ops runs before) are fused, and the
+bounds of a scratchpad argument's read whose padding no op reads go: it is then a view of the argument's slot."""
 
 import logging
 import math
@@ -15,7 +15,7 @@ from ...support.liveness import cases_of, highest, interval, known_of, program_i
 from ...support.layout_convert import kind_of, logical_shape, perm_of, window_of
 from ...support.math_ops import EXTREMES
 from .fuse_elementwise_ops import (
-    CASTS, reduces_lane_dim, remove_unused_inputs, remove_unused_outputs)
+    CASTS, fuse_producers_into_reductions, reduces_lane_dim, remove_unused_inputs, remove_unused_outputs)
 from ...support.passes import pass_name
 from ...support.scratchpad_arguments import argument_slots, is_scratchpad_access, slot_of
 
@@ -62,6 +62,7 @@ def run(module, grid=(), **_opts):
             # A mask folded leaves an output that repeats the one it selected from.
             for g in walk(func.operation, "linalg.generic"):
                 remove_unused_outputs(g)
+            fuse_producers_into_reductions(module, func.operation, trimmed=True)
             if any(o.name == _TRANSFER and is_scratchpad_access(o) for o in walk(func.operation)):
                 _Live(func, grid, lanes, exact=True).drop_unread_bounds(argument_slots(module))
     return module

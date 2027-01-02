@@ -48,7 +48,8 @@ MISC_OP = "pytorchsim_tpu.misc."
 # model tells it apart by (None: none). The op MISC_OP + name.
 MISC_ENCODINGS = {"lane_idx": ("vcix.v.i", 0, None), "unpack_b11": ("vcix.v.iv", 2, UNPACK_B11_IMM),
                   "minimum": ("vcix.v.sv", 0, None), "maximum": ("vcix.v.sv", 1, None),
-                  "pack": ("vcix.v.sv", 2, None), "unpack_lo": ("vcix.v.iv", 2, 8), "unpack_hi": ("vcix.v.iv", 2, 9)}
+                  "pack": ("vcix.v.sv", 2, None), "pack_interleaved": ("vcix.v.sv", 3, None),
+                  "unpack_lo": ("vcix.v.iv", 2, 8), "unpack_hi": ("vcix.v.iv", 2, 9)}
 # The intrinsic to_vcix writes each of those forms by, which says that the instruction touches its registers alone: the
 # unit keeps nothing between two. By the VCIX dialect's ops they would keep their place among all units' instructions.
 STATELESS = {"vcix.v.i": "llvm.riscv.sf.vc.v.i", "vcix.v.iv": "llvm.riscv.sf.vc.v.iv",
