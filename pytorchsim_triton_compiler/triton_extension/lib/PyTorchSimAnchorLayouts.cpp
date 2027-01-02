@@ -1416,6 +1416,13 @@ Attribute rowsOnLanes(MLIRContext *ctx, ArrayRef<int64_t> shape, Attribute enc, 
   return LinearEncodingAttr::get(ctx, LinearLayout(std::move(bases), ll.getOutDims(), ll.isSurjective()));
 }
 
+// Whether a lane's second register holds what is a step along `axis` from its first in `t`, or it has no second one.
+bool stepsAlong(RankedTensorType t, int axis) {
+  LinearLayout ll = toLinearLayout(t);
+  auto registers = StringAttr::get(t.getContext(), "register");
+  return !ll.getInDimSizeLog2(registers) || ll.getBasis(registers, 0)[axis];
+}
+
 // A reduce the lanes fold (foldsAcrossLanes) keeps its axis on the lanes when every lane rides it (a longer axis is split by
 // splitLaneReduce first); any other takes the axis off them. Which dim the lanes take is the operand's to say, not the
 // reduce's: a dot's that reads it too (dotLaneDim), else its memory's (minorDim), whose slot says a lane's order too. Rows
@@ -1566,6 +1573,12 @@ void anchorReduce(ReduceOp red, unsigned lanes, unsigned groupBits,
   }
   if (!splitsKeptDimOffPowerOfTwo(red->getParentOfType<FuncOp>(), t, axis))
     enc = reduceAcrossRows(enc, t, axis, lanes, groupBits);
+  // Read as a dot made it or as a slot holds it, where a lane has rows of another dim than the axis one after the other
+  // there: a register of them is added to the next, and no lane gathers its rows by a stride.
+  if (SmallVector<int> rows = laneDims(t.cloneWithEncoding(enc)); rows.size() == 1 && rows[0] != axis)
+    for (Attribute held : {slotLayoutOf(red.getOperand(0)), product})
+      if (held && laneDims(t.cloneWithEncoding(held)) == rows && !stepsAlong(t.cloneWithEncoding(held), axis))
+        enc = held;
   // ROWS ON THE LANES ONE PER LANE, the reduce off them: held as runs instead when an address
   // reads them in runs (rowsPerLane). The reduce is the same in either -- each lane folds the
   // rows it holds.

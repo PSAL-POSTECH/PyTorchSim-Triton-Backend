@@ -124,9 +124,9 @@ def a_poison_byte_fills_every_byte_of_every_element_whatever_its_type():
 
 
 def the_poisoned_size_covers_every_slot_at_its_alignment():
-    """Four slots of 4 elements, each rounded to the register boundary .spad aligns them at."""
+    """Four slots of 4 elements, each as far as where the next one starts."""
     reach = _check("0xff", 0xFF)
-    assert reach == 4 * (T.vlen_bits // 8), reach
+    assert reach == 4 * T.slot_align, reach
 
 
 def the_size_takes_the_bank_top_anchors_linkage_whatever_global_comes_first():

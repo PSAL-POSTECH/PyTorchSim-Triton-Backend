@@ -182,15 +182,19 @@ def an_llvm_array_is_read_by_its_dims():
 
 def a_scratchpad_global_reserves_exactly_its_need():
     """reserve_scratchpad_storage sizes each lane's share at need_per_lane: one and three elements stay
-    one and three (they were rounded up to MIN_VEC = 2 while a vector<2> could be stored there)."""
+    one and three (they were rounded up to MIN_VEC = 2 while a vector<2> could be stored there), each from
+    a multiple of the bytes it is told."""
     with _ctx(), ir.Location.unknown():
         m = ir.Module.parse(
             "llvm.mlir.global internal @a_spad_128lane() {addr_space = 1 : i32} : "
             "!llvm.array<128 x array<1 x f32>>\n"
             "llvm.mlir.global internal @b_spad_128lane() {addr_space = 1 : i32} : "
             "!llvm.array<128 x array<3 x i32>>\n")
-        got = reserve_scratchpad.reserve_scratchpad_storage(m, 128, 256)
+        got = reserve_scratchpad.reserve_scratchpad_storage(m, 128, 64)
         assert [(n, c) for n, c, _ in got] == [("a_spad_128lane", 1), ("b_spad_128lane", 3)], got
+        starts = [ir.IntegerAttr(o.attributes["alignment"]).value for o in m.body.operations
+                  if "alignment" in o.attributes]
+        assert starts == [64, 64], starts
 
 
 # ir_utils.enum_of / attr_is: enum attributes -------------------------------------------------------

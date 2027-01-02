@@ -23,6 +23,7 @@ from .fuse_elementwise_ops import fuse_mask_into_dot
 from .materialize_layouts import divisor
 
 NAME = pass_name(__name__)
+RESHAPES = ("memref.collapse_shape", "memref.expand_shape")
 
 # The word a matrix unit takes the elements of a lane by.
 WORD_BITS = 32
@@ -113,7 +114,7 @@ def _lower(func, layouts, known):
     for a, reads_view in zip(loads, views):
         if reads_view:
             for s in stores:
-                s.tile = a.view if s.tile == a.tile else s.tile
+                s.tile, s.buffer = (a.view if v == a.tile else v for v in (s.tile, s.buffer))
             if a.region()[1]:
                 _mask_the_readers(a)
             reshapes = _reshapes_of(a, a.tile, a.view.type) if a.view.type != a.tile.type else []
@@ -195,14 +196,15 @@ class _PaddedLoad:
 
 
 def _place_between_zeros(op, layout, known):
-    """The _PaddedLoad of load `op`, when its innermost rows are consecutive ones of the slot, their place known but for
-    the row a program starts at, with zeros outside its bounds, and only dots of its block read it, as their inputs;
-    else None."""
+    """The _PaddedLoad of load `op`, when its innermost rows are ones of the slot an even step apart, their place known
+    but for the row a program starts at, with zeros outside its bounds, and only dots of its block read it, as their
+    inputs; else None, and where it has no zeros and its rows come in runs of whole registers."""
     from mlir.ir import IntegerAttr
+    from ..target_specific import target
     tx, tile = op.opview, op.operands[2]
     shape, steps = list(tile.type.shape), list(int_array(tx.dram_strides))
     columns, lanes, pitch = layout.columns, layout.lanes, layout.padded_rows
-    if not is_load(op) or tx.subview is not None or tx.bounded_dims is None or tx.dyn_pad is not None or \
+    if not is_load(op) or tx.subview is not None or tx.dyn_pad is not None or \
             tx.pad is not None and IntegerAttr(tx.pad).value != 0 or not layout.in_memory_order or \
             not _is_alloc(tile) or not _is_read_by_dots_alone(op, tile):
         return None
@@ -210,7 +212,7 @@ def _place_between_zeros(op, layout, known):
     starts = [v - constant for v in values_of(op.operands[1], known) or ()] if terms else [0]
     left = layout.rows * columns - constant
     bounds = dict.fromkeys(range(1, len(shape)), None)
-    for k, axis in enumerate(int_array(tx.bounded_dims)):
+    for k, axis in enumerate(int_array(tx.bounded_dims) if tx.bounded_dims is not None else ()):
         low, high = (const_int(b) for b in tx.bounds[2 * k:2 * k + 2])
         if axis == 0 or None in (low, high) or steps[axis] < 0:
             return None
@@ -218,8 +220,7 @@ def _place_between_zeros(op, layout, known):
         if low >= bounds[axis][1]:
             return None
     bounds = {a: b or (0, shape[a]) for a, b in bounds.items()}
-    if not starts or min(starts) < 0 or any(divisor(t) % columns for t in terms) or \
-            all(b == (0, shape[a]) for a, b in bounds.items()):
+    if not starts or min(starts) < 0 or any(divisor(t) % columns for t in terms):
         return None
     strides, run = [], 1
     for n, step in zip(shape[:0:-1], steps[:0:-1]):
@@ -227,10 +228,16 @@ def _place_between_zeros(op, layout, known):
             return None
         strides.insert(0, run if n == 1 else step // columns if step % columns == 0 else step // lanes * pitch)
         run = strides[0] * n
+    at, run = len(strides), 1
+    while at and (shape[at] == 1 or strides[at - 1] == run):
+        run, at = run * shape[at], at - 1
+    if all(b == (0, shape[a]) for a, b in bounds.items()) and (
+            not at or run % (target().dot_rows(tile.type.element_type) or lanes) == 0):
+        return None
     first = constant + sum(low * steps[a] for a, (low, _) in bounds.items())
     lane, row = layout.position(first) if first >= 0 else (-1, 0)
     innermost = next((s for n, s in zip(shape[:0:-1], strides[::-1]) if n > 1), 1)
-    if lane or innermost != 1 or shape[0] > 1 and (
+    if lane or innermost < 1 or shape[0] > 1 and (
             steps[0] != 1 or first % columns + shape[0] > -(-columns // lanes) * lanes):
         return None
     lane_round, row = divmod(row, pitch)
@@ -246,7 +253,7 @@ def _is_read_by_dots_alone(op, tile):
     """Whether nothing but dots of load `op`'s block, as their inputs and through reshapes alone, reads its `tile`."""
     def are_reshapes(v):
         views = [o for o in (op_of(u.owner) for u in v.uses) if is_view(o)]
-        return all(o.name in ("memref.expand_shape", "memref.collapse_shape") and are_reshapes(o.results[0])
+        return all(o.name in RESHAPES and are_reshapes(o.results[0])
                    for o in views)
     shape, uses = tile.type.shape, [u for u in _through_views(tile) if op_of(u.owner) != op]
     return bool(uses) and are_reshapes(tile) and all(
@@ -478,7 +485,8 @@ def _erase_makers(tiles):
 
 
 class _Access:
-    """One access of a slot: its tile (a memref), the region of it that moves, and `view`, the slot seen as the tile."""
+    """One access of a slot: its tile (a memref), the region of it that moves, and `view`, the slot seen as the tile.
+    `buffer` is the tile, or what the tile a store alone reads is a reshape of."""
 
     def __init__(self, op, layouts, known):
         self.op, self.load, self.known = op, is_load(op), known
@@ -511,6 +519,8 @@ class _Access:
         self.start, self.column = self._start()
         self._stop_at_the_last_round()
         self._stop_at_the_last_row()
+        reshaped = not self.load and name_of(producer(self.tile)) in RESHAPES and len(list(self.tile.uses)) == 1
+        self.buffer = producer(self.tile).operands[0] if reshaped else self.tile
         self._view = None
 
     def refuse(self, why):
@@ -1089,6 +1099,12 @@ class _Access:
         if self._view is None:
             self._view = self._build_view()
         return self._view
+
+    @property
+    def buffer_type(self):
+        """The type of the slot seen as `buffer`; None where the axes the reshape splits are not one run of it."""
+        return self.view.type if self.buffer == self.tile else \
+            _reshaped_type(producer(self.tile), self.view.type, back=True)
 
     def _build_view(self):
         from mlir.ir import InsertionPoint, MemRefType
@@ -1874,13 +1890,16 @@ def _find_writer(a, accesses, at):
 
 
 def _direct_writer(a, accesses, at):
-    """The one op that makes the tile store `a` takes, when it may write the slot itself: it writes all of the tile and
-    only `a` reads it, in one block, and those rows of the slot are not accessed from there to `a`; for a store of a part of the tile,
-    a fused dot, whose body can keep the rest of the slot, all of the tile in the slot's bounds; else None."""
-    if not _is_alloc(a.tile) or a.region()[2] or a.boxes:
+    """The one op that makes the tile store `a` takes, or the buffer that tile is a reshape of, when it may write the
+    slot itself: it writes all of the tile and only `a` reads it, in one block, and those rows of the slot are not
+    accessed from there to `a`; for a store of a part of the tile, a fused dot, whose body can keep the rest of the slot,
+    all of the tile in the slot's bounds; else None."""
+    if not _is_alloc(a.buffer) or a.region()[2] or a.boxes:
         return None
     a.keeps_a_part = bool(a.bounds) and not a.fills_its_padding()
-    users = [u for u in a.tile.uses if op_of(u.owner) != a.op]
+    if a.buffer != a.tile and (a.keeps_a_part or a.buffer_type is None):
+        return None
+    users = [u for u in a.buffer.uses if op_of(u.owner) not in (a.op, producer(a.tile))]
     if len(users) != 1:
         return None
     writer, slot = op_of(users[0].owner), users[0].operand_number
@@ -1928,12 +1947,7 @@ def _converting_writer(a, accesses, at):
     box, masked, empty = a.region()
     if a.boxes or masked or empty or a.leaves_lanes or any(lo for lo, _ in box.values()):
         return None
-    buffer, last = a.tile, a.op
-    if name_of(producer(buffer)) in ("memref.collapse_shape", "memref.expand_shape"):
-        last = producer(buffer)
-        buffer = last.operands[0]
-        if [op_of(u.owner) for u in a.tile.uses] != [a.op]:
-            return None
+    buffer, last = a.buffer, a.op if a.buffer == a.tile else producer(a.tile)
     axes = _axes_without_units(list(a.tile.type.shape), list(buffer.type.shape))
     writers = [op_of(u.owner) for u in buffer.uses if op_of(u.owner) != last]
     if not _is_alloc(buffer) or axes is None or len(writers) != 1:
@@ -2000,7 +2014,7 @@ def _writes_unread(op, k, a):
     if op.name == FUSED_DOT_OP:
         return 3 <= k < 3 + operand_segments(op)[3] and _is_indexed_as_the_product(op, k) and _is_run_of_words(a)
     if op.name == ConvertLayoutOp.OPERATION_NAME:
-        return k == 1 and a.view.type == a.tile.type and not any(
+        return k == 1 and a.buffer_type == a.buffer.type and not any(
             n in op.attributes for n in ("into_window", "static_offsets"))
     if not op.name.startswith("linalg.") or "operandSegmentSizes" not in op.attributes:
         return False
@@ -2182,15 +2196,19 @@ def _is_indexed_as_the_product(op, k):
 
 
 def _is_run_of_words(a):
-    """Whether each lane round of the tile of `a` is one run of the lane's words in the slot, from a whole word on."""
+    """Whether each lane round of the tile of `a`, or of the buffer it is a reshape of, is one run of the lane's words in
+    the slot, from a whole word on."""
     from mlir.ir import MemRefType
-    if len(a.shape) != 2:
+    strides, shape = a.strides, a.shape
+    if a.buffer != a.tile:
+        strides, shape = MemRefType(a.buffer_type).get_strides_and_offset()[0], list(a.buffer.type.shape)
+    if len(shape) != 2:
         return False
     first, word = values_of(a.op.operands[1], a.known), WORD_BITS // MemRefType(a.tile.type).element_type.width
     if first is None and _known_divisor(a.first, a.known) % (a.layout.columns * word):
         return False
-    return a.strides[1] == 1 and not any(
-        n % word for n in (a.strides[0], a.shape[1], *(a.layout.position(a.layout.element(e))[1] for e in first or ())))
+    return strides[1] == 1 and not any(
+        n % word for n in (strides[0], shape[1], *(a.layout.position(a.layout.element(e))[1] for e in first or ())))
 
 
 def _known_divisor(v, known):
@@ -2261,16 +2279,17 @@ def _reshapes_of(a, v, ty):
     return out
 
 
-def _reshaped_type(o, ty):
-    """The type of the result of `o`, an expand_shape or collapse_shape, when its source is of the strided type `ty`;
-    None for any other op and where the axes `o` collapses are not one run of `ty`."""
+def _reshaped_type(o, ty, back=False):
+    """The type of the result of `o`, an expand_shape or collapse_shape, when its source is of the strided type `ty`,
+    or, `back`, that of its source when its result is; None for any other op and where the axes collapsed are not one
+    run of `ty`."""
     from mlir.ir import MemRefType, StridedLayoutAttr
-    if o.name not in ("memref.expand_shape", "memref.collapse_shape"):
+    if o.name not in RESHAPES:
         return None
-    source, result = MemRefType(ty), MemRefType(o.results[0].type)
+    source, result = MemRefType(ty), MemRefType((o.operands if back else o.results)[0].type)
     (steps, offset), strides = source.get_strides_and_offset(), []
     for k, group in enumerate(reassoc_groups(o)):
-        if o.name == "memref.expand_shape":
+        if (o.name == "memref.expand_shape") != back:
             run, inner = steps[k], []
             for a in reversed(group):
                 inner.insert(0, run)
@@ -2301,7 +2320,7 @@ def _in_place(op, k, store, load):
     maps, iters = indexing_maps(op), iterator_types(op)
     if maps is None or iters is None or any(t != parallel_iterator() for t in iters):
         return False
-    out = next(i for i, v in enumerate(op.operands) if v == store.tile)
+    out = next(i for i, v in enumerate(op.operands) if v == store.buffer)
     return op.operands[k] == load.tile and maps[k] == maps[out] and _is_same_place(load, store)
 
 
@@ -2321,9 +2340,14 @@ def _drop_buffer(buffer, instead):
 
 
 def _write_the_slot(a, stores):
-    """The writer of store `a`'s tile writes the slot: its view stands where the writer does, and the bounds of a part of
-    the tile become a mask in its body, which it may have to write other `stores` of."""
+    """The writer of store `a`'s buffer writes the slot: its view stands where the writer does, and the bounds of a part
+    of the tile become a mask in its body, which it may have to write other `stores` of."""
+    from mlir.ir import InsertionPoint, MemRefType
     view, writer = a.view, a.writer
+    if a.buffer != a.tile:
+        ty = MemRefType(a.buffer_type)
+        with InsertionPoint(a.op):
+            view = a.build_cast(a.offset, list(ty.shape), ty.get_strides_and_offset()[0])
     made = producer(view)
     if made != producer(a.op.operands[0]):
         _move_before(made, writer)
@@ -2335,7 +2359,10 @@ def _write_the_slot(a, stores):
         fused = fuse_mask_into_dot(writer, k, view, a.bounds)
         for s in shared:
             s.writer = fused
-    _drop_buffer(a.tile, view)
+    if a.buffer == a.tile:
+        _drop_buffer(a.tile, view)
+    else:
+        writer.operands[list(writer.operands).index(a.buffer)] = view
 
 
 def _move_before(op, where):

@@ -99,11 +99,11 @@ def _mint_the_bank_top_anchor(top):
                     RankedTensorType.get([4], i32), IntegerAttr.get(i32, 0))})
 
 
-def reserve_scratchpad_storage(module, vectorlane, vlen_bits, poison=0, slots=None):
+def reserve_scratchpad_storage(module, vectorlane, align, poison=0, slots=None):
     """Every scratchpad global as a dso_local DEFINITION of ONE lane's share in `.spad` (llc reaches
-    it PC-relatively), starting on a vector-register boundary (a whole-register load never straddles
-    two), plus the bank-top anchor; every slot `poison` in each byte when it is not 0. Those `slots` names
-    ({symbol: elements a lane}), the arguments', go to ARGUMENT_SECTION, unpoisoned: the driver fills them."""
+    it PC-relatively), starting at a multiple of `align` bytes, plus the bank-top anchor; every slot `poison` in
+    each byte when it is not 0. Those `slots` names ({symbol: elements a lane}), the arguments', go to
+    ARGUMENT_SECTION, unpoisoned: the driver fills them."""
     from mlir.dialects.llvm import ArrayType
     from mlir.ir import Attribute, IntegerAttr, IntegerType, StringAttr, TypeAttr, UnitAttr
     from ....support.bank_layout import SPAD_SPACE, need_per_lane
@@ -122,12 +122,12 @@ def reserve_scratchpad_storage(module, vectorlane, vlen_bits, poison=0, slots=No
         op.attributes["value"] = value
         op.attributes["section"] = StringAttr.get(ARGUMENT_SECTION if name in slots else SCRATCHPAD_SECTION)
         op.attributes["dso_local"] = UnitAttr.get()
-        op.attributes["alignment"] = IntegerAttr.get(IntegerType.get_signless(64), vlen_bits // 8)
+        op.attributes["alignment"] = IntegerAttr.get(IntegerType.get_signless(64), align)
         reserved.append((name, count, elem))
     if reserved:
         anchor = _mint_the_bank_top_anchor(top)
         if poison:
-            _mint_the_poisoned_size(top, [r for r in reserved if r[0] not in slots], vlen_bits // 8, anchor, poison)
+            _mint_the_poisoned_size(top, [r for r in reserved if r[0] not in slots], align, anchor, poison)
     return reserved
 
 
@@ -190,7 +190,7 @@ def run(module, *, vectorlane, subtarget, timing=False, log=None, slots=None, sh
     """Reserve `module`'s scratchpad and return the reservations (`log` gets them). SCRATCHPAD_POISON_ENV is read here
     alone, and never for the timed binary (timing=True), whose data no one reads."""
     share_slots(module, shared)
-    reserved = reserve_scratchpad_storage(module, vectorlane, subtarget.vlen_bits,
+    reserved = reserve_scratchpad_storage(module, vectorlane, subtarget.slot_align,
                                     0 if timing else scratchpad_poison(), slots)
     place_kernel_code(module)
     if log is not None:

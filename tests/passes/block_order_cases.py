@@ -93,6 +93,20 @@ def waits_go_side_by_side_only_where_the_registers_hold_what_stands_before_them(
     assert held <= REGISTERS, f"{held} registers held of {REGISTERS}"
 
 
+def what_the_registers_do_not_hold_takes_the_scratchpads_ports():
+    """Breaks if an order's cycles leave out the ports that storing a value and reading it back take beside the block's own loads
+    and stores: of two orders the one the registers do not hold was then taken, though the loads leave no port for what it moves."""
+    half, ops, chains = {"regs": GROUP // 2, "mops": GROUP // 2, "lat": 9}, [], 16
+    for _ in range(chains):
+        at = len(ops)
+        ops += [dict(half, **_load()) for _ in range(SLOTS["load"])]
+        ops += [dict(half, reads=[at, at + 1, at + 2]), dict(_store(at + 3), mops=GROUP // 2)]
+    for value in range(SLOTS["load"], 5 * chains // 2, 5):      # half of them are read once more, behind every chain
+        ops += [dict(half, reads=[value]), dict(_store(len(ops)), mops=GROUP // 2)]
+    _, held = _ordered(_model(ops))
+    assert held <= REGISTERS, f"{held} registers held of {REGISTERS}"
+
+
 def a_branch_that_yields_a_scalar_keeps_its_place():
     """Breaks if such a branch, which makes no register value, counts as an address does, made wherever it is needed: what frees
     registers and reads its value then took it along ahead of its place, it was ordered twice, and the block for ever."""
@@ -119,6 +133,7 @@ def a_long_chain_is_ordered_in_seconds():
 CASES = [an_op_goes_early_though_the_registers_do_not_hold_its_value,
          a_value_the_core_would_store_is_made_at_its_reader,
          waits_go_side_by_side_only_where_the_registers_hold_what_stands_before_them,
+         what_the_registers_do_not_hold_takes_the_scratchpads_ports,
          a_branch_that_yields_a_scalar_keeps_its_place,
          a_long_chain_is_ordered_in_seconds]
 

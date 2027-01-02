@@ -70,15 +70,24 @@ def run(module, lanes, **_):
 def _split_where_an_index_decides(op, lanes):
     """An elementwise op whose body selects by comparing the index of an axis with constants, as a cat's does, one op over
     each range between them, its selects gone: what a range does not take is not computed there. An axis on the lanes is
-    cut where every lane has as many elements before the constant."""
+    cut where every lane has as many elements before the constant, and one a register holds elements of side by side at
+    the ends of the register the constant is inside of: its select is one within a register, which holds as many elements
+    as of the widest value of the loop, the index that is compared among them (32 bits at most, narrow_index_vectors)."""
     from mlir.dialects import memref
     from mlir.ir import InsertionPoint, MemRefType
+    from ...contract import machine
     if _generic_reduced(op) or not all(is_memref(v) and in_scratchpad(v.type) for v in op.operands):
         return
     maps, _, size = _find_maps(op, list(op.operands))
     on_lanes = None if is_uniform(op.operands[len(op.operands) - 1]) else maps[-1][0]
+    widest = max(elem_bits(MemRefType(v.type).element_type) for v in op.operands)
+    beside = {d for d, step in zip(maps[-1], bank_strides(op.operands[len(op.operands) - 1])) if step == 1} - {on_lanes}
     for dim in maps[-1]:
-        cuts = sorted({c for c in _compared_with(op, dim) if 0 < c < size[dim] and (dim != on_lanes or c % lanes == 0)})
+        index = max((min(elem_bits(o.operands[0].type), 32) for o, *_ in _comparisons(op, dim)), default=0)
+        held = machine.VLEN_BITS // max(widest, index)
+        ends = [end for c in _compared_with(op, dim) if 0 < c < size[dim]
+                for end in ((c // held * held, -(-c // held) * held) if dim in beside else (c,))]
+        cuts = sorted({c for c in ends if 0 < c < size[dim] and (dim != on_lanes or c % lanes == 0)})
         if not cuts:
             continue
         for low, high in zip([0] + cuts, cuts + [size[dim]]):
