@@ -9,11 +9,26 @@ SUBLANES = 8
 
 
 class ScratchpadLayout(NamedTuple):
-    """A dense tensor in the scratchpad, by its shape alone: its last dimension, `columns` long, over the `lanes`,
-    one lane round after another; a lane holds each round's `rows` (every other dimension, in memory order) in turn."""
+    """A dense tensor in the scratchpad, by its shape alone: one dimension, `columns` long and `step` elements a step in
+    memory, over the `lanes`, one lane round after another; a lane holds each round's `rows` (every other dimension) in
+    turn, in memory order but for one dimension, `inner_rows` long and `inner_step` rows a step, whose rows lie
+    together: 0 rows for every one in memory order."""
     rows: int
     columns: int
     lanes: int
+    step: int = 1
+    inner_rows: int = 0
+    inner_step: int = 1
+
+    @property
+    def in_memory_order(self):
+        """Whether the slot orders the elements as memory does."""
+        return self.step == 1 and self.inner_step == 1
+
+    @property
+    def run_rows(self):
+        """The rows that lie together in memory order's steps of `inner_step`."""
+        return self.inner_rows or self.rows
 
     @property
     def lane_rounds(self):
@@ -25,9 +40,106 @@ class ScratchpadLayout(NamedTuple):
         contiguous."""
         return self.rows if self.rows == 1 else _whole_sublanes(self.rows)
 
-    def position(self, element):
-        """(lane, lane row) of `element`, the tensor's element numbered in memory order."""
-        row, column = divmod(element, self.columns)
+    def element(self, k):
+        """The tensor's element `k`, numbered in memory order, in the order of the slot: a row of `columns` after
+        another."""
+        outer, k = divmod(k, self.columns * self.step)
+        column, inner = divmod(k, self.step)
+        return self.row(outer * self.step + inner) * self.columns + column
+
+    def row(self, r):
+        """The place among a lane round's rows of the `r`-th in memory order."""
+        outer, r = divmod(r, self.run_rows * self.inner_step)
+        row, inner = divmod(r, self.inner_step)
+        return (outer * self.inner_step + inner) * self.run_rows + row
+
+    def is_in_a_dimension(self, step, n, first=0):
+        """Whether `n` elements from `first`, `step` apart in memory, are as evenly apart in the order of the slot: a
+        run past the end of a dimension is not."""
+        return self.in_memory_order or step >= 0 and \
+            self.element(first + step * (n - 1)) - self.element(first) == self.element(step) * (n - 1)
+
+    def at_dimensions(self, n, step):
+        """`n` elements, `step` apart in memory, as [(size, step)] innermost first, cut where they leave a dimension of
+        the slot, if they go through whole ones of a power of two steps: a tensor walked flat, its rows that lie
+        together, the others, then its lanes."""
+        together = (self.inner_step, self.inner_step * self.run_rows) if self.inner_step != 1 else ()
+        apart = {r // self.step * self.columns * self.step + r % self.step for r in together}
+        for run in sorted({*apart, self.step, self.step * self.columns}) if not self.in_memory_order else ():
+            if 0 < step < run < n * step and n * step % run == 0 and math.log2(run / step).is_integer():
+                return [(run // step, step), *self.at_dimensions(n * step // run, run)]
+        return [(n, step)]
+
+    def has_row_of(self, k):
+        """Whether the row of element `k`, in memory order, is one the slot has, padding included; a tensor of one row
+        has its lane rounds alone."""
+        return self.rows == 1 or self.element(k) // self.columns < self.padded_rows
+
+    def runs_over_rows(self, step, n):
+        """Whether `n` steps of whole lane rounds go on from one row of the slot into the next, and end with a row."""
+        return self.step == 1 and 0 < step < self.columns and step % self.lanes == 0 == self.columns % step and \
+            step * n > self.columns and step * n % self.columns == 0
+
+    def run_of(self, axes, first, known=0):
+        """The run of elements that the tile of a load is a part of, where the axes that walk the lanes do not step one
+        after another from an element to the next, up to whole lane rounds: some elements between are not the tile's, or
+        an axis ends inside a round. `axes` [(elements a step, size)] of two or more elements, the least step first;
+        the tile starts at element `first` past a multiple of `known`, 0 for none. (The run's first element past that
+        multiple; its length, whole rows or whole lane rounds of one; [(size, the tile's first place)] of each axis, the
+        least step first, after that of the elements between where the least step is not 1.) None for any other tile,
+        and for one whose run the slot does not have as such."""
+        held, width, turned = min(self.lanes, self.columns), 1, True
+        for step, n in axes:
+            if step < 1:
+                return None
+            if step % held:
+                turned = turned and step == width and not (step < held < step * n and step * n % held)
+                width *= n
+        if not axes or not self.in_memory_order or turned and (width <= held or width % held == 0):
+            return None
+        return self._digits_of(axes, first, known)
+
+    def _digits_of(self, axes, first, known):
+        """run_of for any tile whose axes are each a multiple of the one before."""
+        if first < 0:
+            return None
+        walked = [*([(1, 1)] if axes[0][0] != 1 else []), *axes]
+        if any(above % step for (step, _), (above, _) in zip(walked, walked[1:])):
+            return None
+        sizes = [*(above // step for (step, _), (above, _) in zip(walked, walked[1:])), walked[-1][1]]
+        run = walked[-1][0] * sizes[-1]
+        digits = [(size, first % run // step % size) for (step, _), size in zip(walked, sizes)]
+        if any(size < at + n for (_, n), (size, at) in zip(walked, digits)) or known % run or \
+                run % self.columns and (run % self.lanes or self.columns % run) or \
+                first // run * run + run > self.padded_rows * self.columns:
+            return None
+        return first // run * run, run, digits
+
+    def whole_run_of(self, axes, first, known=0):
+        """run_of for a tile that runs past a row whose elements the slot does not follow with the next row's: it has
+        another dimension than the last over the lanes, or rows shorter than them, as 4096 of 6 read in one flat loop.
+        The run is the whole tensor in memory order, one digit for a tile of one axis that steps an element and starts
+        a lane round. None for a tile of one axis that the compiler moves row by row, of no more rows than lanes."""
+        size, axes = self.rows * self.columns, [(step, n) for step, n in axes if n != 1]
+        if not axes or axes[0][0] < 1 or first < 0 or self.rows == 1 or size % self.lanes or self.inner_step != 1:
+            return None
+        flat = len(axes) == 1 and axes[0][0] == 1
+        if self.in_memory_order:
+            if self.columns >= self.lanes or axes[0][0] != 1 or axes[0][1] <= self.columns or \
+                    flat and not known and axes[0][1] <= self.columns * self.lanes:
+                return None
+        elif self.step != self.rows or self.columns % min(self.lanes, self.columns) or all(
+                self.is_in_a_dimension(st, m) for step, n in axes for m, st in self.at_dimensions(n, step)):
+            return None
+        if flat:
+            return None if first % self.lanes or known % self.lanes or first + axes[0][1] > size or \
+                known and (size % known or axes[0][1] > known) else (0, size, [(size, first)])
+        found = ScratchpadLayout(1, size, self.lanes)._digits_of(axes, first, known)
+        return found if found and found[1] == size else None
+
+    def position(self, k):
+        """(lane, lane row) of the element the slot orders `k`-th (element)."""
+        row, column = divmod(k, self.columns)
         return column % self.lanes, column // self.lanes * self.padded_rows + row
 
     def strides(self, shape, steps, ends, start, multiple=0, last_column=None):
@@ -69,14 +181,12 @@ class ScratchpadLayout(NamedTuple):
         column = column if last_column is None else min(column, last_column)
         return out if (in_one_run or column < columns) and row < self.rows_per_lane else None
 
-    def holds(self, shape, strides, start, multiple=0, farthest=0):
+    def holds(self, shape, strides, start, multiple=0):
         """Whether the whole of a tile whose axes lie `strides` apart in a lane, from element `start` on (None: any
-        multiple of `multiple` up to `farthest`), lies in the slot, the padding and the last round's idle lanes
-        included."""
+        multiple of `multiple` in a row), lies in the slot, the padding and the last round's idle lanes included."""
         first = self.columns - math.gcd(multiple, self.columns) if start is None else start
-        last = farthest // self.columns if start is None else 0
         rows = [-(-shape[0] // self.lanes), *shape[1:]]
-        return self.position(first)[1] + last + sum((n - 1) * s for n, s in zip(rows, strides)) < self.rows_per_lane
+        return self.position(first)[1] + sum((n - 1) * s for n, s in zip(rows, strides)) < self.rows_per_lane
 
     def is_cut_short(self, n, column):
         """Whether the lanes a run of `n` elements from `column` on leaves idle in its last lane round hold elements of

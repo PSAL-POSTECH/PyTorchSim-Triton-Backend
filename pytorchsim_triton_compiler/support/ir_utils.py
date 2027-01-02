@@ -1,5 +1,8 @@
 """Small helpers shared across the MLIR passes."""
 
+import functools
+import math
+
 import mlir.ir as ir
 from mlir.dialects import affine, arith, linalg, memref, vector
 from mlir.ir import (
@@ -19,9 +22,10 @@ def walk_ops(block):
                 yield from walk_ops(b)
 
 
-def walk(op):
-    """Every Operation under `op`, not `op` itself, in pre-order."""
-    return ops_named(op, "*")
+def walk(op, *patterns):
+    """Every Operation under `op`, not `op` itself, in pre-order; with `patterns`, those that
+    one of them matches (ops_named)."""
+    return ops_named(op, *patterns or "*")
 
 
 def reassoc_groups(op):
@@ -281,15 +285,17 @@ def operand_segments(op):
 
 def unread_destinations(op):
     """The operand slots of a linalg op's `outs` its body never reads."""
-    nm = name_of(op) or ""
-    if not nm.startswith("linalg.") or not op.regions or not op.regions[0].blocks:
+    if not (name_of(op) or "").startswith("linalg."):
         return set()
-    body = op.regions[0].blocks[0]
-    if len(body.arguments) != len(op.operands):
-        return set()
-    n_in = len(op.operands) - len(op.results)
-    return {k for k in range(n_in, len(op.operands))
-            if not list(body.arguments[k].uses)}
+    return {k for k in range(len(op.operands) - len(op.results), len(op.operands)) if is_unread_destination(op, k)}
+
+
+def is_unread_destination(op, slot):
+    """Whether the body of the linalg op `op` never reads its operand `slot`, one of its `outs`."""
+    if not op.regions or not op.regions[0].blocks:
+        return False
+    arguments = op.regions[0].blocks[0].arguments
+    return len(arguments) == len(op.operands) and next(iter(arguments[slot].uses), None) is None
 
 
 def bounds_lives_only(op):
@@ -381,10 +387,10 @@ _FACTS = {}
 def module_facts(path, module=None):
     """(attributes, symbols) of the module file at `path`: its attributes, a string one as its value and any
     other as True, and the names of its top-level symbols. Parsed once per version of the file; `module`, the
-    one just written there, is read instead."""
+    one just written there or whose file is not written, is read instead."""
     import os
-    st = os.stat(path)
-    key = (os.path.realpath(path), st.st_mtime_ns, st.st_size)
+    st = os.stat(path) if os.path.exists(path) else None
+    key = (os.path.realpath(path), st and st.st_mtime_ns, st and st.st_size)
     if module is None and key in _FACTS:
         return _FACTS[key]
     if module is None:
@@ -675,10 +681,10 @@ def clone_ops(ops, mapping, ip):
 
 
 def peel_last_iteration(loop):
-    """The last iteration of `loop`, of constant bounds, as ops after it."""
+    """The last iteration of `loop`, of constant bounds, as ops after it: {a value of the body: that of the iteration}."""
     trips, block = trip_count(loop), loop.regions[0].blocks[0]
     if not trips:
-        return
+        return {}
     lower, _, step = loop_bounds(loop)
     ops, results = [o.operation for o in block.operations], list(loop.results)
     following = [o.operation for o in loop.block.operations]
@@ -693,6 +699,7 @@ def peel_last_iteration(loop):
         owner.operands[n] = values.get(ops[-1].operands[k], ops[-1].operands[k])
     with InsertionPoint(loop), loop.location:
         loop.operands[1] = arith.ConstantOp(ty, IntegerAttr.get(ty, lower + (trips - 1) * step)).result
+    return values
 
 
 def const_int(v):
@@ -708,6 +715,49 @@ def const_int(v):
         return None
 
 
+def value_range(v, leaf=lambda v: (-math.inf, math.inf)):
+    """(least, most) of the integers `v`, a value or a vector, holds, an infinity where nothing says. `leaf`: the same
+    of a value this reads no further: none of arith's constants, sums, differences, products, casts and extremes, and no
+    vector made of others' elements."""
+    o = producer(v)
+    if o is None:
+        return leaf(v)
+    if o.name == "arith.constant":
+        if (c := const_int(v)) is not None:
+            return c, c
+        if not isinstance(v.type, ir.VectorType) or not isinstance(v.type.element_type, (ir.IndexType, ir.IntegerType)):
+            return leaf(v)
+        held = [int(x) for x in ir.DenseIntElementsAttr(o.attributes["value"])]
+        return min(held), max(held)
+    if o.name in _SAME_INTEGERS:
+        return functools.reduce(_hull, (value_range(x, leaf) for x in o.operands))
+    if o.name == "arith.trunci":
+        low, high = value_range(o.operands[0], leaf)
+        limit = 1 << ir.IntegerType(getattr(v.type, "element_type", v.type)).width - 1
+        return (low, high) if -limit <= low and high < limit else (-math.inf, math.inf)
+    if o.name in ("arith.minsi", "arith.maxsi", "arith.addi", "arith.subi", "arith.muli"):
+        (a, b), (c, d) = (value_range(x, leaf) for x in o.operands)
+        if o.name == "arith.addi":
+            return a + c, b + d
+        if o.name == "arith.subi":
+            return a - d, b - c
+        if o.name == "arith.muli":
+            if math.inf in map(abs, (a, b, c, d)):
+                return -math.inf, math.inf
+            ends = [x * y for x in (a, b) for y in (c, d)]
+            return min(ends), max(ends)
+        pick = min if o.name == "arith.minsi" else max
+        return pick(a, c), pick(b, d)
+    return leaf(v)
+
+
+_SAME_INTEGERS = ("arith.extsi", "arith.index_cast", "vector.broadcast", "vector.shuffle", "llvm.intr.vector.extract")
+
+
+def _hull(a, b):
+    return min(a[0], b[0]), max(a[1], b[1])
+
+
 def linear(v, memo, casts=False):
     """`v` as ({leaf: coefficient}, constant) over arith's integer add, sub and multiply by a constant, and with `casts`
     over its signed casts; any other value is a leaf of its own."""
@@ -715,8 +765,8 @@ def linear(v, memo, casts=False):
         return memo[v]
     c = const_int(v)
     got = ({}, c) if c is not None else None
-    owner = v.owner if not isinstance(v, BlockArgument) else None
-    name = owner.name if got is None and isinstance(owner, (Operation, ir.OpView)) else None
+    owner = v.owner if got is None and not isinstance(v, BlockArgument) else None
+    name = owner.name if isinstance(owner, (Operation, ir.OpView)) else None
     if name in ("arith.addi", "arith.subi"):
         a, b = (linear(x, memo, casts) for x in owner.operands)
         got = add_linear(a, b, 1 if name == "arith.addi" else -1)

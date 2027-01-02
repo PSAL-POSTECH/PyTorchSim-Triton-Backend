@@ -20,6 +20,7 @@ def PyTorchSim_DotOp : PyTorchSim_Op<"dot", [DestinationStyleOpInterface, PyTorc
     init is the destination; on buffers the product is added into it. `indexing_maps`, as
     linalg.matmul's, names which axis of each operand is m, n and k once a layout has
     permuted its axes; absent, the matmul definition ([..,M,K] x [..,K,N] -> [..,M,N]).
+    A buffer `a` whose M rows are runs of R a pitch apart has two axes for them, m floordiv R and m mod R.
     `k_bound`, when given, is a run-time count of b's K rows: the rows at and past it are
     taken as zeros (b's own data there is never read into the product), as a select of b by
     k < bound would make them.
@@ -63,9 +64,35 @@ def PyTorchSim_GatherOp : PyTorchSim_Op<"gather", [DestinationStyleOpInterface,
     Triton's tt.gather: `init[i] = src[i with i[axis] = index[i]]`, src, index and init one shape
     and, once laid out, one layout. `axis` is a stored axis once the layouts are made into shapes.
     Along the lane axis the cross-lane unit carries it (the index rows the pattern each lane reads
-    by); along an axis inside each lane's bank, each lane's registers do.
+    by); along an axis inside each lane's bank, each lane's registers do. Where `index` is one row
+    that every lane holds, entry i names the window of `src` along `axis` that window i of `init`
+    takes; laid out, a lane holds its rows of window 0, then of window 1, and so on. Where `index`
+    and `init` are one-dimensional and of one length, `src` may be of another: element i of each is
+    on lane i mod the lanes. There `index` may also be a memref outside the scratchpad, the scalar
+    instructions' copy of an argument, entry i the place of element i, of fewer entries than `init`
+    where the last elements are of no use.
   }];
   let arguments = (ins AnyShaped:$src, AnyShaped:$index, AnyShaped:$init, I64Attr:$axis);
+  let results = (outs Optional<AnyRankedTensor>:$result);
+  let extraClassDeclaration = [{
+    ::mlir::MutableOperandRange getDpsInitsMutable() { return getInitMutable(); }
+  }];
+}
+
+def PyTorchSim_ScatterOp : PyTorchSim_Op<"scatter", [DestinationStyleOpInterface,
+    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let summary = "Each element or window of a tile put into another at the place an index tile names, in order.";
+  let description = [{
+    `init[index[i]] = src[i]` for i = 0, 1, ... in order, so the last of two equal indices is what
+    stays; an index outside `init` writes nothing. All three are one-dimensional, `src` and `index`
+    of one length, element i of each on lane i mod the lanes. Of a higher rank, `src` and `init`
+    are as many windows of one shape, and `index`, one per window of `src` in every lane, picks the
+    window; laid out, a lane holds its rows of window 0, then of window 1, and so on. No element from
+    `count` on, where it is given, names a place. `matrix_rows` says that the tensor has two
+    dimensions, those of size 1 aside, and each window is a row of it.
+  }];
+  let arguments = (ins AnyShaped:$src, AnyShaped:$index, AnyShaped:$init, OptionalAttr<I64Attr>:$count,
+                       UnitAttr:$matrix_rows);
   let results = (outs Optional<AnyRankedTensor>:$result);
   let extraClassDeclaration = [{
     ::mlir::MutableOperandRange getDpsInitsMutable() { return getInitMutable(); }
@@ -95,9 +122,10 @@ def PyTorchSim_ConvertLayoutOp : PyTorchSim_Op<"convert_layout", [DestinationSty
   let summary = "A tile carried into another layout; which unit carries it is the target's choice.";
   let description = [{
     What moves, never how, in LOGICAL axes (`*_perm`: the logical axis of each stored
-    axis). A window of `src` (`static_*`), or of `dst` with `into_window`; `added_dims`
-    broadcasts; neither: the same elements in row-major logical order. With `lane_shift`
-    lane j of `src` is the machine's lane j + lane_shift, around.
+    axis). A window of `src` (`static_*`), or of `dst` with `into_window`, whose rows hold
+    `pad` in their other lanes, or what they held without one; `added_dims` broadcasts;
+    neither: the same elements in row-major logical order. With `lane_shift` lane j of `src` is the
+    machine's lane j + lane_shift, around.
   }];
   let arguments = (ins AnyType:$src, AnyType:$dst,
                        DenseI64ArrayAttr:$src_perm, DenseI64ArrayAttr:$dst_perm,
@@ -105,8 +133,8 @@ def PyTorchSim_ConvertLayoutOp : PyTorchSim_Op<"convert_layout", [DestinationSty
                        OptionalAttr<DenseI64ArrayAttr>:$static_sizes,
                        OptionalAttr<DenseI64ArrayAttr>:$static_strides,
                        UnitAttr:$into_window,
-                       OptionalAttr<DenseI64ArrayAttr>:$added_dims,
-                       OptionalAttr<I64Attr>:$lane_shift);
+                       OptionalAttr<DenseI64ArrayAttr>:$added_dims, OptionalAttr<I64Attr>:$lane_shift,
+                       Optional<AnyType>:$pad);
   let results = (outs Optional<AnyType>:$converted);
   let extraClassDeclaration = [{
     ::mlir::MutableOperandRange getDpsInitsMutable() {

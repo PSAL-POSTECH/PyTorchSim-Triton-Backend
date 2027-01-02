@@ -16,6 +16,7 @@ namespace {
 bool keepsInit(pytorchsim::TransferOp op, OpOperand &) { return op.getSubview().has_value(); }
 bool keepsInit(pytorchsim::ConvertLayoutOp op, OpOperand &) { return op.getIntoWindow(); }
 bool keepsInit(pytorchsim::GatherOp, OpOperand &) { return false; }
+bool keepsInit(pytorchsim::ScatterOp, OpOperand &) { return true; }
 bool keepsInit(pytorchsim::DotOp, OpOperand &) { return true; }
 bool keepsInit(pytorchsim::FusedDotOp op, OpOperand &init) { return &init == &op.getInitMutable(); }
 
@@ -144,6 +145,7 @@ void registerBufferizableOpInterfaceExternalModels(DialectRegistry &registry) {
     TransferOp::attachInterface<DpsOpInterface<TransferOp>>(*ctx);
     ConvertLayoutOp::attachInterface<DpsOpInterface<ConvertLayoutOp>>(*ctx);
     GatherOp::attachInterface<DpsOpInterface<GatherOp>>(*ctx);
+    ScatterOp::attachInterface<DpsOpInterface<ScatterOp>>(*ctx);
     DotOp::attachInterface<DpsOpInterface<DotOp>>(*ctx);
     FusedDotOp::attachInterface<DpsOpInterface<FusedDotOp>>(*ctx);
   });

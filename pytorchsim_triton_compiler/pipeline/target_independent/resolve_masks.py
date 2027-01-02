@@ -40,9 +40,9 @@ class MaskedSubviewBeforeTensor(Fatal, Refusal):
 
 
 def run(module, arg_numels=None, **opts):
-    """The table of contents, in the file's order: 1 subviews over the launch, 2 subviews inside their tensors, 3 read
-    masks into selects, 4 write masks into subview read-modify-writes, 5 subviews over gathered rows, 6 the facts a
-    structured subview hands down, 7 the check that nothing is left unresolved."""
+    """The table of contents, in the file's order: 1 loops split where a load ends, 2 subviews over the launch, 3
+    subviews inside their tensors, 4 read masks into selects, 5 write masks into subview read-modify-writes, 6 subviews
+    over gathered rows, 7 the facts a structured subview hands down, 8 the check that nothing is left unresolved."""
     from mlir.ir import Location
 
     if arg_numels is None:
@@ -50,6 +50,7 @@ def run(module, arg_numels=None, **opts):
                     "DRAM args (the memref<*xf32> params are unranked).")
     loc = Location.unknown()
     with loc:
+        _rewrite_loops_a_load_ends_in(module, opts.get("grid"))
         _rewrite_subviews_known_over_the_grid(module, opts.get("grid"))
         _rewrite_subviews_into_their_tensors(module, arg_numels, opts.get("grid"))
         _rewrite_read_masks(module, loc)
@@ -58,6 +59,74 @@ def run(module, arg_numels=None, **opts):
         _rewrite_structured_subviews(module, opts.get("grid"))
         _verify_masks_resolved(module)
     return module
+
+
+def _rewrite_loops_a_load_ends_in(module, grid):
+    """Index-set splitting: a loop of constant bounds is cut in two at a trip from which on, or up to which, a load in
+    it is empty at every program id, as the loads of a concatenation are along its axis; a load empty in every trip of
+    its loop is its fill."""
+    from ...support.liveness import program_ids
+    for func in funcs(module):
+        known = program_ids(func, grid)
+        for loop in [o for o in walk(func.operation) if name_of(o) == "scf.for"]:
+            trips = _trips(loop)
+            for cut in sorted({c for load in _loads_in(loop) for c in _ends_of(load, loop, trips, known)}):
+                loop = _split_loop(loop, cut)
+        for load in _loads_in(func.operation):
+            _fold_empty_load(load, known)
+
+
+def _trips(loop):
+    """The values of the variable of `loop`, empty where its bounds are not constant."""
+    bounds = [const_int(v) for v in list(loop.operands)[:3]]
+    return () if None in bounds else range(*bounds)
+
+
+def _loads_in(op):
+    return [o for o in walk(op) if name_of(o) == "tts.load"]
+
+
+def _ends_of(load, loop, trips, known):
+    """The one of the `trips` of `loop` from which on, or up to which, `load` is empty by one of its dims, for each
+    such."""
+    from ...support.liveness import cases_of
+    variable = loop.regions[0].blocks[0].arguments[0]
+    for dim in split_access_operands(load)[0]:
+        cases = cases_of([variable, dim], known) if len(trips) > 1 else None
+        moves = {trip for trip, size in cases or () if size > 0}
+        turns = [b for a, b in zip(trips, trips[1:]) if (a in moves) != (b in moves)]
+        if len(turns) == 1:
+            yield turns[0]
+
+
+def _split_loop(loop, cut):
+    """`loop` up to the value `cut` of its variable, then on from there: the second."""
+    from mlir.dialects import arith
+    from mlir.ir import InsertionPoint, IntegerAttr
+    kind = loop.operands[0].type
+    with InsertionPoint(loop), loop.location:
+        at = arith.ConstantOp(kind, IntegerAttr.get(kind, cut)).result
+        first = loop.clone(ip=InsertionPoint(loop))
+    first.operands[1] = at
+    loop.operands[0] = at
+    for k, v in enumerate(first.results):
+        loop.operands[3 + k] = v
+    return loop
+
+
+def _fold_empty_load(load, known):
+    """`load` as its fill, where one of its dims is empty in every trip of the loops around it."""
+    from mlir.ir import InsertionPoint
+    from ...support.liveness import values_of
+    dims, _, other, _ = split_access_operands(load)
+    if other is not None and any(max(values_of(dim, known) or (1,)) <= 0 for dim in dims):
+        with InsertionPoint(load), load.location:
+            fill = splat(other, load.results[0], load.location)
+        load.results[0].replace_all_uses_with(fill)
+        pointer = producer(load.operands[0])
+        load.erase()
+        if pointer is not None and not any(list(r.uses) for r in pointer.results):
+            pointer.erase()
 
 
 def _rewrite_subviews_known_over_the_grid(module, grid):
@@ -106,15 +175,15 @@ def _rewrite_subview_ends_known(access_op, grid, known):
 def _get_ends_known(static, values, grid, known, least):
     """(`static` with each dynamic end the grid or the loops decide filled in, the values still dynamic); an end below
     `least` (an empty dim) is left dynamic, for the access that never moves is not this step's to remove."""
-    from ...support.liveness import constant_over_grid, constant_over_ranges
+    from ...support.liveness import constant_over_grid, values_of
     out, kept, it = list(static), [], iter(values)
     for i, s in enumerate(static):
         if s != KDYN:
             continue
         v = next(it)
         c = constant_over_grid(v, grid)
-        if c is None:
-            c = constant_over_ranges(v, known)
+        if c is None and len(taken := values_of(v, known) or ()) == 1:
+            c, = taken
         if c is None or c < least:
             kept.append(v)
         else:
