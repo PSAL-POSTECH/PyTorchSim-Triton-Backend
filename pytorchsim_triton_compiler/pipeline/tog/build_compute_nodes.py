@@ -16,5 +16,5 @@ def run(module, state, **_):
     if state.stamped is not None:
         write_atomic(state.stamped, str(module))
         if state.when_stamped is not None:
-            state.when_stamped()
+            state.when_stamped(module, builder)
     state.builder, state.block = builder, func_op.regions[0].blocks[0]

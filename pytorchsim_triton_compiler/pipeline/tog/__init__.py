@@ -54,12 +54,12 @@ class Tog(Stage):
         pending, cycle = [], []
         stamped = ctx.path(emit_tog.STAMPED_MLIR)
 
-        def build_cycle_binary(_=None):
-            return instrumented_binary.build_cycle_binary(ctx, stamped)
+        def build_cycle_binary(module=None, builder=None):
+            return instrumented_binary.build_cycle_binary(ctx, stamped, module=module, builder=builder)
 
-        def begin_cycle_binary():
+        def begin_cycle_binary(module, builder):
             if ctx.forks:
-                cycle.append(parallel_stage.start(ctx, build_cycle_binary, CYCLE_FILES))
+                cycle.append(parallel_stage.start(ctx, lambda _: build_cycle_binary(module, builder), CYCLE_FILES))
         pass_dir = pass_dir_for(ctx, LAYER_DIR)
         manifest = None if codegen else kernel_object.read(ctx.workdir)
         try:

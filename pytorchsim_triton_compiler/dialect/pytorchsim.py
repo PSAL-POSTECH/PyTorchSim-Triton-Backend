@@ -3,6 +3,7 @@ dialect/pytorchsim_extern.py and every target's dialect module), the op
 classes ODS generates from the same .td, and what ODS cannot state -- which of a transfer's attributes
 speak per axis, and the `dram_arg` values that name no argument. RECORD_TRANSFER and RECORD_WAIT name the togsim
 records the target-specific step leaves for them, TRANSFER_OPS and WAIT_OPS both."""
+import ctypes
 import glob
 import hashlib
 import importlib.util
@@ -98,7 +99,18 @@ def register():
     ext.insert_into_registry(get_dialect_registry())
     _ext[0] = ext
     _mlir.globals.append_dialect_search_prefix(__package__)
+    _mlir.ir._OperationBase.__hash__ = _address
     _done[0] = True
+
+
+_pointer = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.py_object, ctypes.c_char_p)(
+    ("PyCapsule_GetPointer", ctypes.pythonapi))
+
+
+def _address(op):
+    """An op's hash, by what its == compares: the bindings' own is of what the op says, which the trips of an unrolled
+    loop share, so that a dict of them is quadratic, and which changes with its operands, so that its key is lost."""
+    return _pointer(op.operation._CAPIPtr, b"mlir.ir.Operation._CAPIPtr") >> 4
 
 
 def native():
@@ -181,6 +193,12 @@ def is_target_op(op):
 def is_view_like(op):
     """Whether `op` is a ViewLikeOpInterface op: its result is a view of its source buffer."""
     return _ext[0].is_view_like(getattr(op, "operation", op))
+
+
+def bank_view_beside(value, ty):
+    """The bank view of `value` as `ty` in the run of bank views of it right after the op that makes it, read from the
+    IR, whichever kind made it (a view is the same view); None when that run holds none."""
+    return _ext[0].bank_view_beside(value, ty)
 
 
 def is_bank_view(op):

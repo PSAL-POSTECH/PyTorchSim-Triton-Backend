@@ -135,7 +135,7 @@ def _rewrite_gathers(func):
     from mlir.dialects import bufferization
     from mlir.ir import InsertionPoint, IntegerAttr, IntegerType, Operation, RankedTensorType
     from ...dialect import pytorchsim
-    gathers = [op for op in walk(func.operation) if op.name == "tt.gather"]
+    gathers = walk(func.operation, "tt.gather")
     for op in gathers:
         res = op.results[0]
         src, held = op.operands[0], RankedTensorType(op.operands[1].type)

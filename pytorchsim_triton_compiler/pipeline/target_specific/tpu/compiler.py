@@ -44,8 +44,7 @@ class TpuTarget(Stage):
 
     def run(self, ctx):
         """the loops a dot left beside it are logged, each with why (kept_apart)"""
-        for o in walk(ctx.module.operation):
-            if matmul.KEPT_APART in o.attributes:
-                for why in ArrayAttr(o.attributes[matmul.KEPT_APART]):
-                    ctx.log(f"[target-specific] {matmul.KEPT_APART}: {StringAttr(why).value}")
-                del o.attributes[matmul.KEPT_APART]
+        for o in walk(ctx.module.operation, f"*[{matmul.KEPT_APART}]"):
+            for why in ArrayAttr(o.attributes[matmul.KEPT_APART]):
+                ctx.log(f"[target-specific] {matmul.KEPT_APART}: {StringAttr(why).value}")
+            del o.attributes[matmul.KEPT_APART]

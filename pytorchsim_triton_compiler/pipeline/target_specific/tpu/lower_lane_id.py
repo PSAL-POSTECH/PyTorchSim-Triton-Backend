@@ -15,7 +15,7 @@ MARKERS = FORBIDS
 
 def run(module, *, subtarget, **_):
     """Each lane_id replaced where it stands."""
-    for op in [o for o in walk(module.operation) if o.name == LaneIdOp.OPERATION_NAME]:
+    for op in walk(module.operation, LaneIdOp.OPERATION_NAME):
         _rewrite(op, subtarget.vlen_bits)
     return module
 

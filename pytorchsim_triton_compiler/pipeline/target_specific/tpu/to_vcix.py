@@ -400,7 +400,7 @@ MARKERS = FORBIDS
 def run(module, **_):
     """Every unit op replaced where it stands by its encoder's instruction."""
     from mlir.ir import InsertionPoint
-    for op in [o for o in walk(module.operation) if o.name in TO_VCIX]:
+    for op in walk(module.operation, *TO_VCIX):
         with InsertionPoint(op), op.location:
             TO_VCIX[op.name](op)
     return module

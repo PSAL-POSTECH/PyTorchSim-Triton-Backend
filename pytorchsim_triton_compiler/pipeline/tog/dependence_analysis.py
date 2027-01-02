@@ -29,10 +29,10 @@ def _carried_into(arg):
     return src if src is not None and src.type == arg.type else None
 
 
-def _root(v, assumed=()):
+def _root(v, permuted, assumed=()):
     """The buffer (is_a_scratchpad_buffer) `v` names through views and a for loop's carried init,
-    in its body and out of it; an iter_arg or result of a loop that hands its buffers on in turn is one of its own;
-    else the value it stops at. `assumed`: (block argument, root) pairs already resolved."""
+    in its body and out of it; an iter_arg or result of a loop that hands its buffers on in turn is one of its own; else
+    where it stops. `permuted`: permutes() per loop, good while no operand changes. `assumed`: known (arg, root)."""
     while True:
         if isinstance(v, ir.BlockArgument):
             got = [r for a, r in assumed if a == v]
@@ -41,23 +41,23 @@ def _root(v, assumed=()):
             src = _carried_into(v)
             if src is None:
                 return v
-            root = _root(src, assumed)
-            return v if _carries_another_buffer_back(v, root, assumed) else root
+            root = _root(src, permuted, assumed)
+            return v if _carries_another_buffer_back(v, root, permuted, assumed) else root
         if is_a_scratchpad_buffer(v):
             return v
         loop = v.owner.operation
         if loop.name in FOR_LOOPS:
             k = v.result_number
             arg = loop.regions[0].blocks[0].arguments[k + 1]
-            root = _root(loop.operands[len(loop.operands) - len(loop.results) + k], assumed)
-            return v if _carries_another_buffer_back(arg, root, assumed) else root
+            root = _root(loop.operands[len(loop.operands) - len(loop.results) + k], permuted, assumed)
+            return v if _carries_another_buffer_back(arg, root, permuted, assumed) else root
         up = pytorchsim.view_root(v)
         if up == v:
             return v
         v = up
 
 
-def _carries_another_buffer_back(arg, root, assumed):
+def _carries_another_buffer_back(arg, root, permuted, assumed):
     """Whether a for loop's iter_arg that starts as buffer `root` is yielded back as another: the loop then has to
     hand on the buffers it was handed (permutes), or the TOG would key every trip by the first one's."""
     block = arg.owner
@@ -69,8 +69,10 @@ def _carries_another_buffer_back(arg, root, assumed):
     k = arg.arg_number - 1
     if k >= len(term.operands) or not is_memref(term.operands[k]):
         return False
-    back = _root(term.operands[k], tuple(assumed) + ((arg, root),))
-    if back != root and not permutes(loop):
+    back = _root(term.operands[k], permuted, tuple(assumed) + ((arg, root),))
+    if back != root and loop not in permuted:
+        permuted[loop] = permutes(loop)
+    if back != root and not permuted[loop]:
         raise RuntimeError(f"dep_analysis: {loop.name} carries a scratchpad buffer in as one "
                            f"buffer and yields another back; the TOG keys a buffer per value")
     return back != root
@@ -84,11 +86,11 @@ def _in_function_signature(v):
     return op is not None and op.name == "func.func"
 
 
-def buffer_of(memref_val):
+def buffer_of(memref_val, permuted=None):
     """The buffer `memref_val` names, as the TOG keys it: a global's symbol, or the value an op
     allocates it as; None for one of no buffer (DRAM, a function argument). A scratchpad value
-    whose buffer cannot be found is refused, never keyed None."""
-    root = _root(memref_val)
+    whose buffer cannot be found is refused, never keyed None. `permuted`: _root's, for calls with no change between."""
+    root = _root(memref_val, {} if permuted is None else permuted)
     if isinstance(root, ir.OpResult) and root.owner.operation.name == "memref.get_global":
         return ir.FlatSymbolRefAttr(root.owner.operation.attributes["name"]).value
     if is_a_scratchpad_buffer(root) or in_scratchpad(root.type) and get_carried(root) is not None:
@@ -137,10 +139,10 @@ def lane_parts(block):
 
 def _rw_buffers_of_compute(cn):
     """({buffer it reads: the lanes it uses what it reads in, None: all}, the buffers it writes)."""
-    reads, writes, named = {}, {}, {}
+    reads, writes, named, permuted = {}, {}, {}, {}
     def of(v):
         if v not in named:
-            named[v] = buffer_of(v)
+            named[v] = buffer_of(v, permuted)
         return named[v]
     def rd(v, lanes=None):
         b = of(v)

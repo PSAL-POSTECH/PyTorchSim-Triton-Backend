@@ -123,7 +123,7 @@ def run(module, *, subtarget, **_):
     from .schedule_unit_instructions import LATENCY_KEY, QUEUE_KEY, eup_registers
     if not on_the_eup(subtarget):
         return module
-    ops = [o for o in walk(module.operation) if o.name in MARKERS and is_f32_vector(o.results[0].type)]
+    ops = [o for o in walk(module.operation, *MARKERS) if is_f32_vector(o.results[0].type)]
     if ops and eup_registers(subtarget) is None:
         raise MathUnlowered(f"{ops[0].name} on {subtarget.name}: its vector unit has none ({FP_DIVIDE_KEY} 0), and it "
                             f"states no EUP ({QUEUE_KEY}, {LATENCY_KEY}) to compute it")

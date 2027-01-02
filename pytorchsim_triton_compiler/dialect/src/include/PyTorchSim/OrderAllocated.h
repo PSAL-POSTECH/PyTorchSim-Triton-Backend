@@ -17,6 +17,10 @@ std::string orderAllocated(const std::string &mir, int vlen, const CoreIssue &co
                            const std::unordered_map<std::string, int> &classes,
                            const std::function<std::vector<UnitFacts>(const std::vector<UnitBlock> &)> &units);
 
+// The MIR text `mir`, its scalars in registers too, with each scalar llc spilled loaded back as long before its first
+// reader as the load takes, where a register is free for it (ScalarReloads.cpp).
+std::string advanceReloads(const std::string &mir, int vlen, const CoreIssue &core);
+
 // The slots of the spilled vectors of `f` of more than `registers` registers cut into slots of so many, each stored and
 // loaded by itself (SpillSlots.cpp). Returns `before`, the text before the function's body, which lists its stack
 // objects, changed.

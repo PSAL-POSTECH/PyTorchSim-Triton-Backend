@@ -11,7 +11,7 @@ from ....contract.kernel_spec import SCRATCHPAD
 from ....contract.scratchpad import PROLOGUE
 from ....contract.stage_error import SpadOverflow, StageError
 from ...stage import lapper, run_tool
-from . import dead_stores, lane_moves, order_allocated, pack_predicates
+from . import dead_stores, lane_moves, order_allocated, pack_predicates, split_blocks
 from .. import KERNEL_LL, c_driver
 from . import wrapper
 
@@ -121,17 +121,22 @@ def _check_stack_is_allowed(ctx, obj, usage):
     of `obj`'s .stack_sizes."""
     depth = max(lane_moves.stack_sizes(obj), default=0)
     if usage + depth > machine.SPAD_SIZE:
-        raise StageError(
+        raise SpadOverflow(
             "codegen",
             f"the kernel's stack, {depth} bytes, does not fit above its tiles, "
             f"{usage} bytes/lane, in a {machine.SPAD_SIZE}-byte bank: the "
             f"device lays the stack on the top of each lane's bank and stops with "
-            f"INVALID_SPAD_ACCESS (exit code 200).", artifact=obj)
+            f"INVALID_SPAD_ACCESS (exit code 200).",
+            usage=usage + depth, budget=machine.SPAD_SIZE, artifact=obj)
 
 
 KERNEL_ALIGNMENT_LOG2 = 12
 """Every function of the kernel module starts on a page: gem5's tile cycles then do not move with the code the
 wrapper and its runtime put before it in the link, whatever the instruction cache's line."""
+
+
+LLC_NO_SEGMENTS = "-lower-interleaved-accesses=false"
+"""llc makes no segment load or store: the v6e has none, it interleaves in its registers."""
 
 
 LLC_SCHEDULE_FLAGS = ("-enable-misched=false", "-enable-post-misched=false", "-pre-RA-sched=source")
@@ -140,19 +145,34 @@ which llc's own schedulers, knowing nothing of it, would undo. What llc adds wit
 places."""
 
 
+LLC_MOVES_REGISTERS = "-riscv-prefer-whole-register-move"
+"""llc copies a vector register whole, as order_allocated counts it. To write a copy with the vector length, llc would
+walk back from each one to the vsetvli before its source, and a tile written out is one block with one vsetvli."""
+
+
+LLC_KEEPS_BLOCKS = "-disable-cgp"
+"""llc joins no block to the one before it (split_blocks): CodeGenPrepare would."""
+
+
 def _rewrite(text):
     """The LLVM IR `text` as the machine does it with less: predicates as bits, no store nothing reads."""
     return dead_stores.drop(pack_predicates.pack(text))
 
 
 def _compile(ctx, stage, common, ll, obj):
-    """LLVM IR -> object: llc until its vectors have their registers, order_allocated's work on the instructions, llc's
-    rest."""
+    """LLVM IR -> object: llc until its vectors have their registers, order_allocated's work on the instructions, llc
+    until its scalars have theirs, order_allocated's on their reloads, llc's rest."""
     allocated, ordered, rewritten = f"{obj}.allocated.mir", f"{obj}.ordered.mir", f"{obj}.rewritten.ll"
+    placed, advanced = f"{obj}.placed.mir", f"{obj}.advanced.mir"
     t = machine.subtarget()
     lap = lapper()
-    with open(ll) as f, open(rewritten, "w") as to:
-        to.write(_rewrite(f.read()))
+    with open(ll) as f:
+        whole = _rewrite(f.read())
+    split = split_blocks.split(whole)
+    with open(rewritten, "w") as f:
+        f.write(split)
+    if split != whole:
+        common = [*common, LLC_KEEPS_BLOCKS]
     lap("rewrite-llvm-ir")
     if not order_allocated.applies(t):
         run_tool(ctx, stage, [toolchain.LLC, *common, rewritten, "-filetype=obj", "-o", obj])
@@ -160,12 +180,42 @@ def _compile(ctx, stage, common, ll, obj):
     run_tool(ctx, stage, [toolchain.LLC, *common, f"-stop-after={order_allocated.PASS}", rewritten, "-o", allocated])
     lap = lapper()
     with open(allocated) as f:
-        mir = order_allocated.order(f.read(), t)
+        mir = order_allocated.order(split_blocks.join(f.read()), t)
     with open(ordered, "w") as f:
         f.write(mir)
     lap("order-allocated-instructions")
-    run_tool(ctx, stage, [toolchain.LLC, *common, f"-start-before={order_allocated.PASS}", ordered,
+    run_tool(ctx, stage, [toolchain.LLC, *common, f"-start-before={order_allocated.PASS}",
+                          f"-stop-before={order_allocated.PLACED}", ordered, "-o", placed])
+    lap = lapper()
+    with open(placed) as f:
+        mir = order_allocated.advance_reloads(f.read(), t)
+    with open(advanced, "w") as f:
+        f.write(mir)
+    lap("advance-scalar-reloads")
+    run_tool(ctx, stage, [toolchain.LLC, *common, f"-start-before={order_allocated.PLACED}", advanced,
                           "-filetype=obj", "-o", obj])
+
+
+def prepare(ctx, stage="codegen"):
+    """What every ELF of this run is built with, made by its first caller: llc checked, and the object of
+    tensor_placement.c (ctx.placement_object), the same code for each of them."""
+    t = machine.subtarget()
+    toolchain.check_llc_honours(t)
+    if not os.path.isfile(toolchain.RISCV_MUSL_SPECS):
+        raise StageError(stage, f"the driver links against musl, and there is none at {toolchain.RISCV_MUSL}: "
+                                f"run third_party/Coprocessor/setup/setup.sh musl")
+    if getattr(ctx, "placement_object", None) is None:
+        obj = ctx.path("codegen/tensor_placement.o")
+        os.makedirs(os.path.dirname(obj), exist_ok=True)
+        run_tool(ctx, stage, [*_gcc(t), *wrapper.placement_flags(t), "-c", wrapper.PLACEMENT_SOURCE, "-o", obj])
+        ctx.placement_object = obj
+    return ctx.placement_object
+
+
+def _gcc(t):
+    """The driver's compiler for the machine `t`, and the flags of every C source of it."""
+    return [toolchain.RISCV_GCC, *wrapper.libc_flags(toolchain.RISCV_MUSL_SPECS), "-O3",
+            f"-march={t.gcc_march()}", f"-mabi={t.gcc_mabi()}"]
 
 
 def build_elf(ctx, stage, tag, lowered, ll, obj, wrap_c, elf, single_program=False):
@@ -174,10 +224,10 @@ def build_elf(ctx, stage, tag, lowered, ll, obj, wrap_c, elf, single_program=Fal
         run_tool(ctx, stage, [toolchain.MLIR_TRANSLATE, "-mlir-to-llvmir", lowered, "-o", ll])
     _verify_vector_budget(ctx, ll, stage)
     t = machine.subtarget()
-    toolchain.check_llc_honours(t)
     common = ["-relocation-model=pic", f"-march={t.llc_march()}", "-O3", "--stack-size-section",
               f"-align-all-functions={KERNEL_ALIGNMENT_LOG2}",
-              f"-mattr={t.llc_mattr()}", f"--riscv-v-vector-bits-max={t.vlen_bits}", *LLC_SCHEDULE_FLAGS]
+              f"-mattr={t.llc_mattr()}", f"--riscv-v-vector-bits-max={t.vlen_bits}", LLC_NO_SEGMENTS,
+              LLC_MOVES_REGISTERS, *LLC_SCHEDULE_FLAGS]
     _compile(ctx, stage, common, ll, obj)
     lane_moves.refuse_lane_moves(obj, stage)
 
@@ -185,12 +235,7 @@ def build_elf(ctx, stage, tag, lowered, ll, obj, wrap_c, elf, single_program=Fal
 
     from . import reserve_scratchpad
     runtime = [*wrapper.runtime_flags(), wrapper.RUNTIME_SOURCE] if records else []
-    if not os.path.isfile(toolchain.RISCV_MUSL_SPECS):
-        raise StageError(stage, f"the driver links against musl, and there is none at {toolchain.RISCV_MUSL}: "
-                                f"run third_party/Coprocessor/setup/setup.sh musl")
-    link = [toolchain.RISCV_GCC, *wrapper.libc_flags(toolchain.RISCV_MUSL_SPECS), "-O3",
-            f"-march={t.gcc_march()}", f"-mabi={t.gcc_mabi()}",
-            wrap_c, *wrapper.placement_flags(t), wrapper.PLACEMENT_SOURCE, *runtime, obj, "-o", elf,
+    link = [*_gcc(t), wrap_c, prepare(ctx, stage), *runtime, obj, "-o", elf,
             f"-Wl,--section-start={reserve_scratchpad.SCRATCHPAD_SECTION}"
             f"=0x{t.spad_vaddr:x}", *_argument_section(ctx, obj, t),
             f"-Wl,--section-start={reserve_scratchpad.SCRATCHPAD_TOP_SECTION}"

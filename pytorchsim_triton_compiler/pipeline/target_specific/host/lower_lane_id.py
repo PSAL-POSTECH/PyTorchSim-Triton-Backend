@@ -24,5 +24,5 @@ def _lane_id(op):
 
 def run(module, **_):
     """Every pytorchsim.lane_id as its lane."""
-    for op in [o for o in walk(module.operation) if o.name == LANE_ID]:
+    for op in walk(module.operation, LANE_ID):
         _lane_id(op)

@@ -68,7 +68,7 @@ def run(module, arg_numels=None, lanes=None, grid=(), **opts):
     with loc:
         for func in funcs(module):
             held = scratchpad_arguments(func, lanes)
-            for dot in [o for o in walk(func.operation) if o.name == _DOT and len(o.results) == 1]:
+            for dot in [o for o in walk(func.operation, _DOT) if len(o.results) == 1]:
                 _take_dot_operands(dot)
             cx = _Ctx(func, arg_numels, held, lanes, grid)
             _declare_slots(module, cx, held)

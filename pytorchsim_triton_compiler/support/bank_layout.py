@@ -3,7 +3,7 @@
 import functools
 import math
 
-from ..dialect.pytorchsim import BankViewOp, effects_on, is_bank_view, ops_named, ops_that, view_root
+from ..dialect.pytorchsim import BankViewOp, bank_view_beside, effects_on, ops_named, ops_that, view_root
 from .ir_utils import (
     const_index, elem_bytes, int_array, is_get_global, is_global, is_view, linear, name_of, op_of, producer,
     strides_and_offset, view_source)
@@ -158,7 +158,7 @@ def bank_cast(value, offset, shape, strides):
     if name_of(getattr(getattr(owner, "operation", None), "parent", None)) != "func.func" \
             and not is_a_scratchpad_alloc(value):
         return mint()
-    got = _cast_beside(owner, value, ty)
+    got = bank_view_beside(value, ty)
     if got is None:
         with InsertionPoint.after(owner):
             got = mint()
@@ -185,22 +185,6 @@ def lanes_from(v, low, shape, lanes):
     ty = MemRefType.get(list(shape), slot.element_type, StridedLayoutAttr.get(dyn, strides), slot.memory_space)
     at = arith.AddIOp(o.operands[1], const_index(past)).result
     return memref.ReinterpretCastOp(ty, o.operands[0], [at], [], [], [dyn], list(shape), strides).result
-
-
-def _cast_beside(owner, value, ty):
-    """The bank view of `value` as `ty` in the run of bank views of it right after `owner`, read
-    from the IR, whichever kind made it (a view is the same view); None when that run holds none."""
-    after = False
-    for got in owner.block.operations:
-        got = op_of(got)
-        if not after:
-            after = got == owner
-            continue
-        if not is_bank_view(got) or len(got.operands) != 1 or got.operands[0] != value:
-            return None
-        if got.results[0].type == ty:
-            return got.results[0]
-    return None
 
 
 def row_major(shape):

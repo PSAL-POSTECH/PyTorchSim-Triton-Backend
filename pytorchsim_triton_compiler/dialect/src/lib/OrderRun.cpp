@@ -31,7 +31,14 @@ namespace pytorchsim {
 
 RunInstruction::RunInstruction(const MirInstruction &of, const UnitFacts *unit, const CoreIssue &core)
     : of(&of), vectors(of.vectors), unit(unit),
-      latency(of.kind == MirKind::load ? core.loadToUse : unit && result() ? unit->delay : of.op->classCycles) {}
+      latency(of.kind == MirKind::load ? (slot().scalar && core.scalars ? core.scalarLoadToUse : core.loadToUse)
+              : unit && result()       ? unit->delay
+                                       : of.op->classCycles) {}
+
+// A scalar slot, where it names no vector and is no unit's; the core takes an offset as part of its access.
+CoreSlot RunInstruction::slot() const {
+  return {of->kind, vectors.empty() && !unit && !of->op->unit && !of->stays && !of->offset};
+}
 
 // ---- the clock ------------------------------------------------------------------------------------------------------
 
@@ -69,22 +76,27 @@ RunClock::RunClock(const CoreIssue &core, int parts) : core(&core), parts(parts)
   pipes[kIntegers].resize(core.integers);
 }
 
-bool RunClock::full(MirKind kind) const {
-  return issued == core->width || taken[(int)kind] == core->slots(kind);
+bool RunClock::full(CoreSlot slot) const {
+  if (issued == core->width || taken[(int)slot.kind] == core->slots(slot.kind))
+    return true;
+  return core->scalars && slot.scalar &&
+         (scalar == core->scalars || (slot.ofScalarMemory() && scalarMemory == core->scalarMemory));
 }
 
-void RunClock::go(MirKind kind, int from) {
-  if (from > cycle || full(kind)) {
+void RunClock::go(CoreSlot slot, int from) {
+  if (from > cycle || full(slot)) {
     cycle = std::max(from, cycle + 1);
-    issued = 0;
+    issued = scalar = scalarMemory = 0;
     taken = {};
   }
 }
 
-void RunClock::take(MirKind kind, int from) {
-  go(kind, from);
+void RunClock::take(CoreSlot slot, int from) {
+  go(slot, from);
   ++issued;
-  ++taken[(int)kind];
+  ++taken[(int)slot.kind];
+  scalar += slot.scalar;
+  scalarMemory += slot.ofScalarMemory();
 }
 
 int RunClock::freeFrom(Pipes of, int from) {
@@ -94,12 +106,11 @@ int RunClock::freeFrom(Pipes of, int from) {
   return soonest;
 }
 
-void RunClock::take(Pipes of, MirKind kind, int from, int stages) {
+void RunClock::take(Pipes of, CoreSlot slot, int from, int stages) {
   do
-    go(kind, freeFrom(of, std::max(from, cycle)));
+    go(slot, freeFrom(of, std::max(from, cycle)));
   while (freeFrom(of, cycle) != cycle);
-  ++issued;
-  ++taken[(int)kind];
+  take(slot, cycle);
   CorePipe &pipe =
       *std::find_if(pipes[of].begin(), pipes[of].end(), [&](CorePipe &p) { return p.free(cycle) == cycle; });
   pipe.pushed = cycle;
@@ -157,14 +168,14 @@ int RunClock::start(const RunInstruction &i) const {
     at = std::max(at, free[kAlus]);
   if (i.of->op->integer || !i.of->addresses.empty())
     at = std::max(at, free[kIntegers]);
-  return at == cycle && full(i.of->kind) ? cycle + 1 : at;
+  return at == cycle && full(i.slot()) ? cycle + 1 : at;
 }
 
 void RunClock::configure(const MirInstruction &i) {
   const MirConfiguration &asks = i.asks;
   bool changes = !configured(asks);
   for (size_t k = 0; k < i.addresses.size(); ++k)
-    take(kIntegers, MirKind::other, cycle, 1);
+    take(kIntegers, {MirKind::other, i.vectors.empty()}, cycle, 1);
   if (changes) {
     take(MirKind::other, cycle);
     ended = std::max(ended, cycle + 1);
@@ -191,7 +202,8 @@ void RunClock::tell(const RunInstruction &i) {
 
 void RunClock::issue(const RunInstruction &i) {
   const MirOperation &op = *i.of->op;
-  const MirKind kind = i.of->kind;
+  const CoreSlot slot = i.slot();
+  const MirKind kind = slot.kind;
   const MirVector *result = i.result();
   configure(*i.of);
   int from = waits(i), there = 0; // the cycle what it makes is there
@@ -207,9 +219,9 @@ void RunClock::issue(const RunInstruction &i) {
       for (int s = 0; s < i.unit->slots; ++s) // its unit gets it with the last
         take(kAlus, MirKind::valu, at, 0);
     else if (kind == MirKind::valu || op.integer)
-      take(op.integer ? kIntegers : kAlus, kind, at, op.integer ? 1 : core->stages);
+      take(op.integer ? kIntegers : kAlus, slot, at, op.integer ? 1 : core->stages);
     else
-      take(kind, at);
+      take(slot, at);
     there = does(i) + i.latency;
     if (kind == MirKind::load)
       ended = std::max(ended, cycle + core->loadEnds);

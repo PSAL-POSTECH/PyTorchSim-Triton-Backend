@@ -13,6 +13,11 @@ class RiscvCodegen(Stage):
     DIALECTS = ("llvm", "builtin", "func", "vcix")
     LAUNCHER = "runtime.qemu"
 
+    def prepare(self, ctx):
+        """The driver's tensor_placement.c compiled, and llc asked whether it honours the machine."""
+        from .build import prepare
+        prepare(ctx)
+
     def run(self, ctx):
         """4-codegen.mlir + the C driver -> codegen/<kernel>.elf, kernel.json"""
         from .build import build_kernel_object

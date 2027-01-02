@@ -13,7 +13,7 @@ MARKERS = FORBIDS = (STRIDED_LOAD,)
 
 def run(module, **_):
     """Each strided load as its record and its intrinsic."""
-    for op in [o for o in walk(module.operation) if o.name == STRIDED_LOAD]:
+    for op in walk(module.operation, STRIDED_LOAD):
         with InsertionPoint(op):
             ptr, tail = strided_access.lower(op, load=True)
             got = Operation.create("llvm.intr.experimental.vp.strided.load", results=[op.results[0].type],

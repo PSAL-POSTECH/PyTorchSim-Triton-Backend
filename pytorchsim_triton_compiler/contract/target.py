@@ -24,6 +24,7 @@ EXTENSIONS = {
     "zvfbfmin": ("+zvfbfmin", None, "zvfbfmin"),
     # bf16 arithmetic (vfadd, vfmul, ... of vtype.altfmt); llc alone knows it, as the fp8 conversions below.
     "zvfbfa": ("+experimental-zvfbfa", None, "zvfbfa"),
+    "zicond": ("+zicond", "zicond", "zicond"),
     # The official fp8 conversions (vfwcvtbf16.f.f.v, vfncvtbf16.f.f.w, vfncvt.f.f.q, the format from
     # vtype.altfmt); llc only assembles them, so the C wrapper's gcc takes none.
     "zvfofp8min": ("+experimental-zvfofp8min", None, "zvfofp8min"),
@@ -122,7 +123,7 @@ class Subtarget:
 
     @property
     def resident_lane_bytes(self):
-        """The bytes of a lane's scratchpad a graph may keep a buffer in across its kernels: the
+        """The bytes of a lane's scratchpad a graph may keep a buffer on chip in across its kernels: the
         scratchpad but the share it keeps for its kernels' own buffers (compiler.spad_scoped_kb_per_lane,
         0 when unsaid; v6e XLA keeps 32 of its 128 MiB, its default scoped VMEM limit)."""
         return self.spad_size - self.spad_scoped
@@ -411,7 +412,7 @@ def configs_dir():
 def _decode(path):
     try:
         with open(path) as fh:
-            return yaml.safe_load(fh)
+            return yaml.load(fh, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
     except OSError as e:
         raise TargetError(f"{path}: {e.strerror}")
     except yaml.YAMLError as e:

@@ -22,7 +22,7 @@ def rewrite_constants(module):
     import mlir.ir as ir
     from mlir.dialects import arith
     from .ir_utils import walk
-    for op in [o for o in walk(module.operation) if o.name == "arith.constant"]:
+    for op in walk(module.operation, "arith.constant"):
         res = op.results[0]
         got = get_fp8_vector(res)
         if got is None and get_fp8_sew(res.type) is None:

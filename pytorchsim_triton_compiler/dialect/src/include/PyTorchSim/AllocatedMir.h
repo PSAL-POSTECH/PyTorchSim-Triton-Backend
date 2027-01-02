@@ -99,6 +99,7 @@ struct MirInstruction {
   MirKind kind = MirKind::other;                    // a load's or a store's by what it accesses
   int unitInstruction = -1;                         // which of its function's instructions of units it is; -1: none
   bool stays = false;                               // nothing may pass it
+  bool offset = false; // it adds a constant for the address of one vector load or store, which holds it itself
 };
 
 using MirRenames = std::vector<std::pair<int, int>>; // (register, the one it becomes)

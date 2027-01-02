@@ -4,7 +4,7 @@ walks. After it no pytorchsim.transfer is left."""
 from ....dialect.pytorchsim import TransferOp
 from ....support.passes import pass_name
 from ....support.descriptor import TransferFacts
-from ....support.ir_utils import walk_ops
+from ....support.ir_utils import walk
 from ....support.vcix import i64
 from ....support.descriptor import DMA_DIMS
 from . import lower_dma
@@ -21,8 +21,7 @@ def run(module, vectorlane=None, **_):
     if vectorlane is None:
         raise ValueError(f"{NAME} needs the lane count: a gather's descriptor names how many lanes hold "
                          f"its index. Pass vectorlane=machine.VECTORLANE_SIZE.")
-    top = module.operation.regions[0].blocks[0]
-    transfers = [o.operation for o in walk_ops(top) if o.operation.name == TransferOp.OPERATION_NAME]
+    transfers = walk(module.operation, TransferOp.OPERATION_NAME)
     for op in transfers:
         facts = TransferFacts(op)
         if facts.delinearize:

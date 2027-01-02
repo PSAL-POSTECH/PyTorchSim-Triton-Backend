@@ -33,6 +33,9 @@ class Stage:
 
     PASSES = ()
 
+    def prepare(self, ctx):
+        """What both processes need when the tog stage is forked beside this one: made once, before the fork."""
+
     def run(self, ctx):
         """"""
 

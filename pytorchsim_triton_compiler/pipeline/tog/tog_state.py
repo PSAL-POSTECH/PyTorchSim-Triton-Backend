@@ -41,7 +41,7 @@ class BufferIds:
 
 class TogState:
     """One run of the T layer: `subtarget` it encodes the units for, `stamped` the file the IR is written to once its
-    tiles have ids (None: not written), `when_stamped` what is called then."""
+    tiles have ids (None: not written), `when_stamped` what is called with the module and its TogBuilder then."""
 
     def __init__(self, subtarget=None, stamped=None, when_stamped=None):
         self.subtarget, self.stamped, self.when_stamped = subtarget, stamped, when_stamped
