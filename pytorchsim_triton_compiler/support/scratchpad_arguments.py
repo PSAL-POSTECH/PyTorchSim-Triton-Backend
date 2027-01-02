@@ -28,6 +28,17 @@ def scratchpad_arguments(func, lanes):
             for k, s in enumerate(tensors) if MEMORY in s and StringAttr(s[MEMORY]).value == "scratchpad"}
 
 
+def argument_sizes(func, k):
+    """The sizes of the k-th memref among the arguments of `func`; None where nothing states them."""
+    from mlir.ir import ArrayAttr, DictAttr
+    op = op_of(func)
+    if "arg_attrs" not in op.attributes:
+        return None
+    stated = [DictAttr(a) for a in ArrayAttr(op.attributes["arg_attrs"])]
+    said = [s for a, s in zip(op.regions[0].blocks[0].arguments, stated) if is_buffer(a.type)][k]
+    return int_array(said[SIZES]) if SIZES in said else None
+
+
 def argument_slots(module):
     """{symbol: ScratchpadLayout} of the slot of every scratchpad argument in `module`."""
     if LANES_ATTR not in module.operation.attributes:

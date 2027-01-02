@@ -17,7 +17,7 @@ def _convert_layout(op):
     written at its logical place in the destination."""
     from mlir.ir import DenseI64ArrayAttr
     from ....support.indexing_maps import get_kept_axes
-    src, dst = op.operands
+    src, dst, *pad = op.operands
     at = op.attributes
     sp, dp = list(DenseI64ArrayAttr(at["src_perm"])), list(DenseI64ArrayAttr(at["dst_perm"]))
     ss0, ds0 = list(MemRefType(src.type).shape), list(MemRefType(dst.type).shape)
@@ -49,6 +49,15 @@ def _convert_layout(op):
                     x[a] = arith.AddIOp(x[a], arith.MulIOp(w[j], tl.cst(steps[a])).result).result
                 move(w, x) if into else move(x, w)
                 return []
+            if pad:
+                low, high = offs[dp[0]], offs[dp[0]] + (sizes[dp[0]] - 1) * steps[dp[0]] + 1
+                held = lambda w: arith.OrIOp(*(arith.CmpIOp(p, w[dp[0]], tl.cst(n)).result for p, n in (
+                    (arith.CmpIPredicate.ult, low), (arith.CmpIPredicate.uge, high)))).result
+                def fill(w, _):
+                    at = [w[p] for p in dp]
+                    memref.StoreOp(arith.SelectOp(held(w), pad[0], memref.LoadOp(dst, at).result).result, dst, at)
+                    return []
+                tl.loops(ds, fill)
             tl.loops(small, win)
         elif ss != ds:
             total = 1

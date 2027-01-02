@@ -105,7 +105,7 @@ def a_faster_unit_keeps_the_moves_its_machine_folds_into_the_load():
     moves once the unit is 16 times as fast. Breaks if the move's cost stops reading the rate, or if no
     rate makes a move cheaper than the chunks."""
     got = {times: _moves_on(times) for times in (1, 16)}
-    assert got == {1: (0, 3), 16: (3, 0)}, got
+    assert got == {1: (0, 3), 16: (192, 0)}, got
 
 
 CASES = [a_copy_its_load_does_in_fewer_cycles_becomes_that_load,

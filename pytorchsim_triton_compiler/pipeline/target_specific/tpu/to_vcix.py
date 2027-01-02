@@ -18,9 +18,10 @@ FORMAT_BITS, E5M2_RD = 0x3, 0x10
 
 # Each XLU move's push and pop by its (pre, XU, post) setting, the SIMM5 (pre << 3) | (XU << 2) | post, a
 # reduce's pop by 0; each reduce kind by the field xlu_push_reduce takes.
-RPU_BYPASS, RPU_REPLICATE, RPU_ARBITRARY = 0, 1, 2
+RPU_BYPASS, RPU_REPLICATE, RPU_ARBITRARY, RPU_LOAD = 0, 1, 2, 3
 XLU_FIELDS = {"permute": (RPU_ARBITRARY, 0, RPU_BYPASS), "gather": (RPU_BYPASS, 1, RPU_REPLICATE),
-              "transpose": (RPU_BYPASS, 1, RPU_BYPASS)}
+              "transpose": (RPU_BYPASS, 1, RPU_BYPASS), "shuffle": (RPU_BYPASS, 0, RPU_ARBITRARY),
+              "pattern": (RPU_LOAD, 0, RPU_BYPASS)}
 XLU_REDUCE_FIELD = {"max": 0, "sum": 1, "min": 2}
 # xlu_push_reduce's field: [3] the unit (xlu0 or xlu1), LAST the push closes its tile, as xlu_push's rd has the unit
 # at [3:0] and LAST (examples/tpu/xlu.hpp).

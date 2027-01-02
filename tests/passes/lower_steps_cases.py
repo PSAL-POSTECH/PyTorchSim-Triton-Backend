@@ -1,4 +1,4 @@
-"""tpu-lower-step (a power-of-two vector.step becomes vid.v, in a loop as out of one); exits 0 iff every case holds."""
+"""tpu-lower-step (a vector.step that fits a register group becomes vid.v, in a loop as out of one); exits 0 iff every case holds."""
 import os
 import sys
 
@@ -54,9 +54,14 @@ def a_step_inside_a_loop_is_vid_in_the_loop():
     assert len(inside) == 1 and not [o for o in ops if isinstance(o.opview, vector.StepOp)], inside
 
 
-def a_step_of_no_power_of_two_length_stays():
-    _, ops = _steps(E + E // 2)
-    assert any(isinstance(o.opview, vector.StepOp) for o in ops)
+def a_step_of_no_power_of_two_length_is_the_first_elements_of_vid():
+    n = E + E // 2
+    _, ops = _steps(n)
+    vids = [o for o in ops if isinstance(o.opview, llvm.CallIntrinsicOp)
+            and ir.StringAttr(o.attributes["intrin"]).value == "llvm.riscv.vid"]
+    use = next(o for o in ops if o.name == "test.use")
+    assert len(vids) == 1 and not [o for o in ops if isinstance(o.opview, vector.StepOp)], vids
+    assert ir.VectorType(use.operands[0].type).shape == [n], str(use.operands[0].type)
 
 
 def a_step_wider_than_one_lmul_8_group_stays():
@@ -67,7 +72,7 @@ def a_step_wider_than_one_lmul_8_group_stays():
 
 CASES = [a_power_of_two_step_is_vid_at_its_casts_width,
          a_step_inside_a_loop_is_vid_in_the_loop,
-         a_step_of_no_power_of_two_length_stays,
+         a_step_of_no_power_of_two_length_is_the_first_elements_of_vid,
          a_step_wider_than_one_lmul_8_group_stays]
 
 

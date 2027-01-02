@@ -45,7 +45,7 @@ def physical_perm(bases, shape):
     wrapped = [b for d, b in reg_bits if d == lane]
     if wrapped and (len(lane_bits) != len(lanes)
                     or reg_bits[-len(wrapped):] != [(lane, b) for b in wrapped]
-                    or sorted(wrapped) != list(range(len(lane_bits), len(lane_bits) + len(wrapped)))):
+                    or wrapped != list(range(len(lane_bits), len(lane_bits) + len(wrapped)))):
         return "a dim split between the lanes and the registers"
     order = []
     for d, b in reversed([x for x in reg_bits if x[0] != lane]):

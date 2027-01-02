@@ -685,6 +685,17 @@ def build_trip_loop(body_ip, trips):
     return lp.induction_variable, ir.InsertionPoint.at_block_terminator(lp.body)
 
 
+def build_serial_loop(body_ip, trips):
+    """build_trip_loop's, of trips that each read what the one before wrote: an scf.for, which stays a loop where every
+    affine.for of a unit is unrolled, as XLA's does. `trips` is a number or an index value."""
+    from mlir.dialects import scf
+    with body_ip:
+        lp = scf.ForOp(*(const_index(v) if isinstance(v, int) else v for v in (0, trips, 1)))
+    with ir.InsertionPoint(lp.body):
+        scf.YieldOp([])
+    return lp.induction_variable, ir.InsertionPoint.at_block_terminator(lp.body)
+
+
 def clone_ops(ops, mapping, ip):
     """Each of `ops` cloned at `ip`, in order, reading `mapping`'s values for the ones it names
     (its regions too); each clone's results join `mapping` for the ops after it."""

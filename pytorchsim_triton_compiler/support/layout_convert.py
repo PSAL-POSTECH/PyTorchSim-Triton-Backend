@@ -35,6 +35,13 @@ class PairTable(Sequence):
         return iter(self._items())
 
 
+def columns_of(pairs):
+    """PairTable's four arrays of `pairs`, a PairTable or a list."""
+    import numpy as np
+    return pairs.cols if isinstance(pairs, PairTable) else tuple(
+        np.array([(*f, *t) for f, t in pairs], dtype=np.int64).reshape(-1, 4).T)
+
+
 def fold_onto_lanes(pairs, s_shape, d_shape, lanes):
     """`pairs` on the lanes the machine HAS: lane round t of an axis 0 longer than `lanes` sits t
     times the other axes' rows deeper, as the DMA stages it and need_per_lane reserves it; a last,

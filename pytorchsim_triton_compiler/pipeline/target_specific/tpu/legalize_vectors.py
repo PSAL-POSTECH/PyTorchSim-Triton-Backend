@@ -655,6 +655,11 @@ def _set_vector_width(vals, step, width):
             val.set_type(ty)
 
 
+def narrow_vectors(lp, step, v):
+    """Every vector<`step`> in `lp` a vector<`v`>, one from outside it made again at that width."""
+    _rewrite_crossers(lp, _apply_width_to_body(lp, step, lambda _: v), step, lambda _: v)
+
+
 def _apply_width_to_enclosing_loops(lp, step, width):
     """Sets to `width` the width of the accumulators the loops enclosing `lp` carry, and of their initial values."""
     first, around = None, op_of(lp.parent)

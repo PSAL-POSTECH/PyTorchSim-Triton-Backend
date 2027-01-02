@@ -47,16 +47,18 @@ element count, kind; closed results not yet popped; the slots left of the last r
 Each op's step is the model's -- its faults included: check_fields() (an element over 32 bits, a fold's kind and
 width), check_fit() in both directions (a fold push on a move/exchange
 tile, a move/exchange push on a fold tile, a fold of another kind or width), the 65535 bound, a push larger than the
-input queue, a result larger than the output queue. One form is NOT modelled and is a fault of its step (a compile
-error, not a guess): the LOAD push (field [4:3] = 3, loads()), which puts no element in; the
-compiler's XLU_FIELDS has none today.
+input queue, a result larger than the output queue. The LOAD push (field [4:3] = 3, loads()) puts no
+element in: it adds its vl entries to the open tile's after-pattern, of which a tile that shuffles ARBITRARY after needs
+one a slot when it closes (check_pattern()).
 What an order of the unit ops may change (bind; the scheduler keeps program order's):
   - a push of an exchange that would join a tile that is not its own (an exchange's result depends on the whole
     tile). A move and a fold are elementwise (a move's shuffle reads column k, a fold folds element k over the lanes),
     so such a push joining the open tile of the same operation changes no value: that order stays allowed -- but the
     first pop then waits for the joined pushes too (a timing the scheduler's clock does not see: it times the pop from
     the pushes program order gives it);
-  - a push whose operation differs from the open tile's (the tile would be transformed by the later one).
+  - a push whose operation differs from the open tile's (the tile would be transformed by the later one);
+  - a LOAD push, wherever it stands: one that joins an open tile that does not shuffle ARBITRARY after goes with that
+    tile when it closes, and the shuffle it is for finds none; so does one whose entries such a tile would take.
   A push that joins nothing has a bind too (False, not None): put before the pop that closes the tile in front, it would
   join that tile.
 Timing, in the model's rate (rate(bits) = tpu_xlu_bytes_per_cycle / (vpu_num_lanes x bits / 8) elements a cycle,
@@ -119,8 +121,7 @@ def _kind(op, c):
         field = c.field(op, "imm")
         pre, xu = field >> 3, (field >> 2) & 1
     if pre == LOAD:
-        # a LOAD push (field [4:3] = 3) puts no element in: it stacks the after-pattern (xlu.hpp loads(),
-        # push()); this state machine has no such step
+        # a LOAD push (field [4:3] = 3) puts no element in: it stacks the after-pattern (xlu.hpp loads(), push())
         return ("load", field), None
     return (("exchange" if xu else "move"), field), not xu
 
@@ -196,9 +197,10 @@ def _too_wide(bits):
 
 # One unit's state: (open tile pushes [(tok, elements)], open tile elements, its kind, every push of
 # the open tile took a pattern (before_entries == elements), a pattern was set (pattern_width_ != 0; unit 0's alone
-# can be), closed results not yet started [their slots], the slots left of the result the pops are on), slots being
-# [(tok, how many wait for that push, how many of its did)].
-_FRESH = ((), 0, None, True, False, (), ())
+# can be), closed results not yet started [their slots], the slots left of the result the pops are on, the entries
+# of the open tile's after-pattern (after_entries)), slots being [(tok, how many wait for that push, how many of its
+# did)].
+_FRESH = ((), 0, None, True, False, (), (), 0)
 
 
 def _start(c):
@@ -209,19 +211,25 @@ def _start(c):
 ARBITRARY = 2               # xlu.hpp: a shuffle stage [4:3] (before) or [1:0] (after) that reads a pattern
 
 
-def _pattern_fault(kind, patterned):
+def _shuffles_after(kind):
+    """Whether a tile of `kind` reads the entries of its LOAD pushes; any other drops them when it closes."""
+    return kind[0] != "fold" and kind[1] & 3 == ARBITRARY
+
+
+def _pattern_fault(kind, patterned, entries, out):
     """Why the tile cannot be walked by its pattern when it closes (xlu.hpp check_pattern(), exit INVALID_XLU_PATTERN),
     or None. The tile's operation is its last push's field: an ARBITRARY before-shuffle needs a pattern entry per
     element pushed (each push takes the set pattern: entries counted only while a pattern is set) -- every push of
-    the tile must come after a set_pattern; an ARBITRARY after-shuffle needs the after-pattern a LOAD push stacks,
-    and LOAD pushes are a fault of this declaration, so it has none."""
+    the tile must come after a set_pattern; an ARBITRARY after-shuffle needs one of the `entries` LOAD pushes stacked
+    per slot of its `out`."""
     if kind is None or kind[0] == "fold":
         return None
     field = kind[1]
     if field >> 3 == ARBITRARY and not patterned:
         return "xlu: the tile's ARBITRARY before-shuffle walks pushes made with no pattern set (xlu.hpp check_pattern)"
-    if field & 3 == ARBITRARY:
-        return "xlu: the tile's ARBITRARY after-shuffle has no after-pattern (no LOAD push; xlu.hpp check_pattern)"
+    if _shuffles_after(kind) and entries != out:
+        return ("xlu: the tile's ARBITRARY after-shuffle walks %d slots by %d pattern entries (xlu.hpp "
+                "check_pattern)" % (out, entries))
     return None
 
 
@@ -229,11 +237,11 @@ def _close(u, c):
     """The unit's open tile closed (xlu.hpp close()): (new unit state, the change of elements held, fault). Its
     result: vpu_num_lanes slots for an exchange, one per element pushed else; a result the output queue
     (tpu_xlu_output_entries) can never hold is a fault."""
-    box, n, kind, tpat, pset, closed, left = u
-    why = _pattern_fault(kind, tpat)
+    box, n, kind, tpat, pset, closed, left, entries = u
+    out = c.lanes if kind[0] == "exchange" else n
+    why = _pattern_fault(kind, tpat, entries, out)
     if why:
         return u, 0, why
-    out = c.lanes if kind[0] == "exchange" else n
     if out > c.key(RESULT_KEY):
         return u, 0, "xlu: a result of %d slots, and the output queue holds %d (%s)" % (out, c.key(RESULT_KEY),
                                                                                        RESULT_KEY)
@@ -242,7 +250,7 @@ def _close(u, c):
         of = min(vl, out - held) if i < len(box) - 1 else out - held
         slots.append((t_, of, of))
         held += of
-    return ((), 0, None, True, pset, closed + (tuple(slots),), left), out - n, None
+    return ((), 0, None, True, pset, closed + (tuple(slots),), left, 0), out - n, None
 
 
 def _take(slots, vl):
@@ -262,7 +270,7 @@ def _step(op, role, state, tok, c):
     k = _unit(op, c)
     if k >= len(state):
         return {"state": state, "fault": "an op of XLU %d on a machine of %d (%s)" % (k, len(state), UNITS_KEY)}
-    box, n, kind, tpat, pset, closed, left = state[k]
+    box, n, kind, tpat, pset, closed, left, entries = state[k]
 
     def put(u):
         return state[:k] + (u,) + state[k + 1:]
@@ -276,7 +284,7 @@ def _step(op, role, state, tok, c):
             return {"state": state, "fault": _too_wide(bits) or "xlu set_pattern: lane numbers are words of 32 bits, "
                                              "not of %d (xlu.hpp check_fields())" % bits}
         # pattern_width_ = vl (set_pattern): from now on every move / exchange push of unit 0 takes it
-        return {"state": put((box, n, kind, tpat, True, closed, left))}
+        return {"state": put((box, n, kind, tpat, True, closed, left, entries))}
     if role == "push":
         vl = c.need_const(op.operands[-1], "the vl of %s" % op.name)
         queue = c.key(QUEUE)
@@ -285,8 +293,11 @@ def _step(op, role, state, tok, c):
                                              "waits for room for all of them)" % (vl, queue, QUEUE)}
         mine, elementwise = _kind(op, c)
         if mine[0] == "load":
-            return {"state": state, "fault": "a LOAD-form xlu push (xlu.hpp loads()) is not modelled by this "
-                                             "declaration"}
+            if c.elem_bits(op.operands[0]) != 32:
+                return {"state": state,
+                        "fault": "xlu: a LOAD push takes lane numbers as words of 32 bits (xlu.hpp push())"}
+            bind = "joins" if n and not _shuffles_after(kind) else "opens"
+            return {"state": put((box, n, kind, tpat, pset, closed, left, entries + vl)), "bind": bind}
         if mine[0] == "fold" and k >= FOLD_UNITS:
             return {"state": state, "fault": "xlu push_reduce on XLU %d: units 0 and 1 fold (its field has one bit "
                                              "for the unit; xlu.hpp Xlu())" % k}
@@ -303,7 +314,7 @@ def _step(op, role, state, tok, c):
                                              "check_fit())"}
         # never None, which says that no order changes what the push does: behind llc, where no walk compares binds,
         # it could then pass the pop that closes the tile in front, and join it (allocated_units._chains)
-        bind = n > 0 and (not elementwise or kind != mine)
+        bind = bool(n and (not elementwise or kind != mine) or entries and not _shuffles_after(mine))
         nbox = box + ((tok, vl),)
         try:
             bits = c.elem_bits(op.operands[0])
@@ -312,7 +323,7 @@ def _step(op, role, state, tok, c):
         if _too_wide(bits):
             return {"state": state, "fault": _too_wide(bits)}
         ntpat = (tpat if n else True) and (pset or mine[0] == "fold")
-        u = (nbox, n + vl, mine, ntpat, pset, closed, left)
+        u = (nbox, n + vl, mine, ntpat, pset, closed, left, entries)
         grow, made = 0, 0
         if _last(op, c):
             u, grow, why = _close(u, c)
@@ -338,7 +349,7 @@ def _step(op, role, state, tok, c):
             return {"state": state, "short": vl - _slots(left),
                     "fault": "xlu pop: %d slots asked, %d left (xlu.hpp pop())" % (vl, _slots(left))}
         src, begun, rest = _take(left, vl)
-        return dict({"state": put((box, n, kind, tpat, pset, closed, rest)), "delta": _delta(k, -vl, -vl),
+        return dict({"state": put((box, n, kind, tpat, pset, closed, rest, entries)), "delta": _delta(k, -vl, -vl),
                      "src": src, "takes": begun}, **timed)
     grow, made = 0, 0
     u = state[k]
@@ -352,7 +363,7 @@ def _step(op, role, state, tok, c):
             return {"state": state, "fault": why}
         # the result this pop closes enters the output queue before the pop takes it
         made = _slots(u[5][-1])
-    box, n, kind, tpat, pset, closed, _ = u
+    box, n, kind, tpat, pset, closed, _, entries = u
     out, last = _slots(closed[0]), closed[0][-1][0]
     if vl > out:
         return {"state": state, "short": vl - out,
@@ -360,7 +371,7 @@ def _step(op, role, state, tok, c):
     src, begun, rest = _take(closed[0], vl)
     if last is not None and all(t_ != last for t_, _, _ in src):
         src.append((last, "tile", 0.0))
-    return dict({"state": put((box, n, kind, tpat, pset, closed[1:], rest)),
+    return dict({"state": put((box, n, kind, tpat, pset, closed[1:], rest, entries)),
                  "delta": _delta(k, grow - vl, made - vl), "src": src, "takes": begun}, **timed)
 
 
